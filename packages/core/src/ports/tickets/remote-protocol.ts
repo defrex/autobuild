@@ -37,6 +37,15 @@ export const TICKET_ISSUE_LINKS_CAPABILITY = '1'
 export const TICKET_PRIORITY_HEADER = 'x-autobuild-ticket-priority'
 export const TICKET_PRIORITY_CAPABILITY = '1'
 
+/** Explicit opt-in: released clients decode priority strictly as `urgent` or
+ * `normal`. Servers answer all four levels (and search-hit priority) only to
+ * clients sending it; a client sending only the priority header reads `high`
+ * and `low` as `normal`. Servers echo it on every ticket response, so a client
+ * writing `high` or `low` can tell an older server's strict-schema refusal
+ * from an ordinary validation failure. */
+export const TICKET_PRIORITY_LEVELS_HEADER = 'x-autobuild-ticket-priority-levels'
+export const TICKET_PRIORITY_LEVELS_CAPABILITY = '1'
+
 /** Explicit opt-in: released clients decode dependency states strictly without
  * `state`. Servers include each blocker's native state name only for clients
  * that send this header; an older server ignores it and omits the field. */
@@ -140,6 +149,7 @@ export const ticketSearchHitWireSchema = z.strictObject({
     .string()
     .refine((v) => v.trim().length > 0)
     .optional(),
+  priority: ticketPrioritySchema.optional(),
 })
 export const ticketSearchPageWireSchema = z.strictObject({
   tickets: z.array(ticketSearchHitWireSchema),

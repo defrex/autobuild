@@ -95,6 +95,8 @@ function fakeFactory(
     created.targetRepo = targetRepo
     return {
       name: 'fake',
+      // Declared so label-based priority never rewrites the recorded patch.
+      priority: true,
       listReady: () => Promise.resolve({ tickets: [], diagnostics: [] }),
       get: () => Promise.resolve(null),
       claim: () => Promise.resolve(false),
@@ -1520,33 +1522,77 @@ describe('runCli — ticket routing', () => {
     await writeFile(bodyFile, 'body\n')
     const { deps, err } = sessionlessDeps()
     expect(
-      await runCli(['ticket', 'create', 'Hotfix', '--body', bodyFile, '--priority', 'high'], deps),
+      await runCli(
+        ['ticket', 'create', 'Hotfix', '--body', bodyFile, '--priority', 'medium'],
+        deps,
+      ),
     ).toBe(1)
-    expect(err.join('\n')).toContain('--priority: expected urgent or normal')
+    expect(err.join('\n')).toContain('--priority: expected urgent, high, normal or low')
     expect(existsSync(join(tmp, 'tickets', 'triage', 'file-1.md'))).toBe(false)
   })
 
-  test('a source without priority refuses urgent and treats normal as a no-op', async () => {
+  test('a file ticket reports every level on show, list and search', async () => {
+    await writeRepo(FILE_TICKETS_TOML)
+    const bodyFile = join(tmp, 'spec.md')
+    await writeFile(bodyFile, 'body\n')
+    const { deps, out, err } = sessionlessDeps()
+    const json = () => JSON.parse(out.at(-1)!)
+    expect(await runCli(['ticket', 'create', 'Ranked', '--body', bodyFile, '--json'], deps)).toBe(0)
+    expect(json().priority).toBe('normal')
+    const file = join(tmp, 'tickets', 'triage', 'file-1.md')
+    expect(await runCli(['ticket', 'update', 'file-1', '--priority', 'high'], deps)).toBe(0)
+    expect(await readFile(file, 'utf8')).toContain('priority = "high"')
+    expect(await runCli(['ticket', 'show', 'file-1', '--json'], deps)).toBe(0)
+    expect(json().priority).toBe('high')
+    expect(await runCli(['ticket', 'search', 'Ranked', '--json'], deps)).toBe(0)
+    expect(json().tickets).toEqual([expect.objectContaining({ id: 'file-1', priority: 'high' })])
+    expect(
+      await runCli(['ticket', 'create', 'Plain', '--body', bodyFile, '--kind', 'node'], deps),
+    ).toBe(0)
+    expect(await runCli(['ticket', 'tree', '--json'], deps)).toBe(0)
+    const tree = json() as {
+      children: Array<{ ticket: { ref: { id: string }; priority: string } }>
+    }
+    expect(
+      Object.fromEntries(
+        tree.children.map((entry) => [entry.ticket.ref.id, entry.ticket.priority]),
+      ),
+    ).toEqual({ 'file-1': 'high', 'file-2': 'normal' })
+    const before = await readFile(file, 'utf8')
+    expect(await runCli(['ticket', 'update', 'file-1', '--priority', 'medium'], deps)).toBe(1)
+    expect(err.join('\n')).toContain('expected urgent, high, normal or low, got "medium"')
+    expect(await readFile(file, 'utf8')).toBe(before)
+  })
+
+  test('a source without priority stores the level as a label', async () => {
     await writeFile(
       join(tmp, 'tickets-plugin.ts'),
       `
-        const ticket = {
+        let ticket = {
           ref: { source: 'journal', id: 'J-1', title: 'Existing' },
-          revision: 'r1', title: 'Existing', body: 'body', state: 'Ready', resolved: false, labels: [],
+          revision: 'r1', title: 'Existing', body: 'body', state: 'Ready', resolved: false, labels: ['web'],
         }
         const source = {
           name: 'journal',
           listReady: async () => ({ tickets: [ticket], diagnostics: [] }),
-          get: async (id) => (id === 'J-1' ? { ...ticket } : null),
+          get: async (id) => (id === 'J-1' ? { ...ticket, labels: [...ticket.labels] } : null),
           claim: async () => true,
           comment: async () => {},
           transition: async () => {},
-          create: async () => { throw new Error('create reached the source') },
-          update: async () => { throw new Error('update reached the source') },
+          create: async (draft) => ({
+            ...ticket,
+            ref: { source: 'journal', id: 'J-2', title: draft.title },
+            title: draft.title,
+            labels: [...(draft.labels ?? [])],
+          }),
+          update: async (_id, patch) => {
+            if (patch.labels) ticket = { ...ticket, labels: [...patch.labels] }
+          },
           addBlocker: async () => {},
           removeBlocker: async () => {},
           dependencyStates: async (ids) => ids.map((id) => ({ id, exists: false, resolved: false, blockedBy: [] })),
         }
+        globalThis.journalLabels = () => ticket.labels
         export default {
           name: 'journal-plugin',
           apiVersion: '^1.1.0',
@@ -1559,22 +1605,24 @@ describe('runCli — ticket routing', () => {
     )
     const bodyFile = join(tmp, 'spec.md')
     await writeFile(bodyFile, 'body\n')
-    const { deps, out, err } = sessionlessDeps()
+    const { deps, out } = sessionlessDeps()
+    const json = () => JSON.parse(out.at(-1)!) as Ticket
     expect(
       await runCli(
-        ['ticket', 'create', 'Hotfix', '--body', bodyFile, '--priority', 'urgent'],
+        ['ticket', 'create', 'Hotfix', '--body', bodyFile, '--priority', 'high', '--json'],
         deps,
       ),
-    ).toBe(1)
-    expect(err.join('\n')).toContain('journal ticket source cannot store ticket priority')
-    expect(err.join('\n')).not.toContain('reached the source')
-    expect(await runCli(['ticket', 'update', 'J-1', '--priority', 'urgent'], deps)).toBe(1)
-    expect(err.join('\n')).toContain('journal ticket source cannot store ticket priority')
-    expect(err.join('\n')).not.toContain('reached the source')
+    ).toBe(0)
+    expect(json()).toMatchObject({ priority: 'high', labels: [] })
+    expect(await runCli(['ticket', 'update', 'J-1', '--priority', 'low', '--json'], deps)).toBe(0)
+    expect(json()).toMatchObject({ priority: 'low', labels: ['web'] })
+    const raw = (globalThis as { journalLabels?: () => string[] }).journalLabels!
+    expect(raw()).toEqual(['web', 'priority:low'])
     expect(await runCli(['ticket', 'update', 'J-1', '--priority', 'normal', '--json'], deps)).toBe(
       0,
     )
-    expect((JSON.parse(out.at(-1)!) as Ticket).priority).toBe('normal')
+    expect(json().priority).toBe('normal')
+    expect(raw()).toEqual(['web'])
   })
 
   test('an invalid --issues item exits nonzero naming the flag', async () => {

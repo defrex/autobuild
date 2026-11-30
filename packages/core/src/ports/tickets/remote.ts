@@ -15,6 +15,7 @@ import type {
   TicketListing,
   TicketPage,
   TicketPageListing,
+  TicketPriority,
   TicketSearchPage,
   TicketSearchQuery,
   TicketSource,
@@ -37,6 +38,8 @@ import {
   TICKET_ISSUE_LINKS_CAPABILITY,
   TICKET_PRIORITY_HEADER,
   TICKET_PRIORITY_CAPABILITY,
+  TICKET_PRIORITY_LEVELS_HEADER,
+  TICKET_PRIORITY_LEVELS_CAPABILITY,
   TICKET_DEPENDENCY_STATE_HEADER,
   TICKET_DEPENDENCY_STATE_CAPABILITY,
   TICKET_POLICY_ROLES_HEADER,
@@ -241,6 +244,7 @@ export class HostedTicketSource implements TicketSource {
         [TICKET_REVISIONS_HEADER]: TICKET_REVISIONS_CAPABILITY,
         [TICKET_ISSUE_LINKS_HEADER]: TICKET_ISSUE_LINKS_CAPABILITY,
         [TICKET_PRIORITY_HEADER]: TICKET_PRIORITY_CAPABILITY,
+        [TICKET_PRIORITY_LEVELS_HEADER]: TICKET_PRIORITY_LEVELS_CAPABILITY,
         [TICKET_DEPENDENCY_STATE_HEADER]: TICKET_DEPENDENCY_STATE_CAPABILITY,
         [TICKET_POLICY_ROLES_HEADER]: TICKET_POLICY_ROLES_CAPABILITY,
         [TICKET_POLICY_CREATE_LABELS_HEADER]: TICKET_POLICY_CREATE_LABELS_CAPABILITY,
@@ -267,6 +271,8 @@ export class HostedTicketSource implements TicketSource {
     names: {
       issueLinks?: boolean
       priority?: boolean
+      /** The write names `high` or `low`. */
+      priorityLevel?: boolean
       policyRoles?: boolean
       policyCreateLabels?: boolean
     } = {},
@@ -364,6 +370,16 @@ export class HostedTicketSource implements TicketSource {
           names.priority &&
           response.status === 400 &&
           response.headers.get(TICKET_PRIORITY_HEADER) !== TICKET_PRIORITY_CAPABILITY &&
+          message.includes('priority')
+        )
+          throw new TicketPriorityUnsupported(this.name)
+        // A server storing only urgent and normal refuses `high` and `low`
+        // with its strict request schema and never echoes the levels header.
+        if (
+          names.priorityLevel &&
+          response.status === 400 &&
+          response.headers.get(TICKET_PRIORITY_LEVELS_HEADER) !==
+            TICKET_PRIORITY_LEVELS_CAPABILITY &&
           message.includes('priority')
         )
           throw new TicketPriorityUnsupported(this.name)
@@ -516,12 +532,13 @@ export class HostedTicketSource implements TicketSource {
   // working against a service predating it.
   async create(draft: TicketDraft, options: TicketCreateOptions = {}): Promise<Ticket> {
     const { priority, ...rest } = draft
-    const write = priority === 'urgent' ? { ...rest, priority } : rest
+    const write = priority !== undefined && priority !== 'normal' ? { ...rest, priority } : rest
     const { idempotencyKeyReservedAt: _reservedAt, ...wireOptions } = options
     return this.project(
       await this.request('create', { draft: write, options: wireOptions }, ticketWireSchema, {
         issueLinks: write.issueLinks !== undefined,
-        priority: priority === 'urgent',
+        priority: 'priority' in write,
+        priorityLevel: namesLevel(priority),
       }),
     )
   }
@@ -539,6 +556,7 @@ export class HostedTicketSource implements TicketSource {
         ? {
             issueLinks: mutation.patch.issueLinks !== undefined,
             priority: mutation.patch.priority !== undefined,
+            priorityLevel: namesLevel(mutation.patch.priority),
           }
         : {},
     )
@@ -548,6 +566,7 @@ export class HostedTicketSource implements TicketSource {
     await this.request('update', { id, patch }, successWireSchema, {
       issueLinks: patch.issueLinks !== undefined,
       priority: patch.priority !== undefined,
+      priorityLevel: namesLevel(patch.priority),
     })
   }
 
@@ -562,4 +581,9 @@ export class HostedTicketSource implements TicketSource {
   dependencyStates(ids: string[]): Promise<DependencyState[]> {
     return this.request('dependency-states', { ids }, dependencyStatesWireSchema)
   }
+}
+
+/** A level only a server echoing the priority-levels header can store. */
+function namesLevel(priority: TicketPriority | undefined): boolean {
+  return priority === 'high' || priority === 'low'
 }

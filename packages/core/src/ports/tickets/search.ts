@@ -56,7 +56,15 @@ export function searchHit(ticket: Ticket): TicketSearchHit {
     labels: [...ticket.labels],
     kind: ticket.kind ?? 'work',
     ...(ticket.target !== undefined ? { target: ticket.target } : {}),
+    ...hitPriority(ticket),
   }
+}
+
+/** A non-normal level, or nothing: absent and `normal` stay byte-identical,
+ * an unrecognised value is dropped. */
+function hitPriority(value: { priority?: unknown }): Pick<TicketSearchHit, 'priority'> {
+  const level = value.priority
+  return level === 'urgent' || level === 'high' || level === 'low' ? { priority: level } : {}
 }
 
 /** Search an in-memory listing in its own order. `query.state` must already be
@@ -135,5 +143,6 @@ function normalizeHit(hit: TicketSearchHit): TicketSearchHit {
     labels: [...hit.labels],
     kind: hit.kind ?? 'work',
     ...(hit.target !== undefined ? { target: hit.target } : {}),
+    ...hitPriority(hit),
   }
 }
