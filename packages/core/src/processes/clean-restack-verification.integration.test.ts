@@ -1,6 +1,3 @@
-const intent = (await leaf.events()).findLast((e) => e.type === 'restack.publish-intended')
-if (intent?.type !== 'restack.publish-intended') throw new Error('missing intent')
-expect((await leaf.completion())?.cleanRestackPolicy).toEqual(intent.payload.cleanRestackPolicy)
 import { temporaryDirectories as ownTempDirectories } from '../testing/temp-directories'
 import { afterEach, expect, test } from 'bun:test'
 import { writeFile } from 'node:fs/promises'
@@ -263,8 +260,7 @@ test('a recovered landing restack completes with its intent frozen policy', asyn
   const restarted = new BuildRunner({ ...leaf.deps, config: parseConfig(configToml('')) })
   expect(await restarted.step()).toMatchObject({ kind: 'restack', trigger: 'awaiting-landing' })
   const intent = (await leaf.events()).findLast((e) => e.type === 'restack.publish-intended')
-  expect((await leaf.completion())?.cleanRestackPolicy).toEqual(
-    intent?.type === 'restack.publish-intended' ? intent.payload.cleanRestackPolicy : 'missing',
-  )
-  expect((await leaf.completion())?.cleanRestackPolicy).toBeDefined()
+  if (intent?.type !== 'restack.publish-intended') throw new Error('missing intent')
+  expect(intent.payload.cleanRestackPolicy).toBeDefined()
+  expect((await leaf.completion())?.cleanRestackPolicy).toEqual(intent.payload.cleanRestackPolicy)
 })
