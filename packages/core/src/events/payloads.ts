@@ -24,7 +24,7 @@ import {
   revisableChangesSchema,
 } from '../objective'
 import { refineUniqueIssues } from '../ports/tickets/issue-links'
-import { ticketPrioritySchema } from '../ports/tickets/priority'
+import { buildPrioritySchema } from '../ports/tickets/priority'
 import {
   HEAD_PATHS_ARTIFACT,
   HEAD_PATHS_PREVIEW,
@@ -1668,7 +1668,7 @@ export const eventPayloadSchemas = {
     reason: z.string().min(1).max(CONTROL_REASON_LIMIT).optional(),
   }),
   /** An operator changed the build's slot-admission priority. */
-  'build.priority-set': z.strictObject({ priority: ticketPrioritySchema }),
+  'build.priority-set': z.strictObject({ priority: buildPrioritySchema }),
   'build.land-requested': z.strictObject({
     decisionSeq: z.number().int().positive(),
   }),

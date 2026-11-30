@@ -335,9 +335,14 @@ test('ticket listings and the triage count have a fixed statement budget regardl
           return [{ state: 'Inbox', tickets: size }]
         if (
           query.includes('AS blockers') &&
-          /ORDER BY (?:\(priority = 'urgent'\) DESC, )?created_at/.test(query)
+          /ORDER BY (?:CASE priority .* END, )?created_at/.test(query)
         ) {
-          if (query.includes("ORDER BY (priority = 'urgent') DESC, created_at, id")) urgentOrdered++
+          if (
+            query.includes(
+              "ORDER BY CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END, created_at, id",
+            )
+          )
+            urgentOrdered++
           return Array.from({ length: size }, (_, i) => ({
             id: `storage-${i}`,
             readable_id: `AUT-${i + 1}`,

@@ -607,8 +607,8 @@ keeps every gate: creation holds, profile conflicts, node targets, dependency
 verdicts, the spec-standard quality gate and its bounce, the claim and its
 preparation journal, capacity, repository pause, accounts and forge health.
 A claimed build's priority (§13) is `urgent` when the request's priority was
-`urgent`, even on a source without the priority capability, and otherwise its
-ticket's own; `manual` is admission-only and never a build priority.
+`urgent` or its ticket is urgent, and normal otherwise; `manual` is
+admission-only and never a build priority.
 Outcomes are `started` with the slug, `invalid` for a bounce (with the missing
 parts) or a profile conflict, `blocked` for unresolved blockers or an
 unavailable target, and `claim-refused` for a refused claim. A pause, no free
@@ -3070,12 +3070,13 @@ signals (telemetry, observations)
    → build → PR → merge
 ```
 
-**Intake order.** When a slot is free, dispatch takes ready candidates urgent
-first, then normal, each class in the source's listing order (see Ticket
-priority in §13). Every admission gate is unchanged — blockers, labels,
-creation holds, capacity, intake off and repository pause — so a blocked urgent
-ticket never holds back normal work. Priority never preempts: an urgent ticket
-does not stop, pause or displace a running build.
+**Intake order.** When a slot is free, dispatch takes urgent ready candidates
+first, then every other level (`high`, `normal` and `low`) together, each class
+in the source's listing order (see Ticket priority in §13). Every admission
+gate is unchanged — blockers, labels, creation holds, capacity, intake off and
+repository pause — so a blocked urgent ticket never holds back normal work.
+Priority never preempts: an urgent ticket does not stop, pause or displace a
+running build.
 
 **Slot admission order.** Free slots are admitted in five tiers:
 
@@ -3086,8 +3087,8 @@ does not stop, pause or displace a running build.
 3. urgent ticket claims: `urgent` start requests, then ordinary urgent ready
    tickets while intake is on;
 4. normal parked work;
-5. normal ticket claims: `normal` start requests, then ordinary normal ready
-   tickets while intake is on.
+5. normal ticket claims: `normal` start requests, then ordinary `high`,
+   `normal` and `low` ready tickets while intake is on.
 
 An optimization attempt's ready ticket claims in its node's tier: the node's
 current build priority, decided at claim. Nothing is reserved for attempts,
@@ -3098,7 +3099,8 @@ the tick's visit order, nodes in slug order, tickets in the source's listing
 order. Start requests bypass intake off and open-PR backpressure; ordinary
 ready tickets do not. A build's
 priority is frozen from its claimed ticket on `build.created` (`priority:
-urgent`; omitted for normal and in historical logs) and changed by the
+urgent` for an urgent ticket; omitted for every other level and in historical
+logs) and changed by the
 human-authored advisory `build.priority-set {priority: urgent | normal}`
 (`ab priority <slug> urgent|normal`, the operator `builds.control` action
 `priority`); a later ticket priority edit does not reach an existing build.
@@ -3144,7 +3146,7 @@ engages when the count reaches `maxOpenPrs` and stays engaged until the count
 drops to or below `resumeOpenPrs` (default `maxOpenPrs - 1`). Reaching
 `maxOpenPrs` takes precedence, so with `resumeOpenPrs = maxOpenPrs` intake
 stays paused at that count and resumes once it falls below. While engaged,
-the dispatcher claims no new `normal`-priority ticket; `urgent` claims,
+the dispatcher claims no new `high`, `normal` or `low` ticket; `urgent` claims,
 in-flight builds, parked-build admission, reconciles, verification and
 landings continue, and capacity accounting is unchanged. The count is derived
 from the reduced build facts each tick already holds. The dispatcher records
@@ -3522,33 +3524,75 @@ anything is written; it never drops them. Writes that name no links are
 unaffected. `ab ticket create` and `update` take `--issues N[:refs],...`;
 operator and MCP ticket requests take `issueLinks`.
 
-**Ticket priority.** A ticket's priority is `urgent` or `normal`; absent means
-normal. Urgent ready work is claimed before normal ready work, and ahead of
-normal parked work (§12 "Slot admission order"); a claimed ticket's priority
-becomes its build's priority, and nothing else changes. A single-ticket start
-request has its own admission tier (§11); an `urgent` request also makes its
-build urgent. An optimization attempt (§13.1.1) is the exception: an in-flight
-attempt of an open, unstopped optimization node claims at the node's current
-build priority, whatever its ticket says and whether or not its source stores
-priority. `ab priority <node> urgent|normal` therefore reaches the node's
-attempts claimed afterwards; an attempt already claimed keeps its build's
-priority, as any build does. No slot is reserved for attempts, they preempt
-nothing, and within a tier the source's order applies. Sources declare
-support. The file source stores
-`priority = "urgent"` in its frontmatter, writes no key for normal, and covers
-urgent priority in its revisions; the in-memory fake behaves the same way.
-The hosted source stores priority in the hosted ticket store, covers it in its
-revision, and lists urgent ready tickets first; an update that omits priority
-never changes it. The Linear source maps its native Urgent priority (1) to
-`urgent` and reads every other value as normal; it writes Urgent for `urgent`,
-clears only a current Urgent to No priority for `normal`, and covers urgent
-priority in its revisions. Plugins without the capability read every ticket
-as normal and refuse a create or
-update naming `urgent` with a typed error naming the source, before anything is
-written. Naming `normal` on such a source is a successful no-op. `ab ticket
-create` and `update` take `--priority urgent|normal`; operator and MCP ticket
-requests take `priority`; JSON ticket output always names it. Harvest files
-every proposal normal; grooming marks one urgent.
+**Ticket priority.** A ticket's priority is one of four levels, highest
+first: `urgent`, `high`, `normal`, `low`. Absent means `normal`, the default.
+Normalized tickets omit the field for normal; JSON ticket output (`ab ticket
+show --json`, listings, operator `tickets.get` and `tickets.search`) always
+names exactly one level.
+
+- **Dispatch.** Urgent ready work is claimed first, and ahead of normal parked
+  work (§12 "Slot admission order"). `high`, `normal` and `low` are claimed
+  together in the source's listing order; the hosted source lists them in
+  level order. An urgent ticket's build is urgent; builds of every other level
+  are normal builds, and among ready tickets only urgent claims bypass
+  open-PR backpressure.
+  Build priority stays two-level (`urgent | normal`, §12); a claim freezes it
+  and nothing else changes. A single-ticket start request has its own
+  admission tier (§11); an `urgent` request also makes its build urgent.
+- **Optimization attempts** (§13.1.1) are the exception: an in-flight attempt
+  of an open, unstopped optimization node claims at the node's current build
+  priority, whatever its ticket says. `ab priority <node> urgent|normal`
+  therefore reaches the node's attempts claimed afterwards; an attempt already
+  claimed keeps its build's priority, as any build does. No slot is reserved
+  for attempts, they preempt nothing, and within a tier the source's order
+  applies.
+- **Writes.** `ab ticket create` and `update` take `--priority
+  urgent|high|normal|low`; operator and MCP `tickets.create` and
+  `tickets.update` take the same `priority` values. Any other value is refused
+  before anything is written, with an error naming the four levels. An update
+  that omits priority never changes it. Harvest files every proposal normal;
+  grooming sets another level.
+- **Native storage.** Sources that store all four levels declare the
+  `priority` capability. The file source stores `priority = "<level>"` in its
+  frontmatter for `urgent`, `high` and `low` and writes no key for normal; the
+  in-memory fake behaves the same way. The hosted source stores all four in
+  the hosted ticket store and lists ready tickets urgent, then high, then
+  normal, then low, each in filing order. The Linear source maps Urgent (1),
+  High (2) and Low (4) to `urgent`, `high` and `low`, and Medium (3) or No
+  priority (0) to `normal`; writing `urgent`, `high` or `low` sets the
+  matching Linear priority, and writing `normal` sets No priority only when the
+  issue is Urgent, High or Low, leaving Medium untouched. File, hosted and
+  Linear revisions cover priority.
+- **Label fallback.** A source without the capability (the GitHub source, and
+  any plugin that does not declare it) gets priority through the ticket-source
+  compatibility facade, which stores a level other than normal as exactly one
+  label: `priority:urgent`, `priority:high` or `priority:low`; normal is none
+  of them. Priority labels are matched case-insensitively, including
+  hand-added ones; when several are present the highest wins, and the next
+  priority write leaves exactly one (none for normal). They are reported as
+  the ticket's `priority`, never in its `labels`. A labels replacement neither
+  adds nor removes them, and a priority write never touches other labels,
+  except that a source declaring `kindLabel` (GitHub's `node`) keeps that
+  label in step with a kind change written beside the priority.
+  Label writes, listing and search criteria, and `[tickets].readyLabels` or
+  `createLabels` entries naming a priority label are refused (writes point to
+  `--priority`; configuration fails at startup), so priority labels never
+  satisfy or block `readyLabels`. Reading priority costs no extra request, and
+  the revision changes with priority because labels are in it.
+- **Refusal.** Outside the facade, a raw source without the capability
+  refuses a create or update naming any level but `normal` with a typed
+  `TicketPriorityUnsupported` error naming the source, before anything is
+  written; naming `normal` is a successful no-op. Through Autobuild this
+  arises only from a hosted service that cannot store the level.
+- **Hosted version skew.** Current clients send, and current servers echo on
+  every ticket response, the capability header
+  `x-autobuild-ticket-priority-levels: 1`. A server answering a client that
+  sends only the older `x-autobuild-ticket-priority: 1` keeps `urgent` and
+  reports `high` and `low` as `normal`; without either header it names no
+  priority. A current client refuses to write `high` or `low` to a server that
+  does not echo the levels header, with `TicketPriorityUnsupported` naming the
+  `hosted` source, before anything is written. Search hits carry an optional
+  `priority`, projected the same way.
 
 **Ticket assignees.** A ticket may carry the usernames it is assigned to.
 Sources declare support with the `assignees` capability; only the GitHub source
@@ -7192,8 +7236,8 @@ absolute file path containing the edited text. Read the current ticket and
 reapply the intended changes before retrying; conflicts are never merged.
 
 File and Linear revisions fingerprint kind, target, title, body, canonical label/blocker sets,
-state and urgent priority; file revisions also cover nonempty issue links. GitHub revisions
-fingerprint kind, target, title, body, canonical label/blocker sets, state and issue links,
+state and any priority other than normal; file revisions also cover nonempty issue links. GitHub revisions
+fingerprint kind, target, title, body, canonical label/blocker sets (priority labels included), state and issue links,
 including the ticket's own issue; GitHub tickets carry no comments, and assignees
 are not part of a GitHub revision. Reverting
 identical content restores its fingerprint. File checks

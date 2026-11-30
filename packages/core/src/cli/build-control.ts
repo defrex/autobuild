@@ -6,8 +6,8 @@ import {
   landRefusalReason,
 } from '../kernel/landing-readiness'
 import { observeIntegration } from '../kernel/integration-completeness'
-import type { TicketPriority, TicketSource } from '../ports/types'
-import { ticketPrioritySchema } from '../ports/tickets/priority'
+import type { BuildPriority, TicketSource } from '../ports/types'
+import { buildPrioritySchema } from '../ports/tickets/priority'
 import { readBuildFacts } from '../store/reduced-reads'
 /**
  * Durable operator controls for one build.
@@ -71,7 +71,7 @@ export type BuildControlAction =
     }
   | { kind: 'land'; head?: string }
   /** Slot-admission priority for an active build; never changes the ticket. */
-  | { kind: 'priority'; priority: TicketPriority }
+  | { kind: 'priority'; priority: BuildPriority }
   | { kind: 'pause' }
   | { kind: 'resume' }
   | {
@@ -643,7 +643,7 @@ export async function controlBuild(opts: ControlBuildOpts): Promise<BuildControl
 
   if (opts.action.kind === 'reopen') return reopenBuild(opts, record, user, opts.action)
   if (opts.action.kind === 'priority') {
-    const parsed = ticketPrioritySchema.safeParse(opts.action.priority)
+    const parsed = buildPrioritySchema.safeParse(opts.action.priority)
     if (!parsed.success)
       throw new BuildControlError(
         'invalid-argument',
