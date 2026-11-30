@@ -13,7 +13,9 @@ See [restacking](restacking.md) for change identity and replay.
 Presence is checked only at claim, never to interrupt existing work. The newest
 build generation supplies evidence; ambiguous or unavailable evidence leaves the
 dependent queued. Confirmed merge SHA reachability can prove presence without
-a trailer, and a merged node transports its whole owned contribution. Empty
+a trailer, and a merged node transports its whole owned contribution. A child
+whose commit became empty and was dropped by a forge rebase merge still counts as
+landed through that contribution. Empty
 completed nodes contribute nothing. Sibling work waits for merge into the common
 ancestor and demand the minimal restack path; same-node merges satisfy presence directly.
 

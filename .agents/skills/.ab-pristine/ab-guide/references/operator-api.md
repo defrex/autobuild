@@ -156,6 +156,10 @@ The retry object is deliberately bare: adding `text` is a `400 validation`
 rather than silently changing the resolution to guidance. A revision object may
 also carry `ceiling` only to receive the shared `incompatible-answer-options`
 refusal; a ceiling and spec revision cannot be performed together.
+On a `done` build only `guidance` and `retry` are accepted: they acknowledge its
+open escalations, such as a post-landing integration audit, and return
+`acknowledged: true` while the build stays done. Other variants get
+`409 refusal` with code `inactive`, as does a done build with nothing open.
 The protocol does not supply ticket-provider credentials. For ticket-origin
 revision, a trusted caller fetches the current ticket body and supplies it; the
 build must still have a recorded ticket. Revision conformance, lazy retry,
