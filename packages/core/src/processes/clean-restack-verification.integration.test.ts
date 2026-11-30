@@ -1,3 +1,6 @@
+const intent = (await leaf.events()).findLast((e) => e.type === 'restack.publish-intended')
+if (intent?.type !== 'restack.publish-intended') throw new Error('missing intent')
+expect((await leaf.completion())?.cleanRestackPolicy).toEqual(intent.payload.cleanRestackPolicy)
 import { temporaryDirectories as ownTempDirectories } from '../testing/temp-directories'
 import { afterEach, expect, test } from 'bun:test'
 import { writeFile } from 'node:fs/promises'
