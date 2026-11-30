@@ -28,7 +28,8 @@ import {
   PostgresTicketGrantStore,
   type TicketGrantStore,
 } from '@defrex/autobuild-postgres-store/ticket-grants'
-import { SQL } from 'bun'
+import { sharedPostgresPool } from '@defrex/autobuild-postgres-store/pool'
+import { isPostgresSaturationError, saturatedResponse } from './saturation'
 import {
   PostgresTicketPolicyStore,
   type TicketPolicyStore,
@@ -91,7 +92,7 @@ import {
   type HostedStoreEnv,
 } from './config'
 
-type HostedBackend = 'store' | 'tickets' | 'operator'
+type HostedBackend = 'store' | 'tickets' | 'operator' | 'secrets' | 'connections'
 
 export interface HostedStoreErrorContext {
   backend: HostedBackend
@@ -440,6 +441,12 @@ export function createHostedStoreService(options: HostedStoreServiceOptions = {}
   /** The operator tool table this deployment serves — exactly what its
    * operator server dispatches. The MCP binding advertises this table. */
   operatorTools: readonly ToolEntry[]
+  /** Stop accepting work (later requests answer `503` with `Retry-After`),
+   * wait for in-flight requests, then close every store this instance opened,
+   * releasing its shared-pool leases. Memoized. It does not close the
+   * process-wide pools: the process entry calls `closeSharedPostgresPools()`
+   * after every owner has closed. */
+  close(): Promise<void>
   /** Whether a repository-scoped MCP binding lists `sandbox.*` for `repo`:
    * false without sandbox capability (no store opened), else that
    * repository's latest deposited effective config enables `[orchestrator]`.
@@ -527,7 +534,9 @@ export function createHostedStoreService(options: HostedStoreServiceOptions = {}
         ) => string[] | Promise<string[]>
       }>
     | undefined
-  const requestsWithInternalFailures = new WeakSet<Request>()
+  // Requests whose delegated server reported an internal failure, and whether
+  // that failure was database saturation (answered 503 + Retry-After).
+  const requestsWithInternalFailures = new WeakMap<Request, boolean>()
 
   const report = async (error: unknown, req: Request, backend: HostedBackend) => {
     try {
@@ -542,17 +551,26 @@ export function createHostedStoreService(options: HostedStoreServiceOptions = {}
   }
 
   const reportProtocolFailure = (error: unknown, req: Request, backend: HostedBackend) => {
-    requestsWithInternalFailures.add(req)
+    requestsWithInternalFailures.set(
+      req,
+      requestsWithInternalFailures.get(req) === true || isPostgresSaturationError(error),
+    )
     return report(error, req, backend)
+  }
+
+  // Shared-pool leases this service holds for stores that have no `close`.
+  const leases: { close(): Promise<void> }[] = []
+  const lease = () => {
+    const sql = sharedPostgresPool(parseHostedStoreEnv(env).postgres.url, env)
+    leases.push(sql)
+    return sql
   }
 
   let policyPromise: Promise<TicketPolicyStore> | undefined
   const openPolicy = () => {
     policyPromise ??= options.openTicketPolicy
       ? options.openTicketPolicy(parseHostedStoreEnv(env).postgres.url)
-      : Promise.resolve(
-          new PostgresTicketPolicyStore(new SQL(parseHostedStoreEnv(env).postgres.url)),
-        )
+      : Promise.resolve(new PostgresTicketPolicyStore(lease()))
     return policyPromise
   }
   const configReference = async (store: BuildStore, repo: string) => {
@@ -603,10 +621,10 @@ export function createHostedStoreService(options: HostedStoreServiceOptions = {}
     }
   }
 
+  let databasePromise: Promise<PostgresTicketDatabase> | undefined
   const openTicketBackend = () => {
     ticketBackendPromise ??= (async () => {
       const config = parseHostedStoreEnv(env)
-      let databasePromise: Promise<PostgresTicketDatabase> | undefined
       const openDatabase = () => {
         if (!databasePromise) {
           const attempt = ticketOpener(config.postgres.url)
@@ -837,7 +855,7 @@ export function createHostedStoreService(options: HostedStoreServiceOptions = {}
         secret: config.secret,
         grants: await (options.openTicketGrants
           ? options.openTicketGrants(config.postgres.url)
-          : Promise.resolve(new PostgresTicketGrantStore(new SQL(config.postgres.url)))),
+          : Promise.resolve(new PostgresTicketGrantStore(lease()))),
         statesFor: async (context, principal, source) => {
           const repo = context.repo ?? (principal.kind !== 'admin' ? principal.repo : undefined)
           if (!repo) throw new MachineAuthError(403, 'project required')
@@ -917,6 +935,7 @@ export function createHostedStoreService(options: HostedStoreServiceOptions = {}
       })),
     machineAuth,
     baseURL: hostedPublicOrigin(env) ?? '',
+    onInternalError: (error, req) => report(error, req, 'connections'),
   })
   let secrets: Promise<ProjectSecretsManagement> | undefined
   const access = accessForEnv(env)
@@ -935,75 +954,122 @@ export function createHostedStoreService(options: HostedStoreServiceOptions = {}
           throw error
         },
       )),
+    onInternalError: (error, req) => report(error, req, 'secrets'),
   })
+
+  let inFlight = 0
+  let closing = false
+  let drained: (() => void) | undefined
+  const track = async <T>(work: () => Promise<T>): Promise<T> => {
+    inFlight += 1
+    try {
+      return await work()
+    } finally {
+      inFlight -= 1
+      if (inFlight === 0) drained?.()
+    }
+  }
+  let closed: Promise<void> | undefined
+  const close = () => {
+    closed ??= (async () => {
+      closing = true
+      if (inFlight > 0) await new Promise<void>((resolve) => (drained = resolve))
+      // Close only what resolved; a rejected or never-started open holds nothing.
+      const opened = async (promise: Promise<unknown> | undefined) => {
+        const value = await promise?.catch(() => undefined)
+        const closable = value as { close?: unknown } | undefined
+        if (typeof closable?.close === 'function') await (closable.close as () => Promise<void>)()
+      }
+      const results = await Promise.allSettled([
+        opened(projectPromise),
+        opened(credentialPromise),
+        opened(delegationStore),
+        opened(databasePromise),
+        opened(connections),
+        opened(connectionCredentials),
+        opened(secrets),
+        ...leases.map((sql) => sql.close()),
+      ])
+      const failure = results.find((result) => result.status === 'rejected')
+      if (failure) throw (failure as PromiseRejectedResult).reason
+    })()
+    return closed
+  }
+
   return {
     projects,
     machineAuth,
     operatorTools,
+    close,
     async listsSandboxTools(repo: string): Promise<boolean> {
       if (sandboxCapability === undefined) return false
-      return withHostedProjectContext(() =>
-        withRepositoryReads(async () => sandboxToolsListed(await authorityStore(), repo)),
+      return track(() =>
+        withHostedProjectContext(() =>
+          withRepositoryReads(async () => sandboxToolsListed(await authorityStore(), repo)),
+        ),
       )
     },
     fetch(req: Request): Promise<Response> {
-      return withHostedProjectContext(() =>
-        withRepositoryReads(async () => {
-          const url = new URL(req.url)
-          if (url.pathname.startsWith('/secrets/v1/')) return secretHandler(req)
-          if (url.pathname.startsWith('/connect/v1/')) return connectionHandler(req)
-          // Unauthenticated and store-free: one bounded log line per report.
-          if (req.method === 'POST' && url.pathname === BROWSER_ERROR_ENDPOINT) {
-            return handleBrowserErrorReport(req, {
-              log: options.logBrowserError ?? ((line) => console.error(line)),
-              serverDeployment: deploymentIdentity(env),
-            })
-          }
-          if (req.method === 'GET' && url.pathname === '/health') {
-            return Response.json({
-              ok: true,
-              capabilities: [
-                BUILD_CREATION_KEY_CAPABILITY,
-                ...(options.syncPlacement || !options.openStore
-                  ? [DISPATCH_PLACEMENT_CAPABILITY]
-                  : []),
-              ],
-              ...healthIdentity(
-                req.headers.get(AUTOBUILD_VERSION_HEADER),
-                req.headers.get(REMOTE_STORE_PROTOCOL_VERSION_HEADER),
-              ),
-            })
-          }
+      if (closing) return Promise.resolve(saturatedResponse())
+      return track(() =>
+        withHostedProjectContext(() =>
+          withRepositoryReads(async () => {
+            const url = new URL(req.url)
+            if (url.pathname.startsWith('/secrets/v1/')) return secretHandler(req)
+            if (url.pathname.startsWith('/connect/v1/')) return connectionHandler(req)
+            // Unauthenticated and store-free: one bounded log line per report.
+            if (req.method === 'POST' && url.pathname === BROWSER_ERROR_ENDPOINT) {
+              return handleBrowserErrorReport(req, {
+                log: options.logBrowserError ?? ((line) => console.error(line)),
+                serverDeployment: deploymentIdentity(env),
+              })
+            }
+            if (req.method === 'GET' && url.pathname === '/health') {
+              return Response.json({
+                ok: true,
+                capabilities: [
+                  BUILD_CREATION_KEY_CAPABILITY,
+                  ...(options.syncPlacement || !options.openStore
+                    ? [DISPATCH_PLACEMENT_CAPABILITY]
+                    : []),
+                ],
+                ...healthIdentity(
+                  req.headers.get(AUTOBUILD_VERSION_HEADER),
+                  req.headers.get(REMOTE_STORE_PROTOCOL_VERSION_HEADER),
+                ),
+              })
+            }
 
-          const backend = hostedBackend(req, url.pathname)
-          if (backend === undefined) return notFound(req, url.pathname)
+            const backend = hostedBackend(req, url.pathname)
+            if (backend === undefined) return notFound(req, url.pathname)
 
-          const clientAutobuild = req.headers.get(AUTOBUILD_VERSION_HEADER)
-          const clientProtocol = req.headers.get(REMOTE_STORE_PROTOCOL_VERSION_HEADER)
-          const mismatch = clientIdentityError(clientAutobuild, clientProtocol)
-          if (mismatch !== undefined) {
-            return Response.json(
-              {
-                error: mismatch,
-                kind: 'conflict',
-              },
-              { status: 409 },
-            )
-          }
+            const clientAutobuild = req.headers.get(AUTOBUILD_VERSION_HEADER)
+            const clientProtocol = req.headers.get(REMOTE_STORE_PROTOCOL_VERSION_HEADER)
+            const mismatch = clientIdentityError(clientAutobuild, clientProtocol)
+            if (mismatch !== undefined) {
+              return Response.json(
+                {
+                  error: mismatch,
+                  kind: 'conflict',
+                },
+                { status: 409 },
+              )
+            }
 
-          try {
-            const response =
-              backend === 'tickets'
-                ? await (await openTicketHandler())(req)
-                : await (await openStoreHandler())(req)
-            return response.status >= 500 && requestsWithInternalFailures.has(req)
-              ? internalError()
-              : response
-          } catch (error) {
-            await report(error, req, backend)
-            return internalError()
-          }
-        }),
+            try {
+              const response =
+                backend === 'tickets'
+                  ? await (await openTicketHandler())(req)
+                  : await (await openStoreHandler())(req)
+              const failure = requestsWithInternalFailures.get(req)
+              if (response.status < 500 || failure === undefined) return response
+              return failure ? saturatedResponse() : internalError()
+            } catch (error) {
+              await report(error, req, backend)
+              return isPostgresSaturationError(error) ? saturatedResponse() : internalError()
+            }
+          }),
+        ),
       )
     },
   }
