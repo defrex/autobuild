@@ -137,8 +137,12 @@ export function createGitHubFetchTransport(opts: {
   apiBase?: string
   now?: () => number
   requireCredential?: string
+  /** Request seam; absent ⇒ global `fetch`. A bounded dispatcher invocation
+   * passes a fetch that cancels requests at its deadline. */
+  fetchFn?: typeof fetch
 }): GitHubRequest {
   const source = opts.token
+  const fetchFn = opts.fetchFn ?? fetch
   const now = opts.now ?? Date.now
   let resolved: Promise<GitHubCredential> | undefined
   /** When the current answer arrived; `undefined` while one is in flight. */
@@ -211,7 +215,7 @@ export function createGitHubFetchTransport(opts: {
       headers['Content-Type'] = 'application/json'
       body = JSON.stringify(request.body)
     }
-    const response = await fetch(url, {
+    const response = await fetchFn(url, {
       method,
       headers,
       ...(body !== undefined ? { body } : {}),

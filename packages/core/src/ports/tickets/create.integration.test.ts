@@ -298,7 +298,15 @@ describe('createTicketSource — plugin', () => {
 
     expect(source.name).toBe(expected.name)
     expect(await source.listReady({})).toEqual(await expected.listReady({}))
-    expect(contexts).toEqual([{ config, env, repoRoot: resolve('./repo') }])
+    expect(contexts).toEqual([
+      {
+        config,
+        env,
+        repoRoot: resolve('./repo'),
+        fetch: globalThis.fetch,
+        invocationSignal: expect.any(Function),
+      },
+    ])
   })
 
   test('rejects every missing or empty declared credential before invocation', async () => {

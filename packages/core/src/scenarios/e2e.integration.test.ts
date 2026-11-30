@@ -494,6 +494,8 @@ test('plugin-selected workspace drives runner, PR polling, and terminal release 
     config: { profile: 'integration' },
     env: { INTEGRATION_TOKEN: 'present' },
     repoRoot: h.origin,
+    fetch: globalThis.fetch,
+    invocationSignal: expect.any(Function),
   })
 
   expect((await h.runLatest()).prState).toBe('open')
