@@ -644,6 +644,11 @@
     "kind": "raw",
     "reason": "Local adapter event-output fallback; hosted consumers use explicit bounded pages through a fixed target head."
   },
+  "packages/core/src/store/event-reads.ts::readBuildTail::getEvents": {
+    "kind": "raw",
+    "cursor": true,
+    "reason": "Live-tail follower's event output after its own cursor, local adapter fallback only; paged stores read bounded pages from the cursor with no seed read."
+  },
   "packages/core/src/store/event-reads.ts::readHarvestTail::getRepoEvents": {
     "kind": "raw",
     "reason": "Explicit filtered harvest history, local adapter fallback only; hosted stores use indexed bounded pages."
