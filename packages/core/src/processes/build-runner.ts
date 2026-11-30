@@ -22,6 +22,7 @@ import { relaunchTarget } from './execution-relaunch'
 import { runtimeIdentity } from '../runtime-identity'
 import { publishExact } from '../kernel/publication'
 import { leafVerifiedRestack } from '../kernel/verify-stages'
+import { resolveCleanRestackPolicy } from '../kernel/clean-restack-policy'
 import { leafBaseInUse } from '../kernel/leaf-restack-base'
 import {
   classifyAcceptedLocal,
@@ -2407,7 +2408,20 @@ export class BuildRunner {
       if (facts.log.restack.intent !== undefined && facts.log.restack.intent.headSha !== headSha)
         throw new Error('recovered automatic replay differs from its frozen publication intent')
       await retainReplay(deps, headSha, transaction.targetBase)
-      const intent = { ...transaction, headSha }
+      // A recovered intent keeps its frozen clean-restack policy even if the
+      // configuration changed since; a fresh one resolves it from the config
+      // this step decided with, for a root-targeting leaf's landing restack.
+      const cleanRestackPolicy =
+        transaction.trigger === 'awaiting-landing' &&
+        facts.state.kind !== 'node' &&
+        facts.state.target === undefined
+          ? resolveCleanRestackPolicy(this.boundaryConfig.verify)
+          : undefined
+      const intent: EventPayload<'restack.publish-intended'> = facts.log.restack.intent ?? {
+        ...transaction,
+        headSha,
+        ...(cleanRestackPolicy === undefined ? {} : { cleanRestackPolicy }),
+      }
       const recorded = await recordHeadPaths(
         {
           store,

@@ -76,21 +76,29 @@ function stepSection<T, C, S = string[]>(
   label: string,
   stepsSchema: z.ZodType<S>,
   tableSchema: z.ZodType<T>,
-  compose: (steps: S, stepConfigs: Record<string, T>, afterReconcile: boolean) => C,
-  allowAfterReconcile = false,
+  compose: (steps: S, stepConfigs: Record<string, T>, policies: VerifyPolicies) => C,
+  allowVerifyPolicies = false,
 ) {
   const afterReconcileSchema = z.boolean().default(true)
+  const afterCleanRestackSchema = z.boolean().optional()
   const schema = z
     .unknown()
     .transform((input, ctx): C => {
       const stepConfigs: Record<string, T> = Object.create(null)
       let steps = stepsSchema.parse(undefined)
-      let afterReconcile = afterReconcileSchema.parse(undefined)
+      const policies: VerifyPolicies = { afterReconcile: afterReconcileSchema.parse(undefined) }
       for (const [key, raw] of ownEntries(input, label, ctx)) {
-        if (key === 'afterReconcile' && allowAfterReconcile) {
+        if (key === 'afterReconcile' && allowVerifyPolicies) {
           const parsed = afterReconcileSchema.safeParse(raw)
-          if (parsed.success) afterReconcile = parsed.data
+          if (parsed.success) policies.afterReconcile = parsed.data
           else forwardIssues(parsed.error.issues, ctx, [key])
+          continue
+        }
+        if (key === 'afterCleanRestack' && allowVerifyPolicies) {
+          const parsed = afterCleanRestackSchema.safeParse(raw)
+          if (parsed.success) {
+            if (parsed.data !== undefined) policies.afterCleanRestack = parsed.data
+          } else forwardIssues(parsed.error.issues, ctx, [key])
           continue
         }
         if (key === 'steps') {
@@ -102,18 +110,18 @@ function stepSection<T, C, S = string[]>(
         const table = parseEntry(tableSchema, raw, key, ctx)
         if (table.ok) defineEntry(stepConfigs, key, table.value)
       }
-      return compose(steps, stepConfigs, afterReconcile)
+      return compose(steps, stepConfigs, policies)
     })
     .prefault({})
   documentSchema(stepsSchema, {
-    ...(allowAfterReconcile
+    ...(allowVerifyPolicies
       ? {
           constraints:
             'Each name is nonempty; each grouped stage contains at least one nonempty name. Names must be unique within and across stages.',
         }
       : {}),
     description:
-      (allowAfterReconcile
+      (allowVerifyPolicies
         ? 'Ordered verify stages: a name is a singleton stage; a nonempty array runs its members concurrently. Names must be unique within and across stages. '
         : 'Ordered names of the configured step tables. ') +
       'Names contain only ASCII letters, digits, ., _ and -, excluding "." and "..". Every listed step must have a table and every table must be listed.',
@@ -126,14 +134,28 @@ function stepSection<T, C, S = string[]>(
     description:
       'Whether verification runs after reconciliation. A step override takes precedence.',
   })
+  documentSchema(afterCleanRestackSchema, {
+    default: 'false (omission is preserved)',
+    description:
+      'Whether verification re-runs on the restacked head after a clean awaiting-landing restack of a root-targeting leaf, before it lands. A step override takes precedence.',
+  })
   return documentSchema(schema, {
     structure: {
       kind: 'steps',
       steps: stepsSchema,
       table: tableSchema,
-      ...(allowAfterReconcile ? { afterReconcile: afterReconcileSchema } : {}),
+      ...(allowVerifyPolicies
+        ? { afterReconcile: afterReconcileSchema, afterCleanRestack: afterCleanRestackSchema }
+        : {}),
     },
   })
+}
+
+/** Repository-wide verify policy scalars parsed beside `steps`. */
+interface VerifyPolicies {
+  afterReconcile: boolean
+  /** Present only when the source sets it, preserving configuration identity. */
+  afterCleanRestack?: boolean
 }
 
 // ── [pr] / [pr.imageHost] ────────────────────────────────────────────────────
@@ -486,6 +508,7 @@ const verifyApplicabilityShape = {
     default: 'false (omission is preserved)',
   }),
   afterReconcile: z.boolean().optional(),
+  afterCleanRestack: z.boolean().optional(),
   /** Any-match positive path selectors; absent means unconditional. */
   paths: z
     .array(pathSelectorSchema)
@@ -510,6 +533,8 @@ documentFields(verifyCheckStepSchema, {
     'Name of an existing command in [commands]; required for check steps and forbidden for agent steps.',
   afterReconcile:
     'Step override wins over `[verify].afterReconcile`; false skips this step after reconciliation only.',
+  afterCleanRestack:
+    'Step override wins over `[verify].afterCleanRestack`; true re-runs this step on the restacked head after a clean awaiting-landing restack of a root-targeting leaf, false records it skipped.',
   failFast: 'Cancel unfinished members of this stage when this step fails. Defaults to false.',
   paths: 'Apply only when at least one changed path matches. Available to both variants.',
   always:
@@ -528,6 +553,8 @@ documentFields(verifyAgentStepSchema, {
   skill: 'Exact installed skill name; required for agent steps and forbidden for check steps.',
   afterReconcile:
     'Step override wins over `[verify].afterReconcile`; false skips this step after reconciliation only.',
+  afterCleanRestack:
+    'Step override wins over `[verify].afterCleanRestack`; true re-runs this step on the restacked head after a clean awaiting-landing restack of a root-targeting leaf, false records it skipped.',
   failFast: 'Cancel unfinished members of this stage when this step fails. Defaults to false.',
   paths: 'Apply only when at least one changed path matches. Available to both variants.',
   always:
@@ -542,6 +569,8 @@ export type VerifyStepConfig = z.infer<typeof verifyStepConfigSchema>
 
 export interface VerifyConfig {
   afterReconcile: boolean
+  /** Repository default for clean-restack re-verification; absent means false. */
+  afterCleanRestack?: boolean
   /** Step order — each entry names a `verify:<step>` phase (§15.2.1). */
   steps: string[]
   /** Present only when the source contains grouped entries. */
@@ -551,7 +580,7 @@ export interface VerifyConfig {
 }
 
 /**
- * [verify] mixes known scalars (`steps`, `afterReconcile`) with per-step
+ * [verify] mixes known scalars (`steps`, `afterReconcile`, `afterCleanRestack`) with per-step
  * subtables, so it cannot be a strictObject; every other key is
  * validated as a step table — nothing passes through loosely, and no step name
  * is lost to the prototype chain (see `stepSection`).
@@ -567,10 +596,11 @@ export const verifySectionSchema = stepSection(
     )
     .default([]),
   verifyStepConfigSchema,
-  (entries, stepConfigs, afterReconcile): VerifyConfig => ({
+  (entries, stepConfigs, { afterReconcile, afterCleanRestack }): VerifyConfig => ({
     steps: entries.flat(),
     stepConfigs,
     afterReconcile,
+    ...(afterCleanRestack !== undefined ? { afterCleanRestack } : {}),
     ...(entries.some(Array.isArray)
       ? {
           stages: entries.map((entry) => (typeof entry === 'string' ? [entry] : entry)),
