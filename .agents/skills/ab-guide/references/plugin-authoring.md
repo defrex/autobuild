@@ -564,8 +564,11 @@ Without the flag, the compatibility facade stores priority as labels for you:
 `priority:urgent`, `priority:high` or `priority:low`, none for normal. It reads
 them case-insensitively (the highest wins when several are present), reports
 them as `priority` and never in `labels`, keeps them across labels
-replacements, and refuses label writes, criteria and `readyLabels` or
-`createLabels` entries that name one. A raw source used outside the facade
+replacements, never touches any other label, and refuses label writes,
+criteria and `readyLabels` or `createLabels` entries that name one. If your
+source records the `node` kind as a label rather than natively, declare
+`kindLabel` with that label's name: a kind change written beside a priority
+then adds or removes it. A raw source used outside the facade
 without the flag refuses any level but `normal` with
 `TicketPriorityUnsupported`.
 

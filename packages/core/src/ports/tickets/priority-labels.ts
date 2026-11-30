@@ -82,23 +82,24 @@ function sameLabels(a: readonly string[], b: readonly string[]): boolean {
   return left.size === right.size && [...left].every((name) => right.has(name))
 }
 
-/** The label `node` carries an integration-tree kind on label-based sources. */
-const NODE_LABEL = 'node'
-
 /**
  * The raw patch for a facade patch: the full label set rebuilt from the
  * current raw labels. Visible labels come from the patch or the current
  * ticket; priority labels are exactly the named level's, or the current ones
  * untouched. `null` means the write changes nothing.
  */
-function rawPatch(current: Ticket, patch: TicketUpdate): TicketUpdate | null {
+function rawPatch(
+  current: Ticket,
+  patch: TicketUpdate,
+  kindLabel: string | undefined,
+): TicketUpdate | null {
   const { priority, ...rest } = patch
   let visible = patch.labels ?? current.labels.filter((name) => !isPriorityLabel(name))
-  // A kind change without labels follows the node-label convention, so the
-  // rebuilt label set never contradicts it.
-  if (patch.labels === undefined && patch.kind !== undefined) {
-    visible = visible.filter((name) => name !== NODE_LABEL)
-    if (patch.kind === 'node') visible.push(NODE_LABEL)
+  // Only a source recording kind as a label keeps that label in step with a
+  // kind change written beside priority; every other label is preserved.
+  if (kindLabel !== undefined && patch.labels === undefined && patch.kind !== undefined) {
+    visible = visible.filter((name) => name !== kindLabel)
+    if (patch.kind === 'node') visible.push(kindLabel)
   }
   const kept =
     priority === undefined
@@ -133,7 +134,7 @@ export function priorityLabelSource(source: TicketSource): TicketSource {
   async function guarded(id: string, revision: string, patch: TicketUpdate): Promise<void> {
     const raw = await current(id)
     checkTicketRevision(raw, revision)
-    const write = rawPatch(raw, patch)
+    const write = rawPatch(raw, patch, source.kindLabel)
     if (write === null) return
     await source.mutateIfRevision!(id, revision, { kind: 'update', patch: write })
   }
@@ -141,7 +142,7 @@ export function priorityLabelSource(source: TicketSource): TicketSource {
     if (patch.priority === undefined && patch.labels === undefined) return source.update(id, patch)
     refuseWriteLabels(name, patch.labels)
     if (!source.mutateIfRevision) {
-      const write = rawPatch(await current(id), patch)
+      const write = rawPatch(await current(id), patch, source.kindLabel)
       if (write !== null) await source.update(id, write)
       return
     }

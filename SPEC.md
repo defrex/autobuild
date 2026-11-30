@@ -3571,7 +3571,9 @@ names exactly one level.
   hand-added ones; when several are present the highest wins, and the next
   priority write leaves exactly one (none for normal). They are reported as
   the ticket's `priority`, never in its `labels`. A labels replacement neither
-  adds nor removes them, and a priority write never touches other labels.
+  adds nor removes them, and a priority write never touches other labels,
+  except that a source declaring `kindLabel` (GitHub's `node`) keeps that
+  label in step with a kind change written beside the priority.
   Label writes, listing and search criteria, and `[tickets].readyLabels` or
   `createLabels` entries naming a priority label are refused (writes point to
   `--priority`; configuration fails at startup), so priority labels never

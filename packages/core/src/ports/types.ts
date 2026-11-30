@@ -358,6 +358,11 @@ export interface TicketSource {
   /** Opt in only when kind/target persistence, graph validation and complete
    * enumeration are supported at every write boundary, including guarded writes. */
   readonly integrationTree?: boolean
+  /** The label through which this source records the `node` kind, when it
+   * records kind as a label rather than natively. The priority-label fallback
+   * adds or removes it to match a kind change written beside a priority; on
+   * sources without it, that fallback never touches a non-priority label. */
+  readonly kindLabel?: string
   /** Opt in only when issue links are persisted and returned at every write
    * boundary, including create and guarded writes. Sources without it refuse
    * any write naming issue links. */

@@ -1353,5 +1353,24 @@ async function assertPriorityLabels(harness: TicketSourceContractHarness): Promi
     )
     await facade.update(node.ref.id, { priority: 'high' })
     expect(await facade.get(node.ref.id)).toMatchObject({ kind: 'node', priority: 'high' })
+    // A kind change written beside a priority keeps every other label; only a
+    // source recording kind as a label (`kindLabel`) moves that label with it.
+    const kindLabel = source.kindLabel
+    const work = await createTracked(
+      viaFacade,
+      { title: contractTicketTitle('labelled work'), body: CONTRACT_TICKET_BODY, labels: [label] },
+      { state: harness.states.ready },
+    )
+    await facade.update(work.ref.id, { kind: 'node', priority: 'low' })
+    const promoted = (await facade.get(work.ref.id))!
+    expect(promoted).toMatchObject({ kind: 'node', priority: 'low' })
+    expect([...promoted.labels].sort()).toEqual(
+      (kindLabel === undefined ? [label] : [label, kindLabel]).sort(),
+    )
+    await facade.update(work.ref.id, { kind: 'work', priority: 'normal' })
+    const demoted = (await facade.get(work.ref.id))!
+    expect(demoted.kind).toBe('work')
+    expect('priority' in demoted).toBe(false)
+    expect(demoted.labels).toEqual([label])
   }
 }

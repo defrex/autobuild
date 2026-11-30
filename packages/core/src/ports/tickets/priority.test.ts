@@ -217,10 +217,25 @@ describe('priority label fallback', () => {
     expect(read.revision).not.toBe(current)
   })
 
-  test('a kind change with a priority write keeps the node label consistent', async () => {
-    const { fake, facade } = seeded(['web'])
+  test('a kind change beside a priority write moves only a declared kind label', async () => {
+    // Kind stored natively: an ordinary `node` label means nothing and stays.
+    const native = seeded(['web', 'node'])
+    await native.facade.update('a', { kind: 'node', priority: 'high' } as TicketUpdate)
+    await native.facade.update('a', { kind: 'work', priority: 'low' } as TicketUpdate)
+    expect((await native.fake.get('a'))!.labels).toEqual(['web', 'node', 'priority:low'])
+    // Kind recorded as a label: the label follows the kind.
+    const fake = new FakeTicketSource([
+      ticket({ ref: { source: 'fake', id: 'a', title: 'T' }, labels: ['web'] }),
+    ])
+    const raw = Object.assign(Object.create(fake) as FakeTicketSource, {
+      priority: false,
+      kindLabel: 'node',
+    })
+    const facade = compatibleTicketSource(raw)
     await facade.update('a', { kind: 'node', priority: 'high' } as TicketUpdate)
     expect((await fake.get('a'))!.labels).toEqual(['web', 'node', 'priority:high'])
+    await facade.update('a', { kind: 'work', priority: 'high' } as TicketUpdate)
+    expect((await fake.get('a'))!.labels).toEqual(['web', 'priority:high'])
   })
 
   test('reading priority labels adds no request to any recurring read', async () => {
