@@ -1092,7 +1092,9 @@ if (testUrl)
                 if (
                   (args[0] as TemplateStringsArray)
                     .join('')
-                    .includes("ORDER BY (priority = 'urgent') DESC, created_at, id")
+                    .includes(
+                      "ORDER BY CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END, created_at, id",
+                    )
                 ) {
                   return (async () => {
                     arrived()

@@ -39,6 +39,7 @@ import {
   TICKET_SEARCH_CAPABILITY,
   TICKET_ISSUE_LINKS_HEADER,
   TICKET_PRIORITY_HEADER,
+  TICKET_PRIORITY_LEVELS_HEADER,
   TicketIssueLinksUnsupported,
   TicketPriorityUnsupported,
 } from '@defrex/autobuild/hosted-tickets'
@@ -924,9 +925,11 @@ test('a current client reports a published server refusing priority with a typed
       )
     const forwarded = new Request(req)
     forwarded.headers.delete(TICKET_PRIORITY_HEADER)
+    forwarded.headers.delete(TICKET_PRIORITY_LEVELS_HEADER)
     const response = await current.fetch(forwarded)
     const headers = new Headers(response.headers)
     headers.delete(TICKET_PRIORITY_HEADER)
+    headers.delete(TICKET_PRIORITY_LEVELS_HEADER)
     return new Response(response.body, { status: response.status, headers })
   }
   const client = new HostedTicketSource({
