@@ -1264,8 +1264,8 @@ describe('abDispatch guards', () => {
       }
     }, 10_000)
 
-  /** A remote provider whose provision blocks until its abort signal (or the
-   * ambient phase signal) fires, except for the calls `instant` lets through. */
+  /** A remote provider whose provision blocks until the ambient phase signal
+   * fires, except for the calls `instant` lets through. */
   function blockingRemote(instant = 0): { provider: WorkspaceProvider; calls: () => number } {
     let calls = 0
     const provider: WorkspaceProvider = {
@@ -1278,10 +1278,12 @@ describe('abDispatch guards', () => {
           snapshots: { outcome: 'confirmed', deleted: 0 },
         }),
       },
-      provision: async (provisionOpts, signal) => {
+      provision: async (provisionOpts) => {
         calls += 1
         if (calls > instant) {
-          const abort = signal ?? invocationSignal()
+          // Provider calls take no signal: only the ambient phase signal (what
+          // the budgeted fetch observes) cancels them.
+          const abort = invocationSignal()
           await new Promise<never>((_, reject) =>
             abort?.addEventListener('abort', () => reject(new Error('provision aborted')), {
               once: true,

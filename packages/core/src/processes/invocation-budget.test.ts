@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import {
   budgetedFetch,
   createInvocationBudget,
-  InvocationDeadlineError,
+  type InvocationDeadlineError,
   invocationSignal,
   teardownReserveMs,
   untilAborted,

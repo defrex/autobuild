@@ -3610,8 +3610,8 @@ class DispatchLoop {
   }): Promise<void> {
     // Work abandoned at a bounded invocation's deadline records no failure:
     // the write would be cancelled anyway, and the abort is not a failure.
-    const budget = this.opts.invocationBudget
-    if (budget !== undefined && budget.work.aborted && invocationSignal() === budget.work) return
+    const work = this.opts.invocationBudget?.work
+    if (work?.aborted && invocationSignal() === work) return
     if (await this.dispatcher.holdForMissingAccounts(input.error)) return
     // The failed executor may have appended through its own handle.
     await this.repoView.refreshBuild(input.slug)
@@ -5444,32 +5444,36 @@ class DispatchLoop {
       )
       if (!pass.settled || this.pastDeadline()) this.deadlineStop = true
     } finally {
-      // Whether or not the deadline fired, no launch may start during
-      // teardown: provisioning abandonment runs beside execution teardown.
-      this.onWorkDeadline()
-      const provisioning = untilAborted(
-        withInvocationSignal(budget.cleanup, () => this.dispatcher.stopProvisioning()),
-        budget.cleanup,
-      )
-      const optional = untilAborted(
-        withInvocationSignal(budget.cleanup, async () => {
-          this.localHarvestShutdown.abort()
-          await this.stopHooks()
-          await this.stopBuildExecutions()
-          await this.stopLocalHarvest()
-          await this.stopHostedHarvest()
-          await this.finishRendering()
-        }),
-        budget.cleanup,
-      )
-      const cleanup = await Promise.allSettled([provisioning, optional])
-      await untilAborted(
-        withInvocationSignal(budget.final, () => this.releaseRepoLease()),
-        budget.final,
-      )
-      const failed = cleanup.find((result) => result.status === 'rejected')
-      if (failed !== undefined) throw failed.reason
+      await this.boundedTeardown(budget)
     }
+  }
+
+  private async boundedTeardown(budget: InvocationBudget): Promise<void> {
+    // Whether or not the deadline fired, no launch may start during
+    // teardown: provisioning abandonment runs beside execution teardown.
+    this.onWorkDeadline()
+    const provisioning = untilAborted(
+      withInvocationSignal(budget.cleanup, () => this.dispatcher.stopProvisioning()),
+      budget.cleanup,
+    )
+    const optional = untilAborted(
+      withInvocationSignal(budget.cleanup, async () => {
+        this.localHarvestShutdown.abort()
+        await this.stopHooks()
+        await this.stopBuildExecutions()
+        await this.stopLocalHarvest()
+        await this.stopHostedHarvest()
+        await this.finishRendering()
+      }),
+      budget.cleanup,
+    )
+    const cleanup = await Promise.allSettled([provisioning, optional])
+    await untilAborted(
+      withInvocationSignal(budget.final, () => this.releaseRepoLease()),
+      budget.final,
+    )
+    const failed = cleanup.find((result) => result.status === 'rejected')
+    if (failed !== undefined) throw failed.reason
   }
 
   async run(): Promise<void> {
