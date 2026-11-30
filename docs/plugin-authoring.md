@@ -551,15 +551,33 @@ compatibility facade refuses any write naming links with
 
 ## Optional priority capability
 
-An adapter opts in with `priority: true` and must persist
-`priority?: 'urgent' | 'normal'` on create, update and revision-checked update,
-return `priority: 'urgent'` on every read of an urgent ticket and omit the field
-otherwise, treat `normal` as clearing urgency, and include urgent priority in
-revisions. The dispatcher claims urgent ready tickets before normal ones, each in
-your listing order, and ahead of normal builds waiting for a slot. Without the
-flag, every ticket reads as normal: the compatibility facade refuses a write naming `urgent` with
-`TicketPriorityUnsupported` before your methods run, drops a `normal` no-op
-(skipping the call when nothing else remains), and strips priority from reads.
+Ticket priority has four levels, highest first: `urgent`, `high`, `normal`
+(the default) and `low`. Declare `priority: true` only if you store all four
+natively. Then you must:
+
+- persist `priority?: TicketPriority` on create, update and revision-checked
+  update; an update that omits it never changes it
+- return the level on every read, omitting the field for normal
+- include any level other than normal in revisions
+
+Without the flag, the compatibility facade stores priority as labels for you:
+`priority:urgent`, `priority:high` or `priority:low`, none for normal. It reads
+them case-insensitively (the highest wins when several are present), reports
+them as `priority` and never in `labels`, keeps them across labels
+replacements, never touches any other label, and refuses label writes,
+criteria and `readyLabels` or `createLabels` entries that name one. If your
+source records the `node` kind as a label rather than natively, declare
+`kindLabel` with that label's name: a kind change written beside a priority
+then adds or removes it. A raw source used outside the facade
+without the flag refuses any level but `normal` with
+`TicketPriorityUnsupported`.
+
+The dispatcher claims urgent ready tickets first, then the other levels in your
+listing order, and urgent ones ahead of normal builds waiting for a slot. The
+SDK exports `TICKET_PRIORITIES`, `ticketPriority` (absent reads as normal),
+`dispatchPriority` (a ticket's two-level build tier), `byPriority` (a stable
+four-level sort), and, for the label fallback, `priorityLabelSource`,
+`PRIORITY_LABEL_PREFIX` and `priorityLabel`.
 
 ## Optional ready assignee capability
 
@@ -627,18 +645,17 @@ Native paging is an optional API 1.9 ticket-source capability:
 The SDK exports these types; the result is `TicketListing & { total: number }`.
 Criteria retain state, labels (AND), and assignee semantics. The page has a
 nonnegative integer `limit`, optional nonnegative integer `offset` (default 0),
-and optional `order: 'oldest' | 'newest'` (default oldest). Oldest is the
-source's dispatch order: with `priority`, urgent tickets first, then normal
-ones, each in listing order. Newest is newest filed first: creation time
-descending, regardless of urgency, with a stable tie-break. It is not the
-reverse of dispatch order. Offset and limit apply after ordering. Total counts all matches, even
+and optional `order: 'oldest' | 'newest'` (default oldest). Oldest is
+priority order: urgent, high, normal, then low tickets, each in listing order.
+Newest is newest filed first: creation time descending, regardless of
+priority, with a stable tie-break. It is not the reverse of priority order. Offset and limit apply after ordering. Total counts all matches, even
 with limit zero or an offset past the end. Records, diagnostics and errors
 match the exhaustive listing. The shared `describeTicketSourceContract` suite
 automatically compares declared native paging with full-read windows.
 
 Only paged operator listings select this capability. Sources without it retain
 the full-read fallback, which orders the listing before offset and limit: by
-default a stable urgent-first partition (urgent, then normal, each in source
+default a stable priority sort (urgent, high, normal, then low, each in source
 order), or for newest the reversed listing, which is newest filed first for
 sources that list in filing order (file, GitHub, Linear). Native errors
 propagate. Unpaged operator listings, CLI ticket lists and dispatcher ready
@@ -658,7 +675,7 @@ errors.
 | Type | Fields |
 | --- | --- |
 | `TicketSearchQuery` | `text`, optional `state`, optional `labels`, `limit`, optional `cursor` |
-| `TicketSearchHit` | `id`, `title`, optional `state`, `labels`, `kind`, optional `target` |
+| `TicketSearchHit` | `id`, `title`, optional `state`, `labels`, `kind`, optional `target`, optional `priority` (`TicketPriority`) |
 | `TicketSearchPage` | `tickets: TicketSearchHit[]`, optional `cursor`, `diagnostics` |
 
 - **Matching.** A ticket matches when every whitespace-separated term of
@@ -672,6 +689,8 @@ errors.
   is source-defined and stable across pages. Reject a malformed or foreign
   cursor with the SDK's `TicketSearchCursorInvalid(sourceName, cursor)`;
   callers map it to the `search-cursor-invalid` refusal.
+- **Priority.** Set `priority` on a hit whose ticket is `urgent`, `high` or
+  `low`, taken from the search read itself; `normal` may be omitted.
 - **Cost.** Build each hit from the search read itself, never from a follow-up
   read per result. A failure rejects; it never falls back to `listAll`.
 

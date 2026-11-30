@@ -257,23 +257,32 @@ if (testUrl)
     try {
       expect(source.priority).toBe(true)
       const n1 = await source.create({ title: 'N1', body: 'Body' }, { state: 'Ready' })
+      const l1 = await source.create(
+        { title: 'L1', body: 'Body', priority: 'low' },
+        { state: 'Ready' },
+      )
       const n2 = await source.create({ title: 'N2', body: 'Body' }, { state: 'Ready' })
+      const h1 = await source.create(
+        { title: 'H1', body: 'Body', priority: 'high' },
+        { state: 'Ready' },
+      )
       const u1 = await source.create(
         { title: 'U1', body: 'Body', priority: 'urgent' },
         { state: 'Ready' },
       )
-      expect(u1.priority).toBe('urgent')
+      expect([u1.priority, h1.priority, l1.priority]).toEqual(['urgent', 'high', 'low'])
       expect('priority' in n1).toBe(false)
       const ready = await source.listReady({ state: 'Ready' })
-      expect(ready.tickets.map((ticket) => ticket.title)).toEqual(['U1', 'N1', 'N2'])
+      expect(ready.tickets.map((ticket) => ticket.title)).toEqual(['U1', 'H1', 'N1', 'N2', 'L1'])
       const first = await source.listPage!({ state: 'Ready' }, { limit: 2 })
-      expect(first.tickets.map((ticket) => ticket.title)).toEqual(['U1', 'N1'])
-      expect(first.total).toBe(3)
-      const rest = await source.listPage!({ state: 'Ready' }, { limit: 2, offset: 2 })
-      expect(rest.tickets.map((ticket) => ticket.title)).toEqual(['N2'])
-      const newest = await source.listPage!({ state: 'Ready' }, { limit: 3, order: 'newest' })
-      expect(newest.tickets.map((ticket) => ticket.title)).toEqual(['U1', 'N2', 'N1'])
+      expect(first.tickets.map((ticket) => ticket.title)).toEqual(['U1', 'H1'])
+      expect(first.total).toBe(5)
+      const rest = await source.listPage!({ state: 'Ready' }, { limit: 3, offset: 2 })
+      expect(rest.tickets.map((ticket) => ticket.title)).toEqual(['N1', 'N2', 'L1'])
+      const newest = await source.listPage!({ state: 'Ready' }, { limit: 5, order: 'newest' })
+      expect(newest.tickets.map((ticket) => ticket.title)).toEqual(['U1', 'H1', 'N2', 'L1', 'N1'])
       expect((await source.get(u1.ref.id))?.priority).toBe('urgent')
+      expect((await source.get(h1.ref.id))?.priority).toBe('high')
       expect('priority' in ((await source.get(n1.ref.id)) ?? {})).toBe(false)
 
       const id = n2.ref.id
@@ -289,7 +298,7 @@ if (testUrl)
       expect(renamed.priority).toBe('urgent')
       expect(
         (await source.listReady({ state: 'Ready' })).tickets.map((ticket) => ticket.title),
-      ).toEqual(['N2 renamed', 'U1', 'N1'])
+      ).toEqual(['N2 renamed', 'U1', 'H1', 'N1', 'L1'])
 
       await expect(
         source.mutateIfRevision(id, urgent.revision, {
@@ -1092,7 +1101,9 @@ if (testUrl)
                 if (
                   (args[0] as TemplateStringsArray)
                     .join('')
-                    .includes("ORDER BY (priority = 'urgent') DESC, created_at, id")
+                    .includes(
+                      "ORDER BY CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END, created_at, id",
+                    )
                 ) {
                   return (async () => {
                     arrived()

@@ -785,7 +785,7 @@ describe('FileTicketSource', () => {
     expect(await readFile(path('ready', created.ref.id), 'utf8')).toBe(original)
   })
 
-  test('urgent priority round-trips through TOML and normal restores the original bytes', async () => {
+  test('every level round-trips through TOML and normal restores the original bytes', async () => {
     const tickets = source()
     const created = await tickets.create(
       { title: 'Normal', body: SPEC_BODY, labels: ['a'] },
@@ -798,11 +798,15 @@ describe('FileTicketSource', () => {
     await tickets.update(created.ref.id, { priority: 'normal' })
     expect(await readFile(file, 'utf8')).toBe(original)
 
-    await tickets.update(created.ref.id, { priority: 'urgent' })
-    expect(await readFile(file, 'utf8')).toContain('priority = "urgent"')
-    const urgent = await source().get(created.ref.id)
-    expect(urgent?.priority).toBe('urgent')
-    expect(urgent?.revision).not.toBe(created.revision)
+    const revisions = [created.revision]
+    for (const level of ['urgent', 'high', 'low'] as const) {
+      await tickets.update(created.ref.id, { priority: level })
+      expect(await readFile(file, 'utf8')).toContain(`priority = "${level}"`)
+      const read = await source().get(created.ref.id)
+      expect(read?.priority).toBe(level)
+      expect(revisions).not.toContain(read?.revision)
+      revisions.push(read!.revision)
+    }
 
     await tickets.update(created.ref.id, { priority: 'normal' })
     expect(await readFile(file, 'utf8')).toBe(original)
@@ -817,7 +821,7 @@ describe('FileTicketSource', () => {
     )
     await writeFile(
       path('ready', 'bad'),
-      '+++\nid = "bad"\ntitle = "Bad"\npriority = "high"\n+++\nbody\n',
+      '+++\nid = "bad"\ntitle = "Bad"\npriority = "medium"\n+++\nbody\n',
     )
     const listing = await source().listReady({ state: 'Ready' })
     expect(listing.tickets.map((ticket) => ticket.ref.id).sort()).toEqual(['file-1', 'hand'])

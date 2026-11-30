@@ -39,9 +39,11 @@ export function ticketRevision(
         ...(issueLinks.length > 0
           ? [['issueLinks', issueLinks.map((link) => [link.issue, link.intent])]]
           : []),
-        // Appended only when urgent, for the same reason: normal tickets keep
-        // the revisions they had before priority existed.
-        ...(ticket.priority === 'urgent' ? [['priority', 'urgent']] : []),
+        // Appended only when not normal, for the same reason: normal tickets
+        // keep the revisions they had before priority existed.
+        ...(ticket.priority !== undefined && ticket.priority !== 'normal'
+          ? [['priority', ticket.priority]]
+          : []),
       ]),
     )
     .digest('hex')

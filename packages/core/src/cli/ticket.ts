@@ -9,7 +9,7 @@ import { updateTicketTarget } from '../kernel/node-parent'
 import { createForge } from '../ports/forge/create'
 import { compatibleTicketSource, type TicketTreeEntry } from '../ports/tickets/tree'
 import { formatIssueLinks, parseIssueLinkList } from '../ports/tickets/issue-links'
-import { parsePriorityFlag, ticketPriority } from '../ports/tickets/priority'
+import { namedPriority, parsePriorityFlag, ticketPriority } from '../ports/tickets/priority'
 import { creationAssignees, parseAssigneesFlag } from '../ports/tickets/assignees'
 import { creationLabels } from '../ports/tickets/labels'
 import { searchTickets, TICKET_SEARCH_MAX_LIMIT } from '../ports/tickets/search'
@@ -119,7 +119,7 @@ export interface TicketCreateOpts extends TicketCommandOpts {
   blockedBy?: string[]
   /** Forge issues the ticket addresses; sources without support refuse. */
   issueLinks?: import('../ports/types').IssueLink[]
-  /** Dispatch class; a source without priority support refuses `urgent`. */
+  /** Priority level; omitted files the ticket at `normal`. */
   priority?: import('../ports/types').TicketPriority
   /** Usernames or `me`; replaces the `[tickets].createAssignee` default, and
    * an explicit [] creates an unassigned ticket. Sources without support refuse. */
@@ -138,7 +138,7 @@ export interface TicketUpdateOpts extends TicketCommandOpts {
   labels?: string[]
   /** Complete issue-link replacement. An explicit [] clears links. */
   issueLinks?: import('../ports/types').IssueLink[]
-  /** `normal` removes urgency; a source without priority support refuses `urgent`. */
+  /** Replaces the priority level; `normal` clears it, omitted leaves it. */
   priority?: import('../ports/types').TicketPriority
   /** Complete assignee replacement (usernames or `me`). An explicit [] clears. */
   assignees?: string[]
@@ -368,7 +368,7 @@ function ticketSummary(ticket: Ticket): string {
   const fields = [
     `${ticket.ref.source}:${ticket.ref.id}`,
     `(${ticket.state ?? 'state unknown'})`,
-    ...(ticket.priority === 'urgent' ? ['— urgent'] : []),
+    ...(ticketPriority(ticket) !== 'normal' ? [`— ${ticketPriority(ticket)}`] : []),
     `— ${ticket.title}`,
   ]
   if (ticket.labels.length > 0) fields.push(`— labels: ${ticket.labels.join(', ')}`)
@@ -411,8 +411,8 @@ function ticketDetail(
 }
 
 /** CLI JSON always names priority; normalized tickets omit the normal default. */
-function ticketJson(ticket: Ticket): Ticket & { priority: 'urgent' | 'normal' } {
-  return { ...ticket, priority: ticketPriority(ticket) }
+function ticketJson(ticket: Ticket) {
+  return namedPriority(ticket)
 }
 
 function emitTicketJson(opts: TicketCommandOpts, ticket: Ticket): void {
@@ -456,10 +456,10 @@ export async function abTicketCreate(opts: TicketCreateOpts): Promise<void> {
       ? ` — blocked by ${ticket.blockedBy.join(', ')}`
       : ''
   const issues = ticket.issueLinks?.length ? ` — ${formatIssueLinks(ticket.issueLinks)}` : ''
-  const urgent = ticket.priority === 'urgent' ? ' — urgent' : ''
+  const level = ticketPriority(ticket) !== 'normal' ? ` — ${ticketPriority(ticket)}` : ''
   const assigned = ticket.assignees?.length ? ` — assigned to ${ticket.assignees.join(', ')}` : ''
   opts.stdout(
-    `ticket created: ${ticket.ref.source}:${ticket.ref.id} (${state})${urgent}${assigned}${blockers}${issues}${url}`,
+    `ticket created: ${ticket.ref.source}:${ticket.ref.id} (${state})${level}${assigned}${blockers}${issues}${url}`,
   )
 }
 
@@ -570,7 +570,7 @@ export async function abTicketSearch(opts: TicketSearchOpts): Promise<void> {
     ...(opts.cursor !== undefined ? { cursor: opts.cursor } : {}),
   })
   if (opts.json === true) {
-    opts.stdout(JSON.stringify(page, null, 2))
+    opts.stdout(JSON.stringify({ ...page, tickets: page.tickets.map(namedPriority) }, null, 2))
     return
   }
   for (const diagnostic of page.diagnostics) opts.stderr(diagnostic)
@@ -583,6 +583,7 @@ export async function abTicketSearch(opts: TicketSearchOpts): Promise<void> {
       `${source.name}:${hit.id}`,
       `(${hit.state ?? 'state unknown'})`,
       `[${hit.kind}]`,
+      ...(ticketPriority(hit) !== 'normal' ? [`— ${ticketPriority(hit)}`] : []),
       `— ${hit.title}`,
     ]
     if (hit.labels.length > 0) fields.push(`— labels: ${hit.labels.join(', ')}`)
@@ -1032,9 +1033,9 @@ export async function abTicketStateCreate(opts: TicketStateCreateOpts): Promise<
 }
 
 const CREATE_USAGE =
-  'usage: ab ticket create <title> --body <file> [--state <state>] [--labels a,b] [--blocked-by id,id] [--issues N[:refs],...] [--priority urgent|normal] [--assignees a,b] [--kind work|node] [--target <id> | --no-target] [--json] (§8.8)'
+  'usage: ab ticket create <title> --body <file> [--state <state>] [--labels a,b] [--blocked-by id,id] [--issues N[:refs],...] [--priority urgent|high|normal|low] [--assignees a,b] [--kind work|node] [--target <id> | --no-target] [--json] (§8.8)'
 const UPDATE_USAGE =
-  'usage: ab ticket update <id> [--kind work|node] [--target <id> | --no-target] [--title <title>] [--body <file>] [--labels a,b] [--issues N[:refs],...] [--priority urgent|normal] [--assignees a,b] [--expected-revision <opaque>] [--json] (§8.8)'
+  'usage: ab ticket update <id> [--kind work|node] [--target <id> | --no-target] [--title <title>] [--body <file>] [--labels a,b] [--issues N[:refs],...] [--priority urgent|high|normal|low] [--assignees a,b] [--expected-revision <opaque>] [--json] (§8.8)'
 const BLOCK_USAGE =
   'usage: ab ticket block <id> <blocker-id[,blocker-id...]> [--expected-revision <opaque>] [--json] (§8.8)'
 const UNBLOCK_USAGE =

@@ -1,4 +1,4 @@
-import { urgentFirst } from '@defrex/autobuild/hosted-tickets'
+import { byPriority } from '@defrex/autobuild/hosted-tickets'
 import type { FakeTicketSource, TicketSource } from '@defrex/autobuild/plugin-sdk'
 
 /** A fake backend with native paging, as the Postgres store declares it.
@@ -14,7 +14,7 @@ export function withPaging<T extends FakeTicketSource>(
     ) => {
       const full = await fake.listReady(criteria)
       const ordered =
-        page.order === 'newest' ? [...full.tickets].reverse() : urgentFirst(full.tickets)
+        page.order === 'newest' ? [...full.tickets].reverse() : byPriority(full.tickets)
       const offset = page.offset ?? 0
       return {
         tickets: ordered.slice(offset, offset + page.limit),

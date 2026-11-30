@@ -199,6 +199,7 @@ describe('HostedTicketSource (client half)', () => {
         'x-autobuild-ticket-comments': '1',
         'x-autobuild-ticket-issue-links': '1',
         'x-autobuild-ticket-priority': '1',
+        'x-autobuild-ticket-priority-levels': '1',
         'x-autobuild-ticket-dependency-state': '1',
         'x-autobuild-ticket-policy-create-labels': '1',
         'x-autobuild-ticket-policy-roles': '1',
