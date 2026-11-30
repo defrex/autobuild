@@ -16,6 +16,7 @@ import {
   dispatchPlacementSchema,
 } from './protocol'
 import type { DispatchPlacement } from '../../kernel/dispatch-placement'
+import { creationBuildSlug } from '../../kernel/build-creation'
 import { scanCadenceSchema, type ScanCadence } from '../scan-cadence'
 import { nodeRewriteWireSchema } from './protocol'
 import { z } from 'zod'
@@ -470,20 +471,30 @@ export class RemoteBuildStore implements BuildStore {
   }
 
   async createBuild(input: NewBuildInput): Promise<BuildRecord> {
-    return this.requestJson(
+    const { creationKey } = input
+    const response = await this.raw(
       'POST',
       '/builds',
-      buildRecordWireSchema,
       {
         ...input,
         ...(input.created ? { created: validateEventWrite(input.created) } : {}),
       },
       undefined,
-      // A keyed creation is idempotent only where the server honors the key.
-      input.creationKey !== undefined
+      {},
+      // A keyed creation is retryable only where the server honors the key.
+      creationKey !== undefined
         ? async () => ((await this.buildCreationIdentity()) === 'keyed' ? 'idempotent' : 'unsafe')
         : 'unsafe',
     )
+    // The server answers a repeated key with a conflict. After a retry that
+    // conflict means an earlier attempt landed and lost its response, so the
+    // build at the key's own slug is this creation's result.
+    if (response.status === 409 && creationKey !== undefined && responseAttempts(response) > 1) {
+      const created = await this.getBuild(creationBuildSlug(input.repo, input.slug, creationKey))
+      if (created !== null) return created
+    }
+    if (!response.ok) throw await this.toError(response)
+    return buildRecordWireSchema.parse(await response.json())
   }
 
   async getBuild(slug: string): Promise<BuildRecord | null> {

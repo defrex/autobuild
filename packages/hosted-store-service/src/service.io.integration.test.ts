@@ -866,6 +866,8 @@ test('hosted HTTP preserves tree validation refusals without reporting internal 
     url: 'https://hosted.test',
     token: project.token,
     teamKey: 'ENG',
+    // One answer per request: a retried idempotent update would report each 500.
+    retry: false,
     fetchFn: async (input, init) => {
       const response = await service.fetch(new Request(input, init))
       responses.push({ status: response.status, body: await response.clone().json() })

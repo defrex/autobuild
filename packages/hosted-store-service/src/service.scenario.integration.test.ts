@@ -630,7 +630,10 @@ async function lostCreationHarness(tickets: Ticket[], opts: { legacy?: boolean }
         return response
       }) as typeof fetch
       return {
-        store: new RemoteBuildStore({ url: 'http://store', fetchFn }),
+        // Without retries: a retried keyed create adopts its own build in the
+        // client (client.test.ts), so these cases pin the dispatcher's durable
+        // recovery for a creation the retries could not settle.
+        store: new RemoteBuildStore({ url: 'http://store', fetchFn, retry: false }),
         storeRef: 'http://store',
       }
     },

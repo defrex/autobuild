@@ -42,6 +42,7 @@ import {
 import { textContent, toBytes } from '../types'
 import { AuthError, REMOTE_EVENT_WAIT_SECONDS, RemoteBuildStore } from './client'
 import { RemoteUnavailableError } from './retry'
+import { creationBuildSlug } from '../../kernel/build-creation'
 import { MemoryBuildStore } from '../memory'
 import {
   artifactGetResponseSchema,
@@ -2006,6 +2007,35 @@ describe('transient retries', () => {
     ])
     await keyed.store.createBuild({ slug: 's', repo: '/r', creationKey: 'k' })
     expect(keyed.calls.map((call) => call.path)).toEqual(['/builds', '/health', '/builds'])
+
+    // A first attempt that landed but lost its response: the retry's conflict
+    // adopts the build at the key's own slug instead of failing the creation.
+    const slug = creationBuildSlug('/r', 's', 'k')
+    const conflict = () =>
+      Response.json({ error: 'already exists', kind: 'conflict' }, { status: 409 })
+    const lost = retrying([
+      () => {
+        throw new Error('create response lost')
+      },
+      Response.json({ capabilities: ['build-creation-key-v1'] }),
+      conflict(),
+      Response.json({ ...build, slug }),
+    ])
+    expect((await lost.store.createBuild({ slug: 's', repo: '/r', creationKey: 'k' })).slug).toBe(
+      slug,
+    )
+    expect(lost.calls.map((call) => call.path)).toEqual([
+      '/builds',
+      '/health',
+      '/builds',
+      `/builds/${slug}`,
+    ])
+    // A conflict on the first attempt is not this call's lost response.
+    const repeat = retrying([conflict()])
+    await expect(
+      repeat.store.createBuild({ slug: 's', repo: '/r', creationKey: 'k' }),
+    ).rejects.toThrow('already exists')
+    expect(repeat.calls).toHaveLength(1)
 
     const allocated = retrying([unavailable(), Response.json({ capabilities: [] })])
     await expect(
