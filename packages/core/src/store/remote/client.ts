@@ -1,5 +1,15 @@
 import { StoreWriteTooLargeError } from './errors'
 import {
+  RemoteUnavailableError,
+  fetchWithRetry,
+  isTransientStatus,
+  resolveRemoteRetry,
+  responseAttempts,
+  type RemoteRetryOptions,
+  type RemoteRetryPolicy,
+  type RetrySafety,
+} from './retry'
+import {
   BUILD_CREATION_KEY_CAPABILITY,
   DISPATCH_PLACEMENT_CAPABILITY,
   placementCapabilitiesSchema,
@@ -234,7 +244,11 @@ export interface RemoteBuildStoreOptions {
   fetchFn?: typeof fetch
   /** Test seam for exercising package/protocol skew diagnostics. */
   identity?: Partial<RemoteStoreIdentity>
+  /** Transient-failure retries; `false` makes a single attempt. */
+  retry?: RemoteRetryOptions
 }
+
+type Safety = RetrySafety | (() => Promise<RetrySafety>)
 
 export class RemoteBuildStore implements BuildStore {
   readonly catalogIdentity = READ_CATALOG_IDENTITY
@@ -243,9 +257,11 @@ export class RemoteBuildStore implements BuildStore {
   private readonly token: string | undefined
   private readonly fetchFn: typeof fetch
   private readonly identity: RemoteStoreIdentity
+  private readonly retry: RemoteRetryPolicy | false
 
   constructor(opts: RemoteBuildStoreOptions) {
     this.base = opts.url.replace(/\/+$/, '')
+    this.retry = resolveRemoteRetry(opts.retry)
     this.token = opts.token
     this.fetchFn = opts.fetchFn ?? fetch
     this.identity = {
@@ -347,6 +363,7 @@ export class RemoteBuildStore implements BuildStore {
     body?: unknown,
     signal?: AbortSignal,
     capabilities: Record<string, string> = {},
+    safety: Safety = method === 'POST' ? 'unsafe' : 'idempotent',
   ): Promise<Response> {
     const headers: Record<string, string> = {
       ...capabilities,
@@ -357,14 +374,21 @@ export class RemoteBuildStore implements BuildStore {
     if (body !== undefined) headers['content-type'] = 'application/json'
     const serialized =
       body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body)
-    const response = await this.fetchFn(`${this.base}${path}`, {
-      method,
-      headers,
-      // A string body is already serialized JSON (the ticket-asset put sizes
-      // its exact bytes before sending).
-      ...(serialized !== undefined ? { body: serialized } : {}),
-      ...(signal !== undefined ? { signal } : {}),
-    })
+    // Retries (retry.ts): GET/PUT/DELETE and the POSTs a call site marks
+    // idempotent retry transient statuses and transport failures; any other
+    // POST retries only a 429 or a failure that provably preceded delivery.
+    const response = await fetchWithRetry(
+      (attemptSignal) =>
+        this.fetchFn(`${this.base}${path}`, {
+          method,
+          headers,
+          // A string body is already serialized JSON (the ticket-asset put sizes
+          // its exact bytes before sending).
+          ...(serialized !== undefined ? { body: serialized } : {}),
+          ...(attemptSignal !== undefined ? { signal: attemptSignal } : {}),
+        }),
+      { safety, ...(signal !== undefined ? { signal } : {}), policy: this.retry },
+    )
     if (method !== 'GET' && response.status === 413)
       throw await this.toError(response, {
         method,
@@ -423,6 +447,11 @@ export class RemoteBuildStore implements BuildStore {
     if (response.status === 409 && /^stream ".+" is closed$/.test(message)) {
       return new StreamClosedError(message)
     }
+    if (isTransientStatus(response.status, body))
+      return new RemoteUnavailableError(message, {
+        status: response.status,
+        attempts: responseAttempts(response),
+      })
     // 404 carries the local adapters' message shape: `unknown build "slug"`.
     return new Error(message)
   }
@@ -433,17 +462,28 @@ export class RemoteBuildStore implements BuildStore {
     schema: { parse: (data: unknown) => T },
     body?: unknown,
     signal?: AbortSignal,
+    safety?: Safety,
   ): Promise<T> {
-    const response = await this.raw(method, path, body, signal)
+    const response = await this.raw(method, path, body, signal, {}, safety)
     if (!response.ok) throw await this.toError(response)
     return schema.parse(await response.json())
   }
 
   async createBuild(input: NewBuildInput): Promise<BuildRecord> {
-    return this.requestJson('POST', '/builds', buildRecordWireSchema, {
-      ...input,
-      ...(input.created ? { created: validateEventWrite(input.created) } : {}),
-    })
+    return this.requestJson(
+      'POST',
+      '/builds',
+      buildRecordWireSchema,
+      {
+        ...input,
+        ...(input.created ? { created: validateEventWrite(input.created) } : {}),
+      },
+      undefined,
+      // A keyed creation is idempotent only where the server honors the key.
+      input.creationKey !== undefined
+        ? async () => ((await this.buildCreationIdentity()) === 'keyed' ? 'idempotent' : 'unsafe')
+        : 'unsafe',
+    )
   }
 
   async getBuild(slug: string): Promise<BuildRecord | null> {
@@ -523,6 +563,8 @@ export class RemoteBuildStore implements BuildStore {
         expectedSeq,
         event: validateEventWrite(event),
       },
+      undefined,
+      'idempotent',
     )
     return envelope as EventEnvelope<T> | null
   }
@@ -624,6 +666,8 @@ export class RemoteBuildStore implements BuildStore {
           ),
         },
       },
+      undefined,
+      'idempotent',
     )
     if (result === null) return null
     return {
@@ -762,6 +806,8 @@ export class RemoteBuildStore implements BuildStore {
       `${this.buildPath(slug)}/node-writer/claim`,
       okResponseSchema,
       { holder, ttlMs },
+      undefined,
+      'idempotent',
     )
     return result.ok
   }
@@ -772,6 +818,8 @@ export class RemoteBuildStore implements BuildStore {
       `${this.buildPath(slug)}/node-writer/heartbeat`,
       okResponseSchema,
       { holder },
+      undefined,
+      'idempotent',
     )
     return result.ok
   }
@@ -784,6 +832,8 @@ export class RemoteBuildStore implements BuildStore {
       {
         holder,
       },
+      undefined,
+      'idempotent',
     )
   }
 
@@ -793,6 +843,8 @@ export class RemoteBuildStore implements BuildStore {
       `${this.buildPath(slug)}/lease/claim`,
       okResponseSchema,
       { holder, ttlMs },
+      undefined,
+      'idempotent',
     )
     return result.ok
   }
@@ -803,14 +855,23 @@ export class RemoteBuildStore implements BuildStore {
       `${this.buildPath(slug)}/lease/heartbeat`,
       okResponseSchema,
       { holder },
+      undefined,
+      'idempotent',
     )
     return result.ok
   }
 
   async releaseLease(slug: string, holder: string): Promise<void> {
-    await this.requestJson('POST', `${this.buildPath(slug)}/lease/release`, okResponseSchema, {
-      holder,
-    })
+    await this.requestJson(
+      'POST',
+      `${this.buildPath(slug)}/lease/release`,
+      okResponseSchema,
+      {
+        holder,
+      },
+      undefined,
+      'idempotent',
+    )
   }
 
   async getScanCadence(repo: string): Promise<ScanCadence | null> {
@@ -825,10 +886,17 @@ export class RemoteBuildStore implements BuildStore {
     cadence: ScanCadence,
     allowClockRollback = false,
   ): Promise<void> {
-    await this.requestJson('POST', `${this.repoPath(repo)}/scan-cadence`, okResponseSchema, {
-      cadence: scanCadenceSchema.parse(cadence),
-      allowClockRollback,
-    })
+    await this.requestJson(
+      'POST',
+      `${this.repoPath(repo)}/scan-cadence`,
+      okResponseSchema,
+      {
+        cadence: scanCadenceSchema.parse(cadence),
+        allowClockRollback,
+      },
+      undefined,
+      'idempotent',
+    )
   }
 
   async upsertOperatorPresence(
@@ -842,6 +910,7 @@ export class RemoteBuildStore implements BuildStore {
       operatorPresenceWireSchema,
       operatorPresenceBodySchema.parse(identity),
       signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
+      'idempotent',
     )
   }
 
@@ -868,7 +937,14 @@ export class RemoteBuildStore implements BuildStore {
   }
 
   async ensureRepo(repo: string): Promise<RepositoryRecord> {
-    return this.requestJson('POST', '/repos', repositoryRecordWireSchema, { repo })
+    return this.requestJson(
+      'POST',
+      '/repos',
+      repositoryRecordWireSchema,
+      { repo },
+      undefined,
+      'idempotent',
+    )
   }
 
   async getRepo(repo: string): Promise<RepositoryRecord | null> {
@@ -901,6 +977,8 @@ export class RemoteBuildStore implements BuildStore {
       `${this.repoPath(repo)}/events/conditional`,
       conditionalRepoEventResponseSchema,
       { expectedSeq, event: validateRepositoryEventWrite(event) },
+      undefined,
+      'idempotent',
     )
     return envelope as unknown as RepositoryEventEnvelope<T> | null
   }
@@ -1057,10 +1135,17 @@ export class RemoteBuildStore implements BuildStore {
     if (scope.kind === 'rollup') return this.getRollupValue(scope, request)
     const { reducer } = resolveReducerValue(scope, request)
     const root = scope.kind === 'build' ? this.buildPath(scope.slug) : this.repoPath(scope.repo)
-    const response = await this.raw('POST', `${root}/reducer-values`, request, undefined, {
-      [REDUCER_VALUE_PROJECTION_HEADER]: '1',
-      [CATALOG_IDENTITY_HEADER]: REDUCER_VALUE_CONTRACT_IDENTITY,
-    })
+    const response = await this.raw(
+      'POST',
+      `${root}/reducer-values`,
+      request,
+      undefined,
+      {
+        [REDUCER_VALUE_PROJECTION_HEADER]: '1',
+        [CATALOG_IDENTITY_HEADER]: REDUCER_VALUE_CONTRACT_IDENTITY,
+      },
+      'idempotent',
+    )
     if (!response.ok) throw await this.toError(response)
     let body: unknown
     try {
@@ -1120,7 +1205,14 @@ export class RemoteBuildStore implements BuildStore {
     // Reject invalid arguments before the network.
     def.args.parse(parsed.args ?? {})
     def.read.parse(parsed.read ?? {})
-    const response = await this.raw('POST', `${this.repoPath(scope.repo)}/rollup-values`, parsed)
+    const response = await this.raw(
+      'POST',
+      `${this.repoPath(scope.repo)}/rollup-values`,
+      parsed,
+      undefined,
+      {},
+      'idempotent',
+    )
     const fail = (serverVersion: number | undefined, reason: string): never => {
       throw new ReducerValueIncompatibilityError(
         parsed.reducer,
@@ -1563,6 +1655,8 @@ export class RemoteBuildStore implements BuildStore {
       `${this.repoPath(repo)}/lease/claim`,
       okResponseSchema,
       { holder, ttlMs },
+      undefined,
+      'idempotent',
     )
     return result.ok
   }
@@ -1573,14 +1667,23 @@ export class RemoteBuildStore implements BuildStore {
       `${this.repoPath(repo)}/lease/heartbeat`,
       okResponseSchema,
       { holder },
+      undefined,
+      'idempotent',
     )
     return result.ok
   }
 
   async releaseRepoLease(repo: string, holder: string): Promise<void> {
-    await this.requestJson('POST', `${this.repoPath(repo)}/lease/release`, okResponseSchema, {
-      holder,
-    })
+    await this.requestJson(
+      'POST',
+      `${this.repoPath(repo)}/lease/release`,
+      okResponseSchema,
+      {
+        holder,
+      },
+      undefined,
+      'idempotent',
+    )
   }
 
   // ── Operator sessions (SPEC §7.1.1) ──────────────────────────────────
@@ -1634,6 +1737,8 @@ export class RemoteBuildStore implements BuildStore {
         expectedSeq,
         event: { actor: event.actor, type: event.type, payload: event.payload },
       },
+      undefined,
+      'idempotent',
     )
     return envelope as SessionEventEnvelope<T> | null
   }

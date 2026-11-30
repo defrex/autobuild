@@ -15,6 +15,7 @@
  */
 import { describe, expect, test } from 'bun:test'
 import { AuthError } from '../../store/remote/client'
+import { RemoteUnavailableError } from '../../store/remote/retry'
 import { errorBodySchema } from '../../store/remote/protocol'
 import {
   AUTOBUILD_VERSION,
@@ -139,6 +140,8 @@ function makeSource(
     token: 't0k',
     ...CONTEXT,
     fetchFn,
+    // Canned exchanges map one response each; retries have their own tests.
+    retry: false,
   })
   return { source, calls }
 }
@@ -846,6 +849,7 @@ describe('hosted targeted listing negotiation', () => {
       url: 'https://tickets.example',
       token: 't0k',
       ...CONTEXT,
+      retry: false,
       fetchFn: async () => {
         throw new Error('connection refused')
       },
@@ -1103,5 +1107,87 @@ describe('hosted search negotiation', () => {
     expect((await rejectionOf(source.search!(QUERY))).message).toStartWith(
       'ticket service answered an invalid search page',
     )
+  })
+})
+
+describe('hosted ticket retries (#1357)', () => {
+  function retrying(answers: Array<Response | (() => Response)>) {
+    const calls: { operation: string; signal: AbortSignal | undefined }[] = []
+    let controller: AbortController | undefined
+    const source = new HostedTicketSource({
+      url: 'https://tickets.example',
+      token: 't0k',
+      ...CONTEXT,
+      fetchFn: async (input, init) => {
+        calls.push({
+          operation: new URL(String(input)).pathname.slice('/tickets/'.length),
+          signal: init?.signal ?? undefined,
+        })
+        const next = answers.shift()
+        if (next === undefined) throw new Error('no answer left')
+        return typeof next === 'function' ? next() : next
+      },
+      retry: {
+        sleep: async () => {},
+        timeout: () => {
+          controller = new AbortController()
+          return { signal: controller.signal, cancel: () => {} }
+        },
+      },
+    })
+    return { source, calls, fire: () => controller!.abort(new Error('bound')) }
+  }
+  const unavailable = () =>
+    Response.json({ error: 'hosted store is unavailable', kind: 'internal' }, { status: 503 })
+  const policy = hostedTicketPolicy(ticketsSchema.parse({ source: 'hosted', teamKey: 'ENG' }))
+
+  test('policy sync retries a blip; exhausted preparation fails typed before negotiating', async () => {
+    const blip = retrying([unavailable(), Response.json(OK)])
+    await blip.source.synchronizePolicy(policy)
+    expect(blip.calls.map((call) => call.operation)).toEqual(['policy', 'policy'])
+    expect(blip.calls[1]!.signal).toBeInstanceOf(AbortSignal)
+
+    const down = retrying([unavailable(), unavailable(), unavailable()])
+    const error = await rejectionOf(down.source.prepareForDispatch(policy))
+    expect(error).toBeInstanceOf(RemoteUnavailableError)
+    expect(error.message).toBe('hosted store is unavailable')
+    expect(down.calls.map((call) => call.operation)).toEqual(['policy', 'policy', 'policy'])
+  })
+
+  test('a stalled retry body is cut off at the bound', async () => {
+    const { source, fire } = retrying([
+      unavailable(),
+      () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('{'))
+            },
+          }),
+        ),
+    ])
+    const pending = source.synchronizePolicy(policy)
+    for (let i = 0; i < 5; i++) await Promise.resolve()
+    fire()
+    expect(await rejectionOf(pending)).toBeInstanceOf(RemoteUnavailableError)
+  })
+
+  test('claims, comments and unkeyed creates are not retried; keyed creates and auth follow their class', async () => {
+    for (const act of [
+      (source: HostedTicketSource) => source.claim('ENG-42'),
+      (source: HostedTicketSource) => source.comment('ENG-42', 'hi'),
+      (source: HostedTicketSource) => source.create({ title: 't', body: 'b' }),
+    ]) {
+      const { source, calls } = retrying([unavailable()])
+      expect(await rejectionOf(act(source))).toBeInstanceOf(RemoteUnavailableError)
+      expect(calls).toHaveLength(1)
+    }
+    const keyed = retrying([unavailable(), Response.json(TICKET)])
+    await keyed.source.create({ title: 't', body: 'b' }, { idempotencyKey: 'k' })
+    expect(keyed.calls).toHaveLength(2)
+
+    const denied = retrying([Response.json(wireError('expired', 'auth'), { status: 401 })])
+    expect(await rejectionOf(denied.source.get('ENG-42'))).toBeInstanceOf(AuthError)
+    expect(denied.calls).toHaveLength(1)
   })
 })
