@@ -1419,8 +1419,9 @@ describe('abDispatch guards', () => {
         event.type === 'dispatch.failed' &&
         (event.payload as { abandoned?: string }).abandoned === 'teardown'
       if (abandoned && stalledSlug === undefined) {
+        // Never settles: an entry processed after it would never run.
         stalledSlug = slug
-        return stallUntilPhaseEnds()
+        return new Promise(() => {})
       }
       return append(slug, event)
     }) as typeof fx.store.append
