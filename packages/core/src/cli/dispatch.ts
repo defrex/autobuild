@@ -6219,10 +6219,6 @@ async function runDispatchKernel(
     },
   )
 
-  // Launch flags are durable repository setters. Omission writes nothing, so
-  // another dispatcher cannot clobber the latest operator choice with a value
-  // it inferred at startup. Fresh-repository fallbacks live in the reducer.
-  await wiring.store.ensureRepo(state.repo)
   // Every own lifecycle append goes through one view, restored from snapshots
   // before the first of them, so a quiet invocation reads none of its own
   // rows back and the final flush covers `run-stopped` too.
@@ -6236,48 +6232,71 @@ async function runDispatchKernel(
     ...(web !== undefined ? { onRepositoryFacts: (facts) => web.publishFacts(facts) } : {}),
   })
   web?.attachStore(wiring.store)
-  await view.startJournal()
-  const actor = humanActor(buildControlUser(resolvedOpts.env))
-  if (resolvedOpts.intake !== undefined) {
-    await view.appendRepo(state.repo, {
-      actor,
-      type: 'dispatcher.intake-set',
-      payload: { enabled: resolvedOpts.intake, run: runId },
-    })
-  }
+  let started: Awaited<ReturnType<RepoViewStore['appendRepoWithArtifacts']>>
+  try {
+    // Launch flags are durable repository setters. Omission writes nothing, so
+    // another dispatcher cannot clobber the latest operator choice with a value
+    // it inferred at startup. Fresh-repository fallbacks live in the reducer.
+    await wiring.store.ensureRepo(state.repo)
+    await view.startJournal()
+    const actor = humanActor(buildControlUser(resolvedOpts.env))
+    if (resolvedOpts.intake !== undefined) {
+      await view.appendRepo(state.repo, {
+        actor,
+        type: 'dispatcher.intake-set',
+        payload: { enabled: resolvedOpts.intake, run: runId },
+      })
+    }
 
-  const started = await view.appendRepoWithArtifacts(
-    state.repo,
-    [
-      {
-        kind: _effectiveConfigKind,
-        content: effectiveBuildConfigContent(config),
-        metadata: {
-          run: runId,
-          revision: 0,
-          ...(startupLocalOverrides ? { localOverrides: startupLocalOverrides } : {}),
+    started = await view.appendRepoWithArtifacts(
+      state.repo,
+      [
+        {
+          kind: _effectiveConfigKind,
+          content: effectiveBuildConfigContent(config),
+          metadata: {
+            run: runId,
+            revision: 0,
+            ...(startupLocalOverrides ? { localOverrides: startupLocalOverrides } : {}),
+          },
         },
+      ],
+      (deposited) => {
+        const artifact = deposited[0]
+        if (artifact === undefined) throw new Error('startup config deposit returned no artifact')
+        return {
+          actor: DISPATCHER,
+          type: 'dispatcher.run-started',
+          payload: {
+            run: runId,
+            ...(launchContext(resolvedOpts.env)?.lineage
+              ? { lineage: launchContext(resolvedOpts.env)!.lineage }
+              : {}),
+            pid: process.pid,
+            host: hostname(),
+            effectiveConfig: { kind: artifact.kind, rev: artifact.revision },
+            roleWarnings: startupWarnings(config, wiring.forge),
+          },
+        }
       },
-    ],
-    (deposited) => {
-      const artifact = deposited[0]
-      if (artifact === undefined) throw new Error('startup config deposit returned no artifact')
-      return {
-        actor: DISPATCHER,
-        type: 'dispatcher.run-started',
-        payload: {
-          run: runId,
-          ...(launchContext(resolvedOpts.env)?.lineage
-            ? { lineage: launchContext(resolvedOpts.env)!.lineage }
-            : {}),
-          pid: process.pid,
-          host: hostname(),
-          effectiveConfig: { kind: artifact.kind, rev: artifact.revision },
-          roleWarnings: startupWarnings(config, wiring.forge),
-        },
-      }
-    },
-  )
+    )
+  } catch (error) {
+    if (budget === undefined || !budget.work.aborted) throw error
+    // The work deadline cut a startup write off. The `run-started` deposit
+    // may still have committed with its response lost, so the bounded
+    // canonical repository value decides whether this run exists.
+    const recordedStart = await stopAmbiguousStart(budget, wiring.store, state.repo, runId)
+    await finalStep(budget, async () => {
+      await wiring.releaseAccounts?.()
+      if (resolvedOpts.wire === undefined) await wiring.store.close()
+    }).catch(() => {})
+    if (!recordedStart) throw new InvocationBudgetExhaustedError(undefined, { cause: error })
+    if (resolvedOpts.silent !== true)
+      resolvedOpts.stdout(
+        'ab dispatch — invocation work deadline reached during startup; the run stopped, remaining work resumes next invocation',
+      )
+    return
+  }
 
   try {
     await view.appendRepo(state.repo, {
@@ -6348,6 +6367,31 @@ async function runDispatchKernel(
       if (resolvedOpts.wire === undefined) await wiring.store.close()
     })
   }
+}
+
+/** A bounded invocation whose startup the work deadline cut off: when the
+ * `run-started` deposit committed anyway, record this run's normal stop so
+ * the journal never holds a start without a stop. One read of the reduced
+ * `repositoryReadFacts` value (its recent runs), never history, then at most
+ * one append, all under the final signal. True when the run had started. */
+async function stopAmbiguousStart(
+  budget: InvocationBudget,
+  store: BuildStore,
+  repo: string,
+  run: string,
+): Promise<boolean> {
+  let started = false
+  await finalStep(budget, async () => {
+    const recorded = await readDispatcherRunFacts(store, repo, run, false)
+    if (recorded.value.start === undefined) return
+    started = true
+    await store.appendRepo(repo, {
+      actor: DISPATCHER,
+      type: 'dispatcher.run-stopped',
+      payload: { run, outcome: 'normal', exitCode: 0 },
+    })
+  }).catch(() => {})
+  return started
 }
 
 /** Run a final teardown step: under the budget's `final` signal and bounded

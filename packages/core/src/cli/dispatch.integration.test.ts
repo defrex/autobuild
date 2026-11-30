@@ -98,7 +98,11 @@ import { assembleUIMessageDocument } from '../store/streams/assemble'
 import type { HarvestExecution, HarvestExecutionStart } from '../ports/workspace/harvest-execution'
 import { systemClock, textContent, type BuildStore, type Clock } from '../store/types'
 import { manualClock, steppingClock } from '../testing/fixed'
-import { createInvocationBudget, invocationSignal } from '../processes/invocation-budget'
+import {
+  createInvocationBudget,
+  InvocationBudgetExhaustedError,
+  invocationSignal,
+} from '../processes/invocation-budget'
 import { FakeRefreshScheduler } from '../testing/refresh-scheduler'
 import {
   CONFORMING_BODY,
@@ -1417,6 +1421,52 @@ describe('abDispatch guards', () => {
       await fx.cleanup()
     }
   }, 10_000)
+
+  for (const committed of [true, false])
+    test(`a startup deposit the work deadline cuts off ${committed ? 'after it committed records a normal stop' : 'before it committed is reported as an exhausted budget'}`, async () => {
+      const clock = manualClock()
+      const fx = await makeFixture([], happyHandlers(), DISPATCH_CONFIG_TOML, clock)
+      const timers = new ManualTimers()
+      const { opts } = boundedOnce(fx, clock, timers)
+      let pending = false
+      const deposit = fx.store.appendRepoWithArtifacts.bind(fx.store)
+      fx.store.appendRepoWithArtifacts = (async (...args: Parameters<typeof deposit>) => {
+        // The server commits (or never receives) `run-started`; the response
+        // never arrives before the work deadline.
+        if (committed) await deposit(...args)
+        pending = true
+        return stallUntilPhaseEnds()
+      }) as typeof deposit
+      try {
+        const dispatch = abDispatch({ ...opts, wire: fx.wire })
+        const outcome = dispatch.then(
+          () => undefined,
+          (error: unknown) => error,
+        )
+        await pumpUntil(() => pending, 'the startup deposit')
+        timers.fire(WORK_MS)
+        const error = await outcome
+        const types = (await fx.store.getRepoEvents(fx.origin)).map((event) => event.type)
+        if (committed) {
+          expect(error).toBeUndefined()
+          expect(types).toContain('dispatcher.run-started')
+          const stopped = (await fx.store.getRepoEvents(fx.origin)).find(
+            (event) => event.type === 'dispatcher.run-stopped',
+          )
+          expect(stopped?.payload).toMatchObject({
+            run: 'hosted-dispatcher-budget',
+            outcome: 'normal',
+            exitCode: 0,
+          })
+        } else {
+          expect(error).toBeInstanceOf(InvocationBudgetExhaustedError)
+          expect(types).not.toContain('dispatcher.run-started')
+          expect(types).not.toContain('dispatcher.run-stopped')
+        }
+      } finally {
+        await fx.cleanup()
+      }
+    }, 10_000)
 
   for (const peer of [false, true])
     test(`a lease claim whose response the work deadline cuts off ${peer ? 'leaves a peer lease untouched' : 'is still released'}`, async () => {
