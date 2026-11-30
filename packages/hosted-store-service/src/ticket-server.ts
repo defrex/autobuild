@@ -58,7 +58,9 @@ import {
   TicketPriorityUnsupported,
   refuseUnsupportedPriority,
   ticketPriority,
-  urgentFirst,
+  byPriority,
+  TICKET_PRIORITY_LEVELS_HEADER,
+  TICKET_PRIORITY_LEVELS_CAPABILITY,
   type HostedTicketContext,
   type HostedTicketOperation,
 } from '@defrex/autobuild/hosted-tickets'
@@ -234,6 +236,14 @@ export function createTicketServer(options: TicketServerOptions): {
     // Both v0.9 and v0.10 use strict ticket decoders without resolution fields.
     // Project only the ticket boundary; current domain values remain authoritative.
     const client = releaseVersion(req.headers.get(AUTOBUILD_VERSION_HEADER))!
+    // Released clients decode priority strictly as urgent or normal: they read
+    // high and low as normal. Without the priority header, no field at all.
+    const levels =
+      req.headers.get(TICKET_PRIORITY_LEVELS_HEADER) === TICKET_PRIORITY_LEVELS_CAPABILITY
+    const projectedPriority = (value: { priority?: unknown }) => {
+      const level = ticketPriority(value)
+      return levels ? level : level === 'urgent' ? level : 'normal'
+    }
     const ticketResponse = (ticket: Awaited<ReturnType<TicketSource['get']>>) => {
       if (ticket === null) return ticket
       const {
@@ -265,8 +275,8 @@ export function createTicketServer(options: TicketServerOptions): {
         ticket.issueLinks?.length
           ? { issueLinks: ticket.issueLinks }
           : {}),
-        ...(req.headers.get(TICKET_PRIORITY_HEADER) === TICKET_PRIORITY_CAPABILITY
-          ? { priority: ticketPriority(ticket) }
+        ...(levels || req.headers.get(TICKET_PRIORITY_HEADER) === TICKET_PRIORITY_CAPABILITY
+          ? { priority: projectedPriority(ticket) }
           : {}),
       }
       if (client.major !== 0 || client.minor > 10) return projected
@@ -328,9 +338,9 @@ export function createTicketServer(options: TicketServerOptions): {
       case 'list-ready': {
         const request = hostedTicketRequestSchemas['list-ready'].parse(raw)
         const listing = await source.listReady(request.input)
-        // Urgent first for every client and backing source; a stable in-memory
+        // Priority order for every client and backing source; a stable in-memory
         // pass over rows already read, idempotent over an ordered listing.
-        return json(200, { ...listing, tickets: urgentFirst(listing.tickets).map(ticketResponse) })
+        return json(200, { ...listing, tickets: byPriority(listing.tickets).map(ticketResponse) })
       }
       case 'list-targeting': {
         // Indexed children only; never a filtered full listing, which would hide
@@ -343,7 +353,7 @@ export function createTicketServer(options: TicketServerOptions): {
             code: 'targeting-unsupported',
           })
         const listing = await source.listTargeting(input.nodeId)
-        return json(200, { ...listing, tickets: urgentFirst(listing.tickets).map(ticketResponse) })
+        return json(200, { ...listing, tickets: byPriority(listing.tickets).map(ticketResponse) })
       }
       case 'list-page': {
         // The source's native window only; never a sliced full listing, which
@@ -362,10 +372,17 @@ export function createTicketServer(options: TicketServerOptions): {
       case 'search': {
         // The source's own search only; never a filtered listing, which would
         // hide the project-sized read this operation exists to avoid. Hits are
-        // compact and not tickets, so they skip `ticketResponse`.
+        // compact and not tickets, so they skip `ticketResponse`. Released
+        // clients decode hits strictly without priority.
         const { input } = hostedTicketRequestSchemas.search.parse(raw)
         if (!source.search) return searchUnsupported()
-        return json(200, await searchTickets(source, input))
+        const page = await searchTickets(source, input)
+        return json(200, {
+          ...page,
+          tickets: page.tickets.map(({ priority, ...hit }) =>
+            levels && priority !== undefined ? { ...hit, priority } : hit,
+          ),
+        })
       }
       case 'get': {
         const request = hostedTicketRequestSchemas.get.parse(raw)
@@ -635,7 +652,7 @@ export function createTicketServer(options: TicketServerOptions): {
   }
   return {
     // Every ticket response, failures included, advertises issue-link,
-    // priority, policy-role, policy create-label, targeted-listing,
+    // priority, priority-level, policy-role, policy create-label, targeted-listing,
     // paged-listing and search support so a current client can recognize an
     // older server's strict-schema refusal or missing route.
     async fetch(req: Request): Promise<Response> {
@@ -643,6 +660,7 @@ export function createTicketServer(options: TicketServerOptions): {
       const headers = new Headers(response.headers)
       headers.set(TICKET_ISSUE_LINKS_HEADER, TICKET_ISSUE_LINKS_CAPABILITY)
       headers.set(TICKET_PRIORITY_HEADER, TICKET_PRIORITY_CAPABILITY)
+      headers.set(TICKET_PRIORITY_LEVELS_HEADER, TICKET_PRIORITY_LEVELS_CAPABILITY)
       headers.set(TICKET_POLICY_ROLES_HEADER, TICKET_POLICY_ROLES_CAPABILITY)
       headers.set(TICKET_POLICY_CREATE_LABELS_HEADER, TICKET_POLICY_CREATE_LABELS_CAPABILITY)
       headers.set(TICKET_TARGETING_HEADER, TICKET_TARGETING_CAPABILITY)

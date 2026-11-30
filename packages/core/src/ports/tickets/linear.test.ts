@@ -2855,7 +2855,7 @@ describe('Linear priority', () => {
     body: { data: { issue: { id: 'uuid-42', priority } } },
   })
 
-  test('only Urgent (1) reads as urgent; every other value reads as normal', async () => {
+  test('Urgent, High and Low read as their levels; Medium and No priority read normal', async () => {
     const issues = [1, 0, 2, 3, 4, undefined].map((priority, index) =>
       gqlIssue({ id: `uuid-${index}`, identifier: `ENG-${index}`, priority }),
     )
@@ -2867,12 +2867,12 @@ describe('Linear priority', () => {
     expect(tickets.map((ticket) => ticket.priority)).toEqual([
       'urgent',
       undefined,
+      'high',
       undefined,
-      undefined,
-      undefined,
+      'low',
       undefined,
     ])
-    expect(tickets.slice(1).every((ticket) => !('priority' in ticket))).toBe(true)
+    expect([1, 3, 5].every((index) => !('priority' in tickets[index]!))).toBe(true)
   })
 
   test('get selects and maps priority', async () => {
@@ -2886,7 +2886,7 @@ describe('Linear priority', () => {
     expect(ticket?.priority).toBe('urgent')
   })
 
-  test('the revision covers urgent priority and nothing finer', async () => {
+  test('the revision covers every level but normal', async () => {
     const read = async (priority: number) => {
       const { fetchFn } = fakeLinear([{ body: { data: { issue: gqlIssue({ priority }) } } }])
       const ticket = await makeSource(fetchFn).get('ENG-42')
@@ -2896,9 +2896,11 @@ describe('Linear priority', () => {
     const none = await read(0)
     const medium = await read(3)
     const urgent = await read(1)
+    const high = await read(2)
+    const low = await read(4)
 
     expect(medium.revision).toBe(none.revision)
-    expect(urgent.revision).not.toBe(medium.revision)
+    expect(new Set([none, urgent, high, low].map((ticket) => ticket.revision)).size).toBe(4)
     const {
       revision: _revision,
       priority: _priority,
@@ -2909,50 +2911,67 @@ describe('Linear priority', () => {
     expect(urgent.revision).toBe(ticketRevision({ ...unprioritized, priority: 'urgent' }))
   })
 
-  test('create writes Urgent for urgent and nothing for normal', async () => {
+  test('create writes Urgent, High and Low, and nothing for normal', async () => {
+    const created = (priority?: number) => ({
+      body: { data: { issueCreate: { success: true, issue: gqlIssue({ priority }) } } },
+    })
     const { fetchFn, calls } = fakeLinear([
       TEAM_INFO_RESPONSE,
-      { body: { data: { issueCreate: { success: true, issue: gqlIssue({ priority: 1 }) } } } },
-      { body: { data: { issueCreate: { success: true, issue: gqlIssue() } } } },
-      { body: { data: { issueCreate: { success: true, issue: gqlIssue() } } } },
+      created(1),
+      created(2),
+      created(4),
+      created(),
+      created(),
     ])
     const source = makeSource(fetchFn)
 
     const urgent = await source.create({ title: 'X', body: 'y', priority: 'urgent' })
+    const high = await source.create({ title: 'X', body: 'y', priority: 'high' })
+    const low = await source.create({ title: 'X', body: 'y', priority: 'low' })
     await source.create({ title: 'X', body: 'y', priority: 'normal' })
     await source.create({ title: 'X', body: 'y' })
 
-    expect(calls[1]?.variables.input).toHaveProperty('priority', 1)
-    expect(urgent.priority).toBe('urgent')
-    expect(calls[2]?.variables.input).not.toHaveProperty('priority')
-    expect(calls[3]?.variables.input).not.toHaveProperty('priority')
+    expect(
+      calls.slice(1, 4).map((call) => (call.variables.input as { priority?: number }).priority),
+    ).toEqual([1, 2, 4])
+    expect([urgent, high, low].map((ticket) => ticket.priority)).toEqual(['urgent', 'high', 'low'])
+    expect(calls[4]?.variables.input).not.toHaveProperty('priority')
+    expect(calls[5]?.variables.input).not.toHaveProperty('priority')
   })
 
-  test('update urgent writes Urgent without reading the current priority', async () => {
-    const { fetchFn, calls } = fakeLinear([
-      { body: { data: { issue: { id: 'uuid-42' } } } },
-      UPDATED,
-    ])
+  for (const [level, linear] of [
+    ['urgent', 1],
+    ['high', 2],
+    ['low', 4],
+  ] as const) {
+    test(`update ${level} writes ${linear} without reading the current priority`, async () => {
+      const { fetchFn, calls } = fakeLinear([
+        { body: { data: { issue: { id: 'uuid-42' } } } },
+        UPDATED,
+      ])
 
-    await makeSource(fetchFn).update('ENG-42', { priority: 'urgent' })
+      await makeSource(fetchFn).update('ENG-42', { priority: level })
 
-    expect(calls).toHaveLength(2)
-    expect(calls[0]?.query).toContain('ResolveIssue')
-    expect(calls[1]?.variables).toEqual({ id: 'uuid-42', input: { priority: 1 } })
-  })
+      expect(calls).toHaveLength(2)
+      expect(calls[0]?.query).toContain('ResolveIssue')
+      expect(calls[1]?.variables).toEqual({ id: 'uuid-42', input: { priority: linear } })
+    })
+  }
 
-  test('update normal clears a current Urgent to No priority', async () => {
-    const { fetchFn, calls } = fakeLinear([priorityOf(1), UPDATED])
+  for (const current of [1, 2, 4]) {
+    test(`update normal clears Linear priority ${current} to No priority`, async () => {
+      const { fetchFn, calls } = fakeLinear([priorityOf(current), UPDATED])
 
-    await makeSource(fetchFn).update('ENG-42', { priority: 'normal' })
+      await makeSource(fetchFn).update('ENG-42', { priority: 'normal' })
 
-    expect(calls).toHaveLength(2)
-    expect(calls[0]?.query).toContain('IssuePriority')
-    expect(calls[1]?.query).toContain('issueUpdate')
-    expect(calls[1]?.variables).toEqual({ id: 'uuid-42', input: { priority: 0 } })
-  })
+      expect(calls).toHaveLength(2)
+      expect(calls[0]?.query).toContain('IssuePriority')
+      expect(calls[1]?.query).toContain('issueUpdate')
+      expect(calls[1]?.variables).toEqual({ id: 'uuid-42', input: { priority: 0 } })
+    })
+  }
 
-  for (const current of [0, 2]) {
+  for (const current of [0, 3]) {
     test(`update normal leaves Linear priority ${current} untouched and writes nothing`, async () => {
       const { fetchFn, calls } = fakeLinear([priorityOf(current)])
 
@@ -3123,6 +3142,7 @@ describe('Linear search', () => {
         }),
         searchIssue({
           identifier: 'ENG-6',
+          priority: 2,
           parent: { identifier: 'ENG-2', team: { key: 'ENG' }, labels: { nodes: [] } },
         }),
       ] as never),
@@ -3136,6 +3156,7 @@ describe('Linear search', () => {
     const call = calls[0]!
     expect(call.query).toContain('includeArchived: true, orderBy: createdAt')
     expect(call.query).not.toContain('description')
+    expect(call.query).toContain(' priority ')
     const term = (t: string) => ({
       or: [{ title: { containsIgnoreCase: t } }, { description: { containsIgnoreCase: t } }],
     })
@@ -3156,7 +3177,14 @@ describe('Linear search', () => {
         { id: 'ENG-3', title, labels: ['node', 'a'], kind: 'node' },
         { id: 'ENG-4', title, state: 'Ready', labels: ['a', 'b'], kind: 'work', target: 'ENG-3' },
         { id: 'ENG-5', title, state: 'Ready', labels: ['a', 'b'], kind: 'work' },
-        { id: 'ENG-6', title, state: 'Ready', labels: ['a', 'b'], kind: 'work' },
+        {
+          id: 'ENG-6',
+          title,
+          state: 'Ready',
+          labels: ['a', 'b'],
+          kind: 'work',
+          priority: 'high',
+        },
       ],
       diagnostics: [],
     })

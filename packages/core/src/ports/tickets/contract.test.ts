@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { assertTargetingListing, assertTicketPage } from './contract'
 import { FakeTicketSource } from './fake'
-import { urgentFirst } from './priority'
+import { byPriority } from './priority'
 
 test('paging contract rejects a declared capability with an incorrect total or window', async () => {
   const source = Object.assign(new FakeTicketSource(), {
@@ -31,11 +31,11 @@ test('paging contract orders newest filed first, not reversed dispatch order', a
   const native = (newest: (tickets: typeof full.tickets) => typeof full.tickets) =>
     Object.assign(source, {
       async listPage(_criteria: unknown, page: { limit: number; order?: string }) {
-        const tickets = page.order === 'newest' ? newest(full.tickets) : urgentFirst(full.tickets)
+        const tickets = page.order === 'newest' ? newest(full.tickets) : byPriority(full.tickets)
         return { tickets: tickets.slice(0, page.limit), diagnostics: [], total: tickets.length }
       },
     })
-  const reversedDispatch = native((tickets) => urgentFirst(tickets).reverse())
+  const reversedDispatch = native((tickets) => byPriority(tickets).reverse())
   await expect(
     assertTicketPage(reversedDispatch, {}, { limit: 3, order: 'newest' }, full, filed),
   ).rejects.toThrow()

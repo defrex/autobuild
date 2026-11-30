@@ -437,13 +437,16 @@ filed from a forge issue carries it with `--issues N` (`closes`), or
 ticket into the ready state sends it to dispatch — do that only when the
 ticket genuinely conforms and the human's intent is clear.
 
-The dispatcher claims urgent ready tickets before normal ones, each in source
-order, and ahead of normal builds waiting for a slot to re-verify, reconcile or
-resume. To expedite a ticket, such as a fix for a stuck build, mark it urgent
-with `--priority urgent` on create or update; never move other ready tickets
-out of ready to make room. A claimed ticket's priority becomes its build's,
-except that an optimization node's attempts claim at the node's current
-priority; a claimed attempt keeps its own.
+Ticket priority is `urgent`, `high`, `normal` (the default) or `low`. The
+dispatcher claims urgent ready tickets first, ahead of normal builds waiting
+for a slot to re-verify, reconcile or resume, then `high`, `normal` and `low`
+ones together in source order (the hosted source lists them by level). To
+expedite a ticket, such as a fix for a stuck build, mark it urgent with
+`--priority urgent` on create or update; never move other ready tickets out of
+ready to make room. Build priority stays `urgent` or `normal`: an urgent
+ticket claims an urgent build and every other level a normal one, except that
+an optimization node's attempts claim at the node's current priority; a
+claimed attempt keeps its own.
 To expedite a build that already exists — a waiting reconcile or re-verify
 that now blocks other work — run `ab priority <slug> urgent` (MCP:
 `builds.control` with action `priority` and `priority: "urgent"`); `normal`
@@ -452,12 +455,13 @@ waiting work, urgent tickets (urgent start requests first), normal waiting
 work, then normal tickets (normal start requests first); an `ab start`
 request goes ahead per its tier. Urgency never preempts a
 running build, and a blocked urgent ticket still waits on its blockers. A
-source that cannot store priority refuses `urgent` and names itself; tell the
-human.
+priority refusal comes only from a hosted service too old to store the
+level; tell the human.
 
 When ready tickets sit unclaimed with free slots, check
 `capacity.backpressure` in `ab repository status --json`. While `active` is
-true, `[policy].maxOpenPrs` open-PR backpressure is pausing normal claims
+true, `[policy].maxOpenPrs` open-PR backpressure is pausing claims of every
+ticket but urgent ones
 until the open root PR count drains to `resumeOpenPrs` (below `maxOpenPrs`
 when the two are equal); urgent tickets still dispatch. Relieve it by getting PRs merged or closed (or, where the repository
 sets `excludeHeldOpenPrs`, by holding them), not by raising `capacity`.
@@ -614,14 +618,16 @@ that does the job, and say what you are doing before you do it:
 - `tickets.create` — file a new ticket from a conversation. A ticket filed
   from a forge issue carries it in `issueLinks` as `{issue}` (intent `closes`,
   the default) or `{issue, intent: "refs"}` when the work only partly
-  addresses it. `priority: "urgent"` dispatches it before normal ready work
-  and normal waiting builds. Its `labels` are unioned with the repository's
+  addresses it. `priority` is `urgent`, `high`, `normal` (the default) or
+  `low`; `urgent` dispatches it before all other ready work and normal waiting
+  builds. Its `labels` are unioned with the repository's
   `[tickets].createLabels`, and harvest proposals carry them too.
 - `tickets.update`, `tickets.block`, `tickets.unblock` — edit fields and
   blocker relations. `issueLinks` on update replaces the whole set;
-  `priority` (`urgent` or `normal`) expedites a ticket instead of moving other
-  ready tickets aside, and a source that cannot store it refuses `urgent` with
-  `code: "priority-unsupported"`.
+  `priority` (`urgent`, `high`, `normal` or `low`; omitted leaves it alone)
+  expedites a ticket instead of moving other ready tickets aside. Any other
+  value is refused. `code: "priority-unsupported"` comes only from a hosted
+  service, or a raw source, that cannot store the level.
 - `tickets.move` — move a ticket between workflow states, by native `state`
   or by lifecycle `role` (`triage`, `ready`, `backlog`, `rejected`; give
   exactly one). Use `role` for deferring and declining work, with the same

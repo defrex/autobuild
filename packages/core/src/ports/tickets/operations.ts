@@ -99,10 +99,12 @@ export async function createTicket(
   input: TicketDraft & { state?: string },
   options: { blockerErrorPrefix?: string; blockerErrorSuffix?: string } = {},
 ): Promise<Ticket> {
+  // Wrapped first: the facade gives a source without native priority its
+  // label fallback, so only a source that still cannot store a level refuses.
+  source = compatibleTicketSource(source)
   refuseUnsupportedIssueLinks(source, input)
   refuseUnsupportedPriority(source, input)
   refuseUnsupportedAssignees(source, input)
-  source = compatibleTicketSource(source)
   const blockedBy = await knownBlockers(
     source,
     input.blockedBy ?? [],
@@ -142,10 +144,10 @@ export async function updateTicket(
   readAfter = true,
   expectedRevision?: string,
 ): Promise<Ticket | null> {
+  source = compatibleTicketSource(source)
   refuseUnsupportedIssueLinks(source, patch)
   refuseUnsupportedPriority(source, patch)
   refuseUnsupportedAssignees(source, patch)
-  source = compatibleTicketSource(source)
   try {
     if (expectedRevision !== undefined)
       await mutateTicketIfRevision(source, id, expectedRevision, { kind: 'update', patch })
