@@ -116,7 +116,9 @@ Dispatcher variables (server-only, like every secret; none reach the browser):
   registrations. An empty registry is a successful zero-project tick. Removing
   a project stops subsequent ticks, without cancelling already-started work.
   Registry failures fail closed. Configure `AB_POSTGRES_URL` or `DATABASE_URL`;
-  the registry pool is reused while membership is queried each invocation.
+  the registry, placement, secrets and per-tick credential stores share one
+  pool per process, capped by `AB_POSTGRES_POOL_MAX` (default 5), so a tick
+  opens no new pool. Membership is queried each invocation.
   Each invocation synchronizes durable placement for included and excluded
   registered projects before dispatch; a failed synchronization prevents that
   project's dispatch. Project reads publish the same selection before first cron.

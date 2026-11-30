@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { SQL } from 'bun'
+import type { SQL } from 'bun'
 import { AccessError, lockAccess, type HumanActor } from './organizations'
 import { normalizeProjectRepository } from './projects'
 import { PROJECT_BLOB_LOCK, PROJECT_LIFECYCLE_LOCK } from './project-lifecycle'
@@ -261,7 +261,8 @@ export async function openPostgresProjectDeletionFromEnv(
   const { resolvePostgresUrl } = await import('./env')
   const { assertSchema } = await import('./schema')
   const { openPostgresBlobMaintenanceFromEnv } = await import('./config')
-  const sql = new SQL(resolvePostgresUrl(env))
+  const { sharedPostgresPool } = await import('./pool')
+  const sql = sharedPostgresPool(resolvePostgresUrl(env), env)
   try {
     await assertSchema(sql)
     return new PostgresProjectDeletion(sql, openPostgresBlobMaintenanceFromEnv(env))

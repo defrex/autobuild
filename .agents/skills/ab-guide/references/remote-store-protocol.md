@@ -362,7 +362,7 @@ Section 7 defines the placeholder and transaction semantics.
 // every non-success response
 {
   "error": "human-readable message",
-  "kind": "validation" // validation | not-found | auth | conflict | internal
+  "kind": "validation" // validation | not-found | auth | conflict | internal | unavailable
 }
 ```
 
@@ -1507,6 +1507,7 @@ Conforming servers map failures as follows:
 | `422` | `validation` | `EventValidationError` from build, repository, or session catalog validation, or a ticket-asset validation failure (including the 25 MiB limit); its message is preserved verbatim |
 | `501` | `unsupported-operation` | Optional latest artifact metadata capability is unavailable on the backing adapter |
 | `500` | `internal` | Any other unexpected backing or server failure; the thrown error message is returned |
+| `503` | `unavailable` | The backing database is saturated (connection slots or pool acquisition) or the service is shutting down; retry after `Retry-After` seconds |
 
 Clients classify a write response with HTTP 413 as `StoreWriteTooLargeError`,
 including platform responses with no valid protocol JSON body. Diagnostics

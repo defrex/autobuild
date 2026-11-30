@@ -897,6 +897,53 @@ test('warm ticks discover current registration, explicit selection intersects in
   expect(calls).toEqual([one])
 })
 
+test('close drains the in-flight tick, closes what it opened once, then refuses ticks', async () => {
+  const closes = { registry: 0, secrets: 0 }
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => (release = resolve))
+  let entered!: () => void
+  const dispatching = new Promise<void>((resolve) => (entered = resolve))
+  const endpoint = createDispatcherEndpoint({
+    env: { ...baseEnv, AB_DISPATCHER_REPOSITORIES: 'https://github.com/acme/one' },
+    clock,
+    log: () => {},
+    logError: () => {},
+    openProjectRegistry: async () => ({
+      ...testProjects(['https://github.com/acme/one']),
+      close: async () => {
+        closes.registry += 1
+      },
+    }),
+    openSecrets: async () => ({
+      ...(await emptySecrets()),
+      close: async () => {
+        closes.secrets += 1
+      },
+    }),
+    dispatch: async () => {
+      entered()
+      await gate
+    },
+  })
+  const request = () =>
+    new Request('https://hosted.example.test/cron', {
+      headers: { authorization: 'Bearer cron-secret' },
+    })
+  const inFlight = endpoint.fetch(request())
+  await dispatching
+  const closed = endpoint.close()
+  const refused = await endpoint.fetch(request())
+  expect(refused.status).toBe(503)
+  expect(refused.headers.get('retry-after')).toBe('2')
+  expect(await refused.json()).toMatchObject({ kind: 'unavailable' })
+  expect(closes).toEqual({ registry: 0, secrets: 0 })
+  release()
+  expect((await inFlight).status).toBe(200)
+  await closed
+  await endpoint.close()
+  expect(closes).toEqual({ registry: 1, secrets: 1 })
+})
+
 test('unauthorized requests never open registry; failed initialization is retryable', async () => {
   let opens = 0
   const endpoint = createDispatcherEndpoint({
