@@ -98,6 +98,7 @@ import { assembleUIMessageDocument } from '../store/streams/assemble'
 import type { HarvestExecution, HarvestExecutionStart } from '../ports/workspace/harvest-execution'
 import { systemClock, textContent, type BuildStore, type Clock } from '../store/types'
 import { manualClock, steppingClock } from '../testing/fixed'
+import { createInvocationBudget, invocationSignal } from '../processes/invocation-budget'
 import { FakeRefreshScheduler } from '../testing/refresh-scheduler'
 import {
   CONFORMING_BODY,
@@ -1051,16 +1052,28 @@ describe('abDispatch guards', () => {
    * then deterministic, with `manualClock` supplying `remainingMs`. */
   class ManualTimers {
     readonly pending = new Map<unknown, () => void>()
+    readonly delays = new Map<unknown, number>()
     setTimeoutCalls = 0
-    setTimeout(handler: () => void, _ms: number): unknown {
+    setTimeout(handler: () => void, ms: number): unknown {
       this.setTimeoutCalls += 1
       const handle = { id: this.setTimeoutCalls }
       this.pending.set(handle, handler)
+      this.delays.set(handle, ms)
       return handle
     }
 
     clearTimeout(handle: unknown): void {
       this.pending.delete(handle)
+      this.delays.delete(handle)
+    }
+
+    /** Fire every pending timer armed with exactly this delay. */
+    fire(ms: number): void {
+      for (const [handle, handler] of [...this.pending]) {
+        if (this.delays.get(handle) !== ms) continue
+        this.clearTimeout(handle)
+        handler()
+      }
     }
 
     fireAll(): void {
@@ -1168,6 +1181,302 @@ describe('abDispatch guards', () => {
       await fx.cleanup()
     }
   }, 10_000)
+
+  // ── Bounded invocation budget (hosted cron) ─────────────────────────────────
+  // The budget is armed on the fixture's manual clock with manual timers: the
+  // work deadline is the 210 s timer, cleanup 230 s, the hard end 240 s.
+  const WORK_MS = 210_000
+  const CLEANUP_MS = 230_000
+
+  function boundedOnce(fx: Fixture, clock: Clock, timers: ManualTimers) {
+    const start = clock().getTime()
+    const budget = createInvocationBudget({
+      workDeadlineAt: start + WORK_MS,
+      hardDeadlineAt: start + 240_000,
+      now: () => clock().getTime(),
+      timers,
+    })
+    const out: string[] = []
+    const opts = {
+      targetRepo: fx.checkout,
+      env: {},
+      exec: spawnExec,
+      stdout: (line: string) => out.push(line),
+      stderr: () => {},
+      once: true,
+      plain: true,
+      kernelRunId: 'hosted-dispatcher-budget',
+      invocationBudget: budget,
+      timers,
+    } satisfies Partial<DispatchOpts>
+    return { budget, out, opts }
+  }
+
+  /** What a budgeted fetch does on the wire: reject when the ambient phase
+   * signal aborts. */
+  function stallUntilPhaseEnds<T>(): Promise<T> {
+    const signal = invocationSignal()
+    return new Promise<T>((_, reject) =>
+      signal?.addEventListener('abort', () => reject(signal.reason), { once: true }),
+    )
+  }
+
+  async function expectCleanBudgetStop(fx: Fixture): Promise<void> {
+    const events = await fx.store.getRepoEvents(fx.origin)
+    expect(events.find((event) => event.type === 'dispatcher.run-stopped')?.payload).toMatchObject({
+      outcome: 'normal',
+      exitCode: 0,
+    })
+    expect(events.some((event) => event.type === 'dispatcher.tick-failed')).toBe(false)
+    expect((await fx.store.getRepo(fx.origin))?.lease).toBeUndefined()
+  }
+
+  for (const cooperative of [true, false])
+    test(`a bounded --once whose tick read stalls (${cooperative ? 'cancelled by the signal' : 'ignoring the signal'}) still releases its lease and stops normally`, async () => {
+      const clock = manualClock()
+      const fx = await makeFixture([], happyHandlers(), DISPATCH_CONFIG_TOML, clock)
+      const timers = new ManualTimers()
+      const { budget, out, opts } = boundedOnce(fx, clock, timers)
+      let leased = false
+      let stalled = false
+      const claim = fx.store.claimRepoLease.bind(fx.store)
+      fx.store.claimRepoLease = async (...args) => {
+        leased = true
+        return claim(...args)
+      }
+      const digests = fx.store.getRepoBuildDigests.bind(fx.store)
+      fx.store.getRepoBuildDigests = (...args) => {
+        if (!leased || stalled) return digests(...args)
+        stalled = true
+        return cooperative ? stallUntilPhaseEnds() : new Promise(() => {})
+      }
+      try {
+        const dispatch = abDispatch({ ...opts, wire: fx.wire })
+        await pumpUntil(() => stalled, 'the stalled tick read')
+        timers.fire(WORK_MS)
+        await dispatch
+        await expectCleanBudgetStop(fx)
+        expect(out.join('\n')).toContain('invocation work deadline reached')
+        budget.dispose()
+        expect(timers.pending.size).toBe(0)
+      } finally {
+        await fx.cleanup()
+      }
+    }, 10_000)
+
+  /** A remote provider whose provision blocks until its abort signal (or the
+   * ambient phase signal) fires, except for the calls `instant` lets through. */
+  function blockingRemote(instant = 0): { provider: WorkspaceProvider; calls: () => number } {
+    let calls = 0
+    const provider: WorkspaceProvider = {
+      name: 'remote-test',
+      preservation: async () => ({ outcome: 'preserved', heads: [] }),
+      recovery: {
+        fence: async () => ({ outcome: 'confirmed' }),
+        reap: async () => ({
+          outcome: 'confirmed',
+          snapshots: { outcome: 'confirmed', deleted: 0 },
+        }),
+      },
+      provision: async (provisionOpts, signal) => {
+        calls += 1
+        if (calls > instant) {
+          const abort = signal ?? invocationSignal()
+          await new Promise<never>((_, reject) =>
+            abort?.addEventListener('abort', () => reject(new Error('provision aborted')), {
+              once: true,
+            }),
+          )
+        }
+        return {
+          provider: 'remote-test',
+          ref: `sandbox-${calls}`,
+          path: '/remote/workspace',
+          branch: provisionOpts.branch,
+          base: { source: 'existing', sha: 'a'.repeat(40) },
+        }
+      },
+      release: async () => {},
+    }
+    return { provider, calls: () => calls }
+  }
+
+  async function expectAbandoned(fx: Fixture, slug: string): Promise<void> {
+    const events = await fx.store.getEvents(slug)
+    const failed = events.filter((event) => event.type === 'dispatch.failed')
+    expect(failed.map((event) => event.payload)).toEqual([
+      expect.objectContaining({ abandoned: 'teardown' }),
+    ])
+    expect(events.some((event) => event.type === 'infrastructure.failed')).toBe(false)
+    expect((await fx.store.getBuild(slug))?.lease).toBeUndefined()
+  }
+
+  test('provisioning in flight at the work deadline is abandoned uncharged, and the run stops normally', async () => {
+    const clock = manualClock()
+    const fx = await makeFixture(
+      readyTicket('T-budget-provision'),
+      happyHandlers(),
+      DISPATCH_CONFIG_TOML,
+      clock,
+    )
+    const timers = new ManualTimers()
+    const { opts } = boundedOnce(fx, clock, timers)
+    const remote = blockingRemote()
+    try {
+      const dispatch = abDispatch({
+        ...opts,
+        wire: () => ({ ...fx.wire(), workspaces: remote.provider }),
+      })
+      await pumpUntil(() => remote.calls() === 1, 'the blocked provision')
+      timers.fire(WORK_MS)
+      await dispatch
+      const [build] = await fx.store.listBuilds()
+      await expectAbandoned(fx, build!.slug)
+      await expectCleanBudgetStop(fx)
+    } finally {
+      await fx.cleanup()
+    }
+  }, 10_000)
+
+  test('a stalled execution detach cannot skip provisioning abandonment', async () => {
+    const clock = manualClock()
+    const fx = await makeFixture(
+      [
+        readyTicket('T-detach', { title: 'Detach stalls' }),
+        readyTicket('T-provision', { title: 'Provision blocks' }),
+      ],
+      happyHandlers(),
+      DISPATCH_CONFIG_TOML.replace('capacity = 1', 'capacity = 2'),
+      clock,
+    )
+    const timers = new ManualTimers()
+    const { opts } = boundedOnce(fx, clock, timers)
+    // The first build provisions at once and launches an environment guest
+    // whose detach never returns; the second build's provisioning blocks.
+    const remote = blockingRemote(1)
+    let started = false
+    const execution: BuildExecution = {
+      async start(input) {
+        started = true
+        return {
+          supervision: 'environment',
+          identity: {
+            provider: 'remote-test',
+            workspaceRef: input.workspaceRef,
+            environmentId: 'sandbox-1',
+            sessionId: 'session-1',
+          },
+          completion: new Promise(() => {}),
+          async stop() {
+            return { outcome: 'confirmed' }
+          },
+          detach: () => new Promise(() => {}),
+        }
+      },
+    }
+    try {
+      const dispatch = abDispatch({
+        ...opts,
+        wire: () => ({ ...fx.wire(), workspaces: remote.provider, buildExecution: execution }),
+      })
+      await pumpUntil(() => started && remote.calls() === 2, 'the launch and the blocked provision')
+      timers.fire(WORK_MS)
+      // Execution teardown hangs in detach until the cleanup deadline.
+      await pumpUntil(
+        () => timers.delays.size > 0 && [...timers.delays.values()].includes(CLEANUP_MS),
+        'cleanup',
+      )
+      timers.fire(CLEANUP_MS)
+      await dispatch
+      const blocked = (await fx.store.listBuilds()).find(
+        (build) => build.ticket?.id === 'T-provision',
+      )
+      await expectAbandoned(fx, blocked!.slug)
+      await expectCleanBudgetStop(fx)
+    } finally {
+      await fx.cleanup()
+    }
+  }, 10_000)
+
+  test('one stalled abandonment write does not starve another continuation', async () => {
+    const clock = manualClock()
+    const fx = await makeFixture(
+      [
+        readyTicket('T-first', { title: 'First provision' }),
+        readyTicket('T-second', { title: 'Second provision' }),
+      ],
+      happyHandlers(),
+      DISPATCH_CONFIG_TOML.replace('capacity = 1', 'capacity = 2'),
+      clock,
+    )
+    const timers = new ManualTimers()
+    const { opts } = boundedOnce(fx, clock, timers)
+    const remote = blockingRemote()
+    let stalledSlug: string | undefined
+    const append = fx.store.append.bind(fx.store)
+    fx.store.append = ((slug: string, event: Parameters<typeof append>[1]) => {
+      const abandoned =
+        event.type === 'dispatch.failed' &&
+        (event.payload as { abandoned?: string }).abandoned === 'teardown'
+      if (abandoned && stalledSlug === undefined) {
+        stalledSlug = slug
+        return stallUntilPhaseEnds()
+      }
+      return append(slug, event)
+    }) as typeof fx.store.append
+    try {
+      const dispatch = abDispatch({
+        ...opts,
+        wire: () => ({ ...fx.wire(), workspaces: remote.provider }),
+      })
+      await pumpUntil(() => remote.calls() === 2, 'both blocked provisions')
+      timers.fire(WORK_MS)
+      await pumpUntil(() => stalledSlug !== undefined, 'the stalled abandonment write')
+      timers.fire(CLEANUP_MS)
+      await dispatch
+      const other = (await fx.store.listBuilds()).find((build) => build.slug !== stalledSlug)
+      await expectAbandoned(fx, other!.slug)
+      await expectCleanBudgetStop(fx)
+    } finally {
+      await fx.cleanup()
+    }
+  }, 10_000)
+
+  for (const peer of [false, true])
+    test(`a lease claim whose response the work deadline cuts off ${peer ? 'leaves a peer lease untouched' : 'is still released'}`, async () => {
+      const clock = manualClock()
+      const fx = await makeFixture([], happyHandlers(), DISPATCH_CONFIG_TOML, clock)
+      const timers = new ManualTimers()
+      const { opts } = boundedOnce(fx, clock, timers)
+      await fx.store.ensureRepo(fx.origin)
+      if (peer) await fx.store.claimRepoLease(fx.origin, 'peer-dispatcher', 3_600_000)
+      let claimed = false
+      const claim = fx.store.claimRepoLease.bind(fx.store)
+      fx.store.claimRepoLease = async (...args) => {
+        // The server commits (or refuses) the claim; its response never arrives.
+        await claim(...args)
+        claimed = true
+        return stallUntilPhaseEnds()
+      }
+      try {
+        const dispatch = abDispatch({ ...opts, wire: fx.wire })
+        await pumpUntil(() => claimed, 'the committed claim')
+        timers.fire(WORK_MS)
+        await dispatch
+        const events = await fx.store.getRepoEvents(fx.origin)
+        const types = events.map((event) => event.type)
+        expect(types).not.toContain('dispatcher.tick-yielded')
+        expect(types).not.toContain('dispatcher.tick-completed')
+        expect(
+          events.find((event) => event.type === 'dispatcher.run-stopped')?.payload,
+        ).toMatchObject({ outcome: 'normal', exitCode: 0 })
+        expect((await fx.store.getRepo(fx.origin))?.lease?.holder).toBe(
+          peer ? 'peer-dispatcher' : undefined,
+        )
+      } finally {
+        await fx.cleanup()
+      }
+    }, 10_000)
 
   test('origin mode accepts loopback http store origins and still rejects other http origins', async () => {
     const transportCalls: string[] = []

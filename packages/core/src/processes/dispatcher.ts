@@ -3184,8 +3184,11 @@ export class Dispatcher {
    * then release each one's provisioning lease, in that order. Never awaited
    * by a tick. */
   async stopProvisioning(): Promise<void> {
-    const entries = [...this.continuations.values()]
     this.abortProvisioning()
+    // Every signalled continuation, including one that already exited on its
+    // abort since `abortProvisioning` ran at a bounded invocation's deadline.
+    const entries = [...this.abortedContinuations.values()]
+    this.abortedContinuations.clear()
     // Entries settle independently, each keeping fact-then-release order, so
     // one entry whose store call stalls cannot starve the others.
     await Promise.allSettled(
@@ -3223,8 +3226,15 @@ export class Dispatcher {
    * provider call is classified as teardown abandonment, never a failure;
    * `stopProvisioning` later records the facts and releases the leases. */
   abortProvisioning(): void {
-    for (const entry of this.continuations.values()) entry.controller.abort()
+    for (const entry of this.continuations.values()) {
+      this.abortedContinuations.set(entry.instance, entry)
+      entry.controller.abort()
+    }
   }
+  /** Continuations signalled for teardown whose abandonment `stopProvisioning`
+   * has not recorded yet. An aborted continuation removes itself from
+   * `continuations` as it exits, so teardown keeps its own record. */
+  private readonly abortedContinuations = new Map<string, ProvisionContinuation>()
 
   // ── a. Janitor (SPEC §15.7, D1) ────────────────────────────────────────────
 

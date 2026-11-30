@@ -254,7 +254,11 @@ describe('createHostedDispatcher', () => {
       expect(call.plain).toBe(true)
       // Hosted dispatchers cannot run configured command hooks.
       expect(call.localCommands).toBe(false)
-      expect(call.deadlineAt).toBe(summary.deadlineAt)
+      // Work stops a teardown reserve (30 s) before the 240 s budget ends;
+      // the kernel gets the whole budget to finish teardown.
+      expect(call.deadlineAt).toBe(at.getTime() + 210 * 1000)
+      expect(summary.workDeadlineAt).toBe(call.deadlineAt!)
+      expect(call.invocationBudget?.hardDeadlineAt).toBe(summary.deadlineAt)
       expect(call.kernelRunId).toMatch(/^hosted-dispatcher-/)
       expect(call.env?.AB_STORE).toBe('https://hosted.example.test')
       const token = call.env?.AB_TOKEN ?? ''
@@ -282,15 +286,14 @@ describe('createHostedDispatcher', () => {
   })
 
   test('an expired budget records further repositories as skipped', async () => {
-    let calls = 0
     let now = at.getTime()
-    const advancingClock = () => {
-      calls += 1
-      // Advance real time past the deadline once the first repository started.
-      if (calls > 3) now += 1000 * 1000
-      return new Date(now)
+    const advancingClock = () => new Date(now)
+    const { calls: dispatchCalls, dispatch: record } = recordingDispatch(['ok'])
+    // The first repository's tick spends the whole work budget.
+    const dispatch = async (opts: DispatchOpts) => {
+      await record(opts)
+      now += 1000 * 1000
     }
-    const { calls: dispatchCalls, dispatch } = recordingDispatch(['ok'])
     const summary = await createHostedDispatcher({
       syncPlacement: async () => {},
       openProjectRegistry: async () =>
