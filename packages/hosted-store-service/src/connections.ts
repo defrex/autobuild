@@ -6,6 +6,7 @@ import type { GatewaySession } from './web/gateway'
 import { normalizeEmail } from './web/config'
 import { type HumanAccess, validSession } from './web/access'
 import { AccessError, type HumanActor } from '@defrex/autobuild-postgres-store/organizations'
+import { isPostgresSaturationError, saturatedResponse } from './saturation'
 
 export function createConnectionHandler(options: {
   store: () => Promise<ConnectionStore>
@@ -17,6 +18,8 @@ export function createConnectionHandler(options: {
     access: HumanAccess
   }
   now?: () => Date
+  /** Receives every unexpected failure with its request; never the client. */
+  onInternalError?: (error: unknown, request: Request) => unknown | Promise<unknown>
 }) {
   return async (request: Request): Promise<Response> => {
     const respond = (body: unknown, status = 200) =>
@@ -133,6 +136,17 @@ export function createConnectionHandler(options: {
         error instanceof MachineAuthError
       )
         return respond({ error: error.message }, error.status)
+      try {
+        await options.onInternalError?.(error, request)
+      } catch {
+        // Diagnostics must never alter the public response.
+      }
+      if (isPostgresSaturationError(error))
+        return saturatedResponse({
+          'cache-control': 'no-store',
+          'referrer-policy': 'no-referrer',
+          'x-content-type-options': 'nosniff',
+        })
       return respond({ error: 'connection service is unavailable; retry' }, 503)
     }
   }

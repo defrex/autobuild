@@ -52,6 +52,9 @@ export const errorKindSchema = z.enum([
   'cursor-too-old',
   'checkpoint-integrity',
   'retired-seed-generation',
+  // The backing database is saturated (connection slots or pool acquisition)
+  // or the service is shutting down; retry after the `Retry-After` header.
+  'unavailable',
 ])
 export type ErrorKind = z.infer<typeof errorKindSchema>
 

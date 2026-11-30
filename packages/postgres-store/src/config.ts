@@ -117,6 +117,7 @@ export async function openPostgresBuildStoreFromEnv(
   const config = parsePostgresStoreEnv(env)
   const storeOptions = {
     ...options,
+    env,
     ...(config.retention ? { retention: config.retention } : {}),
   }
   return openPostgresBuildStore(config.url, openPostgresBlobs(config), storeOptions)

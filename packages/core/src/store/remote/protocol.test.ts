@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { BuildDigestCapabilityError, digestOptimization } from '../digest'
-import { buildDigestListSchema } from './protocol'
+import { buildDigestListSchema, errorBodySchema } from './protocol'
 
 describe('build digest wire schema', () => {
   test('carries the additive ticket-wait members through a client parse', () => {
@@ -50,4 +50,12 @@ describe('build digest wire schema', () => {
     expect(() => digestOptimization(older!)).toThrow(BuildDigestCapabilityError)
     expect(digestOptimization(leaf!)).toBeUndefined()
   })
+})
+
+test('the error body carries the retryable unavailable kind', () => {
+  const body = {
+    error: 'hosted store is temporarily overloaded; retry later',
+    kind: 'unavailable' as const,
+  }
+  expect(errorBodySchema.parse(body)).toEqual(body)
 })

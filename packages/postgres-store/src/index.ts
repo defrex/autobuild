@@ -13,6 +13,17 @@ export {
   resolvePostgresUrl,
 } from './env'
 export type { PostgresEnv } from './env'
+export {
+  closeSharedPostgresPools,
+  createPostgresPoolRegistry,
+  DEFAULT_POSTGRES_POOL_MAX,
+  isPostgresSaturationError,
+  POSTGRES_POOL_MAX_VARIABLE,
+  resolvePostgresPoolMax,
+  sharedPostgresPool,
+  sharedPostgresPoolStats,
+} from './pool'
+export type { PostgresPoolRegistry, PostgresPoolStats } from './pool'
 export { S3BlobStore, blobPath } from './s3'
 export type { S3BlobStoreOptions } from './s3'
 export {
