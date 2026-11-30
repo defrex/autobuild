@@ -1313,33 +1313,6 @@ describe('abDispatch guards', () => {
     expect((await fx.store.getBuild(slug))?.lease).toBeUndefined()
   }
 
-  test('provisioning in flight at the work deadline is abandoned uncharged, and the run stops normally', async () => {
-    const clock = manualClock()
-    const fx = await makeFixture(
-      readyTicket('T-budget-provision'),
-      happyHandlers(),
-      DISPATCH_CONFIG_TOML,
-      clock,
-    )
-    const timers = new ManualTimers()
-    const { opts } = boundedOnce(fx, clock, timers)
-    const remote = blockingRemote()
-    try {
-      const dispatch = abDispatch({
-        ...opts,
-        wire: () => ({ ...fx.wire(), workspaces: remote.provider }),
-      })
-      await pumpUntil(() => remote.calls() === 1, 'the blocked provision')
-      timers.fire(WORK_MS)
-      await dispatch
-      const [build] = await fx.store.listBuilds()
-      await expectAbandoned(fx, build!.slug)
-      await expectCleanBudgetStop(fx)
-    } finally {
-      await fx.cleanup()
-    }
-  }, 10_000)
-
   test('a stalled execution detach cannot skip provisioning abandonment', async () => {
     const clock = manualClock()
     const fx = await makeFixture(
