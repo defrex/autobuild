@@ -7,7 +7,8 @@ import { FakeGitHubIssues } from './github-fake'
 import { GitHubTicketSource, githubSearchQuotaExhausted, searchWindow } from './github'
 import { MemoryGitHubValidatorStore } from './github-validators'
 import type { TicketLifecycle } from './lifecycle'
-import { TicketSearchCursorInvalid } from './search'
+import { searchTickets, TicketSearchCursorInvalid } from './search'
+import { compatibleTicketSource } from './tree'
 
 const LIFECYCLE: TicketLifecycle = {
   triage: 'triage',
@@ -380,5 +381,25 @@ describe('github ticket search', () => {
       expect((window.page - 1) * window.perPage).toBe(offset)
       expect(offset + window.perPage).toBeLessThanOrEqual(1000)
     }
+  })
+})
+
+describe('github ticket search priority labels', () => {
+  test('a priority label reads as the hit priority and never as a label', async () => {
+    const { github, tickets } = setup()
+    const number = github.fileIssue({
+      title: 'NEEDLE high',
+      labels: ['autobuild:ready', 'web', 'priority:high'],
+    })
+    const facade = compatibleTicketSource(tickets)
+    const page = await searchTickets(facade, { text: 'NEEDLE' })
+    expect(page.tickets).toEqual([
+      expect.objectContaining({ id: String(number), labels: ['web'], priority: 'high' }),
+    ])
+    github.resetRequests()
+    await expect(
+      searchTickets(facade, { text: 'NEEDLE', labels: ['priority:high'] }),
+    ).rejects.toThrow('stores ticket priority')
+    expect(github.requests).toEqual([])
   })
 })

@@ -19,6 +19,8 @@ import {
   TICKET_ISSUE_LINKS_HEADER,
   TICKET_ISSUE_LINKS_CAPABILITY,
   TICKET_PRIORITY_HEADER,
+  TICKET_PRIORITY_LEVELS_HEADER,
+  TICKET_PRIORITY_LEVELS_CAPABILITY,
   TICKET_PRIORITY_CAPABILITY,
   TICKET_REVISIONS_HEADER,
   TICKET_REVISIONS_CAPABILITY,
@@ -752,14 +754,17 @@ test('a backend without issue-link support refuses link-setting writes with a ty
   expect((await fake.get(plain.ref.id))?.revision).toBe(plain.revision)
 })
 
-test('priority projects only behind its capability, every response advertises it, and the ready listing is urgent first', async () => {
+test('priority projects per capability, every response advertises it, and the ready listing is in level order', async () => {
   const { server, source } = harness()
-  const n1 = await source.create({ title: 'N1', body: 'Body' })
-  const n2 = await source.create({ title: 'N2', body: 'Body' })
-  const u1 = await source.create({ title: 'U1', body: 'Body', priority: 'urgent' })
-  expect(u1.priority).toBe('urgent')
+  const n1 = await source.create({ title: 'N1 needle', body: 'Body' })
+  const l1 = await source.create({ title: 'L1 needle', body: 'Body', priority: 'low' })
+  const h1 = await source.create({ title: 'H1 needle', body: 'Body', priority: 'high' })
+  const u1 = await source.create({ title: 'U1 needle', body: 'Body', priority: 'urgent' })
+  const n2 = await source.create({ title: 'N2 needle', body: 'Body' })
+  expect([u1.priority, h1.priority, l1.priority]).toEqual(['urgent', 'high', 'low'])
   expect('priority' in n1).toBe(false)
-  const post = (operation: string, input: unknown, priority: boolean) =>
+  type Mode = 'none' | 'priority' | 'levels'
+  const post = (operation: string, input: unknown, mode: Mode) =>
     server.fetch(
       new Request(`https://tickets.example/tickets/${operation}`, {
         method: 'POST',
@@ -768,43 +773,69 @@ test('priority projects only behind its capability, every response advertises it
           'content-type': 'application/json',
           [AUTOBUILD_VERSION_HEADER]: AUTOBUILD_VERSION,
           [REMOTE_STORE_PROTOCOL_VERSION_HEADER]: REMOTE_STORE_PROTOCOL_VERSION,
-          ...(priority ? { [TICKET_PRIORITY_HEADER]: TICKET_PRIORITY_CAPABILITY } : {}),
+          ...(mode !== 'none' ? { [TICKET_PRIORITY_HEADER]: TICKET_PRIORITY_CAPABILITY } : {}),
+          ...(mode === 'levels'
+            ? { [TICKET_PRIORITY_LEVELS_HEADER]: TICKET_PRIORITY_LEVELS_CAPABILITY }
+            : {}),
         },
         body: JSON.stringify({ context: { teamKey: 'ENG' }, input }),
       }),
     )
-  for (const priority of [true, false]) {
-    for (const [ticket, expected] of [
-      [n1, 'normal'],
-      [u1, 'urgent'],
-    ] as const) {
-      const response = await post('get', { id: ticket.ref.id }, priority)
-      expect(response.headers.get(TICKET_PRIORITY_HEADER)).toBe(TICKET_PRIORITY_CAPABILITY)
-      const value = (await response.json()) as Record<string, unknown>
-      if (priority) expect(value.priority).toBe(expected)
-      else expect('priority' in value).toBe(false)
-    }
-    const listing = (await (await post('list-ready', {}, priority)).json()) as {
+  const order = ['U1 needle', 'H1 needle', 'N1 needle', 'N2 needle', 'L1 needle']
+  const expected: Record<Exclude<Mode, 'none'>, string[]> = {
+    levels: ['urgent', 'high', 'normal', 'normal', 'low'],
+    // Released clients decode urgent or normal strictly.
+    priority: ['urgent', 'normal', 'normal', 'normal', 'normal'],
+  }
+  for (const mode of ['none', 'priority', 'levels'] as const) {
+    const response = await post('get', { id: h1.ref.id }, mode)
+    expect(response.headers.get(TICKET_PRIORITY_HEADER)).toBe(TICKET_PRIORITY_CAPABILITY)
+    expect(response.headers.get(TICKET_PRIORITY_LEVELS_HEADER)).toBe(
+      TICKET_PRIORITY_LEVELS_CAPABILITY,
+    )
+    const value = (await response.json()) as Record<string, unknown>
+    expect(value.priority).toBe(mode === 'none' ? undefined : mode === 'levels' ? 'high' : 'normal')
+    const listing = (await (await post('list-ready', {}, mode)).json()) as {
       tickets: Array<Record<string, unknown> & { title: string }>
     }
-    expect(listing.tickets.map((ticket) => ticket.title)).toEqual(['U1', 'N1', 'N2'])
-    expect(listing.tickets.every((ticket) => 'priority' in ticket)).toBe(priority)
-    if (priority)
-      expect(listing.tickets.map((ticket) => ticket.priority)).toEqual([
-        'urgent',
-        'normal',
-        'normal',
-      ])
+    expect(listing.tickets.map((ticket) => ticket.title)).toEqual(order)
+    if (mode === 'none') expect(listing.tickets.some((ticket) => 'priority' in ticket)).toBe(false)
+    else expect(listing.tickets.map((ticket) => ticket.priority)).toEqual(expected[mode])
+    const hits = (await (await post('search', { text: 'needle', limit: 10 }, mode)).json()) as {
+      tickets: Array<Record<string, unknown> & { title: string }>
+    }
+    const hitLevels = Object.fromEntries(hits.tickets.map((hit) => [hit.title, hit.priority]))
+    expect(hitLevels).toEqual(
+      mode === 'levels'
+        ? {
+            'U1 needle': 'urgent',
+            'H1 needle': 'high',
+            'L1 needle': 'low',
+            'N1 needle': undefined,
+            'N2 needle': undefined,
+          }
+        : Object.fromEntries(order.map((title) => [title, undefined])),
+    )
   }
+  // A current client reads every level, on tickets and search hits alike.
   expect((await source.listReady({})).tickets.map((ticket) => ticket.ref.id)).toEqual([
     u1.ref.id,
+    h1.ref.id,
     n1.ref.id,
     n2.ref.id,
+    l1.ref.id,
   ])
-  const invalid = await post('get', { id: '' }, true)
+  const page = await searchTickets(source, { text: 'needle' })
+  expect(
+    page.tickets
+      .filter((hit) => hit.priority)
+      .map((hit) => hit.priority)
+      .sort(),
+  ).toEqual(['high', 'low', 'urgent'])
+  const invalid = await post('get', { id: '' }, 'levels')
   expect(invalid.status).toBe(400)
-  expect(invalid.headers.get(TICKET_PRIORITY_HEADER)).toBe(TICKET_PRIORITY_CAPABILITY)
-  const unknown = await post('nope', {}, false)
+  expect(invalid.headers.get(TICKET_PRIORITY_LEVELS_HEADER)).toBe(TICKET_PRIORITY_LEVELS_CAPABILITY)
+  const unknown = await post('nope', {}, 'none')
   expect(unknown.status).toBe(404)
   expect(unknown.headers.get(TICKET_PRIORITY_HEADER)).toBe(TICKET_PRIORITY_CAPABILITY)
 })

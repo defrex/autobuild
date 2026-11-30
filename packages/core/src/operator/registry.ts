@@ -10,7 +10,7 @@ import { getOperatorTicketTree } from './tickets'
 import { openOperatorTickets, operatorControlTickets } from './tickets'
 import { TicketRevisionConflict, TicketRevisionUnsupported } from '../ports/tickets/revision'
 import { TicketIssueLinksUnsupported } from '../ports/tickets/issue-links'
-import { TicketPriorityUnsupported, ticketPrioritySchema } from '../ports/tickets/priority'
+import { buildPrioritySchema, TicketPriorityUnsupported } from '../ports/tickets/priority'
 import { TicketAssigneesUnsupported } from '../ports/tickets/assignees'
 /**
  * The agent tool registry — one typed table that is the single source of
@@ -504,7 +504,7 @@ const buildControlInput = z.strictObject({
     .describe(
       'Control to request: "pause" (or "cancel-pause" to revoke a pending pause), "resume" a paused build, "merge" (deprecated alias "land") for merge consent or "hold" to withdraw consent, "priority" to set the build\'s slot-admission priority — or the destructive "abort" (cancels the build, cleans up its PR and workspace, hands the ticket back to triage, or to ready with `to`) and "discard" (dequeue a queued build).',
     ),
-  priority: ticketPrioritySchema
+  priority: buildPrioritySchema
     .optional()
     .describe(
       'Required with, and only valid with, "priority": "urgent" admits the build to free slots ahead of normal parked work and normal ticket claims; "normal" returns it to normal order. Running work is never preempted and the ticket is unchanged.',
@@ -616,7 +616,7 @@ const ticketsListInput = z.strictObject({
     .enum(['oldest', 'newest'])
     .optional()
     .describe(
-      'Dispatch order, urgent tickets first and then the source order (the default), or newest filed first regardless of urgency.',
+      'Priority order, urgent then high then normal then low tickets, each in the source order (the default), or newest filed first regardless of priority.',
     ),
 })
 
@@ -1351,7 +1351,7 @@ export const TOOLS: readonly ToolEntry[] = [
   ),
   defineTool(
     'tickets.create',
-    'Create a ticket in the configured source, optionally labelled (explicit labels are unioned with the [tickets].createLabels default), pre-blocked, linked to the forge issues it addresses, urgent so it dispatches before normal ready work, assigned (explicit assignees replace the [tickets].createAssignee default), or filed in a nondefault state.',
+    'Create a ticket in the configured source, optionally labelled (explicit labels are unioned with the [tickets].createLabels default), pre-blocked, linked to the forge issues it addresses, at a priority level (urgent dispatches before other ready work; high, normal and low are claimed in source order), assigned (explicit assignees replace the [tickets].createAssignee default), or filed in a nondefault state.',
     ticketsCreateInput,
     '{ticket, blockers, build}: the created ticket and its (usually empty) dependency states.',
     async (raw, ctx) => {
@@ -1391,7 +1391,7 @@ export const TOOLS: readonly ToolEntry[] = [
   ),
   defineTool(
     'tickets.update',
-    'Partially replace a ticket’s editable fields (title, body, labels, issue links, priority, assignees, kind, target); urgent priority dispatches before normal ready work, and assignees replace the whole set ([] clears). State is never changed here.',
+    'Partially replace a ticket’s editable fields (title, body, labels, issue links, priority, assignees, kind, target); urgent priority dispatches before other ready work, "normal" clears the level, and assignees replace the whole set ([] clears). State is never changed here.',
     ticketsUpdateInput,
     '{ticket, blockers, build}: the updated ticket.',
     async (raw, ctx) => {

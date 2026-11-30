@@ -39,7 +39,9 @@ function cloneTicket(ticket: Ticket, doneState: string): Ticket {
     ...(ticket.issueLinks?.length
       ? { issueLinks: ticket.issueLinks.map((link) => ({ ...link })) }
       : {}),
-    ...(ticket.priority === 'urgent' ? { priority: 'urgent' as const } : {}),
+    ...(ticket.priority !== undefined && ticket.priority !== 'normal'
+      ? { priority: ticket.priority }
+      : {}),
   }
 }
 
@@ -197,7 +199,9 @@ export class FakeTicketSource implements TicketSource {
         ? { blockedBy: [...draft.blockedBy] }
         : {}),
       ...(draft.issueLinks?.length ? { issueLinks: normalizeIssueLinks(draft.issueLinks) } : {}),
-      ...(draft.priority === 'urgent' ? { priority: 'urgent' as const } : {}),
+      ...(draft.priority !== undefined && draft.priority !== 'normal'
+        ? { priority: draft.priority }
+        : {}),
     }
     this.tickets.set(id, ticket)
     if (opts.idempotencyKey !== undefined) {
@@ -248,8 +252,8 @@ export class FakeTicketSource implements TicketSource {
     if (validated.labels !== undefined) ticket.labels = [...validated.labels]
     if (validated.issueLinks?.length) ticket.issueLinks = validated.issueLinks
     else if (validated.issueLinks !== undefined) delete ticket.issueLinks
-    if (validated.priority === 'urgent') ticket.priority = 'urgent'
-    else if (validated.priority !== undefined) delete ticket.priority
+    if (validated.priority === 'normal') delete ticket.priority
+    else if (validated.priority !== undefined) ticket.priority = validated.priority
 
     this.updates.push({ id, patch: cloneUpdate(validated) })
   }

@@ -793,7 +793,14 @@ describe('agent tool registry contract', () => {
     const byTitle = await run('tickets.search', { repo, query: 'SEEDED' })
     expectEqual(byTitle, {
       tickets: [
-        { id: 'AUT-1', title: 'Seeded ticket', state: 'Todo', labels: ['web'], kind: 'work' },
+        {
+          id: 'AUT-1',
+          title: 'Seeded ticket',
+          state: 'Todo',
+          labels: ['web'],
+          kind: 'work',
+          priority: 'normal',
+        },
       ],
       diagnostics: [],
     })
@@ -1145,7 +1152,7 @@ describe('agent tool registry contract', () => {
     ).toMatchObject({ kind: 'refusal', code: 'issue-links-unsupported' })
   })
 
-  test('priority matches its routes; unsupported sources refuse urgent', async () => {
+  test('priority matches its routes; sources without it store a label', async () => {
     const [routeWorld, toolWorld] = await Promise.all([seedWorld(), seedWorld()])
     const route = api(
       createOperatorServer({
@@ -1171,28 +1178,37 @@ describe('agent tool registry contract', () => {
     const updated = await route('PATCH', `${tickets}/${id}`, patch)
     expect(updated.status).toBe(200)
     expectEqual(await tool('tickets.update', { repo, id, ...patch }), updated.body)
-    const shown = (await tool('tickets.get', { repo, id })) as { ticket: object }
-    expect('priority' in shown.ticket).toBe(false)
+    const shown = (await tool('tickets.get', { repo, id })) as { ticket: { priority?: unknown } }
+    expect(shown.ticket.priority).toBe('normal')
+    for (const level of ['high', 'low'] as const) {
+      const leveled = await route('PATCH', `${tickets}/${id}`, { priority: level })
+      expect(leveled.status).toBe(200)
+      expectEqual(await tool('tickets.update', { repo, id, priority: level }), leveled.body)
+      expect((leveled.body as { ticket: { priority?: unknown } }).ticket.priority).toBe(level)
+    }
 
-    expect((await route('PATCH', `${tickets}/${id}`, { priority: 'high' })).status).toBe(400)
-    expect(
-      await toolFailure(() => tool('tickets.update', { repo, id, priority: 'high' })),
-    ).toMatchObject({ kind: 'validation' })
+    expect((await route('PATCH', `${tickets}/${id}`, { priority: 'medium' })).status).toBe(400)
+    const invalid = await toolFailure(() =>
+      tool('tickets.update', { repo, id, priority: 'medium' }),
+    )
+    expect(invalid).toMatchObject({ kind: 'validation' })
+    for (const level of ['urgent', 'high', 'normal', 'low'])
+      expect(JSON.stringify(invalid)).toContain(level)
 
+    // A source without native priority stores the level as a label instead.
     Object.assign(routeWorld.source, { priority: false })
     Object.assign(toolWorld.source, { priority: false })
-    const refused = await route('PATCH', `${tickets}/AUT-1`, { priority: 'urgent' })
-    expect(refused.status).toBe(409)
-    expect(refused.body).toMatchObject({ kind: 'refusal', code: 'priority-unsupported' })
-    const refusedTool = await toolFailure(() =>
-      tool('tickets.update', { repo, id: 'AUT-1', priority: 'urgent' }),
+    const labelled = await route('PATCH', `${tickets}/AUT-1`, { priority: 'urgent' })
+    expect(labelled.status).toBe(200)
+    expectEqual(
+      await tool('tickets.update', { repo, id: 'AUT-1', priority: 'urgent' }),
+      labelled.body,
     )
-    expectEqual(refusedTool, refused.body)
-    expect(
-      await toolFailure(() =>
-        tool('tickets.create', { repo, title: 't', body: 'b', priority: 'urgent' }),
-      ),
-    ).toMatchObject({ kind: 'refusal', code: 'priority-unsupported' })
+    const labelledTicket = (labelled.body as { ticket: { priority?: unknown; labels: string[] } })
+      .ticket
+    expect(labelledTicket.priority).toBe('urgent')
+    expect(labelledTicket.labels).not.toContain('priority:urgent')
+    expect((await routeWorld.source.get('AUT-1'))!.labels).toContain('priority:urgent')
     const normal = await route('PATCH', `${tickets}/AUT-1`, { priority: 'normal' })
     expect(normal.status).toBe(200)
     expectEqual(

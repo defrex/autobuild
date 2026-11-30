@@ -94,16 +94,21 @@ export interface Ticket {
   /** Forge issues this ticket addresses, sorted by issue number. Absent ≡ none
    * or unsupported by the source. */
   issueLinks?: IssueLink[]
-  /** `urgent` dispatches before normal ready work. Absent means normal, or a
-   * source that cannot store priority. Normalized tickets never carry `normal`. */
+  /** Priority level. Absent means `normal`; normalized tickets never carry
+   * `normal`. Only `urgent` changes dispatch today: urgent ready work is claimed
+   * first, and every other level is claimed as normal. */
   priority?: TicketPriority
   /** Usernames the ticket is assigned to. Present (possibly empty) only for
    * sources with the `assignees` capability; not part of `revision`. */
   assignees?: string[]
 }
 
-/** Dispatch class: urgent ready work is claimed before normal ready work. */
-export type TicketPriority = 'urgent' | 'normal'
+/** A ticket's priority level, highest first. `normal` is the default. */
+export type TicketPriority = 'urgent' | 'high' | 'normal' | 'low'
+
+/** A build's slot-admission tier. A ticket maps onto it through
+ * `dispatchPriority`: `urgent` stays urgent, every other level is normal. */
+export type BuildPriority = 'urgent' | 'normal'
 
 export type IssueLinkIntent = 'closes' | 'refs'
 
@@ -161,6 +166,8 @@ export interface TicketSearchHit {
   labels: string[]
   kind: TicketKind
   target?: string
+  /** Same meaning as Ticket.priority: absent means `normal`. */
+  priority?: TicketPriority
 }
 
 export interface TicketSearchPage {
@@ -193,8 +200,9 @@ export interface TicketDraft {
   /** Forge issues this ticket addresses. An adapter without the `issueLinks`
    * capability must refuse, never discard. */
   issueLinks?: IssueLink[]
-  /** Dispatch class. A source without the `priority` capability refuses
-   * `urgent`; `normal` is a no-op. */
+  /** Priority level; absent files the ticket at `normal`. A raw source without
+   * the `priority` capability refuses any other level; the compatibility
+   * facade stores it as a `priority:<level>` label instead. */
   priority?: TicketPriority
   /** Exact assignees: entries are usernames or `me` (the owner of the source's
    * credential). Callers apply any `[tickets].createAssignee` default. A source
@@ -262,8 +270,9 @@ export interface TicketUpdate {
   labels?: string[]
   /** A complete issue-link replacement. An explicit empty array clears links. */
   issueLinks?: IssueLink[]
-  /** `normal` removes urgency. A source without the `priority` capability
-   * refuses `urgent`; `normal` is a no-op. */
+  /** Replaces the priority level; `normal` clears it. A raw source without the
+   * `priority` capability refuses any other level; the compatibility facade
+   * stores it as a `priority:<level>` label instead. */
   priority?: TicketPriority
   /** A complete assignee replacement; entries are usernames or `me`. An
    * explicit empty array clears assignees. A source without the `assignees`
@@ -349,13 +358,19 @@ export interface TicketSource {
   /** Opt in only when kind/target persistence, graph validation and complete
    * enumeration are supported at every write boundary, including guarded writes. */
   readonly integrationTree?: boolean
+  /** The label through which this source records the `node` kind, when it
+   * records kind as a label rather than natively. The priority-label fallback
+   * adds or removes it to match a kind change written beside a priority; on
+   * sources without it, that fallback never touches a non-priority label. */
+  readonly kindLabel?: string
   /** Opt in only when issue links are persisted and returned at every write
    * boundary, including create and guarded writes. Sources without it refuse
    * any write naming issue links. */
   readonly issueLinks?: boolean
-  /** Opt in only when urgent priority is persisted and returned at every write
-   * boundary, including create and guarded writes. Sources without it read
-   * every ticket as normal and refuse any write naming `urgent`. */
+  /** Opt in only when all four priority levels are persisted natively and
+   * returned at every write boundary, including create and guarded writes.
+   * A raw source without it refuses any level but `normal`; the compatibility
+   * facade gives it the `priority:<level>` label fallback instead. */
   readonly priority?: boolean
   /** Opt in only when assignees are persisted, returned on every read (an
    * empty array when unassigned) and verified at every write boundary,
@@ -422,10 +437,10 @@ export interface TicketSource {
    * Fatal source failures and invariants still reject the call. */
   listReady(criteria: TicketCriteria): Promise<TicketListing>
   /** Optional native window over the listReady matches. `oldest` (default)
-   * is dispatch order: with `priority`, urgent first, then normal, each in
-   * listReady order. `newest` is newest filed first: creation time descending,
-   * independent of urgency, with a stable tie-break; it is not the reverse of
-   * dispatch order. Offset and limit apply after ordering. Default offset 0.
+   * is priority order: with `priority`, urgent, then high, then normal, then
+   * low, each in listReady order. `newest` is newest filed first: creation
+   * time descending, independent of priority, with a stable tie-break; it is
+   * not the reverse of priority order. Offset and limit apply after ordering. Default offset 0.
    * Arguments are nonnegative integers; zero limit returns no tickets with the
    * full matching total. Diagnostics
    * and failures match listReady; a failure must not trigger a full-read fallback.

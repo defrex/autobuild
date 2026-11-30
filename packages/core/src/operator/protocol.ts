@@ -2,7 +2,7 @@ import { z } from 'zod'
 import { abortDestinationSchema } from '../events/payloads'
 import { issueLinksInputSchema } from '../ports/tickets/issue-links'
 import { TICKET_MOVE_ROLES } from '../ports/tickets/lifecycle'
-import { ticketPrioritySchema } from '../ports/tickets/priority'
+import { buildPrioritySchema, ticketPrioritySchema } from '../ports/tickets/priority'
 import { ticketAssigneesSchema } from '../ports/tickets/assignees'
 import { ticketStartPrioritySchema } from '../events/repository'
 
@@ -15,7 +15,7 @@ const issueLinksField = issueLinksInputSchema
 const priorityField = ticketPrioritySchema
   .optional()
   .describe(
-    'Dispatch class: "urgent" is claimed before normal ready work (never preempting a running build); "normal" (the default) removes urgency. Sources that cannot store priority refuse urgent.',
+    'Priority level: "urgent", "high", "normal" (the default) or "low". Only "urgent" changes dispatch: urgent ready work is claimed first (never preempting a running build); "high", "normal" and "low" are claimed in the source\'s order. On update, "normal" clears the level. A source without native priority stores it as a priority:<level> label.',
   )
 
 const assigneesField = ticketAssigneesSchema
@@ -47,7 +47,7 @@ export const buildControlRequestSchema = z.discriminatedUnion('action', [
   }),
   z.strictObject({ action: z.literal('hold'), reason: z.string().optional() }),
   /** Slot-admission priority for an active build; never changes the ticket. */
-  z.strictObject({ action: z.literal('priority'), priority: ticketPrioritySchema }),
+  z.strictObject({ action: z.literal('priority'), priority: buildPrioritySchema }),
 ])
 export type OperatorBuildControlRequest = z.infer<typeof buildControlRequestSchema>
 

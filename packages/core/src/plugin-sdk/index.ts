@@ -167,7 +167,17 @@ export {
   refuseUnsupportedPriority,
   withoutUnsupportedPriority,
   urgentFirst,
+  byPriority,
+  dispatchPriority,
+  ticketPriority,
+  TICKET_PRIORITIES,
 } from '../ports/tickets/priority'
+export {
+  priorityLabelSource,
+  priorityLabel,
+  PRIORITY_LABEL_PREFIX,
+  PRIORITY_LABELS,
+} from '../ports/tickets/priority-labels'
 export { TicketSearchCursorInvalid, TicketSearchUnsupported } from '../ports/tickets/search'
 export {
   TicketAssigneesUnsupported,
