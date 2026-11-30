@@ -2841,11 +2841,39 @@ export function memoryRepositoryReadCounter(
       },
     })
   }
+  let seedCalls = 0
+  const reducedCallsBySlug = new Map<string, number>()
+  const pageCallsBySlug = new Map<string, number>()
+  const bump = (map: Map<string, number>, key: string) => map.set(key, (map.get(key) ?? 0) + 1)
+  // Per-build digests served inside the repository's batch digest read are
+  // the listing's cost, not a point read of that build.
+  let inDigestBatch = 0
+  const getRepoBuildDigests = store.getRepoBuildDigests.bind(store)
+  store.getRepoBuildDigests = async (r) => {
+    inDigestBatch++
+    try {
+      return await getRepoBuildDigests(r)
+    } finally {
+      inDigestBatch--
+    }
+  }
   const getReducerValue = store.getReducerValue.bind(store)
   store.getReducerValue = async (scope, request) => {
     reducedCalls++
     if (scope.kind === 'build' && request.reducer === 'buildReadFacts') buildFactsCalls++
+    if (scope.kind === 'build' && request.reducer === 'buildStreamSeed') seedCalls++
+    if (scope.kind === 'build' && inDigestBatch === 0) bump(reducedCallsBySlug, scope.slug)
     return getReducerValue(scope, request)
+  }
+  const getBuildEventPage = store.getBuildEventPage.bind(store)
+  store.getBuildEventPage = async (build, since, opts) => {
+    bump(pageCallsBySlug, build)
+    return getBuildEventPage(build, since, opts)
+  }
+  const getEvents = store.getEvents.bind(store)
+  store.getEvents = async (build, since, opts) => {
+    bump(pageCallsBySlug, build)
+    return getEvents(build, since, opts)
   }
   return {
     get rows() {
@@ -2863,12 +2891,27 @@ export function memoryRepositoryReadCounter(
     get buildFactsCalls() {
       return buildFactsCalls
     },
+    /** Build-scope `buildStreamSeed` reduced reads. */
+    get seedCalls() {
+      return seedCalls
+    },
+    /** Build-scope reduced reads per slug, outside the repository digest batch. */
+    get reducedCallsBySlug() {
+      return new Map(reducedCallsBySlug)
+    },
+    /** Event reads (`getBuildEventPage`, `getEvents`) per slug. */
+    get pageCallsBySlug() {
+      return new Map(pageCallsBySlug)
+    },
     reset() {
       rows = 0
       buildRows = 0
       buildRowsBySlug.clear()
       reducedCalls = 0
       buildFactsCalls = 0
+      seedCalls = 0
+      reducedCallsBySlug.clear()
+      pageCallsBySlug.clear()
     },
   }
 }
@@ -3565,6 +3608,201 @@ export async function cliWatchDiscoveryReadBudget() {
   }
   // History-independent: every pass costs the same at both lengths.
   expect(costs[1]).toEqual(costs[0]!)
+}
+
+/**
+ * A re-armed `ab watch --since` over many settled builds (#1288). At 100 and
+ * 100,000 journal and build events, 40 builds are tracked, then 38 finish
+ * while no watch runs. Re-arming delivers each finished build's completion
+ * exactly once and drops it from the cursor; afterwards a retired build costs
+ * no read of any kind, and an idle active build costs one event read per
+ * pass with no `buildStreamSeed` read — locally per tick, and remotely per
+ * wait window, where a retired build never opens a held read and the seed
+ * count does not grow with the number of windows.
+ */
+export async function cliWatchSettledRetirementReadBudget() {
+  const { MemoryBuildStore } = await import('../store/memory')
+  const { manualClock } = await import('./fixed')
+  const builds = Array.from({ length: 40 }, (_, i) => `b${String(i).padStart(2, '0')}`)
+  const settled = builds.slice(0, 38)
+  const [active, finishing] = builds.slice(38) as [string, string]
+  const complete = (store: InstanceType<typeof MemoryBuildStore>, build: string) =>
+    store.append(build, {
+      actor: DISPATCHER,
+      type: 'build.completed',
+      payload: { outcome: 'merged' },
+    })
+  type Cost = { rows: number; buildRows: number; seedCalls: number; reducedCalls: number }
+  const costs: Record<string, Cost>[] = []
+  for (const length of [100, 100_000]) {
+    const clock = manualClock()
+    const store = new MemoryBuildStore({ clock })
+    await store.ensureRepo(repo)
+    await seedRepoFiller(store, repo, length)
+    for (const build of builds) {
+      await store.createBuild({ slug: build, repo })
+      await store.append(build, {
+        actor: KERNEL,
+        type: 'runner.attached',
+        payload: { instance: 'i1', host: 'h1', resumedFromSeq: 0 },
+      })
+    }
+    await seedBuildFiller(store, settled[0]!, length)
+    // Served values exist before the watch, as on any running repository.
+    await readRepositoryFacts(store, repo)
+    await readRepositoryAttention(store, repo)
+    await readBuildDigests(store, repo)
+    for (const build of builds) await readBuildStreamSeed(store, build)
+    const output: string[] = []
+    const watch = (opts: {
+      store?: BuildStore
+      storeRef?: string
+      since?: string
+      timeout?: string
+      signal?: AbortSignal
+      delay?: () => Promise<void>
+    }) =>
+      abWatch({
+        targetRepo: repo,
+        env: {},
+        exec,
+        storeRef: opts.storeRef ?? '/budget',
+        openStore: () => opts.store ?? store,
+        json: true,
+        events: ['build.completed'],
+        now: clock,
+        stdout: (line) => output.push(line),
+        stderr: (line) => {
+          throw new Error(line)
+        },
+        delay: opts.delay ?? (async () => clock.advance(1000)),
+        ...(opts.since !== undefined ? { since: opts.since } : {}),
+        ...(opts.timeout !== undefined ? { timeout: opts.timeout } : {}),
+        ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+      })
+    const lastCursor = () => (JSON.parse(output.at(-1)!) as { cursor: string }).cursor
+    const delivered = () =>
+      output
+        .map((line) => JSON.parse(line) as { id?: string })
+        .flatMap((record) => (record.id === undefined ? [] : [record.id]))
+    const tracked = (cursor: string, storeRef = '/budget') =>
+      Object.keys(decodeCursor(cursor, { store: storeRef, repo }).streams).toSorted()
+
+    await watch({ signal: AbortSignal.abort() })
+    const armed = lastCursor()
+    expect(tracked(armed)).toEqual(['#repo', ...builds].toSorted())
+    for (const build of settled) await complete(store, build)
+
+    // ── Local re-arm: one sequential pass per tick ──
+    const counter = memoryRepositoryReadCounter(store, repo)
+    const sample: Record<string, Cost> = {}
+    const retiredCosts: { pages: number; reduced: number }[] = []
+    const cost = (): Cost => ({
+      rows: counter.rows,
+      buildRows: counter.buildRows,
+      seedCalls: counter.seedCalls,
+      reducedCalls: counter.reducedCalls,
+    })
+    const retiredReads = (retired: readonly string[]) => ({
+      pages: retired.reduce((n, b) => n + (counter.pageCallsBySlug.get(b) ?? 0), 0),
+      reduced: retired.reduce((n, b) => n + (counter.reducedCallsBySlug.get(b) ?? 0), 0),
+    })
+    let tick = 0
+    output.length = 0
+    await watch({
+      since: armed,
+      timeout: '6',
+      delay: async () => {
+        clock.advance(1000)
+        tick++
+        if (tick === 1) sample.attach = cost()
+        if (tick >= 2)
+          retiredCosts.push(retiredReads(tick >= 5 ? [...settled, finishing] : settled))
+        if (tick === 2) sample.quiet = cost()
+        if (tick === 3) {
+          sample.quiet2 = cost()
+          await complete(store, finishing)
+        }
+        if (tick === 4) sample.finishing = cost()
+        if (tick === 5) sample.settled = cost()
+        counter.reset()
+      },
+    })
+    const ids = delivered()
+    expect(ids.toSorted()).toEqual(
+      [...settled, finishing].map((b) => `build:${b}:${b === settled[0] ? length + 1 : 2}`).sort(),
+    )
+    expect(new Set(ids).size).toBe(ids.length)
+    const localFinal = lastCursor()
+    expect(tracked(localFinal)).toEqual(['#repo', active])
+    for (const key of ['quiet', 'quiet2', 'settled']) {
+      expect(sample[key]!.rows).toBe(0)
+      expect(sample[key]!.buildRows).toBe(0)
+      expect(sample[key]!.seedCalls).toBe(0)
+    }
+    // The finishing build costs its one new row: read by its poll, and
+    // folded once by the digest its retirement check advances.
+    expect(sample.finishing!.buildRows).toBe(2)
+    expect(sample.finishing!.seedCalls).toBe(0)
+    for (const retired of retiredCosts) expect(retired).toEqual({ pages: 0, reduced: 0 })
+
+    // ── Remote re-arm: concurrent held reads per stream ──
+    // The memory adapter holds on wall time; drop the hold so the injected
+    // delay drives every window on the manual clock, recording held reads.
+    const remoteRef = 'https://budget.example.test'
+    const remote = async (timeout: string) => {
+      const held = new Map<string, number>()
+      const holding = new Proxy(store, {
+        get(target, key) {
+          const value = Reflect.get(target, key, target)
+          if (typeof value !== 'function') return value
+          if (!['getBuildEventPage', 'getEvents', 'getRepoEvents'].includes(key as string))
+            return value.bind(target)
+          return (build: string, since?: number, opts?: { waitSeconds?: number }) => {
+            if ((opts?.waitSeconds ?? 0) > 0) held.set(build, (held.get(build) ?? 0) + 1)
+            return value.call(target, build, since, { ...opts, waitSeconds: 0 })
+          }
+        },
+      })
+      counter.reset()
+      output.length = 0
+      await watch({
+        store: holding,
+        storeRef: remoteRef,
+        since: encodeCursorFor(armed, remoteRef),
+        timeout,
+      })
+      expect(tracked(lastCursor(), remoteRef)).toEqual(['#repo', active])
+      return {
+        held,
+        seedCalls: counter.seedCalls,
+        pages: counter.pageCallsBySlug,
+        delivered: delivered().length,
+      }
+    }
+    const short = await remote('8')
+    const long = await remote('40')
+    // The local run finished the last build too: 39 settled builds re-arm.
+    for (const run of [short, long]) {
+      expect(run.delivered).toBe(settled.length + 1)
+      for (const build of [...settled, finishing]) {
+        expect(run.pages.get(build)).toBe(1)
+        expect(run.held.get(build)).toBeUndefined()
+      }
+    }
+    expect(long.held.get(active)!).toBeGreaterThan(short.held.get(active)!)
+    // Attach-time seed reads only: more windows add none.
+    expect(long.seedCalls).toBe(short.seedCalls)
+    costs.push(sample)
+  }
+  // History-independent: every pass costs the same at both lengths.
+  expect(costs[1]).toEqual(costs[0]!)
+}
+
+/** Re-issue a cursor's positions for another store reference. */
+function encodeCursorFor(cursor: string, storeRef: string): string {
+  const payload = JSON.parse(Buffer.from(cursor.slice(3), 'base64url').toString('utf8'))
+  return `v1.${Buffer.from(JSON.stringify({ ...payload, store: storeRef }), 'utf8').toString('base64url')}`
 }
 
 /** Fresh operator backends must not turn canonical build history into ticket requests. */
@@ -5540,9 +5778,10 @@ export async function hookReadBudget(): Promise<void> {
       requests: requests.vector(),
     }
     expect(delivered.slice(deliveredBefore)).toHaveLength(2)
-    // Each new row is read once per hook, plus once by the shared reduced
-    // value's incremental advance.
-    expect(changed.bySlug).toEqual({ 'active-a': 3, 'new-c': 9 })
+    // Each new row on a followed build is read once per hook: following a
+    // tail reads no per-poll stream seed. An announced build also replays
+    // from its seed.
+    expect(changed.bySlug).toEqual({ 'active-a': 2, 'new-c': 9 })
     expect(listing(changed.requests)).toEqual([0, 0, 0])
     requests.restore()
 

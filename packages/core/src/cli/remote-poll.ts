@@ -21,6 +21,13 @@ import { isTerminalEventReadError } from '../store/event-reads'
  */
 import { REMOTE_EVENT_WAIT_SECONDS } from '../store/remote/client'
 
+/**
+ * A stream poll resolves this when its stream has left tracking: the task
+ * ends quietly — no `requestStop`, no `endCheck` — and its siblings keep
+ * polling. Only `ab watch` returns it (a settled build retiring).
+ */
+export const STREAM_RETIRED: unique symbol = Symbol('stream-retired')
+
 /** The read options one held long-poll request carries. */
 export interface RemotePollReadOpts {
   waitSeconds?: number
@@ -116,8 +123,10 @@ export interface RemotePollRunner {
   readonly stopped: boolean
   /** Abort every in-flight held read, wake the gap sleeps, mark stopped. */
   requestStop(): void
-  /** Launch one per-stream long-poll task; idempotent per key. `endCheck`
-   * runs after each successful poll; true ⇒ requestStop + return. */
+  /** Launch one per-stream long-poll task; idempotent per key while the task
+   * runs. `endCheck` runs after each successful poll; true ⇒ requestStop +
+   * return. A poll resolving `STREAM_RETIRED` ends only its own task and
+   * frees the key. */
   launch(
     key: string,
     poll: (readOpts: RemotePollReadOpts) => Promise<unknown>,
@@ -185,7 +194,9 @@ export function createRemotePollRunner(opts: RemotePollRunnerOpts): RemotePollRu
     )
   }
 
+  const launched = new Set<string>()
   const runStreamTask = async (
+    key: string,
     poll: (readOpts: RemotePollReadOpts) => Promise<unknown>,
     endCheck?: () => boolean,
   ): Promise<void> => {
@@ -195,8 +206,15 @@ export function createRemotePollRunner(opts: RemotePollRunnerOpts): RemotePollRu
       const controller = new AbortController()
       inFlightReads.add(controller)
       try {
-        await poll({ waitSeconds: readWaitSeconds(started), signal: controller.signal })
+        const result = await poll({
+          waitSeconds: readWaitSeconds(started),
+          signal: controller.signal,
+        })
         streak.onSuccess()
+        if (result === STREAM_RETIRED) {
+          launched.delete(key)
+          return
+        }
         if (endCheck?.()) {
           requestStop()
           return
@@ -219,7 +237,6 @@ export function createRemotePollRunner(opts: RemotePollRunnerOpts): RemotePollRu
     }
   }
 
-  const launched = new Set<string>()
   const launch = (
     key: string,
     poll: (readOpts: RemotePollReadOpts) => Promise<unknown>,
@@ -227,7 +244,7 @@ export function createRemotePollRunner(opts: RemotePollRunnerOpts): RemotePollRu
   ): void => {
     if (launched.has(key)) return
     launched.add(key)
-    track(runStreamTask(poll, endCheck))
+    track(runStreamTask(key, poll, endCheck))
   }
 
   const runDiscovery = (discovery: {
