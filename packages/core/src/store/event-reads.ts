@@ -133,6 +133,30 @@ export async function readBuildRange(
   } while (cursor < through)
   return events
 }
+/**
+ * Follow a live tail from a known cursor: every event after `since`, paged
+ * until caught up. No seed read and no frozen upper bound — a follower polls
+ * again, so anything appended meanwhile arrives on the next read. Only the
+ * first page may hold (`waitSeconds`); continuations return at once.
+ */
+export async function readBuildTail(
+  store: import('./types').BuildStore,
+  slug: string,
+  since: number,
+  opts?: EventReadOptions,
+): Promise<AbEvent[]> {
+  if (!store.getBuildEventPage) return store.getEvents(slug, since, opts)
+  const events: AbEvent[] = []
+  let cursor = since
+  let page = await store.getBuildEventPage(slug, cursor, opts)
+  for (;;) {
+    events.push(...page.events)
+    if (!page.hasMore) return events
+    if (page.cursor <= cursor) throw new CheckpointIntegrityError('nonadvancing event page')
+    cursor = page.cursor
+    page = await store.getBuildEventPage(slug, cursor, { ...opts, waitSeconds: 0 })
+  }
+}
 export async function readHarvestTail(
   store: import('./types').BuildStore,
   repo: string,
