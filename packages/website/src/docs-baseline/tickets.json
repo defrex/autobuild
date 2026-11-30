@@ -4,7 +4,7 @@
   "title": "Tickets and specs",
   "group": "concepts",
   "description": "How your operator agent writes buildable specs, chooses ticket kinds, and grooms work for the ready gate.",
-  "textHash": "27556da8803fcb38fe4c16a66bb4485aeba4c663406844b0a1bfaf6d6ec1c30b",
+  "textHash": "36bb18538412b88f99f084e58ed31bf68ef600131057f66816cec444c55cffe5",
   "headings": [
     "Choose a source",
     "Groom a buildable spec",
