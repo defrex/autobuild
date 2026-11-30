@@ -89,7 +89,9 @@ waiting leaves restack when the target moves. Node-target finalize contributions
 are canonicalized before guarded merge even when the target SHA is unchanged.
 Clean replay starts no agent. A clean awaiting-merge leaf rewrite preserves completed
 verification when build-owned config is unchanged, even when replay replaces
-the pin commit's ancestry. Reports retain their actual cycle base/head.
+the pin commit's ancestry, unless a
+[clean-restack policy](#clean-restack-re-verification) opts steps in for a
+root-targeting leaf. Reports retain their actual cycle base/head.
 Changed config still starts a fresh verification cycle while waiting. Before
 running further verification steps, cycles also require known pin ancestry;
 a future cycle captures fresh config from its checkout. Configuration
@@ -230,6 +232,45 @@ interpretation and supply a promoted contribution base for later replay.
 
 Replay retention (`replay-objects-<sha>`) and leaf history retention (`history-objects-<sha>`) store thin Git packs in bounded binary chunks, with a fixed-size completion manifest written only after every chunk is acknowledged. Digest-keyed chunks make interrupted writes retryable; incomplete uploads are never restored. Recovery validates all chunk sizes and the pack digest before installation, and requires the base objects (restoring node prefixes in order). Existing single-artifact base64 packs remain readable. Retained replay and history artifacts are read only when the requested commit is missing locally, never by idle polling.
 
+## Clean-restack re-verification
+
+A cleanly restacked waiting leaf lands without re-running verification by
+default. To catch semantic drift a clean replay cannot see, such as a new lint
+rule, a tightened type or a changed shared export on the target, opt steps in:
+
+```toml
+[verify.lint]
+kind = "check"
+command = "lint"
+afterCleanRestack = true
+```
+
+| Setting | Default | Effect |
+|---|---|---|
+| `[verify].afterCleanRestack` | `false` (omitted) | Repository default for every step. |
+| `[verify.<step>].afterCleanRestack` | inherited | Overrides the default in either direction. |
+
+- **Scope.** Only a root-targeting leaf's clean awaiting-merge restack,
+  including a resolved `[[generated]]` regeneration. A leaf targeting an
+  integration node relies on the node's own verification before root.
+- **Frozen policy.** When at least one step is enabled, the runner records the
+  resolved ordered policy as `cleanRestackPolicy` on
+  `restack.publish-intended`, `restack.rewritten` and `restack.completed`.
+  Recovery after a crash keeps it, even if configuration changed.
+- **Fresh cycle.** That completion starts a verify cycle at a new attempt on
+  the restacked base and head. Opted-in steps run under the usual plan and
+  `paths` rules; the others record `skipped` with
+  `skipCause = "clean-restack-policy"`. No further restack runs.
+- **Landing.** The leaf does not land until the cycle is satisfied. A failure
+  routes to implement, code review and ordinary verification, and counts
+  toward `maxVerifyAttempts`. On success, landing consent survives as for any
+  clean restack.
+- **Cost.** Every target move under a waiting leaf re-runs the opted-in steps.
+  Prefer cheap deterministic checks; an agent step re-runs only when opted in.
+
+Omitted or all-false settings record nothing, so existing builds behave
+exactly as before.
+
 ## Node contributions and recovery
 
 Node replay enumerates oldest-first first-parent contributions above the last
@@ -271,7 +312,9 @@ committed unchanged.
 - **Leaf restack.** `restack.regenerated` records the files, the commands and
   the outcome. A `resolved` replay's head is retained before the fact is
   written, and then publishes like a clean restack, so verification follows the
-  clean-restack rules; the configured verify steps still check the result.
+  clean-restack rules, including any
+  [clean-restack policy](#clean-restack-re-verification) while waiting to merge;
+  the configured verify steps still check the result.
   The regeneration counts as conflict resolution for merge consent: consent
   given under a `paths` or `within` rule is revoked, with
   `landing.consent-revoked`, when the regenerated files match it, even though

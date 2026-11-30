@@ -1,4 +1,5 @@
 import { verifyStages, type VerifyConfig } from '../config/schema'
+import type { CleanRestackPolicy } from '../events/payloads'
 import type { LogIndex, VerifyRecord } from './log-index'
 import type { VerifyStageState } from './verify-stage-state'
 import { acceptedRewriteBoundary } from './leaf-restack-base'
@@ -40,11 +41,13 @@ export function activeVerifyStage(
 }
 
 /** A leaf's verify cycle boundary inputs (§15.6-A): the latest code-review
- * approval, reconcile completion, configuration boundary, or clean
- * wait-resume restack after a verify:* or finalize wait (SPEC §11 "Ticket
- * waits"), or an accepted rewritten target's replay boundary. Results at or before it describe an older change or base. The
- * engine's stage selection and its `cycleBoundary` both read it; a node's
- * wait-resume input is always 0, since nodes declare no waits. */
+ * approval, reconcile completion, configuration boundary, clean wait-resume
+ * restack after a verify:* or finalize wait (SPEC §11 "Ticket waits"), clean
+ * awaiting-landing restack that froze an opted-in clean-restack policy (SPEC
+ * §16), or an accepted rewritten target's replay boundary. Results at or
+ * before it describe an older change or base. The engine's stage selection
+ * and its `cycleBoundary` both read it; a node's wait-resume and clean-restack
+ * inputs are always 0, since nodes declare no waits and never freeze one. */
 export function leafVerifyCycleInputs(
   log: Pick<
     LogIndex,
@@ -52,6 +55,7 @@ export function leafVerifyCycleInputs(
     | 'lastReconcileCompletedSeq'
     | 'verifyConfigBoundary'
     | 'waitResumeVerifyBoundary'
+    | 'cleanRestackVerifyBoundary'
     | 'restack'
   >,
 ): number {
@@ -60,13 +64,14 @@ export function leafVerifyCycleInputs(
     log.lastReconcileCompletedSeq,
     log.verifyConfigBoundary,
     log.waitResumeVerifyBoundary,
+    log.cleanRestackVerifyBoundary,
     acceptedRewriteBoundary(log) ?? 0,
   )
 }
 
 /** The restack a leaf's current verify cycle runs on, which its verify facts
- * cite: the clean wait-resume completion that opened the cycle (SPEC §11
- * "Ticket waits"), else the replay boundary's verify-entry or
+ * cite: the clean wait-resume or clean-restack-policy completion that opened
+ * the cycle (whichever is newer), else the replay boundary's verify-entry or
  * reconcile-linked completion. Undefined before any restack completed. */
 export function leafVerifiedRestack(
   log: Pick<
@@ -75,6 +80,8 @@ export function leafVerifiedRestack(
     | 'lastReconcileCompletedSeq'
     | 'waitResumeVerifyBoundary'
     | 'waitResumeVerifyCycle'
+    | 'cleanRestackVerifyBoundary'
+    | 'cleanRestackVerifyCycle'
     | 'restack'
   >,
 ) {
@@ -83,7 +90,39 @@ export function leafVerifiedRestack(
     log.lastReconcileCompletedSeq,
     acceptedRewriteBoundary(log) ?? 0,
   )
+  if (
+    log.cleanRestackVerifyBoundary > replay &&
+    log.cleanRestackVerifyBoundary > log.waitResumeVerifyBoundary
+  )
+    return log.restack.gates[String(log.cleanRestackVerifyCycle)]
   return log.waitResumeVerifyBoundary > replay
     ? log.restack.gates[String(log.waitResumeVerifyCycle)]
     : log.restack.gates[String(replay)]
+}
+
+/** The frozen clean-restack policy governing the current verify cycle: only
+ * while its completion is newer than every other code boundary (approval,
+ * reconcile, accepted rewrite, wait resume). A later boundary restores
+ * ordinary verification. */
+export function cleanRestackPolicyInForce(
+  log: Pick<
+    LogIndex,
+    | 'code'
+    | 'lastReconcileCompletedSeq'
+    | 'waitResumeVerifyBoundary'
+    | 'cleanRestackVerifyBoundary'
+    | 'cleanRestackPolicy'
+    | 'restack'
+  >,
+): CleanRestackPolicy | undefined {
+  if (log.cleanRestackPolicy === undefined) return undefined
+  return log.cleanRestackVerifyBoundary >
+    Math.max(
+      log.code.latestApproveSeq,
+      log.lastReconcileCompletedSeq,
+      acceptedRewriteBoundary(log) ?? 0,
+      log.waitResumeVerifyBoundary,
+    )
+    ? log.cleanRestackPolicy
+    : undefined
 }

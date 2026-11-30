@@ -61,7 +61,7 @@ function metadata(schema: z.ZodType, path: string): ReferenceMetadata {
       structure.kind === 'map'
         ? ['kind', 'value', 'keys']
         : structure.kind === 'steps'
-          ? ['kind', 'steps', 'table', 'afterReconcile']
+          ? ['kind', 'steps', 'table', 'afterReconcile', 'afterCleanRestack']
           : []
     if (!allowed.length) fail(path, 'unsupported structure descriptor')
     for (const key of Object.keys(structure))
@@ -74,7 +74,8 @@ function metadata(schema: z.ZodType, path: string): ReferenceMetadata {
     } else if (
       !isSchema(structure.steps) ||
       !isSchema(structure.table) ||
-      (structure.afterReconcile !== undefined && !isSchema(structure.afterReconcile))
+      (structure.afterReconcile !== undefined && !isSchema(structure.afterReconcile)) ||
+      (structure.afterCleanRestack !== undefined && !isSchema(structure.afterCleanRestack))
     )
       fail(path, 'malformed steps descriptor')
   }
@@ -300,6 +301,8 @@ export function schemaFields(
         visit(structure.steps, `${path}.steps`, variant)
         if (structure.afterReconcile)
           visit(structure.afterReconcile, `${path}.afterReconcile`, variant)
+        if (structure.afterCleanRestack)
+          visit(structure.afterCleanRestack, `${path}.afterCleanRestack`, variant)
         visit(structure.table, `${path}.<step>`, variant)
       } else fail(path, 'unsupported structure descriptor')
     } else if (def.type === 'object') {

@@ -3137,6 +3137,127 @@ describe('decideNext: rule 9 — post-PR epilogue (§15.7)', () => {
     )
   })
 
+  describe('clean-restack verification policy (#1359)', () => {
+    const typesOnly = {
+      steps: [
+        { step: 'types', enabled: true, source: 'verify.types.afterCleanRestack' },
+        { step: 'unit', enabled: false, source: 'verify.afterCleanRestack' },
+        { step: 'e2e', enabled: false, source: 'verify.e2e.afterCleanRestack' },
+      ],
+    }
+    const cleanRestack = (
+      cycle: number,
+      cleanRestackPolicy?: typeof typesOnly,
+      id = 'restack-landing',
+    ): EventWrite[] => [
+      ev('target.moved', { branch: 'main', sha: leafTransaction.targetBase }),
+      ev('restack.completed', {
+        ...leafTransaction,
+        id,
+        trigger: 'awaiting-landing',
+        cycle,
+        headSha: 'f'.repeat(40),
+        ...(cleanRestackPolicy === undefined ? {} : { cleanRestackPolicy }),
+      }),
+    ]
+    const approveSeq = 12
+    const restacked = [...throughFinalize, ...cleanRestack(approveSeq, typesOnly)]
+    const skipReason = (source: string) => `skipped by clean-restack policy: ${source} = false`
+
+    test('without a frozen policy a clean restack retains verification', () => {
+      const writes = [...throughFinalize, ...cleanRestack(approveSeq)]
+      expect(decide(writes)).toEqual(wait('awaiting-pr'))
+      expect(reduceBuild(toLog(writes)).verify.cycleSince).toBe(approveSeq)
+    })
+
+    test('opted-in steps re-run on the restacked head; the rest record policy skips', () => {
+      expect(reduceBuild(toLog(restacked)).verify.cycleSince).toBe(restacked.length)
+      expect(decide(restacked)).toMatchObject({ kind: 'run-check', step: 'types', attempt: 2 })
+      const passed = [...restacked, ...verifyRun('types', 2, true)]
+      expect(decide(passed)).toEqual({
+        kind: 'skip-verify',
+        step: 'unit',
+        attempt: 2,
+        skipCause: 'clean-restack-policy',
+        reason: skipReason('verify.afterCleanRestack'),
+      })
+      const unitSkipped = [
+        ...passed,
+        ev('verify.started', { step: 'unit', attempt: 2 }),
+        ev('verify.completed', {
+          step: 'unit',
+          attempt: 2,
+          outcome: 'skipped',
+          skipCause: 'clean-restack-policy',
+          reason: skipReason('verify.afterCleanRestack'),
+        }),
+      ]
+      expect(decide(unitSkipped)).toMatchObject({
+        kind: 'skip-verify',
+        step: 'e2e',
+        reason: skipReason('verify.e2e.afterCleanRestack'),
+      })
+      const log = toLog([
+        ...unitSkipped,
+        ev('verify.started', { step: 'e2e', attempt: 2 }),
+        ev('verify.completed', {
+          step: 'e2e',
+          attempt: 2,
+          outcome: 'skipped',
+          skipCause: 'clean-restack-policy',
+          reason: skipReason('verify.e2e.afterCleanRestack'),
+        }),
+      ])
+      checkIncremental(buildReducer, log)
+      expect(decideNext(log, config)).toEqual(wait('awaiting-pr'))
+    })
+
+    test('a failure routes through the repair loop and a later approval restores ordinary verify', () => {
+      const report = { kind: 'verify-report:types', rev: 1 }
+      const failed = [...restacked, ...verifyRun('types', 2, false, report)]
+      expect(decide(failed)).toEqual(
+        runPhase('implement', 2, { verify: { step: 'types', report } }),
+      )
+      const repaired = [...failed, ...implementRound(2, 'repaired'), ...codeReview(2, 'approve')]
+      expect(decide(repaired)).toMatchObject({ kind: 'run-check', step: 'types', attempt: 3 })
+      expect(decide([...repaired, ...verifyRun('types', 3, true)])).toMatchObject({
+        kind: 'run-check',
+        step: 'unit',
+        attempt: 3,
+      })
+    })
+
+    test('a clean-restack cycle after an epilogue reconcile applies only the clean policy', () => {
+      const reconciled = [...throughFinalize, ...reconcileCycle(1, 'sha-main-2')]
+      const reconcileSeq = throughFinalize.length + 3
+      const writes = [...reconciled, ...cleanRestack(reconcileSeq, typesOnly)]
+      expect(decide(writes)).toMatchObject({ kind: 'run-check', step: 'types', attempt: 3 })
+      expect(decide([...writes, ...verifyRun('types', 3, true)])).toMatchObject({
+        kind: 'skip-verify',
+        step: 'unit',
+        skipCause: 'clean-restack-policy',
+      })
+    })
+
+    test('policy exclusion precedes always; an enabled step still honors paths', () => {
+      const gated = parseConfig(
+        CONFIG_TOML.replace(
+          'command = "typecheck"\n',
+          'command = "typecheck"\npaths = ["src/**"]\n',
+        ).replace('command = "test"\n', 'command = "test"\nalways = true\n'),
+      )
+      const log = toLog(restacked)
+      expect(decideNext(log, gated)).toMatchObject({
+        kind: 'evaluate-verify',
+        step: 'types',
+        paths: ['src/**'],
+      })
+      expect(
+        decideNext(toLog([...restacked, ...verifyRun('types', 2, true)]), gated),
+      ).toMatchObject({ kind: 'skip-verify', step: 'unit', skipCause: 'clean-restack-policy' })
+    })
+  })
+
   test('post-reconcile verification failures remain bounded by maxVerifyAttempts', () => {
     const report = (attempt: number) => ({
       kind: 'verify-report:types',

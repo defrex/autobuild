@@ -30,6 +30,10 @@ export function effectiveBuildConfigContent(config: Config): string {
     verify: {
       steps: verify.stages ?? verify.steps,
       afterReconcile: verify.afterReconcile,
+      // Omitted when unset so existing configuration identity stays byte-identical.
+      ...(verify.afterCleanRestack !== undefined
+        ? { afterCleanRestack: verify.afterCleanRestack }
+        : {}),
       ...verify.stepConfigs,
     },
     finalize: { steps: finalize.steps, ...finalize.stepConfigs },

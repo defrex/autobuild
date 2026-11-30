@@ -122,6 +122,55 @@ export const leafRestackSchema = reconcileTransactionSchema.omit({ attempt: true
   observation: z.number().int().positive(),
   message: z.string().min(1),
 })
+/** Frozen clean-restack verify policy (`[verify].afterCleanRestack` and its
+ * step overrides) resolved when a root-targeting leaf's awaiting-landing
+ * restack intent was built. Present only when at least one step is enabled;
+ * its completion opens a fresh verify cycle that re-runs the enabled steps. */
+export const cleanRestackPolicySchema = z
+  .strictObject({
+    steps: z
+      .array(
+        z.strictObject({
+          step: z.string().min(1),
+          enabled: z.boolean(),
+          source: z.string().min(1),
+        }),
+      )
+      .min(1),
+  })
+  .superRefine((policy, ctx) => {
+    if (new Set(policy.steps.map((s) => s.step)).size !== policy.steps.length)
+      ctx.addIssue({ code: 'custom', message: 'duplicate policy step' })
+    for (const s of policy.steps)
+      if (
+        s.source !== 'verify.afterCleanRestack' &&
+        s.source !== `verify.${s.step}.afterCleanRestack`
+      )
+        ctx.addIssue({ code: 'custom', message: 'invalid policy source' })
+    if (!policy.steps.some((s) => s.enabled))
+      ctx.addIssue({ code: 'custom', message: 'a clean-restack policy enables at least one step' })
+  })
+export type CleanRestackPolicy = z.infer<typeof cleanRestackPolicySchema>
+
+/** A leaf restack intent and the facts recorded from it. Only an
+ * awaiting-landing intent may carry a frozen clean-restack policy. */
+const leafRestackIntentShape = leafRestackSchema.extend({
+  headSha: gitOid,
+  cleanRestackPolicy: cleanRestackPolicySchema.optional(),
+})
+function refineCleanRestackPolicy(
+  value: { trigger: string; cleanRestackPolicy?: CleanRestackPolicy },
+  ctx: z.core.$RefinementCtx,
+): void {
+  if (value.cleanRestackPolicy !== undefined && value.trigger !== 'awaiting-landing')
+    ctx.addIssue({
+      code: 'custom',
+      path: ['cleanRestackPolicy'],
+      message: 'a clean-restack policy belongs only to an awaiting-landing restack',
+    })
+}
+const leafRestackIntentSchema = leafRestackIntentShape.superRefine(refineCleanRestackPolicy)
+
 const archiveEntry = z.strictObject({
   ref: z.string().startsWith('refs/autobuild/archive/'),
   sha: gitOid,
@@ -447,7 +496,7 @@ const verifyCompletedPayloadSchema = z.union([
     z.strictObject({
       ...verifyCompletionBase,
       outcome: z.literal('skipped'),
-      skipCause: z.literal('post-reconcile-policy').optional(),
+      skipCause: z.enum(['post-reconcile-policy', 'clean-restack-policy']).optional(),
       reason: z.string().trim().min(1, 'a skipped verification requires a non-blank reason'),
     }),
   ]),
@@ -1482,7 +1531,7 @@ export const eventPayloadSchemas = {
       operation: z.literal('restack'),
       branch: z.string().min(1),
       sha: gitOid,
-      rewrite: leafRestackSchema.extend({ headSha: gitOid }),
+      rewrite: leafRestackIntentSchema,
     }),
     z.strictObject({
       operation: z.literal('implement'),
@@ -2174,18 +2223,19 @@ export const eventPayloadSchemas = {
   'restack.regenerated': z
     .strictObject({ id: z.string().min(1), ...regenerationShape })
     .superRefine(refineRegeneration),
-  'restack.publish-intended': leafRestackSchema.extend({ headSha: gitOid }),
-  'restack.rewritten': leafRestackSchema.extend({
-    headSha: gitOid,
-    archives: z.array(archiveEntry),
-    observedHead: gitOid.nullable().optional(),
-  }),
+  'restack.publish-intended': leafRestackIntentSchema,
+  'restack.rewritten': leafRestackIntentShape
+    .extend({
+      archives: z.array(archiveEntry),
+      observedHead: gitOid.nullable().optional(),
+    })
+    .superRefine(refineCleanRestackPolicy),
   'restack.contended': z.strictObject({
     id: z.string().min(1),
     request: z.number().int().positive(),
     actual: gitOid.nullable(),
   }),
-  'restack.completed': leafRestackSchema.extend({ headSha: gitOid }),
+  'restack.completed': leafRestackIntentSchema,
   /** A pre-publication wait-resume fast-forward: the local branch had no
    * commits beyond `from` and nothing was published, so it now points at
    * the target snapshot `to`. No remote write happened. */
@@ -2420,8 +2470,11 @@ export interface NormalizedVerifyCompletion {
   outcome: VerifyOutcome
   report?: ArtifactRef
   reason?: string
-  skipCause?: 'post-reconcile-policy'
+  skipCause?: VerifySkipCause
 }
+
+/** Why a verify step was durably skipped by a frozen policy. */
+export type VerifySkipCause = 'post-reconcile-policy' | 'clean-restack-policy'
 
 /**
  * Normalize exactly once at each event-consumer boundary. Legacy booleans keep

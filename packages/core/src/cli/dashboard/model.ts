@@ -1080,7 +1080,7 @@ export function projectBuildFromFacts(
           Object.values(state.verifyStage.cancellations)
             .filter((c) => c.seq > cycleSince && c.step === s)
             .map((c) => `not run: cancelled by verify:${c.cause.step}`)
-            .at(-1) ?? stepResults.find((r) => r.skipCause === 'post-reconcile-policy')?.reason,
+            .at(-1) ?? stepResults.find((r) => r.skipCause !== undefined)?.reason,
         count,
         timing: timingFor(intervals, phase, cycleSince, frozenNow),
       }),

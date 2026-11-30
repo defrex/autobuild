@@ -42,6 +42,7 @@ import {
   type EventPayload,
   type PinnedAsset,
   type ReducedWaitEndCause,
+  type VerifySkipCause,
   type WaitRefusalCause,
 } from '../events/payloads'
 import type {
@@ -202,7 +203,7 @@ export interface VerifyResult {
   outcome: VerifyOutcome
   report?: ArtifactRef
   /** Optional classification on kernel policy skips; historical skips omit it. */
-  skipCause?: 'post-reconcile-policy'
+  skipCause?: VerifySkipCause
   /** Present exactly when `outcome === "skipped"`. */
   reason?: string
   /** seq of the `verify.completed` event — what `cycleSince` is compared to. */
@@ -1706,6 +1707,16 @@ function foldBuild(acc: BuildAcc, events: readonly AbEvent[]): void {
           acc.kind !== 'node' &&
           waitResumeReverifies(acc.wait?.phase) &&
           cleanWaitResumeCompletion(event.payload, acc.lastReconcileCompletedSeq ?? 0)
+        )
+          verify.cycleSince = Math.max(verify.cycleSince, event.seq)
+        // SPEC §16 "Clean-restack verification policy": a root-targeting
+        // leaf's clean awaiting-landing completion that froze an opted-in
+        // policy opens a fresh cycle on the restacked head. The engine's
+        // `leafVerifyCycleInputs` folds the same boundary.
+        if (
+          event.type === 'restack.completed' &&
+          acc.kind !== 'node' &&
+          event.payload.cleanRestackPolicy !== undefined
         )
           verify.cycleSince = Math.max(verify.cycleSince, event.seq)
         if (pr !== undefined)

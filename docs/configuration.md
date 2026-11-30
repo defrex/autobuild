@@ -1832,6 +1832,19 @@ and a reason naming the setting. Dashboards and PR summaries call this
 checks and branch protections still gate merge. For excluded steps, merged code
 is not re-verified, so breakage that only exists in the combination can merge.
 
+Clean-restack re-verification defaults to disabled: omitting
+`[verify].afterCleanRestack` means `false`. An optional boolean
+`[verify.<step>].afterCleanRestack` overrides it in either direction. When a
+root-targeting leaf waiting to land restacks cleanly (including a
+`[[generated]]` regeneration), opted-in steps re-run on the restacked head
+before it lands; the rest record `skipped` with
+`skipCause = "clean-restack-policy"` ("skipped by clean-restack policy").
+A failure routes through the ordinary repair loop. Opt in per step on cheap
+deterministic checks, for example `afterCleanRestack = true` in
+`[verify.lint]`: every target move under a waiting leaf re-runs them. Leaves
+targeting an integration node rely on the node's verification instead. See
+[Restacking](restacking.md#clean-restack-re-verification).
+
 
 `[verify].steps` defines the configured universe and execution order. It is
 optional and defaults to no verify phases. Every listed name needs one matching
@@ -1886,6 +1899,20 @@ There are two strict step variants:
 - **Local override:** Committed only: set in autobuild.toml.
 
 **Description:** Whether verification runs after reconciliation. A step override takes precedence.
+
+**Constraints:** None beyond the input type.
+
+#### `verify.afterCleanRestack`
+
+**TOML key:** `verify.afterCleanRestack`
+
+- **Type:** `boolean`
+- **Default:** `false (omission is preserved)`
+- **Required:** Optional
+- **Reload:** Hot: next dispatcher action captures the accepted value. Build-owned pipeline: captured from the execution checkout each verify cycle; later base-branch edits do not replace it. Workspace provisioning applies at the next build launch. A running invocation keeps its captured values.
+- **Local override:** Committed only: set in autobuild.toml.
+
+**Description:** Whether verification re-runs on the restacked head after a clean awaiting-landing restack of a root-targeting leaf, before it lands. A step override takes precedence.
 
 **Constraints:** None beyond the input type.
 
@@ -1956,6 +1983,20 @@ There are two strict step variants:
 - **Local override:** Committed only: set in autobuild.toml.
 
 **Description:** Step override wins over `[verify].afterReconcile`; false skips this step after reconciliation only.
+
+**Constraints:** None beyond the input type.
+
+#### `verify.<step>.afterCleanRestack` (kind = "check")
+
+**TOML key:** `verify.<step>.afterCleanRestack`
+
+- **Type:** `boolean`
+- **Default:** `omitted`
+- **Required:** Optional when kind = "check"
+- **Reload:** Hot: next dispatcher action captures the accepted value. Build-owned pipeline: captured from the execution checkout each verify cycle; later base-branch edits do not replace it. Workspace provisioning applies at the next build launch. A running invocation keeps its captured values.
+- **Local override:** Committed only: set in autobuild.toml.
+
+**Description:** Step override wins over `[verify].afterCleanRestack`; true re-runs this step on the restacked head after a clean awaiting-landing restack of a root-targeting leaf, false records it skipped.
 
 **Constraints:** None beyond the input type.
 
@@ -2040,6 +2081,20 @@ There are two strict step variants:
 - **Local override:** Committed only: set in autobuild.toml.
 
 **Description:** Step override wins over `[verify].afterReconcile`; false skips this step after reconciliation only.
+
+**Constraints:** None beyond the input type.
+
+#### `verify.<step>.afterCleanRestack` (kind = "agent")
+
+**TOML key:** `verify.<step>.afterCleanRestack`
+
+- **Type:** `boolean`
+- **Default:** `omitted`
+- **Required:** Optional when kind = "agent"
+- **Reload:** Hot: next dispatcher action captures the accepted value. Build-owned pipeline: captured from the execution checkout each verify cycle; later base-branch edits do not replace it. Workspace provisioning applies at the next build launch. A running invocation keeps its captured values.
+- **Local override:** Committed only: set in autobuild.toml.
+
+**Description:** Step override wins over `[verify].afterCleanRestack`; true re-runs this step on the restacked head after a clean awaiting-landing restack of a root-targeting leaf, false records it skipped.
 
 **Constraints:** None beyond the input type.
 
@@ -2172,9 +2227,10 @@ approved plan; reconciliation reuses it.
 If the approved selection later names any step absent from the cycle's pinned
 configured universe, the entire selection falls back to all configured optional
 steps. The kernel records one observation per cycle and plan revision naming
-the unknown steps. Mandatory steps, path applicability and post-reconcile policy
-still apply. A valid selection continues to skip genuinely omitted optional
-steps. Strict validation when depositing a new plan is unchanged.
+the unknown steps. Mandatory steps, path applicability and post-reconcile and
+clean-restack policies still apply. A valid selection continues to skip
+genuinely omitted optional steps. Strict validation when depositing a new plan
+is unchanged.
 
 For each step the kernel evaluates approved-plan selection first, then path
 applicability. Exclusion by either mechanism records a queryable `skipped`
