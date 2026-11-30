@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## v1.12.0 — 2026-11-30
+
+This release makes build slot ownership durable: leaf and node builds keep their slots across waits and runner restarts, and they hold them while runner work continues. Status surfaces now report each build's slot state, with status words and colors that show who owns the slot. Dispatcher boot and hot upgrades are faster because independent runtime preparation stages and filesystem work overlap, packaging and compression work less, and only production dependencies are installed. The launcher and dispatcher also notice prepared upgrade targets, yields and predecessor releases more promptly, and several tests are now more deterministic and finer-grained.
+
+- [#1350](https://github.com/defrex/autobuild/pull/1350) — Keep build slots held while runner work continues
+- [#1349](https://github.com/defrex/autobuild/pull/1349) — Make status words and colors reflect build slot ownership
+- [#1347](https://github.com/defrex/autobuild/pull/1347) — Make node slot admission durable across waits and runner restarts
+- [#1346](https://github.com/defrex/autobuild/pull/1346) — Report each build’s slot state across status surfaces
+- [#1343](https://github.com/defrex/autobuild/pull/1343) — Make leaf slot ownership durable across waits and runner restarts
+- [#1336](https://github.com/defrex/autobuild/pull/1336) — Make fake sandbox setup cancellation deterministic
+- [#1335](https://github.com/defrex/autobuild/pull/1335) — Initialize only required store capabilities in generation readers
+- [#1333](https://github.com/defrex/autobuild/pull/1333) — Install only production dependencies when preparing source upgrades
+- [#1330](https://github.com/defrex/autobuild/pull/1330) — Split upgrade read-budget coverage into smaller unit tests
+- [#1323](https://github.com/defrex/autobuild/pull/1323) — Reuse the private dependency snapshot across runtime import probes
+- [#1320](https://github.com/defrex/autobuild/pull/1320) — Observe durable predecessor release promptly in successor preflight
+- [#1318](https://github.com/defrex/autobuild/pull/1318) — Overlap independent runtime preparation stages
+- [#1316](https://github.com/defrex/autobuild/pull/1316) — Stage distribution packaging files with bounded concurrency
+- [#1314](https://github.com/defrex/autobuild/pull/1314) — Observe prepared upgrade targets promptly in the launcher
+- [#1303](https://github.com/defrex/autobuild/pull/1303) — Reduce archive compression effort during dispatcher boot
+- [#1302](https://github.com/defrex/autobuild/pull/1302) — Observe durable upgrade yield promptly between dispatch ticks
+- [#1301](https://github.com/defrex/autobuild/pull/1301) — Overlap independent filesystem work during runtime preparation
+
 ## v1.11.1 — 2026-11-25
 
 This release makes the dashboards more informative and more reliable. Repository status now reports the authoritative dispatcher run, so the run it shows is the one actually in charge. Every dashboard now shows the queue depth from the latest ticket scan, giving a consistent view of pending work. The terminal dashboard also keeps the web UI URL on screen so it's always easy to find.
