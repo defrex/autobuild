@@ -144,6 +144,8 @@ function makeStore(
     url: opts.url ?? 'http://store.test',
     ...(opts.token !== undefined ? { token: opts.token } : {}),
     fetchFn,
+    // Canned exchanges map one response each; retries have their own tests.
+    retry: false,
   })
   expect(store.networkReads).toBe(true)
   return { store, calls }
@@ -1147,7 +1149,7 @@ describe('held reads and abort (AUT-380 client mirror)', () => {
     const fetchFn = (async () => {
       throw new Error('ECONNREFUSED')
     }) as unknown as typeof fetch
-    const store = new RemoteBuildStore({ url: 'http://store.test', fetchFn })
+    const store = new RemoteBuildStore({ url: 'http://store.test', fetchFn, retry: false })
     const signal = new AbortController().signal
     await expect(store.getEvents('build-a', 0, { signal })).rejects.toThrow('ECONNREFUSED')
     await expect(store.readStream('st_1', { signal })).rejects.toThrow('ECONNREFUSED')
@@ -1434,6 +1436,7 @@ describe('open-build listing compatibility', () => {
     const paths: string[] = []
     const store = new RemoteBuildStore({
       url: 'http://store.test/store',
+      retry: false,
       fetchFn: (async (input: RequestInfo | URL) => {
         const url = new URL(String(input))
         paths.push(url.pathname)
@@ -1536,6 +1539,7 @@ describe('latest artifact metadata compatibility', () => {
       let calls = 0
       const store = new RemoteBuildStore({
         url: 'http://store.test',
+        retry: false,
         fetchFn: (async () => {
           calls++
           return Response.json(calls === 1 ? body : null, { status: calls === 1 ? status : 200 })
@@ -1621,6 +1625,7 @@ describe('build creation identity capability', () => {
     const paths: string[] = []
     const store = new RemoteBuildStore({
       url: 'http://store.test',
+      retry: false,
       fetchFn: (async (input: string | URL | Request) => {
         const path = new URL(String(input)).pathname
         paths.push(path)
@@ -1725,6 +1730,7 @@ describe('changed-builds feed and paged listing compatibility', () => {
         let calls = 0
         const store = new RemoteBuildStore({
           url: 'http://store.test',
+          retry: false,
           fetchFn: (async () => {
             calls++
             return Response.json(body, { status })
@@ -1813,6 +1819,7 @@ describe('rollup values (SPEC §7.7)', () => {
     const urls: string[] = []
     const store = new RemoteBuildStore({
       url: 'http://store.test',
+      retry: false,
       fetchFn: (async (url: string | URL | Request, init?: RequestInit) => {
         urls.push(`${init?.method ?? 'GET'} ${new URL(String(url)).pathname}`)
         return respond()

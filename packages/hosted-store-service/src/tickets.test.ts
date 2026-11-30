@@ -44,6 +44,8 @@ describeTicketSourceContract('hosted service composition', async () => {
     teamKey: 'ENG',
     claimedState: 'Doing',
     createState: 'Triage',
+    // The contract checks single answers; retries have their own tests.
+    retry: false,
     fetchFn: (input, init) => {
       if (input instanceof Request) return service.fetch(new Request(input, init))
       return service.fetch(new Request(input.toString(), init))

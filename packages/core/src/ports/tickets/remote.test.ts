@@ -139,6 +139,8 @@ function makeSource(
     token: 't0k',
     ...CONTEXT,
     fetchFn,
+    // Canned exchanges map one response each; retries have their own tests.
+    retry: false,
   })
   return { source, calls }
 }
@@ -846,6 +848,7 @@ describe('hosted targeted listing negotiation', () => {
       url: 'https://tickets.example',
       token: 't0k',
       ...CONTEXT,
+      retry: false,
       fetchFn: async () => {
         throw new Error('connection refused')
       },
