@@ -87,6 +87,8 @@ function harness(
     teamKey: 'ENG',
     claimedState: 'Doing',
     createState: 'Triage',
+    // The contract checks single answers; retries have their own tests.
+    retry: false,
     fetchFn: (input, init) => {
       if (input instanceof Request) return server.fetch(new Request(input, init))
       return server.fetch(new Request(input.toString(), init))

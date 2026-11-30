@@ -122,7 +122,7 @@ record calls for action. It reports failed node verification, build escalations,
 harvest escalations/recovery exhaustion, automatic upgrade failures and runtime rollbacks, rejected configuration, reloads needing
 restart, abnormal dispatcher stops/loss, abandoned ticket preparations, ticket hand-backs (`ticket.handed-back`), single-ticket start settlements (`ticket.start-settled`), ticket-source and forge degradation past reset (15 minutes
 for ticket sources without reset), forge rate limits outside the dispatcher's credential
-(`forge.credential-limited`), configured hook failures and skips (`hook.*`), and five minutes of continuous tick failures. Advertised resets
+(`forge.credential-limited`), configured hook failures and skips (`hook.*`), and five minutes of continuous tick failures across consecutive runs, including one-tick hosted runs. Remote store and hosted ticket requests retry transient unavailability briefly; a blip that outlasts the retries, including in hosted ticket policy sync, fails that tick without an abnormal stop. Advertised resets
 wait for a post-reset tick to finish before requiring action; ordinary recovery
 on that retry stays silent. Source grace and cooldown-driven failures do not
 start the tick-failure clock. When failure writes are unavailable, dispatch watch
@@ -726,9 +726,9 @@ Treat every default-watch record as a call to act:
   dispatcher.
 - Dispatcher loss, abnormal stop, restart-required reload, rejected config, or
   persistent tick failure: diagnose through repository status and report the
-  condition to the human. Repository read failures fail the watch tick and
-  retry on the next tick, using the existing five-minute persistent-failure
-  attention. For validation failures, inspect the stored tick error for reducer,
+  condition to the human. Repository read failures and exhausted transient
+  store or ticket-service failures fail the tick and retry on the next tick,
+  using the existing five-minute persistent-failure attention. For validation failures, inspect the stored tick error for reducer,
   scope, cursor, field path, and running version/commit. Follow the ownership rules below before considering a new dispatcher.
 - Persistent source degradation: inspect the source cause and reset evidence,
   diagnose and report the continuing intake problem.
