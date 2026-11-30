@@ -58,6 +58,10 @@
     "./project-deletion": {
       "types": "./src/project-deletion.ts",
       "import": "./src/project-deletion.ts"
+    },
+    "./pool": {
+      "types": "./src/pool.ts",
+      "import": "./src/pool.ts"
     }
   },
   "bin": {

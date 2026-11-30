@@ -225,10 +225,15 @@ remain unchanged. These rules apply only to hosted tickets, not file or Linear i
 ## Errors and conformance
 
 Errors are JSON `{ "error": string, "kind": "validation" | "not-found" |
-"auth" | "conflict" | "internal" }`. Authentication runs before body parsing
-or backend construction. Responses never include exception causes, stacks,
-environment values, or credentials. Client 401/403 responses become
+"auth" | "conflict" | "internal" | "unavailable" }`. Authentication runs before
+body parsing or backend construction. Responses never include exception causes,
+stacks, environment values, or credentials. Client 401/403 responses become
 `AuthError`; other backend messages remain actionable.
+
+A hosted service answers `503` with kind `unavailable` and a `Retry-After`
+header in seconds when its database is saturated (no free connection slots, or
+a pool acquisition timed out) or when the service is shutting down. The
+response carries no backend detail.
 
 The shared `TicketSource` contract is normative for protocol implementations.
 Project partitions must be isolated. The direct Linear client retains its

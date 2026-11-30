@@ -53,7 +53,8 @@ import type {
   RepoTickFinish,
   RepoTickObservation,
 } from '@defrex/autobuild/store-adapter'
-import { SQL } from 'bun'
+import type { SQL } from 'bun'
+import { sharedPostgresPool } from './pool'
 import {
   BuildFeedValidationError,
   buildPageOrder,
@@ -2728,9 +2729,14 @@ export class PostgresBuildStore implements BuildStore {
 export async function openPostgresBuildStore(
   url: string,
   blobs: BlobStore,
-  options: { clock?: Clock; retention?: { maxRevisions?: number } } = {},
+  options: {
+    clock?: Clock
+    retention?: { maxRevisions?: number }
+    /** Supplies the shared pool's cap (`AB_POSTGRES_POOL_MAX`); defaults to `process.env`. */
+    env?: Record<string, string | undefined>
+  } = {},
 ): Promise<PostgresBuildStore> {
-  const sql = new SQL(url)
+  const sql = sharedPostgresPool(url, options.env)
   try {
     await assertSchema(sql)
     return new PostgresBuildStore(sql, {
