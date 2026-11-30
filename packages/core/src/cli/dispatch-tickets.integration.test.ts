@@ -35,7 +35,7 @@ describe('dispatcherTicketSource — github over a real checkout', () => {
     const dir = await checkout(origin)
     const stateRoot = await mkdtemp(join(tmpdir(), 'ab-dispatch-tickets-state-'))
     const github = new FakeGitHubIssues()
-    const source = await dispatcherTicketSource(
+    const { tickets: source } = await dispatcherTicketSource(
       CONFIG,
       { env: ENV, exec: spawnExec },
       { checkout: dir },

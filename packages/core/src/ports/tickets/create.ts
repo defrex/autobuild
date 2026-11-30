@@ -61,6 +61,10 @@ async function rawTicketSource(
     /** Process label: the github source's default transport refuses requests
      * without a credential. Absent, `AB_GITHUB_REQUIRE_CREDENTIAL` decides. */
     requireCredential?: string
+    /** The dispatcher's seam: a hosted source's policy synchronization and
+     * targeting negotiation are handed over to run at its first tick boundary
+     * instead of during construction. Absent, construction performs them. */
+    deferPreparation?: (prepare: () => Promise<void>) => void
   } = {},
 ): Promise<TicketSource> {
   const exec = options.exec ?? spawnExec
@@ -116,12 +120,13 @@ async function rawTicketSource(
       ...(config.createState !== undefined ? { createState: config.createState } : {}),
     })
     // Delegated sessions may read policy, but never redefine project authority.
-    if (!ticketSession && !env.AB_HARVEST && !env.AB_PHASE) {
-      await source.synchronizePolicy(hostedTicketPolicy(config))
-    }
-    // The source leaves with a settled targeting decision, so no observation
-    // pass ever runs on undecided support; the policy sync usually settled it.
-    await source.negotiateTargeting()
+    const policy =
+      !ticketSession && !env.AB_HARVEST && !env.AB_PHASE ? hostedTicketPolicy(config) : undefined
+    // The source is used with a settled targeting decision, so no observation
+    // pass ever runs on undecided support; the policy sync usually settles it.
+    if (options.deferPreparation !== undefined)
+      options.deferPreparation(() => source.prepareForDispatch(policy))
+    else await source.prepareForDispatch(policy)
     return source
   }
 
