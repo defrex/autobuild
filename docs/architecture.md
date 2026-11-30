@@ -1949,8 +1949,8 @@ absolute file path containing the edited text. Read the current ticket and
 reapply the intended changes before retrying; conflicts are never merged.
 
 File and Linear revisions fingerprint kind, target, title, body, canonical label/blocker sets,
-state and urgent priority; file revisions also cover nonempty issue links. GitHub revisions
-fingerprint kind, target, title, body, canonical label/blocker sets, state and issue links,
+state and any priority other than normal; file revisions also cover nonempty issue links. GitHub revisions
+fingerprint kind, target, title, body, canonical label/blocker sets (priority labels included), state and issue links,
 including the ticket's own issue; GitHub tickets carry no comments. Reverting
 identical content restores its fingerprint. File checks
 re-read immediately before writing, with the existing no-lock race window.
@@ -1991,20 +1991,27 @@ column that every listing already selects. Dependency states carry each blocker'
 native `state` for clients that send `x-autobuild-ticket-dependency-state: 1`,
 read from the row each lookup already loads; the dispatcher applies the
 configured rejected role on top (`markRejected` in `processes/dispatcher.ts`).
-Priority follows the issue-link pattern with `x-autobuild-ticket-priority: 1`,
-stored in the `ab_tickets.priority` column that every listing already selects;
-the ready listing orders urgent first in its existing statement, and the ticket
-server applies the same stable partition to every `list-ready` response.
+Priority follows the issue-link pattern, stored in the `ab_tickets.priority`
+column that every listing already selects. Clients sending
+`x-autobuild-ticket-priority-levels: 1` see all four levels; clients sending
+only the older `x-autobuild-ticket-priority: 1` see `urgent` or `normal`
+(`high` and `low` downgrade to normal). The ready listing and default paged
+order run urgent, high, normal, low, each in filing order.
 
 Ticket integration metadata lives in `ports/tickets/tree.ts`: source compatibility
 normalization, capability refusal, graph validation and the pure tree projection.
-Ticket priority lives in `ports/tickets/priority.ts`: the `priority` capability's
-typed refusal, the normal no-op strip and `urgentFirst`, the stable partition the
-dispatcher applies to its ready listing. Normalized tickets carry only `urgent`;
-the hosted service answers `priority` only to clients sending its capability
-header, so published strict wire schemas never see the key. The Linear adapter
-maps its native Urgent priority (1) to `urgent` and, on `normal`, clears only a
-current Urgent.
+Ticket priority lives in `ports/tickets/priority.ts`: the four levels
+(`TICKET_PRIORITIES`), the `priority` capability's typed refusal, the normal
+no-op strip, `dispatchPriority` (urgent tickets claim urgent builds, every other
+level normal) and `urgentFirst`, the stable partition the dispatcher applies to
+its ready listing. `ports/tickets/priority-labels.ts` holds
+`priorityLabelSource`, the label fallback the compatibility facade wraps around
+a source without the capability (GitHub, plugins): one `priority:<level>` label
+per ticket, read from labels already fetched. Normalized tickets omit normal;
+the hosted service answers `priority` only to clients sending a priority
+capability header, so published strict wire schemas never see the key. The
+Linear adapter maps Urgent, High and Low to the matching levels and Medium or
+No priority to normal; on `normal` it clears only Urgent, High or Low.
 File/fake/Linear adapters validate metadata at write boundaries; `operations.ts`
 and CLI/operator source opening wrap injected or plugin sources with the same
 compatibility facade. Metadata is excluded from hosted persistence/protocols.

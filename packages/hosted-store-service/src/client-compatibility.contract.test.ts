@@ -28,6 +28,7 @@ import * as ticketWire from './compatibility-fixtures/tickets-v0.9'
 import * as ticket12 from './compatibility-fixtures/tickets-v0.12'
 import * as ticket13 from './compatibility-fixtures/tickets-v0.13'
 import * as ticket120 from './compatibility-fixtures/tickets-v1.2'
+import * as ticket111 from './compatibility-fixtures/tickets-v1.11'
 import { listOperatorTickets } from '@defrex/autobuild/operator'
 import { withPaging } from './testing/paged-fake'
 import {
@@ -39,6 +40,7 @@ import {
   TICKET_SEARCH_CAPABILITY,
   TICKET_ISSUE_LINKS_HEADER,
   TICKET_PRIORITY_HEADER,
+  TICKET_PRIORITY_LEVELS_HEADER,
   TicketIssueLinksUnsupported,
   TicketPriorityUnsupported,
 } from '@defrex/autobuild/hosted-tickets'
@@ -924,9 +926,11 @@ test('a current client reports a published server refusing priority with a typed
       )
     const forwarded = new Request(req)
     forwarded.headers.delete(TICKET_PRIORITY_HEADER)
+    forwarded.headers.delete(TICKET_PRIORITY_LEVELS_HEADER)
     const response = await current.fetch(forwarded)
     const headers = new Headers(response.headers)
     headers.delete(TICKET_PRIORITY_HEADER)
+    headers.delete(TICKET_PRIORITY_LEVELS_HEADER)
     return new Response(response.body, { status: response.status, headers })
   }
   const client = new HostedTicketSource({
@@ -1163,4 +1167,101 @@ test('outer public health validates source and published identities without open
       protocolVersion: protocol === REMOTE_STORE_PROTOCOL_VERSION ? protocol : published,
     })
   }
+})
+
+test('a frozen v1.11 client reads high and low tickets as normal and decodes strictly', async () => {
+  const latest = RELEASED_CLIENTS.filter((entry) => isSupported(entry.version)).at(-1)!
+  const backend = new FakeTicketSource()
+  const levels = ['urgent', 'high', 'low'] as const
+  const filed = []
+  for (const priority of levels)
+    filed.push(await backend.create({ title: `needle ${priority}`, body: 'Body', priority }))
+  const server = createTicketServer({ secret, sourceFor: () => backend })
+  const call = async (operation: 'get' | 'list-ready' | 'search', input: unknown) => {
+    const body = ticket111.hostedTicketRequestSchemas[operation].parse({
+      context: { teamKey: 'ENG' },
+      input,
+    })
+    const req = request(`/tickets/${operation}`, latest.version, body, token, latest.protocol!)
+    // Every capability header a v1.11 client sends.
+    for (const [header, value] of [
+      [ticket111.TICKET_TREE_HEADER, ticket111.TICKET_TREE_CAPABILITY],
+      [ticket111.TICKET_REVISIONS_HEADER, ticket111.TICKET_REVISIONS_CAPABILITY],
+      [ticket111.TICKET_COMMENTS_HEADER, ticket111.TICKET_COMMENTS_CAPABILITY],
+      [ticket111.TICKET_ISSUE_LINKS_HEADER, ticket111.TICKET_ISSUE_LINKS_CAPABILITY],
+      [ticket111.TICKET_PRIORITY_HEADER, ticket111.TICKET_PRIORITY_CAPABILITY],
+      [ticket111.TICKET_SEARCH_HEADER, ticket111.TICKET_SEARCH_CAPABILITY],
+    ] as const)
+      req.headers.set(header, value)
+    const response = await server.fetch(req)
+    expect(response.ok).toBe(true)
+    return response.json()
+  }
+  for (const [index, ticket] of filed.entries()) {
+    const read = ticket111.ticketWireSchema.parse(await call('get', { id: ticket.ref.id }))
+    expect(read.priority).toBe(index === 0 ? 'urgent' : 'normal')
+  }
+  const listing = ticket111.ticketListingWireSchema.parse(await call('list-ready', {}))
+  expect(listing.tickets.map((ticket) => ticket.priority)).toEqual(['urgent', 'normal', 'normal'])
+  const hits = ticket111.ticketSearchPageWireSchema.parse(
+    await call('search', { text: 'needle', limit: 10 }),
+  )
+  expect(hits.tickets).toHaveLength(3)
+})
+
+test('a current client reports a v1.11 server refusing high and low with a typed error', async () => {
+  const backend = new FakeTicketSource()
+  const current = createTicketServer({ secret, sourceFor: () => backend })
+  // Emulates the published v1.11 server: strict two-level request schemas,
+  // and no priority-levels header in either direction.
+  const published = async (req: Request): Promise<Response> => {
+    const operation = new URL(req.url).pathname.slice('/tickets/'.length)
+    const raw = await req.clone().json()
+    const schema =
+      ticket111.hostedTicketRequestSchemas[
+        operation as keyof typeof ticket111.hostedTicketRequestSchemas
+      ]
+    const parsed = schema.safeParse(raw)
+    if (!parsed.success)
+      return Response.json(
+        { kind: 'validation', error: `invalid request body: ${parsed.error.message}` },
+        { status: 400 },
+      )
+    const forwarded = new Request(req)
+    forwarded.headers.delete(TICKET_PRIORITY_LEVELS_HEADER)
+    const response = await current.fetch(forwarded)
+    const headers = new Headers(response.headers)
+    headers.delete(TICKET_PRIORITY_LEVELS_HEADER)
+    return new Response(response.body, { status: response.status, headers })
+  }
+  const client = new HostedTicketSource({
+    url: 'https://tickets.example',
+    token,
+    teamKey: 'ENG',
+    fetchFn: (input, init) => published(new Request(input.toString(), init)),
+  })
+  const plain = await client.create({ title: 'Plain', body: 'Body' })
+  for (const level of ['high', 'low'] as const) {
+    for (const write of [
+      () => client.create({ title: level, body: 'Body', priority: level }),
+      () => client.update(plain.ref.id, { priority: level }),
+      () =>
+        client.mutateIfRevision(plain.ref.id, plain.revision, {
+          kind: 'update',
+          patch: { priority: level },
+        }),
+    ]) {
+      const refused = await write().catch((error: unknown) => error)
+      expect(refused).toBeInstanceOf(TicketPriorityUnsupported)
+      expect((refused as TicketPriorityUnsupported).source).toBe('hosted')
+    }
+  }
+  expect((await backend.listAll()).tickets.map((ticket) => ticket.title)).toEqual(['Plain'])
+  expect((await backend.get(plain.ref.id))?.revision).toBe(plain.revision)
+  await client.update(plain.ref.id, { priority: 'urgent' })
+  expect((await client.get(plain.ref.id))?.priority).toBe('urgent')
+  await client.update(plain.ref.id, { priority: 'normal' })
+  expect(await client.create({ title: 'Urgent', body: 'Body', priority: 'urgent' })).toMatchObject({
+    priority: 'urgent',
+  })
 })

@@ -2,6 +2,7 @@ import { portableAssetSchema } from './portable-assets'
 import { parse as parseToml, stringify as stringifyToml } from 'smol-toml'
 import { z } from 'zod'
 import { refineUniqueIssues } from './issue-links'
+import { ticketPrioritySchema } from './priority'
 
 const frontmatterSchema = z.strictObject({
   kind: z.enum(['work', 'node']).optional(),
@@ -45,7 +46,7 @@ const frontmatterSchema = z.strictObject({
     .optional(),
   /** Dispatch class. Absent ≡ normal; a hand-written `normal` is tolerated and
    * dropped on the next write. */
-  priority: z.enum(['urgent', 'normal']).optional(),
+  priority: ticketPrioritySchema.optional(),
   /** Stable external-create adoption key. It travels with the ticket across
    * state-directory moves, so retries find it in any lifecycle state. */
   idempotencyKey: z.string().min(1).optional(),
@@ -105,8 +106,8 @@ export function serializeTicketFile(front: Frontmatter, body: string): string {
   if (front.issueLinks !== undefined && front.issueLinks.length > 0) {
     data.issueLinks = front.issueLinks
   }
-  // Only urgent is written, so normal tickets round-trip byte-identically.
-  if (front.priority === 'urgent') data.priority = front.priority
+  // Normal is never written, so normal tickets round-trip byte-identically.
+  if (front.priority !== undefined && front.priority !== 'normal') data.priority = front.priority
   if (front.idempotencyKey !== undefined) {
     data.idempotencyKey = front.idempotencyKey
   }

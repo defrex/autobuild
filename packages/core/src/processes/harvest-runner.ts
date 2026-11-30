@@ -1443,7 +1443,7 @@ export class HarvestRunner {
           const labels = creationLabels(config.tickets, [HARVEST_PROPOSAL_LABEL]) ?? [
             HARVEST_PROPOSAL_LABEL,
           ]
-          // Harvest proposals are always normal priority; grooming may mark one urgent.
+          // Harvest proposals are always normal priority; grooming may set another level.
           const ticket = (
             await tickets.create(
               {

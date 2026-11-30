@@ -1,4 +1,5 @@
 import { compatibleTicketSource } from './tree'
+import { isPriorityLabel } from './priority-labels'
 import { configuredStore } from '../../cli/configured-store'
 import { projectToken } from '../../cli/project-credentials'
 import { resolveRepoOrigin } from '../../cli/repo-state'
@@ -251,7 +252,25 @@ export async function createTicketSource(
   const plugin = owner?.kind === 'plugin' ? owner.name : undefined
   assertReadyAssigneeSupported(config, source, plugin)
   assertCreateAssigneeSupported(config, source, plugin)
+  if (!source.priority) assertNoPriorityLabels(config, source.name)
   return compatibleTicketSource(source)
+}
+
+/** A source without native priority stores levels as `priority:<level>`
+ * labels, so they can neither gate readiness nor be applied by default. */
+function assertNoPriorityLabels(
+  config: { readyLabels?: string[]; createLabels?: string[] },
+  source: string,
+): void {
+  for (const [key, labels] of [
+    ['readyLabels', config.readyLabels],
+    ['createLabels', config.createLabels],
+  ] as const)
+    for (const label of labels ?? [])
+      if (isPriorityLabel(label))
+        throw new Error(
+          `[tickets].${key} entry "${label}" is how the ${source} ticket source stores ticket priority; set priority with --priority instead`,
+        )
 }
 
 /** Owner and name of a github.com origin: an `owner/name` slug, or a URL or

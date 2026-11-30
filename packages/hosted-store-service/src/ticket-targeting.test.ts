@@ -194,7 +194,7 @@ function pagingPostgres(rows: ReturnType<typeof pageRows>, mode: 'native' | 'fal
             )
         return ordered.slice(offset, offset + limit)
       }
-      if (mode === 'fallback' && query.includes("ORDER BY (priority = 'urgent') DESC")) {
+      if (mode === 'fallback' && query.includes('ORDER BY CASE priority')) {
         return [...matching].sort(
           (a, b) => Number(b.priority === 'urgent') - Number(a.priority === 'urgent'),
         )
