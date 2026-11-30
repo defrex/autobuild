@@ -1,4 +1,4 @@
-import { SQL } from 'bun'
+import { sharedPostgresPool } from './pool'
 import { normalizeProjectRepository, initializeProjectRegistryForRecovery } from './projects'
 import { resolvePostgresUrl, type PostgresEnv } from './env'
 
@@ -13,7 +13,7 @@ export interface TicketAssignments {
 /** Deliberately independent of v2 ticket schema assertion: this is the recovery
  * path for a migration whose ownership preflight has stopped. */
 export async function openTicketAssignmentsFromEnv(env: PostgresEnv): Promise<TicketAssignments> {
-  const sql = new SQL(resolvePostgresUrl(env))
+  const sql = sharedPostgresPool(resolvePostgresUrl(env), env)
   try {
     await initializeProjectRegistryForRecovery(sql, env)
     await sql.unsafe(TICKET_ASSIGNMENTS_DDL)

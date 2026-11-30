@@ -1,4 +1,5 @@
-import { SQL } from 'bun'
+import type { SQL } from 'bun'
+import { sharedPostgresPool } from './pool'
 import { randomUUID } from 'node:crypto'
 import { resolvePostgresUrl, type PostgresEnv } from './env'
 import { assertAuthSchema } from './auth-schema'
@@ -246,7 +247,7 @@ export class PostgresOrganizationStore implements OrganizationStore {
 export async function openPostgresOrganizationStoreFromEnv(
   env: PostgresEnv,
 ): Promise<OrganizationStore> {
-  const sql = new SQL(resolvePostgresUrl(env))
+  const sql = sharedPostgresPool(resolvePostgresUrl(env), env)
   try {
     await assertAuthSchema(sql)
     return new PostgresOrganizationStore(sql)

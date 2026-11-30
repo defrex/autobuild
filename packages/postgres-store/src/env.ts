@@ -29,3 +29,26 @@ export function describePostgresTarget(url: string): string {
     return 'the configured database'
   }
 }
+
+/** Pool sizing lives here, beside URL selection, so the `pg`-backed web
+ * session store can read the same cap without importing Bun SQL. */
+export const POSTGRES_POOL_MAX_VARIABLE = 'AB_POSTGRES_POOL_MAX'
+
+/** Serverless-safe default: connections per pool per process. A platform that
+ * runs many instances multiplies this, and a direct (unpooled) Postgres
+ * endpoint commonly has about 100 slots. Bun SQL queues queries beyond the
+ * cap rather than failing them. */
+export const DEFAULT_POSTGRES_POOL_MAX = 5
+
+/** The pool cap for `env`: `AB_POSTGRES_POOL_MAX` when set and nonblank, else
+ * the default. Anything other than a positive integer is a configuration
+ * error naming the variable. */
+export function resolvePostgresPoolMax(env: PostgresEnv): number {
+  const raw = env[POSTGRES_POOL_MAX_VARIABLE]?.trim()
+  if (raw === undefined || raw === '') return DEFAULT_POSTGRES_POOL_MAX
+  const parsed = Number(raw)
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    throw new Error(`${POSTGRES_POOL_MAX_VARIABLE} must be a positive integer, got ${raw}`)
+  }
+  return parsed
+}

@@ -1,6 +1,7 @@
 import { findProject } from './project-lifecycle'
 import { hostedProjectContext } from './request-context'
-import { SQL } from 'bun'
+import type { SQL } from 'bun'
+import { sharedPostgresPool } from './pool'
 import { randomUUID } from 'node:crypto'
 import { normalizeConnectionRepository as normalizeProjectRepository } from '@defrex/autobuild/connection'
 import { resolvePostgresUrl, type PostgresEnv } from './env'
@@ -143,7 +144,7 @@ export class PostgresProjectRegistry implements ProjectRegistry {
 export async function openPostgresProjectRegistryFromEnv(
   env: PostgresEnv,
 ): Promise<ProjectRegistry> {
-  const sql = new SQL(resolvePostgresUrl(env))
+  const sql = sharedPostgresPool(resolvePostgresUrl(env), env)
   try {
     await assertSchema(sql)
     const registry = new PostgresProjectRegistry(sql, true)
@@ -172,7 +173,7 @@ export async function initializeProjectRegistryForRecovery(
 export async function openPostgresProjectRegistryForRecoveryFromEnv(
   env: PostgresEnv,
 ): Promise<ProjectRegistry> {
-  const sql = new SQL(resolvePostgresUrl(env))
+  const sql = sharedPostgresPool(resolvePostgresUrl(env), env)
   try {
     await initializeProjectRegistryForRecovery(sql, env)
     return new PostgresProjectRegistry(sql, true)
