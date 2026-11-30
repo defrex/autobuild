@@ -187,3 +187,36 @@ test('machine self-service refuses admin/internal principals and revokes only th
   expect(f.revoked()).toBe(`${connection.repo}:${connection.credentialId}`)
   expect((await handle(new Request(`${origin}/connect/v1/browser/decide`))).status).toBe(405)
 })
+test('database saturation answers 503 with Retry-After and is reported; other failures keep the retry body', async () => {
+  let failure: Error = Object.assign(new Error('remaining connection slots are reserved'), {
+    errno: '53300',
+  })
+  const reported: unknown[] = []
+  const handler = createConnectionHandler({
+    store: async () => ({
+      ...fixture().store,
+      start: async () => {
+        throw failure
+      },
+    }),
+    credentials: fixture().credentials,
+    machineAuth: () => {
+      throw new Error('unused')
+    },
+    baseURL: origin,
+    onInternalError: (error) => {
+      reported.push(error)
+    },
+  })
+  const proposal = { repo: connection.repo, credentialId: connection.credentialId, digest: 'd' }
+  let response = await handler(req('requests', proposal))
+  expect(response.status).toBe(503)
+  expect(response.headers.get('retry-after')).toBe('2')
+  expect(((await response.json()) as { kind: string }).kind).toBe('unavailable')
+  failure = new Error('boom')
+  response = await handler(req('requests', proposal))
+  expect(response.status).toBe(503)
+  expect(response.headers.get('retry-after')).toBeNull()
+  expect(await response.json()).toEqual({ error: 'connection service is unavailable; retry' })
+  expect(reported).toHaveLength(2)
+})

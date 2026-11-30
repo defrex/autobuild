@@ -220,6 +220,20 @@ Database:
 - `AB_POSTGRES_URL` or `DATABASE_URL` (required): the PostgreSQL connection
   URL. `AB_POSTGRES_URL` wins when both are set. Build and runtime must use the
   same database.
+  - On a serverless platform, use a pooled endpoint, such as Neon's `-pooler`
+    host. The service keeps no session state, which transaction-mode pooling
+    requires.
+- `AB_POSTGRES_POOL_MAX` (optional): connections per process (default 5).
+  - Every Postgres-backed store in one process shares one pool per URL, capped
+    at this value. Queries beyond the cap wait for a free connection.
+  - Sign-in keeps its own pool with the same cap, so a service process holds
+    at most twice this value. A dispatcher process holds at most this value.
+  - Size it against the database's connection limit divided by the number of
+    concurrent instances.
+
+When Postgres refuses connections (SQLSTATE `53300`) or a pool cannot acquire
+one in time, the service answers `503` with `Retry-After` and kind
+`unavailable` rather than `500`.
 
 Blob storage:
 
@@ -272,7 +286,11 @@ Retired or deprecated:
   Linear backend.
 
 Bare Bun only: outside Vercel, `bun run hosted-store` serves the machine
-routes and reads `PORT` (default 3000) and `AB_HOST` (default `0.0.0.0`).
+routes and reads `PORT` (default 3000) and `AB_HOST` (default `0.0.0.0`). On
+SIGTERM or SIGINT it stops accepting connections, finishes in-flight requests,
+closes its Postgres pool and exits. A second signal exits at once. Serverless
+platforms reclaim the process instead; there the cap and a pooled endpoint
+bound connections.
 
 ### Dispatcher variables
 

@@ -91,3 +91,51 @@ test('real purpose guard and fresh membership gate writes before reading values'
   expect((await set()).status).toBe(401)
   expect(sets).toBe(1)
 })
+test('database saturation answers 503 with Retry-After and reaches the reporter; other failures stay private', async () => {
+  let failure: Error = Object.assign(new Error('remaining connection slots are reserved'), {
+    errno: '53300',
+  })
+  const reported: unknown[] = []
+  const auth = createMachineAuth({
+    secret: 'signing',
+    projects: { has: async () => true, list: async () => [] },
+    credentials: {
+      authenticate: async () => ({
+        id: 'id',
+        repo,
+        createdAt: new Date().toISOString(),
+        createdBy: 'member',
+        lastUsedAt: null,
+        revokedAt: null,
+        expiresAt: null,
+        purpose: 'project-owner',
+      }),
+    },
+  })
+  const handler = projectSecretsHandler({
+    auth: () => auth,
+    canAccess: async () => true,
+    store: async () => {
+      throw failure
+    },
+    onInternalError: (error) => {
+      reported.push(error)
+    },
+  })
+  const list = () =>
+    handler(
+      new Request(`https://service/secrets/v1/list?repo=${encodeURIComponent(repo)}`, { headers }),
+    )
+  let response = await list()
+  expect(response.status).toBe(503)
+  expect(response.headers.get('retry-after')).toBe('2')
+  expect(response.headers.get('cache-control')).toBe('no-store')
+  expect(((await response.json()) as { kind: string }).kind).toBe('unavailable')
+  expect(reported).toEqual([failure])
+  failure = new Error('provider detail sentinel')
+  response = await list()
+  expect(response.status).toBe(503)
+  expect(response.headers.get('retry-after')).toBeNull()
+  expect(await response.json()).toEqual({ error: 'project secrets unavailable', kind: 'internal' })
+  expect(reported).toHaveLength(1)
+})

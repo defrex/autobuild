@@ -3,6 +3,7 @@ import { APIError, betterAuth, type BetterAuthPlugin } from 'better-auth'
 import { createAuthMiddleware } from 'better-auth/api'
 import { jwt, mcp, organization } from 'better-auth/plugins'
 import { Pool } from 'pg'
+import { resolvePostgresPoolMax } from '@defrex/autobuild-postgres-store/env'
 import { clientNameProblem } from './client-name-policy'
 import { mcpResourceBindingPlugin } from './mcp-resource-binding'
 import {
@@ -60,7 +61,9 @@ function mcpPluginOptions(
 export function createWebAuth(env: WebEnv = process.env, options?: CreateWebAuthOptions) {
   const config = parseWebAuthEnv(env)
   const access = options?.access ?? accessForEnv(env)
-  const database = options?.database ?? new Pool({ connectionString: config.postgresURL, max: 5 })
+  const database =
+    options?.database ??
+    new Pool({ connectionString: config.postgresURL, max: resolvePostgresPoolMax(env) })
   const auth = betterAuth({
     database,
     secret: config.secret,

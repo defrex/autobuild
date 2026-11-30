@@ -1,6 +1,7 @@
 import { projectTransaction } from './request-context'
 import { admitHostedRequest } from './project-lifecycle'
-import { SQL } from 'bun'
+import type { SQL } from 'bun'
+import { sharedPostgresPool } from './pool'
 import { randomUUID, createHmac } from 'node:crypto'
 import {
   ProjectSecretError,
@@ -475,7 +476,7 @@ export class PostgresProjectSecrets implements ProjectSecretsManagement, Project
 export async function openPostgresProjectSecretsFromEnv(
   env: PostgresEnv,
 ): Promise<PostgresProjectSecrets> {
-  const sql = new SQL(resolvePostgresUrl(env))
+  const sql = sharedPostgresPool(resolvePostgresUrl(env), env)
   try {
     await assertSchema(sql)
     const projects = new PostgresProjectRegistry(sql)

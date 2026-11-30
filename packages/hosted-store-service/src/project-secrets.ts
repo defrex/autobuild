@@ -12,10 +12,14 @@ import {
   AUTOBUILD_VERSION_HEADER,
   REMOTE_STORE_PROTOCOL_VERSION_HEADER,
 } from '@defrex/autobuild/remote-store'
+import { isPostgresSaturationError, saturatedResponse } from './saturation'
 export function projectSecretsHandler(options: {
   auth: () => MachineAuth
   canAccess: (user: string, repo: string) => Promise<boolean>
   store: () => Promise<ProjectSecretsManagement>
+  /** Receives database-saturation failures only: every other failure here may
+   * carry provider or crypto detail and never reaches a generic reporter. */
+  onInternalError?: (error: unknown, request: Request) => unknown | Promise<unknown>
 }) {
   return async (request: Request): Promise<Response> => {
     const json = (body: unknown, status = 200) =>
@@ -106,6 +110,15 @@ export function projectSecretsHandler(options: {
           { error: error.message, kind: error.code },
           error.code === 'invalid-secret' ? 400 : 503,
         )
+      if (isPostgresSaturationError(error)) {
+        // A connection-slot refusal carries no secret material.
+        try {
+          await options.onInternalError?.(error, request)
+        } catch {
+          // Diagnostics must never alter the public response.
+        }
+        return saturatedResponse({ 'cache-control': 'no-store' })
+      }
       // Do not forward request/parser/provider/crypto failures to generic reporters.
       return json({ error: 'project secrets unavailable', kind: 'internal' }, 503)
     }

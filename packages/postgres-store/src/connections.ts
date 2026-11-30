@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { PROJECT_LIFECYCLE_LOCK } from './project-lifecycle'
 import { lockAccess, PostgresOrganizationStore, type HumanActor } from './organizations'
 import { insertPreparedCredential } from './credentials'
-import { SQL } from 'bun'
+import type { SQL } from 'bun'
+import { sharedPostgresPool } from './pool'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import type { ConnectionProposal, ConnectionOutcome } from '@defrex/autobuild/connection'
 import { normalizeProjectRepository, PostgresProjectRegistry } from './projects'
@@ -41,6 +42,8 @@ export interface ConnectionStore {
     principal?: HumanActor,
     organizationId?: string,
   ): Promise<ConnectionRecord>
+  /** Release this store's connection lease; absent on stores that own none. */
+  close?(): Promise<void>
 }
 function record(row: Record<string, unknown>): ConnectionRecord {
   return {
@@ -56,7 +59,11 @@ export class PostgresConnectionStore implements ConnectionStore {
   constructor(
     private readonly sql: SQL,
     private readonly now = () => new Date(),
+    private readonly ownsPool = false,
   ) {}
+  async close(): Promise<void> {
+    if (this.ownsPool) await this.sql.close()
+  }
   async start(input: ConnectionProposal) {
     if (
       typeof input.repo !== 'string' ||
@@ -259,11 +266,11 @@ export class PostgresConnectionStore implements ConnectionStore {
 export async function openPostgresConnectionStoreFromEnv(
   env: PostgresEnv,
 ): Promise<PostgresConnectionStore> {
-  const sql = new SQL(resolvePostgresUrl(env))
+  const sql = sharedPostgresPool(resolvePostgresUrl(env), env)
   try {
     await assertSchema(sql)
     await new PostgresProjectRegistry(sql).initializeFromEnv(env)
-    return new PostgresConnectionStore(sql)
+    return new PostgresConnectionStore(sql, undefined, true)
   } catch (error) {
     await sql.close()
     throw error

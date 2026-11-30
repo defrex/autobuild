@@ -12,7 +12,8 @@ import {
   TicketSearchCursorInvalid,
   TicketSearchUnsupported,
 } from '@defrex/autobuild/hosted-tickets'
-import { SQL } from 'bun'
+import type { SQL } from 'bun'
+import { sharedPostgresPool } from './pool'
 import { normalizeIssueLinks } from '@defrex/autobuild/plugin-sdk'
 import type {
   DependencyState,
@@ -98,7 +99,7 @@ export class PostgresTicketDatabase {
 }
 
 export async function openPostgresTicketDatabase(url: string): Promise<PostgresTicketDatabase> {
-  const sql = new SQL(url)
+  const sql = sharedPostgresPool(url)
   try {
     await assertTicketSchema(sql)
     return new PostgresTicketDatabase(sql)

@@ -7,7 +7,8 @@ import {
   admitProject,
 } from './project-lifecycle'
 import { hostedProjectContext } from './request-context'
-import { SQL } from 'bun'
+import type { SQL } from 'bun'
+import { sharedPostgresPool } from './pool'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import {
   normalizeProjectRepository,
@@ -226,7 +227,7 @@ export class PostgresCredentialStore implements DispatcherCredentialStore {
 export async function openPostgresCredentialStoreFromEnv(
   env: PostgresEnv,
 ): Promise<DispatcherCredentialStore> {
-  const sql = new SQL(resolvePostgresUrl(env))
+  const sql = sharedPostgresPool(resolvePostgresUrl(env), env)
   try {
     await assertSchema(sql)
     const projects = new PostgresProjectRegistry(sql)
