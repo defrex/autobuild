@@ -456,8 +456,10 @@ Refusals, all before anything is written:
   `409 { "kind": "conflict", "code": "priority-unsupported" }`.
 - A service predating priority refuses the unknown field with a `400`
   validation error and no capability header.
-- A current client refuses to send `high` or `low` to a service that does not
-  echo `x-autobuild-ticket-priority-levels`.
+- A service that stores only `urgent` and `normal` refuses `high` or `low`
+  with a `400` validation error and no `x-autobuild-ticket-priority-levels`
+  header. The client sends the request; the older service rejects it before
+  persisting anything.
 
 Clients report each as `TicketPriorityUnsupported` naming the `hosted` source.
 Current clients omit `normal` on create, so a plain create still works against

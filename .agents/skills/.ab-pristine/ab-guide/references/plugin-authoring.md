@@ -675,7 +675,7 @@ errors.
 | Type | Fields |
 | --- | --- |
 | `TicketSearchQuery` | `text`, optional `state`, optional `labels`, `limit`, optional `cursor` |
-| `TicketSearchHit` | `id`, `title`, optional `state`, `labels`, `kind`, optional `target` |
+| `TicketSearchHit` | `id`, `title`, optional `state`, `labels`, `kind`, optional `target`, optional `priority` (`TicketPriority`) |
 | `TicketSearchPage` | `tickets: TicketSearchHit[]`, optional `cursor`, `diagnostics` |
 
 - **Matching.** A ticket matches when every whitespace-separated term of
@@ -689,6 +689,8 @@ errors.
   is source-defined and stable across pages. Reject a malformed or foreign
   cursor with the SDK's `TicketSearchCursorInvalid(sourceName, cursor)`;
   callers map it to the `search-cursor-invalid` refusal.
+- **Priority.** Set `priority` on a hit whose ticket is `urgent`, `high` or
+  `low`, taken from the search read itself; `normal` may be omitted.
 - **Cost.** Build each hit from the search read itself, never from a follow-up
   read per result. A failure rejects; it never falls back to `listAll`.
 
