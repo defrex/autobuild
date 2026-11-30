@@ -2931,7 +2931,9 @@ describe('Linear priority', () => {
     await source.create({ title: 'X', body: 'y', priority: 'normal' })
     await source.create({ title: 'X', body: 'y' })
 
-    expect(calls.slice(1, 4).map((call) => call.variables.input?.priority)).toEqual([1, 2, 4])
+    expect(
+      calls.slice(1, 4).map((call) => (call.variables.input as { priority?: number }).priority),
+    ).toEqual([1, 2, 4])
     expect([urgent, high, low].map((ticket) => ticket.priority)).toEqual(['urgent', 'high', 'low'])
     expect(calls[4]?.variables.input).not.toHaveProperty('priority')
     expect(calls[5]?.variables.input).not.toHaveProperty('priority')

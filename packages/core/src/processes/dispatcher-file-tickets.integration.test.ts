@@ -231,7 +231,7 @@ describe('minimal config dispatch over the real file tracker', () => {
     expect(h.launches).toEqual(['urgent-work', 'low-work', 'normal-work'])
     for (const slug of h.launches) {
       const created = (await h.store.getEvents(slug)).find((e) => e.type === 'build.created')
-      expect((created?.payload as { priority?: string }).priority).toBe(
+      expect((created!.payload as { priority?: string }).priority).toBe(
         slug === 'urgent-work' ? 'urgent' : undefined,
       )
     }
