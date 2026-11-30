@@ -365,6 +365,9 @@ export class RemoteBuildStore implements BuildStore {
     signal?: AbortSignal,
     capabilities: Record<string, string> = {},
     safety: Safety = method === 'POST' ? 'unsafe' : 'idempotent',
+    /** After a retry ends in a non-transient answer, a `GET` path whose ok
+     * answer replaces it, read within the same retry bound. */
+    recoverPath?: (final: Response) => string | undefined,
   ): Promise<Response> {
     const headers: Record<string, string> = {
       ...capabilities,
@@ -388,7 +391,25 @@ export class RemoteBuildStore implements BuildStore {
           ...(serialized !== undefined ? { body: serialized } : {}),
           ...(attemptSignal !== undefined ? { signal: attemptSignal } : {}),
         }),
-      { safety, ...(signal !== undefined ? { signal } : {}), policy: this.retry },
+      {
+        safety,
+        ...(signal !== undefined ? { signal } : {}),
+        policy: this.retry,
+        ...(recoverPath
+          ? {
+              recover: (final: Response, bound: AbortSignal) => {
+                const target = recoverPath(final)
+                if (target === undefined) return undefined
+                const { 'content-type': _, ...read } = headers
+                return this.fetchFn(`${this.base}${target}`, {
+                  method: 'GET',
+                  headers: read,
+                  signal: bound,
+                })
+              },
+            }
+          : {}),
+      },
     )
     if (method !== 'GET' && response.status === 413)
       throw await this.toError(response, {
@@ -485,14 +506,17 @@ export class RemoteBuildStore implements BuildStore {
       creationKey !== undefined
         ? async () => ((await this.buildCreationIdentity()) === 'keyed' ? 'idempotent' : 'unsafe')
         : 'unsafe',
+      // The server answers a repeated key with a conflict. After a retry that
+      // conflict means an earlier attempt landed and lost its response, so the
+      // build at the key's own slug, read within the retry bound, is this
+      // creation's result.
+      creationKey !== undefined
+        ? (final) =>
+            final.status === 409
+              ? this.buildPath(creationBuildSlug(input.repo, input.slug, creationKey))
+              : undefined
+        : undefined,
     )
-    // The server answers a repeated key with a conflict. After a retry that
-    // conflict means an earlier attempt landed and lost its response, so the
-    // build at the key's own slug is this creation's result.
-    if (response.status === 409 && creationKey !== undefined && responseAttempts(response) > 1) {
-      const created = await this.getBuild(creationBuildSlug(input.repo, input.slug, creationKey))
-      if (created !== null) return created
-    }
     if (!response.ok) throw await this.toError(response)
     return buildRecordWireSchema.parse(await response.json())
   }

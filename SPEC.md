@@ -1691,8 +1691,8 @@ timer, buffering, probe or extra read.
   (connection refused, unresolvable host, connect timeout).
 - **A retried keyed build creation** that the server answers with a conflict
   found an earlier attempt's build: that attempt landed and lost its response.
-  The client point-reads the key's derived slug and returns that build. A
-  conflict on a first attempt is still a conflict.
+  The client point-reads the key's derived slug within the same retry bound
+  and returns that build. A conflict on a first attempt is still a conflict.
 - **Limits.** At most three attempts, with equal-jitter backoff of 250–500 ms
   then 500–1000 ms. `Retry-After` (seconds or an HTTP date) lengthens a delay;
   one over 5 s is not retried.

@@ -1919,7 +1919,9 @@ describe('rollup values (SPEC §7.7)', () => {
 
 describe('transient retries', () => {
   /** Fake retry seams: no real timers; `fire` aborts the retry bound. */
-  function retrying(answers: Array<Response | ((signal?: AbortSignal) => Response)>) {
+  function retrying(
+    answers: Array<Response | ((signal?: AbortSignal) => Response | Promise<Response>)>,
+  ) {
     const calls: { path: string; signal: AbortSignal | undefined }[] = []
     const timeouts: number[] = []
     let controller: AbortController | undefined
@@ -2036,6 +2038,29 @@ describe('transient retries', () => {
       repeat.store.createBuild({ slug: 's', repo: '/r', creationKey: 'k' }),
     ).rejects.toThrow('already exists')
     expect(repeat.calls).toHaveLength(1)
+
+    // The adoption read belongs to the creation's retry bound: a stalled body
+    // or a hung request ends there, never past the invocation deadline.
+    const hung = (signal?: AbortSignal) =>
+      new Promise<Response>((_, reject) =>
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true }),
+      )
+    for (const adoption of [stalled(200), hung]) {
+      const { store, calls, fire } = retrying([
+        () => {
+          throw new Error('create response lost')
+        },
+        Response.json({ capabilities: ['build-creation-key-v1'] }),
+        conflict(),
+        adoption,
+      ])
+      const pending = store.createBuild({ slug: 's', repo: '/r', creationKey: 'k' })
+      for (let i = 0; i < 100 && calls.length < 4; i++) await Promise.resolve()
+      for (let i = 0; i < 5; i++) await Promise.resolve()
+      expect(calls[3]?.signal?.aborted).toBe(false)
+      fire()
+      expect(await rejectionOf(pending)).toBeInstanceOf(RemoteUnavailableError)
+    }
 
     const allocated = retrying([unavailable(), Response.json({ capabilities: [] })])
     await expect(

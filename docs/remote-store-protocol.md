@@ -1617,7 +1617,8 @@ Five shipped behaviors do not add `BuildStore` routes:
     scan cadence and operator presence; and `POST /builds` with a creation key
     when `/health` advertises `build-creation-key-v1`. A retried keyed create
     answered `409 conflict` means an earlier attempt landed and lost its
-    response, so the client returns the build at the key's derived slug.
+    response, so the client returns the build at the key's derived slug,
+    read within the same retry bound.
   - **Every other `POST`** retries only a `429` or a transport failure that
     preceded delivery (connection refused, unresolvable host, connect timeout).
   - **One bound.** The first retryable failure fixes a bound of 10 s, or the

@@ -263,6 +263,10 @@ export async function fetchWithRetry(
     policy: RemoteRetryPolicy | false
     /** Names the server in a status-only failure description. */
     label?: string
+    /** After a retry ends in a non-transient answer, an alternative request
+     * issued on the retry bound; its body is read under the bound, and an ok
+     * answer replaces the final one. */
+    recover?: (final: Response, bound: AbortSignal) => Promise<Response> | undefined
   },
 ): Promise<Response> {
   const { policy, signal: caller } = opts
@@ -320,6 +324,20 @@ export async function fetchWithRetry(
     throw transportOutcome(failure.error, attempts)
   }
 
+  const recovered = async (final: Response): Promise<Response> => {
+    let alternative: Response | undefined
+    try {
+      const pending = opts.recover!(final, bound)
+      if (pending === undefined) return final
+      alternative = await raceAbort(pending, bound)
+      const bytes = await readAllUnderBound(alternative, bound)
+      return alternative.ok ? rebuild(alternative, bytes, attempts) : final
+    } catch (thrown) {
+      if (thrown instanceof BoundAborted || bound.aborted) throw boundOutcome()
+      throw transportOutcome(thrown, attempts)
+    }
+  }
+
   try {
     for (;;) {
       if (response !== undefined) {
@@ -333,8 +351,10 @@ export async function fetchWithRetry(
           error = thrown
           continue
         }
-        if (!isTransientStatus(response.status, parseJson(bytes)))
-          return rebuild(response, bytes, attempts)
+        if (!isTransientStatus(response.status, parseJson(bytes))) {
+          const final = rebuild(response, bytes, attempts)
+          return attempts > 1 && opts.recover ? await recovered(final) : final
+        }
         failure = { kind: 'status', response, bytes }
       } else {
         if (caller?.aborted) throw caller.reason
