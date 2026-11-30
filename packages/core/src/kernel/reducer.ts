@@ -16,7 +16,7 @@ import {
   projectEvents,
   type CompatibilityState,
 } from '../events/compatibility'
-import type { IssueLink, NativeSessionHandle, TicketPriority } from '../ports/types'
+import type { BuildPriority, IssueLink, NativeSessionHandle } from '../ports/types'
 import { advanceLanding, type LandingState } from './landing-state'
 import { advanceIntegration, type IntegrationState } from './integration-state'
 import { advanceNodeRestack, type NodeRestackState } from './node-restack-state'
@@ -503,7 +503,7 @@ export interface BuildState {
   /** Slot-admission priority: frozen from the claimed ticket by
    * `build.created`, changed by `build.priority-set`. Absent reads as normal
    * (`buildPriority`). */
-  priority?: TicketPriority
+  priority?: BuildPriority
   /** Latest spec artifact rev — `spec.imported`/`spec.authored` set it,
    * `spec.revised` bumps it (§6.3: rev N+1 restarts leaves from plan and nodes from collection). */
   specRev?: number
@@ -701,7 +701,7 @@ export interface BuildAcc {
   issueLinks: BuildIssueLink[]
   issueLinksSealedSeq?: number
   profile?: BuildProfile
-  priority?: TicketPriority
+  priority?: BuildPriority
   finalizeCompletedSeq: number
   pipelineSettled?: number
   slotAdmittedSeq?: number

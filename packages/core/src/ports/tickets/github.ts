@@ -443,6 +443,7 @@ export class GitHubTicketSource implements TicketSource {
   readonly readyAssignee = true
   readonly assignees = true
   readonly integrationTree = true
+  readonly kindLabel = NODE_LABEL
 
   private readonly transport: GitHubRequest
   private readonly owner: string

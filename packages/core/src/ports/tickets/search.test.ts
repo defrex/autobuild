@@ -7,6 +7,8 @@ import {
   TicketSearchCursorInvalid,
   TicketSearchUnsupported,
 } from './search'
+import { FakeTicketSource } from './fake'
+import { compatibleTicketSource } from './tree'
 
 function ticket(id: string, over: Partial<Omit<Ticket, 'ref'>> = {}): Ticket {
   return {
@@ -118,5 +120,54 @@ describe('searchTickets', () => {
     for (const input of [{ text: '  ' }, { text: 'x', limit: 0 }, { text: 'x', limit: 101 }]) {
       await expect(searchTickets(source, input)).rejects.toThrow()
     }
+  })
+})
+
+describe('search hit priority', () => {
+  test('hits keep urgent, high and low and omit normal', async () => {
+    const hit = (id: string, priority?: string) => ({
+      id,
+      title: id,
+      labels: [],
+      kind: 'work' as const,
+      ...(priority !== undefined ? { priority } : {}),
+    })
+    const source = {
+      name: 'stub',
+      search: async () => ({
+        tickets: [
+          hit('u', 'urgent'),
+          hit('h', 'high'),
+          hit('l', 'low'),
+          hit('n', 'normal'),
+          hit('a'),
+          hit('g', 'medium'),
+        ],
+        diagnostics: [],
+      }),
+    } as unknown as TicketSource
+    const page = await searchTickets(source, { text: 'x' })
+    expect(page.tickets.map((t) => t.priority)).toEqual([
+      'urgent',
+      'high',
+      'low',
+      undefined,
+      undefined,
+      undefined,
+    ])
+    expect(page.tickets.slice(3).some((t) => 'priority' in t)).toBe(false)
+  })
+
+  test('an in-memory source carries each ticket level onto its hit', async () => {
+    const fake = new FakeTicketSource()
+    await fake.create({ title: 'needle high', body: '', priority: 'high' })
+    await fake.create({ title: 'needle low', body: '', priority: 'low' })
+    await fake.create({ title: 'needle plain', body: '' })
+    const page = await searchTickets(compatibleTicketSource(fake), { text: 'needle' })
+    expect(Object.fromEntries(page.tickets.map((t) => [t.title, t.priority]))).toEqual({
+      'needle high': 'high',
+      'needle low': 'low',
+      'needle plain': undefined,
+    })
   })
 })

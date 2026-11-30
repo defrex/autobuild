@@ -2,7 +2,8 @@ import type { Ticket, TicketDraft, TicketSource, TicketUpdate } from '../types'
 import { checkTicketRevision } from './revision'
 import { validateTicketUpdate } from './update'
 import { refuseUnsupportedIssueLinks } from './issue-links'
-import { refuseUnsupportedPriority, withoutUnsupportedPriority } from './priority'
+import { refuseUnsupportedPriority, ticketPriority, withoutUnsupportedPriority } from './priority'
+import { priorityLabelSource } from './priority-labels'
 import { refuseUnsupportedAssignees } from './assignees'
 import { objectiveBlocks } from '../../objective'
 
@@ -14,14 +15,14 @@ export function normalizeTicket(
   priority = true,
   assignees = true,
 ): Ticket {
-  const { target, issueLinks: links, priority: urgency, assignees: assigned, ...rest } = ticket
+  const { target, issueLinks: links, priority: level, assignees: assigned, ...rest } = ticket
   return {
     ...rest,
     kind: supported ? (ticket.kind ?? 'work') : 'work',
     ...(supported && target !== undefined ? { target } : {}),
     ...(issueLinks && links !== undefined ? { issueLinks: links } : {}),
     // Normal is the absence of the field, so strict wire schemas never see it.
-    ...(priority && urgency === 'urgent' ? { priority: urgency } : {}),
+    ...(priority && ticketPriority({ priority: level }) !== 'normal' ? { priority: level } : {}),
     ...(assignees && assigned !== undefined ? { assignees: assigned } : {}),
   }
 }
@@ -105,11 +106,12 @@ function writablePatch(source: TicketSource, patch: TicketUpdate): TicketUpdate 
 }
 
 /** Forward through an empty facade so frozen source properties do not constrain
- * proxy results. Methods and accessors still receive the original source. */
+ * proxy results. Methods and accessors still receive the original source. A
+ * source without native priority gets the `priority:<level>` label fallback. */
 export function compatibleTicketSource(source: TicketSource): TicketSource {
-  return new Proxy(Object.create(source) as TicketSource, {
+  const target = source.priority ? source : priorityLabelSource(source)
+  return new Proxy(Object.create(target) as TicketSource, {
     get(_facade, property) {
-      const target = source
       const value = Reflect.get(target, property, target)
       if (typeof value !== 'function') return value
       if (property === 'get')

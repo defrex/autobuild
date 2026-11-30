@@ -249,7 +249,7 @@ import { readBuildSelector, readBuildFacts, type CurrentBuildFacts } from '../st
 import { ensureExecutionProgress } from './execution-no-progress'
 import { ticketIdentity } from '../ports/tickets/identity'
 import { holdsState, ticketLifecycle } from '../ports/tickets/lifecycle'
-import { ticketPriority, urgentFirstBy } from '../ports/tickets/priority'
+import { dispatchPriority, urgentFirstBy } from '../ports/tickets/priority'
 import { ensureDispatchBudget } from './dispatch-failure-budget'
 import type { TicketSourceDegradation } from '../kernel/ticket-source-health'
 /**
@@ -329,8 +329,8 @@ import type {
   HeadChecks,
   IssueLink,
   PrState,
+  BuildPriority,
   Ticket,
-  TicketPriority,
   TicketSource,
   WorkspaceProvider,
   WorkspaceProvisionResult,
@@ -1292,7 +1292,7 @@ export class Dispatcher {
   private tickLaunched: ReadonlySet<string> = new Set()
   /** Per tick: finished leaves the admission gate turned away or deferred,
    * with their priority. Intake reserves their slots. */
-  private readonly slotWaiters = new Map<string, TicketPriority>()
+  private readonly slotWaiters = new Map<string, BuildPriority>()
   /** Per tick, in visit order: normal parked admissions that would have taken
    * a free slot before this tick's dispatch evaluated urgent claims (SPEC §12
    * "Slot admission order"). Nothing was written for them;
@@ -4181,7 +4181,7 @@ export class Dispatcher {
    * claims. `occupied` counts every other build holding a slot. */
   private slotAdmission(
     slug: string,
-    priority: TicketPriority,
+    priority: BuildPriority,
     occupied: number,
     projection: DispatchCapacity,
   ): 'admit' | 'wait' | 'defer' {
@@ -7470,7 +7470,7 @@ export class Dispatcher {
 
   /** The claimed ticket's priority, frozen on `build.created`; normal is omitted. */
   private claimedPriority(ticket: Ticket): { priority?: 'urgent' } {
-    return this.deps.tickets.priority && ticketPriority(ticket) === 'urgent'
+    return this.deps.tickets.priority && dispatchPriority(ticket) === 'urgent'
       ? { priority: 'urgent' }
       : {}
   }
@@ -8796,9 +8796,9 @@ export class Dispatcher {
     // Each ready ticket's claim tier: an optimization attempt claims at its
     // node's current build priority, any other ticket at its own priority
     // when the source stores one. Filled once the claimable set is known.
-    let attemptTiers = new Map<string, TicketPriority>()
-    const tierOf = (ticket: Ticket): TicketPriority =>
-      attemptTiers.get(ticket.ref.id) ?? (tickets.priority ? ticketPriority(ticket) : 'normal')
+    let attemptTiers = new Map<string, BuildPriority>()
+    const tierOf = (ticket: Ticket): BuildPriority =>
+      attemptTiers.get(ticket.ref.id) ?? (tickets.priority ? dispatchPriority(ticket) : 'normal')
     const urgentClaim = (ticket: Ticket) =>
       !targeted && ticket.kind !== 'node' && tierOf(ticket) === 'urgent'
     // A targeted ticket's tier is its request's, never its ticket's priority.
@@ -9462,10 +9462,8 @@ export class Dispatcher {
    * other tickets keep their own tier. Costs one served node state per open,
    * unstopped optimization node a ready ticket targets, and none otherwise.
    */
-  private async attemptClaimTiers(
-    tickets: readonly Ticket[],
-  ): Promise<Map<string, TicketPriority>> {
-    const tiers = new Map<string, TicketPriority>()
+  private async attemptClaimTiers(tickets: readonly Ticket[]): Promise<Map<string, BuildPriority>> {
+    const tiers = new Map<string, BuildPriority>()
     const candidates = tickets.filter(
       (ticket) => ticket.target !== undefined && ticket.kind !== 'node',
     )
