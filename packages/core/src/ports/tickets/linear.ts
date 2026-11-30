@@ -124,7 +124,8 @@ interface GqlIssue {
   title: string
   description: string | null
   url: string
-  /** Linear's 0–4 scale; only 1 (Urgent) maps to `urgent`. */
+  /** Linear's 0–4 scale: 1 Urgent, 2 High and 4 Low map to their levels;
+   * 3 Medium and 0 No priority read as `normal`. */
   priority?: number
   state: { name: string; type: string } | null
   labels: { nodes: Array<{ name: string }>; pageInfo?: PageInfo }
@@ -274,12 +275,13 @@ function nextCursor(info: PageInfo | undefined, seen: Set<string>): string | nul
 // nodeLabels 1 + 1.1 + parent 1 + .1 + 1.1 + 2.1 ≈ 65, so at the contract's
 // maximum limit of 100: 100 * 65 + wrappers < 6,600. Bodies are never selected.
 const SEARCH_LABEL_PAGE_SIZE = 50
-const SEARCH_QUERY = `query SearchIssues($filter: IssueFilter!, $first: Int!, $after: String, $nodeLabel: IssueLabelFilter!) { issues(filter: $filter, first: $first, after: $after, includeArchived: true, orderBy: createdAt) { nodes { identifier title state { name } labels(first: ${SEARCH_LABEL_PAGE_SIZE}) { nodes { name } ${PAGE_INFO} } nodeLabels: labels(filter: $nodeLabel, first: 1) { nodes { name } } parent { identifier team { key } labels(filter: $nodeLabel, first: 1) { nodes { name } } } } ${PAGE_INFO} } }`
+const SEARCH_QUERY = `query SearchIssues($filter: IssueFilter!, $first: Int!, $after: String, $nodeLabel: IssueLabelFilter!) { issues(filter: $filter, first: $first, after: $after, includeArchived: true, orderBy: createdAt) { nodes { identifier title priority state { name } labels(first: ${SEARCH_LABEL_PAGE_SIZE}) { nodes { name } ${PAGE_INFO} } nodeLabels: labels(filter: $nodeLabel, first: 1) { nodes { name } } parent { identifier team { key } labels(filter: $nodeLabel, first: 1) { nodes { name } } } } ${PAGE_INFO} } }`
 const SEARCH_CURSOR_PREFIX = 'linear1.'
 
 interface GqlSearchIssue {
   identifier: string
   title: string
+  priority?: number
   state: { name: string } | null
   labels: Connection<{ name: string }>
   nodeLabels: { nodes: Array<{ name: string }> }
@@ -340,6 +342,18 @@ const DELETE_RELATION_MUTATION = `mutation DeleteRelation($id: String!) { issueR
 // Linear priority: 0 = No priority, 1 = Urgent, 2 = High, 3 = Medium, 4 = Low.
 const LINEAR_NO_PRIORITY = 0
 const LINEAR_URGENT = 1
+const LINEAR_HIGH = 2
+const LINEAR_LOW = 4
+/** Every level but `normal`, as Linear stores it. */
+const LINEAR_LEVELS = { urgent: LINEAR_URGENT, high: LINEAR_HIGH, low: LINEAR_LOW } as const
+
+/** Linear's number as a ticket level; Medium and No priority are normal. */
+function linearLevel(priority: number | undefined): keyof typeof LINEAR_LEVELS | undefined {
+  if (priority === LINEAR_URGENT) return 'urgent'
+  if (priority === LINEAR_HIGH) return 'high'
+  if (priority === LINEAR_LOW) return 'low'
+  return undefined
+}
 const linearReservedIssueIdSchema = z.uuidv4()
 
 type ReadQuery = <T>(
@@ -684,6 +698,9 @@ export class LinearTicketSource implements TicketSource {
         labels: issue.labels.nodes.map((label) => label.name),
         kind: issue.nodeLabels.nodes.length > 0 ? 'node' : 'work',
         ...(target !== undefined ? { target } : {}),
+        ...(linearLevel(issue.priority) !== undefined
+          ? { priority: linearLevel(issue.priority) }
+          : {}),
       }
     })
     const next = nextCursor(data.issues.pageInfo, new Set())
@@ -881,7 +898,8 @@ export class LinearTicketSource implements TicketSource {
     if (reservedId !== undefined) input.id = reservedId
     if (assigneeId !== undefined) input.assigneeId = assigneeId
     // `normal` needs nothing: Linear creates issues with No priority.
-    if (draft.priority === 'urgent') input.priority = LINEAR_URGENT
+    if (draft.priority !== undefined && draft.priority !== 'normal')
+      input.priority = LINEAR_LEVELS[draft.priority]
 
     let issue: GqlIssue | null = null
     let createError: unknown
@@ -941,12 +959,13 @@ export class LinearTicketSource implements TicketSource {
         validated.target = await this.validateTree(id, { ...validated, kind: effectiveKind })
     }
     const input: Record<string, unknown> = {}
-    if (validated.priority === 'urgent') input.priority = LINEAR_URGENT
-    // `normal` clears only Urgent; High, Medium or Low set by a person stays.
-    // A person setting Urgent between this read and the write keeps it.
+    if (validated.priority !== undefined && validated.priority !== 'normal')
+      input.priority = LINEAR_LEVELS[validated.priority]
+    // `normal` clears Urgent, High or Low; Medium set by a person stays. A
+    // person setting a level between this read and the write keeps it.
     else if (
       validated.priority === 'normal' &&
-      (await this.currentPriority('update', id)) === LINEAR_URGENT
+      linearLevel(await this.currentPriority('update', id)) !== undefined
     )
       input.priority = LINEAR_NO_PRIORITY
     const issueId = await this.resolveIssueId('update', id)
@@ -966,7 +985,7 @@ export class LinearTicketSource implements TicketSource {
         )
       }
     }
-    // Only a priority-only `normal` patch on a non-urgent issue gets here
+    // Only a priority-only `normal` patch on a Medium or No priority issue gets here
     // empty; there is nothing to write.
     if (Object.keys(input).length === 0) return
 
@@ -1578,7 +1597,7 @@ export class LinearTicketSource implements TicketSource {
       issue.parent.labels.nodes.some((label) => label.name === 'node')
         ? issue.parent.identifier
         : undefined
-    const priority = issue.priority === LINEAR_URGENT ? ('urgent' as const) : undefined
+    const priority = linearLevel(issue.priority)
     return {
       kind,
       ...(target !== undefined ? { target } : {}),

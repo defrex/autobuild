@@ -13,6 +13,8 @@ export {
   TICKET_ISSUE_LINKS_CAPABILITY,
   TICKET_PRIORITY_HEADER,
   TICKET_PRIORITY_CAPABILITY,
+  TICKET_PRIORITY_LEVELS_HEADER,
+  TICKET_PRIORITY_LEVELS_CAPABILITY,
   TICKET_DEPENDENCY_STATE_HEADER,
   TICKET_DEPENDENCY_STATE_CAPABILITY,
   TICKET_POLICY_ROLES_HEADER,
@@ -53,7 +55,10 @@ export {
   refuseUnsupportedPriority,
   withoutUnsupportedPriority,
   ticketPriority,
+  dispatchPriority,
+  byPriority,
   urgentFirst,
+  TICKET_PRIORITIES,
   type TicketPriority,
 } from './priority'
 export { TicketAssigneesUnsupported } from './assignees'

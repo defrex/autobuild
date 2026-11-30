@@ -315,7 +315,9 @@ export class FileTicketSource implements TicketSource {
         ? { blockedBy: [...draft.blockedBy] }
         : {}),
       ...(draft.issueLinks?.length ? { issueLinks: normalizeIssueLinks(draft.issueLinks) } : {}),
-      ...(draft.priority === 'urgent' ? { priority: 'urgent' as const } : {}),
+      ...(draft.priority !== undefined && draft.priority !== 'normal'
+        ? { priority: draft.priority }
+        : {}),
       ...(opts.idempotencyKey !== undefined ? { idempotencyKey: opts.idempotencyKey } : {}),
     }
     if (taken.has(front.id)) throw new Error(`requested ticket id already occupied: ${front.id}`)
@@ -724,7 +726,9 @@ export class FileTicketSource implements TicketSource {
         ? { blockedBy: [...front.blockedBy] }
         : {}),
       ...(front.issueLinks?.length ? { issueLinks: normalizeIssueLinks(front.issueLinks) } : {}),
-      ...(front.priority === 'urgent' ? { priority: 'urgent' as const } : {}),
+      ...(front.priority !== undefined && front.priority !== 'normal'
+        ? { priority: front.priority }
+        : {}),
     }
   }
 }
@@ -739,7 +743,7 @@ function setIssueLinks(front: Frontmatter, links: TicketUpdate['issueLinks']): v
 /** Urgent sets the key; normal removes it. */
 function setPriority(front: Frontmatter, priority: TicketUpdate['priority']): void {
   if (priority === undefined) return
-  if (priority === 'urgent') front.priority = priority
+  if (priority !== 'normal') front.priority = priority
   else delete front.priority
 }
 

@@ -116,3 +116,16 @@ it and so never clear an urgent ticket. Current services echo the header on
 every ticket response, so a current client recognizes a published service's
 strict-schema refusal of `priority` as `TicketPriorityUnsupported`.
 `tickets-v1.2.ts` stays unchanged.
+
+The published v1.11.1 ticket protocol is frozen in `tickets-v1.11.ts`, the
+last wire whose priority is `urgent | normal` and whose search hits carry no
+priority. Its runtime dependencies (the two-level priority enum, the search
+limit, issue-link uniqueness and state-name matching) are inlined; the
+ticket-reference decoder is the frozen v0.12 dependency. The four priority
+levels require the explicit `x-autobuild-ticket-priority-levels: 1`
+capability. A client sending only `x-autobuild-ticket-priority: 1` reads
+`urgent` as urgent and `high` and `low` as `normal`, and its search hits omit
+priority. Current services echo the levels header on every ticket response,
+so a current client recognizes a published service's strict-schema refusal of
+`high` or `low` as `TicketPriorityUnsupported`. Contracts exercise both
+directions. `tickets-v1.11.ts` stays unchanged.

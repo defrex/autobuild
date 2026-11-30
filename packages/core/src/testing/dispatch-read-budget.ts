@@ -2410,6 +2410,59 @@ export async function githubTicketSearchRequestBudget(
   expect(sequences[1]).toEqual(sequences[0]!)
 }
 
+export interface TicketPriorityLabelFixture {
+  /** A raw source without native priority. */
+  source: TicketSource
+  /** The ready criteria dispatch lists with. */
+  criteria: import('../ports/types').TicketCriteria
+  /** A seeded ready ticket carrying the `priority:high` label. */
+  highId: string
+  reset(): void
+  /** Provider requests since the last reset, in order. */
+  requests(): string[]
+}
+
+/** The label fallback reads priority from data a read already returned: for
+ * every recurring read the raw source offers, at 1 and 100 tickets, the
+ * facade issues exactly the raw source's request sequence (none when the raw
+ * read issues none), so it adds zero requests whatever the raw read costs. A
+ * seeded `priority:high` label reads as `high` and never appears among
+ * `labels`. */
+export async function ticketPriorityLabelReadBudget(
+  fixture: (population: number) => Promise<TicketPriorityLabelFixture>,
+): Promise<void> {
+  const { compatibleTicketSource } = await import('../ports/tickets/tree')
+  for (const population of [1, 100]) {
+    const { source, criteria, highId, reset, requests } = await fixture(population)
+    expect(source.priority).toBeFalsy()
+    const facade = compatibleTicketSource(source)
+    expect(facade.priority).toBe(true)
+    const reads: Array<[string, (from: TicketSource) => Promise<unknown>]> = [
+      ['listReady', (from) => from.listReady(criteria)],
+      ['get', (from) => from.get(highId)],
+      ['dependencyStates', (from) => from.dependencyStates([highId])],
+    ]
+    if (source.listAll) reads.push(['listAll', (from) => from.listAll!()])
+    if (source.listPage) reads.push(['listPage', (from) => from.listPage!(criteria, { limit: 10 })])
+    for (const [name, read] of reads) {
+      await read(source)
+      reset()
+      await read(source)
+      const raw = requests()
+      reset()
+      await read(facade)
+      expect({ name, requests: requests() }).toEqual({ name, requests: raw })
+    }
+    const high = await facade.get(highId)
+    expect(high?.priority).toBe('high')
+    expect(high?.labels.some((label) => label.toLowerCase().startsWith('priority:'))).toBe(false)
+    const ready = (await facade.listReady(criteria)).tickets.find(
+      (ticket) => ticket.ref.id === highId,
+    )
+    expect(ready?.priority).toBe('high')
+  }
+}
+
 /** Builds one dispatcher pass's observation inputs for a node build over a
  * fresh memory store, reporting which listing path the source decided on
  * before the pass; `observe` then observes the node with those inputs. */

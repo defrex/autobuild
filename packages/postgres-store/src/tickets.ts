@@ -35,6 +35,11 @@ import type {
 } from '@defrex/autobuild/plugin-sdk'
 import { validateTicketUpdate } from '@defrex/autobuild/ticket-update'
 import { assertTicketSchema } from './schema'
+
+/** A stored level other than `normal`; anything else reads normal. */
+function storedLevel(value: unknown): 'urgent' | 'high' | 'low' | undefined {
+  return value === 'urgent' || value === 'high' || value === 'low' ? value : undefined
+}
 import { PlanRetryRunner, type Exec } from './retry'
 
 type Row = Record<string, unknown>
@@ -244,7 +249,7 @@ export class PostgresTicketSource implements TicketSource {
       labels: strings(row.labels),
       ...(blockedBy.length > 0 ? { blockedBy } : {}),
       ...(issueLinks.length > 0 ? { issueLinks } : {}),
-      ...(row.priority === 'urgent' ? { priority: 'urgent' as const } : {}),
+      ...(storedLevel(row.priority) !== undefined ? { priority: storedLevel(row.priority) } : {}),
     }
   }
 
@@ -280,7 +285,7 @@ export class PostgresTicketSource implements TicketSource {
           AND target_id = (SELECT n.id FROM ab_tickets n
             WHERE n.repo = ${this.repo} AND lower(n.readable_id) = lower(${nodeId})
               AND n.readable_id = ${nodeId})
-        ORDER BY (priority = 'urgent') DESC, created_at, id`
+        ORDER BY CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END, created_at, id`
       // Sequential for the same pinned-connection reason as `listReady`.
       const tickets: Ticket[] = []
       for (const row of rows) tickets.push(await this.record(q, row))
@@ -355,7 +360,7 @@ export class PostgresTicketSource implements TicketSource {
           ARRAY(SELECT t.readable_id FROM ab_ticket_blockers b JOIN ab_tickets t ON t.repo = b.repo AND t.id = b.blocker_id WHERE b.repo = ab_tickets.repo AND b.ticket_id = ab_tickets.id ORDER BY t.readable_id) AS blockers
           FROM ab_tickets WHERE repo = ${this.repo}
           AND (${state}::text IS NULL OR state = ${state}) AND labels @> ${q.array(labels, 'text')}
-          ORDER BY (priority = 'urgent') DESC, created_at, id LIMIT ${page.limit} OFFSET ${offset}`
+          ORDER BY CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END, created_at, id LIMIT ${page.limit} OFFSET ${offset}`
       const tickets: Ticket[] = []
       for (const row of rows) tickets.push(await this.record(q, row))
       return { tickets, diagnostics: [], total }
@@ -413,10 +418,10 @@ export class PostgresTicketSource implements TicketSource {
             OR (SELECT count(*) FROM names WHERE lower(name COLLATE "und-x-icu") = lower(${state}::text COLLATE "und-x-icu")) = 1) AS ok)
         SELECT r.ok,
           CASE WHEN r.ok THEN NULL ELSE ARRAY(SELECT name FROM names) END AS state_names,
-          h.readable_id, h.title, h.hit_state, h.labels, h.kind, h.search_number, h.target_readable_id
+          h.readable_id, h.title, h.hit_state, h.labels, h.kind, h.priority, h.search_number, h.target_readable_id
         FROM resolved r LEFT JOIN LATERAL (
           SELECT ab_tickets.readable_id, ab_tickets.title, ab_tickets.state AS hit_state,
-            ab_tickets.labels, ab_tickets.kind, ab_tickets.ticket_number::text AS search_number,
+            ab_tickets.labels, ab_tickets.kind, ab_tickets.priority, ab_tickets.ticket_number::text AS search_number,
             (SELECT t.readable_id FROM ab_tickets t WHERE t.repo = ab_tickets.repo AND t.id = ab_tickets.target_id) AS target_readable_id
           FROM ab_tickets
           WHERE r.ok AND ab_tickets.repo = ${this.repo}
@@ -457,6 +462,7 @@ export class PostgresTicketSource implements TicketSource {
       labels: strings(row.labels),
       kind: row.kind === 'node' ? 'node' : 'work',
       ...(row.target_readable_id == null ? {} : { target: String(row.target_readable_id) }),
+      ...(storedLevel(row.priority) !== undefined ? { priority: storedLevel(row.priority) } : {}),
     }))
     return {
       tickets,
@@ -481,14 +487,14 @@ export class PostgresTicketSource implements TicketSource {
       if (criteria.state === undefined) await this.seed(q)
       const state = criteria.state === undefined ? null : await this.state(q, criteria.state)
       // Project targets in the listing statement to avoid per-record lookups.
-      // Urgent first, each class in filing order, in the same statement.
+      // Urgent, high, normal, then low, each in filing order, in one statement.
       const rows: Row[] = await q`SELECT *, revision::text AS revision,
         (SELECT t.readable_id FROM ab_tickets t WHERE t.repo = ab_tickets.repo AND t.id = ab_tickets.target_id) AS target_readable_id,
         ARRAY(SELECT t.readable_id FROM ab_ticket_blockers b JOIN ab_tickets t ON t.repo = b.repo AND t.id = b.blocker_id WHERE b.repo = ab_tickets.repo AND b.ticket_id = ab_tickets.id ORDER BY t.readable_id) AS blockers FROM ab_tickets
         WHERE repo = ${this.repo}
           AND (${state}::text IS NULL OR state = ${state})
           AND labels @> ${q.array(labels, 'text')}
-        ORDER BY (priority = 'urgent') DESC, created_at, id`
+        ORDER BY CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END, created_at, id`
       // Sequential, not `Promise.all`: every statement of a body runs on one
       // pinned connection, and failure attribution (`Attempt.inFlight` in
       // `./retry`) requires the statements to be ordered.
@@ -648,7 +654,7 @@ export class PostgresTicketSource implements TicketSource {
         const labels = patch.labels ?? strings(row.labels)
         const stored = issueLinksOf(row)
         const links = patch.issueLinks ?? stored
-        const storedPriority = row.priority === 'urgent' ? 'urgent' : 'normal'
+        const storedPriority = storedLevel(row.priority) ?? 'normal'
         const priority = patch.priority ?? storedPriority
         changed =
           kind !== row.kind ||
