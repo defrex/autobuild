@@ -5,12 +5,16 @@ import {
 } from '../kernel/ticket-migrations'
 import { updateTicketTarget } from '../kernel/node-parent'
 import { normalizeIssueLinks, type IssueLinkInput } from '../ports/tickets/issue-links'
-import { urgentFirst } from '../ports/tickets/priority'
+import { byPriority, namedPriority } from '../ports/tickets/priority'
 import { creationAssignees } from '../ports/tickets/assignees'
 import { creationLabels } from '../ports/tickets/labels'
 import type { IssueLink, TicketSearchPage } from '../ports/types'
 import { searchTickets } from '../ports/tickets/search'
-import { projectTicketTree, compatibleTicketSource } from '../ports/tickets/tree'
+import {
+  projectTicketTree,
+  compatibleTicketSource,
+  type TicketTreeEntry,
+} from '../ports/tickets/tree'
 import { readBuildFacts } from '../store/reduced-reads'
 import { samplePinnedAssets, preparePinnedAssets } from '../store/ticket-assets'
 import type { TicketRef } from '../ontology'
@@ -149,13 +153,15 @@ export async function searchOperatorTickets(opts: {
   cursor?: string
 }): Promise<TicketSearchPage> {
   const { source } = await openOperatorTickets(opts)
-  return searchTickets(source, {
+  const page = await searchTickets(source, {
     text: opts.query,
     ...(opts.state !== undefined ? { state: opts.state } : {}),
     ...(opts.labels !== undefined ? { labels: opts.labels } : {}),
     ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
     ...(opts.cursor !== undefined ? { cursor: opts.cursor } : {}),
   })
+  // Operator outputs name every hit's priority, `normal` included.
+  return { ...page, tickets: page.tickets.map(namedPriority) }
 }
 
 export async function listOperatorTickets(opts: {
@@ -181,18 +187,21 @@ export async function listOperatorTickets(opts: {
     nativePage ? source.listPage!(criteria, opts.page!) : source.listReady(criteria),
     opts.backend.statesFor(context, source),
   ])
-  // Native pages arrive ordered; the fallback mirrors the dispatcher's claim
+  // Native pages arrive ordered; the fallback matches a native page's priority
   // order. listReady is in the source's filing order, so reversing it is newest
   // filed first.
   const ordered = nativePage
     ? listing.tickets
     : opts.page?.order === 'newest'
       ? [...listing.tickets].reverse()
-      : urgentFirst(listing.tickets)
+      : byPriority(listing.tickets)
   const offset = opts.page?.offset ?? 0
   return {
     states,
-    tickets: opts.page && !nativePage ? ordered.slice(offset, offset + opts.page.limit) : ordered,
+    tickets: (opts.page && !nativePage
+      ? ordered.slice(offset, offset + opts.page.limit)
+      : ordered
+    ).map(namedPriority),
     diagnostics: listing.diagnostics,
     criteria,
     triageState,
@@ -275,7 +284,7 @@ export async function getOperatorTicket(opts: {
   const ticket = await requireTicket(source, opts.id)
   const blockers = await source.dependencyStates(ticket.blockedBy ?? [])
   return {
-    ticket,
+    ticket: namedPriority(ticket),
     blockers,
     build: await matchingBuild(
       opts.store,
@@ -393,7 +402,7 @@ export async function mutateOperatorTicket(opts: {
             )
   const blockers = await source.dependencyStates(ticket.blockedBy ?? [])
   return {
-    ticket,
+    ticket: namedPriority(ticket),
     blockers,
     build: await matchingBuild(
       opts.store,
@@ -459,7 +468,17 @@ export async function readTicketTree(source: TicketSource, root: string) {
       `${source.name} cannot enumerate all tickets; use a source with listAll support`,
     )
   const listing = await source.listAll()
-  return { ...projectTicketTree(listing.tickets, root), diagnostics: listing.diagnostics }
+  const tree = projectTicketTree(listing.tickets, root)
+  // Tree outputs name every ticket's priority, `normal` included.
+  return { ...tree, children: namedTree(tree.children), diagnostics: listing.diagnostics }
+}
+
+function namedTree(entries: TicketTreeEntry[]): TicketTreeEntry[] {
+  return entries.map((entry) => ({
+    ...entry,
+    ticket: namedPriority(entry.ticket),
+    children: namedTree(entry.children),
+  }))
 }
 
 export async function getOperatorTicketTree(opts: {

@@ -92,7 +92,7 @@ Replace `ENG` and the case-sensitive workflow names with your team's.
 - **Admission.** `teamKey` selects the team; `readyState`, every `readyLabels` entry and optional `readyAssignee` filter it.
 - **Labels.** `readyLabels` defaults to `["autobuild"]`; `[]` removes the gate.
 - **No `project` key.** Scope the queue through team access, states and labels.
-- **Priority.** Linear's Urgent priority reads as `urgent`; every other priority, including none, reads as `normal`. `--priority urgent` sets Urgent. `--priority normal` clears Urgent to No priority and leaves High, Medium or Low untouched.
+- **Priority.** Urgent, High and Low read as `urgent`, `high` and `low`; Medium and No priority read as `normal`. `--priority urgent|high|low` sets the matching Linear priority. `--priority normal` sets No priority on an Urgent, High or Low issue and leaves Medium untouched. The revision covers priority.
 - **Rate limits** are shared with your other API callers.
 - **Backlog and rejected.** Neither role has a default, and neither may share a state with triage. Here `Backlog` is the triage state, so a deferred-work state needs its own name, such as `backlogState = "Icebox"`. Linear counts `Canceled` as complete; mapped to `rejectedState`, it no longer resolves blockers.
 
@@ -156,6 +156,7 @@ rejectedState = "rejected"
 - **Closing reasons.** Closed as completed, or closed before GitHub recorded reasons, is done. Closed as not planned or duplicate is in the `rejectedState` state; without `rejectedState` it reads as a fixed `not-planned` state that is never ready, never resolves a blocker and can't be moved into. Moving to done or rejected closes the issue with that reason (an issue already closed with the other reason is reopened and closed again, because GitHub changes a reason only with the state); moving to any other state opens it with exactly that state's label.
 - **Reopen goes to triage.** If a state label survived the close, the adapter strips that stale label the first time it reads the reopened issue. It tells stale from fresh by the issue's last 100 label and reopen events; an issue whose deciding event is older than that is left out of listings with a diagnostic until its state label is removed and re-added.
 - **Labels.** `readyLabels` defaults to `["autobuild"]`; `[]` removes the gate. Missing labels, [creation labels](#creation-labels) included, are created on demand. State and link labels are never part of a ticket's labels, and a write that names one is refused. The `autobuild:proposal` and `autobuild:aborted` labels that harvest and abort apply are ordinary labels, so `proposal` and `aborted` can't be states.
+- **Priority** is one label: `priority:urgent`, `priority:high` or `priority:low`, none for normal, matched case-insensitively. With several, the highest wins and the next `--priority` write leaves one. Priority labels show as the ticket's `priority`, never in its labels; label writes, filters and `readyLabels`/`createLabels` entries naming one are refused. See Optional priority below.
 - **Assignee.** `readyAssignee = "me"` keeps only issues assigned to the login that owns the GitHub credential; a username, including an Enterprise Managed User login such as `mona_acme`, names a specific user. The ready read itself is narrowed by assignee, an unassigned issue is never ready, and any one of several assignees matches. While `readyAssignee` is set, each scan reports open ready issues that carry every `readyLabels` entry but have no assignee in the ticket diagnostics, which `ab repository status` and the dashboards show, naming the ten lowest-numbered and counting the rest. The report never claims or assigns them; assigning one makes it claimable. `"me"` costs one `GET /user` per dispatcher start, never during a tick, so a reload that enables it needs no restart unless startup couldn't resolve the credential's owner.
 - **Assignees.** Tickets carry the issue's assignees as an `assignees` array of usernames in JSON reads, whether they were set on GitHub or through `ab`, and `ab ticket show` prints them. They aren't part of the ticket's `revision`. `--assignees` on `ab ticket create` and `ab ticket update`, and the `assignees` field of the operator `tickets.create` and `tickets.update` tools, set them: each entry is a username or `me`, at most ten entries counted before duplicates collapse, and an update replaces the whole set. `createAssignee = "me"` (or a username) assigns every ticket Autobuild creates, through `ab ticket create`, operator `tickets.create` and harvest proposals, unless the create names its own assignees; a harvest proposal goes to the owner of the filing dispatcher's credential. That pairs with `readyAssignee = "me"`, so each person's dispatcher picks up the tickets they file. A create or update fails, naming the cause and writing nothing, when `me` has no user behind the credential (a GitHub App installation token has none) or a user can't be assigned issues in the repository. GitHub silently drops assignees a token without push access sets, so a write whose assignees don't come back fails, naming the issue and saying it is unassigned; a retried harvest create adopts that issue, assigns it and adds any requested labels it is missing. A write naming assignees costs one check per user per process, `me` reuses the `readyAssignee` `GET /user`, and reads cost nothing extra.
 - **Blockers** are native issue dependencies ("blocked by"), visible on both issues, including ones added on GitHub. A blocker resolves when its issue is done. One in another repository never resolves and is named in the dependency diagnostics. GitHub's dependency summary lags the edges by seconds, so reads that can lead to a claim (`ab ticket show`, the ready scan, dependency checks) read the dependency list instead; broad listings (`ab ticket list` outside the ready state) and export trust the summary and can miss a blocker recorded seconds earlier. Claim re-reads the dependency list fresh: a ticket whose blocker was added after the scan's dependency check stays ready and counts as dependency-blocked until a later scan. `ab ticket create --blocked-by` into the ready state opens the issue in triage, records every blocker, then moves it to ready; a partial failure says so and leaves it in triage. An issue transferred to another repository is no longer a ticket here: its old number reads as missing, so it is never written and never resolves a blocker.
@@ -192,7 +193,20 @@ The `file`, `hosted` and `github` sources store [forge issue links](tickets.md#g
 
 ### Optional priority
 
-A ticket is `urgent` or `normal` (the default); the dispatcher claims urgent ready work first, ahead of normal builds waiting for a slot. The `file` and `hosted` sources store priority: as `priority = "urgent"` frontmatter with no key for normal (`file`), or transactional project data covered by the ticket revision (`hosted`, whose ready listing returns urgent tickets first). `linear` uses its native Urgent priority, described in its section above.
+A ticket is `urgent`, `high`, `normal` (the default) or `low`. The dispatcher claims urgent ready work first, ahead of normal builds waiting for a slot, then the other levels together in the source's order; builds of `high` and `low` tickets are normal builds.
+
+| Source | Storage | Ready order |
+| --- | --- | --- |
+| `file` | `priority = "<level>"` frontmatter; no key for normal | filing order |
+| `hosted` | transactional project data | urgent, high, normal, low, each in filing order |
+| `linear` | native priority, described in its section above | Linear's order |
+| `github`, plugins without `priority` | one `priority:urgent`, `priority:high` or `priority:low` label; none for normal | the source's order |
+
+Native sources cover priority in their revisions. On the label fallback, the revision changes with priority because it covers labels, and:
+
+- **Reads.** Priority labels match case-insensitively, hand-added ones included; with several, the highest wins. They are reported as the ticket's `priority`, never in its `labels`, and cost no extra request.
+- **Writes.** A priority write leaves exactly one priority label (none for normal) and touches no other label. A labels replacement neither adds nor removes priority labels.
+- **Refusals.** A label write, a listing or search filter, or a `readyLabels` or `createLabels` entry naming a priority label is refused (configuration at startup); set priority with `--priority`. Priority labels therefore never satisfy or block `readyLabels`.
 
 ### Optional ticket tree
 
@@ -229,6 +243,8 @@ Declare `assignees` only if you store, return and verify ticket assignees; witho
 
 Labels need no capability: every source stores them. Callers union `[tickets].createLabels` into the draft's `labels` before `create`, so a draft's labels are always exact.
 
+Declare `priority` only if you store all four levels natively; without it, Autobuild stores priority as labels for you. See the [optional priority capability](plugin-authoring.md#optional-priority-capability).
+
 Declare tree support only if you keep the [optional tree contract](plugin-authoring.md#optional-ticket-tree-capability) on the same port and harness: exhaustive pagination, canonical targets, revision coverage and atomic rejection.
 
 Native paging is an optional API 1.9 ticket-source capability:
@@ -236,18 +252,17 @@ Native paging is an optional API 1.9 ticket-source capability:
 The SDK exports these types; the result is `TicketListing & { total: number }`.
 Criteria retain state, labels (AND), and assignee semantics. The page has a
 nonnegative integer `limit`, optional nonnegative integer `offset` (default 0),
-and optional `order: 'oldest' | 'newest'` (default oldest). Oldest is the
-source's dispatch order: with `priority`, urgent tickets first, then normal
-ones, each in listing order. Newest is newest filed first: creation time
-descending, regardless of urgency, with a stable tie-break. It is not the
-reverse of dispatch order. Offset and limit apply after ordering. Total counts all matches, even
+and optional `order: 'oldest' | 'newest'` (default oldest). Oldest is
+priority order: urgent, high, normal, then low tickets, each in listing order.
+Newest is newest filed first: creation time descending, regardless of
+priority, with a stable tie-break. It is not the reverse of priority order. Offset and limit apply after ordering. Total counts all matches, even
 with limit zero or an offset past the end. Records, diagnostics and errors
 match the exhaustive listing. The shared `describeTicketSourceContract` suite
 automatically compares declared native paging with full-read windows.
 
 Only paged operator listings select this capability. Sources without it retain
 the full-read fallback, which orders the listing before offset and limit: by
-default a stable urgent-first partition (urgent, then normal, each in source
+default a stable priority sort (urgent, high, normal, then low, each in source
 order), or for newest the reversed listing, which is newest filed first for
 sources that list in filing order (file, GitHub, Linear). Native errors
 propagate. Unpaged operator listings, CLI ticket lists and dispatcher ready

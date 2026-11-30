@@ -1769,6 +1769,51 @@ if (testUrl)
   })
 
 if (testUrl)
+  test('populated frozen ticket v8 widens priority levels idempotently without changing revisions', async () => {
+    const world = await schemaHarness()
+    try {
+      await migratePostgres(world.url)
+      const sql = new SQL(world.url)
+      try {
+        await sql`ALTER TABLE ab_tickets DROP CONSTRAINT ab_tickets_priority_check`
+        await sql`ALTER TABLE ab_tickets ADD CONSTRAINT ab_tickets_priority_check CHECK (priority IN ('urgent', 'normal'))`
+        await sql`UPDATE ab_ticket_schema_migrations SET version = 8, checksum = ${FROZEN.ticket.get(8)!.checksum}`
+        await sql`INSERT INTO ab_tickets (repo,id,readable_id,ticket_number,title,body,state,labels,created_at,updated_at,revision,priority) VALUES ('repo','internal','ENG-1',1,'Existing','Body','done',ARRAY[]::text[],now(),now(),42,'urgent')`
+        await migratePostgres(world.url)
+        await assertTicketSchema(sql)
+        const before = await sql`SELECT * FROM ab_tickets`
+        expect(before[0]).toMatchObject({ priority: 'urgent', revision: '42' })
+        await migratePostgres(world.url)
+        expect(await sql`SELECT * FROM ab_tickets`).toEqual(before)
+        const [marker] = await sql`SELECT version, checksum FROM ab_ticket_schema_migrations`
+        expect(Number(marker.version)).toBe(TICKET_SCHEMA_VERSION)
+        expect(marker.checksum).toBe(TICKET_SCHEMA_CHECKSUM)
+        await sql`UPDATE ab_tickets SET priority = 'low' WHERE id = 'internal'`
+        await expect(
+          sql`UPDATE ab_tickets SET priority = 'medium' WHERE id = 'internal'`,
+        ).rejects.toThrow()
+        const database = await openPostgresTicketDatabase(world.url)
+        try {
+          const ticket = await database
+            .source({
+              teamKey: 'ENG',
+              repo: 'repo',
+              lifecycle: { triage: 'triage', ready: 'ready', doing: 'doing', done: 'done' },
+            })
+            .get('ENG-1')
+          expect(ticket?.priority).toBe('low')
+        } finally {
+          await database.close()
+        }
+      } finally {
+        await sql.close()
+      }
+    } finally {
+      await world.cleanup()
+    }
+  })
+
+if (testUrl)
   test.each([
     'ALTER TABLE ab_tickets DROP COLUMN priority',
     'ALTER TABLE ab_tickets DROP CONSTRAINT ab_tickets_priority_check',

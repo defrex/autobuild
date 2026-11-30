@@ -1,5 +1,5 @@
 import type { TicketStartPriority } from '../events/repository'
-import type { TicketPriority } from '../ports/types'
+import type { BuildPriority } from '../ports/types'
 import type { BuildRecord } from '../store/types'
 import type { BuildState } from './reducer'
 import { integrationAdmissible, integrationNeedsRunner } from './integration-state'
@@ -113,7 +113,7 @@ export interface DispatchCapacity {
 
 /** A build's slot-admission priority; absent (historical builds, sources
  * without priority) reads as normal. */
-export function buildPriority(state: Pick<BuildState, 'priority'>): TicketPriority {
+export function buildPriority(state: Pick<BuildState, 'priority'>): BuildPriority {
   return state.priority === 'urgent' ? 'urgent' : 'normal'
 }
 
@@ -636,7 +636,7 @@ function startRequestsOf(
  * so the order waiters are visited in never matters across tiers. */
 export function reservedAhead(
   capacity: DispatchCapacity,
-  waiter: { slug: string; priority: TicketPriority },
+  waiter: { slug: string; priority: BuildPriority },
 ): number {
   if (waiter.priority === 'urgent') return startsOf(capacity, ['manual'])
   const urgent = (entry: SlotWaiter) => entry.priority === 'urgent' && entry.slug !== waiter.slug
@@ -650,7 +650,7 @@ export function reservedAhead(
 
 type CapacityAdjust = {
   settled?: ReadonlySet<string>
-  denied?: ReadonlyMap<string, TicketPriority>
+  denied?: ReadonlyMap<string, BuildPriority>
 }
 
 /** Waiters reserving a slot ahead of claims of one priority: urgent waiters
@@ -658,9 +658,9 @@ type CapacityAdjust = {
 function waitersAhead(
   capacity: DispatchCapacity,
   adjust: CapacityAdjust,
-  priority: TicketPriority,
+  priority: BuildPriority,
 ): number {
-  const counts = (entry: { priority?: TicketPriority }) =>
+  const counts = (entry: { priority?: BuildPriority }) =>
     priority === 'normal' || entry.priority === 'urgent'
   const nodes = (capacity.waitingNodes ?? []).filter(counts).length
   const builds = new Set(
@@ -688,7 +688,7 @@ function waitersAhead(
 export function intakeCapacity(
   capacity: DispatchCapacity,
   adjust: CapacityAdjust = {},
-  priority: TicketPriority = 'normal',
+  priority: BuildPriority = 'normal',
 ): number {
   return (
     capacity.configured -
@@ -723,7 +723,7 @@ export function startCapacity(
 }
 
 /** Shared wording for one node or parked build waiting on a runner slot. */
-export function slotWaitText(request: SlotRequest, priority: TicketPriority = 'normal'): string {
+export function slotWaitText(request: SlotRequest, priority: BuildPriority = 'normal'): string {
   return priority === 'urgent'
     ? `urgent ${request} waiting for a slot ahead of normal work`
     : `${request} waiting for a slot ahead of normal ticket claims`
@@ -749,7 +749,7 @@ export function waitingExplanation(
           `${waiting.length} ${noun}${waiting.length === 1 ? '' : 's'} waiting for a slot ahead of normal ticket claims: ${waiting.map(label).join(', ')}`,
         ]
       : []
-  const parked = (priority: TicketPriority) => {
+  const parked = (priority: BuildPriority) => {
     const of = (waiting: SlotWaiter[] | undefined) =>
       (waiting ?? []).filter((entry) => (entry.priority ?? 'normal') === priority)
     return [

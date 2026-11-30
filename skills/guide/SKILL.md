@@ -86,7 +86,8 @@ spec → plan ⇄ plan-review → implement ⇄ code-review → verify:* → fin
   because grooming the node's objective and budget is the dispatch decision for
   them (see [optimization nodes](references/optimization-nodes.md#proposer-phase)). The dispatcher
   claims tickets that pass the `[tickets]` ready
-  gate — urgent tickets first, then normal ones, each in the source's order —
+  gate — urgent tickets first, then `high`, `normal` and `low` ones together,
+  each class in the source's order —
   chooses a short immutable slug from the final conforming spec, and
   starts builds up to the top-level `capacity` bound, after slots reserved for
   integration nodes awaiting verification, reconcile or propose, for finished builds
@@ -94,8 +95,9 @@ spec → plan ⇄ plan-review → implement ⇄ code-review → verify:* → fin
   escalation, a resumed pause or an ended ticket wait.
   Free slots go to `manual` start requests, then urgent waiting work, then
   urgent start requests and urgent tickets, then normal waiting work, then
-  normal start requests and normal tickets; a build takes its ticket's priority at
-  claim, and `ab priority <slug> urgent|normal` changes an active build's
+  normal start requests and every other ready ticket; a build is urgent when
+  its ticket is urgent and normal otherwise, decided at claim, and
+  `ab priority <slug> urgent|normal` changes an active build's
   priority. An optimization node's attempts claim at the node's current
   priority instead, so `ab priority <node> urgent` speeds up its attempts
   claimed afterwards. Priority orders free slots only.
@@ -109,7 +111,7 @@ spec → plan ⇄ plan-review → implement ⇄ code-review → verify:* → fin
   a wait ends it waits for a slot again ahead of normal ticket claims, so
   occupancy never exceeds `capacity`. Priority never preempts a running build.
   With `[policy].maxOpenPrs` set, open-PR backpressure pauses new ordinary
-  normal-priority claims (not `ab start` requests) once that many root PRs are open and unmerged, until
+  claims of `high`, `normal` and `low` tickets (not `ab start` requests) once that many root PRs are open and unmerged, until
   the count drains to `resumeOpenPrs` (below `maxOpenPrs` when the two are
   equal); urgent claims and in-flight work continue, and capacity is
   unchanged.
@@ -1575,7 +1577,7 @@ backpressure keys `maxOpenPrs` (no default; unset disables backpressure),
 | `nodeIdlePollSeconds` | `120` | positive integer | Interval between idle node checks; durable activity wakes the next tick. |
 | `janitorBackoffMaxSeconds` | `300` | positive integer | Cap on exponential janitor retry delay, starting at 30 seconds. |
 | `harvestMaxDrift` | `3` | nonnegative integer | Other builds merged after the oldest unclaimed observation required to start a run; `0` disables drift. |
-| `maxOpenPrs` | unset | positive integer | Open unmerged root PRs (leaves and integration nodes, not children of a node) at which the dispatcher stops claiming `normal`-priority tickets. Urgent claims, in-flight builds, reconciles and landings continue. Unset disables open-PR backpressure. |
+| `maxOpenPrs` | unset | positive integer | Open unmerged root PRs (leaves and integration nodes, not children of a node) at which the dispatcher stops claiming `high`, `normal` and `low` tickets. Urgent claims, in-flight builds, reconciles and landings continue. Unset disables open-PR backpressure. |
 | `resumeOpenPrs` | `maxOpenPrs - 1` | nonnegative integer, at most `maxOpenPrs` | Once engaged, normal claims stay paused until the open root PR count is at or below this. Reaching `maxOpenPrs` takes precedence, so when this equals `maxOpenPrs` claims resume once the count falls below it. Inert without `maxOpenPrs`. |
 | `excludeHeldOpenPrs` | `false` | boolean | Leave PRs whose active landing command is `hold` out of the count. Inert without `maxOpenPrs`. |
 
@@ -2400,12 +2402,12 @@ repository's `[tickets]` table selects. These forms therefore work unchanged
 with the file tracker, Linear, hosted tickets and GitHub issues, without
 provider-specific API/MCP calls:
 
-- `ab ticket create <title> --body <file> [--state <state>] [--labels a,b] [--blocked-by id,id] [--issues N[:refs],...] [--priority urgent|normal] [--assignees a,b] [--json]`
+- `ab ticket create <title> --body <file> [--state <state>] [--labels a,b] [--blocked-by id,id] [--issues N[:refs],...] [--priority urgent|high|normal|low] [--assignees a,b] [--json]`
   files a ticket. Without `--state`, the source uses `[tickets].createState` or
   its own default. A named state is passed through unchanged and the selected
   source validates it before creating anything. Blocker ids belong to the same
   source and are also checked before the single create call.
-- `ab ticket update <id> [--title <title>] [--body <file>] [--labels a,b] [--issues N[:refs],...] [--priority urgent|normal] [--assignees a,b] [--json]`
+- `ab ticket update <id> [--title <title>] [--body <file>] [--labels a,b] [--issues N[:refs],...] [--priority urgent|high|normal|low] [--assignees a,b] [--json]`
   partially replaces editable fields. At least one editable flag is required;
   `--json` alone is not an update.
 - `ab ticket block <id> <blocker-id[,blocker-id...]> [--json]` adds one or more
@@ -2484,19 +2486,31 @@ when it claims the ticket and turns them into PR and commit keywords; see
 [issue links in builds](#issue-links-in-builds). On update `--issues` is a
 complete replacement and `--issues ''` clears it. A source that cannot store
 issue links refuses any write naming them, names itself, and writes nothing.
-`--priority urgent` makes the dispatcher claim the ticket before normal ready
-work, each class in source order, and ahead of normal builds waiting for a
-slot; blockers and every other gate still apply, and it never preempts a
-running build. The claimed build keeps that priority; `ab priority <slug>
-urgent|normal` changes an existing build's priority without touching its ticket.
-An optimization attempt ignores its ticket's priority and claims at its node's
-current priority. `--priority normal` (the default)
-removes urgency. The file, hosted and Linear sources store priority (Linear as
-its native Urgent; `normal` clears only Urgent and leaves other Linear priorities
-alone); plugin sources without the capability read every ticket as normal,
-refuse `urgent` naming themselves and writing nothing, and accept `normal`
-as a no-op. JSON
-ticket output always includes `priority`, and list output marks urgent tickets.
+`--priority` takes `urgent`, `high`, `normal` (the default) or `low`; any
+other value is refused before anything is written, and an update without it
+leaves the level alone. Harvest files proposals at `normal`.
+
+- **Dispatch.** `urgent` claims the ticket before all other ready work and
+  ahead of normal builds waiting for a slot; `high`, `normal` and `low` follow
+  together in source order (the hosted source lists them by level). Blockers
+  and every other gate still apply, and nothing preempts a running build.
+  Only urgent bypasses open-PR backpressure.
+- **Builds.** Build priority stays two-level: an urgent ticket claims an urgent
+  build, every other level a normal one. `ab priority <slug> urgent|normal`
+  changes an existing build's priority without touching its ticket. An
+  optimization attempt ignores its ticket's priority and claims at its node's
+  current priority.
+- **Storage.** File frontmatter `priority = "<level>"` (no key for normal);
+  hosted stores all four. Linear maps Urgent, High and Low to the matching
+  levels and Medium or No priority to `normal`; writing `normal` sets No
+  priority only on an Urgent, High or Low issue. GitHub and plugin sources
+  without the capability store one label, `priority:urgent`, `priority:high`
+  or `priority:low` (none for normal), matched case-insensitively, highest
+  wins. Priority labels show as `priority`, never in `labels`; `--labels`,
+  label filters and `readyLabels`/`createLabels` entries naming one are
+  refused, and labels replacements keep them.
+- **Output.** JSON ticket output always names one of the four levels, and
+  list output marks every level other than normal.
 `--assignees a,b` names usernames, or `me` for the owner of the source's
 credential, on a source that stores assignees (GitHub). On create it replaces
 the `[tickets].createAssignee` default and `--assignees ''` files the ticket
@@ -3044,8 +3058,8 @@ run again), then goes ahead of urgent ready tickets and all normal work.
 normal ready tickets. A pending request reserves its slot ahead of the tiers it
 outranks until it settles or is cancelled. Every tier bypasses intake off and
 open-PR backpressure for the named ticket only, and none preempts a running
-build. The claimed build is `urgent` when the request was `urgent` and
-otherwise keeps its ticket's priority; `manual` is never a build priority.
+build. The claimed build is `urgent` when the request or its ticket is
+`urgent`, and normal otherwise; `manual` is never a build priority.
 
 The two `--all` forms and the global-row keys are one walk behind two surfaces.
 The repository pause is written first and intake second, both absolutely —
@@ -3914,8 +3928,8 @@ absolute file path containing the edited text. Read the current ticket and
 reapply the intended changes before retrying; conflicts are never merged.
 
 File and Linear revisions fingerprint kind, target, title, body, canonical label/blocker sets,
-state and urgent priority; file revisions also cover nonempty issue links. GitHub revisions
-fingerprint kind, target, title, body, canonical label/blocker sets, state and issue links,
+state and any priority other than normal; file revisions also cover nonempty issue links. GitHub revisions
+fingerprint kind, target, title, body, canonical label/blocker sets (priority labels included), state and issue links,
 including the ticket's own issue; GitHub tickets carry no comments. Reverting
 identical content restores its fingerprint. File checks
 re-read immediately before writing, with the existing no-lock race window.
