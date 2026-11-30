@@ -63,7 +63,9 @@ Re-arm with `bun ab watch --operator --json --since <watch-cursor>` using only
 the standing watch's own cursor. This preserves one ID and original start time
 across a presence re-arm gap of up to five minutes. This presence TTL is separate
 from hosted event-window eligibility. After termination withdraws presence,
-the same cursor re-registers the same ID and start time. Reconcile current and
+the same cursor re-registers the same ID and start time. Settled builds drop out
+of the cursor once their events are delivered, so re-arms stay proportional to
+active builds. Reconcile current and
 newly dispatched builds after arming and on timeout. Keep operating after the initial work ends,
 until you end or hand off the role. `wait` does not heartbeat or carry registration
 identity: a separate unflagged diagnostic wait/watch must never replace the
