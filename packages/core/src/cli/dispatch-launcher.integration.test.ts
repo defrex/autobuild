@@ -530,7 +530,8 @@ for (const fail of [false, true])
         output,
         new Response(child.stderr).text(),
       ])
-      expect(reads).toBe(1)
+      // An unavailable placement is retried before the launcher gives up.
+      expect(reads).toBe(fail ? 3 : 1)
       if (fail) {
         expect(code).toBe(1)
         expect(stderr).toContain('--viewer')

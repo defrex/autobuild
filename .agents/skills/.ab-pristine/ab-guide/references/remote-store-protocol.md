@@ -1517,6 +1517,10 @@ ceiling. Ticket-asset validation and stream-batch ceiling errors retain their
 specialized types and messages. Reads and other statuses keep their existing
 error handling. Kernel phase operations treat the general error as permanent.
 
+Clients treat `429`, `502`, `503`, `504` and a `500` with `kind: "internal"` (or
+no protocol body) as transient, and `checkpoint-integrity` as permanent; see
+section 11 for which requests they retry.
+
 Authentication runs before resource lookup, and session authorization runs
 before event catalog validation. A request may therefore receive `401` or
 `403` even if its resource or event body is also invalid.
@@ -1602,7 +1606,28 @@ For streams, the backing store must additionally maintain:
 
 ## 11. Client-only behavior and health
 
-Four shipped behaviors do not add `BuildStore` routes:
+Five shipped behaviors do not add `BuildStore` routes:
+
+- **Transient retries.** The client retries a request that failed transiently
+  (section 9) or at the transport, at most three attempts with jittered backoff
+  of 250–500 ms then 500–1000 ms, honoring a `Retry-After` of up to 5 s.
+  - **Idempotent requests retry any transient failure:** every `GET`, `PUT` and
+    `DELETE`; `POST …/reducer-values` and `…/rollup-values`; the `conditional`
+    appends; lease and node-writer claim, heartbeat and release; `POST /repos`,
+    scan cadence and operator presence; and `POST /builds` with a creation key
+    when `/health` advertises `build-creation-key-v1`. A retried keyed create
+    answered `409 conflict` means an earlier attempt landed and lost its
+    response, so the client returns the build at the key's derived slug,
+    read within the same retry bound.
+  - **Every other `POST`** retries only a `429` or a transport failure that
+    preceded delivery (connection refused, unresolvable host, connect timeout).
+  - **One bound.** The first retryable failure fixes a bound of 10 s, or the
+    invocation deadline when sooner. Retry sleeps, retry requests and reading
+    any response body after that failure end at the bound. First attempts are
+    unbounded; a successful first request is exactly one request.
+  - **Exhaustion** surfaces as `RemoteUnavailableError` with the server's
+    message. A caller's abort, authentication and reducer incompatibility are
+    never retried.
 
 - `RemoteBuildStore.scopeBuild(slug)` and `RemoteBuildStore.scopeSession(id)`
   return interface-enforced client handles for exactly that build or session.

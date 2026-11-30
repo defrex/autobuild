@@ -21,7 +21,7 @@ function recordingExec(result: { exitCode: number; stdout: string }) {
 
 async function listsReady(
   github: FakeGitHubIssues,
-  source: Awaited<ReturnType<typeof dispatcherTicketSource>>,
+  source: Awaited<ReturnType<typeof dispatcherTicketSource>>['tickets'],
 ) {
   const ready = github.fileIssue({ labels: ['autobuild', 'autobuild:ready'] })
   const listing = await source.listReady({
@@ -42,7 +42,7 @@ describe('dispatcherTicketSource — github', () => {
         exitCode: 0,
         stdout: `${origin}\n`,
       })
-      const source = await dispatcherTicketSource(
+      const { tickets: source } = await dispatcherTicketSource(
         CONFIG,
         { env: ENV, exec },
         { checkout: CHECKOUT },
@@ -58,7 +58,7 @@ describe('dispatcherTicketSource — github', () => {
   test('origin mode takes the repository and spawns nothing', async () => {
     const github = new FakeGitHubIssues()
     const { exec, calls } = recordingExec({ exitCode: 128, stdout: '' })
-    const source = await dispatcherTicketSource(
+    const { tickets: source } = await dispatcherTicketSource(
       CONFIG,
       { env: ENV, exec, repository: 'git@github.com:acme/widgets.git' },
       { checkout: '/scratch/origin-root' },
@@ -74,7 +74,7 @@ describe('dispatcherTicketSource — github', () => {
     const github = new FakeGitHubIssues()
     const { exec, calls } = recordingExec({ exitCode: 128, stdout: '' })
     const repository = 'https://github.com/acme/widgets'
-    const source = await dispatcherTicketSource(
+    const { tickets: source } = await dispatcherTicketSource(
       CONFIG,
       { env: { ...ENV, AB_REPOSITORY: repository }, exec, repository },
       { checkout: '/scratch/origin-root' },

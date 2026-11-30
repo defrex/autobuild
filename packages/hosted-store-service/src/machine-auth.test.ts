@@ -293,7 +293,13 @@ test('composed service retries credential-store opening, checks warm revocation,
     service.fetch(
       input instanceof Request ? new Request(input, init) : new Request(String(input), init),
     )) as typeof fetch
-  const raw = new RemoteBuildStore({ url: 'http://store', token: owner.token, fetchFn })
+  // One request per answer: the failed open must not be cached by the service.
+  const raw = new RemoteBuildStore({
+    url: 'http://store',
+    token: owner.token,
+    fetchFn,
+    retry: false,
+  })
   await expect(raw.listBuilds()).rejects.toThrow('hosted store is unavailable')
   expect(await raw.listBuilds()).toEqual([])
   expect(opens).toBe(2)

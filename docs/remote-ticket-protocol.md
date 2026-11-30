@@ -230,6 +230,25 @@ or backend construction. Responses never include exception causes, stacks,
 environment values, or credentials. Client 401/403 responses become
 `AuthError`; other backend messages remain actionable.
 
+The client retries transient failures exactly as the store client does: a
+`429`, `502`, `503`, `504`, a `500` with `kind: "internal"` or no protocol body,
+or a transport failure, at most three attempts within one 10 s bound.
+
+- **Retried on any transient failure:** `policy`, `list-ready`,
+  `list-targeting`, `list-page`, `search`, `states`, `state-counts`, `get`,
+  `dependency-states`, `transition`, `update`, `add-blocker`, `remove-blocker`,
+  `mutate-if-revision`, and `create` with an idempotency key. Each is a read or
+  a set-or-replace write; a repeated revision check fails as a typed conflict.
+- **Never retried after a response:** `claim`, `comment`, `add-state` and an
+  unkeyed `create`. They retry only a `429` or a transport failure that
+  preceded delivery.
+- **Exhaustion** surfaces as `RemoteUnavailableError` with the service's
+  message; `AuthError` and the typed protocol errors keep precedence.
+
+A dispatcher publishes `policy` and settles `list-targeting` at its first tick
+boundary rather than while it starts, so a transient failure there fails only
+that tick.
+
 The shared `TicketSource` contract is normative for protocol implementations.
 Project partitions must be isolated. The direct Linear client retains its
 separate opt-in GraphQL contract; this protocol does not proxy Linear.
