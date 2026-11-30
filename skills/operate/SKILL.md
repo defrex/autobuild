@@ -152,8 +152,12 @@ registration identity. A separate unflagged diagnostic watch or wait must never
 replace the standing monitor or supply its resume cursor.
 Named diagnostic watches end when all named builds
 are terminal; add `--repository` for repository attention. With no slugs all
-active builds and repository attention are included. Reconcile status after
-arming because historical build attention is silently baselined.
+active builds and repository attention are included. Once a build is terminal
+and settled (no pending cleanup, reclaim, open execution or integration audit),
+the watch delivers its events through settlement, then retires it from tracking
+and later cursors, so re-arming never accumulates finished builds; named builds
+are never retired. Reconcile status after arming because historical build
+attention is silently baselined.
 
 Add an extra monitor only for an identified need, such as a human asking
 to hear when a particular build merges or an outcome triggering follow-up work.

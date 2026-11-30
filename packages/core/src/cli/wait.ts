@@ -1,4 +1,4 @@
-import { readBuildRange, isTerminalEventReadError } from '../store/event-reads'
+import { readBuildRange, readBuildTail, isTerminalEventReadError } from '../store/event-reads'
 import { currentCiFailure } from '../kernel/forge-checks'
 import { integrationFailed } from '../kernel/integration-state'
 import { awaitsConsent } from '../kernel/landing-readiness'
@@ -672,7 +672,7 @@ export async function abWait(opts: AbWaitOpts): Promise<number> {
         stream: WaitStream,
         readOpts?: RemotePollReadOpts,
       ): Promise<void> => {
-        const fresh = await readBuildRange(store, stream.slug, stream.lastSeq, readOpts)
+        const fresh = await readBuildTail(store, stream.slug, stream.lastSeq, readOpts)
         for (const event of fresh) {
           stream.seed = buildStreamSeedReducer.advance(stream.seed, [event])
           stream.lastSeq = event.seq
