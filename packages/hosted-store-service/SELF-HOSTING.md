@@ -162,11 +162,21 @@ Vercel calls the path with `Authorization: Bearer <CRON_SECRET>`.
 ### Function duration and budget
 
 The staged dispatch route declares `maxDuration = 300`. For a Next.js App
-Router function, the duration comes from the route file. Each invocation
-works for `AB_DISPATCHER_BUDGET_SECONDS` (default 240; the parser clamps it to
-10–780). Keep the budget at least about 20 seconds below the function
-duration so the response returns in time. With the 300 second route, leave the
-budget unset or set it to at most about 280.
+Router function, the duration comes from the route file.
+
+- `AB_DISPATCHER_BUDGET_SECONDS` (default 240; clamped to 10–780) bounds the
+  whole invocation, teardown included.
+- Work stops `min(30 s, budget/4)` before the budget ends, and in-flight store,
+  ticket, forge and sandbox requests are cancelled then.
+- Teardown finishes by the budget end: abandoning in-flight provisioning,
+  releasing the repository lease, recording `dispatcher.run-stopped` as a
+  normal stop, and deleting the invocation's credential.
+- **Required margin:** keep the budget at least 30 seconds below
+  `maxDuration`. That covers cold start, the store connection opened before the
+  budget clock starts, credential cleanup and the response. With the 300 second
+  route, leave the budget unset (240) or set it to at most 270.
+- Budgets under about 30 seconds leave no repository the 20 seconds of work it
+  needs to start.
 
 The route is a generated file that the builder will not let you edit, so an
 installed deployment cannot raise the 300 second duration today, even on a
@@ -284,7 +294,8 @@ Set these only on a dispatcher-enabled deployment:
   The kernel, the hosted ticket source and the guests use it as their store.
 - `AB_DISPATCHER_REPOSITORIES` (optional): comma-separated repositories to
   serve, in order. Unset serves every registered project.
-- `AB_DISPATCHER_BUDGET_SECONDS` (optional): the per-invocation work budget.
+- `AB_DISPATCHER_BUDGET_SECONDS` (optional): the per-invocation wall-time
+  budget, teardown included. Keep it at least 30 seconds below `maxDuration`.
   See [function duration and budget](#function-duration-and-budget).
 - `AB_DISPATCHER_TOKEN_TTL_SECONDS` (optional): the upper bound on a cron
   credential's lifetime (default 7 days, minimum 3600).
