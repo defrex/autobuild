@@ -7,7 +7,12 @@
 import { describe, expect, test } from 'bun:test'
 import { manualClock } from '../testing/fixed'
 import { REMOTE_EVENT_WAIT_SECONDS } from '../store/remote/client'
-import { createRemotePollRunner, makeFailureStreak, type RemotePollRunnerOpts } from './remote-poll'
+import {
+  createRemotePollRunner,
+  makeFailureStreak,
+  STREAM_RETIRED,
+  type RemotePollRunnerOpts,
+} from './remote-poll'
 
 /** A macrotask turn: drains every microtask that is already runnable, so a
  * chain of auto-resolving sleeps and immediate polls advances to its next
@@ -401,5 +406,36 @@ describe('createRemotePollRunner', () => {
     expect(drained).toBe(true)
     release()
     await discovery
+  })
+})
+
+describe('stream retirement', () => {
+  test('a poll resolving STREAM_RETIRED ends only its own task and frees its key', async () => {
+    let stops = 0
+    const { runner } = testRunner({ onStop: () => stops++ })
+    let retiredPolls = 0
+    let siblingPolls = 0
+    runner.launch('settled', async () => {
+      retiredPolls++
+      return STREAM_RETIRED
+    })
+    runner.launch('live', async (readOpts) => {
+      // The sibling polls again after the retirement, then holds.
+      if (++siblingPolls > 1) await hangUntilAborted(readOpts.signal)
+    })
+    await flush()
+    expect(retiredPolls).toBe(1)
+    expect(siblingPolls).toBe(2)
+    expect(runner.stopped).toBe(false)
+    expect(stops).toBe(0)
+    // The freed key launches again; a live key stays idempotent.
+    runner.launch('settled', async () => {
+      retiredPolls++
+      return STREAM_RETIRED
+    })
+    await flush()
+    expect(retiredPolls).toBe(2)
+    runner.requestStop()
+    await runner.drain()
   })
 })

@@ -1,4 +1,4 @@
-import { readBuildRange, isTerminalEventReadError } from '../store/event-reads'
+import { readBuildRange, readBuildTail, isTerminalEventReadError } from '../store/event-reads'
 import { ReducerValueIncompatibilityError } from '../store/remote/compatibility'
 import { WatchLifetime } from './watch-lifetime'
 import {
@@ -21,7 +21,7 @@ import { historicalBuildState, historicalRepositoryAttention } from './historica
 import { readDispatcherRunFacts } from '../store/reduced-reads'
 import { projectDispatcherLiveness } from '../kernel/dispatcher-liveness'
 import type { BuildDigest, BuildStore, RepositoryRecord } from '../store/types'
-import { readRepositoryFacts, readPersistedBuildDigests } from '../store/reduced-reads'
+import { readRepositoryFacts, readPersistedBuildDigest } from '../store/reduced-reads'
 import { isWorkDigest } from '../processes/repo-view'
 import { creationBuildSlug } from '../kernel/build-creation'
 import { landingFallbackReason } from '../kernel/landing-state'
@@ -68,6 +68,14 @@ import { landingFallbackReason } from '../kernel/landing-state'
  * while no watch ran after a resumed cursor. Cursors carry the creations still
  * in preparation so an announcement straddling the position resolves.
  *
+ * Retirement, in every mode: once a build that was not named is terminal and
+ * settled (no cleanup, reclaim, open execution or integration audit pending)
+ * and its events through settlement have been delivered, it leaves tracking
+ * and every later cursor. A re-armed cursor full of finished builds replays
+ * their backlog, then drops them, so recurring cost follows active builds.
+ * Following a stream reads only the events after its position — no per-poll
+ * reduced read.
+ *
  * Output carries no ANSI, ever, in either form (§16).
  */
 import type { AbEvent } from '../events/catalog'
@@ -100,6 +108,7 @@ import {
   createRemotePollRunner,
   defaultDelay,
   makeFailureStreak,
+  STREAM_RETIRED,
   type RemotePollReadOpts,
   type RemotePollRunner,
 } from './remote-poll'
@@ -1014,7 +1023,7 @@ async function feedBaselineCursor(context: WatchFeed['context'], feed: WatchFeed
 
 /** A build with work left — the dispatcher's own rule: nonterminal, aborted
  * awaiting cleanup, unreclaimed, an open execution, or a pending integration
- * audit. A feed tracks these; a settled terminal build retires. */
+ * audit. A watch tracks these; a settled terminal build retires. */
 function hasWork(digest: Omit<BuildDigest, 'slug'>): boolean {
   return isWorkDigest(digest) || digest.integrationAuditPending === true
 }
@@ -1084,10 +1093,13 @@ interface BuildStream {
   seed: BuildStreamSeed
   lastSeq: number
   status: BuildStatus
-  /** Feed only: events read but not yet processed when backpressure ended a pass. */
+  /** Events read but not yet processed when backpressure or a stop ended a pass. */
   backlog: AbEvent[]
-  /** The record read at tracking time, for the feed's one-build retirement read. */
+  /** The record read at tracking or discovery, so retirement needs no `getBuild`. */
   record?: BuildRecord
+  /** `lastSeq` at which a retirement check last found the build unsettled; the
+   * digest cannot change until the stream advances, so it is not re-read. */
+  settleCheckedSeq?: number
 }
 
 interface RepositoryStream {
@@ -1547,7 +1559,9 @@ export async function abWatch(opts: AbWatchOpts): Promise<void> {
         if (resumeSeq !== undefined) {
           replaying.add(slug)
           try {
-            const backlog = await readBuildRange(store, slug, resumeSeq)
+            const backlog = await readBuildRange(store, slug, resumeSeq, {
+              through: current.cursor,
+            })
             for (const [index, event] of backlog.entries()) {
               if (halted()) {
                 if (!stop) stream.backlog = backlog.slice(index)
@@ -1568,7 +1582,8 @@ export async function abWatch(opts: AbWatchOpts): Promise<void> {
         return true
       }
 
-      /** Builds discovery read in full and found terminal; never re-read. */
+      /** Builds retired from tracking — terminal, settled and delivered, or
+       * found terminal by discovery; never read again this session. */
       const retired = new Set<string>()
 
       /**
@@ -1578,8 +1593,8 @@ export async function abWatch(opts: AbWatchOpts): Promise<void> {
        * this repository — one that existed at attachment, or carries no
        * announcement — joins here, baselined at its current maximum so no
        * history replays. A build discovered while nonterminal stays tracked
-       * even after it turns terminal. Cursor-resumed and named streams are
-       * never re-baselined.
+       * until it is terminal, settled, and its events are delivered; then it
+       * retires. Cursor-resumed and named streams are never re-baselined.
        *
        * The order closes the race with announcements: list first, then drain
        * the journal to its tail, then decide. `creation-selected` precedes
@@ -1639,6 +1654,7 @@ export async function abWatch(opts: AbWatchOpts): Promise<void> {
             lastSeq: current.cursor,
             status,
             backlog: [],
+            record,
           }
           streams.set(record.slug, stream)
           baselineMerge(record.slug, current.value)
@@ -1654,8 +1670,7 @@ export async function abWatch(opts: AbWatchOpts): Promise<void> {
        * passes an announcement only once its build is tracked. A build
        * resolved `owned` after this watch's position replays from seq 0
        * whatever its status now; one announced before it is in the cursor
-       * already, was baselined at attachment, or (feed) was drained and
-       * retired. Depends on ticket preparation journaling around every
+       * already, was baselined at attachment, or was delivered and retired. Depends on ticket preparation journaling around every
        * createBuild. An announcement the CLI cannot resolve — its selection
        * predates a cursor that carried no open preparations — is left to
        * discovery's baseline; a feed reports it.
@@ -1685,26 +1700,50 @@ export async function abWatch(opts: AbWatchOpts): Promise<void> {
         return value.length === 2 ? String(value[0]) : String(value[1])
       }
 
-      /** Feed only: a terminal build whose execution has settled leaves the
-       * cursor, so cursor size and pass cost follow active builds. */
+      /**
+       * A terminal build whose execution has settled, and whose events through
+       * settlement this watch has delivered, leaves tracking and the cursor, so
+       * cursor size and recurring cost follow active builds. Terminal is
+       * permanent, so a retired build never rejoins. Named streams never
+       * retire. A failed read throws and retires nothing; the next pass retries.
+       *
+       * Reads: none for a nonterminal stream; one digest read for a terminal
+       * stream only when it advanced since its last unsettled check.
+       */
+      const retireIfSettled = async (stream: BuildStream): Promise<boolean> => {
+        if (stop || stream.named || stream.backlog.length > 0) return false
+        if (!TERMINAL_STATUSES.includes(stream.status)) return false
+        if (streams.get(stream.slug) !== stream) return false
+        if (stream.settleCheckedSeq === stream.lastSeq) return false
+        const seqBefore = stream.lastSeq
+        const record = stream.record ?? (await store.getBuild(stream.slug))
+        if (record !== null) {
+          const digest = await readPersistedBuildDigest(store, stream.slug)
+          if (stop || streams.get(stream.slug) !== stream) return false
+          if (stream.lastSeq !== seqBefore || stream.backlog.length > 0) return false
+          if (hasWork(digest.value)) {
+            stream.settleCheckedSeq = seqBefore
+            return false
+          }
+          // Events past this watch's position: deliver them first.
+          if (digest.cursor > stream.lastSeq) return false
+        }
+        streams.delete(stream.slug)
+        delete positions[stream.slug]
+        retired.add(stream.slug)
+        for (const identity of [...deliveredAttention])
+          if (identityBuild(identity) === stream.slug) deliveredAttention.delete(identity)
+        return true
+      }
+
+      /** Retire every settled build stream; a feed also caps its repository
+       * identities. */
       const retireSettled = async (): Promise<void> => {
         for (const stream of [...streams.values()]) {
           if (stop) return
-          if (stream.kind !== 'build' || stream.named || stream.backlog.length > 0) continue
-          if (!TERMINAL_STATUSES.includes(stream.status)) continue
-          const record = stream.record ?? (await store.getBuild(stream.slug))
-          if (record !== null) {
-            const digest = (
-              await readPersistedBuildDigests(store, repo, [{ ...record, repo }])
-            ).get(stream.slug)
-            if (digest === undefined || hasWork(digest)) continue
-          }
-          streams.delete(stream.slug)
-          delete positions[stream.slug]
-          retired.add(stream.slug)
-          for (const identity of [...deliveredAttention])
-            if (identityBuild(identity) === stream.slug) deliveredAttention.delete(identity)
+          if (stream.kind === 'build') await retireIfSettled(stream)
         }
+        if (feed === undefined) return
         const repositoryIdentities = [...deliveredAttention].filter(
           (identity) => identityBuild(identity) === undefined,
         )
@@ -1806,7 +1845,7 @@ export async function abWatch(opts: AbWatchOpts): Promise<void> {
         const fresh =
           stream.backlog.length > 0
             ? stream.backlog
-            : await readBuildRange(store, stream.slug, stream.lastSeq, readOpts)
+            : await readBuildTail(store, stream.slug, stream.lastSeq, readOpts)
         stream.backlog = []
         for (const [index, event] of fresh.entries()) {
           if (halted()) {
@@ -1905,7 +1944,7 @@ export async function abWatch(opts: AbWatchOpts): Promise<void> {
             tickStreak.onFailure(error)
           }
         }
-        if (feed !== undefined && allReadsOk) {
+        if (allReadsOk) {
           try {
             await retireSettled()
           } catch (error) {
@@ -1976,6 +2015,15 @@ export async function abWatch(opts: AbWatchOpts): Promise<void> {
             throw new Error(`could not list builds in this store (${message})`)
           }
         }
+      }
+
+      // A re-armed cursor's settled builds retire once their backlog is
+      // delivered, before any poll or held read opens for them.
+      try {
+        await retireSettled()
+      } catch (error) {
+        if (isTerminalEventReadError(error)) throw error
+        tickStreak.onFailure(error)
       }
 
       if (followRepository && !stop) {
@@ -2070,10 +2118,14 @@ export async function abWatch(opts: AbWatchOpts): Promise<void> {
           const key = stream.kind === 'build' ? stream.slug : REPO_STREAM_KEY
           remoteRunner.launch(
             key,
-            (readOpts) =>
-              stream.kind === 'build'
-                ? pollBuild(stream, readOpts)
-                : pollRepository(stream, readOpts),
+            async (readOpts) => {
+              if (stream.kind === 'repo') return pollRepository(stream, readOpts)
+              // A settled build retires before its read: an announced build
+              // that finished while no watch ran never holds a read, and one
+              // that settled last cycle stops here.
+              if (await retireIfSettled(stream)) return STREAM_RETIRED
+              return pollBuild(stream, readOpts)
+            },
             () => namedAllTerminal(),
           )
         }

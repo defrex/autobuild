@@ -183,6 +183,11 @@ test('a no-slug CLI watch follows announced builds with bounded reads at 100 and
   await cliWatchDiscoveryReadBudget()
 }, 60_000)
 
+test('a re-armed watch retires settled builds and reads nothing for them at 100 and 100000 events', async () => {
+  const { cliWatchSettledRetirementReadBudget } = await import('../testing/reduced-read-budget')
+  await cliWatchSettledRetirementReadBudget()
+}, 60_000)
+
 test('hosted exact seeds have one canonical rebuild and gap-proportional warm reads', async () => {
   const { hostedSeedReadBudget } = await import('../testing/reduced-read-budget')
   await hostedSeedReadBudget()

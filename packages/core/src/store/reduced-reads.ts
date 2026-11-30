@@ -269,6 +269,15 @@ export async function readPersistedBuildDigests(
   return new Map(entries)
 }
 
+/** One build's persisted digest with the build-log cursor it was served at. */
+export async function readPersistedBuildDigest(store: Reader, slug: string) {
+  return readValue<ReturnType<typeof import('./digest').buildDigestReducer.finish>>(
+    store,
+    { kind: 'build', slug },
+    'buildDigest',
+  )
+}
+
 /** Keep the batch boundary for hosted callers; adapter implementations use
  * readPersistedBuildDigests so each digest still comes from a persisted value. */
 export function readBuildDigests(store: Pick<BuildStore, 'getRepoBuildDigests'>, repo: string) {
