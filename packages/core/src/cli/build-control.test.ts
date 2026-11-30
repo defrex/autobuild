@@ -2766,7 +2766,8 @@ describe('answering a done build acknowledges its open escalations', () => {
         acknowledged: true,
       })
       const events = await store.getEvents(SLUG)
-      expect(events.slice(count).map((event) => [event.type, event.payload])).toEqual([
+      const appended: unknown[] = events.slice(count).map((event) => [event.type, event.payload])
+      expect(appended).toEqual([
         ['escalation.answered', { id: 'integration-audit-op', answer: recorded, resolution }],
       ])
       const after = reduceBuild(events)
