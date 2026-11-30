@@ -5778,9 +5778,10 @@ export async function hookReadBudget(): Promise<void> {
       requests: requests.vector(),
     }
     expect(delivered.slice(deliveredBefore)).toHaveLength(2)
-    // Each new row is read once per hook, plus once by the shared reduced
-    // value's incremental advance.
-    expect(changed.bySlug).toEqual({ 'active-a': 3, 'new-c': 9 })
+    // Each new row on a followed build is read once per hook: following a
+    // tail reads no per-poll stream seed. An announced build also replays
+    // from its seed.
+    expect(changed.bySlug).toEqual({ 'active-a': 2, 'new-c': 9 })
     expect(listing(changed.requests)).toEqual([0, 0, 0])
     requests.restore()
 
