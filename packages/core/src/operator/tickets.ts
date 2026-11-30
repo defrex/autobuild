@@ -10,7 +10,11 @@ import { creationAssignees } from '../ports/tickets/assignees'
 import { creationLabels } from '../ports/tickets/labels'
 import type { IssueLink, TicketSearchPage } from '../ports/types'
 import { searchTickets } from '../ports/tickets/search'
-import { projectTicketTree, compatibleTicketSource } from '../ports/tickets/tree'
+import {
+  projectTicketTree,
+  compatibleTicketSource,
+  type TicketTreeEntry,
+} from '../ports/tickets/tree'
 import { readBuildFacts } from '../store/reduced-reads'
 import { samplePinnedAssets, preparePinnedAssets } from '../store/ticket-assets'
 import type { TicketRef } from '../ontology'
@@ -464,7 +468,17 @@ export async function readTicketTree(source: TicketSource, root: string) {
       `${source.name} cannot enumerate all tickets; use a source with listAll support`,
     )
   const listing = await source.listAll()
-  return { ...projectTicketTree(listing.tickets, root), diagnostics: listing.diagnostics }
+  const tree = projectTicketTree(listing.tickets, root)
+  // Tree outputs name every ticket's priority, `normal` included.
+  return { ...tree, children: namedTree(tree.children), diagnostics: listing.diagnostics }
+}
+
+function namedTree(entries: TicketTreeEntry[]): TicketTreeEntry[] {
+  return entries.map((entry) => ({
+    ...entry,
+    ticket: namedPriority(entry.ticket),
+    children: namedTree(entry.children),
+  }))
 }
 
 export async function getOperatorTicketTree(opts: {

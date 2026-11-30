@@ -1546,6 +1546,18 @@ describe('runCli — ticket routing', () => {
     expect(json().priority).toBe('high')
     expect(await runCli(['ticket', 'search', 'Ranked', '--json'], deps)).toBe(0)
     expect(json().tickets).toEqual([expect.objectContaining({ id: 'file-1', priority: 'high' })])
+    expect(
+      await runCli(['ticket', 'create', 'Plain', '--body', bodyFile, '--kind', 'node'], deps),
+    ).toBe(0)
+    expect(await runCli(['ticket', 'tree', '--json'], deps)).toBe(0)
+    const tree = json() as {
+      children: Array<{ ticket: { ref: { id: string }; priority: string } }>
+    }
+    expect(
+      Object.fromEntries(
+        tree.children.map((entry) => [entry.ticket.ref.id, entry.ticket.priority]),
+      ),
+    ).toEqual({ 'file-1': 'high', 'file-2': 'normal' })
     const before = await readFile(file, 'utf8')
     expect(await runCli(['ticket', 'update', 'file-1', '--priority', 'medium'], deps)).toBe(1)
     expect(err.join('\n')).toContain('expected urgent, high, normal or low, got "medium"')

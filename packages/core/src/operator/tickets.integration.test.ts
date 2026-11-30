@@ -372,7 +372,12 @@ test('tree service retains completed source tickets, diagnostics and invalid gra
   const { readTicketTree, getOperatorTicketTree } = await import('./tickets')
   const source = new FakeTicketSource()
   const node = await source.create({ title: 'Node', body: 'spec', kind: 'node' })
-  const child = await source.create({ title: 'Child', body: 'spec', target: node.ref.id })
+  const child = await source.create({
+    title: 'Child',
+    body: 'spec',
+    target: node.ref.id,
+    priority: 'low',
+  })
   await source.transition(child.ref.id, 'Done')
   const listAll = source.listAll.bind(source)
   source.listAll = async () => ({ ...(await listAll()), diagnostics: ['provider diagnostic'] })
@@ -384,6 +389,9 @@ test('tree service retains completed source tickets, diagnostics and invalid gra
   })
   expect(operator).toEqual(direct)
   expect(direct.children[0]!.children[0]!.ticket.state).toBe('Done')
+  // Tree output names every level, normal included, at every depth.
+  expect(direct.children[0]!.ticket.priority).toBe('normal')
+  expect(direct.children[0]!.children[0]!.ticket.priority).toBe('low')
   expect(direct.diagnostics).toEqual(['provider diagnostic'])
   source.listAll = async () => ({ tickets: [{ ...node, target: node.ref.id }], diagnostics: [] })
   await expect(readTicketTree(source, 'main')).rejects.toThrow('cyclic')
