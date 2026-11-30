@@ -808,7 +808,7 @@ export const policySchema = z.strictObject({
   nodeIdlePollSeconds: z.number().int().positive().default(120),
   janitorBackoffMaxSeconds: z.number().int().positive().default(300),
   harvestMaxDrift: z.number().int().nonnegative().default(3),
-  /** Open unmerged root PRs at which normal-priority intake pauses; unset disables backpressure. */
+  /** Open unmerged root PRs at which non-urgent intake pauses; unset disables backpressure. */
   maxOpenPrs: z.number().int().positive().optional(),
   /** Open unmerged root PRs at or below which paused intake resumes; defaults to `maxOpenPrs - 1`. */
   resumeOpenPrs: z.number().int().nonnegative().optional(),
@@ -847,9 +847,9 @@ documentFields(policySchema, {
   harvestMaxDrift:
     'Other builds merged after the oldest unclaimed observation needed to start a run; `0` disables drift.',
   maxOpenPrs:
-    'Open unmerged root build PRs (leaves and integration nodes) at which the dispatcher stops ordinary ready-queue claims of `normal`-priority tickets. In-flight work, reconciles, landings, `urgent` claims and every `ab start` (`tickets.start`) request continue, subject to capacity and repository pause. Unset disables open-PR backpressure.',
+    'Open unmerged root build PRs (leaves and integration nodes) at which the dispatcher stops ordinary ready-queue claims of `high`, `normal` and `low` tickets. In-flight work, reconciles, landings, `urgent` claims and every `ab start` (`tickets.start`) request continue, subject to capacity and repository pause. Unset disables open-PR backpressure.',
   resumeOpenPrs:
-    'Open root PR count at or below which paused `normal` intake resumes; defaults to `maxOpenPrs - 1`. Reaching `maxOpenPrs` takes precedence, so when this equals `maxOpenPrs` intake stays paused at that count and resumes once the count falls below `maxOpenPrs`. Inert without `maxOpenPrs`.',
+    'Open root PR count at or below which paused non-urgent intake resumes; defaults to `maxOpenPrs - 1`. Reaching `maxOpenPrs` takes precedence, so when this equals `maxOpenPrs` intake stays paused at that count and resumes once the count falls below `maxOpenPrs`. Inert without `maxOpenPrs`.',
   excludeHeldOpenPrs:
     'Leave PRs whose active landing command is `hold` out of the open-PR backpressure count. Inert without `maxOpenPrs`.',
 })

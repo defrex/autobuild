@@ -1448,11 +1448,11 @@ async function dispatch(argv: string[], deps: SessionlessCliDeps): Promise<numbe
     }
 
     case 'priority': {
-      const { parsePriorityFlag } = await import('../ports/tickets/priority')
+      const { parseBuildPriorityFlag } = await import('../ports/tickets/priority')
       const usage = 'usage: ab priority <slug> urgent|normal [--store <ref>]'
       const parsed = parseArgs(rest, { store: 'value' }, usage)
       if (parsed.positionals.length !== 2) throw new Error(usage)
-      const priority = parsePriorityFlag(parsed.positionals[1]!, 'priority')
+      const priority = parseBuildPriorityFlag(parsed.positionals[1]!, 'priority')
       await runBuildControl(
         deps,
         parsed.positionals[0]!,

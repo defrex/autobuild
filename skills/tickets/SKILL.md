@@ -139,7 +139,7 @@ states the work could be in with `ab ticket list --state <state>` before
 filing.
 
 ```
-ab ticket create "Rate-limit auth endpoints" --body spec.md [--labels bug,api] [--blocked-by file-1,file-2] [--issues 824,820:refs] [--priority urgent] [--assignees alice,me]
+ab ticket create "Rate-limit auth endpoints" --body spec.md [--labels bug,api] [--blocked-by file-1,file-2] [--issues 824,820:refs] [--priority urgent|high|normal|low] [--assignees alice,me]
 ```
 
 It lands in `triage/` and prints the new id. `--body` is a file, and its
@@ -150,8 +150,9 @@ spec gets bounced back to `triage/` by the dispatcher rather than built.
 Blocker ids are source-local; every blocker must exist before creation
 succeeds. When the ticket originates from a forge issue, attach it with
 `--issues`: `N` (intent `closes`, the default) when the ticket fully resolves
-the issue, `N:refs` when it only partly addresses it. `--priority urgent` makes
-the dispatcher claim it before normal ready work; omit it for normal.
+the issue, `N:refs` when it only partly addresses it. `--priority` takes
+`urgent`, `high`, `normal` (the default) or `low`; `urgent` makes the
+dispatcher claim it before all other ready work.
 `--assignees` assigns the ticket on a source that stores assignees (GitHub):
 usernames, or `me` for the owner of the GitHub credential. Without it, a
 configured `[tickets].createAssignee` assigns the ticket, and `--assignees ''`
@@ -207,10 +208,13 @@ ab ticket unblock file-3 file-1
 
 Update is partial: omitted fields stay untouched, while an explicitly empty
 `--labels` clears labels. `--issues` replaces the whole set of issue links and
-`--issues ''` clears it. `--priority urgent|normal` sets the dispatch class;
-the file tracker writes `priority = "urgent"` and removes the key for normal. A
-source that cannot store priority refuses `urgent`, names itself, and writes
-nothing; `normal` succeeds there. `--assignees` replaces the whole set of
+`--issues ''` clears it. `--priority urgent|high|normal|low` sets the level and
+omitting it leaves the level alone; any other value is refused before anything
+is written. The file tracker writes `priority = "<level>"` and removes the key
+for normal. GitHub and plugin sources without native priority store it as one
+`priority:urgent`, `priority:high` or `priority:low` label, shown as the
+ticket's priority, not among its labels; set it with `--priority`, never
+`--labels`, which refuses priority labels. `--assignees` replaces the whole set of
 assignees, `--assignees ''` clears it, and omitting it leaves them alone;
 `ab ticket show` prints them and JSON reads carry an `assignees` array. Hand a
 GitHub ticket to someone else this way. A source that cannot store assignees
@@ -268,14 +272,17 @@ capacity. Blocker edits must use the source-agnostic `ab ticket block` and
 `ab ticket unblock` commands shown above.
 
 With a free slot the dispatcher claims eligible urgent tickets first, then
-normal ones, each in source order; urgent tickets also go ahead of normal
-builds waiting to re-verify, reconcile or resume. A blocked urgent ticket waits
+`high`, `normal` and `low` ones together, each class in source order (the
+hosted source lists them by level); urgent tickets also go ahead of normal
+builds waiting to re-verify, reconcile or resume. Builds of `high` and `low`
+tickets are normal builds. A blocked urgent ticket waits
 while normal work proceeds, and urgency never stops a running build. To
 expedite a ticket, mark it urgent rather than moving other tickets out of
 `ready/`. Editing a ticket's priority after it is claimed does not change its
 build; the operator runs `ab priority <slug> urgent` for that.
 When `[policy].maxOpenPrs` is set and that many root PRs are open and unmerged,
-open-PR backpressure pauses normal claims while urgent ones are still claimed.
+open-PR backpressure pauses `high`, `normal` and `low` claims while urgent
+ones are still claimed.
 
 When the dispatcher claims an eligible file ticket, it moves it to `doing/`,
 then to `done/` on merge or back to `triage/` if the build aborts (`ready/`
@@ -471,8 +478,8 @@ absolute file path containing the edited text. Read the current ticket and
 reapply the intended changes before retrying; conflicts are never merged.
 
 File and Linear revisions fingerprint kind, target, title, body, canonical label/blocker sets,
-state and urgent priority; file revisions also cover nonempty issue links. GitHub revisions
-fingerprint kind, target, title, body, canonical label/blocker sets, state and issue links,
+state and any priority other than normal; file revisions also cover nonempty issue links. GitHub revisions
+fingerprint kind, target, title, body, canonical label/blocker sets (priority labels included), state and issue links,
 including the ticket's own issue; GitHub tickets carry no comments. Reverting
 identical content restores its fingerprint. File checks
 re-read immediately before writing, with the existing no-lock race window.
