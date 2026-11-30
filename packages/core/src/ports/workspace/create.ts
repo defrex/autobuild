@@ -62,6 +62,12 @@ export interface CreateWorkspaceProviderOptions {
    * provider places it only in the host-side upload-pack egress transform,
    * never in a create `source`, a guest command, or the guest env. */
   sandboxEgressReadCredential?: { username: string; password: string }
+  /** Host fetch: the builtin `vercel-sandbox` SDK transport, and the plugin
+   * factory context's `fetch` (plugin API ≥ 1.12). Absent ⇒ global `fetch`.
+   * A bounded dispatcher invocation passes one that cancels at its deadline. */
+  fetchFn?: typeof fetch
+  /** Plugin factory context `invocationSignal`; absent ⇒ `() => undefined`. */
+  invocationSignal?: () => AbortSignal | undefined
 }
 
 export interface WorkspaceRuntime {
@@ -145,8 +151,9 @@ export async function createWorkspaceProvider(
 
   try {
     // Conditional spreads keep the existing exactness guarantee: a call site
-    // that supplies no seams constructs exactly `{ config, env, repoRoot }`,
-    // so plugin factories see no `undefined`-valued additions. With seams,
+    // that supplies no seams constructs exactly `{ config, env, repoRoot }`
+    // plus the plugin API 1.12 `fetch` and `invocationSignal`, so plugin
+    // factories see no `undefined`-valued additions. With seams,
     // the context widens in place (AUT-560) — the seams the builtin factory
     // receives through `opts` reach the plugin factory through the context.
     return await factory({
@@ -157,6 +164,8 @@ export async function createWorkspaceProvider(
         ),
       ),
       repoRoot: resolve(opts.repoRoot),
+      fetch: opts.fetchFn ?? globalThis.fetch,
+      invocationSignal: opts.invocationSignal ?? (() => undefined),
       ...(opts.storeRef !== undefined ? { storeRef: opts.storeRef } : {}),
       ...(opts.storeRef !== undefined && opts.storeToken !== undefined
         ? {

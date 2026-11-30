@@ -206,7 +206,7 @@ describe('plugin SDK package surface', () => {
         const observer: ForgeRequestObserver = (request) => { if (request.build !== context.build) throw new Error('context') }
         observer(context)
         if (!isForgeFailure(new ForgeFailure('limit', details))) throw new Error('missing runtime failure export')
-        if (PLUGIN_API_VERSION !== '1.11.0') {
+        if (PLUGIN_API_VERSION !== '1.12.0') {
           throw new Error(\`unexpected plugin API version: \${PLUGIN_API_VERSION}\`)
         }
         if (typeof FakeTicketSource !== 'function') {

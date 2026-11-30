@@ -1491,6 +1491,9 @@ export interface VercelSandboxProviderOptions {
    * mode) it is never touched on the host. */
   repo: string
   facade?: VercelSandboxFacade
+  /** SDK transport for the default facade; absent ⇒ global `fetch`. A
+   * bounded dispatcher invocation passes one that cancels at its deadline. */
+  fetch?: typeof globalThis.fetch
   exec?: Exec
   packageArchive?: () => Promise<Uint8Array>
   accounts?: () => import('../../config/accounts').Accounts
@@ -1621,7 +1624,7 @@ export class VercelSandboxProvider implements WorkspaceProvider {
         'vercel-sandbox accepts either a deployment egress read credential or a configured gitPasswordEnv, not both',
       )
     }
-    this.facade = options.facade ?? createVercelSdkFacade(options.env)
+    this.facade = options.facade ?? createVercelSdkFacade(options.env, options.fetch)
     this.exec = options.exec ?? spawnExec
     this.observeWaitMs = options.observeWaitMs ?? VERCEL_OBSERVE_WAIT_MS
     // Constructor-body assignment, never a field initializer (see the

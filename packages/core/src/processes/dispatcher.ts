@@ -889,6 +889,11 @@ export interface TickOpts {
    * exactly as capacity exhaustion already defers tickets. Absent ⇒ unbounded
    * (today's exact behavior). */
   deadlineAt?: number
+  /** Bounded invocation's work signal: once aborted the tick starts no new
+   * unit of work, exactly as when the clock passes `deadlineAt`. In-flight
+   * requests made through the budgeted adapters are cancelled by the same
+   * signal. Absent ⇒ only `deadlineAt` bounds the tick. */
+  workSignal?: AbortSignal
 }
 
 /** Process-local launch coordination result. Durable lease acquisition remains
@@ -1394,6 +1399,7 @@ export class Dispatcher {
   private outOfBudget(opts: TickOpts): boolean {
     return (
       (opts.deadlineAt !== undefined && this.deps.clock().getTime() >= opts.deadlineAt) ||
+      opts.workSignal?.aborted === true ||
       this.deps.holdsRepoAuthority?.() === false
     )
   }
@@ -1649,7 +1655,7 @@ export class Dispatcher {
     // watch ticks. Durable pause and infrastructure-error stops suppress
     // launch. Pending control commands still launch the runner so the kernel
     // can settle them under the repository lease.
-    await this.triggerHarvest()
+    if (!this.outOfBudget(opts)) await this.triggerHarvest()
     await this.captureAgentContext(report, opts)
     return report
   }
@@ -3179,33 +3185,45 @@ export class Dispatcher {
    * by a tick. */
   async stopProvisioning(): Promise<void> {
     const entries = [...this.continuations.values()]
-    for (const entry of entries) entry.controller.abort()
-    for (const entry of entries) {
-      try {
-        const events = (await readBuildFacts(this.store, entry.slug)).value
-        if (this.openProvisionMarker(events) !== undefined) {
-          const attempt = events.dispatchFailureCount + 1
-          await this.store.append(entry.slug, {
-            actor: DISPATCHER,
-            type: 'dispatch.failed',
-            payload: {
-              stage: 'workspace',
-              attempt,
-              error:
-                'provisioning abandoned at dispatcher teardown; the next supervisor adopts the open marker',
-              abandoned: 'teardown',
-            },
-          })
+    this.abortProvisioning()
+    // Entries settle independently, each keeping fact-then-release order, so
+    // one entry whose store call stalls cannot starve the others.
+    await Promise.allSettled(
+      entries.map(async (entry) => {
+        try {
+          const events = (await readBuildFacts(this.store, entry.slug)).value
+          if (this.openProvisionMarker(events) !== undefined) {
+            const attempt = events.dispatchFailureCount + 1
+            await this.store.append(entry.slug, {
+              actor: DISPATCHER,
+              type: 'dispatch.failed',
+              payload: {
+                stage: 'workspace',
+                attempt,
+                error:
+                  'provisioning abandoned at dispatcher teardown; the next supervisor adopts the open marker',
+                abandoned: 'teardown',
+              },
+            })
+          }
+        } catch {
+          // The durable marker plus the released lease still gate adoption.
         }
-      } catch {
-        // The durable marker plus the released lease still gate adoption.
-      }
-      try {
-        await this.store.releaseLease(entry.slug, entry.instance)
-      } catch {
-        // Expiry fences an ambiguous release.
-      }
-    }
+        try {
+          await this.store.releaseLease(entry.slug, entry.instance)
+        } catch {
+          // Expiry fences an ambiguous release.
+        }
+      }),
+    )
+  }
+
+  /** Synchronously signal every live provisioning continuation. A bounded
+   * invocation calls it the moment its work deadline passes, so an aborted
+   * provider call is classified as teardown abandonment, never a failure;
+   * `stopProvisioning` later records the facts and releases the leases. */
+  abortProvisioning(): void {
+    for (const entry of this.continuations.values()) entry.controller.abort()
   }
 
   // ── a. Janitor (SPEC §15.7, D1) ────────────────────────────────────────────
@@ -4289,6 +4307,9 @@ export class Dispatcher {
       return
     }
     if (!this.urgentEvaluated) return
+    // Tail stage: a spent invocation budget admits nothing and reads nothing;
+    // the parked builds stay durable work for the next invocation.
+    if (this.outOfBudget(opts)) return
     this.admissionBoundary = false
     for (const [slug, kind] of deferred) {
       if (this.outOfBudget(opts)) return

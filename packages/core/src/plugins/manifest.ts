@@ -15,7 +15,7 @@ import type {
 } from '../ports/workspace/provider-capabilities'
 
 /** Version of the in-process plugin contract exposed by `@defrex/autobuild/plugin-sdk`. */
-export const PLUGIN_API_VERSION = '1.11.0' as const
+export const PLUGIN_API_VERSION = '1.12.0' as const
 
 /** Context supplied when a registered adapter or contract fixture is selected. */
 export interface PluginFactoryContext<Config = Record<string, unknown>> {
@@ -25,6 +25,19 @@ export interface PluginFactoryContext<Config = Record<string, unknown>> {
   env: Readonly<Record<string, string | undefined>>
   /** Absolute root of the repository that enabled the plugin. */
   repoRoot: string
+  /** Present when the host provides plugin API ≥ 1.12: the host's fetch. In
+   * a bounded dispatcher invocation every request made through it is
+   * cancelled at the current phase's deadline, together with any
+   * `init.signal` the plugin passes; otherwise it behaves exactly like global
+   * `fetch`. Use it for provider HTTP. */
+  fetch?: typeof fetch
+  /** Present when the host provides plugin API ≥ 1.12: the current phase's
+   * cancellation signal, for non-fetch work such as SQL clients,
+   * subprocesses, or SDKs with their own transport. Read it at call time,
+   * not at construction. `undefined` outside a bounded invocation. An
+   * adapter that ignores both fields still works, but its requests are
+   * abandoned rather than cancelled at the deadline. */
+  invocationSignal?: () => AbortSignal | undefined
 }
 
 export type PluginFactory<

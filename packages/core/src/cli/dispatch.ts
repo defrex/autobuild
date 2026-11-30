@@ -246,7 +246,17 @@ import {
   resolveRepoStatePaths,
   type RepoStatePaths,
 } from './repo-state'
-import { openStoreForRepoState } from './store-opening'
+import { budgetedProductionStore, openStoreForRepoState } from './store-opening'
+import {
+  budgetedFetch,
+  DEFAULT_TIMERS,
+  InvocationBudgetExhaustedError,
+  invocationSignal,
+  untilAborted,
+  withInvocationSignal,
+  type InvocationBudget,
+  type TimerScheduler,
+} from '../processes/invocation-budget'
 import { DispatchFrontend } from './dispatch-frontend'
 import {
   systemClock,
@@ -402,28 +412,18 @@ export interface DispatchWiring {
 
 export type DispatchNonStoreWiring = Omit<DispatchWiring, 'store' | 'storeRef' | 'token'>
 
-/** Timer seam for the invocation bound (hosted cron): the drain races the
- * in-flight build set against a `deadlineAt` expiry timer. Production uses
- * `DEFAULT_TIMERS`; tests inject a fake whose pending handles are inspectable
- * and fireable, so both race outcomes are deterministic — no real-time sleeps.
- * Handles are opaque (`unknown`) so the interface stays runtime-agnostic. */
-export interface TimerScheduler {
-  setTimeout(handler: () => void, ms: number): unknown
-  clearTimeout(handle: unknown): void
-}
-
-/** Production scheduler: real global timers, preserving the existing
- * `unref()` courtesy so a pending expiry never holds the process open. */
-const DEFAULT_TIMERS: TimerScheduler = {
-  setTimeout(handler, ms) {
-    const timer = setTimeout(handler, ms)
-    ;(timer as { unref?: () => void }).unref?.()
-    return timer
-  },
-  clearTimeout(handle) {
-    clearTimeout(handle as ReturnType<typeof setTimeout>)
-  },
-}
+export type { TimerScheduler } from '../processes/invocation-budget'
+export {
+  createInvocationBudget,
+  teardownReserveMs,
+  untilAborted,
+  withInvocationSignal,
+  invocationSignal,
+  budgetedFetch,
+  InvocationDeadlineError,
+  InvocationBudgetExhaustedError,
+  type InvocationBudget,
+} from '../processes/invocation-budget'
 
 export interface DispatchOpts {
   takeover?: boolean
@@ -528,13 +528,22 @@ export interface DispatchOpts {
   /** Private child mode: preserve kernel behavior while routing no legacy
    * line output into the terminal-owning parent. */
   silent?: boolean
-  /** Invocation bound (epoch ms, measured against `wiring.clock`). `--once`
+  /** Invocation WORK bound (epoch ms, measured against `wiring.clock`). `--once`
    * only: an already-passed deadline skips the tick and the drain entirely
    * (teardown still runs), and a deadline reached mid-drain stops awaiting
    * `local-parent` executions, which teardown then stops and reaps — so one
    * invocation always returns and unfinished work resumes next invocation.
    * Watch mode is unaffected; absent ⇒ unbounded (today's exact behavior). */
   deadlineAt?: number
+  /** Bounded `--once` invocation (hosted cron): an enforced wall-time budget
+   * with teardown headroom. The caller creates it with its own clock and
+   * timers and owns its disposal. Startup and the work pass run under its
+   * `work` signal, so every builtin adapter request is cancelled at the work
+   * deadline; teardown runs under `cleanup` and `final`, and a budget stop
+   * records a normal `dispatcher.run-stopped`. Requires `once: true`.
+   * `deadlineAt` defaults to `invocationBudget.workDeadlineAt`; a different
+   * explicit `deadlineAt` is a wiring error. */
+  invocationBudget?: InvocationBudget
   /** Timer seam for the `deadlineAt` drain race. Absent ⇒ `DEFAULT_TIMERS`
    * (real, unref'd timers); tests inject a manual scheduler to drive both
    * race outcomes deterministically and to assert no expiry handle outlives
@@ -626,6 +635,11 @@ async function defaultWire(
   // Origin mode: no checkout exists, so the provider's host git seams are
   // replaced by the injected origin and the forge's remote reads.
   const originMode = opts.repository !== undefined
+  // Bounded invocation (hosted cron): every builtin adapter request, and the
+  // plugin factory context's fetch, is cancelled at the current phase's
+  // deadline. Unbounded dispatch passes nothing and keeps global fetch.
+  const budgetSeams =
+    opts.invocationBudget !== undefined ? { fetchFn: budgetedFetch(), invocationSignal } : undefined
   await validateWorkspaceDispatchConfiguration(config, opts, plugins)
   // The builtin GitHub forge resolves its credential lazily on its first
   // request (GITHUB_TOKEN, GH_TOKEN, then the gh CLI login) and names the
@@ -641,6 +655,7 @@ async function defaultWire(
     // dispatcher routes it to its shipped Git), as `fetchOriginModeConfig`
     // already does; a checkout dispatcher keeps finding Git on its PATH.
     ...(originMode ? { exec: opts.exec } : {}),
+    ...budgetSeams,
   })
   // Checkout-less provider seams: the sandbox provider derives its origin and
   // remote branch heads from these instead of host `git` — every host-exec
@@ -667,7 +682,12 @@ async function defaultWire(
   // A guest whose archive push is refused falls back to the forge's REST
   // creation on the host, in checkout and origin mode alike.
   const refusedArchive = refusedArchiveFallback(forge)
-  const opened = openStoreForRepoState(state, { env: opts.env })
+  const opened = openStoreForRepoState(state, {
+    env: opts.env,
+    ...(budgetSeams !== undefined
+      ? { openStore: budgetedProductionStore(budgetSeams.fetchFn) }
+      : {}),
+  })
 
   const tickets = await dispatcherTicketSource(
     config.tickets,
@@ -675,6 +695,7 @@ async function defaultWire(
     state,
     opened.localStateRoot,
     plugins,
+    budgetSeams ?? {},
   )
   // Once, before the loop: whatever a readyAssignee or createAssignee value
   // needs is resolved here so neither a tick nor a reload ever spends a
@@ -761,6 +782,7 @@ async function defaultWire(
     ...providerSeams,
     ...(refusedArchive !== undefined ? { refusedArchive } : {}),
     ...(opened.token !== undefined ? { storeToken: opened.token } : {}),
+    ...budgetSeams,
   })
 
   // Builds provisioned before this repository switched providers still hold
@@ -1006,8 +1028,39 @@ class DispatchLoop {
    * absent deadline is never past, so every existing caller is unchanged. */
   private pastDeadline(): boolean {
     return (
-      this.opts.deadlineAt !== undefined && this.wiring.clock().getTime() >= this.opts.deadlineAt
+      (this.opts.deadlineAt !== undefined &&
+        this.wiring.clock().getTime() >= this.opts.deadlineAt) ||
+      this.budgetStopped()
     )
+  }
+
+  /** Bounded invocation: true once the budget's work deadline has passed. */
+  private budgetStopped(): boolean {
+    return this.opts.invocationBudget?.work.aborted === true
+  }
+
+  private deadlineStop = false
+  /** True when a bounded invocation stopped its work pass at the deadline. */
+  get stoppedAtDeadline(): boolean {
+    return this.deadlineStop
+  }
+
+  /** Set when an initial repository-lease claim request failed: the server
+   * may have committed it, so a bounded invocation releases exactly its own
+   * holder before exiting. Cleared by a later successful claim. */
+  private repoLeaseClaimAmbiguous = false
+
+  /** The work-deadline listener: synchronously stop launches, mark every
+   * environment-supervised execution and the hosted harvest as detaching,
+   * and signal provisioning continuations, so a request the deadline aborts
+   * is classified as teardown, never as a wait or provisioning failure. */
+  private readonly onWorkDeadline = (): void => {
+    this.acceptingBuildLaunches = false
+    for (const entry of this.activeBuildRuns.values()) {
+      if (entry.handle?.supervision === 'environment') entry.detaching = true
+    }
+    if (this.hostedHarvest !== undefined) this.hostedHarvest.detached.value = true
+    this.dispatcher.abortProvisioning()
   }
   /** The holder id this invocation already recorded a `tick-yielded` for. */
   private yieldedTo: string | undefined
@@ -1570,6 +1623,9 @@ class DispatchLoop {
         // remaining budget cannot cover them (bounded overrun, one in-flight
         // transport call). Watch mode has no deadline ⇒ absent ⇒ unbounded.
         ...(this.opts.deadlineAt !== undefined ? { deadlineAt: this.opts.deadlineAt } : {}),
+        ...(this.opts.invocationBudget !== undefined
+          ? { workSignal: this.opts.invocationBudget.work }
+          : {}),
       })
       const publishedReport: TickReport = {
         ...report,
@@ -3552,6 +3608,10 @@ class DispatchLoop {
     cleanupPending: boolean
     identity?: BuildExecutionHandle['identity']
   }): Promise<void> {
+    // Work abandoned at a bounded invocation's deadline records no failure:
+    // the write would be cancelled anyway, and the abort is not a failure.
+    const budget = this.opts.invocationBudget
+    if (budget !== undefined && budget.work.aborted && invocationSignal() === budget.work) return
     if (await this.dispatcher.holdForMissingAccounts(input.error)) return
     // The failed executor may have appended through its own handle.
     await this.repoView.refreshBuild(input.slug)
@@ -4578,8 +4638,13 @@ class DispatchLoop {
       const requestedAt = this.wiring.clock().getTime()
       const granted = await this.wiring.store
         .claimRepoLease(this.repoIdentity, holder, lease.ttlMs)
-        .catch(() => false)
+        .catch(() => {
+          // A rejected claim request may still have committed server-side.
+          this.repoLeaseClaimAmbiguous = true
+          return false
+        })
       if (!granted || this.superseded) return false
+      this.repoLeaseClaimAmbiguous = false
       this.leaseGeneration++
       this.heldLease = lease
       this.repoLeaseValidUntil = requestedAt + lease.ttlMs
@@ -4697,6 +4762,10 @@ class DispatchLoop {
    * lease no longer renewable hands the decision to the resolver; it never
    * concludes takeover by itself. */
   private restartRepoLeaseHeartbeat(): void {
+    // In a bounded invocation the timer is created inside the work phase, so
+    // its beats inherit the work signal and fail after the work deadline. The
+    // unreachable-store branch below tolerates that, the lease TTL far
+    // exceeds the teardown reserve, and the release runs under `final`.
     this.stopRepoLeaseHeartbeat()
     const holder = this.repoLeaseHolder
     const lease = this.heldLease
@@ -5320,6 +5389,89 @@ class DispatchLoop {
     this.upgradeController.start()
   }
 
+  /** The single `--once` pass: one tick, its drain, settlement publication,
+   * and one delivery pass per configured hook. */
+  private async onePass(): Promise<void> {
+    // One background triage read before the single tick, never inside it.
+    this.triageSampler?.poke()
+    const initial = await this.dispatcherTick(true).catch(async (error: unknown) => {
+      if (isRepositoryAuthorityLapse(error)) {
+        await this.settleAuthorityLapse()
+        return emptyTickReport()
+      }
+      // A bounded invocation's work deadline cancelled the tick: a budget
+      // stop, never a tick failure.
+      if (this.budgetStopped()) return emptyTickReport()
+      await this.reportTickFailure(error)
+      throw error
+    })
+    const initialPrinted = this.printReport(initial, false)
+    await this.drainInFlight()
+    // Tail stage: a spent invocation budget publishes nothing new; the next
+    // invocation reports these settlements.
+    const settledReports =
+      this.opts.invocationBudget !== undefined && this.pastDeadline()
+        ? []
+        : await this.publishSettlementReports()
+    let settledPrinted = false
+    for (const report of settledReports) {
+      settledPrinted = this.printReport(report, false) || settledPrinted
+    }
+    if (!initialPrinted && !settledPrinted) {
+      this.printReport(emptyTickReport())
+    }
+    // One delivery pass per configured hook; the next invocation retries.
+    if (!this.pastDeadline()) await this.drainHooksOnce()
+  }
+
+  /** The bounded `--once` pass (hosted cron). The work pass runs under the
+   * budget's work signal and is abandoned, not awaited, at the work deadline.
+   * Teardown then runs as two independent racers bounded by the cleanup
+   * deadline — durable provisioning abandonment beside the optional steps,
+   * so a stall in one cannot skip the other — and the repository lease
+   * release is bounded by the hard deadline. */
+  private async boundedPass(budget: InvocationBudget): Promise<void> {
+    try {
+      this.startInput()
+      this.startRendering()
+      if (this.pastDeadline()) {
+        this.deadlineStop = true
+        return
+      }
+      const pass = await untilAborted(
+        withInvocationSignal(budget.work, () => this.onePass()),
+        budget.work,
+      )
+      if (!pass.settled || this.pastDeadline()) this.deadlineStop = true
+    } finally {
+      // Whether or not the deadline fired, no launch may start during
+      // teardown: provisioning abandonment runs beside execution teardown.
+      this.onWorkDeadline()
+      const provisioning = untilAborted(
+        withInvocationSignal(budget.cleanup, () => this.dispatcher.stopProvisioning()),
+        budget.cleanup,
+      )
+      const optional = untilAborted(
+        withInvocationSignal(budget.cleanup, async () => {
+          this.localHarvestShutdown.abort()
+          await this.stopHooks()
+          await this.stopBuildExecutions()
+          await this.stopLocalHarvest()
+          await this.stopHostedHarvest()
+          await this.finishRendering()
+        }),
+        budget.cleanup,
+      )
+      const cleanup = await Promise.allSettled([provisioning, optional])
+      await untilAborted(
+        withInvocationSignal(budget.final, () => this.releaseRepoLease()),
+        budget.final,
+      )
+      const failed = cleanup.find((result) => result.status === 'rejected')
+      if (failed !== undefined) throw failed.reason
+    }
+  }
+
   async run(): Promise<void> {
     // Before the `--once` branch, so both modes report it exactly once.
     this.reportRoleDiagnostics()
@@ -5327,12 +5479,40 @@ class DispatchLoop {
       const missing = this.missingAccounts(this.wiring.inspectAccounts?.() ?? this.opts.env)
       if (missing.length) throw new MissingAccountCredentialsError(missing)
     }
+    const budget = this.opts.once === true ? this.opts.invocationBudget : undefined
+    if (budget === undefined) return this.supervise()
+    if (budget.work.aborted) this.onWorkDeadline()
+    else budget.work.addEventListener('abort', this.onWorkDeadline, { once: true })
+    try {
+      await this.supervise(budget)
+    } finally {
+      budget.work.removeEventListener('abort', this.onWorkDeadline)
+      // The initial claim request failed, possibly after the server committed
+      // it. The release is exact-holder, so it is harmless when nothing was
+      // committed and never touches a peer's lease.
+      if (this.repoLeaseClaimAmbiguous && this.repoLeaseHolder === undefined) {
+        await untilAborted(
+          withInvocationSignal(budget.final, () =>
+            this.wiring.store.releaseRepoLease(this.repoIdentity, this.runId).catch(() => {}),
+          ),
+          budget.final,
+        )
+      }
+    }
+  }
+
+  private async supervise(budget?: InvocationBudget): Promise<void> {
     // Repository supervisor lease (§12): two invocations for one repository
     // never both act. A losing invocation records the yield and performs no
     // claims, launches, or publications. The holder is the invocation's
     // journaling run id — the same string every journal payload carries.
     const holder = this.runId
     if (!(await this.ensureRepoLease(holder))) {
+      if (budget !== undefined && this.budgetStopped()) {
+        // The claim was cut off by the work deadline, not refused by a peer.
+        this.deadlineStop = true
+        return
+      }
       await this.recordTickYielded()
       if ((!this.dashboard && this.opts.kernelRunId === undefined) || this.opts.once) {
         const peer = (await this.wiring.store.getRepo(this.repoIdentity).catch(() => null))?.lease
@@ -5353,6 +5533,7 @@ class DispatchLoop {
       if (!this.dashboard) {
         this.say(`ab dispatch — one pass over ${this.opts.targetRepo} (capacity ${capacity})`)
       }
+      if (budget !== undefined) return this.boundedPass(budget)
       // Render BEFORE the tick and until the drain finishes, so the operator
       // watches the initial pass's builds change state while they run. The
       // render loop only reads: `--once` still calls tick() exactly ONCE, so
@@ -5365,28 +5546,7 @@ class DispatchLoop {
         // lease and any provisioning state are released for the next
         // invocation.
         if (this.pastDeadline()) return
-        // One background triage read before the single tick, never inside it.
-        this.triageSampler?.poke()
-        const initial = await this.dispatcherTick(true).catch(async (error: unknown) => {
-          if (isRepositoryAuthorityLapse(error)) {
-            await this.settleAuthorityLapse()
-            return emptyTickReport()
-          }
-          await this.reportTickFailure(error)
-          throw error
-        })
-        const initialPrinted = this.printReport(initial, false)
-        await this.drainInFlight()
-        const settledReports = await this.publishSettlementReports()
-        let settledPrinted = false
-        for (const report of settledReports) {
-          settledPrinted = this.printReport(report, false) || settledPrinted
-        }
-        if (!initialPrinted && !settledPrinted) {
-          this.printReport(emptyTickReport())
-        }
-        // One delivery pass per configured hook; the next invocation retries.
-        if (!this.pastDeadline()) await this.drainHooksOnce()
+        await this.onePass()
       } finally {
         this.localHarvestShutdown.abort()
         await this.stopHooks()
@@ -5492,7 +5652,11 @@ async function fetchOriginModeConfig(
     env: opts.env,
     repository,
     exec: opts.exec,
-    ...(transport !== undefined ? { transport } : {}),
+    ...(transport !== undefined
+      ? { transport }
+      : opts.invocationBudget !== undefined
+        ? { fetchFn: budgetedFetch() }
+        : {}),
   })
   const readFile = forge.readFile
   if (readFile === undefined) {
@@ -5682,6 +5846,33 @@ export async function abDispatch(opts: DispatchOpts): Promise<void> {
     return
   }
   if (opts.dispatchedBy !== undefined) throw new Error('--dispatched-by requires --viewer')
+  const budget = opts.invocationBudget
+  if (budget === undefined) return dispatchKernelPath(opts)
+  if (opts.once !== true) throw new Error('invocationBudget requires a one-pass (--once) dispatch')
+  if (opts.deadlineAt !== undefined && opts.deadlineAt !== budget.workDeadlineAt) {
+    throw new Error('invocationBudget: an explicit deadlineAt must equal its work deadline')
+  }
+  if (budget.work.aborted) throw new InvocationBudgetExhaustedError()
+  const bounded: DispatchOpts = { ...opts, deadlineAt: budget.workDeadlineAt }
+  try {
+    // Startup and the whole work pass carry the work signal: every builtin
+    // adapter request they make is cancelled at the work deadline. Teardown
+    // re-enters with its own signals.
+    await withInvocationSignal(budget.work, () => dispatchKernelPath(bounded))
+  } catch (error) {
+    // A budget stop after `run-started` returns normally from the kernel, so
+    // an error escaping here past the work deadline happened before the run
+    // started: nothing durable was claimed.
+    if (budget.work.aborted && !(error instanceof InvocationBudgetExhaustedError)) {
+      throw new InvocationBudgetExhaustedError(undefined, { cause: error })
+    }
+    throw error
+  }
+}
+
+/** `abDispatch` after the viewer branch: origin config, repository state,
+ * the interactive frontend, or the in-process kernel. */
+async function dispatchKernelPath(opts: DispatchOpts): Promise<void> {
   if (opts.wire !== undefined && opts.nonStoreWire !== undefined) {
     throw new Error('dispatch wire and nonStoreWire are mutually exclusive')
   }
@@ -5917,8 +6108,12 @@ async function runDispatchKernel(
   // wiring or production wiring can open state or perform side effects.
   resolveForgeRegistration(config.forge, plugins)
   let wired: DispatchWiring
+  const budget = resolvedOpts.invocationBudget
   if (resolvedOpts.nonStoreWire !== undefined) {
-    const opened = openStoreForRepoState(state, { env: resolvedOpts.env })
+    const opened = openStoreForRepoState(state, {
+      env: resolvedOpts.env,
+      ...(budget !== undefined ? { openStore: budgetedProductionStore(budgetedFetch()) } : {}),
+    })
     const ports = await resolvedOpts.nonStoreWire(config, resolvedOpts, state, plugins)
     wired = {
       ...ports,
@@ -6089,6 +6284,11 @@ async function runDispatchKernel(
 
     const loop = new DispatchLoop(liveConfig, wiring, resolvedOpts, view)
     await loop.run()
+    if (loop.stoppedAtDeadline && resolvedOpts.silent !== true) {
+      resolvedOpts.stdout(
+        'ab dispatch — invocation work deadline reached; teardown complete, remaining work resumes next invocation',
+      )
+    }
     const stopRequest =
       resolvedOpts.kernelRunId && resolvedOpts.signal?.aborted
         ? (await readDispatcherRunFacts(wiring.store, state.repo, runId)).value.stopRequest
@@ -6099,39 +6299,63 @@ async function runDispatchKernel(
         : typeof resolvedOpts.signal?.reason === 'string'
           ? resolvedOpts.signal.reason
           : undefined
-    await view.appendRepo(state.repo, {
-      actor: DISPATCHER,
-      type: 'dispatcher.run-stopped',
-      payload: {
-        run: runId,
-        outcome: 'normal',
-        exitCode: 0,
-        ...(stoppedSignal === undefined ? {} : { signal: stoppedSignal }),
-        ...(loop.supersededByPeer ? { reason: 'superseded' as const } : {}),
-      },
-    })
-  } catch (error) {
-    try {
-      await view.appendRepo(state.repo, {
+    await finalStep(budget, () =>
+      view.appendRepo(state.repo, {
         actor: DISPATCHER,
         type: 'dispatcher.run-stopped',
         payload: {
           run: runId,
-          outcome: 'abnormal',
-          exitCode: 1,
-          error: error instanceof Error ? error.message : String(error),
+          outcome: 'normal',
+          exitCode: 0,
+          ...(stoppedSignal === undefined ? {} : { signal: stoppedSignal }),
+          ...(loop.supersededByPeer ? { reason: 'superseded' as const } : {}),
         },
-      })
+      }),
+    )
+  } catch (error) {
+    // A bounded invocation past its work deadline stopped on budget, however
+    // the adapter wrapped the abort: a clean stop, not a loss.
+    const budgetStop = budget?.work.aborted === true
+    try {
+      await finalStep(budget, () =>
+        view.appendRepo(state.repo, {
+          actor: DISPATCHER,
+          type: 'dispatcher.run-stopped',
+          payload: budgetStop
+            ? { run: runId, outcome: 'normal', exitCode: 0 }
+            : {
+                run: runId,
+                outcome: 'abnormal',
+                exitCode: 1,
+                error: error instanceof Error ? error.message : String(error),
+              },
+        }),
+      )
     } catch {
       // Preserve the kernel failure; the supervising frontend records exit.
     }
-    throw error
+    if (!budgetStop) throw error
   } finally {
     // Every append this invocation made, `run-stopped` included, is in the
     // view; leave the reduced state behind so the next cold process reads
     // only what is newer than it.
-
-    await wiring.releaseAccounts?.()
-    if (resolvedOpts.wire === undefined) await wiring.store.close()
+    await finalStep(budget, async () => {
+      await wiring.releaseAccounts?.()
+      if (resolvedOpts.wire === undefined) await wiring.store.close()
+    })
   }
+}
+
+/** Run a final teardown step: under the budget's `final` signal and bounded
+ * by it when the invocation is bounded, else exactly as before. A step that
+ * misses the hard deadline is abandoned, never awaited past it. */
+async function finalStep(
+  budget: InvocationBudget | undefined,
+  step: () => Promise<unknown>,
+): Promise<void> {
+  if (budget === undefined) {
+    await step()
+    return
+  }
+  await untilAborted(withInvocationSignal(budget.final, step), budget.final)
 }
