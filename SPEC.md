@@ -761,7 +761,7 @@ spec → plan ⇄ plan-review → implement ⇄ code-review → verify:* → fin
 Verification uses ordered stages. A string in `[verify].steps` is a singleton
 stage; a nonempty array groups members that start together. Empty stages and
 repeated names are errors. Plain string lists retain serial event sequences.
-Every member resolves post-reconcile policy, approved selection/`always`, then
+Every member resolves post-reconcile and clean-restack policy, approved selection/`always`, then
 path applicability at stage entry. Only pass or skip satisfies a member. The
 next stage, or finalize after the last, waits for every member to pass or skip.
 On a normal stage transition the runner drains agent turns before stage-local
@@ -845,7 +845,10 @@ For a node-targeted leaf, published finalize-step commits also schedule one
 waiting restack, even when the target SHA is unchanged, so guarded merge
 preserves one canonical build identity.
 Clean awaiting-merge restacks retain existing verification when build-owned config is
-unchanged (§16.1), including when replay replaces the pin commit's ancestry.
+unchanged (§16.1), including when replay replaces the pin commit's ancestry,
+unless the clean-restack policy (§16.2) opts steps in for a root-targeting
+leaf. Then the completion opens a fresh cycle: opted-in steps re-run on the
+restacked head and the rest record policy skips.
 Conflicts use reconcile and its captured post-reconcile policy. A conflict before initial verification,
 including one at a wait resume, cannot skip initial checks through that policy.
 
@@ -1474,8 +1477,9 @@ The base-selection invariants make this safe with Git:
   fast-forward (`restack.advanced`). Every new verify start and
   result, including skips, cites the cycle's base and head. Those citations stay
   frozen throughout the cycle and survive clean awaiting-merge restacks; a clean
-  wait-resume restack after a `verify:*` or `finalize` wait starts a fresh cycle
-  that cites the restacked base and head. Historical facts without citations
+  wait-resume restack after a `verify:*` or `finalize` wait, or a clean
+  awaiting-merge restack that froze an opted-in clean-restack policy (§16.2),
+  starts a fresh cycle that cites the restacked base and head. Historical facts without citations
   remain readable. Upstream-only paths are excluded.
 - **Work distance is advisory durable telemetry.** Each admitted work target poll
   samples destination-only commits (`BUILD..TARGET`), even when only the build
@@ -5207,11 +5211,11 @@ with illustrative members:
 | Spec | `spec.imported`, `spec.authored`, `spec.revised` (either positive `escalation` sequence or exclusive `operator: {user, via?}` provenance for an idle node or a settled leaf's reopen, §15.7; optionally carrying `assets`, a re-pin of the ticket's assets, §6.3) |
 | Sessions | `session.started` (including optional write-ahead continuation intent, budget ceiling, and the effective first `prompt` the bracket sent: the start prompt, the live continuation message, or the interruption notice); `session.suspended` with partial transcript and active duration; `session.resumed` acceptance (stale reports are inert); reasoned `session.resume-fallback`; kernel-only `session.native-handle-recorded` with bracket and native execution identity; `session.ended` with transcript ref and usage (ordinary completion — the analysis corpus), or `session.ended {outcome: reclaimed, reclaimedBy: {instance, resumedFromSeq}}` (explicit transcriptless takeover) |
 | Plan/code loops | `plan.started` … `plan-review.verdict`; `implement.started` … `code-review.verdict`; agent `implement.declined {round, reason, artifact?}` (decisive), an optimization attempt's alternative implement terminal: the build completes `closed-unmerged` and the dispatcher writes `attempt.settled {outcome: declined, note}` on the node (§13.1.1) |
-| Verify/finalize | `verify.started {step, attempt, feedback?, baseSha?, headSha?, restackId?}`, `verify.completed {step, outcome, skipCause?, baseSha?, headSha?, restackId?}`, `verify.cancelled {step, attempt, cause: {step}, baseSha?, headSha?, restackId?}`, `verify.stage-failed {attempt, cycle, stage, failed, cancelled, baseSha?, headSha?, restackId?}`, `verify.reconcile-policy-captured {reconcileSeq, steps}`, `finalize.completed {pr}`, `finalize.step-started {step}`, `finalize.step-completed {step, ok, headSha?}` |
+| Verify/finalize | `verify.started {step, attempt, feedback?, baseSha?, headSha?, restackId?}`, `verify.completed {step, outcome, skipCause?: post-reconcile-policy \| clean-restack-policy, baseSha?, headSha?, restackId?}`, `verify.cancelled {step, attempt, cause: {step}, baseSha?, headSha?, restackId?}`, `verify.stage-failed {attempt, cycle, stage, failed, cancelled, baseSha?, headSha?, restackId?}`, `verify.reconcile-policy-captured {reconcileSeq, steps}`, `finalize.completed {pr}`, `finalize.step-started {step}`, `finalize.step-completed {step, ok, headSha?}` |
 | Integration attention | Kernel/dispatcher `integration.verification-failed {id, head, parent, steps, guidance}`: one durable failed-cycle notification, recovered from exact verification receipts |
 | PR summary | Kernel-authored `pr-summary.requested {occurrence, boundary}`, `pr-summary.attempted {occurrence, boundary, pr}`, `pr-summary.result {attempt, outcome, eligibleAfter?}`, `pr-summary.settled {request, disposition}`; sequence identities correlate durable starts, completed boundaries, attempts, and handoffs (§7.5) |
 | PR attachments | `pr-attachment.designated`, `pr-attachment.hosted`, `pr-attachment.reclaimed`, `pr-attachment.reclaim-failed` |
-| Leaf restacking | `target.moved {branch, sha, lineage?}`, `target.rewritten {branch, previousSha, sha}`, `target.rewrite-cleared {branch, sha, lineage?}`, kernel `target.rewrite-reprovision-prepared {branch, previousSha, base, from, sha}` and `target.rewrite-recovered {branch, previousSha, sha, base, recovery: reprovisioned \| accepted, escalation?, pendingLocal?}`, advisory `target.distance {branch, sha, head, count}`, `restack.prepared`, `restack.replayed`, `restack.publish-intended`, `restack.rewritten`, `restack.contended`, `restack.completed` (trigger `verify-entry`, `wait-resume` or `awaiting-landing`), `restack.advanced {trigger: wait-resume, cycle, observation, branch, from, to}`, kernel `restack.regenerated {id, files, commands, outcome, head?, reason?}`, kernel or dispatcher decisive `history.retained {operation: restack \| reconcile, id, base, store, target, unretained}` (leaf restacks and reconciles, §15.7) |
+| Leaf restacking | `target.moved {branch, sha, lineage?}`, `target.rewritten {branch, previousSha, sha}`, `target.rewrite-cleared {branch, sha, lineage?}`, kernel `target.rewrite-reprovision-prepared {branch, previousSha, base, from, sha}` and `target.rewrite-recovered {branch, previousSha, sha, base, recovery: reprovisioned \| accepted, escalation?, pendingLocal?}`, advisory `target.distance {branch, sha, head, count}`, `restack.prepared`, `restack.replayed`, `restack.publish-intended`, `restack.rewritten`, `restack.contended`, `restack.completed` (trigger `verify-entry`, `wait-resume` or `awaiting-landing`; an awaiting-landing intent, rewrite and completion may carry a frozen `cleanRestackPolicy {steps}`), `restack.advanced {trigger: wait-resume, cycle, observation, branch, from, to}`, kernel `restack.regenerated {id, files, commands, outcome, head?, reason?}`, kernel or dispatcher decisive `history.retained {operation: restack \| reconcile, id, base, store, target, unretained}` (leaf restacks and reconciles, §15.7) |
 | Head path facts | advisory `head.paths-recorded {source, head, destination, mergeBase, total, preview, resolution?, artifact}` |
 | Propose (§5, §13.1.1) | Kernel `propose.started {round, request}`; agent `propose.completed {round, request, proposals, artifact}` (the deposited proposal ids and the `attempts` artifact) |
 | Post-PR [D1] | `pr.merged`, `pr.conflicted`, advisory dispatcher `pr.checks-failed {pr, head, buildHead, checks, total, digest}` and `pr.checks-cleared {pr, head, cause}` (forge CI on finished leaves, §15.7), `reconcile.progress-checked`, `reconcile.started`, `reconcile.prepared`, `reconcile.replayed`, `reconcile.publish-intended`, `reconcile.rewritten`, `reconcile.contended`, `reconcile.completed`, kernel `reconcile.superseded {attempt, cycle, cause: wait-resume, restackId?}` (§11 "Ticket waits") |
@@ -6080,8 +6084,8 @@ reopen re-enters the mainline at `implement` or `plan`, and the leaf reaches
 merge only through `finalize` again.
 
 **Forge CI on finished leaves.** A clean restack or a change on the base can
-leave a finished leaf's own CI red on the forge without any local verify step
-re-running. On the same janitor poll of a finished, open leaf PR (no phase or
+leave a finished leaf's own CI red on the forge without the local verify steps
+re-running (a clean-restack policy, §16.2, re-runs only opted-in steps). On the same janitor poll of a finished, open leaf PR (no phase or
 session running), the dispatcher reads the check runs and commit statuses at the
 PR's live head through the optional Forge `inspectHeadChecks` capability
 (GitHub: two ETag-conditional REST reads, so an unchanged head costs two 304s).
@@ -6929,12 +6933,16 @@ replace its build-owned sections. Historical streams capture before further
 verification. Deployment-owned reloads remain live; environments are not
 re-provisioned.
 
-Three configurable narrowing mechanisms govern which verify steps run, all
+Four configurable narrowing mechanisms govern which verify steps run, all
 resolving to the ordinary `skipped` outcome so exclusions stay queryable:
 
 - **Post-reconcile policy.** The cycle snapshot resolves repository and step
   `afterReconcile` settings before any plan or path exclusions, including for
   `always` steps. It applies only after a completed reconcile.
+- **Clean-restack policy.** A root-targeting leaf's clean awaiting-merge
+  restack freezes repository and step `afterCleanRestack` settings in its
+  restack intent. When any step is opted in, the cycle it opens skips the
+  rest before any plan or path exclusions, including for `always` steps.
 - **Plan selection.** An approved plan may declare the complete subset of
   optional verify steps warranted by the spec, in strict front matter
   validated at deposit. The selection paired with the approving review
@@ -6944,7 +6952,7 @@ resolving to the ordinary `skipped` outcome so exclusions stay queryable:
   the cycle's pinned configured universe, the entire selection falls back to
   all configured optional steps. The kernel records one observation per cycle
   and plan revision naming the unknown steps. Mandatory steps, paths and
-  post-reconcile policy still apply. A valid selection continues to skip
+  post-reconcile and clean-restack policies still apply. A valid selection continues to skip
   genuinely omitted optional steps. Strict new-plan validation is unchanged.
 - **Path applicability.** A step may declare positive changed-path selectors,
   evaluated by the kernel immediately before the step on every verify cycle,
@@ -6981,6 +6989,41 @@ and a reason naming the setting. Dashboards and PR summaries call this
 "skipped by post-reconcile policy"; it is never a pass. Forge-side required
 checks and branch protections still gate merge. For excluded steps, merged code
 is not re-verified, so breakage that only exists in the combination can merge.
+
+#### Clean-restack verification policy
+
+Clean-restack re-verification defaults to disabled: omitting
+`[verify].afterCleanRestack` means `false`, and omission is preserved in the
+captured configuration. An optional boolean `[verify.<step>].afterCleanRestack`
+overrides the repository setting in either direction. Opt in per step on
+deterministic checks, for example `afterCleanRestack = true` in
+`[verify.lint]` and `[verify.types]`; an agent step re-runs only when opted
+in. Each target move under a waiting leaf re-runs every opted-in step, so
+keep the set to checks that are cheap and catch semantic drift.
+
+The policy applies only to a root-targeting leaf's clean awaiting-merge
+restack, including one whose conflicts were all `[[generated]]` files and
+were regenerated. A leaf targeting an integration node relies on that node's
+own verification before root. When the runner builds the restack intent, it
+resolves the ordered policy from the configuration it decided with and, only
+if at least one step is enabled, freezes it as `cleanRestackPolicy` in
+`restack.publish-intended`. The same value is recorded on `restack.rewritten`
+and `restack.completed`, so a crash between intent and completion keeps the
+frozen policy. That completion is a verify cycle boundary, not a replay
+boundary: no further restack runs. While it is the newest code boundary,
+each step the policy disables records `verify.completed` with outcome
+`skipped`, `skipCause = "clean-restack-policy"`, and a reason naming the
+setting ("skipped by clean-restack policy: verify.afterCleanRestack = false").
+Enabled steps follow plan selection and path rules and cite the restacked
+base and head. A step absent from the frozen policy runs.
+
+The leaf does not land until the cycle is satisfied. A failure routes through
+the ordinary repair loop (implement → code-review → verify-entry restack →
+ordinary verification) and counts toward `maxVerifyAttempts`. When every
+step passes or is skipped, the build returns to waiting, and landing consent
+survives as it does for any clean restack. An omitted or all-false policy
+records nothing, so existing event streams and decisions are unchanged. Node
+verification and optimization measurement invalidation are unaffected.
 
 ### 16.3 Skill installation: vendored, namespaced, editable [D11]
 

@@ -1513,6 +1513,32 @@ describe('post-reconcile verification policy', () => {
   })
 })
 
+describe('clean-restack verification policy', () => {
+  const tables = '\n[commands]\ntest = "bun test"\n[verify]\nsteps = ["unit"]\n'
+  const unit = '\n[verify.unit]\nkind = "check"\ncommand = "test"\n'
+  test('omission stays absent rather than false', () => {
+    const config = parseConfig(READY + tables + unit)
+    expect('afterCleanRestack' in config.verify).toBe(false)
+    expect(config.verify.stepConfigs.unit?.afterCleanRestack).toBeUndefined()
+  })
+  test.each([true, false])('step overrides repository %s in either direction', (enabled) => {
+    const config = parseConfig(
+      `${READY + tables}afterCleanRestack = ${enabled}${unit}afterCleanRestack = ${!enabled}`,
+    )
+    expect(config.verify.afterCleanRestack).toBe(enabled)
+    expect(config.verify.stepConfigs.unit?.afterCleanRestack).toBe(!enabled)
+  })
+  test('rejects invalid booleans and finalize policy', () => {
+    expect(() => parseConfig(`${READY + tables}afterCleanRestack = "true"${unit}`)).toThrow(
+      'afterCleanRestack',
+    )
+    expect(() => parseConfig(`${READY + tables + unit}afterCleanRestack = 1`)).toThrow(
+      'afterCleanRestack',
+    )
+    expect(() => parseConfig(`${READY}\n[finalize]\nafterCleanRestack = true`)).toThrow()
+  })
+})
+
 test('hosted lifecycle roles may overlap and doneState must be nonblank', () => {
   const config =
     '[tickets]\nsource = "hosted"\nteamKey = "ENG"\nreadyState = "Open"\nclaimedState = "Open"\ntriageState = "Inbox"\ncreateState = "Draft"\nproposalState = "Inbox"\ndoneState = "Shipped"\n'

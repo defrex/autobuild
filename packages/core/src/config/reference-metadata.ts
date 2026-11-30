@@ -10,7 +10,13 @@ export interface ReferenceMetadata {
   examples?: string[]
   structure?:
     | { kind: 'map'; value: z.ZodType; keys: string }
-    | { kind: 'steps'; steps: z.ZodType; table: z.ZodType; afterReconcile?: z.ZodType }
+    | {
+        kind: 'steps'
+        steps: z.ZodType
+        table: z.ZodType
+        afterReconcile?: z.ZodType
+        afterCleanRestack?: z.ZodType
+      }
 }
 const registry = new WeakMap<z.ZodType, ReferenceMetadata>()
 export function referenceMetadata(schema: z.ZodType): ReferenceMetadata | undefined {

@@ -4,7 +4,7 @@
   "title": "Integrating related work",
   "group": "concepts",
   "description": "Collect work in an integration tree, preserve change identity through restacks, and merge under explicit policy.",
-  "textHash": "714ff1af8100ec3b50f283c5c0387c68543ccde2014d2a2f171c0efc9f575870",
+  "textHash": "5acc8238f4a9e152970e9a2353ff3c3a48e0593e605ca0ca2165457d31bacce8",
   "headings": [
     "Targets form the tree",
     "One identity per leaf change",
