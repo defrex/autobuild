@@ -1,6 +1,7 @@
 export {
   createDispatcherEndpoint,
   createHostedDispatcher,
+  HostedDispatcherClosingError,
   parseHostedDispatcherEnv,
 } from './dispatcher'
 export type {

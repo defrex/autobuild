@@ -39,6 +39,13 @@ Replace `v0.6.0` with the selected release tag. The migration is idempotent.
 The adapter reads the conventional `DATABASE_URL`, which Vercel's Neon and
 Postgres storage integrations inject; set `AB_POSTGRES_URL` to override it
 explicitly.
+
+Every runtime store opened in one process leases one shared Bun SQL pool per
+connection URL, capped by `AB_POSTGRES_POOL_MAX` (default 5). Closing a store
+releases only its lease; the pool closes with its last lease. A process that
+owns its lifecycle calls `closeSharedPostgresPools()` (from
+`@defrex/autobuild-postgres-store/pool`) once at shutdown, after its services
+have drained. The migration CLI keeps its own pool.
 Schema diagnostics refer to the root `postgres:migrate` script in this pinned
 release checkout. The database identity needs permission to create tables,
 constraints, and migration markers during migration and to select, insert,

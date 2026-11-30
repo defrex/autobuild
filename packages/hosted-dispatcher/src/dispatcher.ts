@@ -307,11 +307,25 @@ function sandboxAuthSource(
   return 'none'
 }
 
+/** A tick started after `close()` rejects with this error. */
+export class HostedDispatcherClosingError extends Error {
+  constructor() {
+    super('hosted dispatcher is closing')
+    this.name = 'HostedDispatcherClosingError'
+  }
+}
+
 export function createHostedDispatcher(options: HostedDispatcherOptions = {}): {
   tick(
     invocation?: string,
     credentials?: HostedDispatcherInvocation,
   ): Promise<HostedDispatcherTickSummary>
+  /** Refuse new ticks, wait for in-flight ones, then close the cached
+   * registry, placement store and secrets resolver, releasing their
+   * shared-pool leases. Memoized. The process entry closes the process-wide
+   * pools (`closeSharedPostgresPools()`) afterwards. */
+  close(): Promise<void>
+  readonly closing: boolean
 } {
   const env = options.env ?? process.env
   let projectPromise: Promise<ProjectRegistryReader> | undefined
@@ -347,7 +361,31 @@ export function createHostedDispatcher(options: HostedDispatcherOptions = {}): {
   const log = options.log ?? ((line: string) => console.log(line))
   const logError = options.logError ?? ((line: string) => console.error(line))
   const locateGit = options.locateGit ?? locateShippedGitOnce
-  return {
+  let inFlight = 0
+  let closing = false
+  let drained: (() => void) | undefined
+  let closed: Promise<void> | undefined
+  const close = () => {
+    closed ??= (async () => {
+      closing = true
+      if (inFlight > 0) await new Promise<void>((resolve) => (drained = resolve))
+      // Close only what resolved; injected readers may have no `close`.
+      const opened = async (promise: Promise<unknown> | undefined) => {
+        const value = await promise?.catch(() => undefined)
+        const closable = value as { close?: unknown } | undefined
+        if (typeof closable?.close === 'function') await (closable.close as () => Promise<void>)()
+      }
+      const results = await Promise.allSettled([
+        opened(projectPromise),
+        opened(placementStore),
+        opened(secrets),
+      ])
+      const failure = results.find((result) => result.status === 'rejected')
+      if (failure) throw (failure as PromiseRejectedResult).reason
+    })()
+    return closed
+  }
+  const kernel = {
     async tick(
       invocation = invocationId(),
       credentials: HostedDispatcherInvocation = {},
@@ -449,8 +487,11 @@ export function createHostedDispatcher(options: HostedDispatcherOptions = {}): {
           | undefined
         let issued: { token: string; credential: { id: string } } | undefined
         let failure: string | undefined
-        // Even markSupplied failures retire the exact issued row. Pool closure is
-        // independent of deletion success and never depends on lease ownership.
+        // Even markSupplied failures retire the exact issued row. Closing the
+        // store releases only its lease on the process's shared pool (the one
+        // the registry, secrets and placement stores also lease), so a tick
+        // opens no new pool. Closure is independent of deletion success and
+        // never depends on repository-lease ownership.
         try {
           lifecycle = await (
             options.openDispatcherCredentials ?? openPostgresCredentialStoreFromEnv
@@ -568,6 +609,22 @@ export function createHostedDispatcher(options: HostedDispatcherOptions = {}): {
       return { deadlineAt, repositories }
     },
   }
+  return {
+    close,
+    get closing() {
+      return closing
+    },
+    async tick(invocation, credentials) {
+      if (closing) throw new HostedDispatcherClosingError()
+      inFlight += 1
+      try {
+        return await kernel.tick(invocation, credentials)
+      } finally {
+        inFlight -= 1
+        if (inFlight === 0) drained?.()
+      }
+    },
+  }
 }
 
 function timingSafeStringEqual(a: string, b: string): boolean {
@@ -586,12 +643,20 @@ function jsonError(status: number, kind: string, error: string): Response {
  * rejected without performing any work, compared timing-safe. */
 export function createDispatcherEndpoint(options: HostedDispatcherOptions = {}): {
   fetch(request: Request): Promise<Response>
+  /** Drain and close the dispatcher; see `createHostedDispatcher().close()`. */
+  close(): Promise<void>
 } {
   const dispatcher = createHostedDispatcher(options)
   const env = options.env ?? process.env
   const log = options.log ?? ((line: string) => console.log(line))
   const logError = options.logError ?? ((line: string) => console.error(line))
+  const closingResponse = () =>
+    Response.json(
+      { error: 'the hosted dispatcher is shutting down; retry later', kind: 'unavailable' },
+      { status: 503, headers: { 'retry-after': '2' } },
+    )
   return {
+    close: () => dispatcher.close(),
     async fetch(request: Request): Promise<Response> {
       const invocation = invocationId()
       const startedAt = Date.now()
@@ -625,6 +690,10 @@ export function createDispatcherEndpoint(options: HostedDispatcherOptions = {}):
           `dispatcher endpoint requires the cron bearer token (authorization header ${authorization === '' ? 'absent' : 'present but wrong'})`,
         )
       }
+      if (dispatcher.closing) {
+        logError(`${LOG_PREFIX} ${invocation}: rejected 503 unavailable: shutting down`)
+        return closingResponse()
+      }
       try {
         const oidcToken = request.headers.get('x-vercel-oidc-token')?.trim()
         const summary = await dispatcher.tick(
@@ -637,6 +706,7 @@ export function createDispatcherEndpoint(options: HostedDispatcherOptions = {}):
           { headers: { 'cache-control': 'private, no-store' } },
         )
       } catch (error) {
+        if (error instanceof HostedDispatcherClosingError) return closingResponse()
         // A misconfigured deployment names the offending variable, never a
         // value: every parser error is written that way.
         logError(
