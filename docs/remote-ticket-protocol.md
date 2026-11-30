@@ -184,7 +184,7 @@ The operation names and `input` values are:
 | `list-ready` | `{labels?: string[], state?: string}` | `TicketListing` |
 | `list-targeting` | `{nodeId: string}` | `TicketListing` of every state |
 | `list-page` | `{criteria: {labels?, state?}, page: {limit, offset?, order?}}` | `TicketPageListing` (`{tickets, diagnostics, total}`) |
-| `search` | `{text, state?, labels?, limit, cursor?}` | `{tickets: {id, title, state?, labels, kind, target?}[], cursor?, diagnostics}` |
+| `search` | `{text, state?, labels?, limit, cursor?}` | `{tickets: {id, title, state?, labels, kind, target?, priority?}[], cursor?, diagnostics}` |
 | `get` | `{id}` | `Ticket \| null` |
 | `claim` | `{id}` | `{claimed: boolean}` |
 | `comment` | `{id, body}` | `{ok: true}` |
@@ -307,7 +307,7 @@ snapshot of fields, blockers and revision.
 `POST /tickets/mutate-if-revision` accepts the usual authenticated context and
 `input: { id, expectedRevision, mutation }`. Mutation is one of
 `{ kind: "update", patch: { title?, body?, labels?, kind?, target?,
-priority?: "urgent" | "normal" } }`,
+priority?: "urgent" | "high" | "normal" | "low" } }`,
 `{ kind: "transition", state }`, or
 `{ kind: "blockers", operation: "block" | "unblock", ids: string[] }`.
 Unknown keys and empty patches are refused. Success returns `{ ok: true }`.
@@ -425,40 +425,57 @@ not establish continuity for in-flight builds; see the migration procedure.
 
 ## Priority
 
-Hosted tickets store `priority`, either `"urgent"` or `"normal"`. Create,
-update and guarded update accept it as an optional field. A create that omits it
-files a normal ticket, and an update that omits it never changes it. Tickets that
-existed before the field read as normal. A priority change increments the
-revision, and rewriting the same value is a no-op.
+Hosted tickets store `priority`: `"urgent"`, `"high"`, `"normal"` or `"low"`.
+Create, update and guarded update accept it as an optional field. A create that
+omits it files a normal ticket, and an update that omits it never changes it.
+Tickets that existed before the field read as normal. A priority change
+increments the revision, and rewriting the same value is a no-op.
 
-Ticket responses include `priority` on every ticket, `normal` included, only with
-`x-autobuild-ticket-priority: 1`, independently of the other capabilities and of
-the client version. Without it, priority is projected away for historical strict
-decoders, whose writes never name it and so never clear it. Every `/tickets/*`
-response, including errors, carries `x-autobuild-ticket-priority: 1`.
+Ticket responses project priority by the capability headers the client sends,
+independently of the other capabilities and of the client version:
 
-`list-ready` returns urgent tickets first, then normal ones, each class in filing
-order, for every client. Ordering happens within the existing listing; it adds no
-per-ticket reads. `list-ready` stays exhaustive; paged reads use `list-page`.
+| Client sends | Response `priority` |
+|---|---|
+| `x-autobuild-ticket-priority-levels: 1` | the stored level, on every ticket, `normal` included |
+| only `x-autobuild-ticket-priority: 1` | `urgent` stays `urgent`; `high`, `low` and `normal` read as `normal` |
+| neither | absent, for historical strict decoders, whose writes never name it and so never clear it |
 
-A service whose backing source cannot store priority refuses a write naming
-`urgent` with `409 { "kind": "conflict", "code": "priority-unsupported" }` before
-anything is written. A service predating priority refuses the unknown field with a
-`400` validation error and no capability header. Clients report both as
-`TicketPriorityUnsupported`. Current clients omit `normal` on create, so a plain
-create still works against such a service.
+Search hits carry an optional `priority`, projected the same way and stripped
+for clients without the levels header. Every `/tickets/*` response, including
+errors, carries both `x-autobuild-ticket-priority: 1` and
+`x-autobuild-ticket-priority-levels: 1`.
+
+`list-ready` returns urgent tickets first, then high, then normal, then low,
+each level in filing order, for every client. Ordering happens within the
+existing listing; it adds no per-ticket reads. `list-ready` stays exhaustive;
+paged reads use `list-page`.
+
+Refusals, all before anything is written:
+
+- A service whose backing source cannot store the level answers
+  `409 { "kind": "conflict", "code": "priority-unsupported" }`.
+- A service predating priority refuses the unknown field with a `400`
+  validation error and no capability header.
+- A service that stores only `urgent` and `normal` refuses `high` or `low`
+  with a `400` validation error and no `x-autobuild-ticket-priority-levels`
+  header. The client sends the request; the older service rejects it before
+  persisting anything.
+
+Clients report each as `TicketPriorityUnsupported` naming the `hosted` source.
+Current clients omit `normal` on create, so a plain create still works against
+an older service.
 
 ## Paged listing
 
 `list-page` answers one window of the tickets matching `criteria`, from the
 backing source's native paging. `limit` and `offset` are nonnegative integers;
-`offset` defaults to 0. `order` is `oldest` (the default), which is dispatch
-order: urgent first, then normal, each in filing order. `newest` is newest filed
-first, regardless of urgency. Offset and limit apply after ordering, so
+`offset` defaults to 0. `order` is `oldest` (the default), which is priority
+order: urgent, then high, then normal, then low, each in filing order. `newest`
+is newest filed first, regardless of priority. Offset and limit apply after ordering, so
 consecutive windows traverse the listing with no omissions or duplicates.
 `total` counts every match before slicing, also for a zero limit or an offset
 past the end. The service returns the page in the order the source answered;
-it does not re-sort it urgent-first. Cost follows the window, not the project's
+it does not re-sort it by priority. Cost follows the window, not the project's
 ticket count.
 
 A backing source without native paging answers `409` with
@@ -498,8 +515,9 @@ for duplicate checks before filing:
   stable across pages: the PostgreSQL backend answers newest ticket number
   first. `cursor` is opaque; pass the previous page's `cursor` with the same
   text and filters. It is absent on the last page.
-- **Hits.** `id`, `title`, `state`, `labels`, `kind` and `target` come from the
-  search read itself. Bodies are never returned, and there is no read per hit.
+- **Hits.** `id`, `title`, `state`, `labels`, `kind`, `target` and `priority`
+  come from the search read itself; `priority` follows the
+  [priority projection](#priority). Bodies are never returned, and there is no read per hit.
 - **Refusals.** A backing source without search answers `409` with
   `code: "search-unsupported"`. A malformed or foreign cursor answers `400` with
   `code: "search-cursor-invalid"` and the `cursor`. Clients report them as
