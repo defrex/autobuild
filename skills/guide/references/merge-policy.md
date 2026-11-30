@@ -188,7 +188,10 @@ Node-to-GitHub-root merge uses PR rebase merge guarded on verified head after
 a final parent freshness read. Enforced up-to-date protection provides a fenced
 merge; uncertainty is recorded as unfenced and requires immutable merged-tree
 audit. A mismatch raises operator attention without rewriting the shared parent.
-Pending audits survive completion and retry until settled.
+A verified empty child commit that the rebase merge dropped is accounted for when
+the merged tree matches; a missing non-empty commit or a duplicate identity still
+raises attention. Answer it with `ab answer`, which acknowledges it without
+reopening the build. Pending audits survive completion and retry until settled.
 
 Root leaves land by one of three routes. Behind a real merge-blocking gate,
 Autobuild arms GitHub-native auto-merge. An authoritatively ungated root

@@ -81,6 +81,25 @@ test('node squash transports multiple children and foreign identities without in
   expect(await ownedContribution(deps, base, base, [], new Map())).toEqual([])
 })
 
+test('a child whose empty commit a rebase merge dropped is present through the node landing', async () => {
+  const { deps, git, commit, base } = await fixture()
+  await git('commit', '--allow-empty', '-m', 'empty\n\nAutobuild-Build: e')
+  await Bun.write(join(deps.workspacePath, 'a'), 'a')
+  await git('add', 'a')
+  await commit('a\n\nAutobuild-Build: a')
+  await Bun.write(join(deps.workspacePath, 'b'), 'b')
+  await git('add', 'b')
+  const sourceHead = await commit('b\n\nAutobuild-Build: b')
+  const contribution = await ownedContribution(deps, base, sourceHead, [], new Map())
+  await git('checkout', '--detach', base)
+  await git('cherry-pick', `${sourceHead}~1`, sourceHead)
+  const landed = await git('rev-parse', 'HEAD')
+  expect(await git('log', '--format=%B', `${base}..${landed}`)).not.toContain('Autobuild-Build: e')
+  const landing = { slug: 'node', sha: landed, contribution }
+  expect(await observePresence(deps, landed, [landing])).toContain('build:e')
+  expect(await observePresence(deps, landed, [])).not.toContain('build:e')
+})
+
 test('rewritten foreign commits retain original identity', async () => {
   const { deps, commit, base } = await fixture()
   const rewritten = await commit('replayed foreign')

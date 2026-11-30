@@ -1073,9 +1073,9 @@ export const TOOLS: readonly ToolEntry[] = [
   ),
   defineTool(
     'builds.answer',
-    'Answer a blocked build’s open escalations: guidance text, a bare retry, a dismissal of the cited findings, a review-round ceiling, accept-target (answers only a leaf’s target-rewritten escalation: restack its own commits onto the rewritten target), or a spec revision (destructive — replaces the spec). Leaves require an escalation and restart from plan; idle collecting or verification-failed nodes may revise without an escalation and recollect for verification.',
+    'Answer a blocked build’s open escalations: guidance text, a bare retry, a dismissal of the cited findings, a review-round ceiling, accept-target (answers only a leaf’s target-rewritten escalation: restack its own commits onto the rewritten target), or a spec revision (destructive — replaces the spec). Leaves require an escalation and restart from plan; idle collecting or verification-failed nodes may revise without an escalation and recollect for verification. On a done build it only acknowledges open escalations (guidance or retry), leaving it done; other resolutions are refused.',
     buildsAnswerInput,
-    'The controlBuild answer result: {kind: "answered", slug, count, resolution, resumed, …} describing how many escalations were answered and with what.',
+    'The controlBuild answer result: {kind: "answered", slug, count, resolution, resumed, …} describing how many escalations were answered and with what; acknowledged: true when a done build’s escalations were only closed.',
     async (raw, ctx) => {
       const input = raw as OperatorAnswerRequest & { repo: string; slug: string }
       await requireRouteBuild(ctx.store, input.repo, input.slug)
