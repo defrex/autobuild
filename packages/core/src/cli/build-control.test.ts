@@ -14,9 +14,12 @@ import {
   BARE_RETRY_ANSWER,
   BuildControlError,
   controlBuild,
+  DONE_ACKNOWLEDGEMENT_ANSWER,
   terminalSignal,
   type BuildControlAction,
 } from './build-control'
+import { buildNeedsAttention } from './attention'
+import { matchState, parseConditions } from './wait'
 
 const REPO = '/repo'
 const SLUG = 'active-build'
@@ -2707,6 +2710,118 @@ describe('controlBuild — accept-target answers a target-rewritten escalation',
     expect(await answer(store, { kind: 'answer', text: 'guidance' })).toMatchObject({ count: 1 })
     const state = reduceBuild(await store.getEvents(SLUG))
     expect(state.openEscalations.map((e) => e.id)).toEqual(['esc-target'])
+    await store.close()
+  })
+})
+
+describe('answering a done build acknowledges its open escalations', () => {
+  async function doneWithAudit(): Promise<MemoryBuildStore> {
+    const store = await makeStore()
+    await store.append(SLUG, {
+      actor: DISPATCHER,
+      type: 'build.completed',
+      payload: { outcome: 'merged' },
+    })
+    await store.append(SLUG, {
+      actor: KERNEL,
+      type: 'escalation.raised',
+      payload: {
+        id: 'integration-audit-op',
+        phase: 'verify:integration',
+        source: 'agent',
+        question: 'Integration result requires attention',
+      },
+    })
+    return store
+  }
+  const answer = (
+    store: BuildStore,
+    action: Partial<Extract<BuildControlAction, { kind: 'answer' }>>,
+  ) =>
+    controlBuild({
+      store,
+      repo: REPO,
+      slug: SLUG,
+      env: { USER: 'operator' },
+      action: { kind: 'answer', ...action },
+    })
+
+  test('guidance and a bare answer close the escalation and leave the build done', async () => {
+    for (const [text, resolution, recorded] of [
+      ['Known forge behavior', 'guidance', 'Known forge behavior'],
+      [undefined, 'retry', DONE_ACKNOWLEDGEMENT_ANSWER],
+    ] as const) {
+      const store = await doneWithAudit()
+      const before = reduceBuild(await store.getEvents(SLUG))
+      const { conditions } = parseConditions(['attention'], [])
+      expect(buildNeedsAttention(await store.getEvents(SLUG), before)).toBe(true)
+      expect(matchState(conditions, before)).toBe('attention')
+      const count = (await store.getEvents(SLUG)).length
+      expect(await answer(store, text === undefined ? {} : { text })).toEqual({
+        kind: 'answered',
+        slug: SLUG,
+        count: 1,
+        resolution,
+        resumed: false,
+        acknowledged: true,
+      })
+      const events = await store.getEvents(SLUG)
+      expect(events.slice(count).map((event) => [event.type, event.payload])).toEqual([
+        ['escalation.answered', { id: 'integration-audit-op', answer: recorded, resolution }],
+      ])
+      const after = reduceBuild(events)
+      expect(after.status).toBe('done')
+      expect(after.outcome).toBe('merged')
+      expect(after.openEscalations).toEqual([])
+      expect(after.pendingCommands).toEqual([])
+      expect(buildNeedsAttention(events, after)).toBe(false)
+      expect(matchState(conditions, after)).toBeNull()
+      // Nothing is left to acknowledge, and other controls stay refused.
+      for (const action of [{ kind: 'answer' }, { kind: 'pause' }] as const) {
+        const refused = await controlBuild({
+          store,
+          repo: REPO,
+          slug: SLUG,
+          env: { USER: 'operator' },
+          action,
+        }).catch((error) => error)
+        expect((refused as BuildControlError).code).toBe('inactive')
+        expect((refused as BuildControlError).message).toContain('is not active (status: done)')
+      }
+      expect((await store.getEvents(SLUG)).length).toBe(count + 1)
+      await store.close()
+    }
+  })
+
+  test('modes that change an active build are refused before any write or read', async () => {
+    const store = await doneWithAudit()
+    const count = (await store.getEvents(SLUG)).length
+    let read = false
+    for (const action of [
+      { resolve: { kind: 'dismiss-finding' } },
+      { resolve: { kind: 'accept-target' } },
+      {
+        resolve: {
+          kind: 'revise-spec',
+          body: {
+            kind: 'supplied',
+            origin: 'spec.md',
+            read: async () => {
+              read = true
+              return CONFORMING_SPEC
+            },
+          },
+        },
+      },
+      { reviewRoundCeiling: 3 },
+    ] as const) {
+      const refused = await answer(store, action).catch((error) => error)
+      expect((refused as BuildControlError).code).toBe('inactive')
+      expect((refused as BuildControlError).message).toContain('can only acknowledge')
+    }
+    expect(read).toBe(false)
+    expect((await store.getEvents(SLUG)).length).toBe(count)
+    expect(reduceBuild(await store.getEvents(SLUG)).openEscalations).toHaveLength(1)
     await store.close()
   })
 })

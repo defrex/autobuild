@@ -395,6 +395,34 @@ describe('operator HTTP API', () => {
     expect((error as Error).message).toBe(
       'build "demo" is not active (status: done); build controls require running, paused, or blocked',
     )
+
+    // An escalation raised after completion is acknowledged, never reopened.
+    await store.append('demo', {
+      actor: KERNEL,
+      type: 'escalation.raised',
+      payload: {
+        id: 'integration-audit-op',
+        phase: 'verify:integration',
+        source: 'agent',
+        question: 'Integration result requires attention',
+      },
+    })
+    const revise = await client
+      .answer(repo, 'demo', { resolution: 'revise-spec', origin: 'body', body: '# Spec' })
+      .catch((caught) => caught)
+    expect(revise).toMatchObject({ status: 409, kind: 'refusal', code: 'inactive' })
+    expect(await client.answer(repo, 'demo', { resolution: 'retry' })).toMatchObject({
+      kind: 'answered',
+      count: 1,
+      resolution: 'retry',
+      resumed: false,
+      acknowledged: true,
+    })
+    expect((await store.getEvents('demo')).map((event) => event.type).slice(-3)).toEqual([
+      'build.completed',
+      'escalation.raised',
+      'escalation.answered',
+    ])
   })
 })
 
