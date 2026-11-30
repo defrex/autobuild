@@ -3,7 +3,12 @@ import { parseConfig } from '../config/load'
 import { DISPATCHER } from '../events/envelope'
 import { FakeTicketSource } from '../ports/tickets/fake'
 import { MemoryBuildStore } from '../store/memory'
-import { getOperatorTicket, listOperatorTickets, mutateOperatorTicket } from './tickets'
+import {
+  getOperatorTicket,
+  listOperatorTickets,
+  mutateOperatorTicket,
+  searchOperatorTickets,
+} from './tickets'
 
 const repo = 'acme/widgets'
 const clock = () => new Date('2026-09-02T00:00:00Z')
@@ -424,15 +429,20 @@ test('native pages forward criteria and window without a full read or double sli
   expect((await listOperatorTickets({ store, repo, backend: backend(native) })).total).toBe(1)
 })
 
-test('fallback pages list urgent first in dispatch order and newest filed first', async () => {
+test('fallback pages list in priority order and newest filed first', async () => {
   const store = await configuredStore()
-  const queued = (id: string, priority?: 'urgent') => ({
+  const queued = (id: string, priority?: 'urgent' | 'high' | 'low') => ({
     ...seed,
     ref: { ...seed.ref, id },
     blockedBy: [],
     ...(priority ? { priority } : {}),
   })
-  const source = new FakeTicketSource([queued('AUT-1'), queued('AUT-2', 'urgent'), queued('AUT-3')])
+  const source = new FakeTicketSource([
+    queued('AUT-1', 'low'),
+    queued('AUT-2', 'urgent'),
+    queued('AUT-3'),
+    queued('AUT-4', 'high'),
+  ])
   const ids = async (page?: { limit: number; offset?: number; order?: 'oldest' | 'newest' }) => {
     const result = await listOperatorTickets({
       store,
@@ -442,18 +452,20 @@ test('fallback pages list urgent first in dispatch order and newest filed first'
     })
     return { ids: result.tickets.map((t) => t.ref.id), total: result.total }
   }
-  expect(await ids()).toEqual({ ids: ['AUT-2', 'AUT-1', 'AUT-3'], total: 3 })
-  expect(await ids({ limit: 2 })).toEqual({ ids: ['AUT-2', 'AUT-1'], total: 3 })
-  expect(await ids({ limit: 2, offset: 2 })).toEqual({ ids: ['AUT-3'], total: 3 })
-  // Newest filed first, not reversed dispatch order (AUT-3, AUT-1, AUT-2).
-  expect(await ids({ limit: 3, order: 'newest' })).toEqual({
-    ids: ['AUT-3', 'AUT-2', 'AUT-1'],
-    total: 3,
+  expect(await ids()).toEqual({ ids: ['AUT-2', 'AUT-4', 'AUT-3', 'AUT-1'], total: 4 })
+  const named = await listOperatorTickets({ store, repo, backend: backend(source) })
+  expect(named.tickets.map((t) => t.priority)).toEqual(['urgent', 'high', 'normal', 'low'])
+  expect(await ids({ limit: 2 })).toEqual({ ids: ['AUT-2', 'AUT-4'], total: 4 })
+  expect(await ids({ limit: 2, offset: 2 })).toEqual({ ids: ['AUT-3', 'AUT-1'], total: 4 })
+  // Newest filed first, not reversed priority order (AUT-1, AUT-3, AUT-4, AUT-2).
+  expect(await ids({ limit: 4, order: 'newest' })).toEqual({
+    ids: ['AUT-4', 'AUT-3', 'AUT-2', 'AUT-1'],
+    total: 4,
   })
-  expect(await ids({ limit: 1, offset: 1, order: 'newest' })).toEqual({ ids: ['AUT-2'], total: 3 })
+  expect(await ids({ limit: 1, offset: 1, order: 'newest' })).toEqual({ ids: ['AUT-3'], total: 4 })
   expect(await ids({ limit: 2, offset: 1, order: 'newest' })).toEqual({
-    ids: ['AUT-2', 'AUT-1'],
-    total: 3,
+    ids: ['AUT-3', 'AUT-2'],
+    total: 4,
   })
   const native = Object.assign(source, {
     async listPage() {
@@ -467,6 +479,32 @@ test('fallback pages list urgent first in dispatch order and newest filed first'
     page: { limit: 2 },
   })
   expect(passed.tickets.map((t) => t.ref.id)).toEqual(['AUT-1', 'AUT-2'])
+})
+
+test('operator search and detail name every ticket priority level', async () => {
+  const store = await configuredStore()
+  const source = new FakeTicketSource()
+  for (const priority of ['urgent', 'high', 'low', undefined] as const)
+    await source.create({
+      title: `needle ${priority ?? 'plain'}`,
+      body: 'b',
+      ...(priority ? { priority } : {}),
+    })
+  const page = await searchOperatorTickets({
+    store,
+    repo,
+    backend: backend(source),
+    query: 'needle',
+  })
+  expect(Object.fromEntries(page.tickets.map((hit) => [hit.title, hit.priority]))).toEqual({
+    'needle urgent': 'urgent',
+    'needle high': 'high',
+    'needle low': 'low',
+    'needle plain': 'normal',
+  })
+  const plain = page.tickets.find((hit) => hit.title === 'needle plain')!
+  const detail = await getOperatorTicket({ store, repo, backend: backend(source), id: plain.id })
+  expect(detail.ticket.priority).toBe('normal')
 })
 
 test('operator association request budget stays fixed across canonical history and fresh backends', async () => {

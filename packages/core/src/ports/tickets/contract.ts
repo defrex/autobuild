@@ -1,6 +1,6 @@
 import { createTicket, updateTicket, moveTicket, changeBlockers } from './operations'
 import { normalizeIssueLinks, TicketIssueLinksUnsupported } from './issue-links'
-import { TicketPriorityUnsupported, urgentFirst } from './priority'
+import { byPriority } from './priority'
 import { TicketAssigneesUnsupported } from './assignees'
 import { compatibleTicketSource } from './tree'
 import { TicketRevisionConflict } from './revision'
@@ -33,7 +33,7 @@ export async function assertTicketPage(
     page.order === 'newest'
       ? [...filed].reverse().map((id) => full.tickets.find((ticket) => ticket.ref.id === id)!)
       : source.priority
-        ? urgentFirst(full.tickets)
+        ? byPriority(full.tickets)
         : full.tickets
   const offset = page.offset ?? 0
   expect(actual).toEqual({
@@ -313,32 +313,32 @@ export function describeTicketSourceContract(
       })
     })
 
-    test('native pages order urgent dispatch first and newest filed first when declared', async () => {
+    test('native pages order by priority level and newest filed first when declared', async () => {
       await withTicketSource(factory, async (harness) => {
         const source = harness.source
         if (!source.listPage || !source.priority) return
-        const label = await freshLabel(harness, 'page-urgent')
-        // n1, u2, n3, u4, n5 in filing order; u2 and u4 are urgent.
+        const label = await freshLabel(harness, 'page-priority')
+        // Filing order: low, normal, urgent, high, normal, urgent.
+        const levels = ['low', 'normal', 'urgent', 'high', 'normal', 'urgent'] as const
         const filed: string[] = []
-        for (let i = 1; i <= 5; i++) {
+        for (const [i, level] of levels.entries()) {
           const interval = harness.filingIntervalMs ?? 5
-          if (i > 1 && interval > 0) await Bun.sleep(interval)
-          const urgent = i % 2 === 0
+          if (i > 0 && interval > 0) await Bun.sleep(interval)
           const ticket = await createTracked(
             harness,
             {
-              title: contractTicketTitle('page-urgent'),
+              title: contractTicketTitle('page-priority'),
               body: CONTRACT_TICKET_BODY,
               labels: [label],
-              ...(urgent ? { priority: 'urgent' as const } : {}),
+              ...(level !== 'normal' ? { priority: level } : {}),
             },
             { state: harness.states.ready },
           )
           filed.push(ticket.ref.id)
         }
-        const [n1, u2, n3, u4, n5] = filed as [string, string, string, string, string]
-        const dispatch = [u2, u4, n1, n3, n5]
-        const newest = [n5, u4, n3, u2, n1]
+        const [l1, n2, u3, h4, n5, u6] = filed as [string, string, string, string, string, string]
+        const dispatch = [u3, u6, h4, n2, n5, l1]
+        const newest = [u6, n5, h4, u3, n2, l1]
         // The fixture separates newest filed first from reversed dispatch order.
         expect(newest).not.toEqual([...dispatch].reverse())
         for (const criteria of [
@@ -664,97 +664,65 @@ export function describeTicketSourceContract(
       })
     })
 
-    test('urgent priority persists when declared and is refused otherwise', async () => {
+    test('every priority level persists natively or through labels', async () => {
       await withTicketSource(factory, async (harness) => {
         const source = harness.source
         const ready = harness.states.ready
+        // Both branches: an omitted priority files the ticket at normal.
+        const plain = await createTracked(
+          harness,
+          { title: contractTicketTitle('normal'), body: CONTRACT_TICKET_BODY },
+          { state: ready },
+        )
+        expect('priority' in plain).toBe(false)
         if (!source.priority) {
-          const title = contractTicketTitle('refused priority')
-          const refusedCreate = await createTicket(source, {
-            title,
-            body: CONTRACT_TICKET_BODY,
-            state: ready,
-            priority: 'urgent',
-          }).catch((error: unknown) => error)
-          expect(refusedCreate).toBeInstanceOf(TicketPriorityUnsupported)
-          expect((refusedCreate as TicketPriorityUnsupported).source).toBe(source.name)
-          expect(
-            (await source.listReady({ state: ready })).tickets.some((t) => t.title === title),
-          ).toBe(false)
-          const created = await createTracked(
-            harness,
-            { title: contractTicketTitle('normal'), body: CONTRACT_TICKET_BODY },
-            { state: ready },
-          )
-          const refusedUpdate = await updateTicket(source, created.ref.id, {
-            priority: 'urgent',
-          }).catch((error: unknown) => error)
-          expect(refusedUpdate).toBeInstanceOf(TicketPriorityUnsupported)
-          expect((refusedUpdate as TicketPriorityUnsupported).source).toBe(source.name)
-          if (source.mutateIfRevision) {
-            const refusedGuarded = await updateTicket(
-              source,
-              created.ref.id,
-              { priority: 'urgent' },
-              false,
-              created.revision,
-            ).catch((error: unknown) => error)
-            expect(refusedGuarded).toBeInstanceOf(TicketPriorityUnsupported)
-          }
-          const unchanged = await source.get(created.ref.id)
-          expect(unchanged?.revision).toBe(created.revision)
-          expect(unchanged?.title).toBe(created.title)
-          // Normal is the value an unsupported source already holds: a no-op.
-          await compatibleTicketSource(source).update(created.ref.id, { priority: 'normal' })
-          expect((await source.get(created.ref.id))?.revision).toBe(created.revision)
+          await assertPriorityLabels(harness)
           return
         }
         const created = await createTracked(
           harness,
-          {
-            title: contractTicketTitle('urgent'),
-            body: CONTRACT_TICKET_BODY,
-            priority: 'urgent',
-          },
+          { title: contractTicketTitle('high'), body: CONTRACT_TICKET_BODY, priority: 'high' },
           { state: ready },
         )
         const id = created.ref.id
-        expect(created.priority).toBe('urgent')
-        expect((await source.get(id))?.priority).toBe('urgent')
+        expect(created.priority).toBe('high')
+        expect((await source.get(id))?.priority).toBe('high')
         expect(
           (await source.listReady({ state: ready })).tickets.find((t) => t.ref.id === id)?.priority,
-        ).toBe('urgent')
+        ).toBe('high')
         if (source.listAll)
           expect((await source.listAll()).tickets.find((t) => t.ref.id === id)?.priority).toBe(
-            'urgent',
+            'high',
           )
-
-        await source.update(id, { priority: 'normal' })
-        const normal = await source.get(id)
-        expect(normal && 'priority' in normal).toBe(false)
-        expect(normal?.revision).not.toBe(created.revision)
-
-        await source.update(id, { priority: 'urgent' })
-        const urgent = await source.get(id)
-        expect(urgent?.priority).toBe('urgent')
         // Revisions may be content hashes or counters: only change is required.
-        expect(urgent?.revision).not.toBe(normal?.revision)
-
+        const revisions = [created.revision]
+        for (const level of ['low', 'urgent', 'normal'] as const) {
+          await source.update(id, { priority: level })
+          const read = (await source.get(id))!
+          if (level === 'normal') expect('priority' in read).toBe(false)
+          else expect(read.priority).toBe(level)
+          expect(revisions).not.toContain(read.revision)
+          revisions.push(read.revision)
+        }
+        await source.update(id, { priority: 'urgent' })
+        await source.update(id, { title: contractTicketTitle('retitled') })
+        const kept = (await source.get(id))!
+        expect(kept.priority).toBe('urgent')
         if (source.mutateIfRevision) {
           await expect(
-            source.mutateIfRevision(id, normal!.revision, {
+            source.mutateIfRevision(id, created.revision, {
               kind: 'update',
-              patch: { priority: 'normal' },
+              patch: { priority: 'low' },
             }),
           ).rejects.toBeInstanceOf(TicketRevisionConflict)
           expect((await source.get(id))?.priority).toBe('urgent')
-          await source.mutateIfRevision(id, urgent!.revision, {
+          await source.mutateIfRevision(id, kept.revision, {
             kind: 'update',
             patch: { priority: 'normal' },
           })
           const cleared = await source.get(id)
           expect(cleared && 'priority' in cleared).toBe(false)
-          expect(cleared?.revision).not.toBe(urgent!.revision)
+          expect(cleared?.revision).not.toBe(kept.revision)
         }
       })
     })
@@ -1302,4 +1270,88 @@ export function describeTicketSourceContract(
       })
     })
   })
+}
+
+/** The label fallback the compatibility facade gives a source without
+ * native priority: exactly one `priority:<level>` label, the highest winning
+ * when several are present, hidden from `labels`, untouched by a labels
+ * replacement, and never touching another label. */
+async function assertPriorityLabels(harness: TicketSourceContractHarness): Promise<void> {
+  const source = harness.source
+  const facade = compatibleTicketSource(source)
+  expect(facade.priority).toBe(true)
+  const label = await freshLabel(harness, 'priority-labels')
+  const isPriority = (name: string) => name.toLowerCase().startsWith('priority:')
+  const rawPriority = async (id: string) =>
+    (await source.get(id))!.labels.filter(isPriority).map((name) => name.toLowerCase())
+  const viaFacade = { ...harness, source: facade }
+  const created = await createTracked(
+    viaFacade,
+    {
+      title: contractTicketTitle('labelled'),
+      body: CONTRACT_TICKET_BODY,
+      labels: [label],
+      priority: 'high',
+    },
+    { state: harness.states.ready },
+  )
+  const id = created.ref.id
+  expect(created.priority).toBe('high')
+  expect(created.labels).toEqual([label])
+  expect(await rawPriority(id)).toEqual(['priority:high'])
+  const seen = [(await source.get(id))!.revision]
+  // A second priority label added by hand: the highest level wins.
+  const raw = (await source.get(id))!
+  await source.update(id, { labels: [...raw.labels, 'priority:low'] })
+  expect((await facade.get(id))?.priority).toBe('high')
+  seen.push((await source.get(id))!.revision)
+  // The next priority write leaves exactly one and every other label intact.
+  await facade.update(id, { priority: 'low' })
+  expect(await rawPriority(id)).toEqual(['priority:low'])
+  const low = (await facade.get(id))!
+  expect(low).toMatchObject({ priority: 'low', labels: [label] })
+  expect(seen).not.toContain(low.revision)
+  seen.push(low.revision)
+  // A labels replacement neither adds nor removes priority labels.
+  const other = await freshLabel(harness, 'priority-other')
+  await facade.update(id, { labels: [other] })
+  expect(await rawPriority(id)).toEqual(['priority:low'])
+  expect((await facade.get(id))?.labels).toEqual([other])
+  expect(
+    (await facade.listReady({ state: harness.states.ready })).tickets.find((t) => t.ref.id === id)
+      ?.priority,
+  ).toBe('low')
+  await facade.update(id, { priority: 'normal' })
+  expect(await rawPriority(id)).toEqual([])
+  const normal = (await facade.get(id))!
+  expect('priority' in normal).toBe(false)
+  expect(normal.labels).toEqual([other])
+  // Labels and criteria naming a priority label are refused before any write.
+  await expect(facade.update(id, { labels: ['priority:high'] })).rejects.toThrow(
+    'stores ticket priority',
+  )
+  await expect(facade.listReady({ labels: ['priority:high'] })).rejects.toThrow(
+    'stores ticket priority',
+  )
+  expect((await source.get(id))?.revision).toBe(normal.revision)
+  if (source.mutateIfRevision) {
+    await expect(
+      facade.mutateIfRevision!(id, low.revision, { kind: 'update', patch: { priority: 'high' } }),
+    ).rejects.toBeInstanceOf(TicketRevisionConflict)
+    expect(await rawPriority(id)).toEqual([])
+    await facade.mutateIfRevision!(id, normal.revision, {
+      kind: 'update',
+      patch: { priority: 'urgent' },
+    })
+    expect((await facade.get(id))?.priority).toBe('urgent')
+  }
+  if (source.integrationTree) {
+    const node = await createTracked(
+      viaFacade,
+      { title: contractTicketTitle('labelled node'), body: CONTRACT_TICKET_BODY, kind: 'node' },
+      { state: harness.states.ready },
+    )
+    await facade.update(node.ref.id, { priority: 'high' })
+    expect(await facade.get(node.ref.id)).toMatchObject({ kind: 'node', priority: 'high' })
+  }
 }

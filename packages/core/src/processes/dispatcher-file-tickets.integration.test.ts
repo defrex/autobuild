@@ -205,13 +205,14 @@ describe('minimal config dispatch over the real file tracker', () => {
     expect(await ls('doing')).toEqual([`${created.ref.id}.md`])
   })
 
-  test('urgent ready work is claimed first, each class in file order', async () => {
-    const h = await harness('capacity = 2\n[tickets]\nsource = "file"\n')
+  test('urgent ready work is claimed first; high and low are claimed as normal, in file order', async () => {
+    const h = await harness('capacity = 3\n[tickets]\nsource = "file"\n')
     expect(h.tickets.priority).toBe(true)
     const ids: string[] = []
     for (const [title, priority] of [
-      ['First normal work', undefined],
-      ['Second normal work', undefined],
+      ['Low work', 'low'],
+      ['Normal work', undefined],
+      ['High work', 'high'],
       ['Urgent work', 'urgent'],
     ] as const) {
       const created = await h.tickets.create({
@@ -222,12 +223,18 @@ describe('minimal config dispatch over the real file tracker', () => {
       await h.tickets.transition(created.ref.id, 'Ready')
       ids.push(created.ref.id)
     }
-    const [n1, n2, u1] = ids
+    const [low, normal, high, urgent] = ids
     await h.dispatcher.tick()
-    expect((await ls('doing')).sort()).toEqual([`${n1}.md`, `${u1}.md`].sort())
-    expect(await ls('ready')).toEqual([`${n2}.md`])
-    // Builds are created in claim order: urgent first, then the first normal.
-    expect(h.launches).toEqual(['urgent-work', 'first-normal-work'])
+    expect((await ls('doing')).sort()).toEqual([`${low}.md`, `${normal}.md`, `${urgent}.md`].sort())
+    expect(await ls('ready')).toEqual([`${high}.md`])
+    // Builds are created in claim order: urgent first, then the rest in file order.
+    expect(h.launches).toEqual(['urgent-work', 'low-work', 'normal-work'])
+    for (const slug of h.launches) {
+      const created = (await h.store.getEvents(slug)).find((e) => e.type === 'build.created')
+      expect((created?.payload as { priority?: string }).priority).toBe(
+        slug === 'urgent-work' ? 'urgent' : undefined,
+      )
+    }
   })
 
   test('a ticket left in triage/ is not dispatched', async () => {
