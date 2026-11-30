@@ -23,3 +23,18 @@ export function resolveCleanRestackPolicy(
   })
   return steps.some((s) => s.enabled) ? { steps } : undefined
 }
+
+/**
+ * The policy a fresh leaf restack intent freezes: only an awaiting-landing
+ * restack of a root-targeting leaf carries one. A leaf targeting an
+ * integration node relies on the node's own verification before root.
+ */
+export function cleanRestackIntentPolicy(
+  build: { kind?: 'work' | 'node'; target?: unknown },
+  trigger: 'verify-entry' | 'awaiting-landing' | 'wait-resume',
+  verify: Pick<VerifyConfig, 'steps' | 'stepConfigs' | 'afterCleanRestack'>,
+): CleanRestackPolicy | undefined {
+  if (trigger !== 'awaiting-landing' || build.kind === 'node' || build.target !== undefined)
+    return undefined
+  return resolveCleanRestackPolicy(verify)
+}

@@ -22,7 +22,7 @@ import { relaunchTarget } from './execution-relaunch'
 import { runtimeIdentity } from '../runtime-identity'
 import { publishExact } from '../kernel/publication'
 import { leafVerifiedRestack } from '../kernel/verify-stages'
-import { resolveCleanRestackPolicy } from '../kernel/clean-restack-policy'
+import { cleanRestackIntentPolicy } from '../kernel/clean-restack-policy'
 import { leafBaseInUse } from '../kernel/leaf-restack-base'
 import {
   classifyAcceptedLocal,
@@ -2411,12 +2411,11 @@ export class BuildRunner {
       // A recovered intent keeps its frozen clean-restack policy even if the
       // configuration changed since; a fresh one resolves it from the config
       // this step decided with, for a root-targeting leaf's landing restack.
-      const cleanRestackPolicy =
-        transaction.trigger === 'awaiting-landing' &&
-        facts.state.kind !== 'node' &&
-        facts.state.target === undefined
-          ? resolveCleanRestackPolicy(this.boundaryConfig.verify)
-          : undefined
+      const cleanRestackPolicy = cleanRestackIntentPolicy(
+        facts.state,
+        transaction.trigger,
+        this.boundaryConfig.verify,
+      )
       const intent: EventPayload<'restack.publish-intended'> = facts.log.restack.intent ?? {
         ...transaction,
         headSha,
