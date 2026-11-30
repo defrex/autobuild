@@ -41,6 +41,8 @@ import {
 } from '../streams/types'
 import { textContent, toBytes } from '../types'
 import { AuthError, REMOTE_EVENT_WAIT_SECONDS, RemoteBuildStore } from './client'
+import { RemoteUnavailableError } from './retry'
+import { MemoryBuildStore } from '../memory'
 import {
   artifactGetResponseSchema,
   artifactMetaWireSchema,
@@ -1909,5 +1911,130 @@ describe('rollup values (SPEC §7.7)', () => {
       store.getReducerValue(scope, { reducer: 'stepDurations', read: { window: '1y' } }),
     ).rejects.toThrow()
     expect(urls).toEqual([])
+  })
+})
+
+// ── Transient retries (#1357) ────────────────────────────────────────────────
+
+describe('transient retries', () => {
+  /** Fake retry seams: no real timers; `fire` aborts the retry bound. */
+  function retrying(answers: Array<Response | ((signal?: AbortSignal) => Response)>) {
+    const calls: { path: string; signal: AbortSignal | undefined }[] = []
+    const timeouts: number[] = []
+    let controller: AbortController | undefined
+    const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
+      calls.push({ path: new URL(String(input)).pathname, signal: init?.signal ?? undefined })
+      const next = answers.shift()
+      if (next === undefined) throw new Error('no answer left')
+      return typeof next === 'function' ? next(init?.signal ?? undefined) : next
+    }) as typeof fetch
+    const store = new RemoteBuildStore({
+      url: 'http://store.test',
+      fetchFn,
+      retry: {
+        sleep: async () => {},
+        timeout: (ms) => {
+          timeouts.push(ms)
+          controller = new AbortController()
+          return { signal: controller.signal, cancel: () => {} }
+        },
+      },
+    })
+    return { store, calls, timeouts, fire: () => controller!.abort(new Error('bound')) }
+  }
+  const unavailable = (status = 503, headers: Record<string, string> = {}) =>
+    Response.json({ error: 'hosted store is unavailable', kind: 'internal' }, { status, headers })
+  const stalled = (status: number, headers: Record<string, string> = {}) =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{'))
+        },
+      }),
+      { status, headers },
+    )
+
+  test('idempotent reads and holder-checked writes retry; the retry carries a signal', async () => {
+    const read = retrying([unavailable(), Response.json(wireRepo())])
+    expect(await read.store.getRepo('acme/rate-limiter')).toEqual(wireRepo())
+    expect(read.calls).toHaveLength(2)
+    expect(read.calls[1]!.signal).toBeInstanceOf(AbortSignal)
+
+    const memory = new MemoryBuildStore()
+    await memory.ensureRepo('r')
+    const { catalogIdentity: _identity, ...value } = await memory.getReducerValue(
+      { kind: 'repo', repo: 'r' },
+      { reducer: 'repositoryAttention' },
+    )
+    const post = retrying([unavailable(500), Response.json(value)])
+    expect(
+      (
+        await post.store.getReducerValue(
+          { kind: 'repo', repo: 'r' },
+          { reducer: 'repositoryAttention' },
+        )
+      ).value,
+    ).toEqual(value.value)
+    expect(post.calls).toHaveLength(2)
+
+    const lease = retrying([unavailable(), Response.json({ ok: true })])
+    expect(await lease.store.claimRepoLease('r', 'holder', 1000)).toBe(true)
+    expect(lease.calls).toHaveLength(2)
+  })
+
+  test('a plain append is not retried and fails typed', async () => {
+    const { store, calls, timeouts } = retrying([unavailable()])
+    const error = await rejectionOf(
+      store.appendRepo('r', {
+        actor: DISPATCHER,
+        type: 'dispatcher.tick-yielded',
+        payload: { holder: 'h' },
+      }),
+    )
+    expect(error).toBeInstanceOf(RemoteUnavailableError)
+    expect(error.message).toBe('hosted store is unavailable')
+    expect(calls).toHaveLength(1)
+    expect(timeouts).toEqual([])
+  })
+
+  test('a keyed creation retries only where the server honors the key', async () => {
+    const build = { slug: 's', repo: '/r', createdAt: T0, updatedAt: T0 }
+    const keyed = retrying([
+      unavailable(),
+      Response.json({ capabilities: ['build-creation-key-v1'] }),
+      Response.json(build, { status: 201 }),
+    ])
+    await keyed.store.createBuild({ slug: 's', repo: '/r', creationKey: 'k' })
+    expect(keyed.calls.map((call) => call.path)).toEqual(['/builds', '/health', '/builds'])
+
+    const allocated = retrying([unavailable(), Response.json({ capabilities: [] })])
+    await expect(
+      allocated.store.createBuild({ slug: 's', repo: '/r', creationKey: 'k' }),
+    ).rejects.toBeInstanceOf(RemoteUnavailableError)
+    expect(allocated.calls.map((call) => call.path)).toEqual(['/builds', '/health'])
+  })
+
+  test('success and auth failures make one request with no bound', async () => {
+    const ok = retrying([Response.json(wireRepo())])
+    await ok.store.getRepo('acme/rate-limiter')
+    const denied = retrying([Response.json({ error: 'expired', kind: 'auth' }, { status: 401 })])
+    expect(await rejectionOf(denied.store.getRepo('r'))).toBeInstanceOf(AuthError)
+    for (const { calls, timeouts } of [ok, denied]) {
+      expect(calls).toHaveLength(1)
+      expect(timeouts).toEqual([])
+    }
+  })
+
+  test('a stalled body after a failure is cut off at the bound, never left hanging', async () => {
+    for (const answers of [
+      [unavailable(), stalled(200)],
+      [stalled(503, { 'retry-after': '30' })],
+    ]) {
+      const { store, fire } = retrying(answers)
+      const pending = store.getRepo('r')
+      for (let i = 0; i < 5; i++) await Promise.resolve()
+      fire()
+      expect(await rejectionOf(pending)).toBeInstanceOf(RemoteUnavailableError)
+    }
   })
 })
