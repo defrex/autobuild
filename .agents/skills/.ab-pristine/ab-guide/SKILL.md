@@ -3541,7 +3541,11 @@ silently baselines historical direct events and merge decisions, but retains
 active repository timers. A no-slug watch follows each build announced in the
 journal after its position from the build's first event; cursors carry
 creations still in preparation, and a cursor from an earlier release, which
-carries none, baselines a build whose creation was selected before it. Reconcile existing conditions through status after
+carries none, baselines a build whose creation was selected before it. A watch retires a terminal, settled build (no pending cleanup, reclaim, open
+execution or integration audit) once its events through settlement are
+delivered: it leaves tracking and every later cursor, so a re-armed cursor
+stays proportional to active builds. Named builds are never retired. Following
+a build reads only events after its position, with no per-poll reduced read. Reconcile existing conditions through status after
 arming the watch. Named watches still end when every named build is terminal;
 learn their outcomes from status reconciliation at exit.
 

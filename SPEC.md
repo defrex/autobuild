@@ -1665,6 +1665,10 @@ and cannot re-admit themselves. Missing/corrupt checkpoint coverage fails with
 a typed integrity error. Appends never depend on checkpoint availability.
 Expired resume cursors terminate watch/wait with fresh-attachment instructions:
 re-arm without `--since`, reconcile status, and acknowledge the unavailable gap.
+Live following reads only the events after each stream's position, with no
+per-poll seed read. Watch retires a terminal, settled build that was not named
+once its events through settlement are delivered: it leaves tracking and every
+emitted cursor, so recurring watch cost and cursor size follow active builds.
 Explicit harvest history uses reverse indexed filtered pages rather than a
 journal replay. See `docs/remote-store-protocol.md` for the wire contract,
 initial migration bootstrap and generation-retirement recovery.

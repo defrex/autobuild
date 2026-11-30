@@ -3988,3 +3988,220 @@ describe('watch announced builds and resumed merge decisions (AUT-1221)', () => 
       )
   })
 })
+
+describe('watch retires settled builds', () => {
+  const LOCAL_REF = `${REPO}/.autobuild`
+  const REMOTE_REF = 'https://store.example.test'
+
+  /** Per-slug build reads: event reads (held or not) and reduced values. */
+  function countReads(store: MemoryBuildStore) {
+    const pages = new Map<string, number>()
+    const held = new Map<string, number>()
+    const reduced = new Map<string, number>()
+    const bump = (map: Map<string, number>, slug: string) => map.set(slug, (map.get(slug) ?? 0) + 1)
+    const proxy = new Proxy(store, {
+      get(target, key) {
+        const value = Reflect.get(target, key, target)
+        if (typeof value !== 'function') return value
+        if (key === 'getBuildEventPage' || key === 'getEvents')
+          return (slug: string, since?: number, opts?: { waitSeconds?: number }) => {
+            bump(pages, slug)
+            if ((opts?.waitSeconds ?? 0) > 0) bump(held, slug)
+            return value.call(target, slug, since, opts)
+          }
+        if (key === 'getReducerValue')
+          return (scope: { kind: string; slug?: string }, request: unknown) => {
+            if (scope.kind === 'build') bump(reduced, scope.slug!)
+            return value.call(target, scope, request)
+          }
+        return value.bind(target)
+      },
+    })
+    const reset = () => {
+      pages.clear()
+      held.clear()
+      reduced.clear()
+    }
+    return { proxy, pages, held, reduced, reset }
+  }
+
+  const complete = (store: MemoryBuildStore, slug: string) =>
+    store.append(slug, {
+      actor: DISPATCHER,
+      type: 'build.completed',
+      payload: { outcome: 'merged' },
+    })
+
+  const ids = (out: string[]) =>
+    out
+      .map((line) => JSON.parse(line) as { id?: string })
+      .filter((record) => record.id !== undefined)
+      .map((record) => record.id!)
+
+  const lastCursor = (out: string[], storeRef: string) =>
+    decodeCursor((JSON.parse(out.at(-1)!) as { cursor: string }).cursor, {
+      store: storeRef,
+      repo: REPO,
+    })
+
+  test('a build that settles mid-watch is delivered, then never read again or carried', async () => {
+    const store = makeStore()
+    await seedRunningBuild(store, 'done-soon')
+    await seedRunningBuild(store, 'live')
+    const reads = countReads(store)
+    let tick = 0
+    const h = harness(store, {
+      openStore: () => reads.proxy,
+      onTick: async () => {
+        tick++
+        if (tick === 2) await complete(store, 'done-soon')
+        // After the completion pass and the retirement check.
+        if (tick === 4) reads.reset()
+      },
+    })
+    await abWatch({ ...h.base, events: ['build.completed'], timeout: '8' })
+    expect(ids(h.out)).toEqual(['build:done-soon:2'])
+    const streams = lastCursor(h.out, LOCAL_REF).streams
+    expect(Object.keys(streams).toSorted()).toEqual(['#repo', 'live'])
+    expect(reads.pages.get('done-soon')).toBeUndefined()
+    expect(reads.reduced.get('done-soon')).toBeUndefined()
+    // The live build is followed by event reads alone — no seed read per poll.
+    expect(reads.pages.get('live')).toBeGreaterThan(0)
+    expect(reads.reduced.get('live')).toBeUndefined()
+  })
+
+  for (const remote of [false, true]) {
+    test(`a re-armed cursor delivers settled builds' backlog once, then retires them (remote=${remote})`, async () => {
+      const clock = manualClock()
+      const store = new MemoryBuildStore({ clock })
+      const storeRef = remote ? REMOTE_REF : LOCAL_REF
+      for (const slug of ['a', 'b', 'live']) await seedRunningBuild(store, slug)
+      const first = harness(store, { now: clock, signal: alreadyAborted() })
+      await abWatch({ ...first.base, storeRef, events: ['build.completed'] })
+      const cursor = (JSON.parse(first.out.at(-1)!) as { cursor: string }).cursor
+      expect(Object.keys(decodeCursor(cursor, { store: storeRef, repo: REPO }).streams)).toContain(
+        'a',
+      )
+      await complete(store, 'a')
+      await complete(store, 'b')
+
+      const reads = countReads(remote ? manualClockHolds(store, clock) : store)
+      const h = harness(store, {
+        now: clock,
+        openStore: () => reads.proxy,
+        delay: async () => {
+          clock.advance(1000)
+        },
+      })
+      await abWatch({
+        ...h.base,
+        storeRef,
+        since: cursor,
+        events: ['build.completed'],
+        timeout: '6',
+      })
+      expect(ids(h.out).toSorted()).toEqual(['build:a:2', 'build:b:2'])
+      expect(Object.keys(lastCursor(h.out, storeRef).streams).toSorted()).toEqual(['#repo', 'live'])
+      for (const slug of ['a', 'b']) {
+        // One attach-time backlog read; never a held read.
+        expect(reads.pages.get(slug)).toBe(1)
+        expect(reads.held.get(slug)).toBeUndefined()
+      }
+      if (remote) expect(reads.held.get('live')).toBeGreaterThan(0)
+
+      // The next re-arm never tracks them again.
+      const again = harness(store, { now: clock, openStore: () => reads.proxy })
+      reads.reset()
+      await abWatch({
+        ...again.base,
+        storeRef,
+        since: (JSON.parse(h.out.at(-1)!) as { cursor: string }).cursor,
+        signal: alreadyAborted(),
+      })
+      expect(reads.pages.get('a')).toBeUndefined()
+      expect(reads.reduced.get('a')).toBeUndefined()
+    })
+  }
+
+  test('an aborted build stays, unread while idle, until its cleanup settles it', async () => {
+    const store = makeStore()
+    await seedRunningBuild(store, 'stopped')
+    const reads = countReads(store)
+    let tick = 0
+    let idleReduced: number | undefined
+    const h = harness(store, {
+      openStore: () => reads.proxy,
+      onTick: async () => {
+        tick++
+        if (tick === 2) reads.reset()
+        if (tick === 4) {
+          idleReduced = reads.reduced.get('stopped') ?? 0
+          await store.append('stopped', {
+            actor: DISPATCHER,
+            type: 'build.completed',
+            payload: { outcome: 'abandoned' },
+          })
+        }
+      },
+    })
+    const first = harness(store, { signal: alreadyAborted() })
+    await abWatch(first.base)
+    const cursor = (JSON.parse(first.out.at(-1)!) as { cursor: string }).cursor
+    expect(Object.keys(decodeCursor(cursor, { store: LOCAL_REF, repo: REPO }).streams)).toContain(
+      'stopped',
+    )
+    await store.append('stopped', { actor: KERNEL, type: 'build.aborted', payload: {} })
+    await abWatch({ ...h.base, since: cursor, events: ['build.completed'], timeout: '7' })
+    expect(idleReduced).toBe(0)
+    expect(ids(h.out)).toEqual(['build:stopped:3'])
+    expect(Object.keys(lastCursor(h.out, LOCAL_REF).streams)).toEqual(['#repo'])
+  })
+
+  test('a digest ahead of the stream defers retirement until the rest is delivered', async () => {
+    const store = makeStore()
+    await seedRunningBuild(store, 'late-fact')
+    const first = harness(store, { signal: alreadyAborted() })
+    await abWatch(first.base)
+    const cursor = (JSON.parse(first.out.at(-1)!) as { cursor: string }).cursor
+    await complete(store, 'late-fact')
+    let raced = false
+    const racing = new Proxy(store, {
+      get(target, key) {
+        const value = Reflect.get(target, key, target)
+        if (key !== 'getReducerValue')
+          return typeof value === 'function' ? value.bind(target) : value
+        return async (scope: { kind: string }, request: { reducer: string }) => {
+          // A fact lands between the stream's read and its retirement check.
+          if (!raced && scope.kind === 'build' && request.reducer === 'buildDigest') {
+            raced = true
+            await target.append('late-fact', {
+              actor: humanActor('op'),
+              type: 'build.auto-merge-cancelled',
+              payload: {},
+            })
+          }
+          return value.call(target, scope, request)
+        }
+      },
+    })
+    const h = harness(store, { openStore: () => racing })
+    await abWatch({
+      ...h.base,
+      since: cursor,
+      events: ['build.completed', 'build.auto-merge-cancelled'],
+      timeout: '3',
+    })
+    expect(raced).toBe(true)
+    expect(ids(h.out)).toEqual(['build:late-fact:2', 'build:late-fact:3'])
+    expect(Object.keys(lastCursor(h.out, LOCAL_REF).streams)).toEqual(['#repo'])
+  })
+
+  test('a named terminal build is never retired', async () => {
+    const store = makeStore()
+    await seedRunningBuild(store, 'named')
+    await complete(store, 'named')
+    const h = harness(store)
+    await abWatch({ ...h.base, slugs: ['named'], timeout: '3' })
+    expect(Object.keys(lastCursor(h.out, LOCAL_REF).streams)).toEqual(['named'])
+  })
+})
