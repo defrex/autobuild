@@ -21,7 +21,7 @@ Every repository needs an **acceptance check**: an agent verify step that runs t
 Verification uses ordered stages. A string in `[verify].steps` is a singleton
 stage; a nonempty array groups members that start together. Empty stages and
 repeated names are errors. Plain string lists retain serial event sequences.
-Every member resolves post-reconcile policy, approved selection/`always`, then
+Every member resolves post-reconcile and clean-restack policy, approved selection/`always`, then
 path applicability at stage entry. Only pass or skip satisfies a member. The
 next stage, or finalize after the last, waits for every member to pass or skip.
 
@@ -114,6 +114,8 @@ Path rules:
 - A diff that can't be inspected is an infrastructure failure, never a skip.
 
 After a reconcile, the `afterReconcile` policy applies before plan and path selection. By default it re-verifies; excluded steps are recorded as policy skips.
+
+After a clean restack while a root-targeting leaf waits to land, steps opted in with `afterCleanRestack` re-run on the restacked head before it lands; the rest are recorded as policy skips. It is off by default.
 
 ## What a check command receives
 
