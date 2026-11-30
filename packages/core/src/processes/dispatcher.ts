@@ -1397,10 +1397,15 @@ export class Dispatcher {
    * loops consult this before starting each new forge/store transport call,
    * bounding the tick's overrun to the one call already in flight. */
   private outOfBudget(opts: TickOpts): boolean {
+    return this.budgetSpent(opts) || this.deps.holdsRepoAuthority?.() === false
+  }
+
+  /** The invocation-budget half of `outOfBudget`: no clock read and no
+   * authority check without a deadline, so an unbounded tick is unchanged. */
+  private budgetSpent(opts: TickOpts): boolean {
     return (
       (opts.deadlineAt !== undefined && this.deps.clock().getTime() >= opts.deadlineAt) ||
-      opts.workSignal?.aborted === true ||
-      this.deps.holdsRepoAuthority?.() === false
+      opts.workSignal?.aborted === true
     )
   }
 
@@ -1655,7 +1660,7 @@ export class Dispatcher {
     // watch ticks. Durable pause and infrastructure-error stops suppress
     // launch. Pending control commands still launch the runner so the kernel
     // can settle them under the repository lease.
-    if (!this.outOfBudget(opts)) await this.triggerHarvest()
+    if (!this.budgetSpent(opts)) await this.triggerHarvest()
     await this.captureAgentContext(report, opts)
     return report
   }
@@ -4319,7 +4324,7 @@ export class Dispatcher {
     if (!this.urgentEvaluated) return
     // Tail stage: a spent invocation budget admits nothing and reads nothing;
     // the parked builds stay durable work for the next invocation.
-    if (this.outOfBudget(opts)) return
+    if (this.budgetSpent(opts)) return
     this.admissionBoundary = false
     for (const [slug, kind] of deferred) {
       if (this.outOfBudget(opts)) return
