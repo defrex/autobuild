@@ -248,6 +248,7 @@ A plugin relying on a capability declares an `apiVersion` range containing its v
 - **1.9** Optional native ticket-source paging (`listPage`); older sources retain operator slicing.
 - **1.10** Optional ticket-source ready-assignee capability (`readyAssignee`, with `prepareReadyAssignee`, `readyAssigneeRefusal` and `describeReadyAssignee`); sources without it refuse `[tickets].readyAssignee`. Also optional targeted ticket listing (`listTargeting`); older tree sources are observed through `listAll`.
 - **1.11** Optional ticket-source search (`search`); callers refuse sources without it and never fall back to a listing.
+- **1.12** Host-provided factory-context `fetch` and `invocationSignal` for bounded-invocation cancellation.
 
 ## 2. Create a repository-local module
 
@@ -292,6 +293,12 @@ Every module default-exports one strict `AutobuildPluginManifest`:
 ### Factory context
 
 Every adapter and contract factory receives `{ config, env, repoRoot }`: read-only `config`, the process `env`, and `repoRoot`, the absolute consuming-repository root.
+
+Ticket-source, forge and workspace-provider factories also receive `fetch` and `invocationSignal` from a host that provides API 1.12. A bounded dispatcher invocation (the hosted cron) cancels requests at its deadline through them:
+
+- **`fetch`** Use it for provider HTTP. Every request is cancelled at the current invocation phase's deadline, together with any `init.signal` you pass; outside a bounded invocation it is plain `fetch`.
+- **`invocationSignal()`** Call it at request time, not at construction, for other transports (SQL clients, subprocesses, SDKs with their own HTTP). It returns `undefined` outside a bounded invocation.
+- An adapter that ignores both still works, but at the deadline its requests are abandoned rather than cancelled.
 
 | Port | `config` |
 |---|---|

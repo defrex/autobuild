@@ -44,7 +44,15 @@ import {
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 import type { Clock } from '@defrex/autobuild/plugin-sdk'
 import { spawnExec } from '@defrex/autobuild/git-worktree'
-import { abDispatch, type DispatchOpts } from '@defrex/autobuild/cli'
+import {
+  abDispatch,
+  createInvocationBudget,
+  InvocationBudgetExhaustedError,
+  teardownReserveMs,
+  untilAborted,
+  type DispatchOpts,
+  type TimerScheduler,
+} from '@defrex/autobuild/cli'
 import {
   parseHostedStoreEnv,
   parseDispatcherRepositories,
@@ -76,8 +84,9 @@ export interface HostedDispatcherConfig {
    * every other repository keeps the shared service-environment credential.
    * Values are never logged, echoed, or deposited. */
   githubTokenOverrides: ReadonlyMap<string, string>
-  /** Tick budget per invocation in seconds (default 240, inside Vercel's
-   * 300 s default function duration). */
+  /** Wall-time bound of one whole invocation in seconds, teardown included
+   * (default 240, inside Vercel's 300 s function duration). Work stops a
+   * teardown reserve (`min(30 s, budget/4)`) before it ends. */
   budgetSeconds: number
   /** Upper bound on cron credential TTL (default 7 days); actual expiry is at most deadline plus 60 seconds. */
   tokenTtlSeconds: number
@@ -85,6 +94,8 @@ export interface HostedDispatcherConfig {
   cronSecret?: string
 }
 
+/** Whole-invocation budget, teardown included: work stops at 210 s, teardown
+ * ends by 240 s, 60 s inside the 300 s function duration. */
 const DEFAULT_BUDGET_SECONDS = 240
 const MIN_BUDGET_SECONDS = 10
 const MAX_BUDGET_SECONDS = 780
@@ -204,8 +215,9 @@ export interface HostedDispatcherRepositoryOutcome {
   repository: string
   /** `ticked` — the kernel ran one tick; `failed` — the tick threw (the error
    * message names variables, never secret values); `skipped` — the invocation
-   * budget no longer covers a minimum-remaining floor, so the next invocation
-   * resumes the work. */
+   * budget no longer covers a minimum-remaining floor, or its work deadline
+   * passed during setup or placement sync, so the next invocation resumes the
+   * work. */
   outcome: 'ticked' | 'failed' | 'skipped'
   /** This tick's durable run identity (`hosted-dispatcher-<uuid>`). */
   runId?: string
@@ -213,8 +225,10 @@ export interface HostedDispatcherRepositoryOutcome {
 }
 
 export interface HostedDispatcherTickSummary {
-  /** Epoch ms this invocation's work was bounded by. */
+  /** Epoch ms the whole invocation, teardown included, was bounded by. */
   deadlineAt: number
+  /** Epoch ms work stopped by: the budget end minus the teardown reserve. */
+  workDeadlineAt: number
   repositories: HostedDispatcherRepositoryOutcome[]
 }
 
@@ -234,6 +248,9 @@ export interface HostedDispatcherOptions {
   /** Service environment; defaults to `process.env`. */
   env?: HostedDispatcherEnv
   clock?: Clock
+  /** Timer seam for the invocation budget and the credential cleanup grace;
+   * defaults to real, unref'd timers. Tests inject a manual scheduler. */
+  timers?: TimerScheduler
   /** The kernel entry. Defaults to the real `abDispatch`; integration tests
    * wrap it with `wire`/`nonStoreWire` fakes and `originConfigTransport`. */
   dispatch?: (opts: DispatchOpts) => Promise<void>
@@ -257,10 +274,17 @@ export interface HostedDispatcherOptions {
   logError?: (line: string) => void
 }
 
-/** Below this much remaining budget a further repository is recorded as
+/** Below this much remaining work budget a further repository is recorded as
  * `skipped` instead of started, so one invocation always answers and the
  * unfinished repository resumes on the next one. */
 const MIN_REMAINING_MS = 20_000
+
+/** The least time credential cleanup gets, even past the hard deadline, so an
+ * issued row is still deleted by id. */
+const CLEANUP_GRACE_MS = 5_000
+
+/** A setup step the work deadline cut off: the repository is skipped. */
+class SetupDeferred extends Error {}
 
 const LOG_PREFIX = 'hosted-dispatcher'
 
@@ -352,150 +376,250 @@ export function createHostedDispatcher(options: HostedDispatcherOptions = {}): {
       invocation = invocationId(),
       credentials: HostedDispatcherInvocation = {},
     ): Promise<HostedDispatcherTickSummary> {
+      // The budget clock starts before any configuration or store work.
+      const startedAtMs = clock().getTime()
       const config = parseHostedDispatcherEnv(env)
-      const registered = (await (await openProjects()).list()).map((entry) => entry.repo)
-      const selected = dispatcherSelection(config.repositories).filter(registered)
-      const now = clock().getTime()
-      const deadlineAt = now + config.budgetSeconds * 1000
-      const sandboxAuth = sandboxAuthSource(env, credentials)
-      // Every kernel Git command of the tick runs the shipped Git: the plain
-      // exec seam and, in origin mode, the forge's credentialed kernelExec.
-      const git = await locateGit().catch(
-        (error: unknown): LocateShippedGitResult => ({
-          ok: false,
-          reason: error instanceof Error ? error.message : String(error),
-        }),
-      )
-      const exec = git.ok ? shippedGitExec(spawnExec, git.git, { PATH: env.PATH }) : spawnExec
-      const kernelGit = git.ok
-        ? `shipped:${git.git.manifest.gitVersion}`
-        : `host-path (${git.reason})`
+      const budgetMs = config.budgetSeconds * 1000
+      const deadlineAt = startedAtMs + budgetMs
+      const workDeadlineAt = deadlineAt - teardownReserveMs(budgetMs)
+      const budget = createInvocationBudget({
+        workDeadlineAt,
+        hardDeadlineAt: deadlineAt,
+        now: () => clock().getTime(),
+        ...(options.timers !== undefined ? { timers: options.timers } : {}),
+      })
+      try {
+        return await tickWithin(invocation, credentials, config, budget)
+      } finally {
+        budget.dispose()
+      }
+    },
+  }
+
+  function graceSignal(ms: number): { signal: AbortSignal; dispose(): void } {
+    if (options.timers === undefined) return { signal: AbortSignal.timeout(ms), dispose() {} }
+    const timers = options.timers
+    const controller = new AbortController()
+    const handle = timers.setTimeout(() => controller.abort(), ms)
+    return { signal: controller.signal, dispose: () => timers.clearTimeout(handle) }
+  }
+
+  async function tickWithin(
+    invocation: string,
+    credentials: HostedDispatcherInvocation,
+    config: HostedDispatcherConfig,
+    budget: ReturnType<typeof createInvocationBudget>,
+  ): Promise<HostedDispatcherTickSummary> {
+    const deadlineAt = budget.hardDeadlineAt
+    const workDeadlineAt = budget.workDeadlineAt
+    const listed = await untilAborted(
+      openProjects().then((projects) => projects.list()),
+      budget.work,
+    )
+    if (!listed.settled) {
       log(
-        `${LOG_PREFIX} ${invocation}: tick start repositories=${selected.length} budgetSeconds=${config.budgetSeconds} origin=${config.origin} sandboxAuth=${sandboxAuth} kernelGit=${kernelGit}`,
+        `${LOG_PREFIX} ${invocation}: tick deferred (invocation budget exhausted before the project list)`,
       )
-      const repositories: HostedDispatcherRepositoryOutcome[] = []
-      const placementFailures = new Set<string>()
-      const selection = dispatcherSelection(config.repositories)
-      for (const repository of registered) {
-        try {
-          await syncPlacement(
+      return { deadlineAt, workDeadlineAt, repositories: [] }
+    }
+    const registered = listed.value.map((entry) => entry.repo)
+    const selected = dispatcherSelection(config.repositories).filter(registered)
+    const sandboxAuth = sandboxAuthSource(env, credentials)
+    // Every kernel Git command of the tick runs the shipped Git: the plain
+    // exec seam and, in origin mode, the forge's credentialed kernelExec.
+    const git = await locateGit().catch(
+      (error: unknown): LocateShippedGitResult => ({
+        ok: false,
+        reason: error instanceof Error ? error.message : String(error),
+      }),
+    )
+    const exec = git.ok ? shippedGitExec(spawnExec, git.git, { PATH: env.PATH }) : spawnExec
+    const kernelGit = git.ok
+      ? `shipped:${git.git.manifest.gitVersion}`
+      : `host-path (${git.reason})`
+    log(
+      `${LOG_PREFIX} ${invocation}: tick start repositories=${selected.length} budgetSeconds=${config.budgetSeconds} origin=${config.origin} sandboxAuth=${sandboxAuth} kernelGit=${kernelGit}`,
+    )
+    const repositories: HostedDispatcherRepositoryOutcome[] = []
+    const placementFailures = new Set<string>()
+    const selection = dispatcherSelection(config.repositories)
+    // Placement sync spends no work past the work deadline: the remaining
+    // repositories keep their placement until the next invocation.
+    const placementDeferred = new Set<string>()
+    for (const repository of registered) {
+      if (budget.work.aborted) {
+        placementDeferred.add(repository)
+        continue
+      }
+      try {
+        const synced = await untilAborted(
+          syncPlacement(
             repository,
             selection.includes(repository)
               ? { hosted: true, origin: config.origin }
               : { hosted: false },
-          )
-        } catch (error) {
-          placementFailures.add(repository)
-          repositories.push({
-            repository,
-            outcome: 'failed',
-            error: 'placement synchronization failed',
-          })
-          logError(
-            `${LOG_PREFIX} ${invocation}: ${repository} placement synchronization failed: ${errorDetail(error)}`,
-          )
-        }
+          ),
+          budget.work,
+        )
+        if (!synced.settled) placementDeferred.add(repository)
+      } catch (error) {
+        placementFailures.add(repository)
+        repositories.push({
+          repository,
+          outcome: 'failed',
+          error: 'placement synchronization failed',
+        })
+        logError(
+          `${LOG_PREFIX} ${invocation}: ${repository} placement synchronization failed: ${errorDetail(error)}`,
+        )
       }
-      for (const repository of selected) {
-        if (placementFailures.has(repository)) continue
-        if (clock().getTime() + MIN_REMAINING_MS > deadlineAt) {
-          repositories.push({ repository, outcome: 'skipped' })
-          log(`${LOG_PREFIX} ${invocation}: ${repository} skipped (invocation budget exhausted)`)
+    }
+    if (placementDeferred.size > 0) {
+      log(
+        `${LOG_PREFIX} ${invocation}: placement sync deferred for ${placementDeferred.size} repositories (invocation budget)`,
+      )
+    }
+    for (const repository of selected) {
+      if (placementFailures.has(repository)) continue
+      if (placementDeferred.has(repository)) {
+        repositories.push({ repository, outcome: 'skipped' })
+        log(
+          `${LOG_PREFIX} ${invocation}: ${repository} skipped (placement sync deferred by the invocation budget)`,
+        )
+        continue
+      }
+      if (budget.work.aborted || clock().getTime() + MIN_REMAINING_MS > workDeadlineAt) {
+        repositories.push({ repository, outcome: 'skipped' })
+        log(`${LOG_PREFIX} ${invocation}: ${repository} skipped (invocation budget exhausted)`)
+        continue
+      }
+      const runId = `hosted-dispatcher-${randomUUID()}`
+      const kernelPrefix = `${LOG_PREFIX} ${invocation}: ${repository} [kernel]`
+      const stdout = options.stdout ?? ((line: string) => log(`${kernelPrefix} ${line}`))
+      const stderr = options.stderr ?? ((line: string) => logError(`${kernelPrefix} ${line}`))
+      const startedAt = Date.now()
+      log(`${LOG_PREFIX} ${invocation}: ${repository} tick run=${runId}`)
+      let snapshot: SecretSnapshot
+      let resolver: ProjectSecretsResolver | undefined
+      let resolutionFailed = false
+      const setupSkipped = (): void => {
+        repositories.push({ repository, outcome: 'skipped', runId })
+        log(
+          `${LOG_PREFIX} ${invocation}: ${repository} skipped (invocation budget exhausted during setup)`,
+        )
+      }
+      try {
+        const opened = await untilAborted(openSecrets(), budget.work)
+        if (!opened.settled) {
+          setupSkipped()
           continue
         }
-        const runId = `hosted-dispatcher-${randomUUID()}`
-        const kernelPrefix = `${LOG_PREFIX} ${invocation}: ${repository} [kernel]`
-        const stdout = options.stdout ?? ((line: string) => log(`${kernelPrefix} ${line}`))
-        const stderr = options.stderr ?? ((line: string) => logError(`${kernelPrefix} ${line}`))
-        const startedAt = Date.now()
-        log(`${LOG_PREFIX} ${invocation}: ${repository} tick run=${runId}`)
-        let snapshot: SecretSnapshot
-        let resolver: ProjectSecretsResolver | undefined
-        let resolutionFailed = false
-        try {
-          resolver = await openSecrets()
-          snapshot = await resolver.resolveForTick(
-            repository,
-            clock().getTime() + 600_000,
-            deadlineAt,
-          )
-        } catch (error) {
-          const message =
-            error instanceof ProjectSecretError ? error.message : 'project secrets unavailable'
-          repositories.push({ repository, outcome: 'failed', runId, error: message })
-          logError(`${LOG_PREFIX} ${invocation}: ${repository} ${message}`)
-          resolutionFailed = true
-          // Repair active policies without admitting any new work. If even the
-          // ready subset cannot be read (for example a missing key), skip safely.
-          if (!resolver?.resolveForObservation) continue
-          try {
-            snapshot = await resolver.resolveForObservation(repository)
-          } catch {
-            continue
-          }
+        resolver = opened.value
+        const resolved = await untilAborted(
+          resolver.resolveForTick(repository, clock().getTime() + 600_000, deadlineAt),
+          budget.work,
+        )
+        if (!resolved.settled) {
+          setupSkipped()
+          continue
         }
-        const redact = (line: string) =>
-          Object.values(snapshot.env)
-            .flatMap((value) => [
-              value,
-              JSON.stringify(value).slice(1, -1),
-              ...value.split(/\r?\n/),
-            ])
-            .filter(Boolean)
-            .sort((a, b) => b.length - a.length)
-            .reduce((text, value) => text.replaceAll(value, '[redacted]'), line)
-        let lifecycle:
-          | Awaited<ReturnType<NonNullable<HostedDispatcherOptions['openDispatcherCredentials']>>>
-          | undefined
-        let issued: { token: string; credential: { id: string } } | undefined
-        let failure: string | undefined
-        // Even markSupplied failures retire the exact issued row. Pool closure is
-        // independent of deletion success and never depends on lease ownership.
+        snapshot = resolved.value
+      } catch (error) {
+        const message =
+          error instanceof ProjectSecretError ? error.message : 'project secrets unavailable'
+        repositories.push({ repository, outcome: 'failed', runId, error: message })
+        logError(`${LOG_PREFIX} ${invocation}: ${repository} ${message}`)
+        resolutionFailed = true
+        // Repair active policies without admitting any new work. If even the
+        // ready subset cannot be read (for example a missing key), skip safely.
+        if (!resolver?.resolveForObservation) continue
         try {
-          lifecycle = await (
-            options.openDispatcherCredentials ?? openPostgresCredentialStoreFromEnv
-          )(env)
-          await lifecycle.pruneDispatcherCredentials(repository, clock())
-          issued = await lifecycle.issue(repository, `system:${runId}`, {
-            purpose: 'dispatcher',
-            expiresAt: new Date(
-              Math.min(clock().getTime() + config.tokenTtlSeconds * 1000, deadlineAt + 60_000),
-            ),
-          })
-          const token = issued.token
-          const childEnv: Record<string, string | undefined> = {
-            ...env,
-            ...snapshot.env,
-            AB_PROJECT_ACCOUNT_ENV: JSON.stringify(snapshot.env),
-            AB_STORE: config.origin,
-            AB_TOKEN: token,
-            ...(resolutionFailed
-              ? {
-                  AB_PROJECT_SECRETS_FAILED: '1',
-                  AB_PROJECT_SECRETS_UNAVAILABLE: JSON.stringify(snapshot.unavailable ?? []),
-                }
-              : {}),
-          }
-          delete childEnv.AB_PROJECT_SECRETS_KEY
-          // A Vercel Function receives the deployment's OIDC token as a request
-          // header, not as VERCEL_OIDC_TOKEN; hand it to the kernel under that
-          // name so the Sandbox SDK authenticates as the deployment. An explicit
-          // environment token keeps precedence.
-          if (!childEnv.VERCEL_OIDC_TOKEN && credentials.oidcToken) {
-            childEnv.VERCEL_OIDC_TOKEN = credentials.oidcToken
-          }
-          // Per-repository forge identity: both variables are set to the
-          // override so no reader (`githubTokenFromEnv` prefers GITHUB_TOKEN,
-          // the publication path and init-validation accept either) can straddle
-          // the override and the shared credential within one tick. Repositories
-          // without an override keep the shared credential untouched.
-          const forgeOverride = config.githubTokenOverrides.get(repository)
-          if (forgeOverride !== undefined) {
-            childEnv.GITHUB_TOKEN = forgeOverride
-            childEnv.GH_TOKEN = forgeOverride
-          }
-          await resolver!.markSupplied(snapshot)
-          await dispatch({
+          const observed = await untilAborted(
+            resolver.resolveForObservation(repository),
+            budget.work,
+          )
+          if (!observed.settled) continue
+          snapshot = observed.value
+        } catch {
+          continue
+        }
+      }
+      const redact = (line: string) =>
+        Object.values(snapshot.env)
+          .flatMap((value) => [value, JSON.stringify(value).slice(1, -1), ...value.split(/\r?\n/)])
+          .filter(Boolean)
+          .sort((a, b) => b.length - a.length)
+          .reduce((text, value) => text.replaceAll(value, '[redacted]'), line)
+      let lifecycle:
+        | Awaited<ReturnType<NonNullable<HostedDispatcherOptions['openDispatcherCredentials']>>>
+        | undefined
+      let issued: { token: string; credential: { id: string } } | undefined
+      let failure: string | undefined
+      // Set when the work deadline cut setup off, or the kernel reported the
+      // budget spent before its run started: the repository is skipped.
+      let budgetSkipped = false
+      // A credential open or issue whose race the work deadline won is still
+      // owned: cleanup compensates for it if it completes late.
+      let pendingOpen: Promise<NonNullable<typeof lifecycle>> | undefined
+      let pendingIssue: Promise<NonNullable<typeof issued>> | undefined
+      const expiresAt = new Date(
+        Math.min(clock().getTime() + config.tokenTtlSeconds * 1000, deadlineAt + 60_000),
+      )
+      const setup = async <T>(work: Promise<T>): Promise<T> => {
+        const raced = await untilAborted(work, budget.work)
+        if (!raced.settled) throw new SetupDeferred()
+        return raced.value
+      }
+      // Even markSupplied failures retire the exact issued row. Pool closure is
+      // independent of deletion success and never depends on lease ownership.
+      try {
+        if (budget.work.aborted) throw new SetupDeferred()
+        pendingOpen = (options.openDispatcherCredentials ?? openPostgresCredentialStoreFromEnv)(env)
+        lifecycle = await setup(pendingOpen)
+        pendingOpen = undefined
+        await setup(lifecycle.pruneDispatcherCredentials(repository, clock()))
+        if (budget.work.aborted) throw new SetupDeferred()
+        pendingIssue = lifecycle.issue(repository, `system:${runId}`, {
+          purpose: 'dispatcher',
+          expiresAt,
+        })
+        issued = await setup(pendingIssue)
+        pendingIssue = undefined
+        const token = issued.token
+        const childEnv: Record<string, string | undefined> = {
+          ...env,
+          ...snapshot.env,
+          AB_PROJECT_ACCOUNT_ENV: JSON.stringify(snapshot.env),
+          AB_STORE: config.origin,
+          AB_TOKEN: token,
+          ...(resolutionFailed
+            ? {
+                AB_PROJECT_SECRETS_FAILED: '1',
+                AB_PROJECT_SECRETS_UNAVAILABLE: JSON.stringify(snapshot.unavailable ?? []),
+              }
+            : {}),
+        }
+        delete childEnv.AB_PROJECT_SECRETS_KEY
+        // A Vercel Function receives the deployment's OIDC token as a request
+        // header, not as VERCEL_OIDC_TOKEN; hand it to the kernel under that
+        // name so the Sandbox SDK authenticates as the deployment. An explicit
+        // environment token keeps precedence.
+        if (!childEnv.VERCEL_OIDC_TOKEN && credentials.oidcToken) {
+          childEnv.VERCEL_OIDC_TOKEN = credentials.oidcToken
+        }
+        // Per-repository forge identity: both variables are set to the
+        // override so no reader (`githubTokenFromEnv` prefers GITHUB_TOKEN,
+        // the publication path and init-validation accept either) can straddle
+        // the override and the shared credential within one tick. Repositories
+        // without an override keep the shared credential untouched.
+        const forgeOverride = config.githubTokenOverrides.get(repository)
+        if (forgeOverride !== undefined) {
+          childEnv.GITHUB_TOKEN = forgeOverride
+          childEnv.GH_TOKEN = forgeOverride
+        }
+        await setup(resolver!.markSupplied(snapshot))
+        const ran = await untilAborted(
+          dispatch({
             // `targetRepo` here is a caller-facing identity token, not a
             // path: origin mode (AUT-302) has no checkout. `abDispatch`
             // replaces it with the per-origin scratch root before plugin
@@ -510,7 +634,10 @@ export function createHostedDispatcher(options: HostedDispatcherOptions = {}): {
             stdout: (line) => stdout(redact(line).replaceAll(token, '[redacted]')),
             stderr: (line) => stderr(redact(line).replaceAll(token, '[redacted]')),
             kernelRunId: runId,
-            deadlineAt,
+            // Work stops at the work deadline; the kernel finishes teardown
+            // under the budget's cleanup and final signals.
+            deadlineAt: workDeadlineAt,
+            invocationBudget: budget,
             // A hosted dispatcher cannot run repository-configured local
             // commands: command hooks are a config error here; url hooks are
             // delivered from this dispatcher's environment.
@@ -518,55 +645,105 @@ export function createHostedDispatcher(options: HostedDispatcherOptions = {}): {
             // A hosted deployment serves these projects: an unset
             // `[orchestrator].enabled` resolves enabled here.
             orchestratorHost: 'hosted',
-          })
-        } catch (error) {
+          }),
+          budget.final,
+        )
+        if (!ran.settled) {
+          failure = 'kernel teardown did not finish before the invocation deadline'
+          logError(`${LOG_PREFIX} ${invocation}: ${repository} ${failure} run=${runId}`)
+        }
+      } catch (error) {
+        if (error instanceof SetupDeferred) {
+          budgetSkipped = true
+          log(
+            `${LOG_PREFIX} ${invocation}: ${repository} skipped (invocation budget exhausted during setup)`,
+          )
+        } else if (error instanceof InvocationBudgetExhaustedError) {
+          budgetSkipped = true
+          log(
+            `${LOG_PREFIX} ${invocation}: ${repository} skipped run=${runId} (invocation budget exhausted before the dispatcher run started)`,
+          )
+        } else {
           failure = redact(error instanceof Error ? error.message : String(error))
           // Explicit token redaction also covers errors from injected dispatchers.
           if (issued) failure = failure.replaceAll(issued.token, '[redacted]')
           let detail = redact(errorDetail(error))
           if (issued) detail = detail.replaceAll(issued.token, '[redacted]')
           logError(`${LOG_PREFIX} ${invocation}: ${repository} failed run=${runId}: ${detail}`)
-        } finally {
+        }
+      } finally {
+        // Bounded even past the hard deadline, so an issued row is still
+        // deleted by id rather than left to expire.
+        const grace = graceSignal(Math.max(CLEANUP_GRACE_MS, deadlineAt - clock().getTime()))
+        const fail = (message: string): void => {
+          failure = failure ? `${failure}; ${message}` : message
+          logError(`${LOG_PREFIX} ${invocation}: ${repository} ${message}`)
+        }
+        try {
+          // A late issue is deleted below; its token was never supplied. A
+          // rejected pending promise created nothing.
+          if (pendingIssue !== undefined && issued === undefined) {
+            const late = await untilAborted(pendingIssue, grace.signal).catch(() => undefined)
+            if (late?.settled) issued = late.value
+            else if (late !== undefined)
+              fail(
+                `dispatcher credential issuance did not settle before the invocation deadline; the row expires at ${expiresAt.toISOString()}`,
+              )
+          }
+          if (pendingOpen !== undefined && lifecycle === undefined) {
+            const late = await untilAborted(pendingOpen, grace.signal).catch(() => undefined)
+            if (late?.settled) lifecycle = late.value
+          }
           try {
-            if (issued)
-              await lifecycle!.deleteDispatcherCredential(repository, issued.credential.id)
+            if (issued) {
+              const deleted = await untilAborted(
+                lifecycle!.deleteDispatcherCredential(repository, issued.credential.id),
+                grace.signal,
+              )
+              if (!deleted.settled)
+                fail('dispatcher credential cleanup did not finish before the invocation deadline')
+            }
           } catch {
-            const message = 'dispatcher credential cleanup failed'
-            failure = failure ? `${failure}; ${message}` : message
-            logError(`${LOG_PREFIX} ${invocation}: ${repository} ${message}`)
+            fail('dispatcher credential cleanup failed')
           } finally {
             try {
-              await lifecycle?.close()
+              if (lifecycle !== undefined) {
+                const closed = await untilAborted(lifecycle.close(), grace.signal)
+                if (!closed.settled)
+                  fail(
+                    'dispatcher credential storage close did not finish before the invocation deadline',
+                  )
+              }
             } catch {
-              const message = 'dispatcher credential storage close failed'
-              failure = failure ? `${failure}; ${message}` : message
-              logError(`${LOG_PREFIX} ${invocation}: ${repository} ${message}`)
+              fail('dispatcher credential storage close failed')
             }
           }
+        } finally {
+          grace.dispose()
         }
-        if (!resolutionFailed)
-          repositories.push({
-            repository,
-            outcome: failure ? 'failed' : 'ticked',
-            runId,
-            ...(failure ? { error: failure } : {}),
-          })
-        else if (failure) {
-          const outcome = repositories.find((entry) => entry.runId === runId)!
-          outcome.error = `${outcome.error}; ${failure}`
-        }
-        if (!failure)
-          log(
-            `${LOG_PREFIX} ${invocation}: ${repository} ticked run=${runId} ms=${Date.now() - startedAt}`,
-          )
       }
-      const counts = { ticked: 0, failed: 0, skipped: 0 }
-      for (const entry of repositories) counts[entry.outcome] += 1
-      log(
-        `${LOG_PREFIX} ${invocation}: tick complete ticked=${counts.ticked} failed=${counts.failed} skipped=${counts.skipped}`,
-      )
-      return { deadlineAt, repositories }
-    },
+      if (!resolutionFailed)
+        repositories.push({
+          repository,
+          outcome: budgetSkipped ? 'skipped' : failure ? 'failed' : 'ticked',
+          runId,
+          ...(failure ? { error: failure } : {}),
+        })
+      else if (failure) {
+        const outcome = repositories.find((entry) => entry.runId === runId)!
+        outcome.error = `${outcome.error}; ${failure}`
+      }
+      if (!failure && !budgetSkipped)
+        log(
+          `${LOG_PREFIX} ${invocation}: ${repository} ticked run=${runId} ms=${Date.now() - startedAt}${budget.work.aborted ? ' (stopped at work deadline)' : ''}`,
+        )
+    }
+    const counts = { ticked: 0, failed: 0, skipped: 0 }
+    for (const entry of repositories) counts[entry.outcome] += 1
+    log(
+      `${LOG_PREFIX} ${invocation}: tick complete ticked=${counts.ticked} failed=${counts.failed} skipped=${counts.skipped}`,
+    )
+    return { deadlineAt, workDeadlineAt, repositories }
   }
 }
 
