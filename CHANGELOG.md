@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v1.14.0 — 2026-12-01
+
+This release makes hosted builds and operator oversight more reliable. Deadline deferrals can no longer starve hosted builds. Escalations that an abort has made obsolete now close automatically. Every operator status update also keeps outstanding human requests visible.
+
+- [#1407](https://github.com/defrex/autobuild/pull/1407) — Prevent deadline deferrals from starving hosted builds
+- [#1403](https://github.com/defrex/autobuild/pull/1403) — Close escalations made obsolete by an abort
+- [#1402](https://github.com/defrex/autobuild/pull/1402) — Keep human requests visible in every operator status update
+
 ## v1.13.0 — 2026-12-01
 
 This release makes operator attention more accurate and hosted execution more reliable. Tickets now carry four priority levels from every source, and free slots are admitted in that priority order. Operator surfaces now show completed builds that still have open escalations, and they no longer flag routine restack conflicts, unchanged landing captures, or dropped empty commits. Hosted runs now retry transient failures, enforce dispatcher budgets with headroom for teardown, recover completed work from stopped Vercel sandboxes, and cap shared Postgres pools so a saturated pool returns a 503.
