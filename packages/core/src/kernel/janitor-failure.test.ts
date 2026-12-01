@@ -18,13 +18,16 @@ import { MixedVersionDeferral } from './mixed-version'
 
 describe('dispatcherAcknowledgesAbort', () => {
   const abort = { command: 'abort' as const, seq: 9, actor: humanActor('operator') }
-  const leaf = (status: string, extra: object = {}) =>
-    ({ kind: 'leaf', status, pendingCommands: [abort], ...extra }) as Parameters<
-      typeof dispatcherAcknowledgesAbort
-    >[0]
+  type Input = Parameters<typeof dispatcherAcknowledgesAbort>[0]
+  const leaf = (status: Input['status'], extra: Partial<Input> = {}): Input => ({
+    kind: 'work',
+    status,
+    pendingCommands: [abort],
+    ...extra,
+  })
 
   test('a queued, paused or blocked leaf with a pending abort has no runner to hear it', () => {
-    for (const status of ['queued', 'paused', 'blocked'])
+    for (const status of ['queued', 'paused', 'blocked'] as const)
       expect(dispatcherAcknowledgesAbort(leaf(status))).toBe(true)
     expect(
       dispatcherAcknowledgesAbort(leaf('blocked', { statusWithoutJanitorEscalation: 'queued' })),
