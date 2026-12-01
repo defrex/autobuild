@@ -571,7 +571,9 @@ export class DashboardBuildPollCache {
     const wanted = unresolvedIntegrationRecords(rows, new Set(next.keys()))
     const missing = wanted.filter((slug) => !this.settled.has(slug))
     const read = await mapBounded(missing, (slug) => reader.getBuild(slug))
-    missing.forEach((slug, at) => settled.set(slug, read[at] ?? null))
+    missing.forEach((slug, at) => {
+      settled.set(slug, read[at] ?? null)
+    })
     for (const slug of wanted) if (!settled.has(slug)) settled.set(slug, this.settled.get(slug)!)
     // Publish once, after every read succeeded.
     this.feed = feed

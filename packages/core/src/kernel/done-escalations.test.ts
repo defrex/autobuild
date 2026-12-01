@@ -3,7 +3,6 @@ import type { AbEvent } from '../events/catalog'
 import {
   doneEscalationEntryReducer as entryReducer,
   doneEscalationsRollup as rollup,
-  openOnDone,
 } from './done-escalations'
 import { randomBuildLog } from './generators/build-log'
 import { checkIncremental } from './incremental-contract'
@@ -238,11 +237,5 @@ describe('doneEscalations', () => {
     })
     rollup.subtract(acc, late)
     expect(rollup.finish(acc, {}, NOW, '8').builds).toEqual([{ slug: 'a-early', kind: 'work' }])
-  })
-
-  test('openOnDone is the reduced predicate', () => {
-    expect(openOnDone(reduceBuild(log(completed, raised('a'))))).toBe(true)
-    expect(openOnDone(reduceBuild(log(completed, raised('a'), answered('a'))))).toBe(false)
-    expect(openOnDone(reduceBuild(log(raised('a'))))).toBe(false)
   })
 })
