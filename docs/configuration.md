@@ -1653,7 +1653,7 @@ The dispatcher releases it automatically, recording an empty
 checkout that never started executing lacks its objects, and provisions
 the next generation. A sandbox whose provisioning a dispatcher teardown cut off
 is different: the next invocation verifies it and finishes it in the same
-generation. If it cannot be finished, it is released and replaced without
+generation, resuming after its last completed stage at the commit it cloned. If it cannot be finished, it is released and replaced without
 consuming `maxInfrastructureAttempts`. A bounded dispatcher invocation does not
 start provisioning with less than about 150 s of budget left; it records
 `provisioningDeferred` in the tick report, logs the build, and records it in
