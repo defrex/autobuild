@@ -4,7 +4,7 @@
   "title": "Operator surfaces",
   "group": "reference",
   "description": "Watch and act through the terminal, CLI, local stdio MCP, or Operator API with your operator agent.",
-  "textHash": "d3793a3922af07d2d95c656418bf761c5740b2818cb65aceb94f3e631466c455",
+  "textHash": "4cbe5859b8d26489dd799ff982d9b05765087159922b82974b5b35c238e95cf5",
   "headings": [
     "Responsibility",
     "Shipped arrangements",

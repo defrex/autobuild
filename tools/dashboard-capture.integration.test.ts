@@ -192,6 +192,7 @@ test('scripted dispatch capture is deterministic, mixed-state, paired, and sourc
     'viewer-session-100-light',
     'ticket-wait-wide',
     'ticket-wait-detail',
+    'done-escalation-wide',
     'web-url-list',
     'web-url-viewer-detail',
     'web-url-narrow',
@@ -209,7 +210,13 @@ test('scripted dispatch capture is deterministic, mixed-state, paired, and sourc
       expect({ frame: frame.id, slug: build.slug, slot: build.slot?.state }).toEqual({
         frame: frame.id,
         slug: build.slug,
-        slot: status.tone === 'ok' ? 'held' : expect.stringMatching(/^(none|requested)$/),
+        // A done build with an open escalation is outside capacity entirely.
+        slot:
+          status.tone === 'ok'
+            ? 'held'
+            : build.statusBasis?.done === true
+              ? undefined
+              : expect.stringMatching(/^(none|requested)$/),
       })
       if (status.tone === 'ok') green++
     }
@@ -429,6 +436,11 @@ test('scripted dispatch capture is deterministic, mixed-state, paired, and sourc
         expect(frame.text).toContain('Build  implement-blocked-dashboard')
         expect(frame.text).not.toContain('Unresolved blockers')
       }
+    } else if (frame.id === 'done-escalation-wide') {
+      const done = frame.model.builds.find((build) => build.slug === 'cap-landed-node')
+      expect(done?.statusBasis?.done).toBe(true)
+      expect(frame.text).toMatch(/CAP-NODE.*\(done\) BLOCKED/)
+      expect(frame.text).toContain('! Integration result requires attention')
     } else if (frame.id === 'resume-prompt') {
       expect(frame.text).toContain('Build  plan-blocked-dashboard')
       expect(frame.text).toContain('BLOCKED')
