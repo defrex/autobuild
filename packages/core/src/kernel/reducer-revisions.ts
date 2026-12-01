@@ -90,4 +90,6 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'repositoryReadFacts/shape/5yo149tiqz': '#1354 four-level build and start priority',
   'build/fold/zdrl0ibew9': '#1354 high and low levels refine build and start priority',
   'ticketStarts/fold/8fp156vze2': '#1354 high and low levels refine build and start priority',
+  'doneEscalationEntry/shape/4d674ku017': 'Track outcome; abort cleanup is never listed',
+  'doneEscalationEntry/shape/j7xarl33s3': 'Drop outcome; completion closes nothing',
 }

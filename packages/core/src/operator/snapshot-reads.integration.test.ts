@@ -144,7 +144,9 @@ function instrument(backing: MemoryBuildStore, opts: { noSnapshots?: boolean } =
         return async (...args: unknown[]) => {
           lookups += 1
           if (gate.hold !== undefined) await gate.hold
-          if (opts.noSnapshots === true) {
+          // A rollup folds saved build values, never events: the store answers it.
+          const rollup = (args[0] as { kind: string }).kind === 'rollup'
+          if (opts.noSnapshots === true && !rollup) {
             const [scope, request] = args as [SnapshotScope, ReducerValueRequest]
             const selected = resolveReducerValue(scope, request)
             const events =

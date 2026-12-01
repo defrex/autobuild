@@ -12,8 +12,9 @@
  *
  * Read cost per call is bounded: one `repository.status` pass, one open-build
  * view pass (one facts read per open, nonterminal build; settled builds are
- * never listed), and one repository journal page of at most 256 rows after
- * the cursor. Nothing grows with log length or settled history, and the call
+ * never listed), one `doneEscalations` rollup read with a record and facts
+ * read per done build that still has an open escalation, and one repository
+ * journal page of at most 256 rows after the cursor. Nothing grows with log length or settled history, and the call
  * reads zero event rows when nothing changed since the cursor.
  */
 import { isDiverged } from '../cli/build-progress'
@@ -27,6 +28,7 @@ import type { TicketRef } from '../ontology'
 import type { BuildStore } from '../store/types'
 import type { OperatorToolName } from './annotations'
 import { consentEntryFromView } from './landings'
+import { doneEscalatedBuilds } from './done-escalations'
 import { getRepositoryStatus } from './query'
 import { withOperatorView } from './read-view'
 import { readRepositoryAttentionPage } from './repository-events'
@@ -382,7 +384,8 @@ export async function getOperatorAttention(opts: {
       const escalations: AttentionEscalationItem[] = []
       const merges: AttentionMergeItem[] = []
       const waiting: AttentionWaitingItem[] = []
-      for (const { record, digest } of await view.listOpenBuilds(repo)) {
+      const open = await view.listOpenBuilds(repo)
+      for (const { record, digest } of open) {
         if (record.repo !== repo || digest.terminal !== undefined) continue
         const facts = await view.buildFacts(record.slug)
         const state = facts.state
@@ -439,6 +442,28 @@ export async function getOperatorAttention(opts: {
             now,
           }),
         )
+      }
+      // A done build's escalation waits on an acknowledgement only: no merge
+      // or waiting item, and the build stays done.
+      const openSlugs = new Set(open.map(({ record }) => record.slug))
+      for (const { record, facts } of await doneEscalatedBuilds(view, repo, openSlugs)) {
+        const summary = summarizeFrom(record, facts.state, now)
+        escalations.push({
+          slug: record.slug,
+          ...(record.ticket !== undefined ? { ticket: record.ticket } : {}),
+          status: summary.status,
+          ...(summary.phase !== undefined ? { phase: summary.phase } : {}),
+          ...(summary.round !== undefined ? { round: summary.round } : {}),
+          escalations: facts.state.openEscalations,
+          resolve: [
+            {
+              tool: 'builds.answer',
+              input: { repo, slug: record.slug },
+              by: 'operator',
+              note: 'acknowledges; the build stays done',
+            },
+          ],
+        })
       }
       return {
         escalations: escalations.sort(bySlug),

@@ -1,5 +1,6 @@
 import { workTargetDistance } from './target-distance'
 import { openTicketWait, waitingOnLine } from '../../kernel/ticket-wait'
+import { openOnDone } from '../../kernel/done-escalations'
 import { openPrBackpressureReducer } from '../../kernel/open-pr-backpressure-state'
 import type { DashboardRollback } from './rollback'
 import type { DispatchUpgradeState } from '../../kernel/dispatch-upgrade'
@@ -467,9 +468,11 @@ export interface DashboardModel {
 export function effectiveStatus(state: BuildState): EffectiveStatus | BuildState['status'] {
   // Terminal outcomes outrank every pending command and visual override. An
   // acknowledged abort remains in its cleanup display stage, while `done`
-  // stays filterable as terminal. Only nonterminal abort intent projects as
-  // `aborting`; blocked and pause/resume overrides follow it.
-  if (state.status === 'done') return 'done'
+  // stays filterable as terminal, unless an escalation raised after
+  // completion is still open: that build reads `blocked` until an operator
+  // acknowledges it. Only nonterminal abort intent projects as `aborting`;
+  // blocked and pause/resume overrides follow it.
+  if (state.status === 'done') return openOnDone(state) ? 'blocked' : 'done'
   if (state.status === 'aborted') return 'cleaning'
   if (state.pendingCommands.some((command) => command.command === 'abort')) return 'aborting'
   const resting = restingStatus(state)
@@ -485,7 +488,7 @@ export function effectiveStatus(state: BuildState): EffectiveStatus | BuildState
 export function restingStatus(
   state: BuildState,
 ): Exclude<EffectiveStatus, 'pausing' | 'resuming' | 'aborting'> | 'done' {
-  if (state.status === 'done') return 'done'
+  if (state.status === 'done') return openOnDone(state) ? 'blocked' : 'done'
   if (state.status === 'aborted') return 'cleaning'
   if (state.kind === 'node' && integrationFailed(state)) return 'blocked'
   // A ticket wait whose escalation is the only one open reads as waiting; any
@@ -506,10 +509,13 @@ export function restingStatus(
 }
 
 /** The lifecycle facts a nonterminal build's status word is chosen from
- * (`buildStatusText`), or undefined for a `done` build. Display-only. */
+ * (`buildStatusText`), or undefined for a `done` build. A `done` build with an
+ * open escalation rests `blocked` with the `done` marker and nothing else: no
+ * command or merge decision applies to it. Display-only. */
 export function statusBasis(state: BuildState): StatusBasis | undefined {
   const resting = restingStatus(state)
   if (resting === 'done') return undefined
+  if (state.status === 'done') return { resting: 'blocked', runner: false, done: true }
   const pending = (command: string) => state.pendingCommands.some((c) => c.command === command)
   const settled = epilogueLeaf(state)
     ? state.landing?.command?.kind === 'hold'
