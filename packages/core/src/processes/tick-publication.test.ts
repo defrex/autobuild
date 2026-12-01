@@ -62,6 +62,9 @@ test('first sample, queue transitions and unchanged nonempty queues', () => {
     decide({ ...report, queued: 2 }, [
       { ...baseline, payload: { ...baseline.payload, queued: 2 } },
     ]),
+  ).toBe(false) // A bounded pass's stage records are display only, never activity.
+  expect(
+    decide({ ...report, stages: [{ stage: 'janitor', ms: 125_000, items: 4, total: 12 }] }),
   ).toBe(false)
 })
 test('a sampled triage count is standing state: changes publish, repeats stay idle', () => {

@@ -53,8 +53,74 @@ const dispatcherSetting = z.strictObject({ enabled: z.boolean(), run: dispatchRu
 const boundedDiagnostics = z.array(z.string().min(1)).max(1_000)
 export { forgeRequestCountsSchema } from '../ports/forge-telemetry'
 import { forgeRequestCountsSchema } from '../ports/forge-telemetry'
+/** The stages of one bounded dispatcher pass, in run order (#1409). */
+export const PASS_STAGE_NAMES = [
+  'deferred',
+  'settlement',
+  'preparations',
+  'janitor',
+  'recovery',
+  'sweep',
+  'admission',
+  'intake',
+] as const
+/** The per-item loops and single-call helpers a pass stage groups. */
+export const PASS_STAGE_PART_NAMES = [
+  'deferred',
+  'executions',
+  'harvest',
+  'sandboxes',
+  'preparations',
+  'janitor',
+  'handbacks',
+  'dispatches',
+  'resume',
+  'waits',
+  'sweep',
+  'nodes',
+  'starts',
+  'tickets',
+  'parked',
+  'harvest-trigger',
+  'context',
+] as const
+/** The loops that continue from a saved position on the next bounded pass:
+ * handling one of their items does not remove it. */
+export const ROTATED_PASS_PARTS = [
+  'executions',
+  'harvest',
+  'sandboxes',
+  'janitor',
+  'handbacks',
+  'dispatches',
+  'resume',
+  'sweep',
+] as const
+const passCount = z.number().int().nonnegative()
+const passStopSchema = z.enum(['share', 'deadline'])
+const passStageRecordSchema = z.strictObject({
+  stage: z.enum(PASS_STAGE_NAMES),
+  ms: passCount,
+  items: passCount,
+  total: passCount.optional(),
+  stopped: passStopSchema.optional(),
+  parts: z
+    .array(
+      z.strictObject({
+        part: z.enum(PASS_STAGE_PART_NAMES),
+        items: passCount,
+        total: passCount.optional(),
+        stopped: passStopSchema.optional(),
+      }),
+    )
+    .max(8)
+    .optional(),
+})
 const tickCountersSchema = z.strictObject({
   forgeRequests: forgeRequestCountsSchema.optional(),
+  /** Per-stage time and items of a bounded pass (#1409); display only.
+   * Optional so historical tick facts replay. */
+  stages: z.array(passStageRecordSchema).max(16).optional(),
   merged: z.number().int().nonnegative(),
   closed: z.number().int().nonnegative(),
   conflicted: z.number().int().nonnegative(),
@@ -517,6 +583,22 @@ export const dispatcherStatusEventPayloadSchemas = {
         }),
       )
       .max(64),
+  }),
+  /** A latest-only scheduling hint: where each rotated loop of a bounded
+   * pass continues on the next pass, the key of the last item it started.
+   * Never authority; every visit re-derives its decision from fresh state.
+   * An empty `cursors` object clears every position. */
+  'dispatcher.pass-cursors': z.strictObject({
+    cursors: z.strictObject({
+      executions: z.string().min(1).optional(),
+      harvest: z.string().min(1).optional(),
+      sandboxes: z.string().min(1).optional(),
+      janitor: z.string().min(1).optional(),
+      handbacks: z.string().min(1).optional(),
+      dispatches: z.string().min(1).optional(),
+      resume: z.string().min(1).optional(),
+      sweep: z.string().min(1).optional(),
+    }),
   }),
   /** Completed ticket-source measurement, independent of dispatcher runs. */
   'dispatcher.ticket-scan-completed': z.strictObject({
@@ -1266,6 +1348,7 @@ const allowedActorKinds: Record<RepositoryEventType, readonly ActorKind[]> = {
   'dispatcher.tick-completed': ['dispatcher'],
   'dispatcher.ticket-scan-completed': ['dispatcher'],
   'dispatcher.work-deferred': ['dispatcher'],
+  'dispatcher.pass-cursors': ['dispatcher'],
   'dispatcher.ticket-source-dependency-limited': ['dispatcher'],
   'dispatcher.forge-degraded': ['dispatcher', 'kernel'],
   'dispatcher.forge-recovered': ['dispatcher', 'kernel', 'human'],

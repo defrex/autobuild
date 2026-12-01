@@ -1321,6 +1321,113 @@ describe('abDispatch guards', () => {
       }
     }, 10_000)
 
+  test('a pass the work deadline cuts short names the stage in flight and records its stages', async () => {
+    const clock = manualClock()
+    const fx = await makeFixture([], happyHandlers(), DISPATCH_CONFIG_TOML, clock)
+    const timers = new ManualTimers()
+    const { budget, out, opts } = boundedOnce(fx, clock, timers)
+    await seedDrainBuild(fx, 'slow-resume')
+    // Startup resume's target read for the build stalls until the deadline.
+    let stalled = false
+    const remote = fx.forge.remoteBranchSha.bind(fx.forge)
+    fx.forge.remoteBranchSha = (branch) => {
+      if (stalled) return remote(branch)
+      stalled = true
+      return stallUntilPhaseEnds()
+    }
+    try {
+      const dispatch = abDispatch({ ...opts, wire: fx.wire })
+      await pumpUntil(() => stalled, 'the stalled resume')
+      timers.fire(WORK_MS)
+      await dispatch
+      const lines = out.join('\n')
+      expect(lines).toContain('tick: work deadline reached during recovery: resume 1 of 1')
+      expect(out.filter((line) => line.startsWith('stages: '))).toHaveLength(1)
+      expect(lines).not.toContain('tick: idle')
+      const finished = (await fx.store.getRepo(fx.origin))?.tick?.finished
+      expect(finished?.outcome === 'completed' && finished.counters.stages?.at(-1)).toMatchObject({
+        stage: 'recovery',
+        stopped: 'deadline',
+      })
+      // Teardown records where the abandoned loop reached: the next
+      // invocation continues after the visit the deadline cut short.
+      const positions = (await fx.store.getRepoEvents(fx.origin)).findLast(
+        (event) => event.type === 'dispatcher.pass-cursors',
+      )
+      expect(positions?.payload).toEqual({ cursors: { resume: 'slow-resume' } })
+      await expectCleanBudgetStop(fx)
+      budget.dispose()
+    } finally {
+      await fx.cleanup()
+    }
+  }, 10_000)
+
+  test('a stalled pass-summary write never postpones unrelated execution cleanup', async () => {
+    const clock = manualClock()
+    const fx = await makeFixture(
+      [],
+      happyHandlers(),
+      DISPATCH_CONFIG_TOML.replace('capacity = 1', 'capacity = 2'),
+      clock,
+    )
+    const timers = new ManualTimers()
+    const { budget, opts } = boundedOnce(fx, clock, timers)
+    await seedDrainBuild(fx, 'resume-a')
+    await seedDrainBuild(fx, 'resume-b')
+    // The first resume launches a live execution; the second stalls past the
+    // work deadline, and teardown's cursor write stalls until cleanup ends.
+    let started = false
+    let stalled = false
+    let cursorStalled = false
+    let stops = 0
+    const completion = deferred()
+    const remote = fx.forge.remoteBranchSha.bind(fx.forge)
+    fx.forge.remoteBranchSha = (branch) => {
+      if (!started) return remote(branch)
+      stalled = true
+      return stallUntilPhaseEnds()
+    }
+    const appendRepo = fx.store.appendRepo.bind(fx.store)
+    fx.store.appendRepo = (repo, write) => {
+      if (write.type !== 'dispatcher.pass-cursors') return appendRepo(repo, write)
+      cursorStalled = true
+      return stallUntilPhaseEnds()
+    }
+    const execution: BuildExecution = {
+      async start(input) {
+        started = true
+        return {
+          supervision: 'local-parent',
+          identity: { provider: 'fake', workspaceRef: input.workspaceRef },
+          completion: completion.promise.then(() => ({ exitCode: 0 })),
+          async stop() {
+            stops++
+            completion.resolve()
+            return { outcome: 'confirmed' }
+          },
+          async detach() {},
+        }
+      },
+    }
+    try {
+      const dispatch = abDispatch({
+        ...opts,
+        wire: () => ({ ...fx.wire(), buildExecution: execution }),
+      })
+      await pumpUntil(() => stalled, 'the stalled second resume')
+      timers.fire(WORK_MS)
+      await pumpUntil(() => cursorStalled, 'the stalled cursor write')
+      await pumpUntil(() => stops > 0, 'execution cleanup while cleanup time remains')
+      timers.fire(CLEANUP_MS)
+      await dispatch
+      expect(stops).toBe(1)
+      budget.dispose()
+    } finally {
+      completion.resolve()
+      await fx.cleanup()
+    }
+  }, 10_000)
+
   test('a deferral noted after the work deadline records its hint under the cleanup signal', async () => {
     const clock = manualClock()
     const fx = await makeFixture([], happyHandlers(), DISPATCH_CONFIG_TOML, clock)
