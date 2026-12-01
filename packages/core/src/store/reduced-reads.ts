@@ -12,6 +12,7 @@ import type {
   repositoryReadFactsReducer,
 } from '../kernel/read-facts'
 import type { SnapshotScope } from './snapshots'
+import type { DoneEscalationsValue } from '../kernel/done-escalations'
 
 export class ReducerValueValidationError extends Error {
   constructor(
@@ -70,6 +71,19 @@ async function readValue<T>(
   if (failure) throw new ReducerValueValidationError(reducer, scope, result.cursor, failure)
   // The generated validator checks the complete finished contract before decoding.
   return { cursor: result.cursor, value: result.value as T }
+}
+
+/** The `doneEscalations` rollup (SPEC §7.7): every `done` build with an open
+ * escalation. Two constant reads and zero event rows while nothing changed. */
+export async function readDoneEscalations(
+  store: Reader,
+  repo: string,
+): Promise<DoneEscalationsValue> {
+  const { value } = await store.getReducerValue(
+    { kind: 'rollup', repo },
+    { reducer: 'doneEscalations' },
+  )
+  return value as unknown as DoneEscalationsValue
 }
 
 /** One served constant-size value naming the current hosted harvest

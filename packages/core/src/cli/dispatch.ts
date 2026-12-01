@@ -159,7 +159,7 @@ import {
   type DashboardSelection,
   type DashboardView,
 } from './dashboard/model'
-import { DashboardBuildPollCache } from './dashboard/poll'
+import { DashboardBuildPollCache, hasActiveBuilds } from './dashboard/poll'
 import { repositoryQueueDepth } from './dashboard/header'
 import {
   dashboardContentWidth,
@@ -4426,7 +4426,7 @@ class DispatchLoop {
       (this.opts.once !== true && this.refresh !== undefined && !this.refresh.admitted)
     )
       return
-    if (this.opts.once !== true) this.refresh?.activity(buildSnapshot.states.size > 0)
+    if (this.opts.once !== true) this.refresh?.activity(hasActiveBuilds(buildSnapshot))
 
     // Polling continues while the operator types. Keep the prompt bound to the
     // captured build/escalations, shrink it around externally answered ids, and

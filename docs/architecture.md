@@ -292,7 +292,11 @@ registered build reducer, a pure invertible contribution, an accumulator with
 histograms of `store/histogram.ts`. `kernel/build-roster.ts` is the second:
 its `buildRosterEntry` build reducer feeds `buildRoster`, the live builds plus
 a capped history of the newest finished ones, which `ab web`'s overview starts
-from. `store/rollups.ts` is the one engine every
+from. `kernel/done-escalations.ts` is the third: its `doneEscalationEntry`
+build reducer mirrors the build reducer's open-escalation rules and feeds
+`doneEscalations`, the done builds whose escalation still awaits
+acknowledgement, which every dashboard and `operator.attention` read beside
+the open builds. `store/rollups.ts` is the one engine every
 adapter runs over a narrow `RollupStorage` port: fast path on an unchanged
 change position, otherwise an advance by the changed-builds feed, serialized
 per key and committed atomically with each build's absorbed contribution in
@@ -1505,8 +1509,9 @@ effective-config changes and bounded enrichment refreshes while retaining the
 cached log and reduction. `repository-poll.ts` serializes the complete presentation
 snapshot in both terminal paths. It samples `getRepoChangePosition` before reads,
 acknowledges it only after complete admitted reads, and reuses unchanged snapshots
-for up to ten seconds. Scoped discovery uses `listBuildsForRepo`; unchanged focused
-frames make one counter request. Session feeds remain independent.
+for up to ten seconds. Discovery never lists builds: the poll cache cold-starts
+from `listOpenBuilds` and the `doneEscalations` rollup, then advances by
+`listBuildsChangedSince`; unchanged focused frames make one counter request. Session feeds remain independent.
 
 Both dashboard frontends render one vocabulary. `cli/dashboard/vocabulary.ts`
 holds the browser-safe terms: status words and tones, step marks, and the
@@ -1515,8 +1520,8 @@ clock-dependent step timers. Its only value import is `cells.ts`.
 header, dispatcher-mode, attention-list, finished-row and overview text. The
 terminal renderer paints those values, and `web/protocol.ts` aliases the same
 types for the web frame, so a term changes in one place.
-`web/overview-source.ts` builds `ab web`'s overview from `buildRoster` and the
-changed-builds feed, through the poll cache's shared row and header helpers
+`web/overview-source.ts` builds `ab web`'s overview from `buildRoster`,
+`doneEscalations` and the changed-builds feed, through the poll cache's shared row and header helpers
 (`readRowEnrichment`, `projectRowWithEnrichment`, `repositoryDashboardHeader`
 in `cli/dashboard/poll.ts`), so the terminal and the web project rows the same
 way.

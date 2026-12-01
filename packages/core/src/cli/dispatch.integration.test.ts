@@ -5793,22 +5793,28 @@ describe('abDispatch --once with an interactive terminal', () => {
       tearingDown = true
       teardownStarted.resolve()
     })
-    const originalListBuilds = fx.store.listBuildsForRepo.bind(fx.store)
+    // The dashboard's discovery reads: its cold start lists the open builds,
+    // and every later poll reads the changed-builds feed.
+    const originalOpen = fx.store.listOpenBuilds.bind(fx.store)
+    const originalChanged = fx.store.listBuildsChangedSince.bind(fx.store)
     let firstRead = true
-    fx.store.listBuildsForRepo = async (repo) => {
+    fx.store.listOpenBuilds = async (repo) => {
       if (firstRead) {
         firstRead = false
-        const staleSnapshot = await originalListBuilds(repo)
+        const staleSnapshot = await originalOpen(repo)
         oldPollStarted.resolve()
         await oldPoll.promise
         return staleSnapshot
       }
+      return originalOpen(repo)
+    }
+    fx.store.listBuildsChangedSince = async (repo, position) => {
       if (tearingDown) {
         finalReads += 1
         finalReadStarted.resolve()
         await finalRead.promise
       }
-      return originalListBuilds(repo)
+      return originalChanged(repo, position)
     }
 
     let run: Promise<void> | undefined
@@ -5903,13 +5909,14 @@ describe('abDispatch --once with an interactive terminal', () => {
         tearingDown = true
         teardownStarted.resolve()
       })
-      const originalListBuilds = fx.store.listBuildsForRepo.bind(fx.store)
-      fx.store.listBuildsForRepo = async (repo) => {
+      // Every dashboard poll after its cold start reads the changed-builds feed.
+      const originalChanged = fx.store.listBuildsChangedSince.bind(fx.store)
+      fx.store.listBuildsChangedSince = async (repo, position) => {
         if (gateNextPoll) {
           gateNextPoll = false
           // The signal row's in-flight poll fails; the exception row's poll
           // returns a stale snapshot after teardown has begun.
-          const staleSnapshot = exit === 'exception' ? await originalListBuilds(repo) : []
+          const staleSnapshot = await originalChanged(repo, position)
           pollStarted.resolve()
           await pollGate.promise
           if (exit === 'signal') throw new Error('poll read failed during shutdown')
@@ -5919,7 +5926,7 @@ describe('abDispatch --once with an interactive terminal', () => {
           finalReads += 1
           throw new Error('final read failed during shutdown')
         }
-        return originalListBuilds(repo)
+        return originalChanged(repo, position)
       }
 
       let run: Promise<void> | undefined
