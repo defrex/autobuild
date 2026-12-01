@@ -20,7 +20,7 @@
  * version.
  */
 import { describe, expect, test } from 'bun:test'
-import { readFile } from 'node:fs/promises'
+import { readdir, readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import {
   landingRuleSchema,
@@ -587,10 +587,25 @@ test('operator guidance keeps what waits on the human in every status message', 
   const sharedEnd = operate.indexOf('\n## ', sharedStart + 1)
   const shared = operate.slice(sharedStart, sharedEnd === -1 ? undefined : sharedEnd)
   expect(shared).toContain('### Keep what waits on the human in view')
+  expect(shared).toContain(
+    'This rule applies only to the agent that currently holds the operator role',
+  )
+  expect(shared).toContain(
+    'It does not apply to\nan agent that reads this skill to answer a one-off question',
+  )
+  expect(shared).toContain('confirm it is still open against current state')
   expect(shared).toContain('**Waiting on you**')
   expect(shared).toContain('`by: "human"`')
   expect(shared).toContain('"See above" or any other pointer to an earlier message does not count')
   expect(shared).toContain('`Waiting on you: nothing.`')
   expect(operate.split('### Keep what waits on the human in view').length).toBe(2)
   expect(operate).not.toContain('Stop and ask the human')
+  const elsewhere = (await readdir(join(DIST_ROOT, 'skills'), { recursive: true })).filter(
+    (path) => path.endsWith('.md') && !path.startsWith('operate/'),
+  )
+  expect(elsewhere.length).toBeGreaterThan(0)
+  for (const path of elsewhere) {
+    const text = await readFile(join(DIST_ROOT, 'skills', path), 'utf8')
+    expect({ path, mentions: /waiting on you/i.test(text) }).toEqual({ path, mentions: false })
+  }
 })

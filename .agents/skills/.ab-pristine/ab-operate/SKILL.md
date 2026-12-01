@@ -827,6 +827,12 @@ for the exceptions above.
 
 ### Keep what waits on the human in view
 
+This rule applies only to the agent that currently holds the operator role:
+one that has taken the role and runs the standing operator watch, or, as a
+connected agent, operates `repository.attention` rounds. It does not apply to
+an agent that reads this skill to answer a one-off question, or to any other
+role or session.
+
 You keep working while the human is away, and each later message pushes an
 earlier request out of view. So while anything waits on a human, every message
 you send that reports status ends with a **Waiting on you** section: round
@@ -847,6 +853,11 @@ What belongs in it:
 Restate each item in full, so the human can act on the latest message alone:
 the ticket and build, what is needed, the options, and your recommendation.
 "See above" or any other pointer to an earlier message does not count.
+
+Before you restate an item, confirm it is still open against current state:
+the build's status (`ab build status <slug> --json`, `builds.get` over MCP),
+pending merges (`ab merges`, `merges.list`), and the escalation itself. Never
+repeat an item from memory.
 
 Drop an item once it is resolved or no longer needs the human. When nothing
 waits, end the message with one line saying so, such as

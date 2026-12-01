@@ -39,9 +39,10 @@ The agent answers questions your instructions settle and escalates ambiguous goa
 
 While it waits on you, the agent keeps operating everything else. Later updates would bury the request, so the agent repeats it, locally and over MCP alike:
 
+- This is operator behavior, not something every agent does. It applies only to the agent holding the operator role and running the standing watch or `repository.attention` rounds, not to build sessions, spec or ticket sessions, or a one-off question.
 - Every status message, whether a round summary, an outcome report or a reply, ends with a **Waiting on you** section.
 - The section lists each open escalation or decision, merge awaiting your consent, question put to you, and attention it must report rather than fix, such as a forge-only merge, a missing credential or a maintainer-only dispatcher restart.
-- Each item is restated in full: ticket and build, what is needed, the options and the agent's recommendation. You can act on the latest message alone.
+- Each item is restated in full: ticket and build, what is needed, the options and the agent's recommendation. You can act on the latest message alone. The agent checks each item against current state first, so a resolved one is never repeated from memory.
 - Resolved items drop out. When nothing waits, the message ends with one line saying so, such as `Waiting on you: nothing.`
 
 ## Watch for attention
