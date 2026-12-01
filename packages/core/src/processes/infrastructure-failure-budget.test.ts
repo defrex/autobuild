@@ -9,6 +9,7 @@ import {
   normalizeInfrastructureError,
   recordInfrastructureFailure,
 } from './infrastructure-failure-budget'
+import { WorkspaceRecoveryStepError } from '../ports/workspace/recovery-step'
 
 function event(seq: number, type: string, payload: unknown): AbEvent {
   return {
@@ -269,4 +270,25 @@ test('shared cause classification covers provider limits, timeouts, missing reso
   for (const [message, cleanupPending, expected] of cases) {
     expect(classifyInfrastructureFailure(message, cleanupPending)).toBe(expected)
   }
+})
+
+test('a recovery-step failure is named in the failure and in the exhaustion escalation', async () => {
+  const store = new MemoryBuildStore()
+  await store.createBuild({ slug: 'budget', repo: '/repo' })
+  await record(
+    store,
+    1,
+    new WorkspaceRecoveryStepError(
+      'resume',
+      new Error('resume of sandbox sandbox-g1 exceeded its 120000 ms recovery timeout'),
+    ),
+  )
+  const events = await store.getEvents('budget')
+  expect(events.find((entry) => entry.type === 'infrastructure.failed')?.payload).toMatchObject({
+    cause: 'timeout',
+    error: expect.stringContaining('workspace recovery step "resume" failed'),
+  })
+  expect(events.find((entry) => entry.type === 'escalation.raised')?.payload.question).toContain(
+    'exhausted during provision at step resume;',
+  )
 })

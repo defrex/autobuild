@@ -1,6 +1,7 @@
 import { PublicationRetryPersistenceError } from '../kernel/publication-retry'
 import { ForgeRequestDeferred } from '../ports/forge-request-context'
 import { isRemoteWorkspace } from '../events/workspace-remote'
+import { isRecoveryDeferred, recoveryStepOf } from '../ports/workspace/recovery-step'
 /**
  * Last-chance publication settlement at the workspace-release boundary
  * (AUT-328). A pending `publication.requested` whose workspace is destroyed
@@ -14,6 +15,13 @@ import { isRemoteWorkspace } from '../events/workspace-remote'
 import { DISPATCHER } from '../events/envelope'
 import type { AbEvent } from '../events/catalog'
 import type { BuildStore } from '../store/types'
+
+/** A deadline deferral or a failed resume of a stopped environment says
+ * nothing about the work inside it: keep the workspace and retry, never
+ * record the publication lost. */
+function retainsWorkspace(error: unknown): boolean {
+  return isRecoveryDeferred(error) || recoveryStepOf(error) === 'resume'
+}
 
 export interface PublicationLossDeps {
   store: BuildStore
@@ -66,7 +74,8 @@ export async function settlePublicationFactsBeforeRelease(
       } catch (error) {
         if (
           error instanceof ForgeRequestDeferred ||
-          error instanceof PublicationRetryPersistenceError
+          error instanceof PublicationRetryPersistenceError ||
+          retainsWorkspace(error)
         )
           throw error
         /* Summary is best effort. */
@@ -78,7 +87,11 @@ export async function settlePublicationFactsBeforeRelease(
   try {
     await deps.settlePublication?.(slug)
   } catch (error) {
-    if (error instanceof ForgeRequestDeferred || error instanceof PublicationRetryPersistenceError)
+    if (
+      error instanceof ForgeRequestDeferred ||
+      error instanceof PublicationRetryPersistenceError ||
+      retainsWorkspace(error)
+    )
       throw error
     /* Record loss before release. */
   }
