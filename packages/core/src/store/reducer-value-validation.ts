@@ -1,5 +1,6 @@
 import type { JsonValue } from './reducer-values'
 import shapes from './reducer-value-shapes.json'
+import { REDUCER_REVISIONS } from '../kernel/reducer-revisions'
 
 export type ReducerValueShape = Shape
 type Shape = {
@@ -9,8 +10,14 @@ type Shape = {
   props?: Record<string, { type: string; optional: boolean }>
   index?: string
 }
+/** Names the value contract a projecting client reads: its shapes and the
+ * reducer versions it expects. The versions derive from the revision ledger, so
+ * a fold-only revision changes this identity even though no shape changes: a
+ * source client whose versions moved past a release never claims that release's
+ * frozen catalog and so is never answered at the release's older versions. */
 export const REDUCER_VALUE_CONTRACT_IDENTITY = new Bun.CryptoHasher('sha256')
   .update(JSON.stringify(shapes))
+  .update(JSON.stringify(Object.keys(REDUCER_REVISIONS).sort()))
   .digest('hex')
 const schemas: Record<string, Shape> = shapes.schemas
 
