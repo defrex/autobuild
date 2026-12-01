@@ -1157,6 +1157,10 @@ test('feed and page routes answer journal-less repositories with one store read 
     builds: [],
     next: null,
   })
+  expect(await (await get('/repos/unknown/merged-build-page')).json()).toEqual({
+    builds: [],
+    next: null,
+  })
   expect(await backing.getRepo('org/repo')).toBeNull()
   expect(await backing.getRepo('unknown')).toBeNull()
   calls.length = 0
@@ -1172,10 +1176,77 @@ test('feed and page routes answer journal-less repositories with one store read 
     '/repos/org%2Frepo/build-page?kind=',
     '/repos/org%2Frepo/build-page?outcome=abandoned',
     '/repos/org%2Frepo/build-page?activeSince=nope',
+    '/repos/org%2Frepo/merged-build-page?limit=0',
+    '/repos/org%2Frepo/merged-build-page?since=nope',
+    '/repos/org%2Frepo/merged-build-page?since=2026-01-02T00:00Z&until=2026-01-01T00:00Z',
+    '/repos/org%2Frepo/merged-build-page?cursor=!',
   ]) {
     const response = await get(path)
     expect(response.status).toBe(400)
     expect(await response.json()).toMatchObject({ kind: 'validation' })
   }
-  expect(calls.filter((call) => call !== 'listBuildsPage')).toEqual([])
+  expect(
+    calls.filter((call) => call !== 'listBuildsPage' && call !== 'listMergedBuildsPage'),
+  ).toEqual([])
+})
+
+test('the merged page route answers listing facts from one store read', async () => {
+  const backing = new MemoryBuildStore()
+  const ticket = (id: string) => ({ source: 'file', id })
+  await backing.createBuild({
+    slug: 'child',
+    repo: 'org/repo',
+    created: {
+      actor: { kind: 'dispatcher' },
+      type: 'build.created',
+      payload: {
+        ticket: ticket('child'),
+        repo: 'org/repo',
+        baseBranch: 'main',
+        target: { build: 'node', ticket: ticket('node') },
+      },
+    },
+  })
+  await backing.append('child', {
+    actor: { kind: 'dispatcher' },
+    type: 'pr.opened',
+    payload: { pr: { number: 3, url: 'https://forge/pr/3', headSha: 'h' } },
+  })
+  await backing.append('child', {
+    actor: { kind: 'dispatcher' },
+    type: 'build.completed',
+    payload: { outcome: 'merged' },
+  })
+  const calls: string[] = []
+  const store = new Proxy(backing, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target)
+      if (typeof value !== 'function') return value
+      return (...args: unknown[]) => {
+        calls.push(String(key))
+        return Reflect.apply(value, target, args)
+      }
+    },
+  })
+  const response = await createStoreServer({ store }).fetch(
+    new Request('http://store/repos/org%2Frepo/merged-build-page?since=2000-01-01T00:00Z', {
+      headers: {
+        [AUTOBUILD_VERSION_HEADER]: AUTOBUILD_VERSION,
+        [REMOTE_STORE_PROTOCOL_VERSION_HEADER]: REMOTE_STORE_PROTOCOL_VERSION,
+      },
+    }),
+  )
+  expect(response.status).toBe(200)
+  expect(await response.json()).toMatchObject({
+    builds: [
+      {
+        record: { slug: 'child' },
+        kind: 'leaf',
+        pr: { number: 3, url: 'https://forge/pr/3' },
+        target: { build: 'node', ticket: ticket('node') },
+      },
+    ],
+    next: null,
+  })
+  expect(calls).toEqual(['listMergedBuildsPage'])
 })

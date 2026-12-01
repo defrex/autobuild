@@ -10,7 +10,12 @@ import {
   MAX_CHANGE_POSITION,
   parseBuildPageLimitParam,
   parseChangePosition,
+  parseListingTarget,
+  parseMergedBuildWindowParams,
+  requireBuildPageCursorOrder,
+  requireMergedCursor,
   resolveBuildPageLimit,
+  resolveMergedBuildWindow,
 } from './build-feed'
 
 describe('change positions', () => {
@@ -52,6 +57,7 @@ describe('build page arguments', () => {
     for (const key of [
       { order: 'created' as const, at: '2026-11-23T00:00:00.000Z', slug: 'build-a' },
       { order: 'updated' as const, at: '2026-11-23 00:00:00.123456+00', slug: 'ünïcode/slug?&=' },
+      { order: 'merged' as const, at: '2026-11-23T00:00:00.000Z', slug: 'build-a' },
     ]) {
       const cursor = encodeBuildPageCursor(key)
       expect(cursor).toMatch(/^[A-Za-z0-9_-]+$/)
@@ -66,7 +72,7 @@ describe('build page arguments', () => {
       encode({}),
       encode([]),
       encode(null),
-      encode({ v: 3, at: 'x', slug: 'y' }),
+      encode({ v: 4, at: 'x', slug: 'y' }),
       encode({ v: 1, at: '', slug: 'y' }),
       encode({ v: 1, at: 'x', slug: 1 }),
       encode({ v: 1, at: 'x', slug: 'y', extra: true }),
@@ -74,6 +80,48 @@ describe('build page arguments', () => {
       42,
     ])
       expect(() => decodeBuildPageCursor(invalid)).toThrow(BuildFeedValidationError)
+  })
+})
+
+describe('merged build page arguments', () => {
+  test('windows normalize to toISOString and refuse since after until', () => {
+    expect(resolveMergedBuildWindow()).toEqual({})
+    expect(
+      resolveMergedBuildWindow({ since: '2026-11-23T01:00+01:00', until: '2026-11-23T00:00:00Z' }),
+    ).toEqual({ since: '2026-11-23T00:00:00.000Z', until: '2026-11-23T00:00:00.000Z' })
+    expect(
+      parseMergedBuildWindowParams(new URLSearchParams({ since: '2026-11-23T00:00Z' })),
+    ).toEqual({ since: '2026-11-23T00:00:00.000Z' })
+    for (const invalid of [
+      { since: '2026-11-23' },
+      { until: 'yesterday' },
+      { since: '2026-11-24T00:00:00Z', until: '2026-11-23T00:00:00Z' },
+    ])
+      expect(() => resolveMergedBuildWindow(invalid)).toThrow(BuildFeedValidationError)
+    expect(() => parseMergedBuildWindowParams(new URLSearchParams({ until: '' }))).toThrow(
+      BuildFeedValidationError,
+    )
+  })
+
+  test('merged cursors and paged-listing cursors refuse each other', () => {
+    const at = '2026-11-23T00:00:00.000Z'
+    const merged = encodeBuildPageCursor({ order: 'merged', at, slug: 'a' })
+    expect(requireMergedCursor(merged)).toEqual({ order: 'merged', at, slug: 'a' })
+    expect(() =>
+      requireMergedCursor(encodeBuildPageCursor({ order: 'created', at, slug: 'a' })),
+    ).toThrow(BuildFeedValidationError)
+    expect(() => requireBuildPageCursorOrder(decodeBuildPageCursor(merged), {})).toThrow(
+      BuildFeedValidationError,
+    )
+  })
+
+  test('stored targets parse from JSON text or values and never drop silently', () => {
+    const target = { build: 'node', ticket: { source: 'file', id: 'N-1' } }
+    expect(parseListingTarget(null)).toBeUndefined()
+    expect(parseListingTarget(JSON.stringify(target))).toEqual(target)
+    expect(parseListingTarget(target)).toEqual(target)
+    for (const malformed of ['{', '{"build":"node"}', { build: 'node', ticket: {} }])
+      expect(() => parseListingTarget(malformed)).toThrow()
   })
 })
 
