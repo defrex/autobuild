@@ -328,6 +328,7 @@ export const repositoryEventPolicy = {
   'dispatcher.tick-started': 'decisive',
   'dispatcher.tick-completed': 'advisory',
   'dispatcher.ticket-scan-completed': 'advisory',
+  'dispatcher.work-deferred': 'advisory',
   'dispatcher.ticket-source-dependency-limited': 'decisive',
   'dispatcher.forge-degraded': 'decisive',
   'dispatcher.forge-recovered': 'decisive',

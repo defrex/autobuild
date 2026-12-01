@@ -29,6 +29,7 @@ function reportRequiresPublication(
     if (report[key] !== (previous.payload.counters[key] ?? 0)) return true
   // Reported once per occurrence, never standing: any one is activity.
   if (report.agentContextDiagnostics.length > 0) return true
+  if (report.deferredDiagnostics.length > 0) return true
   for (const key of diagnostics) {
     const before = previous.payload[key] ?? []
     if (report[key].length !== before.length || report[key].some((value, i) => value !== before[i]))

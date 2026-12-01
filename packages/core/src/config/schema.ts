@@ -242,7 +242,7 @@ export const vercelSandboxConfigSchema = z
     timeoutSeconds: z.number().int().min(60).max(86_400),
     /** Deadline for each provider acknowledgement; distinct from VM lifetime. */
     operationTimeoutMs: z.number().int().min(1_000).max(300_000).default(30_000),
-    /** Budget for one stopped-sandbox recovery: explicit resume plus guest git. */
+    /** Ceiling for one stopped-sandbox recovery: explicit resume plus guest git. */
     recoveryTimeoutMs: z.number().int().min(1_000).max(600_000).default(120_000),
     /** Billing safety net: snapshots created for this environment expire after
      * this duration instead of the provider's 30-day default. Absent means the
@@ -333,7 +333,7 @@ documentFields(vercelSandboxConfigSchema, {
   operationTimeoutMs:
     'Deadline in milliseconds for each provider acknowledgement, independent of session lifetime.',
   recoveryTimeoutMs:
-    'Budget in milliseconds for one stopped-sandbox recovery: an explicit cold resume plus the guest git work that follows it, including a push. Any invocation deadline bounds it further. Separate from operationTimeoutMs.',
+    'Ceiling in milliseconds for one stopped-sandbox recovery: an explicit cold resume plus the guest git work that follows it, including a push. A bounded invocation starts a recovery when a realistic resume (about 45 s) plus its cleanup reserve still fits, and its deadline bounds the recovery further. Separate from operationTimeoutMs.',
   snapshotExpirationSeconds:
     'Snapshot expiration in seconds. Omission uses the provider expiration policy.',
   region: 'Primary region; omission uses the provider region selection.',

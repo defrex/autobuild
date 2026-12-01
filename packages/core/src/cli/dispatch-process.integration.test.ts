@@ -93,6 +93,7 @@ test('stop never force-kills a draining kernel, whatever the store says about it
     creationDiagnostics,
     dependencyDiagnostics,
     agentContextDiagnostics,
+    deferredDiagnostics,
     ...counters
   } = emptyTickReport()
   const tickStarted = async (store: BuildStore) => {

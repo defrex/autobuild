@@ -1576,6 +1576,7 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             creationDiagnostics,
             dependencyDiagnostics,
             agentContextDiagnostics,
+            deferredDiagnostics,
             ...counters
           } = emptyTickReport()
           for (let i = 0; i < 20; i++) {
