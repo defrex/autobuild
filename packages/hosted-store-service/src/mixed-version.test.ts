@@ -32,6 +32,7 @@ import {
   RELEASE_LINE_PROTOCOLS,
   REDUCER_VALUE_PROJECTION_HEADER,
   classifyClient,
+  reducerValueForClient,
   supportedClientRange,
 } from '@defrex/autobuild/remote-store'
 import { createStoreServer } from './remote-store-server'
@@ -52,6 +53,12 @@ const headers = {
   [REMOTE_STORE_PROTOCOL_VERSION_HEADER]: REMOTE_STORE_PROTOCOL_VERSION,
   'content-type': 'application/json',
 }
+/** The server answers a source client whose contract matches a published
+ * release in that release's reducer versions, so a fold revision made after
+ * the release still reads as the published version. */
+const served = <T extends { version: number; value: unknown }>(reducer: string, answer: T): T =>
+  reducerValueForClient({ version: AUTOBUILD_VERSION, projects: true }, reducer, answer)
+
 async function fixture() {
   const store = new MemoryBuildStore()
   await store.createBuild(sampleBuildInput('mixed', { repo: 'repo' }))
@@ -328,10 +335,13 @@ test('seed, digest, parameterized and repository selectors accept server values 
       { reducer: 'repositoryAttention' },
     ),
   ).toEqual({
-    ...(await store.getReducerValue(
-      { kind: 'repo', repo: 'repo' },
-      { reducer: 'repositoryAttention' },
-    )),
+    ...served(
+      'repositoryAttention',
+      await store.getReducerValue(
+        { kind: 'repo', repo: 'repo' },
+        { reducer: 'repositoryAttention' },
+      ),
+    ),
     catalogIdentity: undefined,
   })
   expect(rawReads).toBe(0)
@@ -509,7 +519,7 @@ for (const scope of [
     )
     const next = await client.getReducerValue(scope, request)
     expect(next).toEqual({
-      ...(await store.getReducerValue(scope, request)),
+      ...served(request.reducer, await store.getReducerValue(scope, request)),
       catalogIdentity: 'f'.repeat(64),
     })
     expect(transfers).toEqual([])
@@ -869,7 +879,7 @@ test('a source catalog receives the canonical seed and the client sends its cata
     sent.push(request.headers)
     return new Response(JSON.stringify({ error: 'stop' }), { status: 500 })
   }) as typeof fetch
-  const client = new RemoteBuildStore({ url: 'https://test', token, fetchFn })
+  const client = new RemoteBuildStore({ url: 'https://test', token, fetchFn, retry: false })
   await expect(client.getStreamSeed({ kind: 'build', slug: 'mixed' }, 1)).rejects.toThrow()
   await expect(
     client.getReducerValue({ kind: 'build', slug: 'mixed' }, { reducer: 'buildStreamSeed' }),
