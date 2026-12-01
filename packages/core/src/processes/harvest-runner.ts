@@ -97,6 +97,10 @@ export interface HarvestRunnerOpts {
 
 export interface HarvestRunnerDeps {
   store: BuildStore
+  /** Host fetch for phase credential delegation and ticket grants; a bounded
+   * dispatcher invocation passes one that cancels at its deadline. Absent ⇒
+   * global `fetch`. */
+  fetchFn?: typeof fetch
   tickets: TicketSource
   config: Config
   /** Current dispatcher snapshot, sampled only at workflow/session boundaries. */
@@ -1874,12 +1878,12 @@ export class HarvestRunner {
     const parent = this.deps.sessionEnv
     const token =
       parent?.AB_STORE && /^https?:/i.test(parent.AB_STORE)
-        ? await delegateCredential(parent.AB_STORE, parent.AB_TOKEN, {
-            kind: 'harvest-phase',
-            repo: this.deps.repo,
-            id: run,
-            session,
-          })
+        ? await delegateCredential(
+            parent.AB_STORE,
+            parent.AB_TOKEN,
+            { kind: 'harvest-phase', repo: this.deps.repo, id: run, session },
+            this.deps.fetchFn,
+          )
         : undefined
     const ticketGrant =
       parent?.AB_TICKET_URL && parent.AB_TICKET_TOKEN
@@ -1889,6 +1893,7 @@ export class HarvestRunner {
             this.deps.repo,
             this.deps.instance,
             'phase',
+            this.deps.fetchFn,
           )
         : undefined
     return {

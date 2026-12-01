@@ -44,6 +44,11 @@ export async function createForge(opts: {
   /** Process label for the builtin GitHub forge: refuse requests that would
    * go out without a credential. Plugins and `local-git` ignore it. */
   requireCredential?: string
+  /** Host fetch for the builtin GitHub forge and the plugin factory
+   * context; absent ⇒ global `fetch`. */
+  fetchFn?: typeof fetch
+  /** Plugin factory context `invocationSignal`; absent ⇒ `() => undefined`. */
+  invocationSignal?: () => AbortSignal | undefined
 }): Promise<Forge> {
   const registration = resolveForgeRegistration(opts.name, opts.registry)
   if (registration.owner.kind === 'builtin') {
@@ -56,6 +61,7 @@ export async function createForge(opts: {
         ...(opts.requireCredential !== undefined
           ? { requireCredential: opts.requireCredential }
           : {}),
+        ...(opts.fetchFn !== undefined ? { fetchFn: opts.fetchFn } : {}),
       })
     }
     if (opts.name === 'local-git') return new LocalGitForge({ repoRoot: opts.repoRoot })
@@ -74,6 +80,8 @@ export async function createForge(opts: {
       config: EMPTY_CONFIG,
       env: opts.env,
       repoRoot: resolve(opts.repoRoot),
+      fetch: opts.fetchFn ?? globalThis.fetch,
+      invocationSignal: opts.invocationSignal ?? (() => undefined),
     })
   } catch (error) {
     throw new Error(

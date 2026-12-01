@@ -6,6 +6,13 @@ import { TicketIssueLinksUnsupported } from './issue-links'
 import { TicketRevisionUnsupported, mutateTicketIfRevision, ticketRevision } from './revision'
 import { TicketSearchCursorInvalid, type TicketSearchInput, searchTickets } from './search'
 import { type TicketSearchRow, ticketSearchRequestBudget } from '../../testing/dispatch-read-budget'
+import { dispatcherTicketSource } from '../../cli/dispatch-tickets'
+import { createPluginRegistry } from '../../plugins/registry'
+import {
+  budgetedFetch,
+  InvocationDeadlineError,
+  withInvocationSignal,
+} from '../../processes/invocation-budget'
 
 interface RecordedCall {
   url: string
@@ -3245,5 +3252,49 @@ describe('Linear search', () => {
     const error = await rejectionOf(searchTickets(makeSource(fetchFn), { text: 'auth' }))
     expect(error).toBeInstanceOf(TicketSourceRateLimitError)
     expect(calls).toHaveLength(1)
+  })
+})
+
+describe('Linear under a bounded dispatcher invocation', () => {
+  test('the dispatcher source cancels an in-flight claim mutation at the work deadline', async () => {
+    const requests: { body: string; signal: AbortSignal | undefined }[] = []
+    let mutationSent!: () => void
+    const mutationPending = new Promise<void>((resolve) => {
+      mutationSent = resolve
+    })
+    const canned = [
+      { data: { issue: { id: 'uuid-42', state: { name: 'Ready', type: 'unstarted' } } } },
+      TEAM_INFO_RESPONSE.body,
+    ]
+    const base = (async (_url: unknown, init?: RequestInit) => {
+      const signal = init?.signal ?? undefined
+      requests.push({ body: String(init?.body), signal })
+      const next = canned.shift()
+      if (next !== undefined) return new Response(JSON.stringify(next))
+      mutationSent()
+      // The mutation stalls until its request is cancelled.
+      return new Promise<Response>((_, reject) =>
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true }),
+      )
+    }) as unknown as typeof fetch
+    const source = await dispatcherTicketSource(
+      { source: 'linear', teamKey: 'ENG', readyState: 'Ready' },
+      {
+        env: { LINEAR_API_KEY: 'lin_api_test' },
+        exec: async () => ({ stdout: '', stderr: '', exitCode: 0 }),
+      },
+      { checkout: '/repo' },
+      undefined,
+      createPluginRegistry(),
+      { fetchFn: budgetedFetch(base) },
+    )
+    const work = new AbortController()
+    const claim = withInvocationSignal(work.signal, () => source.claim('ENG-42'))
+    await mutationPending
+    work.abort(new InvocationDeadlineError('work'))
+    await expect(claim).rejects.toBeInstanceOf(InvocationDeadlineError)
+    expect(requests).toHaveLength(3)
+    expect(requests[2]?.body).toContain('issueUpdate')
+    expect(requests[2]?.signal?.aborted).toBe(true)
   })
 })

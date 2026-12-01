@@ -1328,10 +1328,12 @@ project; phase CLI scoped handles still constrain build and session access.
 Authenticated raw writes cannot claim a delegated `via`. Owner-project
 credentials also use their recorded creator for operator writes. Dispatcher
 credentials have an immutable server-side purpose: raw store and tickets only,
-never operator controls. Each hosted cron repository tick deletes its exact issued
-dispatcher-purpose credential row on success or failure. Its crash-safety expiry
-is the earlier of the configured token TTL and the invocation deadline plus
-60 seconds. Spawned builds receive independent delegated grants whose authority
+never operator controls. Each hosted cron repository tick attempts to delete its
+exact issued dispatcher-purpose credential row on success or failure, within a
+bounded cleanup window of at least 5 seconds. Issuance or deletion that does not
+settle in that window is reported as a tick failure and left to expiry. That
+expiry is the earlier of the configured token TTL and the invocation deadline
+plus 60 seconds. Spawned builds receive independent delegated grants whose authority
 continues according to their durable lifecycle after the parent row is deleted
 or expires. Shared content-addressed blobs remain deduplicated; this is resource
 authorization, not blob partitioning.

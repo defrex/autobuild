@@ -1911,7 +1911,15 @@ owner delegation is short-lived, repository-bound and operator-only. The hosted
 dispatcher issues stored credentials with immutable dispatcher purpose (raw
 store and tickets only) per repository invocation. It deletes each credential on
 completion, including failures. Crash-safety expiry is the earlier of the configured
-TTL upper bound and the invocation deadline plus 60 seconds. Each served tick
+TTL upper bound and the invocation deadline plus 60 seconds. Each invocation's
+budget is a wall-time bound: work stops, and in-flight store, ticket, forge and
+workspace requests are cancelled, at the work deadline, which is the budget minus
+a teardown reserve of `min(30 s, budget/4)`. Teardown (provisioning abandonment,
+repository-lease release, `dispatcher.run-stopped`) is bounded by the budget end;
+a write storage cannot finish by then is abandoned and the lease left to expire.
+A budget stop is a normal run stop. Credential deletion then gets the remaining
+budget and at least 5 seconds; issuance or deletion unsettled by then is
+reported and left to the capped expiry. Each served tick
 prunes at most 100 expired or revoked dispatcher rows using indexed probes;
 unexpired legacy rows retain their recorded expiry before eventual pruning.
 Already issued delegated grants do not depend on the parent row or its expiry.

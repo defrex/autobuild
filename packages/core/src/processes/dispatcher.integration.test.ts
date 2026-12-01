@@ -1859,6 +1859,28 @@ describe('Dispatcher invocation budget', () => {
     expect(h.launches).toEqual([])
     expect(h.tickets.claims).toEqual([])
   })
+
+  test('a claim that spends the budget leaves the harvest trigger unstarted', async () => {
+    let h!: Harness
+    let harvests = 0
+    h = harness({
+      tickets: [readyTicket('T-1')],
+      startHarvest: () => {
+        harvests += 1
+      },
+      wrapTickets: (source) => {
+        const claim = source.claim.bind(source)
+        source.claim = async (id: string) => {
+          h.clock.advance(60_000)
+          return claim(id)
+        }
+        return source
+      },
+    })
+    const report = await h.dispatcher.tick({ deadlineAt: h.clock().getTime() + 1000 })
+    expect(report.dispatched).toBe(1)
+    expect(harvests).toBe(0)
+  })
 })
 
 // ── Harvest coordination (§12) ───────────────────────────────────────────────
@@ -17878,6 +17900,39 @@ describe('capacity counts builds running work, not builds parked for a merge dec
       expect(report.dispatched).toBe(0)
       expect(await buildFor(h, 'N1')).toBeUndefined()
       expect(report.janitorDiagnostics).toEqual([])
+    })
+
+    test('a work deadline that passes before deferred admission admits and reads nothing', async () => {
+      const work = new AbortController()
+      const h = harness({
+        toml: VERIFY_TOML,
+        onLaunch: claimOnLaunch,
+        // The ready listing is the last transport call before deferred
+        // admission; the invocation's work deadline passes during it.
+        wrapTickets: (source) => {
+          const listReady = source.listReady.bind(source)
+          source.listReady = async (...args: Parameters<typeof listReady>) => {
+            work.abort()
+            return listReady(...args)
+          }
+          return source
+        },
+      })
+      const parked = await conflictedParked(h, 'a-parked', 2)
+      h.tickets.add(readyTicket('N1'))
+      const getBuild = h.store.getBuild.bind(h.store)
+      const reads: string[] = []
+      h.store.getBuild = async (slug) => {
+        reads.push(slug)
+        return getBuild(slug)
+      }
+      await h.dispatcher.tick({ workSignal: work.signal })
+      expect(h.launches).toEqual([])
+      expect(reads).not.toContain(parked)
+      // The parked build stays durable work for the next invocation.
+      h.clock.advance(60_000)
+      await h.dispatcher.tick()
+      expect(h.launches).toEqual([parked])
     })
 
     test('urgent parked work goes ahead of normal parked work, whichever is visited first', async () => {
