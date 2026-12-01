@@ -429,7 +429,7 @@ describe('ab-guide — durable build-control coverage', () => {
       ['resume', /`ab resume <slug> \[--store <ref>\]`/],
       ['merge', /`ab merge <slug> \[--head <sha>\] \[--store <ref>\]`/],
       ['hold', /`ab hold <slug> \[--reason <text>\] \[--store <ref>\]`/],
-      ['priority', /`ab priority <slug> urgent\\\|normal \[--store <ref>\]`/],
+      ['priority', /`ab priority <slug> urgent\\\|high\\\|normal\\\|low \[--store <ref>\]`/],
       ['answer guidance', /`ab answer <slug> <text> \[--store <ref>\]`/],
       ['answer retry', /`ab answer <slug> \[--store <ref>\]`/],
       ['abort', /`ab abort <slug> \[--to triage\\\|ready\] \[--reason <text>\] \[--store <ref>\]`/],

@@ -2,9 +2,12 @@ import { z } from 'zod'
 import { abortDestinationSchema } from '../events/payloads'
 import { issueLinksInputSchema } from '../ports/tickets/issue-links'
 import { TICKET_MOVE_ROLES } from '../ports/tickets/lifecycle'
-import { buildPrioritySchema, ticketPrioritySchema } from '../ports/tickets/priority'
+import {
+  buildPrioritySchema,
+  startTierSchema,
+  ticketPrioritySchema,
+} from '../ports/tickets/priority'
 import { ticketAssigneesSchema } from '../ports/tickets/assignees'
-import { ticketStartPrioritySchema } from '../events/repository'
 
 const issueLinksField = issueLinksInputSchema
   .optional()
@@ -15,7 +18,7 @@ const issueLinksField = issueLinksInputSchema
 const priorityField = ticketPrioritySchema
   .optional()
   .describe(
-    'Priority level: "urgent", "high", "normal" (the default) or "low". Only "urgent" changes dispatch: urgent ready work is claimed first (never preempting a running build); "high", "normal" and "low" are claimed in the source\'s order. On update, "normal" clears the level. A source without native priority stores it as a priority:<level> label.',
+    'Priority level: "urgent", "high", "normal" (the default) or "low". Dispatch claims ready work by level, urgent, then high, normal and low, each in the source\'s order, never preempting a running build; only urgent claims bypass open-PR backpressure. On update, "normal" clears the level. A source without native priority stores it as a priority:<level> label.',
   )
 
 const assigneesField = ticketAssigneesSchema
@@ -177,7 +180,7 @@ export const ticketMoveRequestSchema = ticketMoveRequestShape.refine(
 )
 /** `POST …/tickets/{id}/start`'s optional body; an empty body is manual. */
 export const ticketStartRequestSchema = z.strictObject({
-  priority: ticketStartPrioritySchema.optional(),
+  priority: startTierSchema.optional(),
 })
 export const ticketBlockerRequestSchema = z.strictObject({
   expectedRevision: expectedRevisionSchema,

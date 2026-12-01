@@ -13,7 +13,7 @@ export interface OpenPrBackpressurePolicy {
 }
 
 /** Open-PR backpressure as the dispatcher will decide it next tick: whether
- * normal-priority intake is paused, and the count and watermarks behind it. */
+ * high, normal and low intake is paused, and the count and watermarks behind it. */
 export interface OpenPrBackpressure extends OpenPrBackpressurePolicy {
   active: boolean
   openPrs: number
@@ -121,13 +121,13 @@ export function backpressureTransition(
  * lines and the dispatcher's ticket diagnostics; `''` when inactive. */
 export function backpressureExplanation(backpressure?: OpenPrBackpressure): string {
   if (!backpressure?.active) return ''
-  return `open-PR backpressure: ${backpressure.openPrs} open root PR${backpressure.openPrs === 1 ? '' : 's'} ≥ maxOpenPrs ${backpressure.maxOpenPrs}; normal claims paused until ≤ ${backpressure.resumeOpenPrs} (urgent still claimed)${backpressure.excludeHeld ? '; held PRs excluded' : ''}`
+  return `open-PR backpressure: ${backpressure.openPrs} open root PR${backpressure.openPrs === 1 ? '' : 's'} ≥ maxOpenPrs ${backpressure.maxOpenPrs}; high, normal and low claims paused until ≤ ${backpressure.resumeOpenPrs} (urgent still claimed)${backpressure.excludeHeld ? '; held PRs excluded' : ''}`
 }
 
 /** The `ab repository status` line for configured backpressure, active or not. */
 export function backpressureStatusLine(backpressure: OpenPrBackpressure): string {
   const counts = `${backpressure.openPrs} open root PR${backpressure.openPrs === 1 ? '' : 's'} (max ${backpressure.maxOpenPrs}, resume ${backpressure.resumeOpenPrs}${backpressure.excludeHeld ? ', held excluded' : ''})`
   return backpressure.active
-    ? `open-PR backpressure: active — ${counts}; normal-priority claims paused, urgent still claimed`
+    ? `open-PR backpressure: active — ${counts}; high, normal and low claims paused, urgent still claimed`
     : `open-PR backpressure: inactive — ${counts}`
 }

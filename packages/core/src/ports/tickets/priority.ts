@@ -9,8 +9,9 @@ export const TICKET_PRIORITIES = ['urgent', 'high', 'normal', 'low'] as const
 
 export const ticketPrioritySchema = z.enum(TICKET_PRIORITIES)
 
-/** A build's slot-admission tier; deliberately two-level. */
-export const buildPrioritySchema = z.enum(['urgent', 'normal'])
+/** A build's slot-admission level, as operators name it: the four ticket
+ * levels. Persisted facts encode it compatibly (`prioritySetPayload`). */
+export const buildPrioritySchema = ticketPrioritySchema
 
 /** A write naming a level other than `normal` reached a source that cannot
  * store priority. */
@@ -51,10 +52,9 @@ export function ticketPriority(ticket: { priority?: unknown }): TicketPriority {
     : 'normal'
 }
 
-/** The build tier a ticket is claimed at: `urgent` stays urgent, every other
- * level is normal. */
+/** The level a ticket is claimed at, and the level its build takes. */
 export function dispatchPriority(ticket: { priority?: unknown }): BuildPriority {
-  return ticketPriority(ticket) === 'urgent' ? 'urgent' : 'normal'
+  return ticketPriority(ticket)
 }
 
 /** 0 for urgent through 3 for low. */
@@ -69,6 +69,14 @@ export function byPriority<T extends { priority?: unknown }>(tickets: readonly T
   return tiers.flat()
 }
 
+/** Stable four-tier sort by a caller's level: urgent, high, normal, low,
+ * each in input order. */
+export function byPriorityBy<T>(items: readonly T[], level: (item: T) => TicketPriority): T[] {
+  const tiers: T[][] = TICKET_PRIORITIES.map(() => [])
+  for (const item of items) tiers[priorityRank(level(item))]?.push(item)
+  return tiers.flat()
+}
+
 /** The value with `priority` always named, `normal` when absent. */
 export function namedPriority<T extends { priority?: unknown }>(
   value: T,
@@ -76,7 +84,8 @@ export function namedPriority<T extends { priority?: unknown }>(
   return { ...value, priority: ticketPriority(value) }
 }
 
-/** Stable partition: urgent candidates first, then the rest, each in input order. */
+/** Stable partition: urgent candidates first, then the rest, each in input
+ * order. Kept for plugins; dispatch orders by `byPriority`. */
 export function urgentFirst<T extends Pick<Ticket, 'priority'>>(tickets: readonly T[]): T[] {
   const urgent: T[] = []
   const normal: T[] = []
@@ -85,7 +94,7 @@ export function urgentFirst<T extends Pick<Ticket, 'priority'>>(tickets: readonl
 }
 
 /** Stable partition by a caller's tier: urgent first, then the rest, each in
- * input order. */
+ * input order. Kept for plugins; dispatch orders by `byPriorityBy`. */
 export function urgentFirstBy<T>(tickets: readonly T[], tier: (ticket: T) => BuildPriority): T[] {
   const urgent: T[] = []
   const normal: T[] = []
@@ -100,19 +109,73 @@ export function parsePriorityFlag(value: string, flag = '--priority'): TicketPri
   return result.data
 }
 
-/** `ab priority`: a build's slot-admission tier. */
+/** `ab priority`: a build's slot-admission level. */
 export function parseBuildPriorityFlag(value: string, flag = 'priority'): BuildPriority {
   const result = buildPrioritySchema.safeParse(value.trim())
-  if (!result.success) throw new Error(`${flag}: expected urgent or normal, got "${value}"`)
+  if (!result.success)
+    throw new Error(`${flag}: expected urgent, high, normal or low, got "${value}"`)
   return result.data
 }
 
-const START_PRIORITIES: readonly TicketStartPriority[] = ['manual', 'urgent', 'normal']
+/** Every start request admission tier, in admission order: `manual` first,
+ * then the four ticket levels. */
+export const START_TIERS = ['manual', 'urgent', 'high', 'normal', 'low'] as const
+export type StartTier = (typeof START_TIERS)[number]
+
+export const startTierSchema = z.enum(START_TIERS)
 
 /** `ab start --priority`: a start request's admission tier. */
-export function parseStartPriorityFlag(value: string, flag = '--priority'): TicketStartPriority {
-  const priority = START_PRIORITIES.find((tier) => tier === value.trim())
-  if (priority === undefined)
-    throw new Error(`${flag}: expected manual, urgent or normal, got "${value}"`)
-  return priority
+export function parseStartPriorityFlag(value: string, flag = '--priority'): StartTier {
+  const tier = START_TIERS.find((entry) => entry === value.trim())
+  if (tier === undefined)
+    throw new Error(`${flag}: expected manual, urgent, high, normal or low, got "${value}"`)
+  return tier
+}
+
+/** The levels persisted facts carry in their additive `level` key. Older
+ * readers drop the key and see the fact's two-level field: normal. */
+export type RefinedLevel = 'high' | 'low'
+
+function refined(level: string): level is RefinedLevel {
+  return level === 'high' || level === 'low'
+}
+
+/** `build.created`'s priority fields for a build's level: `urgent` in
+ * `priority`, `high` and `low` in `level`, normal omitted. */
+export function createdPriorityFields(level: BuildPriority): {
+  priority?: 'urgent'
+  level?: RefinedLevel
+} {
+  if (level === 'urgent') return { priority: 'urgent' }
+  return refined(level) ? { level } : {}
+}
+
+/** A `build.priority-set` payload for a level: `priority` stays two-level
+ * (high and low write `normal`) and `level` refines it. */
+export function prioritySetPayload(level: BuildPriority): {
+  priority: 'urgent' | 'normal'
+  level?: RefinedLevel
+} {
+  return {
+    priority: level === 'urgent' ? 'urgent' : 'normal',
+    ...(refined(level) ? { level } : {}),
+  }
+}
+
+/** A start request's persisted tier fields: `priority` stays in its
+ * three-tier domain (high and low write `normal`) and `level` refines it. */
+export function startTierFields(tier: StartTier): {
+  priority: TicketStartPriority
+  level?: RefinedLevel
+} {
+  return refined(tier) ? { priority: 'normal', level: tier } : { priority: tier }
+}
+
+/** The admission tier a persisted start request names: its `level` when
+ * present, otherwise its `priority`. */
+export function startTierOf(request: {
+  priority: TicketStartPriority
+  level?: RefinedLevel
+}): StartTier {
+  return request.level ?? request.priority
 }

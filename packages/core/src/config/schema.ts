@@ -808,7 +808,7 @@ export const policySchema = z.strictObject({
   nodeIdlePollSeconds: z.number().int().positive().default(120),
   janitorBackoffMaxSeconds: z.number().int().positive().default(300),
   harvestMaxDrift: z.number().int().nonnegative().default(3),
-  /** Open unmerged root PRs at which non-urgent intake pauses; unset disables backpressure. */
+  /** Open unmerged root PRs at which high, normal and low intake pauses; unset disables backpressure. */
   maxOpenPrs: z.number().int().positive().optional(),
   /** Open unmerged root PRs at or below which paused intake resumes; defaults to `maxOpenPrs - 1`. */
   resumeOpenPrs: z.number().int().nonnegative().optional(),
@@ -849,7 +849,7 @@ documentFields(policySchema, {
   maxOpenPrs:
     'Open unmerged root build PRs (leaves and integration nodes) at which the dispatcher stops ordinary ready-queue claims of `high`, `normal` and `low` tickets. In-flight work, reconciles, landings, `urgent` claims and every `ab start` (`tickets.start`) request continue, subject to capacity and repository pause. Unset disables open-PR backpressure.',
   resumeOpenPrs:
-    'Open root PR count at or below which paused non-urgent intake resumes; defaults to `maxOpenPrs - 1`. Reaching `maxOpenPrs` takes precedence, so when this equals `maxOpenPrs` intake stays paused at that count and resumes once the count falls below `maxOpenPrs`. Inert without `maxOpenPrs`.',
+    'Open root PR count at or below which paused high, normal and low intake resumes; defaults to `maxOpenPrs - 1`. Reaching `maxOpenPrs` takes precedence, so when this equals `maxOpenPrs` intake stays paused at that count and resumes once the count falls below `maxOpenPrs`. Inert without `maxOpenPrs`.',
   excludeHeldOpenPrs:
     'Leave PRs whose active landing command is `hold` out of the open-PR backpressure count. Inert without `maxOpenPrs`.',
 })
@@ -1440,7 +1440,7 @@ documentFields(configRootSchema, {
     'Named observe-only hooks: the dispatcher delivers each matching watch record to a command or URL, in order and at least once.',
   baseBranch: 'Branch used to cut builds, target PRs, and merge during reconciliation.',
   capacity:
-    'Slots for this repository. A build holds one from admission (a ticket claim, a start request or an admitted slot request) until it waits on a human, another ticket, the forge or its children, or ends. A build whose outside wait ends is admitted again ahead of normal ticket claims, urgent work first (see [slot admission order](dispatcher.md#slot-admission-order)). Occupancy never exceeds capacity.',
+    'Slots for this repository. A build holds one from admission (a ticket claim, a start request or an admitted slot request) until it waits on a human, another ticket, the forge or its children, or ends. A build whose outside wait ends is admitted again ahead of ticket claims at its level, higher levels first (see [slot admission order](dispatcher.md#slot-admission-order)). Occupancy never exceeds capacity.',
   ticketScanIntervalSeconds:
     'Ticket-source ready scan cadence; tick spacing is the effective minimum.',
   forge:

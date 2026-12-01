@@ -585,7 +585,7 @@ any table header.
 - **Reload:** Hot: next dispatcher action captures the accepted value. A running invocation keeps its captured values.
 - **Local override:** Allowed in .autobuild/local.toml.
 
-**Description:** Slots for this repository. A build holds one from admission (a ticket claim, a start request or an admitted slot request) until it waits on a human, another ticket, the forge or its children, or ends. A build whose outside wait ends is admitted again ahead of normal ticket claims, urgent work first (see [slot admission order](dispatcher.md#slot-admission-order)). Occupancy never exceeds capacity.
+**Description:** Slots for this repository. A build holds one from admission (a ticket claim, a start request or an admitted slot request) until it waits on a human, another ticket, the forge or its children, or ends. A build whose outside wait ends is admitted again ahead of ticket claims at its level, higher levels first (see [slot admission order](dispatcher.md#slot-admission-order)). Occupancy never exceeds capacity.
 
 **Constraints:** safe integer; > 0
 
@@ -3361,7 +3361,7 @@ status` reports the state as `capacity.backpressure`.
 - **Reload:** Hot: next dispatcher action captures the accepted value. A running invocation keeps its captured values.
 - **Local override:** Committed only: set in autobuild.toml.
 
-**Description:** Open root PR count at or below which paused non-urgent intake resumes; defaults to `maxOpenPrs - 1`. Reaching `maxOpenPrs` takes precedence, so when this equals `maxOpenPrs` intake stays paused at that count and resumes once the count falls below `maxOpenPrs`. Inert without `maxOpenPrs`.
+**Description:** Open root PR count at or below which paused high, normal and low intake resumes; defaults to `maxOpenPrs - 1`. Reaching `maxOpenPrs` takes precedence, so when this equals `maxOpenPrs` intake stays paused at that count and resumes once the count falls below `maxOpenPrs`. Inert without `maxOpenPrs`.
 
 **Constraints:** safe integer; ≥ 0; Must not exceed `maxOpenPrs`.
 
@@ -4729,8 +4729,8 @@ action. Check the gates in this order:
    next move, runner or not. Paused builds, builds blocked on a question once
    nothing is still working on them, builds waiting for a merge decision or
    merge gates, and builds waiting on other tickets hold none. An answered or resumed build, one whose ticket wait ended,
-   and one that must re-verify or reconcile reserve a slot ahead of normal
-   claims until admitted; urgent work goes first (see
+   and one that must re-verify or reconcile reserve a slot ahead of claims at
+   their level until admitted; higher levels go first (see
    [slot admission order](dispatcher.md#slot-admission-order)). Inspect `ab repository status`, `ab builds --queued` and
    `ab build status <slug>` rather than looking only for a live process.
 7. **Duplicate work:** a ready ticket already represented by an active build is

@@ -1,16 +1,23 @@
 import { describe, expect, test } from 'bun:test'
 import { ticketPriorityLabelReadBudget } from '../../testing/dispatch-read-budget'
-import type { Ticket, TicketSource, TicketUpdate } from '../types'
+import type { Ticket, TicketPriority, TicketSource, TicketUpdate } from '../types'
 import { FakeTicketSource } from './fake'
 import { FakeGitHubIssues } from './github-fake'
 import { GitHubTicketSource } from './github'
 import { MemoryGitHubValidatorStore } from './github-validators'
 import {
   byPriority,
+  byPriorityBy,
+  createdPriorityFields,
   dispatchPriority,
   parseBuildPriorityFlag,
   parsePriorityFlag,
+  parseStartPriorityFlag,
+  prioritySetPayload,
   refuseUnsupportedPriority,
+  START_TIERS,
+  startTierFields,
+  startTierOf,
   ticketPriority,
   TicketPriorityUnsupported,
   withoutUnsupportedPriority,
@@ -23,10 +30,10 @@ const supported = { name: 'file', priority: true }
 const unsupported = { name: 'linear' }
 
 describe('ticket priority', () => {
-  test('levels read as stored, and only urgent dispatches urgent', () => {
+  test('levels read as stored, and each dispatches at its own level', () => {
     for (const level of ['urgent', 'high', 'normal', 'low'] as const) {
       expect(ticketPriority({ priority: level })).toBe(level)
-      expect(dispatchPriority({ priority: level })).toBe(level === 'urgent' ? 'urgent' : 'normal')
+      expect(dispatchPriority({ priority: level })).toBe(level)
     }
     for (const garbage of [undefined, 'medium', 3]) {
       expect(ticketPriority({ priority: garbage })).toBe('normal')
@@ -88,8 +95,36 @@ describe('ticket priority', () => {
     expect(() => parsePriorityFlag('medium')).toThrow(
       '--priority: expected urgent, high, normal or low, got "medium"',
     )
-    expect(parseBuildPriorityFlag('urgent')).toBe('urgent')
-    expect(() => parseBuildPriorityFlag('high')).toThrow('priority: expected urgent or normal')
+    for (const level of ['urgent', 'high', 'normal', 'low'] as const)
+      expect(parseBuildPriorityFlag(level)).toBe(level)
+    expect(() => parseBuildPriorityFlag('medium')).toThrow(
+      'priority: expected urgent, high, normal or low',
+    )
+    for (const tier of START_TIERS) expect(parseStartPriorityFlag(tier)).toBe(tier)
+    expect(() => parseStartPriorityFlag('medium')).toThrow(
+      '--priority: expected manual, urgent, high, normal or low',
+    )
+  })
+
+  test('persisted encodings keep the old fields and round-trip every level', () => {
+    expect(createdPriorityFields('urgent')).toEqual({ priority: 'urgent' })
+    expect(createdPriorityFields('high')).toEqual({ level: 'high' })
+    expect(createdPriorityFields('normal')).toEqual({})
+    expect(createdPriorityFields('low')).toEqual({ level: 'low' })
+    expect(prioritySetPayload('urgent')).toEqual({ priority: 'urgent' })
+    expect(prioritySetPayload('high')).toEqual({ priority: 'normal', level: 'high' })
+    expect(prioritySetPayload('normal')).toEqual({ priority: 'normal' })
+    expect(prioritySetPayload('low')).toEqual({ priority: 'normal', level: 'low' })
+    for (const tier of START_TIERS) expect(startTierOf(startTierFields(tier))).toBe(tier)
+    expect(startTierFields('low')).toEqual({ priority: 'normal', level: 'low' })
+    expect(startTierFields('manual')).toEqual({ priority: 'manual' })
+  })
+
+  test('byPriorityBy sorts by a caller level, stably', () => {
+    const items = ['n1', 'l1', 'h1', 'u1', 'n2'] as const
+    const level = (id: string) =>
+      ({ n: 'normal', l: 'low', h: 'high', u: 'urgent' })[id[0]!] as TicketPriority
+    expect(byPriorityBy(items, level)).toEqual(['u1', 'h1', 'n1', 'n2', 'l1'])
   })
 
   test('updates validate priority', () => {

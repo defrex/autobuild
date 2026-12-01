@@ -2686,7 +2686,7 @@ test('a parked work row waiting for a slot carries a yellow alert; cached rows s
   expect(rows).toEqual(before)
 })
 
-test('urgent waiting rows say they wait ahead of normal work', () => {
+test('urgent waiting rows say they wait ahead of high, normal and low work', () => {
   const rows = [{ slug: 'parked', steps: [] } as unknown as DashboardBuild, node('waiting')]
   const decorated = decorateSlotWaits(rows, {
     ...capacity,
@@ -2695,11 +2695,11 @@ test('urgent waiting rows say they wait ahead of normal work', () => {
   })
   expect(decorated[0]!.alert).toEqual({
     tone: 'yellow',
-    text: 'urgent reconcile waiting for a slot ahead of normal work',
+    text: 'urgent reconcile waiting for a slot ahead of high, normal and low work',
   })
   expect(decorated[1]!.integrationRow!.alert).toEqual({
     tone: 'yellow',
-    text: 'urgent verification waiting for a slot ahead of normal work',
+    text: 'urgent verification waiting for a slot ahead of high, normal and low work',
   })
 })
 
