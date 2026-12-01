@@ -593,10 +593,14 @@ cancellation applies only to the request sequence it names.
 Each tick evaluates pending requests in two passes, at most eight per pass,
 each in tier order and then oldest first, and claims nothing else for them:
 `manual` and `urgent` requests after node admission and before ordinary
-intake, and `high`, `normal` and `low` requests after ordinary intake and the
-deferred parked admissions, so that higher-level claims and waiting work found
-in the same tick go first; a pending request still goes ahead of its own
-level's ready tickets, which reserve its slot. Each request belongs to one pass. With none pending a pass
+intake. Each of `high`, `normal` and `low` runs inside ordinary intake just
+before intake's first ready ticket at that level or below. A level that intake
+does not reach runs after intake and the deferred parked admissions. So the
+higher-level claims and the waiting work reserved in the same tick go first,
+and each level's requests are claimed, oldest first, before its ready tickets.
+Ordinary intake leaves a ticket with a pending non-`manual` request to the
+start pass. A request settled without starting frees the slot that intake had
+reserved for it. Each request belongs to one pass. With none pending a pass
 reads nothing; otherwise it makes one targeted `get` per request. Every tier
 bypasses intake off, and open-PR backpressure, without enabling intake for any
 other ticket. A request whose ticket has an active build settles
@@ -3098,8 +3102,9 @@ Waiting work is parked nodes and leaves that hold no slot and request one:
 slot" below). A level's ticket claims are that level's start requests, oldest
 first, then its ordinary ready tickets while intake is on, in the source's
 listing order. Within each level, waiting work goes ahead of claims, and both
-go ahead of every lower level. A ticket with a pending start request at a
-non-`manual` tier is claimed at that tier by ordinary intake too. An
+go ahead of every lower level. Ordinary intake never claims a ticket with a
+pending start request at a non-`manual` tier: that request's start pass claims
+it at its tier. An
 optimization attempt's ready ticket claims at its node's level: the node's
 current build priority, any of the four, decided at claim. Nothing is
 reserved for attempts, and they never jump ahead of other work at their level.

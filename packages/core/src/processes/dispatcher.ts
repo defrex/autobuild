@@ -779,11 +779,18 @@ interface ActiveTicketRef {
  * the levels that reserve ahead of lower-level parked work. */
 type ScanClaimWaiting = { urgent?: number; high?: number; normal?: number }
 
+/** Every request one start pass settled: its ticket (`source:id`), seq and
+ * tier, and whether it started a build. */
+interface StartPassResult {
+  settled: { ticket: string; seq: number; tier: StartTier; started: boolean }[]
+}
+
 /** Start requests one pass evaluates, in tier order, oldest first. */
 const START_REQUESTS_PER_TICK = 8
-/** Start tiers honored before ordinary claims (manual, urgent) and after
- * them and deferred parked work (high, normal, low). Same-level ready
- * tickets leave a pending request's slot through `intakeCapacity`. */
+/** Start tiers honored before ordinary claims (manual, urgent), and tiers
+ * honored inside ordinary intake just before the first ready ticket of their
+ * level, or after intake and deferred parked work when intake reaches no such
+ * ticket (high, normal, low). */
 const EARLY_START_TIERS: readonly StartTier[] = START_TIERS.slice(0, 2)
 const LATE_START_TIERS: readonly StartTier[] = START_TIERS.slice(2)
 /** Hosted active-build identities one tick resolves; each build once in its life. */
@@ -1349,6 +1356,9 @@ export class Dispatcher {
   /** While the start pass's targeted dispatch runs: its deferral checks
    * serve this tick's retained facts (`servedBuildFacts`). */
   private startPass = false
+  /** Per tick: late start tiers already honored, inside ordinary intake or
+   * after it; each is honored at most once a tick. */
+  private readonly lateStartTiersHonored = new Set<StartTier>()
   /** Per tick: the janitor's work listing, and the nonterminal children of
    * each node indexed from it on the first landing turn that needs them. The
    * landing gate reads its turn candidates here, never from a new listing. */
@@ -1570,6 +1580,7 @@ export class Dispatcher {
     this.integrationPublicationInputs = undefined
     this.nodePollingTickReads.clear()
     this.slotWaiters.clear()
+    this.lateStartTiersHonored.clear()
     this.parkedSettled.clear()
     this.deferredAdmissions.clear()
     this.admissionBoundary = false
@@ -1646,18 +1657,20 @@ export class Dispatcher {
     // Operator start requests are independent of intake: they claim only the
     // named tickets, and read nothing when none is pending. Manual and urgent
     // requests run here, ahead of ordinary claims; high, normal and low
-    // requests run after higher-level claims and deferred parked work, while
-    // their own level's ready tickets reserved their slots (SPEC §12 "Slot
-    // admission order").
+    // requests run inside intake, after higher-level claims and before their
+    // own level's ready tickets, or after intake when it reaches no ticket of
+    // their level (SPEC §12 "Slot admission order").
     await this.honorStartRequests(report, launched, autoMergeUser, paused, opts, EARLY_START_TIERS)
     if (this.outOfBudget(opts)) return report
     if (opts.acceptNewWork !== false) {
       await this.dispatch(report, launched, autoMergeUser, paused, opts, autoMergeSeedFact)
     }
     await this.admitDeferredParked(report, launched, paused, opts)
-    // Ordinary claims left this pass's reserved slots free.
-    if (!this.outOfBudget(opts))
-      await this.honorStartRequests(report, launched, autoMergeUser, paused, opts, LATE_START_TIERS)
+    // Late tiers intake did not reach: ordinary claims left their reserved
+    // slots free.
+    const lateTiers = LATE_START_TIERS.filter((tier) => !this.lateStartTiersHonored.has(tier))
+    if (!this.outOfBudget(opts) && lateTiers.length > 0)
+      await this.honorStartRequests(report, launched, autoMergeUser, paused, opts, lateTiers)
     // Fire-and-forget by contract: long synthesize/review sessions must not
     // stop janitor, lease sweep, ticket dispatch, or signal handling on later
     // watch ticks. Durable pause and infrastructure-error stops suppress
@@ -1915,6 +1928,22 @@ export class Dispatcher {
     paused: boolean,
     opts: TickOpts,
     tiers: readonly StartTier[],
+  ): Promise<StartPassResult> {
+    const result: StartPassResult = { settled: [] }
+    for (const tier of tiers)
+      if (LATE_START_TIERS.includes(tier)) this.lateStartTiersHonored.add(tier)
+    await this.honorStartRequestTiers(report, launched, autoMergeUser, paused, opts, tiers, result)
+    return result
+  }
+
+  private async honorStartRequestTiers(
+    report: TickReport,
+    launched: Set<string>,
+    autoMergeUser: string | undefined,
+    paused: boolean,
+    opts: TickOpts,
+    tiers: readonly StartTier[],
+    result: StartPassResult,
   ): Promise<void> {
     const starts = this.store.repositoryFacts().ticketStarts
     const rank = (request: PendingTicketStart) => START_TIERS.indexOf(startTierOf(request))
@@ -2071,6 +2100,12 @@ export class Dispatcher {
         if (settled === undefined) continue
         const { outcome, ...extra } = settled
         await this.settleStartRequest(request, outcome, extra)
+        result.settled.push({
+          ticket: `${ticket.ref.source}:${ticket.ref.id}`,
+          seq: request.seq,
+          tier: startTierOf(request),
+          started: outcome === 'started',
+        })
       }
     }
   }
@@ -8813,9 +8848,13 @@ export class Dispatcher {
       engaged,
     )
     // Pending start requests reserve ahead of the ordinary claims they outrank.
+    // Sampled with the requests themselves, so a start pass inside intake can
+    // tell a reserved request from one filed since.
+    const pendingStarts = this.store.repositoryFacts().ticketStarts.pending
+    const startDemand = this.startClaims()
     const projection = dispatchCapacity(capacityBuilds, config.capacity, this.deps.clock(), {
       openPrs: { policy: config.policy, engaged },
-      startRequests: this.startClaims(),
+      startRequests: startDemand,
     })
     const transition = backpressureTransition(
       backpressure,
@@ -8837,22 +8876,23 @@ export class Dispatcher {
       TICKET_PRIORITIES.map((level) => [level, intakeCapacity(projection, adjust, level)]),
     ) as Record<BuildPriority, number>
     const waiting = { urgent: 0, high: 0, normal: 0 }
-    // Each ready ticket's claim tier: a pending non-manual start request's
-    // tier, which ordinary intake honours too; an optimization attempt claims
-    // at its node's current build priority; any other ticket at its own
-    // priority when the source stores one. Filled once the claimable set is
-    // known. In memory over the tick's repository facts.
-    const pendingStarts = this.store.repositoryFacts().ticketStarts.pending
-    const requestedTier = (ticket: Ticket): BuildPriority | undefined => {
+    // A ready ticket with a pending non-manual start request is left to the
+    // start pass of its tier, which claims requests oldest first ahead of
+    // that level's ready tickets. In memory over the tick's repository facts.
+    // The requests the budgets reserved for (`startClaims`).
+    const reservedStarts = new Set(
+      Object.keys(startDemand).length > 0 ? Object.values(pendingStarts).map(({ seq }) => seq) : [],
+    )
+    const requested = (ticket: Ticket): boolean => {
       const request = pendingStarts[ticketStartKey(ticket.ref)]
-      const tier = request === undefined ? 'manual' : startTierOf(request)
-      return tier === 'manual' ? undefined : tier
+      return request !== undefined && startTierOf(request) !== 'manual'
     }
+    // Each ready ticket's claim tier: an optimization attempt claims at its
+    // node's current build priority, any other ticket at its own priority
+    // when the source stores one. Filled once the claimable set is known.
     let attemptTiers = new Map<string, BuildPriority>()
     const tierOf = (ticket: Ticket): BuildPriority =>
-      requestedTier(ticket) ??
-      attemptTiers.get(ticket.ref.id) ??
-      (tickets.priority ? ticketPriority(ticket) : 'normal')
+      attemptTiers.get(ticket.ref.id) ?? (tickets.priority ? ticketPriority(ticket) : 'normal')
     // A saturated claim counts as demand reserving ahead of lower-level
     // parked work: always at urgent; at high or normal only while work of a
     // lower level waits (a parked waiter or a start request), so the extra
@@ -8922,12 +8962,18 @@ export class Dispatcher {
     const claimable = eligible.filter((ticket) => !conflicts.tickets.has(ticket))
     if (!targeted) attemptTiers = await this.attemptClaimTiers(claimable)
     // A targeted pass keeps its tier-then-request order.
-    const ready = targeted ? claimable : byPriorityBy(claimable, tierOf)
+    const toStarts = targeted ? [] : claimable.filter(requested)
+    const ready = targeted
+      ? claimable
+      : byPriorityBy(
+          claimable.filter((ticket) => !requested(ticket)),
+          tierOf,
+        )
     report.invalidTickets += listing.diagnostics.length + conflicts.diagnostics.length
     report.ticketDiagnostics.push(...listing.diagnostics, ...conflicts.diagnostics)
     if (!targeted && nonUrgentPaused)
       report.ticketDiagnostics.push(backpressureExplanation(backpressure))
-    report.queued = ready.length
+    report.queued = ready.length + toStarts.length
     const withheld = new Set<string>()
     for (const ticket of ready) {
       if (ticket.creationKey === undefined) continue
@@ -9187,8 +9233,45 @@ export class Dispatcher {
         claimLoopCompleted = false
         break
       }
-      if (!targeted && nonUrgentPaused && tierOf(ticket) !== 'urgent') continue
       const level = tierOf(ticket)
+      // Before this level's first ready ticket, its own and every higher late
+      // start tier claims its pending requests (SPEC §12 "Slot admission
+      // order"). A request it settles without starting frees its reservation.
+      const startTiers = targeted
+        ? []
+        : LATE_START_TIERS.filter(
+            (tier) =>
+              !this.lateStartTiersHonored.has(tier) &&
+              priorityRank(tier as BuildPriority) <= priorityRank(level),
+          )
+      if (startTiers.length > 0) {
+        const pass = await this.honorStartRequests(
+          report,
+          launched,
+          autoMergeUser,
+          paused,
+          opts,
+          startTiers,
+        )
+        const listed = new Set(toStarts.map(({ ref }) => `${ref.source}:${ref.id}`))
+        for (const decision of pass.settled) {
+          if (decision.started && listed.has(decision.ticket)) report.queued -= 1
+          // A reserved request frees its reservation, which a start then
+          // occupies; one the budgets never reserved occupies a slot of every
+          // level when it starts.
+          const reserved = reservedStarts.has(decision.seq)
+          for (const entry of TICKET_PRIORITIES) {
+            const covered = priorityRank(entry) >= priorityRank(decision.tier as BuildPriority)
+            if (reserved && covered && !decision.started) budgets[entry] += 1
+            if (!reserved && decision.started) budgets[entry] -= 1
+          }
+        }
+        if (this.outOfBudget(opts)) {
+          claimLoopCompleted = false
+          break
+        }
+      }
+      if (!targeted && nonUrgentPaused && tierOf(ticket) !== 'urgent') continue
       const demand = demandClaim(ticket)
       const budget = targeted ? targeted.budgets[startTier(ticket)] : budgets[level]
       if (ticket.kind !== 'node' && budget <= 0 && !demand) continue

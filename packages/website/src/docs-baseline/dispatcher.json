@@ -4,7 +4,7 @@
   "title": "The dispatcher and durable state",
   "group": "concepts",
   "description": "How Autobuild claims ready tickets, runs isolated builds within capacity, and resumes from its event log.",
-  "textHash": "cd0936d29bc2616bd43957f7691b7bf0937921027595bde699618372a95d3c56",
+  "textHash": "161854e99f1be6852f3fed3866124fc3b9c8aa44062f1020e1ec65dd04b7caee",
   "headings": [
     "Watch a dispatcher running elsewhere",
     "Ready work becomes a build",

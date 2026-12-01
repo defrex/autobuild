@@ -18619,6 +18619,40 @@ describe('capacity counts builds running work, not builds parked for a merge dec
         expect(await level(h, 'S2')).toBe('normal')
       })
 
+      test('free slots: each level claims its start requests, oldest first, before its ready tickets', async () => {
+        const h = harness({ toml: `capacity = 8\n${VERIFY_TOML}`, onLaunch: claimOnLaunch })
+        // Listed low first, so the source's order alone would invert every level.
+        h.tickets.add(readyTicket('L1', { priority: 'low' }))
+        h.tickets.add(readyTicket('SL'))
+        h.tickets.add(readyTicket('N1'))
+        h.tickets.add(readyTicket('SN'))
+        h.tickets.add(readyTicket('H1', { priority: 'high' }))
+        h.tickets.add(readyTicket('SH2'))
+        h.tickets.add(readyTicket('SH1'))
+        h.tickets.add(readyTicket('U1', { priority: 'urgent' }))
+        for (const [id, tier] of [
+          ['SH1', 'high'],
+          ['SH2', 'high'],
+          ['SN', 'normal'],
+          ['SL', 'low'],
+        ] as const)
+          await requestStart(h, id, tier)
+        await h.dispatcher.tick()
+        expect(h.tickets.claims).toEqual(['U1', 'SH1', 'SH2', 'H1', 'SN', 'N1', 'SL', 'L1'])
+        expect(await level(h, 'SH2')).toBe('high')
+        expect(await level(h, 'SL')).toBe('low')
+        expect(await pending(h)).toEqual([])
+      })
+
+      test('two free slots: a high start is claimed before an earlier-listed high ticket', async () => {
+        const h = harness({ toml: `capacity = 2\n${VERIFY_TOML}`, onLaunch: claimOnLaunch })
+        h.tickets.add(readyTicket('H1', { priority: 'high' }))
+        h.tickets.add(readyTicket('S1'))
+        await requestStart(h, 'S1', 'high')
+        await h.dispatcher.tick()
+        expect(h.tickets.claims).toEqual(['S1', 'H1'])
+      })
+
       test('one slot: urgent claims, then a high start, then high ready tickets', async () => {
         const h = harness({ toml: VERIFY_TOML, onLaunch: claimOnLaunch })
         h.tickets.add(readyTicket('U1', { priority: 'urgent' }))
