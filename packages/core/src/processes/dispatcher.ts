@@ -785,7 +785,8 @@ interface StartPassResult {
   settled: { ticket: string; seq: number; tier: StartTier; started: boolean }[]
 }
 
-/** Start requests one pass evaluates, in tier order, oldest first. */
+/** Start requests the early pass evaluates in a tick, and the late passes
+ * together, in tier order, oldest first. */
 const START_REQUESTS_PER_TICK = 8
 /** Start tiers honored before ordinary claims (manual, urgent), and tiers
  * honored inside ordinary intake just before the first ready ticket of their
@@ -1364,6 +1365,10 @@ export class Dispatcher {
   /** Per tick: late start tiers already honored, inside ordinary intake or
    * after it; each is honored at most once a tick. */
   private readonly lateStartTiersHonored = new Set<StartTier>()
+  /** Per tick: start requests the late passes may still evaluate. Intake runs
+   * a late pass before each level's first ready ticket, so the passes share
+   * one allowance and a tick reads no more requests than one late pass. */
+  private lateStartRequests = START_REQUESTS_PER_TICK
   /** Per tick: the janitor's work listing, and the nonterminal children of
    * each node indexed from it on the first landing turn that needs them. The
    * landing gate reads its turn candidates here, never from a new listing. */
@@ -1592,6 +1597,7 @@ export class Dispatcher {
     this.nodePollingTickReads.clear()
     this.slotWaiters.clear()
     this.lateStartTiersHonored.clear()
+    this.lateStartRequests = START_REQUESTS_PER_TICK
     this.parkedSettled.clear()
     this.deferredAdmissions.clear()
     this.admissionBoundary = false
@@ -1928,8 +1934,9 @@ export class Dispatcher {
   /** Admit pending operator start requests of the given tiers through
    * `dispatch()`'s gates and settle each one that reaches a decision. Zero
    * reads while none of those tiers is pending; otherwise one targeted `get`
-   * per request (at most START_REQUESTS_PER_TICK) over the view-cached build
-   * digests. Waiting conditions (pause, no slot in the request's tier,
+   * per request over the view-cached build digests: at most
+   * START_REQUESTS_PER_TICK a tick for the early tiers, and as many shared by
+   * every late pass of the tick. Waiting conditions (pause, no slot in the request's tier,
    * creation holds, an in-flight preparation, a failed dependency read, a
    * source error, the tick budget) leave the request pending. */
   private async honorStartRequests(
@@ -1958,11 +1965,13 @@ export class Dispatcher {
   ): Promise<void> {
     const starts = this.store.repositoryFacts().ticketStarts
     const rank = (request: PendingTicketStart) => START_TIERS.indexOf(startTierOf(request))
+    const late = tiers.every((tier) => LATE_START_TIERS.includes(tier))
     const pending = Object.values(starts.pending)
       .filter((request) => tiers.includes(startTierOf(request)))
       .sort((a, b) => rank(a) - rank(b) || a.seq - b.seq)
-      .slice(0, START_REQUESTS_PER_TICK)
+      .slice(0, late ? this.lateStartRequests : START_REQUESTS_PER_TICK)
     if (pending.length === 0 || paused) return
+    if (late) this.lateStartRequests -= pending.length
     const { tickets, config } = this.deps
     const migrations = this.store.repositoryFacts().ticketMigrations
     // Deferred mixed-version builds are still active: include them, so a

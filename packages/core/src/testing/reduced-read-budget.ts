@@ -7756,6 +7756,8 @@ export async function ticketStartReadBudget(): Promise<{
     label: string,
     /** AB-0 waits on a blocker whose dependency read fails. */
     blocked = false,
+    /** Further ready tickets, as `[id, level]`. */
+    extra: readonly (readonly [string, import('../ports/types').TicketPriority])[] = [],
   ) => {
     let now = 1_800_000_000_000
     const clock = () => new Date(now)
@@ -7783,6 +7785,10 @@ export async function ticketStartReadBudget(): Promise<{
         { ...ticket('AB-W'), state: 'doing' },
         ticket('AB-S'),
         ...Array.from({ length: builds }, (_, i) => ticket(`AB-${i + 1}`)),
+        ...extra.map(([id, level]) => ({
+          ...ticket(id),
+          ...(level === 'normal' ? {} : { priority: level }),
+        })),
       ],
       { doneState: 'done' },
     )
@@ -8219,6 +8225,41 @@ export async function ticketStartReadBudget(): Promise<{
   }
   expect(tiers.get(5_000)).toEqual(tiers.get(100))
   for (const calls of tiers.get(100)!) expect(calls).toEqual({})
+
+  // Nine requests pending at every level beside ready tickets at every level,
+  // with free slots for all of them: intake runs a late pass before each
+  // level's first ready ticket, yet a tick evaluates at most eight early-tier
+  // and eight late-tier requests, as when one late pass ran after intake.
+  const START_TIERS = ['urgent', 'high', 'normal', 'low'] as const
+  const requested = START_TIERS.flatMap((tier) =>
+    Array.from({ length: 9 }, (_, i) => [`R-${tier}-${i + 1}`, tier] as const),
+  )
+  for (const history of [100, 5_000]) {
+    const world = await open(0, history, 64, 'levels', false, [
+      ...requested.map(([id]) => [id, 'normal'] as const),
+      ['RU', 'urgent'],
+      ['RH', 'high'],
+      ['RL', 'low'],
+    ])
+    for (const [id, tier] of requested)
+      await requestTicketStart({
+        store: world.store,
+        repo: world.repo,
+        source: world.tickets,
+        id,
+        user: 'budget',
+        priority: tier,
+      })
+    // The first tick, before any build exists whose identity a later tick
+    // projects: a started request's claim reads its ticket again, so count
+    // each evaluated request once.
+    const measured = await world.tick(true)
+    expect([...new Set(measured.gets.filter((id) => id.startsWith('R-')))]).toEqual([
+      ...Array.from({ length: 8 }, (_, i) => `R-urgent-${i + 1}`),
+      ...Array.from({ length: 8 }, (_, i) => `R-high-${i + 1}`),
+    ])
+    await world.store.close()
+  }
   return baseline
 }
 
