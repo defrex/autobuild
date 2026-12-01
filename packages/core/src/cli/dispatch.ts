@@ -189,6 +189,7 @@ import { GitHubForge, refusedArchiveFallback } from '../ports/forge/github'
 import type { RuntimeRegistry } from '../ports/runner/runtime'
 import { createTicketSource } from '../ports/tickets/create'
 import { dispatcherTicketSource } from './dispatch-tickets'
+import { isTransientRemoteFailure, withRemoteRetryDeadline } from '../store/remote/retry'
 import type {
   Forge,
   TicketSource,
@@ -369,6 +370,10 @@ export interface DispatchWiring {
   credentialIssuer?: typeof delegateCredential
   store: BuildStore
   tickets: TicketSource
+  /** The ticket source's deferred preparation (a hosted source's policy
+   * synchronization and targeting negotiation), run at the first tick
+   * boundary until it succeeds. Absent, the source needs none. */
+  prepareTickets?: () => Promise<void>
   forge: Forge
   workspaces: WorkspaceProvider
   /** Provider and executor pairs for workspaces recorded before a
@@ -669,7 +674,7 @@ async function defaultWire(
   const refusedArchive = refusedArchiveFallback(forge)
   const opened = openStoreForRepoState(state, { env: opts.env })
 
-  const tickets = await dispatcherTicketSource(
+  const { tickets, prepare: prepareTickets } = await dispatcherTicketSource(
     config.tickets,
     opts,
     state,
@@ -795,6 +800,7 @@ async function defaultWire(
       inspectLocalAccountEnvironment(credentials, accounts, opts.env, undefined, true),
     releaseAccounts,
     tickets,
+    ...(prepareTickets !== undefined ? { prepareTickets } : {}),
     forge,
     workspaces: workspaceRuntime.provider,
     retiredWorkspaces,
@@ -843,6 +849,25 @@ interface ActiveBuildExecution {
 /** The dispatch loop owns deterministic decisions and supervises one
  * workspace-adjacent process per build. Build outcomes flow only through the
  * Store; child completion is liveness evidence used for reaping/single-flight. */
+/** A ticket preparation failure that is not transient (authentication, a
+ * service predating the policy, validation): the run stops abnormally with
+ * `cause`, exactly as a construction-time failure always did. */
+export class FatalTicketPreparationError extends Error {
+  override readonly name = 'FatalTicketPreparationError'
+  constructor(override readonly cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause })
+  }
+}
+
+/** A `--once` tick failed and its `dispatcher.tick-failed` is durable: the run
+ * records a normal stop with exit code 1 and `abDispatch` rethrows `cause`. */
+export class DispatchTickFailedError extends Error {
+  override readonly name = 'DispatchTickFailedError'
+  constructor(override readonly cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause })
+  }
+}
+
 class DispatchLoop {
   private readonly dispatcher: Dispatcher
   /** The incremental repository view (AUT-647) the dispatcher and this
@@ -3397,6 +3422,25 @@ class DispatchLoop {
     | { original: string; first: string; last: string; count: number }
     | undefined
 
+  private ticketsPrepared = false
+
+  /** The ticket source's deferred preparation, at the tick boundary until it
+   * succeeds once. A transient failure is an ordinary tick failure (the next
+   * tick retries it); any other failure is fatal to the run. */
+  private async prepareTickets(): Promise<void> {
+    if (this.ticketsPrepared) return
+    const prepare = this.wiring.prepareTickets
+    if (prepare !== undefined) {
+      try {
+        await prepare()
+      } catch (error) {
+        if (isTransientRemoteFailure(error)) throw error
+        throw new FatalTicketPreparationError(error)
+      }
+    }
+    this.ticketsPrepared = true
+  }
+
   /** A tick stopped by a fenced effect is not a failed tick: publish no
    * `tick-failed`, abandon the open boundary (a successor's or our own next
    * `beginRepoTick` overwrites it), and resolve the lease. That either stops
@@ -5365,16 +5409,26 @@ class DispatchLoop {
         // lease and any provisioning state are released for the next
         // invocation.
         if (this.pastDeadline()) return
-        // One background triage read before the single tick, never inside it.
-        this.triageSampler?.poke()
-        const initial = await this.dispatcherTick(true).catch(async (error: unknown) => {
-          if (isRepositoryAuthorityLapse(error)) {
-            await this.settleAuthorityLapse()
-            return emptyTickReport()
-          }
-          await this.reportTickFailure(error)
-          throw error
-        })
+        // Ticket preparation, then one background triage read before the
+        // single tick, never inside it.
+        const initial = await this.prepareTickets()
+          .then(() => {
+            this.triageSampler?.poke()
+            return this.dispatcherTick(true)
+          })
+          .catch(async (error: unknown) => {
+            if (isRepositoryAuthorityLapse(error)) {
+              await this.settleAuthorityLapse()
+              return emptyTickReport()
+            }
+            if (error instanceof FatalTicketPreparationError) throw error.cause
+            await this.reportTickFailure(error)
+            // A durably reported tick failure ends this one-tick run normally;
+            // persistent failure raises attention across runs. An unreported
+            // one, or a fatal forge publication, stays an abnormal stop.
+            if (this.forgePublicationFailed || this.pendingTickFailure !== undefined) throw error
+            throw new DispatchTickFailedError(error)
+          })
         const initialPrinted = this.printReport(initial, false)
         await this.drainInFlight()
         const settledReports = await this.publishSettlementReports()
@@ -5419,15 +5473,19 @@ class DispatchLoop {
       let startup = true
       // Triage counts are sampled between ticks, never inside one: the read
       // runs in the background and the next publication carries its value.
-      this.triageSampler?.poke()
+      // Both wait until the ticket source is prepared.
+      if (this.ticketsPrepared || this.wiring.prepareTickets === undefined)
+        this.triageSampler?.poke()
       while (!this.watchStopped && !this.superseded) {
         let failed = false
         try {
+          await this.prepareTickets()
           const report = await this.dispatcherTick(startup)
           this.printReport(report, this.harvestInFlight === undefined)
           startup = false
         } catch (error) {
           if (this.forgePublicationFailed) throw error
+          if (error instanceof FatalTicketPreparationError) throw error.cause
           if (isRepositoryAuthorityLapse(error)) {
             await this.settleAuthorityLapse()
           } else {
@@ -5435,7 +5493,7 @@ class DispatchLoop {
             await this.reportTickFailure(error)
           }
         }
-        this.triageSampler?.poke()
+        if (this.ticketsPrepared) this.triageSampler?.poke()
         await this.syncHooks()
         if (this.watchStopped || this.superseded) break
         await sleep(failed || this.pendingTickFailure ? Math.max(intervalMs, 1000) : intervalMs)
@@ -5602,6 +5660,12 @@ async function resolveOriginModeState(
  * path — is the served repository.
  */
 export async function abDispatch(opts: DispatchOpts): Promise<void> {
+  // The invocation deadline also bounds every hosted retry this run causes.
+  if (opts.deadlineAt === undefined) return abDispatchInScope(opts)
+  return withRemoteRetryDeadline(opts.deadlineAt, () => abDispatchInScope(opts))
+}
+
+async function abDispatchInScope(opts: DispatchOpts): Promise<void> {
   if (opts.kernelRunId === undefined && !launchContext(opts.env)) {
     opts = { ...opts, ...(await selectDispatchMode(opts)) }
   }
@@ -6111,21 +6175,25 @@ async function runDispatchKernel(
       },
     })
   } catch (error) {
+    // A `--once` run whose tick failure is already durable stops normally,
+    // keeping the evidence (exit 1, the error); it still fails the caller.
+    const tickFailed = error instanceof DispatchTickFailedError
+    const original = tickFailed ? error.cause : error
     try {
       await view.appendRepo(state.repo, {
         actor: DISPATCHER,
         type: 'dispatcher.run-stopped',
         payload: {
           run: runId,
-          outcome: 'abnormal',
+          outcome: tickFailed ? 'normal' : 'abnormal',
           exitCode: 1,
-          error: error instanceof Error ? error.message : String(error),
+          error: original instanceof Error ? original.message : String(original),
         },
       })
     } catch {
       // Preserve the kernel failure; the supervising frontend records exit.
     }
-    throw error
+    throw original
   } finally {
     // Every append this invocation made, `run-stopped` included, is in the
     // view; leave the reduced state behind so the next cold process reads

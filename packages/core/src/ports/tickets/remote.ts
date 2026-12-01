@@ -25,6 +25,16 @@ import type {
 import { RemoteBuildStore, AuthError } from '../../store/remote/client'
 import { errorBodySchema } from '../../store/remote/protocol'
 import {
+  RemoteUnavailableError,
+  fetchWithRetry,
+  isTransientStatus,
+  resolveRemoteRetry,
+  responseAttempts,
+  type RemoteRetryOptions,
+  type RemoteRetryPolicy,
+  type RetrySafety,
+} from '../../store/remote/retry'
+import {
   claimWireSchema,
   TICKET_TREE_HEADER,
   TICKET_TREE_CAPABILITY,
@@ -80,7 +90,28 @@ export interface HostedTicketSourceOptions extends HostedTicketContext {
   url: string
   token: string
   fetchFn?: HostedTicketFetch
+  /** Transient-failure retries; `false` makes a single attempt. */
+  retry?: RemoteRetryOptions
 }
+
+/** Operations whose retry after a lost response is harmless: reads, and
+ * set-or-replace writes whose repeat is a no-op or a typed revision conflict. */
+const IDEMPOTENT_TICKET_OPERATIONS: ReadonlySet<string> = new Set([
+  'policy',
+  'list-ready',
+  'list-targeting',
+  'list-page',
+  'search',
+  'states',
+  'state-counts',
+  'get',
+  'dependency-states',
+  'transition',
+  'update',
+  'add-blocker',
+  'remove-blocker',
+  'mutate-if-revision',
+])
 
 /** The project ticket policy a hosted `[tickets]` table publishes. The backlog
  * and rejected roles appear only when configured, and `createLabels` only when
@@ -135,6 +166,7 @@ export class HostedTicketSource implements TicketSource {
   private readonly base: string
   private readonly token: string
   private readonly fetchFn: HostedTicketFetch
+  private readonly retry: RemoteRetryPolicy | false
   private readonly context: HostedTicketContext
   /** Unknown until a response settles it; see `noteCapabilities`. */
   private targetingSupport: boolean | undefined
@@ -153,6 +185,7 @@ export class HostedTicketSource implements TicketSource {
       url: options.url,
       token: options.token,
       ...(options.fetchFn ? { fetchFn: options.fetchFn as typeof fetch } : {}),
+      ...(options.retry !== undefined ? { retry: options.retry } : {}),
     })
     this.assets = {
       ticketAssetLimits: client.ticketAssetLimits.bind(client),
@@ -164,6 +197,7 @@ export class HostedTicketSource implements TicketSource {
     this.base = options.url.replace(/\/+$/, '')
     this.token = options.token
     this.fetchFn = options.fetchFn ?? fetch
+    this.retry = resolveRemoteRetry(options.retry)
     this.context = {
       teamKey: options.teamKey,
       ...(options.repo !== undefined ? { repo: options.repo } : {}),
@@ -180,6 +214,14 @@ export class HostedTicketSource implements TicketSource {
       policyRoles: namesRoles,
       policyCreateLabels: parsed.tickets.createLabels !== undefined,
     })
+  }
+
+  /** The dispatcher's ticket preparation (at its first tick boundary): publish
+   * the project policy when given, then settle targeted listing, which the
+   * policy response normally answers for free. */
+  async prepareForDispatch(policy: HostedTicketPolicy | undefined): Promise<void> {
+    if (policy !== undefined) await this.synchronizePolicy(policy)
+    await this.negotiateTargeting()
   }
 
   /** Present only once the service has positively advertised `list-targeting`;
@@ -233,8 +275,21 @@ export class HostedTicketSource implements TicketSource {
     else if (response.ok) this.searchSupport = false
   }
 
-  private async send(operation: string, input: unknown): Promise<Response> {
-    const response = await this.fetchFn(`${this.base}/tickets/${operation}`, {
+  private async send(
+    operation: string,
+    input: unknown,
+    safety: RetrySafety = IDEMPOTENT_TICKET_OPERATIONS.has(operation) ? 'idempotent' : 'unsafe',
+  ): Promise<Response> {
+    const response = await fetchWithRetry(
+      (signal) => this.fetchFn(`${this.base}/tickets/${operation}`, this.init(input, signal)),
+      { safety, policy: this.retry, label: 'ticket service' },
+    )
+    this.noteCapabilities(response)
+    return response
+  }
+
+  private init(input: unknown, signal: AbortSignal | undefined): RequestInit {
+    return {
       method: 'POST',
       headers: {
         [TICKET_TREE_HEADER]: TICKET_TREE_CAPABILITY,
@@ -255,9 +310,8 @@ export class HostedTicketSource implements TicketSource {
         [REMOTE_STORE_PROTOCOL_VERSION_HEADER]: REMOTE_STORE_PROTOCOL_VERSION,
       },
       body: JSON.stringify({ context: this.context, input }),
-    })
-    this.noteCapabilities(response)
-    return response
+      ...(signal !== undefined ? { signal } : {}),
+    }
   }
 
   private project(ticket: Ticket): Ticket {
@@ -276,8 +330,9 @@ export class HostedTicketSource implements TicketSource {
       policyRoles?: boolean
       policyCreateLabels?: boolean
     } = {},
+    safety?: RetrySafety,
   ): Promise<T> {
-    const response = await this.send(operation, input)
+    const response = await this.send(operation, input, safety)
     if (!response.ok) {
       // A service predating targeted listing has no such route (or refuses it
       // with a strict schema) and never echoes the capability header. The read
@@ -334,8 +389,10 @@ export class HostedTicketSource implements TicketSource {
           'ticket service predates backlog/rejected roles in ticket policy; upgrade the service or unset [tickets].backlogState and rejectedState',
         )
       let message = `ticket service responded ${response.status}`
+      let parsedBody: unknown
       try {
         const body = (await response.json()) as Record<string, unknown>
+        parsedBody = body
         if (
           response.status === 409 &&
           typeof body.currentRevision === 'string' &&
@@ -396,6 +453,11 @@ export class HostedTicketSource implements TicketSource {
         // Keep the status-only safe fallback for non-protocol responses.
       }
       if (response.status === 401 || response.status === 403) throw new AuthError(message)
+      if (isTransientStatus(response.status, parsedBody))
+        throw new RemoteUnavailableError(message, {
+          status: response.status,
+          attempts: responseAttempts(response),
+        })
       throw new Error(message)
     }
     return schema.parse(await response.json())
@@ -535,11 +597,18 @@ export class HostedTicketSource implements TicketSource {
     const write = priority !== undefined && priority !== 'normal' ? { ...rest, priority } : rest
     const { idempotencyKeyReservedAt: _reservedAt, ...wireOptions } = options
     return this.project(
-      await this.request('create', { draft: write, options: wireOptions }, ticketWireSchema, {
-        issueLinks: write.issueLinks !== undefined,
-        priority: 'priority' in write,
-        priorityLevel: namesLevel(priority),
-      }),
+      await this.request(
+        'create',
+        { draft: write, options: wireOptions },
+        ticketWireSchema,
+        {
+          issueLinks: write.issueLinks !== undefined,
+          priority: 'priority' in write,
+          priorityLevel: namesLevel(priority),
+        },
+        // A keyed create is answered by the earlier ticket on a repeat.
+        options.idempotencyKey !== undefined ? 'idempotent' : 'unsafe',
+      ),
     )
   }
 

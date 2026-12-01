@@ -368,15 +368,26 @@ test('the cron endpoint drives the real kernel: claim, launch, observe, settle, 
     sourceFor: () => ticketBackend,
   })
   const requests: Array<{ method: string; path: string; authorization: string | null }> = []
+  // The first policy sync meets one transient outage (#1357): the client
+  // retries it, and the invocation still ticks.
+  let policyBlips = 1
   const server = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
     fetch: (request) => {
+      const path = new URL(request.url).pathname
       requests.push({
         method: request.method,
-        path: new URL(request.url).pathname,
+        path,
         authorization: request.headers.get('authorization'),
       })
+      if (path === '/tickets/policy' && policyBlips > 0) {
+        policyBlips--
+        return Response.json(
+          { error: 'hosted store is unavailable', kind: 'internal' },
+          { status: 503, headers: { 'retry-after': '0' } },
+        )
+      }
       return service.fetch(request)
     },
   })
@@ -614,6 +625,10 @@ test('the cron endpoint drives the real kernel: claim, launch, observe, settle, 
       { repository: REPO, outcome: 'ticked', runId: expect.stringMatching(/^hosted-dispatcher-/) },
     ])
     expect(ticketBackend.claims).toContain('T-1')
+    expect(policyBlips).toBe(0)
+    expect(
+      requests.filter((request) => request.path === '/tickets/policy').length,
+    ).toBeGreaterThanOrEqual(2)
 
     // The durable journal names the hosted dispatcher everywhere.
     const firstRunId = firstBody.repositories[0]!.runId!
@@ -630,6 +645,12 @@ test('the cron endpoint drives the real kernel: claim, launch, observe, settle, 
     }
     // The repository lease was released for the next invocation.
     expect((await backing.getRepo(REPO))?.lease ?? undefined).toBeUndefined()
+    // The policy blip stopped nothing abnormally.
+    expect(
+      journalEvents.filter(
+        (event) => event.type === 'dispatcher.run-stopped' && event.payload.outcome === 'abnormal',
+      ),
+    ).toEqual([])
 
     // The build exists, was provisioned, and a runner launched.
     const b1 = await buildForTicket('T-1')

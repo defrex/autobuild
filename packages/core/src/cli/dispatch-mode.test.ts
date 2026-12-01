@@ -188,14 +188,24 @@ for (const scenario of ['hosted', 'legacy', 'failed', 'malformed'] as const) {
     }) as typeof fetch
     const selection = selectDispatchMode(options, {
       resolve: async () => state,
-      open: (url, token) => new RemoteBuildStore({ url, token, fetchFn }),
+      open: (url, token) =>
+        new RemoteBuildStore({
+          url,
+          token,
+          fetchFn,
+          // Retries without real timers: a failing placement is retried first.
+          retry: {
+            sleep: async () => {},
+            timeout: () => ({ signal: new AbortController().signal, cancel: () => {} }),
+          },
+        }),
     })
     if (scenario === 'failed' || scenario === 'malformed')
       await expect(selection).rejects.toBeInstanceOf(DispatchPlacementStartupError)
     else expect((await selection).viewer).toBe(scenario === 'hosted')
     expect(paths.filter((path) => path === '/health')).toHaveLength(1)
     expect(paths.filter((path) => path.endsWith('/placement'))).toHaveLength(
-      scenario === 'legacy' || scenario === 'malformed' ? 0 : 1,
+      scenario === 'legacy' || scenario === 'malformed' ? 0 : scenario === 'failed' ? 3 : 1,
     )
   })
 }

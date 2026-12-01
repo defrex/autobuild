@@ -1,8 +1,9 @@
 import { IncompleteEventReadError, BUILD_EVENT_PAGE_SIZE } from './event-reads'
 import { repositoryReadFactsReducer } from '../kernel/read-facts'
-import { validateReducerValue } from './reducer-value-validation'
+import { REDUCER_VALUE_CONTRACT_IDENTITY, validateReducerValue } from './reducer-value-validation'
 import { READ_CATALOG_IDENTITY } from '../events/compatibility'
 import { AUTOBUILD_VERSION } from './remote/version'
+import { reducerValueForClient } from './remote/compatibility'
 import { sameParentRejection } from '../kernel/node-restack-state'
 import {
   readBuildFacts,
@@ -2847,11 +2848,23 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
               const events = scope.kind === 'repo' ? repoEvents : buildEvents
               const expected = JSON.parse(JSON.stringify(resolved.reducer.reduce(events)))
               const answer = await store.getReducerValue(scope, request)
+              const canonical = { version: resolved.reducer.version, value: expected }
+              // A remote server answers this source client, whose value contract
+              // matches the current package release, in that release's versions,
+              // so a fold revision made since the release reads as the published one.
+              const published = reducerValueForClient(
+                {
+                  version: AUTOBUILD_VERSION,
+                  projects: true,
+                  catalogIdentity: REDUCER_VALUE_CONTRACT_IDENTITY,
+                },
+                name,
+                canonical,
+              )
               expect(answer).toEqual({
                 catalogIdentity: READ_CATALOG_IDENTITY,
-                version: resolved.reducer.version,
                 cursor: events.at(-1)?.seq ?? 0,
-                value: expected,
+                ...(answer.version === canonical.version ? canonical : published),
               })
               if (answer.value && typeof answer.value === 'object')
                 Object.assign(answer.value, { poison: true })
