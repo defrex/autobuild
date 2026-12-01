@@ -83,4 +83,6 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'publicationState/shape/6hw8qpns3s': '#1359 clean-restack verify policy and boundary',
   'build/fold/rn0n0mihd9': '#1359 clean-restack re-verification boundary',
   'logIndex/fold/3yvjztpvdb': '#1359 clean-restack re-verification boundary',
+  'repositoryAttention/fold/u6bhzf2af0': '#1357 tick-failure episodes span one-tick runs',
+  'repositoryReadFacts/fold/4gnmhbji3n': '#1357 tick-failure episodes span one-tick runs',
 }

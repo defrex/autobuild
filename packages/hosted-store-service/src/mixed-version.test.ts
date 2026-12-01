@@ -869,7 +869,7 @@ test('a source catalog receives the canonical seed and the client sends its cata
     sent.push(request.headers)
     return new Response(JSON.stringify({ error: 'stop' }), { status: 500 })
   }) as typeof fetch
-  const client = new RemoteBuildStore({ url: 'https://test', token, fetchFn })
+  const client = new RemoteBuildStore({ url: 'https://test', token, fetchFn, retry: false })
   await expect(client.getStreamSeed({ kind: 'build', slug: 'mixed' }, 1)).rejects.toThrow()
   await expect(
     client.getReducerValue({ kind: 'build', slug: 'mixed' }, { reducer: 'buildStreamSeed' }),

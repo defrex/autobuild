@@ -58,6 +58,8 @@ function client(fetch: Fetch, options: { token?: string; repo?: string } = {}) {
     token: options.token ?? operator,
     teamKey: 'ENG',
     ...(options.repo !== undefined ? { repo: options.repo } : {}),
+    // Request counts are per answer here; retries have their own tests.
+    retry: false,
     fetchFn: async (input, init) => {
       const request = new Request(input instanceof Request ? input : input.toString(), init)
       const response = await fetch(request)

@@ -729,16 +729,30 @@ standalone `dispatcher.tick-failed` diagnostic before the next operational tick.
 An unacknowledged diagnostic remains pending and may be duplicated after a lost
 response. Reporting never closes a later tick boundary or gates committed
 handoff acceptance. Explicit shutdown, supersession and fatal forge publication
-still stop the loop; once mode rethrows the original tick error even if reporting
-fails. Stopping before recovery leaves only local warnings for unreported failures.
+still stop the loop. Once mode ends its run after its tick: a durably reported tick
+failure records a normal `dispatcher.run-stopped` with exit code 1 and the error
+(`DispatchTickFailedError` carries it to `abDispatch`), then rethrows the original
+error; an unreported failure, fatal forge publication or fatal ticket preparation
+stops abnormally. Stopping before recovery leaves only local warnings for
+unreported failures. A tick-failure episode in `kernel/repository-attention.ts`
+spans runs, so consecutive one-tick hosted runs still reach the five-minute
+persistent-tick attention.
+
+`dispatcherTicketSource` returns a hosted source with its preparation deferred:
+`DispatchLoop.prepareTickets` publishes the ticket policy and settles targeted
+listing at the first tick boundary, once it succeeds. A transient
+(`RemoteUnavailableError`) failure there is an ordinary tick failure;
+any other is wrapped as `FatalTicketPreparationError` and stops the run
+abnormally with the original error. `abDispatch` scopes the invocation deadline
+(`withRemoteRetryDeadline`) so it also bounds client retries.
 Failure settlement writes through the fenced backing store without reading the
 failed projection. Repository view writes distinguish a committed result from a
 subsequent refresh failure, retaining the last complete snapshot while propagating
 the read error to the operational caller. Exact metadata confirmation acknowledges
 lost finish responses without requiring another projection read or duplicating
 boundaries. Every operational tick refreshes facts before routing work. Startup
-configuration errors, fatal forge publication errors, lease fencing and once-mode
-failure behavior retain their existing semantics.
+configuration errors, fatal forge publication errors and lease fencing retain
+their existing semantics.
 
 Timeout escalation is held while the matching repository tick observation is open
 (with historical `tick-started` journal fallback when no observation exists),
@@ -1755,7 +1769,11 @@ and an explicit opt-in. When
 adding an adapter, start from its contract suite, not only the interface.
 
 The two remote clients get client-only coverage in core itself, against an
-injected `fetchFn` with responses built from the protocol's wire schemas.
+injected `fetchFn` with responses built from the protocol's wire schemas. Both
+send every request through `store/remote/retry.ts`, which retries transient
+failures by safety class under one bounded retry window (SPEC "Transient remote
+retries"); its seams (`sleep`, `timeout`, `now`, `random`) keep retry tests free
+of real timers, and single-answer tests pass `retry: false`.
 `HostedTicketSource` (`ports/tickets/remote.test.ts`) is in-memory unit
 coverage that runs in `bun run test`. `RemoteBuildStore`
 (`store/remote/client.test.ts`, which also pins scoped-token
