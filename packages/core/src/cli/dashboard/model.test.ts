@@ -569,14 +569,22 @@ describe('projectBuild: the dashboard-visible build filter', () => {
       ev('escalation.answered', { id: 'integration-audit', answer: 'ok', resolution: 'retry' }),
     ])
     expect(projectBuild(RECORD, reduceBuild(acknowledged), CONFIG, acknowledged)).toBeNull()
-    // Completion closes nothing: abort cleanup keeps the question visible.
+    // The abort closes the question open when it was accepted; one raised
+    // after it stays visible.
     const abandoned = toLog([
       ...prelude(),
       audit,
       ev('build.aborted', {}),
       ev('build.completed', { outcome: 'abandoned' }),
     ])
-    expect(projectBuild(RECORD, reduceBuild(abandoned), CONFIG, abandoned)).toMatchObject({
+    expect(projectBuild(RECORD, reduceBuild(abandoned), CONFIG, abandoned)).toBeNull()
+    const lateRaise = toLog([
+      ...prelude(),
+      ev('build.aborted', {}),
+      ev('build.completed', { outcome: 'abandoned' }),
+      audit,
+    ])
+    expect(projectBuild(RECORD, reduceBuild(lateRaise), CONFIG, lateRaise)).toMatchObject({
       status: 'blocked',
       statusBasis: { done: true },
       blockers: [question],
@@ -1159,7 +1167,10 @@ describe('projectBuild: effective status (a DISPLAY rule, not a lifecycle one)',
       const state = reduceBuild(log)
 
       expect(state.status).toBe(terminal)
-      expect(state.pendingCommands.some((command) => command.command === 'abort')).toBe(true)
+      // The abort closed the escalation, so a later answer to it is inert.
+      expect(state.pendingCommands.some((command) => command.command === 'abort')).toBe(
+        !(terminal === 'aborted' && source === 'answer'),
+      )
       expect(decideNext(log, CONFIG)).toEqual({ kind: 'wait', reason: terminal })
 
       const row = projectBuild(RECORD, state, CONFIG, log)

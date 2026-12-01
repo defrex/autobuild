@@ -143,7 +143,13 @@ describe('doneEscalationEntry', () => {
       // Completion while blocked, then a post-completion raise acknowledged.
       [raised('e1'), completed, raised('audit'), answered('e1'), answered('audit')],
       [completed, raised('audit'), raised('audit'), answered('audit')],
+      // The first abort closes every open escalation, janitor ones included;
+      // later aborts and post-abort raises close nothing (#1387).
       [raised('e1'), aborted, raised('e2')],
+      [janitorEscalated('j1'), raised('e1'), aborted, janitorEscalated('j2'), janitorRecovered],
+      [aborted, raised('e2'), aborted, ['build.completed', { outcome: 'abandoned' }]],
+      [completed, raised('audit'), aborted],
+      [raised('e1'), aborted, answered('e1'), raised('e1')],
       // Ticket waits: entered/ended, refused, unresolvable, answered.
       [waitRequested('w1', 's1'), waitEntered('w1', 'we1'), waitEnded('w1'), waitEnded('w1')],
       [waitRequested('w1', 's1'), waitRefused('w1'), waitEntered('w1', 'we1')],
@@ -218,17 +224,29 @@ describe('doneEscalations', () => {
     expect(contribution(log(raised('e1')), 'active')).toBeNull()
     expect(contribution(log(raised('e1'), aborted), 'aborted')).toBeNull()
     expect(contribution(log(completed), 'plain')).toBeNull()
-    // Completion closes nothing: abort cleanup leaves the question open, and
-    // a raise after it is just as open.
+    // Completion closes nothing, but the first abort closes every escalation
+    // open then, a janitor one included. Escalations raised after it, by
+    // abort or discard cleanup or later, stay listed until closed.
     const abandoned: Write = ['build.completed', { outcome: 'abandoned' }]
-    expect(contribution(log(raised('e1'), aborted, abandoned), 'abandoned')).toEqual({
-      slug: 'abandoned',
-      kind: 'work',
-    })
-    expect(contribution(log(aborted, abandoned, raised('e1')), 'late')).toEqual({
-      slug: 'late',
-      kind: 'work',
-    })
+    const listed = (slug: string) => ({ slug, kind: 'work' })
+    expect(contribution(log(raised('e1'), aborted, abandoned), 'abandoned')).toBeNull()
+    expect(
+      contribution(log(janitorEscalated('j1'), raised('e1'), aborted, abandoned), 'janitor'),
+    ).toBeNull()
+    expect(contribution(log(aborted, abandoned, raised('e1')), 'late')).toEqual(listed('late'))
+    expect(contribution(log(aborted, raised('e2'), aborted, abandoned), 'retry')).toEqual(
+      listed('retry'),
+    )
+    const cleanup = [raised('e1'), aborted, janitorEscalated('j2'), abandoned]
+    expect(contribution(log(...cleanup), 'cleanup')).toEqual(listed('cleanup'))
+    expect(contribution(log(...cleanup, janitorRecovered), 'recovered')).toBeNull()
+    const discard: Write[] = [
+      ['build.discard-requested', {}, HUMAN],
+      janitorEscalated('j1'),
+      ['build.completed', { outcome: 'discarded' }],
+    ]
+    expect(contribution(log(...discard), 'discard')).toEqual(listed('discard'))
+    expect(contribution(log(...discard, janitorRecovered), 'discarded')).toBeNull()
     expect(contribution(log(completed, raised('a'), answered('a')), 'acked')).toBeNull()
     const acc = rollup.initial()
     const late = contribution(log(completed, raised('a')), 'z-late')!
