@@ -10,6 +10,7 @@ import { DISPATCHER, KERNEL, agentActor, humanActor } from '../events/envelope'
 import { manualClock, steppingClock } from '../testing/fixed'
 import type { Exec } from '../ports/workspace/git-worktree'
 import { MemoryBuildStore } from '../store/memory'
+import { leafTransaction } from '../kernel/generators/leaf-restack-log'
 import { InvalidAmbientContextError } from './env'
 import { SESSIONLESS_COMMANDS, runCli } from './main'
 import { PhaseSessionError, scopeLocalStoreToPhaseSession } from '../store/phase-session'
@@ -443,6 +444,43 @@ describe('wait conditions satisfied by later events', () => {
     expect(records(h.out)[0]).toMatchObject({
       event: { type: 'escalation.raised' },
       condition: 'attention',
+    })
+  })
+
+  test('attention does not wake on a routine conflicted replay; an escalation still does', async () => {
+    const run = async (forValues: string[]) => {
+      const store = makeStore()
+      await seedRunningBuild(store, 'b1')
+      let ticks = 0
+      const h = harness(store, {
+        forValues,
+        onTick: async () => {
+          ticks += 1
+          if (ticks === 1) {
+            await store.append('b1', {
+              actor: KERNEL,
+              type: 'restack.prepared',
+              payload: leafTransaction,
+            })
+            await store.append('b1', {
+              actor: KERNEL,
+              type: 'restack.replayed',
+              payload: { id: leafTransaction.id, conflicted: true },
+            })
+          }
+          if (ticks === 2) await appendEscalation(store, 'b1')
+        },
+      })
+      expect(await abWait({ ...h.base, slugs: ['b1'], timeout: '4' })).toBe(0)
+      return records(h.out)[0]
+    }
+    expect(await run(['attention'])).toMatchObject({
+      event: { type: 'escalation.raised' },
+      condition: 'attention',
+    })
+    expect(await run(['restack-conflicted'])).toMatchObject({
+      event: { type: 'restack.replayed' },
+      condition: 'restack-conflicted',
     })
   })
 
