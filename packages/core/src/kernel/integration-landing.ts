@@ -7,6 +7,7 @@ import type { Exec } from '../ports/workspace/git-worktree'
 import type { BuildStore } from '../store/types'
 import { readBuildFacts } from '../store/reduced-reads'
 import {
+  emptyStackIdentities,
   inspectIntegrationStack,
   IntegrationStackViolation,
   raiseIntegrationStackAttention,
@@ -255,7 +256,10 @@ export async function landIntegrationRoot(deps: IntegrationLandingDeps): Promise
   }
 }
 
-/** Audit immutable merge-result commits, including after build completion. */
+/** Audit immutable merge-result commits, including after build completion.
+ * An identity whose verified commit was empty and that is absent from a
+ * tree-identical result is accounted for, since forge rebase merges drop
+ * empty commits; duplicates, non-empty omissions and tree mismatches raise. */
 export async function auditIntegrationLanding(
   deps: Pick<IntegrationLandingDeps, 'store' | 'forge' | 'exec' | 'workspacePath' | 'slug' | 'id'>,
 ): Promise<void> {
@@ -302,9 +306,25 @@ export async function auditIntegrationLanding(
   const landedIdentities = messages
     ? messages.stdout.split('\0').flatMap((message) => buildTrailers(message))
     : []
-  const missing = identities.filter(
-    (identity) => landedIdentities.filter((value) => value === identity).length !== 1,
-  )
+  const landedCount = (identity: string) =>
+    landedIdentities.filter((value) => value === identity).length
+  let missing = identities.filter((identity) => landedCount(identity) !== 1)
+  // A forge rebase merge drops empty commits: an identity whose verified commit
+  // was empty is accounted for when it is absent from a tree-identical result.
+  if (
+    intent &&
+    !violation &&
+    trees[0] === trees[1] &&
+    missing.some((identity) => landedCount(identity) === 0)
+  ) {
+    const empty = await emptyStackIdentities(
+      deps.exec,
+      deps.workspacePath,
+      intent.parent,
+      landing.head,
+    )
+    missing = missing.filter((identity) => landedCount(identity) !== 0 || !empty.has(identity))
+  }
   if (trees[0] !== trees[1] || missing.length || violation) {
     const id = `integration-audit-${landing.operation}`
     if (![...state.openEscalations, ...state.answeredEscalations].some((item) => item.id === id))

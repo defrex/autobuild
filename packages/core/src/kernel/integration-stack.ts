@@ -137,3 +137,42 @@ export async function raiseIntegrationStackAttention(
     },
   })
 }
+
+/** Identities in `parent..head` whose single-trailer commit is empty: its tree
+ * equals its first parent's. A forge rebase merge drops empty commits, so the
+ * post-landing audit accounts for these identities when the landed tree equals
+ * the verified tree. Git failures stay plain errors so the janitor retries. */
+export async function emptyStackIdentities(
+  exec: Exec,
+  cwd: string,
+  parent: string,
+  head: string,
+): Promise<Set<string>> {
+  const git = { exec, workspacePath: cwd }
+  const range = await history(git, [`${parent}..${head}`])
+  const trees = await exec(
+    ['git', 'log', '--no-show-signature', '--format=%H %T', `${parent}..${head}`, '--'],
+    { cwd },
+  )
+  if (trees.exitCode !== 0) throw new Error('cannot read integration stack trees')
+  // The first commit's parent is outside the range; resolve it to its SHA too.
+  const base = await exec(
+    ['git', 'log', '-1', '--no-show-signature', '--format=%H %T', `${parent}^{commit}`, '--'],
+    { cwd },
+  )
+  if (base.exitCode !== 0) throw new Error('cannot read integration stack parent tree')
+  const tree = new Map<string, string>()
+  for (const line of `${base.stdout}\n${trees.stdout}`.split('\n')) {
+    const [sha, value] = line.trim().split(' ')
+    if (sha && value) tree.set(sha, value)
+  }
+  const empty = new Set<string>()
+  for (const commit of range) {
+    const identities = buildTrailers(commit.message)
+    if (identities.length !== 1) continue
+    const own = tree.get(commit.sha)
+    const before = commit.parents[0] === undefined ? undefined : tree.get(commit.parents[0])
+    if (own !== undefined && before !== undefined && own === before) empty.add(identities[0]!)
+  }
+  return empty
+}
