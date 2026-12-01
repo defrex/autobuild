@@ -54,6 +54,7 @@ import {
   vercelSdkCredentials,
   sourceCheckoutPath,
   executionExitPath,
+  type VercelCommand,
   type VercelCommandLookup,
   type VercelSandboxFacade,
   type VercelSandboxHandle,
@@ -5421,8 +5422,18 @@ class HangingSandbox implements VercelSandboxHandle {
   async getCommand(_id: string, opts?: { signal?: AbortSignal }): Promise<VercelCommandLookup> {
     return this.hang('getCommand', opts?.signal)
   }
-  async runCommand(params: { signal?: AbortSignal }): Promise<{ exitCode: number }> {
-    return this.hang('runCommand', params.signal)
+  /** When set, commands complete at once but their output streams hang. */
+  completeCommands = false
+  async runCommand(params: {
+    signal?: AbortSignal
+  }): Promise<VercelCommand | { exitCode: number }> {
+    if (!this.completeCommands) return this.hang('runCommand', params.signal)
+    this.calls.push({ method: 'runCommand', start: Date.now(), end: Date.now() })
+    return {
+      exitCode: 0,
+      stdout: (opts?: { signal?: AbortSignal }) => this.hang('stdout', opts?.signal),
+      stderr: (opts?: { signal?: AbortSignal }) => this.hang('stderr', opts?.signal),
+    } as VercelCommand
   }
   async writeFiles(_files: unknown, opts?: { signal?: AbortSignal }) {
     return this.hang('writeFiles', opts?.signal)
@@ -5540,6 +5551,42 @@ describe('recovery never outlives the invocation deadline', () => {
     const outcome = await unbounded.provider.recovery.fence!(workspace)
     expect(outcome).toMatchObject({ outcome: 'unknown', error: expect.stringMatching(/^fence: /) })
     expect(Date.now() - started).toBeLessThan(200)
+  })
+
+  test('a stalled command output stream never holds recovery past the deadline', async () => {
+    // Observation reads the exit record on a newer running session.
+    const observed = hanging(250)
+    observed.sandbox.completeCommands = true
+    expect(
+      await observed.provider.buildExecution.observe!({
+        provider: 'vercel-sandbox',
+        workspaceRef: 'hanging',
+        sessionId: 'session-0',
+        commandId: 'cmd-1',
+        instance: 'i-1',
+      }),
+    ).toEqual({ state: 'running' })
+    expect(observed.sandbox.calls.map((call) => call.method)).toContain('stdout')
+    expect(observed.outlived()).toEqual([])
+
+    // Preservation's trusted guest git reads output too.
+    const preserved = hanging(250)
+    preserved.sandbox.completeCommands = true
+    preserved.sandbox.answers.add('update')
+    const failure = await preserved.provider.publication
+      .preserve({
+        ref: 'hanging',
+        slug: 'remote-build',
+        branch: 'ab/remote-build',
+        base: SHA,
+        candidates: [],
+        replaced: [],
+        neverExecuted: false,
+      })
+      .catch((error: unknown) => error)
+    expect(isRecoveryDeferred(failure)).toBe(true)
+    expect(preserved.sandbox.calls.map((call) => call.method)).toContain('stdout')
+    expect(preserved.outlived()).toEqual([])
   })
 
   test('observation of a stopped sandbox waits for an invocation with time to resume', async () => {

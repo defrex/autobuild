@@ -104,8 +104,10 @@ export interface VercelCommand {
    * and declared system-provisioning failure diagnostics, including failures
    * during durable build provisioning. It is not a durable build-state channel;
    * scoped Store facts/events remain authoritative. */
-  stdout?(): Promise<string>
-  stderr?(): Promise<string>
+  /** Reading output opens its own log stream, bounded only by the signal
+   * passed here, never by the command's. */
+  stdout?(opts?: { signal?: AbortSignal }): Promise<string>
+  stderr?(opts?: { signal?: AbortSignal }): Promise<string>
 }
 
 /**
@@ -150,8 +152,10 @@ export interface VercelCommandLookup {
   wait(params?: { signal?: AbortSignal }): Promise<{ exitCode: number }>
   /** Completed-command output, when the concrete handle exposes it (the SDK's
    * `Command` does; narrow lookups may omit it). Read only after exit. */
-  stdout?(): Promise<string>
-  stderr?(): Promise<string>
+  /** Reading output opens its own log stream, bounded only by the signal
+   * passed here, never by the command's. */
+  stdout?(opts?: { signal?: AbortSignal }): Promise<string>
+  stderr?(opts?: { signal?: AbortSignal }): Promise<string>
 }
 
 export interface VercelSandboxHandle {
@@ -963,8 +967,9 @@ async function readableCommand(
   },
 ): Promise<string> {
   const result = (await sandbox.runCommand(params)) as VercelCommand
-  const stderr = result.stderr === undefined ? '' : await result.stderr()
-  const stdout = result.stdout === undefined ? '' : await result.stdout()
+  const output = params.signal === undefined ? undefined : { signal: params.signal }
+  const stderr = result.stderr === undefined ? '' : await result.stderr(output)
+  const stdout = result.stdout === undefined ? '' : await result.stdout(output)
   if (result.exitCode === null || result.exitCode === undefined) {
     throw new Error(`sandbox command ${params.cmd} did not return an exit status`)
   }
@@ -3115,14 +3120,16 @@ export class VercelSandboxProvider implements WorkspaceProvider {
     }
     let exitCode: number | null
     try {
+      // One signal bounds the read and its output stream alike.
+      const signal = this.recoveryWorkSignal()
       const result = (await handle.runCommand({
         cmd: 'cat',
         args: [executionExitPath(instance)],
-        signal: this.recoveryWorkSignal(),
+        signal,
       })) as VercelCommand
       if (result.exitCode === 0) {
         exitCode = parseExecutionExit(
-          result.stdout === undefined ? '' : await result.stdout(),
+          result.stdout === undefined ? '' : await result.stdout({ signal }),
           instance,
         )
       } else if (result.exitCode === 1) exitCode = null
@@ -4622,18 +4629,19 @@ export class VercelSandboxProvider implements WorkspaceProvider {
         { signal: this.recoveryMetadataSignal() },
       )
       return await effect(async (cmd) => {
+        const bound = signal ?? this.operationSignal()
         const result = await sandbox.runCommand({
           cmd: cmd[0]!,
           args: cmd.slice(1),
           cwd: VERCEL_WORKSPACE_PATH,
-          signal: signal ?? this.operationSignal(),
+          signal: bound,
         })
         if (!('stdout' in result) || !('stderr' in result) || result.exitCode === null)
           throw new Error('trusted preservation requires captured command output')
         return {
           exitCode: result.exitCode,
-          stdout: await result.stdout!(),
-          stderr: await result.stderr!(),
+          stdout: await result.stdout!({ signal: bound }),
+          stderr: await result.stderr!({ signal: bound }),
         }
       })
     } finally {
@@ -4759,8 +4767,8 @@ export class VercelSandboxProvider implements WorkspaceProvider {
             throw new Error('trusted rewrite requires command output capture')
           return {
             exitCode: result.exitCode,
-            stdout: await result.stdout!(),
-            stderr: await result.stderr!(),
+            stdout: await result.stdout!({ signal }),
+            stderr: await result.stderr!({ signal }),
           }
         }
         const capability = this.archiveTransport(trustedExec)
