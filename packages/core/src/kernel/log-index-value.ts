@@ -33,6 +33,9 @@ export function decodeLog(log: JsonLogIndex): LogIndex {
     ...log,
     // Values persisted before reopen existed carry no code boundary.
     codeRestartSeq: log.codeRestartSeq ?? log.restartSeq,
+    // Values persisted before clean-restack re-verification carry no boundary.
+    cleanRestackVerifyBoundary: log.cleanRestackVerifyBoundary ?? 0,
+    cleanRestackVerifyCycle: log.cleanRestackVerifyCycle ?? 0,
     plan: loop(log.plan),
     code: loop(log.code),
     finalizeStepsDone: new Set(log.finalizeStepsDone),
