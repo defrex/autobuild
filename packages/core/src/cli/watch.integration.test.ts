@@ -13,6 +13,7 @@ import { validateRepositoryEventWrite } from '../events/repository'
 import { manualClock, steppingClock } from '../testing/fixed'
 import type { Exec } from '../ports/workspace/git-worktree'
 import { MemoryBuildStore } from '../store/memory'
+import { leafTransaction } from '../kernel/generators/leaf-restack-log'
 import { InvalidAmbientContextError } from './env'
 import { runCli } from './main'
 import { PhaseSessionError, scopeLocalStoreToPhaseSession } from '../store/phase-session'
@@ -203,6 +204,38 @@ describe('watch attention-set defaults', () => {
       status: 'blocked',
       openEscalations: [{ id: 'empty', question }],
     })
+  })
+
+  test('routine restack conflicts stay out of the default watch; --event follows them', async () => {
+    const run = async (events?: string[]) => {
+      const store = makeStore()
+      await seedRunningBuild(store, 'b1')
+      let calls = 0
+      const h = harness(store, {
+        onTick: async () => {
+          calls += 1
+          if (calls === 1) {
+            await store.append('b1', {
+              actor: KERNEL,
+              type: 'restack.prepared',
+              payload: leafTransaction,
+            })
+            await store.append('b1', {
+              actor: KERNEL,
+              type: 'restack.replayed',
+              payload: { id: leafTransaction.id, conflicted: true },
+            })
+          }
+          if (calls === 2) await appendEscalation(store, 'b1')
+        },
+      })
+      await abWatch({ ...h.base, slugs: ['b1'], timeout: '3', ...(events ? { events } : {}) })
+      return h.out
+        .slice(0, -1)
+        .map((line) => (JSON.parse(line) as { event: { type: string } }).event.type)
+    }
+    expect(await run()).toEqual(['escalation.raised'])
+    expect(await run(['restack.replayed'])).toEqual(['restack.replayed'])
   })
 
   test('only attention events are emitted, in order, with the reduction after each', async () => {

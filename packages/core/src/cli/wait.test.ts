@@ -8,6 +8,7 @@ import type { AbEvent } from '../events/catalog'
 import { DISPATCHER, KERNEL } from '../events/envelope'
 import { currentDeferralObservationReducer } from '../kernel/auto-merge'
 import { reduceBuild } from '../kernel/reducer'
+import { leafRestackLog, leafTransaction } from '../kernel/generators/leaf-restack-log'
 import { readBuildFacts } from '../store/reduced-reads'
 import { MemoryBuildStore } from '../store/memory'
 import { steppingClock } from '../testing/fixed'
@@ -117,15 +118,37 @@ describe('wait condition parsing', () => {
   })
 })
 
-test('attention backlog recognizes a conflicted replay and ignores a clean replay', () => {
+test('attention ignores routine conflicts; restack-conflicted and explicit globs still match', () => {
   const facts = { state: reduceBuild([]), deferral: currentDeferralObservationReducer.initial() }
-  const conditions = parseConditions(['attention'], []).conditions
+  const attention = parseConditions(['attention'], []).conditions
+  const conflicted = parseConditions(['restack-conflicted'], []).conditions
+  const replay = { type: 'restack.replayed', payload: { conflicted: true } } as const
+  const item = { type: 'node.item-conflicted', payload: {} } as const
+  expect(matchEvent(replay, attention, [], facts)).toBeNull()
+  expect(matchEvent(item, attention, [], facts)).toBeNull()
+  expect(matchEvent(replay, conflicted, [], facts)).toBe('restack-conflicted')
+  expect(matchEvent(item, conflicted, [], facts)).toBe('restack-conflicted')
   expect(
-    matchEvent({ type: 'restack.replayed', payload: { conflicted: true } }, conditions, [], facts),
-  ).toBe('attention')
-  expect(
-    matchEvent({ type: 'restack.replayed', payload: { conflicted: false } }, conditions, [], facts),
-  ).toBeNull()
+    matchEvent(replay, [], [{ regex: /^restack\.replayed$/, text: 'restack.replayed' }], facts),
+  ).toBe('restack.replayed')
+
+  // State: a leaf with a conflicted replay in flight is not attention until an
+  // escalation opens; restack-conflicted still sees it.
+  const prepared = leafRestackLog()
+  const log = prepared.slice(0, prepared.findIndex((e) => e.type === 'restack.prepared') + 1)
+  const next = (type: string, payload: unknown) =>
+    log.push({ ...log[0]!, seq: log.length + 1, actor: KERNEL, type, payload } as AbEvent)
+  next('restack.replayed', { id: leafTransaction.id, conflicted: true })
+  expect(matchState(conflicted, reduceBuild(log), log)).toBe('restack-conflicted')
+  expect(matchState(attention, reduceBuild(log), log)).toBeNull()
+  next('escalation.raised', {
+    id: 'esc_1',
+    phase: 'reconcile',
+    round: 1,
+    source: 'policy',
+    question: 'Reconcile made no progress.',
+  })
+  expect(matchState(attention, reduceBuild(log), log)).toBe('attention')
 })
 
 test("a node's current upstream rewrite satisfies attention after restart and clears on safe observation", async () => {

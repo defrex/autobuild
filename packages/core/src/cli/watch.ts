@@ -142,7 +142,9 @@ const TERMINAL_STATUSES: readonly BuildStatus[] = ['done', 'aborted']
 /**
  * The build events an operator or agent must wake up for. With no `--event`,
  * a watch emits exactly these — deciding what to do about a blocker or a
- * merge stays with the caller's skill.
+ * merge stays with the caller's skill. Conflicted restack replays and node
+ * item conflicts are routine and reach attention only through
+ * `escalation.raised` or `landing.consent-revoked`.
  */
 export const BUILD_ATTENTION_EVENTS = [
   'target.rewritten',
@@ -153,7 +155,6 @@ export const BUILD_ATTENTION_EVENTS = [
   'phase.deferral-escalated',
   'integration.landed',
   'integration.verification-failed',
-  'node.item-conflicted',
   'landing.consent-revoked',
   'pr.checks-failed',
   'optimization.noise-exceeded',
@@ -179,6 +180,23 @@ function matchesBuildFilter(type: EventType, filters: readonly RegExp[]): boolea
   return filters.length > 0
     ? filters.some((regex) => regex.test(type))
     : (BUILD_ATTENTION_EVENTS as readonly string[]).includes(type)
+}
+
+/** Default (no `--event`) build attention membership for one event and the
+ * reduction after it. A `target.rewritten` wakes only for a node, once per
+ * episode (its first fact); a leaf's kernel owns the response. Conflicted
+ * restack replays and node item conflicts are routine: reconcile or
+ * regeneration resolves them, and an unresolvable conflict surfaces as
+ * `escalation.raised` or `landing.consent-revoked`. */
+export function isDefaultBuildAttention(
+  event: Pick<AbEvent, 'type'> & { seq?: number },
+  state: BuildState | undefined,
+): boolean {
+  if (event.type === 'target.rewritten')
+    return (
+      state?.kind === 'node' && (event.seq === undefined || event.seq === state.targetRewriteSince)
+    )
+  return (BUILD_ATTENTION_EVENTS as readonly string[]).includes(event.type)
 }
 
 // ── The cursor ───────────────────────────────────────────────────────────────
@@ -1474,15 +1492,10 @@ export async function abWatch(opts: AbWatchOpts): Promise<void> {
         stream.seed = buildStreamSeedReducer.advance(stream.seed, [event])
         const state = buildReducer.finish(stream.seed.build)
         stream.status = state.status
-        // By default a rewritten target wakes once per episode, and only for a
-        // node: a leaf's kernel reprovisions it or raises an escalation.
-        const repeatedRewrite =
-          !filters.length &&
-          event.type === 'target.rewritten' &&
-          (state.kind !== 'node' || event.seq !== state.targetRewriteSince)
         if (
-          (matchesBuildFilter(event.type, filters) && !repeatedRewrite) ||
-          (!filters.length && event.type === 'restack.replayed' && event.payload.conflicted)
+          filters.length
+            ? matchesBuildFilter(event.type, filters)
+            : isDefaultBuildAttention(event, state)
         )
           emit(event, state)
         if (event.type === 'target.rewritten')
