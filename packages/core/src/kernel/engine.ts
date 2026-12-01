@@ -1,5 +1,9 @@
 import { resolveApprovedVerifySelection } from './plan-verify-selection'
-import { activeVerifyStage, leafVerifyCycleInputs } from './verify-stages'
+import {
+  activeVerifyStage,
+  cleanRestackPolicyInForce,
+  leafVerifyCycleInputs,
+} from './verify-stages'
 import { verifyBudgetExhaustedQuestion } from './verify-budget'
 import { verifyMemberKey } from './verify-stage-state'
 import { mixedVersionDeferred } from './mixed-version'
@@ -96,7 +100,7 @@ export type VerifyMemberDecision =
       step: string
       attempt: number
       reason: string
-      skipCause?: 'post-reconcile-policy'
+      skipCause?: import('../events/payloads').VerifySkipCause
     }
 export type Decision =
   | { kind: 'record-verify-selection-drift'; summary: string }
@@ -148,7 +152,7 @@ export type Decision =
       step: string
       attempt: number
       reason: string
-      skipCause?: 'post-reconcile-policy'
+      skipCause?: import('../events/payloads').VerifySkipCause
     }
   | { kind: 'run-finalize-step'; step: string; action: FinalizeAction }
   | {
@@ -581,11 +585,13 @@ function decideNextInternal(state: BuildState, log: LogIndex, config: Config): D
   }
 
   // Verify cycle (§15.6-A): results only count after the latest of (last
-  // code-review approval, reconcile completion, configuration boundary, or a
-  // clean wait-resume restack after a verify:* or finalize wait). The stage
-  // selection's `stageCycle` above shares these inputs. Replay identity
-  // remains separate: refreshing config or resuming a wait neither restacks
-  // the workspace again nor discards its post-reconcile policy.
+  // code-review approval, reconcile completion, configuration boundary, a
+  // clean wait-resume restack after a verify:* or finalize wait, or a clean
+  // awaiting-landing restack that froze an opted-in clean-restack policy).
+  // The stage selection's `stageCycle` above shares these inputs. Replay
+  // identity remains separate: refreshing config, resuming a wait, or
+  // re-verifying a clean restack neither restacks the workspace again nor
+  // discards its post-reconcile policy.
   // An accepted rewritten target opens a replay boundary like a completed
   // reconcile: the build's own commits restack onto the current target before
   // any further verification.
@@ -768,8 +774,12 @@ function decideNextInternal(state: BuildState, log: LogIndex, config: Config): D
   // Freeze only a fresh reconcile cycle. A newer code-review approval restores
   // ordinary verification. Already-started historical cycles have no snapshot:
   // preserve their rerun-all policy, including after a crashed verify start.
+  // A clean-restack cycle after an epilogue reconcile is its own cycle: the
+  // reconcile policy neither captures nor applies there.
   const reconcileCycle =
-    log.lastReconcileCompletedSeq > Math.max(log.code.latestApproveSeq, log.restartSeq)
+    log.lastReconcileCompletedSeq >
+    Math.max(log.code.latestApproveSeq, log.restartSeq, log.cleanRestackVerifyBoundary)
+  const cleanPolicy = cleanRestackPolicyInForce(log)
   const policy =
     reconcileCycle &&
     !log.restack.initialVerification &&
@@ -823,6 +833,15 @@ function decideNextInternal(state: BuildState, log: LogIndex, config: Config): D
         attempt,
         skipCause: 'post-reconcile-policy',
         reason: `skipped by post-reconcile policy: ${exclusion.source} = false`,
+      }
+    const cleanExclusion = cleanPolicy?.steps.find((s) => s.step === step && !s.enabled)
+    if (cleanExclusion !== undefined)
+      return {
+        kind: 'skip-verify',
+        step,
+        attempt,
+        skipCause: 'clean-restack-policy',
+        reason: `skipped by clean-restack policy: ${cleanExclusion.source} = false`,
       }
 
     // Missing selection data is the historical default-all behavior. For a

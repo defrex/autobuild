@@ -77,4 +77,10 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'build/shape/rclfl10h8j': 'Durable slot admission and release seqs (SPEC §12 What holds a slot)',
   'build/shape/i4uoqi67lx': 'Node slot admission names its need (#1340)',
   'build/fold/4hkypq2buv': '#1348 answers release a slot only when the build was not carried',
+  'build/shape/h19l48la2y': '#1359 clean-restack verify policy and boundary',
+  'leafRestack/shape/k7h2nawq9o': '#1359 clean-restack verify policy and boundary',
+  'logIndex/shape/e562ii8zcc': '#1359 clean-restack verify policy and boundary',
+  'publicationState/shape/6hw8qpns3s': '#1359 clean-restack verify policy and boundary',
+  'build/fold/rn0n0mihd9': '#1359 clean-restack re-verification boundary',
+  'logIndex/fold/3yvjztpvdb': '#1359 clean-restack re-verification boundary',
 }
