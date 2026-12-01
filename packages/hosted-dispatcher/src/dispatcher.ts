@@ -84,9 +84,10 @@ export interface HostedDispatcherConfig {
    * every other repository keeps the shared service-environment credential.
    * Values are never logged, echoed, or deposited. */
   githubTokenOverrides: ReadonlyMap<string, string>
-  /** Wall-time bound of one whole invocation in seconds, teardown included
+  /** Wall-time bound of one invocation's work and teardown in seconds
    * (default 240, inside Vercel's 300 s function duration). Work stops a
-   * teardown reserve (`min(30 s, budget/4)`) before it ends. */
+   * teardown reserve (`min(30 s, budget/4)`) before it ends; credential
+   * cleanup may take up to `CLEANUP_GRACE_MS` past it. */
   budgetSeconds: number
   /** Upper bound on cron credential TTL (default 7 days); actual expiry is at most deadline plus 60 seconds. */
   tokenTtlSeconds: number
@@ -94,8 +95,8 @@ export interface HostedDispatcherConfig {
   cronSecret?: string
 }
 
-/** Whole-invocation budget, teardown included: work stops at 210 s, teardown
- * ends by 240 s, 60 s inside the 300 s function duration. */
+/** Work and teardown budget: work stops at 210 s, teardown ends by 240 s and
+ * credential cleanup by 245 s, inside the 300 s function duration. */
 const DEFAULT_BUDGET_SECONDS = 240
 const MIN_BUDGET_SECONDS = 10
 const MAX_BUDGET_SECONDS = 780
@@ -225,7 +226,7 @@ export interface HostedDispatcherRepositoryOutcome {
 }
 
 export interface HostedDispatcherTickSummary {
-  /** Epoch ms the whole invocation, teardown included, was bounded by. */
+  /** Epoch ms that bounded the invocation's work and teardown. */
   deadlineAt: number
   /** Epoch ms work stopped by: the budget end minus the teardown reserve. */
   workDeadlineAt: number

@@ -4,8 +4,8 @@
 // optional `@defrex/autobuild-hosted-dispatcher` package — a deployment that
 // only hosts state does not install it and never serves this route.
 // maxDuration is Vercel's Pro default (300 s). AB_DISPATCHER_BUDGET_SECONDS
-// bounds the whole invocation, teardown included; keep it at least 30 s below
-// maxDuration — see "Function duration and budget" in this package's
+// bounds work and teardown, and credential cleanup may run up to 5 s past it;
+// keep it at least 30 s below maxDuration — see "Function duration and budget" in this package's
 // SELF-HOSTING.md.
 import { dispatcherEndpoint } from '@defrex/autobuild-hosted-dispatcher/runtime'
 
