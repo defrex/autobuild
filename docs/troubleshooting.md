@@ -2,7 +2,7 @@
 title: Troubleshooting
 group: reference
 order: 18
-description: "Diagnose configuration, idle dispatch, authentication, stalled builds, and project selection."
+description: "Diagnose configuration, idle dispatch, authentication, stalled builds, sandbox recovery steps, and project selection."
 ---
 
 # Troubleshooting
@@ -113,6 +113,21 @@ bun ab builds --queued
 - Terminal builds can't restart, and abort is irreversible.
 
 See [answering blocked builds](operating.md#answer-and-pause). Preserve event logs; let the kernel manage leases and recovery.
+
+## Infrastructure escalation names a recovery step
+
+**Symptom.** `infrastructure.failed`, or an escalation reading `maxInfrastructureAttempts (N) exhausted during reconcile at step resume`, on a remote sandbox build.
+
+**Cause.** Workspace recovery failed at the named step:
+
+| Step | What failed | Action |
+|---|---|---|
+| `resume` | Cold resume of a stopped sandbox | Usually transient latency. Answer with a retry resolution, or raise `recoveryTimeoutMs` within the hosted invocation budget. |
+| `fence` | Proving the sandbox's execution stopped | Check provider status for the sandbox, then retry. |
+| `preserve` | Inspecting or pushing the sandbox's commits | Check forge credentials and the branch, then retry. |
+| `cleanup` | Stop, snapshot purge or delete | Check the sandbox and its snapshots in the provider, then retry. |
+
+A deadline-deferred step records nothing and retries on the next invocation. See [Vercel sandbox recovery](configuration.md#vercel-sandbox).
 
 ## Remote project access
 

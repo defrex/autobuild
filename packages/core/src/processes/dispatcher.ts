@@ -329,6 +329,11 @@ import {
 import type { BuildState } from '../kernel/reducer'
 import type { ArtifactRef, TicketRef } from '../ontology'
 import { BUILD_EXECUTION_LEASE_TTL_MS } from '../ports/workspace/build-execution'
+import {
+  attributeRecoveryStep,
+  isRecoveryDeferred,
+  type WorkspaceRecoveryStep,
+} from '../ports/workspace/recovery-step'
 import type {
   DependencyState,
   Forge,
@@ -1054,6 +1059,15 @@ export function heldByRepositoryPause(state: BuildState, paused: boolean): boole
 }
 
 export const SWEEP_PIN_CACHE_CAPACITY = 128
+
+/** Name the recovery step a workspace failure happened in. Missing account
+ * credentials stay unwrapped: the dispatcher holds for them by type instead
+ * of recording a failure. */
+function stepAttributed(step: WorkspaceRecoveryStep, error: unknown): unknown {
+  return error instanceof MissingAccountCredentialsError
+    ? error
+    : attributeRecoveryStep(step, error)
+}
 
 export class Dispatcher {
   // Only scheduling is cached. Eligibility facts still come from durable state,
@@ -4356,7 +4370,12 @@ export class Dispatcher {
         }
       } catch (error) {
         rethrowAuthorityLapse(error)
-        if (error instanceof ForgeRequestDeferred || error instanceof MixedVersionDeferral) continue
+        if (
+          error instanceof ForgeRequestDeferred ||
+          error instanceof MixedVersionDeferral ||
+          isRecoveryDeferred(error)
+        )
+          continue
         if (error instanceof ForgeCooldown) throw error
         const message =
           error instanceof Error || isForgeFailure(error) ? error.message : String(error)
@@ -7235,6 +7254,7 @@ export class Dispatcher {
     // publication's fate BEFORE the destructive reap. A guard failure is
     // recorded against the build — a stale workspace with an unrecorded
     // pending request is never reaped (the next tick retries).
+    let step: WorkspaceRecoveryStep = 'fence'
     try {
       await preserveWorkspaceBeforeRelease({
         store: this.store,
@@ -7244,8 +7264,12 @@ export class Dispatcher {
         exec: this.deps.exec,
         reason,
         now: this.deps.clock(),
+        onStep: (next) => {
+          step = next
+        },
       })
       events = (await readBuildFacts(this.store, slug)).value
+      step = 'preserve'
       events = await settlePublicationFactsBeforeRelease(
         { store: this.store, settlePublication: this.settlePublication },
         slug,
@@ -7260,14 +7284,18 @@ export class Dispatcher {
       // A repository-wide forge cooldown or version deferral is not this
       // build's failure; the tick-level handlers own it.
       if (error instanceof ForgeCooldown || error instanceof MixedVersionDeferral) throw error
+      // The invocation deadline cut recovery short: nothing failed, so keep
+      // the workspace and record nothing; the next invocation retries.
+      if (isRecoveryDeferred(error)) return false
       // Any other preservation or settlement failure (an unknown fence, a
       // checkout that could not be inspected) retains the workspace and its
       // pending work and is attributed to this build, never to the tick.
+      // The recorded error names the recovery step that failed.
       await this.recordInfrastructureFailure(slug, events, {
         provider: open.provider,
         workspaceRef: open.ref,
         operation: 'reconcile',
-        error,
+        error: stepAttributed(step, error),
         cleanupPending: true,
       })
       return false
@@ -7303,8 +7331,12 @@ export class Dispatcher {
       return true
     } catch (error) {
       rethrowAuthorityLapse(error)
+      // A cleanup the invocation deadline cut short is retried next time; it
+      // is neither a cleanup attempt nor a failure.
+      if (isRecoveryDeferred(error)) return false
+      const failure = stepAttributed('cleanup', error)
       const message =
-        error instanceof Error || isForgeFailure(error) ? error.message : String(error)
+        failure instanceof Error || isForgeFailure(failure) ? failure.message : String(failure)
       const _failed = await this.store.append(slug, {
         actor: DISPATCHER,
         type: 'infrastructure.cleanup-attempted',
@@ -7322,7 +7354,7 @@ export class Dispatcher {
         provider: open.provider,
         workspaceRef: open.ref,
         operation: 'reconcile',
-        error,
+        error: failure,
         cleanupPending: true,
       })
       return false
@@ -7401,8 +7433,11 @@ export class Dispatcher {
         Object.assign(events, (await readBuildFacts(this.store, slug)).value)
       } catch (error) {
         rethrowAuthorityLapse(error)
+        // Deferred to the next invocation: record nothing, keep the workspace.
+        if (isRecoveryDeferred(error)) throw error
+        const failure = stepAttributed('cleanup', error)
         const message =
-          error instanceof Error || isForgeFailure(error) ? error.message : String(error)
+          failure instanceof Error || isForgeFailure(failure) ? failure.message : String(failure)
         const _failed = await this.store.append(slug, {
           actor: DISPATCHER,
           type: 'infrastructure.cleanup-attempted',
@@ -7420,7 +7455,7 @@ export class Dispatcher {
           provider: open.provider,
           workspaceRef: open.ref,
           operation: 'delete',
-          error,
+          error: failure,
           cleanupPending: true,
         })
         throw error
@@ -8272,7 +8307,12 @@ export class Dispatcher {
         // Per-build containment: one build's failure never stops the sweep
         // from advancing the others. Workspace failures are already durable
         // against the build; a repository-wide cooldown still ends the tick.
-        if (error instanceof ForgeRequestDeferred || error instanceof MixedVersionDeferral) continue
+        if (
+          error instanceof ForgeRequestDeferred ||
+          error instanceof MixedVersionDeferral ||
+          isRecoveryDeferred(error)
+        )
+          continue
         if (error instanceof ForgeCooldown) throw error
         const message =
           error instanceof Error || isForgeFailure(error) ? error.message : String(error)

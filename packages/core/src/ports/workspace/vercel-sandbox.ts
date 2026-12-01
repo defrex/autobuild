@@ -12,6 +12,14 @@ import { GITHUB_REQUIRE_CREDENTIAL_ENV } from '../forge/github-transport'
 import { delegateCredential } from '../../store/remote/credentials'
 import type { ExecutionLaunchAuth } from './build-execution'
 import { createHash } from 'node:crypto'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { EXECUTION_EXIT_FILE_ENV, parseExecutionExit } from './execution-exit-marker'
+import {
+  isRecoveryDeferred,
+  WorkspaceRecoveryDeferred,
+  WorkspaceRecoveryStepError,
+  type WorkspaceRecoveryStep,
+} from './recovery-step'
 import { Sandbox, Snapshot, type NetworkPolicy, type SandboxRegion } from '@vercel/sandbox'
 import { displayName, tomlKey, type RuntimeReferenceGroup } from '../../config/roles'
 import {
@@ -96,8 +104,10 @@ export interface VercelCommand {
    * and declared system-provisioning failure diagnostics, including failures
    * during durable build provisioning. It is not a durable build-state channel;
    * scoped Store facts/events remain authoritative. */
-  stdout?(): Promise<string>
-  stderr?(): Promise<string>
+  /** Reading output opens its own log stream, bounded only by the signal
+   * passed here, never by the command's. */
+  stdout?(opts?: { signal?: AbortSignal }): Promise<string>
+  stderr?(opts?: { signal?: AbortSignal }): Promise<string>
 }
 
 /**
@@ -142,8 +152,10 @@ export interface VercelCommandLookup {
   wait(params?: { signal?: AbortSignal }): Promise<{ exitCode: number }>
   /** Completed-command output, when the concrete handle exposes it (the SDK's
    * `Command` does; narrow lookups may omit it). Read only after exit. */
-  stdout?(): Promise<string>
-  stderr?(): Promise<string>
+  /** Reading output opens its own log stream, bounded only by the signal
+   * passed here, never by the command's. */
+  stdout?(opts?: { signal?: AbortSignal }): Promise<string>
+  stderr?(opts?: { signal?: AbortSignal }): Promise<string>
 }
 
 export interface VercelSandboxHandle {
@@ -259,6 +271,23 @@ export const VERCEL_OBSERVE_WAIT_MS = 5_000
  * finishes. */
 export const VERCEL_PROVISION_ESTIMATE_MS = 150_000
 
+/** Default budget for one stopped-sandbox recovery: an explicit cold resume
+ * plus the guest git work that follows it (`recoveryTimeoutMs`). */
+export const VERCEL_RECOVERY_TIMEOUT_MS = 120_000
+
+/** Interval between session polls while a resume or stop settles. */
+const SESSION_POLL_MS = 500
+
+/** Timer slack when deciding whether an abort came from a deadline. */
+const DEADLINE_SLACK_MS = 10
+
+/** Where the guest runner of one execution instance records its exit, on the
+ * sandbox's persistent filesystem. Hashing keeps any instance id a safe
+ * file name. */
+export function executionExitPath(instance: string): string {
+  return `/vercel/sandbox/.autobuild-executions/${createHash('sha256').update(instance).digest('hex')}.json`
+}
+
 /** The snapshot rows that hold billed storage. `deleted`/`failed` rows hold
  * none and are never purge targets. */
 const LIVE_SNAPSHOT_STATUS = 'created'
@@ -285,6 +314,11 @@ export interface VercelSnapshotPurge {
 
 export interface VercelSandboxFacade {
   get(name: string, signal?: AbortSignal): Promise<VercelSandboxHandle | null>
+  /** Explicitly resume a stopped persistent environment and return a handle
+   * on its running session; null when the environment is absent. A stop in
+   * progress settles first, and a pending session is polled until running,
+   * all under `signal`. Required by recovery of a stopped sandbox. */
+  resume?(name: string, signal?: AbortSignal): Promise<VercelSandboxHandle | null>
   /** Creation never deletes an existing named environment. */
   create(input: VercelSandboxCreateInput): Promise<VercelSandboxHandle>
   /** Dispatcher-authorized destruction only, after fence and commit receipt. */
@@ -384,18 +418,35 @@ export function createVercelSdkFacade(
   fetch: typeof globalThis.fetch = globalThis.fetch,
 ): VercelSandboxFacade {
   const credentials = vercelSdkCredentials(env)
+  const lookup = async (name: string, signal: AbortSignal | undefined, resume: boolean) => {
+    try {
+      return withSessionMetadata(await Sandbox.get({ name, signal, resume, fetch, ...credentials }))
+    } catch (error) {
+      // Provision must retain the stale name so dispatcher cleanup can delete it.
+      if (isUnavailableVercelSnapshot(error)) throw error
+      if (isMissingVercelSandbox(error)) return null
+      throw error
+    }
+  }
+  const settling = (status: VercelSandboxHandle['sessionStatus']) =>
+    status === 'stopping' || status === 'snapshotting'
   return {
-    async get(name, signal) {
-      try {
-        return withSessionMetadata(
-          await Sandbox.get({ name, signal, resume: false, fetch, ...credentials }),
-        )
-      } catch (error) {
-        // Provision must retain the stale name so dispatcher cleanup can delete it.
-        if (isUnavailableVercelSnapshot(error)) throw error
-        if (isMissingVercelSandbox(error)) return null
-        throw error
+    get: (name, signal) => lookup(name, signal, false),
+    async resume(name, signal) {
+      // The provider refuses to resume a session that is still stopping or
+      // snapshotting, so wait for it to settle first.
+      let current = await lookup(name, signal, false)
+      while (current !== null && settling(current.sessionStatus)) {
+        await sleep(SESSION_POLL_MS, undefined, { signal })
+        current = await lookup(name, signal, false)
       }
+      if (current === null || current.sessionStatus === 'running') return current
+      current = await lookup(name, signal, true)
+      while (current !== null && current.sessionStatus === 'pending') {
+        await sleep(SESSION_POLL_MS, undefined, { signal })
+        current = await lookup(name, signal, false)
+      }
+      return current
     },
     async create(input) {
       return withSessionMetadata(
@@ -916,8 +967,9 @@ async function readableCommand(
   },
 ): Promise<string> {
   const result = (await sandbox.runCommand(params)) as VercelCommand
-  const stderr = result.stderr === undefined ? '' : await result.stderr()
-  const stdout = result.stdout === undefined ? '' : await result.stdout()
+  const output = params.signal === undefined ? undefined : { signal: params.signal }
+  const stderr = result.stderr === undefined ? '' : await result.stderr(output)
+  const stdout = result.stdout === undefined ? '' : await result.stdout(output)
   if (result.exitCode === null || result.exitCode === undefined) {
     throw new Error(`sandbox command ${params.cmd} did not return an exit status`)
   }
@@ -1547,6 +1599,11 @@ export interface VercelSandboxProviderOptions {
    * provisioning never uses it. Mutually exclusive with a configured
    * `gitPasswordEnv`. */
   egressReadCredential?: { username: string; password: string }
+  /** The hosted invocation's deadline (epoch ms). Every recovery-path
+   * provider call is bounded by it; guest recovery work stops early enough to
+   * leave a cleanup reserve of twice `operationTimeoutMs`. Absent (local
+   * dispatch) means each call keeps only its own cap. */
+  invocationDeadlineAt?: number
 }
 
 /** Vercel-backed working copy and executor. Completed SDK command output is
@@ -1661,25 +1718,32 @@ export class VercelSandboxProvider implements WorkspaceProvider {
       fence: async (handle) => {
         if (handle.provider !== this.name) throw new Error('workspace fence provider mismatch')
         try {
-          // Never trust the in-process handle after restart or another resume.
-          const sandbox = await this.facade.get(handle.ref, this.operationSignal())
-          if (sandbox === null) {
-            this.forget(handle.ref)
-            return { outcome: 'absent' }
-          }
-          await sandbox.stop({ signal: this.operationSignal() })
-          this.active.delete(handle.ref)
-          this.uncertain.delete(handle.ref)
-          this.sessions.set(handle.ref, sandbox)
-          return { outcome: 'confirmed' }
+          return await this.deadlineAware('fence', async () => {
+            // Never trust the in-process handle after restart or another resume.
+            const sandbox = await this.facade.get(handle.ref, this.recoveryMetadataSignal())
+            if (sandbox === null) {
+              this.forget(handle.ref)
+              return { outcome: 'absent' as const }
+            }
+            // A session the provider already reports stopped needs no second
+            // stop; asking would only spend the acknowledgement budget.
+            if (sandbox.sessionStatus !== 'stopped')
+              await sandbox.stop({ signal: this.recoveryMetadataSignal() })
+            this.active.delete(handle.ref)
+            this.uncertain.delete(handle.ref)
+            this.sessions.set(handle.ref, sandbox)
+            return { outcome: 'confirmed' as const }
+          })
         } catch (error) {
+          // The invocation deadline is not a fence failure: retry next time.
+          if (isRecoveryDeferred(error)) throw error
           if (isMissingVercelSandbox(error)) {
             this.forget(handle.ref)
             return { outcome: 'absent' }
           }
           return {
             outcome: 'unknown',
-            error: error instanceof Error ? error.message : String(error),
+            error: `fence: ${error instanceof Error ? error.message : String(error)}`,
           }
         }
       },
@@ -1694,77 +1758,88 @@ export class VercelSandboxProvider implements WorkspaceProvider {
     }
     this.publication = {
       recoverCandidate: (input) =>
-        this.withPolicyLock(input.ref, async () => {
-          if (this.active.has(input.ref) || this.uncertain.has(input.ref))
-            throw new Error('candidate recovery requires confirmed teardown')
-          const sandbox = await this.facade.get(input.ref, this.operationSignal())
-          if (!sandbox) throw new Error('candidate recovery awaits replacement workspace')
-          return this.withTrustedGit(sandbox, input.ref, async (exec) => {
-            const archiveRef = `refs/autobuild/archive/${input.slug}/${input.sha}`
-            const available = await inspectGitCandidate({
-              ...input,
-              exec,
-              workspacePath: VERCEL_WORKSPACE_PATH,
-              archiveRef,
-            })
-            if (available)
-              try {
-                await this.archiveTransport(exec).archive({
-                  workspacePath: VERCEL_WORKSPACE_PATH,
-                  ref: archiveRef,
-                  sha: input.sha,
-                })
-              } catch (error) {
-                // Archive refs are best effort: the settlement rewrite retains
-                // the candidate through its `retain` fallback.
-                if (!isArchiveRefusal(error)) throw error
-              }
-            return available
-          })
-        }),
-      preserve: (input) =>
-        this.withPolicyLock(input.ref, async () => {
-          if (this.active.has(input.ref) || this.uncertain.has(input.ref))
-            throw new Error('preservation requires confirmed execution teardown')
-          const sandbox = await this.facade.get(input.ref, this.operationSignal())
-          if (sandbox === null) return { outcome: 'absent' }
-          const heads = await this.withTrustedGit(sandbox, input.ref, async (exec) => {
-            // A VM whose provisioning stopped before the checkout was moved
-            // into place has nothing to preserve. The probe runs without the
-            // checkout as cwd, and only a definite "missing" proves absence.
-            const checkout = await sandbox.runCommand({
-              cmd: 'test',
-              args: ['-e', `${VERCEL_WORKSPACE_PATH}/.git`],
-              signal: this.operationSignal(),
-            })
-            if (checkout.exitCode === 1) return null
-            if (checkout.exitCode !== 0)
-              throw new Error(
-                `preservation could not confirm the checkout at ${VERCEL_WORKSPACE_PATH} (exit ${checkout.exitCode})`,
-              )
-            const capability = this.archiveTransport(exec)
-            const remote = await this.remoteBranchHead(input.branch, 'preservation branch')
-            const base =
-              remote === null
-                ? input.base
-                : await capability.snapshot({
+        this.withPolicyLock(input.ref, () =>
+          this.deadlineAware('preserve', async () => {
+            if (this.active.has(input.ref) || this.uncertain.has(input.ref))
+              throw new Error('candidate recovery requires confirmed teardown')
+            const found = await this.facade.get(input.ref, this.recoveryMetadataSignal())
+            const signal = this.recoveryWorkSignal()
+            const sandbox = found && (await this.resumeForRecovery(input.ref, found, signal))
+            if (!sandbox) throw new Error('candidate recovery awaits replacement workspace')
+            return this.withTrustedGit(sandbox, input.ref, signal, async (exec) => {
+              const archiveRef = `refs/autobuild/archive/${input.slug}/${input.sha}`
+              const available = await inspectGitCandidate({
+                ...input,
+                exec,
+                workspacePath: VERCEL_WORKSPACE_PATH,
+                archiveRef,
+              })
+              if (available)
+                try {
+                  await this.archiveTransport(exec).archive({
                     workspacePath: VERCEL_WORKSPACE_PATH,
-                    branch: input.branch,
-                    destinationRef: `refs/autobuild/reconcile/${input.slug}/preservation`,
+                    ref: archiveRef,
+                    sha: input.sha,
                   })
-            // After the guest push and the host REST fallback both refuse,
-            // `input.retain` keeps the head as a store copy host-side.
-            return preserveGitCommits({
-              ...input,
-              base,
-              exec,
-              workspacePath: VERCEL_WORKSPACE_PATH,
-              archive: capability.archive,
+                } catch (error) {
+                  // Archive refs are best effort: the settlement rewrite retains
+                  // the candidate through its `retain` fallback.
+                  if (!isArchiveRefusal(error)) throw error
+                }
+              return available
             })
-          })
-          if (heads === null) return { outcome: 'absent' }
-          return { outcome: 'preserved', heads }
-        }),
+          }),
+        ),
+      preserve: (input) =>
+        this.withPolicyLock(input.ref, () =>
+          this.deadlineAware('preserve', async () => {
+            if (this.active.has(input.ref) || this.uncertain.has(input.ref))
+              throw new Error('preservation requires confirmed execution teardown')
+            const found = await this.facade.get(input.ref, this.recoveryMetadataSignal())
+            // A stopped persistent sandbox is resumed explicitly under the
+            // recovery budget, never implicitly by the first guest command
+            // under the short acknowledgement cap.
+            const signal = this.recoveryWorkSignal()
+            const sandbox = found && (await this.resumeForRecovery(input.ref, found, signal))
+            if (sandbox === null) return { outcome: 'absent' as const }
+            const heads = await this.withTrustedGit(sandbox, input.ref, signal, async (exec) => {
+              // A VM whose provisioning stopped before the checkout was moved
+              // into place has nothing to preserve. The probe runs without the
+              // checkout as cwd, and only a definite "missing" proves absence.
+              const checkout = await sandbox.runCommand({
+                cmd: 'test',
+                args: ['-e', `${VERCEL_WORKSPACE_PATH}/.git`],
+                signal,
+              })
+              if (checkout.exitCode === 1) return null
+              if (checkout.exitCode !== 0)
+                throw new Error(
+                  `preservation could not confirm the checkout at ${VERCEL_WORKSPACE_PATH} (exit ${checkout.exitCode})`,
+                )
+              const capability = this.archiveTransport(exec)
+              const remote = await this.remoteBranchHead(input.branch, 'preservation branch')
+              const base =
+                remote === null
+                  ? input.base
+                  : await capability.snapshot({
+                      workspacePath: VERCEL_WORKSPACE_PATH,
+                      branch: input.branch,
+                      destinationRef: `refs/autobuild/reconcile/${input.slug}/preservation`,
+                    })
+              // After the guest push and the host REST fallback both refuse,
+              // `input.retain` keeps the head as a store copy host-side.
+              return preserveGitCommits({
+                ...input,
+                base,
+                exec,
+                workspacePath: VERCEL_WORKSPACE_PATH,
+                archive: capability.archive,
+              })
+            })
+            if (heads === null) return { outcome: 'absent' as const }
+            return { outcome: 'preserved' as const, heads }
+          }),
+        ),
       rewrite: (input: Parameters<NonNullable<WorkspacePublication['rewrite']>>[0]) =>
         this.withPolicyLock(input.ref, () => this.publish(input)),
       isPublished: (input: { sha: string; branch: string }) => this.isPublished(input),
@@ -2002,7 +2077,7 @@ export class VercelSandboxProvider implements WorkspaceProvider {
     let provisionHead = checkedOut
     let restorationSkipped: import('../types').RestorationSkip[] = []
     if (opts.restoration?.length) {
-      provisionHead = await this.withTrustedGit(sandbox, name, async (exec) => {
+      provisionHead = await this.withTrustedGit(sandbox, name, undefined, async (exec) => {
         restorationSkipped = (
           await restoreGitCommits({
             exec,
@@ -2131,16 +2206,177 @@ export class VercelSandboxProvider implements WorkspaceProvider {
   }
 
   private operationSignal(): AbortSignal {
-    return AbortSignal.timeout(this.options.config.operationTimeoutMs ?? 30_000)
+    return AbortSignal.timeout(this.operationTimeoutMs())
+  }
+
+  private operationTimeoutMs(): number {
+    return this.options.config.operationTimeoutMs ?? 30_000
+  }
+
+  private recoveryTimeoutMs(): number {
+    return this.options.config.recoveryTimeoutMs ?? VERCEL_RECOVERY_TIMEOUT_MS
+  }
+
+  /** Time held back from guest recovery work for the finally-block policy
+   * restore and stop that follow it. */
+  private cleanupReserveMs(): number {
+    return 2 * this.operationTimeoutMs()
+  }
+
+  /** The last moment guest recovery work may run: the invocation deadline
+   * less the cleanup reserve. Undefined without an invocation deadline. */
+  private recoveryWorkBound(): number | undefined {
+    const deadline = this.options.invocationDeadlineAt
+    return deadline === undefined ? undefined : deadline - this.cleanupReserveMs()
+  }
+
+  private static bounded(cap: number, until: number | undefined): AbortSignal {
+    const own = AbortSignal.timeout(cap)
+    if (until === undefined) return own
+    return AbortSignal.any([own, AbortSignal.timeout(Math.max(0, until - Date.now()))])
+  }
+
+  /** A metadata call on a recovery path: `operationTimeoutMs`, and never
+   * past the invocation deadline. Taken fresh at the moment the call starts,
+   * so a finally-block call still gets the reserved cleanup window. */
+  private recoveryMetadataSignal(): AbortSignal {
+    return VercelSandboxProvider.bounded(
+      this.operationTimeoutMs(),
+      this.options.invocationDeadlineAt,
+    )
+  }
+
+  /** A resume or guest command on a recovery path: `recoveryTimeoutMs`, and
+   * never past the reserved work bound. */
+  private recoveryWorkSignal(): AbortSignal {
+    return VercelSandboxProvider.bounded(this.recoveryTimeoutMs(), this.recoveryWorkBound())
+  }
+
+  /** Whether a cold resume plus its cleanup still fits before the
+   * invocation deadline. Always true without one. */
+  private recoveryBudgetAvailable(): boolean {
+    const deadline = this.options.invocationDeadlineAt
+    if (deadline === undefined) return true
+    return deadline - Date.now() >= this.recoveryTimeoutMs() + this.cleanupReserveMs()
+  }
+
+  private remainingMs(): number {
+    const deadline = this.options.invocationDeadlineAt
+    return deadline === undefined ? Number.POSITIVE_INFINITY : deadline - Date.now()
+  }
+
+  /** Whether an error is the invocation deadline aborting a call rather than
+   * a provider failure: the reserved work bound has passed and the error
+   * reads as an abort or timeout. */
+  private deadlineAbort(error: unknown): boolean {
+    const bound = this.recoveryWorkBound()
+    if (bound === undefined || Date.now() + DEADLINE_SLACK_MS < bound) return false
+    const seen = new Set<unknown>()
+    for (let current = error; current instanceof Error && !seen.has(current); ) {
+      seen.add(current)
+      if (current.name === 'AbortError' || current.name === 'TimeoutError') return true
+      if (/abort|timed out|timeout/i.test(current.message)) return true
+      current = current.cause
+    }
+    return false
+  }
+
+  /** Run one recovery operation, reporting a deadline abort as a typed
+   * deferral naming `step` instead of as a provider failure. */
+  private async deadlineAware<T>(step: WorkspaceRecoveryStep, fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn()
+    } catch (error) {
+      if (isRecoveryDeferred(error) || !this.deadlineAbort(error)) throw error
+      throw new WorkspaceRecoveryDeferred(
+        step,
+        { remainingMs: this.remainingMs() },
+        { cause: error },
+      )
+    }
+  }
+
+  /** Stop at the end of a recovery operation. A stop the deadline aborted
+   * may leave the VM running, so the ref stays uncertain until a later fence
+   * or reap confirms teardown. */
+  private async recoveryStop(ref: string, sandbox: VercelSandboxHandle): Promise<void> {
+    try {
+      await sandbox.stop({ signal: this.recoveryMetadataSignal() })
+    } catch (error) {
+      if (this.deadlineAbort(error)) {
+        this.uncertain.add(ref)
+        this.sessions.delete(ref)
+      }
+      throw error
+    }
+  }
+
+  /** Bring a stopped persistent sandbox back explicitly, under the recovery
+   * budget rather than the short metadata cap. A running handle (or one from
+   * a facade without session metadata) is returned unchanged; null means the
+   * environment is gone. */
+  private async resumeForRecovery(
+    ref: string,
+    sandbox: VercelSandboxHandle,
+    signal: AbortSignal = this.recoveryWorkSignal(),
+  ): Promise<VercelSandboxHandle | null> {
+    if (sandbox.sessionStatus === undefined || sandbox.sessionStatus === 'running') return sandbox
+    if (!this.recoveryBudgetAvailable())
+      throw new WorkspaceRecoveryDeferred('resume', {
+        remainingMs: this.remainingMs(),
+        requiredMs: this.recoveryTimeoutMs() + this.cleanupReserveMs(),
+      })
+    if (this.facade.resume === undefined)
+      throw new WorkspaceRecoveryStepError(
+        'resume',
+        new Error('sandbox facade lacks explicit resume; upgrade the facade'),
+      )
+    let resumed: VercelSandboxHandle | null
+    try {
+      resumed = await this.facade.resume(ref, signal)
+    } catch (error) {
+      if (isMissingVercelSandbox(error)) throw error
+      if (this.deadlineAbort(error))
+        throw new WorkspaceRecoveryDeferred(
+          'resume',
+          { remainingMs: this.remainingMs() },
+          {
+            cause: error,
+          },
+        )
+      throw new WorkspaceRecoveryStepError(
+        'resume',
+        signal.aborted
+          ? new Error(
+              `resume of sandbox ${ref} exceeded its ${this.recoveryTimeoutMs()} ms recovery timeout`,
+              { cause: error },
+            )
+          : error,
+      )
+    }
+    if (resumed === null) {
+      this.forget(ref)
+      return null
+    }
+    this.sessions.set(ref, resumed)
+    return resumed
   }
 
   /** Stop/delete and then prove absence by exact deterministic name — for the
    * sandbox and, because deleting a sandbox never removes the automatic
    * snapshots its sessions created, for its snapshot storage too. */
-  private async reap(ref: string, dispatcherAuthorized = false): Promise<WorkspaceReapOutcome> {
+  private reap(ref: string, dispatcherAuthorized = false): Promise<WorkspaceReapOutcome> {
+    return this.deadlineAware('cleanup', () => this.reapOnce(ref, dispatcherAuthorized))
+  }
+
+  private async reapOnce(
+    ref: string,
+    dispatcherAuthorized: boolean,
+  ): Promise<WorkspaceReapOutcome> {
     let sandbox: VercelSandboxHandle | null
     try {
-      sandbox = this.sessions.get(ref) ?? (await this.facade.get(ref, this.operationSignal()))
+      sandbox =
+        this.sessions.get(ref) ?? (await this.facade.get(ref, this.recoveryMetadataSignal()))
     } catch (error) {
       if (!isMissingVercelSandbox(error)) throw error
       sandbox = null
@@ -2150,7 +2386,7 @@ export class VercelSandboxProvider implements WorkspaceProvider {
       if (dispatcherAuthorized) {
         if (!this.facade.deleteByName)
           throw new Error('sandbox facade lacks dispatcher-authorized deleteByName')
-        await this.facade.deleteByName(ref, this.operationSignal())
+        await this.facade.deleteByName(ref, this.recoveryMetadataSignal())
       }
       // An environment can vanish without its snapshots; the purge still
       // applies and only a confirmed empty list may forget the reference.
@@ -2164,7 +2400,9 @@ export class VercelSandboxProvider implements WorkspaceProvider {
     }
     try {
       try {
-        await sandbox.stop({ signal: this.operationSignal() })
+        // An already-stopped session needs no second stop.
+        if (sandbox.sessionStatus !== 'stopped')
+          await sandbox.stop({ signal: this.recoveryMetadataSignal() })
       } catch (error) {
         // A persistent sandbox that was resumed once can wedge so that stop
         // never returns while delete still succeeds within seconds. Absence
@@ -2178,9 +2416,9 @@ export class VercelSandboxProvider implements WorkspaceProvider {
       if (dispatcherAuthorized) {
         if (!this.facade.deleteByName)
           throw new Error('sandbox facade lacks dispatcher-authorized deleteByName')
-        await this.facade.deleteByName(ref, this.operationSignal())
-      } else await sandbox.delete({ signal: this.operationSignal() })
-      sandbox = await this.facade.get(ref, this.operationSignal())
+        await this.facade.deleteByName(ref, this.recoveryMetadataSignal())
+      } else await sandbox.delete({ signal: this.recoveryMetadataSignal() })
+      sandbox = await this.facade.get(ref, this.recoveryMetadataSignal())
       if (sandbox !== null)
         throw new Error(`sandbox ${ref} still exists after delete acknowledgement`)
       // The post-delete pass catches anything the delete itself created;
@@ -2204,7 +2442,7 @@ export class VercelSandboxProvider implements WorkspaceProvider {
   /** Purge one environment's snapshots, converting an unknown outcome into
    * the retryable cleanup failure the dispatcher already retries. */
   private async purgeOrRetryable(ref: string): Promise<VercelSnapshotPurge> {
-    const purged = await purgeEnvironmentSnapshots(this.facade, ref, this.operationSignal())
+    const purged = await purgeEnvironmentSnapshots(this.facade, ref, this.recoveryMetadataSignal())
     if (purged.outcome === 'unknown') {
       throw new Error(
         `snapshot purge for ${JSON.stringify(ref)} is unconfirmed: ${purged.error ?? 'unknown outcome'}`,
@@ -2356,6 +2594,10 @@ export class VercelSandboxProvider implements WorkspaceProvider {
     // instead of going out anonymously. Applied last so no forwarded value
     // can disable it.
     env[GITHUB_REQUIRE_CREDENTIAL_ENV] = '1'
+    // The runner records its exit here, so a later observation of a stopped
+    // sandbox can still settle the execution. Applied last, like the
+    // credential guard, so no forwarded value can redirect it.
+    env[EXECUTION_EXIT_FILE_ENV] = executionExitPath(input.instance)
     const command = (await sandbox.runCommand({
       cmd: 'sh',
       args: [
@@ -2701,37 +2943,71 @@ export class VercelSandboxProvider implements WorkspaceProvider {
   /** Observe a recovered execution and confirm whole-environment teardown
    * before exposing a terminal observation. Command exit alone does not prove
    * descendants have stopped writing to the shared workspace. Stop failures
-   * propagate so settlement retains the execution and lease and retries. */
+   * propagate so settlement retains the execution and lease and retries. A
+   * call the invocation deadline cuts short reads as `running`: nothing is
+   * settled and the next invocation observes again. */
   private async observeExecution(identity: BuildExecutionIdentity): Promise<ExecutionObservation> {
     if (identity.commandId === undefined) {
       throw new Error(
         `execution on ${identity.workspaceRef} has no recorded command id and cannot be re-observed`,
       )
     }
-    const sandbox = await this.facade.get(identity.workspaceRef, this.operationSignal())
-    if (sandbox === null) return { state: 'lost' }
-    const settled = async (observation: ExecutionObservation): Promise<ExecutionObservation> => {
-      try {
-        await sandbox.stop({ signal: this.operationSignal() })
-      } catch (error) {
-        if (!isMissingVercelSandbox(error)) {
-          this.uncertain.add(identity.workspaceRef)
-          this.sessions.delete(identity.workspaceRef)
-          throw error
-        }
-      }
-      this.active.delete(identity.workspaceRef)
-      this.uncertain.delete(identity.workspaceRef)
-      this.sessions.delete(identity.workspaceRef)
-      return observation
+    try {
+      return await this.observeOnce(identity, identity.commandId)
+    } catch (error) {
+      if (isRecoveryDeferred(error) || this.deadlineAbort(error)) return { state: 'running' }
+      throw error
     }
+  }
+
+  /** Stop the environment, then report a terminal observation. */
+  private async settledObservation(
+    ref: string,
+    sandbox: VercelSandboxHandle,
+    observation: ExecutionObservation,
+  ): Promise<ExecutionObservation> {
+    try {
+      await sandbox.stop({ signal: this.recoveryMetadataSignal() })
+    } catch (error) {
+      if (!isMissingVercelSandbox(error)) {
+        this.uncertain.add(ref)
+        this.sessions.delete(ref)
+        throw error
+      }
+    }
+    this.active.delete(ref)
+    this.uncertain.delete(ref)
+    this.sessions.delete(ref)
+    return observation
+  }
+
+  private async observeOnce(
+    identity: BuildExecutionIdentity,
+    commandId: string,
+  ): Promise<ExecutionObservation> {
+    const ref = identity.workspaceRef
+    const sandbox = await this.facade.get(ref, this.recoveryMetadataSignal())
+    if (sandbox === null) return { state: 'lost' }
+    const settled = (observation: ExecutionObservation) =>
+      this.settledObservation(ref, sandbox, observation)
     const currentSession = sandbox.currentSession?.().sessionId
-    if (
+    const newer =
       identity.sessionId !== undefined &&
       currentSession !== undefined &&
       currentSession !== identity.sessionId
+    // A stopped session no longer reports its command's final state, and a
+    // newer session (one a recovery resume created) never ran this runner.
+    // The runner's own exit record on the persistent filesystem answers for
+    // both, so a finished execution settles instead of reading as lost.
+    if (
+      identity.instance !== undefined &&
+      (newer ||
+        sandbox.sessionStatus === 'stopped' ||
+        sandbox.sessionStatus === 'stopping' ||
+        sandbox.sessionStatus === 'snapshotting')
     )
-      return { state: 'lost' }
+      return this.observeExitRecord(identity.instance, ref, sandbox)
+    if (newer) return { state: 'lost' }
     // Terminal provider status proves the recorded incarnation is stopped.
     // Never stop a newer resumed session or demand a second stop of one that
     // the provider already confirms stopped.
@@ -2771,10 +3047,11 @@ export class VercelSandboxProvider implements WorkspaceProvider {
       try {
         await sandbox.update(
           { networkPolicy: refreshed.policy },
-          { signal: this.operationSignal() },
+          { signal: this.recoveryMetadataSignal() },
         )
-      } catch {
-        await sandbox.stop({ signal: this.operationSignal() })
+      } catch (error) {
+        if (this.deadlineAbort(error)) return { state: 'running' }
+        await sandbox.stop({ signal: this.recoveryMetadataSignal() })
         return { state: 'lost', attention: 'Account policy renewal failed; sandbox stopped' }
       }
       if (refreshed.missing.length) {
@@ -2789,8 +3066,8 @@ export class VercelSandboxProvider implements WorkspaceProvider {
       attention === undefined ? observation : { ...observation, attention }
     let observation: ExecutionObservation
     try {
-      const command = await sandbox.getCommand(identity.commandId, {
-        signal: this.operationSignal(),
+      const command = await sandbox.getCommand(commandId, {
+        signal: this.recoveryMetadataSignal(),
       })
       if (command.exitCode !== null) {
         observation = { state: 'ended', exitCode: command.exitCode }
@@ -2799,7 +3076,7 @@ export class VercelSandboxProvider implements WorkspaceProvider {
           const finished = await command.wait({
             signal: AbortSignal.any([
               AbortSignal.timeout(this.observeWaitMs),
-              this.operationSignal(),
+              this.recoveryMetadataSignal(),
             ]),
           })
           observation = { state: 'ended', exitCode: finished.exitCode }
@@ -2817,6 +3094,61 @@ export class VercelSandboxProvider implements WorkspaceProvider {
     // become proof of loss or command exit, even when its error resembles a
     // transport interruption.
     return settled(diagnosed(observation))
+  }
+
+  /** Settle an execution from its runner's exit record. A session that is
+   * not running is resumed explicitly under the recovery budget (or the
+   * observation waits for a later invocation when the budget is short). The
+   * environment is stopped again when the record proves the recorded runner
+   * exited, or when this call resumed it; a newer session this call did not
+   * resume is otherwise never stopped. Nothing here depends on process
+   * memory, so any later observer settles the same execution. */
+  private async observeExitRecord(
+    instance: string,
+    ref: string,
+    sandbox: VercelSandboxHandle,
+  ): Promise<ExecutionObservation> {
+    let handle = sandbox
+    let resumedHere = false
+    if (sandbox.sessionStatus !== undefined && sandbox.sessionStatus !== 'running') {
+      if (!this.recoveryBudgetAvailable()) return { state: 'running' }
+      let resumed: VercelSandboxHandle | null
+      try {
+        resumed = await this.resumeForRecovery(ref, sandbox)
+      } catch (error) {
+        if (isMissingVercelSandbox(error)) return { state: 'lost' }
+        throw error
+      }
+      if (resumed === null) return { state: 'lost' }
+      handle = resumed
+      resumedHere = true
+    }
+    let exitCode: number | null
+    try {
+      // One signal bounds the read and its output stream alike.
+      const signal = this.recoveryWorkSignal()
+      const result = (await handle.runCommand({
+        cmd: 'cat',
+        args: [executionExitPath(instance)],
+        signal,
+      })) as VercelCommand
+      if (result.exitCode === 0) {
+        exitCode = parseExecutionExit(
+          result.stdout === undefined ? '' : await result.stdout({ signal }),
+          instance,
+        )
+      } else if (result.exitCode === 1) exitCode = null
+      else
+        throw new Error(
+          `reading the exit record of execution ${instance} on sandbox ${ref} exited ${String(result.exitCode)}`,
+        )
+    } catch (error) {
+      if (isMissingVercelSandbox(error)) return { state: 'lost' }
+      throw error
+    }
+    if (exitCode !== null) return this.settledObservation(ref, handle, { state: 'ended', exitCode })
+    if (resumedHere) return this.settledObservation(ref, handle, { state: 'lost' })
+    return { state: 'lost' }
   }
 
   // ── Operator sandbox capability (AUT-340) ─────────────────────────
@@ -4256,9 +4588,15 @@ export class VercelSandboxProvider implements WorkspaceProvider {
     return head === input.sha
   }
 
+  /** Run guest git with a trusted forge credential in the network policy.
+   * `signal` bounds the guest commands (one recovery operation's budget);
+   * without it (provisioning restore) each command gets its own
+   * acknowledgement cap. Every policy write and the final stop take a fresh
+   * deadline-bounded metadata signal. */
   private async withTrustedGit<T>(
     sandbox: VercelSandboxHandle,
     ref: string,
+    signal: AbortSignal | undefined,
     effect: (exec: Exec) => Promise<T>,
   ): Promise<T> {
     const { origin } = await this.normalNetworkPolicy(ref)
@@ -4293,31 +4631,32 @@ export class VercelSandboxProvider implements WorkspaceProvider {
     try {
       await sandbox.update(
         { networkPolicy: this.billingPolicy(policy, ref) },
-        { signal: this.operationSignal() },
+        { signal: this.recoveryMetadataSignal() },
       )
       return await effect(async (cmd) => {
+        const bound = signal ?? this.operationSignal()
         const result = await sandbox.runCommand({
           cmd: cmd[0]!,
           args: cmd.slice(1),
           cwd: VERCEL_WORKSPACE_PATH,
-          signal: this.operationSignal(),
+          signal: bound,
         })
         if (!('stdout' in result) || !('stderr' in result) || result.exitCode === null)
           throw new Error('trusted preservation requires captured command output')
         return {
           exitCode: result.exitCode,
-          stdout: await result.stdout!(),
-          stderr: await result.stderr!(),
+          stdout: await result.stdout!({ signal: bound }),
+          stderr: await result.stderr!({ signal: bound }),
         }
       })
     } finally {
       try {
         await sandbox.update(
           { networkPolicy: (await this.normalNetworkPolicy(ref)).policy },
-          { signal: this.operationSignal() },
+          { signal: this.recoveryMetadataSignal() },
         )
       } finally {
-        await sandbox.stop({ signal: this.operationSignal() })
+        await this.recoveryStop(ref, sandbox)
       }
     }
   }
@@ -4327,6 +4666,19 @@ export class VercelSandboxProvider implements WorkspaceProvider {
   ): Promise<import('../types').RewriteResult>
   private async publish(input: { ref: string; sha: string; branch: string }): Promise<void>
   private async publish(input: {
+    ref: string
+    sha: string
+    branch: string
+    expected?: string
+    localExpected?: string
+    archives?: { ref: string; sha: string }[]
+    retain?: Parameters<NonNullable<WorkspacePublication['rewrite']>>[0]['retain']
+  }): Promise<void | import('../types').RewriteResult> {
+    // Settling a requested publication is part of preserving the work.
+    return this.deadlineAware('preserve', () => this.publishOnce(input))
+  }
+
+  private async publishOnce(input: {
     ref: string
     sha: string
     branch: string
@@ -4346,8 +4698,13 @@ export class VercelSandboxProvider implements WorkspaceProvider {
       throw new Error('vercel-sandbox publication requires GITHUB_TOKEN or GH_TOKEN')
     }
     const { origin } = await this.normalNetworkPolicy(input.ref)
-    const sandbox =
-      this.sessions.get(input.ref) ?? (await this.facade.get(input.ref, this.operationSignal()))
+    const found =
+      this.sessions.get(input.ref) ??
+      (await this.facade.get(input.ref, this.recoveryMetadataSignal()))
+    if (found === null) throw new Error(`unknown sandbox ${input.ref}`)
+    // One recovery budget covers the explicit resume and the guest git.
+    const signal = this.recoveryWorkSignal()
+    const sandbox = await this.resumeForRecovery(input.ref, found, signal)
     if (sandbox === null) throw new Error(`unknown sandbox ${input.ref}`)
     this.sessions.set(input.ref, sandbox)
     const publicationPolicy: NetworkPolicy = {
@@ -4399,7 +4756,7 @@ export class VercelSandboxProvider implements WorkspaceProvider {
     try {
       await sandbox.update(
         { networkPolicy: this.billingPolicy(publicationPolicy, input.ref) },
-        { signal: this.operationSignal() },
+        { signal: this.recoveryMetadataSignal() },
       )
       if (input.expected !== undefined) {
         const trustedExec: Exec = async (cmd) => {
@@ -4407,6 +4764,7 @@ export class VercelSandboxProvider implements WorkspaceProvider {
             cmd: cmd[0]!,
             args: cmd.slice(1),
             cwd: VERCEL_WORKSPACE_PATH,
+            signal,
           })
           if (result.exitCode === null)
             throw new Error('trusted rewrite command has no exit status')
@@ -4414,8 +4772,8 @@ export class VercelSandboxProvider implements WorkspaceProvider {
             throw new Error('trusted rewrite requires command output capture')
           return {
             exitCode: result.exitCode,
-            stdout: await result.stdout!(),
-            stderr: await result.stderr!(),
+            stdout: await result.stdout!({ signal }),
+            stderr: await result.stderr!({ signal }),
           }
         }
         const capability = this.archiveTransport(trustedExec)
@@ -4442,6 +4800,7 @@ export class VercelSandboxProvider implements WorkspaceProvider {
             cmd: 'git',
             args: ['push', '--no-verify', 'origin', `${input.sha}:refs/heads/${input.branch}`],
             cwd: VERCEL_WORKSPACE_PATH,
+            signal,
           })
         } catch (error) {
           if (!(await this.isPublished(input))) throw error
@@ -4456,16 +4815,17 @@ export class VercelSandboxProvider implements WorkspaceProvider {
         cmd: 'git',
         args: ['update-ref', `refs/heads/${input.branch}`, input.sha],
         cwd: VERCEL_WORKSPACE_PATH,
+        signal,
       })
-      await sandbox.stop({ signal: this.operationSignal() })
+      await sandbox.stop({ signal: this.recoveryMetadataSignal() })
     } finally {
       try {
         await sandbox.update(
           { networkPolicy: (await this.normalNetworkPolicy(input.ref)).policy },
-          { signal: this.operationSignal() },
+          { signal: this.recoveryMetadataSignal() },
         )
       } finally {
-        await sandbox.stop({ signal: this.operationSignal() })
+        await this.recoveryStop(input.ref, sandbox)
       }
     }
   }

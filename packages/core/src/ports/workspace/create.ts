@@ -68,6 +68,10 @@ export interface CreateWorkspaceProviderOptions {
   fetchFn?: typeof fetch
   /** Plugin factory context `invocationSignal`; absent ⇒ `() => undefined`. */
   invocationSignal?: () => AbortSignal | undefined
+  /** Builtin-only: the hosted invocation's deadline (epoch ms). The built-in
+   * sandbox bounds every recovery-path provider call by it, so recovery
+   * never runs past the invocation. Plugin factories never receive it. */
+  invocationDeadlineAt?: number
 }
 
 export interface WorkspaceRuntime {

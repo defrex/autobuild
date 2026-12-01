@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { DISPATCHER, humanActor } from '../events/envelope'
 import { ForgeFailure } from '../ports/forge-failure'
 import { ForgeRequestDeferred } from '../ports/forge-request-context'
+import { WorkspaceRecoveryDeferred } from '../ports/workspace/recovery-step'
 import { MemoryBuildStore } from '../store/memory'
 import { readBuildFacts } from '../store/reduced-reads'
 import { manualClock } from '../testing/fixed'
@@ -52,6 +53,7 @@ describe('janitorDeferral', () => {
   test('repository scheduling signals defer the janitor', () => {
     expect(janitorDeferral(new ForgeCooldown(`Forge cooldown until ${resetAt}`))).toBe(true)
     expect(janitorDeferral(new ForgeRequestDeferred('deferred'))).toBe(true)
+    expect(janitorDeferral(new WorkspaceRecoveryDeferred('cleanup', { remainingMs: 5 }))).toBe(true)
     expect(janitorDeferral(new KernelGitUnavailable('git', 'missing'))).toBe(true)
   })
 
