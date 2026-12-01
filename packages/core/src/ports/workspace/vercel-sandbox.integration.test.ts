@@ -53,10 +53,23 @@ import {
   vercelOidcTokenScope,
   vercelSdkCredentials,
   sourceCheckoutPath,
+  executionExitPath,
+  type VercelCommand,
+  type VercelCommandLookup,
   type VercelSandboxFacade,
   type VercelSandboxHandle,
   type VercelSnapshotInfo,
 } from './vercel-sandbox'
+import { EXECUTION_EXIT_FILE_ENV, formatExecutionExit } from './execution-exit-marker'
+import {
+  isRecoveryDeferred,
+  recoveryStepOf,
+  WorkspaceRecoveryDeferred,
+  WorkspaceRecoveryStepError,
+} from './recovery-step'
+import type { BuildExecutionIdentity } from './build-execution'
+import type { EventWrite } from '../../events/catalog'
+import type { EventType } from '../../events/payloads'
 
 import { settleOpenExecution } from '../../processes/execution-settlement'
 import { settlePendingPublication } from '../../cli/publication-settlement'
@@ -233,8 +246,15 @@ class FakeSandbox implements VercelSandboxHandle {
     if (this.sessionExpiresAt !== undefined) this.sessionExpiresAt += duration
   }
 
+  /** The current session; an explicit resume moves it to a new one. */
+  sessionId = 'session-1'
+  /** Guest files a `cat` reads, by path (runner exit records). */
+  readonly guestFiles = new Map<string, string>()
+  /** `cat` reads that fail before answering. */
+  catFailures = 0
+
   currentSession() {
-    return { sessionId: 'session-1' }
+    return { sessionId: this.sessionId }
   }
 
   async getCommand(cmdId: string, _opts?: { signal?: AbortSignal }) {
@@ -367,6 +387,18 @@ class FakeSandbox implements VercelSandboxHandle {
       const requested = (params.args as string[]).find((arg) => arg.startsWith('bun@'))
       if (requested !== undefined)
         this.bunVersion = this.bunInstallVersion ?? requested.slice('bun@'.length)
+    }
+    if (params.cmd === 'cat' && this.guestFiles.size + this.catFailures > 0) {
+      const path = (params.args as string[])[0]!
+      if (path !== VERCEL_DISTRIBUTION_VERSION_MARKER) {
+        if (this.catFailures > 0) {
+          this.catFailures -= 1
+          throw new Error('guest read failed')
+        }
+        const content = this.guestFiles.get(path)
+        if (content === undefined) return { exitCode: 1, stdout: async () => '' }
+        return { exitCode: 0, stdout: async () => content }
+      }
     }
     if (params.cmd === 'cat') {
       const content = this.markerReadback ?? this.distributionVersion
@@ -533,6 +565,12 @@ function harness(
     egressReadCredential?: { username: string; password: string }
     /** A configured private-clone credential pair. */
     gitCredentialEnv?: { username: string; password: string }
+    /** Recovery budgets and the invocation deadline, threaded to the provider. */
+    recovery?: {
+      operationTimeoutMs?: number
+      recoveryTimeoutMs?: number
+      invocationDeadlineAt?: number
+    }
     /** Overrides the store's credential delegation; e.g. to record targets. */
     delegateCredential?: (
       storeRef: string,
@@ -557,7 +595,20 @@ function harness(
   const identityState = { current: '1.2.3' }
   /** Snapshot rows keyed by the exact environment name the purge uses. */
   const snapshotLists = new Map<string, VercelSnapshotInfo[]>()
+  /** Explicit resumes: the guest command count when each began, and an
+   * optional gate each awaits under its signal. */
+  const resumes: number[] = []
+  const resumeControl: { gate?: (signal?: AbortSignal) => Promise<void> } = {}
   const facade: VercelSandboxFacade = {
+    resume: async (name, signal) => {
+      resumes.push(sandbox.commands.length)
+      await resumeControl.gate?.(signal)
+      const current = await facade.get(name, signal)
+      if (current === null) return null
+      sandbox.sessionStatus = 'running'
+      sandbox.sessionId = `session-${resumes.length + 1}`
+      return current
+    },
     deleteByName: async () => {
       await sandbox.delete()
       return 'confirmed'
@@ -628,6 +679,12 @@ function harness(
         image: 'vercel/sandbox/universal:latest',
         vcpus: 4,
         timeoutSeconds: 2700,
+        ...(options.recovery?.operationTimeoutMs === undefined
+          ? {}
+          : { operationTimeoutMs: options.recovery.operationTimeoutMs }),
+        ...(options.recovery?.recoveryTimeoutMs === undefined
+          ? {}
+          : { recoveryTimeoutMs: options.recovery.recoveryTimeoutMs }),
         ...(options.snapshotExpirationSeconds === undefined
           ? {}
           : { snapshotExpirationSeconds: options.snapshotExpirationSeconds }),
@@ -691,6 +748,9 @@ function harness(
       ...(options.egressReadCredential !== undefined
         ? { egressReadCredential: options.egressReadCredential }
         : {}),
+      ...(options.recovery?.invocationDeadlineAt === undefined
+        ? {}
+        : { invocationDeadlineAt: options.recovery.invocationDeadlineAt }),
     })
   const provider = makeProvider()
   return {
@@ -698,6 +758,8 @@ function harness(
     provider,
     sandbox,
     facade,
+    resumes,
+    resumeControl,
     get createInput() {
       return createInput
     },
@@ -2701,6 +2763,7 @@ describe('VercelSandboxProvider', () => {
       cmd: 'git',
       args: ['push', '--no-verify', 'origin', `${SHA}:refs/heads/ab/remote-build`],
       cwd: VERCEL_WORKSPACE_PATH,
+      signal: expect.any(AbortSignal),
     })
     expect(h.sandbox.policies).toHaveLength(2)
     const temporary = JSON.stringify(h.sandbox.policies[0])
@@ -4713,7 +4776,7 @@ test('fencing rechecks the provider and never purges snapshots on unknown outcom
   unavailable = true
   expect(await h.provider.recovery.fence!(handle)).toMatchObject({
     outcome: 'unknown',
-    error: 'provider unavailable',
+    error: 'fence: provider unavailable',
   })
   expect(gets).toBe(2)
   expect(sandbox.deletes).toBe(0)
@@ -5035,5 +5098,509 @@ describe('refused guest archive pushes', () => {
     ])
     expect(refs.has(archive)).toBe(false)
     expect(refs.get('refs/heads/ab/remote-build')).toBe(SHA)
+  })
+})
+
+describe('stopped-sandbox recovery', () => {
+  async function startedExecution(
+    h: ReturnType<typeof harness>,
+    instance: string,
+  ): Promise<{ identity: BuildExecutionIdentity; ref: string; branch: string }> {
+    const workspace = await h.provider.provision({
+      repo: '/repo',
+      baseBranch: 'main',
+      branch: 'ab/remote-build',
+    })
+    h.sandbox.detachedWait = () => new Promise(() => undefined)
+    const execution = await h.provider.buildExecution.start({
+      slug: 'remote-build',
+      storeRef: 'https://store.example.test',
+      instance,
+      workspaceRef: workspace.ref,
+    })
+    await execution.detach()
+    return {
+      identity: { ...execution.identity!, instance },
+      ref: workspace.ref,
+      branch: workspace.branch,
+    }
+  }
+
+  test('the launch names the exit record, and no forwarded variable can redirect it', async () => {
+    const h = harness({
+      forwarded: [EXECUTION_EXIT_FILE_ENV],
+      accountEnv: {
+        ANTHROPIC_API_KEY: 'runtime-secret',
+        GITHUB_TOKEN: 'forge-secret',
+        [EXECUTION_EXIT_FILE_ENV]: '/tmp/elsewhere',
+      },
+    })
+    await startedExecution(h, 'i-env')
+    const launch = h.sandbox.commands.find(
+      (command) =>
+        command.detached === true &&
+        String((command.args as string[])[1]).includes('ab-build-runner'),
+    )
+    expect((launch!.env as Record<string, string>)[EXECUTION_EXIT_FILE_ENV]).toBe(
+      executionExitPath('i-env'),
+    )
+  })
+
+  test('a stopped sandbox settles a finished execution from its exit record', async () => {
+    const h = harness()
+    const { identity } = await startedExecution(h, 'i-done')
+    h.sandbox.sessionStatus = 'stopped'
+    h.sandbox.stopEffect = 'stopped'
+
+    // A harvest-style identity without an instance cannot be resolved: lost,
+    // with no resume.
+    const { instance: _omitted, ...withoutInstance } = identity
+    expect(await h.provider.buildExecution.observe!(withoutInstance)).toEqual({ state: 'lost' })
+    expect(h.resumes).toHaveLength(0)
+
+    // No exit record: the runner never finished. The resumed VM is stopped again.
+    let stops = h.sandbox.stops
+    expect(await h.provider.buildExecution.observe!(identity)).toEqual({ state: 'lost' })
+    expect(h.resumes).toHaveLength(1)
+    expect(h.sandbox.stops).toBe(stops + 1)
+
+    // A newer running session this observation did not resume, without a
+    // record, is never stopped.
+    h.sandbox.sessionStatus = 'running'
+    stops = h.sandbox.stops
+    expect(await h.provider.buildExecution.observe!(identity)).toEqual({ state: 'lost' })
+    expect(h.sandbox.stops).toBe(stops)
+
+    // With the record, settlement writes a completion and settles publication.
+    h.sandbox.sessionStatus = 'stopped'
+    h.sandbox.guestFiles.set(executionExitPath('i-done'), formatExecutionExit('i-done', 0))
+    const store = new MemoryBuildStore()
+    await store.createBuild({ slug: 'remote-build', repo: 'repo' })
+    let publications = 0
+    const settled = await settleOpenExecution(
+      {
+        store,
+        execution: h.restart().buildExecution,
+        settlePublication: async () => {
+          publications += 1
+        },
+      },
+      'remote-build',
+      { ...identity, instance: 'i-done' },
+    )
+    expect(settled).toBe('settled')
+    expect((await store.getEvents('remote-build')).map((event) => event.payload)).toEqual([
+      expect.objectContaining({ instance: 'i-done', outcome: 'completed', exitCode: 0 }),
+    ])
+    expect(publications).toBe(1)
+    expect(h.sandbox.sessionStatus).toBe('stopped')
+  })
+
+  test.each(['read', 'append', 'stop'] as const)(
+    'recovery interrupted at the %s settles from a fresh provider',
+    async (interruption) => {
+      let remoteHead = null as string | null
+      const h = harness({ publishedSha: () => remoteHead })
+      const { identity, ref, branch } = await startedExecution(h, 'i-r')
+      const command = h.sandbox.runCommand.bind(h.sandbox)
+      h.sandbox.runCommand = async (params) => {
+        if (params.cmd === 'git' && (params.args as string[])[0] === 'push') remoteHead = SHA
+        return command(params)
+      }
+      h.sandbox.sessionStatus = 'stopped'
+      h.sandbox.stopEffect = 'stopped'
+      h.sandbox.guestFiles.set(executionExitPath('i-r'), formatExecutionExit('i-r', 0))
+
+      class FailEndedOnce extends MemoryBuildStore {
+        failEnded = false
+        override async append<T extends EventType>(slug: string, event: EventWrite<T>) {
+          if (this.failEnded && event.type === 'execution.ended') {
+            this.failEnded = false
+            throw new Error('store unavailable')
+          }
+          return super.append(slug, event)
+        }
+      }
+      const store = new FailEndedOnce()
+      await store.createBuild({ slug: 'remote-build', repo: '/repo', branch })
+      await store.append('remote-build', {
+        actor: DISPATCHER,
+        type: 'workspace.provisioned',
+        payload: {
+          provider: h.provider.name,
+          ref,
+          path: ref,
+          branch,
+          base: { source: 'remote', sha: 'b'.repeat(40) },
+          remote: true,
+        },
+      })
+      await store.append('remote-build', {
+        actor: DISPATCHER,
+        type: 'execution.started',
+        payload: { ...identity, instance: 'i-r' },
+      })
+      await store.claimLease('remote-build', 'i-r', 60_000)
+      const notes = await store.putArtifact('remote-build', {
+        kind: 'implement-notes',
+        content: 'implemented',
+      })
+      await store.append('remote-build', {
+        actor: agentActor('implement', 'guest'),
+        type: 'publication.requested',
+        payload: {
+          operation: 'implement',
+          branch,
+          sha: SHA,
+          round: 1,
+          base: 'b'.repeat(40),
+          artifact: { kind: notes.kind, rev: notes.revision },
+        },
+      })
+      const settle = (provider: VercelSandboxProvider) =>
+        settleOpenExecution(
+          {
+            store,
+            execution: provider.buildExecution,
+            settlePublication: (slug) =>
+              settlePendingPublication(
+                {
+                  store,
+                  storeRef: 'https://store.example.test',
+                  publication: provider.publication,
+                  forge: new FakeForge(),
+                  workspacePath: '/missing-vercel-settlement-cache',
+                  exec: spawnExec,
+                  ids: sequentialIds(),
+                  runId: 'settlement',
+                },
+                slug,
+              ),
+          },
+          'remote-build',
+          { ...identity, instance: 'i-r' },
+        )
+
+      if (interruption === 'read') h.sandbox.catFailures = 1
+      if (interruption === 'stop') h.sandbox.stopFailures = 1
+      if (interruption === 'append') {
+        store.failEnded = true
+        await expect(settle(h.provider)).rejects.toThrow('store unavailable')
+      } else expect(await settle(h.provider)).toBe('running')
+      expect(h.resumes).toHaveLength(1)
+      const types = async () => (await store.getEvents('remote-build')).map((e) => e.type)
+      expect(await types()).not.toContain('execution.ended')
+
+      // A fresh provider shares only the facade and the durable log.
+      expect(await settle(h.restart())).toBe('settled')
+      const events = await store.getEvents('remote-build')
+      expect(events.find((e) => e.type === 'execution.ended')?.payload).toMatchObject({
+        instance: 'i-r',
+        outcome: 'completed',
+      })
+      expect(await types()).toContain('implement.completed')
+      expect(remoteHead).toBe(SHA)
+    },
+  )
+
+  test('preservation resumes a stopped sandbox explicitly under the recovery budget', async () => {
+    const h = harness({ recovery: { operationTimeoutMs: 50, recoveryTimeoutMs: 400 } })
+    const workspace = await h.provider.provision({
+      repo: '/repo',
+      baseBranch: 'main',
+      branch: 'ab/remote-build',
+    })
+    const preserve = () =>
+      h.provider.publication.preserve({
+        ref: workspace.ref,
+        slug: 'remote-build',
+        branch: workspace.branch,
+        base: SHA,
+        candidates: [],
+        replaced: [],
+        neverExecuted: false,
+      })
+    // A cold resume slower than the acknowledgement cap still succeeds, and
+    // it happens before any guest command (here, the checkout probe).
+    h.sandbox.sessionStatus = 'stopped'
+    h.sandbox.checkout = false
+    const commandsBefore = h.sandbox.commands.length
+    h.resumeControl.gate = () => new Promise((resolve) => setTimeout(resolve, 120))
+    expect(await preserve()).toEqual({ outcome: 'absent' })
+    expect(h.resumes).toEqual([commandsBefore])
+    expect(h.sandbox.commands[commandsBefore]).toMatchObject({ cmd: 'test' })
+
+    // A resume that outlasts the recovery budget names the resume step.
+    h.sandbox.sessionStatus = 'stopped'
+    h.resumeControl.gate = (signal) =>
+      new Promise((_, reject) => signal?.addEventListener('abort', () => reject(signal.reason)))
+    const failure = await preserve().catch((error: unknown) => error)
+    expect(failure).toBeInstanceOf(WorkspaceRecoveryStepError)
+    expect(recoveryStepOf(failure)).toBe('resume')
+    expect((failure as Error).message).toContain('400 ms recovery timeout')
+  })
+
+  test('a short invocation deadline defers recovery without resuming', async () => {
+    const h = harness({
+      recovery: {
+        operationTimeoutMs: 1_000,
+        recoveryTimeoutMs: 120_000,
+        invocationDeadlineAt: Date.now() + 60_000,
+      },
+    })
+    const { identity, ref, branch } = await startedExecution(h, 'i-late')
+    h.sandbox.sessionStatus = 'stopped'
+    h.sandbox.guestFiles.set(executionExitPath('i-late'), formatExecutionExit('i-late', 0))
+    const commands = h.sandbox.commands.length
+    expect(await h.provider.buildExecution.observe!(identity)).toEqual({ state: 'running' })
+    // A fresh provider: the launching one still holds the execution active.
+    const failure = await h
+      .restart()
+      .publication.preserve({
+        ref,
+        slug: 'remote-build',
+        branch,
+        base: SHA,
+        candidates: [],
+        replaced: [],
+        neverExecuted: false,
+      })
+      .catch((error: unknown) => error)
+    expect(failure).toBeInstanceOf(WorkspaceRecoveryDeferred)
+    expect(h.resumes).toHaveLength(0)
+    expect(h.sandbox.commands).toHaveLength(commands)
+  })
+
+  test('fence and reap never stop an already-stopped sandbox', async () => {
+    const h = harness()
+    const workspace = await h.provider.provision({
+      repo: '/repo',
+      baseBranch: 'main',
+      branch: 'ab/remote-build',
+    })
+    h.sandbox.sessionStatus = 'stopped'
+    const stops = h.sandbox.stops
+    expect(await h.provider.recovery.fence!(workspace)).toEqual({ outcome: 'confirmed' })
+    const reaped = await h.provider.recovery.reap(workspace)
+    expect(reaped.outcome).toBe('confirmed')
+    expect(reaped.snapshots?.outcome).toBe('confirmed')
+    expect(h.sandbox.snapshots).toEqual([])
+    expect(h.sandbox.stops).toBe(stops)
+    expect(h.sandbox.deletes).toBe(1)
+  })
+})
+
+/** Every call hangs until its signal aborts, unless `answers` resolves it. */
+class HangingSandbox implements VercelSandboxHandle {
+  readonly name = 'hanging'
+  sessionStatus: VercelSandboxHandle['sessionStatus'] = 'running'
+  readonly calls: Array<{ method: string; start: number; end?: number }> = []
+  answers = new Set<string>()
+
+  hang(method: string, signal: AbortSignal | undefined): Promise<never> {
+    const call: { method: string; start: number; end?: number } = { method, start: Date.now() }
+    this.calls.push(call)
+    return new Promise((_, reject) => {
+      if (signal === undefined) return
+      const abort = () => {
+        call.end = Date.now()
+        reject(signal.reason)
+      }
+      if (signal.aborted) abort()
+      else signal.addEventListener('abort', abort, { once: true })
+    })
+  }
+  answer(method: string): boolean {
+    if (!this.answers.has(method)) return false
+    this.answers.delete(method)
+    this.calls.push({ method, start: Date.now(), end: Date.now() })
+    return true
+  }
+  currentSession() {
+    return { sessionId: 'session-1' }
+  }
+  async getCommand(_id: string, opts?: { signal?: AbortSignal }): Promise<VercelCommandLookup> {
+    return this.hang('getCommand', opts?.signal)
+  }
+  /** When set, commands complete at once but their output streams hang. */
+  completeCommands = false
+  async runCommand(params: {
+    signal?: AbortSignal
+  }): Promise<VercelCommand | { exitCode: number }> {
+    if (!this.completeCommands) return this.hang('runCommand', params.signal)
+    this.calls.push({ method: 'runCommand', start: Date.now(), end: Date.now() })
+    return {
+      exitCode: 0,
+      stdout: (opts?: { signal?: AbortSignal }) => this.hang('stdout', opts?.signal),
+      stderr: (opts?: { signal?: AbortSignal }) => this.hang('stderr', opts?.signal),
+    } as unknown as VercelCommand
+  }
+  async writeFiles(_files: unknown, opts?: { signal?: AbortSignal }) {
+    return this.hang('writeFiles', opts?.signal)
+  }
+  async stop(opts?: { signal?: AbortSignal }) {
+    if (this.answer('stop')) return
+    return this.hang('stop', opts?.signal)
+  }
+  async delete(opts?: { signal?: AbortSignal }) {
+    return this.hang('delete', opts?.signal)
+  }
+  async update(_params: unknown, opts?: { signal?: AbortSignal }) {
+    if (this.answer('update')) return
+    return this.hang('update', opts?.signal)
+  }
+  async extendTimeout(_duration: number, opts?: { signal?: AbortSignal }) {
+    return this.hang('extendTimeout', opts?.signal)
+  }
+}
+
+describe('recovery never outlives the invocation deadline', () => {
+  const SLACK_MS = 25
+
+  function hanging(deadlineAfterMs: number | undefined) {
+    const sandbox = new HangingSandbox()
+    const facade: VercelSandboxFacade = {
+      get: async () => sandbox,
+      resume: (_name, signal) => sandbox.hang('resume', signal),
+      create: async () => sandbox,
+      deleteByName: (_name, signal) => sandbox.hang('deleteByName', signal),
+      listSnapshots: async () => [],
+      deleteSnapshot: async () => undefined,
+    }
+    const deadline = deadlineAfterMs === undefined ? undefined : Date.now() + deadlineAfterMs
+    const provider = new VercelSandboxProvider({
+      config: {
+        image: 'vercel/sandbox/universal:latest',
+        vcpus: 4,
+        timeoutSeconds: 2700,
+        failoverRegions: [],
+        environmentVariables: [],
+        operationTimeoutMs: 50,
+        recoveryTimeoutMs: 200,
+      },
+      env: { GITHUB_TOKEN: 'forge-secret' },
+      storeRef: 'https://store.example.test',
+      storeToken: 'scoped-store-token',
+      repo: '/repo',
+      facade,
+      origin: async () => 'https://github.com/acme/app.git',
+      remoteBranchHead: async () => undefined,
+      ...(deadline === undefined ? {} : { invocationDeadlineAt: deadline }),
+    })
+    const outlived = () =>
+      deadline === undefined
+        ? []
+        : sandbox.calls.filter(
+            (call) => call.start > deadline || (call.end ?? Infinity) > deadline + SLACK_MS,
+          )
+    return { sandbox, provider, outlived }
+  }
+  const workspace = {
+    provider: 'vercel-sandbox',
+    ref: 'hanging',
+    path: VERCEL_WORKSPACE_PATH,
+    branch: 'ab/remote-build',
+  }
+
+  test('preservation and publication defer at the deadline and leave the ref uncertain', async () => {
+    for (const operation of ['preserve', 'publish'] as const) {
+      const h = hanging(250)
+      h.sandbox.answers.add('update')
+      const run =
+        operation === 'preserve'
+          ? h.provider.publication.preserve({
+              ref: 'hanging',
+              slug: 'remote-build',
+              branch: 'ab/remote-build',
+              base: SHA,
+              candidates: [],
+              replaced: [],
+              neverExecuted: false,
+            })
+          : h.provider.publication.publish({ ref: 'hanging', sha: SHA, branch: 'ab/remote-build' })
+      const failure = await run.catch((error: unknown) => error)
+      expect(isRecoveryDeferred(failure)).toBe(true)
+      expect(h.outlived()).toEqual([])
+      expect(h.sandbox.calls.map((call) => call.method)).toEqual([
+        'update',
+        'runCommand',
+        'update',
+        'stop',
+      ])
+      // The stop the deadline cut short leaves teardown unconfirmed.
+      await expect(
+        h.provider.publication.publish({ ref: 'hanging', sha: SHA, branch: 'ab/remote-build' }),
+      ).rejects.toThrow('teardown is confirmed')
+    }
+  })
+
+  test('reap and fence defer at the deadline; without one the acknowledgement cap holds', async () => {
+    const reap = hanging(150)
+    const reaped = await reap.provider.recovery.reap(workspace).catch((error: unknown) => error)
+    expect(isRecoveryDeferred(reaped)).toBe(true)
+    expect(reap.outlived()).toEqual([])
+
+    const fence = hanging(120)
+    await expect(fence.provider.recovery.fence!(workspace)).rejects.toBeInstanceOf(
+      WorkspaceRecoveryDeferred,
+    )
+    expect(fence.outlived()).toEqual([])
+
+    const unbounded = hanging(undefined)
+    const started = Date.now()
+    const outcome = await unbounded.provider.recovery.fence!(workspace)
+    expect(outcome).toMatchObject({ outcome: 'unknown', error: expect.stringMatching(/^fence: /) })
+    expect(Date.now() - started).toBeLessThan(200)
+  })
+
+  test('a stalled command output stream never holds recovery past the deadline', async () => {
+    // Observation reads the exit record on a newer running session.
+    const observed = hanging(250)
+    observed.sandbox.completeCommands = true
+    expect(
+      await observed.provider.buildExecution.observe!({
+        provider: 'vercel-sandbox',
+        workspaceRef: 'hanging',
+        sessionId: 'session-0',
+        commandId: 'cmd-1',
+        instance: 'i-1',
+      }),
+    ).toEqual({ state: 'running' })
+    expect(observed.sandbox.calls.map((call) => call.method)).toContain('stdout')
+    expect(observed.outlived()).toEqual([])
+
+    // Preservation's trusted guest git reads output too.
+    const preserved = hanging(250)
+    preserved.sandbox.completeCommands = true
+    preserved.sandbox.answers.add('update')
+    const failure = await preserved.provider.publication
+      .preserve({
+        ref: 'hanging',
+        slug: 'remote-build',
+        branch: 'ab/remote-build',
+        base: SHA,
+        candidates: [],
+        replaced: [],
+        neverExecuted: false,
+      })
+      .catch((error: unknown) => error)
+    expect(isRecoveryDeferred(failure)).toBe(true)
+    expect(preserved.sandbox.calls.map((call) => call.method)).toContain('stdout')
+    expect(preserved.outlived()).toEqual([])
+  })
+
+  test('observation of a stopped sandbox waits for an invocation with time to resume', async () => {
+    const h = hanging(250)
+    h.sandbox.sessionStatus = 'stopped'
+    expect(
+      await h.provider.buildExecution.observe!({
+        provider: 'vercel-sandbox',
+        workspaceRef: 'hanging',
+        sessionId: 'session-1',
+        commandId: 'cmd-1',
+        instance: 'i-1',
+      }),
+    ).toEqual({ state: 'running' })
+    expect(h.sandbox.calls).toEqual([])
   })
 })

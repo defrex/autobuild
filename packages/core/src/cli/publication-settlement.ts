@@ -1,6 +1,7 @@
 import { recoverLostCandidate } from '../kernel/reconcile-restack'
 import { publicationRetryGate, retryPublicationEffect } from '../kernel/publication-retry'
 import { ForgeRequestDeferred } from '../ports/forge-request-context'
+import { isRecoveryDeferred } from '../ports/workspace/recovery-step'
 import { stat } from 'node:fs/promises'
 import { deferMixedVersion, MixedVersionDeferral } from '../kernel/mixed-version'
 import { suspendNativeLanding } from '../kernel/landing-publication'
@@ -427,6 +428,9 @@ export async function settlePendingPublication(
     }
   } catch (error) {
     if (error instanceof ForgeRequestDeferred) throw error
+    // The invocation deadline cut recovery short: the request stays pending
+    // and a later invocation settles it. Never a failed finalize step.
+    if (isRecoveryDeferred(error)) throw error
     if (error instanceof MixedVersionDeferral) return
     if (request.payload.operation !== 'finalize-step') throw error
     const detail = error instanceof Error ? error.message : String(error)
