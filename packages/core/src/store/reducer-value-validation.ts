@@ -160,7 +160,10 @@ export function unionCandidates(
   const key = discriminantKey(value)
   if (key === undefined) return items.filter((item) => !discriminantMismatch(table, item, value))
   let cache = unionCandidateCache.get(shape)
-  if (!cache) unionCandidateCache.set(shape, (cache = new Map()))
+  if (!cache) {
+    cache = new Map()
+    unionCandidateCache.set(shape, cache)
+  }
   let found = cache.get(key)
   if (!found) {
     found = items.filter((item) => !discriminantMismatch(table, item, value))
@@ -189,7 +192,10 @@ const propEntryCache = new WeakMap<
 /** Declared properties of an object shape, computed once per (immutable) shape. */
 export function propEntries(shape: Shape) {
   let entries = propEntryCache.get(shape)
-  if (!entries) propEntryCache.set(shape, (entries = Object.entries(shape.props ?? {})))
+  if (!entries) {
+    entries = Object.entries(shape.props ?? {})
+    propEntryCache.set(shape, entries)
+  }
   return entries
 }
 

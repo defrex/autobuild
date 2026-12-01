@@ -23,7 +23,10 @@ const size = (value: unknown) => (value === undefined ? 0 : JSON.stringify(value
  * property and gives every array one element. A cycle yields no samples. */
 export function populatedSamples(catalog: ReducerValueCatalog, id: string): unknown[] {
   let cache = sampleCaches.get(catalog)
-  if (!cache) sampleCaches.set(catalog, (cache = new Map()))
+  if (!cache) {
+    cache = new Map()
+    sampleCaches.set(catalog, cache)
+  }
   const cached = cache.get(id)
   if (cached) return cached
   cache.set(id, IN_PROGRESS)
