@@ -153,6 +153,23 @@ export function projectIntegrationRow(
 
 /** Recomputed from the whole already-read repository, even on an empty parent delta.
  * Never mutate cached rows or snapshots; leaf identity is preserved. */
+/** The settled child builds `enrichIntegrationRows` needs records for beyond
+ * `listed`: children of the rendered node rows whose ticket identity or title
+ * is still unresolved. Bounded by the rendered rows, never by history. */
+export function unresolvedIntegrationRecords(
+  rows: readonly DashboardBuild[],
+  listed: ReadonlySet<string>,
+): string[] {
+  const wanted = new Set<string>()
+  for (const row of rows)
+    for (const child of row.integrationDetail?.children ?? []) {
+      if (!child.builds?.length) continue
+      if (!child.builds.includes(child.id) && child.title !== 'title unavailable') continue
+      for (const slug of child.builds) if (!listed.has(slug)) wanted.add(slug)
+    }
+  return [...wanted]
+}
+
 export function enrichIntegrationRows(
   rows: readonly DashboardBuild[],
   records: readonly BuildRecord[] = [],

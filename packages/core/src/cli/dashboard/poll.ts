@@ -1,4 +1,4 @@
-import { enrichIntegrationRows } from './integration-row'
+import { enrichIntegrationRows, unresolvedIntegrationRecords } from './integration-row'
 import {
   dispatchCapacity,
   startClaimDemand,
@@ -356,6 +356,9 @@ export class DashboardBuildPollCache {
   /** Bounded path: the changed-builds watermark and the visible builds. */
   private feed: string | undefined
   private visible = new Map<string, BoundedEntry>()
+  /** Settled child records the visible node rows still resolve titles from;
+   * each is read once while a row needs it. */
+  private settled = new Map<string, BuildRecord | null>()
   private committedRevision = 0
   private refreshTail: Promise<void> = Promise.resolve()
 
@@ -563,9 +566,17 @@ export class DashboardBuildPollCache {
       next = new Map()
       for (const entry of entries) if (entry !== undefined) next.set(entry.record.slug, entry)
     }
+    const rows = [...next.values()].flatMap((entry) => (entry.build ? [entry.build] : []))
+    const settled = new Map<string, BuildRecord | null>()
+    const wanted = unresolvedIntegrationRecords(rows, new Set(next.keys()))
+    const missing = wanted.filter((slug) => !this.settled.has(slug))
+    const read = await mapBounded(missing, (slug) => reader.getBuild(slug))
+    missing.forEach((slug, at) => settled.set(slug, read[at] ?? null))
+    for (const slug of wanted) if (!settled.has(slug)) settled.set(slug, this.settled.get(slug)!)
     // Publish once, after every read succeeded.
     this.feed = feed
     this.visible = next
+    this.settled = settled
     this.config = config
     this.configRevision = configRevision
     this.committedRevision += 1
@@ -615,7 +626,12 @@ export class DashboardBuildPollCache {
       revision: this.committedRevision,
       builds: enrichIntegrationRows(
         builds,
-        [...this.visible.values()].map((entry) => entry.record),
+        [
+          ...[...this.visible.values()].map((entry) => entry.record),
+          ...[...this.settled.values()].filter(
+            (record): record is BuildRecord => record?.repo === this.repo,
+          ),
+        ].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.slug.localeCompare(b.slug)),
       ),
       states,
       capacityBuilds,
