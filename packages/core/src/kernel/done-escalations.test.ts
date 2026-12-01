@@ -228,7 +228,7 @@ describe('doneEscalations', () => {
     // open then, a janitor one included. Escalations raised after it, by
     // abort or discard cleanup or later, stay listed until closed.
     const abandoned: Write = ['build.completed', { outcome: 'abandoned' }]
-    const listed = (slug: string) => ({ slug, kind: 'work' })
+    const listed = (slug: string) => ({ slug, kind: 'work' as const })
     expect(contribution(log(raised('e1'), aborted, abandoned), 'abandoned')).toBeNull()
     expect(
       contribution(log(janitorEscalated('j1'), raised('e1'), aborted, abandoned), 'janitor'),

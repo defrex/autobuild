@@ -8724,16 +8724,21 @@ export async function openBuildListingReadBudget(opts: { commands?: boolean } = 
       repo,
       created: created('done-abort-closed'),
     })
-    for (const write of [
-      {
-        actor: KERNEL,
-        type: 'escalation.raised',
-        payload: { id: 'abort-closed', phase: 'implement', source: 'agent', question: 'q' },
-      },
-      { actor: DISPATCHER, type: 'build.aborted', payload: {} },
-      { actor: DISPATCHER, type: 'build.completed', payload: { outcome: 'abandoned' } },
-    ] as const)
-      await store.append('done-abort-closed', write)
+    await store.append('done-abort-closed', {
+      actor: KERNEL,
+      type: 'escalation.raised',
+      payload: { id: 'abort-closed', phase: 'implement', source: 'agent', question: 'q' },
+    })
+    await store.append('done-abort-closed', {
+      actor: DISPATCHER,
+      type: 'build.aborted',
+      payload: {},
+    })
+    await store.append('done-abort-closed', {
+      actor: DISPATCHER,
+      type: 'build.completed',
+      payload: { outcome: 'abandoned' },
+    })
     for (let i = 0; i < settled; i++) {
       const slug = `settled-${i}`
       await store.createBuild({ slug, repo, created: created(slug) })
