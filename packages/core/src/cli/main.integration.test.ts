@@ -136,7 +136,7 @@ describe('runCli — routing and exit codes', () => {
       'ab resume <slug>',
       'ab hold <slug>',
       'ab merge <slug>',
-      'ab priority <slug> urgent|normal',
+      'ab priority <slug> urgent|high|normal|low',
       'ab answer <slug>',
       'ab answer <slug> [<text>] --review-round-ceiling <n>',
       'ab answer <slug> [<text>] --dismiss',
