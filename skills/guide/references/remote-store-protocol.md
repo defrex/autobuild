@@ -515,9 +515,11 @@ whose payload carries values the release predates; a malformed display event lea
 the answer unchanged. Cursor, progress, and compatibility facts remain canonical. The
 required `seenTypes` set retains the event types known to that released reader.
 Widened literals are rewritten to a declared older equivalent (a `provisioning` or
-`failed` sandbox reaches older readers as `stopped`), or omitted when optional and
-descriptive, per the service's released-value policy. Other required values that
-cannot be represented retain typed incompatibility behavior. Every divergence from a
+`failed` sandbox reaches older readers as `stopped`), or omitted when optional, per the
+service's released-value policy, only where released readers then behave the same.
+A value that drives released decisions, such as an escalation's policy cause, is not
+rewritten or omitted: like other unrepresentable required values, it retains typed
+incompatibility behavior. Every divergence from a
 supported contract must be declared there, and populated values covering every
 variant are tested against every supported contract. The request’s
 `x-autobuild-catalog-identity` may identify the generated finished-value catalog.

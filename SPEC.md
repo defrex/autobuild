@@ -5425,10 +5425,10 @@ event under the server's catalog whose payload carries values the release
 predates; a malformed display event leaves the answer unchanged. Cursor,
 progress, and compatibility facts remain canonical. The required `seenTypes` set
 retains the event types known to that released reader. A declared
-released-value policy rewrites a widened literal to an older equivalent that
-behaves the same for older readers, or omits it when the field is optional and
-descriptive. Other unrepresentable required values remain typed
-incompatibilities. Every divergence from a supported contract is declared in that
+released-value policy rewrites a widened literal to an older equivalent, or omits
+it when the field is optional, only where released readers then behave the same.
+A value that drives released decisions, such as an escalation's policy cause, and
+other unrepresentable required values remain typed incompatibilities. Every divergence from a supported contract is declared in that
 policy, and populated values covering every union variant are tested against
 every supported contract. A request may
 identify its generated finished-value catalog in `x-autobuild-catalog-identity`;

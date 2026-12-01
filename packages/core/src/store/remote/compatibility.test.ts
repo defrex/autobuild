@@ -369,7 +369,7 @@ test('unrecognized source catalogs preserve canonical fields and event facts', (
 })
 
 import { MemoryBuildStore } from '../memory'
-import { DISPATCHER, humanActor, KERNEL } from '../../events/envelope'
+import { agentActor, DISPATCHER, humanActor, KERNEL } from '../../events/envelope'
 
 for (const release of matrixReleases)
   test(`published ${release.version}: new latest-event discriminants are omitted only from optional display fields, including nested state`, async () => {
@@ -898,36 +898,91 @@ for (const release of matrixReleases)
   test(`published ${release.version}: a well-formed display event carrying a newer payload literal is omitted`, async () => {
     const catalog = RELEASED_REDUCER_VALUES[release.contract!]!
     const store = new MemoryBuildStore()
-    await store.createBuild({ slug: 'released-widened-event', repo: 'repo' })
-    await store.append('released-widened-event', {
-      actor: KERNEL,
+    const slug = 'released-widened-event'
+    await store.createBuild({ slug, repo: 'repo' })
+    await store.append(slug, {
+      actor: agentActor('implement', 's_1'),
       type: 'escalation.raised',
-      payload: {
-        id: 'esc-1',
-        phase: 'setup',
-        source: 'policy',
-        policyCause: 'target-rewritten',
-        question: 'Accept the rewritten target?',
-      },
+      payload: { id: 'esc-1', phase: 'implement', round: 1, source: 'agent', question: 'Which?' },
     })
-    const answer = await store.getReducerValue(
-      { kind: 'build', slug: 'released-widened-event' },
-      { reducer: 'build' },
-    )
+    await store.append(slug, {
+      actor: humanActor('operator'),
+      type: 'escalation.answered',
+      payload: { id: 'esc-1', answer: 'Continue.', resolution: 'accept-target' },
+    })
+    const answer = await store.getReducerValue({ kind: 'build', slug }, { reducer: 'build' })
     const projected = reducerValueForClient(identityOf(release), 'build', answer, matrixReleases)
     expect(projectReducerValue('build', projected.value, catalog)).toEqual({
       value: projected.value,
     })
     const served = projected.value as {
       lastEvent?: { type: string }
-      openEscalations: { id: string; policyCause?: string }[]
+      answeredEscalations: { id: string; resolution: string }[]
     }
-    expect(served.openEscalations.map((escalation) => escalation.id)).toEqual(['esc-1'])
-    if (catalogDeclares(catalog, 'target-rewritten')) {
-      expect(served.lastEvent?.type).toBe('escalation.raised')
-      expect(served.openEscalations[0]!.policyCause).toBe('target-rewritten')
+    expect(served.answeredEscalations.map((escalation) => escalation.id)).toEqual(['esc-1'])
+    if (catalogDeclares(catalog, 'accept-target')) {
+      expect(served.lastEvent?.type).toBe('escalation.answered')
+      expect(served.answeredEscalations[0]!.resolution).toBe('accept-target')
     } else {
       expect(served).not.toHaveProperty('lastEvent')
-      expect(served.openEscalations[0]).not.toHaveProperty('policyCause')
+      expect(served.answeredEscalations[0]!.resolution).toBe('retry')
+    }
+  })
+
+/** The released engines' legacy marker (engine reconcileNoProgressRaisedAfter):
+ * a reconcile policy escalation with neither cause nor round. */
+const legacyReconcileNoProgress = (escalation: {
+  source: string
+  phase: string
+  policyCause?: string
+  round?: number
+}) =>
+  escalation.source === 'policy' &&
+  escalation.phase === 'reconcile' &&
+  escalation.policyCause === undefined &&
+  escalation.round === undefined
+
+for (const release of matrixReleases)
+  test(`published ${release.version}: a policy cause the release predates refuses instead of becoming the legacy reconcile marker`, async () => {
+    const catalog = RELEASED_REDUCER_VALUES[release.contract!]!
+    const store = new MemoryBuildStore()
+    const slug = 'released-target-rewrite'
+    await store.createBuild({ slug, repo: 'repo' })
+    // The build runner raises exactly this during a reconcile target rewrite.
+    await store.append(slug, {
+      actor: KERNEL,
+      type: 'escalation.raised',
+      payload: {
+        id: 'esc-1',
+        phase: 'reconcile',
+        source: 'policy',
+        policyCause: 'target-rewritten',
+        question: 'Accept the rewritten target?',
+      },
+    })
+    await store.append(slug, {
+      actor: humanActor('operator'),
+      type: 'escalation.answered',
+      payload: { id: 'esc-1', answer: 'Accept.', resolution: 'accept-target' },
+    })
+    const knows = catalogDeclares(catalog, 'target-rewritten')
+    for (const reducer of ['build', 'buildReadFacts', 'buildStreamSeed']) {
+      if (!Object.hasOwn(catalog.versions, reducer)) continue
+      const answer = await store.getReducerValue({ kind: 'build', slug }, { reducer })
+      const served = reducerValueForClient(identityOf(release), reducer, answer, matrixReleases)
+      if (!knows) {
+        // Canonical answer back: the client raises its typed incompatibility.
+        expect(served, reducer).toBe(answer)
+        expect(projectReducerValue(reducer, served.value, catalog), reducer).toHaveProperty('path')
+        continue
+      }
+      const value = served.value as Record<string, unknown>
+      const state = (
+        reducer === 'build' ? value : value[reducer === 'buildReadFacts' ? 'state' : 'build']
+      ) as {
+        answeredEscalations: Parameters<typeof legacyReconcileNoProgress>[0][]
+      }
+      expect(state.answeredEscalations.map(legacyReconcileNoProgress), reducer).toEqual([false])
+      expect(state.answeredEscalations[0]!.policyCause, reducer).toBe('target-rewritten')
     }
   })

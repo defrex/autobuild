@@ -29,6 +29,8 @@ function catalogs(): { current: ReducerValueCatalog; release: ReducerValueCatalo
     stopped: lit('stopped'),
     failed: lit('failed'),
     note: { kind: 'union', items: ['str', 'none'] },
+    c1: lit('c1'),
+    c2: lit('c2'),
     str: { kind: 'string' },
     none: { kind: 'undefined' },
     tree: obj({ children: ['trees', true] }),
@@ -39,6 +41,7 @@ function catalogs(): { current: ReducerValueCatalog; release: ReducerValueCatalo
       tags: ['tags', false],
       note: ['note', true],
       tree: ['tree', true],
+      cause: ['cause', true],
     }),
   }
   return {
@@ -49,6 +52,7 @@ function catalogs(): { current: ReducerValueCatalog; release: ReducerValueCatalo
         ev: { kind: 'union', items: ['evA', 'evNew'] },
         state: { kind: 'union', items: ['live', 'stopped', 'failed'] },
         mode: { kind: 'union', items: ['m1', 'm2'] },
+        cause: { kind: 'union', items: ['c2', 'c1', 'none'] },
       },
     },
     release: {
@@ -58,6 +62,7 @@ function catalogs(): { current: ReducerValueCatalog; release: ReducerValueCatalo
         ev: { kind: 'union', items: ['evA'] },
         state: { kind: 'union', items: ['live', 'stopped'] },
         mode: { kind: 'union', items: ['m1'] },
+        cause: { kind: 'union', items: ['c1', 'none'] },
       },
     },
   }
@@ -75,7 +80,14 @@ test('populated samples place every variant, keep the base fully populated and t
       samples.some((sample) => JSON.stringify(sample.items) === `[{"state":"${state}"}]`),
     ).toBe(true)
   expect(samples.some((sample) => JSON.stringify(sample.tags) === '{"k0":"m2"}')).toBe(true)
-  expect(Object.keys(samples[0]!).sort()).toEqual(['event', 'items', 'note', 'tags', 'tree'])
+  expect(Object.keys(samples[0]!).sort()).toEqual([
+    'cause',
+    'event',
+    'items',
+    'note',
+    'tags',
+    'tree',
+  ])
   expect(samples[0]!.tree).toEqual({ children: [] })
 })
 
@@ -92,6 +104,7 @@ test('the sweep applies declared maps, repairs refuse sites and reports undeclar
   const policy: ReleasedValuePolicy[] = [
     { kind: 'map', sites: ['r:$.items[].state'], map: { failed: 'stopped' }, reason: 'test' },
     { kind: 'refuse', sites: ['r:$.event'], reason: 'test' },
+    { kind: 'omit', sites: ['r:$.cause'], values: ['c2'], reason: 'test' },
   ]
   const sweep = (declared: ReleasedValuePolicy[]) =>
     sweepReleasedValues({
@@ -115,6 +128,10 @@ test('the sweep applies declared maps, repairs refuse sites and reports undeclar
   // The only sample carrying `m2` also carries the refused `new` event first:
   // without the repair, the refuse site would mask the undeclared record entry.
   expect(declared.failures).toEqual(['r $.tags[*] "m1" 0.1.0'])
-  expect([...declared.exercised].sort()).toEqual(['r:$.event', 'r:$.items[].state'])
-  expect(sweep([]).failures).toEqual(['r $.event.type "a" 0.1.0', 'r $.items[].state "live" 0.1.0'])
+  expect([...declared.exercised].sort()).toEqual(['r:$.cause', 'r:$.event', 'r:$.items[].state'])
+  expect(sweep([]).failures).toEqual([
+    'r $.cause "c1" 0.1.0',
+    'r $.event.type "a" 0.1.0',
+    'r $.items[].state "live" 0.1.0',
+  ])
 })

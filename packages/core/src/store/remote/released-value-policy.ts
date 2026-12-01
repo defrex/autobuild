@@ -38,10 +38,10 @@ export const RELEASED_VALUE_POLICY: readonly ReleasedValuePolicy[] = [
     sites: ['repositoryReadFacts:$.sandboxes[].state', 'sandboxStates:$[].state'],
     map: { provisioning: 'stopped', failed: 'stopped' },
     reason:
-      'Every supported release knows released, stopped and live. A provisioning or failed sandbox has no usable live environment, which older readers spell stopped; dispatcher idle settlement acts only on live.',
+      'Every supported release knows released, stopped and live. A provisioning or failed sandbox has no usable live environment, which older readers spell stopped: their repository status shows it as stopped, dispatcher idle settlement acts only on live, and an operator open of a stopped environment ensures it again, which is what a failed or unfinished one needs.',
   },
   {
-    kind: 'map',
+    kind: 'refuse',
     sites: [
       'leafRestack:$.active.trigger',
       'leafRestack:$.gates[*].trigger',
@@ -56,9 +56,8 @@ export const RELEASED_VALUE_POLICY: readonly ReleasedValuePolicy[] = [
       'buildReadFacts:$.log.restack.intent.trigger',
       'buildReadFacts:$.log.restack.completed.trigger',
     ],
-    map: { 'wait-resume': 'verify-entry' },
     reason:
-      'A wait-resume restack conflicts before any verification on the new base, exactly like a verify-entry one; leaf-restack-state treats the two triggers identically.',
+      'Restack triggers drive engine decisions. The current engine recognizes and resumes a wait-resume restack by its trigger (engine wait restacks, log-index reverification, ticket-wait), so an older engine continuing it as verify-entry would write restack facts a newer kernel reads differently. Releases before 1.8 that predate wait-resume refuse.',
   },
   {
     kind: 'map',
@@ -70,10 +69,10 @@ export const RELEASED_VALUE_POLICY: readonly ReleasedValuePolicy[] = [
     ],
     map: { 'accept-target': 'retry' },
     reason:
-      'Both answers resume the build without phase guidance; mapping to guidance would make older ab context surface the answer as phase guidance.',
+      'Released readers (engine, ab context, build control, dashboard) act only on guidance, dismiss-finding and revise-spec answers; retry and accept-target both fall through every one of those checks, so they behave identically. Mapping to guidance would make older ab context surface the answer as phase guidance.',
   },
   {
-    kind: 'omit',
+    kind: 'refuse',
     sites: [
       'build:$.openEscalations[].policyCause',
       'buildReadFacts:$.state.openEscalations[].policyCause',
@@ -85,9 +84,8 @@ export const RELEASED_VALUE_POLICY: readonly ReleasedValuePolicy[] = [
       'buildReadFacts:$.state.verifyStage.superseded[].escalation.policyCause',
       'buildStreamSeed:$.build.verifyStage.superseded[].escalation.policyCause',
     ],
-    values: ['wait-unresolvable', 'measurement-failed', 'target-rewritten'],
     reason:
-      'policyCause is optional in every release and describes why policy raised the escalation; a release that predates a cause cannot name it, and the escalation itself is unchanged.',
+      'policyCause drives engine decisions, so a release that predates a cause refuses rather than losing it: released engines read an absent cause with no round on a reconcile policy escalation as the legacy reconcile-no-progress marker, and the current engine keeps target-rewritten escalations out of deduplication history. Omitting or substituting the cause would change those decisions.',
   },
   {
     kind: 'refuse',
