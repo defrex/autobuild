@@ -96,4 +96,6 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'doneEscalationEntry/fold/9mnmr74oat': '#1387 the first abort closes the escalations open then',
   'repositoryReadFacts/shape/e2u2pgiup3': '#1406 deferred work hint and recoveryDeferred counter',
   'repositoryReadFacts/fold/5porrk9y1h': '#1406 latest dispatcher.work-deferred is carried forward',
+  'repositoryReadFacts/shape/ez3eddcdoo': '#1409 pass cursors and stage timings',
+  'repositoryReadFacts/fold/0xl1c98cpy': '#1409 latest dispatcher.pass-cursors is carried forward',
 }

@@ -67,6 +67,7 @@ export const REPOSITORY_LATEST_EVENT_TYPES: readonly RepositoryEventType[] = [
   'dispatcher.ticket-scan-completed',
   'dispatcher.placement-set',
   'dispatcher.work-deferred',
+  'dispatcher.pass-cursors',
 ]
 const LATEST_TYPES = new Set<string>(REPOSITORY_LATEST_EVENT_TYPES)
 
