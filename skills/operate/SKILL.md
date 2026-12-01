@@ -282,7 +282,8 @@ that appear after you arm. Finishing the initially queued set is no reason to st
 3. Handle each attention record using the shared rules. Repository records have
    no build slug: inspect repository status. Re-arm from the standing watch's
    latest cursor, including its trailing cursor after a timeout or count exit.
-4. Report each merged, closed or aborted outcome and file or move tickets when
+4. Report each merged, closed or aborted outcome, ending each report as *Keep
+   what waits on the human in view* requires, and file or move tickets when
    warranted. An escalation requires action. Keep the standing watch
    alive and keep discovering work until the human ends or hands off the role.
 
@@ -566,13 +567,14 @@ external harness belongs to that harness. Protocol session approval answers are 
 ### Each round
 
 Begin every operator round with `repository.attention`. One call returns
-everything waiting on you: blocked builds with their open escalation questions
+everything waiting on the operator: blocked builds with their open escalation questions
 (including done builds with an open escalation, which `builds.answer`
 acknowledges while the build stays done),
 merges awaiting consent or held, repository attention events after your cursor,
 builds paused, stalled or failing verification, and dispatcher attention. Each
 item's `resolve` names the tool call that acts on it, primary first; `by:
-"human"` marks a condition you report rather than fix. Act on each item, then
+"human"` marks a condition you report rather than fix; carry it in the Waiting
+on you section (see *Shared rules*). Act on each item, then
 pass back `events.cursor` next round. Omit the cursor on the first call to get
 a baseline; on `code: "cursor-too-old"`, call again without one.
 
@@ -804,7 +806,9 @@ or a human decision is required.
 
 ### When to escalate instead of act
 
-Stop and ask the human — in plain streamed text — whenever:
+Don't act; ask the human — in plain streamed text — and keep operating
+everything else. Carry the question in the Waiting on you section (below)
+until it is answered. Ask whenever:
 
 - The action is destructive and not clearly instructed (`abort`, `discard`,
   a bulk control, a repository-wide setting).
@@ -820,6 +824,44 @@ Stop and ask the human — in plain streamed text — whenever:
 Filing a ticket is acting — do it when the request is concrete. Default to
 resolving attention yourself within these boundaries; ask the human only
 for the exceptions above.
+
+### Keep what waits on the human in view
+
+This rule applies only to the agent that currently holds the operator role:
+one that has taken the role and runs the standing operator watch, or, as a
+connected agent, operates `repository.attention` rounds. It does not apply to
+an agent that reads this skill to answer a one-off question, or to any other
+role or session.
+
+You keep working while the human is away, and each later message pushes an
+earlier request out of view. So while anything waits on a human, every message
+you send that reports status ends with a **Waiting on you** section: round
+summaries, outcome reports (merged, closed, aborted) and replies to the human
+alike. This holds the same way on the local CLI and as a connected agent.
+
+What belongs in it:
+
+- An escalation or decision only the human can make, including every case
+  under *When to escalate instead of act*.
+- A merge waiting for the human's consent under the repository's merge policy
+  (`ab merges` locally, `merges.list` over MCP).
+- A question you have put to the human.
+- Attention you must report rather than fix: items marked `by: "human"` in
+  `repository.attention`, a merge only the human can perform on the forge, a
+  missing credential, or a dispatcher restart only a maintainer may perform.
+
+Restate each item in full, so the human can act on the latest message alone:
+the ticket and build, what is needed, the options, and your recommendation.
+"See above" or any other pointer to an earlier message does not count.
+
+Before you restate an item, confirm it is still open against current state:
+the build's status (`ab build status <slug> --json`, `builds.get` over MCP),
+pending merges (`ab merges`, `merges.list`), and the escalation itself. Never
+repeat an item from memory.
+
+Drop an item once it is resolved or no longer needs the human. When nothing
+waits, end the message with one line saying so, such as
+`Waiting on you: nothing.`
 
 ### Boundaries
 
