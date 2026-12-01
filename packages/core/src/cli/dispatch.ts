@@ -234,6 +234,11 @@ import {
   type LaunchRunnerResult,
   type TickReport,
 } from '../processes/dispatcher'
+import {
+  formatDeadlineStop,
+  formatPassStages,
+  type PassStageRecord,
+} from '../processes/pass-stages'
 import { RepoViewStore } from '../processes/repo-view'
 import {
   BuildControlError,
@@ -1600,6 +1605,7 @@ class DispatchLoop {
 
   private dispatcherTick(resumeCurrent: boolean): Promise<Awaited<ReturnType<Dispatcher['tick']>>> {
     return this.serialize(async () => {
+      this.stagesPrinted = false
       // The yield observer may have accepted while this tick was queued.
       if (this.retirement !== undefined) return emptyTickReport()
       // Refresh before every watch decision. The owner publishes atomically;
@@ -1646,7 +1652,10 @@ class DispatchLoop {
       const readyObservation =
         settings.intake || (!this.dashboard && this.opts.kernelRunId === undefined)
           ? undefined
-          : await this.dispatcher.observeReady({ viewRefreshed: true })
+          : await this.dispatcher.observeReady({
+              viewRefreshed: true,
+              ...(this.opts.deadlineAt !== undefined ? { deadlineAt: this.opts.deadlineAt } : {}),
+            })
       await this.wiring.renewAccounts?.({ repo: this.repoIdentity, run: this.runId })
       const report = await this.dispatcher.tick({
         resumeCurrent,
@@ -4333,7 +4342,31 @@ class DispatchLoop {
     }
   }
 
+  /** Whether this pass's `stages:` line was printed, by its report or by
+   * bounded teardown; a pass prints it once. */
+  private stagesPrinted = false
+
   private printReport(report: Awaited<ReturnType<Dispatcher['tick']>>, printIdle = true): boolean {
+    const printed = this.printReportLines(report, printIdle)
+    // A bounded pass's per-stage time and items (#1409): display only, never
+    // a counter.
+    if (report.stages !== undefined && !this.stagesPrinted) this.printStages(report.stages)
+    return printed
+  }
+
+  /** A bounded pass's deadline line, when the work deadline stopped a stage,
+   * then its `stages:` line; once per pass. */
+  private printStages(stages: readonly PassStageRecord[]): void {
+    this.stagesPrinted = true
+    const stop = formatDeadlineStop(stages)
+    if (stop !== undefined) this.say(`tick: ${stop}`)
+    this.say(`stages: ${formatPassStages(stages)}`)
+  }
+
+  private printReportLines(
+    report: Awaited<ReturnType<Dispatcher['tick']>>,
+    printIdle: boolean,
+  ): boolean {
     // `queued` is a standing depth, not a tick action — the header owns it;
     // repeating it in the notice would make every saturated tick look busy.
     const {
@@ -4345,6 +4378,7 @@ class DispatchLoop {
       agentContextDiagnostics,
       deferredDiagnostics,
       queued: _queued,
+      stages: _stages,
       ...counts
     } = report
     for (const line of janitorDiagnostics) this.routineDiagnostic(line)
@@ -5526,7 +5560,9 @@ class DispatchLoop {
     for (const report of settledReports) {
       settledPrinted = this.printReport(report, false) || settledPrinted
     }
-    if (!initialPrinted && !settledPrinted) {
+    // A pass the work deadline cut short is reported by bounded teardown,
+    // never as idle.
+    if (!initialPrinted && !settledPrinted && !this.budgetStopped()) {
       this.printReport(emptyTickReport())
     }
     // One delivery pass per configured hook; the next invocation retries.
@@ -5570,6 +5606,9 @@ class DispatchLoop {
     // Whether or not the deadline fired, no launch may start during
     // teardown: provisioning abandonment runs beside execution teardown.
     this.onWorkDeadline()
+    // The cut pass's lines print now; its advisory writes race beside the
+    // other cleanup, so a stalled write never postpones unrelated teardown.
+    const summary = this.reportCutPass(budget)
     const provisioning = untilAborted(
       withInvocationSignal(budget.cleanup, () => this.dispatcher.stopProvisioning()),
       budget.cleanup,
@@ -5585,13 +5624,55 @@ class DispatchLoop {
       }),
       budget.cleanup,
     )
-    const cleanup = await Promise.allSettled([provisioning, optional])
+    const cleanup = await Promise.allSettled([provisioning, optional, summary])
     await untilAborted(
       withInvocationSignal(budget.final, () => this.releaseRepoLease()),
       budget.final,
     )
     const failed = cleanup.find((result) => result.status === 'rejected')
     if (failed !== undefined) throw failed.reason
+  }
+
+  /** A pass the work deadline abandoned before its report printed (#1409):
+   * name the stage and part in flight and print the stages so far, at once;
+   * then, as a teardown racer bounded by the cleanup deadline, record where
+   * the pass's loops reached and close the still-open tick boundary with
+   * that partial summary, so `ab repository status` shows it. Never rejects:
+   * a concurrent abandoned publication may already have closed the boundary. */
+  private reportCutPass(budget: InvocationBudget): Promise<void> {
+    const writes: Promise<void>[] = []
+    const write = (what: string, run: () => Promise<unknown>) =>
+      writes.push(
+        untilAborted(run(), budget.cleanup).then(
+          () => undefined,
+          (error: unknown) => this.warn(`${what} not recorded: ${formatDispatcherError(error)}`),
+        ),
+      )
+    // The next invocation continues after the visit the deadline cut short.
+    // A no-op when the pass already recorded its positions; the write itself
+    // goes through teardownWrite.
+    write('pass positions', () => this.dispatcher.persistPassPositions())
+    const partial = this.stagesPrinted ? undefined : this.dispatcher.passReport()
+    if (partial?.stages !== undefined && partial.stages.length > 0) {
+      this.printStages(partial.stages)
+      if (this.tickStartedAt !== undefined) {
+        const {
+          queued: _queued,
+          janitorDiagnostics: _janitorDiagnostics,
+          blockedDiagnostics: _blockedDiagnostics,
+          ticketDiagnostics: _ticketDiagnostics,
+          creationDiagnostics: _creationDiagnostics,
+          dependencyDiagnostics: _dependencyDiagnostics,
+          agentContextDiagnostics: _agentContextDiagnostics,
+          deferredDiagnostics: _deferredDiagnostics,
+          ...counters
+        } = partial
+        write('partial pass summary', () =>
+          this.teardownWrite(budget)(() => this.finishTick({ outcome: 'completed', counters }, [])),
+        )
+      }
+    }
+    return Promise.all(writes).then(() => undefined)
   }
 
   async run(): Promise<void> {

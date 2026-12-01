@@ -94,6 +94,12 @@ export interface RepositoryReadAcc {
     seq: number
     builds: Extract<RepositoryEvent, { type: 'dispatcher.work-deferred' }>['payload']['builds']
   }
+  /** The latest `dispatcher.pass-cursors` hint: where each rotated loop of
+   * the next bounded pass continues. */
+  passCursors?: {
+    seq: number
+    cursors: Extract<RepositoryEvent, { type: 'dispatcher.pass-cursors' }>['payload']['cursors']
+  }
   recentRuns: [string, DispatcherRunFacts][]
   latestRun?: string
   latestStoppedRun?: string
@@ -254,6 +260,8 @@ export const repositoryReadFactsReducer = defineReducer({
       }
       if (event.type === 'dispatcher.work-deferred')
         acc.deferredWork = { seq: event.seq, builds: event.payload.builds }
+      if (event.type === 'dispatcher.pass-cursors')
+        acc.passCursors = { seq: event.seq, cursors: event.payload.cursors }
       if (event.type === 'dispatcher.run-started') acc.latestRun = event.payload.run
       if (event.type === 'dispatcher.run-stopped') acc.latestStoppedRun = event.payload.run
       if (
@@ -322,6 +330,7 @@ export const repositoryReadFactsReducer = defineReducer({
     scan: acc.scan,
     scanSeq: acc.scanSeq,
     deferredWork: acc.deferredWork === undefined ? undefined : structuredClone(acc.deferredWork),
+    passCursors: acc.passCursors === undefined ? undefined : structuredClone(acc.passCursors),
     recentRuns: structuredClone(acc.recentRuns),
     latestRun: acc.latestRun,
     latestStoppedRun: acc.latestStoppedRun,

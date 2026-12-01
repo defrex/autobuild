@@ -4,7 +4,7 @@
   "title": "Troubleshooting",
   "group": "reference",
   "description": "Diagnose configuration, idle dispatch, authentication, stalled builds, sandbox recovery steps, and project selection.",
-  "textHash": "f2af69f2593ea6d14d4edabb4134f70553d43c5fa843f531bb09c82030ba3da6",
+  "textHash": "b859d18945d149e7a0db019a528a36a99bd5568f881fc5a7a7c6f86bf82645a3",
   "headings": [
     "Invalid configuration",
     "tick: idle with expected work",
@@ -13,11 +13,13 @@
     "Stuck or wedged builds",
     "Infrastructure escalation names a recovery step",
     "A build stays STARTING with repeated deferral lines",
+    "A stage keeps stopping at the work deadline",
     "Remote project access"
   ],
   "code": [
     "bun ab models --available\nbun ab init --validate",
     "bun ab repository status\nbun ab builds --queued\nbun ab harvest status",
-    "bun ab build status my-build\nbun ab builds --queued"
+    "bun ab build status my-build\nbun ab builds --queued",
+    "stages: settlement 3.1s 6/11 (executions 5/9, harvest 1/2, sandboxes 0/0) · janitor 131.4s 4/12 (share) · sweep 40.2s 9/9 · intake 12.0s 1/1"
   ]
 }
