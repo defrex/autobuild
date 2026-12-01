@@ -5413,14 +5413,24 @@ version is the server's cache identity, not a compatibility gate. The client
 drops object properties its shape does not know, so additive server changes
 reach older readers. Invalid envelopes and values the client cannot represent
 (a missing field, an unknown variant) fail with a typed incompatibility error
-naming the reducer and client/server versions. Clients send
+naming the reducer, client/server versions and upgrade advice. The error is
+terminal for every reader: `ab watch` and `ab wait` exit 1 at once instead of
+retrying, and never reconstruct the value from history. Clients send
 `x-autobuild-reducer-value-projection: 1`. The service retains frozen contracts for
 every supported published client, including clients with projection capability.
 It adapts canonical answers to the released finished shape and reducer version.
-Unknown event variants in optional `lastEvent` are omitted, also in nested build
-state, while cursor, progress, and compatibility facts remain canonical. The
-required `seenTypes` set retains the event types known to that released reader.
-Unrepresentable required values remain typed incompatibilities. A request may
+An optional `lastEvent` the release cannot represent is omitted, also in nested
+build state, when its type is unknown to the release or when it is a well-formed
+event under the server's catalog whose payload carries values the release
+predates; a malformed display event leaves the answer unchanged. Cursor,
+progress, and compatibility facts remain canonical. The required `seenTypes` set
+retains the event types known to that released reader. A declared
+released-value policy rewrites a widened literal to an older equivalent, or omits
+it when the field is optional, only where released readers then behave the same.
+A value that drives released decisions, such as an escalation's policy cause, and
+other unrepresentable required values remain typed incompatibilities. Every divergence from a supported contract is declared in that
+policy, and populated values covering every union variant are tested against
+every supported contract. A request may
 identify its generated finished-value catalog in `x-autobuild-catalog-identity`;
 a recorded published identity selects its frozen contract. An unrecognized catalog
 identity with projection capability retains the canonical answer, including source

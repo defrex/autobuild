@@ -3623,7 +3623,10 @@ before any record. A store read that fails after the watch has started is
 reported on stderr once per failing read source — locally the poll cycle is
 one source, while against an `http(s)` store each tracked stream and the
 discovery pass carries its own failure streak — and retried without
-duplicating or skipping any event.
+duplicating or skipping any event. A reducer incompatibility
+(`incompatible reducer …`: this CLI cannot represent the service's reduced
+value) is never retried: the watch exits 1 at once with upgrade advice and
+never reconstructs the value from history.
 Against a local store the default cadence polls every 1 second. Against an
 `http(s)` store each tracked stream long-polls instead — one held request per
 stream waits up to 25 seconds for the next event, requests run concurrently,
@@ -3717,7 +3720,9 @@ cursor behavior as 3). The default poll interval and `--interval` match
 per failing read source — locally the poll cycle is one source, while
 against an `http(s)` store each tracked build and the discovery pass carries
 its own failure streak — and retried without missing or duplicating a
-condition. The command is
+condition. A reducer incompatibility (`incompatible reducer …`) is not
+retried: the wait exits 1 at once with upgrade advice and never reconstructs
+the value from history. The command is
 read-only — it appends no event, takes no lease, and creates no record — and
 deciding what to do about a match stays with the caller's skill.
 
@@ -3759,8 +3764,8 @@ sequence positions, inclusive at head minus 1,000. Keep the cursor on normal
 re-arms and ordinary reducer upgrades. Typed `cursor-too-old` names the oldest
 servable cursor: re-arm without `--since`, reconcile repository/build status,
 and acknowledge the lost historical gap. Never fall back to cursor zero.
-Checkpoint integrity errors are terminal; retired seed generations require an
-upgrade/restart and fresh attachment. Explicit MCP `builds.events` history is
+Checkpoint integrity errors and reducer incompatibilities are terminal; retired
+seed generations require an upgrade/restart and fresh attachment. Explicit MCP `builds.events` history is
 paged at 256 events with `cursor` and `hasMore`; follow every continuation.
 MCP `repository.events` is a connected agent's repository attention watch: it
 reads at most 256 journal positions after its cursor, with an optional wait of

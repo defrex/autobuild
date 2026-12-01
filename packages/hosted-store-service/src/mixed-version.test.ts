@@ -1065,3 +1065,59 @@ test('an older server without the roster rollup is a typed failure, never a repl
   ).rejects.toBeInstanceOf(ReducerValueIncompatibilityError)
   expect(requests).toEqual(['/repos/repo/rollup-values'])
 })
+
+test('a 1.10.0 client reads repository facts with provisioning and failed sandboxes', async () => {
+  if (classifyClient('1.10.0', supportedClientRange()) !== 'supported') {
+    // The 1.10 line has left the support window; it is refused cleanly instead.
+    expect(supportedReleases()).not.toContain('1.10.0')
+    return
+  }
+  const store = new MemoryBuildStore()
+  await store.ensureRepo('repo')
+  const ops = { kind: 'human', user: 'ops' } as const
+  const environment = (id: string) => ({ operator: 'ops', environmentId: id })
+  await store.appendRepo('repo', {
+    actor: ops,
+    type: 'orchestrator.sandbox.provisioning',
+    payload: { ...environment('env-provisioning'), provider: 'git-worktree', kind: 'provision' },
+  })
+  await store.appendRepo('repo', {
+    actor: ops,
+    type: 'orchestrator.sandbox.provisioning',
+    payload: { ...environment('env-failed'), provider: 'git-worktree', kind: 'provision' },
+  })
+  await store.appendRepo('repo', {
+    actor: ops,
+    type: 'orchestrator.sandbox.provision-failed',
+    payload: { ...environment('env-failed'), stage: 'setup', message: 'boom' },
+  })
+  const server = createStoreServer({ store, secret })
+  const release = RELEASED_CLIENTS.find((entry) => entry.version === '1.10.0')!
+  const response = await server.fetch(
+    new Request('https://test/repos/repo/reducer-values', {
+      method: 'POST',
+      headers: {
+        ...releasedHeaders('1.10.0'),
+        'content-type': 'application/json',
+        [REDUCER_VALUE_PROJECTION_HEADER]: '1',
+        [CATALOG_IDENTITY_HEADER]: release.catalogIdentity!,
+      },
+      body: JSON.stringify({ reducer: 'repositoryReadFacts' }),
+    }),
+  )
+  expect(response.status).toBe(200)
+  const body = (await response.json()) as {
+    version: number
+    value: { sandboxes: { environmentId: string; state: string }[] }
+  }
+  const catalog = frozenCatalog('1.10.0')
+  expect(body.version).toBe(catalog.versions.repositoryReadFacts!)
+  expect(body.version).toBe(51)
+  expect(projectReducerValue('repositoryReadFacts', body.value, catalog)).toEqual({
+    value: body.value,
+  })
+  expect(body.value.sandboxes.map(({ environmentId, state }) => [environmentId, state])).toEqual([
+    ['env-provisioning', 'stopped'],
+    ['env-failed', 'stopped'],
+  ])
+})
