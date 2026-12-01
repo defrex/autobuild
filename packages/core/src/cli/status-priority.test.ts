@@ -1,5 +1,5 @@
-/** Status surfaces name an urgent build's slot-admission priority (SPEC §12
- * "Slot admission order"); normal builds stay unmarked. */
+/** Status surfaces name a build's slot-admission level (SPEC §12 "Slot
+ * admission order"); normal builds stay unmarked. */
 import { expect, test } from 'bun:test'
 import { DISPATCHER, humanActor } from '../events/envelope'
 import { MemoryBuildStore } from '../store/memory'
@@ -8,7 +8,7 @@ import { reduceBuild } from '../kernel/reducer'
 
 const now = new Date('2026-11-20T00:00:00Z')
 
-async function seeded(priority?: 'urgent') {
+async function seeded(level?: 'urgent' | 'high' | 'low') {
   const store = new MemoryBuildStore()
   const record = await store.createBuild({ slug: 'expedite', repo: '/repo' })
   await store.append(record.slug, {
@@ -18,7 +18,7 @@ async function seeded(priority?: 'urgent') {
       ticket: { source: 'fake', id: 'T-1' },
       repo: '/repo',
       baseBranch: 'main',
-      ...(priority !== undefined ? { priority } : {}),
+      ...(level === 'urgent' ? { priority: level } : level !== undefined ? { level } : {}),
     },
   })
   return { store, record }
@@ -33,14 +33,19 @@ test('a normal build carries no priority in JSON or text', async () => {
   expect(renderDetail(detail(record, events, now), now)).not.toContain('  priority: urgent')
 })
 
-test('an urgent build is marked in JSON, the builds row and build status', async () => {
-  const { store, record } = await seeded('urgent')
-  const events = await store.getEvents(record.slug)
-  const summary = summarize(record, events, now)
-  expect(summary.priority).toBe('urgent')
-  expect(renderSummaries([summary], now, '')[1]).toContain('URGENT')
-  expect(renderDetail(detail(record, events, now), now)).toContain('  priority: urgent')
-})
+for (const [level, mark] of [
+  ['urgent', 'URGENT'],
+  ['high', 'HIGH'],
+  ['low', 'LOW'],
+] as const)
+  test(`a ${level} build is marked in JSON, the builds row and build status`, async () => {
+    const { store, record } = await seeded(level)
+    const events = await store.getEvents(record.slug)
+    const summary = summarize(record, events, now)
+    expect(summary.priority).toBe(level)
+    expect(renderSummaries([summary], now, '')[1]).toContain(mark)
+    expect(renderDetail(detail(record, events, now), now)).toContain(`  priority: ${level}`)
+  })
 
 test('a slot wait names the waiter priority', async () => {
   const { store, record } = await seeded()
@@ -60,5 +65,12 @@ test('a slot wait names the waiter priority', async () => {
   }
   expect(renderSummaries([normal], now, '')[1]).toContain(
     'reconcile waiting for a slot ahead of normal ticket claims',
+  )
+  const low = {
+    ...summarizeFrom(record, { ...state, priority: 'normal', priorityLevel: 'low' }, now),
+    slotWait: 'reconcile' as const,
+  }
+  expect(renderSummaries([low], now, '')[1]).toContain(
+    'low reconcile waiting for a slot ahead of low ticket claims',
   )
 })

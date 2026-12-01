@@ -60,6 +60,36 @@ test('human repository status reports slot holders against configured capacity',
   expect(older.some((line) => line.startsWith('slots:'))).toBe(false)
 })
 
+test('human repository status names high claim demand and start requests by tier', () => {
+  const requested = (seq: number, id: string, priority: 'manual' | 'normal', level?: 'low') => ({
+    repo: REPO,
+    seq,
+    ts: '2026-11-30T00:00:00.000Z',
+    actor: { kind: 'human' as const, user: 'op' },
+    type: 'ticket.start-requested' as const,
+    payload: { ticket: { source: 'fake', id }, priority, ...(level ? { level } : {}) },
+  })
+  const status = projectRepositoryStatus(REPO, [
+    requested(1, 'T-1', 'manual'),
+    requested(2, 'T-2', 'normal', 'low'),
+  ])
+  status.capacity = {
+    configured: 1,
+    occupied: 1,
+    effective: 1,
+    borrowingNodes: [],
+    waitingBuilds: [{ slug: 'fix', request: 'reconcile', priority: 'low' }],
+    highClaims: 1,
+    startRequests: { manual: 1, low: 1 },
+  }
+  const lines = renderRepositoryStatus(status)
+  expect(lines).toContain(
+    'capacity: 1/1; 1 manual start request waiting ahead of all other work; 1 high ticket claim waiting ahead of normal and low parked work; 1 parked build waiting for a slot ahead of low ticket claims: fix (reconcile, low); 1 low start request waiting for a slot',
+  )
+  expect(status.ticketStarts?.pending.map((entry) => entry.priority)).toEqual(['manual', 'low'])
+  expect(lines).toContain('start request T-2 (low): pending since 2026-11-30T00:00:00.000Z (by op)')
+})
+
 test('the event projection and the facts projection agree on forge rate limits', () => {
   const now = new Date('2026-11-20T12:00:00.000Z')
   const resetAt = new Date(now.getTime() + 60_000).toISOString()
