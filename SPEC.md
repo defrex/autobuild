@@ -2003,7 +2003,9 @@ sandbox, or leaves it uncertain for a later fence, and consumes no infrastructur
 attempt. A tick that defers such work counts it as `provisioningDeferred` or
 `recoveryDeferred`, logs one line per build naming the step, and is never
 reported idle. It records those builds in the latest-only, advisory
-`dispatcher.work-deferred` fact, and the next invocation sweeps them before its
+`dispatcher.work-deferred` fact (a deferral noted after the work deadline is
+written in teardown, under the cleanup deadline, while the repository lease is
+still held), and the next invocation sweeps them before its
 other stages, re-deriving every decision from build state. The fact is a
 scheduling hint, never authority; an entry leaves it only after its own pass
 finishes without deferring again. Several carried recoveries can use most of

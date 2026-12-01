@@ -834,7 +834,9 @@ Work a bounded invocation defers for budget (a provision, or a stopped-sandbox
 recovery the Vercel provider admits on a realistic resume estimate rather than
 the `recoveryTimeoutMs` ceiling) is noted per tick by `Dispatcher.noteDeferral`,
 counted as `provisioningDeferred` or `recoveryDeferred` with one diagnostic line
-per build, and carried in the latest-only `dispatcher.work-deferred` fact. The
+per build, and carried in the latest-only `dispatcher.work-deferred` fact; one
+noted after the work signal aborts is written through the tick's
+`teardownWrite` scope under the cleanup signal. The
 next tick's first stage, `serviceDeferredWork`, runs the ordinary `sweepBuild`
 pass for those builds before settlement and the janitor; the lease sweep and
 settlement skip what it took up. A resume the deadline cuts short is stopped or

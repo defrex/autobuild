@@ -1321,6 +1321,38 @@ describe('abDispatch guards', () => {
       }
     }, 10_000)
 
+  test('a deferral noted after the work deadline records its hint under the cleanup signal', async () => {
+    const clock = manualClock()
+    const fx = await makeFixture([], happyHandlers(), DISPATCH_CONFIG_TOML, clock)
+    const timers = new ManualTimers()
+    const { budget, opts } = boundedOnce(fx, clock, timers)
+    await seedDrainBuild(fx, 'late-deferral')
+    const execution: BuildExecution = {
+      async start() {
+        // The recovery's cleanup runs into the work deadline first.
+        timers.fire(WORK_MS)
+        throw new WorkspaceRecoveryDeferred('resume', { remainingMs: 0 })
+      },
+    }
+    const hintSignals: (AbortSignal | undefined)[] = []
+    const appendRepo = fx.store.appendRepo.bind(fx.store)
+    fx.store.appendRepo = async (repo, write) => {
+      if (write.type === 'dispatcher.work-deferred') hintSignals.push(invocationSignal())
+      return appendRepo(repo, write)
+    }
+    try {
+      await abDispatch({ ...opts, wire: () => ({ ...fx.wire(), buildExecution: execution }) })
+      expect(hintSignals).toEqual([budget.cleanup])
+      const hint = (await fx.store.getRepoEvents(fx.origin)).findLast(
+        (event) => event.type === 'dispatcher.work-deferred',
+      )
+      expect(hint?.payload).toEqual({ builds: [{ slug: 'late-deferral', step: 'resume' }] })
+      budget.dispose()
+    } finally {
+      await fx.cleanup()
+    }
+  }, 10_000)
+
   test('a build launch whose credential delegation stalls is cancelled at the work deadline', async () => {
     const clock = manualClock()
     const fx = await makeFixture(

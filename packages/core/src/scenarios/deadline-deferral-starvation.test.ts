@@ -96,7 +96,10 @@ function harness() {
   }
   /** One hosted invocation: a fresh Dispatcher (no per-process memory) over
    * the same store, bounded by the work window. */
-  const invoke = async (workSignal?: AbortSignal): Promise<TickReport> => {
+  const invoke = async (
+    workSignal?: AbortSignal,
+    teardownWrite?: <T>(write: () => Promise<T>) => Promise<T>,
+  ): Promise<TickReport> => {
     await store.ensureRepo(REPO)
     const dispatcher = new Dispatcher({
       store,
@@ -122,6 +125,7 @@ function harness() {
       acceptNewWork: false,
       deadlineAt,
       ...(workSignal ? { workSignal } : {}),
+      ...(teardownWrite ? { teardownWrite } : {}),
     })
     await dispatcher.drainProvisioning()
     // The next invocation starts a while later.
@@ -324,6 +328,32 @@ describe('deadline-deferred work runs first in the next invocation', () => {
     // Observed once in the second invocation: the settlement stage skips it.
     expect(h.observed.filter((ref) => ref === 'stopped-open-g0').length).toBe(observedBefore + 1)
     expectNothingCharged(events)
+  })
+
+  test('a first deferral noted after the work deadline is recorded in teardown', async () => {
+    const h = harness()
+    await seedStoppedPublication(h, 'late-deferral')
+    settle(h)
+    // The recovery's cleanup stop runs past the work deadline before the
+    // deferral is reported.
+    const work = new AbortController()
+    h.onLaunch.set('late-deferral', async () => {
+      work.abort()
+      throw new WorkspaceRecoveryDeferred('resume', { remainingMs: 0 })
+    })
+    let teardownWrites = 0
+    const first = await h.invoke(work.signal, (write) => {
+      teardownWrites++
+      return write()
+    })
+    expect(first.recoveryDeferred).toBe(1)
+    expect(teardownWrites).toBe(1)
+    expect(await h.hints()).toEqual([[{ slug: 'late-deferral', step: 'resume' }]])
+
+    h.onLaunch.delete('late-deferral')
+    await h.invoke()
+    expect(h.launches).toEqual(['late-deferral'])
+    expect((await h.hints()).at(-1)).toEqual([])
   })
 
   describe('a multi-entry hint', () => {

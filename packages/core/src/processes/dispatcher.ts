@@ -938,6 +938,13 @@ export interface TickOpts {
    * requests made through the budgeted adapters are cancelled by the same
    * signal. Absent ⇒ only `deadlineAt` bounds the tick. */
   workSignal?: AbortSignal
+  /** Bounded invocation's teardown write scope: runs one write under the
+   * cleanup phase's signal. A budget deferral noted after `workSignal`
+   * aborted (a recovery whose cleanup stop ran into the work deadline) still
+   * records its `dispatcher.work-deferred` hint through it, while the
+   * repository lease is held, so the next invocation serves it first. Absent
+   * ⇒ such a late hint write is skipped. */
+  teardownWrite?: <T>(write: () => Promise<T>) => Promise<T>
 }
 
 /** Deadline-gated work a bounded invocation can defer for budget: a
@@ -8642,7 +8649,8 @@ export class Dispatcher {
   /** Append the merged hint when it differs from the one last read or
    * written. Every write keeps every unretired carried entry, so a pass cut
    * short at any point leaves a durable superset of what still needs
-   * priority. Best effort: a failure costs only the hint. */
+   * priority. A deferral noted after the work signal aborted is written in
+   * the tick's teardown scope. Best effort: a failure costs only the hint. */
   private persistDeferrals(): Promise<void> {
     const write = this.deferralWrites.then(async () => {
       const next = this.nextDeferralList()
@@ -8655,13 +8663,19 @@ export class Dispatcher {
       )
         return
       if (this.deps.holdsRepoAuthority?.() === false) return
-      if (this.tickOpts.workSignal?.aborted === true) return
-      try {
-        await this.store.appendRepo(this.deps.repo, {
+      // Past the work deadline, abandoned work writes nothing, except this
+      // hint through the bounded, authorized teardown scope.
+      const late = this.tickOpts.workSignal?.aborted === true
+      const teardown = this.tickOpts.teardownWrite
+      if (late && teardown === undefined) return
+      const append = () =>
+        this.store.appendRepo(this.deps.repo, {
           actor: DISPATCHER,
           type: 'dispatcher.work-deferred',
           payload: { builds: next },
         })
+      try {
+        await (late ? teardown!(append) : append())
         this.recordedDeferrals = next
       } catch (error) {
         rethrowAuthorityLapse(error)

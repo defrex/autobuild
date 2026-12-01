@@ -1661,7 +1661,10 @@ class DispatchLoop {
         // transport call). Watch mode has no deadline ⇒ absent ⇒ unbounded.
         ...(this.opts.deadlineAt !== undefined ? { deadlineAt: this.opts.deadlineAt } : {}),
         ...(this.opts.invocationBudget !== undefined
-          ? { workSignal: this.opts.invocationBudget.work }
+          ? {
+              workSignal: this.opts.invocationBudget.work,
+              teardownWrite: this.teardownWrite(this.opts.invocationBudget),
+            }
           : {}),
       })
       const publishedReport: TickReport = {
@@ -5552,6 +5555,15 @@ class DispatchLoop {
     } finally {
       await this.boundedTeardown(budget)
     }
+  }
+
+  /** The deferral hint's late-write scope: one write under the cleanup
+   * signal, refused once that deadline has passed. */
+  private teardownWrite(budget: InvocationBudget) {
+    return <T>(write: () => Promise<T>): Promise<T> =>
+      budget.cleanup.aborted
+        ? Promise.reject(budget.cleanup.reason)
+        : withInvocationSignal(budget.cleanup, write)
   }
 
   private async boundedTeardown(budget: InvocationBudget): Promise<void> {
