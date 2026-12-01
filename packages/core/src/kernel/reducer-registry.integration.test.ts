@@ -870,6 +870,26 @@ function corpora(): unknown[][] {
     optimizationClockLog(),
     optimizationSettledClockLog(),
     executionIntervalsLog(),
+    // An answered escalation the first abort cannot close: the seeded build
+    // logs answer only after an abort, so this keeps answeredEscalations
+    // entries in the accumulator shape guard (#1387).
+    [
+      {
+        type: 'escalation.raised',
+        actor: { kind: 'agent', role: 'test-role', session: 's_test' },
+        payload: { id: 'answered', phase: 'plan', source: 'agent', question: 'q' },
+      },
+      {
+        type: 'escalation.answered',
+        actor: { kind: 'human', user: 'operator' },
+        payload: { id: 'answered', resolution: 'guidance', answer: 'a' },
+      },
+    ].map((event, index) => ({
+      ...event,
+      build: 'answered-escalation',
+      seq: index + 1,
+      ts: '2026-12-01T00:00:00Z',
+    })),
     ...SEEDS.map((seed) => randomBuildLog(seed, 150)),
     ...SEEDS.map((seed) => randomHarvestJournal(seed, 80)),
     ...SEEDS.map((seed) => randomSettingsJournal(seed, 30)),

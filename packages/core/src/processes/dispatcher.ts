@@ -3644,6 +3644,8 @@ export class Dispatcher {
                 payload: {},
               })
               if (command.command === 'abort') {
+                // The abort ended the janitor episode (§15.5).
+                previous = undefined
                 operation = 'abort cleanup'
                 await this.cleanupAborted(record, await history(), report)
               }
@@ -3754,6 +3756,8 @@ export class Dispatcher {
               type: 'build.aborted',
               payload: {},
             } satisfies EventWrite<'build.aborted'>)
+            // The abort ended the janitor episode (§15.5).
+            previous = undefined
             // The view folded the acknowledgement it just appended.
             loaded = undefined
             operation = 'abort cleanup'
