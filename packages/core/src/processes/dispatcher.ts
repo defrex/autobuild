@@ -889,6 +889,11 @@ export interface TickOpts {
    * exactly as capacity exhaustion already defers tickets. Absent ⇒ unbounded
    * (today's exact behavior). */
   deadlineAt?: number
+  /** Bounded invocation's work signal: once aborted the tick starts no new
+   * unit of work, exactly as when the clock passes `deadlineAt`. In-flight
+   * requests made through the budgeted adapters are cancelled by the same
+   * signal. Absent ⇒ only `deadlineAt` bounds the tick. */
+  workSignal?: AbortSignal
 }
 
 /** Process-local launch coordination result. Durable lease acquisition remains
@@ -1392,9 +1397,15 @@ export class Dispatcher {
    * loops consult this before starting each new forge/store transport call,
    * bounding the tick's overrun to the one call already in flight. */
   private outOfBudget(opts: TickOpts): boolean {
+    return this.budgetSpent(opts) || this.deps.holdsRepoAuthority?.() === false
+  }
+
+  /** The invocation-budget half of `outOfBudget`: no clock read and no
+   * authority check without a deadline, so an unbounded tick is unchanged. */
+  private budgetSpent(opts: TickOpts): boolean {
     return (
       (opts.deadlineAt !== undefined && this.deps.clock().getTime() >= opts.deadlineAt) ||
-      this.deps.holdsRepoAuthority?.() === false
+      opts.workSignal?.aborted === true
     )
   }
 
@@ -1649,7 +1660,7 @@ export class Dispatcher {
     // watch ticks. Durable pause and infrastructure-error stops suppress
     // launch. Pending control commands still launch the runner so the kernel
     // can settle them under the repository lease.
-    await this.triggerHarvest()
+    if (!this.budgetSpent(opts)) await this.triggerHarvest()
     await this.captureAgentContext(report, opts)
     return report
   }
@@ -3178,35 +3189,57 @@ export class Dispatcher {
    * then release each one's provisioning lease, in that order. Never awaited
    * by a tick. */
   async stopProvisioning(): Promise<void> {
-    const entries = [...this.continuations.values()]
-    for (const entry of entries) entry.controller.abort()
-    for (const entry of entries) {
-      try {
-        const events = (await readBuildFacts(this.store, entry.slug)).value
-        if (this.openProvisionMarker(events) !== undefined) {
-          const attempt = events.dispatchFailureCount + 1
-          await this.store.append(entry.slug, {
-            actor: DISPATCHER,
-            type: 'dispatch.failed',
-            payload: {
-              stage: 'workspace',
-              attempt,
-              error:
-                'provisioning abandoned at dispatcher teardown; the next supervisor adopts the open marker',
-              abandoned: 'teardown',
-            },
-          })
+    this.abortProvisioning()
+    // Every signalled continuation, including one that already exited on its
+    // abort since `abortProvisioning` ran at a bounded invocation's deadline.
+    const entries = [...this.abortedContinuations.values()]
+    this.abortedContinuations.clear()
+    // Entries settle independently, each keeping fact-then-release order, so
+    // one entry whose store call stalls cannot starve the others.
+    await Promise.allSettled(
+      entries.map(async (entry) => {
+        try {
+          const events = (await readBuildFacts(this.store, entry.slug)).value
+          if (this.openProvisionMarker(events) !== undefined) {
+            const attempt = events.dispatchFailureCount + 1
+            await this.store.append(entry.slug, {
+              actor: DISPATCHER,
+              type: 'dispatch.failed',
+              payload: {
+                stage: 'workspace',
+                attempt,
+                error:
+                  'provisioning abandoned at dispatcher teardown; the next supervisor adopts the open marker',
+                abandoned: 'teardown',
+              },
+            })
+          }
+        } catch {
+          // The durable marker plus the released lease still gate adoption.
         }
-      } catch {
-        // The durable marker plus the released lease still gate adoption.
-      }
-      try {
-        await this.store.releaseLease(entry.slug, entry.instance)
-      } catch {
-        // Expiry fences an ambiguous release.
-      }
+        try {
+          await this.store.releaseLease(entry.slug, entry.instance)
+        } catch {
+          // Expiry fences an ambiguous release.
+        }
+      }),
+    )
+  }
+
+  /** Synchronously signal every live provisioning continuation. A bounded
+   * invocation calls it the moment its work deadline passes, so an aborted
+   * provider call is classified as teardown abandonment, never a failure;
+   * `stopProvisioning` later records the facts and releases the leases. */
+  abortProvisioning(): void {
+    for (const entry of this.continuations.values()) {
+      this.abortedContinuations.set(entry.instance, entry)
+      entry.controller.abort()
     }
   }
+  /** Continuations signalled for teardown whose abandonment `stopProvisioning`
+   * has not recorded yet. An aborted continuation removes itself from
+   * `continuations` as it exits, so teardown keeps its own record. */
+  private readonly abortedContinuations = new Map<string, ProvisionContinuation>()
 
   // ── a. Janitor (SPEC §15.7, D1) ────────────────────────────────────────────
 
@@ -4289,6 +4322,9 @@ export class Dispatcher {
       return
     }
     if (!this.urgentEvaluated) return
+    // Tail stage: a spent invocation budget admits nothing and reads nothing;
+    // the parked builds stay durable work for the next invocation.
+    if (this.budgetSpent(opts)) return
     this.admissionBoundary = false
     for (const [slug, kind] of deferred) {
       if (this.outOfBudget(opts)) return

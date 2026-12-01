@@ -25,6 +25,12 @@ import {
   type VercelSandboxProviderOptions,
 } from './vercel-sandbox'
 import { VERCEL_SANDBOX_CAPABILITIES } from './vercel-capabilities'
+import {
+  budgetedFetch,
+  invocationSignal,
+  InvocationDeadlineError,
+} from '../../processes/invocation-budget'
+import { cancelCooperativePluginCall, stallingFetch } from '../../testing/invocation-budget'
 
 const baseOpts = () => ({
   registry: createPluginRegistry(),
@@ -73,8 +79,34 @@ describe('createWorkspaceProvider', () => {
         config: { image: 'bun:latest', nested: { writable: true } },
         env: opts.env,
         repoRoot: resolve('./repo'),
+        fetch: globalThis.fetch,
+        invocationSignal: expect.any(Function),
       },
     ])
+  })
+
+  test('a cooperative plugin provider is cancelled through the host fetch and invocation signal', async () => {
+    const opts = baseOpts()
+    let received: PluginFactoryContext | undefined
+    opts.registry.register({
+      name: 'containers',
+      apiVersion: '^1.12.0',
+      workspaceProviders: {
+        podman: (context) => {
+          received = context
+          return new FakeWorkspaceProvider({ mode: 'logical' })
+        },
+      },
+    })
+    const { base, signals } = stallingFetch()
+    await createWorkspaceProvider(
+      { provider: 'podman', config: {} },
+      { ...opts, fetchFn: budgetedFetch(base), invocationSignal },
+    )
+    const observed = await cancelCooperativePluginCall(received!, signals)
+    expect(observed.error).toBeInstanceOf(InvocationDeadlineError)
+    expect(observed.requestSignal?.aborted).toBe(true)
+    expect(observed.seen).toBe(observed.requestSignal)
   })
 
   test('a config key named for an inherited property survives parsing into the factory', async () => {

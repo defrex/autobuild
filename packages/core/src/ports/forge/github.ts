@@ -1005,6 +1005,8 @@ export class GitHubForge implements Forge {
        * without a credential. Absent, the environment's
        * `AB_GITHUB_REQUIRE_CREDENTIAL` marker decides. */
       requireCredential?: string
+      /** Request seam for the default transport; absent ⇒ global `fetch`. */
+      fetchFn?: typeof fetch
     } = {},
   ) {
     this.now = opts.now ?? Date.now
@@ -1021,6 +1023,7 @@ export class GitHubForge implements Forge {
       createGitHubFetchTransport({
         token: this.token,
         ...(requireCredential !== undefined ? { requireCredential } : {}),
+        ...(opts.fetchFn !== undefined ? { fetchFn: opts.fetchFn } : {}),
       })
     this.transport = async (...args) =>
       guardedForgeRequest(async () => {

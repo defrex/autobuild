@@ -16,6 +16,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DashboardBuildPollCache } from '../cli/dashboard/poll'
 import { abDispatch } from '../cli/dispatch'
+import { createInvocationBudget } from '../processes/invocation-budget'
 import { createTerminalModeController } from '../cli/terminal-restore'
 import { randomUuids } from '../ids'
 import { ScriptedAgentRunner, defaultTurnResult } from '../ports/runner/fake'
@@ -426,6 +427,7 @@ export async function reducedReadBudget(opts: {
     await coldDispatchOnceBudget(store, cold, length, costs)
     await coldDispatchOnceBudget(store, cold, length, costs, true)
     await coldDispatchOnceBudget(store, cold, length, costs, true, true)
+    await coldDispatchOnceBudget(store, cold, length, costs, false, false, true)
     reset()
     const view = new RepoViewStore(cold, { repo })
     await view.refresh()
@@ -1087,12 +1089,17 @@ async function coldDispatchOnceBudget(
   costs: ReducedReadCosts,
   interactive = false,
   outage = false,
+  /** A bounded invocation whose work deadline passes during the tick's
+   * first digest read: the stop adds no reads and still records the stop. */
+  budgetStop = false,
 ) {
   const onceRepo = outage
     ? 'https://github.com/budget/outage-ticks'
     : interactive
       ? 'https://github.com/budget/interactive-ticks'
-      : 'https://github.com/budget/cold-once'
+      : budgetStop
+        ? 'https://github.com/budget/budget-stopped-once'
+        : 'https://github.com/budget/cold-once'
   await store.ensureRepo(onceRepo)
   for (let i = 0; i < length; i++)
     await store.appendRepo(onceRepo, {
@@ -1118,6 +1125,18 @@ steps = []
 `,
     )
     const acquisitions = { facts: 0, digests: 0 }
+    const deadlines: (() => void)[] = []
+    const budget = budgetStop
+      ? createInvocationBudget({
+          workDeadlineAt: 1000 + 210_000,
+          hardDeadlineAt: 1000 + 240_000,
+          now: () => 1000,
+          timers: {
+            setTimeout: (handler) => deadlines.push(handler),
+            clearTimeout: () => {},
+          },
+        })
+      : undefined
     const stop = new AbortController()
     let ticks = 0
     let ticketScanWrites = 0
@@ -1179,6 +1198,12 @@ steps = []
         if (key === 'getRepoBuildDigests')
           return (...args: Parameters<BuildStore['getRepoBuildDigests']>) => {
             acquisitions.digests++
+            if (budget !== undefined && acquisitions.digests === 1) {
+              // The work deadline passes while this read is on the wire; the
+              // budgeted fetch would reject it with the deadline.
+              deadlines[0]!()
+              return Promise.reject(budget.work.reason)
+            }
             return target.getRepoBuildDigests(...args)
           }
         if (key === 'getReducerValue')
@@ -1250,6 +1275,7 @@ steps = []
       },
       kernelRunId: run,
       ...(interactive ? { frontendStatus: true } : {}),
+      ...(budget !== undefined ? { invocationBudget: budget } : {}),
       storeRef: '/budget',
       wire: () => ({
         store: checked,
@@ -1278,9 +1304,12 @@ steps = []
     const finished = (await readRepositoryFacts(checked, onceRepo)).value.recentRuns.find(
       ([id]) => id === run,
     )?.[1]
-    expect(finished?.completed?.type).toBe('dispatcher.tick-completed')
+    if (budget !== undefined) {
+      expect(budget.work.aborted).toBe(true)
+      expect(finished?.stop?.payload).toMatchObject({ outcome: 'normal', exitCode: 0 })
+    } else expect(finished?.completed?.type).toBe('dispatcher.tick-completed')
     if (interactive) expect(finished?.completed?.payload).toMatchObject({ triage: 2 })
-    else expect(finished?.completed?.payload).not.toHaveProperty('triage')
+    else if (budget === undefined) expect(finished?.completed?.payload).not.toHaveProperty('triage')
     expect(finished?.stop?.type).toBe('dispatcher.run-stopped')
     // The same fresh invocation may fail before writing its start fact.
     expect(
