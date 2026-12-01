@@ -117,6 +117,11 @@ class FakeSandbox implements VercelSandboxHandle {
   head: string | undefined = SHA
   /** When set, the build branch ref resolves here instead of HEAD. */
   branchHead: string | undefined
+  /** When set, the clone holds only this commit: `git checkout -B` to any
+   * other commit exits 128, as a moved target did (#1398). */
+  cloned: string | undefined
+  /** Guest provisioning checkpoints by stage key. */
+  readonly checkpoints = new Map<string, string>()
   /** When set, `git checkout -B` lands HEAD here instead of the named commit. */
   checkoutLands: string | undefined
   /** Whether the guest holds a git checkout; `undefined` follows the
@@ -378,6 +383,29 @@ class FakeSandbox implements VercelSandboxHandle {
         stdout: async () => this.failureStdout,
         stderr: async () => this.failureStderr,
       }
+    if (params.cmd === 'sh' && label === 'provision-checkpoint') {
+      const args = params.args as string[]
+      this.checkpoints.set(args[4]!, args[5]!)
+      return { exitCode: 0 }
+    }
+    if (params.cmd === 'sh' && label === 'provision-checkpoints') {
+      const listing = [...this.checkpoints].map(([key, fp]) => `${key} ${fp}\n`).join('')
+      return { exitCode: 0, stdout: async () => listing, stderr: async () => '' }
+    }
+    if (params.cmd === 'sh' && label === 'provision-checkpoints-clear') {
+      for (const key of (params.args as string[]).slice(4)) this.checkpoints.delete(key)
+      return { exitCode: 0 }
+    }
+    if (
+      params.cmd === 'git' &&
+      (params.args as string[])?.[0] === 'rev-parse' &&
+      (params.args as string[])?.[1] === '--verify' &&
+      (params.args as string[])?.[2] === 'HEAD^{commit}'
+    ) {
+      const head = this.head
+      if (head === undefined) return { exitCode: 128, stderr: async () => 'no checkout' }
+      return { exitCode: 0, stdout: async () => `${head}\n`, stderr: async () => '' }
+    }
     if (params.cmd === VERCEL_BUN_EXECUTABLE && (params.args as string[])?.[0] === '--version') {
       const version = this.bunVersion
       if (version === undefined) return { exitCode: 1 }
@@ -417,6 +445,8 @@ class FakeSandbox implements VercelSandboxHandle {
     }
     if (params.cmd === 'git' && (params.args as string[])?.[0] === 'checkout') {
       const args = params.args as string[]
+      if (args[1] === '-B' && this.cloned !== undefined && args[3] !== this.cloned)
+        return { exitCode: 128, stderr: async () => `fatal: not a commit: ${args[3]}` }
       if (args[1] === '-B') this.head = this.checkoutLands ?? args[3]
     }
     if (
@@ -674,7 +704,9 @@ function harness(
     }
     throw new Error(`unexpected host command: ${cmd.join(' ')}`)
   }
-  const makeProvider = () =>
+  const makeProvider = (
+    overrides: { provisioning?: Array<{ name: string; command: string }> } = {},
+  ) =>
     scopedProvider({
       config: {
         image: 'vercel/sandbox/universal:latest',
@@ -691,7 +723,7 @@ function harness(
           : { snapshotExpirationSeconds: options.snapshotExpirationSeconds }),
         failoverRegions: [],
         environmentVariables: ['ANTHROPIC_API_KEY', 'AB_TOKEN', ...(options.forwarded ?? [])],
-        provisioning: options.provisioning ?? [],
+        provisioning: overrides.provisioning ?? options.provisioning ?? [],
         ...(options.gitCredentialEnv !== undefined
           ? {
               gitUsernameEnv: options.gitCredentialEnv.username,
@@ -758,6 +790,8 @@ function harness(
     })
   const provider = makeProvider()
   return {
+    /** A fresh provider instance over the same guest; `provisioning` models
+     * an edited `[workspace.config].provisioning` list. */
     restart: makeProvider,
     provider,
     sandbox,
@@ -1522,6 +1556,7 @@ describe('VercelSandboxProvider', () => {
     expect(creates).toBe(2)
     expect(second.provisioned).toBe(true)
     expect(second.stops).toBe(1)
+    // Each completed stage records its checkpoint (`sh`) right after it.
     expect(second.commands.map((command) => command.cmd)).toEqual([
       'sh',
       'git',
@@ -1530,13 +1565,18 @@ describe('VercelSandboxProvider', () => {
       'git',
       'git',
       'git',
+      'sh',
       'npm',
       VERCEL_BUN_EXECUTABLE,
+      'sh',
       'mkdir',
       'tar',
       VERCEL_BUN_EXECUTABLE,
       'sh',
       'cat',
+      'sh',
+      'sh',
+      'sh',
       'sh',
       'touch',
     ])
@@ -1557,76 +1597,214 @@ describe('VercelSandboxProvider', () => {
 
   describe('finishing a teardown-abandoned attempt', () => {
     const request = { repo: '/repo', baseBranch: 'main', branch: 'ab/remote-build' }
-    /** A fresh create's commands, then the same sandbox left marker-less as a
-     * dispatcher teardown would leave it. */
+    const STEPS = [
+      { name: 'first', command: 'install first' },
+      { name: 'second', command: 'install second' },
+    ]
+    const NEXT = 'b'.repeat(40)
+    const make = (options: Parameters<typeof harness>[0] = {}) =>
+      harness({ provisioning: STEPS, provisionRuntimes: true, ...options })
+    /** A completed fresh create left marker-less, as a dispatcher teardown
+     * after its last stage would leave it; its checkpoints survive. */
     async function abandoned(h: ReturnType<typeof harness>) {
       await h.provider.provision(request)
-      const fresh = h.sandbox.commands.splice(0)
+      h.sandbox.commands.splice(0)
       h.sandbox.provisioned = false
       h.sandbox.checkout = true
       h.sandbox.stops = 0
-      return fresh
     }
-    const fromCheckout = (commands: Array<Record<string, unknown>>) =>
-      commands.slice(
-        commands.findIndex(
-          (command) => command.cmd === 'git' && (command.args as string[])[0] === 'checkout',
-        ),
-      )
+    /** The provisioning stages a command list executed, in order. */
+    const stages = (commands: Array<Record<string, unknown>>) =>
+      commands.flatMap((command) => {
+        const args = (command.args as string[] | undefined) ?? []
+        if (command.cmd === 'git' && args[0] === 'checkout') return [`checkout ${args[3]}`]
+        if (command.cmd === 'npm') return ['bun']
+        if (command.cmd === 'sh' && command.sudo === true) return [`step:${args[1]}`]
+        if (command.cmd === 'tar') return ['distribution']
+        if (command.cmd === 'sh' && args[1]?.includes('--frozen-lockfile')) return ['dependencies']
+        if (command.cmd === 'sh' && args[1]?.startsWith('install-')) return [`runtime:${args[1]}`]
+        if (command.cmd === 'sh' && args[2] === 'provision-checkpoints-clear') return ['clear']
+        if (command.cmd === 'touch') return ['marker']
+        return []
+      })
+    const adopt = (
+      h: ReturnType<typeof harness>,
+      provisioning?: Array<{ name: string; command: string }>,
+    ) =>
+      h
+        .restart(provisioning === undefined ? {} : { provisioning })
+        .provision({ ...request, adoptAbandoned: true })
     const isDiff = (command: Record<string, unknown>) =>
       command.cmd === 'git' && (command.args as string[])[0] === 'diff'
+    const isTar = (command: Record<string, unknown>) => command.cmd === 'tar'
 
-    test('quiesces, verifies, and finishes the same sandbox with the fresh-create sequence', async () => {
-      const h = harness()
-      const fresh = await abandoned(h)
-      let firstGitAtStop: number | undefined
+    test('quiesces, verifies, and skips every completed stage (#1397)', async () => {
+      const h = make()
+      await abandoned(h)
+      let commandsAtStop: number | undefined
       const stop = h.sandbox.stop.bind(h.sandbox)
       h.sandbox.stop = async () => {
-        firstGitAtStop ??= h.sandbox.commands.filter((command) => command.cmd === 'git').length
+        commandsAtStop ??= h.sandbox.commands.filter((command) => command.cmd !== 'test').length
         await stop()
       }
 
-      const workspace = await h.restart().provision({ ...request, adoptAbandoned: true })
+      const workspace = await adopt(h)
 
       expect(h.creates).toBe(1)
-      expect(firstGitAtStop).toBe(0)
+      expect(commandsAtStop).toBe(0)
       expect(workspace.ref).toBe(h.createInput?.name as string)
       expect(workspace.base.sha).toBe(SHA)
       expect(h.sandbox.provisioned).toBe(true)
-      const finished = fromCheckout(h.sandbox.commands)
-      expect(finished.filter((command) => !isDiff(command))).toEqual(fromCheckout(fresh))
-      const touch = finished.findIndex((command) => command.cmd === 'touch')
-      expect(finished.findIndex(isDiff)).toBeGreaterThan(-1)
-      expect(finished.findIndex(isDiff)).toBeLessThan(touch)
+      expect(stages(h.sandbox.commands)).toEqual(['marker'])
+      const diff = h.sandbox.commands.findIndex(isDiff)
+      expect(diff).toBeGreaterThan(-1)
+      expect(diff).toBeLessThan(h.sandbox.commands.findIndex((command) => command.cmd === 'touch'))
     })
 
-    test('reports cleanup-required and never marks a sandbox with no checkout', async () => {
-      const h = harness()
+    test('resumes from the first missing stage', async () => {
+      const h = make()
       await abandoned(h)
-      h.sandbox.checkout = false
+      for (const key of ['04-distribution', '05-dependencies', '06-runtimes'])
+        h.sandbox.checkpoints.delete(key)
 
-      await expect(
-        h.restart().provision({ ...request, adoptAbandoned: true }),
-      ).rejects.toBeInstanceOf(WorkspaceCleanupRequired)
-      expect(h.sandbox.commands.some((command) => command.cmd === 'touch')).toBe(false)
-      expect(h.sandbox.provisioned).toBe(false)
-      expect(h.creates).toBe(1)
+      await adopt(h)
+
+      expect(stages(h.sandbox.commands)).toEqual([
+        'distribution',
+        'dependencies',
+        'runtime:install-pi@0.84.4',
+        'runtime:install-plugin@abc123',
+        'marker',
+      ])
     })
 
-    test('reports cleanup-required when the checkout carries tracked modifications', async () => {
-      const h = harness()
-      await abandoned(h)
-      h.sandbox.failCommand = isDiff
+    test('stays on the cloned commit when the target moved before checkout (#1398)', async () => {
+      let main = SHA
+      const h = make({ mainSha: () => main, publishedSha: null })
+      h.sandbox.failCommand = (command) =>
+        command.cmd === 'git' && (command.args as string[])[0] === 'checkout'
+      await expect(h.provider.provision(request)).rejects.toBeInstanceOf(WorkspaceCleanupRequired)
+      expect(h.sandbox.checkpoints.size).toBe(0)
+      h.sandbox.failCommand = undefined
+      h.sandbox.commands.splice(0)
+      h.sandbox.checkout = true
+      h.sandbox.cloned = SHA
+      main = NEXT
 
-      await expect(
-        h.restart().provision({ ...request, adoptAbandoned: true }),
-      ).rejects.toBeInstanceOf(WorkspaceCleanupRequired)
-      expect(h.sandbox.commands.some((command) => command.cmd === 'touch')).toBe(false)
-      expect(h.sandbox.provisioned).toBe(false)
+      const workspace = await adopt(h)
+
+      expect(workspace.base.sha).toBe(SHA)
+      expect(stages(h.sandbox.commands)[0]).toBe(`checkout ${SHA}`)
+      expect(h.sandbox.provisioned).toBe(true)
+    })
+
+    test('reruns a stage whose inputs changed and every stage after it', async () => {
+      const upgraded = make()
+      await abandoned(upgraded)
+      upgraded.distributionIdentity = '2.0.0'
+      await adopt(upgraded)
+      expect(stages(upgraded.sandbox.commands)).toEqual([
+        'clear',
+        'distribution',
+        'dependencies',
+        'runtime:install-pi@0.84.4',
+        'runtime:install-plugin@abc123',
+        'marker',
+      ])
+
+      const edited = make()
+      await abandoned(edited)
+      await adopt(edited, [STEPS[0]!, { name: 'second', command: 'install second v2' }])
+      expect(stages(edited.sandbox.commands)).toEqual([
+        'clear',
+        'step:install second v2',
+        'distribution',
+        'dependencies',
+        'runtime:install-pi@0.84.4',
+        'runtime:install-plugin@abc123',
+        'marker',
+      ])
+    })
+
+    test('an interrupted rerun leaves no skippable downstream checkpoint', async () => {
+      const h = make()
+      await abandoned(h)
+      h.sandbox.checkpoints.delete('02-bun')
+      h.sandbox.failCommand = isTar
+
+      await expect(adopt(h)).rejects.toBeInstanceOf(WorkspaceCleanupRequired)
+      expect(stages(h.sandbox.commands)).toEqual([
+        'clear',
+        'bun',
+        'step:install first',
+        'step:install second',
+        'distribution',
+      ])
+      expect([...h.sandbox.checkpoints.keys()].sort()).toEqual([
+        '01-checkout',
+        '02-bun',
+        '03-step-0',
+        '03-step-1',
+      ])
+
+      h.sandbox.failCommand = undefined
+      h.sandbox.commands.splice(0)
+      await adopt(h)
+      expect(stages(h.sandbox.commands)).toEqual([
+        'distribution',
+        'dependencies',
+        'runtime:install-pi@0.84.4',
+        'runtime:install-plugin@abc123',
+        'marker',
+      ])
+    })
+
+    test('inputs changing A → B → A never resurrect the original checkpoints', async () => {
+      const A = [{ name: 'tool', command: 'install tool A' }]
+      const B = [{ name: 'tool', command: 'install tool B' }]
+      const h = make({ provisioning: A })
+      await abandoned(h)
+      h.sandbox.failCommand = isTar
+      await expect(adopt(h, B)).rejects.toBeInstanceOf(WorkspaceCleanupRequired)
+      await expect(adopt(h, A)).rejects.toBeInstanceOf(WorkspaceCleanupRequired)
+      h.sandbox.failCommand = undefined
+      h.sandbox.commands.splice(0)
+
+      await adopt(h, A)
+
+      expect(stages(h.sandbox.commands)).toEqual([
+        'distribution',
+        'dependencies',
+        'runtime:install-pi@0.84.4',
+        'runtime:install-plugin@abc123',
+        'marker',
+      ])
+    })
+
+    test('reports cleanup-required and never marks a sandbox it cannot verify', async () => {
+      const label = (name: string) => (command: Record<string, unknown>) =>
+        (command.args as string[] | undefined)?.[2] === name
+      for (const [doubt, fail] of [
+        ['no checkout', undefined],
+        ['tracked modifications', isDiff],
+        ['unreadable checkpoints', label('provision-checkpoints')],
+        ['uncleared stale checkpoints', label('provision-checkpoints-clear')],
+      ] as const) {
+        const h = make()
+        await abandoned(h)
+        h.sandbox.checkpoints.delete('04-distribution')
+        if (fail === undefined) h.sandbox.checkout = false
+        else h.sandbox.failCommand = fail
+
+        await expect(adopt(h), doubt).rejects.toBeInstanceOf(WorkspaceCleanupRequired)
+        expect(stages(h.sandbox.commands).filter((stage) => stage !== 'clear')).toEqual([])
+        expect(h.sandbox.provisioned).toBe(false)
+        expect(h.creates).toBe(1)
+      }
     })
 
     test('without adoption the same marker-less sandbox is still cleanup-required', async () => {
-      const h = harness()
+      const h = make()
       await abandoned(h)
 
       await expect(h.restart().provision(request)).rejects.toBeInstanceOf(WorkspaceCleanupRequired)
