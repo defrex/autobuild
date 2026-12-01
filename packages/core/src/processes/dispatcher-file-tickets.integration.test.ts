@@ -32,6 +32,8 @@ import type { Exec } from '../ports/workspace/git-worktree'
 import { MemoryBuildStore } from '../store/memory'
 import { manualClock } from '../testing/fixed'
 import { Dispatcher, emptyTickReport } from './dispatcher'
+import { buildPriority } from '../kernel/dispatch-capacity'
+import { reduceBuild } from '../kernel/reducer'
 
 const REPO = '/repos/origin'
 const BASE_SHA = 'a'.repeat(40)
@@ -205,7 +207,7 @@ describe('minimal config dispatch over the real file tracker', () => {
     expect(await ls('doing')).toEqual([`${created.ref.id}.md`])
   })
 
-  test('urgent ready work is claimed first; high and low are claimed as normal, in file order', async () => {
+  test('ready work is claimed by level, and each build takes its ticket level', async () => {
     const h = await harness('capacity = 3\n[tickets]\nsource = "file"\n')
     expect(h.tickets.priority).toBe(true)
     const ids: string[] = []
@@ -225,16 +227,16 @@ describe('minimal config dispatch over the real file tracker', () => {
     }
     const [low, normal, high, urgent] = ids
     await h.dispatcher.tick()
-    expect((await ls('doing')).sort()).toEqual([`${low}.md`, `${normal}.md`, `${urgent}.md`].sort())
-    expect(await ls('ready')).toEqual([`${high}.md`])
-    // Builds are created in claim order: urgent first, then the rest in file order.
-    expect(h.launches).toEqual(['urgent-work', 'low-work', 'normal-work'])
-    for (const slug of h.launches) {
-      const created = (await h.store.getEvents(slug)).find((e) => e.type === 'build.created')
-      expect((created!.payload as { priority?: string }).priority).toBe(
-        slug === 'urgent-work' ? 'urgent' : undefined,
-      )
-    }
+    expect((await ls('doing')).sort()).toEqual(
+      [`${high}.md`, `${normal}.md`, `${urgent}.md`].sort(),
+    )
+    expect(await ls('ready')).toEqual([`${low}.md`])
+    // Builds are created in claim order: urgent, high, then normal.
+    expect(h.launches).toEqual(['urgent-work', 'high-work', 'normal-work'])
+    const levels = await Promise.all(
+      h.launches.map(async (slug) => buildPriority(reduceBuild(await h.store.getEvents(slug)))),
+    )
+    expect(levels).toEqual(['urgent', 'high', 'normal'])
   })
 
   test('a ticket left in triage/ is not dispatched', async () => {

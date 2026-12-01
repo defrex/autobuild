@@ -16,7 +16,7 @@ import {
   epilogueLeaf,
   slotWaitText,
   startClaimDemand,
-  urgentClaimDemand,
+  claimDemand,
   type DispatchCapacity,
   type SlotState,
 } from '../../kernel/dispatch-capacity'
@@ -1631,7 +1631,7 @@ export function buildDashboard(
       ...(Array.isArray(repositoryEvents)
         ? {}
         : {
-            urgentClaims: urgentClaimDemand(repositoryEvents),
+            claims: claimDemand(repositoryEvents),
             startRequests: startClaimDemand(repositoryEvents),
           }),
       openPrs: {

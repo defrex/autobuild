@@ -1,4 +1,4 @@
-import type { TicketStartPriority } from '../events/repository'
+import { startTierOf, type StartTier } from '../ports/tickets/priority'
 import { repositoryReadFactsReducer } from '../kernel/read-facts'
 import {
   ticketStartsReducer,
@@ -18,7 +18,7 @@ import { capacityBuildFromFacts } from '../kernel/capacity-build'
 import {
   dispatchCapacity,
   startClaimDemand,
-  urgentClaimDemand,
+  claimDemand,
   waitingExplanation,
   type DispatchCapacity,
   type CapacityBuild,
@@ -266,11 +266,13 @@ export interface RepositoryTicketStarts {
   pending: Array<{
     ticket: { source: string; id: string }
     request: number
-    priority: TicketStartPriority
+    /** The request's admission tier (`startTierOf`). */
+    priority: StartTier
     requestedAt: string
     by?: string
   }>
-  recent: SettledTicketStart[]
+  /** Settled or cancelled requests, newest last, each naming its tier. */
+  recent: Array<Omit<SettledTicketStart, 'priority' | 'level'> & { priority: StartTier }>
 }
 
 function projectTicketStarts(starts: TicketStarts): { ticketStarts?: RepositoryTicketStarts } {
@@ -279,12 +281,20 @@ function projectTicketStarts(starts: TicketStarts): { ticketStarts?: RepositoryT
     .map((entry) => ({
       ticket: entry.ticket,
       request: entry.seq,
-      priority: entry.priority,
+      priority: startTierOf(entry),
       requestedAt: entry.ts,
       ...(entry.by !== undefined ? { by: entry.by } : {}),
     }))
   return pending.length || starts.recent.length
-    ? { ticketStarts: { pending, recent: [...starts.recent] } }
+    ? {
+        ticketStarts: {
+          pending,
+          recent: starts.recent.map(({ level: _level, ...entry }) => ({
+            ...entry,
+            priority: startTierOf({ priority: entry.priority, level: _level }),
+          })),
+        },
+      }
     : {}
 }
 
@@ -574,7 +584,7 @@ export function renderRepositoryStatus(status: RepositoryStatus): string[] {
     `repository: ${status.repo}`,
     ...(status.capacity
       ? [
-          `capacity: ${status.capacity.occupied}/${status.capacity.configured}${status.capacity.waitingNodes?.length || status.capacity.waitingBuilds?.length || status.capacity.urgentClaims || status.capacity.startRequests ? `; ${waitingExplanation(status.capacity, { requests: true })}` : ''}`,
+          `capacity: ${status.capacity.occupied}/${status.capacity.configured}${status.capacity.waitingNodes?.length || status.capacity.waitingBuilds?.length || status.capacity.urgentClaims || status.capacity.highClaims || status.capacity.normalClaims || status.capacity.startRequests ? `; ${waitingExplanation(status.capacity, { requests: true })}` : ''}`,
         ]
       : []),
     ...(status.capacity?.slots ? [slotsStatusLine(status.capacity.slots)] : []),
@@ -731,7 +741,7 @@ function slotsStatusLine(slots: Record<string, SlotState>): string {
   const entries = Object.entries(slots).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
   const label = (slug: string, slot: SlotState) =>
     slot.state === 'requested'
-      ? `${slug} (${slot.request}${slot.priority === 'urgent' ? ', urgent' : ''})`
+      ? `${slug} (${slot.request}${slot.priority !== undefined ? `, ${slot.priority}` : ''})`
       : slug
   const clauses = (['held', 'requested', 'none'] as const).flatMap((state) => {
     const members = entries.filter(([, slot]) => slot.state === state)
@@ -761,7 +771,7 @@ export async function readRepositoryCapacity(
     builds.push(capacityBuildFromFacts(record, (await readBuildFacts(store, record.slug)).value))
   }
   return dispatchCapacity(builds, config.capacity, now, {
-    urgentClaims: urgentClaimDemand(facts),
+    claims: claimDemand(facts),
     startRequests: startClaimDemand(facts),
     openPrs: { policy: config.policy, engaged: facts.openPrBackpressure !== undefined },
   })

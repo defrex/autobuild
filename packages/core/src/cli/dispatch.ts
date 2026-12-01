@@ -41,7 +41,7 @@ import { formatDispatcherError, runtimeIdentity } from '../runtime-identity'
 
 import { isDeepStrictEqual } from 'node:util'
 import { guardForge } from '../kernel/guarded-forge'
-import { dispatchCapacity, startClaimDemand, urgentClaimDemand } from '../kernel/dispatch-capacity'
+import { dispatchCapacity, startClaimDemand, claimDemand } from '../kernel/dispatch-capacity'
 import { lazyTicketSource, openTicketSource } from './ticket'
 import { ticketLifecycle } from '../ports/tickets/lifecycle'
 import {
@@ -4464,7 +4464,7 @@ class DispatchLoop {
           configSnapshot.config.capacity,
           this.wiring.clock(),
           {
-            urgentClaims: urgentClaimDemand(repositoryEvents),
+            claims: claimDemand(repositoryEvents),
             openPrs: {
               policy: configSnapshot.config.policy,
               engaged: repositoryEvents.openPrBackpressure !== undefined,
