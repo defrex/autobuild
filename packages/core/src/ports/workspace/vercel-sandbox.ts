@@ -884,30 +884,38 @@ async function runSystemProvisioning(
 ): Promise<string[]> {
   const completed: string[] = []
   for (const step of steps) {
-    const result = (await sandbox.runCommand({
-      cmd: 'sh',
-      args: ['-c', step.command],
-      cwd: VERCEL_WORKSPACE_PATH,
-      sudo: true,
-      ...(signal === undefined ? {} : { signal }),
-    })) as VercelCommand
-    if (result.exitCode !== 0) {
-      const [stdout, stderr] = await Promise.all([
-        result.stdout?.() ?? Promise.resolve(''),
-        result.stderr?.() ?? Promise.resolve(''),
-      ])
-      throw new Error(
-        `system provisioning step ${JSON.stringify(step.name)} failed\n` +
-          `command: ${step.command}\n` +
-          `exit status: ${result.exitCode ?? '(missing)'}\n` +
-          `stdout:\n${stdout.trim() === '' ? '(empty)' : stdout}\n` +
-          `stderr:\n${stderr.trim() === '' ? '(empty)' : stderr}\n` +
-          'remediation: fix [workspace.config].provisioning and rerun ab init --validate',
-      )
-    }
+    await runSystemProvisioningStep(sandbox, step, signal)
     completed.push(step.name)
   }
   return completed
+}
+
+async function runSystemProvisioningStep(
+  sandbox: VercelSandboxHandle,
+  step: VercelProvisioningStep,
+  signal?: AbortSignal,
+): Promise<void> {
+  const result = (await sandbox.runCommand({
+    cmd: 'sh',
+    args: ['-c', step.command],
+    cwd: VERCEL_WORKSPACE_PATH,
+    sudo: true,
+    ...(signal === undefined ? {} : { signal }),
+  })) as VercelCommand
+  if (result.exitCode !== 0) {
+    const [stdout, stderr] = await Promise.all([
+      result.stdout?.() ?? Promise.resolve(''),
+      result.stderr?.() ?? Promise.resolve(''),
+    ])
+    throw new Error(
+      `system provisioning step ${JSON.stringify(step.name)} failed\n` +
+        `command: ${step.command}\n` +
+        `exit status: ${result.exitCode ?? '(missing)'}\n` +
+        `stdout:\n${stdout.trim() === '' ? '(empty)' : stdout}\n` +
+        `stderr:\n${stderr.trim() === '' ? '(empty)' : stderr}\n` +
+        'remediation: fix [workspace.config].provisioning and rerun ab init --validate',
+    )
+  }
 }
 
 /** Bring a reused sandbox's Bun to exactly the pin before any guest command
@@ -1014,6 +1022,114 @@ async function checkedOutBranchHead(
   if (head !== branchHead)
     throw new Error(`checkout HEAD ${head} disagrees with ${branch} at ${branchHead}`)
   return head
+}
+
+/** The commit the guest clone's HEAD resolves to, whether detached at the
+ * cloned revision or already on the build branch. */
+async function guestHeadCommit(
+  sandbox: VercelSandboxHandle,
+  signal?: AbortSignal,
+): Promise<string> {
+  const stdout = await readableCommand(sandbox, {
+    cmd: 'git',
+    args: ['rev-parse', '--verify', 'HEAD^{commit}'],
+    cwd: VERCEL_WORKSPACE_PATH,
+    ...(signal ? { signal } : {}),
+  })
+  const head = stdout.trim()
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(head))
+    throw new Error(`unreadable clone head: ${JSON.stringify(head)}`)
+  return head
+}
+
+/** Per-stage provisioning checkpoints: one file per completed stage holding a
+ * sha256 fingerprint of that stage's inputs chained onto the previous stage's
+ * fingerprint. Consulted only when finishing a teardown-abandoned attempt, so
+ * a resumed provision skips stages already completed with unchanged inputs.
+ * Fingerprints cover non-secret inputs only; no env value or token is ever
+ * written here. */
+export const VERCEL_PROVISION_CHECKPOINT_DIR = `${VERCEL_AUTOBUILD_PATH}/.provision-checkpoints`
+
+const PROVISION_CHECKPOINT_KEY = /^\d{2}-[a-z]+(?:-\d+)?$/
+const PROVISION_CHECKPOINT_FINGERPRINT = /^[0-9a-f]{64}$/
+
+function provisionFingerprint(previous: string, stage: string, inputs: unknown): string {
+  return createHash('sha256')
+    .update(JSON.stringify([previous, stage, inputs]))
+    .digest('hex')
+}
+
+async function writeProvisionCheckpoint(
+  sandbox: VercelSandboxHandle,
+  key: string,
+  fingerprint: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  await commandOrThrow(sandbox, {
+    cmd: 'sh',
+    args: [
+      '-c',
+      'mkdir -p "$1" && printf %s "$3" > "$1/$2"',
+      'provision-checkpoint',
+      VERCEL_PROVISION_CHECKPOINT_DIR,
+      key,
+      fingerprint,
+    ],
+    ...(signal === undefined ? {} : { signal }),
+  })
+}
+
+/** Every well-formed checkpoint in the guest; malformed entries are absent. */
+async function readProvisionCheckpoints(
+  sandbox: VercelSandboxHandle,
+  signal?: AbortSignal,
+): Promise<Map<string, string>> {
+  const stdout = await readableCommand(sandbox, {
+    cmd: 'sh',
+    args: [
+      '-c',
+      '[ -d "$1" ] || exit 0; for f in "$1"/*; do [ -f "$f" ] || continue; printf "%s %s\\n" "$(basename "$f")" "$(cat "$f")"; done',
+      'provision-checkpoints',
+      VERCEL_PROVISION_CHECKPOINT_DIR,
+    ],
+    ...(signal === undefined ? {} : { signal }),
+  })
+  const checkpoints = new Map<string, string>()
+  for (const line of stdout.split('\n')) {
+    const [key, fingerprint, ...rest] = line.trim().split(' ')
+    if (
+      rest.length === 0 &&
+      key !== undefined &&
+      fingerprint !== undefined &&
+      PROVISION_CHECKPOINT_KEY.test(key) &&
+      PROVISION_CHECKPOINT_FINGERPRINT.test(fingerprint)
+    )
+      checkpoints.set(key, fingerprint)
+  }
+  return checkpoints
+}
+
+async function clearProvisionCheckpoints(
+  sandbox: VercelSandboxHandle,
+  keys: readonly string[],
+  signal?: AbortSignal,
+): Promise<void> {
+  if (keys.length === 0) return
+  for (const key of keys) {
+    if (!PROVISION_CHECKPOINT_KEY.test(key))
+      throw new Error(`invalid provisioning checkpoint key ${JSON.stringify(key)}`)
+  }
+  await commandOrThrow(sandbox, {
+    cmd: 'sh',
+    args: [
+      '-c',
+      'cd "$1" || exit 0; shift; rm -f -- "$@"',
+      'provision-checkpoints-clear',
+      VERCEL_PROVISION_CHECKPOINT_DIR,
+      ...keys,
+    ],
+    ...(signal === undefined ? {} : { signal }),
+  })
 }
 
 /** Create, inspect, and always delete one remote readiness environment. Unlike
@@ -1996,7 +2112,8 @@ export class VercelSandboxProvider implements WorkspaceProvider {
       } else {
         // The dispatcher recorded this generation's attempt as abandoned at
         // its own teardown, and its lease is gone. Finish the same sandbox in
-        // place, but only after verification; any doubt still reaps it.
+        // place at the commit it cloned, resuming after its last completed
+        // stage, but only after verification; any doubt still reaps it.
         try {
           // Quiesce first: stopping ends any command the dead invocation left
           // running, and the persistent guest resumes on the next command.
@@ -2013,7 +2130,7 @@ export class VercelSandboxProvider implements WorkspaceProvider {
             base,
             distributionIdentity,
             scopedToken,
-            verifyClean: true,
+            resume: true,
           })
         } catch (error) {
           throw new WorkspaceCleanupRequired(
@@ -2134,11 +2251,16 @@ export class VercelSandboxProvider implements WorkspaceProvider {
     }
   }
 
-  /** The idempotent post-create sequence: branch checkout at the selected
-   * base, credential scrub, toolchain, distribution, dependencies, runtimes,
-   * then the completion marker and a snapshot stop. Shared by a fresh create
-   * and by finishing a teardown-abandoned attempt in place. Returns the
-   * verified checked-out head. */
+  /** The checkpointed post-create sequence: branch checkout and credential
+   * scrub, pinned Bun, each named system provisioning step, distribution,
+   * lockfile dependencies, runtimes, then the completion marker and a
+   * snapshot stop. Each stage records an input fingerprint chained onto the
+   * previous stage's once it succeeds. Shared by a fresh create and by
+   * finishing a teardown-abandoned attempt in place; with `resume`, the
+   * sequence stays on the commit the clone holds, skips the leading run of
+   * stages whose checkpoints match the current inputs, and executes every
+   * stage from the first mismatch onward. Returns the verified checked-out
+   * head. */
   private async completeProvisioning(
     sandbox: VercelSandboxHandle,
     input: {
@@ -2147,20 +2269,86 @@ export class VercelSandboxProvider implements WorkspaceProvider {
       base: string
       distributionIdentity: string
       scopedToken: string
-      /** Require no tracked modifications before the marker is written. */
-      verifyClean?: boolean
+      /** Finish an abandoned attempt: keep the cloned commit, skip completed
+       * stages, and require no tracked modifications. */
+      resume?: boolean
     },
   ): Promise<string> {
-    const { origin, branch, base, distributionIdentity, scopedToken } = input
-    await commandOrThrow(sandbox, {
-      cmd: 'git',
-      args: ['checkout', '-B', branch, base],
-      cwd: VERCEL_WORKSPACE_PATH,
-    })
-    const head = await checkedOutBranchHead(sandbox, branch, this.operationSignal())
-    if (head !== base)
-      throw new Error(`checked out ${branch} at ${head}, expected selected base ${base}`)
-    if (input.verifyClean) {
+    const { origin, branch, distributionIdentity, scopedToken } = input
+    const resume = input.resume === true
+    const head = resume ? await guestHeadCommit(sandbox, this.operationSignal()) : input.base
+    const checkpoints = resume
+      ? await readProvisionCheckpoints(sandbox, this.operationSignal())
+      : new Map<string, string>()
+    let previous = ''
+    let executing = !resume
+    const kept = new Set<string>()
+    const stage = async (
+      key: string,
+      inputs: unknown,
+      run: () => Promise<void>,
+      skipped?: () => Promise<void>,
+    ): Promise<void> => {
+      const fingerprint = provisionFingerprint(previous, key, inputs)
+      if (!executing && checkpoints.get(key) === fingerprint) {
+        kept.add(key)
+        await skipped?.()
+      } else {
+        if (!executing) {
+          // Durably drop every checkpoint outside the kept prefix before this
+          // stage mutates the guest, so an interrupted rerun can never leave
+          // a downstream checkpoint a later adoption would skip.
+          await clearProvisionCheckpoints(
+            sandbox,
+            [...checkpoints.keys()].filter((existing) => !kept.has(existing)),
+            this.operationSignal(),
+          )
+          executing = true
+        }
+        await run()
+        await writeProvisionCheckpoint(sandbox, key, fingerprint, this.operationSignal())
+      }
+      previous = fingerprint
+    }
+
+    await stage(
+      '01-checkout',
+      { branch, origin: origin.url, head },
+      async () => {
+        await commandOrThrow(sandbox, {
+          cmd: 'git',
+          args: ['checkout', '-B', branch, head],
+          cwd: VERCEL_WORKSPACE_PATH,
+        })
+        const checked = await checkedOutBranchHead(sandbox, branch, this.operationSignal())
+        if (checked !== head)
+          throw new Error(`checked out ${branch} at ${checked}, expected selected base ${head}`)
+        await commandOrThrow(sandbox, {
+          cmd: 'git',
+          args: ['remote', 'set-url', 'origin', origin.url],
+          cwd: VERCEL_WORKSPACE_PATH,
+        })
+        for (const key of [
+          'credential.helper',
+          'http.extraheader',
+          `http.${origin.url}.extraheader`,
+        ]) {
+          const result = await sandbox.runCommand({
+            cmd: 'git',
+            args: ['config', '--local', '--unset-all', key],
+            cwd: VERCEL_WORKSPACE_PATH,
+          })
+          if (result.exitCode !== 0 && result.exitCode !== 5)
+            throw new Error(`failed to scrub git config ${key}`)
+        }
+      },
+      async () => {
+        const checked = await checkedOutBranchHead(sandbox, branch, this.operationSignal())
+        if (checked !== head)
+          throw new Error(`checked out ${branch} at ${checked}, expected cloned head ${head}`)
+      },
+    )
+    if (resume) {
       // A finished abandoned attempt must not expose tracked edits the dead
       // invocation may have left behind.
       const diff = await sandbox.runCommand({
@@ -2170,41 +2358,54 @@ export class VercelSandboxProvider implements WorkspaceProvider {
       })
       if (diff.exitCode !== 0) throw new Error('abandoned provisioning left tracked modifications')
     }
-    await commandOrThrow(sandbox, {
-      cmd: 'git',
-      args: ['remote', 'set-url', 'origin', origin.url],
-      cwd: VERCEL_WORKSPACE_PATH,
-    })
-    for (const key of ['credential.helper', 'http.extraheader', `http.${origin.url}.extraheader`]) {
-      const result = await sandbox.runCommand({
-        cmd: 'git',
-        args: ['config', '--local', '--unset-all', key],
-        cwd: VERCEL_WORKSPACE_PATH,
-      })
-      if (result.exitCode !== 0 && result.exitCode !== 5)
-        throw new Error(`failed to scrub git config ${key}`)
+    const image = this.options.config.image
+    await stage('02-bun', { version: VERCEL_BUN_VERSION, image }, () =>
+      provisionBun(sandbox, image),
+    )
+    const steps = this.options.config.provisioning ?? []
+    for (const [index, step] of steps.entries()) {
+      await stage(`03-step-${index}`, { name: step.name, command: step.command }, () =>
+        runSystemProvisioningStep(sandbox, step),
+      )
     }
-    await provisionBun(sandbox, this.options.config.image)
-    await runSystemProvisioning(sandbox, this.options.config.provisioning ?? [])
-    const archive = await this.archiveBytes()
-    await installDistribution(sandbox, archive, distributionIdentity, this.operationSignal())
+    await stage('04-distribution', { identity: distributionIdentity }, async () => {
+      const archive = await this.archiveBytes()
+      await installDistribution(sandbox, archive, distributionIdentity, this.operationSignal())
+    })
     // Repository dependencies precede branch-owned package plugin loading.
     // The fixed bootstrap supports the consuming repository's lockfile; its
     // configured setup command still runs at every runner attachment.
-    await commandOrThrow(sandbox, {
-      cmd: 'sh',
-      args: [
-        '-c',
-        `if [ -f bun.lock ] || [ -f bun.lockb ]; then ${VERCEL_BUN_EXECUTABLE} install --frozen-lockfile; elif [ -f package-lock.json ]; then npm ci; elif [ -f pnpm-lock.yaml ]; then corepack pnpm install --frozen-lockfile; elif [ -f yarn.lock ]; then corepack yarn install --immutable; fi`,
-      ],
-      cwd: VERCEL_WORKSPACE_PATH,
-    })
-    await bootstrapRuntimes(
-      sandbox,
-      this.options.config,
-      { ...this.guestEnvironment(), AB_TOKEN: scopedToken },
-      currentRuntimeReferences(this.options.runtimeReferences),
-      true,
+    await stage('05-dependencies', { command: DEPENDENCY_INSTALL_COMMAND }, () =>
+      commandOrThrow(sandbox, {
+        cmd: 'sh',
+        args: ['-c', DEPENDENCY_INSTALL_COMMAND],
+        cwd: VERCEL_WORKSPACE_PATH,
+      }),
+    )
+    const references = currentRuntimeReferences(this.options.runtimeReferences)
+    await stage(
+      '06-runtimes',
+      [...references]
+        .sort((left, right) =>
+          left.runtime < right.runtime ? -1 : left.runtime > right.runtime ? 1 : 0,
+        )
+        .map((group) => {
+          const provisioning = this.options.config.runtimeProvisioning?.[group.runtime]
+          return {
+            runtime: group.runtime,
+            references: group.references,
+            install: provisioning?.install ?? null,
+            preflight: provisioning?.preflight ?? null,
+          }
+        }),
+      () =>
+        bootstrapRuntimes(
+          sandbox,
+          this.options.config,
+          { ...this.guestEnvironment(), AB_TOKEN: scopedToken },
+          references,
+          true,
+        ),
     )
     await commandOrThrow(sandbox, {
       cmd: 'touch',

@@ -746,8 +746,10 @@ export interface WorkspaceProvider {
     generation?: number
     /** The previous attempt at this exact generation was abandoned at a
      * recorded dispatcher teardown and its lease is gone. A provider that can
-     * verify the partial environment may finish it in place. Otherwise, or on
-     * any doubt, it throws `WorkspaceCleanupRequired` as for any incomplete
+     * verify the partial environment may finish it in place, resuming from
+     * its own verified progress and keeping the commit the environment
+     * already holds, which the restack later advances. Otherwise, or on any
+     * doubt, it throws `WorkspaceCleanupRequired` as for any incomplete
      * environment. Never expose an unverified environment. */
     adoptAbandoned?: boolean
     /** The leaf build has no prior `workspace.provisioned` or cleanup-required
