@@ -1,4 +1,4 @@
-import { DISPATCHER } from '../events/envelope'
+import { DISPATCHER, KERNEL } from '../events/envelope'
 import { expect, test } from 'bun:test'
 import { join } from 'node:path'
 import {
@@ -8,8 +8,11 @@ import {
   git,
   commitAll,
   CONFIG_TOML,
+  GIT_ID,
   ofType,
 } from './harness'
+import { auditIntegrationLanding } from '../kernel/integration-landing'
+import { spawnExec } from '../ports/workspace/git-worktree'
 import { controlBuild } from '../cli/build-control'
 import { reduceBuild } from '../kernel/reducer'
 import { summarize } from '../cli/status'
@@ -260,10 +263,70 @@ test('a verification-blocked node admits a repair child and verifies the repaire
   // all assertions passed at 4.76s focused alongside that run. Keep headroom.
 }, 15_000)
 
+/** Record a completed node landing of `head` as `landed` from `parent`. */
+async function recordCompletedLanding(
+  h: Awaited<ReturnType<typeof makeHarness>>,
+  slug: string,
+  landing: { parent: string; head: string; landed: string },
+) {
+  await h.store.append(slug, {
+    actor: KERNEL,
+    type: 'integration.landing-intended',
+    payload: {
+      id: 'audit-op',
+      cycle: 'audit-cycle',
+      head: landing.head,
+      parent: landing.parent,
+      commandSeq: 1,
+      fenced: false,
+      evidence: ['unfenced fixture'],
+    },
+  })
+  await h.store.append(slug, {
+    actor: DISPATCHER,
+    type: 'integration.landed',
+    payload: {
+      operation: 'audit-op',
+      head: landing.head,
+      landed: landing.landed,
+      provenance: 'kernel',
+      verified: true,
+      fenced: false,
+    },
+  })
+  await h.store.append(slug, {
+    actor: DISPATCHER,
+    type: 'pr.opened',
+    payload: { pr: { number: 1, url: 'https://forge/pr/1', headSha: landing.head } },
+  })
+  await h.store.append(slug, {
+    actor: KERNEL,
+    type: 'landing.native-applied',
+    payload: { enabled: false, operation: 'node-restack' },
+  })
+  // Terminal audit work must not re-enter PR settlement or probe the forge.
+  h.forgeAdapter.getPrState = async () => {
+    throw new Error('terminal PR must not be reprobed')
+  }
+  await h.store.append(slug, {
+    actor: DISPATCHER,
+    type: 'build.completed',
+    payload: { outcome: 'merged' },
+  })
+}
+
+function auditDeps(h: Awaited<ReturnType<typeof makeHarness>>, slug: string) {
+  return {
+    store: h.store,
+    forge: h.forgeAdapter,
+    exec: spawnExec,
+    workspacePath: h.origin,
+    slug,
+    id: 'audit-attention',
+  }
+}
+
 test('an unfenced tree mismatch raises durable attention after completion and audits once', async () => {
-  const { auditIntegrationLanding } = await import('../kernel/integration-landing')
-  const { spawnExec } = await import('../ports/workspace/git-worktree')
-  const { KERNEL, DISPATCHER } = await import('../events/envelope')
   const h = await makeHarness({
     localGitForge: true,
     handlers: happyHandlers(),
@@ -277,58 +340,8 @@ test('an unfenced tree mismatch raises durable attention after completion and au
     const head = await git(['rev-parse', node.branch!], h.origin)
     await Bun.write(join(h.origin, 'raced-parent.txt'), 'unverified concurrent parent')
     const landed = await commitAll(h.origin, 'Concurrent shared parent')
-    await h.store.append(node.slug, {
-      actor: KERNEL,
-      type: 'integration.landing-intended',
-      payload: {
-        id: 'audit-op',
-        cycle: 'audit-cycle',
-        head,
-        parent,
-        commandSeq: 1,
-        fenced: false,
-        evidence: ['unfenced fixture'],
-      },
-    })
-    await h.store.append(node.slug, {
-      actor: DISPATCHER,
-      type: 'integration.landed',
-      payload: {
-        operation: 'audit-op',
-        head,
-        landed,
-        provenance: 'kernel',
-        verified: true,
-        fenced: false,
-      },
-    })
-    await h.store.append(node.slug, {
-      actor: DISPATCHER,
-      type: 'pr.opened',
-      payload: { pr: { number: 1, url: 'https://forge/pr/1', headSha: head } },
-    })
-    await h.store.append(node.slug, {
-      actor: KERNEL,
-      type: 'landing.native-applied',
-      payload: { enabled: false, operation: 'node-restack' },
-    })
-    // Terminal audit work must not re-enter PR settlement or probe the forge.
-    h.forgeAdapter.getPrState = async () => {
-      throw new Error('terminal PR must not be reprobed')
-    }
-    await h.store.append(node.slug, {
-      actor: DISPATCHER,
-      type: 'build.completed',
-      payload: { outcome: 'merged' },
-    })
-    const deps = {
-      store: h.store,
-      forge: h.forgeAdapter,
-      exec: spawnExec,
-      workspacePath: h.origin,
-      slug: node.slug,
-      id: 'audit-attention',
-    }
+    await recordCompletedLanding(h, node.slug, { parent, head, landed })
+    const deps = auditDeps(h, node.slug)
     expect(
       (await h.store.getRepoBuildDigests(h.origin)).get(node.slug)?.integrationAuditPending,
     ).toBe(true)
@@ -350,6 +363,118 @@ test('an unfenced tree mismatch raises durable attention after completion and au
     expect(state.openEscalations).toHaveLength(1)
     expect(state.openEscalations[0]!.question).toContain('requires attention')
     expect(await git(['rev-parse', 'main'], h.origin)).toBe(landed)
+  } finally {
+    await h.cleanup()
+  }
+})
+
+/** Commit `ids` onto `branch`; ids named in `empty` are empty trailer commits. */
+async function addChildren(
+  h: Awaited<ReturnType<typeof makeHarness>>,
+  branch: string,
+  ids: string[],
+  empty: string[],
+) {
+  const cwd = join(h.tmp, 'children')
+  await git(['worktree', 'add', cwd, branch], h.origin)
+  const commits: string[] = []
+  for (const id of ids) {
+    const message = `Change ${id}\n\nAutobuild-Build: ${id}`
+    if (empty.includes(id)) {
+      await git([...GIT_ID, 'commit', '-q', '--allow-empty', '-m', message], cwd)
+      commits.push(await git(['rev-parse', 'HEAD'], cwd))
+    } else {
+      await Bun.write(join(cwd, id), id)
+      commits.push(await commitAll(cwd, message))
+    }
+  }
+  await git(['worktree', 'remove', cwd], h.origin)
+  return commits
+}
+
+/** Replay verified commits onto `parent` the way a forge merge would. */
+async function replay(h: Awaited<ReturnType<typeof makeHarness>>, parent: string, shas: string[]) {
+  let previous = parent
+  for (const sha of shas) {
+    const message = await git(['show', '-s', '--format=%B', sha], h.origin)
+    previous = await git(
+      [...GIT_ID, 'commit-tree', `${sha}^{tree}`, '-p', previous, '-m', message],
+      h.origin,
+    )
+  }
+  return previous
+}
+
+test.each([
+  {
+    name: 'a rebase merge that dropped an empty child commit passes the audit',
+    // empty-child sits first so its parent is the landing parent itself.
+    land: ([, first, second]: string[]) => [first!, second!],
+    escalates: false,
+  },
+  {
+    name: 'a duplicated empty child identity still raises attention',
+    land: ([empty, first, second]: string[]) => [empty!, empty!, first!, second!],
+    escalates: true,
+  },
+])('$name', async ({ land, escalates }) => {
+  const h = await makeHarness({
+    localGitForge: true,
+    handlers: happyHandlers(),
+    tickets: [{ ...readyTicket('NODE', { title: 'Empty child integration' }), kind: 'node' }],
+  })
+  try {
+    await h.dispatcher.tick()
+    const node = (await h.store.listBuilds())[0]!
+    const parent = await git(['rev-parse', 'main'], h.origin)
+    const commits = await addChildren(
+      h,
+      node.branch!,
+      ['empty-child', 'first-child', 'second-child'],
+      ['empty-child'],
+    )
+    const head = commits.at(-1)!
+    const landed = await replay(h, parent, land(commits))
+    await recordCompletedLanding(h, node.slug, { parent, head, landed })
+    await auditIntegrationLanding(auditDeps(h, node.slug))
+    const state = reduceBuild(await h.events(node.slug))
+    expect(state.status).toBe('done')
+    expect(state.integration?.audit?.verifiedTree).toBe(state.integration?.audit?.landedTree)
+    expect(state.integration?.audit?.identities).toEqual([
+      'empty-child',
+      'first-child',
+      'second-child',
+    ])
+    expect(state.openEscalations.map((item) => item.id)).toEqual(
+      escalates ? ['integration-audit-audit-op'] : [],
+    )
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test('a tree-identical squash that omits a non-empty child identity still raises attention', async () => {
+  const h = await makeHarness({
+    localGitForge: true,
+    handlers: happyHandlers(),
+    tickets: [{ ...readyTicket('NODE', { title: 'Squashed integration' }), kind: 'node' }],
+  })
+  try {
+    await h.dispatcher.tick()
+    const node = (await h.store.listBuilds())[0]!
+    const parent = await git(['rev-parse', 'main'], h.origin)
+    const [first, head] = await addChildren(h, node.branch!, ['first-child', 'second-child'], [])
+    const message = await git(['show', '-s', '--format=%B', first!], h.origin)
+    const landed = await git(
+      [...GIT_ID, 'commit-tree', `${head}^{tree}`, '-p', parent, '-m', message],
+      h.origin,
+    )
+    await recordCompletedLanding(h, node.slug, { parent, head: head!, landed })
+    await auditIntegrationLanding(auditDeps(h, node.slug))
+    const state = reduceBuild(await h.events(node.slug))
+    expect(state.integration?.audit?.verifiedTree).toBe(state.integration?.audit?.landedTree)
+    expect(state.openEscalations).toHaveLength(1)
+    expect(state.openEscalations[0]!.question).toContain('second-child')
   } finally {
     await h.cleanup()
   }

@@ -3823,7 +3823,12 @@ children's, and is refreshed before landing, so merging it closes them (see
 Forge issue links).
 Authoritative enforced up-to-date protection records fenced merge; uncertainty
 records unfenced merge and triggers immutable merged-tree comparison. A mismatch
-raises operator attention and never rewrites the shared parent.
+raises operator attention and never rewrites the shared parent. A verified commit
+that is empty (its tree equals its parent's) and whose identity is missing from
+an otherwise tree-identical merge is accounted for, since forge rebase merges
+drop empty commits; duplicates, non-empty omissions and tree mismatches still
+raise attention. That attention, like any escalation raised after completion,
+is closed with `ab answer` without changing the build's done status.
 The repository build digest carries an additive optional pending-audit signal from
 `integration.landed` with an operation until `integration.audited` settles it.
 Settled nodes without that signal require no full build reads; completion does
@@ -5819,7 +5824,10 @@ verdict's finding marks `persists: [f1]` → round 3 again → kernel:
 names the exact replacement artifact it authorizes. `accept-target` answers only
 a leaf's `policy/target-rewritten` escalation (§7.4): it waives the rejected base
 and restacks the build's own commits onto the current target; other answer forms
-skip that escalation. `guidance` feeds the answer
+skip that escalation. Answering a `done` build only acknowledges its open
+escalations: guidance or a bare retry records `escalation.answered`, requests no
+resume and leaves the build done, and every other answer form is refused.
+`guidance` feeds the answer
 into the next producer round as authoritative feedback; `dismiss-finding`
 marks the chain human-resolved and the next reviewer round is told so. Engine-routed
 guidance is latest-only per destination (`plan`, `code`, or one exact agent

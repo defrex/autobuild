@@ -1428,6 +1428,16 @@ describe('runCli — sessionless build controls', () => {
         reviewRoundCeiling: { loop: 'plan', value: 12 },
       }),
     ).toContain('plan review round ceiling set to 12')
+    expect(
+      buildControlConfirmation({
+        kind: 'answered',
+        slug,
+        count: 1,
+        resolution: 'guidance',
+        resumed: false,
+        acknowledged: true,
+      }),
+    ).toBe(`build ${slug}: acknowledged 1 escalation on the completed build; status stays done`)
 
     const terminalResults = [
       {

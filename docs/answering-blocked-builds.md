@@ -189,3 +189,22 @@ uncited artifacts are inert. Leaves still require an open escalation and
 restart from `plan` after any unfinished reconcile resumes under the revised
 spec and its publication is confirmed. A settled, unmerged leaf awaiting merge
 revises without an escalation through `ab reopen`.
+
+## Acknowledging an escalation on a completed build
+
+A done build can still gain an escalation: the post-landing integration audit
+raises one when a node's merged result does not match what was verified, after
+the build completed. Answer it like any other:
+
+- `ab answer <slug> <text>` or `builds.answer` `guidance` records the text.
+- `ab answer <slug>` or `builds.answer` `retry` records a bare acknowledgement.
+
+Either closes every open escalation with `escalation.answered`. The build stays
+done: nothing resumes, restarts or reopens. Every other answer form
+(`--revise-spec`, `--revise-spec-from-ticket`, `--dismiss`, `--accept-target`,
+`--review-round-ceiling`) is refused with `inactive`, and so is a done build
+with nothing open.
+
+`ab build status` / `builds.get` and `ab watch` / `ab wait` attention show the
+escalation while it is open and drop it once acknowledged. The dashboards and
+`operator.attention` list builds that are not terminal.
