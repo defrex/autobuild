@@ -558,7 +558,7 @@ external harness belongs to that harness. Protocol session approval answers are 
 
 Begin every operator round with `repository.attention`. One call returns
 everything waiting on you: blocked builds with their open escalation questions
-(including done builds with a post-completion escalation, which `builds.answer`
+(including done builds with an open escalation, which `builds.answer`
 acknowledges while the build stays done),
 merges awaiting consent or held, repository attention events after your cursor,
 builds paused, stalled or failing verification, and dispatcher attention. Each

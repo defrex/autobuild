@@ -208,5 +208,6 @@ with nothing open.
 `ab build status` / `builds.get`, `ab watch` / `ab wait` attention, both
 dashboards, `ab web` and `operator.attention` show the escalation while it is
 open and drop it once acknowledged. On a dashboard the build reads red
-`BLOCKED` with the note `done` and its question, and holds no slot. A build
-completed by abort or discard cleanup never returns to them.
+`BLOCKED` with the note `done` and its question, and holds no slot. Completion
+closes no escalation, so a question still open when abort cleanup completed
+shows the same way until it is acknowledged.

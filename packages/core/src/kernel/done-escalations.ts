@@ -1,12 +1,11 @@
 /**
  * `doneEscalations`, a rollup (SPEC §7.7): every `done` build with an open
  * escalation, the post-completion escalations operator surfaces list until an
- * operator acknowledges them. A build that completed by abort or discard
- * cleanup (outcome `abandoned` or `discarded`) is never listed: the abort or
- * discard already disposed of the questions open when it was requested.
+ * operator acknowledges them. Completion closes no escalation, so a build
+ * completed while blocked (abort cleanup included) is listed too.
  *
  * - `doneEscalationEntry` is the build-scope reducer it reads: the build's
- *   kind, its latest terminal fact and outcome, and its open escalation ids.
+ *   kind, its latest terminal fact and its open escalation ids.
  *   It mirrors
  *   exactly the build reducer's open-escalation rules (`kernel/reducer.ts`):
  *   raises, deferrals, janitor escalations and ticket waits open; answers,
@@ -25,27 +24,18 @@
  */
 import { z } from 'zod'
 import type { AbEvent } from '../events/catalog'
-import type { BuildOutcome } from '../ontology'
 import { defineReducer } from './incremental'
 import { reducerVersion } from './reducer-identity'
 import type { RollupDefinition } from './rollup'
 import { verifyMemberKey } from './verify-stage-state'
 
-/** Completion outcomes that dispose of a build's open questions: abort and
- * discard cleanup. */
-function disposed(outcome: string | undefined): boolean {
-  return outcome === 'abandoned' || outcome === 'discarded'
-}
-
-/** A `done` build, not completed by abort or discard cleanup, with an open
- * escalation: the one predicate every operator surface and the shared
- * projection use. */
+/** A `done` build with an open escalation: the one predicate every operator
+ * surface and the shared projection use. */
 export function openOnDone(state: {
   status: string
-  outcome?: string | undefined
   openEscalations: readonly unknown[]
 }): boolean {
-  return state.status === 'done' && !disposed(state.outcome) && state.openEscalations.length > 0
+  return state.status === 'done' && state.openEscalations.length > 0
 }
 
 export type DoneEscalationKind = 'work' | 'node'
@@ -55,8 +45,6 @@ export type DoneEscalationKind = 'work' | 'node'
 export interface DoneEscalationEntry {
   kind: DoneEscalationKind
   terminal?: 'done' | 'aborted'
-  /** The latest `build.completed` outcome. */
-  outcome?: BuildOutcome
   open: string[]
 }
 
@@ -70,7 +58,6 @@ interface OpenEntry {
 interface EntryAcc {
   kind: DoneEscalationKind
   terminal?: 'done' | 'aborted'
-  outcome?: BuildOutcome
   /** Insertion-ordered, like the reducer's map: a re-raise keeps its place. */
   open: OpenEntry[]
   /** The latest agent `wait.requested`, and whether it was answered. */
@@ -153,7 +140,6 @@ export const doneEscalationEntryReducer = defineReducer<EntryAcc, AbEvent, DoneE
         // Terminal, latest wins: an in-order overwrite, cleared by nothing.
         case 'build.completed':
           acc.terminal = 'done'
-          acc.outcome = event.payload.outcome
           break
         case 'build.aborted':
           acc.terminal = 'aborted'
@@ -219,7 +205,6 @@ export const doneEscalationEntryReducer = defineReducer<EntryAcc, AbEvent, DoneE
   finish: (acc) => ({
     kind: acc.kind,
     ...(acc.terminal !== undefined ? { terminal: acc.terminal } : {}),
-    ...(acc.outcome !== undefined ? { outcome: acc.outcome } : {}),
     open: acc.open.map((open) => open.id),
   }),
 })
@@ -263,11 +248,7 @@ export const doneEscalationsRollup: RollupDefinition<
   initial: () => ({ builds: {} }),
   contribute(value, _args, _now, slug) {
     const entry = value as DoneEscalationEntry
-    return openOnDone({
-      status: entry.terminal ?? 'live',
-      outcome: entry.outcome,
-      openEscalations: entry.open,
-    })
+    return openOnDone({ status: entry.terminal ?? 'live', openEscalations: entry.open })
       ? { slug, kind: entry.kind }
       : null
   },

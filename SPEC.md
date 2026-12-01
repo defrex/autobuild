@@ -1855,12 +1855,10 @@ builds that still have an open escalation, such as a post-landing integration
 audit raised after the node merged. Operator surfaces list them beside the
 open builds until an operator acknowledges them (§14).
 
-- **Contribution:** a build whose status is `done`, whose latest
-  `build.completed` outcome is not `abandoned` or `discarded`, and which has at
-  least one open escalation contributes `{slug, kind}`. Any other build
-  contributes nothing. Abort and discard cleanup are excluded because the
-  abort or discard already disposed of the questions open when it was
-  requested.
+- **Contribution:** a build whose status is `done` and which has at least one
+  open escalation contributes `{slug, kind}`. Any other build contributes
+  nothing. Completion closes no escalation, so a build completed while blocked,
+  abort cleanup included, is listed until its escalation is answered.
 - **Arguments:** none, so each repository has one key. Nothing expires.
 - **Answer:** `{position, builds: [{slug, kind}]}` by slug, with `cursor: 0`.
   Readers confirm each listed build against its build-reducer state.
@@ -5187,11 +5185,11 @@ setup failures, and blockers. Dashboard rows derive from build and repository ev
 effective configuration only, so heartbeat or lease renewal without an event
 does not alter them. Every nonterminal build, including `queued`, has a
 dashboard row; a pre-run row names its pending dispatch boundary or latest
-durable failure. A `done` build with an open escalation raised after it
-completed, such as a post-landing integration audit, also has a row, `BLOCKED`
-with the note `done` and its question, until an operator acknowledges it with
-`ab answer`; it holds no slot and offers no other control. A build completed
-by abort or discard cleanup never returns to the dashboard. A human may discard only such a queued build. Discard is
+durable failure. A `done` build with an open escalation, such as a
+post-landing integration audit raised after it completed or a question still
+open when abort cleanup completed, also has a row, `BLOCKED` with the note
+`done` and its question, until an operator acknowledges it with `ab answer`;
+it holds no slot and offers no other control. A human may discard only such a queued build. Discard is
 dispatcher cleanup, returns the ticket to its
 configured Ready state, and completes with
 `discarded`; it is deliberately distinct from abort, which returns work to
@@ -5862,8 +5860,7 @@ rollup (§7.7): the build's `kind` (from `build.created`, default `work`), its
 
 `doneEscalationEntry` is a registered build-scope value for the
 `doneEscalations` rollup (§7.7): the build's `kind`, its latest terminal fact
-(`done` or `aborted`), its latest `build.completed` outcome, and its open
-escalation ids in raise order. It applies the build reducer's open-escalation
+(`done` or `aborted`) and its open escalation ids in raise order. It applies the build reducer's open-escalation
 rules exactly: raises, deferrals, janitor escalations and entered ticket waits
 open; answers, wait ends, janitor recovery, `wait-unresolvable` and verify
 supersession close. Its ids always equal the build reducer's

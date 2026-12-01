@@ -35631,10 +35631,6 @@
           "type": "1063",
           "optional": true
         },
-        "outcome": {
-          "type": "1065",
-          "optional": true
-        },
         "open": {
           "type": "2395",
           "optional": false
@@ -35745,10 +35741,6 @@
         },
         "terminal": {
           "type": "1063",
-          "optional": true
-        },
-        "outcome": {
-          "type": "1065",
           "optional": true
         },
         "open": {

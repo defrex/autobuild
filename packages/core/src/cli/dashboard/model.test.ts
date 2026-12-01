@@ -569,14 +569,18 @@ describe('projectBuild: the dashboard-visible build filter', () => {
       ev('escalation.answered', { id: 'integration-audit', answer: 'ok', resolution: 'retry' }),
     ])
     expect(projectBuild(RECORD, reduceBuild(acknowledged), CONFIG, acknowledged)).toBeNull()
-    // Abort cleanup disposed of the question open when the abort was requested.
+    // Completion closes nothing: abort cleanup keeps the question visible.
     const abandoned = toLog([
       ...prelude(),
       audit,
       ev('build.aborted', {}),
       ev('build.completed', { outcome: 'abandoned' }),
     ])
-    expect(projectBuild(RECORD, reduceBuild(abandoned), CONFIG, abandoned)).toBeNull()
+    expect(projectBuild(RECORD, reduceBuild(abandoned), CONFIG, abandoned)).toMatchObject({
+      status: 'blocked',
+      statusBasis: { done: true },
+      blockers: [question],
+    })
 
     // A landed node: every step done, the question as its row alert, listed
     // once for attention.
