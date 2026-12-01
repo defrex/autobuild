@@ -1369,6 +1369,11 @@ export class Dispatcher {
    * a late pass before each level's first ready ticket, so the passes share
    * one allowance and a tick reads no more requests than one late pass. */
   private lateStartRequests = START_REQUESTS_PER_TICK
+  /** Per tick: the highest start tier (an index into START_TIERS) with a
+   * pending request a pass left unevaluated because its allowance ran out.
+   * Ordinary intake defers ready tickets at that level and below to a later
+   * scan, so no claim overtakes start demand it could not yet weigh. */
+  private unevaluatedStartTier: number = START_TIERS.length
   /** Per tick: the janitor's work listing, and the nonterminal children of
    * each node indexed from it on the first landing turn that needs them. The
    * landing gate reads its turn candidates here, never from a new listing. */
@@ -1598,6 +1603,7 @@ export class Dispatcher {
     this.slotWaiters.clear()
     this.lateStartTiersHonored.clear()
     this.lateStartRequests = START_REQUESTS_PER_TICK
+    this.unevaluatedStartTier = START_TIERS.length
     this.parkedSettled.clear()
     this.deferredAdmissions.clear()
     this.admissionBoundary = false
@@ -1966,10 +1972,15 @@ export class Dispatcher {
     const starts = this.store.repositoryFacts().ticketStarts
     const rank = (request: PendingTicketStart) => START_TIERS.indexOf(startTierOf(request))
     const late = tiers.every((tier) => LATE_START_TIERS.includes(tier))
-    const pending = Object.values(starts.pending)
+    // A higher tier's unevaluated request stays ahead of these tiers' starts.
+    if (tiers.every((tier) => START_TIERS.indexOf(tier) > this.unevaluatedStartTier)) return
+    const matching = Object.values(starts.pending)
       .filter((request) => tiers.includes(startTierOf(request)))
       .sort((a, b) => rank(a) - rank(b) || a.seq - b.seq)
-      .slice(0, late ? this.lateStartRequests : START_REQUESTS_PER_TICK)
+    const pending = matching.slice(0, late ? this.lateStartRequests : START_REQUESTS_PER_TICK)
+    const unevaluated = matching[pending.length]
+    if (unevaluated !== undefined)
+      this.unevaluatedStartTier = Math.min(this.unevaluatedStartTier, rank(unevaluated))
     if (pending.length === 0 || paused) return
     if (late) this.lateStartRequests -= pending.length
     const { tickets, config } = this.deps
@@ -9317,6 +9328,14 @@ export class Dispatcher {
         }
       }
       if (!targeted && nonUrgentPaused && tierOf(ticket) !== 'urgent') continue
+      // Start requests this tick could not evaluate stay ahead of ready
+      // tickets at their tier and below until a later scan.
+      if (
+        !targeted &&
+        ticket.kind !== 'node' &&
+        this.unevaluatedStartTier <= START_TIERS.indexOf(level)
+      )
+        continue
       const demand = demandClaim(ticket)
       const budget = targeted ? targeted.budgets[startTier(ticket)] : budgets[level]
       if (ticket.kind !== 'node' && budget <= 0 && !demand) continue

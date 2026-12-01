@@ -8226,14 +8226,19 @@ export async function ticketStartReadBudget(): Promise<{
   expect(tiers.get(5_000)).toEqual(tiers.get(100))
   for (const calls of tiers.get(100)!) expect(calls).toEqual({})
 
-  // Nine requests pending at every level beside ready tickets at every level,
-  // with free slots for all of them: intake runs a late pass before each
-  // level's first ready ticket, yet a tick evaluates at most eight early-tier
-  // and eight late-tier requests, as when one late pass ran after intake.
-  const START_TIERS = ['urgent', 'high', 'normal', 'low'] as const
-  const requested = START_TIERS.flatMap((tier) =>
-    Array.from({ length: 9 }, (_, i) => [`R-${tier}-${i + 1}`, tier] as const),
-  )
+  // More start requests than one tick evaluates, beside ready tickets at
+  // every level, with free slots for all of them. Intake runs a late pass
+  // before each level's first ready ticket, yet a tick evaluates at most eight
+  // early-tier and eight late-tier requests; a request left unevaluated stays
+  // ahead of ready tickets at its level and below until a later scan.
+  const ids = (tier: string, from: number, to: number) =>
+    Array.from({ length: to - from + 1 }, (_, i) => `R-${tier}-${from + i}`)
+  const requested = [
+    ...ids('urgent', 1, 8).map((id) => [id, 'urgent'] as const),
+    ...(['high', 'normal', 'low'] as const).flatMap((tier) =>
+      ids(tier, 1, 9).map((id) => [id, tier] as const),
+    ),
+  ]
   for (const history of [100, 5_000]) {
     const world = await open(0, history, 64, 'levels', false, [
       ...requested.map(([id]) => [id, 'normal'] as const),
@@ -8255,9 +8260,15 @@ export async function ticketStartReadBudget(): Promise<{
     // each evaluated request once.
     const measured = await world.tick(true)
     expect([...new Set(measured.gets.filter((id) => id.startsWith('R-')))]).toEqual([
-      ...Array.from({ length: 8 }, (_, i) => `R-urgent-${i + 1}`),
-      ...Array.from({ length: 8 }, (_, i) => `R-high-${i + 1}`),
+      ...ids('urgent', 1, 8),
+      ...ids('high', 1, 8),
     ])
+    // R-high-9 was not evaluated: RH and every lower ready ticket wait.
+    expect(world.claims).toEqual([...ids('urgent', 1, 8), 'RU', ...ids('high', 1, 8)])
+    world.claims.length = 0
+    await world.tick(true)
+    // R-normal-8 and R-normal-9 were not evaluated: normal and low wait.
+    expect(world.claims).toEqual(['R-high-9', 'RH', ...ids('normal', 1, 7)])
     await world.store.close()
   }
   return baseline
