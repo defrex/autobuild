@@ -208,6 +208,12 @@ including inside background shells and harness monitors. Do not rely on a
 shell alias or function that those facilities may lose. Never block a
 foreground command for their whole duration.
 
+A watch or wait that exits 1 with `incompatible reducer …` means this CLI and
+the service disagree on a reduced value. Retrying cannot fix it, so do not
+re-arm in a loop. Align them, service first and then the project's Autobuild,
+or run the CLI that matches the service, then re-arm. If you cannot align them,
+report it to the human.
+
 Ticket-source degradation records mean dispatch intake cannot evaluate the source;
 existing builds may still advance. Inspect `ab repository status --json` for the
 active cause, operation, message, and expected reset. Reset times are advisory;

@@ -504,14 +504,22 @@ a compatibility gate. A client accepts any value its own finished shape can
 represent and drops object properties that shape does not know. An invalid envelope
 or a value the client cannot represent, such as a missing field or an unknown
 variant, raises `ReducerValueIncompatibilityError`, naming the reducer,
-client/server versions and validation detail. Clients send
+client/server versions, validation detail and upgrade advice. The error is terminal:
+`ab watch` and `ab wait` exit instead of retrying it. Clients send
 `x-autobuild-reducer-value-projection: 1`. The service retains frozen finished-value
 contracts for every supported published client, including projection-capable clients.
 It projects answers onto those contracts and stamps the released reducer version.
-An unknown event variant in optional `lastEvent` is omitted, including nested build
-state; cursor, progress, and compatibility facts remain canonical. The required
-`seenTypes` set retains the event types known to that released reader. Required values
-that cannot be represented retain typed incompatibility behavior. The request’s
+An optional `lastEvent` the release cannot represent is omitted, including in nested
+build state, when its type is unknown to the release or when it is a well-formed event
+whose payload carries values the release predates; a malformed display event leaves
+the answer unchanged. Cursor, progress, and compatibility facts remain canonical. The
+required `seenTypes` set retains the event types known to that released reader.
+Widened literals are rewritten to a declared older equivalent (a `provisioning` or
+`failed` sandbox reaches older readers as `stopped`), or omitted when optional and
+descriptive, per the service's released-value policy. Other required values that
+cannot be represented retain typed incompatibility behavior. Every divergence from a
+supported contract must be declared there, and populated values covering every
+variant are tested against every supported contract. The request’s
 `x-autobuild-catalog-identity` may identify the generated finished-value catalog.
 A recorded published catalog identity selects its frozen contract, even when the
 client advertises projection. An unrecognized catalog identity plus projection
