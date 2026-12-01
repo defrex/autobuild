@@ -218,7 +218,7 @@ test('AB_STORE/AB_TOKEN drive dispatch and every phase through the hosted servic
   expect(repoEvents.some((event) => event.type === 'dispatcher.tick-completed')).toBe(true)
   expect(
     dashboardRequests.some(
-      (entry) => entry.path === `/repos/${encodeURIComponent(h.origin)}/builds`,
+      (entry) => entry.path === `/repos/${encodeURIComponent(h.origin)}/open-builds`,
     ),
   ).toBe(true)
   expect(

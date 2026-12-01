@@ -1,6 +1,7 @@
 import { distanceSuffix } from './target-distance'
 import type { Config } from '../../config/schema'
 import type { BuildState } from '../../kernel/reducer'
+import { openOnDone } from '../../kernel/done-escalations'
 import type { LeafRestackState } from '../../kernel/leaf-restack-state'
 import {
   integrationComplete,
@@ -98,25 +99,30 @@ export function projectIntegrationRow(
     state: done ? 'done' : active ? 'current' : 'pending',
     ...(qualifier ? { qualifier } : {}),
   })
+  const merged = state.status === 'done' && state.outcome === 'merged'
   const conflicted = state.nodeRestack?.conflict || (restack.active && restack.replay?.conflicted)
-  const alert: IntegrationRow['alert'] = state.janitor?.attention
-    ? { tone: 'red', text: `Janitor failing: ${state.janitor.message}` }
-    : conflicted
-      ? {
-          tone: 'red',
-          text: `restack onto ${destination} conflicted — open the detail view for files`,
-        }
-      : failed.length
+  // A landed node with an open escalation (the post-landing audit) shows its
+  // question: the row exists only until an operator acknowledges it.
+  const alert: IntegrationRow['alert'] = openOnDone(state)
+    ? { tone: 'red', text: state.openEscalations.map((open) => open.question).join(' ') }
+    : state.janitor?.attention
+      ? { tone: 'red', text: `Janitor failing: ${state.janitor.message}` }
+      : conflicted
         ? {
             tone: 'red',
-            text: `${failed.join(', ')} failed — file a repair child targeting ${record.ticket?.id ?? record.slug}`,
+            text: `restack onto ${destination} conflicted — open the detail view for files`,
           }
-        : ready && mode === 'consent' && state.landing?.command?.kind !== 'land'
+        : failed.length
           ? {
-              tone: 'yellow',
-              text: `ready to merge into ${destination} — press l, or ab merge ${record.slug}`,
+              tone: 'red',
+              text: `${failed.join(', ')} failed — file a repair child targeting ${record.ticket?.id ?? record.slug}`,
             }
-          : undefined
+          : ready && mode === 'consent' && state.landing?.command?.kind !== 'land'
+            ? {
+                tone: 'yellow',
+                text: `ready to merge into ${destination} — press l, or ab merge ${record.slug}`,
+              }
+            : undefined
   return {
     destination,
     parentDistance: nodeParentDistance(state),
@@ -132,20 +138,21 @@ export function projectIntegrationRow(
       : { known: false },
     verified,
     steps: [
-      step('spec', state.specRev !== undefined, false),
-      step('open', !!state.nodeOpened, !state.nodeOpened),
-      step('collect', complete, !!state.nodeOpened && !complete),
+      // A merged node's pipeline is over: every step is done.
+      step('spec', merged || state.specRev !== undefined, false),
+      step('open', merged || !!state.nodeOpened, !merged && !state.nodeOpened),
+      step('collect', merged || complete, !merged && !!state.nodeOpened && !complete),
       step(
         'verify',
-        verified,
-        current && !verified,
+        merged || verified,
+        !merged && current && !verified,
         failed.length
           ? 'failed'
           : current && !verified
             ? `${passed}/${expected.length}`
             : undefined,
       ),
-      step('merge', !!state.integration?.landing, ready, mode),
+      step('merge', merged || !!state.integration?.landing, !merged && ready, mode),
     ],
     ...(alert ? { alert } : {}),
   }
@@ -153,6 +160,23 @@ export function projectIntegrationRow(
 
 /** Recomputed from the whole already-read repository, even on an empty parent delta.
  * Never mutate cached rows or snapshots; leaf identity is preserved. */
+/** The settled child builds `enrichIntegrationRows` needs records for beyond
+ * `listed`: children of the rendered node rows whose ticket identity or title
+ * is still unresolved. Bounded by the rendered rows, never by history. */
+export function unresolvedIntegrationRecords(
+  rows: readonly DashboardBuild[],
+  listed: ReadonlySet<string>,
+): string[] {
+  const wanted = new Set<string>()
+  for (const row of rows)
+    for (const child of row.integrationDetail?.children ?? []) {
+      if (!child.builds?.length) continue
+      if (!child.builds.includes(child.id) && child.title !== 'title unavailable') continue
+      for (const slug of child.builds) if (!listed.has(slug)) wanted.add(slug)
+    }
+  return [...wanted]
+}
+
 export function enrichIntegrationRows(
   rows: readonly DashboardBuild[],
   records: readonly BuildRecord[] = [],

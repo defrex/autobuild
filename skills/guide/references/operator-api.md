@@ -525,7 +525,7 @@ waiting on the operator:
 
 | Section | Contents |
 |---|---|
-| `escalations` | Open builds with open escalations, as `builds.get` reports them; wait-only builds are excluded |
+| `escalations` | Open builds with open escalations, as `builds.get` reports them; wait-only builds are excluded. Also each `done` build with an open escalation (status `done`), which `builds.answer` acknowledges while the build stays done |
 | `merges` | The `merges.list` entries, each with its build's PR |
 | `events` | The `repository.events` attention page after `cursor`: `{items, cursor, hasMore}` |
 | `waiting` | Builds `paused`, `stalled`, failing node verification (`verification-failed`) or failing forge CI (`ci-failing`), each with a `detail` |

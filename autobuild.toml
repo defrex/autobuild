@@ -130,6 +130,7 @@ paths = [
   "tools/native-session-capture.ts",
   "tools/judge-session-capture.ts",
   "tools/status-vocabulary-capture.ts",
+  "tools/done-escalation-capture.ts",
 ]
 
 # Visual evidence for the operator web app in the hosted store service
