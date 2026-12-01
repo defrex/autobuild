@@ -1995,6 +1995,19 @@ workspace requests are cancelled, at the work deadline, which is the budget minu
 a teardown reserve of `min(30 s, budget/4)`. Teardown (provisioning abandonment,
 repository-lease release, `dispatcher.run-stopped`) is bounded by the budget end;
 a write storage cannot finish by then is abandoned and the lease left to expire.
+Deadline-gated work starts only when it fits before the work deadline: a remote
+provision needs the provider's estimate (about 150 s), and a stopped-sandbox
+recovery needs a realistic resume (about 45 s) plus the cleanup reserve, with
+`recoveryTimeoutMs` as its ceiling. A recovery the deadline cuts short stops the
+sandbox, or leaves it uncertain for a later fence, and consumes no infrastructure
+attempt. A tick that defers such work counts it as `provisioningDeferred` or
+`recoveryDeferred`, logs one line per build naming the step, and is never
+reported idle. It records those builds in the latest-only, advisory
+`dispatcher.work-deferred` fact, and the next invocation sweeps them before its
+other stages, re-deriving every decision from build state. The fact is a
+scheduling hint, never authority; an entry leaves it only after its own pass
+finishes without deferring again. Several carried recoveries can use most of
+that invocation's window before the janitor runs.
 A budget stop is a normal run stop. Credential deletion then gets the remaining
 budget and at least 5 seconds; issuance or deletion unsettled by then is
 reported and left to the capped expiry. Each served tick
@@ -6992,7 +7005,7 @@ automatic = true                # immediate/60-second target checks; false requi
 #vcpus = 4
 #timeoutSeconds = 2700
 #operationTimeoutMs = 30000       # provider calls, not VM/session lifetime
-#recoveryTimeoutMs = 120000      # one stopped-sandbox resume plus guest git
+#recoveryTimeoutMs = 120000      # ceiling: one stopped-sandbox resume plus guest git
 #environmentVariables = ["ANTHROPIC_API_KEY"]
 
 #[pr.imageHost]                 # optional public inline rendering for attached images

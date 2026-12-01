@@ -127,7 +127,22 @@ See [answering blocked builds](operating.md#answer-and-pause). Preserve event lo
 | `preserve` | Inspecting or pushing the sandbox's commits | Check forge credentials and the branch, then retry. |
 | `cleanup` | Stop, snapshot purge or delete | Check the sandbox and its snapshots in the provider, then retry. |
 
-A deadline-deferred step records nothing and retries on the next invocation. See [Vercel sandbox recovery](configuration.md#vercel-sandbox).
+A step the invocation deadline defers is not a failure:
+
+- It charges no infrastructure attempt.
+- The dispatch log names it: `build <slug>: <step> deferred by the invocation budget`.
+- The tick counts it as `recoveryDeferred` (or `provisioningDeferred`) and never reports `tick: idle`.
+- The next invocation runs that build first.
+
+See [Vercel sandbox recovery](configuration.md#vercel-sandbox).
+
+## A build stays STARTING with repeated deferral lines
+
+**Symptom.** The same build logs `resume deferred by the invocation budget` or `provision deferred by the invocation budget` on several invocations in a row, and stays STARTING.
+
+**Cause.** Even with the build served first, the hosted invocation budget can't fit the work. A provision needs about 150 s; a resume needs about 105 s by default (a realistic resume plus the cleanup reserve).
+
+**Action.** Report it to the instance operator: the invocation budget is too small for this work. Retrying the build doesn't help.
 
 ## Remote project access
 

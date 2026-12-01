@@ -830,6 +830,16 @@ provider to verify and finish the same generation, and if it cannot, the
 replacement consumes no infrastructure attempt. A preservation or release
 failure is recorded against its build, as an infrastructure failure or janitor
 attention, and never stops the dispatcher from advancing other builds.
+Work a bounded invocation defers for budget (a provision, or a stopped-sandbox
+recovery the Vercel provider admits on a realistic resume estimate rather than
+the `recoveryTimeoutMs` ceiling) is noted per tick by `Dispatcher.noteDeferral`,
+counted as `provisioningDeferred` or `recoveryDeferred` with one diagnostic line
+per build, and carried in the latest-only `dispatcher.work-deferred` fact. The
+next tick's first stage, `serviceDeferredWork`, runs the ordinary `sweepBuild`
+pass for those builds before settlement and the janitor; the lease sweep and
+settlement skip what it took up. A resume the deadline cuts short is stopped or
+left uncertain, and observation reports a budget deferral as a `running`
+observation marked `deferred`.
 Fencing is revalidated after restart; a saved receipt alone never authorizes
 cleanup of a newer execution. Current recovery notes are linked by the session
 manifest's `workspaceRecovery` field. Recovery notes apply to the next session
