@@ -480,7 +480,10 @@ test('the CLI updates a pending request priority and refuses unknown or cancel-t
     '--priority applies to a request',
   )
   const { parseStartPriorityFlag } = await import('../ports/tickets/priority')
-  expect(() => parseStartPriorityFlag('high')).toThrow('expected manual, urgent or normal')
+  expect(parseStartPriorityFlag('high')).toBe('high')
+  expect(() => parseStartPriorityFlag('medium')).toThrow(
+    'expected manual, urgent, high, normal or low',
+  )
   expect((await w.events()).length).toBe(length)
   // Waiting for the slot, status names the request's tier and the reservation.
   await w.tick()

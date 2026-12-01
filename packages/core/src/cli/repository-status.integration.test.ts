@@ -598,7 +598,7 @@ test('CLI JSON and text report configured open-PR backpressure from the held con
   const text = options(store, { now: clock })
   await abRepositoryStatus(text)
   expect(text.output.join('\n')).toContain(
-    'open-PR backpressure: active — 2 open root PRs (max 2, resume 1, held excluded); normal-priority claims paused, urgent still claimed',
+    'open-PR backpressure: active — 2 open root PRs (max 2, resume 1, held excluded); high, normal and low claims paused, urgent still claimed',
   )
 })
 

@@ -298,7 +298,7 @@ test('scripted dispatch capture is deterministic, mixed-state, paired, and sourc
       expect(frame.model.capacity?.waitingNodes).toBeUndefined()
       expect(frame.model.capacity?.waitingBuilds).toBeUndefined()
       expect(frame.text).toContain('open-PR backpressure: 2 open root PRs')
-      expect(frame.text).toContain('normal claims paused')
+      expect(frame.text).toContain('low claims paused')
     } else if (frame.id === 'headline-happy-wide' || frame.id === 'website-hero') {
       expect(frame.text).toContain('AUT-131')
       expect(frame.text).toContain('AUT-129')

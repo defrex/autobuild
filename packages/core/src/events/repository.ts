@@ -516,6 +516,12 @@ export const dispatcherStatusEventPayloadSchemas = {
     /** Urgent non-node ready tickets that passed every intake gate except
      * capacity in this admission scan; omitted when none. */
     urgentWaiting: z.number().int().positive().optional(),
+    /** High non-node ready tickets that passed every intake gate except
+     * capacity, counted only while lower-level work waits; omitted when none. */
+    highWaiting: z.number().int().positive().optional(),
+    /** Normal non-node ready tickets that passed every intake gate except
+     * capacity, counted only while low work waits; omitted when none. */
+    normalWaiting: z.number().int().positive().optional(),
   }),
   /** A terminal frontend follows exactly one run. The referenced artifact is
    * the composed Config the kernel is actually using, never an on-disk guess. */
@@ -1011,10 +1017,13 @@ export const ticketStartOutcomeSchema = z.enum([
 ])
 export type TicketStartOutcome = z.infer<typeof ticketStartOutcomeSchema>
 
-/** A start request's slot-admission tier (SPEC §12). `manual` is
- * admission-only: a claimed build carries `urgent` only when the request
- * asked for it, otherwise its ticket's own priority. */
+/** A start request's persisted slot-admission tier (SPEC §12). `manual` is
+ * admission-only: a build started by a manual request takes its ticket's
+ * level, by any other request the request's. High and low tiers persist as
+ * `normal` refined by the event's `level` key (#1354), so an older reader
+ * sees a normal start. */
 export const ticketStartPrioritySchema = z.enum(['manual', 'urgent', 'normal'])
+const startLevel = z.enum(['high', 'low']).optional()
 export type TicketStartPriority = z.infer<typeof ticketStartPrioritySchema>
 
 const startRequest = z.number().int().positive()
@@ -1030,6 +1039,7 @@ export const ticketStartEventPayloadSchemas = {
   'ticket.start-requested': z.strictObject({
     ticket: ticketRefSchema,
     priority: ticketStartPrioritySchema,
+    level: startLevel,
   }),
   'ticket.start-cancelled': z.strictObject({ request: startRequest, ticket: ticketRefSchema }),
   'ticket.start-settled': z
@@ -1037,6 +1047,7 @@ export const ticketStartEventPayloadSchemas = {
       request: startRequest,
       ticket: ticketRefSchema,
       priority: ticketStartPrioritySchema,
+      level: startLevel,
       outcome: ticketStartOutcomeSchema,
       slug: z.string().min(1).optional(),
       detail: nonblank.max(2000).optional(),

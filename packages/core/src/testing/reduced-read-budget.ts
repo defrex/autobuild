@@ -1,3 +1,4 @@
+import type { TicketPriority } from '../ports/types'
 import { upgradeGenerationWrites } from './upgrade-generations'
 import { restoreReplay } from '../kernel/replay-retention'
 import { reducerValueForClient } from '../store/remote/compatibility'
@@ -4403,8 +4404,9 @@ export async function ticketRoleTickBudget(
   return baseline!
 }
 
-/** Urgent intake order (AUT-1027) is an in-memory partition of the one ready
- * listing a due scan already reads: with and without an urgent ticket present,
+/** Intake order by level (AUT-1027, #1354) is an in-memory sort of the one
+ * ready listing a due scan already reads: whatever the levels of the ready
+ * tickets (all normal, one urgent, high or low, or all four levels at once),
  * a quiet intake tick makes the same source calls and the same store reads, at
  * 100 and 100,000 repository events, and an unchanged follow-up read costs zero
  * rows. Returns the per-method source calls of one tick. */
@@ -4420,12 +4422,19 @@ export async function urgentIntakeReadBudget() {
   const methods = ['listReady', 'get', 'dependencyStates', 'listAll'] as const
   const results = new Map<string, { calls: Record<string, number>[]; rows: number[] }>()
   const profileResults = new Map<string, { calls: Record<string, number>[]; rows: number[] }>()
-  for (const [urgent, profiles] of [
-    [false, false],
-    [true, false],
-    [false, true],
-    [true, true],
-  ] as const) {
+  // The levels of N1, N2 and U1 in each variant.
+  type Levels = readonly [TicketPriority, TicketPriority, TicketPriority]
+  const normal: Levels = ['normal', 'normal', 'normal']
+  const variants: (readonly [string, Levels, boolean])[] = [
+    ['normal', normal, false],
+    ['urgent', ['normal', 'normal', 'urgent'], false],
+    ['high', ['normal', 'normal', 'high'], false],
+    ['low', ['normal', 'normal', 'low'], false],
+    ['mixed', ['high', 'low', 'urgent'], false],
+    ['normal', normal, true],
+    ['urgent', ['normal', 'normal', 'urgent'], true],
+  ]
+  for (const [urgent, levels, profiles] of variants) {
     const config = parseConfig(profiles ? profiled : plain)
     for (const length of [100, 100_000]) {
       const source = new FakeTicketSource([], { createState: 'triage', doneState: 'done' })
@@ -4446,7 +4455,7 @@ export async function urgentIntakeReadBudget() {
         const ticket = await source.create({
           title,
           body: 'Budget',
-          ...(urgent && index === 2 ? { priority: 'urgent' as const } : {}),
+          ...(levels[index] !== 'normal' ? { priority: levels[index] } : {}),
           ...(profiles
             ? { labels: index === 0 ? ['deep'] : index === 1 ? ['deep', 'cheap'] : [] }
             : {}),

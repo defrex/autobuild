@@ -570,13 +570,16 @@ clock rollback, rescans, and resets the cache to the current clock.
 
 **Single-ticket start requests.** An operator can ask the running dispatcher,
 local or hosted, to start one named ticket whether or not intake is on:
-`ab start <ticket-id> [--priority manual|urgent|normal]`, the operator tool
+`ab start <ticket-id> [--priority manual|urgent|high|normal|low]`, the operator tool
 `tickets.start {priority?}`, or HTTP `POST …/tickets/{id}/start` with an
 optional `{priority}` body. The priority is the request's slot-admission tier
 (§12 "Slot admission order") and defaults to `manual`. The request
 canonicalizes the id through the configured source's `get` (refusing an
 unknown ticket) and appends one human-attributed repository
-`ticket.start-requested {ticket, priority}` naming the canonical ref. A pending
+`ticket.start-requested {ticket, priority, level?}` naming the canonical ref.
+`priority` keeps its persisted `manual | urgent | normal` domain; a `high` or
+`low` request writes `priority: normal` refined by `level`, which an older
+reader drops and reads as a normal request. A pending
 request with the same priority makes it a no-op; one with another priority is
 updated by the new event, keeping the first request's sequence, so settlement
 and cancellation still name one request. `ab start --cancel`
@@ -590,9 +593,14 @@ cancellation applies only to the request sequence it names.
 Each tick evaluates pending requests in two passes, at most eight per pass,
 each in tier order and then oldest first, and claims nothing else for them:
 `manual` and `urgent` requests after node admission and before ordinary
-intake, and `normal` requests after ordinary intake and the deferred normal
-parked admissions, so that urgent claims and normal parked work found in the
-same tick go first. Each request belongs to one pass. With none pending a pass
+intake. Each of `high`, `normal` and `low` runs inside ordinary intake just
+before intake's first ready ticket at that level or below. A level that intake
+does not reach runs after intake and the deferred parked admissions. So the
+higher-level claims and the waiting work reserved in the same tick go first,
+and each level's requests are claimed, oldest first, before its ready tickets.
+Ordinary intake leaves a ticket with a pending non-`manual` request to the
+start pass. A request settled without starting frees the slot that intake had
+reserved for it. Each request belongs to one pass. With none pending a pass
 reads nothing; otherwise it makes one targeted `get` per request. Every tier
 bypasses intake off, and open-PR backpressure, without enabling intake for any
 other ticket. A request whose ticket has an active build settles
@@ -606,9 +614,9 @@ skips the ready listing, the scan checkpoint and the standing queue report but
 keeps every gate: creation holds, profile conflicts, node targets, dependency
 verdicts, the spec-standard quality gate and its bounce, the claim and its
 preparation journal, capacity, repository pause, accounts and forge health.
-A claimed build's priority (§13) is `urgent` when the request's priority was
-`urgent` or its ticket is urgent, and normal otherwise; `manual` is
-admission-only and never a build priority.
+A claimed build's level (§13) is the request's level for a non-`manual`
+request and its ticket's level for a `manual` one; `manual` is admission-only
+and never a build priority.
 Outcomes are `started` with the slug, `invalid` for a bounce (with the missing
 parts) or a profile conflict, `blocked` for unresolved blockers or an
 unavailable target, and `claim-refused` for a refused claim. A pause, no free
@@ -747,8 +755,8 @@ two consecutive empty proposals, and when its room is positive. Room is the
 smaller of the free concurrency slots (`proposer.concurrency` minus attempts
 queued or running) and the remaining attempts budget, and is zero once the
 attempts or hours budget is spent. A paused, blocked or otherwise held node
-is deferred instead. The request takes a slot ahead of normal ticket claims,
-like node reconcile and verification (§12 "Slot admission order"), and is re-checked against current state
+is deferred instead. The request takes a slot ahead of ticket claims at the
+node's level, like node reconcile and verification (§12 "Slot admission order"), and is re-checked against current state
 before it is admitted. The session runs the `ab-propose` skill on the node
 head's tree and ends with `ab propose <file>`, `ab propose --none <reason>` or
 `ab escalate`; `ab done` and `ab verdict` are refused. The proposer only
@@ -2346,7 +2354,7 @@ handoff naming a draining predecessor, even with an empty drain map. It uses
 existing projections and adds no reads; only durable retirement clears evidence.
 The controls include: ticket intake, the
 repository-wide pause, and the harvest gate, plus pending and recently settled
-single-ticket start requests with their priority (`ticketStarts`, present when either is nonempty). It uses the same
+single-ticket start requests with their tier, `manual`, `urgent`, `high`, `normal` or `low` (`ticketStarts`, present when either is nonempty). It uses the same
 dispatch-settings reducer as dispatcher decisions and the dashboard. An absent
 repository stream reduces as an empty journal and reports intake on, repository
 pause off; the query does not create that stream,
@@ -2997,8 +3005,8 @@ nothing, reports a diagnostic and is retried on the next tick. Hosted clients
 read `ticketWait` from the digest wire answer; an older service that omits it
 yields no automatic release, and operators still end waits by answering.
 
-An ended wait requests a `resume` slot and is admitted before normal ticket
-claims, as a parked finished build is (§12 "Slot admission order"); a `revise-spec` answer instead waits for
+An ended wait requests a `resume` slot and is admitted before ticket claims at
+its level, as a parked finished build is (§12 "Slot admission order"); a `revise-spec` answer instead waits for
 the revision. The dispatcher observes the leaf's target when it launches the
 resume. Before the declaring phase resumes, and ahead of the plan and code
 loops, the engine decides a `restack` with trigger `wait-resume` and cycle
@@ -3082,71 +3090,86 @@ signals (telemetry, observations)
    → build → PR → merge
 ```
 
-**Intake order.** When a slot is free, dispatch takes urgent ready candidates
-first, then every other level (`high`, `normal` and `low`) together, each class
-in the source's listing order (see Ticket priority in §13). Every admission
-gate is unchanged — blockers, labels, creation holds, capacity, intake off and
-repository pause — so a blocked urgent ticket never holds back normal work.
-Priority never preempts: an urgent ticket does not stop, pause or displace a
-running build.
+**Intake order.** When a slot is free, dispatch claims ready candidates by
+level, `urgent`, `high`, `normal` and then `low`, each level in the source's
+listing order (see Ticket priority in §13). Every admission gate is unchanged
+— blockers, labels, creation holds, capacity, intake off and repository pause
+— so a blocked ticket never holds back lower-level work. Priority never
+preempts: no level stops, pauses or displaces a running build.
 
-**Slot admission order.** Free slots are admitted in five tiers:
+**Slot admission order.** Free slots are admitted in this order:
 
 1. `manual` single-ticket start requests (the `ab start` default, §11);
-2. urgent parked work (nodes and leaves that hold no slot and request one:
-   `resume`, `reconcile`, `verification`, `reopen` or `propose`, "What holds
-   a slot" below);
-3. urgent ticket claims: `urgent` start requests, then ordinary urgent ready
-   tickets while intake is on;
-4. normal parked work;
-5. normal ticket claims: `normal` start requests, then ordinary `high`,
-   `normal` and `low` ready tickets while intake is on.
+2. urgent waiting work, then urgent ticket claims;
+3. high waiting work, then high ticket claims;
+4. normal waiting work, then normal ticket claims;
+5. low waiting work, then low ticket claims.
 
-An optimization attempt's ready ticket claims in its node's tier: the node's
-current build priority, decided at claim. Nothing is reserved for attempts,
-and they never jump ahead of other work in their tier.
+Waiting work is parked nodes and leaves that hold no slot and request one:
+`resume`, `reconcile`, `verification`, `reopen` or `propose` ("What holds a
+slot" below). A level's ticket claims are that level's start requests, oldest
+first, then its ordinary ready tickets while intake is on, in the source's
+listing order. Within each level, waiting work goes ahead of claims, and both
+go ahead of every lower level. Ordinary intake never claims a ticket with a
+pending start request at a non-`manual` tier: that request's start pass claims
+it at its tier. An
+optimization attempt's ready ticket claims at its node's level: the node's
+current build priority, any of the four, decided at claim. Nothing is
+reserved for attempts, and they never jump ahead of other work at their level.
 
 Each tier keeps its own order: start requests oldest first, parked leaves in
 the tick's visit order, nodes in slug order, tickets in the source's listing
 order. Start requests bypass intake off and open-PR backpressure; ordinary
-ready tickets do not. A build's
-priority is frozen from its claimed ticket on `build.created` (`priority:
-urgent` for an urgent ticket; omitted for every other level and in historical
-logs) and changed by the
-human-authored advisory `build.priority-set {priority: urgent | normal}`
-(`ab priority <slug> urgent|normal`, the operator `builds.control` action
-`priority`); a later ticket priority edit does not reach an existing build.
-Absent priority reads as normal. Admission is arithmetic over reduced facts: a
-waiter is admitted when the slots occupied by every other build plus the
-slots reserved ahead of it are below `capacity`. Pending start requests are
-durable demand: the reduced `ticketStarts` counts them by tier, whatever
-intake says, and nothing while the repository is paused. Each reserves one slot
-ahead of the tiers below it until it settles or is cancelled, and never
-preempts. Only `manual` requests are reserved ahead of urgent parked work.
-Ahead of normal parked work are the `manual` and `urgent` requests, the urgent
-waiters' slot reservations and the urgent claim demand of the latest admission
-scan:
-`dispatcher.ticket-scan-completed` records `urgentWaiting`, the urgent non-node
-ready tickets that passed every intake gate except capacity (omitted when
-none; counted only while intake is on and the repository unpaused). An
-`urgent` start request waits for urgent reservations and `manual` requests; an
-ordinary urgent claim also for `urgent` requests. A `normal` start request
-waits for every waiter, the `manual` and `urgent` requests and the urgent claim
-demand; an ordinary normal claim waits for every waiter and every pending start
-request. Because demand discovered by an earlier scan can be stale,
-the dispatcher also defers, within a tick, any normal parked admission into a
-free slot while ticket claims can run (the source supports priority, intake is
-on, the repository is unpaused, accounts are present and the forge is not
-cooling down). A deferral writes nothing and keeps the build's reservation
-against normal claims; it makes that tick's admission scan due, and the
-deferred admissions are retried after the tick's dispatch only when that scan
-completed its urgent decision (its claim loop ran to the end, or it proved no
-urgent ticket ready). Otherwise they are decided again on a later tick. A
-forced scan is bounded per deferral state: an unchanged set of deferred builds
-and occupancy lists again only when a scan is due on its own. Only gate-passing
-urgent tickets count, so an urgent ticket blocked on a dependency never holds
-back normal parked work. Free slots only: priority never interrupts a running
-build or session.
+ready tickets do not. A build's level is frozen at claim on `build.created`:
+the request's level for a build started by a non-`manual` start request, and
+its ticket's level otherwise. It is changed by the human-authored advisory
+`build.priority-set` (`ab priority <slug> urgent|high|normal|low`, the operator
+`builds.control` action `priority`); a later ticket priority edit does not
+reach an existing build. Both facts encode the level compatibly:
+`build.created` carries `priority: urgent` for an urgent build and `level:
+high | low` for a high or low one, both omitted for normal;
+`build.priority-set` carries `{priority: urgent | normal, level?: high |
+low}`, with `priority: normal` for high and low. A reader takes `level` over
+`priority`. A reader older than this encoding drops the `level` key and reads a
+high or low build as normal, and every log written before it reads as urgent
+or normal, exactly as before.
+
+Admission is arithmetic over reduced facts: a waiter is admitted when the
+slots occupied by every other build plus the slots reserved ahead of it are
+below `capacity`. Pending start requests are durable demand: the reduced
+`ticketStarts` counts them by tier, whatever intake says, and nothing while
+the repository is paused. Each reserves one slot ahead of the tiers below it
+until it settles or is cancelled, and never preempts. Reserved ahead of a
+waiter at level L are the `manual` requests and, for every level above L,
+that level's other waiters, its start requests and its ticket claim demand
+from the latest admission scan: `dispatcher.ticket-scan-completed` records
+`urgentWaiting`, `highWaiting` and `normalWaiting`, the non-node ready tickets
+at that level that passed every intake gate except capacity (each omitted when
+none; counted only while intake is on and the repository unpaused). Urgent
+demand is always counted; high and normal demand only while work of a lower
+level waits (a parked waiter or a start request), and low demand never, since
+nothing ranks below it. A start request at level L waits for waiters at L or
+above, every start request of a higher tier and the claim demand of every
+higher level. An ordinary claim at level L waits for waiters at L or above and
+every pending start request at L or above; a claim spends a slot of every
+level, and ready tickets are visited highest level first. Because demand
+discovered by an earlier scan can be stale, the dispatcher also defers, within
+a tick, any non-urgent parked admission into a free slot while a higher-level
+claim can exist and ticket claims can run (intake is on, the repository is
+unpaused, accounts are present and the forge is not cooling down). A
+higher-level claim can exist at every level when the source supports
+priority, and always for low work, since normal tickets exist in every
+source; without the capability, a high or normal waiter defers only while an
+open optimization node of a higher level can claim attempts. A deferral writes
+nothing and keeps the build's reservation against claims at its level; it
+makes that tick's admission scan due, and the deferred admissions are retried
+after the tick's dispatch only when that scan decided claims at every level
+(its claim loop ran to the end, or it proved no ticket could claim or count as
+demand). Otherwise they are decided again on a later tick. A forced scan is
+bounded per deferral state: an unchanged set of deferred builds and occupancy
+lists again only when a scan is due on its own. Only gate-passing tickets
+count, so a ticket blocked on a dependency reserves nothing at any level. Free
+slots only: priority never interrupts a running build or session.
 
 **Open-PR backpressure.** An optional intake throttle, off by default and
 independent of slots. When `[policy].maxOpenPrs` is set, the dispatcher
@@ -3158,7 +3181,7 @@ engages when the count reaches `maxOpenPrs` and stays engaged until the count
 drops to or below `resumeOpenPrs` (default `maxOpenPrs - 1`). Reaching
 `maxOpenPrs` takes precedence, so with `resumeOpenPrs = maxOpenPrs` intake
 stays paused at that count and resumes once it falls below. While engaged,
-the dispatcher claims no new `high`, `normal` or `low` ticket; `urgent` claims,
+the dispatcher claims no new `high`, `normal` or `low` ready ticket; `urgent` claims,
 in-flight builds, parked-build admission, reconciles, verification and
 landings continue, and capacity accounting is unchanged. The count is derived
 from the reduced build facts each tick already holds. The dispatcher records
@@ -3167,7 +3190,7 @@ from the reduced build facts each tick already holds. The dispatcher records
 transitions (a cleared fact names `drained`, or `disabled` when the key is
 removed while engaged); the engaged fact is the hysteresis memory a fresh
 process reads. Repository status and both dashboards report the count,
-watermarks and whether normal intake is paused. `maxOpenPrs` is unset by
+watermarks and whether high, normal and low intake is paused. `maxOpenPrs` is unset by
 default, which disables backpressure entirely.
 
 **What holds a slot.** `capacity` is the repository's number of slots. A
@@ -3210,8 +3233,8 @@ the current spec has passed. The dispatcher records the finish as an advisory
 Release follows state; acquisition never does. An answer that lands while the
 build is still carried releases nothing: the build keeps its slot and requests
 none. A build whose outside wait ends holds no slot until it is admitted. It is then **parked work**: it requests a
-slot, and intake reserves one for it ahead of normal ticket claims (urgent work
-first, "Slot admission order"). The requests are:
+slot, and intake reserves one for it ahead of ticket claims at its level
+(higher levels first, "Slot admission order"). The requests are:
 
 | Request | Raised by |
 |---|---|
@@ -3542,21 +3565,22 @@ Normalized tickets omit the field for normal; JSON ticket output (`ab ticket
 show --json`, listings, operator `tickets.get` and `tickets.search`) always
 names exactly one level.
 
-- **Dispatch.** Urgent ready work is claimed first, and ahead of normal parked
-  work (§12 "Slot admission order"). `high`, `normal` and `low` are claimed
-  together in the source's listing order; the hosted source lists them in
-  level order. An urgent ticket's build is urgent; builds of every other level
-  are normal builds, and among ready tickets only urgent claims bypass
-  open-PR backpressure.
-  Build priority stays two-level (`urgent | normal`, §12); a claim freezes it
-  and nothing else changes. A single-ticket start request has its own
-  admission tier (§11); an `urgent` request also makes its build urgent.
+- **Dispatch.** Ready work is claimed by level, `urgent`, `high`, `normal`
+  then `low`, each level in the source's listing order, and each level's
+  claims go after that level's parked work and ahead of every lower level's
+  (§12 "Slot admission order"). A ticket's build takes its level, and among
+  ready tickets only urgent claims bypass open-PR backpressure. A claim
+  freezes the build's level and nothing else changes; `ab priority` changes
+  the build's level and never the ticket. A single-ticket start request has
+  its own admission tier (§11), and a non-`manual` request sets its build's
+  level.
 - **Optimization attempts** (§13.1.1) are the exception: an in-flight attempt
   of an open, unstopped optimization node claims at the node's current build
-  priority, whatever its ticket says. `ab priority <node> urgent|normal`
-  therefore reaches the node's attempts claimed afterwards; an attempt already
-  claimed keeps its build's priority, as any build does. No slot is reserved
-  for attempts, they preempt nothing, and within a tier the source's order
+  level, any of the four, whatever its ticket says or whether its source
+  stores priority. `ab priority <node> urgent|high|normal|low` therefore
+  reaches the node's attempts claimed afterwards; an attempt already claimed
+  keeps its build's level, as any build does. No slot is reserved for
+  attempts, they preempt nothing, and within a level the source's order
   applies.
 - **Writes.** `ab ticket create` and `update` take `--priority
   urgent|high|normal|low`; operator and MCP `tickets.create` and
@@ -3774,21 +3798,22 @@ the branch is open to targeting tickets immediately, without a PR. Idle integrat
 builds use no provisioned workspace, runner, execution lease, or dispatch capacity.
 
 A node requesting reconcile, verification or, for an optimization node,
-propose is admitted before normal ticket claims (urgent work first, §12 "Slot
-admission order"). The request is durable: a
+propose is admitted before ticket claims at its level (higher levels first,
+§12 "Slot admission order"). The request is durable: a
 prepared verification cycle, a restack conflict or an open proposal request,
 with no runner yet. Until the node holds its slot, intake reserves one
 slot for it, and the dispatcher checks its admission every tick regardless of
 idle node polling, so a slot freed in any tick goes to the node, not to a new
-normal claim. A node's admission counts every build that holds a slot, as every
+claim at its level or below. A node's admission counts every build that holds a slot, as every
 admission does. Blocked and paused descendants hold none (§12 "What holds a
 slot"), so they never stand between a node and the slot it needs to unblock
 them, and no node uses a descendant's slot. Admission is durable and precedes
 provisioning; a node's workspace never counts toward occupancy. Status and both dashboards report
 occupancy against configured capacity. Status, `ab builds` and both dashboards
-report each node waiting for a slot ahead of normal ticket claims, marking
-urgent waiters, the pending start requests of each tier and the urgent ticket
-claims waiting ahead of normal parked work, and report every other parked
+report each node waiting for a slot ahead of ticket claims at its level,
+marking urgent, high and low waiters, the pending start requests of each tier
+and the urgent, high and normal ticket claims waiting ahead of lower-level
+parked work, and report every other parked
 build waiting to run again the same way. Idle collecting nodes remain free.
 
 An empty node has no PR and reports `integration`, `target`, and `empty`.
@@ -4456,8 +4481,8 @@ runtime compatibility is not requested; the dispatcher instead records
 `optimization.proposal-deferred {reason}` (`paused`, `blocked`, `command`,
 `restack`, `integration`, `landing` or `compatibility`), and reconsiders the
 node only after a fact that can clear the blocker lands on its log. The
-request is the node's `propose` slot request, admitted ahead of normal ticket
-claims (§13.1, §12 "Slot admission order"). Before admission the dispatcher re-checks it against current
+request is the node's `propose` slot request, admitted ahead of ticket claims
+at the node's level (§13.1, §12 "Slot admission order"). Before admission the dispatcher re-checks it against current
 state: a request whose node has stopped, whose active-hours budget is spent,
 whose room fell to zero or below the recorded room, or whose node has no free
 concurrency slot, and for which no session has started, records
@@ -5129,7 +5154,7 @@ using a slot and the word tells why.
 | | held | `STARTING` | no runner is working yet: provisioning, a relaunch, spec publication, a publication retry, a pending ticket-wait decision, an upgrade drain, a suspended session |
 | | held | `PAUSING` | a pause was requested and the runner is still stopping |
 | | held | `ABORTING` | an abort was requested and the runner is still stopping |
-| teal (`live`) | requested | `QUEUED` | parked work waiting for admission; the note names the request (`resume`, `reconcile`, `verification`, `reopen`, `propose`) and marks urgent waiters |
+| teal (`live`) | requested | `QUEUED` | parked work waiting for admission; the note names the request (`resume`, `reconcile`, `verification`, `reopen`, `propose`) and marks urgent, high and low waiters |
 | amber (`held`) | none | `WAITING` | a finished pipeline waiting for a merge decision or on hold, an entered ticket wait, or a `revise-spec` answer waiting for its revision; the note says which (`merge decision`, `on hold`, `on <tickets>`, `spec revision`) |
 | | none | `MERGING` | a finished pipeline with merge consent, waiting for merge gates or for the forge to merge |
 | | none | `PAUSED` | an acknowledged pause |
@@ -5259,7 +5284,7 @@ with illustrative members:
 | Family | Examples |
 |---|---|
 | Build lifecycle | `build.created` (carrying `assets`, the claim-time pin, §6.3), `workspace.provisioned`, `workspace.cleanup-required`, `workspace.fenced`, `workspace.commits-preserved`, decisive `workspace.commits-retained` (the same receipt when some head is a BuildStore copy, §15.7), `workspace.commits-lost`, `workspace.released`, `execution.started`, `execution.ended`, `infrastructure.failed`, `infrastructure.cleanup-attempted`, `dispatch.comment-posted`, `dispatch.failed`, `runner.attached`, `runner.runtime-recorded`, `runner.setup-failed`, `abort.remote-branch-deleted`, `abort.local-branch-deleted`, `abort.ticket-returned`, `build.ticket-returned`, advisory `slot.admitted {request?, need?}` (§12), `build.completed` |
-| Operator commands [D2] | `build.abort-requested {reason?, to?, origin?: {kind: optimization-stop, node}}` → `build.aborted` (a human, or the dispatcher for an attempt of a stopped optimization node, §13.1.1); `build.pause-requested` → `build.paused`; `build.discard-requested`; `build.hold-requested {reason?}`; `build.priority-set {priority}` (advisory slot-admission priority, §12); `build.land-requested` → `landing.command-acknowledged`; decisive human `build.reopened {feedback?, spec?: {artifact, assets?}}` (§15.7); `escalation.answered` (optionally carrying a validated `reviewRoundCeiling`, or the `assets` sampled with a revise-from-ticket authorization) |
+| Operator commands [D2] | `build.abort-requested {reason?, to?, origin?: {kind: optimization-stop, node}}` → `build.aborted` (a human, or the dispatcher for an attempt of a stopped optimization node, §13.1.1); `build.pause-requested` → `build.paused`; `build.discard-requested`; `build.hold-requested {reason?}`; `build.priority-set {priority, level?}` (advisory slot-admission level, §12); `build.land-requested` → `landing.command-acknowledged`; decisive human `build.reopened {feedback?, spec?: {artifact, assets?}}` (§15.7); `escalation.answered` (optionally carrying a validated `reviewRoundCeiling`, or the `assets` sampled with a revise-from-ticket authorization) |
 | Merge policy | `landing.decided` (candidate, matched rule/default, labels, target, mode, matched `paths?` summary); advisory `landing.deferred` (candidate, reason, rule, policy); kernel `landing.consent-revoked {commandSeq, source, rule, previousHead, head, consentedHead?, paths}`; `landing.native-enable-started`; `landing.native-applied`; advisory dispatcher `landing.polling-selected {candidate, decisionSeq, commandSeq?, detail}` and `landing.human-merge-required {candidate, decisionSeq, commandSeq?, cause: merge-queue-rule \| merge-queue-activity \| merge-refused, detail}` |
 | Spec | `spec.imported`, `spec.authored`, `spec.revised` (either positive `escalation` sequence or exclusive `operator: {user, via?}` provenance for an idle node or a settled leaf's reopen, §15.7; optionally carrying `assets`, a re-pin of the ticket's assets, §6.3) |
 | Sessions | `session.started` (including optional write-ahead continuation intent, budget ceiling, and the effective first `prompt` the bracket sent: the start prompt, the live continuation message, or the interruption notice); `session.suspended` with partial transcript and active duration; `session.resumed` acceptance (stale reports are inert); reasoned `session.resume-fallback`; kernel-only `session.native-handle-recorded` with bracket and native execution identity; `session.ended` with transcript ref and usage (ordinary completion — the analysis corpus), or `session.ended {outcome: reclaimed, reclaimedBy: {instance, resumedFromSeq}}` (explicit transcriptless takeover) |
