@@ -3484,7 +3484,9 @@ The default watch reports actionable conditions only:
   `dispatcher.config-rejected`, `dispatcher.config-reloaded` with nonempty
   `restartRequired`, `dispatcher.upgrade-failed`, `dispatcher.runtime-rolled-back`,
   `dispatcher.kernel-git-unavailable`, `forge.credential-limited`, abnormal
-  `dispatcher.run-stopped`, and `dispatcher.lost`. A `forge.credential-limited`
+  `dispatcher.run-stopped`, and `dispatcher.lost`. A one-tick run whose tick
+  failed and was reported stops normally, with exit code 1 and the error, so a
+  single blip is not attention. A `forge.credential-limited`
   line names the process whose GitHub request was rate-limited outside the
   dispatcher's credential (unauthenticated, with why, or on that process's own
   credential) and its reset; dispatcher forge work continues.
@@ -3519,9 +3521,12 @@ The default watch reports actionable conditions only:
   with the episode still open; crossing reset alone is silent. Without a reset,
   the deadline is 15 minutes after onset. Repeated evidence never postpones
   the deadline; recovery ends the episode.
-- `dispatcher.tick-failure-persistent`: continuously failing completed ticks
-  for five minutes in one run. A successful tick, new run, or matching stop
-  ends the episode. Source grace and cooldown-driven failures do not start
+- `dispatcher.tick-failure-persistent`: continuously failing ticks for five
+  minutes, across consecutive runs, including one-tick hosted runs. Any
+  completed tick ends the episode, as does a clean, abnormal or forced stop of
+  the run that last failed. A new run does not, nor does a one-tick run's normal
+  stop after its failed tick. The observation keeps the first failure's time and
+  names the latest failing run and error. Source grace and cooldown-driven failures do not start
   this clock; after grace, the first qualifying failure starts a new five-minute
   interval. Each persistence episode is reported once. Repository read failures
   fail the watch tick and retry on the next tick; repeated failures use this
