@@ -19,7 +19,12 @@ import { leafRestackReducer, type LeafRestackState } from './leaf-restack-state'
  * order — including shuffled — reproduces the whole-array result exactly.
  */
 import type { AbEvent } from '../events/catalog'
-import { normalizeVerifyCompletion, type EventPayload } from '../events/payloads'
+import {
+  normalizeVerifyCompletion,
+  type CleanRestackPolicy,
+  type EventPayload,
+  type VerifySkipCause,
+} from '../events/payloads'
 import {
   verifyPhase,
   type ArtifactRef,
@@ -103,7 +108,7 @@ export interface VerifyRecord {
   attempt: number
   outcome: VerifyOutcome
   report?: ArtifactRef
-  skipCause?: 'post-reconcile-policy'
+  skipCause?: VerifySkipCause
   reason?: string
 }
 
@@ -177,6 +182,17 @@ export interface LogIndex {
   waitResumeVerifyBoundary: number
   /** That completion's restack cycle (its `restack.gates` key), else 0. */
   waitResumeVerifyCycle: number
+  /** seq of the latest post-restart leaf `restack.completed` that carries a
+   * frozen `cleanRestackPolicy`, else 0 — a verify cycle boundary: the
+   * cleanly restacked head re-runs the opted-in steps before landing (SPEC
+   * §16 "Clean-restack verification policy"). Deliberately not a replay
+   * boundary. */
+  cleanRestackVerifyBoundary: number
+  /** That completion's restack cycle (its `restack.gates` key), else 0. */
+  cleanRestackVerifyCycle: number
+  /** That completion's frozen policy; the engine applies it only while the
+   * boundary is the newest code boundary. */
+  cleanRestackPolicy?: CleanRestackPolicy
   /** seq of the latest post-restart `implement.completed` — a verify failure
    * with an implement round after it was already routed (§15.6-A). */
   lastImplementCompletedSeq: number
@@ -250,6 +266,7 @@ export type LogIndexCandidate =
   | { kind: 'reconcile-completed'; seq: number }
   | { kind: 'config-superseded'; seq: number }
   | { kind: 'wait-resume-restacked'; seq: number; cycle: number }
+  | { kind: 'clean-restack-restacked'; seq: number; cycle: number; policy: CleanRestackPolicy }
 
 export interface LogIndexAcc {
   readDeferrals: ReadDeferralsAcc
@@ -529,6 +546,13 @@ function foldLogIndex(acc: LogIndexAcc, events: readonly AbEvent[]): void {
             seq: event.seq,
             cycle: event.payload.cycle,
           })
+        if (event.payload.cleanRestackPolicy !== undefined)
+          acc.candidates.push({
+            kind: 'clean-restack-restacked',
+            seq: event.seq,
+            cycle: event.payload.cycle,
+            policy: event.payload.cleanRestackPolicy,
+          })
         break
       case 'reconcile.publish-intended':
         if (acc.activeReconcileStart?.attempt === event.payload.attempt)
@@ -597,6 +621,9 @@ function finishLogIndex(acc: LogIndexAcc): LogIndex {
   let lastReconcileCompletedSeq = 0
   let waitResumeVerifyBoundary = 0
   let waitResumeVerifyCycle = 0
+  let cleanRestackVerifyBoundary = 0
+  let cleanRestackVerifyCycle = 0
+  let cleanRestackPolicy: CleanRestackPolicy | undefined
   let lastImplementCompletedSeq = 0
   let finalizeCompleted = false
   let openFinalizeStep: LogIndex['openFinalizeStep']
@@ -710,6 +737,13 @@ function finishLogIndex(acc: LogIndexAcc): LogIndex {
           waitResumeVerifyCycle = candidate.cycle
         }
         break
+      case 'clean-restack-restacked':
+        if (candidate.seq > cleanRestackVerifyBoundary) {
+          cleanRestackVerifyBoundary = candidate.seq
+          cleanRestackVerifyCycle = candidate.cycle
+          cleanRestackPolicy = candidate.policy
+        }
+        break
     }
   }
 
@@ -779,6 +813,11 @@ function finishLogIndex(acc: LogIndexAcc): LogIndex {
     lastReconcileCompletedSeq,
     waitResumeVerifyBoundary,
     waitResumeVerifyCycle,
+    cleanRestackVerifyBoundary,
+    cleanRestackVerifyCycle,
+    ...(cleanRestackPolicy === undefined
+      ? {}
+      : { cleanRestackPolicy: structuredClone(cleanRestackPolicy) }),
     lastImplementCompletedSeq,
     finalizeCompleted,
     finalizeStepsDone,

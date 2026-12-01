@@ -528,8 +528,9 @@ head is a no-op; Git/Forge failures stay failure-tolerant observations.
 **Verify gating.** `packages/core/src/ontology.ts` owns the canonical
 `pass | fail | skipped` outcome (only `fail` routes back to implement or
 consumes attempts; a skip satisfies one step without being passing
-evidence). Three kernel-authored skip sources narrow the configured universe:
-post-reconcile policy, approved plan selection, and changed paths.
+evidence). Four kernel-authored skip sources narrow the configured universe:
+post-reconcile policy, clean-restack policy, approved plan selection, and
+changed paths.
 The engine captures the ordered effective `afterReconcile` policy in
 `verify.reconcile-policy-captured` at the action after reconciliation completes,
 before verification starts. Log-index replay keeps it scoped to that completion;
@@ -540,6 +541,14 @@ and carry `skipCause: "post-reconcile-policy"` plus a setting-specific reason.
 The shared dashboard model renders that reason, as does the PR summary.
 Excluded steps do not re-verify merged code, so combination-only breakage can
 merge; forge requirements and reconcile budgets remain independent.
+The clean-restack policy is frozen earlier, in the restack intent itself:
+`kernel/clean-restack-policy.ts` resolves `afterCleanRestack` for a
+root-targeting leaf's awaiting-landing intent in `BuildRunner.restack`, and
+the intent, rewrite and completion all carry it as `cleanRestackPolicy`, so no
+gap exists between the restack and the policy capture. While that completion
+is the newest code boundary (`cleanRestackPolicyInForce` in
+`kernel/verify-stages.ts`), disabled steps skip with
+`skipCause: "clean-restack-policy"` before plan/path applicability.
 For enabled steps,
 `packages/core/src/kernel/plan-verify-selection.ts` resolves an approved plan's front-matter
 selection (applied at the planner's `ab done` in `packages/core/src/cli/terminals.ts`,
@@ -2119,9 +2128,11 @@ A clean wait-resume `restack.completed` for a wait declared in `verify:*` or
 `waitResumeVerifyBoundary`, the reducer moves `verify.cycleSince`, and the
 engine's stage selection and cycle boundary both read it through
 `leafVerifyCycleInputs`. It is not a replay boundary, so the verify-entry
-restack does not run again. Clean awaiting-merge leaf rewrites preserve completed
-verification when build-owned config is unchanged, even when the old pin commit
-is no longer an ancestor. Changed config still supersedes while waiting.
+restack does not run again. A leaf `restack.completed` carrying a frozen
+`cleanRestackPolicy` is the same kind of boundary, recorded as
+`cleanRestackVerifyBoundary`. Otherwise clean awaiting-merge leaf rewrites
+preserve completed verification when build-owned config is unchanged, even
+when the old pin commit is no longer an ancestor. Changed config still supersedes while waiting.
 Ancestry gates cycles that run further steps; those cycles capture fresh config.
 Object packs retain newly introduced replay trees/blobs as well as commit bytes.
 Replay retention stores thin Git packs in bounded binary chunks, with a fixed-size completion manifest written only after every chunk is acknowledged. Digest-keyed chunks make interrupted writes retryable; incomplete uploads are never restored. Recovery validates all chunk sizes and the pack digest before installation, and requires the base objects (restoring node prefixes in order). Existing single-artifact base64 packs remain readable. Retained replay artifacts are read only when the requested commit is missing locally, never by idle polling.
