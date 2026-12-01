@@ -157,7 +157,9 @@ archive transport refuses a head's archive ref, call it with your trusted Git
 transport. It keeps the head as a BuildStore copy and resolves to the copy's
 exclusion base; record the head with that `storeBase` in place of `remoteRef`.
 It throws when the head cannot be kept; rethrow so release is refused. A
-provider that ignores it preserves strictly. A `restoration` head may name
+provider that ignores it preserves strictly. Abort cleanup is the exception:
+when preservation fails, the dispatcher records the commits as lost
+(`workspace.commits-lost`) and releases anyway. A `restoration` head may name
 `storeBase` instead of `remoteRef`. Then `provision` receives
 `restoreStored({ exec, workspacePath, sha })`: when the commit is absent, call
 it with your trusted transport, and fail provisioning when it resolves false.

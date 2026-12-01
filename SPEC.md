@@ -196,7 +196,8 @@ linear history and root freshness as recommendations. Archive refs are optional
 forge-side backup of displaced leaf and node history and of unpublished
 workspace commits: where the forge refuses them, rewrites and node writes keep a
 BuildStore copy or warn and proceed, and workspace preservation keeps a
-BuildStore copy or refuses the release (§15.7). Results are pass, fail, or unknown; incomplete
+BuildStore copy or refuses the release, except under abort cleanup, which
+records the commits lost and releases (§15.7). Results are pass, fail, or unknown; incomplete
 inspection never proves permission. Local Git passes trivially; legacy plugins
 report unknown. Known hard failures fail init validation and produce one durable
 `dispatcher.forge-readiness-failed` repository fact per run/check; historical
@@ -5241,7 +5242,10 @@ rejection is `EventValidationError`.
    require a boundary. The store is the *only* coordination surface — no side
    channel — and polling covers commands exactly the way it covers
    `subscribe`. A runner that is dead still receives pause/resume/abort
-   commands and escalation answers on resume. While a turn is live, the runner
+   commands and escalation answers on resume. Abort is the exception: the
+   dispatcher acknowledges it itself for any node, and for a queued, paused
+   or blocked leaf with no live execution lease. It never provisions a
+   workspace or starts a runner to do so. While a turn is live, the runner
    subscribes from its session boundary and forwards pause or abort as caller-owned
    cancellation to the AgentRunner; it closes the session transcript without
    recording `phase.failed`, records suspension for pause, and acknowledges the
@@ -5278,10 +5282,14 @@ with illustrative members:
 | Judge panels (§13.1.1) | Kernel `panel.started {panel, candidate, baseline, harnessPin, purpose, rubric, harness, judges}` (judges 1–20); kernel `panel.judge-started {panel, judge, session, order: candidate-first \| baseline-first, runner, model?, account?, stream?, substitution?}`; agent (judge) `panel.preferred {panel, judge, session, preference: A \| B \| tie, reason}` (nonblank reason, no order); kernel `panel.judged {panel, judge, session, order, preference, reason}`; kernel `panel.judge-ended {panel, judge, session, outcome: completed \| no-terminal \| failed \| expired \| interrupted \| reclaimed, error?, transcript?}`. All live on the log of the build that runs the panel, and all are decisive. |
 | Repository journal | dispatcher setting facts; run lifecycle, effective config, tick/queue diagnostics, reload and runner outcomes; the `harvest.*` workflow, recovery, and ledger facts; `ticket-preparation.*` claim boundaries; `ticket.handed-back` and `ticket.handback-settled`; `ticket.start-requested`, `ticket.start-cancelled`, `ticket.start-settled` and the advisory `ticket.identity-recorded`; configured hook health `hook.failing`, `hook.recovered` and `hook.skipped` (advisory attention, §16.1) |
 
-Abort cleanup is a dispatcher-owned ordered saga. While an execution lease is
-live, the janitor defers the saga so it cannot race process-tree teardown. Once
-that supervisor releases the lease, or an abruptly orphaned lease expires, cleanup
-closes an open unmerged PR without overriding a racing merge, releases the workspace,
+Abort cleanup is a dispatcher-owned ordered saga. A runner acknowledges abort
+for a running leaf; for a queued, paused or blocked leaf with no live execution
+lease, and for a node, the dispatcher appends `build.aborted` itself and runs
+the saga, never provisioning a workspace or starting a runner first. While an
+execution lease is live, the janitor defers the saga so it cannot race
+process-tree teardown. Once that supervisor releases the lease, or an abruptly
+orphaned lease expires, cleanup closes an open unmerged PR without overriding a
+racing merge, releases the workspace,
 deletes the exact published remote branch and exact local branch, unions the
 `autobuild:aborted` label into the current ticket labels, moves the ticket once
 to its destination and posts an abort notice, reports the hand-back, and only
@@ -5298,6 +5306,16 @@ its cleanup settles it `aborted` on the node's log and skips the label, the
 move, the `abort.ticket-returned` checkpoint and the hand-back report, because
 its node's sweep moves the ticket to the rejected role (§13.1.1). A closed
 attempt PR likewise records no `build.ticket-returned`.
+
+Abort's workspace release attempts commit preservation once. When preservation
+fails, including when the forge defers or cools down the archive, it records
+`workspace.commits-lost` (reason `abort: commit preservation failed — …`) and
+releases anyway: abort discards the build's work, and the receipt is its paper
+trail. Only lost repository authority, a mixed-version deferral or a live
+execution lease stop the release. An uncompleted publication request is
+recorded `publication.lost` without a settlement attempt. A failed provider
+teardown records `infrastructure.cleanup-attempted` with pending cleanup and
+stays due on the next tick, so no orphan environment is left behind.
 
 Every dispatcher hand-back of a claimed or ready ticket other than completion —
 abort, spec-standard bounce, preparation recovery returning a confirmed claim,
@@ -5945,7 +5963,9 @@ SHAs could not be inspected. An environment that never started executing holds
 no unpublished work: objects its checkout lacks mean nothing to preserve, so
 cleanup records `workspace.commits-preserved` (or `workspace.commits-retained`)
 carrying forward earlier preserved heads, then releases and replaces it. Unknown fencing, inspection, transport, or
-receipt-write outcomes leave the workspace and snapshots intact. A workspace
+receipt-write outcomes leave the workspace and snapshots intact, except under
+abort cleanup, which records `workspace.commits-lost` and tears the workspace
+down. A workspace
 flagged by `workspace.cleanup-required` is never launched into: the dispatcher
 releases it and provisions the next generation. Provisioning cut off by a
 recorded dispatcher teardown is the exception: the next invocation asks the
@@ -6233,7 +6253,8 @@ Workspace commit preservation (§12 D) is the strict exception: its unpublished
 commits may exist nowhere else. It tries the forge archive ref, then a
 `history-objects-<sha>` store copy excluding the preservation base, and never
 classifies a commit as `target` or proceeds unretained. When both fail, release
-is refused and cleanup stays pending. A history copy is identified by its head:
+is refused and cleanup stays pending. Abort cleanup is the one exception: it
+records `workspace.commits-lost` and releases. A history copy is identified by its head:
 a later retention of the same commit reuses the existing copy and its saved
 base. Preservation records that base and, when it is no longer an ancestor of
 the current preservation base, retains the base itself the same way, to a

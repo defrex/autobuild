@@ -573,7 +573,9 @@ The distinctions that change an administrator's answer:
   per build, and the write proceeds; `history.retained` (leaf) and
   `node.history-retained` (node) record the non-forge outcomes. Workspace
   preservation of unpublished commits is strict: archive ref, else store copy
-  (`workspace.commits-retained`), else the release is refused.
+  (`workspace.commits-retained`), else the release is refused. Abort cleanup
+  is the one exception: when preservation fails it records
+  `workspace.commits-lost` and releases.
   `github` publishes through GitHub. `local-git` performs no remote/network/`gh`
   operation: durable PR records live under private Git refs, and the review
   locator is `refs/heads/ab/<slug>`. Once merge authorization (auto or consent;
@@ -1222,7 +1224,9 @@ SHAs could not be inspected. An environment that never started executing holds
 no unpublished work: objects its checkout lacks mean nothing to preserve, so
 cleanup records `workspace.commits-preserved` (or `workspace.commits-retained`)
 carrying forward earlier preserved heads, then releases and replaces it. Unknown fencing, inspection, transport, or
-receipt-write outcomes leave the workspace and snapshots intact. A workspace
+receipt-write outcomes leave the workspace and snapshots intact, except under
+abort cleanup, which records `workspace.commits-lost` and tears the workspace
+down. A workspace
 flagged by `workspace.cleanup-required` is never launched into: the dispatcher
 releases it and provisions the next generation. Provisioning cut off by a
 recorded dispatcher teardown is the exception: the next invocation asks the
@@ -3088,12 +3092,16 @@ cancellation signal and the runner acknowledges the request. Its execution
 supervisor signals the local runner leader and waits for it to finish persistence
 and exit, then reaps remaining descendants with bounded TERM-then-KILL cleanup.
 Only then does it release the lease. Graceful dispatcher shutdown likewise waits
-for runner suspension without a wall-clock force-exit deadline.
+for runner suspension without a wall-clock force-exit deadline. A queued, paused
+or blocked build with no live execution is acknowledged by the dispatcher
+directly, without provisioning a workspace or starting a runner.
 The dispatcher defers cleanup while that lease is live, then performs the
 checkpointed, retry-safe cleanup: close an open unmerged PR, release the workspace,
 delete the exact remote and local build branches, preserve existing ticket labels
 while adding `autobuild:aborted`, hand the ticket back, and post an abort notice
-before completing as `abandoned`. The ticket moves once, straight to its
+before completing as `abandoned`. Releasing the workspace tries to preserve
+unpublished commits; when it cannot, it records them as lost
+(`workspace.commits-lost`) instead of stalling. The ticket moves once, straight to its
 destination: configured Triage by default, or `[tickets].readyState` with
 `ab abort --to ready` (or the registry's `to: "ready"`), with its `blockedBy`
 list unchanged, so a build waiting on other work gives up its slot and

@@ -504,7 +504,8 @@ Archive refs are a recommendation (WARN or UNKNOWN, never FAIL):
   build and proceed.
 - **Workspace preservation** keeps unpublished workspace commits as BuildStore
   copies where refused, and refuses to release the workspace only when the store
-  copy fails too.
+  copy fails too. Abort cleanup is the exception: it records
+  `workspace.commits-lost` and releases.
 
 Require **linear history** on protected root and node target branches to prevent
 merge commits from GitHub's update-branch action. On the configured root, enable
