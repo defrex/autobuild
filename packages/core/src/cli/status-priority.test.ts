@@ -52,7 +52,7 @@ test('a slot wait names the waiter priority', async () => {
   const state = reduceBuild(await store.getEvents(record.slug))
   const urgent = { ...summarizeFrom(record, state, now), slotWait: 'reconcile' as const }
   expect(renderSummaries([urgent], now, '')[1]).toContain(
-    'urgent reconcile waiting for a slot ahead of normal work',
+    'urgent reconcile waiting for a slot ahead of high, normal and low work',
   )
   const normal = {
     ...summarizeFrom(record, { ...state, priority: 'normal' }, now),

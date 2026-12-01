@@ -306,7 +306,7 @@ test('the capacity notice shows active open-PR backpressure alone and hides it w
   const active = await renderWebFrame(spec, fixture, { css: '', fontCss: '' })
   expect(active).toContain('capacity-notice')
   expect(evidenceText(active)).toContain(
-    'open-PR backpressure: 2 open root PRs ≥ maxOpenPrs 2; normal claims paused until ≤ 1 (urgent still claimed)',
+    'open-PR backpressure: 2 open root PRs ≥ maxOpenPrs 2; high, normal and low claims paused until ≤ 1 (urgent still claimed)',
   )
   fixture.backpressure!.capacity!.backpressure!.active = false
   const inactive = await renderWebFrame(spec, fixture, { css: '', fontCss: '' })

@@ -77,4 +77,9 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'build/shape/rclfl10h8j': 'Durable slot admission and release seqs (SPEC §12 What holds a slot)',
   'build/shape/i4uoqi67lx': 'Node slot admission names its need (#1340)',
   'build/fold/4hkypq2buv': '#1348 answers release a slot only when the build was not carried',
+  'build/shape/dtklvw6hfs': '#1354 four-level build and start priority',
+  'ticketStarts/shape/dzxrbuuq7e': '#1354 four-level build and start priority',
+  'repositoryReadFacts/shape/5yo149tiqz': '#1354 four-level build and start priority',
+  'build/fold/zdrl0ibew9': '#1354 high and low levels refine build and start priority',
+  'ticketStarts/fold/8fp156vze2': '#1354 high and low levels refine build and start priority',
 }

@@ -117,7 +117,7 @@ test('a request defaults to manual; another priority updates the pending request
 test('an unknown priority and a priority with cancel are refused before any write', async () => {
   const w = await world()
   await expect(
-    requestTicketStart({ ...w.control('T-1'), priority: 'high' as never }),
+    requestTicketStart({ ...w.control('T-1'), priority: 'medium' as never }),
   ).rejects.toThrow()
   await expect(
     controlTicketStart({

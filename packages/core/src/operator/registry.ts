@@ -10,7 +10,11 @@ import { getOperatorTicketTree } from './tickets'
 import { openOperatorTickets, operatorControlTickets } from './tickets'
 import { TicketRevisionConflict, TicketRevisionUnsupported } from '../ports/tickets/revision'
 import { TicketIssueLinksUnsupported } from '../ports/tickets/issue-links'
-import { buildPrioritySchema, TicketPriorityUnsupported } from '../ports/tickets/priority'
+import {
+  buildPrioritySchema,
+  START_TIERS,
+  TicketPriorityUnsupported,
+} from '../ports/tickets/priority'
 import { TicketAssigneesUnsupported } from '../ports/tickets/assignees'
 /**
  * The agent tool registry — one typed table that is the single source of
@@ -507,7 +511,7 @@ const buildControlInput = z.strictObject({
   priority: buildPrioritySchema
     .optional()
     .describe(
-      'Required with, and only valid with, "priority": "urgent" admits the build to free slots ahead of normal parked work and normal ticket claims; "normal" returns it to normal order. Running work is never preempted and the ticket is unchanged.',
+      'Required with, and only valid with, "priority": the build\'s level, "urgent", "high", "normal" or "low". Free slots go to each level\'s parked work and then its ticket claims, urgent first and low last. Running work is never preempted and the ticket is unchanged.',
     ),
   to: abortDestinationSchema
     .optional()
@@ -679,10 +683,10 @@ const ticketsStartInput = z.strictObject({
   repo: repoField,
   id: ticketIdField,
   priority: z
-    .enum(['manual', 'urgent', 'normal'])
+    .enum(START_TIERS)
     .optional()
     .describe(
-      'Slot-admission tier for the request (default "manual"): manual goes ahead of all waiting work; urgent waits for urgent parked work; normal waits for normal parked work and urgent claims. Not allowed with cancel.',
+      'Slot-admission tier for the request (default "manual"): manual goes ahead of all waiting work; urgent, high, normal or low waits for parked work at that level or above and for the start requests and ticket claims of every higher level, and goes ahead of that level\'s ready tickets. Not allowed with cancel.',
     ),
   cancel: z
     .boolean()
@@ -867,7 +871,7 @@ export const TOOLS: readonly ToolEntry[] = [
     'builds.list',
     'List one repository’s builds, newest first, with effective status derived from the build log.',
     buildListInput,
-    'JSON array of build summaries: slug, ticket ref, effective status, phase/round/attempt, PR number/url/state, updatedAt, lease health, durable-event progress, any ticket wait (`wait` with its state and tickets; `waitOnly` when the wait is the only open escalation), an optimization node’s objective progress (`objective`), and each nonterminal build’s slot state (`slot`: `{state: "held"}`, `{state: "requested", request, priority?: "urgent"}` or `{state: "none"}`; absent means unknown, never none).',
+    'JSON array of build summaries: slug, ticket ref, effective status, phase/round/attempt, PR number/url/state, updatedAt, lease health, durable-event progress, any ticket wait (`wait` with its state and tickets; `waitOnly` when the wait is the only open escalation), an optimization node’s objective progress (`objective`), and each nonterminal build’s slot state (`slot`: `{state: "held"}`, `{state: "requested", request, priority?: "urgent" | "high" | "low"}` or `{state: "none"}`; absent means unknown, never none).',
     async (raw, ctx) => {
       const input = raw as z.infer<typeof buildListInput>
       return listOperatorBuilds({
@@ -996,7 +1000,7 @@ export const TOOLS: readonly ToolEntry[] = [
   ),
   defineTool(
     'builds.control',
-    "Pause immediately suspends a live agent session. Resume continues where stopped when supported; remote and unsupported sessions rerun fresh. Request a durable control for one active build: pause/cancel-pause, resume, hold or merge — or the destructive abort and discard. Merge requires a ready candidate, and an optional head binds consent to the reviewed head; hold withdraws merge consent, with an optional reason. Priority sets the build's slot-admission priority (urgent or normal) to expedite waiting work without aborting it.",
+    "Pause immediately suspends a live agent session. Resume continues where stopped when supported; remote and unsupported sessions rerun fresh. Request a durable control for one active build: pause/cancel-pause, resume, hold or merge — or the destructive abort and discard. Merge requires a ready candidate, and an optional head binds consent to the reviewed head; hold withdraws merge consent, with an optional reason. Priority sets the build's slot-admission level (urgent, high, normal or low) to expedite or defer waiting work without aborting it.",
     buildControlInput,
     'Either {kind: "command", slug, command, event} for an accepted control, or {kind: "answer-required", slug, escalationIds} when a resume needs its open escalations answered first.',
     async (raw, ctx) => {
@@ -1351,7 +1355,7 @@ export const TOOLS: readonly ToolEntry[] = [
   ),
   defineTool(
     'tickets.create',
-    'Create a ticket in the configured source, optionally labelled (explicit labels are unioned with the [tickets].createLabels default), pre-blocked, linked to the forge issues it addresses, at a priority level (urgent dispatches before other ready work; high, normal and low are claimed in source order), assigned (explicit assignees replace the [tickets].createAssignee default), or filed in a nondefault state.',
+    'Create a ticket in the configured source, optionally labelled (explicit labels are unioned with the [tickets].createLabels default), pre-blocked, linked to the forge issues it addresses, at a priority level (ready work dispatches by level: urgent, high, normal, then low), assigned (explicit assignees replace the [tickets].createAssignee default), or filed in a nondefault state.',
     ticketsCreateInput,
     '{ticket, blockers, build}: the created ticket and its (usually empty) dependency states.',
     async (raw, ctx) => {
@@ -1391,7 +1395,7 @@ export const TOOLS: readonly ToolEntry[] = [
   ),
   defineTool(
     'tickets.update',
-    'Partially replace a ticket’s editable fields (title, body, labels, issue links, priority, assignees, kind, target); urgent priority dispatches before other ready work, "normal" clears the level, and assignees replace the whole set ([] clears). State is never changed here.',
+    'Partially replace a ticket’s editable fields (title, body, labels, issue links, priority, assignees, kind, target); ready work dispatches by level (urgent, high, normal, then low), "normal" clears the level, and assignees replace the whole set ([] clears). State is never changed here.',
     ticketsUpdateInput,
     '{ticket, blockers, build}: the updated ticket.',
     async (raw, ctx) => {
@@ -1467,7 +1471,7 @@ export const TOOLS: readonly ToolEntry[] = [
   ),
   defineTool(
     'tickets.start',
-    "Ask the running dispatcher to start one ticket by id, even while intake is off. Records a durable, attributed request that the dispatcher (local or hosted) honours on its next tick with a free slot in the request's priority tier (manual by default, ahead of all waiting work; or urgent, or normal), claiming no other ticket. The claimed build is urgent when priority is urgent, otherwise it keeps its ticket's priority. Every gate still applies: ready state, spec standard, resolved blockers, no active build, capacity and repository pause. Repeating the request with another priority updates the pending request. With cancel, cancels the pending request instead.",
+    "Ask the running dispatcher to start one ticket by id, even while intake is off. Records a durable, attributed request that the dispatcher (local or hosted) honours on its next tick with a free slot in the request's priority tier (manual by default, ahead of all waiting work; or urgent, high, normal or low, each after that level's parked work and ahead of its ready tickets), claiming no other ticket. The claimed build takes the request's level, or its ticket's level for a manual request. Every gate still applies: ready state, spec standard, resolved blockers, no active build, capacity and repository pause. Repeating the request with another priority updates the pending request. With cancel, cancels the pending request instead.",
     ticketsStartInput,
     'For a request: {status: "pending", existing, updated, request, priority, requestedAt, ticket, event?} — existing is true when a request for the ticket was already pending; updated is true when its priority was changed to this one (event is the update), and false with no event when nothing was written. For cancel: {cancelled: true, request, ticket, event} or {cancelled: false, id} when nothing was pending. The settlement arrives later as a ticket.start-settled repository event (repository.events) and in repository.status ticketStarts.',
     async (raw, ctx) => {

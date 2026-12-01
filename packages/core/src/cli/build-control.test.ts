@@ -7,6 +7,7 @@ import type { EscalationSource } from '../ontology'
 import type { EventType } from '../events/payloads'
 import { decideNext } from '../kernel/engine'
 import { reduceBuild } from '../kernel/reducer'
+import { buildPriority } from '../kernel/dispatch-capacity'
 import { MemoryBuildStore } from '../store/memory'
 import type { BuildStore } from '../store/types'
 import { steppingClock } from '../testing/fixed'
@@ -222,7 +223,7 @@ describe('controlBuild — shared durable controls', () => {
         action: { kind: 'priority', priority: value as 'urgent' },
       })
     const before = (await store.getEvents(SLUG)).length
-    const invalid = await priority('high').catch((error) => error)
+    const invalid = await priority('medium').catch((error) => error)
     expect(invalid).toBeInstanceOf(BuildControlError)
     expect((invalid as BuildControlError).code).toBe('invalid-argument')
     expect((await store.getEvents(SLUG)).length).toBe(before)
@@ -237,8 +238,17 @@ describe('controlBuild — shared durable controls', () => {
       },
     })
     expect(reduceBuild(await store.getEvents(SLUG)).priority).toBe('urgent')
+    // High and low keep the two-level field older readers know, refined by `level`.
+    expect(await priority('high')).toMatchObject({
+      event: { type: 'build.priority-set', payload: { priority: 'normal', level: 'high' } },
+    })
+    expect(buildPriority(reduceBuild(await store.getEvents(SLUG)))).toBe('high')
+    await priority('low')
+    expect(buildPriority(reduceBuild(await store.getEvents(SLUG)))).toBe('low')
     await priority('normal')
-    expect(reduceBuild(await store.getEvents(SLUG)).priority).toBe('normal')
+    const state = reduceBuild(await store.getEvents(SLUG))
+    expect(buildPriority(state)).toBe('normal')
+    expect(state.priorityLevel).toBeUndefined()
     await store.close()
 
     // A terminal build is refused before any write.

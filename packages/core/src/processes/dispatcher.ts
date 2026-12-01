@@ -108,6 +108,7 @@ import {
 } from '../ports/forge-telemetry'
 import {
   buildPriority,
+  claimDemand,
   dispatchCapacity,
   epilogueLeaf,
   intakeCapacity,
@@ -126,8 +127,8 @@ import {
   startCapacity,
   startClaimDemand,
   strandedNodeWorkspace,
-  urgentClaimDemand,
   type CapacityBuild,
+  type ClaimDemand,
   type DispatchCapacity,
   type NodeSlotNeed,
 } from '../kernel/dispatch-capacity'
@@ -249,7 +250,17 @@ import { readBuildSelector, readBuildFacts, type CurrentBuildFacts } from '../st
 import { ensureExecutionProgress } from './execution-no-progress'
 import { ticketIdentity } from '../ports/tickets/identity'
 import { holdsState, ticketLifecycle } from '../ports/tickets/lifecycle'
-import { dispatchPriority, urgentFirstBy } from '../ports/tickets/priority'
+import {
+  byPriorityBy,
+  createdPriorityFields,
+  priorityRank,
+  START_TIERS,
+  startTierFields,
+  startTierOf,
+  TICKET_PRIORITIES,
+  ticketPriority,
+  type StartTier,
+} from '../ports/tickets/priority'
 import { ensureDispatchBudget } from './dispatch-failure-budget'
 import type { TicketSourceDegradation } from '../kernel/ticket-source-health'
 /**
@@ -296,11 +307,7 @@ import { DISPATCHER, KERNEL, agentActor } from '../events/envelope'
 import { isRemoteWorkspace } from '../events/workspace-remote'
 import type { AbEvent, EventWrite } from '../events/catalog'
 import type { AbortDestination, EventPayload, PinnedAsset } from '../events/payloads'
-import type {
-  RepositoryEventPayload,
-  TicketStartOutcome,
-  TicketStartPriority,
-} from '../events/repository'
+import type { RepositoryEventPayload, TicketStartOutcome } from '../events/repository'
 import { ticketStartKey, type PendingTicketStart, type TicketStarts } from '../kernel/ticket-starts'
 import { handbackIdentity } from '../kernel/ticket-handbacks'
 import type { IdSource } from '../ids'
@@ -758,7 +765,7 @@ interface TargetedDispatch {
   measured: CapacityBuild[]
   /** Slots left for each start tier (`startCapacity`). A claim spends only
    * its own tier's: lower tiers already reserved it as a pending request. */
-  budgets: Record<TicketStartPriority, number>
+  budgets: Record<StartTier, number>
 }
 
 /** An active build's ticket ref, normalized through recorded migrations. */
@@ -768,9 +775,17 @@ interface ActiveTicketRef {
   ref: TicketRef
 }
 
+/** Gate-passing ticket claims one admission scan left waiting for a slot, by
+ * the levels that reserve ahead of lower-level parked work. */
+type ScanClaimWaiting = { urgent?: number; high?: number; normal?: number }
+
 /** Start requests one pass evaluates, in tier order, oldest first. */
 const START_REQUESTS_PER_TICK = 8
-const START_TIER_ORDER: readonly TicketStartPriority[] = ['manual', 'urgent', 'normal']
+/** Start tiers honored before ordinary claims (manual, urgent) and after
+ * them and deferred parked work (high, normal, low). Same-level ready
+ * tickets leave a pending request's slot through `intakeCapacity`. */
+const EARLY_START_TIERS: readonly StartTier[] = START_TIERS.slice(0, 2)
+const LATE_START_TIERS: readonly StartTier[] = START_TIERS.slice(2)
 /** Hosted active-build identities one tick resolves; each build once in its life. */
 const IDENTITY_RESOLUTIONS_PER_TICK = 16
 /** Released identity slugs one projection append carries. */
@@ -1306,7 +1321,7 @@ export class Dispatcher {
   private admissionBoundary = false
   /** Per tick: this tick's admission scan completed its urgent decision. Only
    * `dispatch` sets it. */
-  private urgentEvaluated = false
+  private claimsEvaluated = false
   /** Per tick: the deferral key this tick's admission scan was forced for. */
   private forcedDeferralKey: string | undefined
   /** In memory: the last deferral key whose forced scan completed and whose
@@ -1558,7 +1573,7 @@ export class Dispatcher {
     this.parkedSettled.clear()
     this.deferredAdmissions.clear()
     this.admissionBoundary = false
-    this.urgentEvaluated = false
+    this.claimsEvaluated = false
     this.forcedDeferralKey = undefined
     // One immutable config for this complete decision pass. A reload racing the
     // tick is observed by the next tick, never half-way through this one.
@@ -1586,9 +1601,9 @@ export class Dispatcher {
     const paused = repoFacts.settings.paused
     this.tickAcceptsNewWork = opts.acceptNewWork !== false
     this.tickPaused = paused
-    // Normal parked work never takes a free slot before this tick's dispatch
-    // has evaluated urgent claims, while claims can run at all.
-    this.admissionBoundary = !opts.observationOnly && this.claimsPossible(opts, paused)
+    // Lower-level parked work never takes a free slot before this tick's
+    // dispatch has evaluated higher-level claims, while claims can run at all.
+    this.admissionBoundary = !opts.observationOnly && this.claimsCanRun(opts, paused)
     const autoMergeSeedFact = undefined
     // Stage 0 — SETTLEMENT: observe foreign executions from durable facts plus
     // provider liveness and settle their completion, lease, and publication.
@@ -1630,20 +1645,19 @@ export class Dispatcher {
     if (this.outOfBudget(opts)) return report
     // Operator start requests are independent of intake: they claim only the
     // named tickets, and read nothing when none is pending. Manual and urgent
-    // requests run here, ahead of ordinary claims; normal requests run after
-    // urgent claims and normal parked work (SPEC §12 "Slot admission order").
-    await this.honorStartRequests(report, launched, autoMergeUser, paused, opts, [
-      'manual',
-      'urgent',
-    ])
+    // requests run here, ahead of ordinary claims; high, normal and low
+    // requests run after higher-level claims and deferred parked work, while
+    // their own level's ready tickets reserved their slots (SPEC §12 "Slot
+    // admission order").
+    await this.honorStartRequests(report, launched, autoMergeUser, paused, opts, EARLY_START_TIERS)
     if (this.outOfBudget(opts)) return report
     if (opts.acceptNewWork !== false) {
       await this.dispatch(report, launched, autoMergeUser, paused, opts, autoMergeSeedFact)
     }
     await this.admitDeferredParked(report, launched, paused, opts)
-    // Ordinary normal claims left this pass's reserved slots free.
+    // Ordinary claims left this pass's reserved slots free.
     if (!this.outOfBudget(opts))
-      await this.honorStartRequests(report, launched, autoMergeUser, paused, opts, ['normal'])
+      await this.honorStartRequests(report, launched, autoMergeUser, paused, opts, LATE_START_TIERS)
     // Fire-and-forget by contract: long synthesize/review sessions must not
     // stop janitor, lease sweep, ticket dispatch, or signal handling on later
     // watch ticks. Durable pause and infrastructure-error stops suppress
@@ -1900,12 +1914,12 @@ export class Dispatcher {
     autoMergeUser: string | undefined,
     paused: boolean,
     opts: TickOpts,
-    tiers: readonly TicketStartPriority[],
+    tiers: readonly StartTier[],
   ): Promise<void> {
     const starts = this.store.repositoryFacts().ticketStarts
-    const rank = (request: PendingTicketStart) => START_TIER_ORDER.indexOf(request.priority)
+    const rank = (request: PendingTicketStart) => START_TIERS.indexOf(startTierOf(request))
     const pending = Object.values(starts.pending)
-      .filter((request) => tiers.includes(request.priority))
+      .filter((request) => tiers.includes(startTierOf(request)))
       .sort((a, b) => rank(a) - rank(b) || a.seq - b.seq)
       .slice(0, START_REQUESTS_PER_TICK)
     if (pending.length === 0 || paused) return
@@ -2004,19 +2018,17 @@ export class Dispatcher {
     const now = this.deps.clock()
     const measured = await this.capacityBuilds(launched, true)
     const projection = dispatchCapacity(measured, config.capacity, now, {
-      urgentClaims: this.urgentClaims(),
+      claims: this.claims(),
       startRequests: this.startClaims(),
     })
     const adjust = { settled: this.parkedSettled, denied: this.slotWaiters }
-    const budgets = {
-      manual: startCapacity(projection, adjust, 'manual'),
-      urgent: startCapacity(projection, adjust, 'urgent'),
-      normal: startCapacity(projection, adjust, 'normal'),
-    }
+    const budgets = Object.fromEntries(
+      START_TIERS.map((tier) => [tier, startCapacity(projection, adjust, tier)]),
+    ) as Record<StartTier, number>
     const open = new Set(Object.values(starts.pending).map(({ seq }) => seq))
     for (const seq of this.startBlockersChecked)
       if (!open.has(seq)) this.startBlockersChecked.delete(seq)
-    const free = (request: PendingTicketStart) => budgets[request.priority] > 0
+    const free = (request: PendingTicketStart) => budgets[startTierOf(request)] > 0
     const passing = candidates.filter(
       ({ request, ticket }) =>
         free(request) ||
@@ -2146,7 +2158,7 @@ export class Dispatcher {
     await this.store.refreshJournal()
     const current =
       this.store.repositoryFacts().ticketStarts.pending[ticketStartKey(request.ticket)]
-    return current?.seq === request.seq && current.priority === request.priority
+    return current?.seq === request.seq && startTierOf(current) === startTierOf(request)
   }
 
   /** Settle one start request once. The journal is refreshed first, so a
@@ -2169,7 +2181,7 @@ export class Dispatcher {
       payload: {
         request: request.seq,
         ticket: request.ticket,
-        priority: current.priority,
+        ...startTierFields(startTierOf(current)),
         outcome,
         ...(extra.slug !== undefined ? { slug: extra.slug } : {}),
         ...(detail ? { detail } : {}),
@@ -2376,8 +2388,9 @@ export class Dispatcher {
   private async completeScan(
     checkpoint: Awaited<ReturnType<Dispatcher['scanCheckpoint']>>,
     report: TickReport,
-    urgentWaiting = 0,
+    waiting: ScanClaimWaiting = {},
   ): Promise<void> {
+    const { urgent: urgentWaiting = 0, high: highWaiting = 0, normal: normalWaiting = 0 } = waiting
     const payload = {
       startedAt: checkpoint.startedAt,
       mode: checkpoint.mode,
@@ -2391,11 +2404,16 @@ export class Dispatcher {
       creationWithheld: report.creationWithheld,
       creationDiagnostics: report.creationDiagnostics.slice(0, 1000),
       ...(urgentWaiting > 0 ? { urgentWaiting } : {}),
+      ...(highWaiting > 0 ? { highWaiting } : {}),
+      ...(normalWaiting > 0 ? { normalWaiting } : {}),
     }
     const previous = this.latestScan()
+    // The key loop sees only present keys, so absent counts compare here.
     const unchanged =
       previous !== undefined &&
       previous.urgentWaiting === payload.urgentWaiting &&
+      previous.highWaiting === payload.highWaiting &&
+      previous.normalWaiting === payload.normalWaiting &&
       Object.keys(payload)
         .filter((key) => key !== 'startedAt')
         .every(
@@ -4136,14 +4154,30 @@ export class Dispatcher {
   }
 
   /** Whether ticket claims can run this tick: the one predicate both
-   * `dispatch` and the urgent admission boundary use. Without the source's
-   * priority capability every claim is normal, so nothing ever defers. */
-  private claimsPossible(opts: Pick<TickOpts, 'acceptNewWork'>, paused: boolean): boolean {
-    return (
-      !!this.deps.tickets.priority &&
-      opts.acceptNewWork !== false &&
-      !paused &&
-      this.claimGateOpen()
+   * `dispatch` and the admission boundary use. */
+  private claimsCanRun(opts: Pick<TickOpts, 'acceptNewWork'>, paused: boolean): boolean {
+    return opts.acceptNewWork !== false && !paused && this.claimGateOpen()
+  }
+
+  /** Whether a ticket claim ranked above `level` can exist: in memory, over
+   * builds the caller already read. Nothing outranks urgent. With the
+   * source's priority capability any higher level can be on a ready ticket,
+   * and normal tickets exist in every source, so low always may. Otherwise
+   * only an open optimization node's attempts claim above normal, at the
+   * node's level (`attemptClaimTiers`); this over-approximates a node with
+   * no ready attempt by at most one deferral. */
+  private higherClaimsPossible(level: BuildPriority, builds: readonly CapacityBuild[]): boolean {
+    if (level === 'urgent') return false
+    if (this.deps.tickets.priority || level === 'low') return true
+    const rank = priorityRank(level)
+    return builds.some(
+      ({ state }) =>
+        state.kind === 'node' &&
+        state.status !== 'done' &&
+        state.status !== 'aborted' &&
+        state.optimization !== undefined &&
+        state.optimization.stopped === undefined &&
+        priorityRank(buildPriority(state)) < rank,
     )
   }
 
@@ -4155,39 +4189,37 @@ export class Dispatcher {
     return !(health && Date.parse(health.resetAt) > this.deps.clock().getTime())
   }
 
-  /** Urgent ticket claims the latest admission scan found waiting for a slot.
-   * In memory: the journal view is refreshed each tick. */
-  private urgentClaims(): number {
-    return this.tickAcceptsNewWork ? urgentClaimDemand(this.store.repositoryFacts()) : 0
+  /** Ticket claims by level the latest admission scan found waiting for a
+   * slot. In memory: the journal view is refreshed each tick. */
+  private claims(): ClaimDemand {
+    return this.tickAcceptsNewWork ? claimDemand(this.store.repositoryFacts()) : {}
   }
 
   /** Pending operator start requests by tier; nothing while no claim can
-   * run. In memory, like `urgentClaims`. */
-  private startClaims(): Partial<Record<TicketStartPriority, number>> {
+   * run. In memory, like `claims`. */
+  private startClaims(): Partial<Record<StartTier, number>> {
     return this.claimGateOpen() ? startClaimDemand(this.store.repositoryFacts()) : {}
   }
 
-  /** A normal waiter must defer: claims can run and this tick's dispatch has
-   * not yet evaluated urgent claims. */
-  private urgentBoundaryOpen(): boolean {
-    return (
-      this.admissionBoundary &&
-      this.claimsPossible({ acceptNewWork: this.tickAcceptsNewWork }, this.tickPaused)
-    )
-  }
-
   /** One parked waiter's admission into a free slot (SPEC §12 "Slot admission
-   * order"): urgent parked work, urgent claims, normal parked work, normal
-   * claims. `occupied` counts every other build holding a slot. */
+   * order"): for each level, urgent first, its parked work and then its
+   * claims. `occupied` counts every other build holding a slot. A waiter
+   * defers while claims can run, this tick's dispatch has not yet evaluated
+   * them, and a higher-level claim can exist (`higherClaimsPossible`). */
   private slotAdmission(
     slug: string,
     priority: BuildPriority,
     occupied: number,
     projection: DispatchCapacity,
+    builds: readonly CapacityBuild[],
   ): 'admit' | 'wait' | 'defer' {
     if (occupied + reservedAhead(projection, { slug, priority }) >= this.deps.config.capacity)
       return 'wait'
-    return priority === 'normal' && this.urgentBoundaryOpen() ? 'defer' : 'admit'
+    const boundary =
+      this.admissionBoundary &&
+      this.claimsCanRun({ acceptNewWork: this.tickAcceptsNewWork }, this.tickPaused) &&
+      this.higherClaimsPossible(priority, builds)
+    return boundary ? 'defer' : 'admit'
   }
 
   /** Whether a leaf may reserve a runner now (SPEC §12 "What holds a slot").
@@ -4241,9 +4273,10 @@ export class Dispatcher {
       priority,
       dispatchCapacity(others, capacity, now).occupied,
       dispatchCapacity(builds, capacity, now, {
-        urgentClaims: this.urgentClaims(),
+        claims: this.claims(),
         startRequests: this.startClaims(),
       }),
+      builds,
     )
     if (outcome === 'admit') {
       const request = leafSlotRequest(self)
@@ -4288,7 +4321,7 @@ export class Dispatcher {
       this.lastForcedDeferralKey = undefined
       return
     }
-    if (!this.urgentEvaluated) return
+    if (!this.claimsEvaluated) return
     this.admissionBoundary = false
     for (const [slug, kind] of deferred) {
       if (this.outOfBudget(opts)) return
@@ -4496,7 +4529,7 @@ export class Dispatcher {
     )
     if (proposers.length === 0) return
     const projection = dispatchCapacity(builds, this.deps.config.capacity, now, {
-      urgentClaims: this.urgentClaims(),
+      claims: this.claims(),
       startRequests: this.startClaims(),
     })
     let occupied = projection.occupied
@@ -4545,6 +4578,7 @@ export class Dispatcher {
               buildPriority(state),
               occupied,
               projection,
+              builds,
             )
             if (outcome === 'defer') this.deferredAdmissions.set(record.slug, 'proposer')
             if (outcome !== 'admit') return
@@ -4921,9 +4955,10 @@ export class Dispatcher {
         now,
       ).occupied,
       dispatchCapacity(builds, capacity, now, {
-        urgentClaims: this.urgentClaims(),
+        claims: this.claims(),
         startRequests: this.startClaims(),
       }),
+      builds,
     )
     if (outcome === 'admit')
       return (await this.admitNodeNeed(slug, node.state, need)) ? 'admit' : 'wait'
@@ -7439,6 +7474,7 @@ export class Dispatcher {
           target?: EventPayload<'build.created'>['target']
           baseBranch?: string
           priority?: 'urgent'
+          level?: 'high' | 'low'
         }
       | undefined,
   ): EventPayload<'build.created'> {
@@ -7465,14 +7501,18 @@ export class Dispatcher {
         : {}),
       ...(seed?.profile !== undefined ? { profile: seed.profile } : {}),
       ...(seed?.priority !== undefined ? { priority: seed.priority } : {}),
+      ...(seed?.level !== undefined ? { level: seed.level } : {}),
     }
   }
 
-  /** The claimed ticket's priority, frozen on `build.created`; normal is omitted. */
-  private claimedPriority(ticket: Ticket): { priority?: 'urgent' } {
-    return this.deps.tickets.priority && dispatchPriority(ticket) === 'urgent'
-      ? { priority: 'urgent' }
-      : {}
+  /** The level a claim freezes on `build.created`: a non-manual start
+   * request's own level, otherwise the ticket's claim tier (`tierOf`). */
+  private claimedLevel(
+    ticket: Ticket,
+    tier: StartTier,
+    tierOf: (ticket: Ticket) => BuildPriority,
+  ): BuildPriority {
+    return tier === 'manual' ? tierOf(ticket) : tier
   }
 
   /** Every boundary before runner attachment is derived from durable facts.
@@ -7500,6 +7540,8 @@ export class Dispatcher {
       autoMergeUser?: string
       autoMergeDefaultSeq?: number
       assets?: PinnedAsset[]
+      priority?: 'urgent'
+      level?: 'high' | 'low'
     },
   ): Promise<DispatchOutcome> {
     if (!this.accountsAvailable()) return 'parked'
@@ -7542,7 +7584,6 @@ export class Dispatcher {
               ? { issueLinks: seed.ticket.issueLinks }
               : {}),
             ...(seed !== undefined ? this.selectedProfile(seed.ticket) : {}),
-            ...(seed !== undefined ? this.claimedPriority(seed.ticket) : {}),
           }),
         })
         events = (await readBuildFacts(store, record.slug)).value
@@ -8757,12 +8798,12 @@ export class Dispatcher {
     const capacityBuilds =
       targeted?.measured ?? deferralBuilds ?? (await this.capacityBuilds(launched))
     // A node awaiting verification, or a parked build that must run again,
-    // reserves its slot ahead of claims of its own or a lower priority until
-    // it is admitted; this only ever lowers the claim budgets. Urgent claims
-    // wait only for urgent parked work (SPEC §12 "Slot admission order").
-    // Open-PR backpressure gates new normal-priority claims only: admission,
-    // the janitor, reconciles, landings and urgent claims are untouched, and
-    // capacity accounting is unchanged. Engagement is a durable repository
+    // reserves its slot ahead of claims of its own or a lower level until it
+    // is admitted; this only ever lowers the claim budgets. A claim waits
+    // only for parked work at its level or above (SPEC §12 "Slot admission
+    // order"). Open-PR backpressure gates new high, normal and low claims
+    // only: admission, the janitor, reconciles, landings and urgent claims
+    // are untouched, and capacity accounting is unchanged. Engagement is a durable repository
     // fact recorded only on transitions, so hysteresis survives restarts.
     const engagement = this.store.repositoryFacts().openPrBackpressure
     const engaged = engagement !== undefined
@@ -8785,25 +8826,49 @@ export class Dispatcher {
       await store.ensureRepo(this.deps.repo)
       await store.appendRepo(this.deps.repo, { actor: DISPATCHER, ...transition })
     }
-    const normalPaused = backpressure?.active === true
+    const nonUrgentPaused = backpressure?.active === true
     const activeRefs: TicketRef[] = capacityBuilds
       .filter(({ state }) => state.status !== 'done' && state.status !== 'aborted')
       .flatMap(({ record }) => (record.ticket ? [record.ticket] : []))
     const adjust = { settled: this.parkedSettled, denied: this.slotWaiters }
-    let capacity = intakeCapacity(projection, adjust)
-    let urgentCapacity = intakeCapacity(projection, adjust, 'urgent')
-    let urgentWaiting = 0
+    // Each level's claim budget; a claim spends every level's slot, and ready
+    // tickets are visited highest level first.
+    const budgets = Object.fromEntries(
+      TICKET_PRIORITIES.map((level) => [level, intakeCapacity(projection, adjust, level)]),
+    ) as Record<BuildPriority, number>
+    const waiting = { urgent: 0, high: 0, normal: 0 }
     // Each ready ticket's claim tier: an optimization attempt claims at its
     // node's current build priority, any other ticket at its own priority
     // when the source stores one. Filled once the claimable set is known.
     let attemptTiers = new Map<string, BuildPriority>()
     const tierOf = (ticket: Ticket): BuildPriority =>
-      attemptTiers.get(ticket.ref.id) ?? (tickets.priority ? dispatchPriority(ticket) : 'normal')
-    const urgentClaim = (ticket: Ticket) =>
-      !targeted && ticket.kind !== 'node' && tierOf(ticket) === 'urgent'
+      attemptTiers.get(ticket.ref.id) ?? (tickets.priority ? ticketPriority(ticket) : 'normal')
+    // A saturated claim counts as demand reserving ahead of lower-level
+    // parked work: always at urgent; at high or normal only while work of a
+    // lower level waits (a parked waiter or a start request), so the extra
+    // preflight runs only where it can matter; never at low.
+    const lowerWaiting = (level: BuildPriority): boolean => {
+      const rank = priorityRank(level)
+      const below = (entry: { priority?: BuildPriority }) =>
+        priorityRank(entry.priority ?? 'normal') > rank
+      return (
+        (projection.waitingNodes ?? []).some(below) ||
+        (projection.waitingBuilds ?? []).some(below) ||
+        [...this.slotWaiters.values()].some((priority) => below({ priority })) ||
+        START_TIERS.slice(START_TIERS.indexOf(level) + 1).some(
+          (tier) => (projection.startRequests?.[tier] ?? 0) > 0,
+        )
+      )
+    }
+    const countsDemand = (level: BuildPriority): level is keyof typeof waiting =>
+      level === 'urgent' || (level !== 'low' && lowerWaiting(level))
+    const demandClaim = (ticket: Ticket) =>
+      !targeted && ticket.kind !== 'node' && countsDemand(tierOf(ticket))
     // A targeted ticket's tier is its request's, never its ticket's priority.
-    const startTier = (ticket: Ticket): TicketStartPriority =>
-      targeted?.requests.get(ticket.ref.id)?.priority ?? 'manual'
+    const startTier = (ticket: Ticket): StartTier => {
+      const request = targeted?.requests.get(ticket.ref.id)
+      return request === undefined ? 'manual' : startTierOf(request)
+    }
 
     // The ready scan runs even at full capacity: `queued` is the operator's
     // standing queue-depth report and must stay honest exactly when the
@@ -8836,8 +8901,9 @@ export class Dispatcher {
         !activeTicketIds.has(`${ticket.ref.source}:${ticket.ref.id}`) &&
         !this.preparing(ticket.ref.source, ticket.ref.id),
     )
-    // Urgent first, each class in source order (stable). Every gate below is
-    // unchanged; a source without the priority capability is all normal.
+    // By level, urgent first, each level in source order (stable). Every gate
+    // below is unchanged; a source without the priority capability is all
+    // normal.
     // A ticket whose labels select two profiles is never claimed (SPEC §9).
     const conflicts = this.profileConflicts(eligible)
     // Conflicts and their diagnostics are produced in the same order.
@@ -8846,10 +8912,10 @@ export class Dispatcher {
     const claimable = eligible.filter((ticket) => !conflicts.tickets.has(ticket))
     if (!targeted) attemptTiers = await this.attemptClaimTiers(claimable)
     // A targeted pass keeps its tier-then-request order.
-    const ready = targeted ? claimable : urgentFirstBy(claimable, tierOf)
+    const ready = targeted ? claimable : byPriorityBy(claimable, tierOf)
     report.invalidTickets += listing.diagnostics.length + conflicts.diagnostics.length
     report.ticketDiagnostics.push(...listing.diagnostics, ...conflicts.diagnostics)
-    if (!targeted && normalPaused)
+    if (!targeted && nonUrgentPaused)
       report.ticketDiagnostics.push(backpressureExplanation(backpressure))
     report.queued = ready.length
     const withheld = new Set<string>()
@@ -8886,21 +8952,22 @@ export class Dispatcher {
     // still runs either way, so the standing queue-depth report stays honest —
     // this only declines to claim a ticket into a build that would immediately
     // sit held.
-    // Saturated, an urgent ticket still runs the preflight: it claims an
-    // urgent budget, or counts as urgent demand waiting for a slot.
-    const urgentReady = ready.some((ticket) => urgentClaim(ticket) && !withheld.has(ticket.ref.id))
+    // Saturated, a demand-counting ticket still runs the preflight: it claims
+    // its level's budget, or counts as demand waiting for a slot.
+    const demandReady = ready.some((ticket) => demandClaim(ticket) && !withheld.has(ticket.ref.id))
     const noBudget = targeted
       ? ready.every((ticket) => targeted.budgets[startTier(ticket)] <= 0)
-      : capacity <= 0 && !urgentReady
+      : !demandReady &&
+        ready.every((ticket) => withheld.has(ticket.ref.id) || budgets[tierOf(ticket)] <= 0)
     if (
       paused ||
       (!targeted &&
-        normalPaused &&
+        nonUrgentPaused &&
         !ready.some((ticket) => tierOf(ticket) === 'urgent' && !withheld.has(ticket.ref.id))) ||
       (noBudget &&
         !ready.some(
           (ticket) =>
-            (targeted || !normalPaused || tierOf(ticket) === 'urgent') &&
+            (targeted || !nonUrgentPaused || tierOf(ticket) === 'urgent') &&
             (ticket.kind === 'node' ||
               (ticket.target !== undefined && (ticket.blockedBy?.length ?? 0) > 0)),
         ))
@@ -8909,8 +8976,9 @@ export class Dispatcher {
       await this.sourceCondition(undefined, 'ready-scan')
       if (!this.outOfBudget(opts)) {
         await this.completeScan(checkpoint, report)
-        // No urgent ticket is ready: this scan decided urgent claims.
-        if (!paused) this.urgentEvaluated = true
+        // No ticket can claim or count as demand: this scan decided claims
+        // at every level.
+        if (!paused) this.claimsEvaluated = true
       }
       return
     }
@@ -9109,21 +9177,18 @@ export class Dispatcher {
         claimLoopCompleted = false
         break
       }
-      if (!targeted && normalPaused && tierOf(ticket) !== 'urgent') continue
-      const urgent = urgentClaim(ticket)
-      const budget = targeted
-        ? targeted.budgets[startTier(ticket)]
-        : urgent
-          ? urgentCapacity
-          : capacity
-      if (ticket.kind !== 'node' && budget <= 0 && !urgent) continue
+      if (!targeted && nonUrgentPaused && tierOf(ticket) !== 'urgent') continue
+      const level = tierOf(ticket)
+      const demand = demandClaim(ticket)
+      const budget = targeted ? targeted.budgets[startTier(ticket)] : budgets[level]
+      if (ticket.kind !== 'node' && budget <= 0 && !demand) continue
       if (withheld.has(ticket.ref.id)) continue
       if (failed.has(ticket.ref.id) || targetBlocked.has(ticket.ref.id)) continue
       if ((verdicts.get(ticket.ref.id)?.unresolved.length ?? 0) > 0) continue
-      // An urgent ticket that passed every gate but capacity is demand that
-      // normal parked work yields to until the next admission scan.
+      // A ticket that passed every gate but capacity is demand that
+      // lower-level parked work yields to until the next admission scan.
       if (ticket.kind !== 'node' && budget <= 0) {
-        urgentWaiting += 1
+        if (countsDemand(level)) waiting[level] += 1
         continue
       }
 
@@ -9317,12 +9382,9 @@ export class Dispatcher {
           ...(ticket.issueLinks !== undefined ? { issueLinks: ticket.issueLinks } : {}),
           // Fixed at claim from the same sample: relabelling never changes it.
           ...this.selectedProfile(ticket),
-          // `manual` is admission-only; an explicit urgent start is urgent.
-          ...(startTier(ticket) === 'urgent' && targeted
-            ? { priority: 'urgent' as const }
-            : tierOf(ticket) === 'urgent'
-              ? { priority: 'urgent' as const }
-              : {}),
+          // `manual` is admission-only: a build started by any other request
+          // takes the request's level, every other build its ticket's.
+          ...createdPriorityFields(this.claimedLevel(ticket, startTier(ticket), tierOf)),
         }
         // `build.created` rides with the record so the pinned assets and the
         // record exist together or not at all.
@@ -9396,10 +9458,7 @@ export class Dispatcher {
       }
       report.queued -= 1
       if (ticket.kind !== 'node' && targeted) targeted.budgets[startTier(ticket)] -= 1
-      else if (ticket.kind !== 'node') {
-        capacity -= 1
-        urgentCapacity -= 1
-      }
+      else if (ticket.kind !== 'node') for (const entry of TICKET_PRIORITIES) budgets[entry] -= 1
       const outcome = await this.attemptDispatchCompletion(record, launched, report, {
         ticket,
         body,
@@ -9411,9 +9470,9 @@ export class Dispatcher {
       if (outcome === 'completed' || outcome === 'deferred') report.dispatched += 1
     }
     if (checkpoint !== undefined && scanSuccessful && !this.outOfBudget(opts)) {
-      await this.completeScan(checkpoint, report, urgentWaiting)
-      // The only other place this tick authorizes deferred normal admissions.
-      if (claimLoopCompleted) this.urgentEvaluated = true
+      await this.completeScan(checkpoint, report, waiting)
+      // The only other place this tick authorizes deferred admissions.
+      if (claimLoopCompleted) this.claimsEvaluated = true
     }
   }
 

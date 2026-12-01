@@ -666,7 +666,7 @@ describe('Dispatcher open-PR backpressure', () => {
     const report = await h.dispatcher.tick()
     expect(h.tickets.claims).toEqual(['U1'])
     expect(report.ticketDiagnostics).toContain(
-      'open-PR backpressure: 2 open root PRs ≥ maxOpenPrs 2; normal claims paused until ≤ 1 (urgent still claimed)',
+      'open-PR backpressure: 2 open root PRs ≥ maxOpenPrs 2; high, normal and low claims paused until ≤ 1 (urgent still claimed)',
     )
     expect(await backpressureEvents(h)).toEqual([
       {

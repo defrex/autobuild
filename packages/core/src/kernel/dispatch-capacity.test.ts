@@ -28,7 +28,7 @@ import {
   startCapacity,
   startClaimDemand,
   strandedNodeWorkspace,
-  urgentClaimDemand,
+  claimDemand,
   waitingExplanation,
   type CapacityBuild,
   type DispatchCapacity,
@@ -246,7 +246,7 @@ test('an unadmitted conflict node requests reconcile and reserves one intake slo
   expect(capacity.occupied).toBe(1)
   expect(capacity.waitingNodes).toEqual([{ slug: 'node', request: 'reconcile' }])
   expect(intakeCapacity(capacity)).toBe(1)
-  // An urgent reconcile waiter reserves ahead of normal work like any other.
+  // An urgent reconcile waiter reserves ahead of high, normal and low work like any other.
   node.state.priority = 'urgent'
   const urgent = dispatchCapacity([node, build('a')], 2, now)
   expect(intakeCapacity(urgent, {}, 'normal')).toBe(0)
@@ -517,8 +517,10 @@ describe('slot admission order', () => {
       { slug: 'u', request: 'verification', priority: 'urgent' },
     ])
     expect(capacity.urgentClaims).toBeUndefined()
-    expect(dispatchCapacity([], 2, now, { urgentClaims: 2 }).urgentClaims).toBe(2)
-    expect(dispatchCapacity([], 2, now, { urgentClaims: 0 })).not.toHaveProperty('urgentClaims')
+    expect(dispatchCapacity([], 2, now, { claims: { urgent: 2 } }).urgentClaims).toBe(2)
+    expect(dispatchCapacity([], 2, now, { claims: { urgent: 0 } })).not.toHaveProperty(
+      'urgentClaims',
+    )
   })
 
   test('urgent work reserves ahead of normal parked work, never the reverse', () => {
@@ -564,7 +566,7 @@ describe('slot admission order', () => {
 
   test('one free slot: urgent claims outrank normal parked work', () => {
     const capacity = dispatchCapacity([reverify('n')], 1, now, {
-      urgentClaims: 1,
+      claims: { urgent: 1 },
     })
     const admitted = (slug: string, priority: 'urgent' | 'normal') =>
       capacity.occupied + reservedAhead(capacity, { slug, priority }) < capacity.configured
@@ -580,15 +582,15 @@ describe('slot admission order', () => {
     expect(admitted('z-urgent', 'urgent')).toBe(true)
   })
 
-  test('urgent claim demand comes only from an admission scan with intake on', () => {
-    const scan = { mode: 'admission' as const, urgentWaiting: 2 }
+  test('claim demand comes only from an admission scan with intake on, by level', () => {
+    const scan = { mode: 'admission' as const, urgentWaiting: 2, highWaiting: 1, normalWaiting: 3 }
     const settings = { intake: true, paused: false }
-    expect(urgentClaimDemand({ scan, settings })).toBe(2)
-    expect(urgentClaimDemand({ scan, settings: { ...settings, intake: false } })).toBe(0)
-    expect(urgentClaimDemand({ scan, settings: { ...settings, paused: true } })).toBe(0)
-    expect(urgentClaimDemand({ scan: { ...scan, mode: 'observation' }, settings })).toBe(0)
-    expect(urgentClaimDemand({ scan: { mode: 'admission' }, settings })).toBe(0)
-    expect(urgentClaimDemand({ settings })).toBe(0)
+    expect(claimDemand({ scan, settings })).toEqual({ urgent: 2, high: 1, normal: 3 })
+    expect(claimDemand({ scan, settings: { ...settings, intake: false } })).toEqual({})
+    expect(claimDemand({ scan, settings: { ...settings, paused: true } })).toEqual({})
+    expect(claimDemand({ scan: { ...scan, mode: 'observation' }, settings })).toEqual({})
+    expect(claimDemand({ scan: { mode: 'admission' }, settings })).toEqual({})
+    expect(claimDemand({ settings })).toEqual({})
   })
 
   describe('start request tiers', () => {
@@ -643,7 +645,7 @@ describe('slot admission order', () => {
         expect(startCapacity(behindUrgent, { settled: new Set(['u']) }, 'urgent')).toBe(configured)
         const aheadOfNormal = dispatchCapacity([reverify('n')], configured, now, {
           startRequests: { urgent: 1 },
-          urgentClaims: 1,
+          claims: { urgent: 1 },
         })
         expect(startCapacity(aheadOfNormal, {}, 'urgent')).toBe(configured)
         expect(reservedAhead(aheadOfNormal, { slug: 'n', priority: 'normal' })).toBe(2)
@@ -688,7 +690,7 @@ describe('slot admission order', () => {
         startRequests: { manual: 1, urgent: 2, normal: 1 },
       }
       expect(waitingExplanation(capacity)).toBe(
-        '1 manual start request waiting ahead of all other work; 2 urgent start requests waiting ahead of normal parked work; 1 parked build waiting for a slot ahead of normal ticket claims: a; 1 normal start request waiting for a slot',
+        '1 manual start request waiting ahead of all other work; 2 urgent start requests waiting ahead of high, normal and low parked work; 1 parked build waiting for a slot ahead of normal ticket claims: a; 1 normal start request waiting ahead of low parked work',
       )
     })
   })
@@ -698,7 +700,7 @@ describe('slot admission order', () => {
       'reconcile waiting for a slot ahead of normal ticket claims',
     )
     expect(slotWaitText('reconcile', 'urgent')).toBe(
-      'urgent reconcile waiting for a slot ahead of normal work',
+      'urgent reconcile waiting for a slot ahead of high, normal and low work',
     )
     const capacity: DispatchCapacity = {
       configured: 1,
@@ -712,10 +714,10 @@ describe('slot admission order', () => {
       urgentClaims: 1,
     }
     expect(waitingExplanation(capacity)).toBe(
-      '1 parked build waiting for a slot ahead of normal ticket claims: b (urgent); 1 urgent ticket claim waiting ahead of normal parked work; 1 parked build waiting for a slot ahead of normal ticket claims: a',
+      '1 parked build waiting for a slot ahead of urgent ticket claims: b (urgent); 1 urgent ticket claim waiting ahead of high, normal and low parked work; 1 parked build waiting for a slot ahead of normal ticket claims: a',
     )
     expect(waitingExplanation(capacity, { requests: true })).toBe(
-      '1 parked build waiting for a slot ahead of normal ticket claims: b (reconcile, urgent); 1 urgent ticket claim waiting ahead of normal parked work; 1 parked build waiting for a slot ahead of normal ticket claims: a (verification)',
+      '1 parked build waiting for a slot ahead of urgent ticket claims: b (reconcile, urgent); 1 urgent ticket claim waiting ahead of high, normal and low parked work; 1 parked build waiting for a slot ahead of normal ticket claims: a (verification)',
     )
     // Every tier, in slot admission order (SPEC §12).
     expect(
@@ -740,7 +742,7 @@ describe('slot admission order', () => {
       '1 normal start request',
     ])
     expect(waitingExplanation({ ...capacity, waitingBuilds: [], urgentClaims: 2 })).toBe(
-      '2 urgent ticket claims waiting ahead of normal parked work',
+      '2 urgent ticket claims waiting ahead of high, normal and low parked work',
     )
   })
 })
@@ -1456,7 +1458,7 @@ describe('node slot model (SPEC §12 "What holds a slot")', () => {
       expect(legacyNodeRunner(node, now)).toBe(true)
       expect(occupiesCapacity(node, now)).toBe(true)
       expect(slotRequest(node, now)).toBeUndefined()
-      const capacity = dispatchCapacity([node], 1, now, { urgentClaims: 1 })
+      const capacity = dispatchCapacity([node], 1, now, { claims: { urgent: 1 } })
       expect(intakeCapacity(capacity, {}, 'urgent')).toBe(0)
       const manual = dispatchCapacity([node], 1, now, { startRequests: { manual: 1 } })
       expect(startCapacity(manual, {}, 'manual')).toBe(0)

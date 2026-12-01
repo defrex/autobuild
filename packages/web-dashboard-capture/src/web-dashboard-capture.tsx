@@ -297,13 +297,13 @@ const SCENARIOS: readonly WebFrameSpec[] = [
     id: 'backpressure-wide',
     width: 1440,
     height: 1600,
-    requires: ['open-PR backpressure', 'normal claims paused'],
+    requires: ['open-PR backpressure', 'high, normal and low claims paused'],
   },
   {
     id: 'backpressure-narrow',
     width: 390,
     height: 3200,
-    requires: ['open-PR backpressure', 'normal claims paused'],
+    requires: ['open-PR backpressure', 'high, normal and low claims paused'],
   },
   ...(['missing', 'recovered'] as const).flatMap((state) =>
     ['wide', 'narrow'].map((size) => ({
