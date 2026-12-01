@@ -16,6 +16,7 @@ import type { PipelineSourceMeta } from '../../config/pipeline-source'
 import type { AbEvent } from '../../events/catalog'
 import { buildReducer, type BuildAcc, type BuildState } from '../../kernel/reducer'
 import { landingRestackDue } from '../../kernel/engine'
+import { openOnDone } from '../../kernel/done-escalations'
 import { capacityBuildFromFacts } from '../../kernel/capacity-build'
 import { leafRestackReducer, type LeafRestackState } from '../../kernel/leaf-restack-state'
 import {
@@ -103,9 +104,10 @@ type PollEntry = LiveEntry | TerminalEntry | ReducedEntry
 
 /** A build the dashboard no longer shows. `build.aborted` acknowledges
  * cancellation but begins the checkpointed cleanup saga, so an aborted build
- * stays visible until its final `build.completed` fact. */
+ * stays visible until its final `build.completed` fact. A `done` build with an
+ * open escalation stays visible until an operator acknowledges it. */
 export function isDashboardTerminal(state: BuildState): boolean {
-  return state.status === 'done'
+  return state.status === 'done' && !openOnDone(state)
 }
 
 export { capacityBuildFromFacts }
