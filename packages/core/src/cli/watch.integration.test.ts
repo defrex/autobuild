@@ -3394,6 +3394,86 @@ test('startup reduced-read incompatibility remains legible without history recon
   expect(history).toBe(0)
 })
 
+for (const remote of [false, true])
+  for (const scope of ['build', 'repo'] as const)
+    test(`mid-run reduced-read incompatibility ends the command without retrying (remote=${remote}, ${scope})`, async () => {
+      const { ReducerValueIncompatibilityError } = await import('../store/remote/compatibility')
+      const clock = manualClock()
+      const store = new MemoryBuildStore({ clock })
+      const started = clock().getTime()
+      await store.ensureRepo(REPO)
+      await seedRunningBuild(store, 'b1')
+      const error = new ReducerValueIncompatibilityError(
+        scope === 'build' ? 'buildReadFacts' : 'repositoryReadFacts',
+        scope === 'build' ? { kind: 'build', slug: 'b1' } : { kind: 'repo', repo: REPO },
+        1,
+        2,
+        'invalid finished value at $.sandboxes[0].state',
+      )
+      let failing = false
+      let afterFailure = 0
+      let historyAfterFailure = 0
+      const watched = remote ? manualClockHolds(store, clock) : store
+      const incompatible = new Proxy(watched, {
+        get(target, key) {
+          const value = Reflect.get(target, key, target)
+          if (key === 'getReducerValue')
+            return async (subject: { kind: string }, request: unknown) => {
+              if (failing && subject.kind === scope) {
+                afterFailure++
+                throw error
+              }
+              if (afterFailure) afterFailure++
+              return value.call(target, subject, request)
+            }
+          if (key === 'getEvents' || key === 'getRepoEvents')
+            return async (...args: unknown[]) => {
+              if (afterFailure) historyAfterFailure++
+              return value.apply(target, args)
+            }
+          return typeof value === 'function' ? value.bind(target) : value
+        },
+      })
+      const h = harness(store, {
+        openStore: () => incompatible,
+        now: clock,
+        delay: async () => {
+          clock.advance(1000)
+          if (failing) return
+          failing = true
+          // New facts after startup: a discovered build seeds its stream and
+          // the repository tail moves, so the next pass issues reduced reads.
+          await seedRunningBuild(store, 'b2')
+          await store.appendRepo(REPO, {
+            actor: DISPATCHER,
+            type: 'dispatcher.run-started',
+            payload: {
+              run: 'A',
+              pid: 42,
+              host: 'host',
+              roleWarnings: [],
+              effectiveConfig: { kind: 'config', rev: 0 },
+            },
+          })
+          await store.claimRepoLease(REPO, 'A', 3000)
+        },
+      })
+      const run = abWatch({
+        ...h.base,
+        ...(scope === 'repo' ? { operator: true } : {}),
+        storeRef: remote ? 'https://store.example.test' : undefined,
+        timeout: '600',
+      })
+      await expect(run).rejects.toThrow(error.message)
+      if (process.env.DBG) console.error(h.out, h.err)
+      expect(failing).toBe(true)
+      expect(afterFailure).toBe(1)
+      expect(historyAfterFailure).toBe(0)
+      expect(h.err.filter((line) => /read failed|retry/.test(line))).toEqual([])
+      // Seconds of the watch's clock, not the ten minutes a retry loop would run.
+      expect(clock().getTime() - started).toBeLessThan(10_000)
+    })
+
 for (const remote of [false, true]) {
   test(`short hosted runs retire hidden stopped owners (remote=${remote})`, async () => {
     const clock = manualClock()

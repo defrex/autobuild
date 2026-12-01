@@ -245,11 +245,16 @@ identity, receive answers projected onto their
 frozen released contracts in `store/remote/released-reducer-values/` and stamped
 with their released reducer versions, including projection-capable published clients.
 The projection covers both named reducer values and historical stream seeds.
-`reducerValueForClient` omits optional `lastEvent` fields with newer event variants,
+`reducerValueForClient` omits optional `lastEvent` fields the release cannot
+represent (newer event variants, or well-formed events with newer payload values),
 including nested build state, and filters `seenTypes` to known event types while
-preserving canonical cursor, progress, and compatibility facts. An invalid envelope
-or an unrepresentable required value raises `ReducerValueIncompatibilityError`
-with client/server versions and validation detail. See the
+preserving canonical cursor, progress, and compatibility facts. Widened literals are
+rewritten or omitted at the sites declared in `store/remote/released-value-policy.ts`;
+`released-value-coverage.integration.test.ts` sweeps populated values covering every
+union variant against every supported contract and fails on an undeclared divergence.
+An invalid envelope or an unrepresentable required value raises
+`ReducerValueIncompatibilityError` with client/server versions, validation detail and
+upgrade advice; `ab watch` and `ab wait` treat it as terminal. See the
 [reduced-value protocol](remote-store-protocol.md) for the response
 contract. No remote named read replays events.
 Repository digest batches likewise return the server batch with one scoped
