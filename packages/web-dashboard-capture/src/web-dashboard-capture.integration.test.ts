@@ -306,7 +306,7 @@ test('the capacity notice shows active open-PR backpressure alone and hides it w
   const active = await renderWebFrame(spec, fixture, { css: '', fontCss: '' })
   expect(active).toContain('capacity-notice')
   expect(evidenceText(active)).toContain(
-    'open-PR backpressure: 2 open root PRs ≥ maxOpenPrs 2; normal claims paused until ≤ 1 (urgent still claimed)',
+    'open-PR backpressure: 2 open root PRs ≥ maxOpenPrs 2; high, normal and low claims paused until ≤ 1 (urgent still claimed)',
   )
   fixture.backpressure!.capacity!.backpressure!.active = false
   const inactive = await renderWebFrame(spec, fixture, { css: '', fontCss: '' })
@@ -602,12 +602,17 @@ test('ticket frames list, queue, empty and page states with their moves', async 
   expect(triage).toContain('depends on')
   expect(triage).toMatch(/<span class="warn">blocked by/)
   const queue = await render('tickets-queue-wide')
-  expect(tabLine(queue)).toMatch(/aria-current="page"[^>]*>Queue<span class="count">3<\/span>/)
+  expect(tabLine(queue)).toMatch(/aria-current="page"[^>]*>Queue<span class="count">5<\/span>/)
   expect(queue).toContain('<ol class="rows ticket-rows" aria-label="Queue tickets">')
-  // The queue reads in dispatch order: the urgent ticket filed second comes first, marked.
-  expect(queue.indexOf('CAP-21')).toBeLessThan(queue.indexOf('CAP-20'))
-  expect(queue.indexOf('CAP-21')).toBeLessThan(queue.indexOf('CAP-22'))
-  expect(queue.match(/<span class="status ticket-priority">URGENT<\/span>/g)?.length).toBe(1)
+  // The queue reads in dispatch order, urgent, high, normal, low, each marked but normal.
+  const order = ['CAP-21', 'CAP-24', 'CAP-20', 'CAP-22', 'CAP-23'].map((id) =>
+    queue.indexOf(`>${id}<`),
+  )
+  expect(order).toEqual([...order].sort((a, b) => a - b))
+  for (const mark of ['URGENT', 'HIGH', 'LOW'])
+    expect(
+      queue.match(new RegExp(`<span class="status ticket-priority">${mark}</span>`, 'g'))?.length,
+    ).toBe(1)
   const page = await render('ticket-page-wide')
   expect(page).toMatch(/class="btn primary action"[^>]*aria-label="ENQUEUE CAP-PLAN"/)
   expect(page).toMatch(/class="btn ghost action"[^>]*aria-label="ICE CAP-PLAN"/)

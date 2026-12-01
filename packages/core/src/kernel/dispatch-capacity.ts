@@ -1,4 +1,11 @@
 import type { TicketStartPriority } from '../events/repository'
+import {
+  priorityRank,
+  START_TIERS,
+  startTierOf,
+  TICKET_PRIORITIES,
+  type StartTier,
+} from '../ports/tickets/priority'
 import type { BuildPriority } from '../ports/types'
 import type { BuildRecord } from '../store/types'
 import type { BuildState } from './reducer'
@@ -59,12 +66,15 @@ export interface CapacityBuild {
  * `propose` for runner work it has not been admitted for. */
 export type SlotRequest = 'verification' | 'reconcile' | 'resume' | 'reopen' | 'propose'
 
+/** A non-normal build level as projections carry it; normal is omitted. */
+export type MarkedPriority = Exclude<BuildPriority, 'normal'>
+
 /** One node or leaf waiting for a slot. `priority` is omitted for normal
- * builds, and by an older server. */
+ * builds, and by an older server (which knew only urgent). */
 export interface SlotWaiter {
   slug: string
   request: SlotRequest
-  priority?: 'urgent'
+  priority?: MarkedPriority
 }
 
 /** One build's slot state (SPEC §12 "What holds a slot"), by the rules
@@ -73,13 +83,21 @@ export interface SlotWaiter {
  * build's `SlotWaiter` carries it), otherwise `none`. */
 export type SlotState =
   | { state: 'held' }
-  | { state: 'requested'; request: SlotRequest; priority?: 'urgent' }
+  | { state: 'requested'; request: SlotRequest; priority?: MarkedPriority }
   | { state: 'none' }
 
+/** Ticket claims the latest admission scan found waiting for a slot, by
+ * level (`claimDemand`). Low claims never reserve: nothing ranks below them. */
+export interface ClaimDemand {
+  urgent?: number
+  high?: number
+  normal?: number
+}
+
 /** Slot admission order for free slots (SPEC §12, "Slot admission order"):
- * manual start requests, urgent parked work, urgent ticket claims (urgent
- * start requests first), normal parked work, normal ticket claims (normal
- * start requests first); each tier keeps its own order. */
+ * manual start requests, then for each level, urgent, high, normal and low,
+ * that level's parked work, then its ticket claims (its start requests
+ * first); each tier keeps its own order. */
 export interface DispatchCapacity {
   configured: number
   /** Builds holding a slot; never above `configured` once admitted by the
@@ -96,36 +114,78 @@ export interface DispatchCapacity {
   /** Leaves waiting for a slot; omitted when none wait, and by an older server. */
   waitingBuilds?: SlotWaiter[]
   /** Urgent ticket claims the latest admission scan found waiting for a slot
-   * (`urgentClaimDemand`); they go ahead of normal parked work. Omitted when
-   * none, and when the caller has no repository facts. */
+   * (`claimDemand`); they go ahead of high, normal and low parked work.
+   * Omitted when none, and when the caller has no repository facts. */
   urgentClaims?: number
-  /** Open-PR backpressure on normal-priority claims; absent when disabled. */
+  /** High ticket claims waiting for a slot; they go ahead of normal and low
+   * parked work. Omitted when none, and by an older server. */
+  highClaims?: number
+  /** Normal ticket claims waiting for a slot; they go ahead of low parked
+   * work. Omitted when none, and by an older server. */
+  normalClaims?: number
+  /** Open-PR backpressure on high, normal and low claims; absent when disabled. */
   backpressure?: OpenPrBackpressure
   /** Pending operator start requests by tier (`startClaimDemand`); each
    * reserves a slot ahead of the lower tiers. Omitted when none, by an older
    * server, and when the caller has no repository facts. */
-  startRequests?: Partial<Record<TicketStartPriority, number>>
+  startRequests?: Partial<Record<StartTier, number>>
   /** Each projected build's `slotState` by slug; empty when no build's is
    * known. Omitted by an older server. A missing entry, or a missing map,
    * is unknown, never `none`. */
   slots?: Record<string, SlotState>
 }
 
-/** A build's slot-admission priority; absent (historical builds, sources
- * without priority) reads as normal. */
-export function buildPriority(state: Pick<BuildState, 'priority'>): BuildPriority {
-  return state.priority === 'urgent' ? 'urgent' : 'normal'
+/** A build's slot-admission level: a high or low `priorityLevel` refines
+ * the two-level `priority`; absent (historical builds, sources without
+ * priority) reads as normal. The only reader of those fields. */
+export function buildPriority(
+  state: Pick<BuildState, 'priority' | 'priorityLevel'>,
+): BuildPriority {
+  return state.priorityLevel ?? (state.priority === 'urgent' ? 'urgent' : 'normal')
 }
 
-/** Urgent ticket claims still waiting for a slot, from the latest scan fact.
- * Only an admission scan with intake on and the repository unpaused speaks
- * for claims that can run. */
-export function urgentClaimDemand(facts: {
-  scan?: { mode: 'admission' | 'observation'; urgentWaiting?: number }
+/** A level as projections mark it: undefined for normal. */
+export function markedPriority(level: BuildPriority): MarkedPriority | undefined {
+  return level === 'normal' ? undefined : level
+}
+
+/** A projected waiter's level; absent reads as normal. */
+function waiterLevel(entry: { priority?: BuildPriority }): BuildPriority {
+  return entry.priority ?? 'normal'
+}
+
+/** Ticket claims still waiting for a slot by level, from the latest scan
+ * fact. Only an admission scan with intake on and the repository unpaused
+ * speaks for claims that can run. */
+export function claimDemand(facts: {
+  scan?: {
+    mode: 'admission' | 'observation'
+    urgentWaiting?: number
+    highWaiting?: number
+    normalWaiting?: number
+  }
   settings: { intake: boolean; paused: boolean }
-}): number {
-  if (!facts.settings.intake || facts.settings.paused || facts.scan?.mode !== 'admission') return 0
-  return facts.scan.urgentWaiting ?? 0
+}): ClaimDemand {
+  if (!facts.settings.intake || facts.settings.paused || facts.scan?.mode !== 'admission') return {}
+  const { urgentWaiting: urgent, highWaiting: high, normalWaiting: normal } = facts.scan
+  return {
+    ...(urgent ? { urgent } : {}),
+    ...(high ? { high } : {}),
+    ...(normal ? { normal } : {}),
+  }
+}
+
+/** Claim demand at one level in a projection. */
+function claimsAt(capacity: DispatchCapacity, level: BuildPriority): number {
+  if (level === 'urgent') return capacity.urgentClaims ?? 0
+  if (level === 'high') return capacity.highClaims ?? 0
+  if (level === 'normal') return capacity.normalClaims ?? 0
+  return 0
+}
+
+/** The levels ranked strictly above one level. */
+function levelsAbove(level: BuildPriority): readonly BuildPriority[] {
+  return TICKET_PRIORITIES.slice(0, priorityRank(level))
 }
 
 /** What a capacity projection needs to report open-PR backpressure: the
@@ -140,19 +200,81 @@ export interface OpenPrBackpressureInput {
 /** Pending operator start requests by tier, counted whatever intake says:
  * a start request bypasses intake. Nothing while the repository is paused. */
 export function startClaimDemand(facts: {
-  ticketStarts: { pending: Record<string, { priority: TicketStartPriority }> }
+  ticketStarts: {
+    pending: Record<string, { priority: TicketStartPriority; level?: 'high' | 'low' }>
+  }
   settings: { paused: boolean }
-}): Partial<Record<TicketStartPriority, number>> {
-  const demand: Partial<Record<TicketStartPriority, number>> = {}
+}): Partial<Record<StartTier, number>> {
+  const demand: Partial<Record<StartTier, number>> = {}
   if (facts.settings.paused) return demand
-  for (const { priority } of Object.values(facts.ticketStarts.pending))
-    demand[priority] = (demand[priority] ?? 0) + 1
+  for (const request of Object.values(facts.ticketStarts.pending)) {
+    const tier = startTierOf(request)
+    demand[tier] = (demand[tier] ?? 0) + 1
+  }
   return demand
 }
 
+/** Start requests the early start pass (manual, urgent) evaluates in one
+ * tick, and the late passes (high, normal, low) together: each pass reads
+ * its requests in tier order, oldest first. */
+export const START_REQUESTS_PER_TICK = 8
+export const EARLY_START_TIERS: readonly StartTier[] = START_TIERS.slice(0, 2)
+export const LATE_START_TIERS: readonly StartTier[] = START_TIERS.slice(2)
+
+/** The start barrier of a tick (SPEC §12 "Slot admission order"): the
+ * highest tier with a pending request the tick's evaluation allowance
+ * (`START_REQUESTS_PER_TICK` early and as many late) leaves unread, or
+ * undefined when every pending request is read. In memory over the
+ * repository's pending requests. */
+export function startBarrier(
+  pending: Iterable<{ priority: TicketStartPriority; level?: 'high' | 'low'; seq: number }>,
+): StartTier | undefined {
+  const rank = (request: { priority: TicketStartPriority; level?: 'high' | 'low' }) =>
+    START_TIERS.indexOf(startTierOf(request))
+  const sorted = [...pending].sort((a, b) => rank(a) - rank(b) || a.seq - b.seq)
+  for (const tiers of [EARLY_START_TIERS, LATE_START_TIERS]) {
+    const unread = sorted.filter((request) => tiers.includes(startTierOf(request)))[
+      START_REQUESTS_PER_TICK
+    ]
+    if (unread !== undefined) return startTierOf(unread)
+  }
+  return undefined
+}
+
+/** What competes for a free slot at one level: `waiting` work (a parked
+ * leaf, a node or a proposer), an ordinary ready-ticket `claim` (an
+ * optimization attempt's included) or a `start` request of that tier. */
+export type AdmissionKind = 'waiting' | 'claim' | 'start'
+
+/** The one guard every admission path consults: whether a tick's start
+ * barrier holds back admission of this kind at this level. An unread request
+ * at level L outranks everything below L, and at L it outranks L's ready
+ * tickets but not L's waiting work, which goes ahead of L's claims, nor L's
+ * older requests, which were read. Higher levels are unaffected. */
+export function admissionBarred(
+  barrier: StartTier | undefined,
+  kind: AdmissionKind,
+  level: StartTier,
+): boolean {
+  if (barrier === undefined) return false
+  const rank = START_TIERS.indexOf(level)
+  const held = START_TIERS.indexOf(barrier)
+  return kind === 'claim' ? rank >= held : rank > held
+}
+
 /** Pending start requests of the named tiers. */
-function startsOf(capacity: DispatchCapacity, tiers: readonly TicketStartPriority[]): number {
+function startsOf(capacity: DispatchCapacity, tiers: readonly StartTier[]): number {
   return tiers.reduce((sum, tier) => sum + (capacity.startRequests?.[tier] ?? 0), 0)
+}
+
+/** The start tiers ranked strictly above one tier, `manual` always first. */
+function tiersAbove(tier: StartTier): readonly StartTier[] {
+  return START_TIERS.slice(0, START_TIERS.indexOf(tier))
+}
+
+/** The start tiers at or above one level, `manual` included. */
+function tiersAtOrAbove(level: BuildPriority): readonly StartTier[] {
+  return START_TIERS.slice(0, START_TIERS.indexOf(level) + 1)
 }
 
 /** A node's provisioning marker or continuation, or a live lease: a runner is working. */
@@ -542,9 +664,8 @@ export function slotState(build: CapacityBuild, now: Date): SlotState | undefine
   if (occupiesCapacity(build, now)) return { state: 'held' }
   const request = slotRequest(build, now)
   if (!request) return { state: 'none' }
-  return buildPriority(state) === 'urgent'
-    ? { state: 'requested', request, priority: 'urgent' }
-    : { state: 'requested', request }
+  const priority = markedPriority(buildPriority(state))
+  return priority ? { state: 'requested', request, priority } : { state: 'requested', request }
 }
 
 /** The runner work a node has a slot for or is asking one for: its held need
@@ -574,9 +695,9 @@ export function dispatchCapacity(
   configured: number,
   now: Date,
   options: {
-    urgentClaims?: number
+    claims?: ClaimDemand
     openPrs?: OpenPrBackpressureInput
-    startRequests?: Partial<Record<TicketStartPriority, number>>
+    startRequests?: Partial<Record<StartTier, number>>
   } = {},
 ): DispatchCapacity {
   const unique = [...new Map(builds.map((build) => [build.record.slug, build])).values()]
@@ -588,7 +709,8 @@ export function dispatchCapacity(
         const request = slotRequest(build, now)
         if (!request) return []
         const waiter: SlotWaiter = { slug: build.record.slug, request }
-        if (buildPriority(build.state) === 'urgent') waiter.priority = 'urgent'
+        const priority = markedPriority(buildPriority(build.state))
+        if (priority) waiter.priority = priority
         return [waiter]
       })
       .sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
@@ -613,7 +735,9 @@ export function dispatchCapacity(
     borrowingNodes: [],
     ...(waitingNodes.length ? { waitingNodes } : {}),
     ...(waitingBuilds.length ? { waitingBuilds } : {}),
-    ...(options.urgentClaims ? { urgentClaims: options.urgentClaims } : {}),
+    ...(options.claims?.urgent ? { urgentClaims: options.claims.urgent } : {}),
+    ...(options.claims?.high ? { highClaims: options.claims.high } : {}),
+    ...(options.claims?.normal ? { normalClaims: options.claims.normal } : {}),
     ...(backpressure ? { backpressure } : {}),
     ...startRequestsOf(options.startRequests),
     slots,
@@ -621,30 +745,30 @@ export function dispatchCapacity(
 }
 
 function startRequestsOf(
-  demand: Partial<Record<TicketStartPriority, number>> | undefined,
+  demand: Partial<Record<StartTier, number>> | undefined,
 ): Pick<DispatchCapacity, 'startRequests'> {
-  const startRequests: Partial<Record<TicketStartPriority, number>> = {}
-  for (const tier of ['manual', 'urgent', 'normal'] as const)
-    if (demand?.[tier]) startRequests[tier] = demand[tier]
+  const startRequests: Partial<Record<StartTier, number>> = {}
+  for (const tier of START_TIERS) if (demand?.[tier]) startRequests[tier] = demand[tier]
   return Object.keys(startRequests).length ? { startRequests } : {}
 }
 
-/** Slots reserved ahead of one parked waiter: manual start requests for
- * urgent work; for normal work, also every other urgent reservation, the
- * urgent start requests and the urgent ticket claims still waiting. A waiter
- * is admitted when `occupied + reservedAhead` is below the configured budget,
- * so the order waiters are visited in never matters across tiers. */
+/** Slots reserved ahead of one parked waiter at level L: manual start
+ * requests, and for every level above L, that level's other waiters, its
+ * start requests and its ticket claims still waiting. A waiter is admitted
+ * when `occupied + reservedAhead` is below the configured budget, so the
+ * order waiters are visited in never matters across levels. */
 export function reservedAhead(
   capacity: DispatchCapacity,
   waiter: { slug: string; priority: BuildPriority },
 ): number {
-  if (waiter.priority === 'urgent') return startsOf(capacity, ['manual'])
-  const urgent = (entry: SlotWaiter) => entry.priority === 'urgent' && entry.slug !== waiter.slug
+  const above = levelsAbove(waiter.priority)
+  const ahead = (entry: SlotWaiter) =>
+    entry.slug !== waiter.slug && above.includes(waiterLevel(entry))
   return (
-    (capacity.waitingNodes ?? []).filter(urgent).length +
-    (capacity.waitingBuilds ?? []).filter(urgent).length +
-    (capacity.urgentClaims ?? 0) +
-    startsOf(capacity, ['manual', 'urgent'])
+    (capacity.waitingNodes ?? []).filter(ahead).length +
+    (capacity.waitingBuilds ?? []).filter(ahead).length +
+    above.reduce((sum, level) => sum + claimsAt(capacity, level), 0) +
+    startsOf(capacity, tiersAbove(waiter.priority))
   )
 }
 
@@ -653,15 +777,15 @@ type CapacityAdjust = {
   denied?: ReadonlyMap<string, BuildPriority>
 }
 
-/** Waiters reserving a slot ahead of claims of one priority: urgent waiters
- * only for urgent claims, every waiter for normal ones. */
+/** Waiters reserving a slot ahead of claims of one level: every waiter at
+ * that level or above. */
 function waitersAhead(
   capacity: DispatchCapacity,
   adjust: CapacityAdjust,
   priority: BuildPriority,
 ): number {
-  const counts = (entry: { priority?: BuildPriority }) =>
-    priority === 'normal' || entry.priority === 'urgent'
+  const rank = priorityRank(priority)
+  const counts = (entry: { priority?: BuildPriority }) => priorityRank(waiterLevel(entry)) <= rank
   const nodes = (capacity.waitingNodes ?? []).filter(counts).length
   const builds = new Set(
     (capacity.waitingBuilds ?? [])
@@ -673,17 +797,17 @@ function waitersAhead(
   return nodes + builds.size
 }
 
-/** Slots left for ordinary ticket claims of one priority. Parked work of the
- * same or a higher priority reserves ahead of them: an urgent claim waits only
- * for urgent parked work, a normal claim for every waiter. Pending start
- * requests of the same or a higher tier reserve ahead too: manual and urgent
- * ones for an urgent claim, every one for a normal claim. A waiting node's or
- * parked build's request occupies nothing, so each one reserves a slot. Never more than the configured budget minus
- * occupied builds.
+/** Slots left for ordinary ticket claims of one level. Parked work of the
+ * same or a higher level reserves ahead of them, and so do pending start
+ * requests of the same or a higher tier, manual ones included. A waiting
+ * node's or parked build's request occupies nothing, so each one reserves a
+ * slot. Never more than the configured budget minus occupied builds. Claims
+ * of a higher level go first because the dispatcher visits ready tickets in
+ * level order and every claim spends every level's budget.
  *
  * The dispatcher refines the projection with its own decisions this tick:
  * `settled` drops waiters it found waiting for their PR, `denied` adds
- * builds its admission gate turned away, with their priority. Status surfaces
+ * builds its admission gate turned away, with their level. Status surfaces
  * omit `adjust`. */
 export function intakeCapacity(
   capacity: DispatchCapacity,
@@ -694,44 +818,49 @@ export function intakeCapacity(
     capacity.configured -
     capacity.occupied -
     waitersAhead(capacity, adjust, priority) -
-    startsOf(
-      capacity,
-      priority === 'urgent' ? ['manual', 'urgent'] : ['manual', 'urgent', 'normal'],
-    )
+    startsOf(capacity, tiersAtOrAbove(priority))
   )
 }
 
 /** Slots left for operator start requests of one tier: a manual request
- * waits for nothing; an urgent one for urgent parked work and manual
- * requests; a normal one for every waiter, the manual and urgent requests and
- * the urgent ticket claims still waiting. `adjust` is `intakeCapacity`'s. */
+ * waits for nothing; one at level L for parked work at L or above, every
+ * start request of a higher tier (manual included) and the ticket claims of
+ * every higher level still waiting. `adjust` is `intakeCapacity`'s. */
 export function startCapacity(
   capacity: DispatchCapacity,
   adjust: CapacityAdjust,
-  tier: TicketStartPriority,
+  tier: StartTier,
 ): number {
   const free = capacity.configured - capacity.occupied
   if (tier === 'manual') return free
-  if (tier === 'urgent')
-    return free - waitersAhead(capacity, adjust, 'urgent') - startsOf(capacity, ['manual'])
   return (
     free -
-    waitersAhead(capacity, adjust, 'normal') -
-    startsOf(capacity, ['manual', 'urgent']) -
-    (capacity.urgentClaims ?? 0)
+    waitersAhead(capacity, adjust, tier) -
+    startsOf(capacity, tiersAbove(tier)) -
+    levelsAbove(tier).reduce((sum, level) => sum + claimsAt(capacity, level), 0)
   )
+}
+
+/** The levels below one level, as prose: `high, normal and low`. */
+function levelsBelowText(level: BuildPriority): string {
+  const below = TICKET_PRIORITIES.slice(priorityRank(level) + 1)
+  return below.length <= 1
+    ? below.join('')
+    : `${below.slice(0, -1).join(', ')} and ${below[below.length - 1]}`
 }
 
 /** Shared wording for one node or parked build waiting on a runner slot. */
 export function slotWaitText(request: SlotRequest, priority: BuildPriority = 'normal'): string {
-  return priority === 'urgent'
-    ? `urgent ${request} waiting for a slot ahead of normal work`
-    : `${request} waiting for a slot ahead of normal ticket claims`
+  if (priority === 'urgent')
+    return `urgent ${request} waiting for a slot ahead of ${levelsBelowText('urgent')} work`
+  return priority === 'normal'
+    ? `${request} waiting for a slot ahead of normal ticket claims`
+    : `${priority} ${request} waiting for a slot ahead of ${priority} ticket claims`
 }
 
 /** Shared wording for pending operator start requests, every node and parked
- * build waiting on a runner slot, and urgent ticket claims waiting ahead of
- * normal parked work, in slot admission order, or `''`. */
+ * build waiting on a runner slot, and ticket claims waiting ahead of
+ * lower-level parked work, in slot admission order, or `''`. */
 export function waitingExplanation(
   capacity?: DispatchCapacity,
   opts: { requests?: boolean } = {},
@@ -739,42 +868,49 @@ export function waitingExplanation(
   const label = (entry: SlotWaiter) => {
     const notes = [
       ...(opts.requests ? [entry.request] : []),
-      ...(entry.priority === 'urgent' ? ['urgent'] : []),
+      ...(entry.priority !== undefined ? [entry.priority] : []),
     ]
     return notes.length ? `${entry.slug} (${notes.join(', ')})` : entry.slug
   }
-  const clause = (noun: string, waiting: SlotWaiter[]) =>
+  const clause = (noun: string, level: BuildPriority, waiting: SlotWaiter[]) =>
     waiting.length
       ? [
-          `${waiting.length} ${noun}${waiting.length === 1 ? '' : 's'} waiting for a slot ahead of normal ticket claims: ${waiting.map(label).join(', ')}`,
+          `${waiting.length} ${noun}${waiting.length === 1 ? '' : 's'} waiting for a slot ahead of ${level} ticket claims: ${waiting.map(label).join(', ')}`,
         ]
       : []
-  const parked = (priority: BuildPriority) => {
+  const parked = (level: BuildPriority) => {
     const of = (waiting: SlotWaiter[] | undefined) =>
-      (waiting ?? []).filter((entry) => (entry.priority ?? 'normal') === priority)
+      (waiting ?? []).filter((entry) => waiterLevel(entry) === level)
     return [
-      ...clause('node', of(capacity?.waitingNodes)),
-      ...clause('parked build', of(capacity?.waitingBuilds)),
+      ...clause('node', level, of(capacity?.waitingNodes)),
+      ...clause('parked build', level, of(capacity?.waitingBuilds)),
     ]
   }
-  const urgentClaims = capacity?.urgentClaims ?? 0
-  const starts = (tier: TicketStartPriority, waiting: string) => {
+  const plural = (count: number) => (count === 1 ? '' : 's')
+  const starts = (tier: StartTier) => {
     const count = capacity?.startRequests?.[tier] ?? 0
-    return count ? [`${count} ${tier} start request${count === 1 ? '' : 's'} ${waiting}`] : []
+    if (!count) return []
+    const waiting =
+      tier === 'manual'
+        ? 'waiting ahead of all other work'
+        : tier === 'low'
+          ? 'waiting for a slot'
+          : `waiting ahead of ${levelsBelowText(tier)} parked work`
+    return [`${count} ${tier} start request${plural(count)} ${waiting}`]
   }
-  // Slot admission order (SPEC §12): manual starts, urgent parked work,
-  // urgent claims (start requests first), normal parked work, normal claims.
-  return [
-    ...starts('manual', 'waiting ahead of all other work'),
-    ...parked('urgent'),
-    ...starts('urgent', 'waiting ahead of normal parked work'),
-    ...(urgentClaims
+  const claims = (level: BuildPriority) => {
+    const count = capacity ? claimsAt(capacity, level) : 0
+    return count
       ? [
-          `${urgentClaims} urgent ticket claim${urgentClaims === 1 ? '' : 's'} waiting ahead of normal parked work`,
+          `${count} ${level} ticket claim${plural(count)} waiting ahead of ${levelsBelowText(level)} parked work`,
         ]
-      : []),
-    ...parked('normal'),
-    ...starts('normal', 'waiting for a slot'),
+      : []
+  }
+  // Slot admission order (SPEC §12): manual starts, then for each level its
+  // parked work and its claims (start requests first).
+  return [
+    ...starts('manual'),
+    ...TICKET_PRIORITIES.flatMap((level) => [...parked(level), ...starts(level), ...claims(level)]),
   ].join('; ')
 }
 

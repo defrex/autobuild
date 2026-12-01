@@ -6,8 +6,8 @@ Every action below is sessionless, records a human-authored fact, and accepts
 `--store <ref>`.
 
 A blocked build holds no capacity slot once nothing is still working on it.
-Answering doesn't give it one: it waits as a `resume` request ahead of normal
-ticket claims, urgent work first, and runs once a slot frees. A build whose
+Answering doesn't give it one: it waits as a `resume` request ahead of ticket
+claims at its level, higher levels first, and runs once a slot frees. A build whose
 work goes on keeps its slot through the answer and requests nothing: another
 step of its verify stage still running, a launch in flight, or a running
 execution launched with the slot. A `--revise-spec` answer requests nothing
@@ -91,7 +91,7 @@ RESUME on a waiting build answers it. The dispatcher ends the wait on its
 first tick after every named ticket completes; a wait with some tickets still
 open stays in place. To end it early, for example when the work landed another
 way, `ab answer <slug> <text>` or a bare `ab answer <slug>` ends the wait.
-Either way the build waits as a `resume` request and takes the next free slot ahead of normal ticket claims (urgent work first; `ab priority <slug> urgent` expedites it). If its target
+Either way the build waits as a `resume` request and takes the next free slot ahead of ticket claims at its level (higher levels first; `ab priority <slug> urgent` expedites it). If its target
 branch has moved past the base the build's work sits on, the build first
 restacks onto the target's current head so the resumed phase sees the merged blockers; a conflicting
 restack shows as `reconcile` and resolves first. The phase that declared the
