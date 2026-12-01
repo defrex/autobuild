@@ -305,7 +305,7 @@ export const FRAME_SPECS: readonly FrameSpec[] = [
     scenario: 'backpressure',
     columns: 180,
     rows: 44,
-    requires: ['open-PR backpressure', 'normal claims paused'],
+    requires: ['open-PR backpressure', 'low claims paused'],
   },
   ...(['wide', 'narrow'] as const).map((size) => ({
     id: `integration-detail-${size}`,
