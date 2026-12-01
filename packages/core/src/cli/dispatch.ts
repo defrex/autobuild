@@ -5606,7 +5606,9 @@ class DispatchLoop {
     // Whether or not the deadline fired, no launch may start during
     // teardown: provisioning abandonment runs beside execution teardown.
     this.onWorkDeadline()
-    await this.reportCutPass(budget)
+    // The cut pass's lines print now; its advisory writes race beside the
+    // other cleanup, so a stalled write never postpones unrelated teardown.
+    const summary = this.reportCutPass(budget)
     const provisioning = untilAborted(
       withInvocationSignal(budget.cleanup, () => this.dispatcher.stopProvisioning()),
       budget.cleanup,
@@ -5622,7 +5624,7 @@ class DispatchLoop {
       }),
       budget.cleanup,
     )
-    const cleanup = await Promise.allSettled([provisioning, optional])
+    const cleanup = await Promise.allSettled([provisioning, optional, summary])
     await untilAborted(
       withInvocationSignal(budget.final, () => this.releaseRepoLease()),
       budget.final,
@@ -5632,43 +5634,45 @@ class DispatchLoop {
   }
 
   /** A pass the work deadline abandoned before its report printed (#1409):
-   * name the stage and part in flight, print the stages so far, and close
-   * the still-open tick boundary with that partial summary through the
-   * cleanup scope, so `ab repository status` shows it. Never throws: a
-   * concurrent abandoned publication may already have closed the boundary. */
-  private async reportCutPass(budget: InvocationBudget): Promise<void> {
-    // Where the abandoned pass's loops reached, so the next invocation
-    // continues after the visit the deadline cut short. A no-op when the pass
-    // already recorded them; the write itself goes through teardownWrite.
-    try {
-      await untilAborted(this.dispatcher.persistPassPositions(), budget.cleanup)
-    } catch (error) {
-      this.warn(`pass positions not recorded: ${formatDispatcherError(error)}`)
-    }
-    if (this.stagesPrinted) return
-    const partial = this.dispatcher.passReport()
-    if (partial === undefined || partial.stages === undefined || partial.stages.length === 0) return
-    this.printStages(partial.stages)
-    if (this.tickStartedAt === undefined) return
-    const {
-      queued: _queued,
-      janitorDiagnostics: _janitorDiagnostics,
-      blockedDiagnostics: _blockedDiagnostics,
-      ticketDiagnostics: _ticketDiagnostics,
-      creationDiagnostics: _creationDiagnostics,
-      dependencyDiagnostics: _dependencyDiagnostics,
-      agentContextDiagnostics: _agentContextDiagnostics,
-      deferredDiagnostics: _deferredDiagnostics,
-      ...counters
-    } = partial
-    try {
-      await untilAborted(
-        this.teardownWrite(budget)(() => this.finishTick({ outcome: 'completed', counters }, [])),
-        budget.cleanup,
+   * name the stage and part in flight and print the stages so far, at once;
+   * then, as a teardown racer bounded by the cleanup deadline, record where
+   * the pass's loops reached and close the still-open tick boundary with
+   * that partial summary, so `ab repository status` shows it. Never rejects:
+   * a concurrent abandoned publication may already have closed the boundary. */
+  private reportCutPass(budget: InvocationBudget): Promise<void> {
+    const writes: Promise<void>[] = []
+    const write = (what: string, run: () => Promise<unknown>) =>
+      writes.push(
+        untilAborted(run(), budget.cleanup).then(
+          () => undefined,
+          (error: unknown) => this.warn(`${what} not recorded: ${formatDispatcherError(error)}`),
+        ),
       )
-    } catch (error) {
-      this.warn(`partial pass summary not recorded: ${formatDispatcherError(error)}`)
+    // The next invocation continues after the visit the deadline cut short.
+    // A no-op when the pass already recorded its positions; the write itself
+    // goes through teardownWrite.
+    write('pass positions', () => this.dispatcher.persistPassPositions())
+    const partial = this.stagesPrinted ? undefined : this.dispatcher.passReport()
+    if (partial?.stages !== undefined && partial.stages.length > 0) {
+      this.printStages(partial.stages)
+      if (this.tickStartedAt !== undefined) {
+        const {
+          queued: _queued,
+          janitorDiagnostics: _janitorDiagnostics,
+          blockedDiagnostics: _blockedDiagnostics,
+          ticketDiagnostics: _ticketDiagnostics,
+          creationDiagnostics: _creationDiagnostics,
+          dependencyDiagnostics: _dependencyDiagnostics,
+          agentContextDiagnostics: _agentContextDiagnostics,
+          deferredDiagnostics: _deferredDiagnostics,
+          ...counters
+        } = partial
+        write('partial pass summary', () =>
+          this.teardownWrite(budget)(() => this.finishTick({ outcome: 'completed', counters }, [])),
+        )
+      }
     }
+    return Promise.all(writes).then(() => undefined)
   }
 
   async run(): Promise<void> {

@@ -857,7 +857,8 @@ lists unfiltered and `checkCompatibility` checks the build each decision acts
 on, memoized per pass. `passSummary()` closes a stage still in flight as
 stopped by the deadline; bounded teardown in `cli/dispatch.ts` prints it and
 closes the open tick boundary with that partial summary under the cleanup
-scope.
+scope. Those advisory writes race beside provisioning abandonment and
+execution teardown, so a stalled one never postpones them.
 Fencing is revalidated after restart; a saved receipt alone never authorizes
 cleanup of a newer execution. Current recovery notes are linked by the session
 manifest's `workspaceRecovery` field. Recovery notes apply to the next session
