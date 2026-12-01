@@ -579,3 +579,18 @@ test('operator ownership guidance permits dispatch only after fresh running evid
     )
   }
 })
+
+test('operator guidance keeps what waits on the human in every status message', async () => {
+  const operate = await readFile(join(DIST_ROOT, 'skills/operate/SKILL.md'), 'utf8')
+  const sharedStart = operate.indexOf('\n## Shared rules\n')
+  expect(sharedStart).toBeGreaterThan(-1)
+  const sharedEnd = operate.indexOf('\n## ', sharedStart + 1)
+  const shared = operate.slice(sharedStart, sharedEnd === -1 ? undefined : sharedEnd)
+  expect(shared).toContain('### Keep what waits on the human in view')
+  expect(shared).toContain('**Waiting on you**')
+  expect(shared).toContain('`by: "human"`')
+  expect(shared).toContain('"See above" or any other pointer to an earlier message does not count')
+  expect(shared).toContain('`Waiting on you: nothing.`')
+  expect(operate.split('### Keep what waits on the human in view').length).toBe(2)
+  expect(operate).not.toContain('Stop and ask the human')
+})
