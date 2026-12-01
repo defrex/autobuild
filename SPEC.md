@@ -1848,6 +1848,25 @@ repository's live builds and its most recently finished ones.
   saved row is O(live builds + 50) bytes however many builds the repository
   has ever had.
 
+#### `doneEscalations`
+
+Folds every build's `doneEscalationEntry` (§15.5) into the repository's `done`
+builds that still have an open escalation, such as a post-landing integration
+audit raised after the node merged. Operator surfaces list them beside the
+open builds until an operator acknowledges them (§14).
+
+- **Contribution:** a build whose status is `done`, whose latest
+  `build.completed` outcome is not `abandoned` or `discarded`, and which has at
+  least one open escalation contributes `{slug, kind}`. Any other build
+  contributes nothing. Abort and discard cleanup are excluded because the
+  abort or discard already disposed of the questions open when it was
+  requested.
+- **Arguments:** none, so each repository has one key. Nothing expires.
+- **Answer:** `{position, builds: [{slug, kind}]}` by slug, with `cursor: 0`.
+  Readers confirm each listed build against its build-reducer state.
+- **Cost:** a read with nothing changed is the two constant reads, and the
+  saved row is O(escalated done builds) however many builds have finished.
+
 ## 8. The `ab` CLI
 
 The **only** channel between agents and the store — and the enforcement
@@ -2470,8 +2489,11 @@ call — the open escalations `builds.get` reports, the `merges.list` consent
 queue, the attention page of `repository.events` and the `repository.status`
 projection — adds the builds waiting on operator action (paused, stalled,
 failing node verification or forge CI), and names a resolving registry tool per
-item. It takes the `repository.events` cursor, never waits, reads only open
-builds, and reads zero event rows when nothing changed since the cursor.
+item. Its escalations also include each `done` build with an open escalation,
+found through the `doneEscalations` rollup (§7.7), with status `done` and
+`builds.answer` as its acknowledgement. It takes the `repository.events`
+cursor, never waits, reads only open builds and those escalated done builds,
+and reads zero event rows when nothing changed since the cursor.
 
 Each registered project also has a per-repository binding at
 `<resource>/<host><path>`, derived from its identity. It serves the same table
@@ -3879,7 +3901,8 @@ that is empty (its tree equals its parent's) and whose identity is missing from
 an otherwise tree-identical merge is accounted for, since forge rebase merges
 drop empty commits; duplicates, non-empty omissions and tree mismatches still
 raise attention. That attention, like any escalation raised after completion,
-is closed with `ab answer` without changing the build's done status.
+stays on the dashboards and `repository.attention` until it is closed with
+`ab answer`, which does not change the build's done status.
 The repository build digest carries an additive optional pending-audit signal from
 `integration.landed` with an operation until `integration.audited` settles it.
 Settled nodes without that signal require no full build reads; completion does
@@ -4821,8 +4844,9 @@ over one server-sent event stream. It appends nothing, takes no lease and
 registers no presence.
 
 Its frame is the repository header and notice plus the overview. A fresh
-process starts the overview from the `buildRoster` rollup (§7.7) and targeted
-reads of its live builds, then advances it by the changed-builds feed. Its
+process starts the overview from the `buildRoster` and `doneEscalations`
+rollups (§7.7) and targeted reads of its live and escalated done builds, then
+advances it by the changed-builds feed. Its
 recurring reads, made only while a browser is subscribed:
 
 | Occurrence | Reads | Cost |
@@ -4832,13 +4856,14 @@ recurring reads, made only while a browser is subscribed:
 | Per changed build | `getBuild`, `buildReadFacts`, and while the build is visible `listStreams` and its pinned effective-config artifact | 4 calls, that build's new rows |
 | A changed build started, finished, aborted or is done | `buildRoster` | 1 call per poll |
 | New effective-config ref | `getRepoArtifact` | 1 call per ref |
-| Cold start: first read, repository reset | `buildRoster`, the per-build reads for each live build and each aborted entry among the roster's newest finished builds | O(live builds), independent of history |
+| Cold start: first read, repository reset | `buildRoster`, `doneEscalations`, the per-build reads for each live build, each aborted entry among the roster's newest finished builds and each done build with an open escalation | O(live builds + escalated done builds), independent of history |
 
 No read grows with history, build count or tab count, and nothing is read
 while no browser is connected. The overview never lists builds, analytics
 requests read one listing page, and nothing reads events. A
-remote store that lacks the roster or the feed fails the read with its typed
-error and never falls back to either. Until the dispatcher records an
+remote store that lacks the roster, `doneEscalations` or the feed, or serves a
+different rollup version, fails the read with its typed error and never falls
+back to either. Until the dispatcher records an
 effective configuration the frame has no `overview` and makes no build read.
 The web protocol's overview and rows carry the shared dashboard projection's
 terms: status, phase, attention, waits, step timers, finished outcomes, the
@@ -4982,10 +5007,15 @@ compared numerically. Build creation and every build event also record the new
 position as that build's latest change position, in the same transaction, which
 the changed-builds feed (§7.2) reads.
 Unchanged positions reuse the complete presentation snapshot; an ordinary refresh, focused or unfocused,
-then makes exactly one store request. Discovery uses required exact-repo
-`listBuildsForRepo(repo)`, never a global listing. Initial hydration, position or
-configuration changes, and at most ten seconds between full reads refresh the
-snapshot, including mutable lease/stream/artifact/ticket enrichment. Failed or
+then makes exactly one store request. Discovery never lists builds: a cold
+start (initial hydration or a feed reset) samples the change position, then
+reads `listOpenBuilds(repo)` and the `doneEscalations` rollup (§7.7); every
+later refresh reads only `listBuildsChangedSince` from that watermark and
+re-reads the builds it reports. Position or configuration changes, and at most
+ten seconds between full reads, refresh the snapshot, including the visible
+builds' stream and artifact enrichment. A remote store on a different
+`doneEscalations` version, or without the open-builds or feed routes, fails the
+refresh with its typed error and never falls back to a listing. Failed or
 cancelled reads do not acknowledge the sampled position. Open session feeds poll
 independently; kernel ticks and watch/wait retain their existing reads.
 
@@ -5157,7 +5187,11 @@ setup failures, and blockers. Dashboard rows derive from build and repository ev
 effective configuration only, so heartbeat or lease renewal without an event
 does not alter them. Every nonterminal build, including `queued`, has a
 dashboard row; a pre-run row names its pending dispatch boundary or latest
-durable failure. A human may discard only such a queued build. Discard is
+durable failure. A `done` build with an open escalation raised after it
+completed, such as a post-landing integration audit, also has a row, `BLOCKED`
+with the note `done` and its question, until an operator acknowledges it with
+`ab answer`; it holds no slot and offers no other control. A build completed
+by abort or discard cleanup never returns to the dashboard. A human may discard only such a queued build. Discard is
 dispatcher cleanup, returns the ticket to its
 configured Ready state, and completes with
 `discarded`; it is deliberately distinct from abort, which returns work to
@@ -5189,7 +5223,7 @@ using a slot and the word tells why.
 | | none | `MERGING` | a finished pipeline with merge consent, waiting for merge gates or for the forge to merge |
 | | none | `PAUSED` | an acknowledged pause |
 | | none | `COLLECTING` | an integration build collecting child work |
-| red (`alert`) | none | `BLOCKED` | an open escalation, other than a ticket wait's own, or a failed node verification waiting for a repair child |
+| red (`alert`) | none | `BLOCKED` | an open escalation, other than a ticket wait's own, or a failed node verification waiting for a repair child; the note `done` marks a completed build whose escalation awaits acknowledgement |
 | dim (`pending`) | none | `CLEANING` | abort cleanup |
 
 A build's slot state picks its tone first, then the word within that tone.
@@ -5823,6 +5857,17 @@ rollup (§7.7): the build's `kind` (from `build.created`, default `work`), its
 `createdAt` (the first event's timestamp) and, once terminal, `finished:
 {outcome, completedAt}`. It applies the build reducer's terminal rule, so
 `finished` is present exactly when the build's status is `done` or `aborted`.
+
+#### Done escalation entry
+
+`doneEscalationEntry` is a registered build-scope value for the
+`doneEscalations` rollup (§7.7): the build's `kind`, its latest terminal fact
+(`done` or `aborted`), its latest `build.completed` outcome, and its open
+escalation ids in raise order. It applies the build reducer's open-escalation
+rules exactly: raises, deferrals, janitor escalations and entered ticket waits
+open; answers, wait ends, janitor recovery, `wait-unresolvable` and verify
+supersession close. Its ids always equal the build reducer's
+`openEscalations`.
 
 ### 15.6 Walkthroughs
 

@@ -74,7 +74,7 @@ Every nonterminal build row on both dashboards, `ab builds` and `ab build status
 | `MERGING` | amber | none | A finished pipeline with merge consent, waiting for merge gates or the forge. |
 | `PAUSED` | amber | none | An acknowledged pause. |
 | `COLLECTING` | amber | none | An integration build collecting child work. |
-| `BLOCKED` | red | none | An open escalation, or a failed node verification waiting for a repair child. |
+| `BLOCKED` | red | none | An open escalation, or a failed node verification waiting for a repair child. The note `done` marks a completed build whose post-completion escalation, such as a post-landing audit, awaits acknowledgement with `ab answer`; that row stays until it is acknowledged. |
 | `CLEANING` | dim | none | Abort cleanup. |
 
 - Green means held: the active counter `<occupied>/<capacity>` counts the green rows.
