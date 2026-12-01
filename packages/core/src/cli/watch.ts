@@ -24,6 +24,7 @@ import { readRepositoryFacts, readPersistedBuildDigest } from '../store/reduced-
 import { isWorkDigest } from '../processes/repo-view'
 import { creationBuildSlug } from '../kernel/build-creation'
 import { landingFallbackReason } from '../kernel/landing-state'
+import { startTierOf } from '../ports/tickets/priority'
 /**
  * `ab watch` — the sessionless streaming half of the status family
  * (§8.2, §7.2). It follows the event logs of one, several, or all active
@@ -661,7 +662,7 @@ export function summarizeEvent(event: AbEvent | RepositoryEvent, state: BuildSta
     }
     case 'ticket.start-requested':
       return singleLine(
-        `ticket ${event.payload.ticket.id} start requested (${event.payload.priority})${event.actor.kind === 'human' ? ` by ${event.actor.user}` : ''}`,
+        `ticket ${event.payload.ticket.id} start requested (${startTierOf(event.payload)})${event.actor.kind === 'human' ? ` by ${event.actor.user}` : ''}`,
       )
     case 'ticket.start-cancelled':
       return singleLine(`ticket ${event.payload.ticket.id} start request cancelled`)
@@ -669,8 +670,8 @@ export function summarizeEvent(event: AbEvent | RepositoryEvent, state: BuildSta
       const p = event.payload
       return singleLine(
         p.outcome === 'started'
-          ? `ticket ${p.ticket.id} start started → build ${p.slug} (${p.priority})`
-          : `ticket ${p.ticket.id} start refused: ${p.outcome}${p.slug !== undefined ? ` (build ${p.slug})` : ''}${p.detail !== undefined ? ` — ${p.detail}` : ''} (${p.priority})`,
+          ? `ticket ${p.ticket.id} start started → build ${p.slug} (${startTierOf(p)})`
+          : `ticket ${p.ticket.id} start refused: ${p.outcome}${p.slug !== undefined ? ` (build ${p.slug})` : ''}${p.detail !== undefined ? ` — ${p.detail}` : ''} (${startTierOf(p)})`,
       )
     }
     case 'ticket.identity-recorded':
@@ -680,7 +681,7 @@ export function summarizeEvent(event: AbEvent | RepositoryEvent, state: BuildSta
     case 'dispatcher.kernel-git-recovered':
       return `Kernel Git recovered (${event.payload.executable})`
     case 'dispatcher.open-pr-backpressure-engaged':
-      return `Open-PR backpressure engaged: ${event.payload.openPrs} open root PRs ≥ ${event.payload.maxOpenPrs}; normal claims paused until ≤ ${event.payload.resumeOpenPrs}${event.payload.excludeHeld ? ' (held PRs excluded)' : ''}`
+      return `Open-PR backpressure engaged: ${event.payload.openPrs} open root PRs ≥ ${event.payload.maxOpenPrs}; high, normal and low claims paused until ≤ ${event.payload.resumeOpenPrs}${event.payload.excludeHeld ? ' (held PRs excluded)' : ''}`
     case 'dispatcher.open-pr-backpressure-cleared':
       return `Open-PR backpressure cleared (${event.payload.reason}): ${event.payload.openPrs} open root PRs`
     case 'hook.failing':

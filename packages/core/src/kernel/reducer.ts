@@ -16,7 +16,7 @@ import {
   projectEvents,
   type CompatibilityState,
 } from '../events/compatibility'
-import type { BuildPriority, IssueLink, NativeSessionHandle } from '../ports/types'
+import type { IssueLink, NativeSessionHandle } from '../ports/types'
 import { advanceLanding, type LandingState } from './landing-state'
 import { advanceIntegration, type IntegrationState } from './integration-state'
 import { advanceNodeRestack, type NodeRestackState } from './node-restack-state'
@@ -501,10 +501,14 @@ export interface BuildState {
    * still defined it; true until a session says otherwise. Absent for builds
    * without a profile and historical logs. */
   profile?: BuildProfile
-  /** Slot-admission priority: frozen from the claimed ticket by
-   * `build.created`, changed by `build.priority-set`. Absent reads as normal
-   * (`buildPriority`). */
-  priority?: BuildPriority
+  /** Slot-admission priority as its two-level fields carry it: frozen at
+   * claim by `build.created`, changed by `build.priority-set`. Absent reads as
+   * normal. Never read directly: `buildPriority` combines it with
+   * `priorityLevel`. */
+  priority?: 'urgent' | 'normal'
+  /** A high or low level (#1354), which refines `priority`; absent for
+   * urgent and normal builds and in every older log. */
+  priorityLevel?: 'high' | 'low'
   /** Latest spec artifact rev — `spec.imported`/`spec.authored` set it,
    * `spec.revised` bumps it (§6.3: rev N+1 restarts leaves from plan and nodes from collection). */
   specRev?: number
@@ -702,7 +706,8 @@ export interface BuildAcc {
   issueLinks: BuildIssueLink[]
   issueLinksSealedSeq?: number
   profile?: BuildProfile
-  priority?: BuildPriority
+  priority?: 'urgent' | 'normal'
+  priorityLevel?: 'high' | 'low'
   finalizeCompletedSeq: number
   pipelineSettled?: number
   slotAdmittedSeq?: number
@@ -1124,9 +1129,12 @@ function foldBuild(acc: BuildAcc, events: readonly AbEvent[]): void {
         if (event.payload.profile !== undefined)
           acc.profile = { name: event.payload.profile, configured: true }
         if (event.payload.priority !== undefined) acc.priority = event.payload.priority
+        if (event.payload.level !== undefined) acc.priorityLevel = event.payload.level
         break
       case 'build.priority-set':
         acc.priority = event.payload.priority
+        if (event.payload.level !== undefined) acc.priorityLevel = event.payload.level
+        else delete acc.priorityLevel
         break
       case 'issue-link.downgraded': {
         // One-way and only before the seal: a later, a repeated or an
@@ -2121,6 +2129,7 @@ function finishBuild(acc: BuildAcc): BuildState {
       : {}),
     ...(acc.profile !== undefined ? { profile: { ...acc.profile } } : {}),
     ...(acc.priority !== undefined ? { priority: acc.priority } : {}),
+    ...(acc.priorityLevel !== undefined ? { priorityLevel: acc.priorityLevel } : {}),
     specRev: acc.specRev,
     restartSince: acc.restartSince,
     plan: acc.plan,

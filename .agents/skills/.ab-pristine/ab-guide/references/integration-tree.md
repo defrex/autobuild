@@ -103,11 +103,12 @@ has commits its current parent lacks; parent-only advancement remains empty.
 A node takes a slot only by admission for runner work: `reconcile` for a
 restack conflict, `verification` for an integration cycle or a measurement, and
 `propose` for an optimization node's open proposal request. The request is
-durable and is admitted before normal ticket claims, urgent work first. Until
-the node holds its slot, intake reserves one slot for it, and the dispatcher
-checks its admission every tick regardless of idle node polling, so a slot
-freed in any tick goes to the node, not to a new normal claim. Admission counts
-every build that holds a slot, as every admission does.
+durable and is admitted before ticket claims at its level, higher levels first. Until
+the node holds its slot, intake reserves one slot for it ahead of claims at its
+own level and below, and the dispatcher checks its admission every tick
+regardless of idle node polling. A slot freed in any tick goes to the node, not
+to a new claim at its level or below; higher-level demand can take it first.
+Admission counts every build that holds a slot, as every admission does.
 
 - **Recorded before provisioning.** Admission is a durable `slot.admitted`
   fact naming the work it admitted.
@@ -124,8 +125,8 @@ every build that holds a slot, as every admission does.
   slot it needs to unblock them.
 
 Status and both dashboards report occupancy against configured capacity, and
-each node waiting for a slot ahead of normal ticket claims, marking urgent
-ones.
+each node waiting for a slot ahead of ticket claims at its level, marking
+urgent, high and low ones.
 Status also reports every build's slot state (`slot`, `capacity.slots`):
 an admitted node reports `held`; a node awaiting admission reports its request.
 
@@ -265,7 +266,7 @@ An optimization node follows `branch opening → starting measurement →
 (propose → collecting)*`, then completes, verifies and merges like any node.
 Once the starting value is measured, the dispatcher requests a `propose`
 session whenever the node has room within its concurrency and attempts budget.
-The request takes a slot ahead of normal ticket claims, like node reconcile and
+The request takes a slot ahead of ticket claims at the node's level, like node reconcile and
 verification. The session runs the `ab-propose` skill on the node head, reads
 the attempt ledger and deposits proposals with `ab propose`; it never creates
 tickets. The dispatcher files each proposal as a work ticket targeting the

@@ -1,17 +1,17 @@
-import type { TicketStartPriority } from '../events/repository'
+import type { StartTier } from '../ports/tickets/priority'
 import { cancelTicketStart, requestTicketStart } from '../operator/ticket-start'
 import type { TicketSource } from '../ports/types'
 import { buildControlUser } from './build-control'
 import { withSessionlessStore, type SessionlessStoreOpts } from './store-opening'
 
-/** `ab start <ticket-id> [--priority manual|urgent|normal] [--cancel]`: record
+/** `ab start <ticket-id> [--priority manual|urgent|high|normal|low] [--cancel]`: record
  * or cancel a durable request that the running dispatcher start one ticket,
  * even while intake is off. */
 export async function abTicketStart(
   opts: SessionlessStoreOpts & {
     id: string
     cancel?: boolean
-    priority?: TicketStartPriority
+    priority?: StartTier
     json?: boolean
     stdout: (line: string) => void
     ticketSource: () => Promise<TicketSource>

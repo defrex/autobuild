@@ -1324,7 +1324,7 @@ describe('agent tool registry contract', () => {
       priority: 'normal',
       updated: false,
     })
-    expect((await call('POST', path, { priority: 'high' })).status).toBe(400)
+    expect((await call('POST', path, { priority: 'medium' })).status).toBe(400)
     const missing = await call(
       'POST',
       `/operator/v1/repos/${encodeURIComponent(repo)}/tickets/AUT-404/start`,

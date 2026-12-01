@@ -26,7 +26,13 @@ import {
 import { expectSlotAgreement } from '../testing/slot-agreement'
 import { listOperatorBuilds } from '../operator/query'
 import { requestTicketStart } from '../operator/ticket-start'
-import type { TicketStartPriority } from '../events/repository'
+import {
+  createdPriorityFields,
+  prioritySetPayload,
+  type StartTier,
+} from '../ports/tickets/priority'
+import type { TicketPriority } from '../ports/types'
+import { buildPriority } from '../kernel/dispatch-capacity'
 import { projectBuildFromFacts } from '../cli/dashboard/model'
 import { abWait } from '../cli/wait'
 import { publicationPending } from './publication-state'
@@ -542,7 +548,7 @@ describe('Dispatcher urgent intake order', () => {
     expect((await h.tickets.get('N2'))?.state).toBe('Ready')
   })
 
-  test('Linear Urgent ready work is claimed first, each class in listing order', async () => {
+  test('Linear priorities are claimed by level, each level in listing order', async () => {
     const calls: string[] = []
     const issue = (identifier: string, title: string, priority: number) => ({
       team: { key: 'ENG' },
@@ -573,8 +579,8 @@ describe('Dispatcher urgent intake order', () => {
               issues: {
                 nodes: [
                   issue('N1', 'First normal work', 0),
-                  // High is not urgent: only Linear's Urgent dispatches first.
-                  issue('N2', 'Second normal work', 2),
+                  // Linear's High dispatches after Urgent and before normal work.
+                  issue('N2', 'High work', 2),
                   issue('U1', 'Urgent work filed last', 1),
                 ],
                 pageInfo: { hasNextPage: false, endCursor: null },
@@ -599,7 +605,7 @@ describe('Dispatcher urgent intake order', () => {
     })
     const report = await h.dispatcher.tick()
     expect(report.dispatched).toBe(2)
-    expect(h.tickets.claims).toEqual(['U1', 'N1'])
+    expect(h.tickets.claims).toEqual(['U1', 'N2'])
     expect(calls).toHaveLength(1)
   })
 
@@ -670,7 +676,7 @@ describe('Dispatcher open-PR backpressure', () => {
     const report = await h.dispatcher.tick()
     expect(h.tickets.claims).toEqual(['U1'])
     expect(report.ticketDiagnostics).toContain(
-      'open-PR backpressure: 2 open root PRs ≥ maxOpenPrs 2; normal claims paused until ≤ 1 (urgent still claimed)',
+      'open-PR backpressure: 2 open root PRs ≥ maxOpenPrs 2; high, normal and low claims paused until ≤ 1 (urgent still claimed)',
     )
     expect(await backpressureEvents(h)).toEqual([
       {
@@ -705,6 +711,35 @@ describe('Dispatcher open-PR backpressure', () => {
       type: 'dispatcher.open-pr-backpressure-cleared',
       payload: { openPrs: 1, reason: 'drained' },
     })
+  })
+
+  test('high and low ready work is paused with normal; high and low start requests still start', async () => {
+    const h = harness({
+      tickets: [
+        ...ready(),
+        readyTicket('H1', { title: 'High work', priority: 'high' }),
+        readyTicket('L1', { title: 'Low work', priority: 'low' }),
+        readyTicket('S1', { title: 'High start' }),
+        readyTicket('S2', { title: 'Low start' }),
+      ],
+      toml: POLICY('maxOpenPrs = 2'),
+    })
+    await seedAwaitingPr(h, 'open-a')
+    await seedAwaitingPr(h, 'open-b')
+    for (const [id, priority] of [
+      ['S1', 'high'],
+      ['S2', 'low'],
+    ] as const)
+      await requestTicketStart({
+        store: h.store,
+        repo: REPO,
+        source: h.tickets,
+        id,
+        user: 'op',
+        priority,
+      })
+    await h.dispatcher.tick()
+    expect([...h.tickets.claims].sort()).toEqual(['S1', 'S2', 'U1'])
   })
 
   test('the resume watermark defaults to one below the high watermark', async () => {
@@ -17972,11 +18007,11 @@ describe('capacity counts builds running work, not builds parked for a merge dec
     }
     const buildFor = async (h: Harness, ticket: string) =>
       (await h.store.listBuilds()).find((record) => record.ticket?.id === ticket)?.slug
-    const setPriority = (h: Harness, slug: string, priority: 'urgent' | 'normal') =>
+    const setPriority = (h: Harness, slug: string, priority: TicketPriority) =>
       h.store.append(slug, {
         actor: humanActor('operator'),
         type: 'build.priority-set',
-        payload: { priority },
+        payload: prioritySetPayload(priority),
       })
     const scans = (h: Harness) => {
       let calls = 0
@@ -18239,6 +18274,43 @@ describe('capacity counts builds running work, not builds parked for a merge dec
       // Admitted, the normal build holds its slot and its refused launch is
       // retried; nothing else ever launches.
       expect(new Set(h.launches)).toEqual(new Set([normal]))
+    }, 120_000)
+
+    test('a low waiter on a source without priority defers with one forced listing, idle ticks bounded', async () => {
+      const { slotAdmissionReadBudget } = await import('../testing/reduced-read-budget')
+      let calls = 0
+      const h = harness({
+        toml: VERIFY_TOML,
+        onLaunch: (slug, store) => (slug === 'c-busy' ? claimOnLaunch(slug, store) : undefined),
+        wrapTickets: (source) => {
+          const listReady = source.listReady.bind(source)
+          source.listReady = async (...args: Parameters<typeof listReady>) => {
+            calls++
+            return listReady(...args)
+          }
+          // Without the capability, a low waiter still yields to normal claims.
+          return new Proxy(source, {
+            get: (target, key, receiver) =>
+              key === 'priority' ? false : Reflect.get(target, key, receiver),
+          })
+        },
+      })
+      const low = await conflictedParked(h, 'a-low', 2)
+      await setPriority(h, low, 'low')
+      const busy = await busyBuild(h, 'c-busy')
+      await h.dispatcher.tick()
+      expect(h.launches).toEqual([])
+      await slotAdmissionReadBudget({
+        store: h.store as MemoryBuildStore,
+        slug: low,
+        tick: () => h.dispatcher.tick(),
+        listed: () => calls,
+        launched: () => h.launches.length,
+        advance: () => h.clock.advance(5_000),
+        advanceDue: () => h.clock.advance(60_000),
+        free: () => finish(h, busy),
+      })
+      expect(new Set(h.launches)).toEqual(new Set([low]))
     }, 120_000)
 
     test('an answered build and a paused build waiting behind a busy one keep idle ticks bounded', async () => {
@@ -18598,7 +18670,7 @@ describe('capacity counts builds running work, not builds parked for a merge dec
     // Five tiers: manual starts, urgent parked work, urgent claims (urgent
     // starts first), normal parked work, normal claims (normal starts first).
     describe('operator start requests', () => {
-      const requestStart = (h: Harness, id: string, priority?: TicketStartPriority) =>
+      const requestStart = (h: Harness, id: string, priority?: StartTier) =>
         requestTicketStart({
           store: h.store,
           repo: REPO,
@@ -18716,6 +18788,339 @@ describe('capacity counts builds running work, not builds parked for a merge dec
         expect(h.launches).toEqual([started!])
         expect(await slotWait(h, parked)).toBe('reconcile')
         expect(await builtPriority(h, started!)).toBe('urgent')
+      })
+
+      const level = async (h: Harness, ticket: string) => {
+        const slug = await buildFor(h, ticket)
+        return slug === undefined
+          ? undefined
+          : buildPriority((await readBuildFacts(h.store, slug)).value.state)
+      }
+
+      test('a high or low start takes its slot through an ordinary tick and sets the level', async () => {
+        const h = harness({ toml: `capacity = 2\n${VERIFY_TOML}`, onLaunch: claimOnLaunch })
+        h.tickets.add(readyTicket('S1'))
+        h.tickets.add(readyTicket('S2'))
+        await requestStart(h, 'S1', 'high')
+        await requestStart(h, 'S2', 'low')
+        expect(await pending(h)).toMatchObject([
+          { priority: 'normal', level: 'high' },
+          { priority: 'normal', level: 'low' },
+        ])
+        await h.dispatcher.tick()
+        expect(await level(h, 'S1')).toBe('high')
+        expect(await level(h, 'S2')).toBe('low')
+        expect(await pending(h)).toEqual([])
+      })
+
+      test("a manual start takes its ticket's level; an explicit normal start of an urgent ticket is normal", async () => {
+        const h = harness({ toml: `capacity = 2\n${VERIFY_TOML}`, onLaunch: claimOnLaunch })
+        h.tickets.add(readyTicket('S1', { priority: 'high' }))
+        h.tickets.add(readyTicket('S2', { priority: 'urgent' }))
+        await requestStart(h, 'S1', 'manual')
+        await requestStart(h, 'S2', 'normal')
+        await h.dispatcher.tick({ acceptNewWork: false })
+        expect(await level(h, 'S1')).toBe('high')
+        expect(await level(h, 'S2')).toBe('normal')
+      })
+
+      test('free slots: each level claims its start requests, oldest first, before its ready tickets', async () => {
+        const h = harness({ toml: `capacity = 8\n${VERIFY_TOML}`, onLaunch: claimOnLaunch })
+        // Listed low first, so the source's order alone would invert every level.
+        h.tickets.add(readyTicket('L1', { priority: 'low' }))
+        h.tickets.add(readyTicket('SL'))
+        h.tickets.add(readyTicket('N1'))
+        h.tickets.add(readyTicket('SN'))
+        h.tickets.add(readyTicket('H1', { priority: 'high' }))
+        h.tickets.add(readyTicket('SH2'))
+        h.tickets.add(readyTicket('SH1'))
+        h.tickets.add(readyTicket('U1', { priority: 'urgent' }))
+        for (const [id, tier] of [
+          ['SH1', 'high'],
+          ['SH2', 'high'],
+          ['SN', 'normal'],
+          ['SL', 'low'],
+        ] as const)
+          await requestStart(h, id, tier)
+        await h.dispatcher.tick()
+        expect(h.tickets.claims).toEqual(['U1', 'SH1', 'SH2', 'H1', 'SN', 'N1', 'SL', 'L1'])
+        expect(await level(h, 'SH2')).toBe('high')
+        expect(await level(h, 'SL')).toBe('low')
+        expect(await pending(h)).toEqual([])
+      })
+
+      test('two free slots: a high start is claimed before an earlier-listed high ticket', async () => {
+        const h = harness({ toml: `capacity = 2\n${VERIFY_TOML}`, onLaunch: claimOnLaunch })
+        h.tickets.add(readyTicket('H1', { priority: 'high' }))
+        h.tickets.add(readyTicket('S1'))
+        await requestStart(h, 'S1', 'high')
+        await h.dispatcher.tick()
+        expect(h.tickets.claims).toEqual(['S1', 'H1'])
+      })
+
+      test('one slot: urgent claims, then a high start, then high ready tickets', async () => {
+        const h = harness({ toml: VERIFY_TOML, onLaunch: claimOnLaunch })
+        h.tickets.add(readyTicket('U1', { priority: 'urgent' }))
+        h.tickets.add(readyTicket('H1', { priority: 'high' }))
+        h.tickets.add(readyTicket('S1'))
+        await requestStart(h, 'S1', 'high')
+        await h.dispatcher.tick()
+        expect((await h.store.listBuilds()).map((record) => record.ticket?.id)).toEqual(['U1'])
+        await finish(h, (await buildFor(h, 'U1'))!)
+        h.clock.advance(60_000)
+        await h.dispatcher.tick()
+        expect(await level(h, 'S1')).toBe('high')
+        expect(await buildFor(h, 'H1')).toBeUndefined()
+      })
+
+      test('one slot: a low start waits for a normal ready ticket and normal parked work', async () => {
+        const h = harness({ toml: VERIFY_TOML, onLaunch: claimOnLaunch })
+        const parked = await conflictedParked(h, 'a-parked', 2)
+        h.tickets.add(readyTicket('N1'))
+        h.tickets.add(readyTicket('S1'))
+        await requestStart(h, 'S1', 'low')
+        await h.dispatcher.tick()
+        // The normal parked build goes first, then the normal claim, then the start.
+        expect(h.launches).toEqual([parked])
+        await finish(h, parked)
+        h.clock.advance(60_000)
+        await h.dispatcher.tick()
+        expect(await buildFor(h, 'N1')).toBeDefined()
+        expect(await buildFor(h, 'S1')).toBeUndefined()
+        await finish(h, (await buildFor(h, 'N1'))!)
+        h.clock.advance(60_000)
+        await h.dispatcher.tick()
+        expect(await level(h, 'S1')).toBe('low')
+      })
+
+      test('one slot: a high start goes ahead of a deferred normal parked build', async () => {
+        const h = harness({ toml: VERIFY_TOML, onLaunch: claimOnLaunch })
+        const parked = await conflictedParked(h, 'a-parked', 2)
+        h.tickets.add(readyTicket('S1'))
+        await requestStart(h, 'S1', 'high')
+        await h.dispatcher.tick()
+        const started = await buildFor(h, 'S1')
+        expect(h.launches).toEqual([started!])
+        expect(await slotWait(h, parked)).toBe('reconcile')
+      })
+    })
+
+    describe('four priority levels', () => {
+      const requestStart = (h: Harness, id: string, priority: StartTier) =>
+        requestTicketStart({
+          store: h.store,
+          repo: REPO,
+          source: h.tickets,
+          id,
+          user: 'operator',
+          priority,
+        })
+      const withoutCapability = (source: FakeTicketSource) =>
+        new Proxy(source, {
+          get: (target, key, receiver) =>
+            key === 'priority' ? false : Reflect.get(target, key, receiver),
+        })
+
+      test('one free slot goes to each tier in admission order', async () => {
+        const h = harness({ toml: VERIFY_TOML, onLaunch: claimOnLaunch })
+        const parked: Record<string, string> = {}
+        for (const [index, priority] of (['urgent', 'high', 'normal', 'low'] as const).entries()) {
+          parked[priority] = await conflictedParked(h, `p-${priority}`, index + 2)
+          if (priority !== 'normal') await setPriority(h, parked[priority], priority)
+        }
+        h.tickets.add(readyTicket('L1', { priority: 'low' }))
+        h.tickets.add(readyTicket('N1'))
+        h.tickets.add(readyTicket('H1', { priority: 'high' }))
+        h.tickets.add(readyTicket('U1', { priority: 'urgent' }))
+        h.tickets.add(readyTicket('M1', { priority: 'low' }))
+        await requestStart(h, 'M1', 'manual')
+        const order: string[] = []
+        for (let step = 0; step < 9; step++) {
+          const before = h.launches.length
+          h.clock.advance(60_000)
+          await h.dispatcher.tick()
+          const admitted = h.launches.slice(before)
+          expect(admitted).toHaveLength(1)
+          const record = await h.store.getBuild(admitted[0]!)
+          order.push(record!.slug.startsWith('p-') ? record!.slug : record!.ticket!.id)
+          await finish(h, admitted[0]!)
+        }
+        expect(order).toEqual([
+          'M1',
+          'p-urgent',
+          'U1',
+          'p-high',
+          'H1',
+          'p-normal',
+          'N1',
+          'p-low',
+          'L1',
+        ])
+      })
+
+      for (const capability of [true, false])
+        test(`a low reconcile waits while a gate-passing normal ticket is ready${capability ? '' : ' on a source without priority'}`, async () => {
+          const h = harness({
+            toml: VERIFY_TOML,
+            onLaunch: claimOnLaunch,
+            ...(capability ? {} : { wrapTickets: withoutCapability }),
+          })
+          const parked = await conflictedParked(h, 'a-low', 2)
+          await setPriority(h, parked, 'low')
+          h.tickets.add(readyTicket('N1'))
+          await h.dispatcher.tick()
+          const claimed = await buildFor(h, 'N1')
+          expect(h.launches).toEqual([claimed!])
+          expect(await slotWait(h, parked)).toBe('reconcile')
+          await finish(h, claimed!)
+          h.clock.advance(60_000)
+          await h.dispatcher.tick()
+          expect(h.launches).toEqual([claimed!, parked])
+        })
+
+      test('a dependency-blocked high ticket reserves nothing for lower parked work', async () => {
+        const h = harness({ toml: VERIFY_TOML, onLaunch: claimOnLaunch })
+        const parked = await conflictedParked(h, 'a-low', 2)
+        await setPriority(h, parked, 'low')
+        h.tickets.add(readyTicket('H1', { priority: 'high', blockedBy: ['B1'] }))
+        h.tickets.add(readyTicket('B1', { state: 'Triage' }))
+        const report = await h.dispatcher.tick()
+        expect(report.dependencyBlocked).toBe(1)
+        expect(h.launches).toEqual([parked])
+        expect(await latestScan(h)).not.toHaveProperty('highWaiting')
+      })
+
+      test('a saturated high ticket is recorded as demand only while lower work waits', async () => {
+        const h = harness({ toml: VERIFY_TOML, onLaunch: claimOnLaunch })
+        const busy = await busyBuild(h, 'c-busy')
+        h.tickets.add(readyTicket('H1', { priority: 'high' }))
+        await h.dispatcher.tick()
+        expect(await latestScan(h)).not.toHaveProperty('highWaiting')
+        await conflictedParked(h, 'a-normal', 2)
+        h.clock.advance(60_000)
+        await h.dispatcher.tick()
+        expect((await latestScan(h))?.highWaiting).toBe(1)
+        expect(h.launches).toEqual([])
+        await finish(h, busy)
+      })
+
+      // A tick reads eight late-tier start requests (SPEC §12). Nine high
+      // requests leave R9 unread: a barrier at high for that tick, whichever
+      // stage would admit the subject. Slots are free for everything.
+      describe('an unread high start request holds back lower-level admission', () => {
+        type Kind = 'claim' | 'leaf' | 'node' | 'proposer'
+        const requests = Array.from({ length: 9 }, (_, i) => `R${i + 1}`)
+        const read = requests.slice(0, 8)
+        /** A node with an accepted objective at `level`: with no baseline it
+         * waits to measure one, with one it waits to propose. */
+        const optimizationNode = async (h: Harness, level: TicketPriority, baseline: boolean) => {
+          const slug = 'subject'
+          h.forge.seedBranch(`ab-node/${slug}`, BASE_SHA)
+          await h.store.createBuild({ slug, repo: REPO, branch: `ab-node/${slug}` })
+          await h.store.append(slug, {
+            actor: DISPATCHER,
+            type: 'build.created',
+            payload: {
+              ticket: { source: 'fake', id: 'NODE' },
+              repo: REPO,
+              baseBranch: 'main',
+              kind: 'node',
+              ...createdPriorityFields(level),
+            },
+          })
+          await h.store.append(slug, {
+            actor: DISPATCHER,
+            type: 'optimization.objective-accepted',
+            payload: {
+              objective: commandObjective(),
+              revision: 1,
+              harnessPin: BASE_SHA,
+              specRev: 0,
+            },
+          })
+          await h.store.append(slug, {
+            actor: DISPATCHER,
+            type: 'node.opened',
+            payload: { sha: BASE_SHA },
+          })
+          if (baseline)
+            await h.store.append(slug, {
+              actor: KERNEL,
+              type: 'optimization.baseline-measured',
+              payload: {
+                revision: 1,
+                head: BASE_SHA,
+                harnessPin: BASE_SHA,
+                samples: 5,
+                median: 50,
+                spread: 1,
+              },
+            })
+          return slug
+        }
+        /** The subject of one kind at `level`; returns what its launch records. */
+        const seed = async (h: Harness, kind: Kind, level: TicketPriority): Promise<string> => {
+          if (kind === 'claim') {
+            h.tickets.add(readyTicket('S', { priority: level }))
+            return 'S'
+          }
+          if (kind !== 'leaf') return optimizationNode(h, level, kind === 'proposer')
+          const slug = await conflictedParked(h, 'subject', 2)
+          if (level !== 'normal') await setPriority(h, slug, level)
+          return slug
+        }
+        // Relative to the barrier, urgent is higher, high the same level and
+        // normal lower. Each row: the first launches of tick 1 and of tick 2.
+        // A claim at high waits behind R9; waiting work at high keeps its
+        // place ahead of high claims; nothing at normal is admitted. Waiting
+        // work launches as it is admitted, claims once the tick has claimed.
+        const rows: [Kind, TicketPriority, string[], string[]][] = []
+        for (const kind of ['claim', 'leaf', 'node', 'proposer'] as const) {
+          const waiting = kind !== 'claim'
+          rows.push([kind, 'urgent', ['S', ...read], ['R9']])
+          rows.push([kind, 'high', waiting ? ['S', ...read] : read, waiting ? ['R9'] : ['R9', 'S']])
+          rows.push([kind, 'normal', read, waiting ? ['S', 'R9'] : ['R9', 'S']])
+        }
+        for (const [kind, level, tick1, tick2] of rows)
+          test(`a ${level} ${kind}: ${tick1.join(' ')} | ${tick2.join(' ')}`, async () => {
+            const gets: string[] = []
+            const h = harness({
+              toml: `capacity = 16\n${VERIFY_TOML}`,
+              onLaunch: claimOnLaunch,
+              wrapTickets: (source) => {
+                const get = source.get.bind(source)
+                source.get = async (id) => {
+                  gets.push(id)
+                  return get(id)
+                }
+                return source
+              },
+            })
+            for (const id of requests) {
+              h.tickets.add(readyTicket(id))
+              await requestStart(h, id, 'high')
+            }
+            const subject = await seed(h, kind, level)
+            const seen = new Set<string>()
+            const tick = async () => {
+              gets.length = 0
+              const from = h.launches.length
+              await h.dispatcher.tick()
+              const admitted: string[] = []
+              for (const slug of h.launches.slice(from)) {
+                if (seen.has(slug)) continue
+                seen.add(slug)
+                admitted.push(slug === subject ? 'S' : (await h.store.getBuild(slug))!.ticket!.id)
+              }
+              return { admitted, requestGets: gets.filter((id) => requests.includes(id)) }
+            }
+            // One read per request the allowance covers; R9 is never read.
+            expect(await tick()).toEqual({ admitted: tick1, requestGets: read })
+            h.clock.advance(60_000)
+            const next = await tick()
+            expect(next.admitted).toEqual(tick2)
+            expect(next.requestGets.filter((id) => id === 'R9')).toEqual(['R9'])
+          })
       })
     })
   })
@@ -20948,7 +21353,7 @@ describe('optimization active hours and attempt priority', () => {
     opts: {
       budget?: { maxAttempts?: number; maxHours?: number }
       concurrency?: number
-      priority?: 'urgent'
+      priority?: TicketPriority
     } = {},
   ): Promise<void> {
     h.forge.seedBranch(`ab-node/${NODE}`, PIN)
@@ -20963,7 +21368,7 @@ describe('optimization active hours and attempt priority', () => {
         repo: REPO,
         baseBranch: 'main',
         kind: 'node',
-        ...(opts.priority !== undefined ? { priority: opts.priority } : {}),
+        ...createdPriorityFields(opts.priority ?? 'normal'),
       },
     })
     await h.store.append(NODE, {
@@ -21058,31 +21463,70 @@ describe('optimization active hours and attempt priority', () => {
       const slug = (await h.store.listBuilds()).find((record) => record.ticket?.id === ticket)?.slug
       return slug === undefined
         ? undefined
-        : ((await readBuildFacts(h.store, slug)).value.state.priority ?? 'normal')
+        : buildPriority((await readBuildFacts(h.store, slug)).value.state)
     }
 
     for (const capability of [true, false])
-      test(`an urgent node's attempt is claimed before an older normal ticket${capability ? '' : ' on a source without priority'}`, async () => {
+      for (const level of capability ? (['high', 'low'] as const) : (['urgent', 'low'] as const))
+        test(`a ${level} node's attempt claims at ${level}${capability ? '' : ' on a source without priority'}`, async () => {
+          const h = harness({
+            toml: 'capacity = 2\n',
+            ...(capability
+              ? {}
+              : {
+                  wrapTickets: (source: FakeTicketSource) =>
+                    new Proxy(source, {
+                      get: (target, key, receiver) =>
+                        key === 'priority' ? false : Reflect.get(target, key, receiver),
+                    }),
+                }),
+          })
+          h.clock.set(day('09:00'))
+          await openNode(h, { priority: level, concurrency: 1 })
+          h.tickets.add(readyTicket('OLD'))
+          h.tickets.add(readyTicket('T-a', { target: 'NODE' }))
+          await propose(h, ['a'])
+          await h.dispatcher.tick()
+          expect(await createdPriority(h, 'T-a')).toBe(level)
+          expect(await createdPriority(h, 'OLD')).toBe('normal')
+          expect(h.tickets.claims).toEqual(level === 'low' ? ['OLD', 'T-a'] : ['T-a', 'OLD'])
+        })
+
+    for (const level of ['urgent', 'high'] as const)
+      test(`without the capability, a normal waiter defers to a ${level} node's ready attempt`, async () => {
         const h = harness({
           toml: 'capacity = 1\n',
-          ...(capability
-            ? {}
-            : {
-                wrapTickets: (source: FakeTicketSource) =>
-                  new Proxy(source, {
-                    get: (target, key, receiver) =>
-                      key === 'priority' ? false : Reflect.get(target, key, receiver),
-                  }),
-              }),
+          wrapTickets: (source: FakeTicketSource) =>
+            new Proxy(source, {
+              get: (target, key, receiver) =>
+                key === 'priority' ? false : Reflect.get(target, key, receiver),
+            }),
         })
         h.clock.set(day('09:00'))
-        await openNode(h, { priority: 'urgent', concurrency: 1 })
-        h.tickets.add(readyTicket('OLD'))
+        await openNode(h, { priority: level, concurrency: 1 })
+        // A normal leaf whose answered escalation asks for a slot to resume.
+        await h.tickets.create(
+          { title: 'waiter', body: CONFORMING_BODY, labels: [] },
+          { requestedId: 'T-waiter' },
+        )
+        await seedBuild(h, { slug: 'waiter', ticketId: 'T-waiter' })
+        await firstRunEnded(h, 'waiter')
+        await h.store.append('waiter', {
+          actor: KERNEL,
+          type: 'escalation.raised',
+          payload: { id: 'esc-waiter', phase: 'implement', source: 'stall', question: 'why?' },
+        })
+        await h.store.append('waiter', {
+          actor: humanActor('operator'),
+          type: 'escalation.answered',
+          payload: { id: 'esc-waiter', answer: 'retry', resolution: 'retry' },
+        })
         h.tickets.add(readyTicket('T-a', { target: 'NODE' }))
         await propose(h, ['a'])
         await h.dispatcher.tick()
-        expect(await createdPriority(h, 'T-a')).toBe('urgent')
-        expect(await createdPriority(h, 'OLD')).toBeUndefined()
+        expect(h.tickets.claims).toEqual(['T-a'])
+        expect(await createdPriority(h, 'T-a')).toBe(level)
+        expect(h.launches).not.toContain('waiter')
       })
 
     test("a normal node's attempt keeps the source's order", async () => {

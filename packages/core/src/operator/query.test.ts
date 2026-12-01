@@ -474,7 +474,7 @@ steps = []
       excludeHeld: false,
     })
     expect(capacityExplanation(snapshot.model.capacity)).toContain(
-      'open-PR backpressure: 2 open root PRs ≥ maxOpenPrs 2; normal claims paused until ≤ 1',
+      'open-PR backpressure: 2 open root PRs ≥ maxOpenPrs 2; high, normal and low claims paused until ≤ 1',
     )
   })
 

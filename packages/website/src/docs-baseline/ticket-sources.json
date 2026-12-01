@@ -4,7 +4,7 @@
   "title": "Tickets",
   "group": "reference",
   "description": "Configure file, Linear, hosted, or GitHub tickets and implement a ticket-source adapter.",
-  "textHash": "dc7cca461f252cb0662bd59860a0ffaa2b26c0ab2cccf103d898f4f6535f2b44",
+  "textHash": "729c1a976ecc30d2b998a74be3dab2a1086f4babf58d81eb2990e14e5d378d03",
   "headings": [
     "Responsibility",
     "Creation labels",

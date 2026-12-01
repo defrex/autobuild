@@ -306,7 +306,7 @@ is not exposed there, and its
   and `wait` carries `state` and `tickets`.
   The `SLOT` column (`slot` in `--json`) says whether the build holds a slot,
   has requested one (`resume`, `reconcile`, `verification`, `reopen` or
-  `propose`, maybe urgent) or holds none, by the rules the dispatcher admits
+  `propose`, maybe with its `urgent`, `high` or `low` level) or holds none, by the rules the dispatcher admits
   work by. `unknown`, or no `slot`, means an older server; never read it as none.
 - `ab build status <slug> [--events N]` — one build's detail, its `slot:` line
   (`slot` in JSON), chronological runner attaches with runtime identity, and
@@ -342,8 +342,8 @@ Read events with a cursor or a small `--events` count; logs are long.
   ticket wait's escalation ends the wait early; the dispatcher ends it when its
   tickets complete (see ticket wait attention). A blocked build holds no slot
   once nothing is still working on it, and an answer does not give it one: it
-  waits as a `resume` request ahead of normal ticket claims (urgent work
-  first) until a slot frees. A build whose other verify steps, launch or
+  waits as a `resume` request ahead of ticket claims at its level (higher
+  levels first) until a slot frees. A build whose other verify steps, launch or
   execution still run keeps its slot through the answer and requests nothing.
   On a done build it only acknowledges open escalations (for example, a
   post-landing integration audit), leaving the build done; other forms are
@@ -355,7 +355,7 @@ Read events with a cursor or a small `--events` count; logs are long.
   reason recorded in session.resume-fallback. Without a live agent (including
   check-only verify), pause still takes effect at the next boundary. A paused
   build holds no slot once the pause is acknowledged; resumed, it waits for a
-  slot ahead of normal ticket claims like an answered build.
+  slot ahead of ticket claims at its level like an answered build.
 - `ab abort <slug> [--to triage|ready] [--reason <text>]` — destructive:
   closes the PR, removes branches, and hands the ticket back to triage by
   default. To send back a build that waits on other work, use
@@ -381,13 +381,14 @@ Read events with a cursor or a small `--events` count; logs are long.
   blocked one), merged or closed PRs (file a new ticket), and pending abort or
   discard. Re-run `ab reopen` with the same arguments after an interrupted spec
   reopen; it completes the recorded one.
-- `ab start <ticket-id> [--priority manual|urgent|normal] [--cancel]` — ask
+- `ab start <ticket-id> [--priority manual|urgent|high|normal|low] [--cancel]` — ask
   the running dispatcher to claim one ticket on its next tick with a free slot,
   even while intake is off or open-PR backpressure is engaged, and no other.
-  The default `manual` priority goes ahead of all waiting work, urgent included;
-  choose `urgent` when urgent waiting builds should still go first (the build
-  is then urgent), or `normal` when the ticket should wait behind normal
-  waiting builds and urgent tickets. Repeating it with another priority
+  The default `manual` priority goes ahead of all waiting work, urgent included,
+  and the build takes its ticket's level. Choose a level (`urgent`, `high`,
+  `normal` or `low`) when waiting builds at that level or above, and
+  higher-level tickets, should still go first; the build then takes that
+  level. Repeating it with another priority
   updates the pending request. Use it to work a backlog one ticket at a time, or to run a single fix,
   instead of turning intake on or moving other tickets out of ready. Every gate
   still applies (ready state, spec standard, resolved blockers, no active
@@ -446,30 +447,29 @@ ticket into the ready state sends it to dispatch — do that only when the
 ticket genuinely conforms and the human's intent is clear.
 
 Ticket priority is `urgent`, `high`, `normal` (the default) or `low`. The
-dispatcher claims urgent ready tickets first, ahead of normal builds waiting
-for a slot to re-verify, reconcile or resume, then `high`, `normal` and `low`
-ones together in source order (the hosted source lists them by level). To
-expedite a ticket, such as a fix for a stuck build, mark it urgent with
-`--priority urgent` on create or update; never move other ready tickets out of
-ready to make room. Build priority stays `urgent` or `normal`: an urgent
-ticket claims an urgent build and every other level a normal one, except that
-an optimization node's attempts claim at the node's current priority; a
-claimed attempt keeps its own.
+dispatcher claims ready tickets by level, urgent first and low last, each
+level in source order and ahead of lower-level builds waiting for a slot to
+re-verify, reconcile or resume. To expedite a ticket, such as a fix for a
+stuck build, mark it `urgent` (an emergency) or `high` (ahead of routine work)
+with `--priority` on create or update; mark background work `low`. Never move
+other ready tickets out of ready to make room. A build takes its ticket's
+level, except that an optimization node's attempts claim at the node's
+current level; a claimed attempt keeps its own.
 To expedite a build that already exists — a waiting reconcile or re-verify
-that now blocks other work — run `ab priority <slug> urgent` (MCP:
+that now blocks other work — run `ab priority <slug> urgent` or `high` (MCP:
 `builds.control` with action `priority` and `priority: "urgent"`); `normal`
-returns it to normal order. Free slots go to `manual` start requests, urgent
-waiting work, urgent tickets (urgent start requests first), normal waiting
-work, then normal tickets (normal start requests first); an `ab start`
-request goes ahead per its tier. Urgency never preempts a
-running build, and a blocked urgent ticket still waits on its blockers. A
+returns it to normal order and `low` defers it. Free slots go to `manual`
+start requests, then for each level from urgent to low, that level's waiting
+work, then its start requests and ready tickets; an `ab start` request goes
+ahead per its tier. Priority never preempts a running build, and a blocked
+ticket still waits on its blockers. A
 priority refusal comes only from a hosted service too old to store the
 level; tell the human.
 
 When ready tickets sit unclaimed with free slots, check
 `capacity.backpressure` in `ab repository status --json`. While `active` is
-true, `[policy].maxOpenPrs` open-PR backpressure is pausing claims of every
-ticket but urgent ones
+true, `[policy].maxOpenPrs` open-PR backpressure is pausing claims of
+`high`, `normal` and `low` tickets
 until the open root PR count drains to `resumeOpenPrs` (below `maxOpenPrs`
 when the two are equal); urgent tickets still dispatch. Relieve it by getting PRs merged or closed (or, where the repository
 sets `excludeHeldOpenPrs`, by holding them), not by raising `capacity`.
@@ -629,8 +629,8 @@ that does the job, and say what you are doing before you do it:
   from a forge issue carries it in `issueLinks` as `{issue}` (intent `closes`,
   the default) or `{issue, intent: "refs"}` when the work only partly
   addresses it. `priority` is `urgent`, `high`, `normal` (the default) or
-  `low`; `urgent` dispatches it before all other ready work and normal waiting
-  builds. Its `labels` are unioned with the repository's
+  `low`; ready work dispatches by level, urgent first, each level ahead of
+  lower-level waiting builds. Its `labels` are unioned with the repository's
   `[tickets].createLabels`, and harvest proposals carry them too.
 - `tickets.update`, `tickets.block`, `tickets.unblock` — edit fields and
   blocker relations. `issueLinks` on update replaces the whole set;
@@ -646,7 +646,7 @@ that does the job, and say what you are doing before you do it:
   genuinely conforms and the human's intent is clear.
 - `tickets.start` — ask the running dispatcher to start one ticket even while
   intake is off, as `ab start` does, with optional `priority` (`manual` by
-  default, `urgent` or `normal`, chosen as for `ab start`); `cancel: true`
+  default, or `urgent`, `high`, `normal` or `low`, chosen as for `ab start`); `cancel: true`
   withdraws a pending request. The outcome arrives as `ticket.start-settled` in `repository.events`.
 - `tickets.asset.attach`, `tickets.asset.get`, `tickets.asset.remove` — attach,
   read and remove ticket assets with base64 bytes, as `ab ticket attach`,
@@ -887,10 +887,10 @@ verification receipts and node children/completeness. Unknown completeness is
 not zero children. A changed head or parent must regain current verification;
 unfinished or automatically authorized candidates do not ask for attention.
 Queued and held candidates hold no capacity slot; one that must re-verify or
-reconcile waits for a slot ahead of normal ticket claims (urgent work first), so
+reconcile waits for a slot ahead of ticket claims at its level (higher levels first), so
 a full repository delays it without failing it. A build waiting on other
 tickets, paused, or blocked on a question with nothing still working on it
-holds no slot either, and takes one ahead of normal claims once its wait ends.
+holds no slot either, and takes one ahead of claims at its level once its wait ends.
 
 Select a queue build in the terminal and use `l merge` or `o hold`, or run
 `ab merge <slug>` / `ab hold <slug>`. MCP uses `builds.control` with action `merge`
@@ -950,7 +950,7 @@ first tick after every named ticket completes, with no answer needed, and a
 wait with some tickets still open stays in place. Answer sooner only when the
 needed work landed another way or the wait is mistaken; any answer ends the
 wait early. Either way the build then waits as a `resume` request and takes a
-slot ahead of normal ticket claims (urgent work first). If its target moved, it first restacks onto the
+slot ahead of ticket claims at its level (higher levels first). If its target moved, it first restacks onto the
 target's current head, so the resumed phase sees the merged blockers;
 `ab build status` shows a `restack:` line with trigger `wait-resume`, and a
 conflicting restack shows as `reconcile` before the phase resumes (a conflict
@@ -1036,9 +1036,9 @@ when to stop, and landing the result.
   The dispatcher applies the change on its next tick, with no replanning and
   running attempts untouched. Lowering the threshold to the current value, or a
   budget to what is already spent, stops the node on that tick.
-- **Speed up its attempts** with `ab priority <node> urgent`: attempts claimed
-  afterwards take the urgent tier. No slot is reserved and nothing running is
-  preempted; attempts already claimed keep their priority.
+- **Speed up or defer its attempts** with `ab priority <node> urgent|high|normal|low`:
+  attempts claimed afterwards take that level. No slot is reserved and nothing
+  running is preempted; attempts already claimed keep their level.
 - **Stop it** with `ab objective <node> --stop` to take the progress so far.
   Without a flag the objective's stop mode applies, `abort` unless the objective
   says otherwise. `--stop --abort` cancels queued attempts and aborts running

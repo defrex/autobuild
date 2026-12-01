@@ -297,13 +297,13 @@ const SCENARIOS: readonly WebFrameSpec[] = [
     id: 'backpressure-wide',
     width: 1440,
     height: 1600,
-    requires: ['open-PR backpressure', 'normal claims paused'],
+    requires: ['open-PR backpressure', 'high, normal and low claims paused'],
   },
   {
     id: 'backpressure-narrow',
     width: 390,
     height: 3200,
-    requires: ['open-PR backpressure', 'normal claims paused'],
+    requires: ['open-PR backpressure', 'high, normal and low claims paused'],
   },
   ...(['missing', 'recovered'] as const).flatMap((state) =>
     ['wide', 'narrow'].map((size) => ({
@@ -658,7 +658,14 @@ const SCENARIOS: readonly WebFrameSpec[] = [
       id: `tickets-queue-${size}`,
       width: size === 'wide' ? 1440 : 390,
       height: 1100,
-      requires: ['Queue', 'URGENT', 'Fix the stuck reconcile loop', 'Cache verify-step results'],
+      requires: [
+        'Queue',
+        'URGENT',
+        'HIGH',
+        'LOW',
+        'Fix the stuck reconcile loop',
+        'Cache verify-step results',
+      ],
     },
     {
       id: `tickets-empty-${size}`,
@@ -893,8 +900,15 @@ const FIXTURE_TICKETS: Ticket[] = [
   FIXTURE_TICKET,
 ]
 
-/** Queued tickets in filing order with the urgent one second, so the frame proves the view reorders. */
+/** Queued tickets at all four levels in filing order, low first and urgent third, so the
+ * frame proves the view reorders into dispatch order. */
 const QUEUE_TICKETS: Ticket[] = [
+  fixtureTicket(
+    'CAP-23',
+    'Tidy the changelog fragment names',
+    'Fragment names drifted from the pull request numbers. Rename them when nothing else is waiting.',
+    { state: 'ready', priority: 'low' },
+  ),
   fixtureTicket(
     'CAP-20',
     'Cache verify-step results',
@@ -906,6 +920,12 @@ const QUEUE_TICKETS: Ticket[] = [
     'Fix the stuck reconcile loop',
     'A conflicted pull request reconciles, fails verify and reconciles again without end. Stop after one retry.',
     { state: 'ready', priority: 'urgent' },
+  ),
+  fixtureTicket(
+    'CAP-24',
+    'Show reconcile attempts on the build page',
+    'Operators cannot tell how many times a build reconciled. Count the attempts next to the PR state.',
+    { state: 'ready', priority: 'high' },
   ),
   fixtureTicket(
     'CAP-22',
@@ -1648,7 +1668,7 @@ export function report(
     '- [ ] The tab line leads with Triage, Queue, Active, Done and Settings and marks the current tab; confirmations are viewport captures promoted to native modals over the visible 72% ground backdrop; abort uses a square dialog with a red primary and ghost Cancel.',
     '- [ ] Masthead, outlined account menu and Theme choices, ruled rows, centered reading pages match ANSI. No shadow, gradient, pills or interface emoji.',
     '- [ ] The Settings MCP connector shows the mono URL in a square well beside an outlined COPY/COPIED/REFUSED word button, wraps the URL at phone width, and adds no icon.',
-    "- [ ] The Queue lists the urgent ticket first with an ink URGENT status word at the row's right, legible on both grounds and clear of the title at phone width.",
+    "- [ ] The Queue lists tickets urgent, high, normal, then low, with ink URGENT, HIGH and LOW status words at the row's right (normal unmarked), legible on both grounds and clear of the title at phone width.",
     '- [ ] The no-dispatcher state shows the one factual line, `–` for Active, and no error banner at both widths.',
     '- [ ] Browser-owned flow, wrapping identifiers, pending/disabled states, keyboard focus and loading without invented values remain clear at both widths.',
     '',

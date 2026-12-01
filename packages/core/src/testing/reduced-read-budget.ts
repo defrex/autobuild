@@ -1,3 +1,4 @@
+import type { TicketPriority } from '../ports/types'
 import { upgradeGenerationWrites } from './upgrade-generations'
 import { restoreReplay } from '../kernel/replay-retention'
 import { reducerValueForClient } from '../store/remote/compatibility'
@@ -4403,8 +4404,9 @@ export async function ticketRoleTickBudget(
   return baseline!
 }
 
-/** Urgent intake order (AUT-1027) is an in-memory partition of the one ready
- * listing a due scan already reads: with and without an urgent ticket present,
+/** Intake order by level (AUT-1027, #1354) is an in-memory sort of the one
+ * ready listing a due scan already reads: whatever the levels of the ready
+ * tickets (all normal, one urgent, high or low, or all four levels at once),
  * a quiet intake tick makes the same source calls and the same store reads, at
  * 100 and 100,000 repository events, and an unchanged follow-up read costs zero
  * rows. Returns the per-method source calls of one tick. */
@@ -4420,12 +4422,19 @@ export async function urgentIntakeReadBudget() {
   const methods = ['listReady', 'get', 'dependencyStates', 'listAll'] as const
   const results = new Map<string, { calls: Record<string, number>[]; rows: number[] }>()
   const profileResults = new Map<string, { calls: Record<string, number>[]; rows: number[] }>()
-  for (const [urgent, profiles] of [
-    [false, false],
-    [true, false],
-    [false, true],
-    [true, true],
-  ] as const) {
+  // The levels of N1, N2 and U1 in each variant.
+  type Levels = readonly [TicketPriority, TicketPriority, TicketPriority]
+  const normal: Levels = ['normal', 'normal', 'normal']
+  const variants: (readonly [string, Levels, boolean])[] = [
+    ['normal', normal, false],
+    ['urgent', ['normal', 'normal', 'urgent'], false],
+    ['high', ['normal', 'normal', 'high'], false],
+    ['low', ['normal', 'normal', 'low'], false],
+    ['mixed', ['high', 'low', 'urgent'], false],
+    ['normal', normal, true],
+    ['urgent', ['normal', 'normal', 'urgent'], true],
+  ]
+  for (const [urgent, levels, profiles] of variants) {
     const config = parseConfig(profiles ? profiled : plain)
     for (const length of [100, 100_000]) {
       const source = new FakeTicketSource([], { createState: 'triage', doneState: 'done' })
@@ -4446,7 +4455,7 @@ export async function urgentIntakeReadBudget() {
         const ticket = await source.create({
           title,
           body: 'Budget',
-          ...(urgent && index === 2 ? { priority: 'urgent' as const } : {}),
+          ...(levels[index] !== 'normal' ? { priority: levels[index] } : {}),
           ...(profiles
             ? { labels: index === 0 ? ['deep'] : index === 1 ? ['deep', 'cheap'] : [] }
             : {}),
@@ -7747,6 +7756,8 @@ export async function ticketStartReadBudget(): Promise<{
     label: string,
     /** AB-0 waits on a blocker whose dependency read fails. */
     blocked = false,
+    /** Further ready tickets, as `[id, level]`. */
+    extra: readonly (readonly [string, import('../ports/types').TicketPriority])[] = [],
   ) => {
     let now = 1_800_000_000_000
     const clock = () => new Date(now)
@@ -7774,6 +7785,10 @@ export async function ticketStartReadBudget(): Promise<{
         { ...ticket('AB-W'), state: 'doing' },
         ticket('AB-S'),
         ...Array.from({ length: builds }, (_, i) => ticket(`AB-${i + 1}`)),
+        ...extra.map(([id, level]) => ({
+          ...ticket(id),
+          ...(level === 'normal' ? {} : { priority: level }),
+        })),
       ],
       { doneState: 'done' },
     )
@@ -8210,6 +8225,52 @@ export async function ticketStartReadBudget(): Promise<{
   }
   expect(tiers.get(5_000)).toEqual(tiers.get(100))
   for (const calls of tiers.get(100)!) expect(calls).toEqual({})
+
+  // More start requests than one tick evaluates, beside ready tickets at
+  // every level, with free slots for all of them. Intake runs a late pass
+  // before each level's first ready ticket, yet a tick evaluates at most eight
+  // early-tier and eight late-tier requests; a request left unevaluated stays
+  // ahead of ready tickets at its level and below until a later scan.
+  const ids = (tier: string, from: number, to: number) =>
+    Array.from({ length: to - from + 1 }, (_, i) => `R-${tier}-${from + i}`)
+  const requested = [
+    ...ids('urgent', 1, 8).map((id) => [id, 'urgent'] as const),
+    ...(['high', 'normal', 'low'] as const).flatMap((tier) =>
+      ids(tier, 1, 9).map((id) => [id, tier] as const),
+    ),
+  ]
+  for (const history of [100, 5_000]) {
+    const world = await open(0, history, 64, 'levels', false, [
+      ...requested.map(([id]) => [id, 'normal'] as const),
+      ['RU', 'urgent'],
+      ['RH', 'high'],
+      ['RL', 'low'],
+    ])
+    for (const [id, tier] of requested)
+      await requestTicketStart({
+        store: world.store,
+        repo: world.repo,
+        source: world.tickets,
+        id,
+        user: 'budget',
+        priority: tier,
+      })
+    // The first tick, before any build exists whose identity a later tick
+    // projects: a started request's claim reads its ticket again, so count
+    // each evaluated request once.
+    const measured = await world.tick(true)
+    expect([...new Set(measured.gets.filter((id) => id.startsWith('R-')))]).toEqual([
+      ...ids('urgent', 1, 8),
+      ...ids('high', 1, 8),
+    ])
+    // R-high-9 was not evaluated: RH and every lower ready ticket wait.
+    expect(world.claims).toEqual([...ids('urgent', 1, 8), 'RU', ...ids('high', 1, 8)])
+    world.claims.length = 0
+    await world.tick(true)
+    // R-normal-8 and R-normal-9 were not evaluated: normal and low wait.
+    expect(world.claims).toEqual(['R-high-9', 'RH', ...ids('normal', 1, 7)])
+    await world.store.close()
+  }
   return baseline
 }
 

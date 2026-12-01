@@ -159,7 +159,7 @@ describe('repository line summaries', () => {
         null,
       ),
     ).toBe(
-      'Open-PR backpressure engaged: 12 open root PRs ≥ 12; normal claims paused until ≤ 9 (held PRs excluded)',
+      'Open-PR backpressure engaged: 12 open root PRs ≥ 12; high, normal and low claims paused until ≤ 9 (held PRs excluded)',
     )
     expect(
       summarizeEvent(

@@ -250,7 +250,7 @@ describe('projection and wording', () => {
       excludeHeld: false,
     })
     expect(capacityExplanation(capacity)).toBe(
-      ' (4 configured; open-PR backpressure: 2 open root PRs ≥ maxOpenPrs 2; normal claims paused until ≤ 1 (urgent still claimed))',
+      ' (4 configured; open-PR backpressure: 2 open root PRs ≥ maxOpenPrs 2; high, normal and low claims paused until ≤ 1 (urgent still claimed))',
     )
     const inactive = dispatchCapacity(open(1), 4, now, {
       openPrs: { policy: { maxOpenPrs: 2, excludeHeldOpenPrs: false }, engaged: false },
@@ -261,22 +261,22 @@ describe('projection and wording', () => {
 
   test('backpressure retains urgent claim reservations in the shared projection', () => {
     const capacity = dispatchCapacity(open(2), 4, now, {
-      urgentClaims: 1,
+      claims: { urgent: 1 },
       openPrs: { policy: { maxOpenPrs: 2 }, engaged: false },
     })
     expect(capacity.urgentClaims).toBe(1)
     expect(capacity.backpressure?.active).toBe(true)
     expect(capacityExplanation(capacity)).toContain('urgent ticket claim waiting ahead')
-    expect(capacityExplanation(capacity)).toContain('normal claims paused')
+    expect(capacityExplanation(capacity)).toContain('high, normal and low claims paused')
   })
 
   test('explanation and status lines', () => {
     const active = openPrBackpressure(open(12), policy(12, 11, true), false)!
     expect(backpressureExplanation(active)).toBe(
-      'open-PR backpressure: 12 open root PRs ≥ maxOpenPrs 12; normal claims paused until ≤ 11 (urgent still claimed); held PRs excluded',
+      'open-PR backpressure: 12 open root PRs ≥ maxOpenPrs 12; high, normal and low claims paused until ≤ 11 (urgent still claimed); held PRs excluded',
     )
     expect(backpressureStatusLine(active)).toBe(
-      'open-PR backpressure: active — 12 open root PRs (max 12, resume 11, held excluded); normal-priority claims paused, urgent still claimed',
+      'open-PR backpressure: active — 12 open root PRs (max 12, resume 11, held excluded); high, normal and low claims paused, urgent still claimed',
     )
     const inactive = openPrBackpressure(open(1), policy(12), false)!
     expect(backpressureExplanation(inactive)).toBe('')
