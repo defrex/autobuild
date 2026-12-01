@@ -221,6 +221,74 @@ test('renderReport pairs references and reports phone overflow', () => {
   expect(renderReport(results(500))).toContain('FAIL: `phone-remote` scrolls sideways')
 })
 
+test('renderReport records exact matches and lists view tiles of differing frames', () => {
+  const [desktop, phone] = WEBSITE_FRAMES
+  const hash = (c: string) => c.repeat(64)
+  const size = { width: 1440, height: 1000 }
+  const view = (source: 'capture' | 'reference', index: number) => ({
+    id: `phone-${source === 'reference' ? 'reference-' : ''}view-${index}-of-2`,
+    frame: 'phone',
+    source,
+    index,
+    count: 2,
+    top: (index - 1) * 952,
+    height: 1000,
+    png: `.ab/website-frames/phone-${source === 'reference' ? 'reference-' : ''}view-${index}-of-2.png`,
+    changed: index === 2,
+  })
+  const report = renderReport([
+    {
+      frame: desktop!,
+      probe: probe({ sectionGaps: [288] }),
+      height: 1000,
+      comparison: {
+        reference: desktop!.reference!,
+        result: 'identical',
+        captureSha256: hash('a'),
+        referenceSha256: hash('a'),
+        captureSize: size,
+        referenceSize: size,
+      },
+    },
+    {
+      frame: phone!,
+      probe: probe(),
+      height: 1952,
+      comparison: {
+        reference: phone!.reference!,
+        result: 'differs',
+        captureSha256: hash('b'),
+        referenceSha256: hash('c'),
+        captureSize: { width: 390, height: 1952 },
+        referenceSize: { width: 390, height: 1952 },
+        differingPixels: 12,
+        maxChannelDelta: 90,
+        changedRows: [{ top: 1500, bottom: 1520 }],
+        viewTiles: [view('capture', 1), view('capture', 2)],
+        referenceViewTiles: [view('reference', 1), view('reference', 2)],
+      },
+    },
+  ])
+  expect(report).toContain(
+    `EXACT MATCH: \`desktop\` is byte-identical to \`design/website/reference-desktop.png\` (sha256 ${hash('a')} = ${hash('a')})`,
+  )
+  expect(report).toContain(
+    `  - reference comparison: differs — capture sha256 ${hash('b')}, reference sha256 ${hash('c')}; 12 pixels differ, max channel delta 90/255, rows 1500–1520`,
+  )
+  expect(report).toContain(
+    '  - view reference 2/2 `phone-reference-view-2-of-2` — `.ab/website-frames/phone-reference-view-2-of-2.png`, rows 952–1951, changed',
+  )
+  expect(report).toContain(
+    '  - view capture 1/2 `phone-view-1-of-2` — `.ab/website-frames/phone-view-1-of-2.png`, rows 0–999\n',
+  )
+  expect(report).toContain(
+    'DIFFERS: `phone` differs from `design/website/reference-phone.png` (12 pixels differ, max channel delta 90/255, rows 1500–1520) — compare view tiles `phone-view-1-of-2`, `phone-view-2-of-2` against reference view tiles `phone-reference-view-1-of-2`, `phone-reference-view-2-of-2`.',
+  )
+  expect(renderReport([{ frame: phone!, probe: probe(), height: 1000 }])).not.toContain(
+    'Landing reference comparisons',
+  )
+})
+
 test('output must live under .ab/', () => {
   expect(() => assertOutputUnderScratch('/repo', '/repo/out')).toThrow('must live under')
   expect(() => assertOutputUnderScratch('/repo', '/repo/.ab')).toThrow('must live under')
