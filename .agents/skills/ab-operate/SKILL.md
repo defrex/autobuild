@@ -364,7 +364,10 @@ Read events with a cursor or a small `--events` count; logs are long.
   longer conforms to the spec standard falls back to triage, and the comment
   lists what is missing. `--reason` is quoted in the hand-back comment.
   Cleanup is asynchronous: act on the `ticket.handed-back` repository event,
-  not on `build.aborted` or the build leaving `ab builds`. Aborting an
+  not on `build.aborted` or the build leaving `ab builds`. Abort closes the
+  build's open escalations; do not acknowledge them afterwards. Only an
+  escalation raised after the abort (a cleanup failure) needs an answer.
+  Aborting an
   optimization attempt is different: it settles `aborted` and its node moves the
   ticket to the rejected role, so no hand-back is reported and `--to` has no
   effect.
