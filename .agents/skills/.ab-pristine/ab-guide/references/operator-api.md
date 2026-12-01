@@ -374,7 +374,7 @@ The default watch reports actionable conditions only:
 - `dispatcher.forge-degraded`: the dispatcher's own rate-limit cooldown opened, with its reset; once per episode. Extensions marked `continued` are silent.
 - `dispatcher.forge-persistent`: forge degradation remains after a completed post-reset retry opportunity; successful recovery clears it.
 
-- Build `escalation.raised`, `integration.landed`, `node.item-conflicted`,
+- Build `escalation.raised`, `integration.landed`,
   `target.rewritten` (a node's, once per rejected base; a leaf recovers or escalates),
   `landing.consent-revoked` (protected merge consent revoked by a reconcile's
   edits, naming the matched files and both heads),
@@ -382,15 +382,20 @@ The default watch reports actionable conditions only:
   per head and failing set; build summaries, details and merge-queue entries
   carry it as `ciFailure` until a CI read finds no failing checks on that
   head, pending ones included, or the PR moves to another head),
-  `optimization.noise-exceeded` (an optimization node's ε is below its
-  measured noise, naming both), or conflicted
-  `restack.replayed` events. `build.consent-ready` is the single
+  or `optimization.noise-exceeded` (an optimization node's ε is below its
+  measured noise, naming both). `build.consent-ready` is the single
   signal for a ready consent or held merge, including first repository-wide
   discovery. Its target has the queue entry shape `{kind, branch, ticket?, build?}`.
   Unready and stale candidates stay silent. `build.merge-decision` remains for
   current actionable merge-gate deferrals, landings awaiting a human merge, and
   unsafe forge outcomes, once per build/PR; it does not duplicate consent or
   hold attention.
+- Conflicted `restack.replayed` and `node.item-conflicted` are routine
+  (reconcile or generated-file regeneration resolves them). They stay out of
+  the default, matching `repository.attention`. Follow them with `--event`.
+  An unresolvable conflict arrives as `escalation.raised` (reconcile
+  escalation, exhausted `maxReconcileAttempts`, no progress) or
+  `landing.consent-revoked`.
 - Repository `harvest.escalated`, `harvest.recovery-exhausted`,
   `dispatcher.config-rejected`, `dispatcher.config-reloaded` with nonempty
   `restartRequired`, `dispatcher.upgrade-failed`, `dispatcher.runtime-rolled-back`,
@@ -478,7 +483,8 @@ learn their outcomes from status reconciliation at exit.
 `ab wait --for attention` is build-only and uses the same build conditions:
 current failed node verification, an open escalation other than a ticket wait's
 own, janitor failure attention, a current forge CI failure,
-consent readiness, merge/conflict attention or a merge decision. Current failed
+consent readiness, merge attention or a merge decision; `--for
+restack-conflicted` opts into restack conflicts. Current failed
 verification satisfies attention even before its notification is written. Existing conditions return immediately,
 even with `--since`; live and backlog matches ignore routine outcomes and
 self-healing failures. A merge match uses the watch observation with
