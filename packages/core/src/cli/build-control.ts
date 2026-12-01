@@ -50,6 +50,9 @@ export const DISMISSAL_ANSWER = 'Operator dismissed the cited findings with no f
 export const SPEC_REVISION_ANSWER = 'Operator replaced the spec; the build restarts from plan'
 export const ACCEPT_TARGET_ANSWER =
   "Operator accepted the rewritten target; the build's own commits restack onto it"
+/** A bare answer on a done build closes its open escalations; nothing resumes. */
+export const DONE_ACKNOWLEDGEMENT_ANSWER =
+  'Operator acknowledged the escalation on a completed build'
 
 /** Both forms are lazy: completing an earlier authorization must not open the
  * replacement source supplied to the retrying invocation. */
@@ -142,6 +145,8 @@ export type BuildControlResult =
       reviewRoundCeiling?: { loop: 'plan' | 'code'; value: number }
       /** A durable post-append fact says this build cannot restart. */
       terminalSignal?: TerminalSignal
+      /** The build is done: the answer only closed its open escalations. */
+      acknowledged?: true
     }
   | {
       kind: 'reopened'
@@ -669,6 +674,8 @@ export async function controlBuild(opts: ControlBuildOpts): Promise<BuildControl
       'invalid-argument',
       `hold reason must be 1–${HOLD_REASON_LIMIT} characters after trimming; nothing was recorded`,
     )
+  if (opts.action.kind === 'answer' && state.status === 'done')
+    return acknowledgeDoneEscalations(opts, opts.action, state, user)
   activeState(opts.slug, state)
   switch (opts.action.kind) {
     case 'pause':
@@ -1196,6 +1203,65 @@ export async function controlBuild(opts: ControlBuildOpts): Promise<BuildControl
           : {}),
       }
     }
+  }
+}
+
+/** An escalation raised after completion, such as a post-landing integration
+ * audit, is closed by guidance or a bare answer. Nothing else is recorded: a
+ * done build never resumes, so modes that change an active build are refused
+ * before any write or spec read. */
+async function acknowledgeDoneEscalations(
+  opts: ControlBuildOpts,
+  action: Extract<BuildControlAction, { kind: 'answer' }>,
+  state: BuildState,
+  user: string,
+): Promise<BuildControlResult> {
+  if (action.resolve !== undefined || action.reviewRoundCeiling !== undefined)
+    throw new BuildControlError(
+      'inactive',
+      `build "${opts.slug}" is done; an answer can only acknowledge its open escalations ` +
+        'with guidance text or a bare answer — --revise-spec, --revise-spec-from-ticket, ' +
+        '--dismiss, --accept-target and --review-round-ceiling change an active build; ' +
+        'nothing was recorded',
+    )
+  const captured = action.escalationIds === undefined ? undefined : new Set(action.escalationIds)
+  const open = selectedAll(state, captured)
+  if (open.length === 0) {
+    if (captured === undefined) activeState(opts.slug, state)
+    throw new BuildControlError(
+      'no-open-escalations',
+      `build "${opts.slug}" is no longer blocked by the captured escalation(s)`,
+    )
+  }
+  const guidance = (action.text ?? '').trim()
+  const resolution = guidance === '' ? 'retry' : 'guidance'
+  const answer = guidance === '' ? DONE_ACKNOWLEDGEMENT_ANSWER : guidance
+  const actor = humanActor(user, opts.via)
+  let count = 0
+  for (const escalation of open) {
+    for (;;) {
+      const fresh = (await readBuildFacts(opts.store, opts.slug)).value.state
+      if (fresh.status !== 'done') activeState(opts.slug, fresh)
+      if (!fresh.openEscalations.some((item) => item.id === escalation.id)) break
+      if (
+        await opts.store.appendIfCurrent(opts.slug, fresh.lastSeq, {
+          actor,
+          type: 'escalation.answered',
+          payload: { id: escalation.id, answer, resolution },
+        })
+      ) {
+        count += 1
+        break
+      }
+    }
+  }
+  return {
+    kind: 'answered',
+    slug: opts.slug,
+    count,
+    resolution,
+    resumed: false,
+    acknowledged: true,
   }
 }
 

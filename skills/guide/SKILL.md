@@ -3230,8 +3230,11 @@ Merge requires a ready candidate and cannot bypass verification or merge gates;
 a merge that is not ready is refused with code `merge-not-ready` (or
 `node-incomplete` for an incomplete node) and a reason. A refusal records no
 merge consent and no landing; a node's live completeness check may still save
-an `integration.observed` diagnostic before it refuses. `ab answer` requires an open escalation except for eligible node spec revisions. A stale, missing, done,
-aborted, or otherwise inapplicable target is an error and gets no new event. Attribution uses `USER`, then `USERNAME`, then the
+an `integration.observed` diagnostic before it refuses. `ab answer` requires an open escalation except for eligible node spec revisions. On a done
+build with an open escalation, such as a post-landing integration audit, guidance or a bare
+answer only acknowledges it: status stays done, nothing resumes, and every other answer form is
+refused. A stale, missing, aborted, or otherwise inapplicable target, or a done build with nothing
+open, is an error and gets no new event. Attribution uses `USER`, then `USERNAME`, then the
 same stable fallback on both surfaces. These commands run sessionless and
 accept `--store <ref>` with the usual explicit flag > `AB_STORE` > `[store] url` > repository
 local precedence. If nonblank `AB_SESSION` and matching `AB_BUILD` identify the

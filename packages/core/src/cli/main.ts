@@ -248,6 +248,8 @@ export function buildControlConfirmation(result: BuildControlResult): string {
     }
     case 'answered': {
       const plural = result.count === 1 ? '' : 's'
+      if (result.acknowledged)
+        return `build ${result.slug}: acknowledged ${result.count} escalation${plural} on the completed build; status stays done`
       const terminal = result.terminalSignal
       if (terminal !== undefined) {
         const ending =

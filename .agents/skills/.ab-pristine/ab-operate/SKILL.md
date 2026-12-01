@@ -338,8 +338,10 @@ Read events with a cursor or a small `--events` count; logs are long.
   once nothing is still working on it, and an answer does not give it one: it
   waits as a `resume` request ahead of normal ticket claims (urgent work
   first) until a slot frees. A build whose other verify steps, launch or
-  execution still run keeps its slot through the answer and requests nothing. Run
-  `ab help answer` for the full menu.
+  execution still run keeps its slot through the answer and requests nothing.
+  On a done build it only acknowledges open escalations (for example, a
+  post-landing integration audit), leaving the build done; other forms are
+  refused. Run `ab help answer` for the full menu.
 - `ab pause <slug>` / `ab resume <slug>`; `ab pause --all` / `ab resume --all`
   hold and release the whole repository. Pause immediately interrupts live agent
   sessions and acknowledges after they stop. Resume continues the same native
@@ -603,7 +605,9 @@ that does the job, and say what you are doing before you do it:
   verifies; leaves require an escalation and restart from plan after any unfinished reconcile
   resumes under the revised spec and its publication is confirmed. Answering a
   ticket wait's escalation ends the wait early; the dispatcher ends it when its
-  tickets complete.
+  tickets complete. On a done build it only acknowledges open escalations
+  (guidance or retry, for example a post-landing integration audit), leaving the
+  build done; other resolutions are refused.
 - `builds.reopen` — send a finished, unmerged leaf back with `feedback`, a spec
   `revision` (`{origin: "body" | "ticket", body}`, destructive — it replaces the
   spec), or both, exactly as `ab reopen` does. Feedback returns to implement; a
