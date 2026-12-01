@@ -88,6 +88,12 @@ export interface RepositoryReadAcc {
   dispatch: ReportedDispatch
   scanSeq?: number
   scan?: Extract<RepositoryEvent, { type: 'dispatcher.ticket-scan-completed' }>['payload']
+  /** The latest `dispatcher.work-deferred` hint: builds the next tick sweeps
+   * first. */
+  deferredWork?: {
+    seq: number
+    builds: Extract<RepositoryEvent, { type: 'dispatcher.work-deferred' }>['payload']['builds']
+  }
   recentRuns: [string, DispatcherRunFacts][]
   latestRun?: string
   latestStoppedRun?: string
@@ -246,6 +252,8 @@ export const repositoryReadFactsReducer = defineReducer({
         acc.scan = event.payload
         acc.scanSeq = event.seq
       }
+      if (event.type === 'dispatcher.work-deferred')
+        acc.deferredWork = { seq: event.seq, builds: event.payload.builds }
       if (event.type === 'dispatcher.run-started') acc.latestRun = event.payload.run
       if (event.type === 'dispatcher.run-stopped') acc.latestStoppedRun = event.payload.run
       if (
@@ -313,6 +321,7 @@ export const repositoryReadFactsReducer = defineReducer({
       : undefined,
     scan: acc.scan,
     scanSeq: acc.scanSeq,
+    deferredWork: acc.deferredWork === undefined ? undefined : structuredClone(acc.deferredWork),
     recentRuns: structuredClone(acc.recentRuns),
     latestRun: acc.latestRun,
     latestStoppedRun: acc.latestStoppedRun,

@@ -1,3 +1,5 @@
+import type { WorkspaceRecoveryStep } from './recovery-step'
+
 /** Immutable identity passed when a workspace-adjacent executor is asked to
  * start a build. Build state, workspace location, config, progress, and outcome
  * are deliberately absent: both sides obtain those only from the BuildStore. */
@@ -112,7 +114,13 @@ export interface BuildExecutionHandle {
  * exit code; `lost` means the provider proved the environment/command no
  * longer exists without an exit code. */
 export type ExecutionObservation = (
-  | { state: 'running' }
+  | {
+      state: 'running'
+      /** Observation could not finish within the invocation budget; this
+       * proves neither liveness nor exit, and the caller retries. `step`
+       * names the recovery step it waited on. */
+      deferred?: { step: WorkspaceRecoveryStep; detail: string }
+    }
   | { state: 'ended'; exitCode?: number }
   | { state: 'lost' }
 ) & {

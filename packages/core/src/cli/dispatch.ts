@@ -3430,6 +3430,7 @@ class DispatchLoop {
       creationDiagnostics: _creationDiagnostics,
       dependencyDiagnostics: _dependencyDiagnostics,
       agentContextDiagnostics: _agentContextDiagnostics,
+      deferredDiagnostics: _deferredDiagnostics,
       ...counters
     } = merged
     const completed = {
@@ -3942,6 +3943,9 @@ class DispatchLoop {
       if (error instanceof ForgeRequestDeferred || isRecoveryDeferred(error)) {
         if (leaseClaimed) await this.repoView.releaseLease(slug, instance)
         await this.repoView.refreshBuild(slug)
+        // The dispatcher's guarded launch entry records a recovery deferral
+        // (its step and build) and reports it as `already-active`.
+        if (isRecoveryDeferred(error)) throw error
         return 'already-active'
       }
       if (leaseClaimed) {
@@ -4336,6 +4340,7 @@ class DispatchLoop {
       creationDiagnostics,
       dependencyDiagnostics,
       agentContextDiagnostics,
+      deferredDiagnostics,
       queued: _queued,
       ...counts
     } = report
@@ -4346,6 +4351,7 @@ class DispatchLoop {
     for (const line of ticketDiagnostics) this.routineDiagnostic(line)
     for (const line of creationDiagnostics) this.say(line)
     for (const line of dependencyDiagnostics) this.say(line)
+    for (const line of deferredDiagnostics) this.say(line)
     const parts = Object.entries(counts)
       .filter(([, count]) => typeof count === 'number' && count > 0)
       .map(([name, count]) => `${name}=${count}`)
@@ -4359,7 +4365,8 @@ class DispatchLoop {
       ticketDiagnostics.length > 0 ||
       creationDiagnostics.length > 0 ||
       dependencyDiagnostics.length > 0 ||
-      agentContextDiagnostics.length > 0
+      agentContextDiagnostics.length > 0 ||
+      deferredDiagnostics.length > 0
     if (reportedDiagnostic) return true
     // A tick that did something is worth a plain line. Interactive mode
     // suppresses both action counts and the every-10s idle noise.

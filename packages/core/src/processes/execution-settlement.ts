@@ -19,6 +19,11 @@ import type {
   BuildExecutionIdentity,
   ExecutionObservation,
 } from '../ports/workspace/build-execution'
+import {
+  isRecoveryDeferred,
+  recoveryStepOf,
+  type WorkspaceRecoveryStep,
+} from '../ports/workspace/recovery-step'
 import { readBuildFacts } from '../store/reduced-reads'
 import { defineReducer } from '../kernel/incremental'
 import type { BuildStore } from '../store/types'
@@ -130,6 +135,10 @@ export interface ExecutionSettlementDeps {
   execution: BuildExecution
   /** Trusted publication settlement, invoked only after a recorded completion. */
   settlePublication?: (slug: string) => Promise<void>
+  /** Told when the invocation budget deferred the observation (a `running`
+   * observation marked `deferred`, or a thrown recovery deferral). Settlement
+   * still returns `running`: a deferral is never exit or loss. */
+  onDeferred?: (slug: string, step: WorkspaceRecoveryStep, detail: string) => Promise<void> | void
 }
 
 /** Release the open execution's exact lease, but only while that instance
@@ -162,7 +171,9 @@ export function settleExecution(
 /** `settleExecution` over an already-derived open execution, for callers that
  * hold the projection (a reducer snapshot advanced to the log tail) and so
  * never need the event array. A `running` result or an observation error
- * touches no event rows unless the provider also reports actionable attention. */
+ * touches no event rows unless the provider also reports actionable attention.
+ * An observation the invocation budget deferred reaches `deps.onDeferred`
+ * with its step and still reads as `running`. */
 export async function settleOpenExecution(
   deps: ExecutionSettlementDeps,
   slug: string,
@@ -173,7 +184,13 @@ export async function settleOpenExecution(
   let observation: ExecutionObservation
   try {
     observation = await deps.execution.observe(observationIdentity(open))
-  } catch {
+  } catch (error) {
+    if (isRecoveryDeferred(error))
+      await deps.onDeferred?.(
+        slug,
+        recoveryStepOf(error) ?? 'resume',
+        error instanceof Error ? error.message : String(error),
+      )
     return 'running'
   }
   if (observation.attention) {
@@ -192,7 +209,11 @@ export async function settleOpenExecution(
         },
       })
   }
-  if (observation.state === 'running') return 'running'
+  if (observation.state === 'running') {
+    if (observation.deferred)
+      await deps.onDeferred?.(slug, observation.deferred.step, observation.deferred.detail)
+    return 'running'
+  }
 
   const request = (await readBuildFacts(deps.store, slug)).value.state.drainingExecutions?.[
     open.instance

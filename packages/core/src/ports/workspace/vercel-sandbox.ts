@@ -16,6 +16,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { EXECUTION_EXIT_FILE_ENV, parseExecutionExit } from './execution-exit-marker'
 import {
   isRecoveryDeferred,
+  recoveryStepOf,
   WorkspaceRecoveryDeferred,
   WorkspaceRecoveryStepError,
   type WorkspaceRecoveryStep,
@@ -271,9 +272,16 @@ export const VERCEL_OBSERVE_WAIT_MS = 5_000
  * finishes. */
 export const VERCEL_PROVISION_ESTIMATE_MS = 150_000
 
-/** Default budget for one stopped-sandbox recovery: an explicit cold resume
- * plus the guest git work that follows it (`recoveryTimeoutMs`). */
+/** Default ceiling for one stopped-sandbox recovery: an explicit cold resume
+ * plus the guest git work that follows it (`recoveryTimeoutMs`). A bounded
+ * invocation admits a recovery on `VERCEL_RECOVERY_ESTIMATE_MS`, not on this
+ * ceiling. */
 export const VERCEL_RECOVERY_TIMEOUT_MS = 120_000
+
+/** Expected wall time of one stopped-sandbox recovery: a cold resume plus
+ * guest git. A bounded invocation starts a recovery when this plus the
+ * cleanup reserve fits; `recoveryTimeoutMs` stays the ceiling. */
+export const VERCEL_RECOVERY_ESTIMATE_MS = 45_000
 
 /** Interval between session polls while a resume or stop settles. */
 const SESSION_POLL_MS = 500
@@ -1576,6 +1584,10 @@ export interface VercelSandboxProviderOptions {
   /** Test seam: the expected wall time of one `provision`. Defaults to
    * `VERCEL_PROVISION_ESTIMATE_MS`. */
   provisionEstimateMs?: number
+  /** Test seam: the expected wall time of one stopped-sandbox recovery, used
+   * to admit it in a bounded invocation. Defaults to
+   * `VERCEL_RECOVERY_ESTIMATE_MS`; `recoveryTimeoutMs` stays the ceiling. */
+  recoveryEstimateMs?: number
   /** The repository's raw `[commands].setup` shell string, run once at the end
    * of a fresh operator-sandbox provision (never on resume). Set once at
    * construction; never per call. */
@@ -1650,6 +1662,7 @@ export class VercelSandboxProvider implements WorkspaceProvider {
   private readonly sessions = new Map<string, VercelSandboxHandle>()
   private readonly observeWaitMs: number
   readonly provisionEstimateMs: number
+  private readonly recoveryEstimateMs: number
 
   /** The archive bytes this provider installs: the injected `packageArchive`
    * seam when set, else the per-process memoized running distribution
@@ -1687,6 +1700,7 @@ export class VercelSandboxProvider implements WorkspaceProvider {
     // Constructor-body assignment, never a field initializer (see the
     // `useDefineForClassFields` note on `sandboxPublication`).
     this.provisionEstimateMs = options.provisionEstimateMs ?? VERCEL_PROVISION_ESTIMATE_MS
+    this.recoveryEstimateMs = options.recoveryEstimateMs ?? VERCEL_RECOVERY_ESTIMATE_MS
     this.buildExecution = {
       start: (input, auth) => this.start(input, auth),
       observe: (identity) =>
@@ -2252,12 +2266,44 @@ export class VercelSandboxProvider implements WorkspaceProvider {
     return VercelSandboxProvider.bounded(this.recoveryTimeoutMs(), this.recoveryWorkBound())
   }
 
-  /** Whether a cold resume plus its cleanup still fits before the
-   * invocation deadline. Always true without one. */
+  /** The time a recovery needs left before the invocation deadline to start:
+   * a realistic resume (never more than the `recoveryTimeoutMs` ceiling)
+   * plus the cleanup reserve. */
+  private recoveryAdmissionMs(): number {
+    return Math.min(this.recoveryEstimateMs, this.recoveryTimeoutMs()) + this.cleanupReserveMs()
+  }
+
+  /** Whether a realistic cold resume plus its cleanup still fits before the
+   * invocation deadline. Always true without one. Admission uses the
+   * estimate; `recoveryTimeoutMs` stays the ceiling on the recovery itself,
+   * and the deadline bounds it further. */
   private recoveryBudgetAvailable(): boolean {
     const deadline = this.options.invocationDeadlineAt
     if (deadline === undefined) return true
-    return deadline - Date.now() >= this.recoveryTimeoutMs() + this.cleanupReserveMs()
+    return deadline - Date.now() >= this.recoveryAdmissionMs()
+  }
+
+  /** Leave a session a cut-short recovery resumed (or may have resumed)
+   * stopped, or marked uncertain for a later fence: never running
+   * unsupervised. Runs in the reserved cleanup window and never throws. */
+  private async stopAfterCutRecovery(ref: string, handle?: VercelSandboxHandle): Promise<void> {
+    try {
+      const sandbox = handle ?? (await this.facade.get(ref, this.recoveryMetadataSignal()))
+      if (sandbox === null) {
+        this.forget(ref)
+        return
+      }
+      const status = sandbox.sessionStatus
+      if (status === 'stopped' || status === 'stopping' || status === 'snapshotting') {
+        this.sessions.delete(ref)
+        return
+      }
+      await this.recoveryStop(ref, sandbox)
+      this.sessions.delete(ref)
+    } catch {
+      this.uncertain.add(ref)
+      this.sessions.delete(ref)
+    }
   }
 
   private remainingMs(): number {
@@ -2324,7 +2370,7 @@ export class VercelSandboxProvider implements WorkspaceProvider {
     if (!this.recoveryBudgetAvailable())
       throw new WorkspaceRecoveryDeferred('resume', {
         remainingMs: this.remainingMs(),
-        requiredMs: this.recoveryTimeoutMs() + this.cleanupReserveMs(),
+        requiredMs: this.recoveryAdmissionMs(),
       })
     if (this.facade.resume === undefined)
       throw new WorkspaceRecoveryStepError(
@@ -2336,7 +2382,10 @@ export class VercelSandboxProvider implements WorkspaceProvider {
       resumed = await this.facade.resume(ref, signal)
     } catch (error) {
       if (isMissingVercelSandbox(error)) throw error
-      if (this.deadlineAbort(error))
+      if (this.deadlineAbort(error)) {
+        // The resume may still be completing provider-side: stop it inside
+        // the reserved cleanup window, or leave the ref uncertain.
+        await this.stopAfterCutRecovery(ref)
         throw new WorkspaceRecoveryDeferred(
           'resume',
           { remainingMs: this.remainingMs() },
@@ -2344,6 +2393,7 @@ export class VercelSandboxProvider implements WorkspaceProvider {
             cause: error,
           },
         )
+      }
       throw new WorkspaceRecoveryStepError(
         'resume',
         signal.aborted
@@ -2944,8 +2994,9 @@ export class VercelSandboxProvider implements WorkspaceProvider {
    * before exposing a terminal observation. Command exit alone does not prove
    * descendants have stopped writing to the shared workspace. Stop failures
    * propagate so settlement retains the execution and lease and retries. A
-   * call the invocation deadline cuts short reads as `running`: nothing is
-   * settled and the next invocation observes again. */
+   * call the invocation deadline cuts short, or one the budget cannot admit,
+   * reads as `running` marked `deferred` with the step it waited on: nothing
+   * is settled, nothing is charged, and the next invocation observes again. */
   private async observeExecution(identity: BuildExecutionIdentity): Promise<ExecutionObservation> {
     if (identity.commandId === undefined) {
       throw new Error(
@@ -2955,7 +3006,14 @@ export class VercelSandboxProvider implements WorkspaceProvider {
     try {
       return await this.observeOnce(identity, identity.commandId)
     } catch (error) {
-      if (isRecoveryDeferred(error) || this.deadlineAbort(error)) return { state: 'running' }
+      if (isRecoveryDeferred(error) || this.deadlineAbort(error))
+        return {
+          state: 'running',
+          deferred: {
+            step: recoveryStepOf(error) ?? 'fence',
+            detail: error instanceof Error ? error.message : String(error),
+          },
+        }
       throw error
     }
   }
@@ -3050,7 +3108,14 @@ export class VercelSandboxProvider implements WorkspaceProvider {
           { signal: this.recoveryMetadataSignal() },
         )
       } catch (error) {
-        if (this.deadlineAbort(error)) return { state: 'running' }
+        if (this.deadlineAbort(error))
+          return {
+            state: 'running',
+            deferred: {
+              step: 'fence',
+              detail: `renewing the account policy of sandbox ${ref} stopped at the invocation deadline; retrying next invocation`,
+            },
+          }
         await sandbox.stop({ signal: this.recoveryMetadataSignal() })
         return { state: 'lost', attention: 'Account policy renewal failed; sandbox stopped' }
       }
@@ -3111,7 +3176,17 @@ export class VercelSandboxProvider implements WorkspaceProvider {
     let handle = sandbox
     let resumedHere = false
     if (sandbox.sessionStatus !== undefined && sandbox.sessionStatus !== 'running') {
-      if (!this.recoveryBudgetAvailable()) return { state: 'running' }
+      if (!this.recoveryBudgetAvailable())
+        return {
+          state: 'running',
+          deferred: {
+            step: 'resume',
+            detail: new WorkspaceRecoveryDeferred('resume', {
+              remainingMs: this.remainingMs(),
+              requiredMs: this.recoveryAdmissionMs(),
+            }).message,
+          },
+        }
       let resumed: VercelSandboxHandle | null
       try {
         resumed = await this.resumeForRecovery(ref, sandbox)
@@ -3144,6 +3219,18 @@ export class VercelSandboxProvider implements WorkspaceProvider {
         )
     } catch (error) {
       if (isMissingVercelSandbox(error)) return { state: 'lost' }
+      // A session this call resumed is never left running after a read that
+      // failed or that the deadline cut short; a session it did not resume
+      // belongs to someone else and is never stopped here.
+      if (resumedHere) await this.stopAfterCutRecovery(ref, handle)
+      if (this.deadlineAbort(error))
+        return {
+          state: 'running',
+          deferred: {
+            step: 'fence',
+            detail: `reading the exit record of execution ${instance} stopped at the invocation deadline; retrying next invocation`,
+          },
+        }
       throw error
     }
     if (exitCode !== null) return this.settledObservation(ref, handle, { state: 'ended', exitCode })
