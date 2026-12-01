@@ -590,14 +590,22 @@ pending. A reduced `ticketStarts` part of the repository read facts holds the
 pending requests and the eight most recent settlements; a settlement or
 cancellation applies only to the request sequence it names.
 
-Each tick evaluates pending requests in two passes, at most eight per pass,
-each in tier order and then oldest first, and claims nothing else for them:
+Each tick reads at most eight pending `manual` and `urgent` requests, and at
+most eight `high`, `normal` and `low` requests shared by their passes, each in
+tier order and then oldest first, and claims nothing else for them:
 `manual` and `urgent` requests after node admission and before ordinary
 intake. Each of `high`, `normal` and `low` runs inside ordinary intake just
 before intake's first ready ticket at that level or below. A level that intake
 does not reach runs after intake and the deferred parked admissions. So the
 higher-level claims and the waiting work reserved in the same tick go first,
 and each level's requests are claimed, oldest first, before its ready tickets.
+A request a tick leaves unread is a barrier for that tick, set from the
+pending requests when the tick starts: while one at level L is unread, nothing
+below L is admitted (no ready-ticket claim, optimization attempt, parked leaf,
+node or proposer), and L's own ready tickets wait too. L's waiting work keeps
+its place ahead of L's claims, and higher levels are unaffected. The barrier
+adds no reads; a later tick reads the request once the requests ahead of it
+settle.
 Ordinary intake leaves a ticket with a pending non-`manual` request to the
 start pass. A request settled without starting frees the slot that intake had
 reserved for it. Each request belongs to one pass. With none pending a pass

@@ -107,9 +107,15 @@ import {
   type ForgeRateLimitSnapshot,
 } from '../ports/forge-telemetry'
 import {
+  admissionBarred,
   buildPriority,
   claimDemand,
   dispatchCapacity,
+  EARLY_START_TIERS,
+  LATE_START_TIERS,
+  START_REQUESTS_PER_TICK,
+  startBarrier,
+  type AdmissionKind,
   epilogueLeaf,
   intakeCapacity,
   leafHoldsSlot,
@@ -785,15 +791,6 @@ interface StartPassResult {
   settled: { ticket: string; seq: number; tier: StartTier; started: boolean }[]
 }
 
-/** Start requests the early pass evaluates in a tick, and the late passes
- * together, in tier order, oldest first. */
-const START_REQUESTS_PER_TICK = 8
-/** Start tiers honored before ordinary claims (manual, urgent), and tiers
- * honored inside ordinary intake just before the first ready ticket of their
- * level, or after intake and deferred parked work when intake reaches no such
- * ticket (high, normal, low). */
-const EARLY_START_TIERS: readonly StartTier[] = START_TIERS.slice(0, 2)
-const LATE_START_TIERS: readonly StartTier[] = START_TIERS.slice(2)
 /** Hosted active-build identities one tick resolves; each build once in its life. */
 const IDENTITY_RESOLUTIONS_PER_TICK = 16
 /** Released identity slugs one projection append carries. */
@@ -1369,11 +1366,12 @@ export class Dispatcher {
    * a late pass before each level's first ready ticket, so the passes share
    * one allowance and a tick reads no more requests than one late pass. */
   private lateStartRequests = START_REQUESTS_PER_TICK
-  /** Per tick: the highest start tier (an index into START_TIERS) with a
-   * pending request a pass left unevaluated because its allowance ran out.
-   * Ordinary intake defers ready tickets at that level and below to a later
-   * scan, so no claim overtakes start demand it could not yet weigh. */
-  private unevaluatedStartTier: number = START_TIERS.length
+  /** Per tick: the start barrier (`startBarrier`), the highest tier with a
+   * pending request the tick's allowance leaves unread. Sampled when the tick
+   * starts, so admission before any start pass already respects it, and
+   * raised by a pass that finds a request filed since unread. Every admission
+   * path consults it through `admissionBarred` (SPEC §12). */
+  private startBarrier: StartTier | undefined
   /** Per tick: the janitor's work listing, and the nonterminal children of
    * each node indexed from it on the first landing turn that needs them. The
    * landing gate reads its turn candidates here, never from a new listing. */
@@ -1603,7 +1601,7 @@ export class Dispatcher {
     this.slotWaiters.clear()
     this.lateStartTiersHonored.clear()
     this.lateStartRequests = START_REQUESTS_PER_TICK
-    this.unevaluatedStartTier = START_TIERS.length
+    this.startBarrier = undefined
     this.parkedSettled.clear()
     this.deferredAdmissions.clear()
     this.admissionBoundary = false
@@ -1638,6 +1636,13 @@ export class Dispatcher {
     // Lower-level parked work never takes a free slot before this tick's
     // dispatch has evaluated higher-level claims, while claims can run at all.
     this.admissionBoundary = !opts.observationOnly && this.claimsCanRun(opts, paused)
+    // Start requests this tick cannot read hold back lower-level admission,
+    // whichever stage admits it; they reserve only while they can be
+    // honored (`startClaims`).
+    this.startBarrier =
+      Object.keys(this.startClaims()).length > 0
+        ? startBarrier(Object.values(repoFacts.ticketStarts.pending))
+        : undefined
     const autoMergeSeedFact = undefined
     // Stage 0 — SETTLEMENT: observe foreign executions from durable facts plus
     // provider liveness and settle their completion, lease, and publication.
@@ -1972,16 +1977,23 @@ export class Dispatcher {
     const starts = this.store.repositoryFacts().ticketStarts
     const rank = (request: PendingTicketStart) => START_TIERS.indexOf(startTierOf(request))
     const late = tiers.every((tier) => LATE_START_TIERS.includes(tier))
-    // A higher tier's unevaluated request stays ahead of these tiers' starts.
-    if (tiers.every((tier) => START_TIERS.indexOf(tier) > this.unevaluatedStartTier)) return
+    // A higher tier's unread request stays ahead of these tiers' starts.
+    const readable = tiers.filter((tier) => !this.admissionBarred('start', tier))
     const matching = Object.values(starts.pending)
-      .filter((request) => tiers.includes(startTierOf(request)))
+      .filter((request) => readable.includes(startTierOf(request)))
       .sort((a, b) => rank(a) - rank(b) || a.seq - b.seq)
     const pending = matching.slice(0, late ? this.lateStartRequests : START_REQUESTS_PER_TICK)
-    const unevaluated = matching[pending.length]
-    if (unevaluated !== undefined)
-      this.unevaluatedStartTier = Math.min(this.unevaluatedStartTier, rank(unevaluated))
-    if (pending.length === 0 || paused) return
+    if (paused) return
+    // A request filed since the tick started can push one it sampled out of
+    // the allowance: the barrier rises to the highest unread tier.
+    const unread = matching[pending.length]
+    if (
+      unread !== undefined &&
+      this.claimGateOpen() &&
+      (this.startBarrier === undefined || rank(unread) < START_TIERS.indexOf(this.startBarrier))
+    )
+      this.startBarrier = startTierOf(unread)
+    if (pending.length === 0) return
     if (late) this.lateStartRequests -= pending.length
     const { tickets, config } = this.deps
     const migrations = this.store.repositoryFacts().ticketMigrations
@@ -4241,6 +4253,14 @@ export class Dispatcher {
     return builds
   }
 
+  /** Whether this tick's start barrier holds back admission of this kind at
+   * this level (`admissionBarred`): the one guard waiting work (parked
+   * leaves, nodes and proposers through `slotAdmission`), ordinary claims and
+   * start passes consult. */
+  private admissionBarred(kind: AdmissionKind, level: StartTier): boolean {
+    return admissionBarred(this.startBarrier, kind, level)
+  }
+
   /** Whether ticket claims can run this tick: the one predicate both
    * `dispatch` and the admission boundary use. */
   private claimsCanRun(opts: Pick<TickOpts, 'acceptNewWork'>, paused: boolean): boolean {
@@ -4301,6 +4321,7 @@ export class Dispatcher {
     projection: DispatchCapacity,
     builds: readonly CapacityBuild[],
   ): 'admit' | 'wait' | 'defer' {
+    if (this.admissionBarred('waiting', priority)) return 'wait'
     if (occupied + reservedAhead(projection, { slug, priority }) >= this.deps.config.capacity)
       return 'wait'
     const boundary =
@@ -9328,14 +9349,10 @@ export class Dispatcher {
         }
       }
       if (!targeted && nonUrgentPaused && tierOf(ticket) !== 'urgent') continue
-      // Start requests this tick could not evaluate stay ahead of ready
-      // tickets at their tier and below until a later scan.
-      if (
-        !targeted &&
-        ticket.kind !== 'node' &&
-        this.unevaluatedStartTier <= START_TIERS.indexOf(level)
-      )
-        continue
+      // Start requests this tick cannot read stay ahead of ready tickets at
+      // their tier and below until a later scan. A node ticket's claim takes
+      // no slot.
+      if (!targeted && ticket.kind !== 'node' && this.admissionBarred('claim', level)) continue
       const demand = demandClaim(ticket)
       const budget = targeted ? targeted.budgets[startTier(ticket)] : budgets[level]
       if (ticket.kind !== 'node' && budget <= 0 && !demand) continue

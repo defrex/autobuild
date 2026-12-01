@@ -1683,11 +1683,18 @@ from `dispatch.failed`, which completes an already established build.
 (`ticket.identity-recorded`) into `repositoryReadFacts`. `operator/ticket-start.ts`
 is the one request/cancel seam behind `ab start` (`cli/ticket-start.ts`), the
 `tickets.start` tool and the HTTP start routes. The dispatcher's
-`honorStartRequests` stage runs twice per tick, for `manual` and `urgent`
-requests before intake and for `normal` requests after intake and the deferred
-parked admissions. It admits pending requests through `dispatch()` in its
-targeted mode, which skips the ready listing and scan checkpoint, budgets each
-ticket by its request's tier, but keeps every admission gate.
+`honorStartRequests` stage runs for `manual` and `urgent` requests before
+intake, and for `high`, `normal` and `low` requests inside intake, before the
+first ready ticket at their level, or after intake and the deferred parked
+admissions. The early pass reads at most `START_REQUESTS_PER_TICK` requests and
+the late passes share as many. It admits pending requests through `dispatch()`
+in its targeted mode, which skips the ready listing and scan checkpoint, budgets
+each ticket by its request's tier, but keeps every admission gate. A request the
+allowance leaves unread is the tick's start barrier (`startBarrier` in
+`kernel/dispatch-capacity.ts`), sampled when the tick starts.
+`admissionBarred` is the one guard that applies it: `slotAdmission` consults it
+for parked leaves, nodes and proposers, intake for ordinary claims, and the
+start passes for lower tiers.
 `kernel/build-creation.ts` derives the keyed canonical slug that the dispatcher and
 the hosted server share. The optional `BuildStore.buildCreationIdentity` port says
 whether a store creates at the exact slug (method absent), at that derived slug for

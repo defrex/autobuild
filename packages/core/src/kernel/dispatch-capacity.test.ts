@@ -9,6 +9,7 @@ import {
 } from './generators/optimization-log'
 import { reduceBuild } from './reducer'
 import {
+  admissionBarred,
   buildPriority,
   capacityExplanation,
   dispatchCapacity as projectCapacity,
@@ -25,6 +26,7 @@ import {
   slotRequest,
   slotState,
   slotWaitText,
+  startBarrier,
   startCapacity,
   startClaimDemand,
   strandedNodeWorkspace,
@@ -1667,5 +1669,34 @@ describe('node slot model (SPEC §12 "What holds a slot")', () => {
       { slug: 'waiting', request: 'verification' },
     ])
     expect(intakeCapacity(capacity)).toBeLessThan(0)
+  })
+})
+
+describe('the start barrier (SPEC §12)', () => {
+  test('is the highest tier the early or the shared late allowance leaves unread', () => {
+    let seq = 0
+    const requests = (count: number, tier: 'manual' | 'urgent' | 'high' | 'normal' | 'low') =>
+      Array.from({ length: count }, () => ({
+        priority: tier === 'high' || tier === 'low' ? ('normal' as const) : tier,
+        ...(tier === 'high' || tier === 'low' ? { level: tier } : {}),
+        seq: ++seq,
+      }))
+    expect(startBarrier([...requests(8, 'urgent'), ...requests(8, 'high')])).toBeUndefined()
+    // Listed out of order: the ninth in tier order is unread.
+    expect(startBarrier([...requests(1, 'urgent'), ...requests(8, 'manual')])).toBe('urgent')
+    expect(
+      startBarrier([...requests(8, 'urgent'), ...requests(3, 'high'), ...requests(6, 'normal')]),
+    ).toBe('normal')
+    expect(startBarrier([...requests(9, 'urgent'), ...requests(9, 'high')])).toBe('urgent')
+  })
+
+  test('holds back lower levels and same-level claims, never same-level waiting work', () => {
+    const levels = ['urgent', 'high', 'normal'] as const
+    const barred = (kind: 'waiting' | 'claim' | 'start') =>
+      levels.filter((level) => admissionBarred('high', kind, level))
+    expect(barred('waiting')).toEqual(['normal'])
+    expect(barred('start')).toEqual(['normal'])
+    expect(barred('claim')).toEqual(['high', 'normal'])
+    expect(admissionBarred(undefined, 'claim', 'low')).toBe(false)
   })
 })

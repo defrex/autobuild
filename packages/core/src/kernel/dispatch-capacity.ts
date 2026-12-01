@@ -214,6 +214,54 @@ export function startClaimDemand(facts: {
   return demand
 }
 
+/** Start requests the early start pass (manual, urgent) evaluates in one
+ * tick, and the late passes (high, normal, low) together: each pass reads
+ * its requests in tier order, oldest first. */
+export const START_REQUESTS_PER_TICK = 8
+export const EARLY_START_TIERS: readonly StartTier[] = START_TIERS.slice(0, 2)
+export const LATE_START_TIERS: readonly StartTier[] = START_TIERS.slice(2)
+
+/** The start barrier of a tick (SPEC §12 "Slot admission order"): the
+ * highest tier with a pending request the tick's evaluation allowance
+ * (`START_REQUESTS_PER_TICK` early and as many late) leaves unread, or
+ * undefined when every pending request is read. In memory over the
+ * repository's pending requests. */
+export function startBarrier(
+  pending: Iterable<{ priority: TicketStartPriority; level?: 'high' | 'low'; seq: number }>,
+): StartTier | undefined {
+  const rank = (request: { priority: TicketStartPriority; level?: 'high' | 'low' }) =>
+    START_TIERS.indexOf(startTierOf(request))
+  const sorted = [...pending].sort((a, b) => rank(a) - rank(b) || a.seq - b.seq)
+  for (const tiers of [EARLY_START_TIERS, LATE_START_TIERS]) {
+    const unread = sorted.filter((request) => tiers.includes(startTierOf(request)))[
+      START_REQUESTS_PER_TICK
+    ]
+    if (unread !== undefined) return startTierOf(unread)
+  }
+  return undefined
+}
+
+/** What competes for a free slot at one level: `waiting` work (a parked
+ * leaf, a node or a proposer), an ordinary ready-ticket `claim` (an
+ * optimization attempt's included) or a `start` request of that tier. */
+export type AdmissionKind = 'waiting' | 'claim' | 'start'
+
+/** The one guard every admission path consults: whether a tick's start
+ * barrier holds back admission of this kind at this level. An unread request
+ * at level L outranks everything below L, and at L it outranks L's ready
+ * tickets but not L's waiting work, which goes ahead of L's claims, nor L's
+ * older requests, which were read. Higher levels are unaffected. */
+export function admissionBarred(
+  barrier: StartTier | undefined,
+  kind: AdmissionKind,
+  level: StartTier,
+): boolean {
+  if (barrier === undefined) return false
+  const rank = START_TIERS.indexOf(level)
+  const held = START_TIERS.indexOf(barrier)
+  return kind === 'claim' ? rank >= held : rank > held
+}
+
 /** Pending start requests of the named tiers. */
 function startsOf(capacity: DispatchCapacity, tiers: readonly StartTier[]): number {
   return tiers.reduce((sum, tier) => sum + (capacity.startRequests?.[tier] ?? 0), 0)

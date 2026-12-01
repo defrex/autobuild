@@ -18853,6 +18853,125 @@ describe('capacity counts builds running work, not builds parked for a merge dec
         expect(h.launches).toEqual([])
         await finish(h, busy)
       })
+
+      // A tick reads eight late-tier start requests (SPEC §12). Nine high
+      // requests leave R9 unread: a barrier at high for that tick, whichever
+      // stage would admit the subject. Slots are free for everything.
+      describe('an unread high start request holds back lower-level admission', () => {
+        type Kind = 'claim' | 'leaf' | 'node' | 'proposer'
+        const requests = Array.from({ length: 9 }, (_, i) => `R${i + 1}`)
+        const read = requests.slice(0, 8)
+        /** A node with an accepted objective at `level`: with no baseline it
+         * waits to measure one, with one it waits to propose. */
+        const optimizationNode = async (h: Harness, level: TicketPriority, baseline: boolean) => {
+          const slug = 'subject'
+          h.forge.seedBranch(`ab-node/${slug}`, BASE_SHA)
+          await h.store.createBuild({ slug, repo: REPO, branch: `ab-node/${slug}` })
+          await h.store.append(slug, {
+            actor: DISPATCHER,
+            type: 'build.created',
+            payload: {
+              ticket: { source: 'fake', id: 'NODE' },
+              repo: REPO,
+              baseBranch: 'main',
+              kind: 'node',
+              ...createdPriorityFields(level),
+            },
+          })
+          await h.store.append(slug, {
+            actor: DISPATCHER,
+            type: 'optimization.objective-accepted',
+            payload: {
+              objective: commandObjective(),
+              revision: 1,
+              harnessPin: BASE_SHA,
+              specRev: 0,
+            },
+          })
+          await h.store.append(slug, {
+            actor: DISPATCHER,
+            type: 'node.opened',
+            payload: { sha: BASE_SHA },
+          })
+          if (baseline)
+            await h.store.append(slug, {
+              actor: KERNEL,
+              type: 'optimization.baseline-measured',
+              payload: {
+                revision: 1,
+                head: BASE_SHA,
+                harnessPin: BASE_SHA,
+                samples: 5,
+                median: 50,
+                spread: 1,
+              },
+            })
+          return slug
+        }
+        /** The subject of one kind at `level`; returns what its launch records. */
+        const seed = async (h: Harness, kind: Kind, level: TicketPriority): Promise<string> => {
+          if (kind === 'claim') {
+            h.tickets.add(readyTicket('S', { priority: level }))
+            return 'S'
+          }
+          if (kind !== 'leaf') return optimizationNode(h, level, kind === 'proposer')
+          const slug = await conflictedParked(h, 'subject', 2)
+          if (level !== 'normal') await setPriority(h, slug, level)
+          return slug
+        }
+        // Relative to the barrier, urgent is higher, high the same level and
+        // normal lower. Each row: the first launches of tick 1 and of tick 2.
+        // A claim at high waits behind R9; waiting work at high keeps its
+        // place ahead of high claims; nothing at normal is admitted. Waiting
+        // work launches as it is admitted, claims once the tick has claimed.
+        const rows: [Kind, TicketPriority, string[], string[]][] = []
+        for (const kind of ['claim', 'leaf', 'node', 'proposer'] as const) {
+          const waiting = kind !== 'claim'
+          rows.push([kind, 'urgent', ['S', ...read], ['R9']])
+          rows.push([kind, 'high', waiting ? ['S', ...read] : read, waiting ? ['R9'] : ['R9', 'S']])
+          rows.push([kind, 'normal', read, waiting ? ['S', 'R9'] : ['R9', 'S']])
+        }
+        for (const [kind, level, tick1, tick2] of rows)
+          test(`a ${level} ${kind}: ${tick1.join(' ')} | ${tick2.join(' ')}`, async () => {
+            const gets: string[] = []
+            const h = harness({
+              toml: `capacity = 16\n${VERIFY_TOML}`,
+              onLaunch: claimOnLaunch,
+              wrapTickets: (source) => {
+                const get = source.get.bind(source)
+                source.get = async (id) => {
+                  gets.push(id)
+                  return get(id)
+                }
+                return source
+              },
+            })
+            for (const id of requests) {
+              h.tickets.add(readyTicket(id))
+              await requestStart(h, id, 'high')
+            }
+            const subject = await seed(h, kind, level)
+            const seen = new Set<string>()
+            const tick = async () => {
+              gets.length = 0
+              const from = h.launches.length
+              await h.dispatcher.tick()
+              const admitted: string[] = []
+              for (const slug of h.launches.slice(from)) {
+                if (seen.has(slug)) continue
+                seen.add(slug)
+                admitted.push(slug === subject ? 'S' : (await h.store.getBuild(slug))!.ticket!.id)
+              }
+              return { admitted, requestGets: gets.filter((id) => requests.includes(id)) }
+            }
+            // One read per request the allowance covers; R9 is never read.
+            expect(await tick()).toEqual({ admitted: tick1, requestGets: read })
+            h.clock.advance(60_000)
+            const next = await tick()
+            expect(next.admitted).toEqual(tick2)
+            expect(next.requestGets.filter((id) => id === 'R9')).toEqual(['R9'])
+          })
+      })
     })
   })
 })
