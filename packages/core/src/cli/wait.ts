@@ -60,10 +60,10 @@ import type { BuildRecord } from '../store/types'
 import { withAmbientReadStore, type StoreOpener } from './store-opening'
 import {
   assertReadScope,
-  BUILD_ATTENTION_EVENTS,
   compileEventGlobs,
   decodeCursor,
   encodeCursor,
+  isDefaultBuildAttention,
   parseDurationMs,
   projectRecord,
   projectAttentionRecord,
@@ -113,19 +113,6 @@ export interface EventGlob {
   regex: RegExp
   /** The original `--event` glob — what a matching record's `condition` names. */
   text: string
-}
-
-/** Default attention membership. A `target.rewritten` wakes only for a node,
- * once per episode (its first fact); a leaf's kernel owns the response. */
-function isAttentionEvent(
-  event: Pick<AbEvent, 'type'> & { seq?: number },
-  state: BuildState | undefined,
-): boolean {
-  if (event.type === 'target.rewritten')
-    return (
-      state?.kind === 'node' && (event.seq === undefined || event.seq === state.targetRewriteSince)
-    )
-  return (BUILD_ATTENTION_EVENTS as readonly string[]).includes(event.type)
 }
 
 /**
@@ -205,7 +192,8 @@ function attentionFrom(
 
 /** Does one condition body hold over a reduction? Attention includes current
  * escalation and merge state; an open ticket wait's own escalation is not
- * attention (SPEC §11 "Ticket waits"). */
+ * attention (SPEC §11 "Ticket waits"). A restack conflict in flight is not
+ * attention — reconcile resolves it; `restack-conflicted` opts into it. */
 function stateSatisfies(
   cond: ConditionBody,
   state: BuildState,
@@ -241,8 +229,6 @@ function stateSatisfies(
         state.janitor?.attention === true ||
         (state.kind === 'node' && !!state.targetRewrite) ||
         awaitsConsent(state, restack) ||
-        !!state.nodeRestack?.conflict ||
-        !!(restack.active && restack.replay?.conflicted) ||
         actionableEscalations(state).length > 0 ||
         currentCiFailure(state) !== undefined ||
         attentionFrom(events, state) !== null
@@ -296,9 +282,7 @@ export function matchEvent(
       return text
     if (
       cond.kind === 'attention' &&
-      (isAttentionEvent(event, Array.isArray(events) ? undefined : events.state) ||
-        (event.type === 'restack.replayed' &&
-          !!(event.payload as { conflicted?: boolean })?.conflicted) ||
+      (isDefaultBuildAttention(event, Array.isArray(events) ? undefined : events.state) ||
         (!Array.isArray(events) && stateSatisfies(cond, events.state, events)) ||
         attentionFrom(events) !== null)
     )
@@ -343,9 +327,7 @@ function matchFirst(
       return text
     if (
       cond.kind === 'attention' &&
-      (isAttentionEvent(event, Array.isArray(events) ? undefined : events.state) ||
-        (event.type === 'restack.replayed' &&
-          !!(event.payload as { conflicted?: boolean })?.conflicted) ||
+      (isDefaultBuildAttention(event, Array.isArray(events) ? undefined : events.state) ||
         (!Array.isArray(events) && stateSatisfies(cond, events.state, events)) ||
         attentionFrom(events) !== null)
     )
@@ -530,10 +512,8 @@ export async function abWait(opts: AbWaitOpts): Promise<number> {
           event.type === 'build.janitor-escalated' ||
           event.type === 'integration.landed' ||
           event.type === 'integration.verification-failed' ||
-          event.type === 'node.item-conflicted' ||
           event.type === 'landing.consent-revoked' ||
-          event.type === 'pr.checks-failed' ||
-          (event.type === 'restack.replayed' && event.payload.conflicted)
+          event.type === 'pr.checks-failed'
         )
           return conditions
         if (

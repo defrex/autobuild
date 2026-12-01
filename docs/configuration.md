@@ -4309,7 +4309,7 @@ build or repository catalog, or `dispatcher.lost`; a glob that matches nothing
 is rejected. Every error names the hook, at startup and on reload.
 
 **Default filter.** A hook without `events` receives exactly `ab watch`'s default
-attention set: the build attention events, conflicted restacks, the derived
+attention set: the build attention events, the derived
 `build.consent-ready` and `build.merge-decision` observations, repository
 attention including `hook.failing`, `hook.recovered` and `hook.skipped`, the
 derived persistent-failure observations, and `dispatcher.lost`. Supplying
