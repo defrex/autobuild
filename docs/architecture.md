@@ -906,17 +906,19 @@ restart boundary, so the engine re-runs implement, review, verify and finalize
 without special cases, and the terminal guard lets the re-run finalize and
 verify attempts complete again.
 Slot admission order (SPEC §12) is arithmetic in `kernel/dispatch-capacity.ts`:
-waiting entries carry the build's reduced `priority` (`build.created`,
-`build.priority-set`), `startClaimDemand` counts pending start requests by
-tier, `reservedAhead` counts the manual requests ahead of an urgent waiter and
-also the urgent reservations, urgent requests and the latest admission scan's
-`urgentWaiting` ahead of a normal waiter, `intakeCapacity` gives ordinary urgent
-and normal claims separate budgets, and `startCapacity` gives each start tier
-its own. The
-dispatcher's `leafAdmission`, `nodeAdmission` and proposer admission defer a
-normal waiter that fits while claims can run; `dispatch` forces that tick's
-admission scan once per deferral key, and `admitDeferredParked` retries the
-deferred admissions only after the scan completed its urgent decision: a leaf
+waiting entries carry the build's level (`buildPriority` over the reduced
+`priority` and `priorityLevel` that `build.created` and `build.priority-set`
+set), `startClaimDemand` counts pending start requests by tier (`startTierOf`),
+`reservedAhead` counts, ahead of a waiter at one level, the manual requests and
+every higher level's waiters, start requests and the latest admission scan's
+claim demand (`urgentWaiting`, `highWaiting`, `normalWaiting`, read by
+`claimDemand`), `intakeCapacity` gives each level's ordinary claims its own
+budget, and `startCapacity` gives each start tier its own. The dispatcher's
+`leafAdmission`, `nodeAdmission` and proposer admission defer a non-urgent
+waiter that fits while claims can run and a higher-level claim can exist
+(`higherClaimsPossible`); `dispatch` forces that tick's admission scan once per
+deferral key, and `admitDeferredParked` retries the deferred admissions only
+after the scan decided claims at every level: a leaf
 through the build sweep, a node reconcile through `cascadeNode`, any other node
 need through `admitNode`, and a proposal through `admitProposers`.
 Ticket waits (SPEC §11) span four seams. `cli/terminals.ts` (`waitOn`, routed

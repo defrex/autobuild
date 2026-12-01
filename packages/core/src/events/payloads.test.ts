@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'bun:test'
+import { z } from 'zod'
+import { projectPayload } from './compatibility'
 import { validateEventWrite, type EventWrite } from './catalog'
 import { DISPATCHER, KERNEL, agentActor, humanActor } from './envelope'
 import { eventPayloadSchemas, normalizeVerifyCompletion, REOPEN_FEEDBACK_LIMIT } from './payloads'
@@ -1623,13 +1625,26 @@ test('a reopen carries bounded feedback, a spec, or both, and never neither', ()
   ).toThrow()
 })
 
-test('a build priority is urgent or normal and only a human sets it', () => {
+test('a build priority keeps its two-level field, a level refines it, and only a human sets it', () => {
   const write = (payload: unknown, actor = humanActor('alice')) =>
     validateEventWrite({ actor, type: 'build.priority-set', payload })
   expect(write({ priority: 'urgent' }).payload).toEqual({ priority: 'urgent' })
   expect(write({ priority: 'normal' }).payload).toEqual({ priority: 'normal' })
+  expect(write({ priority: 'normal', level: 'low' }).payload).toEqual({
+    priority: 'normal',
+    level: 'low',
+  })
   expect(() => write({})).toThrow()
+  // The persisted field never widens: older readers would fail on it.
   expect(() => write({ priority: 'high' })).toThrow()
+  expect(() => write({ priority: 'normal', level: 'normal' })).toThrow()
+  // An older reader's strict schema drops the level and reads normal.
+  expect(
+    projectPayload(z.strictObject({ priority: z.enum(['urgent', 'normal']) }), {
+      priority: 'normal',
+      level: 'high',
+    }),
+  ).toEqual({ priority: 'normal' })
   expect(() => write({ priority: 'urgent', reason: 'x' })).toThrow()
   expect(() => write({ priority: 'urgent' }, DISPATCHER)).toThrow()
   const created = (extra: object) =>
@@ -1639,6 +1654,8 @@ test('a build priority is urgent or normal and only a human sets it', () => {
       payload: { ticket: { source: 'fake', id: 'T-1' }, repo: 'o/r', baseBranch: 'main', ...extra },
     })
   expect(created({ priority: 'urgent' }).payload).toMatchObject({ priority: 'urgent' })
+  expect(created({ level: 'high' }).payload).toMatchObject({ level: 'high' })
+  expect(() => created({ level: 'urgent' })).toThrow()
   // Normal is omitted, never written.
   expect(() => created({ priority: 'normal' })).toThrow()
 })

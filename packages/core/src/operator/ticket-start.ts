@@ -1,15 +1,16 @@
 /** Operator single-ticket start requests (AUT-1293): a durable, attributed
  * request that the running dispatcher claims one named ticket through the
  * ordinary admission gates on its next tick with a free slot in the request's
- * tier (`manual`, `urgent` or `normal`, SPEC §12), independent of intake. The
+ * tier (`manual`, `urgent`, `high`, `normal` or `low`, SPEC §12), independent of intake. The
  * request only canonicalizes the id; the dispatcher decides and settles
  * eligibility. One invocation costs one source `get`, one reduced-value
  * read and at most one append, whatever the number of builds. */
 import { humanActor, type Via } from '../events/envelope'
-import type { RepositoryEventEnvelope, TicketStartPriority } from '../events/repository'
+import type { RepositoryEventEnvelope } from '../events/repository'
 import { ticketStartKey } from '../kernel/ticket-starts'
 import type { TicketRef } from '../ontology'
 import { requireTicket } from '../ports/tickets/operations'
+import { startTierFields, startTierOf, type StartTier } from '../ports/tickets/priority'
 import type { TicketSource } from '../ports/types'
 import { readRepositoryFacts } from '../store/reduced-reads'
 import { OperatorControlError } from './control'
@@ -24,7 +25,7 @@ interface TicketStartOptions {
   user: string
   via?: Via
   /** The request's admission tier; `manual` when omitted. */
-  priority?: TicketStartPriority
+  priority?: StartTier
 }
 
 export interface TicketStartRequested {
@@ -36,7 +37,7 @@ export interface TicketStartRequested {
   updated: boolean
   /** The pending request's first seq, unchanged by a priority update. */
   request: number
-  priority: TicketStartPriority
+  priority: StartTier
   requestedAt: string
   ticket: TicketRef
   event?: RepositoryEventEnvelope
@@ -60,7 +61,7 @@ export async function requestTicketStart(opts: TicketStartOptions): Promise<Tick
   await opts.store.ensureRepo(opts.repo)
   const facts = (await readRepositoryFacts(opts.store, opts.repo, true)).value
   const pending = facts.ticketStarts.pending[ticketStartKey(ticket)]
-  if (pending?.priority === priority)
+  if (pending !== undefined && startTierOf(pending) === priority)
     return {
       status: 'pending',
       existing: true,
@@ -73,7 +74,7 @@ export async function requestTicketStart(opts: TicketStartOptions): Promise<Tick
   const event = await opts.store.appendRepo(opts.repo, {
     actor: humanActor(opts.user, opts.via),
     type: 'ticket.start-requested',
-    payload: { ticket: pending?.ticket ?? ticket, priority },
+    payload: { ticket: pending?.ticket ?? ticket, ...startTierFields(priority) },
   })
   if (pending !== undefined)
     return {
@@ -131,7 +132,7 @@ export async function controlTicketStart(opts: {
   user: string
   via?: Via
   cancel?: boolean
-  priority?: TicketStartPriority
+  priority?: StartTier
 }): Promise<TicketStartRequested | TicketStartCancelled> {
   if (opts.cancel && opts.priority !== undefined)
     throw new OperatorControlError(

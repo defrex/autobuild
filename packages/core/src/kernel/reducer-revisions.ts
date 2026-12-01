@@ -83,4 +83,9 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'publicationState/shape/6hw8qpns3s': '#1359 clean-restack verify policy and boundary',
   'build/fold/rn0n0mihd9': '#1359 clean-restack re-verification boundary',
   'logIndex/fold/3yvjztpvdb': '#1359 clean-restack re-verification boundary',
+  'build/shape/dtklvw6hfs': '#1354 four-level build and start priority',
+  'ticketStarts/shape/dzxrbuuq7e': '#1354 four-level build and start priority',
+  'repositoryReadFacts/shape/5yo149tiqz': '#1354 four-level build and start priority',
+  'build/fold/zdrl0ibew9': '#1354 high and low levels refine build and start priority',
+  'ticketStarts/fold/8fp156vze2': '#1354 high and low levels refine build and start priority',
 }

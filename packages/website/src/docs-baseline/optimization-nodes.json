@@ -4,7 +4,7 @@
   "title": "Optimization nodes",
   "group": "concepts",
   "description": "Let a node propose, measure and land its own attempts toward a metric or a judge panel, within a budget you approve once.",
-  "textHash": "1e7e3221d131d11d3dfd4660138920df4320b89eba53111acd6544c8af1fa036",
+  "textHash": "151606c3008f80beb04a24c962d24b75941397711f973e3b7eceaec473f1b75f",
   "headings": [
     "When to use one",
     "A run, end to end",

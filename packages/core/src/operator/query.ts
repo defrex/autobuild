@@ -5,7 +5,7 @@ import { enrichIntegrationRows } from '../cli/dashboard/integration-row'
 import {
   dispatchCapacity,
   startClaimDemand,
-  urgentClaimDemand,
+  claimDemand,
   type CapacityBuild,
 } from '../kernel/dispatch-capacity'
 import { landingRestackDue } from '../kernel/engine'
@@ -467,7 +467,7 @@ async function dashboardFromView(
     ...(status.warningNotice !== undefined ? [status.warningNotice] : []),
   ]
   const capacityProjection = dispatchCapacity(capacityBuilds, config.capacity, opts.clock(), {
-    urgentClaims: urgentClaimDemand(repositoryEvents),
+    claims: claimDemand(repositoryEvents),
     openPrs: {
       policy: config.policy,
       engaged: repositoryEvents.openPrBackpressure !== undefined,
