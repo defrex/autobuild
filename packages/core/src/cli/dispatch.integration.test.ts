@@ -99,10 +99,13 @@ import type { HarvestExecution, HarvestExecutionStart } from '../ports/workspace
 import { systemClock, textContent, type BuildStore, type Clock } from '../store/types'
 import { manualClock, steppingClock } from '../testing/fixed'
 import {
+  budgetedFetch,
   createInvocationBudget,
   InvocationBudgetExhaustedError,
+  InvocationDeadlineError,
   invocationSignal,
 } from '../processes/invocation-budget'
+import { stallingFetch } from '../testing/invocation-budget'
 import { FakeRefreshScheduler } from '../testing/refresh-scheduler'
 import {
   CONFORMING_BODY,
@@ -1267,6 +1270,49 @@ describe('abDispatch guards', () => {
         await fx.cleanup()
       }
     }, 10_000)
+
+  test('a build launch whose credential delegation stalls is cancelled at the work deadline', async () => {
+    const clock = manualClock()
+    const fx = await makeFixture(
+      readyTicket('stalled-delegation'),
+      happyHandlers(),
+      DISPATCH_CONFIG_TOML,
+      clock,
+    )
+    const timers = new ManualTimers()
+    const { budget, opts } = boundedOnce(fx, clock, timers)
+    const wire = stallingFetch()
+    let starts = 0
+    try {
+      const dispatch = abDispatch({
+        ...opts,
+        wire: () => {
+          const wiring = fx.wire()
+          // A remote store: the launch delegates through the real helper and
+          // the bounded host fetch `defaultWire` installs.
+          wiring.storeRef = 'http://store.invalid'
+          wiring.token = 'parent-token'
+          wiring.budgetSeams = { fetchFn: budgetedFetch(wire.base), invocationSignal }
+          wiring.buildExecution = {
+            start: async () => {
+              starts++
+              throw new Error('unreachable: delegation never answered')
+            },
+          }
+          return wiring
+        },
+      })
+      await pumpUntil(() => wire.signals.length > 0, 'the stalled delegation request')
+      timers.fire(WORK_MS)
+      await dispatch
+      expect(wire.signals[0]?.reason).toBeInstanceOf(InvocationDeadlineError)
+      expect(starts).toBe(0)
+      await expectCleanBudgetStop(fx)
+      budget.dispose()
+    } finally {
+      await fx.cleanup()
+    }
+  }, 10_000)
 
   /** A remote provider whose provision blocks until the ambient phase signal
    * fires, except for the calls `instant` lets through. */

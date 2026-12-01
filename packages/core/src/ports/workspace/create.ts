@@ -173,7 +173,7 @@ export async function createWorkspaceProvider(
               _ref: string,
               _token: string | undefined,
               target: Parameters<typeof delegateCredential>[2],
-            ) => delegateCredential(opts.storeRef!, opts.storeToken, target),
+            ) => delegateCredential(opts.storeRef!, opts.storeToken, target, opts.fetchFn),
           }
         : {}),
       ...(opts.accounts !== undefined ? { accounts: opts.accounts } : {}),

@@ -1799,6 +1799,7 @@ export class VercelSandboxProvider implements WorkspaceProvider {
       this.options.storeRef,
       this.options.storeToken,
       { kind: 'build-runner', id: buildSlugFromBranch(opts.branch) },
+      this.options.fetch,
     )
     const rawOrigin = await this.origin()
     const origin = cleanGithubOrigin(rawOrigin)
@@ -2289,6 +2290,7 @@ export class VercelSandboxProvider implements WorkspaceProvider {
         this.options.storeRef,
         this.options.storeToken,
         { kind: 'build-runner', id: input.slug },
+        this.options.fetch,
       ))
     const ref = input.workspaceRef
     if (this.active.has(ref)) throw new Error(`sandbox ${ref} already has a live execution`)

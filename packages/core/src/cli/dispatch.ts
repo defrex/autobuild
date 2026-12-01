@@ -377,6 +377,15 @@ export interface DispatchWiring {
   releaseAccounts?: () => Promise<void>
 
   credentialIssuer?: typeof delegateCredential
+  /** Bounded invocation only: the cancelling host fetch and ambient signal
+   * reader `defaultWire` gives the primary adapters. The loop applies them to
+   * the requests it makes itself (credential delegation, ticket grants) and
+   * to the secondary store and ticket adapters it builds for a harvest.
+   * Absent ⇒ global `fetch`, unchanged. */
+  budgetSeams?: {
+    fetchFn: typeof fetch
+    invocationSignal: () => AbortSignal | undefined
+  }
   store: BuildStore
   tickets: TicketSource
   forge: Forge
@@ -831,6 +840,7 @@ async function defaultWire(
     uuids: randomUuids(),
     clock: systemClock,
     plugins,
+    ...(budgetSeams !== undefined ? { budgetSeams } : {}),
     updateRuntimeReferences: (effectiveConfig) => {
       allAccounts = effectiveConfig.accounts
       accounts = selectedExecutionAccounts(effectiveConfig)
@@ -2731,6 +2741,7 @@ class DispatchLoop {
     }
 
     const { store, tickets, runtimes, ids, uuids, clock, storeRef, token } = this.wiring
+    const fetchFn = this.wiring.budgetSeams?.fetchFn
     const harvestDeps = {
       shutdownSignal: AbortSignal.any([
         this.localHarvestShutdown.signal,
@@ -2749,6 +2760,7 @@ class DispatchLoop {
       uuids,
       clock,
       instance: `${this.host}-harvest-${ids('inst')}`,
+      ...(fetchFn !== undefined ? { fetchFn } : {}),
       ...(this.repoLeaseHolder !== undefined ? { leaseHolder: this.repoLeaseHolder } : {}),
       holdsAuthority: () => this.holdsRepoAuthority(),
       sessionEnv: {
@@ -2779,6 +2791,7 @@ class DispatchLoop {
           this.repoIdentity,
           harvestDeps.instance,
           'runner',
+          fetchFn,
         )
         let remoteRunnerStore: RemoteBuildStore | undefined
         let preparedRun: { run: string } | undefined
@@ -2812,8 +2825,13 @@ class DispatchLoop {
                 id: prepared.run,
                 leaseHolder: this.repoLeaseHolder ?? harvestDeps.instance,
               },
+              fetchFn,
             )
-            remoteRunnerStore = new RemoteBuildStore({ url: storeRef, token: buildScoped })
+            remoteRunnerStore = new RemoteBuildStore({
+              url: storeRef,
+              token: buildScoped,
+              ...(fetchFn !== undefined ? { fetchFn } : {}),
+            })
           }
           const sessionEnv = {
             ...harvestDeps.sessionEnv,
@@ -2823,11 +2841,12 @@ class DispatchLoop {
           }
           let renewalFailure: unknown
           renew = setInterval(() => {
-            void ticketGrantRequest(ticketUrl, issued.token, {
-              action: 'renew',
-              repo: this.repoIdentity,
-              id: issued.grant.id,
-            }).catch((error) => {
+            void ticketGrantRequest(
+              ticketUrl,
+              issued.token,
+              { action: 'renew', repo: this.repoIdentity, id: issued.grant.id },
+              fetchFn,
+            ).catch((error) => {
               renewalFailure = error
             })
           }, 60_000)
@@ -2837,7 +2856,10 @@ class DispatchLoop {
             this.opts.targetRepo,
             undefined,
             this.wiring.plugins,
-            this.opts.repository !== undefined ? { repository: this.repoIdentity } : {},
+            {
+              ...(this.opts.repository !== undefined ? { repository: this.repoIdentity } : {}),
+              ...this.wiring.budgetSeams,
+            },
           )
           const result = await new HarvestRunner({
             ...harvestDeps,
@@ -2860,6 +2882,9 @@ class DispatchLoop {
               await remoteRunnerStore.close()
             }
           } finally {
+            // Revocation is compensation, not new work: it keeps global fetch
+            // and its own 15 s bound so a work-deadline stop still releases
+            // the grant rather than leaving it to expiry.
             await ticketGrantRequest(ticketUrl, ticketToken, {
               action: 'revoke',
               repo: this.repoIdentity,
@@ -2882,14 +2907,23 @@ class DispatchLoop {
           leaseHolder: this.repoLeaseHolder ?? harvestDeps.instance,
         },
       })
-      const scoped = await (this.wiring.credentialIssuer ?? delegateCredential)(storeRef, token, {
-        kind: 'harvest-runner',
-        execution: harvestDeps.instance,
-        repo: this.repoIdentity,
-        id: prepared.run,
-        leaseHolder: this.repoLeaseHolder ?? harvestDeps.instance,
+      const scoped = await (this.wiring.credentialIssuer ?? delegateCredential)(
+        storeRef,
+        token,
+        {
+          kind: 'harvest-runner',
+          execution: harvestDeps.instance,
+          repo: this.repoIdentity,
+          id: prepared.run,
+          leaseHolder: this.repoLeaseHolder ?? harvestDeps.instance,
+        },
+        fetchFn,
+      )
+      const runnerStore = new RemoteBuildStore({
+        url: storeRef,
+        token: scoped,
+        ...(fetchFn !== undefined ? { fetchFn } : {}),
       })
-      const runnerStore = new RemoteBuildStore({ url: storeRef, token: scoped })
       try {
         const runnerTickets =
           harvestDeps.config.tickets.source === 'hosted'
@@ -2908,7 +2942,10 @@ class DispatchLoop {
                   storeRef,
                 }).localStateRoot,
                 this.wiring.plugins,
-                this.opts.repository !== undefined ? { repository: this.repoIdentity } : {},
+                {
+                  ...(this.opts.repository !== undefined ? { repository: this.repoIdentity } : {}),
+                  ...this.wiring.budgetSeams,
+                },
               )
             : harvestDeps.tickets
         return await new HarvestRunner({
@@ -3069,6 +3106,7 @@ class DispatchLoop {
                 id: prepared.run,
                 leaseHolder: this.repoLeaseHolder ?? execution,
               },
+              this.wiring.budgetSeams?.fetchFn,
             ),
           }
         : undefined
@@ -3090,14 +3128,16 @@ class DispatchLoop {
           repo,
           execution,
           'runner',
+          this.wiring.budgetSeams?.fetchFn,
         )
         ticketAuthority = { url: ticketConfig.url, token: issued.token, id: issued.grant.id }
         renewTickets = setInterval(() => {
-          void ticketGrantRequest(ticketConfig.url!, issued.token, {
-            action: 'renew',
-            repo,
-            id: issued.grant.id,
-          }).catch(() => {
+          void ticketGrantRequest(
+            ticketConfig.url!,
+            issued.token,
+            { action: 'renew', repo, id: issued.grant.id },
+            this.wiring.budgetSeams?.fetchFn,
+          ).catch(() => {
             // Expiry fails subsequent reads closed; the guest cannot regain project authority.
           })
         }, 60_000)
@@ -3200,6 +3240,7 @@ class DispatchLoop {
       }
     } finally {
       if (renewTickets) clearInterval(renewTickets)
+      // Compensation keeps global fetch and its own 15 s bound (see above).
       if (ticketAuthority && !detached.value)
         await ticketGrantRequest(ticketAuthority.url, ticketAuthority.token, {
           action: 'revoke',
@@ -3695,6 +3736,7 @@ class DispatchLoop {
               this.wiring.storeRef,
               this.wiring.token,
               { kind: 'build-runner', id: slug },
+              this.wiring.budgetSeams?.fetchFn,
             ),
           }
         : undefined

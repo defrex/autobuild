@@ -308,7 +308,7 @@ Ticket-source, forge and workspace-provider factories also receive `fetch` and `
 
 Workspace-provider factories also receive optional host-derived seams (API 1.7), absent when the call site has none; ignoring them changes nothing.
 
-- **`storeRef`, `delegateCredential`** Store URL and credential-exchange callback; guaranteed when the registration declares `capabilities.storeRequirements`.
+- **`storeRef`, `delegateCredential`** Store URL and credential-exchange callback; guaranteed when the registration declares `capabilities.storeRequirements`. In a bounded invocation the exchange goes through the host `fetch`, so it is cancelled at the deadline too.
 - **`runtimeReferences`** The host's effective runtime routes.
 - **`origin`, `remoteBranchHead`** Checkout-less readers; when absent, fall back to host `git` from `repoRoot`.
 

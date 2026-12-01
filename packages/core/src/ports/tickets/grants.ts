@@ -6,8 +6,15 @@ import {
 } from '../../store/remote/version'
 import { ticketGrantResponseSchema } from './remote-protocol'
 
-export async function ticketGrantRequest(url: string, token: string, input: unknown) {
-  const response = await fetch(`${url.replace(/\/+$/, '')}/tickets/grants`, {
+/** `fetchFn` is the host fetch (absent ⇒ global `fetch`); a bounded
+ * dispatcher invocation passes one that also cancels at its deadline. */
+export async function ticketGrantRequest(
+  url: string,
+  token: string,
+  input: unknown,
+  fetchFn: typeof fetch = fetch,
+) {
+  const response = await fetchFn(`${url.replace(/\/+$/, '')}/tickets/grants`, {
     method: 'POST',
     headers: {
       authorization: `Bearer ${token}`,
@@ -40,8 +47,9 @@ export async function issueTicketGrant(
   repo: string,
   execution: string,
   kind: 'runner' | 'phase',
+  fetchFn?: typeof fetch,
 ) {
   return ticketGrantResponseSchema.parse(
-    await ticketGrantRequest(url, token, { action: 'issue', repo, execution, kind }),
+    await ticketGrantRequest(url, token, { action: 'issue', repo, execution, kind }, fetchFn),
   )
 }
