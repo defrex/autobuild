@@ -161,6 +161,28 @@ const integration: WebBuildRow = {
   attention: [],
 }
 
+/** A landed node whose post-landing audit raised an escalation after it
+ * completed: BLOCKED (done), holding no slot, until it is acknowledged. */
+export const DONE_ESCALATION_SLUG = 'search-revamp'
+const doneEscalationQuestion =
+  'Integration result requires attention: verified 3f2a91c, merged 8be0d47. Missing or duplicate identities: #1066.'
+const doneEscalation: WebBuildRow = {
+  slug: DONE_ESCALATION_SLUG,
+  ticketId: '#1060',
+  title: 'Search revamp',
+  kind: 'integration',
+  status: word('blocked', 'BLOCKED', 'done'),
+  flags: [],
+  target: { destination: 'main', distance: '+0' },
+  progress: {
+    children: { known: true, total: 4, landed: 4, building: 0, queued: 0 },
+    counts: [{ text: '4/4 children merged', tone: 'ok' }],
+    verified: true,
+  },
+  steps: [done('collect', 2 * 3600_000), done('verify', 14 * MIN), done('merge', MIN)],
+  attention: [{ kind: 'alert', tone: 'alert', text: doneEscalationQuestion }],
+}
+
 const held: WebBuildRow = {
   slug: 'record-forge-rate-limits',
   ticketId: '#1093',
@@ -328,6 +350,13 @@ const baseFrame: WebFrame = {
         ticketId: '#1051',
       },
       {
+        kind: 'escalation',
+        tone: 'alert',
+        text: doneEscalationQuestion,
+        slug: DONE_ESCALATION_SLUG,
+        ticketId: '#1060',
+      },
+      {
         kind: 'setup-error',
         tone: 'alert',
         text: 'Janitor failing: worktree is locked',
@@ -348,7 +377,7 @@ const baseFrame: WebFrame = {
       observations: '14 observations',
       steps: [current('distill', 2 * MIN + 5000), pending('propose')],
     },
-    active: [running, blocked, waiting, integration, held, ...vocabularyRows],
+    active: [running, blocked, waiting, integration, doneEscalation, held, ...vocabularyRows],
     queued: queuedRows,
     finished: finishedRows,
   },

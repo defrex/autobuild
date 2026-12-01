@@ -44,6 +44,7 @@ import {
   readDispatchBudget,
   readRepositoryFacts,
   readForgeHealth,
+  readDoneEscalations,
   readRepositoryAttention,
   readBuildDigests,
   readDispatcherRunFacts,
@@ -415,7 +416,9 @@ export async function reducedReadBudget(opts: {
     expect(costs.events).toBe(0)
     // A new dashboard on every invocation must use canonical persisted facts,
     // even after the build exceeds the hosted page cap. Warm and cold polls
-    // select zero event rows at either history length.
+    // select zero event rows at either history length once the
+    // `doneEscalations` rollup has its one saved reduction.
+    await readDoneEscalations(store, repo)
     reset()
     for (let invocation = 0; invocation < 3; invocation++) {
       const dashboard = new DashboardBuildPollCache(cold, repo, config)
@@ -8628,6 +8631,31 @@ export async function openBuildListingReadBudget(opts: { commands?: boolean } = 
     })
     await store.createBuild({ slug: 'open-aborted', repo, created: created('open-aborted') })
     await store.append('open-aborted', { actor: KERNEL, type: 'build.aborted', payload: {} })
+    // Done builds with a post-completion escalation: one still open, one
+    // acknowledged. Only the open one is listed, through `doneEscalations`.
+    for (const slug of ['done-escalated', 'done-acknowledged']) {
+      await store.createBuild({ slug, repo, created: created(slug) })
+      await store.append(slug, {
+        actor: DISPATCHER,
+        type: 'build.completed',
+        payload: { outcome: 'merged' },
+      })
+      await store.append(slug, {
+        actor: KERNEL,
+        type: 'escalation.raised',
+        payload: {
+          id: 'integration-audit-op',
+          phase: 'verify:integration',
+          source: 'agent',
+          question: 'Integration result requires attention',
+        },
+      })
+    }
+    await store.append('done-acknowledged', {
+      actor: humanActor('op'),
+      type: 'escalation.answered',
+      payload: { id: 'integration-audit-op', answer: 'ack', resolution: 'retry' },
+    })
     for (let i = 0; i < settled; i++) {
       const slug = `settled-${i}`
       await store.createBuild({ slug, repo, created: created(slug) })
@@ -8737,11 +8765,17 @@ export async function openBuildListingReadBudget(opts: { commands?: boolean } = 
       expect([got.detail.slot, got.dashboardRow?.slot]).toEqual([held, held])
       expect(
         (await surfaces.dashboard(store)).model.builds.map((build) => build.slug).sort(),
-      ).toEqual(['open-aborted', 'open-consent', 'open-queued'])
+      ).toEqual(['done-escalated', 'open-aborted', 'open-consent', 'open-queued'])
+      // The escalated done build is a blocked row that holds no slot.
+      const escalatedRow = dashboardRows.find((row) => row.slug === 'done-escalated')
+      expect(escalatedRow).toMatchObject({ status: 'blocked', statusBasis: { done: true } })
+      expect(escalatedRow).not.toHaveProperty('slot')
       expect((await surfaces.status(store)).capacity).toBeDefined()
       const digest = await surfaces.attention(store)
       expect(digest.merges.map((merge) => merge.slug)).toEqual(['open-consent'])
-      expect(digest.escalations).toEqual([])
+      expect(digest.escalations.map(({ slug, status }) => ({ slug, status }))).toEqual([
+        { slug: 'done-escalated', status: 'done' },
+      ])
       expect(JSON.stringify(digest)).not.toMatch(/open-aborted|settled-/)
       const rows = memoryRepositoryReadCounter(store, repo)
       const entries = memoryListingEntryCounter(store)

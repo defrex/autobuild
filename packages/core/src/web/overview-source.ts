@@ -14,8 +14,10 @@
  *   source never saw, created and completed between two polls).
  * - One `getRepoArtifact` per new effective-config ref.
  * - Cold start (first read of a process, a repository reset, a config first
- *   appearing): the `buildRoster` rollup plus the per-build reads for each
- *   live build and each aborted entry among its newest finished builds.
+ *   appearing): the `buildRoster` and `doneEscalations` rollups plus the
+ *   per-build reads for each live build, each aborted entry among the
+ *   roster's newest finished builds and each done build with an open
+ *   escalation.
  *
  * It never lists builds or reads events. A remote store that lacks the roster
  * or the feed fails the read with its typed error; there is no fallback.
@@ -42,6 +44,7 @@ import type { CapacityBuild } from '../kernel/dispatch-capacity'
 import type { BuildState } from '../kernel/reducer'
 import {
   readBuildFacts,
+  readDoneEscalations,
   readRepositoryFacts,
   type CurrentBuildFacts,
   type RepositoryReadFacts,
@@ -177,11 +180,18 @@ export class OverviewFrameSource implements WebFrameSource {
 
   private async coldStart(reader: OverviewFrameReader, config: LoadedConfig): Promise<BuildsState> {
     const roster = await readRoster(reader, this.repo)
+    const escalated = await readDoneEscalations(reader, this.repo)
     // An acknowledged abort stays visible as cleaning until its final
-    // completion, so the roster's newest aborted entries are checked too.
+    // completion, so the roster's newest aborted entries are checked too, and
+    // a done build stays visible while an escalation is open.
     const slugs = [
-      ...roster.live.map((entry) => entry.slug),
-      ...roster.finished.filter((entry) => entry.outcome === 'aborted').map((entry) => entry.slug),
+      ...new Set([
+        ...roster.live.map((entry) => entry.slug),
+        ...roster.finished
+          .filter((entry) => entry.outcome === 'aborted')
+          .map((entry) => entry.slug),
+        ...escalated.builds.map((entry) => entry.slug),
+      ]),
     ]
     const live = new Map<string, LiveBuild>()
     for (const read of await mapBounded(slugs, (slug) => this.readBuild(reader, slug, config)))
@@ -284,7 +294,10 @@ export class OverviewFrameSource implements WebFrameSource {
         status,
         config: config.config,
         repositoryFacts: facts,
-        capacityBuilds: visible.map((build) => build.capacity),
+        // A done build with an open escalation holds no slot.
+        capacityBuilds: visible
+          .filter((build) => build.facts.state.status !== 'done')
+          .map((build) => build.capacity),
         states: visible.map((build) => build.facts.state),
         now: this.clock(),
         ...(status.triage !== undefined ? { triage: status.triage } : {}),

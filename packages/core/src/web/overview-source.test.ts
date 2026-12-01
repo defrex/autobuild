@@ -254,6 +254,8 @@ describe('incremental reads', () => {
         'getRepo',
         'getReducerValue:repo',
         'getRepoArtifact',
+        // The roster and the done escalations.
+        'getReducerValue:rollup',
         'getReducerValue:rollup',
         ...buildReads('live-0'),
         ...buildReads('live-1'),
@@ -379,6 +381,52 @@ describe('incremental reads', () => {
         expect(take()).toEqual(['getRepoChangePosition'])
       }
     })
+
+  test('a done build with an open escalation shows until it is answered', async () => {
+    const store = await configured()
+    await running(store, 'live-0')
+    // Completed before eleven later completions push it out of the roster.
+    await running(store, 'audited')
+    await complete(store, 'audited')
+    const raise = (slug: string) =>
+      store.append(slug, {
+        actor: KERNEL,
+        type: 'escalation.raised',
+        payload: {
+          id: `${slug}-audit`,
+          phase: 'verify:integration',
+          source: 'agent',
+          question: 'q',
+        },
+      })
+    const answer = (slug: string) =>
+      store.append(slug, {
+        actor: humanActor('op'),
+        type: 'escalation.answered',
+        payload: { id: `${slug}-audit`, answer: 'ack', resolution: 'retry' },
+      })
+    await raise('audited')
+    for (let i = 0; i < 11; i++) {
+      await running(store, `old-${i}`)
+      await complete(store, `old-${i}`)
+    }
+    const source = new OverviewFrameSource(readOnlyStore(store), REPO, { clock })
+    const active = async () => (await source.read()).frame.overview?.active ?? []
+    const cold = await active()
+    expect(cold.map((row) => row.slug)).toEqual(['audited', 'live-0'])
+    expect(cold.find((row) => row.slug === 'audited')?.status).toMatchObject({
+      word: 'BLOCKED',
+      note: 'done',
+    })
+    // The capacity term counts the live build only.
+    const counts = (await source.read()).frame.overview?.header.counts
+    expect(counts?.find((count) => count.label === 'active')?.value).toStartWith('1/')
+    await answer('audited')
+    expect((await active()).map((row) => row.slug)).toEqual(['live-0'])
+    // A raise on a build that finished while the source watched arrives by the feed.
+    await raise('old-3')
+    expect((await active()).map((row) => row.slug)).toEqual(['live-0', 'old-3'])
+  })
 
   test('a config change re-projects rows with one artifact read and no build read', async () => {
     const { store, source, take } = await started()

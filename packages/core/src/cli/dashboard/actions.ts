@@ -34,6 +34,10 @@ export interface DashboardActionAvailability {
 }
 
 export function buildActionAvailability(build: DashboardBuild): DashboardActionAvailability {
+  // A completed build with an open escalation: acknowledging it is the only
+  // action; the build never resumes, aborts or merges again.
+  if (build.statusBasis?.done)
+    return { abort: false, discard: false, autoMerge: false, answer: true }
   return {
     ...(dashboardBuildControl(build.status)
       ? { primary: dashboardBuildControl(build.status)!.action }
