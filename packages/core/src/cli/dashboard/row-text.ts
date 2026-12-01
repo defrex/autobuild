@@ -489,7 +489,8 @@ export function projectAttention(
         text: build.setupError,
         ...identity,
       })
-    const alert = build.alert ?? build.integrationRow?.alert
+    // A done node's row alert repeats its open escalations, listed above.
+    const alert = build.alert ?? (build.statusBasis?.done ? undefined : build.integrationRow?.alert)
     if (alert?.tone === 'red')
       items.push({
         kind: 'failure',

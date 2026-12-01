@@ -10,6 +10,7 @@ import { handoffCapture } from './handoff-capture'
 import { parkedSlotWaitCapture } from './parked-slot-wait-capture'
 import { OPTIMIZATION_NODE_SLUG, optimizationNodeCapture } from './optimization-node-capture'
 import { ticketWaitCapture, ticketWaitSlug } from './ticket-wait-capture'
+import { doneEscalationCapture } from './done-escalation-capture'
 import { harvestAttentionCapture, statusVocabularyCapture } from './status-vocabulary-capture'
 import { harvestSuspensionCapture } from './harvest-suspension-capture'
 import { nativeSessionCapture } from './native-session-capture'
@@ -83,6 +84,8 @@ export interface FrameSpec {
   /** Park one running row on a ticket wait beside the blocked row; `detail`
    * opens that row's detail view. */
   ticketWait?: 'list' | 'detail'
+  /** Add a done build with an open post-completion escalation. */
+  doneEscalation?: true
   nativeSessions?: boolean
   /** Overlay a judge panel's sessions on the detail build's session rows. */
   judgeSessions?: boolean
@@ -694,6 +697,14 @@ export const FRAME_SPECS: readonly FrameSpec[] = [
       'waiting on CAP-API, CAP-SCHEMA — needs the new API schema',
       'r answers the wait and ends it early',
     ],
+  },
+  {
+    id: 'done-escalation-wide',
+    scenario: 'mixed',
+    columns: 180,
+    rows: 32,
+    doneEscalation: true,
+    requires: ['CAP-NODE', 'BLOCKED', '(done)', 'Integration result requires attention'],
   },
   // `--web` frames: the served URL pinned to the right end of the top line.
   {
@@ -2212,9 +2223,11 @@ async function capturePaint(
                   ? statusVocabularyCapture(model)
                   : spec.ticketWait
                     ? ticketWaitCapture(model)
-                    : spec.optimizationNode
-                      ? optimizationNodeCapture(model, harness.config)
-                      : model
+                    : spec.doneEscalation
+                      ? doneEscalationCapture(model, harness.config)
+                      : spec.optimizationNode
+                        ? optimizationNodeCapture(model, harness.config)
+                        : model
       const ticketWaitDetail = spec.ticketWait === 'detail' ? ticketWaitSlug(model) : undefined
       const presented = {
         ...sourceModel,

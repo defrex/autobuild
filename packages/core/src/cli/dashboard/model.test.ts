@@ -41,6 +41,7 @@ import { steppingClock } from '../../testing/fixed'
 import { MemoryBuildStore } from '../../store/memory'
 import type { BuildRecord } from '../../store/types'
 import { buildStatusText } from './vocabulary'
+import { projectAttention } from './row-text'
 import { buildActionAvailability } from './actions'
 import {
   decorateSlotWaits,
@@ -576,6 +577,25 @@ describe('projectBuild: the dashboard-visible build filter', () => {
       ev('build.completed', { outcome: 'abandoned' }),
     ])
     expect(projectBuild(RECORD, reduceBuild(abandoned), CONFIG, abandoned)).toBeNull()
+
+    // A landed node: every step done, the question as its row alert, listed
+    // once for attention.
+    const node = toLog([
+      ev('build.created', {
+        ticket: { source: 'linear', id: 'ENG-42', title: 'Auth rate limiting' },
+        repo: '/repos/app',
+        baseBranch: 'main',
+        kind: 'node',
+      }),
+      ev('build.completed', { outcome: 'merged' }),
+      audit,
+    ])
+    const nodeRow = projectBuild(RECORD, reduceBuild(node), CONFIG, node)!
+    expect(nodeRow.integrationRow?.alert).toEqual({ tone: 'red', text: question })
+    expect(nodeRow.integrationRow?.steps.every((step) => step.state === 'done')).toBe(true)
+    expect(projectAttention([nodeRow]).map((item) => [item.kind, item.text])).toEqual([
+      ['escalation', question],
+    ])
   })
 
   test('queued rows name pending boundaries, durable failures, and discard intent', () => {
