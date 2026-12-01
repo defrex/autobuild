@@ -5140,7 +5140,7 @@ describe('stopped-sandbox recovery', () => {
         command.detached === true &&
         String((command.args as string[])[1]).includes('ab-build-runner'),
     )
-    expect((launch?.env as Record<string, string>)[EXECUTION_EXIT_FILE_ENV]).toBe(
+    expect((launch!.env as Record<string, string>)[EXECUTION_EXIT_FILE_ENV]).toBe(
       executionExitPath('i-env'),
     )
   })
