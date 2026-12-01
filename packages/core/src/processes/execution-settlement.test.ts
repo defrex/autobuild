@@ -6,6 +6,7 @@ import type { AbEvent } from '../events/catalog'
 import { MemoryBuildStore } from '../store/memory'
 import { manualClock } from '../testing/fixed'
 import type { BuildExecution, ExecutionObservation } from '../ports/workspace/build-execution'
+import { WorkspaceRecoveryDeferred } from '../ports/workspace/recovery-step'
 import { openExecution, settleExecution, settleOpenExecution } from './execution-settlement'
 
 const RUNTIME: RuntimeIdentity = Object.freeze({
@@ -268,6 +269,42 @@ describe('settleExecution', () => {
     // Observation errors append nothing durable.
     expect(await h.store.getEvents('build')).toHaveLength(0)
   })
+
+  test.each([
+    [
+      'a deferred running observation',
+      { state: 'running', deferred: { step: 'resume', detail: 'needs 105000 ms' } },
+      ['build resume needs 105000 ms'],
+    ],
+    [
+      'a thrown recovery deferral',
+      new WorkspaceRecoveryDeferred('fence', { remainingMs: 0 }),
+      [expect.stringMatching(/^build fence workspace recovery step "fence" stopped/)],
+    ],
+    ['a bare running observation', { state: 'running' }, []],
+    ['an observation error', new Error('provider unreachable'), []],
+  ] as [string, ExecutionObservation | Error, unknown[]][])(
+    '%s reaches onDeferred only when the budget deferred it, and reads as running',
+    async (_name, observation, notes) => {
+      const h = harness(observation)
+      await h.seed()
+      const deferred: string[] = []
+      const result = await settleExecution(
+        {
+          store: h.store,
+          execution: h.execution,
+          onDeferred: (slug, step, detail) => {
+            deferred.push(`${slug} ${step} ${detail}`)
+          },
+        },
+        'build',
+        [started({ instance: 'i1', commandId: 'cmd-1' })],
+      )
+      expect(result).toBe('running')
+      expect(deferred).toEqual(notes)
+      expect(await h.store.getEvents('build')).toHaveLength(0)
+    },
+  )
 
   test('a legacy execution without a recorded command id supervises as before', async () => {
     const h = harness({ state: 'ended', exitCode: 0 })

@@ -379,7 +379,7 @@ describe('repository event catalog', () => {
     ).toEqual({ actor: DISPATCHER, type: 'dispatcher.tick-completed', payload: historicalTick })
     const currentTick = {
       ...historicalTick,
-      counters: { ...historicalCounters, creationWithheld: 1 },
+      counters: { ...historicalCounters, creationWithheld: 1, recoveryDeferred: 2 },
       creationDiagnostics: ['ticket AUT-1: creation withheld'],
     }
     expect(
@@ -810,6 +810,24 @@ test('ticket scan measurements validate counters and dispatcher ownership', () =
         payload: { ...payload, urgentWaiting },
       }),
     ).toThrow()
+})
+
+test('the deferred-work hint is a bounded dispatcher fact naming known steps', () => {
+  const builds = [
+    { slug: 'a', step: 'provision' },
+    { slug: 'b', step: 'resume' },
+  ]
+  const write =
+    (payload: unknown, actor = DISPATCHER) =>
+    () =>
+      validateRepositoryEventWrite({ actor, type: 'dispatcher.work-deferred', payload })
+  expect(write({ builds })().payload).toEqual({ builds })
+  expect(write({ builds: [] })().payload).toEqual({ builds: [] })
+  expect(write({ builds }, KERNEL)).toThrow()
+  expect(write({ builds: [{ slug: 'a', step: 'launch' }] })).toThrow()
+  expect(
+    write({ builds: Array.from({ length: 65 }, (_, i) => ({ slug: `b${i}`, step: 'resume' })) }),
+  ).toThrow()
 })
 
 test('source degradation requires strict cause-specific reset evidence', () => {

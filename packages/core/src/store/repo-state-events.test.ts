@@ -61,6 +61,8 @@ function event(type: RepositoryEventType, overrides: EventOverrides = {}): Repos
  * of these fails loudly here rather than silently in production. */
 function payloadShape(type: RepositoryEventType): Record<string, unknown> {
   switch (type) {
+    case 'dispatcher.work-deferred':
+      return { builds: [] }
     case 'dispatcher.ticket-scan-completed':
       return {
         startedAt: '2026-10-14T00:00:00.000Z',
@@ -254,6 +256,22 @@ describe('projectRepositoryStateEvents', () => {
     expect(projectRepositoryStateEvents([newer, older])).toEqual([newer])
     const anchor = event('dispatcher.run-started', { seq: 6 })
     expect(projectRepositoryStateEvents([newer, anchor, older])).toEqual([newer, anchor])
+  })
+
+  test('the latest deferred-work hint survives a later run anchor and folds into read facts', async () => {
+    const { repositoryReadFactsReducer } = await import('../kernel/read-facts')
+    const builds = [{ slug: 'b', step: 'resume' }]
+    const older = event('dispatcher.work-deferred', { seq: 20, payload: { builds } })
+    const newer = event('dispatcher.work-deferred', { seq: 21, payload: { builds: [] } })
+    const anchor = event('dispatcher.run-started', { seq: 22 })
+    expect(projectRepositoryStateEvents([older, anchor])).toEqual([older, anchor])
+    expect(repositoryReadFactsReducer.reduce([older]).deferredWork).toEqual({
+      seq: 20,
+      builds,
+    })
+    // The latest wins; an empty list clears the hint.
+    expect(projectRepositoryStateEvents([older, newer, anchor])).toEqual([newer, anchor])
+    expect(repositoryReadFactsReducer.reduce([older, newer]).deferredWork?.builds).toEqual([])
   })
 
   test('an empty journal derives an empty subset', () => {

@@ -68,6 +68,7 @@ import {
 } from '../ports/workspace/build-execution'
 import { GitWorktreeProvider, spawnExec, type Exec } from '../ports/workspace/git-worktree'
 import { InProcessBuildExecution } from '../ports/workspace/in-process-build-execution'
+import { WorkspaceRecoveryDeferred } from '../ports/workspace/recovery-step'
 import { MemoryBuildStore } from '../store/memory'
 import { executionNoProgressReducer } from '../processes/execution-no-progress'
 import { BuildRunner, LeaseHeldError, SetupFailureError } from '../processes/build-runner'
@@ -1137,6 +1138,52 @@ describe('abDispatch guards', () => {
       payload: { round: 1 },
     })
   }
+
+  test('a launch the budget defers is counted, named and persisted, never idle', async () => {
+    const clock = manualClock()
+    const fx = await makeFixture([], happyHandlers(), DISPATCH_CONFIG_TOML, clock)
+    await seedDrainBuild(fx, 'deferred-launch')
+    const execution: BuildExecution = {
+      async start() {
+        throw new WorkspaceRecoveryDeferred('resume', { remainingMs: 50_000, requiredMs: 105_000 })
+      },
+    }
+    const out: string[] = []
+    try {
+      await abDispatch({
+        targetRepo: fx.checkout,
+        env: {},
+        exec: spawnExec,
+        stdout: (line) => out.push(line),
+        stderr: (line) => fx.err.push(line),
+        once: true,
+        plain: true,
+        deadlineAt: clock().getTime() + 60_000,
+        wire: () => ({ ...fx.wire(), buildExecution: execution }),
+      })
+      expect(out).toContainEqual(
+        expect.stringMatching(
+          /^build deferred-launch: resume deferred by the invocation budget; the next invocation runs it first — /,
+        ),
+      )
+      const tick = out.find((line) => line.startsWith('tick: '))
+      expect(tick).toContain('recoveryDeferred=1')
+      expect(tick).not.toContain('deferredDiagnostics')
+      expect(out).not.toContain('tick: idle')
+      expect([...out, ...fx.err].some((line) => line.startsWith('tick failed:'))).toBe(false)
+      // Nothing is charged, and the tick finished with the counter persisted.
+      const types = (await fx.store.getEvents('deferred-launch')).map((event) => event.type)
+      expect(types).not.toContain('infrastructure.failed')
+      const repoEvents = await fx.store.getRepoEvents(fx.origin)
+      const completed = repoEvents.findLast((event) => event.type === 'dispatcher.tick-completed')
+      expect(completed?.payload).toMatchObject({ counters: { recoveryDeferred: 1 } })
+      expect(
+        repoEvents.findLast((event) => event.type === 'dispatcher.work-deferred')?.payload,
+      ).toEqual({ builds: [{ slug: 'deferred-launch', step: 'resume' }] })
+    } finally {
+      await fx.cleanup()
+    }
+  }, 10_000)
 
   test('drain race, build set wins: the expiry timer is cleared, no handle outlives the invocation', async () => {
     const clock = manualClock()
