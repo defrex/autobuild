@@ -151,6 +151,7 @@ test('metadata-only completions refresh held and stopped runs; heartbeat and ope
     creationDiagnostics,
     dependencyDiagnostics,
     agentContextDiagnostics,
+    deferredDiagnostics,
     ...counters
   } = emptyTickReport()
   const clock = manualClock()

@@ -16,6 +16,7 @@ const {
   creationDiagnostics,
   dependencyDiagnostics,
   agentContextDiagnostics,
+  deferredDiagnostics,
   ...counters
 } = report
 const baseline: RepositoryEvent = {

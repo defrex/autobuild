@@ -893,10 +893,11 @@ publishes the exact SHA/branch through a temporary narrow firewall transform,
 verifies it, and performs PR work locally. Ordinary completion deletes the VM.
 The guest runner records its exit on the sandbox filesystem, so a session that
 finished before its VM stopped still settles and publishes: recovery resumes a
-stopped sandbox explicitly under `recoveryTimeoutMs` (default 120000, the cold
-resume plus guest git and push), never past a hosted invocation's deadline, and
-never stops one the provider already reports stopped. `operationTimeoutMs`
-bounds each metadata acknowledgement.
+stopped sandbox explicitly, with `recoveryTimeoutMs` (default 120000, the cold
+resume plus guest git and push) as its ceiling. A hosted invocation starts it
+only while a realistic resume (about 45 s) plus the cleanup reserve fits, never
+runs it past the deadline, and never stops a sandbox the provider already
+reports stopped. `operationTimeoutMs` bounds each metadata acknowledgement.
 Branch config, installed skills, relative/package plugins, setup, and phase CLI
 commands resolve from the guest checkout, never dispatcher paths.
 
@@ -1262,8 +1263,13 @@ replacement consumes no infrastructure attempt. A preservation or release
 failure is recorded against its build, as an infrastructure failure or janitor
 attention, and never stops the dispatcher from advancing other builds. The
 recorded error and the infrastructure-limit escalation name the failed recovery
-step: `resume`, `fence`, `preserve` or `cleanup`. Work cut short by a hosted
-invocation's deadline records nothing and retries on the next invocation.
+step: `resume`, `fence`, `preserve` or `cleanup`. Work a hosted invocation's
+deadline cuts short or cannot fit charges no infrastructure attempt: a resume it
+cut short is stopped or left uncertain for a later fence. The tick counts the
+build as `recoveryDeferred` (or `provisioningDeferred` for a provision that
+needs about 150 s), logs `build <slug>: <step> deferred by the invocation
+budget`, never reports idle, and records it in `dispatcher.work-deferred`, so
+the next invocation runs that build first.
 Fencing is revalidated after restart; a saved receipt alone never authorizes
 cleanup of a newer execution. Current recovery notes are linked by the session
 manifest's `workspaceRecovery` field. Recovery notes apply to the next session

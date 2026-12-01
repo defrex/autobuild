@@ -7,6 +7,7 @@ import {
   ticketWaitIdleReadBudget,
   optimizationProposerReadBudget,
   provisionContinuationGuardReadBudget,
+  deferredWorkReadBudget,
   teardownAdoptionReadBudget,
   sampledMeasurementReadBudget,
 } from '../testing/reduced-read-budget'
@@ -10984,6 +10985,10 @@ command = "run"
       effects: () => ({ reaps, launches }),
     })
     expect({ reaps, launches }).toEqual({ reaps: 0, launches: 0 })
+  }, 60_000)
+
+  test('the deferred-work stage reads only carried builds at 100 and 100,000 events', async () => {
+    await deferredWorkReadBudget()
   }, 60_000)
 
   test('provision continuation guard read budget stays bounded at 100 and 100,000 events', async () => {

@@ -345,6 +345,7 @@ import { BUILD_EXECUTION_LEASE_TTL_MS } from '../ports/workspace/build-execution
 import {
   attributeRecoveryStep,
   isRecoveryDeferred,
+  recoveryStepOf,
   type WorkspaceRecoveryStep,
 } from '../ports/workspace/recovery-step'
 import type {
@@ -675,6 +676,13 @@ export interface TickReport {
    * invocation's remaining budget was shorter than the provider's
    * provisioning estimate. Nothing is written; a later invocation starts it. */
   provisioningDeferred: number
+  /** Builds whose stopped-sandbox recovery, or a launch waiting on one, the
+   * invocation budget deferred this tick. Nothing is charged; the build is
+   * recorded in `dispatcher.work-deferred` and the next tick runs it first. */
+  recoveryDeferred: number
+  /** One line per build whose deadline-gated work (a provision or a recovery
+   * step) this tick deferred for budget, naming the step. */
+  deferredDiagnostics: string[]
   /** Dispatch (§12): builds created and launched. With durable supervision
    * this counts ACCEPTED dispatches — durable boundaries recorded — not
    * awaited launches: a dispatch whose remote provisioning continues in the
@@ -742,6 +750,8 @@ export function emptyTickReport(): TickReport {
     settled: 0,
     provisioning: 0,
     provisioningDeferred: 0,
+    recoveryDeferred: 0,
+    deferredDiagnostics: [],
     dispatched: 0,
     authored: 0,
     bounced: 0,
@@ -928,7 +938,21 @@ export interface TickOpts {
    * requests made through the budgeted adapters are cancelled by the same
    * signal. Absent ⇒ only `deadlineAt` bounds the tick. */
   workSignal?: AbortSignal
+  /** Bounded invocation's teardown write scope: runs one write under the
+   * cleanup phase's signal. A budget deferral noted after `workSignal`
+   * aborted (a recovery whose cleanup stop ran into the work deadline) still
+   * records its `dispatcher.work-deferred` hint through it, while the
+   * repository lease is held, so the next invocation serves it first. Absent
+   * ⇒ such a late hint write is skipped. */
+  teardownWrite?: <T>(write: () => Promise<T>) => Promise<T>
 }
+
+/** Deadline-gated work a bounded invocation can defer for budget: a
+ * provision, or a stopped-sandbox recovery step. */
+export type DeferredWorkStep = 'provision' | WorkspaceRecoveryStep
+
+/** Most entries one `dispatcher.work-deferred` hint carries. */
+const MAX_DEFERRED_WORK = 64
 
 /** Process-local launch coordination result. Durable lease acquisition remains
  * the BuildRunner's responsibility; "scheduled" means only that this process
@@ -1083,6 +1107,10 @@ export const SWEEP_PIN_CACHE_CAPACITY = 128
 /** Name the recovery step a workspace failure happened in. Missing account
  * credentials stay unwrapped: the dispatcher holds for them by type instead
  * of recording a failure. */
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
 function stepAttributed(step: WorkspaceRecoveryStep, error: unknown): unknown {
   return error instanceof MissingAccountCredentialsError
     ? error
@@ -1338,6 +1366,25 @@ export class Dispatcher {
   /** Per tick, rebuilt from durable state: builds launched so far, which
    * occupy a slot before their runner claims a lease. */
   private tickLaunched: ReadonlySet<string> = new Set()
+  /** Per tick, in insertion order: builds whose deadline-gated work this tick
+   * deferred for budget, with the first step seen and an optional detail. */
+  private readonly tickDeferrals = new Map<string, { step: DeferredWorkStep; detail?: string }>()
+  /** Per tick: carried builds the early stage took up, which the lease sweep
+   * then skips so no build is swept twice in one tick. */
+  private readonly tickPrioritized = new Set<string>()
+  /** Per tick, in carried order: the durable `dispatcher.work-deferred` hint
+   * entries not yet retired. An entry leaves only through `retireCarried`,
+   * after its own early-stage pass showed it no longer needs priority. */
+  private readonly carriedOutstanding = new Map<
+    string,
+    { step: DeferredWorkStep; visited: boolean }
+  >()
+  /** The durable hint as last read or written. */
+  private recordedDeferrals: { slug: string; step: DeferredWorkStep }[] = []
+  /** The current tick's options, for writes made from deferral sites. */
+  private tickOpts: TickOpts = {}
+  /** Serializes hint writes so concurrent deferral notes never race. */
+  private deferralWrites: Promise<void> = Promise.resolve()
   /** Per tick: finished leaves the admission gate turned away or deferred,
    * with their priority. Intake reserves their slots. */
   private readonly slotWaiters = new Map<string, BuildPriority>()
@@ -1443,8 +1490,9 @@ export class Dispatcher {
   }
 
   /**
-   * One cron-friendly pass (§3.3): janitor → interrupted dispatch recovery →
-   * optional startup resume → lease sweep → dispatch. Startup resume is opt-in
+   * One cron-friendly pass (§3.3): deferred deadline-gated work → settlement →
+   * janitor → interrupted dispatch recovery → optional startup resume →
+   * lease sweep → dispatch. Startup resume is opt-in
    * because the CLI invokes it
    * once per command, while ordinary watch ticks must preserve policy parks.
    */
@@ -1579,6 +1627,7 @@ export class Dispatcher {
         ? this.deps.forge.withReadScope(() => this.runTick(opts))
         : this.runTick(opts))
       if (stop || this.deps.config.forge === 'local-git') report.forgeRequests = counts()
+      this.finishDeferrals(report)
       report.janitorDiagnostics.push(...this.tickAbandonments)
       return report
     } catch (error) {
@@ -1627,6 +1676,11 @@ export class Dispatcher {
     this.startBarrier = undefined
     this.parkedSettled.clear()
     this.deferredAdmissions.clear()
+    this.tickDeferrals.clear()
+    this.tickPrioritized.clear()
+    this.carriedOutstanding.clear()
+    this.deferralWriteFailure = undefined
+    this.tickOpts = opts
     this.admissionBoundary = false
     this.claimsEvaluated = false
     this.forcedDeferralKey = undefined
@@ -1634,6 +1688,14 @@ export class Dispatcher {
     // tick is observed by the next tick, never half-way through this one.
     this.deps.config = this.deps.getConfig?.() ?? this.deps.config
     if (opts.viewRefreshed !== true) await this.store.refresh()
+    // The durable deferral hint from the previous invocation: zero extra
+    // reads, it is part of the repository facts the refresh reduced.
+    this.recordedDeferrals = (this.store.repositoryFacts().deferredWork?.builds ?? []).map(
+      ({ slug, step }) => ({ slug, step }),
+    )
+    for (const { slug, step } of this.recordedDeferrals)
+      if (!this.carriedOutstanding.has(slug))
+        this.carriedOutstanding.set(slug, { step, visited: false })
     // A pending start request measures capacity from the facts this tick's
     // fleet-wide stages read anyway; keep them only then.
     this.store.retainBuildFacts(
@@ -1674,6 +1736,11 @@ export class Dispatcher {
     // Stage entries are budget-gated so an already-spent budget does not even
     // open the first record listing of the next stage; each stage's own
     // per-iteration gate (below) covers a deadline that passes mid-stage.
+    if (this.outOfBudget(opts)) return report
+    // Stage −1 — DEFERRED WORK: builds whose provision or stopped-sandbox
+    // recovery an earlier invocation deferred for budget are swept first,
+    // while nearly the whole work window remains.
+    if (!opts.observationOnly) await this.serviceDeferredWork(report, launched, paused, opts)
     if (this.outOfBudget(opts)) return report
     await this.settleForeignExecutions(report, opts)
     if (this.outOfBudget(opts)) return report
@@ -2684,7 +2751,16 @@ export class Dispatcher {
     ) {
       return 'already-active'
     }
-    return this.deps.launchRunner(slug)
+    try {
+      return await this.deps.launchRunner(slug)
+    } catch (error) {
+      // A launch waiting on a stopped-sandbox recovery the budget deferred:
+      // nothing started and nothing is charged. Record it so the next
+      // invocation runs it first; callers see the same result as before.
+      if (!isRecoveryDeferred(error)) throw error
+      await this.noteDeferral(slug, recoveryStepOf(error) ?? 'resume', errorText(error))
+      return 'already-active'
+    }
   }
 
   // ── 0. Settlement stage (durable supervision) ──────────────────────────────
@@ -2706,6 +2782,8 @@ export class Dispatcher {
     const active = this.deps.activeExecutions?.() ?? new Set<string>()
     for (const record of await this.workBuilds()) {
       if (active.has(record.slug)) continue
+      // The early stage already observed and settled it this tick.
+      if (this.tickPrioritized.has(record.slug)) continue
       // Budget gate: once spent, stop settling further foreign executions.
       if (this.outOfBudget(opts)) break
       try {
@@ -2722,14 +2800,18 @@ export class Dispatcher {
             ...(this.settlePublication !== undefined
               ? { settlePublication: this.settlePublication }
               : {}),
+            onDeferred: (slug, step, detail) => this.noteDeferral(slug, step, detail),
           },
           record.slug,
           open,
         )
         if (settlement === 'settled') report.settled += 1
-      } catch {
+      } catch (error) {
         // An unobservable build must not stall settlement of the rest; the
-        // next tick retries it.
+        // next tick retries it. A budget deferral is recorded so the next
+        // invocation observes it first.
+        if (isRecoveryDeferred(error))
+          await this.noteDeferral(record.slug, recoveryStepOf(error) ?? 'resume', errorText(error))
       }
     }
   }
@@ -3049,8 +3131,14 @@ export class Dispatcher {
       estimate !== undefined &&
       this.tickDeadlineAt !== undefined &&
       this.tickDeadlineAt - this.deps.clock().getTime() < estimate
-    )
+    ) {
+      await this.noteDeferral(
+        slug,
+        'provision',
+        `${Math.max(0, this.tickDeadlineAt - this.deps.clock().getTime())} ms remain but a provision needs about ${estimate} ms`,
+      )
       return 'budget-wait'
+    }
     // A finished leaf waits for a slot before its continuation reserves one.
     // Nothing is written: the wait costs no attempt and raises no attention.
     if (tail === 'launch' && (await this.leafAdmission(slug)) !== 'admit') return 'slot-wait'
@@ -3891,6 +3979,12 @@ export class Dispatcher {
           // this build's janitor episode.
           if (janitorDeferral(error)) {
             attempted = false
+            if (isRecoveryDeferred(error))
+              await this.noteDeferral(
+                record.slug,
+                recoveryStepOf(error) ?? 'cleanup',
+                errorText(error),
+              )
             return
           }
           if (error instanceof MixedVersionDeferral) {
@@ -4483,12 +4577,11 @@ export class Dispatcher {
         }
       } catch (error) {
         rethrowAuthorityLapse(error)
-        if (
-          error instanceof ForgeRequestDeferred ||
-          error instanceof MixedVersionDeferral ||
-          isRecoveryDeferred(error)
-        )
+        if (isRecoveryDeferred(error)) {
+          await this.noteDeferral(slug, recoveryStepOf(error) ?? 'resume', errorText(error))
           continue
+        }
+        if (error instanceof ForgeRequestDeferred || error instanceof MixedVersionDeferral) continue
         if (error instanceof ForgeCooldown) throw error
         const message =
           error instanceof Error || isForgeFailure(error) ? error.message : String(error)
@@ -7400,8 +7493,11 @@ export class Dispatcher {
       // build's failure; the tick-level handlers own it.
       if (error instanceof ForgeCooldown || error instanceof MixedVersionDeferral) throw error
       // The invocation deadline cut recovery short: nothing failed, so keep
-      // the workspace and record nothing; the next invocation retries.
-      if (isRecoveryDeferred(error)) return false
+      // the workspace and charge nothing; the next invocation runs it first.
+      if (isRecoveryDeferred(error)) {
+        await this.noteDeferral(slug, recoveryStepOf(error) ?? step, errorText(error))
+        return false
+      }
       // Any other preservation or settlement failure (an unknown fence, a
       // checkout that could not be inspected) retains the workspace and its
       // pending work and is attributed to this build, never to the tick.
@@ -7448,7 +7544,10 @@ export class Dispatcher {
       rethrowAuthorityLapse(error)
       // A cleanup the invocation deadline cut short is retried next time; it
       // is neither a cleanup attempt nor a failure.
-      if (isRecoveryDeferred(error)) return false
+      if (isRecoveryDeferred(error)) {
+        await this.noteDeferral(slug, recoveryStepOf(error) ?? 'cleanup', errorText(error))
+        return false
+      }
       const failure = stepAttributed('cleanup', error)
       const message =
         failure instanceof Error || isForgeFailure(failure) ? failure.message : String(failure)
@@ -8421,26 +8520,190 @@ export class Dispatcher {
       if (digest.waitPending && digest.kind !== 'node')
         await this.serviceWaitRequests(record, report)
       if (launched.has(record.slug)) continue
+      // The early stage already swept it this tick.
+      if (this.tickPrioritized.has(record.slug)) continue
+      await this.sweepContained(record, report, launched, paused, now)
+    }
+  }
+
+  /** One build's lease-sweep pass under the sweep's per-build containment:
+   * one build's failure never stops the caller from advancing the others.
+   * Workspace failures are already durable against the build; a
+   * repository-wide cooldown or an authority lapse still ends the tick.
+   * `waiting` is a try-again-later outcome (a forge, mixed-version or budget
+   * deferral); `failed` is a contained failure reported in diagnostics. */
+  private async sweepContained(
+    record: BuildRecord,
+    report: TickReport,
+    launched: Set<string>,
+    paused: boolean,
+    now: number,
+  ): Promise<'done' | 'waiting' | 'failed'> {
+    try {
+      return await this.sweepBuild(record, report, launched, paused, now)
+    } catch (error) {
+      rethrowAuthorityLapse(error)
+      if (isRecoveryDeferred(error)) {
+        await this.noteDeferral(record.slug, recoveryStepOf(error) ?? 'resume', errorText(error))
+        return 'waiting'
+      }
+      if (error instanceof ForgeRequestDeferred || error instanceof MixedVersionDeferral)
+        return 'waiting'
+      if (error instanceof ForgeCooldown) throw error
+      const message =
+        error instanceof Error || isForgeFailure(error) ? error.message : String(error)
+      report.janitorFailed += 1
+      report.janitorDiagnostics.push(`build ${record.slug}: lease sweep failed — ${message}`)
+      return 'failed'
+    }
+  }
+
+  /**
+   * Stage −1 — deferred deadline-gated work. Builds the previous invocation
+   * recorded in `dispatcher.work-deferred` (a provision or a stopped-sandbox
+   * recovery the budget deferred) get the ordinary `sweepBuild` pass first,
+   * before settlement and the janitor spend the window. The hint is never
+   * authority: each pass re-derives every decision from fresh build state,
+   * and a stale entry does nothing and is retired.
+   *
+   * Per-tick cost: zero reads when nothing is carried (the hint comes from
+   * the repository facts the tick already reduced). Otherwise the record
+   * listing and digests from this tick's epoch cache, with no fleet-wide
+   * compatibility pass, plus one reduced `buildFacts` read per carried build
+   * visited — a read the lease sweep would otherwise make later, and which
+   * it now skips. Writes: at most one hint append when the list changes.
+   */
+  private async serviceDeferredWork(
+    report: TickReport,
+    launched: Set<string>,
+    paused: boolean,
+    opts: TickOpts,
+  ): Promise<void> {
+    if (this.carriedOutstanding.size === 0) return
+    // Never the default form: it would run the mixed-version check for every
+    // compatibility-bearing build. `sweepBuild` checks each carried build.
+    const entries = new Map(
+      (await this.repoBuildDigests(true)).map((entry) => [entry.record.slug, entry]),
+    )
+    for (const slug of [...this.carriedOutstanding.keys()]) {
+      if (this.outOfBudget(opts)) break
+      const entry = this.carriedOutstanding.get(slug)!
+      const found = entries.get(slug)
+      if (found === undefined || found.digest.terminal !== undefined) {
+        this.retireCarried(slug)
+        continue
+      }
+      entry.visited = true
+      this.tickPrioritized.add(slug)
+      if (launched.has(slug)) {
+        this.retireCarried(slug)
+        continue
+      }
+      const outcome = await this.sweepContained(
+        found.record,
+        report,
+        launched,
+        paused,
+        this.deps.clock().getTime(),
+      )
+      const interrupted = this.budgetSpent(opts)
+      if (outcome !== 'waiting' && !interrupted && !this.tickDeferrals.has(slug))
+        this.retireCarried(slug)
+    }
+    await this.persistDeferrals()
+  }
+
+  /** A carried hint entry whose own pass showed it no longer needs priority.
+   * Never writes: the next hint write simply omits it. */
+  private retireCarried(slug: string): void {
+    this.carriedOutstanding.delete(slug)
+  }
+
+  /** Record that this tick deferred `slug`'s deadline-gated `step` for
+   * budget, and keep the durable hint current. */
+  private async noteDeferral(slug: string, step: DeferredWorkStep, detail?: string): Promise<void> {
+    if (!this.tickDeferrals.has(slug))
+      this.tickDeferrals.set(slug, { step, ...(detail !== undefined ? { detail } : {}) })
+    await this.persistDeferrals()
+  }
+
+  /** The hint this tick would write: unvisited carried entries first, in
+   * carried order; then visited carried entries that are still outstanding
+   * (re-deferred or interrupted); then this tick's new deferrals. Capped
+   * from the tail, so new entries are dropped first. */
+  private nextDeferralList(): { slug: string; step: DeferredWorkStep }[] {
+    const list: { slug: string; step: DeferredWorkStep }[] = []
+    const seen = new Set<string>()
+    const push = (slug: string, step: DeferredWorkStep) => {
+      if (seen.has(slug)) return
+      seen.add(slug)
+      list.push({ slug, step })
+    }
+    for (const [slug, entry] of this.carriedOutstanding) if (!entry.visited) push(slug, entry.step)
+    for (const [slug, entry] of this.carriedOutstanding)
+      if (entry.visited) push(slug, this.tickDeferrals.get(slug)?.step ?? entry.step)
+    for (const [slug, { step }] of this.tickDeferrals) push(slug, step)
+    return list.slice(0, MAX_DEFERRED_WORK)
+  }
+
+  /** Append the merged hint when it differs from the one last read or
+   * written. Every write keeps every unretired carried entry, so a pass cut
+   * short at any point leaves a durable superset of what still needs
+   * priority. A deferral noted after the work signal aborted is written in
+   * the tick's teardown scope. Best effort: a failure costs only the hint. */
+  private persistDeferrals(): Promise<void> {
+    const write = this.deferralWrites.then(async () => {
+      const next = this.nextDeferralList()
+      const recorded = this.recordedDeferrals
+      if (
+        next.length === recorded.length &&
+        next.every(
+          (entry, i) => entry.slug === recorded[i]!.slug && entry.step === recorded[i]!.step,
+        )
+      )
+        return
+      if (this.deps.holdsRepoAuthority?.() === false) return
+      // Past the work deadline, abandoned work writes nothing, except this
+      // hint through the bounded, authorized teardown scope.
+      const late = this.tickOpts.workSignal?.aborted === true
+      const teardown = this.tickOpts.teardownWrite
+      if (late && teardown === undefined) return
+      const append = () =>
+        this.store.appendRepo(this.deps.repo, {
+          actor: DISPATCHER,
+          type: 'dispatcher.work-deferred',
+          payload: { builds: next },
+        })
       try {
-        await this.sweepBuild(record, report, launched, paused, now)
+        await (late ? teardown!(append) : append())
+        this.recordedDeferrals = next
       } catch (error) {
         rethrowAuthorityLapse(error)
-        // Per-build containment: one build's failure never stops the sweep
-        // from advancing the others. Workspace failures are already durable
-        // against the build; a repository-wide cooldown still ends the tick.
-        if (
-          error instanceof ForgeRequestDeferred ||
-          error instanceof MixedVersionDeferral ||
-          isRecoveryDeferred(error)
-        )
-          continue
-        if (error instanceof ForgeCooldown) throw error
-        const message =
-          error instanceof Error || isForgeFailure(error) ? error.message : String(error)
-        report.janitorFailed += 1
-        report.janitorDiagnostics.push(`build ${record.slug}: lease sweep failed — ${message}`)
+        this.deferralWriteFailure = errorText(error)
       }
+    })
+    this.deferralWrites = write.catch(() => {})
+    return write
+  }
+
+  /** A hint write failure this tick, reported once in the tick's diagnostics. */
+  private deferralWriteFailure: string | undefined
+
+  /** Count and name this tick's deferrals on its report. Runs in `tick()`,
+   * so every early return of `runTick` is covered. */
+  private finishDeferrals(report: TickReport): void {
+    for (const [slug, { step, detail }] of this.tickDeferrals) {
+      if (step !== 'provision') report.recoveryDeferred += 1
+      report.deferredDiagnostics.push(
+        `build ${slug}: ${step} deferred by the invocation budget; the next invocation runs it first` +
+          (detail !== undefined ? ` — ${detail}` : ''),
+      )
     }
+    if (this.deferralWriteFailure !== undefined)
+      report.deferredDiagnostics.push(
+        `deferred work not recorded for the next invocation — ${this.deferralWriteFailure}`,
+      )
+    this.deferralWriteFailure = undefined
   }
 
   /**
@@ -8493,22 +8756,33 @@ export class Dispatcher {
       })
   }
 
-  /** One build's lease-sweep pass; `leaseSweep` contains its failures. */
+  /** One build's lease-sweep pass; `sweepContained` contains its failures.
+   * Resolves `waiting` when a mixed-version deferral holds the build, and
+   * `done` otherwise. */
   private async sweepBuild(
     record: BuildRecord,
     report: TickReport,
     launched: Set<string>,
     paused: boolean,
     now: number,
-  ): Promise<void> {
+  ): Promise<'done' | 'waiting'> {
+    return (await this.sweepBuildPass(record, report, launched, paused, now)) ?? 'done'
+  }
+
+  private async sweepBuildPass(
+    record: BuildRecord,
+    report: TickReport,
+    launched: Set<string>,
+    paused: boolean,
+    now: number,
+  ): Promise<'waiting' | undefined> {
     if (record.lease) {
       if (new Date(record.lease.expiresAt).getTime() > now) return // healthy
     }
     const facts = await this.store.buildFacts(record.slug)
     const state = facts.state
     if (mixedVersionDeferred(state)) {
-      await deferMixedVersion(this.store, record.slug)
-      return
+      return (await deferMixedVersion(this.store, record.slug)) ? 'waiting' : undefined
     }
     // The janitor owns this abort: a sweep must never reap, provision or
     // launch a runner only to acknowledge it.
@@ -8644,6 +8918,7 @@ export class Dispatcher {
             ...(this.settlePublication !== undefined
               ? { settlePublication: this.settlePublication }
               : {}),
+            onDeferred: (slug, step, detail) => this.noteDeferral(slug, step, detail),
           },
           record.slug,
           foreignExecution,

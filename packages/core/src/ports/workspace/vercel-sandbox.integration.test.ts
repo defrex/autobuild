@@ -569,6 +569,7 @@ function harness(
     recovery?: {
       operationTimeoutMs?: number
       recoveryTimeoutMs?: number
+      recoveryEstimateMs?: number
       invocationDeadlineAt?: number
     }
     /** Overrides the store's credential delegation; e.g. to record targets. */
@@ -751,6 +752,9 @@ function harness(
       ...(options.recovery?.invocationDeadlineAt === undefined
         ? {}
         : { invocationDeadlineAt: options.recovery.invocationDeadlineAt }),
+      ...(options.recovery?.recoveryEstimateMs === undefined
+        ? {}
+        : { recoveryEstimateMs: options.recovery.recoveryEstimateMs }),
     })
   const provider = makeProvider()
   return {
@@ -5340,19 +5344,43 @@ describe('stopped-sandbox recovery', () => {
     expect((failure as Error).message).toContain('400 ms recovery timeout')
   })
 
-  test('a short invocation deadline defers recovery without resuming', async () => {
+  test('a recovery starts when a realistic resume fits, not the whole recoveryTimeoutMs', async () => {
+    // 60 s left: the 120 s ceiling plus its reserve would not fit, but a
+    // realistic resume (20 s here) plus the 2 s reserve does.
+    const roomy = harness({
+      recovery: {
+        operationTimeoutMs: 1_000,
+        recoveryTimeoutMs: 120_000,
+        recoveryEstimateMs: 20_000,
+        invocationDeadlineAt: Date.now() + 60_000,
+      },
+    })
+    const started = await startedExecution(roomy, 'i-fits')
+    roomy.sandbox.sessionStatus = 'stopped'
+    roomy.sandbox.guestFiles.set(executionExitPath('i-fits'), formatExecutionExit('i-fits', 0))
+    expect(await roomy.provider.buildExecution.observe!(started.identity)).toEqual({
+      state: 'ended',
+      exitCode: 0,
+    })
+    expect(roomy.resumes).toHaveLength(1)
+
+    // Below the estimate plus the reserve: deferred, never resumed.
     const h = harness({
       recovery: {
         operationTimeoutMs: 1_000,
         recoveryTimeoutMs: 120_000,
-        invocationDeadlineAt: Date.now() + 60_000,
+        recoveryEstimateMs: 20_000,
+        invocationDeadlineAt: Date.now() + 21_000,
       },
     })
     const { identity, ref, branch } = await startedExecution(h, 'i-late')
     h.sandbox.sessionStatus = 'stopped'
     h.sandbox.guestFiles.set(executionExitPath('i-late'), formatExecutionExit('i-late', 0))
     const commands = h.sandbox.commands.length
-    expect(await h.provider.buildExecution.observe!(identity)).toEqual({ state: 'running' })
+    expect(await h.provider.buildExecution.observe!(identity)).toEqual({
+      state: 'running',
+      deferred: { step: 'resume', detail: expect.stringContaining('needs 22000 ms') },
+    })
     // A fresh provider: the launching one still holds the execution active.
     const failure = await h
       .restart()
@@ -5367,8 +5395,106 @@ describe('stopped-sandbox recovery', () => {
       })
       .catch((error: unknown) => error)
     expect(failure).toBeInstanceOf(WorkspaceRecoveryDeferred)
+    expect((failure as Error).message).toContain('needs 22000 ms')
     expect(h.resumes).toHaveLength(0)
     expect(h.sandbox.commands).toHaveLength(commands)
+  })
+
+  /** Real-time budgets: a 100 ms cleanup reserve before a deadline 300 ms out,
+   * and a 50 ms resume estimate, so a recovery starts and is then cut. */
+  function cutShort() {
+    const h = harness({
+      recovery: {
+        operationTimeoutMs: 50,
+        recoveryTimeoutMs: 10_000,
+        recoveryEstimateMs: 50,
+        invocationDeadlineAt: Date.now() + 300,
+      },
+    })
+    const hangUntilAbort = (signal?: AbortSignal) =>
+      new Promise<never>((_, reject) =>
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true }),
+      )
+    return { h, hangUntilAbort }
+  }
+
+  test('a resume the deadline cuts short is stopped, or left uncertain, and charged nothing', async () => {
+    const { h, hangUntilAbort } = cutShort()
+    const { identity } = await startedExecution(h, 'i-cut')
+    h.sandbox.sessionStatus = 'stopped'
+    // The resume completes provider-side just as the deadline cuts the call.
+    h.resumeControl.gate = (signal) => {
+      signal?.addEventListener('abort', () => {
+        h.sandbox.sessionStatus = 'running'
+      })
+      return hangUntilAbort(signal)
+    }
+    const stops = h.sandbox.stops
+    expect(await h.provider.buildExecution.observe!(identity)).toEqual({
+      state: 'running',
+      deferred: { step: 'resume', detail: expect.stringContaining('invocation deadline') },
+    })
+    expect(h.sandbox.stops).toBe(stops + 1)
+
+    // When that stop fails too, the ref stays uncertain until teardown is proved.
+    const failed = cutShort()
+    const workspace = await failed.h.provider.provision({
+      repo: '/repo',
+      baseBranch: 'main',
+      branch: 'ab/remote-build',
+    })
+    failed.h.sandbox.sessionStatus = 'stopped'
+    failed.h.sandbox.stopFailures = 1
+    failed.h.resumeControl.gate = (signal) => {
+      signal?.addEventListener('abort', () => {
+        failed.h.sandbox.sessionStatus = 'running'
+      })
+      return failed.hangUntilAbort(signal)
+    }
+    const publish = () =>
+      failed.h.provider.publication.publish({
+        ref: workspace.ref,
+        sha: SHA,
+        branch: workspace.branch,
+      })
+    const failure = await publish().catch((error: unknown) => error)
+    expect(failure).toBeInstanceOf(WorkspaceRecoveryDeferred)
+    expect(recoveryStepOf(failure)).toBe('resume')
+    await expect(publish()).rejects.toThrow('teardown is confirmed')
+  })
+
+  test('an exit-record read the deadline cuts short stops only a session it resumed', async () => {
+    const { h, hangUntilAbort } = cutShort()
+    const { identity } = await startedExecution(h, 'i-read')
+    const exitRecord = executionExitPath('i-read')
+    h.sandbox.commandGate = (params) =>
+      params.cmd === 'cat' && (params.args as string[])[0] === exitRecord
+        ? hangUntilAbort(params.signal as AbortSignal)
+        : undefined
+    const deferred = {
+      state: 'running' as const,
+      deferred: {
+        step: 'fence' as const,
+        detail: expect.stringContaining('exit record of execution i-read'),
+      },
+    }
+
+    // A session someone else resumed is never stopped.
+    h.sandbox.sessionId = 'session-newer'
+    let stops = h.sandbox.stops
+    expect(await h.provider.buildExecution.observe!(identity)).toEqual(deferred)
+    expect(h.resumes).toHaveLength(0)
+    expect(h.sandbox.stops).toBe(stops)
+
+    // A session this call resumed is stopped before the deferral is reported.
+    const resumed = cutShort()
+    const started = await startedExecution(resumed.h, 'i-read')
+    resumed.h.sandbox.commandGate = h.sandbox.commandGate
+    resumed.h.sandbox.sessionStatus = 'stopped'
+    stops = resumed.h.sandbox.stops
+    expect(await resumed.h.provider.buildExecution.observe!(started.identity)).toEqual(deferred)
+    expect(resumed.h.resumes).toHaveLength(1)
+    expect(resumed.h.sandbox.stops).toBe(stops + 1)
   })
 
   test('fence and reap never stop an already-stopped sandbox', async () => {
@@ -5565,7 +5691,7 @@ describe('recovery never outlives the invocation deadline', () => {
         commandId: 'cmd-1',
         instance: 'i-1',
       }),
-    ).toEqual({ state: 'running' })
+    ).toEqual({ state: 'running', deferred: { step: 'fence', detail: expect.any(String) } })
     expect(observed.sandbox.calls.map((call) => call.method)).toContain('stdout')
     expect(observed.outlived()).toEqual([])
 
@@ -5600,7 +5726,7 @@ describe('recovery never outlives the invocation deadline', () => {
         commandId: 'cmd-1',
         instance: 'i-1',
       }),
-    ).toEqual({ state: 'running' })
+    ).toEqual({ state: 'running', deferred: { step: 'resume', detail: expect.any(String) } })
     expect(h.sandbox.calls).toEqual([])
   })
 })

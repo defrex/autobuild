@@ -2517,6 +2517,191 @@ export async function flaggedWorkspaceSweepReadBudget(opts: {
   })
 }
 
+/** #1406: the early stage that serves `dispatcher.work-deferred` first. It
+ * runs on every tick, so with no carried entry it makes no store request at
+ * all, and with one it reads only the carried builds: the same reads at 100
+ * and 100,000 events, whatever number of unrelated builds (here ones a newer
+ * writer's decisive fact defers) the repository holds. Each carried build is
+ * swept once per tick, so carrying it adds no reads to the tick. A carried
+ * build its own mixed-version check defers stays carried. Fresh dispatchers
+ * per tick: no per-process cache. */
+export async function deferredWorkReadBudget(): Promise<void> {
+  const { newerFact, seedNewerMemoryFact } = await import('./newer-writer')
+  const { MemoryBuildStore } = await import('../store/memory')
+  const repo = '/repos/deferred-work'
+  const sha = 'a'.repeat(40)
+  const config = parseConfig('[tickets]\nsource = "file"\nreadyState = "Ready"\n')
+  async function world(length: number, unrelated: number) {
+    let now = Date.parse('2026-12-01T00:00:00.000Z')
+    const clock = () => new Date(now)
+    const store = new MemoryBuildStore({ clock })
+    await store.ensureRepo(repo)
+    const created = (slug: string) => ({
+      slug,
+      repo,
+      ticket: { source: 'fake', id: `T-${slug}` },
+      branch: slug,
+      created: {
+        actor: DISPATCHER,
+        type: 'build.created' as const,
+        payload: { ticket: { source: 'fake', id: `T-${slug}` }, repo, baseBranch: 'main' },
+      },
+    })
+    for (let i = 1; i <= unrelated; i++) {
+      await store.createBuild(created(`deferred-${i}`))
+      seedNewerMemoryFact(store, newerFact(2, 'decisive', `deferred-${i}`))
+    }
+    // The carried leaf: its execution ended on a sandbox that has since
+    // stopped, and it holds its slot.
+    const slug = 'carried'
+    await store.createBuild(created(slug))
+    await seedBuildFiller(store, slug, length, INERT_BUILD_FILLER)
+    const ticket = { source: 'fake', id: `T-${slug}`, title: slug }
+    for (const event of [
+      {
+        type: 'workspace.provisioned',
+        payload: {
+          provider: 'remote-test',
+          ref: 'carried-g0',
+          path: '/remote/workspace',
+          branch: slug,
+          base: { source: 'existing', sha },
+        },
+      },
+      { type: 'spec.imported', payload: { artifact: { kind: 'spec', rev: 0 }, ticket } },
+      { type: 'target.moved', payload: { branch: 'main', sha } },
+      { type: 'slot.admitted', payload: {} },
+      {
+        type: 'execution.started',
+        payload: { provider: 'remote-test', workspaceRef: 'carried-g0', instance: 'i-1' },
+      },
+      {
+        type: 'execution.ended',
+        payload: { instance: 'i-1', workspaceRef: 'carried-g0', outcome: 'completed', exitCode: 0 },
+      },
+    ])
+      await store.append(slug, { actor: DISPATCHER, ...event } as never)
+    await store.append(slug, { actor: KERNEL, type: 'plan.started', payload: { round: 1 } })
+    now += 3_600_000
+    const launches: string[] = []
+    const dispatcher = () =>
+      new Dispatcher({
+        store,
+        tickets: new FakeTicketSource([]),
+        workspaces: {
+          name: 'remote-test',
+          preservation: async () => ({ outcome: 'preserved', heads: [] }),
+          recovery: {
+            fence: async () => ({ outcome: 'confirmed' }),
+            reap: async () => ({
+              outcome: 'confirmed',
+              snapshots: { outcome: 'confirmed', deleted: 0 },
+            }),
+          },
+          provision: async () => {
+            throw new Error('not used')
+          },
+          release: async () => {},
+        },
+        forge: (() => {
+          const forge = new FakeForge()
+          forge.seedBranch('main', sha)
+          return forge
+        })(),
+        config,
+        repo,
+        exec: async () => ({ stdout: `${sha}\trefs/heads/main\n`, stderr: '', exitCode: 0 }),
+        launchRunner: async (launched: string) => {
+          launches.push(launched)
+          return 'scheduled' as const
+        },
+        ids: sequentialIds(),
+        clock,
+      })
+    // One canonical reduction per key happens before anything is measured.
+    await readRepositoryFacts(store, repo)
+    await readBuildDigests(store, repo)
+    await readBuildFacts(store, slug)
+    for (let i = 1; i <= unrelated; i++) await readBuildFacts(store, `deferred-${i}`)
+    const carry = (builds: { slug: string; step: 'resume' }[]) =>
+      store.appendRepo(repo, {
+        actor: DISPATCHER,
+        type: 'dispatcher.work-deferred',
+        payload: { builds },
+      })
+    /** One tick on a fresh dispatcher: the early stage's own store traffic
+     * and the whole tick's requests naming the carried build. */
+    const tick = async () => {
+      const ticking = dispatcher()
+      const stage = Reflect.get(ticking, 'serviceDeferredWork') as (
+        ...args: unknown[]
+      ) => Promise<void>
+      let early: StoreReadMetrics | undefined
+      Reflect.set(ticking, 'serviceDeferredWork', async (...args: unknown[]) => {
+        early = await measureStoreReads(store, () => stage.apply(ticking, args))
+      })
+      const whole = await measureStoreReads(store, async () => {
+        await ticking.tick({ acceptNewWork: false })
+      })
+      return { early: early!, carriedCalls: whole.slugs[slug] ?? 0 }
+    }
+    return { store, slug, launches, carry, tick }
+  }
+
+  const stages: Record<
+    string,
+    { calls: Record<string, number>; slugs: Record<string, number>; rows: number }
+  > = {}
+  for (const length of [100, 100_000]) {
+    for (const unrelated of [20, 200]) {
+      const w = await world(length, unrelated)
+      // No carried entry: the stage makes no store request at all.
+      await w.carry([])
+      const idle = await w.tick()
+      expect(idle.early.calls).toEqual({})
+      expect(w.launches).toEqual([w.slug]) // the lease sweep launched it
+      // Carried, with one carried build its mixed-version check defers.
+      w.launches.length = 0
+      await w.carry([
+        { slug: w.slug, step: 'resume' },
+        { slug: 'deferred-1', step: 'resume' },
+      ])
+      const { early } = await w.tick()
+      expect(w.launches).toEqual([w.slug])
+      expect(Object.keys(early.slugs).sort()).toEqual([w.slug, 'deferred-1'].sort())
+      // Only the tail the previous tick appended, never the seeded history.
+      expect(early.read.every((row) => row.slug !== w.slug || row.seq > length)).toBe(true)
+      const latest = (await w.store.getRepoEvents(repo)).findLast(
+        (event) => event.type === 'dispatcher.work-deferred',
+      )
+      expect(latest?.payload).toEqual({ builds: [{ slug: 'deferred-1', step: 'resume' }] })
+      stages[`${length}:${unrelated}`] = {
+        calls: early.calls,
+        slugs: early.slugs,
+        rows: early.rows,
+      }
+    }
+  }
+  const [first, ...rest] = Object.values(stages)
+  for (const other of rest) expect(other).toEqual(first!)
+
+  // Carrying a build adds no reads of it to the tick: the early stage's
+  // sweep replaces the lease sweep's (and the settlement stage skips it).
+  const carried = await world(100, 0)
+  await carried.carry([{ slug: carried.slug, step: 'resume' }])
+  const swept = await world(100, 0)
+  const withHint = (await carried.tick()).carriedCalls
+  const withoutHint = (await swept.tick()).carriedCalls
+  expect(carried.launches).toEqual(swept.launches)
+  expect(withHint).toBeLessThanOrEqual(withoutHint)
+  console.log('deferred work read budget', {
+    histories: [100, 100_000],
+    unrelated: [20, 200],
+    earlyStageCalls: first!.calls,
+    carriedCallsPerTick: { withHint, withoutHint },
+  })
+}
+
 /** A provision continuation that reaches its launch for a build at the
  * no-progress limit applies the guard instead of starting a runner. Each
  * continuation is a recurring invocation (every re-provision, every remote

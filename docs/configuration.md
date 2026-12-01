@@ -1306,7 +1306,7 @@ preflight = "test \"$(pi --version)\" = \"0.84.4\" && pi update --models"
 - **Reload:** Dispatcher restart required; startup adapters retain their configuration. Build-owned pipeline: captured from the execution checkout each verify cycle; later base-branch edits do not replace it. Workspace provisioning applies at the next build launch. A running invocation keeps its captured values.
 - **Local override:** Committed only: set in autobuild.toml.
 
-**Description:** Budget in milliseconds for one stopped-sandbox recovery: an explicit cold resume plus the guest git work that follows it, including a push. Any invocation deadline bounds it further. Separate from operationTimeoutMs.
+**Description:** Ceiling in milliseconds for one stopped-sandbox recovery: an explicit cold resume plus the guest git work that follows it, including a push. A bounded invocation starts a recovery when a realistic resume (about 45 s) plus its cleanup reserve still fits, and its deadline bounds the recovery further. Separate from operationTimeoutMs.
 
 **Constraints:** safe integer; ≥ 1000; ≤ 600000
 
@@ -1615,12 +1615,20 @@ treated as running:
   record, and stops it again, so a finished session's `publication.requested`
   is published instead of the execution being declared lost.
 - **Resume has its own budget.** Preservation and publication resume a
-  stopped sandbox explicitly under `recoveryTimeoutMs` (default 120 s), which
-  covers the cold resume plus the guest git work and push.
+  stopped sandbox explicitly. `recoveryTimeoutMs` (default 120 s) is the
+  ceiling for the cold resume plus the guest git work and push.
   `operationTimeoutMs` still bounds each metadata acknowledgement.
-- **The invocation deadline wins.** A hosted invocation stops recovery early
-  enough to restore policy and stop the sandbox before it ends. Work that
-  cannot fit is deferred to the next invocation with nothing recorded.
+- **The invocation deadline wins.** A hosted invocation starts a recovery
+  only while a realistic resume (about 45 s) plus the cleanup reserve
+  (`2 × operationTimeoutMs`) still fits, and stops recovery early enough to
+  restore policy and stop the sandbox before it ends. A resume the deadline
+  cuts short is stopped, or left uncertain until a later fence, and charges
+  no infrastructure attempt.
+- **Deferred work runs first next time.** Work that cannot fit is deferred:
+  the tick counts it as `recoveryDeferred`, logs
+  `build <slug>: <step> deferred by the invocation budget`, and records the
+  build in the latest-only `dispatcher.work-deferred` fact. The next
+  invocation sweeps those builds before anything else.
 - **No redundant stops.** Fence and cleanup skip `stop()` for a sandbox the
   provider already reports stopped.
 - **Failures name their step.** `infrastructure.failed` and the exhaustion
@@ -1648,8 +1656,8 @@ is different: the next invocation verifies it and finishes it in the same
 generation. If it cannot be finished, it is released and replaced without
 consuming `maxInfrastructureAttempts`. A bounded dispatcher invocation does not
 start provisioning with less than about 150 s of budget left; it records
-`provisioningDeferred` in the tick report and leaves the build to the next
-invocation.
+`provisioningDeferred` in the tick report, logs the build, and records it in
+`dispatcher.work-deferred`, so the next invocation provisions it first.
 
 The representative actual-provider check is opt-in and must point at an
 independent consuming repository whose `autobuild.toml` selects the universal
