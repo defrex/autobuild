@@ -11,9 +11,12 @@ export async function delegateCredential(
   storeRef: string,
   token: string | undefined,
   target: DelegateCredentialTarget,
+  /** Host fetch; a bounded dispatcher invocation passes one that cancels at
+   * its deadline. Absent ⇒ global `fetch`. */
+  fetchFn: typeof fetch = fetch,
 ): Promise<string> {
   if (!token) throw new Error('credential delegation requires parent authority')
-  const response = await fetch(`${storeRef.replace(/\/$/, '')}/credentials/delegate`, {
+  const response = await fetchFn(`${storeRef.replace(/\/$/, '')}/credentials/delegate`, {
     method: 'POST',
     headers: {
       authorization: `Bearer ${token}`,

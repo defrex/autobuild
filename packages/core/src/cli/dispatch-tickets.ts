@@ -35,7 +35,12 @@ export function dispatcherTicketSource(
   state: Pick<RepoStatePaths, 'checkout'>,
   localStateRoot: string | undefined,
   plugins: PluginRegistry,
-  seams: { transport?: GitHubRequest } = {},
+  seams: {
+    transport?: GitHubRequest
+    /** Bounded invocation: the budgeted fetch and phase-signal reader. */
+    fetchFn?: typeof fetch
+    invocationSignal?: () => AbortSignal | undefined
+  } = {},
 ): Promise<TicketSource> {
   return createTicketSource(config, opts.env, state.checkout, localStateRoot, plugins, {
     exec: opts.exec,

@@ -16,7 +16,7 @@ import { createPluginRegistry, type PluginRegistry } from '../../plugins/registr
 import type { PluginFactoryContext } from '../../plugins/manifest'
 import type { TicketSource } from '../types'
 import { DEFAULT_TICKETS_DIR, FileTicketSource } from './file'
-import { LinearTicketSource } from './linear'
+import { LinearTicketSource, type LinearFetch } from './linear'
 import { GitHubTicketSource } from './github'
 import { FileGitHubValidatorStore } from './github-validators'
 import {
@@ -62,6 +62,12 @@ async function rawTicketSource(
     /** Process label: the github source's default transport refuses requests
      * without a credential. Absent, `AB_GITHUB_REQUIRE_CREDENTIAL` decides. */
     requireCredential?: string
+    /** Host fetch for the builtin network sources (hosted, GitHub, Linear)
+     * and the plugin factory context; absent ⇒ global `fetch`. A bounded
+     * dispatcher invocation passes one that cancels at its deadline. */
+    fetchFn?: typeof fetch
+    /** Plugin factory context `invocationSignal`; absent ⇒ `() => undefined`. */
+    invocationSignal?: () => AbortSignal | undefined
   } = {},
 ): Promise<TicketSource> {
   const exec = options.exec ?? spawnExec
@@ -115,6 +121,7 @@ async function rawTicketSource(
       teamKey: config.teamKey,
       ...(config.claimedState !== undefined ? { claimedState: config.claimedState } : {}),
       ...(config.createState !== undefined ? { createState: config.createState } : {}),
+      ...(options.fetchFn !== undefined ? { fetchFn: options.fetchFn } : {}),
     })
     // Delegated sessions may read policy, but never redefine project authority.
     if (!ticketSession && !env.AB_HARVEST && !env.AB_PHASE) {
@@ -142,9 +149,15 @@ async function rawTicketSource(
         '[tickets].source = "linear" requires teamKey — the Linear team key (e.g. "ENG")',
       )
     }
+    const fetchFn = options.fetchFn
     return new LinearTicketSource({
       apiKey,
       teamKey: config.teamKey,
+      ...(fetchFn !== undefined
+        ? {
+            fetchFn: (url, init) => fetchFn(url, init) as unknown as ReturnType<LinearFetch>,
+          }
+        : {}),
       ...(config.claimedState !== undefined ? { claimedState: config.claimedState } : {}),
       ...(config.createState !== undefined ? { createState: config.createState } : {}),
     })
@@ -168,6 +181,7 @@ async function rawTicketSource(
         createGitHubFetchTransport({
           token: githubTokenSource(env),
           requireCredential: githubCredentialRequirement(env, options.requireCredential),
+          ...(options.fetchFn !== undefined ? { fetchFn: options.fetchFn } : {}),
         }),
       repository: coordinates,
       lifecycle: ticketLifecycle(config),
@@ -229,6 +243,8 @@ async function rawTicketSource(
     config: config as unknown as Record<string, unknown>,
     env,
     repoRoot: resolve(targetRepo),
+    fetch: options.fetchFn ?? globalThis.fetch,
+    invocationSignal: options.invocationSignal ?? (() => undefined),
   }
   try {
     return await registration.factory(context)

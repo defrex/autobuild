@@ -16,8 +16,10 @@ other credentials. Unknown, expired or revoked credentials receive `401 auth`;
 removed projects receive `403 auth` with `project not registered`.
 
 The hosted cron dispatcher issues a dispatcher-purpose credential per repository
-tick, then deletes that exact row on completion or failure. Its crash-safety
-expiry is capped at the invocation deadline plus 60 seconds and the configured
+tick, then attempts to delete that exact row on completion or failure, within a
+bounded cleanup window of at least 5 seconds. Issuance or deletion that does not
+settle in that window is reported as a tick failure, and the row relies on its
+expiry, capped at the invocation deadline plus 60 seconds and the configured
 `AB_DISPATCHER_TOKEN_TTL_SECONDS` upper bound. Each served tick removes at most
 100 expired or revoked dispatcher rows through indexed probes. Legacy unexpired
 rows keep their recorded expiry and are pruned afterward. Owner lifetimes are

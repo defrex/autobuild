@@ -807,12 +807,10 @@ test('the cron endpoint drives the real kernel: claim, launch, observe, settle, 
 
     // ── Bounded invocation: an expired budget skips further repositories. ──
     const boundedDispatched: string[] = []
-    const clockBase = Date.now()
-    let boundedCalls = 0
-    const boundedClock = (() => {
-      boundedCalls += 1
-      return new Date(clockBase + (boundedCalls > 3 ? 30_000 : 0))
-    }) as Clock
+    // The first repository's tick spends the whole work budget (40 s budget,
+    // 10 s teardown reserve).
+    let boundedNow = Date.now()
+    const boundedClock = (() => new Date(boundedNow)) as Clock
     const boundedEndpoint = createDispatcherEndpoint({
       syncPlacement: async () => {},
       openSecrets: emptySecrets,
@@ -823,12 +821,13 @@ test('the cron endpoint drives the real kernel: claim, launch, observe, settle, 
         ...storeEnv,
         AB_DISPATCHER_ORIGIN: serviceUrl,
         AB_DISPATCHER_REPOSITORIES: 'https://github.com/acme/one,https://github.com/acme/two',
-        AB_DISPATCHER_BUDGET_SECONDS: '25',
+        AB_DISPATCHER_BUDGET_SECONDS: '40',
         CRON_SECRET: 'cron-secret',
       },
       clock: boundedClock,
       dispatch: async (opts) => {
         boundedDispatched.push(opts.repository!)
+        boundedNow += 30_000
       },
     })
     const bounded = await boundedEndpoint.fetch(

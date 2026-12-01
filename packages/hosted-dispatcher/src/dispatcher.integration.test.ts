@@ -1,7 +1,11 @@
 import { emptySecrets } from './testing/secrets'
 import { testProjects } from './testing/projects'
 import { describe, expect, test } from 'bun:test'
-import type { DispatchOpts } from '@defrex/autobuild/cli'
+import {
+  InvocationBudgetExhaustedError,
+  type DispatchOpts,
+  type TimerScheduler,
+} from '@defrex/autobuild/cli'
 import { parseHostedStoreEnv } from '@defrex/autobuild-hosted-store-service'
 import {
   createDispatcherEndpoint as realCreateDispatcherEndpoint,
@@ -254,7 +258,11 @@ describe('createHostedDispatcher', () => {
       expect(call.plain).toBe(true)
       // Hosted dispatchers cannot run configured command hooks.
       expect(call.localCommands).toBe(false)
-      expect(call.deadlineAt).toBe(summary.deadlineAt)
+      // Work stops a teardown reserve (30 s) before the 240 s budget ends;
+      // the kernel gets the whole budget to finish teardown.
+      expect(call.deadlineAt).toBe(at.getTime() + 210 * 1000)
+      expect(summary.workDeadlineAt).toBe(call.deadlineAt!)
+      expect(call.invocationBudget?.hardDeadlineAt).toBe(summary.deadlineAt)
       expect(call.kernelRunId).toMatch(/^hosted-dispatcher-/)
       expect(call.env?.AB_STORE).toBe('https://hosted.example.test')
       const token = call.env?.AB_TOKEN ?? ''
@@ -282,15 +290,14 @@ describe('createHostedDispatcher', () => {
   })
 
   test('an expired budget records further repositories as skipped', async () => {
-    let calls = 0
     let now = at.getTime()
-    const advancingClock = () => {
-      calls += 1
-      // Advance real time past the deadline once the first repository started.
-      if (calls > 3) now += 1000 * 1000
-      return new Date(now)
+    const advancingClock = () => new Date(now)
+    const { calls: dispatchCalls, dispatch: record } = recordingDispatch(['ok'])
+    // The first repository's tick spends the whole work budget.
+    const dispatch = async (opts: DispatchOpts) => {
+      await record(opts)
+      now += 1000 * 1000
     }
-    const { calls: dispatchCalls, dispatch } = recordingDispatch(['ok'])
     const summary = await createHostedDispatcher({
       syncPlacement: async () => {},
       openProjectRegistry: async () =>
@@ -1140,4 +1147,196 @@ test('cron publishes excluded projects and stops only projects whose placement s
     { repository: one, outcome: 'failed', error: 'placement synchronization failed' },
   ])
   expect(dispatched).toEqual([one])
+})
+
+describe('hosted dispatcher invocation budget', () => {
+  const WORK_MS = 210_000
+  const FINAL_MS = 240_000
+  const REPO = 'https://github.com/acme/one'
+
+  /** Manual scheduler: timers fire only when the test fires their delay. */
+  class PhaseTimers implements TimerScheduler {
+    readonly pending = new Map<object, { handler: () => void; ms: number }>()
+    setTimeout(handler: () => void, ms: number): unknown {
+      const handle = {}
+      this.pending.set(handle, { handler, ms })
+      return handle
+    }
+    clearTimeout(handle: unknown): void {
+      this.pending.delete(handle as object)
+    }
+    fire(ms: number): void {
+      for (const [handle, timer] of [...this.pending])
+        if (timer.ms === ms) {
+          this.pending.delete(handle)
+          timer.handler()
+        }
+    }
+  }
+
+  async function pumpUntil(predicate: () => boolean): Promise<void> {
+    for (let i = 0; i < 1_000 && !predicate(); i++)
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    expect(predicate()).toBe(true)
+  }
+
+  function later<T>() {
+    let resolve!: (value: T) => void
+    const promise = new Promise<T>((done) => {
+      resolve = done
+    })
+    return { promise, resolve }
+  }
+
+  /** A credential store whose `issue` the test controls. */
+  function credentials(issue: () => Promise<{ token: string; credential: { id: string } }>) {
+    const deleted: string[] = []
+    let closed = 0
+    let issues = 0
+    const store = {
+      issue: () => {
+        issues += 1
+        return issue()
+      },
+      deleteDispatcherCredential: async (_repo: string, id: string) => {
+        deleted.push(id)
+        return 1
+      },
+      pruneDispatcherCredentials: async () => 0,
+      close: async () => {
+        closed += 1
+      },
+    }
+    return { store, deleted, closed: () => closed, issues: () => issues }
+  }
+
+  function budgeted(options: Partial<HostedDispatcherOptions>) {
+    const timers = new PhaseTimers()
+    const logs: string[] = []
+    const dispatched: DispatchOpts[] = []
+    const { tick } = createHostedDispatcher({
+      env: { ...baseEnv, AB_DISPATCHER_REPOSITORIES: REPO },
+      clock,
+      timers,
+      openProjectRegistry: async () => testProjects([REPO, 'https://github.com/acme/two']),
+      log: (line) => logs.push(line),
+      logError: (line) => logs.push(line),
+      dispatch: async (opts) => {
+        dispatched.push(opts)
+      },
+      ...options,
+    })
+    return { timers, logs, dispatched, tick }
+  }
+
+  test('a placement sync stalled past the work deadline defers the rest and skips the repository', async () => {
+    let syncs = 0
+    const { timers, logs, dispatched, tick } = budgeted({
+      syncPlacement: () => {
+        syncs += 1
+        return new Promise(() => {})
+      },
+    })
+    const summary = tick()
+    await pumpUntil(() => syncs === 1)
+    timers.fire(WORK_MS)
+    expect((await summary).repositories).toEqual([{ repository: REPO, outcome: 'skipped' }])
+    expect(syncs).toBe(1)
+    expect(dispatched).toEqual([])
+    expect(logs.join('\n')).toContain('placement sync deferred for 2 repositories')
+  })
+
+  test('a kernel that never returns is abandoned at the hard deadline; its credential is still deleted', async () => {
+    const issued = credentials(async () => ({ token: 'abp_live', credential: { id: 'row-1' } }))
+    let calls = 0
+    const { timers, tick } = budgeted({
+      openDispatcherCredentials: async () => issued.store as never,
+      dispatch: () => {
+        calls += 1
+        return new Promise(() => {})
+      },
+    })
+    const summary = tick()
+    await pumpUntil(() => calls === 1)
+    timers.fire(WORK_MS)
+    timers.fire(FINAL_MS)
+    expect((await summary).repositories).toEqual([
+      expect.objectContaining({
+        outcome: 'failed',
+        error: 'kernel teardown did not finish before the invocation deadline',
+      }),
+    ])
+    expect(issued.deleted).toEqual(['row-1'])
+    expect(issued.closed()).toBe(1)
+  })
+
+  test('a credential issued after the work deadline is never supplied and is deleted by id', async () => {
+    const pending = later<{ token: string; credential: { id: string } }>()
+    const issued = credentials(() => pending.promise)
+    const { timers, logs, dispatched, tick } = budgeted({
+      openDispatcherCredentials: async () => issued.store as never,
+    })
+    const summary = tick()
+    await pumpUntil(() => issued.issues() === 1)
+    timers.fire(WORK_MS)
+    pending.resolve({ token: 'abp_late_token', credential: { id: 'late' } })
+    const result = await summary
+    expect(result.repositories).toEqual([expect.objectContaining({ outcome: 'skipped' })])
+    expect(dispatched).toEqual([])
+    expect(issued.deleted).toEqual(['late'])
+    expect(issued.closed()).toBe(1)
+    expect(`${logs.join('\n')}${JSON.stringify(result)}`).not.toContain('abp_late_token')
+  })
+
+  test('an issue that never settles ends at the cleanup grace and names the row expiry', async () => {
+    const issued = credentials(() => new Promise(() => {}))
+    const { timers, dispatched, tick } = budgeted({
+      openDispatcherCredentials: async () => issued.store as never,
+    })
+    const summary = tick()
+    await pumpUntil(() => issued.issues() === 1)
+    timers.fire(WORK_MS)
+    // The hard deadline and the cleanup grace (the remaining budget) are both armed.
+    await pumpUntil(
+      () => [...timers.pending.values()].filter((timer) => timer.ms === FINAL_MS).length === 2,
+    )
+    timers.fire(FINAL_MS)
+    const [outcome] = (await summary).repositories
+    expect(outcome?.outcome).toBe('skipped')
+    expect(outcome?.error).toContain(
+      `issuance did not settle before the invocation deadline; the row expires at ${new Date(at.getTime() + 300_000).toISOString()}`,
+    )
+    expect(dispatched).toEqual([])
+    expect(issued.deleted).toEqual([])
+    expect(issued.closed()).toBe(1)
+  })
+
+  test('a credential store opened after the work deadline is closed and never issues', async () => {
+    const opening = later<never>()
+    const issued = credentials(async () => ({ token: 'abp_x', credential: { id: 'x' } }))
+    let opened = false
+    const { timers, dispatched, tick } = budgeted({
+      openDispatcherCredentials: () => {
+        opened = true
+        return opening.promise
+      },
+    })
+    const summary = tick()
+    await pumpUntil(() => opened)
+    timers.fire(WORK_MS)
+    opening.resolve(issued.store as never)
+    expect((await summary).repositories).toEqual([expect.objectContaining({ outcome: 'skipped' })])
+    expect(issued.closed()).toBe(1)
+    expect(issued.issues()).toBe(0)
+    expect(dispatched).toEqual([])
+  })
+
+  test('a kernel that reports the budget spent before its run started is skipped', async () => {
+    const { tick } = budgeted({
+      dispatch: async () => {
+        throw new InvocationBudgetExhaustedError()
+      },
+    })
+    expect((await tick()).repositories).toEqual([expect.objectContaining({ outcome: 'skipped' })])
+  })
 })

@@ -37,6 +37,18 @@ export const openProductionStore: StoreOpener = (ref, token) =>
     (url, remoteToken) => new RemoteBuildStore({ url, token: remoteToken }),
   )
 
+/** Production composition for a bounded invocation: every remote Store
+ * request goes through `fetchFn` (normally `budgetedFetch()`), so it is
+ * cancelled at the current invocation phase's deadline. */
+export function budgetedProductionStore(fetchFn: typeof fetch): StoreOpener {
+  return (ref, token) =>
+    composeProductionStore(
+      ref,
+      token,
+      (url, remoteToken) => new RemoteBuildStore({ url, token: remoteToken, fetchFn }),
+    )
+}
+
 /** Apply validated ambient authority to a selected Store handle. Remote
  * handles retain server-side project authorization; every handle receives
  * the same in-process build/session scope. Keeping this primitive shared prevents

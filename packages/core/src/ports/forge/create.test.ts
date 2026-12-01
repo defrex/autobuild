@@ -8,6 +8,12 @@ import { GitHubForge } from './github'
 import { LocalGitForge } from './local-git'
 import { createForge, resolveForgeRegistration } from './create'
 import { ForgeCredentialMissing } from '../forge-failure'
+import {
+  budgetedFetch,
+  invocationSignal,
+  InvocationDeadlineError,
+} from '../../processes/invocation-budget'
+import { cancelCooperativePluginCall, stallingFetch } from '../../testing/invocation-budget'
 
 describe('createForge', () => {
   test('constructs the reserved GitHub builtin by default', async () => {
@@ -103,7 +109,45 @@ describe('createForge', () => {
 
     expect(forge).toBe(selected)
     expect(forge.prAttachments).toBe(selected.prAttachments)
-    expect(received).toEqual({ config: {}, env, repoRoot: resolve('.') })
+    expect(received).toEqual({
+      config: {},
+      env,
+      repoRoot: resolve('.'),
+      fetch: globalThis.fetch,
+      invocationSignal: expect.any(Function),
+    })
+  })
+
+  test('a cooperative plugin forge is cancelled through the host fetch and invocation signal', async () => {
+    const registry = createPluginRegistry()
+    let received: PluginFactoryContext | undefined
+    registry.register({
+      name: 'acme-forges',
+      apiVersion: '^1.12.0',
+      forges: {
+        gitlab: (context) => {
+          received = context
+          return new FakeForge()
+        },
+      },
+    })
+    const { base, signals } = stallingFetch()
+    await createForge({
+      name: 'gitlab',
+      registry,
+      env: {},
+      repoRoot: '.',
+      fetchFn: budgetedFetch(base),
+      invocationSignal,
+    })
+    const observed = await cancelCooperativePluginCall(received!, signals)
+    expect(observed.error).toBeInstanceOf(InvocationDeadlineError)
+    expect(observed.requestSignal?.aborted).toBe(true)
+    expect(observed.seen).toBe(observed.requestSignal)
+    // Outside a bounded invocation the context is plain fetch and no signal.
+    expect(received!.invocationSignal!()).toBeUndefined()
+    void received!.fetch!('https://provider.plugin.test/plain', { method: 'GET' })
+    expect(signals.at(-1)).toBeUndefined()
   })
 
   test('preserves absence of the optional attachment-hosting capability', async () => {

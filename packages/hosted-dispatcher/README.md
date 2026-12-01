@@ -124,13 +124,17 @@ Dispatcher variables (server-only, like every secret; none reach the browser):
   project's dispatch. Project reads publish the same selection before first cron.
   Unset or blank `CRON_SECRET` disables hosted responsibility; reads publish
   `hosted: false` without requiring an origin.
-- `AB_DISPATCHER_BUDGET_SECONDS`: per-invocation work budget (default 240,
-  clamped 10–780); pair it with the route's `maxDuration` as described in the
+- `AB_DISPATCHER_BUDGET_SECONDS`: per-invocation wall-time budget for work and
+  teardown (default 240, clamped 10–780); work stops `min(30 s, budget/4)`
+  before it ends, and credential cleanup may take up to 5 seconds past it.
+  Keep it at least 30 seconds below the route's `maxDuration` as described in
+  the
   [self-hosting guide](https://github.com/defrex/autobuild/blob/main/packages/hosted-store-service/SELF-HOSTING.md#function-duration-and-budget).
 - `AB_DISPATCHER_TOKEN_TTL_SECONDS`: an upper bound on stored cron credential
   lifetime (default 604800 — 7 days; minimum 3600). Actual expiry is capped at
-  the invocation deadline plus 60 seconds. Successful and failed ticks delete
-  their exact credential; spawned builds and harvest use independent grants
+  the invocation deadline plus 60 seconds. Successful and failed ticks attempt
+  to delete their exact credential within the cleanup grace, leaving a row that
+  does not settle to that expiry; spawned builds and harvest use independent grants
   retired by durable lifecycle facts. Each served repository prunes at most
   100 expired/revoked dispatcher rows per tick. Legacy unexpired rows keep
   their existing expiry and drain afterward; owner credentials are unaffected.
