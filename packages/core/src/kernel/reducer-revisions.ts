@@ -92,4 +92,6 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'ticketStarts/fold/8fp156vze2': '#1354 high and low levels refine build and start priority',
   'doneEscalationEntry/shape/4d674ku017': 'Track outcome; abort cleanup is never listed',
   'doneEscalationEntry/shape/j7xarl33s3': 'Drop outcome; completion closes nothing',
+  'build/fold/gsed6uivnv': '#1387 the first abort closes the escalations open then',
+  'doneEscalationEntry/fold/9mnmr74oat': '#1387 the first abort closes the escalations open then',
 }

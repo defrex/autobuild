@@ -1873,8 +1873,10 @@ open builds until an operator acknowledges them (§14).
 
 - **Contribution:** a build whose status is `done` and which has at least one
   open escalation contributes `{slug, kind}`. Any other build contributes
-  nothing. Completion closes no escalation, so a build completed while blocked,
-  abort cleanup included, is listed until its escalation is answered.
+  nothing. Completion closes no escalation, but the first `build.aborted`
+  closes every escalation open then, so an aborted build is listed only for an
+  escalation raised after its abort, such as a cleanup failure that escalates,
+  until it is answered or the janitor recovers.
 - **Arguments:** none, so each repository has one key. Nothing expires.
 - **Answer:** `{position, builds: [{slug, kind}]}` by slug, with `cursor: 0`.
   Readers confirm each listed build against its build-reducer state.
@@ -5219,8 +5221,8 @@ effective configuration only, so heartbeat or lease renewal without an event
 does not alter them. Every nonterminal build, including `queued`, has a
 dashboard row; a pre-run row names its pending dispatch boundary or latest
 durable failure. A `done` build with an open escalation, such as a
-post-landing integration audit raised after it completed or a question still
-open when abort cleanup completed, also has a row, `BLOCKED` with the note
+post-landing integration audit raised after it completed or an escalation
+raised during abort cleanup, also has a row, `BLOCKED` with the note
 `done` and its question, until an operator acknowledges it with `ab answer`;
 it holds no slot and offers no other control. A human may discard only such a queued build. Discard is
 dispatcher cleanup, returns the ticket to its
@@ -5404,7 +5406,11 @@ with illustrative members:
 Abort cleanup is a dispatcher-owned ordered saga. A runner acknowledges abort
 for a running leaf; for a queued, paused or blocked leaf with no live execution
 lease, and for a node, the dispatcher appends `build.aborted` itself and runs
-the saga, never provisioning a workspace or starting a runner first. While an
+the saga, never provisioning a workspace or starting a runner first. The first
+`build.aborted` accepts the abort and closes, unanswered, every escalation open
+at that moment. It also ends any janitor failure episode, so a cleanup failure
+after it starts a new episode and escalates under a new id. A repeated
+`build.aborted` closes nothing. While an
 execution lease is live, the janitor defers the saga so it cannot race
 process-tree teardown. Once that supervisor releases the lease, or an abruptly
 orphaned lease expires, cleanup closes an open unmerged PR without overriding a
@@ -5814,7 +5820,10 @@ carries the measured delta. The read-budget harness in
 lastEvent}`. `blocked` ≡ an open escalation: an `escalation.raised` (or the
 escalation a `phase.deferral-escalated` or `wait.entered` opens) without a
 matching `escalation.answered`, matched by id; a ticket wait's escalation also
-closes on `wait.ended` and on a `wait-unresolvable` raise. `waitRequest` and
+closes on `wait.ended` and on a `wait-unresolvable` raise. The first
+`build.aborted` closes every escalation open then, without an
+`escalation.answered` and without entering `answeredEscalations`; one raised
+after it stays open. `waitRequest` and
 `wait` project the latest ticket-wait request and entered wait (§11 "Ticket
 waits"); `wait.ended?: {cause: operator | automatic | unresolvable, seq,
 message}` is the wait's first end. `reviewRoundCeilings` projects valid
@@ -5905,8 +5914,8 @@ rollup (§7.7): the build's `kind` (from `build.created`, default `work`), its
 `doneEscalations` rollup (§7.7): the build's `kind`, its latest terminal fact
 (`done` or `aborted`) and its open escalation ids in raise order. It applies the build reducer's open-escalation
 rules exactly: raises, deferrals, janitor escalations and entered ticket waits
-open; answers, wait ends, janitor recovery, `wait-unresolvable` and verify
-supersession close. Its ids always equal the build reducer's
+open; answers, wait ends, janitor recovery, `wait-unresolvable`, verify
+supersession and the first abort close. Its ids always equal the build reducer's
 `openEscalations`.
 
 ### 15.6 Walkthroughs
@@ -5946,7 +5955,9 @@ A discard request is honored only while the build remains queued; one that races
 attachment is inert and cannot tear down live work. A human discard waits out
 any unexpired execution lease, then releases a partial workspace and stale
 lease, returns the ticket to Ready, and appends `build.completed {outcome:
-discarded}` last. No runner is required.
+discarded}` last. No runner is required. A queued build has no open escalation,
+so a discard closes none; an escalation its cleanup raises stays open until it
+is answered or the janitor recovers.
 
 **A — grouped verification:** a failing member waits at its stage barrier for
 all siblings unless a fail-fast member fails. After cancellation and confirmed
@@ -7708,7 +7719,8 @@ The janitor keeps retrying on its backoff underneath; a successful attempt
 clears the attention, closes the escalation unanswered and the build continues.
 Answering it with a bare retry makes the janitor attempt on its next tick. An
 episode raises at most one escalation; a new episode after recovery can raise
-another. `policy.janitorBackoffMaxSeconds` sets the positive integer cap.
+another. The first `build.aborted` also ends the episode and closes its
+escalation, so abort cleanup failures start a new episode with a new id. `policy.janitorBackoffMaxSeconds` sets the positive integer cap.
 A pending control the janitor can act on wakes it during backoff: an abort, a
 pause, a resume of a paused build, a queued discard or an unacknowledged landing
 command. A leaf's resume that only cancelled a never-acknowledged pause is not

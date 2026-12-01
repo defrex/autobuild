@@ -2864,8 +2864,8 @@ suppressed; `--plain` and non-TTY output remain line-oriented and unchanged. A
 satisfied verify skip carries the literal `skipped` qualifier, so it remains
 distinct from a pass without color. Every nonterminal build has a row,
 including `queued` builds that have not attached a runner. A done build with an
-open escalation (a post-landing integration audit, or a question still open
-when abort cleanup completed) also has a row, red `BLOCKED` with the note
+open escalation (a post-landing integration audit, or an escalation raised
+during abort cleanup) also has a row, red `BLOCKED` with the note
 `done` and its question, holding no slot, until `ab answer` acknowledges it. A newly claimed
 build holds its slot from the claim, so its row shows its ticket, slug, green
 `STARTING` status, and either the pending dispatch boundary or the latest
@@ -3125,7 +3125,10 @@ and exit, then reaps remaining descendants with bounded TERM-then-KILL cleanup.
 Only then does it release the lease. Graceful dispatcher shutdown likewise waits
 for runner suspension without a wall-clock force-exit deadline. A queued, paused
 or blocked build with no live execution is acknowledged by the dispatcher
-directly, without provisioning a workspace or starting a runner.
+directly, without provisioning a workspace or starting a runner. Acknowledging
+the abort (`build.aborted`) closes every escalation then open, unanswered, so
+nothing needs acknowledging afterwards unless cleanup or a later audit raises a
+new one.
 The dispatcher defers cleanup while that lease is live, then performs the
 checkpointed, retry-safe cleanup: close an open unmerged PR, release the workspace,
 delete the exact remote and local build branches, preserve existing ticket labels
