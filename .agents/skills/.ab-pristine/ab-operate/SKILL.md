@@ -1058,6 +1058,11 @@ required by proven history. This reconstruction consumes no infrastructure
 attempt and no additional conflict occurrence; it needs no operator guidance.
 A bare retry also clears an existing infrastructure-limit escalation through
 ordinary retry semantics. Unavailable inspection defers rather than proving loss.
+An infrastructure-limit escalation that says `at step resume` usually means a
+slow cold resume of a stopped sandbox: retry, or suggest raising
+`recoveryTimeoutMs` within the hosted invocation budget. `at step fence` or
+`at step cleanup` points at sandbox or provider state worth checking before a
+retry; `at step preserve` at the checkout, forge credentials or branch.
 
 Leaf restack and reconcile publication retry classified transient forge or transport
 failures six times after the initial attempt, waiting 30, 60, 120, 240, 300 and

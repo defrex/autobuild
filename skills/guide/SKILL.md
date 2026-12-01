@@ -881,6 +881,12 @@ must not be repeated. An implement round with no commits over its contribution
 base escalates at `implement` instead of requesting publication. After VM stop and lease release, the local kernel
 publishes the exact SHA/branch through a temporary narrow firewall transform,
 verifies it, and performs PR work locally. Ordinary completion deletes the VM.
+The guest runner records its exit on the sandbox filesystem, so a session that
+finished before its VM stopped still settles and publishes: recovery resumes a
+stopped sandbox explicitly under `recoveryTimeoutMs` (default 120000, the cold
+resume plus guest git and push), never past a hosted invocation's deadline, and
+never stops one the provider already reports stopped. `operationTimeoutMs`
+bounds each metadata acknowledgement.
 Branch config, installed skills, relative/package plugins, setup, and phase CLI
 commands resolve from the guest checkout, never dispatcher paths.
 
@@ -1227,7 +1233,10 @@ recorded dispatcher teardown is the exception: the next invocation asks the
 provider to verify and finish the same generation, and if it cannot, the
 replacement consumes no infrastructure attempt. A preservation or release
 failure is recorded against its build, as an infrastructure failure or janitor
-attention, and never stops the dispatcher from advancing other builds.
+attention, and never stops the dispatcher from advancing other builds. The
+recorded error and the infrastructure-limit escalation name the failed recovery
+step: `resume`, `fence`, `preserve` or `cleanup`. Work cut short by a hosted
+invocation's deadline records nothing and retries on the next invocation.
 Fencing is revalidated after restart; a saved receipt alone never authorizes
 cleanup of a newer execution. Current recovery notes are linked by the session
 manifest's `workspaceRecovery` field. Recovery notes apply to the next session
