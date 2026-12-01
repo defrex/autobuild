@@ -73,6 +73,7 @@ import { sessionReducer } from '../store/session-reducer'
 import { pinnedAssetsReducer } from '../store/ticket-assets'
 import { autoMergeDefaultReducer } from './auto-merge-default'
 import { buildRosterEntryReducer, buildRosterRollup } from './build-roster'
+import { doneEscalationEntryReducer, doneEscalationsRollup } from './done-escalations'
 import { currentDeferralObservationReducer } from './auto-merge'
 import { dispatchSettingsReducer } from './dispatch-settings'
 import { dispatchStatusReducer } from './dispatch-status'
@@ -201,6 +202,7 @@ const REGISTERED: Record<string, Omit<RegisteredReducer, 'valueRead'>> = {
   },
   buildTimeline: { reducer: buildTimelineReducer, covers: [] },
   buildRosterEntry: { reducer: buildRosterEntryReducer, covers: [] },
+  doneEscalationEntry: { reducer: doneEscalationEntryReducer, covers: [] },
   autoMergeDefault: { reducer: autoMergeDefaultReducer, covers: ['latestAutoMergeDefault'] },
   pinnedAssets: { reducer: pinnedAssetsReducer, covers: ['findPinnedRevision'] },
   forgeHealthValue: { reducer: optionalValue(forgeHealthReducer), covers: [] },
@@ -332,6 +334,7 @@ export const REDUCERS: Record<string, RegisteredReducer> = Object.fromEntries(
 export const ROLLUPS: Record<string, AnyRollupDefinition> = {
   stepDurations: stepDurationsRollup,
   buildRoster: buildRosterRollup,
+  doneEscalations: doneEscalationsRollup,
 }
 
 /** Event-array functions that are deliberately not reducers, each with the

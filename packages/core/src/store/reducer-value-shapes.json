@@ -256,21 +256,25 @@
       "acc": "2388",
       "value": "2393"
     },
+    "doneEscalationEntry": {
+      "acc": "2396",
+      "value": "2404"
+    },
     "autoMergeDefault": {
       "acc": "905",
       "value": "905"
     },
     "pinnedAssets": {
-      "acc": "2396",
-      "value": "2398"
+      "acc": "2405",
+      "value": "2407"
     },
     "forgeHealthValue": {
       "acc": "892",
-      "value": "2399"
+      "value": "2408"
     },
     "dispatchPlacement": {
-      "acc": "2400",
-      "value": "2402"
+      "acc": "2409",
+      "value": "2411"
     }
   },
   "schemas": {
@@ -35671,26 +35675,155 @@
     "2396": {
       "kind": "object",
       "props": {
-        "pins": {
+        "kind": {
           "type": "2397",
+          "optional": false
+        },
+        "terminal": {
+          "type": "1066",
+          "optional": true
+        },
+        "open": {
+          "type": "2398",
+          "optional": false
+        },
+        "waitRequest": {
+          "type": "2400",
+          "optional": true
+        },
+        "wait": {
+          "type": "2402",
+          "optional": true
+        },
+        "members": {
+          "type": "948",
+          "optional": false
+        },
+        "owners": {
+          "type": "48",
+          "optional": false
+        },
+        "completed": {
+          "type": "948",
+          "optional": false
+        },
+        "cancelled": {
+          "type": "948",
           "optional": false
         }
       }
     },
     "2397": {
-      "kind": "array",
-      "items": "1111"
+      "kind": "union",
+      "items": ["956", "957"]
     },
     "2398": {
+      "kind": "array",
+      "items": "2399"
+    },
+    "2399": {
       "kind": "object",
       "props": {
-        "pins": {
+        "id": {
+          "type": "2",
+          "optional": false
+        },
+        "session": {
+          "type": "4",
+          "optional": true
+        },
+        "janitor": {
+          "type": "189",
+          "optional": true
+        },
+        "wait": {
+          "type": "4",
+          "optional": true
+        }
+      }
+    },
+    "2400": {
+      "kind": "union",
+      "items": ["5", "2401"]
+    },
+    "2401": {
+      "kind": "object",
+      "props": {
+        "id": {
+          "type": "2",
+          "optional": false
+        },
+        "session": {
+          "type": "2",
+          "optional": false
+        },
+        "settled": {
+          "type": "189",
+          "optional": true
+        }
+      }
+    },
+    "2402": {
+      "kind": "union",
+      "items": ["5", "2403"]
+    },
+    "2403": {
+      "kind": "object",
+      "props": {
+        "id": {
+          "type": "2",
+          "optional": false
+        },
+        "escalation": {
+          "type": "2",
+          "optional": false
+        },
+        "ended": {
+          "type": "189",
+          "optional": true
+        }
+      }
+    },
+    "2404": {
+      "kind": "object",
+      "props": {
+        "kind": {
           "type": "2397",
+          "optional": false
+        },
+        "terminal": {
+          "type": "1066",
+          "optional": true
+        },
+        "open": {
+          "type": "8",
           "optional": false
         }
       }
     },
-    "2399": {
+    "2405": {
+      "kind": "object",
+      "props": {
+        "pins": {
+          "type": "2406",
+          "optional": false
+        }
+      }
+    },
+    "2406": {
+      "kind": "array",
+      "items": "1111"
+    },
+    "2407": {
+      "kind": "object",
+      "props": {
+        "pins": {
+          "type": "2406",
+          "optional": false
+        }
+      }
+    },
+    "2408": {
       "kind": "object",
       "props": {
         "value": {
@@ -35699,28 +35832,28 @@
         }
       }
     },
-    "2400": {
+    "2409": {
       "kind": "object",
       "props": {
         "placement": {
-          "type": "2401",
+          "type": "2410",
           "optional": false
         }
       }
     },
-    "2401": {
+    "2410": {
       "kind": "union",
       "items": ["65", "802", "803"]
     },
-    "2402": {
+    "2411": {
       "kind": "union",
-      "items": ["2403", "2405"]
+      "items": ["2412", "2414"]
     },
-    "2403": {
+    "2412": {
       "kind": "object",
       "props": {
         "status": {
-          "type": "2404",
+          "type": "2413",
           "optional": false
         },
         "placement": {
@@ -35729,11 +35862,11 @@
         }
       }
     },
-    "2404": {
+    "2413": {
       "kind": "literal",
       "value": "known"
     },
-    "2405": {
+    "2414": {
       "kind": "object",
       "props": {
         "status": {
@@ -35741,20 +35874,20 @@
           "optional": false
         },
         "reason": {
-          "type": "2406",
+          "type": "2415",
           "optional": false
         }
       }
     },
-    "2406": {
+    "2415": {
       "kind": "union",
-      "items": ["2407", "2408"]
+      "items": ["2416", "2417"]
     },
-    "2407": {
+    "2416": {
       "kind": "literal",
       "value": "unrecorded"
     },
-    "2408": {
+    "2417": {
       "kind": "literal",
       "value": "unsupported-capability"
     }

@@ -1631,9 +1631,12 @@ test('operator reads of active work cost the same however many builds have settl
   const { openBuildListingReadBudget } = await import('../testing/reduced-read-budget')
   const open = { records: 3, digests: 3 }
   const listing = { getReducerValue: 3, getRepo: 1, listOpenBuilds: 1 }
+  // The escalated done build adds the `doneEscalations` rollup read, its record
+  // and its saved facts (#1372).
   const attention = {
     getArtifact: 1,
-    getReducerValue: 9,
+    getBuild: 1,
+    getReducerValue: 11,
     getRepo: 6,
     getRepoArtifact: 1,
     getRepoHighWater: 1,
@@ -1649,9 +1652,11 @@ test('operator reads of active work cost the same however many builds have settl
     },
     dashboard: {
       ...open,
+      records: 4,
       calls: {
-        getArtifact: 3,
-        getReducerValue: 4,
+        getArtifact: 4,
+        getBuild: 1,
+        getReducerValue: 6,
         getRepo: 1,
         getRepoArtifact: 1,
         listOpenBuilds: 1,
@@ -1661,7 +1666,7 @@ test('operator reads of active work cost the same however many builds have settl
       ...open,
       calls: { getReducerValue: 6, getRepo: 4, getRepoArtifact: 1, listOpenBuilds: 1 },
     },
-    attention: { records: 6, digests: 6, calls: attention },
+    attention: { records: 7, digests: 6, calls: attention },
     get: {
       records: 1,
       digests: 0,
@@ -1669,7 +1674,7 @@ test('operator reads of active work cost the same however many builds have settl
     },
     capacity: { ...open, calls: { getReducerValue: 2, listOpenBuilds: 1 } },
     attentionAtHead: {
-      records: 6,
+      records: 7,
       digests: 6,
       calls: { ...attention, getRepositoryTail: 1 },
     },

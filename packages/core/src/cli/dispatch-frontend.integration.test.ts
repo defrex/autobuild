@@ -2758,7 +2758,9 @@ for (const mode of [
       const full = 6
       expect(calls.getRepoChangePosition ?? 0).toBe(expected)
       expect(calls.listBuilds ?? 0).toBe(0)
-      expect(calls.listBuildsForRepo ?? 0).toBe(full)
+      // Full refreshes advance by the changed-builds feed; nothing lists builds.
+      expect(calls.listBuildsForRepo ?? 0).toBe(0)
+      expect(calls.listBuildsChangedSince ?? 0).toBe(full)
       // The frontend no longer samples observation pressure, so a full
       // refresh reads no repository digest batch.
       expect(calls.getRepoBuildDigests ?? 0).toBe(0)
@@ -2829,6 +2831,8 @@ for (const network of [false, true]) {
     })
     try {
       await time.advance(501)
+      // The cold start's first rollup reduction outlasts one settle window.
+      await time.settle()
       h.press({ type: 'down' })
       h.press({ type: 'enter' })
       await time.settle()

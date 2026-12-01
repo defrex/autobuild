@@ -1,4 +1,4 @@
-import { enrichIntegrationRows } from './integration-row'
+import { enrichIntegrationRows, unresolvedIntegrationRecords } from './integration-row'
 import {
   dispatchCapacity,
   startClaimDemand,
@@ -16,6 +16,7 @@ import type { PipelineSourceMeta } from '../../config/pipeline-source'
 import type { AbEvent } from '../../events/catalog'
 import { buildReducer, type BuildAcc, type BuildState } from '../../kernel/reducer'
 import { landingRestackDue } from '../../kernel/engine'
+import { openOnDone } from '../../kernel/done-escalations'
 import { capacityBuildFromFacts } from '../../kernel/capacity-build'
 import { leafRestackReducer, type LeafRestackState } from '../../kernel/leaf-restack-state'
 import {
@@ -30,8 +31,14 @@ import type {
   StreamRecord,
   StreamScope,
 } from '../../store/types'
-import { readBuildFacts, type RepositoryReadFacts } from '../../store/reduced-reads'
+import {
+  readBuildFacts,
+  readDoneEscalations,
+  type CurrentBuildFacts,
+  type RepositoryReadFacts,
+} from '../../store/reduced-reads'
 import { dispatchWarningLines, repositoryQueueDepth } from './header'
+import { mapBounded } from '../../web/bounded'
 import {
   projectBuild,
   projectBuildFromFacts,
@@ -45,9 +52,15 @@ import {
  * row's session history with authoritative stream ids and statuses (SPEC §9).
  * `getArtifact` is optional: when present, the effective-config artifact's
  * metadata decorates each row with its pinned pipeline source and revision
- * (SPEC §16.1). */
+ * (SPEC §16.1). A reader with saved values, the change position, the open
+ * builds and the changed-builds feed (every `BuildStore`) takes the bounded
+ * path; the listing path serves narrow readers only. */
 export interface DashboardBuildReader {
   getReducerValue?: BuildStore['getReducerValue']
+  getRepoChangePosition?: BuildStore['getRepoChangePosition']
+  listOpenBuilds?: BuildStore['listOpenBuilds']
+  listBuildsChangedSince?: BuildStore['listBuildsChangedSince']
+  getBuild?: BuildStore['getBuild']
   listBuildsForRepo(repo: string): Promise<BuildRecord[]>
   getEvents(slug: string, sinceSeq?: number): Promise<AbEvent[]>
   listStreams?(scope: StreamScope): Promise<StreamRecord[]>
@@ -101,11 +114,50 @@ interface ReducedEntry {
 
 type PollEntry = LiveEntry | TerminalEntry | ReducedEntry
 
+/** One visible build on the bounded path: its saved facts and row
+ * enrichment, so a config change re-projects it without reading events. */
+interface BoundedEntry {
+  record: BuildRecord
+  facts: CurrentBuildFacts
+  enrichment: RowEnrichment
+  capacity: CapacityBuild
+  build: DashboardBuild | null
+}
+
+type BoundedReader = DashboardBuildReader &
+  Pick<
+    BuildStore,
+    | 'getReducerValue'
+    | 'getRepoChangePosition'
+    | 'listOpenBuilds'
+    | 'listBuildsChangedSince'
+    | 'getBuild'
+  >
+
+function boundedReader(reader: DashboardBuildReader): BoundedReader | undefined {
+  return reader.getReducerValue !== undefined &&
+    reader.getRepoChangePosition !== undefined &&
+    reader.listOpenBuilds !== undefined &&
+    reader.listBuildsChangedSince !== undefined &&
+    reader.getBuild !== undefined
+    ? (reader as BoundedReader)
+    : undefined
+}
+
+/** Whether any visible build is still in flight: a `done` build with an open
+ * escalation waits on an operator, never on the pipeline, so it does not hold
+ * the fast refresh cadence. */
+export function hasActiveBuilds(snapshot: Pick<DashboardPollSnapshot, 'states'>): boolean {
+  for (const state of snapshot.states.values()) if (state.status !== 'done') return true
+  return false
+}
+
 /** A build the dashboard no longer shows. `build.aborted` acknowledges
  * cancellation but begins the checkpointed cleanup saga, so an aborted build
- * stays visible until its final `build.completed` fact. */
+ * stays visible until its final `build.completed` fact. A `done` build with an
+ * open escalation stays visible until an operator acknowledges it. */
 export function isDashboardTerminal(state: BuildState): boolean {
-  return state.status === 'done'
+  return state.status === 'done' && !openOnDone(state)
 }
 
 export { capacityBuildFromFacts }
@@ -269,7 +321,24 @@ function validateDelta(slug: string, sinceSeq: number, events: AbEvent[]): void 
 /**
  * Process-local, display-only acceleration for the interactive dispatch frame.
  *
- * Every refresh still discovers records with `listBuildsForRepo(repo)`. A first-seen
+ * The bounded path (every `BuildStore` reader, so both production frontends)
+ * costs the same at 100 and 100,000 builds (SPEC §14):
+ *
+ * - Cold start (first refresh, or the feed reports a reset): the change
+ *   position, sampled first as the feed watermark; `listOpenBuilds` (every
+ *   nonterminal build, aborted cleanup included); the `doneEscalations`
+ *   rollup; then `getBuild` (escalated done builds only) and the saved
+ *   `buildReadFacts` value plus row enrichment per candidate.
+ * - Refresh: one `listBuildsChangedSince` from the watermark, then `getBuild`,
+ *   the saved facts and row enrichment per changed build. Nothing changed:
+ *   the feed read only, zero build reads and zero event rows.
+ * - A full enrichment refresh or a config change re-reads row enrichment of
+ *   the visible builds only and re-projects them from their cached facts.
+ *
+ * It never lists builds or reads events, and keeps only visible builds.
+ *
+ * The listing path serves narrow readers (unit tests): every refresh
+ * discovers records with `listBuildsForRepo(repo)`. A first-seen
  * stream uses persisted build facts when available, with no event reads; local
  * readers without reduced values hydrate from seq 0, then read only after their
  * reduced `lastSeq`. Empty deltas preserve the exact reduction and
@@ -284,6 +353,12 @@ function validateDelta(slug: string, sinceSeq: number, events: AbEvent[]): void 
  */
 export class DashboardBuildPollCache {
   private entries = new Map<string, PollEntry>()
+  /** Bounded path: the changed-builds watermark and the visible builds. */
+  private feed: string | undefined
+  private visible = new Map<string, BoundedEntry>()
+  /** Settled child records the visible node rows still resolve titles from;
+   * each is read once while a row needs it. */
+  private settled = new Map<string, BuildRecord | null>()
   private committedRevision = 0
   private refreshTail: Promise<void> = Promise.resolve()
 
@@ -332,6 +407,9 @@ export class DashboardBuildPollCache {
     fullEnrichment: boolean,
   ): Promise<DashboardPollSnapshot> {
     const configChanged = configRevision !== this.configRevision || config !== this.config
+    const bounded = boundedReader(this.reader)
+    if (bounded !== undefined)
+      return this.refreshBounded(bounded, config, configRevision, configChanged || fullEnrichment)
     const records = await this.reader.listBuildsForRepo(this.repo)
     const next = new Map<string, PollEntry>()
 
@@ -434,12 +512,144 @@ export class DashboardBuildPollCache {
     return this.snapshot()
   }
 
+  private async refreshBounded(
+    reader: BoundedReader,
+    config: Config,
+    configRevision: number,
+    reenrich: boolean,
+  ): Promise<DashboardPollSnapshot> {
+    let feed = this.feed
+    let next: Map<string, BoundedEntry> | undefined
+    if (feed !== undefined) {
+      const changed = await reader.listBuildsChangedSince(this.repo, feed)
+      // A head below the watermark means the repository was reset.
+      if (BigInt(changed.position) >= BigInt(feed)) {
+        const visible = new Map(this.visible)
+        const changedSlugs = [...new Set(changed.builds.map((build) => build.slug))]
+        const reads = await mapBounded(changedSlugs, async (slug) => {
+          const record = await reader.getBuild(slug)
+          return record === null ? undefined : this.readBounded(reader, record, config)
+        })
+        changedSlugs.forEach((slug, at) => {
+          const entry = reads[at]
+          if (entry === undefined) visible.delete(slug)
+          else visible.set(slug, entry)
+        })
+        if (reenrich) {
+          const unchanged = [...visible.values()].filter(
+            (entry) => !changedSlugs.includes(entry.record.slug),
+          )
+          const projected = await mapBounded(unchanged, (entry) =>
+            this.projectBounded(reader, entry.record, entry.facts, config),
+          )
+          for (const entry of projected) visible.set(entry.record.slug, entry)
+        }
+        next = visible
+        feed = changed.position
+      }
+    }
+    if (next === undefined) {
+      // Cold start. The watermark is sampled before the listings, so a change
+      // after it is replayed by the next feed read (a repeat read is harmless).
+      feed = await reader.getRepoChangePosition(this.repo)
+      const [open, escalated] = await Promise.all([
+        reader.listOpenBuilds(this.repo),
+        readDoneEscalations(reader, this.repo),
+      ])
+      const records = new Map(open.map(({ record }) => [record.slug, record]))
+      const done = escalated.builds.filter(({ slug }) => !records.has(slug))
+      for (const record of await mapBounded(done, ({ slug }) => reader.getBuild(slug)))
+        if (record !== null) records.set(record.slug, record)
+      const entries = await mapBounded([...records.values()], (record) =>
+        this.readBounded(reader, record, config),
+      )
+      next = new Map()
+      for (const entry of entries) if (entry !== undefined) next.set(entry.record.slug, entry)
+    }
+    const rows = [...next.values()].flatMap((entry) => (entry.build ? [entry.build] : []))
+    const settled = new Map<string, BuildRecord | null>()
+    const wanted = unresolvedIntegrationRecords(rows, new Set(next.keys()))
+    const missing = wanted.filter((slug) => !this.settled.has(slug))
+    const read = await mapBounded(missing, (slug) => reader.getBuild(slug))
+    missing.forEach((slug, at) => {
+      settled.set(slug, read[at] ?? null)
+    })
+    for (const slug of wanted) if (!settled.has(slug)) settled.set(slug, this.settled.get(slug)!)
+    // Publish once, after every read succeeded.
+    this.feed = feed
+    this.visible = next
+    this.settled = settled
+    this.config = config
+    this.configRevision = configRevision
+    this.committedRevision += 1
+    return this.boundedSnapshot()
+  }
+
+  /** One build's saved facts, then its row while it is still visible. */
+  private async readBounded(
+    reader: BoundedReader,
+    record: BuildRecord,
+    config: Config,
+  ): Promise<BoundedEntry | undefined> {
+    if (record.repo !== this.repo) return undefined
+    const { value: facts } = await readBuildFacts(reader, record.slug)
+    if (isDashboardTerminal(facts.state)) return undefined
+    return this.projectBounded(reader, record, facts, config)
+  }
+
+  private async projectBounded(
+    reader: BoundedReader,
+    record: BuildRecord,
+    facts: CurrentBuildFacts,
+    config: Config,
+  ): Promise<BoundedEntry> {
+    const enrichment = await readRowEnrichment(reader, record.slug, facts.state.verify.configPin)
+    return {
+      record,
+      facts,
+      enrichment,
+      capacity: capacityBuildFromFacts(record, facts),
+      build: projectRowWithEnrichment(record, facts.state, [], config, enrichment, facts),
+    }
+  }
+
+  private boundedSnapshot(): DashboardPollSnapshot {
+    const builds: DashboardBuild[] = []
+    const states = new Map<string, BuildState>()
+    const capacityBuilds: CapacityBuild[] = []
+    for (const [slug, entry] of this.visible) {
+      // A done build with an open escalation holds no slot.
+      if (entry.facts.state.status !== 'done') capacityBuilds.push(entry.capacity)
+      states.set(slug, entry.facts.state)
+      if (entry.build !== null) builds.push(entry.build)
+    }
+    builds.sort((a, b) => a.slug.localeCompare(b.slug))
+    return {
+      revision: this.committedRevision,
+      builds: enrichIntegrationRows(
+        builds,
+        [
+          ...[...this.visible.values()].map((entry) => entry.record),
+          ...[...this.settled.values()].filter(
+            (record): record is BuildRecord => record?.repo === this.repo,
+          ),
+        ].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.slug.localeCompare(b.slug)),
+      ),
+      states,
+      capacityBuilds,
+    }
+  }
+
   private snapshot(): DashboardPollSnapshot {
     const builds: DashboardBuild[] = []
     const states = new Map<string, BuildState>()
     const capacityBuilds: CapacityBuild[] = []
     for (const [slug, entry] of this.entries) {
       if (entry.kind === 'terminal') continue
+      states.set(slug, entry.state)
+      if (entry.build !== null) builds.push(entry.build)
+      // A done build with an open escalation holds no slot.
+      if (entry.state.status === 'done') continue
       capacityBuilds.push({
         record: entry.record,
         state: entry.state,
@@ -454,8 +664,6 @@ export class DashboardBuildPollCache {
             ? entry.restackDue
             : landingRestackDue(entry.state, { restack: entry.restack }),
       })
-      states.set(slug, entry.state)
-      if (entry.build !== null) builds.push(entry.build)
     }
     builds.sort((a, b) => a.slug.localeCompare(b.slug))
     return {

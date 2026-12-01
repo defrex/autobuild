@@ -70,6 +70,7 @@ test('repository installs mandatory lint and the path-scoped dashboard verifiers
       'tools/native-session-capture.ts',
       'tools/judge-session-capture.ts',
       'tools/status-vocabulary-capture.ts',
+      'tools/done-escalation-capture.ts',
     ],
   })
   expect(config.verify.stepConfigs['ui-app']).toEqual({
