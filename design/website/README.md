@@ -63,6 +63,10 @@ reference under the verifier's existing font exception. Review the previous
 approved reference when needed; a blanket refresh does not authorize unrelated changes. The maintainer
 reviews the integrated reference set before the website node lands.
 
+A refresh copies the whole `.ab/website-frames/<id>.png` to the reference,
+never a `-view-` tile; the next capture then reports `identical` for that
+frame.
+
 Docs pages and motion samples are judged against `design-system.md` and the
 build spec and, on nodes, the introducing contribution specs and hand-pushed
 intent identified above. The generated inventory includes every built docs HTML
