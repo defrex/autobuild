@@ -3129,8 +3129,13 @@ describe('Dispatcher interrupted-dispatch recovery', () => {
       action: { kind: 'abort' },
     })
     await h.dispatcher.tick({ acceptNewWork: false, resumeCurrent: true })
-    expect(h.launches).toEqual(['interrupted-dispatch'])
+    // The dispatcher acknowledges the blocked build's abort itself.
+    expect(h.launches).toEqual([])
     expect(h.workspaces.provisions).toHaveLength(0)
+    expect(
+      (await h.store.getEvents('interrupted-dispatch')).find((e) => e.type === 'build.aborted')
+        ?.actor,
+    ).toEqual(DISPATCHER)
   })
 
   test('background comment failures use dispatch budget without infrastructure double counting', async () => {
@@ -6152,7 +6157,7 @@ describe('Dispatcher startup resume', () => {
     )
   })
 
-  test('startup still launches blocked builds with pending abort, pause, or resume commands', async () => {
+  test('startup launches blocked builds with pending pause or resume commands, and never for abort', async () => {
     for (const command of ['abort', 'pause', 'resume'] as const) {
       const h = harness()
       const slug = await seedBuild(h, { slug: `blocked-${command}` })
@@ -6196,11 +6201,17 @@ describe('Dispatcher startup resume', () => {
       )
 
       // A blocked build holds no slot, and its acknowledgements need none.
+      // The dispatcher acknowledges a blocked build's abort itself and
+      // cleans up: no runner is started to hear it.
       expect(await h.dispatcher.tick({ resumeCurrent: true })).toEqual({
         ...emptyTickReport(),
-        resumed: 1,
+        ...(command === 'abort' ? { abandoned: 1 } : { resumed: 1 }),
       })
-      expect(h.launches).toEqual([slug])
+      expect(h.launches).toEqual(command === 'abort' ? [] : [slug])
+      if (command === 'abort')
+        expect(
+          (await h.store.getEvents(slug)).find((event) => event.type === 'build.aborted')?.actor,
+        ).toEqual(DISPATCHER)
     }
   })
 
@@ -6444,7 +6455,7 @@ describe('Dispatcher lease sweep', () => {
     ['restack', false, 'resume'],
     ['reconcile', true, 'resume'],
   ] as const)
-    test(`${operation} ${exhausted ? 'exhaustion' : 'backoff'} permits swept runner to acknowledge ${command}`, async () => {
+    test(`${operation} ${exhausted ? 'exhaustion' : 'backoff'} permits ${exhausted && command === 'abort' ? 'the dispatcher' : 'swept runner'} to acknowledge ${command}`, async () => {
       const runnerToml = '[roles.default]\nruntime = "scripted"\n'
       const h = harness({
         toml: runnerToml,
@@ -6559,19 +6570,26 @@ describe('Dispatcher lease sweep', () => {
         type: `build.${command}-requested`,
         payload: {},
       })
-      expect((await h.dispatcher.tick({ acceptNewWork: false })).swept).toBe(1)
-      expect(h.launches).toEqual([slug])
+      // Exhaustion blocks the build: no runner is attached to hear an abort,
+      // so the dispatcher acknowledges it and cleans up without a launch.
+      const direct = exhausted && command === 'abort'
+      const report = await h.dispatcher.tick({ acceptNewWork: false })
+      expect(report.swept).toBe(direct ? 0 : 1)
+      expect(h.launches).toEqual(direct ? [] : [slug])
+      if (direct) expect(report.abandoned).toBe(1)
       const events = await h.store.getEvents(slug)
       const state = reduceBuild(events)
       expect(state.pendingCommands).toEqual([])
       expect(state.status).toBe(
-        command === 'abort'
-          ? 'aborted'
-          : command === 'pause'
-            ? 'paused'
-            : exhausted
-              ? 'blocked'
-              : 'running',
+        direct
+          ? 'done'
+          : command === 'abort'
+            ? 'aborted'
+            : command === 'pause'
+              ? 'paused'
+              : exhausted
+                ? 'blocked'
+                : 'running',
       )
       expect(
         events.some(
@@ -6991,7 +7009,7 @@ describe('Dispatcher lease sweep', () => {
     expect(h.launches).toEqual([slug])
   })
 
-  test('blocked build: not swept even with an expired lease, until an abort is pending (D2, §14)', async () => {
+  test('blocked build: not swept even with an expired lease; a pending abort is acknowledged by the dispatcher (D2, §14)', async () => {
     const h = harness()
     const slug = await seedBuild(h)
     await h.store.append(slug, {
@@ -7005,14 +7023,17 @@ describe('Dispatcher lease sweep', () => {
     expect(await h.dispatcher.tick()).toEqual(emptyTickReport())
     expect(h.launches).toEqual([])
 
-    // A pending abort is swept so the abort is acknowledged.
+    // A pending abort is acknowledged and cleaned up without a runner.
     await h.store.append(slug, {
       actor: humanActor('aron'),
       type: 'build.abort-requested',
       payload: { reason: 'wrong approach' },
     })
-    expect(await h.dispatcher.tick()).toEqual({ ...emptyTickReport(), swept: 1 })
-    expect(h.launches).toEqual([slug])
+    expect(await h.dispatcher.tick()).toEqual({ ...emptyTickReport(), abandoned: 1 })
+    expect(h.launches).toEqual([])
+    expect(
+      (await h.store.getEvents(slug)).find((event) => event.type === 'build.aborted')?.actor,
+    ).toEqual(DISPATCHER)
   })
 
   test('a confirmed relaunch bypasses absent-lease grace, while a held execution still excludes launch', async () => {
@@ -10531,7 +10552,7 @@ describe('no-progress guard on provision continuation tails', () => {
       expect(await noProgressEscalations(h, slug)).toHaveLength(2)
     })
 
-    test(`the ${tail} tail still starts a runner to acknowledge a pending abort`, async () => {
+    test(`the ${tail} tail never provisions or launches to acknowledge a pending abort on a blocked build`, async () => {
       const operations: string[] = []
       const h = tailHarness(tail, operations)
       const slug = await seedTail(h, tail)
@@ -10555,18 +10576,14 @@ describe('no-progress guard on provision continuation tails', () => {
         action: { kind: 'abort' },
       })
 
-      if (tail === 'launch') {
-        await runContinuation(h, slug, operations)
-      } else {
-        // A queued build with a pending command is acknowledged by the
-        // ordinary guarded launch before dispatch completion provisions, as
-        // on main; the dispatch tail is never reached.
-        await h.dispatcher.tick({ resumeCurrent: true })
-        await h.dispatcher.drainProvisioning()
-        expect(operations).toEqual([])
-      }
-      expect(h.launches).toEqual([slug])
-      expect(await noProgressEscalations(h, slug)).toHaveLength(1)
+      // The dispatcher acknowledges the abort itself: neither tail is reached.
+      await h.dispatcher.tick({ resumeCurrent: true })
+      await h.dispatcher.drainProvisioning()
+      expect(operations).toEqual([])
+      expect(h.launches).toEqual([])
+      expect(
+        (await h.store.getEvents(slug)).find((event) => event.type === 'build.aborted')?.actor,
+      ).toEqual(DISPATCHER)
     })
   }
 })

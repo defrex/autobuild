@@ -54,6 +54,21 @@ export function janitorStatus(state: StatusState): BuildStatus {
   return state.statusWithoutJanitorEscalation ?? state.status
 }
 
+/** A leaf whose pending abort the dispatcher acknowledges itself: queued (its
+ * janitor escalation aside), paused or blocked, so no runner is attached to
+ * hear the command. Nodes take their own janitor path. Lease liveness is the
+ * caller's responsibility: a live execution lease means a runner may still
+ * acknowledge, and the dispatcher must stand aside. */
+export function dispatcherAcknowledgesAbort(
+  state: Pick<BuildState, 'kind' | 'status' | 'statusWithoutJanitorEscalation' | 'pendingCommands'>,
+): boolean {
+  return (
+    state.kind !== 'node' &&
+    state.pendingCommands.some((command) => command.command === 'abort') &&
+    (janitorStatus(state) === 'queued' || state.status === 'paused' || state.status === 'blocked')
+  )
+}
+
 export function janitorBlocked(state: StatusState): boolean {
   return janitorStatus(state) === 'blocked'
 }

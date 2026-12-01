@@ -7,6 +7,7 @@ import { readBuildFacts } from '../store/reduced-reads'
 import { manualClock } from '../testing/fixed'
 import { ForgeCooldown } from './guarded-forge'
 import {
+  dispatcherAcknowledgesAbort,
   janitorDeferral,
   janitorDue,
   janitorEscalationId,
@@ -14,6 +15,33 @@ import {
 } from './janitor-failure'
 import { KernelGitUnavailable } from './kernel-git'
 import { MixedVersionDeferral } from './mixed-version'
+
+describe('dispatcherAcknowledgesAbort', () => {
+  const abort = { command: 'abort' as const, seq: 9, actor: humanActor('operator') }
+  const leaf = (status: string, extra: object = {}) =>
+    ({ kind: 'leaf', status, pendingCommands: [abort], ...extra }) as Parameters<
+      typeof dispatcherAcknowledgesAbort
+    >[0]
+
+  test('a queued, paused or blocked leaf with a pending abort has no runner to hear it', () => {
+    for (const status of ['queued', 'paused', 'blocked'])
+      expect(dispatcherAcknowledgesAbort(leaf(status))).toBe(true)
+    expect(
+      dispatcherAcknowledgesAbort(leaf('blocked', { statusWithoutJanitorEscalation: 'queued' })),
+    ).toBe(true)
+  })
+
+  test('a running leaf, a node, or no pending abort is not the dispatcher’s to acknowledge', () => {
+    expect(dispatcherAcknowledgesAbort(leaf('running'))).toBe(false)
+    expect(dispatcherAcknowledgesAbort({ ...leaf('blocked'), kind: 'node' })).toBe(false)
+    expect(
+      dispatcherAcknowledgesAbort({
+        ...leaf('blocked'),
+        pendingCommands: [{ ...abort, command: 'pause' }],
+      }),
+    ).toBe(false)
+  })
+})
 
 describe('janitorDeferral', () => {
   const resetAt = '2026-07-15T12:15:00.000Z'
