@@ -82,7 +82,29 @@ export async function settlePublicationFactsBeforeRelease(
       throw error
     /* Record loss before release. */
   }
-  const refreshed = (await readBuildFacts(deps.store, slug)).value
+  return recordPublicationLossBeforeRelease(
+    deps,
+    slug,
+    (await readBuildFacts(deps.store, slug)).value,
+    reason,
+    request,
+  )
+}
+
+/** Record `publication.lost` for the latest uncompleted request, without any
+ * settlement attempt, unless it completed or its loss is already recorded.
+ * Abort release calls it directly: it never waits on a guest or the forge. */
+export async function recordPublicationLossBeforeRelease(
+  deps: Pick<PublicationLossDeps, 'store'>,
+  slug: string,
+  refreshed: import('../store/reduced-reads').CurrentBuildFacts,
+  reason: string,
+  /** The request a settlement attempt targeted; defaults to the latest uncompleted one. */
+  pending = refreshed.publication.latestUncompletedRequest(),
+) {
+  const { readBuildFacts } = await import('../store/reduced-reads')
+  const request = pending
+  if (request === undefined) return refreshed
   if (
     refreshed.publication.requestCompleted(request) ||
     refreshed.publication.lostRecorded(request)

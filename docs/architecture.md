@@ -797,7 +797,9 @@ SHAs could not be inspected. An environment that never started executing holds
 no unpublished work: objects its checkout lacks mean nothing to preserve, so
 cleanup records `workspace.commits-preserved` (or `workspace.commits-retained`)
 carrying forward earlier preserved heads, then releases and replaces it. Unknown fencing, inspection, transport, or
-receipt-write outcomes leave the workspace and snapshots intact. A workspace
+receipt-write outcomes leave the workspace and snapshots intact, except under
+abort cleanup, which records `workspace.commits-lost` and tears the workspace
+down. A workspace
 flagged by `workspace.cleanup-required` is never launched into: the dispatcher
 releases it and provisions the next generation. Provisioning cut off by a
 recorded dispatcher teardown is the exception: the next invocation asks the
@@ -1326,7 +1328,13 @@ appending `runner.attached`; resume and workspace-using decisions stay behind
 successful setup. For a request arriving during an AgentRunner turn, the runner
 observes the BuildStore subscription, forwards an `AbortSignal`, deposits/ends
 the session without a phase failure, and acknowledges abort. The execution
-supervisor keeps the lease until every local descendant is reaped. `dispatcher.ts`
+supervisor keeps the lease until every local descendant is reaped. A leaf with
+no runner to hear the request is acknowledged by the dispatcher instead:
+`dispatcherAcknowledgesAbort` (`kernel/janitor-failure.ts`) selects a queued,
+paused or blocked leaf with a pending abort, and with no live execution lease the
+janitor appends `build.aborted` itself. The lease sweep, startup resume and
+dispatch recovery stand aside on the same predicate, so no workspace is
+provisioned and no runner launched only to acknowledge abort. `dispatcher.ts`
 defers destructive abort, discard, and terminal-PR cleanup while that lease is
 live, then resumes the event-checkpointed janitor saga that closes an unmerged PR,
 releases the workspace, deletes exact remote/local branch
@@ -1339,7 +1347,13 @@ back to triage and records the requested role and missing parts. The
 `abort.ticket-returned` checkpoint commits the move and comment, then the
 repository `ticket.handed-back` report is appended before abandoned completion;
 once that report exists the dispatcher writes nothing more to the ticket, so it
-is the safe boundary for a subsequent ticket move. An optimization attempt
+is the safe boundary for a subsequent ticket move. Abort's workspace release
+makes one best-effort preservation attempt (`preserveBeforeAbortRelease`):
+any failure but lost authority, a mixed-version deferral or a live lease
+(`WorkspaceLeaseLive`), forge deferrals included, records
+`workspace.commits-lost` and the release proceeds; an uncompleted publication is
+recorded lost without settlement (`recordPublicationLossBeforeRelease`). A
+failed provider reap stays due on the next tick. An optimization attempt
 is the exception: cleanup settles it `aborted` on the node's log (or settles a
 merged attempt as a merge), skips the label, ticket move, comment,
 `abort.ticket-returned` checkpoint and `ticket.handed-back` report whatever
@@ -2082,7 +2096,9 @@ different SHA) and classified transient failures never fall back. Node writes
 use the same order and record `node.history-retained`; node recovery restores
 reserved inputs before reading them and abandons a reservation whose inputs are
 kept nowhere. Workspace preservation (`preserveRetained`, `retainPreservedCopy`)
-is strict: archive ref, else store copy, else release is refused; a reused copy
+is strict: archive ref, else store copy, else release is refused. Abort cleanup
+is the one exception: when preservation fails, `recordAbortPreservationFailure`
+records `workspace.commits-lost` and the release proceeds. A reused copy
 keeps its saved base, which preservation retains in turn and
 `restoreRetainedHead` follows to a bounded depth.
 GitHub uses explicit Git transport leases; local-git uses shared-database
