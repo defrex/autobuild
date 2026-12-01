@@ -1,6 +1,12 @@
 import { describe, expect, test } from 'bun:test'
 import type { AbEvent } from '../events/catalog'
-import { CheckpointIntegrityError, readBuildTail, type EventReadOptions } from './event-reads'
+import {
+  CheckpointIntegrityError,
+  isTerminalEventReadError,
+  readBuildTail,
+  type EventReadOptions,
+} from './event-reads'
+import { ReducerValueIncompatibilityError } from './remote/compatibility'
 import type { BuildStore } from './types'
 
 const event = (seq: number) => ({ seq }) as AbEvent
@@ -47,4 +53,23 @@ describe('readBuildTail', () => {
     } as unknown as BuildStore
     expect((await readBuildTail(store, 'b', 7)).map((e) => e.seq)).toEqual([8])
   })
+})
+
+test('a reducer incompatibility is a terminal read error with upgrade advice', () => {
+  const error = new ReducerValueIncompatibilityError(
+    'repositoryReadFacts',
+    { kind: 'repo', repo: 'repo' },
+    51,
+    54,
+    'invalid finished value at $.sandboxes[0].state: expected "released"',
+  )
+  expect(isTerminalEventReadError(error)).toBe(true)
+  // Classified by name, so a copy that crossed a module boundary still ends the command.
+  const renamed = Object.assign(new Error('copy'), { name: 'ReducerValueIncompatibilityError' })
+  expect(isTerminalEventReadError(renamed)).toBe(true)
+  expect(isTerminalEventReadError(new TypeError('fetch failed'))).toBe(false)
+  expect(error.message).toStartWith(
+    'incompatible reducer repositoryReadFacts: client version 51, server version 54; invalid finished value',
+  )
+  expect(error.message).toContain('upgrade the service first')
 })

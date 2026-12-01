@@ -273,6 +273,38 @@ describe('createRemotePollRunner', () => {
     ])
   })
 
+  test('a reducer incompatibility ends the runner after one poll or discovery step, without a retry or report', async () => {
+    const incompatible = () =>
+      Object.assign(new Error('incompatible reducer build: client version 1, server version 2'), {
+        name: 'ReducerValueIncompatibilityError',
+      })
+    const stream = testRunner()
+    let polls = 0
+    stream.runner.launch('a', async () => {
+      polls += 1
+      throw incompatible()
+    })
+    await expect(stream.runner.drain()).rejects.toThrow('incompatible reducer build')
+    expect(polls).toBe(1)
+    expect(stream.runner.stopped).toBe(true)
+    expect(stream.errs).toEqual([])
+    const discovery = testRunner({ drain: 'quiesce' })
+    let steps = 0
+    void discovery.runner
+      .runDiscovery({
+        step: async () => {
+          steps += 1
+          throw incompatible()
+        },
+        launchPending: () => {},
+      })
+      .catch(() => {})
+    await expect(discovery.runner.drain()).rejects.toThrow('incompatible reducer build')
+    expect(steps).toBe(1)
+    expect(discovery.runner.stopped).toBe(true)
+    expect(discovery.errs).toEqual([])
+  })
+
   test('a failure observed while the external signal is aborted is never reported', async () => {
     let externallyAborted = false
     const { runner, errs } = testRunner({ aborted: () => externallyAborted })

@@ -1,6 +1,7 @@
 import type { JsonValue } from './reducer-values'
 import shapes from './reducer-value-shapes.json'
 
+export type ReducerValueShape = Shape
 type Shape = {
   kind: string
   value?: unknown
@@ -12,6 +13,9 @@ export const REDUCER_VALUE_CONTRACT_IDENTITY = new Bun.CryptoHasher('sha256')
   .update(JSON.stringify(shapes))
   .digest('hex')
 const schemas: Record<string, Shape> = shapes.schemas
+
+/** This build's own generated catalog: the canonical shape the server serves. */
+export const CURRENT_REDUCER_VALUES: ReducerValueCatalog = shapes
 
 /** A finished-value shape catalog: this build's generated one, or a frozen
  * catalog from a published release line. */
@@ -63,7 +67,7 @@ function matches(id: string, value: unknown, table = schemas): boolean {
     case 'boolean':
       return typeof value === 'boolean'
     case 'union':
-      return (shape.items as string[]).some((item) => matches(item, value, table))
+      return unionCandidates(table, shape, value).some((item) => matches(item, value, table))
     case 'array':
       return (
         Array.isArray(value) && value.every((item) => matches(shape.items as string, item, table))
@@ -77,7 +81,7 @@ function matches(id: string, value: unknown, table = schemas): boolean {
       )
         return false
       const record = value as Record<string, unknown>
-      for (const [key, prop] of Object.entries(shape.props!)) {
+      for (const [key, prop] of propEntries(shape)) {
         if (!(key in record) && prop.optional) continue
         if (!matches(prop.type, record[key], table)) return false
       }
@@ -90,6 +94,103 @@ function matches(id: string, value: unknown, table = schemas): boolean {
     default:
       return false
   }
+}
+
+/** True only when union member `id` provably cannot accept `value`: a differing
+ * literal, `undefined` against a defined value, a non-object against an object,
+ * or an object whose required literal `type`/`t` discriminant the value lacks or
+ * contradicts. A cheap filter before the full structural trial; it never
+ * excludes a member that could succeed. */
+export function discriminantMismatch(
+  table: Record<string, Shape>,
+  id: string,
+  value: unknown,
+): boolean {
+  const shape = table[id]!
+  switch (shape.kind) {
+    case 'literal':
+      return value !== shape.value
+    case 'undefined':
+      return value !== undefined
+    case 'object': {
+      if (
+        value === null ||
+        typeof value !== 'object' ||
+        Array.isArray(value) ||
+        Object.getPrototypeOf(value) !== Object.prototype
+      )
+        return true
+      for (const [key, literal] of discriminants(table, shape))
+        if (!(key in value) || (value as Record<string, unknown>)[key] !== literal) return true
+      return false
+    }
+    default:
+      return false
+  }
+}
+
+/** What `discriminantMismatch` can observe about a value, as a cache key. */
+function discriminantKey(value: unknown): string | undefined {
+  if (value === null || typeof value !== 'object')
+    return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
+      ? `${typeof value}:${value}`
+      : typeof value === 'undefined'
+        ? 'undefined'
+        : undefined
+  if (Array.isArray(value) || Object.getPrototypeOf(value) !== Object.prototype) return 'other'
+  const record = value as Record<string, unknown>
+  const part = (key: string) => {
+    if (!(key in record)) return '-'
+    const item = record[key]
+    return typeof item === 'string' ? JSON.stringify(item) : undefined
+  }
+  const type = part('type')
+  const t = part('t')
+  return type === undefined || t === undefined ? undefined : `object:${type}:${t}`
+}
+const unionCandidateCache = new WeakMap<Shape, Map<string, string[]>>()
+/** Union members not excluded by `discriminantMismatch`, in declaration order,
+ * cached per union shape and discriminant key. */
+export function unionCandidates(
+  table: Record<string, Shape>,
+  shape: Shape,
+  value: unknown,
+): readonly string[] {
+  const items = shape.items as string[]
+  const key = discriminantKey(value)
+  if (key === undefined) return items.filter((item) => !discriminantMismatch(table, item, value))
+  let cache = unionCandidateCache.get(shape)
+  if (!cache) unionCandidateCache.set(shape, (cache = new Map()))
+  let found = cache.get(key)
+  if (!found) {
+    found = items.filter((item) => !discriminantMismatch(table, item, value))
+    if (cache.size < 256) cache.set(key, found)
+  }
+  return found
+}
+
+const discriminantCache = new WeakMap<Shape, readonly (readonly [string, unknown])[]>()
+/** An object shape's required literal `type`/`t` props, computed once per shape. */
+function discriminants(table: Record<string, Shape>, shape: Shape) {
+  let found = discriminantCache.get(shape)
+  if (found) return found
+  found = (['type', 't'] as const).flatMap((key) => {
+    const prop = shape.props?.[key]
+    const literal = prop && !prop.optional ? table[prop.type] : undefined
+    return literal?.kind === 'literal' ? [[key, literal.value] as const] : []
+  })
+  discriminantCache.set(shape, found)
+  return found
+}
+const propEntryCache = new WeakMap<
+  Shape,
+  readonly [string, { type: string; optional: boolean }][]
+>()
+/** Declared properties of an object shape, computed once per (immutable) shape. */
+export function propEntries(shape: Shape) {
+  let entries = propEntryCache.get(shape)
+  if (!entries) propEntryCache.set(shape, (entries = Object.entries(shape.props ?? {})))
+  return entries
 }
 
 export interface ValidationFailure {
@@ -170,7 +271,7 @@ function diagnose(id: string, value: unknown, path: string, depth: number): Diag
     Object.getPrototypeOf(value) === Object.prototype
   ) {
     const record = value as Record<string, unknown>
-    for (const [key, prop] of Object.entries(shape.props!)) {
+    for (const [key, prop] of propEntries(shape)) {
       if (!(key in record) && prop.optional) continue
       const found = diagnose(prop.type, record[key], property(path, key), depth + 1)
       if (found) return found
@@ -178,7 +279,11 @@ function diagnose(id: string, value: unknown, path: string, depth: number): Diag
     for (const key of Object.keys(record).sort()) {
       if (Object.hasOwn(shape.props!, key)) continue
       if (!shape.index)
-        return { path: property(path, key), expected: 'no additional property', depth: depth + 1 }
+        return {
+          path: property(path, key),
+          expected: 'no additional property',
+          depth: depth + 1,
+        }
       const found = diagnose(shape.index, record[key], property(path, key), depth + 1)
       if (found) return found
     }
@@ -187,49 +292,61 @@ function diagnose(id: string, value: unknown, path: string, depth: number): Diag
 }
 
 type Projected = { value: unknown; dropped: number }
-type Unprojectable = Diagnostic
+/** A diagnostic location, rendered only when a projection fails. */
+type At = { up: At; key: string | number } | null
+function render(at: At): string {
+  return at === null
+    ? '$'
+    : typeof at.key === 'number'
+      ? `${render(at.up)}[${at.key}]`
+      : property(render(at.up), at.key)
+}
+/** `shape` names the expected kind; it is rendered only for the reported failure. */
+type Unprojectable = { at: At; depth: number; shape: Shape }
+const expected = (shape: Shape) =>
+  shape.kind === 'literal' ? JSON.stringify(shape.value) : shape.kind
 type Projection = Projected | Unprojectable
 // Plugin consumers may compile without strict narrowing; `in` guards narrow everywhere.
-const failed = (result: Projection): result is Unprojectable => 'path' in result
+const failed = (result: Projection): result is Unprojectable => 'at' in result
 
 /** Project a value onto a catalog's shape, dropping object properties the shape
  * does not know. Additive server fields then reach older readers as the value
  * they were built for, while a missing field or unknown variant still fails.
- * Among union members, the one dropping the fewest properties wins. */
+ * Among union members, the one dropping the fewest properties wins.
+ *
+ * A projection that drops nothing is exactly a match, and returns the input
+ * itself; composites recurse once instead of revalidating every subtree at each
+ * level, so the cost stays linear in the value's size. */
 function project(
   table: Record<string, Shape>,
   id: string,
   value: unknown,
-  path: string,
+  at: At,
   depth: number,
 ): Projection {
-  if (matches(id, value, table)) return { value, dropped: 0 }
   const shape = table[id]!
-  const failure: Unprojectable = {
-    path,
-    depth,
-    expected: shape.kind === 'literal' ? JSON.stringify(shape.value) : shape.kind,
-  }
+  const composite = shape.kind === 'union' || shape.kind === 'array' || shape.kind === 'object'
+  if (!composite && matches(id, value, table)) return { value, dropped: 0 }
+  const failure = (): Unprojectable => ({ at, depth, shape })
   if (shape.kind === 'union') {
-    let best: Projection | undefined
-    for (const item of shape.items as string[]) {
-      const next = project(table, item, value, path, depth)
-      if (!failed(next)) {
-        if (!best || failed(best) || next.dropped < best.dropped) best = next
-      } else if (!best || (failed(best) && next.depth > best.depth)) best = next
-    }
-    return best ?? failure
+    // Members that provably cannot succeed are skipped; when nothing succeeds,
+    // the unfiltered trial reproduces the deepest-failure diagnostic exactly.
+    const items = shape.items as string[]
+    const candidates = unionCandidates(table, shape, value)
+    const best = projectUnion(table, candidates, value, at, depth)
+    if (best && !failed(best)) return best
+    return projectUnion(table, items, value, at, depth) ?? failure()
   }
   if (shape.kind === 'array' && Array.isArray(value)) {
     const items: unknown[] = []
     let dropped = 0
     for (let i = 0; i < value.length; i++) {
-      const next = project(table, shape.items as string, value[i], `${path}[${i}]`, depth + 1)
+      const next = project(table, shape.items as string, value[i], { up: at, key: i }, depth + 1)
       if (failed(next)) return next
       items.push(next.value)
       dropped += next.dropped
     }
-    return { value: items, dropped }
+    return { value: dropped ? items : value, dropped }
   }
   if (
     shape.kind === 'object' &&
@@ -240,27 +357,50 @@ function project(
     const record = value as Record<string, unknown>
     const out: Record<string, unknown> = {}
     let dropped = 0
-    for (const [key, prop] of Object.entries(shape.props!)) {
+    for (const [key, prop] of propEntries(shape)) {
       if (!(key in record) && prop.optional) continue
-      const next = project(table, prop.type, record[key], property(path, key), depth + 1)
+      const next = project(table, prop.type, record[key], { up: at, key }, depth + 1)
       if (failed(next)) return next
       if (key in record) out[key] = next.value
       dropped += next.dropped
     }
-    for (const key of Object.keys(record).sort()) {
-      if (Object.hasOwn(shape.props!, key)) continue
+    const extra = Object.keys(record).filter((key) => !Object.hasOwn(shape.props!, key))
+    if (extra.length > 1) extra.sort()
+    for (const key of extra) {
       if (!shape.index) {
         dropped += 1
         continue
       }
-      const next = project(table, shape.index, record[key], property(path, key), depth + 1)
+      const next = project(table, shape.index, record[key], { up: at, key }, depth + 1)
       if (failed(next)) return next
       out[key] = next.value
       dropped += next.dropped
     }
-    return { value: out, dropped }
+    return { value: dropped ? out : value, dropped }
   }
-  return failure
+  return failure()
+}
+
+function projectUnion(
+  table: Record<string, Shape>,
+  items: readonly string[],
+  value: unknown,
+  at: At,
+  depth: number,
+): Projection | undefined {
+  let best: Projection | undefined
+  for (const item of items) {
+    const next = project(table, item, value, at, depth)
+    if (!failed(next)) {
+      if (!best || failed(best) || next.dropped < best.dropped) best = next
+    } else if (!best || (failed(best) && next.depth > best.depth)) best = next
+  }
+  return best
+}
+
+/** Whether schema `id` of `catalog` can represent `value` after projection. */
+export function projectsOnto(catalog: ReducerValueCatalog, id: string, value: unknown): boolean {
+  return !failed(project(catalog.schemas, id, value, null, 0))
 }
 
 /** The reader-side contract for a server's canonical answer: the value as this
@@ -273,8 +413,10 @@ export function projectReducerValue(
 ): { value: unknown } | ValidationFailure {
   const root = Object.hasOwn(catalog.roots, name) ? catalog.roots[name] : undefined
   if (!root) return { path: '$', expected: 'known reducer' }
-  const result = project(catalog.schemas, root.value, value, '$', 0)
-  return failed(result) ? { path: result.path, expected: result.expected } : { value: result.value }
+  const result = project(catalog.schemas, root.value, value, null, 0)
+  return failed(result)
+    ? { path: render(result.at), expected: expected(result.shape) }
+    : { value: result.value }
 }
 
 /** Existing optional object fields keep their ordinary JSON omission semantics.

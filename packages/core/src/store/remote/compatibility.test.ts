@@ -716,3 +716,218 @@ for (const release of matrixReleases)
       value: projected.value,
     })
   })
+
+import { CURRENT_REDUCER_VALUES } from '../reducer-value-validation'
+import { RELEASED_VALUE_POLICY } from './released-value-policy'
+import {
+  populatedSamples,
+  releasedValueChecker,
+  replaceAt,
+  sampleSitePath,
+  valueAt,
+} from '../../testing/released-value-coverage'
+
+const identityOf = (release: ReleasedClient) => ({
+  version: release.version,
+  projects: release.projects ?? false,
+  catalogIdentity: release.catalogIdentity,
+})
+const contractReleases = [
+  ...new Map(matrixReleases.map((release) => [release.contract!, release])).values(),
+]
+const scopedReducers = Object.entries(REDUCERS)
+  .filter(([, entry]) => 'scope' in entry.valueRead)
+  .map(([name]) => name)
+const checkerFor = (release: ReleasedClient) =>
+  releasedValueChecker({
+    current: CURRENT_REDUCER_VALUES,
+    contract: RELEASED_REDUCER_VALUES[release.contract!]!,
+    policy: RELEASED_VALUE_POLICY,
+    serve: (reducer, value) =>
+      reducerValueForClient(identityOf(release), reducer, { version: 0, value }, matrixReleases)
+        .value,
+  })
+const samplesOf = (reducer: string) =>
+  populatedSamples(CURRENT_REDUCER_VALUES, CURRENT_REDUCER_VALUES.roots[reducer]!.value)
+
+for (const release of contractReleases)
+  test(`published ${release.contract}: populated base values with every array element and optional field present fit their frozen contract`, () => {
+    const catalog = RELEASED_REDUCER_VALUES[release.contract!]!
+    const check = checkerFor(release)
+    let checked = 0
+    for (const name of scopedReducers) {
+      if (!Object.hasOwn(catalog.versions, name)) continue
+      const result = check(name, samplesOf(name)[0])
+      expect('failure' in result ? result.failure : undefined, name).toBeUndefined()
+      checked++
+    }
+    expect(checked).toBeGreaterThan(0)
+  })
+
+test('released contracts: populated values at every map and omit site behave as declared', () => {
+  let rewritten = 0
+  for (const release of contractReleases) {
+    const catalog = RELEASED_REDUCER_VALUES[release.contract!]!
+    const check = checkerFor(release)
+    for (const entry of RELEASED_VALUE_POLICY) {
+      if (entry.kind === 'refuse') continue
+      const literals = entry.kind === 'map' ? Object.keys(entry.map) : entry.values
+      for (const site of entry.sites) {
+        const reducer = site.slice(0, site.indexOf(':'))
+        if (!Object.hasOwn(catalog.versions, reducer)) continue
+        const path = sampleSitePath(site)
+        const host = samplesOf(reducer).find((sample) => typeof valueAt(sample, path) === 'string')
+        expect(host, site).toBeDefined()
+        for (const literal of literals) {
+          const result = check(reducer, replaceAt(host, path, literal))
+          if ('failure' in result)
+            throw new Error(`${site} ${literal} ${release.version}: ${result.failure}`)
+          const served = valueAt(result.served, path)
+          // A release that knows the literal receives it unchanged.
+          if (served === literal) continue
+          rewritten++
+          if (entry.kind === 'map') expect(served, site).toBe(entry.map[literal]!)
+          else {
+            const parent = valueAt(result.served, path.slice(0, path.lastIndexOf('.')))
+            expect(parent, site).toBeObject()
+            expect(parent, site).not.toHaveProperty(path.slice(path.lastIndexOf('.') + 1))
+          }
+        }
+      }
+    }
+  }
+  expect(rewritten).toBeGreaterThan(0)
+})
+
+test('the 1.10.0 contract is in the released matrix', () => {
+  expect(matrixReleases.map((release) => release.version)).toContain('1.10.0')
+})
+
+for (const release of matrixReleases)
+  test(`published ${release.version}: repository facts with provisioning and failed sandboxes project to the released contract`, async () => {
+    const catalog = RELEASED_REDUCER_VALUES[release.contract!]!
+    const store = new MemoryBuildStore()
+    await store.ensureRepo('repo')
+    const ops = humanActor('ops')
+    const environment = (id: string) => ({ operator: 'ops', environmentId: id })
+    const sandbox = (type: string, payload: object) =>
+      store.appendRepo('repo', { actor: ops, type, payload } as never)
+    await sandbox('orchestrator.sandbox.provisioning', {
+      ...environment('env-provisioning'),
+      provider: 'git-worktree',
+      kind: 'provision',
+    })
+    await sandbox('orchestrator.sandbox.provisioning', {
+      ...environment('env-failed'),
+      provider: 'git-worktree',
+      kind: 'provision',
+    })
+    await sandbox('orchestrator.sandbox.provision-failed', {
+      ...environment('env-failed'),
+      stage: 'setup',
+      message: 'boom',
+    })
+    await sandbox('orchestrator.sandbox.provisioned', {
+      ...environment('env-live'),
+      provider: 'vercel-sandbox',
+      workspacePath: '/vercel/sandbox/workspace',
+    })
+    await sandbox('orchestrator.sandbox.released', {
+      ...environment('env-live-released'),
+      snapshots: { outcome: 'confirmed' },
+    })
+    await store.appendRepo('repo', {
+      actor: DISPATCHER,
+      type: 'dispatcher.kernel-git-unavailable',
+      payload: { executable: 'git', detail: 'Executable not found in $PATH: "git"' },
+    })
+    const answer = await store.getReducerValue(
+      { kind: 'repo', repo: 'repo' },
+      { reducer: 'repositoryReadFacts' },
+    )
+    type Sandboxes = {
+      sandboxes: {
+        environmentId: string
+        state: string
+        operator: string
+        provider: string
+        lastEvidenceTs: string
+      }[]
+      kernelGit?: unknown
+    }
+    const canonical = answer.value as Sandboxes
+    expect(canonical.sandboxes.map((sandbox) => sandbox.state)).toEqual([
+      'provisioning',
+      'failed',
+      'live',
+      'released',
+    ])
+    const projected = reducerValueForClient(
+      identityOf(release),
+      'repositoryReadFacts',
+      answer,
+      matrixReleases,
+    )
+    expect(projected.version).toBe(catalog.versions.repositoryReadFacts!)
+    expect(projectReducerValue('repositoryReadFacts', projected.value, catalog)).toEqual({
+      value: projected.value,
+    })
+    const served = projected.value as Sandboxes
+    // Sandbox states provisioning and failed arrived in the 1.11 contract.
+    const widened = semver.lt(release.contract!.replace(/\.json$/, ''), '1.11.0')
+    if (release.version === '1.10.0') expect(widened).toBe(true)
+    expect(served.sandboxes.map((sandbox) => sandbox.state)).toEqual(
+      widened
+        ? ['stopped', 'stopped', 'live', 'released']
+        : ['provisioning', 'failed', 'live', 'released'],
+    )
+    // Identity, provider, evidence and order are preserved, as is the repository's other state.
+    const facts = (sandbox: Sandboxes['sandboxes'][number]) => [
+      sandbox.operator,
+      sandbox.environmentId,
+      sandbox.provider,
+      sandbox.lastEvidenceTs,
+    ]
+    expect(served.sandboxes.map(facts)).toEqual(canonical.sandboxes.map(facts))
+    expect(served.kernelGit).toEqual(
+      catalogDeclares(catalog, 'kernelGit') ? canonical.kernelGit : undefined,
+    )
+  })
+
+for (const release of matrixReleases)
+  test(`published ${release.version}: a well-formed display event carrying a newer payload literal is omitted`, async () => {
+    const catalog = RELEASED_REDUCER_VALUES[release.contract!]!
+    const store = new MemoryBuildStore()
+    await store.createBuild({ slug: 'released-widened-event', repo: 'repo' })
+    await store.append('released-widened-event', {
+      actor: KERNEL,
+      type: 'escalation.raised',
+      payload: {
+        id: 'esc-1',
+        phase: 'setup',
+        source: 'policy',
+        policyCause: 'target-rewritten',
+        question: 'Accept the rewritten target?',
+      },
+    })
+    const answer = await store.getReducerValue(
+      { kind: 'build', slug: 'released-widened-event' },
+      { reducer: 'build' },
+    )
+    const projected = reducerValueForClient(identityOf(release), 'build', answer, matrixReleases)
+    expect(projectReducerValue('build', projected.value, catalog)).toEqual({
+      value: projected.value,
+    })
+    const served = projected.value as {
+      lastEvent?: { type: string }
+      openEscalations: { id: string; policyCause?: string }[]
+    }
+    expect(served.openEscalations.map((escalation) => escalation.id)).toEqual(['esc-1'])
+    if (catalogDeclares(catalog, 'target-rewritten')) {
+      expect(served.lastEvent?.type).toBe('escalation.raised')
+      expect(served.openEscalations[0]!.policyCause).toBe('target-rewritten')
+    } else {
+      expect(served).not.toHaveProperty('lastEvent')
+      expect(served.openEscalations[0]).not.toHaveProperty('policyCause')
+    }
+  })
