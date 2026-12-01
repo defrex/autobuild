@@ -1943,6 +1943,68 @@ test('startup reduced-read incompatibility remains legible without history recon
   expect(history).toBe(0)
 })
 
+// Wait's only reduced reads are build seeds; discovering a new build issues one.
+for (const remote of [false, true])
+  test(`mid-run reduced-read incompatibility ends the command without retrying (remote=${remote})`, async () => {
+    const { ReducerValueIncompatibilityError } = await import('../store/remote/compatibility')
+    const store = makeStore()
+    await store.ensureRepo(REPO)
+    await seedRunningBuild(store, 'b1')
+    const error = new ReducerValueIncompatibilityError(
+      'buildStreamSeed',
+      { kind: 'build', slug: 'b2' },
+      1,
+      2,
+      'invalid finished value at $.sandboxes[0].state',
+    )
+    let failing = false
+    let afterFailure = 0
+    let historyAfterFailure = 0
+    // Held reads return at once, so every pass advances on the harness clock.
+    const held = new Set<PropertyKey>(['getBuildEventPage', 'getRepoEvents', 'getEvents'])
+    const incompatible = new Proxy(store, {
+      get(target, key) {
+        const value = Reflect.get(target, key, target)
+        if (key === 'getReducerValue')
+          return async (subject: unknown, request: unknown) => {
+            if (failing) {
+              afterFailure++
+              throw error
+            }
+            if (afterFailure) afterFailure++
+            return value.call(target, subject, request)
+          }
+        if (held.has(key))
+          return async (subject: string, since?: number, opts?: object) => {
+            if (afterFailure && (key === 'getEvents' || key === 'getRepoEvents'))
+              historyAfterFailure++
+            return value.call(target, subject, since, remote ? { ...opts, waitSeconds: 0 } : opts)
+          }
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    })
+    const h = harness(store, {
+      openStore: () => incompatible,
+      onTick: async () => {
+        if (failing) return
+        failing = true
+        await seedRunningBuild(store, 'b2')
+      },
+    })
+    const started = h.clock().getTime()
+    const run = abWait({
+      ...h.base,
+      storeRef: remote ? 'https://store.example.test' : undefined,
+      timeout: '600',
+    })
+    await expect(run).rejects.toThrow(error.message)
+    expect(afterFailure).toBe(1)
+    expect(historyAfterFailure).toBe(0)
+    expect(h.err.filter((line) => /read failed|retry/.test(line))).toEqual([])
+    // Seconds of the wait's clock, not the ten minutes a retry loop would run.
+    expect(h.clock().getTime() - started).toBeLessThan(10_000)
+  })
+
 test('expired hosted wait resume refuses before canonical reconstruction', async () => {
   const store = new MemoryBuildStore()
   await seedRunningBuild(store, 'expired')
