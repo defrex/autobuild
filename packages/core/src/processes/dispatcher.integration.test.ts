@@ -69,7 +69,11 @@ import {
 } from '../ports/types'
 import { RepositoryAuthorityLapsed } from '../cli/repo-lease'
 import { recordInfrastructureFailure } from './infrastructure-failure-budget'
-import type { Forge, Ticket, WorkspaceProvider } from '../ports/types'
+import type { Forge, Ticket, WorkspaceFenceOutcome, WorkspaceProvider } from '../ports/types'
+import {
+  WorkspaceRecoveryDeferred,
+  WorkspaceRecoveryStepError,
+} from '../ports/workspace/recovery-step'
 import type { BuildExecution } from '../ports/workspace/build-execution'
 import { FakeWorkspaceProvider } from '../ports/workspace/fake'
 import type { Exec } from '../ports/workspace/git-worktree'
@@ -6954,6 +6958,133 @@ describe('Dispatcher lease sweep', () => {
     const events = await h.store.getEvents(slug)
     const released = events.find((event) => event.type === 'workspace.released')
     expect(released?.payload).toMatchObject({ reason: 'blocked' })
+  })
+
+  describe('stale-workspace recovery names the failing step', () => {
+    type Behavior = {
+      fence?: () => Promise<WorkspaceFenceOutcome>
+      preserve?: () => Promise<never>
+      reap?: () => Promise<never>
+    }
+    async function blockedReap(behavior: Behavior) {
+      const reaps: string[] = []
+      const workspaceProvider: WorkspaceProvider = {
+        name: 'remote-test',
+        preservation: behavior.preserve ?? (async () => ({ outcome: 'preserved', heads: [] })),
+        recovery: {
+          fence: behavior.fence ?? (async () => ({ outcome: 'confirmed' })),
+          async reap(handle) {
+            reaps.push(handle.ref)
+            if (behavior.reap) return behavior.reap()
+            return { outcome: 'confirmed', snapshots: { outcome: 'confirmed', deleted: 0 } }
+          },
+        },
+        async provision() {
+          throw new Error('a blocked build never re-provisions')
+        },
+        async release() {},
+      }
+      const h = harness({ workspaceProvider })
+      const slug = await seedBuild(h, {
+        workspaceRef: 'sandbox-g0',
+        workspaceProvider: 'remote-test',
+      })
+      await h.store.append(slug, {
+        actor: KERNEL,
+        type: 'escalation.raised',
+        payload: { id: 'e_1', phase: 'implement', source: 'agent', question: 'which path?' },
+      })
+      expect(await h.store.claimLease(slug, 'runner-1', 1000)).toBe(true)
+      h.clock.advance(2000)
+      return { h, slug, reaps }
+    }
+    const infrastructureErrors = async (h: ReturnType<typeof harness>, slug: string) =>
+      (await h.store.getEvents(slug))
+        .filter((event) => event.type === 'infrastructure.failed')
+        .map((event) => event.payload.error)
+
+    test.each([
+      [
+        'fence',
+        { fence: async () => ({ outcome: 'unknown' as const, error: 'fence: stop timed out' }) },
+      ],
+      [
+        'preserve',
+        {
+          preserve: async () => {
+            throw new Error('checkout unreadable')
+          },
+        },
+      ],
+      [
+        'resume',
+        {
+          preserve: async () => {
+            throw new WorkspaceRecoveryStepError(
+              'resume',
+              new Error('resume of sandbox sandbox-g0 exceeded its 120000 ms recovery timeout'),
+            )
+          },
+        },
+      ],
+      [
+        'cleanup',
+        {
+          reap: async () => {
+            throw new Error('delete denied')
+          },
+        },
+      ],
+    ] as const)('a %s failure is recorded and escalated under its step', async (step, behavior) => {
+      const { h, slug } = await blockedReap(behavior as Behavior)
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await h.dispatcher.tick({ acceptNewWork: false })
+        h.clock.advance(30_000)
+      }
+      const errors = await infrastructureErrors(h, slug)
+      expect(errors.length).toBeGreaterThan(0)
+      for (const error of errors)
+        expect(error).toContain(`workspace recovery step "${step}" failed`)
+      if (step === 'cleanup')
+        expect(
+          (await h.store.getEvents(slug)).findLast(
+            (event) => event.type === 'infrastructure.cleanup-attempted',
+          )?.payload,
+        ).toMatchObject({ outcome: 'unknown', error: expect.stringContaining('"cleanup"') })
+      const escalation = (await h.store.getEvents(slug)).find(
+        (event) =>
+          event.type === 'escalation.raised' &&
+          event.payload.policyCause === 'infrastructure-failure-limit',
+      )
+      expect(escalation?.payload.question).toContain(`at step ${step};`)
+    })
+
+    test('a deadline deferral retains the workspace and records nothing', async () => {
+      const deferred = new WorkspaceRecoveryDeferred('resume', {
+        remainingMs: 5,
+        requiredMs: 180_000,
+      })
+      for (const behavior of [
+        {
+          preserve: async () => {
+            throw deferred
+          },
+        },
+        {
+          reap: async () => {
+            throw new Error('sandbox cleanup outcome is unknown', { cause: deferred })
+          },
+        },
+      ] satisfies Behavior[]) {
+        const { h, slug, reaps } = await blockedReap(behavior)
+        await h.dispatcher.tick({ acceptNewWork: false })
+        const types = (await h.store.getEvents(slug)).map((event) => event.type)
+        expect(types).not.toContain('infrastructure.failed')
+        expect(types).not.toContain('infrastructure.cleanup-attempted')
+        expect(types).not.toContain('workspace.released')
+        expect(reaps).toHaveLength('reap' in behavior ? 1 : 0)
+      }
+    })
   })
 
   test('running build: a healthy lease is not swept; once it expires, relaunch', async () => {

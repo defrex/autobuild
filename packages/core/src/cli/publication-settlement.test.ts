@@ -247,6 +247,8 @@ describe('settlePendingPublication: deadline-deferred workspace recovery', () =>
 
   test('a deferral leaves the finalize request pending and a later call settles it', async () => {
     const h = await seed()
+    // In memory: no dispatcher cache to refresh after the push.
+    h.deps.checkoutless = true
     let published = false
     let attempts = 0
     h.deps.publication = {
