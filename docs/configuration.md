@@ -1201,6 +1201,7 @@ image = "vercel/sandbox/universal:latest"
 vcpus = 4
 timeoutSeconds = 2700
 operationTimeoutMs = 30000
+recoveryTimeoutMs = 120000
 snapshotExpirationSeconds = 86400
 region = "iad1"
 failoverRegions = ["sfo1"]
@@ -1290,6 +1291,20 @@ preflight = "test \"$(pi --version)\" = \"0.84.4\" && pi update --models"
 **Description:** Deadline in milliseconds for each provider acknowledgement, independent of session lifetime.
 
 **Constraints:** safe integer; ≥ 1000; ≤ 300000
+
+#### `workspace.config.recoveryTimeoutMs`
+
+**TOML key:** `workspace.config.recoveryTimeoutMs`
+
+- **Type:** `number`
+- **Default:** `120000`
+- **Required:** Optional
+- **Reload:** Dispatcher restart required; startup adapters retain their configuration. Build-owned pipeline: captured from the execution checkout each verify cycle; later base-branch edits do not replace it. Workspace provisioning applies at the next build launch. A running invocation keeps its captured values.
+- **Local override:** Committed only: set in autobuild.toml.
+
+**Description:** Budget in milliseconds for one stopped-sandbox recovery: an explicit cold resume plus the guest git work that follows it, including a push. Any invocation deadline bounds it further. Separate from operationTimeoutMs.
+
+**Constraints:** safe integer; ≥ 1000; ≤ 600000
 
 #### `workspace.config.snapshotExpirationSeconds`
 
@@ -1586,7 +1601,27 @@ and verified Git checkpoints remain authoritative. See the
 Paused and policy-blocked builds release their sandbox after the execution
 lease expires. Resume creates a replacement and reruns setup. Graceful shutdown
 bounds stop/delete calls by `operationTimeoutMs`; an unknown acknowledgement
-keeps ownership fenced until lease expiry and is retried visibly. After abrupt
+keeps ownership fenced until lease expiry and is retried visibly.
+
+A persistent sandbox that stopped (for example, on its own timeout) is never
+treated as running:
+
+- **Finished work settles.** The guest runner records its exit on the
+  sandbox filesystem. Observing a stopped sandbox resumes it, reads that
+  record, and stops it again, so a finished session's `publication.requested`
+  is published instead of the execution being declared lost.
+- **Resume has its own budget.** Preservation and publication resume a
+  stopped sandbox explicitly under `recoveryTimeoutMs` (default 120 s), which
+  covers the cold resume plus the guest git work and push.
+  `operationTimeoutMs` still bounds each metadata acknowledgement.
+- **The invocation deadline wins.** A hosted invocation stops recovery early
+  enough to restore policy and stop the sandbox before it ends. Work that
+  cannot fit is deferred to the next invocation with nothing recorded.
+- **No redundant stops.** Fence and cleanup skip `stop()` for a sandbox the
+  provider already reports stopped.
+- **Failures name their step.** `infrastructure.failed` and the exhaustion
+  escalation say which step failed: `resume`, `fence`, `preserve`, or
+  `cleanup`. See [troubleshooting](troubleshooting.md#infrastructure-escalation-names-a-recovery-step). After abrupt
 supervisor loss, Vercel's configured `timeoutSeconds` bounds orphan compute, and
 the next dispatcher waits for lease expiry before exact-name cleanup. Provider
 quota/vCPU/duration messages are retained verbatim in infrastructure events and

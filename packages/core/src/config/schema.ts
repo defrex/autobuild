@@ -220,6 +220,8 @@ export const vercelSandboxConfigSchema = z
     timeoutSeconds: z.number().int().min(60).max(86_400),
     /** Deadline for each provider acknowledgement; distinct from VM lifetime. */
     operationTimeoutMs: z.number().int().min(1_000).max(300_000).default(30_000),
+    /** Budget for one stopped-sandbox recovery: explicit resume plus guest git. */
+    recoveryTimeoutMs: z.number().int().min(1_000).max(600_000).default(120_000),
     /** Billing safety net: snapshots created for this environment expire after
      * this duration instead of the provider's 30-day default. Absent means the
      * provider default. */
@@ -308,6 +310,8 @@ documentFields(vercelSandboxConfigSchema, {
     'VM/session lifetime in seconds and abrupt-orphan bound. Provider plan limits also apply.',
   operationTimeoutMs:
     'Deadline in milliseconds for each provider acknowledgement, independent of session lifetime.',
+  recoveryTimeoutMs:
+    'Budget in milliseconds for one stopped-sandbox recovery: an explicit cold resume plus the guest git work that follows it, including a push. Any invocation deadline bounds it further. Separate from operationTimeoutMs.',
   snapshotExpirationSeconds:
     'Snapshot expiration in seconds. Omission uses the provider expiration policy.',
   region: 'Primary region; omission uses the provider region selection.',
@@ -334,9 +338,10 @@ type NormalizedVercelSandboxConfig = z.infer<typeof vercelSandboxConfigSchema>
  * production config always materializes operationTimeoutMs. */
 export type VercelSandboxConfig = Omit<
   NormalizedVercelSandboxConfig,
-  'operationTimeoutMs' | 'provisioning' | 'runtimeProvisioning'
+  'operationTimeoutMs' | 'recoveryTimeoutMs' | 'provisioning' | 'runtimeProvisioning'
 > & {
   operationTimeoutMs?: number
+  recoveryTimeoutMs?: number
   /** Optional only for source compatibility with direct adapter construction;
    * schema-loaded repository configuration always materializes this list. */
   provisioning?: VercelProvisioningStep[]

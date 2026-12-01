@@ -94,6 +94,9 @@ const BUILTINS: Record<string, BuiltinWorkspaceProviderDeclaration> = {
         ...(opts.sandboxEgressReadCredential !== undefined
           ? { egressReadCredential: opts.sandboxEgressReadCredential }
           : {}),
+        ...(opts.invocationDeadlineAt !== undefined
+          ? { invocationDeadlineAt: opts.invocationDeadlineAt }
+          : {}),
       })
     },
   },
