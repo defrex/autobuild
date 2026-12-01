@@ -2470,6 +2470,34 @@ describe('build priority (SPEC §12 "Slot admission order")', () => {
     expect(reduceBuild(toLog([created('urgent'), set('normal')])).priority).toBe('normal')
     expect(reduceBuild(toLog([created(), set('normal'), set('urgent')])).priority).toBe('urgent')
   })
+
+  test('high and low refine the two-level fields, and a later set clears them', () => {
+    const level = (value: 'high' | 'low') =>
+      ev('build.priority-set', { priority: 'normal', level: value })
+    const high = ev('build.created', {
+      ticket: { source: 'file', id: 'file-1' },
+      repo: 'defrex/app',
+      baseBranch: 'main',
+      level: 'high',
+    })
+    expect(buildPriority(reduceBuild(toLog([high])))).toBe('high')
+    const steps: [ReturnType<typeof set>, 'urgent' | 'high' | 'normal' | 'low'][] = [
+      [level('high'), 'high'],
+      [set('urgent'), 'urgent'],
+      [level('low'), 'low'],
+      [set('normal'), 'normal'],
+    ]
+    const log = [created()]
+    for (const [step, expected] of steps) {
+      log.push(step)
+      expect(buildPriority(reduceBuild(toLog(log)))).toBe(expected)
+    }
+    expect(reduceBuild(toLog(log))).not.toHaveProperty('priorityLevel')
+    // A log written before #1354 reduces with no refinement at all.
+    expect(reduceBuild(toLog([created('urgent'), set('normal')]))).not.toHaveProperty(
+      'priorityLevel',
+    )
+  })
 })
 
 describe('role profile (SPEC §9)', () => {

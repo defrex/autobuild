@@ -922,17 +922,19 @@ restart boundary, so the engine re-runs implement, review, verify and finalize
 without special cases, and the terminal guard lets the re-run finalize and
 verify attempts complete again.
 Slot admission order (SPEC §12) is arithmetic in `kernel/dispatch-capacity.ts`:
-waiting entries carry the build's reduced `priority` (`build.created`,
-`build.priority-set`), `startClaimDemand` counts pending start requests by
-tier, `reservedAhead` counts the manual requests ahead of an urgent waiter and
-also the urgent reservations, urgent requests and the latest admission scan's
-`urgentWaiting` ahead of a normal waiter, `intakeCapacity` gives ordinary urgent
-and normal claims separate budgets, and `startCapacity` gives each start tier
-its own. The
-dispatcher's `leafAdmission`, `nodeAdmission` and proposer admission defer a
-normal waiter that fits while claims can run; `dispatch` forces that tick's
-admission scan once per deferral key, and `admitDeferredParked` retries the
-deferred admissions only after the scan completed its urgent decision: a leaf
+waiting entries carry the build's level (`buildPriority` over the reduced
+`priority` and `priorityLevel` that `build.created` and `build.priority-set`
+set), `startClaimDemand` counts pending start requests by tier (`startTierOf`),
+`reservedAhead` counts, ahead of a waiter at one level, the manual requests and
+every higher level's waiters, start requests and the latest admission scan's
+claim demand (`urgentWaiting`, `highWaiting`, `normalWaiting`, read by
+`claimDemand`), `intakeCapacity` gives each level's ordinary claims its own
+budget, and `startCapacity` gives each start tier its own. The dispatcher's
+`leafAdmission`, `nodeAdmission` and proposer admission defer a non-urgent
+waiter that fits while claims can run and a higher-level claim can exist
+(`higherClaimsPossible`); `dispatch` forces that tick's admission scan once per
+deferral key, and `admitDeferredParked` retries the deferred admissions only
+after the scan decided claims at every level: a leaf
 through the build sweep, a node reconcile through `cascadeNode`, any other node
 need through `admitNode`, and a proposal through `admitProposers`.
 Ticket waits (SPEC §11) span four seams. `cli/terminals.ts` (`waitOn`, routed
@@ -1709,11 +1711,18 @@ from `dispatch.failed`, which completes an already established build.
 (`ticket.identity-recorded`) into `repositoryReadFacts`. `operator/ticket-start.ts`
 is the one request/cancel seam behind `ab start` (`cli/ticket-start.ts`), the
 `tickets.start` tool and the HTTP start routes. The dispatcher's
-`honorStartRequests` stage runs twice per tick, for `manual` and `urgent`
-requests before intake and for `normal` requests after intake and the deferred
-parked admissions. It admits pending requests through `dispatch()` in its
-targeted mode, which skips the ready listing and scan checkpoint, budgets each
-ticket by its request's tier, but keeps every admission gate.
+`honorStartRequests` stage runs for `manual` and `urgent` requests before
+intake, and for `high`, `normal` and `low` requests inside intake, before the
+first ready ticket at their level, or after intake and the deferred parked
+admissions. The early pass reads at most `START_REQUESTS_PER_TICK` requests and
+the late passes share as many. It admits pending requests through `dispatch()`
+in its targeted mode, which skips the ready listing and scan checkpoint, budgets
+each ticket by its request's tier, but keeps every admission gate. A request the
+allowance leaves unread is the tick's start barrier (`startBarrier` in
+`kernel/dispatch-capacity.ts`), sampled when the tick starts.
+`admissionBarred` is the one guard that applies it: `slotAdmission` consults it
+for parked leaves, nodes and proposers, intake for ordinary claims, and the
+start passes for lower tiers.
 `kernel/build-creation.ts` derives the keyed canonical slug that the dispatcher and
 the hosted server share. The optional `BuildStore.buildCreationIdentity` port says
 whether a store creates at the exact slug (method absent), at that derived slug for

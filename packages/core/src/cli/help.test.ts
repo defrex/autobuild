@@ -369,7 +369,7 @@ describe('layered CLI help catalog', () => {
       answer: ['answer <slug>', 'bare retry', 'resume is requested last'],
       start: [
         'start <ticket-id>',
-        '--priority manual|urgent|normal',
+        '--priority manual|urgent|high|normal|low',
         '--cancel',
         'whether or not intake is on',
         'open-PR backpressure',
@@ -395,7 +395,11 @@ describe('layered CLI help catalog', () => {
       ],
       hold: ['hold <slug>'],
       merge: ['merge <slug>'],
-      priority: ['priority <slug> urgent|normal', 'build.priority-set', 'never the ticket'],
+      priority: [
+        'priority <slug> urgent|high|normal|low',
+        'build.priority-set',
+        'never the ticket',
+      ],
       models: ['models [query] [--available]', 'provider-qualified', 'outside sessions'],
       plugin: ['plugin list', 'plugin doctor', 'plugin test', 'AB_RUN_LIVE_PORT_CONTRACTS=1'],
       context: ['context [--json]', 'Hydrate $AB_CONTEXT_DIR/', 'inside a build session'],

@@ -193,7 +193,7 @@ The `file`, `hosted` and `github` sources store [forge issue links](tickets.md#g
 
 ### Optional priority
 
-A ticket is `urgent`, `high`, `normal` (the default) or `low`. The dispatcher claims urgent ready work first, ahead of normal builds waiting for a slot, then the other levels together in the source's order; builds of `high` and `low` tickets are normal builds.
+A ticket is `urgent`, `high`, `normal` (the default) or `low`. The dispatcher claims ready work by level, urgent first and low last, each level in the source's order and ahead of lower-level builds waiting for a slot; each build takes its ticket's level.
 
 | Source | Storage | Ready order |
 | --- | --- | --- |

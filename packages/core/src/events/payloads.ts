@@ -24,7 +24,6 @@ import {
   revisableChangesSchema,
 } from '../objective'
 import { refineUniqueIssues } from '../ports/tickets/issue-links'
-import { buildPrioritySchema } from '../ports/tickets/priority'
 import {
   HEAD_PATHS_ARTIFACT,
   HEAD_PATHS_PREVIEW,
@@ -998,9 +997,12 @@ export const eventPayloadSchemas = {
      * later relabelling never changes it. Omitted for builds without a
      * profile and in historical logs. */
     profile: z.string().min(1).optional(),
-    /** The claimed ticket's priority, frozen at claim. Omitted for normal and
+    /** The build's level when urgent, frozen at claim. Omitted otherwise and
      * in historical logs; `build.priority-set` changes it later. */
     priority: z.literal('urgent').optional(),
+    /** The build's level when high or low (#1354); omitted otherwise and in
+     * historical logs. An older reader drops it and reads normal. */
+    level: z.enum(['high', 'low']).optional(),
   }),
   'node.opening': z.strictObject({
     branch: z.string().min(1),
@@ -1716,8 +1718,13 @@ export const eventPayloadSchemas = {
     /** Why the operator held the merge; absent on historical and reasonless holds. */
     reason: z.string().min(1).max(CONTROL_REASON_LIMIT).optional(),
   }),
-  /** An operator changed the build's slot-admission priority. */
-  'build.priority-set': z.strictObject({ priority: buildPrioritySchema }),
+  /** An operator changed the build's slot-admission level. `priority` keeps
+   * its two-level domain (high and low write `normal`); `level` refines it
+   * (#1354), and an older reader drops it and reads normal. */
+  'build.priority-set': z.strictObject({
+    priority: z.enum(['urgent', 'normal']),
+    level: z.enum(['high', 'low']).optional(),
+  }),
   'build.land-requested': z.strictObject({
     decisionSeq: z.number().int().positive(),
   }),

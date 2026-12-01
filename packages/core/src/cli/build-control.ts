@@ -7,7 +7,7 @@ import {
 } from '../kernel/landing-readiness'
 import { observeIntegration } from '../kernel/integration-completeness'
 import type { BuildPriority, TicketSource } from '../ports/types'
-import { buildPrioritySchema } from '../ports/tickets/priority'
+import { buildPrioritySchema, prioritySetPayload } from '../ports/tickets/priority'
 import { readBuildFacts } from '../store/reduced-reads'
 /**
  * Durable operator controls for one build.
@@ -652,13 +652,13 @@ export async function controlBuild(opts: ControlBuildOpts): Promise<BuildControl
     if (!parsed.success)
       throw new BuildControlError(
         'invalid-argument',
-        `priority must be urgent or normal, got "${String(opts.action.priority)}"; nothing was recorded`,
+        `priority must be urgent, high, normal or low, got "${String(opts.action.priority)}"; nothing was recorded`,
       )
     activeState(opts.slug, state)
     const event = await opts.store.appendIfCurrent(opts.slug, state.lastSeq, {
       actor: humanActor(user, opts.via),
       type: 'build.priority-set',
-      payload: { priority: parsed.data },
+      payload: prioritySetPayload(parsed.data),
     })
     if (event === null) return controlBuild(opts)
     return { kind: 'command', slug: opts.slug, command: 'priority', event }

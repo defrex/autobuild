@@ -71,8 +71,8 @@ test('triage offers enqueue, and ice only where an icebox exists; the queue offe
   expect(labels('doing')).toEqual([])
 })
 
-test('the queue lists urgent tickets first and marks them; other tabs keep source order', () => {
-  const ticket = (id: string, priority?: 'urgent') =>
+test('the queue lists tickets in dispatch order and marks every level but normal; other tabs keep source order', () => {
+  const ticket = (id: string, priority?: 'urgent' | 'high' | 'low') =>
     ({
       revision: '1',
       ref: { source: 'hosted', id, title: id },
@@ -84,8 +84,13 @@ test('the queue lists urgent tickets first and marks them; other tabs keep sourc
       ...(priority ? { priority } : {}),
     }) as Ticket
   const page = {
-    tickets: [ticket('AUT-1'), ticket('AUT-2', 'urgent')],
-    total: 2,
+    tickets: [
+      ticket('AUT-1'),
+      ticket('AUT-2', 'urgent'),
+      ticket('AUT-3', 'low'),
+      ticket('AUT-4', 'high'),
+    ],
+    total: 4,
     requested: 25,
     loadMore: () => {},
   }
@@ -94,9 +99,12 @@ test('the queue lists urgent tickets first and marks them; other tabs keep sourc
       <TicketListView repo={repo} tab={tab} page={page} onOpenTicket={() => {}} />,
     )
   const queue = render('queue')
-  expect(queue.indexOf('AUT-2')).toBeLessThan(queue.indexOf('AUT-1'))
-  expect(queue.split('<span class="status ticket-priority">URGENT</span>')).toHaveLength(2)
+  const order = ['AUT-2', 'AUT-4', 'AUT-1', 'AUT-3'].map((id) => queue.indexOf(`>${id}<`))
+  expect(order).toEqual([...order].sort((a, b) => a - b))
+  for (const mark of ['URGENT', 'HIGH', 'LOW'])
+    expect(queue.split(`<span class="status ticket-priority">${mark}</span>`)).toHaveLength(2)
+  expect(queue).not.toContain('>NORMAL<')
   const triage = render('triage')
   expect(triage.indexOf('AUT-1')).toBeLessThan(triage.indexOf('AUT-2'))
-  expect(triage).not.toContain('URGENT')
+  expect(triage).not.toContain('ticket-priority')
 })

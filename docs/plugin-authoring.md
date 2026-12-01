@@ -581,11 +581,11 @@ then adds or removes it. A raw source used outside the facade
 without the flag refuses any level but `normal` with
 `TicketPriorityUnsupported`.
 
-The dispatcher claims urgent ready tickets first, then the other levels in your
-listing order, and urgent ones ahead of normal builds waiting for a slot. The
-SDK exports `TICKET_PRIORITIES`, `ticketPriority` (absent reads as normal),
-`dispatchPriority` (a ticket's two-level build tier), `byPriority` (a stable
-four-level sort), and, for the label fallback, `priorityLabelSource`,
+The dispatcher claims ready tickets by level, urgent first and low last, each
+level in your listing order and ahead of lower-level builds waiting for a
+slot. The SDK exports `TICKET_PRIORITIES`, `ticketPriority` (absent reads as
+normal), `dispatchPriority` (the level a ticket is claimed at), `byPriority`
+(a stable four-level sort), and, for the label fallback, `priorityLabelSource`,
 `PRIORITY_LABEL_PREFIX` and `priorityLabel`.
 
 ## Optional ready assignee capability

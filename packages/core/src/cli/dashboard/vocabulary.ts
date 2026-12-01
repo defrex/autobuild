@@ -166,7 +166,7 @@ export function buildStatusText(input: {
     return buildWord(
       status,
       'QUEUED',
-      slot.priority === 'urgent' ? `urgent ${slot.request}` : slot.request,
+      slot.priority !== undefined ? `${slot.priority} ${slot.request}` : slot.request,
     )
   // No slot: a pending pause or abort waits for its acknowledgement.
   if (basis.resting === 'blocked') return buildWord(status, 'BLOCKED')
