@@ -84,6 +84,31 @@ describe('createTicketSource — hosted', () => {
     }
   })
 
+  test('the dispatcher seam defers policy sync and negotiation to its preparation', async () => {
+    const env = { AB_STORE: 'https://store.example/', AB_TOKEN: 'operator-token' }
+    const original = globalThis.fetch
+    const calls: string[] = []
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      calls.push(new URL(String(url)).pathname)
+      return Response.json({ ok: true })
+    }) as unknown as typeof fetch
+    try {
+      let prepare: (() => Promise<void>) | undefined
+      const source = await createTicketSource(config, env, REPO, undefined, undefined, {
+        deferPreparation: (work) => {
+          prepare = work
+        },
+      })
+      expect(source.name).toBe('hosted')
+      expect(calls).toEqual([])
+      await prepare!()
+      // An ok policy answer without the echo settles targeting: no probe.
+      expect(calls).toEqual(['/tickets/policy'])
+    } finally {
+      globalThis.fetch = original
+    }
+  })
+
   test('requires an HTTP(S) service, token, and team', async () => {
     await expect(createTicketSource(config, {}, REPO)).rejects.toThrow('AB_STORE')
     await expect(

@@ -46,7 +46,11 @@ export interface RepositoryAttentionState {
   tickStarts: [string, number][]
 }
 /** Incremental journal projection. Episode starts survive run anchors and
- * repeated evidence can strengthen, but never postpone, an existing deadline. */
+ * repeated evidence can strengthen, but never postpone, an existing deadline.
+ * A tick-failure episode spans runs, so consecutive one-tick runs (hosted
+ * cron) accumulate one: any completed tick ends it, as does a clean, abnormal
+ * or forced stop of the run that last failed. A new run does not, nor does the
+ * normal stop with an error that a one-tick run records after its failed tick. */
 export class RepositoryAttention {
   private forge: ForgeAttention | undefined
   private sources: Map<string, SourceAttention>
@@ -124,24 +128,29 @@ export class RepositoryAttention {
         this.sources.delete(event.payload.source)
         break
       case 'dispatcher.run-started':
-        this.failure = undefined
         this.tickStarts.clear()
         break
       case 'dispatcher.run-stopped':
         this.tickStarts.delete(event.payload.run)
-        if (this.failure?.payload.run === event.payload.run) this.failure = undefined
+        if (
+          this.failure?.payload.run === event.payload.run &&
+          !(event.payload.outcome === 'normal' && event.payload.error !== undefined)
+        )
+          this.failure = undefined
         break
       case 'dispatcher.tick-started':
         this.tickStarts.set(event.payload.run, Date.parse(event.payload.startedAt ?? event.ts))
         break
       case 'dispatcher.tick-completed':
         this.observeRetry(event.payload.run)
-        if (this.failure?.payload.run === event.payload.run) this.failure = undefined
+        this.failure = undefined
         break
       case 'dispatcher.tick-failed':
         this.observeRetry(event.payload.run)
         if (this.sourceDefersTick(Date.parse(event.ts))) this.failure = undefined
-        else if (this.failure?.payload.run !== event.payload.run) this.failure = event
+        // The episode keeps its start; the observation names the latest failure.
+        else if (this.failure) this.failure = { ...this.failure, payload: event.payload }
+        else this.failure = event
         break
     }
   }

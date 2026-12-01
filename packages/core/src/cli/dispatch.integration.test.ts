@@ -26,7 +26,7 @@ import { mkdir, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { configSchema } from '../config/schema'
+import { configSchema, ticketsSchema } from '../config/schema'
 import { resolveCliEnv } from './env'
 import { runCli } from './main'
 import { abDispatch as realAbDispatch, type DispatchOpts, type DispatchWiring } from './dispatch'
@@ -56,6 +56,9 @@ import type { PluginRegistry } from '../plugins/registry'
 import type { OneShotCompletionInput } from '../ports/runner/one-shot'
 import { defaultTurnResult, ScriptedAgentRunner, type ScriptContext } from '../ports/runner/fake'
 import { createTicketSource } from '../ports/tickets/create'
+import { HostedTicketSource, hostedTicketPolicy } from '../ports/tickets/remote'
+import { RemoteUnavailableError } from '../store/remote/retry'
+import { AuthError } from '../store/remote/client'
 import { FakeTicketSource } from '../ports/tickets/fake'
 import { TicketSourceRateLimitError } from '../ports/types'
 import type { Ticket, WorkspaceHandle, WorkspaceProvider } from '../ports/types'
@@ -12562,9 +12565,172 @@ test('once retains the original tick error when failure publication is refused',
         wire: fx.wire,
       }),
     ).rejects.toBe(original)
+    // An unreported failure stays an abnormal stop.
+    const stopped = (await fx.store.getRepoEvents(fx.origin)).filter(
+      (event) => event.type === 'dispatcher.run-stopped',
+    )
+    expect(stopped.map((event) => event.payload.outcome)).toEqual(['abnormal'])
   } finally {
     await fx.cleanup()
   }
+})
+
+describe('transient ticket and store failures (#1357)', () => {
+  const once = (fx: Fixture, wire: () => DispatchWiring = fx.wire) =>
+    abDispatch({
+      targetRepo: fx.checkout,
+      env: {},
+      exec: spawnExec,
+      stdout: () => {},
+      stderr: () => {},
+      once: true,
+      plain: true,
+      wire,
+    })
+  const stops = (events: RepositoryEvent[]) =>
+    events.flatMap((event) => (event.type === 'dispatcher.run-stopped' ? [event.payload] : []))
+
+  test('a once tick failure records tick-failed and stops normally with the evidence', async () => {
+    const fx = await makeFixture([], happyHandlers())
+    const original = new RemoteUnavailableError('hosted store is unavailable', { status: 503 })
+    fx.tickets.listReady = async () => {
+      throw original
+    }
+    try {
+      await expect(once(fx)).rejects.toBe(original)
+      const events = await fx.store.getRepoEvents(fx.origin)
+      const run = events.find((event) => event.type === 'dispatcher.run-started')!.payload.run
+      expect(events.filter((event) => event.type === 'dispatcher.tick-failed')).toHaveLength(1)
+      expect(stops(events)).toEqual([
+        { run, outcome: 'normal', exitCode: 1, error: 'hosted store is unavailable' },
+      ])
+    } finally {
+      await fx.cleanup()
+    }
+  })
+
+  test('exhausted policy preparation fails each tick and persists across one-tick runs', async () => {
+    const clock = manualClock()
+    const fx = await makeFixture([], happyHandlers(), DISPATCH_CONFIG_TOML, clock)
+    let healthy = false
+    const requests: string[] = []
+    const hosted = new HostedTicketSource({
+      url: 'https://tickets.example',
+      token: 't0k',
+      teamKey: 'ENG',
+      fetchFn: async (input) => {
+        requests.push(new URL(String(input)).pathname)
+        return healthy
+          ? Response.json({ ok: true })
+          : Response.json(
+              { error: 'hosted store is unavailable', kind: 'internal' },
+              { status: 503 },
+            )
+      },
+      retry: {
+        sleep: async () => {},
+        timeout: () => ({ signal: new AbortController().signal, cancel: () => {} }),
+      },
+    })
+    const policy = hostedTicketPolicy(
+      ticketsSchema.parse({ source: 'hosted', teamKey: 'ENG', readyState: 'Ready' }),
+    )
+    let listings = 0
+    const listReady = fx.tickets.listReady.bind(fx.tickets)
+    fx.tickets.listReady = async (...args) => {
+      listings++
+      return listReady(...args)
+    }
+    const wire = () => ({ ...fx.wire(), prepareTickets: () => hosted.prepareForDispatch(policy) })
+    const pending = async () => {
+      const attention = new RepositoryAttention()
+      for (const event of await fx.store.getRepoEvents(fx.origin)) attention.fold(event)
+      return attention
+        .pending(clock())
+        .filter((entry) => entry.observation.type === 'dispatcher.tick-failure-persistent')
+    }
+    try {
+      for (let run = 0; run < 6; run++) {
+        if (run > 0) clock.advance(60_000)
+        requests.length = 0
+        await expect(once(fx, wire)).rejects.toBeInstanceOf(RemoteUnavailableError)
+        expect(requests).toEqual(['/tickets/policy', '/tickets/policy', '/tickets/policy'])
+        expect(await pending()).toHaveLength(run === 5 ? 1 : 0)
+      }
+      const events = await fx.store.getRepoEvents(fx.origin)
+      expect(events.filter((event) => event.type === 'dispatcher.run-started')).toHaveLength(6)
+      expect(events.filter((event) => event.type === 'dispatcher.tick-failed')).toHaveLength(6)
+      expect(stops(events).map(({ outcome, exitCode }) => ({ outcome, exitCode }))).toEqual(
+        Array(6).fill({ outcome: 'normal', exitCode: 1 }),
+      )
+      expect(listings).toBe(0)
+      expect(await fx.store.listBuilds()).toEqual([])
+
+      healthy = true
+      clock.advance(60_000)
+      await once(fx, wire)
+      expect(await pending()).toEqual([])
+    } finally {
+      await fx.cleanup()
+    }
+  })
+
+  test('a fatal ticket preparation stops abnormally without a tick failure', async () => {
+    const fx = await makeFixture([], happyHandlers())
+    const original = new AuthError('expired')
+    try {
+      await expect(
+        once(fx, () => ({
+          ...fx.wire(),
+          prepareTickets: async () => {
+            throw original
+          },
+        })),
+      ).rejects.toBe(original)
+      const events = await fx.store.getRepoEvents(fx.origin)
+      expect(events.some((event) => event.type === 'dispatcher.tick-failed')).toBe(false)
+      expect(stops(events)).toMatchObject([{ outcome: 'abnormal', exitCode: 1, error: 'expired' }])
+    } finally {
+      await fx.cleanup()
+    }
+  })
+
+  test('watch mode retries a transient preparation on the next tick, then never again', async () => {
+    const fx = await makeFixture([], happyHandlers())
+    const stop = new AbortController()
+    let preparations = 0
+    let sleeps = 0
+    try {
+      await abDispatch({
+        targetRepo: fx.checkout,
+        env: {},
+        exec: spawnExec,
+        stdout: () => {},
+        stderr: () => {},
+        signal: stop.signal,
+        intervalMs: 1,
+        sleep: async () => {
+          if (++sleeps === 3) stop.abort()
+        },
+        wire: () => ({
+          ...fx.wire(),
+          prepareTickets: async () => {
+            if (++preparations === 1)
+              throw new RemoteUnavailableError('hosted store is unavailable', { status: 503 })
+          },
+        }),
+      })
+      const types = (await fx.store.getRepoEvents(fx.origin)).map((event) => event.type)
+      expect(types.filter((type) => type === 'dispatcher.tick-failed')).toHaveLength(1)
+      expect(types.indexOf('dispatcher.tick-completed')).toBeGreaterThan(
+        types.indexOf('dispatcher.tick-failed'),
+      )
+      expect(preparations).toBe(2)
+    } finally {
+      stop.abort()
+      await fx.cleanup()
+    }
+  }, 30_000)
 })
 
 test('dispatcher runtime persistence failure prevents claims and ticks', async () => {

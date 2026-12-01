@@ -77,4 +77,6 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'build/shape/rclfl10h8j': 'Durable slot admission and release seqs (SPEC §12 What holds a slot)',
   'build/shape/i4uoqi67lx': 'Node slot admission names its need (#1340)',
   'build/fold/4hkypq2buv': '#1348 answers release a slot only when the build was not carried',
+  'repositoryAttention/fold/u6bhzf2af0': '#1357 tick-failure episodes span one-tick runs',
+  'repositoryReadFacts/fold/4gnmhbji3n': '#1357 tick-failure episodes span one-tick runs',
 }
