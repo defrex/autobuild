@@ -9,7 +9,7 @@ import { reduceBuild } from '../../kernel/reducer'
 import { steppingClock } from '../../testing/fixed'
 import { MemoryBuildStore } from '../../store/memory'
 import type { BuildRecord } from '../../store/types'
-import { DashboardBuildPollCache, type DashboardBuildReader } from './poll'
+import { DashboardBuildPollCache, hasActiveBuilds, type DashboardBuildReader } from './poll'
 import { projectBuild } from './model'
 
 const REPO = '/repos/dashboard-cache'
@@ -682,4 +682,109 @@ test('persisted dashboard facts render large builds without raw history on cold 
   expect((await cache.refresh()).builds).toEqual([])
   await cache.refresh()
   expect(reads).toBe(3)
+})
+
+describe('DashboardBuildPollCache bounded path', () => {
+  /** A full store whose history reads fail the test, with per-method counts. */
+  function boundedReader(store: MemoryBuildStore, reset: { now: boolean }) {
+    const calls: Record<string, number> = {}
+    const reader = new Proxy(store, {
+      get(target, key) {
+        const value = Reflect.get(target, key, target)
+        if (typeof value !== 'function') return value
+        return (...args: unknown[]) => {
+          const name = String(key)
+          if (name === 'listBuildsForRepo' || name === 'getEvents')
+            throw new Error(`bounded dashboard must not call ${name}`)
+          calls[name] = (calls[name] ?? 0) + 1
+          if (name === 'listBuildsChangedSince' && reset.now) {
+            reset.now = false
+            return Promise.resolve({ position: '0', builds: [] })
+          }
+          return Reflect.apply(value, target, args)
+        }
+      },
+    })
+    return { reader, calls }
+  }
+  const raise = (store: MemoryBuildStore, slug: string, id: string) =>
+    store.append(slug, {
+      actor: KERNEL,
+      type: 'escalation.raised',
+      payload: { id, phase: 'verify:integration', source: 'agent', question: `audit ${slug}` },
+    })
+  const answer = (store: MemoryBuildStore, slug: string, id: string) =>
+    store.append(slug, {
+      actor: humanActor('op'),
+      type: 'escalation.answered',
+      payload: { id, answer: 'ack', resolution: 'retry' },
+    })
+  const complete = (store: MemoryBuildStore, slug: string) =>
+    store.append(slug, {
+      actor: { kind: 'dispatcher' },
+      type: 'build.completed',
+      payload: { outcome: 'merged' },
+    })
+  const slugs = (snapshot: Awaited<ReturnType<DashboardBuildPollCache['refresh']>>) =>
+    snapshot.builds.map((build) => build.slug)
+
+  test('shows done builds with open escalations until acknowledged, from the feed alone', async () => {
+    // One timestamp for every write: visibility never compares times.
+    const at = new Date('2026-11-30T00:00:00.000Z')
+    const store = new MemoryBuildStore({ clock: () => at })
+    await addRunning(store, 'live')
+    await store.createBuild({ slug: 'cleanup', repo: REPO })
+    await store.append('cleanup', { actor: KERNEL, type: 'build.aborted', payload: {} })
+    await addTerminal(store, 'plain', 'done')
+    await addTerminal(store, 'acked', 'done')
+    await raise(store, 'acked', 'a1')
+    await answer(store, 'acked', 'a1')
+    await addTerminal(store, 'escalated', 'done')
+    await raise(store, 'escalated', 'e1')
+    const reset = { now: false }
+    const { reader, calls } = boundedReader(store, reset)
+    const cache = new DashboardBuildPollCache(reader, REPO, CONFIG)
+
+    const cold = await cache.refresh()
+    expect(slugs(cold)).toEqual(['cleanup', 'escalated', 'live'])
+    expect(row(cold, 'escalated')).toMatchObject({
+      status: 'blocked',
+      blockers: ['audit escalated'],
+    })
+    expect(cold.capacityBuilds?.map((build) => build.record.slug).sort()).toEqual([
+      'cleanup',
+      'live',
+    ])
+
+    // Idle: the feed only.
+    for (const name of Object.keys(calls)) delete calls[name]
+    await cache.refresh()
+    expect(calls).toEqual({ listBuildsChangedSince: 1 })
+
+    // A build completed while visible leaves; a post-completion raise at the
+    // same timestamp brings it back; an acknowledgement removes it.
+    await complete(store, 'live')
+    expect(slugs(await cache.refresh())).toEqual(['cleanup', 'escalated'])
+    await raise(store, 'live', 'l1')
+    expect(slugs(await cache.refresh())).toEqual(['cleanup', 'escalated', 'live'])
+    await answer(store, 'live', 'l1')
+    await answer(store, 'escalated', 'e1')
+    await store.append('cleanup', {
+      actor: { kind: 'dispatcher' },
+      type: 'build.completed',
+      payload: { outcome: 'abandoned' },
+    })
+    const settled = await cache.refresh()
+    expect(slugs(settled)).toEqual([])
+    expect(hasActiveBuilds(settled)).toBe(false)
+
+    // A reset feed cold-starts from the open builds and the rollup again.
+    await raise(store, 'plain', 'p1')
+    reset.now = true
+    await cache.refresh()
+    const restarted = await cache.refresh()
+    expect(slugs(restarted)).toEqual(['plain'])
+    expect(restarted.capacityBuilds).toEqual([])
+    expect(hasActiveBuilds(restarted)).toBe(false)
+  })
 })
