@@ -8837,12 +8837,22 @@ export class Dispatcher {
       TICKET_PRIORITIES.map((level) => [level, intakeCapacity(projection, adjust, level)]),
     ) as Record<BuildPriority, number>
     const waiting = { urgent: 0, high: 0, normal: 0 }
-    // Each ready ticket's claim tier: an optimization attempt claims at its
-    // node's current build priority, any other ticket at its own priority
-    // when the source stores one. Filled once the claimable set is known.
+    // Each ready ticket's claim tier: a pending non-manual start request's
+    // tier, which ordinary intake honours too; an optimization attempt claims
+    // at its node's current build priority; any other ticket at its own
+    // priority when the source stores one. Filled once the claimable set is
+    // known. In memory over the tick's repository facts.
+    const pendingStarts = this.store.repositoryFacts().ticketStarts.pending
+    const requestedTier = (ticket: Ticket): BuildPriority | undefined => {
+      const request = pendingStarts[ticketStartKey(ticket.ref)]
+      const tier = request === undefined ? 'manual' : startTierOf(request)
+      return tier === 'manual' ? undefined : tier
+    }
     let attemptTiers = new Map<string, BuildPriority>()
     const tierOf = (ticket: Ticket): BuildPriority =>
-      attemptTiers.get(ticket.ref.id) ?? (tickets.priority ? ticketPriority(ticket) : 'normal')
+      requestedTier(ticket) ??
+      attemptTiers.get(ticket.ref.id) ??
+      (tickets.priority ? ticketPriority(ticket) : 'normal')
     // A saturated claim counts as demand reserving ahead of lower-level
     // parked work: always at urgent; at high or normal only while work of a
     // lower level waits (a parked waiter or a start request), so the extra

@@ -2481,7 +2481,7 @@ describe('build priority (SPEC §12 "Slot admission order")', () => {
       level: 'high',
     })
     expect(buildPriority(reduceBuild(toLog([high])))).toBe('high')
-    const steps: [ReturnType<typeof set>, string][] = [
+    const steps: [ReturnType<typeof set>, 'urgent' | 'high' | 'normal' | 'low'][] = [
       [level('high'), 'high'],
       [set('urgent'), 'urgent'],
       [level('low'), 'low'],
