@@ -64,6 +64,9 @@ function referenceIndexLog(events: AbEvent[]): LogIndex {
   let lastReconcileCompletedSeq = 0
   let waitResumeVerifyBoundary = 0
   let waitResumeVerifyCycle = 0
+  let cleanRestackVerifyBoundary = 0
+  let cleanRestackVerifyCycle = 0
+  let cleanRestackPolicy: LogIndex['cleanRestackPolicy']
   let waitRequest: { id: string; phase: string; settled: boolean } | undefined
   let waitPhase: string | undefined
   let lastImplementCompletedSeq = 0
@@ -293,6 +296,15 @@ function referenceIndexLog(events: AbEvent[]): LogIndex {
           waitResumeVerifyBoundary = event.seq
           waitResumeVerifyCycle = event.payload.cycle
         }
+        if (
+          post &&
+          event.payload.cleanRestackPolicy !== undefined &&
+          event.seq > cleanRestackVerifyBoundary
+        ) {
+          cleanRestackVerifyBoundary = event.seq
+          cleanRestackVerifyCycle = event.payload.cycle
+          cleanRestackPolicy = event.payload.cleanRestackPolicy
+        }
         break
       case 'reconcile.superseded':
         if (activeReconcileStart?.attempt === event.payload.attempt)
@@ -367,6 +379,9 @@ function referenceIndexLog(events: AbEvent[]): LogIndex {
     lastReconcileCompletedSeq,
     waitResumeVerifyBoundary,
     waitResumeVerifyCycle,
+    cleanRestackVerifyBoundary,
+    cleanRestackVerifyCycle,
+    ...(cleanRestackPolicy === undefined ? {} : { cleanRestackPolicy }),
     lastImplementCompletedSeq,
     finalizeCompleted,
     finalizeStepsDone,
@@ -524,6 +539,23 @@ function randomWrite(rand: () => number): EventWrite {
         trigger: pick(rand, ['wait-resume', 'verify-entry'] as const),
         cycle: 1 + Math.floor(rand() * 20),
         headSha: 'e'.repeat(40),
+      }),
+    () =>
+      w('restack.completed', {
+        ...leafTransaction,
+        trigger: 'awaiting-landing',
+        cycle: 1 + Math.floor(rand() * 20),
+        headSha: 'e'.repeat(40),
+        ...(rand() < 0.5
+          ? {
+              cleanRestackPolicy: {
+                steps: [
+                  { step: 'types', enabled: true, source: 'verify.types.afterCleanRestack' },
+                  { step: 'e2e', enabled: false, source: 'verify.afterCleanRestack' },
+                ],
+              },
+            }
+          : {}),
       }),
   ]
   return pick(rand, templates)()

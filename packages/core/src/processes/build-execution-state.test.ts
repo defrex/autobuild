@@ -128,6 +128,36 @@ describe('effective build config verification policy', () => {
   })
 })
 
+describe('effective build config clean-restack policy', () => {
+  test('round-trips the repository default and step override when set', () => {
+    const config = parseConfig(
+      BASE.replace('[verify]\n', '[verify]\nafterCleanRestack = false\n') +
+        'afterCleanRestack = true\n',
+    )
+    const content = effectiveBuildConfigContent(config)
+    expect(JSON.parse(content).verify.afterCleanRestack).toBe(false)
+    const parsed = parseEffectiveBuildConfig({
+      ...artifact({}),
+      content: new TextEncoder().encode(content),
+    })
+    expect(parsed).toEqual(config)
+    expect(parsed.verify.stepConfigs.unit?.afterCleanRestack).toBe(true)
+  })
+
+  test('omission serializes no key, keeping existing configuration identity', () => {
+    const content = effectiveBuildConfigContent(parseConfig(BASE))
+    expect(content).not.toContain('afterCleanRestack')
+    expect(
+      effectiveBuildConfigContent(
+        parseEffectiveBuildConfig({
+          ...artifact({}),
+          content: new TextEncoder().encode(content),
+        }),
+      ),
+    ).toBe(content)
+  })
+})
+
 test('reads pinned pre-removal configs without rewriting their artifact bytes', () => {
   for (const enabled of [false, true]) {
     const input = historicalEffectiveConfig(enabled)
