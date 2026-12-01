@@ -277,7 +277,7 @@ that appear after you arm. Finishing the initially queued set is no reason to st
    no build slug: inspect repository status. Re-arm from the standing watch's
    latest cursor, including its trailing cursor after a timeout or count exit.
 4. Report each merged, closed or aborted outcome and file or move tickets when
-   warranted. A conflict or escalation requires action. Keep the standing watch
+   warranted. An escalation requires action. Keep the standing watch
    alive and keep discovering work until the human ends or hands off the role.
 
 Use `ab wait` and named unflagged watches only as separate diagnostics. They
@@ -902,18 +902,22 @@ the rejected role no longer does. When integration
 verification fails, file a repair child targeting that node and let it merge
 before retrying the node cycle.
 
-Watch for decisions and conflicts with `ab watch --operator --json`; save its opaque cursor
+Watch for decisions and escalations with `ab watch --operator --json`; save its opaque cursor
 and resume with `ab watch --operator --since <watch-cursor> --json`. On
 `cursor-too-old`, re-arm without `--since`, reconcile status and acknowledge the
 unavailable historical gap. Default attention includes
-failed node verification (`integration.verification-failed`), node merges, node item conflicts, conflicted leaf replays, revoked protected consent (`landing.consent-revoked`), failing forge CI on a finished leaf (`pr.checks-failed`), optimization noise above ε (`optimization.noise-exceeded`) and derived
+failed node verification (`integration.verification-failed`), node merges, revoked protected consent (`landing.consent-revoked`), failing forge CI on a finished leaf (`pr.checks-failed`), optimization noise above ε (`optimization.noise-exceeded`) and derived
 `build.consent-ready` observations, including already-ready merges on first
 repository-wide discovery. Readiness is identified by its durable
 entry position: resuming suppresses the same episode, while a new candidate or
 exit/re-entry can notify again. Explicit `--event` globs remain event-only.
+Routine restack conflicts (node item conflicts, conflicted leaf replays) are
+resolved automatically and stay silent; an unresolvable one arrives as an
+escalation or `landing.consent-revoked`. Follow them explicitly with
+`--event restack.replayed` or `--event node.item-conflicted`.
 Use `ab wait --for consent --for node-merged --for restack-conflicted --json`
 for one wake; state waits return immediately when already satisfied. `--for
-attention` also includes current failed node verification, consent readiness, janitor failure attention, an open janitor escalation and merge/conflict attention.
+attention` also includes current failed node verification, consent readiness, janitor failure attention, an open janitor escalation and merge attention.
 Resume event backlogs with `--since <cursor>`; keep handling emitted records
 before interpreting terminal completion.
 

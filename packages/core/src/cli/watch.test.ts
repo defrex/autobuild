@@ -5,9 +5,13 @@
  */
 import { describe, expect, test } from 'bun:test'
 import { DISPATCHER, agentActor } from '../events/envelope'
+import { reduceBuild } from '../kernel/reducer'
+import type { AbEvent } from '../events/catalog'
 import {
+  BUILD_ATTENTION_EVENTS,
   decodeCursor,
   encodeCursor,
+  isDefaultBuildAttention,
   parseDurationMs,
   renderWatchLine,
   summarizeEvent,
@@ -22,6 +26,40 @@ const ESCALATION = {
   source: 'agent',
   question: 'Which auth store?',
 } as const
+
+test('conflicted replays and node item conflicts are not default build attention', () => {
+  const attention = BUILD_ATTENTION_EVENTS as readonly string[]
+  expect(attention).not.toContain('node.item-conflicted')
+  expect(attention).not.toContain('restack.replayed')
+  const at = (seq: number, type: string, payload: unknown = {}) =>
+    ({
+      build: 'b',
+      seq,
+      ts: '2026-11-30T00:00:00.000Z',
+      actor: DISPATCHER,
+      type,
+      payload,
+    }) as AbEvent
+  const created = (kind?: 'node') =>
+    at(1, 'build.created', {
+      ticket: { source: 'file', id: 'A' },
+      repo: '/r',
+      baseBranch: 'main',
+      ...(kind ? { kind } : {}),
+    })
+  const rewrite = at(2, 'target.rewritten', {
+    branch: 'main',
+    previousSha: 'a'.repeat(40),
+    sha: 'b'.repeat(40),
+  })
+  const leaf = reduceBuild([created()])
+  expect(isDefaultBuildAttention(at(2, 'restack.replayed', { conflicted: true }), leaf)).toBe(false)
+  expect(isDefaultBuildAttention(at(2, 'node.item-conflicted'), leaf)).toBe(false)
+  expect(isDefaultBuildAttention(at(2, 'escalation.raised'), leaf)).toBe(true)
+  expect(isDefaultBuildAttention(at(2, 'landing.consent-revoked'), leaf)).toBe(true)
+  expect(isDefaultBuildAttention(rewrite, reduceBuild([created('node'), rewrite]))).toBe(true)
+  expect(isDefaultBuildAttention(rewrite, reduceBuild([created(), rewrite]))).toBe(false)
+})
 
 test('renderWatchLine keeps multiline payload text on one line, control bytes inert', () => {
   const line = renderWatchLine(
