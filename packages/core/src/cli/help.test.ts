@@ -555,4 +555,8 @@ test('watch help names every durable default and wait help includes failed nodes
   for (const type of BUILD_ATTENTION_EVENTS) expect(watch).toContain(type)
   expect(watch).toContain('failed node verification')
   expect(renderCommandHelp('wait')).toContain('failed node verification')
+  const defaults = watch.slice(watch.indexOf('Default filter'), watch.indexOf('Restack conflicts'))
+  expect(defaults).not.toContain('restack.replayed')
+  expect(defaults).not.toContain('node.item-conflicted')
+  expect(renderCommandHelp('wait')).toContain('--for restack-conflicted')
 })

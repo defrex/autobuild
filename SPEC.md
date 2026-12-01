@@ -7438,13 +7438,20 @@ consent was given at (null without consent), and a current forge CI failure
 Source `ab ticket tree` / `tickets.tree` enumerate all ticket states with listing
 diagnostics; effective build targets remain frozen independently of source metadata.
 
-Default watch attention includes `integration.verification-failed`, `integration.landed`, `node.item-conflicted`,
-`landing.consent-revoked`, `pr.checks-failed`, `optimization.noise-exceeded`, and conflicted `restack.replayed`. Derived `build.consent-ready` observations
+Default watch attention includes `integration.verification-failed`, `integration.landed`,
+`landing.consent-revoked`, `pr.checks-failed`, and `optimization.noise-exceeded`.
+Conflicted `restack.replayed` and `node.item-conflicted` are routine: reconcile or
+generated-file regeneration resolves them, so they stay out of default watch and
+wait attention, as they do in `repository.attention`. An unresolvable conflict
+reaches the operator only as `escalation.raised` (a reconcile escalation,
+exhausted reconcile attempts, or no progress) or `landing.consent-revoked`.
+Derived `build.consent-ready` observations
 carry target, branch, candidate and the durable readiness entry position in the
 existing cursor envelope. Cursor identities retain readiness episodes across
 restart; a new candidate or exit/re-entry can wake again. Explicit event globs
-remain event-only. Wait adds `consent`, `node-merged`, `restack-conflicted`, and
-includes these in attention; current-state waits return immediately, backlog
+remain event-only. Wait adds `consent`, `node-merged`, and `restack-conflicted`;
+attention includes consent and node merges but not restack conflicts, which
+`restack-conflicted` opts into. Current-state waits return immediately, backlog
 replay retains event ordering, including merge before terminal completion.
 
 Consent/hold readiness is signalled exclusively by `build.consent-ready`,
