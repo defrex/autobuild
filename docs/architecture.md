@@ -842,6 +842,23 @@ pass for those builds before settlement and the janitor; the lease sweep and
 settlement skip what it took up. A resume the deadline cuts short is stopped or
 left uncertain, and observation reports a budget deferral as a `running`
 observation marked `deferred`.
+Stage fairness lives in `processes/pass-stages.ts` (pure: shares, rotation,
+the stage record and its rendering). `Dispatcher.runTick` wraps each stage in
+`runStage`, which hands its helpers a copy of the tick options whose
+`deadlineAt` is the stage's cut, and every per-item loop gates on `stageGate`,
+which stops at the invocation budget or, past the cut, after the part's first
+item. Rotated loops go through `rotated()`, which orders items after the
+position read from the reduced `dispatcher.pass-cursors` fact;
+`persistPassCursors` appends changed positions once a pass, through the same
+hint-write discipline as the deferral hint. Each started item's key becomes the
+live position at once, and bounded teardown calls `persistPassPositions`, so a
+pass abandoned mid-visit still records where its loops reached. In a bounded pass `tickDigests()`
+lists unfiltered and `checkCompatibility` checks the build each decision acts
+on, memoized per pass. `passSummary()` closes a stage still in flight as
+stopped by the deadline; bounded teardown in `cli/dispatch.ts` prints it and
+closes the open tick boundary with that partial summary under the cleanup
+scope. Those advisory writes race beside provisioning abandonment and
+execution teardown, so a stalled one never postpones them.
 Fencing is revalidated after restart; a saved receipt alone never authorizes
 cleanup of a newer execution. Current recovery notes are linked by the session
 manifest's `workspaceRecovery` field. Recovery notes apply to the next session

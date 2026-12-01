@@ -189,7 +189,15 @@ installed deployment cannot raise the 300 second duration today, even on a
 plan that allows longer functions. Work that does not finish in one invocation
 resumes on the next tick. Provisioning or a stopped-sandbox recovery that
 would not fit the remaining budget waits for the next invocation, which runs it
-before anything else, and provisioning cut off at the budget resumes there.
+first, within half of the window, and provisioning cut off at the budget
+resumes there.
+
+- Each stage of an invocation gets a share of the window, so the janitor
+  cannot starve the lease sweep or ticket intake. Settlement, the janitor,
+  hand-backs, dispatch recovery, resume and the lease sweep continue on the
+  next invocation after the last item they started; priority-ordered
+  admission and intake loops keep their order. Each invocation logs a
+  `stages:` line with the time and items per stage.
 
 ### Check the endpoint
 

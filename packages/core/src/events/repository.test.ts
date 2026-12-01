@@ -830,6 +830,74 @@ test('the deferred-work hint is a bounded dispatcher fact naming known steps', (
   ).toThrow()
 })
 
+test('pass positions are a dispatcher fact over rotated loops; stage records are bounded', () => {
+  const write =
+    (payload: unknown, actor = DISPATCHER) =>
+    () =>
+      validateRepositoryEventWrite({ actor, type: 'dispatcher.pass-cursors', payload })
+  const cursors = { janitor: 'busy-03', sweep: 'parked' }
+  expect(write({ cursors })().payload).toEqual({ cursors })
+  // An empty object clears every position.
+  expect(write({ cursors: {} })().payload).toEqual({ cursors: {} })
+  expect(write({ cursors }, KERNEL)).toThrow()
+  expect(write({ cursors: { tickets: 'T-1' } })).toThrow()
+  expect(write({ cursors: { janitor: '' } })).toThrow()
+
+  const zero = Object.fromEntries(
+    [
+      'merged',
+      'closed',
+      'conflicted',
+      'abandoned',
+      'discarded',
+      'janitorFailed',
+      'recovered',
+      'dispatchFailed',
+      'resumed',
+      'swept',
+      'dispatched',
+      'authored',
+      'bounced',
+      'claimRaces',
+      'invalidTickets',
+      'dependencyBlocked',
+      'harvestStarted',
+      'harvestResumed',
+      'harvestCompleted',
+      'harvestEscalated',
+      'harvestFailed',
+    ].map((key) => [key, 0]),
+  )
+  const completed = (stages: unknown) => () =>
+    validateRepositoryEventWrite({
+      actor: DISPATCHER,
+      type: 'dispatcher.tick-completed',
+      payload: {
+        run: 'r',
+        queued: 0,
+        counters: { ...zero, stages },
+        janitorDiagnostics: [],
+        ticketDiagnostics: [],
+        dependencyDiagnostics: [],
+      },
+    })
+  const recovery = {
+    stage: 'recovery',
+    ms: 1200,
+    items: 4,
+    total: 6,
+    stopped: 'deadline',
+    parts: [
+      { part: 'handbacks', items: 0, total: 0 },
+      { part: 'resume', items: 4, total: 6, stopped: 'deadline' },
+    ],
+  }
+  expect(completed([recovery])).not.toThrow()
+  expect(completed([{ ...recovery, stage: 'cleanup' }])).toThrow()
+  expect(completed([{ ...recovery, parts: [{ part: 'janitor-ish', items: 0 }] }])).toThrow()
+  expect(completed(Array.from({ length: 17 }, () => recovery))).toThrow()
+})
+
 test('source degradation requires strict cause-specific reset evidence', () => {
   const payload = {
     source: 'fake',

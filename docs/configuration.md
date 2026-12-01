@@ -1628,7 +1628,7 @@ treated as running:
   the tick counts it as `recoveryDeferred`, logs
   `build <slug>: <step> deferred by the invocation budget`, and records the
   build in the latest-only `dispatcher.work-deferred` fact. The next
-  invocation sweeps those builds before anything else.
+  invocation sweeps those builds first, within half of the window.
 - **No redundant stops.** Fence and cleanup skip `stop()` for a sandbox the
   provider already reports stopped.
 - **Failures name their step.** `infrastructure.failed` and the exhaustion
