@@ -103,6 +103,8 @@ function harness(
   })
   const workspaces = opts.workspaces ? opts.workspaces(base) : base
   let deadlineAt = 0
+  // One id source across invocations, as a store's ids never repeat.
+  const ids = sequentialIds()
   const invoke = async (tickOpts: TickOpts = {}): Promise<TickReport> => {
     await store.ensureRepo(REPO)
     visits.push([])
@@ -121,7 +123,7 @@ function harness(
         await store.claimLease(slug, `${slug}-launched`, 24 * 60 * 60_000)
         return 'scheduled'
       },
-      ids: sequentialIds(`p${pass}-`),
+      ids,
       clock,
     })
     deadlineAt = clock().getTime() + WINDOW
@@ -286,10 +288,10 @@ describe('every stage of a bounded pass gets a share of the window', () => {
     for (const slug of NODES) await seedFailedNode(h, slug)
     // Recording a receipt takes as long as a slow janitor visit.
     const append = h.store.appendIfCurrent.bind(h.store)
-    h.store.appendIfCurrent = async (...args: Parameters<typeof append>) => {
+    h.store.appendIfCurrent = (async (...args: Parameters<typeof append>) => {
       if (args[2].type === 'integration.verification-failed') h.clock.advance(SLOW)
       return append(...args)
-    }
+    }) as typeof append
     h.tickets.add(ticket('READY-1'))
 
     const first = await h.invoke()
@@ -322,10 +324,10 @@ describe('every stage of a bounded pass gets a share of the window', () => {
         },
       })
     const appendRepo = h.store.appendRepo.bind(h.store)
-    h.store.appendRepo = async (...args: Parameters<typeof appendRepo>) => {
+    h.store.appendRepo = (async (...args: Parameters<typeof appendRepo>) => {
       if (args[1].type === 'ticket.handback-settled') h.clock.advance(SLOW)
       return appendRepo(...args)
-    }
+    }) as typeof appendRepo
     h.tickets.add(ticket('READY-1'))
 
     const first = await h.invoke()
@@ -475,11 +477,11 @@ describe('every stage of a bounded pass gets a share of the window', () => {
     /** Busy builds visited when each receipt was recorded. */
     const visitedAtReceipt: number[] = []
     const append = h.store.appendIfCurrent.bind(h.store)
-    h.store.appendIfCurrent = async (...args: Parameters<typeof append>) => {
+    h.store.appendIfCurrent = (async (...args: Parameters<typeof append>) => {
       if (args[2].type === 'integration.verification-failed')
         visitedAtReceipt.push(h.visits.at(-1)!.length)
       return append(...args)
-    }
+    }) as typeof append
     const listed = (await h.store.listBuilds())
       .map((record) => record.slug)
       .filter((slug) => h.slow.has(slug))

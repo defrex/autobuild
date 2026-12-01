@@ -1193,7 +1193,7 @@ export class Dispatcher {
       if (!digestNodeTargets(digest).includes(slug)) continue
       // A bounded pass lists unfiltered: a deferred child stays out, as the
       // filtered listing kept it out.
-      if (await this.checkCompatibility(entry)) continue
+      if (this.boundedListings && (await this.checkCompatibility(entry))) continue
       const known = this.nodePollingBuilds.get(record.slug)
       // Only node relationships can move. Unrelated known work never needs
       // another full-facts read, even while it is running.
@@ -1666,14 +1666,15 @@ export class Dispatcher {
         : this.runTick(opts))
       if (stop || this.deps.config.forge === 'local-git') report.forgeRequests = counts()
       // Every early return of `runTick` still leaves its positions.
-      await this.persistPassCursors()
+      if (opts.deadlineAt !== undefined) await this.persistPassCursors()
       this.finishDeferrals(report)
       report.janitorDiagnostics.push(...this.tickAbandonments)
-      if (opts.deadlineAt !== undefined) report.stages = this.pass.summary()
+      const stages = opts.deadlineAt === undefined ? [] : this.pass.summary()
+      if (stages.length > 0) report.stages = stages
       return report
     } catch (error) {
       try {
-        await this.persistPassCursors()
+        if (opts.deadlineAt !== undefined) await this.persistPassCursors()
       } catch {
         // The tick's own failure is the one reported.
       }
@@ -1826,7 +1827,7 @@ export class Dispatcher {
       this.leaseSweep(report, launched, paused, stageOpts),
     )
     // Every rotated loop has run: record where the next pass continues.
-    await this.persistPassCursors()
+    if (opts.deadlineAt !== undefined) await this.persistPassCursors()
     if (this.outOfBudget(opts)) return report
     await this.runStage('admission', opts, async (stageOpts) => {
       // Nodes with a durable verification or propose request take freed slots
@@ -1880,17 +1881,24 @@ export class Dispatcher {
    * cut, and records the stage's time and items; an unbounded pass passes
    * `opts` itself and records nothing. A throw leaves the stage running, so
    * `passSummary` reports it as in flight. */
-  private async runStage(
+  private runStage(
     stage: PassStage,
     opts: TickOpts,
     run: (stageOpts: TickOpts) => Promise<void>,
   ): Promise<void> {
+    // Unbounded: the helpers' own promise, scheduled exactly as before.
     if (opts.deadlineAt === undefined) return run(opts)
+    return this.runBoundedStage(stage, opts, opts.deadlineAt, run)
+  }
+
+  private async runBoundedStage(
+    stage: PassStage,
+    opts: TickOpts,
+    deadlineAt: number,
+    run: (stageOpts: TickOpts) => Promise<void>,
+  ): Promise<void> {
     this.pass.begin(stage)
-    await run({
-      ...opts,
-      deadlineAt: stageCut(stage, this.deps.clock().getTime(), opts.deadlineAt),
-    })
+    await run({ ...opts, deadlineAt: stageCut(stage, this.deps.clock().getTime(), deadlineAt) })
     this.pass.end()
   }
 
@@ -3022,7 +3030,7 @@ export class Dispatcher {
       // settling further foreign executions.
       if (!loop.start(opts, entry)) break
       try {
-        if (await this.checkCompatibility(entry)) continue
+        if (this.boundedListings && (await this.checkCompatibility(entry))) continue
         const { open } = await this.store.buildFacts(record.slug)
         if (open === null) continue
         const owner = this.executionOwner(open.provider)
@@ -3733,7 +3741,7 @@ export class Dispatcher {
       // due — the next invocation continues after the last one started
       // (§3.3 idempotency).
       if (!loop.start(opts, entry)) break
-      if (await this.checkCompatibility(entry)) continue
+      if (this.boundedListings && (await this.checkCompatibility(entry))) continue
       await withForgeRequestContext({ build: record.slug }, async () => {
         if (bounded) await recoverReceipts(record, digest)
         let previous: BuildState['janitor']
@@ -3762,7 +3770,9 @@ export class Dispatcher {
           // Every tick, independent of janitor backoff and idle node polling: an
           // hours budget must fire on a node with no other activity.
           if (state.optimization !== undefined && !mixedVersionDeferred(state)) {
-            const builds = await this.compatibleAttempts(record.slug, allBuilds)
+            const builds = this.boundedListings
+              ? await this.compatibleAttempts(record.slug, allBuilds)
+              : allBuilds
             const deps = {
               store: this.store,
               clock: this.deps.clock,
@@ -4304,7 +4314,7 @@ export class Dispatcher {
           const build = blockerBuild(kept, ticket.ref.source, id, identity)
           if (build === undefined || typeof build === 'string' || checked.has(build.record.slug))
             break
-          if (!(await this.checkCompatibility(build))) {
+          if (!(this.boundedListings && (await this.checkCompatibility(build)))) {
             checked.add(build.record.slug)
             break
           }
@@ -4331,7 +4341,7 @@ export class Dispatcher {
     for (const entry of builds)
       if (
         !digestNodeTargets(entry.digest).includes(node) ||
-        !(await this.checkCompatibility(entry))
+        !(this.boundedListings && (await this.checkCompatibility(entry)))
       )
         kept.push(entry)
     return kept
@@ -4957,7 +4967,7 @@ export class Dispatcher {
     try {
       for (const build of waiting) {
         if (!this.passItem(opts, 'nodes')) return
-        if (await this.checkCompatibility(build, build.state)) continue
+        if (this.boundedListings && (await this.checkCompatibility(build, build.state))) continue
         await this.admitNode(build, now, report, launched)
       }
     } finally {
@@ -5295,7 +5305,7 @@ export class Dispatcher {
       if (!this.passItem(opts, 'nodes')) return
       await withForgeRequestContext({ build: record.slug }, async () => {
         try {
-          if (await this.checkCompatibility(entry)) return
+          if (this.boundedListings && (await this.checkCompatibility(entry))) return
           if (kind === 'exhausted') await this.recordExhausted(record.slug)
           else if (kind === 'filing') await this.fileProposedAttempts(record, now)
           else await this.requestProposal(record, now)
@@ -5714,7 +5724,11 @@ export class Dispatcher {
         for (const other of this.childrenOf(nodeSlug)) {
           if (other.slug === record.slug || !wanted.has(key(other.ticket!))) continue
           const otherState = (await this.store.buildFacts(other.slug)).state
-          if (await this.checkCompatibility({ record: other }, otherState)) continue
+          if (
+            this.boundedListings &&
+            (await this.checkCompatibility({ record: other }, otherState))
+          )
+            continue
           if (otherState.target?.build !== nodeSlug) continue
           candidates.push({ slug: other.slug, ticket: other.ticket!, state: otherState })
         }
@@ -8502,7 +8516,7 @@ export class Dispatcher {
       }
       // Budget gate: recovery issues store transport calls per build.
       if (!loop.start(opts, entry)) break
-      if (await this.checkCompatibility(entry)) continue
+      if (this.boundedListings && (await this.checkCompatibility(entry))) continue
       const { state } = await this.store.buildFacts(record.slug)
       if (
         state.status !== 'queued' ||
@@ -8559,7 +8573,7 @@ export class Dispatcher {
       }
       // Budget gate: resume launches runners (transport-backed work).
       if (!loop.start(opts, entry)) break
-      if (await this.checkCompatibility(entry)) continue
+      if (this.boundedListings && (await this.checkCompatibility(entry))) continue
 
       const facts = await store.buildFacts(record.slug)
       const state = facts.state
@@ -8808,7 +8822,7 @@ export class Dispatcher {
       }
       if (!this.passItem(opts, 'waits')) return
       try {
-        if (await this.checkCompatibility(entry)) continue
+        if (this.boundedListings && (await this.checkCompatibility(entry))) continue
         const { state } = await this.store.buildFacts(record.slug)
         const open = openTicketWait(state)
         if (open?.id !== wait.id) continue
@@ -8890,7 +8904,7 @@ export class Dispatcher {
       const { record, digest } = entry
       // Budget gate: the sweep re-attaches runners per expired build.
       if (!loop.start(opts, entry)) break
-      if (await this.checkCompatibility(entry)) continue
+      if (this.boundedListings && (await this.checkCompatibility(entry))) continue
       if (digest.waitPending && digest.kind !== 'node')
         await this.serviceWaitRequests(record, report)
       if (launched.has(record.slug)) continue
@@ -9086,13 +9100,14 @@ export class Dispatcher {
     const keys = new Set([...Object.keys(next), ...Object.keys(previous)]) as Set<RotatedPassPart>
     if ([...keys].every((key) => next[key] === previous[key])) return Promise.resolve()
     const write = this.deferralWrites.then(async () => {
-      const outcome = await this.writeHint(() =>
-        this.store.appendRepo(this.deps.repo, {
+      const outcome = await this.writeHint(async () => {
+        await this.store.ensureRepo(this.deps.repo)
+        await this.store.appendRepo(this.deps.repo, {
           actor: DISPATCHER,
           type: 'dispatcher.pass-cursors',
           payload: { cursors: next },
-        }),
-      )
+        })
+      })
       if (typeof outcome === 'string') this.passCursorWriteFailure = outcome
     })
     this.deferralWrites = write.catch(() => {})
@@ -9953,7 +9968,9 @@ export class Dispatcher {
     // absent, as the filtered listing left it.
     const dependencyListing = (entries: { record: BuildRecord; digest: BuildDigest }[]) =>
       this.compatibleBlockers(entries, ready, normalizeTicket)
-    const tree = await dependencyListing(listed)
+    const tree = this.boundedListings
+      ? await dependencyListing(listed)
+      : { entries: listed, decidable: () => true }
     const treeEntries = tree.entries
     const builtTickets = hasNodes
       ? new Set(
@@ -10026,7 +10043,10 @@ export class Dispatcher {
         if (hasNodes) {
           if (!presence && needsPresence(ticket)) {
             await this.recoverNodeContributions(treeEntries)
-            const entries = (await dependencyListing(await this.tickDigests())).entries
+            const listing = await this.tickDigests()
+            const entries = this.boundedListings
+              ? (await dependencyListing(listing)).entries
+              : listing
             const destinations: string[] = []
             for (const candidate of ready) {
               if (
@@ -10046,7 +10066,7 @@ export class Dispatcher {
                 node &&
                 typeof node !== 'string' &&
                 node.digest.kind === 'node' &&
-                !(await this.checkCompatibility(node))
+                !(this.boundedListings && (await this.checkCompatibility(node)))
               )
                 destinations.push(node.record.slug)
             }
@@ -10537,7 +10557,7 @@ export class Dispatcher {
       }
       if (!signal || signal.stopped) continue
       // A deferred target node lends no tier; its ticket waits on the target.
-      if (await this.checkCompatibility(latest)) continue
+      if (this.boundedListings && (await this.checkCompatibility(latest))) continue
       let state = nodes.get(record.slug)
       if (state === undefined) {
         state = (await this.store.buildFacts(record.slug)).state
@@ -10585,7 +10605,7 @@ export class Dispatcher {
       return `target node ${ticket.target} is ${digest.terminal === 'aborted' ? 'aborted' : digest.merged ? 'landed' : 'closed'}`
     // The target's state decides the claim: a node this runtime cannot
     // decide withholds the ticket (#1409).
-    if (await this.checkCompatibility(latest))
+    if (this.boundedListings && (await this.checkCompatibility(latest)))
       return `target node ${ticket.target} is deferred: ${compatibilityDiagnostic(digest.compatibility!) ?? 'kernel decisions deferred'}`
     const state = (await this.store.buildFacts(record.slug)).state
     if (
@@ -10967,7 +10987,7 @@ export class Dispatcher {
         for (const child of await this.tickDigests()) {
           if (child.digest.terminal || child.digest.kind === 'node') continue
           const childState = (await this.store.buildFacts(child.record.slug)).state
-          if (await this.checkCompatibility(child, childState)) continue
+          if (this.boundedListings && (await this.checkCompatibility(child, childState))) continue
           if (
             childState.target?.build !== record.slug ||
             !childState.pr ||
@@ -11510,7 +11530,8 @@ export class Dispatcher {
     )
     // Each node written to is checked first in a bounded pass (#1409).
     const pending: typeof unrecorded = []
-    for (const entry of unrecorded) if (!(await this.checkCompatibility(entry))) pending.push(entry)
+    for (const entry of unrecorded)
+      if (!(this.boundedListings && (await this.checkCompatibility(entry)))) pending.push(entry)
     if (pending.length === 0) return
     const inputs = await presenceInputs(
       this.store,
@@ -11568,7 +11589,7 @@ export class Dispatcher {
             if (
               childState?.target?.build === slug &&
               childState.mergedSha &&
-              !(await this.checkCompatibility(child, childState))
+              !(this.boundedListings && (await this.checkCompatibility(child, childState)))
             )
               await recover(child.record.slug)
           }

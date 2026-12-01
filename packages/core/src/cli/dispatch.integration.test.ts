@@ -1321,6 +1321,41 @@ describe('abDispatch guards', () => {
       }
     }, 10_000)
 
+  test('a pass the work deadline cuts short names the stage in flight and records its stages', async () => {
+    const clock = manualClock()
+    const fx = await makeFixture([], happyHandlers(), DISPATCH_CONFIG_TOML, clock)
+    const timers = new ManualTimers()
+    const { budget, out, opts } = boundedOnce(fx, clock, timers)
+    await seedDrainBuild(fx, 'slow-resume')
+    // Startup resume's target read for the build stalls until the deadline.
+    let stalled = false
+    const remote = fx.forge.remoteBranchSha.bind(fx.forge)
+    fx.forge.remoteBranchSha = (branch) => {
+      if (stalled) return remote(branch)
+      stalled = true
+      return stallUntilPhaseEnds()
+    }
+    try {
+      const dispatch = abDispatch({ ...opts, wire: fx.wire })
+      await pumpUntil(() => stalled, 'the stalled resume')
+      timers.fire(WORK_MS)
+      await dispatch
+      const lines = out.join('\n')
+      expect(lines).toContain('tick: work deadline reached during recovery: resume 1 of 1')
+      expect(out.filter((line) => line.startsWith('stages: '))).toHaveLength(1)
+      expect(lines).not.toContain('tick: idle')
+      const finished = (await fx.store.getRepo(fx.origin))?.tick?.finished
+      expect(finished?.outcome === 'completed' && finished.counters.stages?.at(-1)).toMatchObject({
+        stage: 'recovery',
+        stopped: 'deadline',
+      })
+      await expectCleanBudgetStop(fx)
+      budget.dispose()
+    } finally {
+      await fx.cleanup()
+    }
+  }, 10_000)
+
   test('a deferral noted after the work deadline records its hint under the cleanup signal', async () => {
     const clock = manualClock()
     const fx = await makeFixture([], happyHandlers(), DISPATCH_CONFIG_TOML, clock)

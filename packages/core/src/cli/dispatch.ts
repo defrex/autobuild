@@ -234,7 +234,11 @@ import {
   type LaunchRunnerResult,
   type TickReport,
 } from '../processes/dispatcher'
-import { formatDeadlineStop, formatPassStages } from '../processes/pass-stages'
+import {
+  formatDeadlineStop,
+  formatPassStages,
+  type PassStageRecord,
+} from '../processes/pass-stages'
 import { RepoViewStore } from '../processes/repo-view'
 import {
   BuildControlError,
@@ -4346,11 +4350,17 @@ class DispatchLoop {
     const printed = this.printReportLines(report, printIdle)
     // A bounded pass's per-stage time and items (#1409): display only, never
     // a counter.
-    if (report.stages !== undefined && !this.stagesPrinted) {
-      this.stagesPrinted = true
-      this.say(`stages: ${formatPassStages(report.stages)}`)
-    }
+    if (report.stages !== undefined && !this.stagesPrinted) this.printStages(report.stages)
     return printed
+  }
+
+  /** A bounded pass's deadline line, when the work deadline stopped a stage,
+   * then its `stages:` line; once per pass. */
+  private printStages(stages: readonly PassStageRecord[]): void {
+    this.stagesPrinted = true
+    const stop = formatDeadlineStop(stages)
+    if (stop !== undefined) this.say(`tick: ${stop}`)
+    this.say(`stages: ${formatPassStages(stages)}`)
   }
 
   private printReportLines(
@@ -5630,10 +5640,7 @@ class DispatchLoop {
     if (this.stagesPrinted) return
     const partial = this.dispatcher.passReport()
     if (partial === undefined || partial.stages === undefined || partial.stages.length === 0) return
-    this.stagesPrinted = true
-    const stop = formatDeadlineStop(partial.stages)
-    if (stop !== undefined) this.say(`tick: ${stop}`)
-    this.say(`stages: ${formatPassStages(partial.stages)}`)
+    this.printStages(partial.stages)
     if (this.tickStartedAt === undefined) return
     const {
       queued: _queued,

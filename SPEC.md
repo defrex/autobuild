@@ -2008,8 +2008,30 @@ written in teardown, under the cleanup deadline, while the repository lease is
 still held), and the next invocation sweeps them before its
 other stages, re-deriving every decision from build state. The fact is a
 scheduling hint, never authority; an entry leaves it only after its own pass
-finishes without deferring again. Several carried recoveries can use most of
-that invocation's window before the janitor runs.
+finishes without deferring again. Carried recoveries start within half of the
+window that remains.
+No stage consumes a bounded pass. Its stages run in order (deferred work,
+settlement, ticket preparations, janitor, recovery, lease sweep, admission,
+intake), and each may start new items only until its share of the time left
+when it starts: a half for deferred work, the janitor and the lease sweep, a
+quarter for the others, and intake runs to the work deadline. Each helper in a
+stage still starts its first item while the work deadline has not passed, and
+in-flight work is never cancelled at a share. Loops whose items stay listed
+after handling (execution, harvest and operator-sandbox settlement, the
+janitor, hand-back settlement, dispatch recovery, startup resume and the lease
+sweep) visit their items in key order from the last item they started, so
+every item is reached within a bounded number of passes whatever order the
+listing returns; their positions are the latest-only, advisory
+`dispatcher.pass-cursors` fact, written at most once per pass and only when
+one changed. Priority-ordered loops (node admission, start requests, ready
+tickets, parked admission, ticket waits) keep their order. In a bounded pass a
+node's integration receipts are recovered at the start of its own janitor
+visit, and listings are not filtered for mixed-version deferral: the build a
+decision reads, writes or acts on is checked itself, at most once a pass. Each
+bounded pass logs `stages:` with each stage's time and items; a pass the work
+deadline cuts short logs `tick: work deadline reached during <stage>` with the
+part in flight and how far it got, records that partial summary in teardown,
+and `ab repository status` shows the latest pass as `last pass stages:`.
 A budget stop is a normal run stop. Credential deletion then gets the remaining
 budget and at least 5 seconds; issuance or deletion unsettled by then is
 reported and left to the capped expiry. Each served tick
