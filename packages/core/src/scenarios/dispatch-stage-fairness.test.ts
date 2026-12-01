@@ -76,10 +76,19 @@ function harness(
   /** Forge calls made inside a janitor visit of these builds cost `SLOW`. */
   const slow = new Set<string>()
   const visits: string[][] = []
+  /** A janitor forge call held open until released: still in flight when
+   * the work deadline abandons the pass. */
+  let held: { slug: string; reached: () => void; gate: Promise<void> } | undefined
   const remote = forge.remoteBranchSha.bind(forge)
   forge.remoteBranchSha = async (branch) => {
     const build = forgeRequestContext().build
-    if (build !== undefined && slow.has(build)) {
+    if (build !== undefined && held?.slug === build) {
+      const hold = held
+      held = undefined
+      visits.at(-1)!.push(build)
+      hold.reached()
+      await hold.gate
+    } else if (build !== undefined && slow.has(build)) {
       visits.at(-1)!.push(build)
       clock.advance(SLOW)
     }
@@ -105,10 +114,8 @@ function harness(
   let deadlineAt = 0
   // One id source across invocations, as a store's ids never repeat.
   const ids = sequentialIds()
-  const invoke = async (tickOpts: TickOpts = {}): Promise<TickReport> => {
-    await store.ensureRepo(REPO)
-    visits.push([])
-    const dispatcher = new Dispatcher({
+  const dispatcher = () =>
+    new Dispatcher({
       store,
       tickets,
       workspaces,
@@ -126,12 +133,46 @@ function harness(
       ids,
       clock,
     })
+  const invoke = async (tickOpts: TickOpts = {}): Promise<TickReport> => {
+    await store.ensureRepo(REPO)
+    visits.push([])
     deadlineAt = clock().getTime() + WINDOW
-    const report = await dispatcher.tick({ acceptNewWork: true, deadlineAt, ...tickOpts })
+    const report = await dispatcher().tick({ acceptNewWork: true, deadlineAt, ...tickOpts })
     pass++
     // The next invocation starts a while later.
     clock.advance(60_000)
     return report
+  }
+  /** A hosted invocation the work deadline abandons while `slug`'s janitor
+   * forge call is in flight: the pass is not awaited, and bounded teardown
+   * records the live positions through its teardown scope. */
+  const invokeAbandoned = async (slug: string): Promise<void> => {
+    await store.ensureRepo(REPO)
+    visits.push([])
+    let release!: () => void
+    const reached = new Promise<void>((resolve) => {
+      held = { slug, reached: resolve, gate: new Promise((open) => (release = open)) }
+    })
+    const work = new AbortController()
+    const abandoned = dispatcher()
+    deadlineAt = clock().getTime() + WINDOW
+    const ticking = abandoned
+      .tick({
+        acceptNewWork: true,
+        deadlineAt,
+        workSignal: work.signal,
+        teardownWrite: (write) => write(),
+      })
+      .catch(() => undefined)
+    await reached
+    clock.advance(deadlineAt - clock().getTime() + 1)
+    work.abort()
+    await abandoned.persistPassPositions()
+    // Let the abandoned call return so it never races the next invocation.
+    release()
+    await ticking
+    pass++
+    clock.advance(60_000)
   }
   const append = <T extends EventType>(slug: string, type: T, payload: EventPayload<T>) =>
     store.append(slug, { actor: DISPATCHER, type, payload } as EventWrite)
@@ -146,6 +187,7 @@ function harness(
     visits,
     launches,
     invoke,
+    invokeAbandoned,
     append,
     repoEvents,
     /** Run past the current invocation's work deadline. */
@@ -280,6 +322,18 @@ describe('every stage of a bounded pass gets a share of the window', () => {
     expect(positions.at(-1)?.payload).toEqual({ cursors: {} })
     await h.invoke()
     expect(await h.repoEvents('dispatcher.pass-cursors')).toHaveLength(positions.length)
+  })
+
+  test('a visit the work deadline abandons in flight is not retried first next pass', async () => {
+    const h = harness()
+    await seedSaturated(h)
+    // With no saved position the janitor starts at the first key.
+    await h.invokeAbandoned('busy-00')
+    const positions = await h.repoEvents('dispatcher.pass-cursors')
+    expect(positions.at(-1)?.payload).toMatchObject({ cursors: { janitor: 'busy-00' } })
+    await h.invoke()
+    expect(h.visits[1]![0]).toBe('busy-01')
+    expect(h.visits[1]).not.toContain('busy-00')
   })
 
   test('a start request whose lookup outlasts the admission share is still claimed', async () => {

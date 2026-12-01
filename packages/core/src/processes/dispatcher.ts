@@ -1926,9 +1926,11 @@ export class Dispatcher {
   }
 
   /** A rotated loop's items and continuation (#1409). A bounded pass visits
-   * them in key order after the saved position, wrapping; `finish` saves the
-   * key of the last started item, or clears it once every item was reached.
-   * An unbounded pass keeps the listing order and saves nothing. */
+   * them in key order after the saved position, wrapping. Each started item's
+   * key becomes the live position at once, so a pass abandoned at the work
+   * deadline mid-visit still continues after it; `finish` clears the
+   * position once every item was reached. An unbounded pass keeps the
+   * listing order and saves nothing. */
   private rotated<T>(part: RotatedPassPart, list: readonly T[], key: (item: T) => string) {
     const bounded = this.tickOpts.deadlineAt !== undefined
     const previous = this.passCursors[part]
@@ -1945,6 +1947,7 @@ export class Dispatcher {
           return false
         }
         lastStarted = key(item)
+        if (bounded) this.nextPassCursors[part] = lastStarted
         return true
       },
       /** An item reached and passed over without starting work. */
@@ -1956,6 +1959,14 @@ export class Dispatcher {
         else this.nextPassCursors[part] = next
       },
     }
+  }
+
+  /** Bounded teardown's write of the live rotated positions (#1409): a pass
+   * the work deadline abandoned mid-visit records where its loops reached,
+   * through the tick's authorized teardown scope. Once a pass, best effort,
+   * and nothing when no position changed or the pass already recorded them. */
+  persistPassPositions(): Promise<void> {
+    return this.persistPassCursors()
   }
 
   /** This bounded pass's stage records, with a stage still in flight closed

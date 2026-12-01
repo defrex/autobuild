@@ -5637,6 +5637,14 @@ class DispatchLoop {
    * cleanup scope, so `ab repository status` shows it. Never throws: a
    * concurrent abandoned publication may already have closed the boundary. */
   private async reportCutPass(budget: InvocationBudget): Promise<void> {
+    // Where the abandoned pass's loops reached, so the next invocation
+    // continues after the visit the deadline cut short. A no-op when the pass
+    // already recorded them; the write itself goes through teardownWrite.
+    try {
+      await untilAborted(this.dispatcher.persistPassPositions(), budget.cleanup)
+    } catch (error) {
+      this.warn(`pass positions not recorded: ${formatDispatcherError(error)}`)
+    }
     if (this.stagesPrinted) return
     const partial = this.dispatcher.passReport()
     if (partial === undefined || partial.stages === undefined || partial.stages.length === 0) return

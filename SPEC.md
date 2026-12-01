@@ -2023,7 +2023,8 @@ sweep) visit their items in key order from the last item they started, so
 every item is reached within a bounded number of passes whatever order the
 listing returns; their positions are the latest-only, advisory
 `dispatcher.pass-cursors` fact, written at most once per pass and only when
-one changed. Priority-ordered loops (node admission, start requests, ready
+one changed; a pass the work deadline abandons mid-visit records them in
+teardown, so the visit cut short is not retried first. Priority-ordered loops (node admission, start requests, ready
 tickets, parked admission, ticket waits) keep their order. In a bounded pass a
 node's integration receipts are recovered at the start of its own janitor
 visit, and listings are not filtered for mixed-version deferral: the build a

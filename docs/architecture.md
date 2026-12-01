@@ -850,7 +850,9 @@ which stops at the invocation budget or, past the cut, after the part's first
 item. Rotated loops go through `rotated()`, which orders items after the
 position read from the reduced `dispatcher.pass-cursors` fact;
 `persistPassCursors` appends changed positions once a pass, through the same
-hint-write discipline as the deferral hint. In a bounded pass `tickDigests()`
+hint-write discipline as the deferral hint. Each started item's key becomes the
+live position at once, and bounded teardown calls `persistPassPositions`, so a
+pass abandoned mid-visit still records where its loops reached. In a bounded pass `tickDigests()`
 lists unfiltered and `checkCompatibility` checks the build each decision acts
 on, memoized per pass. `passSummary()` closes a stage still in flight as
 stopped by the deadline; bounded teardown in `cli/dispatch.ts` prints it and

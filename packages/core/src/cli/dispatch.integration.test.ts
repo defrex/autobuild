@@ -1349,6 +1349,12 @@ describe('abDispatch guards', () => {
         stage: 'recovery',
         stopped: 'deadline',
       })
+      // Teardown records where the abandoned loop reached: the next
+      // invocation continues after the visit the deadline cut short.
+      const positions = (await fx.store.getRepoEvents(fx.origin)).findLast(
+        (event) => event.type === 'dispatcher.pass-cursors',
+      )
+      expect(positions?.payload).toEqual({ cursors: { resume: 'slow-resume' } })
       await expectCleanBudgetStop(fx)
       budget.dispose()
     } finally {
