@@ -414,6 +414,17 @@ test('current catalog preserves full fidelity without weakening released project
   ).toBe(answer)
 })
 
+test('the client contract identity names a release only when its frozen versions match', () => {
+  // A fold-only revision changes versions without changing shapes; a client
+  // claiming the release would be answered at the release's older versions.
+  for (const release of RELEASED_CLIENTS) {
+    if (release.catalogIdentity !== REDUCER_VALUE_CONTRACT_IDENTITY) continue
+    const { versions } = RELEASED_REDUCER_VALUES[release.contract!]!
+    for (const [reducer, version] of Object.entries(versions))
+      expect([reducer, REDUCERS[reducer]?.reducer.version]).toEqual([reducer, version])
+  }
+})
+
 test('unrecognized source catalogs preserve canonical fields and event facts', () => {
   const answer = {
     version: 99,

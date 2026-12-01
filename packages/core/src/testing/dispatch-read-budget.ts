@@ -1008,8 +1008,15 @@ async function webOverviewReadBudget(store: BuildStore, backing: BuildStore): Pr
     for (let i = 0; i < n - 5; i++) {
       const slug = `${prefix}done-${String(i).padStart(6, '0')}`
       await create(slug)
-      // Every fourth build aborts, then finishes its cleanup.
+      // Every fourth build aborts, then finishes its cleanup. The first was
+      // blocked when aborted: the abort closed its escalation (#1387).
       if (i % 4 === 3) {
+        if (i === 3)
+          await backing.append(slug, {
+            actor: KERNEL,
+            type: 'escalation.raised',
+            payload: { id: 'abort-closed', phase: 'implement', source: 'agent', question: 'q' },
+          })
         await backing.append(slug, { actor: KERNEL, type: 'build.aborted', payload: {} })
         await complete(slug, 'abandoned')
       } else await complete(slug)
@@ -1098,10 +1105,13 @@ async function webOverviewReadBudget(store: BuildStore, backing: BuildStore): Pr
       Object.keys(buildScope(calls)).every((name) => name.endsWith(`:${slug.replace(prefix, '')}`))
 
     // (a) The first read: both rollups, the five live builds and the
-    // escalated done build.
+    // escalated done build, never the build whose abort closed its question.
     const first = await measure('first')
     expect(first.calls['getReducerValue:rollup']).toBe(2)
     expect(buildScope(first.calls)).toEqual(reads(...[0, 1, 2, 3, 4].map(live), escalated))
+    expect(
+      [...frame.overview!.active, ...frame.overview!.queued].map((row) => row.slug),
+    ).not.toContain(`${prefix}done-000003`)
     expect(first.rows).toBe(0)
     expect(first.repoRows).toBe(0)
     expect(frame.overview!.active.length + frame.overview!.queued.length).toBe(6)

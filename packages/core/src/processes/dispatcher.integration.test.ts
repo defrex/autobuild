@@ -5892,6 +5892,56 @@ describe('durable forge failure scheduling', () => {
     expect(await ofType(h, slug, 'escalation.answered')).toEqual([])
   })
 
+  test('an abort closes the janitor escalation and a failing cleanup escalates afresh (#1387)', async () => {
+    const h = harness()
+    const slug = await seedAwaitingPr(h)
+    h.forge.setPrState(1, { state: 'open', mergeable: null })
+    h.forge.getPrState = async () => {
+      throw new Error('provider unavailable')
+    }
+    await failUntilEscalated(h, slug)
+    const before = reduceBuild(await h.store.getEvents(slug))
+    expect(before.status).toBe('blocked')
+    const closed = before.janitor!.escalation!
+
+    await controlBuild({ store: h.store, repo: REPO, slug, user: 'op', action: { kind: 'abort' } })
+    const closePr = h.forge.closePr!.bind(h.forge)
+    let failing = true
+    h.forge.closePr = async (...args) => {
+      if (failing) throw new Error('close unavailable')
+      return closePr(...args)
+    }
+    // The dispatcher acknowledges the abort and its cleanup fails in one tick.
+    expect((await h.dispatcher.tick({ acceptNewWork: false })).janitorFailed).toBe(1)
+    let state = reduceBuild(await h.store.getEvents(slug))
+    expect(state.status).toBe('aborted')
+    expect(state.openEscalations).toEqual([])
+    expect(state.janitor).toMatchObject({ attempt: 1, firstFailureAt: h.clock().toISOString() })
+
+    // Until abort cleanup's own episode escalates.
+    while ((await ofType(h, slug, 'build.janitor-escalated')).length < 2) {
+      h.clock.set(reduceBuild(await h.store.getEvents(slug)).janitor!.nextAttemptAt)
+      expect((await h.dispatcher.tick({ acceptNewWork: false })).janitorFailed).toBe(1)
+    }
+    const raised = (await ofType(h, slug, 'build.janitor-escalated')).map(
+      (event) => event.payload as { id: string; operation: string },
+    )
+    expect(raised).toHaveLength(2)
+    expect(raised[1]!.id).not.toBe(closed)
+    expect(raised[1]!.operation).toBe('abort cleanup')
+    state = reduceBuild(await h.store.getEvents(slug))
+    expect(state.openEscalations.map((e) => e.id)).toEqual([raised[1]!.id])
+
+    failing = false
+    h.clock.set(state.janitor!.nextAttemptAt)
+    expect((await h.dispatcher.tick({ acceptNewWork: false })).janitorFailed).toBe(0)
+    state = reduceBuild(await h.store.getEvents(slug))
+    expect(state.outcome).toBe('abandoned')
+    expect(state.openEscalations).toEqual([])
+    expect(await ofType(h, slug, 'build.janitor-recovered')).toHaveLength(1)
+    expect(await ofType(h, slug, 'escalation.answered')).toEqual([])
+  })
+
   test('a bare retry answer attempts on the next tick without waiting out backoff', async () => {
     const h = harness()
     const slug = await seedAwaitingPr(h)
