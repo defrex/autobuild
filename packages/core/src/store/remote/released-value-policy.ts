@@ -72,6 +72,19 @@ export const RELEASED_VALUE_POLICY: readonly ReleasedValuePolicy[] = [
       'Released readers (engine, ab context, build control, dashboard) act only on guidance, dismiss-finding and revise-spec answers; retry and accept-target both fall through every one of those checks, so they behave identically. Mapping to guidance would make older ab context surface the answer as phase guidance.',
   },
   {
+    kind: 'omit',
+    sites: [
+      'build:$.verify.results[].skipCause',
+      'buildReadFacts:$.state.verify.results[].skipCause',
+      'buildStreamSeed:$.build.verify.results[].skipCause',
+      'buildReadFacts:$.summaryHistory[].result.skipCause',
+      'buildReadFacts:$.log.verifyCompleted[].skipCause',
+    ],
+    values: ['clean-restack-policy'],
+    reason:
+      'Released readers decide on a skipped result by its outcome alone: their engine counts any skipped step as satisfied, and only the dashboard reads skipCause, to pick a post-reconcile skip reason for display. A clean-restack skip without its cause is still a satisfied skipped step with its reason, so dropping the cause changes no decision.',
+  },
+  {
     kind: 'refuse',
     sites: [
       'build:$.openEscalations[].policyCause',
