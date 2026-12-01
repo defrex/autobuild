@@ -67,6 +67,10 @@ export interface BuildExecutionIdentity {
   /** Provider-native detached command identity, recorded durably at launch so
    * a later process can re-observe the execution without process memory. */
   commandId?: string
+  /** The execution instance being observed. In-memory observation input
+   * only, never persisted as part of the identity: it keys the runner's own
+   * exit record when the provider can no longer report the command's state. */
+  instance?: string
 }
 
 /** Teardown must distinguish proof from an interrupted/ambiguous acknowledgement. */

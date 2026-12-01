@@ -3,14 +3,15 @@
   "label": "Troubleshooting",
   "title": "Troubleshooting",
   "group": "reference",
-  "description": "Diagnose configuration, idle dispatch, authentication, stalled builds, and project selection.",
-  "textHash": "07b4df6e3505e6a6c2f78e20cf75e72010700ac05344b173df1f1186b99b8d47",
+  "description": "Diagnose configuration, idle dispatch, authentication, stalled builds, sandbox recovery steps, and project selection.",
+  "textHash": "0579fb1365bd69b2fb46d9761f2c21c8bfbafc45122f1d65a2b9c7f3cd004fbe",
   "headings": [
     "Invalid configuration",
     "tick: idle with expected work",
     "Worktree destination not isolated",
     "Authentication failures",
     "Stuck or wedged builds",
+    "Infrastructure escalation names a recovery step",
     "Remote project access"
   ],
   "code": [

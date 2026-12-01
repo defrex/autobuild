@@ -4,11 +4,15 @@ import type { BuildStore } from '../store/types'
 import { DISPATCHER } from '../events/envelope'
 import { isForgeFailure } from '../ports/forge-failure'
 import { ForgeRequestDeferred } from '../ports/forge-request-context'
+import { isRecoveryDeferred } from '../ports/workspace/recovery-step'
 
-/** Repository-level scheduling signals: not a janitor failure, never aged as one. */
+/** Repository-level scheduling signals: not a janitor failure, never aged as
+ * one. Workspace recovery the invocation deadline cut short retries next
+ * invocation the same way. */
 export function janitorDeferral(error: unknown): boolean {
   return (
     error instanceof ForgeRequestDeferred ||
+    isRecoveryDeferred(error) ||
     (isForgeFailure(error) && error.details.kind === 'rate-limited')
   )
 }

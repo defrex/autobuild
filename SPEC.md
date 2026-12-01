@@ -6896,6 +6896,7 @@ automatic = true                # immediate/60-second target checks; false requi
 #vcpus = 4
 #timeoutSeconds = 2700
 #operationTimeoutMs = 30000       # provider calls, not VM/session lifetime
+#recoveryTimeoutMs = 120000      # one stopped-sandbox resume plus guest git
 #environmentVariables = ["ANTHROPIC_API_KEY"]
 
 #[pr.imageHost]                 # optional public inline rendering for attached images
