@@ -5,6 +5,10 @@ import type { EventType } from '../events/payloads'
 import { FakeForge } from '../ports/forge/fake'
 import { MemoryBuildStore } from '../store/memory'
 import { settlePendingPublication, type PublicationSettlementDeps } from './publication-settlement'
+import {
+  WorkspaceRecoveryDeferred,
+  WorkspaceRecoveryStepError,
+} from '../ports/workspace/recovery-step'
 
 const SLUG = 'remote-settlement'
 const SHA = 'a'.repeat(40)
@@ -225,6 +229,69 @@ describe('settlePendingPublication', () => {
         kind: 'followup',
         summary: expect.stringContaining('branch rejected'),
       },
+    })
+  })
+})
+
+describe('settlePendingPublication: deadline-deferred workspace recovery', () => {
+  const finalizeRequest = {
+    actor: KERNEL,
+    type: 'publication.requested' as const,
+    payload: {
+      operation: 'finalize-step' as const,
+      step: 'release-notes',
+      branch: BRANCH,
+      sha: SHA,
+    },
+  }
+
+  test('a deferral leaves the finalize request pending and a later call settles it', async () => {
+    const h = await seed()
+    // In memory: no dispatcher cache to refresh after the push.
+    h.deps.checkoutless = true
+    let published = false
+    let attempts = 0
+    h.deps.publication = {
+      isPublished: async () => published,
+      publish: async () => {
+        attempts += 1
+        if (attempts === 1)
+          throw new WorkspaceRecoveryDeferred('resume', { remainingMs: 10, requiredMs: 180_000 })
+        published = true
+      },
+    }
+    await h.store.append(SLUG, finalizeRequest)
+
+    await expect(settlePendingPublication(h.deps, SLUG)).rejects.toBeInstanceOf(
+      WorkspaceRecoveryDeferred,
+    )
+    let events = await h.store.getEvents(SLUG)
+    expect(events.some((event) => event.type === 'finalize.step-completed')).toBe(false)
+    expect(events.some((event) => event.type === 'observation.recorded')).toBe(false)
+
+    await settlePendingPublication(h.deps, SLUG)
+    events = await h.store.getEvents(SLUG)
+    const completions = events.filter((event) => event.type === 'finalize.step-completed')
+    expect(completions).toHaveLength(1)
+    expect(completions[0]!.payload).toMatchObject({ ok: true })
+  })
+
+  test('a resume that exceeds its own recovery timeout is an ordinary failed finalize step', async () => {
+    const h = await seed()
+    h.deps.publication = {
+      isPublished: async () => false,
+      publish: async () => {
+        throw new WorkspaceRecoveryStepError(
+          'resume',
+          new Error('resume of sandbox s exceeded its 120000 ms recovery timeout'),
+        )
+      },
+    }
+    await h.store.append(SLUG, finalizeRequest)
+    await settlePendingPublication(h.deps, SLUG)
+    const events = await h.store.getEvents(SLUG)
+    expect(events.find((event) => event.type === 'finalize.step-completed')).toMatchObject({
+      payload: { ok: false, note: expect.stringContaining('workspace recovery step "resume"') },
     })
   })
 })

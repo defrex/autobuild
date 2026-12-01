@@ -200,6 +200,9 @@ describe('settleExecution', () => {
     expect(result).toBe('running')
     expect((await h.store.getEvents('build')).some((e) => e.type === 'execution.ended')).toBe(false)
     expect(h.settled).toEqual([])
+    // The provider is told which instance it observes, keying the runner's
+    // own exit record when the command state is gone.
+    expect(h.observed).toEqual([expect.objectContaining({ instance: 'i1', commandId: 'cmd-1' })])
   })
 
   test('a proved end appends the recorded completion, releases the exact lease, and settles publication', async () => {
