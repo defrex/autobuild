@@ -136,7 +136,7 @@ describe('runCli — routing and exit codes', () => {
       'ab resume <slug>',
       'ab hold <slug>',
       'ab merge <slug>',
-      'ab priority <slug> urgent|normal',
+      'ab priority <slug> urgent|high|normal|low',
       'ab answer <slug>',
       'ab answer <slug> [<text>] --review-round-ceiling <n>',
       'ab answer <slug> [<text>] --dismiss',
@@ -1095,10 +1095,10 @@ describe('runCli — sessionless build controls', () => {
     await local.close()
     const usage = controlDeps(storeRef)
     expect(await runCli(['priority', slug], usage)).toBe(1)
-    expect(usage.err.join('\n')).toContain('usage: ab priority <slug> urgent|normal')
+    expect(usage.err.join('\n')).toContain('usage: ab priority <slug> urgent|high|normal|low')
     const invalid = controlDeps(storeRef)
-    expect(await runCli(['priority', slug, 'high'], invalid)).toBe(1)
-    expect(invalid.err.join('\n')).toContain('expected urgent or normal')
+    expect(await runCli(['priority', slug, 'medium'], invalid)).toBe(1)
+    expect(invalid.err.join('\n')).toContain('expected urgent, high, normal or low')
     const d = controlDeps(storeRef)
     expect(await runCli(['priority', slug, 'urgent'], d)).toBe(0)
     expect(d.out).toEqual([`build ${slug}: priority set to urgent`])

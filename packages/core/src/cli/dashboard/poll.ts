@@ -2,7 +2,7 @@ import { enrichIntegrationRows } from './integration-row'
 import {
   dispatchCapacity,
   startClaimDemand,
-  urgentClaimDemand,
+  claimDemand,
   type CapacityBuild,
 } from '../../kernel/dispatch-capacity'
 import type { DispatchStatus } from '../../kernel/dispatch-status'
@@ -233,7 +233,7 @@ export function repositoryDashboardHeader(input: {
     ).length,
     capacity: config.capacity,
     capacityProjection: dispatchCapacity(input.capacityBuilds, config.capacity, input.now, {
-      urgentClaims: urgentClaimDemand(repositoryFacts),
+      claims: claimDemand(repositoryFacts),
       openPrs: {
         policy: config.policy,
         engaged: repositoryFacts.openPrBackpressure !== undefined,

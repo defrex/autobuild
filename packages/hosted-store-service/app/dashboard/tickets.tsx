@@ -4,11 +4,7 @@ import type {
   OperatorTicketDetail,
   OperatorTicketQueue,
 } from '@defrex/autobuild-hosted-store-service/operator-api'
-import {
-  NO_DISPATCHER_RUN_LINE,
-  queuedTickets,
-  URGENT_MARK,
-} from '@defrex/autobuild/operator-presentation'
+import { NO_DISPATCHER_RUN_LINE, queuedTickets } from '@defrex/autobuild/operator-presentation'
 import Link from 'next/link'
 import { type ReactNode, useCallback, useEffect, useState } from 'react'
 import * as api from './api'
@@ -293,14 +289,15 @@ export function TicketListView({
     )
   }
   const loadingMore = page.requested > tickets.length && tickets.length < total
-  // The Queue reads in dispatch order and marks urgent tickets; the projection owns both.
-  const rows =
-    tab === 'queue' ? queuedTickets(tickets) : tickets.map((ticket) => ({ ticket, urgent: false }))
+  // The Queue reads in dispatch order and marks urgent, high and low tickets;
+  // the projection owns both.
+  const rows: { ticket: (typeof tickets)[number]; mark?: string }[] =
+    tab === 'queue' ? queuedTickets(tickets) : tickets.map((ticket) => ({ ticket }))
   return (
     <DashboardSurface>
       {error && <p className="warn notice">{error}</p>}
       <ol className="rows ticket-rows" aria-label={`${TAB_LABEL[tab]} tickets`}>
-        {rows.map(({ ticket, urgent }) => {
+        {rows.map(({ ticket, mark }) => {
           const href = ticketLink(repo, ticket.ref.id)
           const preview = excerpt(ticket.body)
           const blockers = dependencies(ticket)
@@ -320,7 +317,7 @@ export function TicketListView({
                   <span className="ticket">{ticket.ref.id}</span>
                   <span className="build-title">{ticket.title}</span>
                 </Link>
-                {urgent && <span className="status ticket-priority">{URGENT_MARK}</span>}
+                {mark && <span className="status ticket-priority">{mark}</span>}
               </div>
               <TicketMeta repo={repo} ticket={ticket} blockers={blockers} />
               {preview && <p className="ticket-excerpt">{preview}</p>}

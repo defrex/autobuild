@@ -151,8 +151,9 @@ Blocker ids are source-local; every blocker must exist before creation
 succeeds. When the ticket originates from a forge issue, attach it with
 `--issues`: `N` (intent `closes`, the default) when the ticket fully resolves
 the issue, `N:refs` when it only partly addresses it. `--priority` takes
-`urgent`, `high`, `normal` (the default) or `low`; `urgent` makes the
-dispatcher claim it before all other ready work.
+`urgent`, `high`, `normal` (the default) or `low`; the dispatcher claims
+ready work by level, so `urgent` goes before all other ready work and `low`
+after it.
 `--assignees` assigns the ticket on a source that stores assignees (GitHub):
 usernames, or `me` for the owner of the GitHub credential. Without it, a
 configured `[tickets].createAssignee` assigns the ticket, and `--assignees ''`
@@ -271,15 +272,15 @@ another move to `ready/`, subject to the remaining dispatch gates and available
 capacity. Blocker edits must use the source-agnostic `ab ticket block` and
 `ab ticket unblock` commands shown above.
 
-With a free slot the dispatcher claims eligible urgent tickets first, then
-`high`, `normal` and `low` ones together, each class in source order (the
-hosted source lists them by level); urgent tickets also go ahead of normal
-builds waiting to re-verify, reconcile or resume. Builds of `high` and `low`
-tickets are normal builds. A blocked urgent ticket waits
-while normal work proceeds, and urgency never stops a running build. To
-expedite a ticket, mark it urgent rather than moving other tickets out of
-`ready/`. Editing a ticket's priority after it is claimed does not change its
-build; the operator runs `ab priority <slug> urgent` for that.
+With a free slot the dispatcher claims eligible tickets by level, `urgent`,
+`high`, `normal`, then `low`, each level in source order; each level also
+goes ahead of lower-level builds waiting to re-verify, reconcile or resume.
+Each build takes its ticket's level. A blocked ticket waits while
+lower-level work proceeds, and priority never stops a running build. To
+expedite a ticket, mark it `urgent` or `high` rather than moving other
+tickets out of `ready/`. Editing a ticket's priority after it is claimed does
+not change its build; the operator runs `ab priority <slug> <level>` for
+that.
 When `[policy].maxOpenPrs` is set and that many root PRs are open and unmerged,
 open-PR backpressure pauses `high`, `normal` and `low` claims while urgent
 ones are still claimed.

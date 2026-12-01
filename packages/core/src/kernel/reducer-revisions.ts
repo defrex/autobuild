@@ -85,4 +85,9 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'logIndex/fold/3yvjztpvdb': '#1359 clean-restack re-verification boundary',
   'repositoryAttention/fold/u6bhzf2af0': '#1357 tick-failure episodes span one-tick runs',
   'repositoryReadFacts/fold/4gnmhbji3n': '#1357 tick-failure episodes span one-tick runs',
+  'build/shape/dtklvw6hfs': '#1354 four-level build and start priority',
+  'ticketStarts/shape/dzxrbuuq7e': '#1354 four-level build and start priority',
+  'repositoryReadFacts/shape/5yo149tiqz': '#1354 four-level build and start priority',
+  'build/fold/zdrl0ibew9': '#1354 high and low levels refine build and start priority',
+  'ticketStarts/fold/8fp156vze2': '#1354 high and low levels refine build and start priority',
 }

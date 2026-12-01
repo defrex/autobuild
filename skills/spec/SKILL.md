@@ -164,18 +164,19 @@ keep the Evidence citation.
 
 When grooming established that the ticket must go next — for example a fix
 that unblocks a stuck build — create it with `--priority urgent` so the
-dispatcher claims it before all other ready work and normal waiting builds, and
-claims it even while open-PR backpressure pauses other intake. When grooming
-ranked it more or less important than routine work, use `--priority high` or
-`--priority low`; the hosted source lists ready work by level, other sources
-in their own order. Otherwise omit the flag; normal is the default. If the
+dispatcher claims it before all other ready work and lower-level waiting
+builds, and claims it even while open-PR backpressure pauses other intake.
+When grooming ranked it more or less important than routine work, use
+`--priority high` (claimed ahead of routine work, without urgent's
+backpressure bypass) or `--priority low` (claimed only when no higher-level
+work wants the slot). Otherwise omit the flag; normal is the default. If the
 create is refused with a priority error (a hosted service too old to store the
 level), file it normal and tell the human so the operator can expedite it.
 
 When the explicitly named destination equals `[tickets].readyState`, tell the
 human in the completion response that the ticket may be claimed by the next
 dispatch once the repository's label, dependency, intake, capacity, and other
-readiness gates are satisfied, after any urgent ready tickets. Before ready filing, follow
+readiness gates are satisfied, after any higher-level ready tickets. Before ready filing, follow
 [After filing: check operator presence](#after-filing-check-operator-presence):
 with a live operator, say the existing operator will pick it up; without one,
 say you will operate it. The human's explicit instructions override either default.

@@ -4,7 +4,7 @@
   "title": "Troubleshooting",
   "group": "reference",
   "description": "Diagnose configuration, idle dispatch, authentication, stalled builds, sandbox recovery steps, and project selection.",
-  "textHash": "0579fb1365bd69b2fb46d9761f2c21c8bfbafc45122f1d65a2b9c7f3cd004fbe",
+  "textHash": "666e78285ddd9fc8aaf2f234a33bc700112022ddd37de0fb29e00f917615f7a2",
   "headings": [
     "Invalid configuration",
     "tick: idle with expected work",

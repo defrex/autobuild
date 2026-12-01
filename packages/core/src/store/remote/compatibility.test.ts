@@ -282,6 +282,72 @@ test('released clients receive presence observations without the additive probe'
   expect(projected).toBeGreaterThan(0)
 })
 
+test('released clients receive high and low builds, starts and claim demand as normal', async () => {
+  const { buildReducer } = await import('../../kernel/reducer')
+  const build = {
+    ...buildReducer.finish(buildReducer.initial()),
+    priority: 'normal' as const,
+    priorityLevel: 'high' as const,
+  }
+  const facts = repositoryReadFactsReducer.finish(repositoryReadFactsReducer.initial())
+  const repository = {
+    ...facts,
+    scan: {
+      startedAt: '2026-11-30T00:00:00.000Z',
+      mode: 'admission' as const,
+      readinessFingerprint: 'r',
+      criteriaFingerprint: 'c',
+      queued: 2,
+      invalidTickets: 0,
+      ticketDiagnostics: [],
+      dependencyBlocked: 0,
+      dependencyDiagnostics: [],
+      creationWithheld: 0,
+      creationDiagnostics: [],
+      highWaiting: 1,
+      normalWaiting: 1,
+    },
+    ticketStarts: {
+      ...facts.ticketStarts,
+      pending: {
+        'fake:T-1': {
+          seq: 1,
+          ts: '2026-11-30T00:00:00.000Z',
+          ticket: { source: 'fake', id: 'T-1' },
+          priority: 'normal' as const,
+          level: 'low' as const,
+        },
+      },
+    },
+  }
+  let projected = 0
+  for (const release of matrixReleases) {
+    const catalog = RELEASED_REDUCER_VALUES[release.contract!]
+    if (!catalog) continue
+    const client = {
+      version: release.version,
+      projects: release.projects ?? false,
+      catalogIdentity: release.catalogIdentity,
+    }
+    for (const [reducer, value, keys] of [
+      ['build', build, ['priorityLevel']],
+      ['repositoryReadFacts', repository, ['highWaiting', 'normalWaiting', 'level']],
+    ] as const) {
+      if (!Object.hasOwn(catalog.versions, reducer)) continue
+      const answer = { version: REDUCERS[reducer]!.reducer.version, cursor: 3, value }
+      const adapted = reducerValueForClient(client, reducer, answer, matrixReleases)
+      // Projected, never refused: the levels are additive keys.
+      expect(adapted.version).toBe(catalog.versions[reducer]!)
+      expect(projectReducerValue(reducer, adapted.value, catalog)).toEqual({ value: adapted.value })
+      const text = JSON.stringify(adapted.value)
+      for (const key of keys)
+        if (!catalogDeclares(catalog, key)) expect(text).not.toContain(JSON.stringify(key))
+      projected++
+    }
+  }
+  expect(projected).toBeGreaterThan(0)
+})
+
 for (const release of matrixReleases) {
   test(`published ${release.version}: every named reducer fits its frozen acceptance contract`, () => {
     expect(release.protocol).toBeDefined()
