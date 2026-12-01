@@ -1677,6 +1677,44 @@ Explicit harvest history uses reverse indexed filtered pages rather than a
 journal replay. See `docs/remote-store-protocol.md` for the wire contract,
 initial migration bootstrap and generation-retirement recovery.
 
+### Transient remote retries
+
+The remote build store client and the hosted ticket client retry a request that
+failed transiently, and only then. The happy path is exactly one request: no
+timer, buffering, probe or extra read.
+
+- **Transient** means `429`, `502`, `503`, `504`, a `500` whose body is not a
+  protocol error or has `kind: "internal"`, or a transport failure. Other `4xx`
+  statuses, `501`, authentication failures, `checkpoint-integrity`, a caller's
+  abort and reducer incompatibility (raised after a successful response) are
+  never retried.
+- **Safety classes.** Idempotent requests retry any transient failure: every
+  `GET`, `PUT` and `DELETE`; the reducer and rollup value reads; the
+  expected-sequence appends; the holder-checked lease and node-writer claims,
+  renewals and releases; repository, scan-cadence and operator-presence upserts;
+  a keyed build creation when the server advertises the creation key; and the
+  hosted ticket reads, `transition`, `update`, `add-blocker`, `remove-blocker`,
+  `mutate-if-revision`, policy publication and keyed `create`. Every other write
+  retries only a `429` or a transport failure that provably preceded delivery
+  (connection refused, unresolvable host, connect timeout).
+- **A retried keyed build creation** that the server answers with a conflict
+  found an earlier attempt's build: that attempt landed and lost its response.
+  The client point-reads the key's derived slug within the same retry bound
+  and returns that build. A conflict on a first attempt is still a conflict.
+- **Limits.** At most three attempts, with equal-jitter backoff of 250–500 ms
+  then 500–1000 ms. `Retry-After` (seconds or an HTTP date) lengthens a delay;
+  one over 5 s is not retried.
+- **The retry bound.** The first retryable failure fixes a bound: 10 s later, or
+  the invocation deadline when sooner. Retry sleeps, retry requests and the
+  buffered reading of every response body after that failure end at the bound;
+  no retry starts at or after it. First attempts are never bounded, so a held
+  read still waits its full window, but a retried long-poll read is cut to the
+  bound. The caller's own cancellation ends retry work with the caller's abort.
+- **Exhausted failures are typed.** A final transient status, a transport
+  failure, or retry work cut off by the bound surfaces as
+  `RemoteUnavailableError`, keeping the server's message. Typed protocol errors
+  are unchanged.
+
 ### 7.7 Derived reducers
 
 A derived reducer answers a question across builds, such as P90 plan time over
@@ -5053,8 +5091,20 @@ standalone `dispatcher.tick-failed` diagnostic before the next operational tick.
 An unacknowledged diagnostic remains pending and may be duplicated after a lost
 response. Reporting never closes a later tick boundary or gates committed
 handoff acceptance. Explicit shutdown, supersession and fatal forge publication
-still stop the loop; once mode rethrows the original tick error even if reporting
-fails. Stopping before recovery leaves only local warnings for unreported failures.
+still stop the loop. Once mode ends its run after its single tick: a failed tick
+whose `dispatcher.tick-failed` is durable records a normal `dispatcher.run-stopped`
+with exit code 1 and the error, then rethrows the original error; an unreported
+failure, a fatal forge publication or a fatal ticket preparation stops abnormally.
+Stopping before recovery leaves only local warnings for unreported failures.
+
+A dispatcher with a hosted ticket source publishes its ticket policy and settles
+targeted listing at its first tick boundary, as ticket preparation, not while it
+is constructed. A transient preparation failure is a tick failure retried on the
+next tick; a permanent one (authentication, a service predating the policy, a
+validation error) is fatal. A tick-failure episode spans runs, so consecutive
+one-tick runs accumulate one: any completed tick ends it, as does a clean,
+abnormal or forced stop of the run that last failed, but a new run or a one-tick
+run's normal stop after its failed tick does not.
 
 Repository tick telemetry is bounded mutable operational metadata, like leases.
 `beginRepoTick` persists the open boundary before unsafe work; `finishRepoTick`
