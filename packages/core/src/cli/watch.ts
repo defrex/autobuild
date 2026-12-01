@@ -1,5 +1,4 @@
 import { readBuildRange, readBuildTail, isTerminalEventReadError } from '../store/event-reads'
-import { ReducerValueIncompatibilityError } from '../store/remote/compatibility'
 import { WatchLifetime } from './watch-lifetime'
 import {
   objectiveSegments,
@@ -1640,7 +1639,6 @@ export async function abWatch(opts: AbWatchOpts): Promise<void> {
             // would skip its history for good once its announcement arrives.
             // Defer every membership decision to a pass that drains.
             if (isTerminalEventReadError(error)) throw error
-            if (error instanceof ReducerValueIncompatibilityError) throw error
             throw new DiscoveryDrainError(error)
           }
         }
@@ -1846,7 +1844,6 @@ export async function abWatch(opts: AbWatchOpts): Promise<void> {
           return true
         } catch (error) {
           if (isTerminalEventReadError(error)) throw error
-          if (error instanceof ReducerValueIncompatibilityError) throw error
           return false
         }
       }
