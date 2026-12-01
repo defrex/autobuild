@@ -11,6 +11,8 @@ import { DISPATCHER, humanActor, KERNEL } from '../events/envelope'
 import { WebModelHub } from '../web/hub'
 import { readOnlyStore } from '../web/read-only'
 import { OverviewFrameSource } from '../web/overview-source'
+import { DashboardBuildPollCache, type DashboardPollSnapshot } from '../cli/dashboard/poll'
+import { configSchema } from '../config/schema'
 import { projectRepositoryFrame } from '../web/repository-source'
 import { finishedOutcomeText } from '../cli/dashboard/vocabulary'
 import { measureStoreReads } from './reduced-read-budget'
@@ -967,12 +969,16 @@ const OVERVIEW_BUDGET_CONFIG = {
 
 /**
  * `ab web`'s overview costs the same at 100 and 100,000 builds (5 live, the
- * rest finished): a fresh process reads the `buildRoster` rollup and only the
- * live builds; an idle poll reads the change position; a change to one build
- * reads that build only, plus one roster read when the build starts or
- * finishes, including one created and finished between two polls; and no
- * read scans history. Row metrics need a memory backing, so other backings
- * skip it.
+ * rest finished, one finished long ago with an open escalation): a fresh
+ * process reads the `buildRoster` and `doneEscalations` rollups and only the
+ * live and escalated builds; an idle poll reads the change position; a change
+ * to one build reads that build only, plus one roster read when the build
+ * starts or finishes, including one created and finished between two polls,
+ * or is acknowledged; and no read scans history. The terminal dashboard's
+ * poll cache then measures the same repositories: cold start, idle refresh,
+ * one live change and an acknowledgement each cost the same at both sizes and
+ * never list builds or read events (#1372). Row metrics need a memory
+ * backing, so other backings skip it.
  */
 async function webOverviewReadBudget(store: BuildStore, backing: BuildStore): Promise<void> {
   const { MemoryBuildStore } = await import('../store/memory')
@@ -1009,6 +1015,27 @@ async function webOverviewReadBudget(store: BuildStore, backing: BuildStore): Pr
       } else await complete(slug)
     }
     for (let i = 0; i < 5; i++) await create(live(i))
+    // A post-completion escalation on a build far older than the roster's
+    // newest finished entries.
+    const escalated = `${prefix}done-000000`
+    const raise = (slug: string) =>
+      backing.append(slug, {
+        actor: KERNEL,
+        type: 'escalation.raised',
+        payload: {
+          id: 'integration-audit-op',
+          phase: 'verify:integration',
+          source: 'agent',
+          question: 'Integration result requires attention',
+        },
+      })
+    const acknowledge = (slug: string) =>
+      backing.append(slug, {
+        actor: humanActor('op'),
+        type: 'escalation.answered',
+        payload: { id: 'integration-audit-op', answer: 'ack', resolution: 'retry' },
+      })
+    await raise(escalated)
     const config = await backing.putRepoArtifact(repo, {
       kind: 'config',
       content: JSON.stringify(OVERVIEW_BUDGET_CONFIG),
@@ -1026,7 +1053,9 @@ async function webOverviewReadBudget(store: BuildStore, backing: BuildStore): Pr
     // The canonical materializations happen once, before any measured read.
     await readRepositoryFacts(store, repo)
     await store.getReducerValue({ kind: 'rollup', repo }, { reducer: 'buildRoster' })
+    await store.getReducerValue({ kind: 'rollup', repo }, { reducer: 'doneEscalations' })
     for (let i = 0; i < 5; i++) await readBuildFacts(store, live(i))
+    await readBuildFacts(store, escalated)
 
     const counter = countingStore(store, { slugs: true })
     // A fresh process: no state but the saved values.
@@ -1068,13 +1097,18 @@ async function webOverviewReadBudget(store: BuildStore, backing: BuildStore): Pr
     const named = (calls: Record<string, number>, slug: string) =>
       Object.keys(buildScope(calls)).every((name) => name.endsWith(`:${slug.replace(prefix, '')}`))
 
-    // (a) The first read: the roster plus the five live builds.
+    // (a) The first read: both rollups, the five live builds and the
+    // escalated done build.
     const first = await measure('first')
-    expect(first.calls['getReducerValue:rollup']).toBe(1)
-    expect(buildScope(first.calls)).toEqual(reads(...[0, 1, 2, 3, 4].map(live)))
+    expect(first.calls['getReducerValue:rollup']).toBe(2)
+    expect(buildScope(first.calls)).toEqual(reads(...[0, 1, 2, 3, 4].map(live), escalated))
     expect(first.rows).toBe(0)
     expect(first.repoRows).toBe(0)
-    expect(frame.overview!.active.length + frame.overview!.queued.length).toBe(5)
+    expect(frame.overview!.active.length + frame.overview!.queued.length).toBe(6)
+    expect(frame.overview!.active.find((row) => row.slug === escalated)?.status).toMatchObject({
+      word: 'BLOCKED',
+      note: 'done',
+    })
     expect(frame.overview!.finished).toHaveLength(10)
 
     // (b) Idle: the change position only.
@@ -1131,11 +1165,58 @@ async function webOverviewReadBudget(store: BuildStore, backing: BuildStore): Pr
       word: finishedOutcomeText('merged').word,
     })
     expect(shown()).not.toContain(blinked)
+
+    // (g) Acknowledging the escalation: that build's reads, and it leaves.
+    await acknowledge(escalated)
+    const acknowledged = await measure('acknowledged')
+    expect(named(acknowledged.calls, escalated)).toBe(true)
+    expect(shown()).not.toContain(escalated)
     expect(await measure('after')).toEqual({
       calls: { getRepoChangePosition: 1 },
       rows: 0,
       repoRows: 0,
     })
+
+    // The terminal dashboard over the same repository, as a fresh process.
+    const terminalEscalated = `${prefix}done-000004`
+    await raise(terminalEscalated)
+    const terminalConfig = configSchema.parse(OVERVIEW_BUDGET_CONFIG)
+    // Warm-up: an earlier process saved every value the cold start reads.
+    await new DashboardBuildPollCache(store, repo, terminalConfig).refresh()
+    const terminalCounter = countingStore(store, { slugs: true })
+    const cache = new DashboardBuildPollCache(terminalCounter.proxy, repo, terminalConfig)
+    let snapshot!: DashboardPollSnapshot
+    const refresh = async (phase: string) => {
+      terminalCounter.calls.length = 0
+      const metrics = await measureStoreReads(backing, async () => {
+        snapshot = await cache.refresh()
+      })
+      for (const name of terminalCounter.calls) expect(HISTORY_READS.has(name)).toBe(false)
+      const calls = Object.fromEntries(
+        Object.entries(terminalCounter.histogram()).map(([name, count]) => [
+          name.replaceAll(prefix, ''),
+          count,
+        ]),
+      )
+      phases[`terminal-${phase}`] = { calls, rows: metrics.rows, repoRows: metrics.repoRows }
+      return phases[`terminal-${phase}`]!
+    }
+    const visible = () => snapshot.builds.map((build) => build.slug)
+    const holding = () => (snapshot.capacityBuilds ?? []).map((build) => build.record.slug)
+    const cold = await refresh('cold')
+    expect(cold.rows).toBe(0)
+    expect(visible()).toContain(terminalEscalated)
+    expect(holding()).not.toContain(terminalEscalated)
+    expect(await refresh('idle')).toEqual({
+      calls: { listBuildsChangedSince: 1 },
+      rows: 0,
+      repoRows: 0,
+    })
+    await backing.append(live(2), { actor: KERNEL, type: 'plan.started', payload: { round: 1 } })
+    expect(named((await refresh('change')).calls, live(2))).toBe(true)
+    await acknowledge(terminalEscalated)
+    expect(named((await refresh('acknowledged')).calls, terminalEscalated)).toBe(true)
+    expect(visible()).not.toContain(terminalEscalated)
     results[n] = phases
   }
   expect(results[100_000]).toEqual(results[100]!)

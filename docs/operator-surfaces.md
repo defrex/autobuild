@@ -75,7 +75,7 @@ Every nonterminal build row on both dashboards, `ab builds` and `ab build status
 | `MERGING` | amber | none | A finished pipeline with merge consent, waiting for merge gates or the forge. |
 | `PAUSED` | amber | none | An acknowledged pause. |
 | `COLLECTING` | amber | none | An integration build collecting child work. |
-| `BLOCKED` | red | none | An open escalation, or a failed node verification waiting for a repair child. |
+| `BLOCKED` | red | none | An open escalation, or a failed node verification waiting for a repair child. The note `done` marks a completed build with an open escalation, such as a post-landing audit or a question still open when abort cleanup completed; the row stays until `ab answer` acknowledges it. |
 | `CLEANING` | dim | none | Abort cleanup. |
 
 - Green means held: the active counter `<occupied>/<capacity>` counts the green rows.
@@ -111,12 +111,12 @@ bun ab web
 - `--json` prints one line, `{"url":"http://127.0.0.1:<port>/"}`, for agents that open or hand off the page.
 - Reads nothing from the store while no browser is connected; open tabs share one refresh loop.
 - While idle, each poll reads only the repository change position.
-- A fresh process starts the overview from the build roster. It reads each live build plus each aborted build among the roster's 10 newest finished builds, to show aborts still cleaning up. An older abort still cleaning up appears at its next change. Startup never scans history.
+- A fresh process starts the overview from the build roster and the `doneEscalations` rollup. It reads each live build, each aborted build among the roster's 10 newest finished builds (to show aborts still cleaning up), and every done build with an open escalation, whatever its age. An older abort still cleaning up appears at its next change. Startup never scans history.
 - A build change reads that build only, plus one roster read when a build starts, finishes or aborts. The overview never lists builds, and nothing reads event history.
-- A remote store server too old to serve the roster, the changed-builds feed or the filtered listing fails the read with a typed error instead of falling back.
+- A remote store server too old to serve the roster, a compatible `doneEscalations` rollup, the changed-builds feed or the filtered listing fails the read with a typed error instead of falling back.
 - Pages:
   - The overview (`/`) shows the dispatcher's mode, capacity, what needs attention, and active, queued and recently finished builds. Each row links to its build page.
-  - A build page (`/builds/<slug>`) shows an active or queued build's ticket, phase, steps and attention. A recently finished build's page shows only its outcome, kind and completion time, because the roster keeps no finished tickets. Every build page ends with that build's timeline, including builds the overview does not list.
+  - A build page (`/builds/<slug>`) shows an active or queued build's ticket, phase, steps and attention. A done build with an open escalation keeps a full attention row and page, outside the newest-finished cap, until the question is answered. Any other recently finished build's page shows only its outcome, kind and completion time, because the roster keeps no finished tickets. Every build page ends with that build's timeline, including builds the overview does not list.
   - Analytics (`/analytics`) shows the Gantt of builds and the step-duration table; see [Timeline and analytics](#timeline-and-analytics).
   - Pages update live and offer no actions.
 - Analytics and timelines are explicit reads from `/api/analytics` and `/api/builds/<slug>/timeline`, never polled:

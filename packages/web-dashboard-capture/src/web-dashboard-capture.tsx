@@ -14,6 +14,7 @@ import { rollbackCapture, ROLLBACK_AT } from '../../../tools/rollback-capture'
 import { handoffCapture } from '../../../tools/handoff-capture'
 import { parkedSlotWaitCapture } from '../../../tools/parked-slot-wait-capture'
 import { ticketWaitCapture, ticketWaitSlug } from '../../../tools/ticket-wait-capture'
+import { doneEscalationCapture } from '../../../tools/done-escalation-capture'
 import { harvestSuspensionCapture } from '../../../tools/harvest-suspension-capture'
 import {
   harvestAttentionCapture,
@@ -259,6 +260,12 @@ const SCENARIOS: readonly WebFrameSpec[] = [
     width: size === 'narrow' ? 390 : 1440,
     height: 2200,
     requires: ['WAITING', 'waiting on CAP-API, CAP-SCHEMA', 'end wait early', 'BLOCKED'],
+  })),
+  ...['wide', 'narrow'].map((size) => ({
+    id: `builds-done-escalation-${size}`,
+    width: size === 'narrow' ? 390 : 1440,
+    height: 2200,
+    requires: ['CAP-NODE', 'BLOCKED', '(done)', 'Integration result requires attention'],
   })),
   {
     id: 'build-page-ticket-wait-wide',
@@ -1112,6 +1119,10 @@ async function frameNode(spec: WebFrameSpec, models: WebFixtureModels): Promise<
   }
   if (spec.id.startsWith('builds-ticket-wait-')) {
     const model = ticketWaitCapture(models.mixed)
+    return shell(builds(model), { model })
+  }
+  if (spec.id.startsWith('builds-done-escalation-')) {
+    const model = doneEscalationCapture(models.mixed)
     return shell(builds(model), { model })
   }
   if (spec.id === 'build-page-ticket-wait-wide') {

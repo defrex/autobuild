@@ -21,6 +21,11 @@ import {
   buildRosterRollup,
   type BuildRosterValue,
 } from '../kernel/build-roster'
+import {
+  doneEscalationEntryReducer,
+  doneEscalationsRollup,
+  type DoneEscalationsValue,
+} from '../kernel/done-escalations'
 import { prepareAssetSnapshots } from './ticket-asset-snapshots'
 import { MemoryBuildStore } from './memory'
 import { summarizeTicketAsset } from './ticket-assets'
@@ -2237,6 +2242,66 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             const answer = await read(store)
             expect(answer.live).toEqual([])
             expect(answer.finished.map((entry) => entry.slug)).toEqual(slugs.slice(2).reverse())
+          })
+        })
+      })
+
+      describe('doneEscalations', () => {
+        const read = async (store: BuildStore) =>
+          (await store.getReducerValue(scope, { reducer: 'doneEscalations' }))
+            .value as unknown as DoneEscalationsValue
+        const fold = async (store: BuildStore, slugs: string[], now: Date) => {
+          const acc = doneEscalationsRollup.initial()
+          for (const slug of slugs) {
+            const entry = doneEscalationEntryReducer.reduce(await store.getEvents(slug))
+            const contribution = doneEscalationsRollup.contribute(entry, {}, now, slug)
+            if (contribution) doneEscalationsRollup.add(acc, contribution)
+          }
+          return doneEscalationsRollup.finish(acc, {}, now, await store.getRepoChangePosition(repo))
+        }
+        const raise = (store: BuildStore, slug: string) =>
+          store.append(slug, {
+            actor: KERNEL,
+            type: 'escalation.raised',
+            payload: {
+              id: `${slug}-esc`,
+              phase: 'verify:integration',
+              source: 'agent',
+              question: 'q',
+            },
+          })
+        const complete = (store: BuildStore, slug: string) =>
+          store.append(slug, {
+            actor: DISPATCHER,
+            type: 'build.completed',
+            payload: { outcome: 'merged' },
+          })
+
+        test('lists done builds with an open escalation until they are answered', async () => {
+          const clock = manualClock(CONTRACT_T0)
+          await withStore(factory, { clock }, async (store) => {
+            const slugs = ['de-active', 'de-late', 'de-aborted', 'de-plain']
+            for (const slug of slugs) await store.createBuild({ slug, repo })
+            await raise(store, 'de-active')
+            await complete(store, 'de-late')
+            await raise(store, 'de-aborted')
+            await store.append('de-aborted', { actor: KERNEL, type: 'build.aborted', payload: {} })
+            await complete(store, 'de-plain')
+            expect((await read(store)).builds).toEqual([])
+            await raise(store, 'de-late')
+            const listed = await read(store)
+            expect(listed).toEqual(await fold(store, slugs, clock()))
+            expect(listed.builds).toEqual([{ slug: 'de-late', kind: 'work' }])
+            // Idle: the same answer again.
+            expect(await read(store)).toEqual(listed)
+            await store.append('de-late', {
+              actor: humanActor('op'),
+              type: 'escalation.answered',
+              payload: { id: 'de-late-esc', answer: 'ack', resolution: 'retry' },
+            })
+            const answered = await read(store)
+            expect(answered.builds).toEqual([])
+            expect(answered).toEqual(await fold(store, slugs, clock()))
           })
         })
       })
