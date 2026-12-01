@@ -45,6 +45,7 @@ import {
 } from './dashboard/model'
 import {
   DashboardBuildPollCache,
+  hasActiveBuilds,
   repositoryDashboardHeader,
   type DashboardPollSnapshot,
 } from './dashboard/poll'
@@ -496,7 +497,7 @@ export class DispatchFrontend {
       this.opts.once || this.opts.viewer
         ? undefined
         : this.standbyResolver.current(this.runId, status.yieldedHolder, this.clock())
-    this.refresh?.activity(snapshot.states.size > 0)
+    this.refresh?.activity(hasActiveBuilds(snapshot))
 
     if (this.resumePrompt !== undefined) {
       const state = snapshot.states.get(this.resumePrompt.slug)

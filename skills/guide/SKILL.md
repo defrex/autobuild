@@ -2779,7 +2779,7 @@ parenthesized note beside it (`merge decision`) says which case. The header's
 | amber | none | `MERGING` | a finished pipeline with merge consent, waiting for merge gates or the forge |
 | amber | none | `PAUSED` | an acknowledged pause |
 | amber | none | `COLLECTING` | an integration build collecting child work |
-| red | none | `BLOCKED` | an open escalation other than a ticket wait's own, or a failed node verification waiting for a repair child |
+| red | none | `BLOCKED` | an open escalation other than a ticket wait's own, or a failed node verification waiting for a repair child; the note `done` marks a completed build whose open escalation awaits acknowledgement |
 | dim | none | `CLEANING` | abort cleanup |
 
 `BLOCKED` outranks `PAUSED`. Only a build holding a slot shows `PAUSING` or
@@ -2856,7 +2856,10 @@ from the builds by one blank line. The duplicate startup banner is
 suppressed; `--plain` and non-TTY output remain line-oriented and unchanged. A
 satisfied verify skip carries the literal `skipped` qualifier, so it remains
 distinct from a pass without color. Every nonterminal build has a row,
-including `queued` builds that have not attached a runner. A newly claimed
+including `queued` builds that have not attached a runner. A done build with an
+open escalation (a post-landing integration audit, or a question still open
+when abort cleanup completed) also has a row, red `BLOCKED` with the note
+`done` and its question, holding no slot, until `ab answer` acknowledges it. A newly claimed
 build holds its slot from the claim, so its row shows its ticket, slug, green
 `STARTING` status, and either the pending dispatch boundary or the latest
 durable `dispatch.failed` stage, attempt, and error.
@@ -3802,7 +3805,8 @@ at most 30 seconds, and by default returns exactly the repository records this
 default watch reports. Its cursor advances past filtered events; omit it once
 for a baseline, and treat `cursor-too-old` as above. MCP `repository.attention`
 returns the current attention digest, every item naming its resolving tool,
-with the same cursor rules.
+with the same cursor rules. Its escalations include done builds whose
+open escalation awaits acknowledgement.
 
 **`ab harvest status [--events N] [--json] [--store <ref>]`** projects the
 **`ab harvest status [--events N] [--json] [--store <ref>]`** projects the
