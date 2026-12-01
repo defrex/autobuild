@@ -5433,7 +5433,7 @@ class HangingSandbox implements VercelSandboxHandle {
       exitCode: 0,
       stdout: (opts?: { signal?: AbortSignal }) => this.hang('stdout', opts?.signal),
       stderr: (opts?: { signal?: AbortSignal }) => this.hang('stderr', opts?.signal),
-    } as VercelCommand
+    } as unknown as VercelCommand
   }
   async writeFiles(_files: unknown, opts?: { signal?: AbortSignal }) {
     return this.hang('writeFiles', opts?.signal)
