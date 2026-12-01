@@ -356,10 +356,14 @@ non-ancestor source records `verify.config-superseded` and starts a fresh cycle
 before constructing any further member. Already launched siblings settle first.
 A leaf awaiting merge with completed verification retains its receipts after a
 clean rewrite when build-owned config is unchanged, even when the rewrite
-replaces the pin commit's ancestry. A clean wait-resume restack after a verify
-or finalize ticket wait is different: it starts a new verification cycle on the
-resumed base even when config is unchanged, and the earlier results cannot
-satisfy it. Changed config still supersedes while waiting; a
+replaces the pin commit's ancestry. Two clean restacks are different: each
+starts a new verification cycle even when config is unchanged, and the earlier
+results cannot satisfy it. A clean landing restack of a root-targeting leaf
+whose frozen `afterCleanRestack` policy enables any step re-verifies on the
+restacked base and head (see
+[Clean-restack re-verification](restacking.md#clean-restack-re-verification)).
+A clean wait-resume restack after a verify or finalize ticket wait re-verifies
+on the resumed base. Changed config still supersedes while waiting; a
 future verification cycle always captures fresh config before running steps.
 Old pass/skip receipts cannot satisfy that cycle, and supersession creates no
 failure or failure-budget charge. Unchanged config on a descendant head retains
