@@ -510,6 +510,131 @@ describe('slot admission order', () => {
     expect(buildPriority(urgent(leaf).state)).toBe('urgent')
   })
 
+  function at<T extends CapacityBuild>(level: 'high' | 'low', entry: T): T {
+    entry.state.priority = 'normal'
+    entry.state.priorityLevel = level
+    return entry
+  }
+
+  test('a refining level outranks the two-level field', () => {
+    expect(buildPriority(at('high', build('h')).state)).toBe('high')
+    expect(buildPriority(at('low', urgent(build('l'))).state)).toBe('low')
+  })
+
+  test('four levels: waiters and slot states carry every level but normal', () => {
+    const capacity = dispatchCapacity(
+      [reverify('n'), urgent(reverify('u')), at('high', reverify('h')), at('low', reverify('l'))],
+      4,
+      now,
+      { claims: { urgent: 1, high: 2, normal: 3 } },
+    )
+    expect(capacity.waitingBuilds).toEqual([
+      { slug: 'h', request: 'verification', priority: 'high' },
+      { slug: 'l', request: 'verification', priority: 'low' },
+      { slug: 'n', request: 'verification' },
+      { slug: 'u', request: 'verification', priority: 'urgent' },
+    ])
+    expect(capacity.slots?.l).toEqual({
+      state: 'requested',
+      request: 'verification',
+      priority: 'low',
+    })
+    expect(capacity).toMatchObject({ urgentClaims: 1, highClaims: 2, normalClaims: 3 })
+  })
+
+  test('four levels: each waiter yields to every higher level and nothing lower', () => {
+    const capacity: DispatchCapacity = {
+      configured: 10,
+      occupied: 0,
+      effective: 10,
+      borrowingNodes: [],
+      waitingNodes: [{ slug: 'hn', request: 'verification', priority: 'high' }],
+      waitingBuilds: [
+        { slug: 'u', request: 'resume', priority: 'urgent' },
+        { slug: 'h', request: 'reconcile', priority: 'high' },
+        { slug: 'n', request: 'resume' },
+        { slug: 'l', request: 'reconcile', priority: 'low' },
+      ],
+      urgentClaims: 1,
+      highClaims: 2,
+      normalClaims: 4,
+      startRequests: { manual: 1, urgent: 1, high: 1, normal: 1, low: 1 },
+    }
+    const ahead = (slug: string, priority: 'urgent' | 'high' | 'normal' | 'low') =>
+      reservedAhead(capacity, { slug, priority })
+    expect(ahead('u', 'urgent')).toBe(1) // manual
+    expect(ahead('h', 'high')).toBe(1 + 1 + 1 + 1) // manual, urgent waiter/start/claim
+    // normal: manual; urgent waiter, start, claim; two high waiters, start, two claims
+    expect(ahead('n', 'normal')).toBe(1 + 3 + 5)
+    // low: everything above, normal claims included
+    expect(ahead('l', 'low')).toBe(1 + 3 + 5 + 1 + 1 + 4)
+  })
+
+  test('four levels: claim and start budgets reserve exactly what outranks them', () => {
+    const capacity: DispatchCapacity = {
+      configured: 20,
+      occupied: 2,
+      effective: 20,
+      borrowingNodes: [],
+      waitingBuilds: [
+        { slug: 'u', request: 'resume', priority: 'urgent' },
+        { slug: 'h', request: 'reconcile', priority: 'high' },
+        { slug: 'n', request: 'resume' },
+        { slug: 'l', request: 'reconcile', priority: 'low' },
+      ],
+      urgentClaims: 1,
+      highClaims: 1,
+      normalClaims: 1,
+      startRequests: { manual: 1, urgent: 1, high: 1, normal: 1, low: 1 },
+    }
+    // A claim waits for waiters and starts at its level or above.
+    expect(intakeCapacity(capacity, {}, 'urgent')).toBe(18 - 1 - 2)
+    expect(intakeCapacity(capacity, {}, 'high')).toBe(18 - 2 - 3)
+    expect(intakeCapacity(capacity, {}, 'normal')).toBe(18 - 3 - 4)
+    expect(intakeCapacity(capacity, {}, 'low')).toBe(18 - 4 - 5)
+    // A denied low leaf lowers only the low budget.
+    const denied = { denied: new Map([['x', 'low' as const]]) }
+    expect(intakeCapacity(capacity, denied, 'normal')).toBe(18 - 3 - 4)
+    expect(intakeCapacity(capacity, denied, 'low')).toBe(18 - 5 - 5)
+    // A start waits for waiters at its level or above, higher starts and higher claims.
+    expect(startCapacity(capacity, {}, 'manual')).toBe(18)
+    expect(startCapacity(capacity, {}, 'urgent')).toBe(18 - 1 - 1)
+    expect(startCapacity(capacity, {}, 'high')).toBe(18 - 2 - 2 - 1)
+    expect(startCapacity(capacity, {}, 'normal')).toBe(18 - 3 - 3 - 2)
+    expect(startCapacity(capacity, {}, 'low')).toBe(18 - 4 - 4 - 3)
+  })
+
+  test('four levels: wording follows admission order and names each level', () => {
+    const capacity: DispatchCapacity = {
+      configured: 1,
+      occupied: 1,
+      effective: 1,
+      borrowingNodes: [],
+      waitingBuilds: [
+        { slug: 'h', request: 'reconcile', priority: 'high' },
+        { slug: 'l', request: 'reconcile', priority: 'low' },
+      ],
+      highClaims: 1,
+      normalClaims: 2,
+      startRequests: { low: 1 },
+    }
+    expect(waitingExplanation(capacity)).toBe(
+      [
+        '1 parked build waiting for a slot ahead of high ticket claims: h (high)',
+        '1 high ticket claim waiting ahead of normal and low parked work',
+        '2 normal ticket claims waiting ahead of low parked work',
+        '1 parked build waiting for a slot ahead of low ticket claims: l (low)',
+        '1 low start request waiting for a slot',
+      ].join('; '),
+    )
+    expect(slotWaitText('reconcile', 'high')).toBe(
+      'high reconcile waiting for a slot ahead of high ticket claims',
+    )
+    expect(slotWaitText('resume', 'low')).toBe(
+      'low resume waiting for a slot ahead of low ticket claims',
+    )
+  })
+
   test('waiting entries carry urgent priority and omit normal', () => {
     const capacity = dispatchCapacity([reverify('n'), urgent(reverify('u'))], 2, now)
     expect(capacity.waitingBuilds).toEqual([
