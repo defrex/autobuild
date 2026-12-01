@@ -1130,6 +1130,11 @@ slow cold resume of a stopped sandbox: retry, or suggest raising
 `recoveryTimeoutMs` within the hosted invocation budget. `at step fence` or
 `at step cleanup` points at sandbox or provider state worth checking before a
 retry; `at step preserve` at the checkout, forge credentials or branch.
+A dispatch log line `build X: resume deferred by the invocation budget` (or
+`provision deferred`), counted as `recoveryDeferred` or `provisioningDeferred`,
+is normal: nothing is charged and the next invocation runs that build first.
+The same build deferring across several invocations means the hosted budget
+cannot fit that work: report it, and do not retry it.
 
 Leaf restack and reconcile publication retry classified transient forge or transport
 failures six times after the initial attempt, waiting 30, 60, 120, 240, 300 and

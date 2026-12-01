@@ -85,6 +85,9 @@ const tickCountersSchema = z.strictObject({
    * invocation's remaining budget was shorter than the provider's
    * provisioning estimate. Optional so historical tick facts replay. */
   provisioningDeferred: z.number().int().nonnegative().optional(),
+  /** Builds whose stopped-sandbox recovery (or a launch waiting on one) the
+   * invocation budget deferred. Optional so historical tick facts replay. */
+  recoveryDeferred: z.number().int().nonnegative().optional(),
   /** Operator sandboxes idly stopped this tick. Added with the operator
    * sandbox; optional so historical tick facts replay. */
   sandboxIdleStops: z.number().int().nonnegative().optional(),
@@ -500,6 +503,21 @@ export const orchestratorSandboxEventPayloadSchemas = {
 } as const
 
 export const dispatcherStatusEventPayloadSchemas = {
+  /** A latest-only scheduling hint: the builds whose deadline-gated work
+   * (a provision or a stopped-sandbox recovery step) a bounded invocation
+   * deferred for budget. The next tick sweeps these builds first, re-deriving
+   * every decision from fresh build state; it is never authority. An empty
+   * list clears it. */
+  'dispatcher.work-deferred': z.strictObject({
+    builds: z
+      .array(
+        z.strictObject({
+          slug: z.string().min(1),
+          step: z.enum(['provision', 'resume', 'fence', 'preserve', 'cleanup']),
+        }),
+      )
+      .max(64),
+  }),
   /** Completed ticket-source measurement, independent of dispatcher runs. */
   'dispatcher.ticket-scan-completed': z.strictObject({
     startedAt: z.iso.datetime(),
@@ -1247,6 +1265,7 @@ const allowedActorKinds: Record<RepositoryEventType, readonly ActorKind[]> = {
   'dispatcher.tick-started': ['dispatcher'],
   'dispatcher.tick-completed': ['dispatcher'],
   'dispatcher.ticket-scan-completed': ['dispatcher'],
+  'dispatcher.work-deferred': ['dispatcher'],
   'dispatcher.ticket-source-dependency-limited': ['dispatcher'],
   'dispatcher.forge-degraded': ['dispatcher', 'kernel'],
   'dispatcher.forge-recovered': ['dispatcher', 'kernel', 'human'],
