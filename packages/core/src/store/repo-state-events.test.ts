@@ -63,6 +63,8 @@ function payloadShape(type: RepositoryEventType): Record<string, unknown> {
   switch (type) {
     case 'dispatcher.work-deferred':
       return { builds: [] }
+    case 'dispatcher.pass-cursors':
+      return { cursors: {} }
     case 'dispatcher.ticket-scan-completed':
       return {
         startedAt: '2026-10-14T00:00:00.000Z',
@@ -272,6 +274,23 @@ describe('projectRepositoryStateEvents', () => {
     // The latest wins; an empty list clears the hint.
     expect(projectRepositoryStateEvents([older, newer, anchor])).toEqual([newer, anchor])
     expect(repositoryReadFactsReducer.reduce([older, newer]).deferredWork?.builds).toEqual([])
+  })
+
+  test('the latest pass positions survive a later run anchor and fold into read facts', async () => {
+    const { repositoryReadFactsReducer } = await import('../kernel/read-facts')
+    const older = event('dispatcher.pass-cursors', {
+      seq: 30,
+      payload: { cursors: { janitor: 'b' } },
+    })
+    const newer = event('dispatcher.pass-cursors', { seq: 31, payload: { cursors: {} } })
+    const anchor = event('dispatcher.run-started', { seq: 32 })
+    expect(projectRepositoryStateEvents([older, anchor])).toEqual([older, anchor])
+    expect(projectRepositoryStateEvents([older, newer, anchor])).toEqual([newer, anchor])
+    expect(repositoryReadFactsReducer.reduce([older]).passCursors).toEqual({
+      seq: 30,
+      cursors: { janitor: 'b' },
+    })
+    expect(repositoryReadFactsReducer.reduce([older, newer]).passCursors?.cursors).toEqual({})
   })
 
   test('an empty journal derives an empty subset', () => {

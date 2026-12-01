@@ -8,6 +8,7 @@ import {
   optimizationProposerReadBudget,
   provisionContinuationGuardReadBudget,
   deferredWorkReadBudget,
+  passCursorsReadBudget,
   teardownAdoptionReadBudget,
   sampledMeasurementReadBudget,
 } from '../testing/reduced-read-budget'
@@ -1892,7 +1893,9 @@ describe('Dispatcher invocation budget', () => {
     // Only the first build was probed (and settled — merged is its durable
     // boundary); the second build's forge probe was never started, and no
     // later stage (recovery, resume, sweep, dispatch) ran either.
-    expect(report).toEqual({ ...emptyTickReport(), merged: 1 })
+    const { stages, ...counts } = report
+    expect(counts).toEqual({ ...emptyTickReport(), merged: 1 })
+    expect(stages?.at(-1)).toMatchObject({ stage: 'janitor', items: 1, stopped: 'deadline' })
     expect(h.forge.getPrStateCalls).toEqual([
       { workspacePath: '/ws/ab/pr-probe-first', number: 11 },
     ])
@@ -10989,6 +10992,10 @@ command = "run"
 
   test('the deferred-work stage reads only carried builds at 100 and 100,000 events', async () => {
     await deferredWorkReadBudget()
+  }, 60_000)
+
+  test('pass positions and targeted compatibility checks add no recurring reads', async () => {
+    await passCursorsReadBudget()
   }, 60_000)
 
   test('provision continuation guard read budget stays bounded at 100 and 100,000 events', async () => {

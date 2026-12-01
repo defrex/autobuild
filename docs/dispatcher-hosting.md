@@ -87,6 +87,16 @@ next tick recovers automatically without spending build infrastructure attempts.
 Project account slots never fall back to service-environment credentials.
 Observation, controls and cleanup continue during the hold.
 
+Each hosted invocation is one bounded pass. Its stages share the window: the
+janitor, the lease sweep and deferred work may each start items for half of the
+time left when they begin, the other stages for a quarter, and intake runs to
+the work deadline. Loops whose items stay listed (settlement, the janitor,
+hand-backs, dispatch recovery, resume and the lease sweep) continue on the next
+invocation after the last item they started; priority-ordered loops (node
+admission, start requests, ready tickets, ticket waits) keep their order. Each
+pass logs a `stages:` line; see
+[a stage keeps stopping at the work deadline](troubleshooting.md#a-stage-keeps-stopping-at-the-work-deadline).
+
 ### Origin-mode dispatcher with remote workspaces
 
 Commit a remote-compatible configuration to the base branch:
