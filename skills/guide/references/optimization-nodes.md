@@ -742,7 +742,7 @@ because a request is open. A node that is paused, blocked, has a pending command
 conflicted node restack, a landing intent or a merged or closed PR, or is
 deferred for runtime compatibility gets `optimization.proposal-deferred` with
 that reason instead, and is reconsidered once a fact that can clear it lands.
-The request takes a slot ahead of normal ticket claims, like node reconcile and
+The request takes a slot ahead of ticket claims at the node's level, like node reconcile and
 verification. Before the session starts, the dispatcher re-checks the request:
 when the node stopped, the active-hours budget is spent, or room fell below the
 recorded room, it records `optimization.proposal-withdrawn`, which clears the
@@ -832,11 +832,12 @@ build as an ordinary child.
 An attempt keeps the ordinary work grammar: plan, plan review, implement, code
 review, verify and finalize.
 
-An attempt claims at its node's priority. `ab priority <node> urgent` puts
-the node's attempts claimed afterwards in the urgent tier; an attempt already
-claimed keeps its build's priority. Nothing is reserved: an attempt waits for
-a free slot like any ready ticket, preempts nothing, and follows the source's
-order within its tier.
+An attempt claims at its node's level, any of `urgent`, `high`, `normal` or
+`low`, whether or not the ticket source stores priority. `ab priority <node>
+high` puts the node's attempts claimed afterwards in the high tier; an attempt
+already claimed keeps its build's level. Nothing is reserved: an attempt waits
+for a free slot like any ready ticket, preempts nothing, and follows the
+source's order within its tier.
 
 ### Attempt context
 

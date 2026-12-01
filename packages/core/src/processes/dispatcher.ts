@@ -1308,18 +1308,18 @@ export class Dispatcher {
   /** Per tick: finished leaves the admission gate turned away or deferred,
    * with their priority. Intake reserves their slots. */
   private readonly slotWaiters = new Map<string, BuildPriority>()
-  /** Per tick, in visit order: normal parked admissions that would have taken
-   * a free slot before this tick's dispatch evaluated urgent claims (SPEC §12
+  /** Per tick, in visit order: parked admissions that would have taken a free
+   * slot before this tick's dispatch evaluated higher-level claims (SPEC §12
    * "Slot admission order"). Nothing was written for them;
    * `admitDeferredParked` retries each through its generic path. */
   private readonly deferredAdmissions = new Map<string, 'leaf' | 'node' | 'proposer'>()
   /** Nodes `admitWaitingNodes` admitted in its current verification pass, so
    * proposer admission counts them even when provisioning or launch failed. */
   private passNodeAdmissions: Set<string> | undefined
-  /** Per tick: admission may defer normal parked work. Opened by `runTick`
-   * when claims can run, closed once urgent claims were evaluated. */
+  /** Per tick: admission may defer non-urgent parked work. Opened by
+   * `runTick` when claims can run, closed once claims were evaluated. */
   private admissionBoundary = false
-  /** Per tick: this tick's admission scan completed its urgent decision. Only
+  /** Per tick: this tick's admission scan decided claims at every level. Only
    * `dispatch` sets it. */
   private claimsEvaluated = false
   /** Per tick: the deferral key this tick's admission scan was forced for. */
@@ -2351,7 +2351,7 @@ export class Dispatcher {
   }
 
   /** `force` makes the scan due now, skipping the interval and the journal
-   * deferral: a deferred normal admission waits on this tick's urgent claims. */
+   * deferral: a deferred admission waits on this tick's higher-level claims. */
   private async scanCheckpoint(mode: 'admission' | 'observation', { force = false } = {}) {
     const digest = (await this.repoBuildDigests())
       .filter(({ digest }) => digest.readinessChangeSeq !== undefined)
@@ -4303,11 +4303,11 @@ export class Dispatcher {
 
   /**
    * Retry every admission deferred this tick, once this tick's admission scan
-   * has evaluated urgent claims. Each retry re-enters its generic path with
+   * has evaluated claims at every level. Each retry re-enters its generic path with
    * fresh state: a leaf through the lease sweep's per-build pass, a node
    * through node admission, a proposer through proposer admission. Without a
    * completed evaluation nothing launches: the waiters stay reserved in
-   * `slotWaiters` against normal claims and are decided again next tick.
+   * `slotWaiters` against claims at their level and are decided again next tick.
    */
   private async admitDeferredParked(
     report: TickReport,
@@ -8075,7 +8075,7 @@ export class Dispatcher {
   /**
    * End open ticket waits whose tickets settled (SPEC §11 "Ticket waits").
    * Every waited ticket completed: `wait.ended {cause: automatic}`, and the
-   * build resumes ahead of normal claims. Any waited ticket rejected (the
+   * build resumes ahead of claims at its level. Any waited ticket rejected (the
    * configured rejected role) or deleted: one `policy/wait-unresolvable`
    * escalation naming it, which the reducer reads as the wait's end. A wait
    * with tickets still pending stays in place.
@@ -8764,7 +8764,7 @@ export class Dispatcher {
     if (!this.claimGateOpen()) return
     const store = this.store
     const { tickets, config } = this.deps
-    // A normal parked admission deferred this tick waits on urgent claims:
+    // A parked admission deferred this tick waits on higher-level claims:
     // list now, once per deferral key; an unchanged key waits for a scan that
     // is due on its own.
     let force = false

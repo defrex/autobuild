@@ -86,20 +86,20 @@ spec → plan ⇄ plan-review → implement ⇄ code-review → verify:* → fin
   because grooming the node's objective and budget is the dispatch decision for
   them (see [optimization nodes](references/optimization-nodes.md#proposer-phase)). The dispatcher
   claims tickets that pass the `[tickets]` ready
-  gate — urgent tickets first, then `high`, `normal` and `low` ones together,
-  each class in the source's order —
+  gate — by level, `urgent`, `high`, `normal`, then `low`, each level in the
+  source's order —
   chooses a short immutable slug from the final conforming spec, and
   starts builds up to the top-level `capacity` bound, after slots reserved for
   integration nodes awaiting verification, reconcile or propose, for finished builds
   waiting to re-verify or reconcile, and for builds resuming after an answered
   escalation, a resumed pause or an ended ticket wait.
-  Free slots go to `manual` start requests, then urgent waiting work, then
-  urgent start requests and urgent tickets, then normal waiting work, then
-  normal start requests and every other ready ticket; a build is urgent when
-  its ticket is urgent and normal otherwise, decided at claim, and
-  `ab priority <slug> urgent|normal` changes an active build's
-  priority. An optimization node's attempts claim at the node's current
-  priority instead, so `ab priority <node> urgent` speeds up its attempts
+  Free slots go to `manual` start requests, then, for each level from
+  urgent to low, that level's waiting work, then its start requests and
+  ready tickets. A build takes its ticket's level, decided at claim (a
+  non-`manual` start request sets the request's level instead), and
+  `ab priority <slug> urgent|high|normal|low` changes an active build's
+  level. An optimization node's attempts claim at the node's current
+  level instead, so `ab priority <node> urgent` speeds up its attempts
   claimed afterwards. Priority orders free slots only.
   `capacity` counts slots. A build takes one by admission and holds it while
   Autobuild owes its next move, runner or not. It holds none while it waits on
@@ -108,7 +108,7 @@ spec → plan ⇄ plan-review → implement ⇄ code-review → verify:* → fin
   question does not release the slot while work Autobuild started goes on:
   other steps of its verify stage, or a recorded launch and its execution.
   Such a build keeps its slot through the answer and requests nothing. When
-  a wait ends it waits for a slot again ahead of normal ticket claims, so
+  a wait ends it waits for a slot again ahead of ticket claims at its level, so
   occupancy never exceeds `capacity`. Priority never preempts a running build.
   With `[policy].maxOpenPrs` set, open-PR backpressure pauses new ordinary
   claims of `high`, `normal` and `low` tickets (not `ab start` requests) once that many root PRs are open and unmerged, until
@@ -137,7 +137,7 @@ spec → plan ⇄ plan-review → implement ⇄ code-review → verify:* → fin
   filter, and its answer resumes the declaring phase like a wait answer. An
   operator may still end a wait early by answering its escalation (cause
   `operator`). A build whose runner has stopped then waits as a `resume`
-  request and takes a slot ahead of normal ticket claims (urgent work first). If its target moved, it first restacks onto the
+  request and takes a slot ahead of ticket claims at its level (higher levels first). If its target moved, it first restacks onto the
   target's current head (published work is replayed as one change, and a
   conflict reconciles first unless it is confined to declared `[generated]`
   files, which the kernel regenerates; with nothing published, the branch fast-forwards
@@ -1578,7 +1578,7 @@ backpressure keys `maxOpenPrs` (no default; unset disables backpressure),
 | `janitorBackoffMaxSeconds` | `300` | positive integer | Cap on exponential janitor retry delay, starting at 30 seconds. |
 | `harvestMaxDrift` | `3` | nonnegative integer | Other builds merged after the oldest unclaimed observation required to start a run; `0` disables drift. |
 | `maxOpenPrs` | unset | positive integer | Open unmerged root PRs (leaves and integration nodes, not children of a node) at which the dispatcher stops claiming `high`, `normal` and `low` tickets. Urgent claims, in-flight builds, reconciles and landings continue. Unset disables open-PR backpressure. |
-| `resumeOpenPrs` | `maxOpenPrs - 1` | nonnegative integer, at most `maxOpenPrs` | Once engaged, normal claims stay paused until the open root PR count is at or below this. Reaching `maxOpenPrs` takes precedence, so when this equals `maxOpenPrs` claims resume once the count falls below it. Inert without `maxOpenPrs`. |
+| `resumeOpenPrs` | `maxOpenPrs - 1` | nonnegative integer, at most `maxOpenPrs` | Once engaged, high, normal and low claims stay paused until the open root PR count is at or below this. Reaching `maxOpenPrs` takes precedence, so when this equals `maxOpenPrs` claims resume once the count falls below it. Inert without `maxOpenPrs`. |
 | `excludeHeldOpenPrs` | `false` | boolean | Leave PRs whose active landing command is `hold` out of the count. Inert without `maxOpenPrs`. |
 
 Dispatch failures share one budget across stages until runner attachment. At
@@ -2490,16 +2490,14 @@ issue links refuses any write naming them, names itself, and writes nothing.
 other value is refused before anything is written, and an update without it
 leaves the level alone. Harvest files proposals at `normal`.
 
-- **Dispatch.** `urgent` claims the ticket before all other ready work and
-  ahead of normal builds waiting for a slot; `high`, `normal` and `low` follow
-  together in source order (the hosted source lists them by level). Blockers
-  and every other gate still apply, and nothing preempts a running build.
-  Only urgent bypasses open-PR backpressure.
-- **Builds.** Build priority stays two-level: an urgent ticket claims an urgent
-  build, every other level a normal one. `ab priority <slug> urgent|normal`
-  changes an existing build's priority without touching its ticket. An
-  optimization attempt ignores its ticket's priority and claims at its node's
-  current priority.
+- **Dispatch.** Ready work is claimed by level, `urgent` first and `low`
+  last, each level in source order, and each level goes ahead of lower-level
+  builds waiting for a slot. Blockers and every other gate still apply, and
+  nothing preempts a running build. Only urgent bypasses open-PR backpressure.
+- **Builds.** A build takes its ticket's level.
+  `ab priority <slug> urgent|high|normal|low` changes an existing build's
+  level without touching its ticket. An optimization attempt ignores its
+  ticket's priority and claims at its node's current level.
 - **Storage.** File frontmatter `priority = "<level>"` (no key for normal);
   hosted stores all four. Linear maps Urgent, High and Low to the matching
   levels and Medium or No priority to `normal`; writing `normal` sets No
@@ -2720,7 +2718,7 @@ verification progress or failure and the merge mode in parentheses. Before
 a policy decision, label-dependent modes may read `policy pending`. A current
 verified node adds `verified`. Only restack conflicts, current verification
 failures (file a repair child targeting the node), a node waiting for a runner
-slot ahead of normal ticket claims, and readiness awaiting consent add a list
+slot ahead of ticket claims at its level, and readiness awaiting consent add a list
 alert. Consent names `l` and `ab merge <slug>`. Branch,
 restack state and conflicting files remain in detail, along with every child's
 ticket id, title and live phase (or queued/merged), open-first counts, verification
@@ -2749,7 +2747,7 @@ parenthesized note beside it (`merge decision`) says which case. The header's
 | green | held | `STARTING` | no runner works yet: provisioning a newly claimed build, a relaunch, spec publication, an upgrade drain, a suspended session |
 | green | held | `PAUSING` | a pause was requested and the runner is still stopping |
 | green | held | `ABORTING` | an abort was requested and the runner is still stopping |
-| teal | requested | `QUEUED` | parked work waiting for admission; the note names the request (`resume`, `reconcile`, `verification`, `reopen`, `propose`) and marks urgent waiters |
+| teal | requested | `QUEUED` | parked work waiting for admission; the note names the request (`resume`, `reconcile`, `verification`, `reopen`, `propose`) and marks urgent, high and low waiters |
 | amber | none | `WAITING` | a finished pipeline waiting for a merge decision (`merge decision`) or on hold (`on hold`), an entered ticket wait (`on <ids>`), or a `revise-spec` answer waiting for its revision (`spec revision`) |
 | amber | none | `MERGING` | a finished pipeline with merge consent, waiting for merge gates or the forge |
 | amber | none | `PAUSED` | an acknowledged pause |
@@ -3019,7 +3017,7 @@ to the build's event log and apply the same write-time checks.
 | Stop an optimization node | `ab objective <node> --stop [--drain\|--abort] [--json] [--store <ref>]` | CLI/tool request (`optimization.stop`). Without a flag the objective's stop mode applies (abort by default). Final, and not merge consent. | `optimization.stopped`; dispatcher `build.abort-requested` per aborted attempt, then `attempt.settled` |
 | Settle an unmeasured merge | `ab objective <node> --settle-unmeasured <proposal\|build> --policy release-unmeasured [--note <text>] [--json] [--store <ref>]` | CLI/tool request (`optimization.settle-unmeasured`). Only for an attempt listed as an unmeasured merge; releases its slot once, never as accepted. | `attempt.settled {outcome: merged-unmeasured}` |
 | Hold merge | `ab hold <slug> [--reason <text>] [--store <ref>]` | Select a build and press `o`, including before readiness. | `build.hold-requested` (optional `reason`), then `landing.command-acknowledged` after native cancellation |
-| Set build priority | `ab priority <slug> urgent\|normal [--store <ref>]` | CLI/tool request (`builds.control` action `priority`); changes only the build's slot-admission order, never its ticket, and never preempts running work. On an optimization node it also sets the tier its attempts claim in afterwards. A build priority is only `urgent` or `normal`; `ab start`'s `manual` tier is admission-only. | `build.priority-set` |
+| Set build priority | `ab priority <slug> urgent\|high\|normal\|low [--store <ref>]` | CLI/tool request (`builds.control` action `priority`); changes only the build's slot-admission level, never its ticket, and never preempts running work. On an optimization node it also sets the level its attempts claim at afterwards. `ab start`'s `manual` tier is admission-only, never a build level. | `build.priority-set` |
 | Answer blockers with guidance | `ab answer <slug> <text> [--store <ref>]` | Select a blocked build, press `r`, enter text, then Enter. | One `escalation.answered` with `resolution: guidance` per applicable blocker. |
 | Retry blockers without guidance | `ab answer <slug> [--store <ref>]` | Open the same `r` field and press Enter empty or whitespace-only. | One `escalation.answered` with `resolution: retry` per applicable blocker. |
 | Dismiss cited finding chains | `ab answer <slug> --dismiss [--store <ref>]` | CLI only; build detail names the command. | One `escalation.answered` with `resolution: dismiss-finding` per blocker that cites a real review finding. |
@@ -3027,7 +3025,7 @@ to the build's event log and apply the same write-time checks.
 | Revise spec from a file | `ab answer <slug> --revise-spec <file> [--store <ref>]` | CLI only; build detail names the command. | For leaves, human `escalation.answered` then kernel `spec.revised`; eligible nodes publish `spec.revised` with operator provenance. |
 | Re-import revised ticket spec | `ab answer <slug> --revise-spec-from-ticket [--store <ref>]` | CLI only; build detail names the command. | The same leaf answer or direct node `spec.revised` protocol. |
 | Reopen a finished leaf | `ab reopen <slug> [--feedback <text>] [--revise-spec <file> \| --revise-spec-from-ticket] [--store <ref>]` | CLI/tool request (`builds.reopen`); only for a leaf waiting for its merge decision. Feedback alone returns to implement; a spec revision restarts from plan; the PR and branch are kept. | `build.reopened`; with a spec, kernel `spec.revised` with operator provenance |
-| Start one ticket | `ab start <ticket-id> [--priority manual\|urgent\|normal] [--cancel] [--json] [--store <ref>]` | CLI/tool request (`tickets.start`, optional `priority`); works while intake is off or open-PR backpressure is engaged, takes a free slot in its priority's admission tier, and claims no other ticket. | `ticket.start-requested {priority}` (or `ticket.start-cancelled`), then one dispatcher `ticket.start-settled` with its outcome and priority |
+| Start one ticket | `ab start <ticket-id> [--priority manual\|urgent\|high\|normal\|low] [--cancel] [--json] [--store <ref>]` | CLI/tool request (`tickets.start`, optional `priority`); works while intake is off or open-PR backpressure is engaged, takes a free slot in its priority's admission tier, and claims no other ticket. | `ticket.start-requested {priority, level?}` (or `ticket.start-cancelled`), then one dispatcher `ticket.start-settled` with its outcome and tier |
 | Abort | `ab abort <slug> [--to triage\|ready] [--reason <text>] [--store <ref>]` | Select any non-terminal build and press `a`, then Enter to confirm (Escape cancels); the dashboard aborts to triage. | `build.abort-requested`, then repository `ticket.handed-back` after cleanup moves the ticket (an optimization attempt instead settles `aborted` and its ticket moves to the rejected role) |
 
 `ab start <ticket-id>` is for working one ticket while intake stays off — a
@@ -3051,15 +3049,15 @@ say why it could not start. While pending, the request is listed by
 withdraws it.
 
 `--priority` picks the request's slot-admission tier. `manual`, the default, goes
-ahead of every waiting build and ticket claim, urgent ones included. `urgent`
-waits for urgent parked work (nodes and finished or waiting builds that must
-run again), then goes ahead of urgent ready tickets and all normal work.
-`normal` waits for normal parked work and urgent claims, then goes ahead of
-normal ready tickets. A pending request reserves its slot ahead of the tiers it
+ahead of every waiting build and ticket claim, urgent ones included. A level
+tier, `urgent`, `high`, `normal` or `low`, waits for waiting work at that level
+or above (nodes and finished or waiting builds that must run again) and for
+every higher level's claims, then goes ahead of that level's ready tickets and
+all lower-level work. A pending request reserves its slot ahead of the tiers it
 outranks until it settles or is cancelled. Every tier bypasses intake off and
 open-PR backpressure for the named ticket only, and none preempts a running
-build. The claimed build is `urgent` when the request or its ticket is
-`urgent`, and normal otherwise; `manual` is never a build priority.
+build. The claimed build takes the request's level, or its ticket's level for
+a `manual` request; `manual` is never a build level.
 
 The two `--all` forms and the global-row keys are one walk behind two surfaces.
 The repository pause is written first and intake second, both absolutely —
@@ -3295,9 +3293,9 @@ runtime; historical starts without metadata display `runtime unrecorded`.
 With `[policy].maxOpenPrs` configured and a dispatcher holding the
 repository, an `open-PR backpressure:` line (`capacity.backpressure` in JSON:
 `active`, `openPrs`, `maxOpenPrs`, `resumeOpenPrs`, `excludeHeld`) says whether
-normal intake is paused. With a readable held configuration, a `slots:` line
+high, normal and low intake is paused. With a readable held configuration, a `slots:` line
 after `capacity:` groups the builds the dispatcher counts as `held`,
-`requested` (with each request and an `urgent` marker) and `none`
+`requested` (with each request and an `urgent`, `high` or `low` marker) and `none`
 (`capacity.slots` in JSON, by slug); `occupied` counts the held entries. The
 dispatcher records
 `dispatcher.open-pr-backpressure-engaged` and `-cleared` only on transitions.
@@ -3319,7 +3317,7 @@ liveness; `PROGRESS` is the age of the latest durable event. A literal
 heartbeat is at least one hour newer than its latest event. It is a visibility
 signal, not a stalled/dead verdict. `SLOT` (`slot` in JSON) is the build's
 slot state by the rules the dispatcher admits work by: `held`,
-`requested <request>` with an `urgent` suffix for urgent work, or `none`; `—`
+`requested <request>` with an `urgent`, `high` or `low` suffix, or `none`; `—`
 for a done build. `unknown`, or no `slot` in JSON, is an older server's answer;
 never read it as `none`. `STATUS` prints the build's status word with its note
 (see "Status words"), and JSON adds it as `statusWord` while `status` stays
