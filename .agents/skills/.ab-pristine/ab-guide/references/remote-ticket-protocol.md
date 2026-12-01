@@ -235,6 +235,25 @@ header in seconds when its database is saturated (no free connection slots, or
 a pool acquisition timed out) or when the service is shutting down. The
 response carries no backend detail.
 
+The client retries transient failures exactly as the store client does: a
+`429`, `502`, `503`, `504`, a `500` with `kind: "internal"` or no protocol body,
+or a transport failure, at most three attempts within one 10 s bound.
+
+- **Retried on any transient failure:** `policy`, `list-ready`,
+  `list-targeting`, `list-page`, `search`, `states`, `state-counts`, `get`,
+  `dependency-states`, `transition`, `update`, `add-blocker`, `remove-blocker`,
+  `mutate-if-revision`, and `create` with an idempotency key. Each is a read or
+  a set-or-replace write; a repeated revision check fails as a typed conflict.
+- **Never retried after a response:** `claim`, `comment`, `add-state` and an
+  unkeyed `create`. They retry only a `429` or a transport failure that
+  preceded delivery.
+- **Exhaustion** surfaces as `RemoteUnavailableError` with the service's
+  message; `AuthError` and the typed protocol errors keep precedence.
+
+A dispatcher publishes `policy` and settles `list-targeting` at its first tick
+boundary rather than while it starts, so a transient failure there fails only
+that tick.
+
 The shared `TicketSource` contract is normative for protocol implementations.
 Project partitions must be isolated. The direct Linear client retains its
 separate opt-in GraphQL contract; this protocol does not proxy Linear.
@@ -392,8 +411,12 @@ response without the header, or a `404` or `400` refusal of `list-targeting`
 without it, means the service predates the operation. Against such a service
 the client never declares it, and integration observation uses the exhaustive
 listing by that explicit decision. An inconclusive probe (a network failure or
-an unmarked gateway error) fails source construction. A targeted read the
-service later refuses fails closed, with no fallback within the pass.
+an unmarked gateway error) fails preparation. An ordinary consumer prepares
+while constructing the source, so construction fails. A dispatcher prepares at
+its first tick boundary: exhausted transient unavailability fails that tick and
+preparation runs again at the next one, while any other failure stops the run.
+A targeted read the service later refuses fails closed, with no fallback within
+the pass.
 
 ## Issue links
 
@@ -491,8 +514,9 @@ ticket grants and harvest delegations receive `403`.
 Every `/tickets/*` response, including errors, carries
 `x-autobuild-ticket-paging: 1`. A current client declares `listPage` only after
 a response from the service has carried that header. It settles the decision on
-the response that already finishes source construction (the policy sync or the
-targeted-listing probe), with no extra probe. An ok response without the header
+the response that already finishes preparation (the policy sync or the
+targeted-listing probe), with no extra probe, whether preparation runs during
+ordinary source construction or at a dispatcher's first tick. An ok response without the header
 means the service predates the operation. Against such a service the client
 never declares `listPage`, and paged operator listings read `list-ready` and
 slice it, as for any source without native paging. A `list-page` request that the
@@ -536,7 +560,7 @@ for duplicate checks before filing:
 Every `/tickets/*` response, including errors, carries
 `x-autobuild-ticket-search: 1`. A current client declares `search` only after a
 response from the service has carried that header, settled on the response that
-already finishes source construction, with no extra probe. Against a service
+already finishes preparation, with no extra probe. Against a service
 predating the operation (an ok response without the header) the client never
 declares `search`, so callers refuse with `TicketSearchUnsupported` before any
 request and nothing is listed. A `search` request that the service later refuses

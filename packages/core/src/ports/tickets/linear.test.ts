@@ -3305,7 +3305,7 @@ describe('Linear under a bounded dispatcher invocation', () => {
         signal?.addEventListener('abort', () => reject(signal.reason), { once: true }),
       )
     }) as unknown as typeof fetch
-    const source = await dispatcherTicketSource(
+    const { tickets: source } = await dispatcherTicketSource(
       { source: 'linear', teamKey: 'ENG', readyState: 'Ready' },
       {
         env: { LINEAR_API_KEY: 'lin_api_test' },

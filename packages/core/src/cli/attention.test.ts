@@ -201,7 +201,7 @@ describe('repository attention projection', () => {
     ])
   })
 
-  test.each(['dispatcher.tick-completed', 'dispatcher.run-stopped', 'dispatcher.run-started'])(
+  test.each(['dispatcher.tick-completed', 'dispatcher.run-stopped'])(
     '%s ends a tick episode',
     (type) => {
       const projection = new RepositoryAttention()
@@ -219,14 +219,18 @@ describe('repository attention projection', () => {
     },
   )
 
-  test('foreign tick success/stop does not clear failure, a different failing run starts a new clock', () => {
+  test('a foreign stop or new run keeps the episode, a later failing run extends it, any completed tick ends it', () => {
     const projection = new RepositoryAttention()
     projection.fold(failed(1))
     projection.fold(repo('dispatcher.run-stopped', { run: 'old' }, 2))
+    projection.fold(repo('dispatcher.run-started', { run: 'new' }, 3, 100))
     expect(projection.pending(at(300_000))).toHaveLength(1)
-    projection.fold(failed(3, 300_000, 'new'))
-    expect(projection.pending(at(300_001))).toEqual([])
-    expect(projection.pending(at(600_000))[0]?.identity).toBe('tick:3')
+    projection.fold(failed(4, 300_000, 'new'))
+    expect(projection.pending(at(300_001))).toMatchObject([
+      { identity: 'tick:1', observation: { run: 'new', firstFailure: start } },
+    ])
+    projection.fold(repo('dispatcher.tick-completed', { run: 'other' }, 5, 300_002))
+    expect(projection.pending(at(600_000))).toEqual([])
   })
 })
 
