@@ -1,7 +1,15 @@
 import semver from 'semver'
 import { z } from 'zod'
 import { AUTOBUILD_VERSION, REMOTE_STORE_PROTOCOL_VERSION } from './version'
-import { projectReducerValue, type ReducerValueCatalog } from '../reducer-value-validation'
+import {
+  CURRENT_REDUCER_VALUES,
+  projectReducerValue,
+  propEntries,
+  unionCandidates,
+  projectsOnto,
+  type ReducerValueCatalog,
+} from '../reducer-value-validation'
+import { RELEASED_VALUE_POLICY_BY_SITE, type ReleasedValuePolicy } from './released-value-policy'
 import {
   RELEASED_CLIENTS,
   releaseLine,
@@ -152,7 +160,8 @@ export function healthIdentity(
   }
 }
 
-/** A successful server answer cannot be represented by this client's reducer. */
+/** A successful server answer cannot be represented by this client's reducer.
+ * Terminal for every reader: retrying cannot make the value representable. */
 export class ReducerValueIncompatibilityError extends Error {
   override readonly name = 'ReducerValueIncompatibilityError'
   constructor(
@@ -163,15 +172,17 @@ export class ReducerValueIncompatibilityError extends Error {
     readonly reason: string,
   ) {
     super(
-      `incompatible reducer ${reducer}: client version ${clientVersion}, server version ${serverVersion ?? '(unavailable)'}; ${reason}`,
+      `incompatible reducer ${reducer}: client version ${clientVersion}, server version ${serverVersion ?? '(unavailable)'}; ${reason}; Autobuild ${AUTOBUILD_VERSION} cannot represent the server's answer — align this client with the service: upgrade the service first, then this project's @defrex/autobuild, or run the CLI that matches the service`,
     )
   }
 }
 
 /** Answer a published client as its release can read: project the canonical
- * value onto the release's frozen shape and stamp the version it expects. A value
- * the release cannot represent is returned unchanged, so the client raises its
- * typed incompatibility error rather than misreading it. */
+ * value onto the release's frozen shape and stamp the version it expects.
+ * Widened literals at sites declared in the released-value policy are rewritten
+ * to an older equivalent or, when optional and descriptive, omitted. Any other
+ * value the release cannot represent is returned unchanged, so the client
+ * raises its typed incompatibility error rather than misreading it. */
 export function reducerValueForClient<T extends { version: number; value: unknown }>(
   client: {
     version: string | null
@@ -210,89 +221,135 @@ export function reducerValueForClient<T extends { version: number; value: unknow
   }
 }
 
-/** Only the optional display event may be omitted when a release predates its
- * discriminant. Progress, sequence and required compatibility facts stay intact.
- * The catalog-directed walk covers nested build state without reading history. */
-function projectReleasedValue(name: string, value: unknown, catalog: ReducerValueCatalog) {
+const eventTypeIndexes = new WeakMap<ReducerValueCatalog, Map<string, string[]>>()
+/** Object schemas of `catalog` keyed by their required literal `type`. Built
+ * once per (static) catalog, so the lookup is bounded. */
+function eventTypeIndex(catalog: ReducerValueCatalog): Map<string, string[]> {
+  let index = eventTypeIndexes.get(catalog)
+  if (index) return index
+  index = new Map()
+  for (const [id, shape] of Object.entries(catalog.schemas)) {
+    const type = shape.kind === 'object' ? shape.props?.type : undefined
+    const literal = type && !type.optional ? catalog.schemas[type.type] : undefined
+    if (literal?.kind !== 'literal' || typeof literal.value !== 'string') continue
+    index.set(literal.value, [...(index.get(literal.value) ?? []), id])
+  }
+  eventTypeIndexes.set(catalog, index)
+  return index
+}
+
+/** The catalog-directed walk covers nested build state without reading history.
+ *
+ * - Declared policy sites rewrite or omit widened literals (see
+ *   `released-value-policy.ts`); refuse sites and undeclared values stay as
+ *   they are, so the answer goes back unchanged.
+ * - An optional `lastEvent` the release cannot represent is omitted when its
+ *   type is unknown to the release, or when it is a well-formed event under the
+ *   server's own catalog whose payload carries values the release predates. A
+ *   malformed display event is left in place, so the answer goes back
+ *   unchanged and the client raises its typed error.
+ * - `seenTypes` keeps the members the release knows.
+ *
+ * Exported for the coverage sweep; servers call `reducerValueForClient`. */
+export function projectReleasedValue(
+  name: string,
+  value: unknown,
+  catalog: ReducerValueCatalog,
+  policy: ReadonlyMap<string, ReleasedValuePolicy> = RELEASED_VALUE_POLICY_BY_SITE,
+  current: ReducerValueCatalog = CURRENT_REDUCER_VALUES,
+) {
   const root = catalog.roots[name]
   if (!root) return { path: '$', expected: 'known reducer' }
-  function adapt(id: string, input: unknown): unknown {
-    const shape = catalog.schemas[id]!
+  const schemas = catalog.schemas
+  const OMIT = Symbol('omit')
+  /** A declared older equivalent for a string the release cannot represent. */
+  function downgrade(path: string, input: unknown, type: string, optional: boolean): unknown {
+    if (typeof input !== 'string') return input
+    const entry = policy.get(`${name}:${path}`)
+    if (!entry || entry.kind === 'refuse' || projectsOnto(catalog, type, input)) return input
+    if (entry.kind === 'map') {
+      const target = entry.map[input]
+      return target !== undefined && projectsOnto(catalog, type, target) ? target : input
+    }
+    return optional && entry.values.includes(input) ? OMIT : input
+  }
+  function adapt(id: string, input: unknown, path: string): unknown {
+    const shape = schemas[id]!
     if (shape.kind === 'union') {
-      for (const member of shape.items as string[]) {
-        const candidate = adapt(member, input)
-        const result = projectReducerValue('candidate', candidate, {
-          ...catalog,
-          roots: { candidate: { value: member } },
-        })
-        if (!('path' in result)) return candidate
+      const members = unionCandidates(schemas, shape, input)
+      // Sole possible member: the root projection decides, exactly as a
+      // failed per-member check would have left the input unchanged.
+      if (members.length === 1) return adapt(members[0]!, input, path)
+      for (const member of members) {
+        const candidate = adapt(member, input, path)
+        if (projectsOnto(catalog, member, candidate)) return candidate
       }
       return input
     }
-    if (shape.kind === 'array' && Array.isArray(input))
-      return input.map((item) => adapt(shape.items as string, item))
+    if (shape.kind === 'array' && Array.isArray(input)) {
+      const items = shape.items as string
+      const out: unknown[] = []
+      for (const item of input) {
+        const next = downgrade(`${path}[]`, item, items, true)
+        if (next !== OMIT) out.push(adapt(items, next, `${path}[]`))
+      }
+      return out
+    }
     if (shape.kind !== 'object' || !input || typeof input !== 'object' || Array.isArray(input))
       return input
     const out = { ...input } as Record<string, unknown>
-    for (const [key, prop] of Object.entries(shape.props ?? {})) {
+    for (const [key, prop] of propEntries(shape)) {
       if (!(key in out)) continue
+      const at = `${path}.${key}`
       if (key === 'lastEvent' && prop.optional) {
-        const result = projectReducerValue('event', out[key], {
-          ...catalog,
-          roots: { event: { value: prop.type } },
-        })
         const event = out[key]
-        function knowsType(id: string): boolean {
-          const variant = catalog.schemas[id]!
-          if (variant.kind === 'union') return (variant.items as string[]).some(knowsType)
-          const type = variant.props?.type
-          if (!type || !event || typeof event !== 'object' || !('type' in event)) return false
-          return !(
-            'path' in
-            projectReducerValue('type', event.type, {
-              ...catalog,
-              roots: { type: { value: type.type } },
-            })
-          )
-        }
+        const adapted = adapt(prop.type, event, at)
         if (
-          'path' in result &&
+          !projectsOnto(catalog, prop.type, adapted) &&
           event &&
           typeof event === 'object' &&
           'type' in event &&
           typeof event.type === 'string' &&
-          !knowsType(prop.type)
-        ) {
+          (!knowsType(prop.type, event.type) || wellFormed(event.type, event))
+        )
           delete out[key]
-          continue
-        }
+        else out[key] = adapted
+        continue
       }
       // seenTypes is the set of event types this reader can act on, rather
       // than an event history. Retain its known members; compatibility facts
       // and sequence/progress remain the server's canonical answer.
       if (key === 'seenTypes' && Array.isArray(out[key])) {
-        const array = catalog.schemas[prop.type]!
+        const array = schemas[prop.type]!
         if (array.kind === 'array') {
           out[key] = (out[key] as unknown[]).filter(
             (type) =>
-              typeof type !== 'string' ||
-              !(
-                'path' in
-                projectReducerValue('type', type, {
-                  ...catalog,
-                  roots: { type: { value: array.items as string } },
-                })
-              ),
+              typeof type !== 'string' || projectsOnto(catalog, array.items as string, type),
           )
           continue
         }
       }
-      out[key] = adapt(prop.type, out[key])
+      const next = downgrade(at, out[key], prop.type, prop.optional)
+      if (next === OMIT) delete out[key]
+      else out[key] = adapt(prop.type, next, at)
     }
     if (shape.index)
       for (const key of Object.keys(out))
-        if (!Object.hasOwn(shape.props ?? {}, key)) out[key] = adapt(shape.index, out[key])
+        if (!Object.hasOwn(shape.props ?? {}, key))
+          out[key] = adapt(shape.index, out[key], `${path}[*]`)
     return out
   }
-  return projectReducerValue(name, adapt(root.value, value), catalog)
+  /** Whether some variant of the release's slot declares this event type. */
+  function knowsType(id: string, type: string): boolean {
+    const variant = schemas[id]!
+    if (variant.kind === 'union')
+      return (variant.items as string[]).some((item) => knowsType(item, type))
+    const discriminant = variant.props?.type
+    return discriminant !== undefined && projectsOnto(catalog, discriminant.type, type)
+  }
+  /** Well formed under the server's own catalog as a variant of its type. */
+  function wellFormed(type: string, event: object): boolean {
+    return (eventTypeIndex(current).get(type) ?? []).some((id) => projectsOnto(current, id, event))
+  }
+  return projectReducerValue(name, adapt(root.value, value, '$'), catalog)
 }
