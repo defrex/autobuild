@@ -28,6 +28,43 @@ tile's `id`, `frame`, `index` (1-based), `count`, `top`, `height` and `png`
 path. Tiles are contiguous and together cover every row of the page. Frames
 that fit are unchanged.
 
+## Reference comparison and view tiles
+
+Every frame with a `reference` (the four landing baselines) is compared with
+its approved PNG by the capture tool, not by eye. The inventory entry gains a
+`comparison` with the `reference` path, `result`, `captureSha256`,
+`referenceSha256`, `captureSize` and `referenceSize`. The report repeats each
+result, with both hashes, in a **Landing reference comparisons** section.
+
+| `result` | meaning |
+|---|---|
+| `identical` | capture bytes equal reference bytes; nothing is decoded |
+| `pixel-identical` | bytes differ, decoded RGBA pixels are equal |
+| `imperceptible` | same size, every channel within 2/255 |
+| `differs` | sizes differ, or some channel differs by more than 2/255 |
+
+`imperceptible` and `differs` also record `differingPixels`,
+`maxChannelDelta` and `changedRows`: inclusive row bands, joined across gaps
+of up to 16 rows, at most 50 bands. A size difference records no bands.
+`identical`, `pixel-identical` and `imperceptible` are matches and need no
+visual judgment. Only `differs` is compared visually.
+
+Those two results also get **view tiles** of the capture (`viewTiles`,
+`<frame-id>-view-<i>-of-<n>.png`) and the reference (`referenceViewTiles`,
+`<frame-id>-reference-view-<i>-of-<n>.png`). These are full-width row strips at
+most `min(1568, floor(1,150,000 / width))` rows tall: 798 at 1440 px and 1568
+at 390 px. An image viewer shows that size without downscaling, so text stays
+legible. Consecutive tiles overlap by exactly 48 rows, so a line cut at one
+edge appears whole in the next. Each tile records `source`, `index`, `count`,
+`top`, `height`, `png` and `changed` (its rows include a changed band, or the
+sizes differ). View tiles are viewing aids. They are never attached as
+evidence and never used as references: the whole `<frame-id>.png`, or its
+ceiling tiles, stays the evidence and the source of any reference refresh.
+
+A segmented frame has no single capture file, so it is compared by pixels with
+`captureSha256: null` and is never `identical`. A missing or undecodable
+reference fails capture as a page-or-tool error.
+
 ## Tall pages
 
 A full-page frame taller than 16,384 px is shot in balanced vertical segments
@@ -131,8 +168,10 @@ capture errors. Per-attempt `*-paint-*.json` diagnostics retain coordinates,
 coverage and failures. Two fresh-profile attempts are allowed; rejected PNGs
 are removed and exhaustion publishes no complete inventory.
 
-A `classification: capture-error` report or visually suspicious missing pixels
-requires one complete capture rerun, preserving both reports. A successful rerun
+Exact and imperceptible reference matches never enter recovery: their
+comparison is complete evidence. A `classification: capture-error` report, or
+visually suspicious missing pixels in a `differs` frame's view tiles, requires
+one complete capture rerun, preserving both reports. A successful rerun
 still requires all visual and provenance checks. Never pass incomplete evidence;
 if it remains unavailable, attach nothing and use `ab escalate` with report
 references, not a site-defect verdict. When the manifest range changes none of a

@@ -7,6 +7,7 @@ import {
   type Probe,
   discoverFrames,
   chromiumBinary,
+  type CaptureResult,
   type CaptureSegment,
   type CaptureTile,
   probeProblems,
@@ -115,8 +116,74 @@ describe('website capture', () => {
       }
       const report = await Bun.file(join(dir, 'verify-report.md')).text()
       expect(report).toContain('PASS: `phone-remote` has no sideways scroll')
+      expect(report).toContain('## Landing reference comparisons')
+      const { sha256 } = await import('./website-capture-compare')
+      for (const { frame, comparison } of inventory as CaptureResult[]) {
+        const reference = await Bun.file(join(import.meta.dir, '..', frame.reference!)).bytes()
+        expect(comparison!.referenceSha256).toBe(sha256(reference))
+        expect(comparison!.captureSha256).toBe(
+          sha256(await Bun.file(join(dir, `${frame.id}.png`)).bytes()),
+        )
+        // Fonts are host-dependent, so an exact match is not asserted; a non-exact
+        // frame must carry view tiles of both images covering every row.
+        if (comparison!.result === 'identical' || comparison!.result === 'pixel-identical') continue
+        for (const [tiles, height] of [
+          [comparison!.viewTiles!, comparison!.captureSize.height],
+          [comparison!.referenceViewTiles!, comparison!.referenceSize.height],
+        ] as const) {
+          expect(tiles[0]!.top).toBe(0)
+          expect(tiles.at(-1)!.top + tiles.at(-1)!.height).toBe(height)
+          for (const tile of tiles) expect(existsSync(join(dir, `${tile.id}.png`))).toBe(true)
+        }
+      }
     },
     120_000,
+  )
+
+  test.skipIf(!chromium)(
+    'a frame that differs from its reference gets legible view tiles of both and stays whole',
+    async () => {
+      const { decodePng, encodePng } = await import('./website-capture-png')
+      const { viewTileRows } = await import('./website-capture-compare')
+      const { mkdir, writeFile } = await import('node:fs/promises')
+      const files = fixtureFiles(Array.from({ length: 40 }, (_, i) => `<p>line ${i}</p>`).join(''))
+      const docs = discoverFrames(files).find(
+        (f) => f.kind === 'docs' && f.page === 'docs/index.html' && f.width === 390,
+      )!
+      const refDir = scratchDir('website-reference')
+      ownedOutput.add(refDir)
+      await mkdir(refDir, { recursive: true })
+      // A white 390x2000 reference: a different height from the fixture page.
+      const white = new Uint8Array(390 * 3).fill(255)
+      await writeFile(
+        join(refDir, 'ref.png'),
+        encodePng({ width: 390, colorType: 2, ancillary: [], rows: Array(2000).fill(white) }),
+      )
+      const reference = join('.ab', `website-reference-${process.pid}`, 'ref.png')
+      const dir = scratchDir('website-differs')
+      await capture({
+        files,
+        frames: [{ ...docs, reference }],
+        outputDir: dir,
+        includeMotionSamples: false,
+      })
+      const [entry]: CaptureResult[] = await Bun.file(join(dir, 'inventory.json')).json()
+      const comparison = entry!.comparison!
+      expect(comparison.result).toBe('differs')
+      expect(comparison.referenceSize).toEqual({ width: 390, height: 2000 })
+      expect(existsSync(join(dir, `${entry!.frame.id}.png`))).toBe(true)
+      const report = await Bun.file(join(dir, 'verify-report.md')).text()
+      expect(report).toContain(`DIFFERS: \`${entry!.frame.id}\``)
+      expect(comparison.referenceViewTiles!.length).toBe(2)
+      for (const tile of [...comparison.viewTiles!, ...comparison.referenceViewTiles!]) {
+        expect(tile.changed).toBe(true)
+        expect(report).toContain(`\`${tile.id}\``)
+        const image = decodePng(await Bun.file(join(dir, `${tile.id}.png`)).bytes())
+        expect([image.width, image.height]).toEqual([390, tile.height])
+        expect(tile.height).toBeLessThanOrEqual(viewTileRows(390))
+      }
+    },
+    60_000,
   )
 })
 

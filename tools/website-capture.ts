@@ -4,8 +4,18 @@ import { tmpdir } from 'node:os'
 import { join, relative, resolve, sep } from 'node:path'
 import { buildFiles, type SiteFiles } from '../packages/website/src/build'
 import { SEAMS } from '../packages/website/src/seams'
+import {
+  compareToReference,
+  cutViewTiles,
+  ordinal,
+  type ReferenceComparison,
+  type ViewTile,
+  viewTileId,
+  viewTileRanges,
+  viewTileRows,
+} from './website-capture-compare'
 import { CaptureError, inspectPaint, type PaintRegion } from './website-capture-paint'
-import { ARTIFACT_MAX_BYTES, decodePng, tilePng } from './website-capture-png'
+import { ARTIFACT_MAX_BYTES, type DecodedPng, decodePng, tilePng } from './website-capture-png'
 
 const REPO_ROOT = join(import.meta.dir, '..')
 export const DEFAULT_OUTPUT_DIR = join(REPO_ROOT, '.ab', 'website-frames')
@@ -580,10 +590,9 @@ export interface CaptureResult {
   tiles?: CaptureTile[]
   /** Present only when the page was taller than `SEGMENT_HEIGHT` and shot in segments. */
   segments?: CaptureSegment[]
+  /** Present for every frame with a `reference`: how the capture compares with it. */
+  comparison?: ReferenceComparison
 }
-
-const ordinal = (index: number, count: number) =>
-  `${String(index).padStart(String(count).length, '0')}-of-${count}`
 
 /** One segment's screenshot bytes. */
 export type SegmentShot = Pick<CaptureSegment, 'index' | 'top' | 'height'> & { bytes: Uint8Array }
@@ -669,12 +678,48 @@ export function segmentRanges(
   return ranges
 }
 
+function differenceSummary(c: ReferenceComparison): string {
+  return c.differingPixels === undefined
+    ? `capture ${c.captureSize.width}x${c.captureSize.height}, reference ${c.referenceSize.width}x${c.referenceSize.height}`
+    : `${c.differingPixels} ${c.differingPixels === 1 ? 'pixel differs' : 'pixels differ'}, max channel delta ${c.maxChannelDelta}/255, rows ${(
+        c.changedRows ?? []
+      )
+        .map((band) => (band.top === band.bottom ? `${band.top}` : `${band.top}–${band.bottom}`))
+        .join(', ')}`
+}
+
+function comparisonLines(c: ReferenceComparison): string[] {
+  return [
+    `  - reference comparison: ${c.result} — capture sha256 ${c.captureSha256 ?? 'n/a (segmented)'}, reference sha256 ${c.referenceSha256}${
+      c.result === 'identical' || c.result === 'pixel-identical' ? '' : `; ${differenceSummary(c)}`
+    }`,
+    ...[...(c.viewTiles ?? []), ...(c.referenceViewTiles ?? [])].map(
+      (tile) =>
+        `  - view ${tile.source} ${tile.index}/${tile.count} \`${tile.id}\` — \`${tile.png}\`, rows ${tile.top}–${tile.top + tile.height - 1}${tile.changed ? ', changed' : ''}`,
+    ),
+  ]
+}
+
+function comparisonVerdict(id: string, c: ReferenceComparison): string {
+  const hashes = `sha256 ${c.captureSha256 ?? 'n/a (segmented)'} = ${c.referenceSha256}`
+  switch (c.result) {
+    case 'identical':
+      return `EXACT MATCH: \`${id}\` is byte-identical to \`${c.reference}\` (${hashes}); no visual judgment required.`
+    case 'pixel-identical':
+      return `EXACT MATCH (pixels): \`${id}\` decodes to the same pixels as \`${c.reference}\` (capture sha256 ${c.captureSha256 ?? 'n/a (segmented)'}, reference sha256 ${c.referenceSha256}); no visual judgment required.`
+    case 'imperceptible':
+      return `PIXEL MATCH (imperceptible: ${c.differingPixels} px, max delta ${c.maxChannelDelta}/255): \`${id}\` matches \`${c.reference}\` within rasterization tolerance (capture sha256 ${c.captureSha256 ?? 'n/a (segmented)'}, reference sha256 ${c.referenceSha256}); not a deviation.`
+    case 'differs':
+      return `DIFFERS: \`${id}\` differs from \`${c.reference}\` (${differenceSummary(c)}) — compare view tiles ${(c.viewTiles ?? []).map((t) => `\`${t.id}\``).join(', ')} against reference view tiles ${(c.referenceViewTiles ?? []).map((t) => `\`${t.id}\``).join(', ')}.`
+  }
+}
+
 export function renderReport(
   results: readonly CaptureResult[],
   maxFrameBytes: number = ARTIFACT_MAX_BYTES,
 ): string {
   const lines = ['# Website capture report', '', '## Frames', '']
-  for (const { frame, probe, height, tiles, segments } of results) {
+  for (const { frame, probe, height, tiles, segments, comparison } of results) {
     lines.push(
       `- \`${frame.id}\` — ${
         tiles
@@ -694,6 +739,7 @@ export function renderReport(
       `  - URL: /${frame.page ?? 'index.html'}; duration: ${frame.duration ?? 'none'}ms; page: ${frame.page ?? 'index.html'}; kind: ${frame.kind ?? 'landing'}; motion: ${frame.motion ?? 'reduce'}; figure: ${frame.figure ?? 'none'}; sample: ${frame.sample ?? 'still'}`,
       `  - reduced-motion: ${probe.reducedMotion}; still: ${probe.still}; figures (${probe.figures.length}): ${JSON.stringify(probe.figures)}`,
       `  - reference: ${frame.reference ? `\`${frame.reference}\`` : 'none (design-system and spec review)'}`,
+      ...(comparison ? comparisonLines(comparison) : []),
       ...(probe.docs ? [`  - docs: ${JSON.stringify(probe.docs)}`] : []),
       `  - measured: scrollWidth ${probe.scrollWidth}, innerWidth ${probe.innerWidth}, scrollHeight ${probe.scrollHeight}`,
       ...(frame.kind === 'docs'
@@ -702,6 +748,12 @@ export function renderReport(
             `  - spacing: section gaps [${probe.sectionGaps.join(', ')}]px, footer gap ${probe.footerGap}px (expected ${expectedSectionGap(frame)}px), terminal-to-button gap ${probe.ctaGap}px`,
           ]),
     )
+  }
+  const compared = results.filter((r) => r.comparison)
+  if (compared.length) {
+    lines.push('', '## Landing reference comparisons', '')
+    for (const { frame, comparison } of compared)
+      lines.push(comparisonVerdict(frame.id, comparison!))
   }
   lines.push('', '## Horizontal overflow at 390px', '')
   for (const { frame, probe } of results.filter((r) => r.frame.width <= 390)) {
@@ -1038,6 +1090,61 @@ async function attempt<T>(label: string, run: (n: number) => Promise<T>): Promis
   throw new ErrorType(`website capture ${label}: attempts ${history.join('\nAttempt: ')}`)
 }
 
+/**
+ * Compare a reference-paired frame with its approved reference. Frames that are
+ * not an exact pixel match also get legible view tiles of both images, written
+ * beside the evidence but never part of it.
+ */
+async function compareFrame(
+  frame: WebsiteFrame,
+  capture: { bytes?: Uint8Array; image?: DecodedPng },
+  outputDir: string,
+): Promise<ReferenceComparison> {
+  const reference = frame.reference as string
+  let referenceBytes: Uint8Array
+  try {
+    referenceBytes = new Uint8Array(await readFile(join(REPO_ROOT, reference)))
+  } catch (error) {
+    throw new Error(`website capture ${frame.id}: cannot read reference ${reference}: ${error}`)
+  }
+  let compared: ReturnType<typeof compareToReference>
+  try {
+    compared = compareToReference(capture, referenceBytes, reference)
+  } catch (error) {
+    throw new Error(
+      `website capture ${frame.id}: cannot compare with reference ${reference}: ${error}`,
+    )
+  }
+  const { comparison, images } = compared
+  if (!images) return comparison
+  const changed = (top: number, height: number) =>
+    !comparison.changedRows ||
+    comparison.changedRows.some((band) => band.top < top + height && band.bottom >= top)
+  for (const source of ['capture', 'reference'] as const) {
+    const image = images[source]
+    const pieces = cutViewTiles(image, viewTileRanges(image.height, viewTileRows(image.width)))
+    const tiles: ViewTile[] = []
+    for (const [i, piece] of pieces.entries()) {
+      const id = viewTileId(frame.id, source, i + 1, pieces.length)
+      await writeFile(join(outputDir, `${id}.png`), piece.bytes)
+      tiles.push({
+        id,
+        frame: frame.id,
+        source,
+        index: i + 1,
+        count: pieces.length,
+        top: piece.top,
+        height: piece.height,
+        png: `.ab/website-frames/${id}.png`,
+        changed: changed(piece.top, piece.height),
+      })
+    }
+    if (source === 'capture') comparison.viewTiles = tiles
+    else comparison.referenceViewTiles = tiles
+  }
+  return comparison
+}
+
 export interface CaptureOptions {
   chromium?: string
   /** Defaults to `<repo>/.ab/website-frames`; must stay under `.ab/`. */
@@ -1203,9 +1310,9 @@ export async function captureWebsite(options: CaptureOptions = {}): Promise<stri
         }
       }
       const result: CaptureResult = { frame, probe, height }
-      const tiling = async (png: string) => {
+      const tiling = (bytes: Uint8Array) => {
         try {
-          return tilePng(new Uint8Array(await readFile(png)), maxFrameBytes)
+          return tilePng(bytes, maxFrameBytes)
         } catch (error) {
           throw new Error(
             `website capture ${frame.id} tiling: ${error instanceof Error ? error.message : error}`,
@@ -1214,7 +1321,9 @@ export async function captureWebsite(options: CaptureOptions = {}): Promise<stri
       }
       if (!segmented) {
         const png = join(outputDir, `${frame.id}.png`)
-        const tiled = await tiling(png)
+        const bytes = new Uint8Array(await readFile(png))
+        if (frame.reference) result.comparison = await compareFrame(frame, { bytes }, outputDir)
+        const tiled = tiling(bytes)
         if (tiled) {
           result.tiles = []
           for (const tile of tiled) {
@@ -1239,6 +1348,12 @@ export async function captureWebsite(options: CaptureOptions = {}): Promise<stri
           shots.push({ ...segment, bytes: new Uint8Array(await readFile(png)) })
           await rm(png)
         }
+        if (frame.reference) {
+          const decoded = shots.map((shot) => decodePng(shot.bytes))
+          const image: DecodedPng = { ...decoded[0]!, rows: decoded.flatMap((d) => d.rows) }
+          image.height = image.rows.length
+          result.comparison = await compareFrame(frame, { image }, outputDir)
+        }
         result.tiles = []
         for (const { bytes, ...tile } of segmentTiles(frame.id, shots, maxFrameBytes)) {
           await writeFile(join(outputDir, `${tile.id}.png`), bytes)
@@ -1254,6 +1369,12 @@ export async function captureWebsite(options: CaptureOptions = {}): Promise<stri
       ...results.map((r) => r.frame.id),
       ...results.flatMap((r) => r.tiles ?? []).map((t) => t.id),
       ...results.flatMap((r) => r.segments ?? []).map((s) => s.id),
+      ...results
+        .flatMap((r) => [
+          ...(r.comparison?.viewTiles ?? []),
+          ...(r.comparison?.referenceViewTiles ?? []),
+        ])
+        .map((t) => t.id),
     ]
     const duplicate = ids.find((id, i) => ids.indexOf(id) !== i)
     if (duplicate) throw Error(`duplicate capture id ${duplicate}`)
