@@ -31,9 +31,15 @@ import {
   encodeBuildPageCursor,
   parseChangePosition,
   requireBuildPageCursorOrder,
+  requireMergedCursor,
   resolveBuildPageFilters,
   resolveBuildPageLimit,
+  resolveMergedBuildWindow,
   type BuildPage,
+  type MergedBuild,
+  type MergedBuildPage,
+  type MergedBuildPageOptions,
+  type MergedBuildTarget,
   type BuildPageKind,
   type BuildPageOptions,
   type ChangedBuild,
@@ -221,6 +227,13 @@ interface BuildState {
    * `build.completed`, cleared by `build.reopened`. */
   node: boolean
   merged: boolean
+  /** Merged-listing facts (`listMergedBuildsPage`): the merging
+   * `build.completed` ts (set exactly when `merged`), the latest `pr.opened` /
+   * `finalize.completed` PR, and the `build.created` target replaced on a node
+   * by `node.parent-accepted`. */
+  mergedAt?: string
+  pr?: { number: number; url: string }
+  target?: MergedBuildTarget
   latestRewrite?: import('../events/payloads').EventPayload<'node.rewritten'>
   earlierRewrites?: Map<string, import('../events/payloads').EventPayload<'node.rewritten'> | null>
   rewrites?: Map<string, import('../events/payloads').EventPayload<'node.rewritten'>>
@@ -263,6 +276,46 @@ interface RepoFeed {
   /** Per filter class, slugs sorted by `(createdAt, slug)` and by
    * `(updatedAt, slug)`, kept by binary insertion. */
   listing: Record<ListingClass, Record<ListingKey, string[]>>
+  /** Merged builds' slugs sorted by `(mergedAt, slug)`, kept by binary
+   * insertion. */
+  merged: string[]
+}
+
+/** First index in `order` whose `(mergedAt, slug)` is not below `(at, slug)`. */
+function mergedIndex(
+  order: string[],
+  builds: Map<string, BuildState>,
+  at: string,
+  slug: string,
+): number {
+  let low = 0
+  let high = order.length
+  while (low < high) {
+    const middle = (low + high) >>> 1
+    const state = builds.get(order[middle]!)!
+    const key = state.mergedAt!
+    if (key < at || (key === at && state.record.slug < slug)) low = middle + 1
+    else high = middle
+  }
+  return low
+}
+
+/** Move a build to `mergedAt` (undefined: out of the merged order). */
+function setMergedAt(
+  feeds: Map<string, RepoFeed>,
+  builds: Map<string, BuildState>,
+  state: BuildState,
+  mergedAt: string | undefined,
+): void {
+  if (mergedAt === state.mergedAt) return
+  const order = repoFeed(feeds, state.record.repo).merged
+  const { slug } = state.record
+  if (state.mergedAt !== undefined) {
+    const index = mergedIndex(order, builds, state.mergedAt, slug)
+    if (order[index] === slug) order.splice(index, 1)
+  }
+  state.mergedAt = mergedAt
+  if (mergedAt !== undefined) order.splice(mergedIndex(order, builds, mergedAt, slug), 0, slug)
 }
 
 /** First index in `order` whose `(key, slug)` is not below `(at, slug)`. */
@@ -369,7 +422,29 @@ function recordBuildEvent(
     state.merged = facts.merged
     insertListing(feed, builds, state, ['createdAt', 'updatedAt'])
   }
+  if (envelope.type === 'build.completed')
+    setMergedAt(
+      feeds,
+      builds,
+      state,
+      envelope.payload.outcome === 'merged' ? envelope.ts : undefined,
+    )
+  else if (envelope.type === 'build.reopened') setMergedAt(feeds, builds, state, undefined)
+  else if (envelope.type === 'pr.opened' || envelope.type === 'finalize.completed')
+    state.pr = {
+      number: envelope.payload.pr.number,
+      url: envelope.payload.pr.url,
+    }
+  else if (envelope.type === 'build.created') state.target = listingTarget(envelope.payload.target)
+  else if (envelope.type === 'node.parent-accepted' && state.node)
+    state.target = listingTarget(envelope.payload.next.target)
   touchBuild(feeds, builds, state, envelope.ts)
+}
+
+function listingTarget(
+  target: { build: string; ticket: MergedBuildTarget['ticket'] } | null | undefined,
+): MergedBuildTarget | undefined {
+  return target ? { build: target.build, ticket: structuredClone(target.ticket) } : undefined
 }
 
 /** The repository's feed, created on its first build write. Module-level so
@@ -380,7 +455,7 @@ function repoFeed(feeds: Map<string, RepoFeed>, repo: string): RepoFeed {
     const listing = Object.fromEntries(
       LISTING_CLASSES.map((name) => [name, { createdAt: [], updatedAt: [] }]),
     ) as unknown as RepoFeed['listing']
-    feed = { nodes: new Map(), head: null, tail: null, listing }
+    feed = { nodes: new Map(), head: null, tail: null, listing, merged: [] }
     feeds.set(repo, feed)
   }
   return feed
@@ -545,6 +620,7 @@ export class MemoryBuildStore implements BuildStore {
       },
       node: created?.payload.kind === 'node',
       merged: false,
+      ...(created?.payload.target ? { target: listingTarget(created.payload.target) } : {}),
       events: [],
       artifacts: new Map(),
     }
@@ -578,7 +654,10 @@ export class MemoryBuildStore implements BuildStore {
       .map((slug) => this.snapshot(this.state(slug)))
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.slug.localeCompare(b.slug))
     const digests = await readPersistedBuildDigests(this, repo, records)
-    return records.map((record) => ({ record, digest: digests.get(record.slug)! }))
+    return records.map((record) => ({
+      record,
+      digest: digests.get(record.slug)!,
+    }))
   }
 
   async getBuild(slug: string): Promise<BuildRecord | null> {
@@ -668,6 +747,48 @@ export class MemoryBuildStore implements BuildStore {
     return { builds, next }
   }
 
+  async listMergedBuildsPage(
+    repo: string,
+    opts: MergedBuildPageOptions = {},
+  ): Promise<MergedBuildPage> {
+    const limit = resolveBuildPageLimit(opts.limit)
+    const window = resolveMergedBuildWindow(opts)
+    const cursor = opts.cursor === undefined ? undefined : requireMergedCursor(opts.cursor)
+    const slugs = this.feeds.get(repo)?.merged ?? []
+    // Index descent from the cursor key, else `(until, '')`, else the end;
+    // the walk stops at the first build merged before `since`.
+    let end = cursor
+      ? mergedIndex(slugs, this.builds, cursor.at, cursor.slug)
+      : window.until !== undefined
+        ? mergedIndex(slugs, this.builds, window.until, '')
+        : slugs.length
+    const builds: MergedBuild[] = []
+    let next: string | null = null
+    while (end > 0) {
+      this.feedReads.examined++
+      const state = this.builds.get(slugs[--end]!)!
+      const mergedAt = state.mergedAt!
+      if (window.since !== undefined && mergedAt < window.since) break
+      if (builds.length === limit) {
+        const last = builds.at(-1)!
+        next = encodeBuildPageCursor({
+          order: 'merged',
+          at: last.mergedAt,
+          slug: last.record.slug,
+        })
+        break
+      }
+      builds.push({
+        record: this.snapshot(state),
+        mergedAt,
+        kind: state.node ? 'node' : 'leaf',
+        ...(state.pr ? { pr: { ...state.pr } } : {}),
+        ...(state.target ? { target: listingTarget(state.target)! } : {}),
+      })
+    }
+    return { builds, next }
+  }
+
   async listBuildsForRepo(repo: string): Promise<BuildRecord[]> {
     return [...this.builds.values()]
       .filter((state) => state.record.repo === repo)
@@ -752,7 +873,11 @@ export class MemoryBuildStore implements BuildStore {
     // touching build state, mirroring the SQLite adapter: an invalid input
     // mid-bundle persists nothing, and orphaned blobs are harmless because
     // they are content-addressed (D6, §8.5).
-    const prepared: { kind: string; blobRef: string; metadata: Record<string, unknown> }[] = []
+    const prepared: {
+      kind: string
+      blobRef: string
+      metadata: Record<string, unknown>
+    }[] = []
     for (const artifact of artifacts) {
       if (!artifact.kind) throw new Error('artifact kind is required')
       const bytes = toBytes(artifact.content)
@@ -824,7 +949,11 @@ export class MemoryBuildStore implements BuildStore {
     // mid-bundle persists nothing, and orphaned blobs are harmless because
     // they are content-addressed (D6, §8.5).
     validateExpectedSeq(expectedSeq)
-    const prepared: { kind: string; blobRef: string; metadata: Record<string, unknown> }[] = []
+    const prepared: {
+      kind: string
+      blobRef: string
+      metadata: Record<string, unknown>
+    }[] = []
     for (const artifact of artifacts) {
       if (!artifact.kind) throw new Error('artifact kind is required')
       const bytes = toBytes(artifact.content)
@@ -1477,7 +1606,11 @@ export class MemoryBuildStore implements BuildStore {
       const state = checkpoint.state as { acc: unknown }
       if (!entry.validate(state.acc))
         throw new CheckpointIntegrityError('corrupt stream-seed checkpoint')
-      return { ...current, cursor, value: entry.value(reducer.finish(state.acc)) }
+      return {
+        ...current,
+        cursor,
+        value: entry.value(reducer.finish(state.acc)),
+      }
     })
   }
 
@@ -1505,7 +1638,10 @@ export class MemoryBuildStore implements BuildStore {
         const snapshot = this.snapshots.get(`${snapshotScopeKey(scope)}\u0000${key}`)
         return snapshot === undefined
           ? null
-          : { snapshot: structuredClone(snapshot), token: JSON.stringify(snapshot) }
+          : {
+              snapshot: structuredClone(snapshot),
+              token: JSON.stringify(snapshot),
+            }
       },
       repair: async (key, observed, snapshot) => {
         const cacheKey = `${snapshotScopeKey(scope)}\u0000${key}`
@@ -1536,7 +1672,11 @@ export class MemoryBuildStore implements BuildStore {
     if (tail === undefined) return null
     const stored = this.snapshots.get(`${snapshotScopeKey(scope)}\u0000${reducer}`)
     if (stored === undefined || stored.version !== version || stored.cursor > tail) return null
-    return { version: stored.version, cursor: stored.cursor, state: structuredClone(stored.state) }
+    return {
+      version: stored.version,
+      cursor: stored.cursor,
+      state: structuredClone(stored.state),
+    }
   }
 
   async putReducerSnapshot(
@@ -1971,7 +2111,10 @@ export class MemoryBuildStore implements BuildStore {
     id: string,
     artifacts: ArtifactInput[],
     makeEvent: (deposited: SessionArtifactMeta[]) => SessionEventWrite<T>,
-  ): Promise<{ event: SessionEventEnvelope<T>; artifacts: SessionArtifactMeta[] }> {
+  ): Promise<{
+    event: SessionEventEnvelope<T>
+    artifacts: SessionArtifactMeta[]
+  }> {
     const state = this.sessionState(id)
     const prepared: {
       kind: string
@@ -2173,7 +2316,11 @@ export class MemoryBuildStore implements BuildStore {
         ...(record.artifact !== undefined ? { artifact: structuredClone(record.artifact) } : {}),
       }
     }
-    return readStreamWithWait({ read, waitSeconds: opts?.waitSeconds, signal: opts?.signal })
+    return readStreamWithWait({
+      read,
+      waitSeconds: opts?.waitSeconds,
+      signal: opts?.signal,
+    })
   }
 
   async closeStream(streamId: string, outcome: StreamOutcome): Promise<StreamRecord> {
