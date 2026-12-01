@@ -44,6 +44,7 @@ import {
   readDispatchBudget,
   readRepositoryFacts,
   readForgeHealth,
+  readDoneEscalations,
   readRepositoryAttention,
   readBuildDigests,
   readDispatcherRunFacts,
@@ -415,7 +416,9 @@ export async function reducedReadBudget(opts: {
     expect(costs.events).toBe(0)
     // A new dashboard on every invocation must use canonical persisted facts,
     // even after the build exceeds the hosted page cap. Warm and cold polls
-    // select zero event rows at either history length.
+    // select zero event rows at either history length once the
+    // `doneEscalations` rollup has its one saved reduction.
+    await readDoneEscalations(store, repo)
     reset()
     for (let invocation = 0; invocation < 3; invocation++) {
       const dashboard = new DashboardBuildPollCache(cold, repo, config)

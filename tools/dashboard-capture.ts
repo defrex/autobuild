@@ -1475,10 +1475,11 @@ export async function prepareScenario(): Promise<E2eHarness> {
     }
 
     // Capacity admission samples the stepping clock twice during the initial
-    // tick, and the triage sampler's poke once before it. Preserve the
-    // established reconcile/landing evidence timestamps; these frames exercise
-    // policy and layout rather than admission timing.
-    harness.clock.advance(-6000)
+    // tick, the triage sampler's poke once before it, and the dashboard's cold
+    // `doneEscalations` rollup read once (the memory store stamps rollup
+    // reads). Preserve the established reconcile/landing evidence timestamps;
+    // these frames exercise policy and layout rather than admission timing.
+    harness.clock.advance(-7000)
 
     // Seed a completed reconcile cycle with explicit policy evidence on the open PR.
     const slug = 'complete-dashboard-evidence'

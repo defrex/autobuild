@@ -282,6 +282,9 @@ steps = []
           get(target, prop) {
             if (prop === 'getReducerValue')
               return async (...args: Parameters<BuildStore['getReducerValue']>) => {
+                // A rollup folds saved build values, never events: the store answers it.
+                if ((args[0] as { kind: string }).kind === 'rollup')
+                  return backing.getReducerValue(...args)
                 const [scope, request] = args as [SnapshotScope, (typeof args)[1]]
                 const selected = resolveReducerValue(scope, request)
                 const events =
