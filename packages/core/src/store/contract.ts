@@ -2286,6 +2286,12 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             await complete(store, 'de-late')
             await raise(store, 'de-aborted')
             await store.append('de-aborted', { actor: KERNEL, type: 'build.aborted', payload: {} })
+            // The abort closed its escalation, so cleanup's completion lists nothing.
+            await store.append('de-aborted', {
+              actor: DISPATCHER,
+              type: 'build.completed',
+              payload: { outcome: 'abandoned' },
+            })
             await complete(store, 'de-plain')
             expect((await read(store)).builds).toEqual([])
             await raise(store, 'de-late')

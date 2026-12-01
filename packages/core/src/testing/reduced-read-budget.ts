@@ -8717,6 +8717,23 @@ export async function openBuildListingReadBudget(opts: { commands?: boolean } = 
       type: 'escalation.answered',
       payload: { id: 'integration-audit-op', answer: 'ack', resolution: 'retry' },
     })
+    // Aborted while blocked: the abort closed its escalation (#1387), so it
+    // is listed nowhere and adds no read.
+    await store.createBuild({
+      slug: 'done-abort-closed',
+      repo,
+      created: created('done-abort-closed'),
+    })
+    for (const write of [
+      {
+        actor: KERNEL,
+        type: 'escalation.raised',
+        payload: { id: 'abort-closed', phase: 'implement', source: 'agent', question: 'q' },
+      },
+      { actor: DISPATCHER, type: 'build.aborted', payload: {} },
+      { actor: DISPATCHER, type: 'build.completed', payload: { outcome: 'abandoned' } },
+    ] as const)
+      await store.append('done-abort-closed', write)
     for (let i = 0; i < settled; i++) {
       const slug = `settled-${i}`
       await store.createBuild({ slug, repo, created: created(slug) })
@@ -8837,7 +8854,7 @@ export async function openBuildListingReadBudget(opts: { commands?: boolean } = 
       expect(digest.escalations.map(({ slug, status }) => ({ slug, status }))).toEqual([
         { slug: 'done-escalated', status: 'done' },
       ])
-      expect(JSON.stringify(digest)).not.toMatch(/open-aborted|settled-/)
+      expect(JSON.stringify(digest)).not.toMatch(/open-aborted|done-abort-closed|settled-/)
       const rows = memoryRepositoryReadCounter(store, repo)
       const entries = memoryListingEntryCounter(store)
       const calls = memoryStoreRequestCounter(store)
