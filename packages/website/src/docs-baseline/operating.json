@@ -4,7 +4,7 @@
   "title": "Working with your operator agent",
   "group": "guides",
   "description": "Delegate specs, tickets, monitoring, and merge to your agent while keeping product decisions and authority with you.",
-  "textHash": "fbafdf6e0ad189c75f90ae3dcf6fc45639a4e07bfa83c3bb16270454695674a5",
+  "textHash": "f7066db601820c9c176045cf9ce88f1339f4675aca5e5da55376a27c0c152853",
   "headings": [
     "Choose a harness",
     "Give the agent memory",

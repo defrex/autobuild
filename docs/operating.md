@@ -37,6 +37,13 @@ Agree on boundaries before the agent acts: moving a ticket to ready can start a 
 
 The agent answers questions your instructions settle and escalates ambiguous goals, scope or compatibility tradeoffs, consequential or destructive choices, missing authority or access, and dispatcher trouble.
 
+While it waits on you, the agent keeps operating everything else. Later updates would bury the request, so the agent repeats it, locally and over MCP alike:
+
+- Every status message, whether a round summary, an outcome report or a reply, ends with a **Waiting on you** section.
+- The section lists each open escalation or decision, merge awaiting your consent, question put to you, and attention it must report rather than fix, such as a forge-only merge, a missing credential or a maintainer-only dispatcher restart.
+- Each item is restated in full: ticket and build, what is needed, the options and the agent's recommendation. You can act on the latest message alone.
+- Resolved items drop out. When nothing waits, the message ends with one line saying so, such as `Waiting on you: nothing.`
+
 ## Watch for attention
 
 ```
