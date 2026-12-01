@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## v1.15.0 — 2026-12-01
+
+This release makes hosted operation more reliable by keeping background janitor work from starving the hosted sweep and intake processes. Routine maintenance can no longer hold up the core work of picking up and advancing builds, so hosted projects should keep moving even while cleanup tasks run.
+
+- [#1417](https://github.com/defrex/autobuild/pull/1417) — Prevent janitor work from starving hosted sweep and intake
+
 ## v1.14.0 — 2026-12-01
 
 This release makes hosted builds and operator oversight more reliable. Deadline deferrals can no longer starve hosted builds. Escalations that an abort has made obsolete now close automatically. Every operator status update also keeps outstanding human requests visible.
