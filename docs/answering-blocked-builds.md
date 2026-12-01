@@ -22,7 +22,7 @@ until the revision lands.
 | Replace the build contract from a file | `ab answer <slug> --revise-spec <file>` | Records the replacement as the next spec revision and restarts leaves at `plan`; nodes recollect and verify. |
 | Re-import an amended ticket | `ab answer <slug> --revise-spec-from-ticket` | Reads the build's recorded ticket and performs the same revision. |
 | Accept a rewritten target | `ab answer <slug> --accept-target` | Answers only a `target-rewritten` escalation; the build's own commits restack onto the current target. See [A rewritten target](#a-rewritten-target). |
-| Abandon the build | `ab abort <slug> [--to ready] [--reason <text>]` | Irrevocably requests abort; cleanup returns the ticket to Triage, or with `--to ready` to Ready with its blockers kept, and then reports `ticket.handed-back`. Ready requires the current ticket to meet the spec standard; otherwise cleanup returns it to Triage, and the comment and event name the requested destination and the missing parts. An [optimization attempt](optimization-nodes.md#landing-and-settlement) is the exception: its abort settles `aborted`, ignores `--to`, reports no `ticket.handed-back`, and the node moves the ticket to Rejected after cleanup. |
+| Abandon the build | `ab abort <slug> [--to ready] [--reason <text>]` | Irrevocably requests abort. Abort closes the build's open escalations without answering them. Cleanup returns the ticket to Triage, or with `--to ready` to Ready with its blockers kept, and then reports `ticket.handed-back`. Ready requires the current ticket to meet the spec standard; otherwise cleanup returns it to Triage, and the comment and event name the requested destination and the missing parts. An [optimization attempt](optimization-nodes.md#landing-and-settlement) is the exception: its abort settles `aborted`, ignores `--to`, reports no `ticket.handed-back`, and the node moves the ticket to Rejected after cleanup. |
 
 The dashboard's blocked-build `r` shortcut requests an inline answer step that
 supports guidance and a blank retry. While that step is open, it is exclusive
@@ -209,5 +209,7 @@ with nothing open.
 dashboards, `ab web` and `operator.attention` show the escalation while it is
 open and drop it once acknowledged. On a dashboard the build reads red
 `BLOCKED` with the note `done` and its question, and holds no slot. Completion
-closes no escalation, so a question still open when abort cleanup completed
-shows the same way until it is acknowledged.
+closes nothing, but accepting an abort closes every escalation open then, so an
+aborted build appears here only for an escalation raised afterwards, such as a
+cleanup failure. A discard is accepted only while the build is queued, when
+nothing is open.

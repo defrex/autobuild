@@ -1,16 +1,18 @@
 /**
  * `doneEscalations`, a rollup (SPEC §7.7): every `done` build with an open
  * escalation, the post-completion escalations operator surfaces list until an
- * operator acknowledges them. Completion closes no escalation, so a build
- * completed while blocked (abort cleanup included) is listed too.
+ * operator acknowledges them. Completion closes no escalation, but the first
+ * `build.aborted` closes every escalation open then, so an aborted build is
+ * listed only for an escalation raised after its abort, such as a cleanup
+ * failure.
  *
  * - `doneEscalationEntry` is the build-scope reducer it reads: the build's
  *   kind, its latest terminal fact and its open escalation ids.
  *   It mirrors
  *   exactly the build reducer's open-escalation rules (`kernel/reducer.ts`):
  *   raises, deferrals, janitor escalations and ticket waits open; answers,
- *   wait ends, janitor recovery, `wait-unresolvable` and verify supersession
- *   close. A tiny reducer of its own keeps the rollup's version independent of
+ *   wait ends, janitor recovery, `wait-unresolvable`, verify supersession and
+ *   the first abort close. A tiny reducer of its own keeps the rollup's version independent of
  *   the build reducer's frequent revisions, so a `build` revision never
  *   re-reduces every finished build in every project.
  * - The accumulator holds only the listed builds; nothing expires.
@@ -142,6 +144,8 @@ export const doneEscalationEntryReducer = defineReducer<EntryAcc, AbEvent, DoneE
           acc.terminal = 'done'
           break
         case 'build.aborted':
+          // The first abort closes every escalation open then (§15.5).
+          if (acc.terminal === undefined) acc.open = []
           acc.terminal = 'aborted'
           break
         case 'phase.deferral-escalated':
