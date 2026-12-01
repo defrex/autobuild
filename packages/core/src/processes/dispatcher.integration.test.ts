@@ -7056,7 +7056,9 @@ describe('Dispatcher lease sweep', () => {
           event.type === 'escalation.raised' &&
           event.payload.policyCause === 'infrastructure-failure-limit',
       )
-      expect(escalation?.payload.question).toContain(`at step ${step};`)
+      expect((escalation?.payload as { question?: string } | undefined)?.question).toContain(
+        `at step ${step};`,
+      )
     })
 
     test('a deadline deferral retains the workspace and records nothing', async () => {

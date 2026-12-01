@@ -5198,7 +5198,7 @@ describe('stopped-sandbox recovery', () => {
   test.each(['read', 'append', 'stop'] as const)(
     'recovery interrupted at the %s settles from a fresh provider',
     async (interruption) => {
-      let remoteHead: string | null = null
+      let remoteHead = null as string | null
       const h = harness({ publishedSha: () => remoteHead })
       const { identity, ref, branch } = await startedExecution(h, 'i-r')
       const command = h.sandbox.runCommand.bind(h.sandbox)
