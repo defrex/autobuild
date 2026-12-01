@@ -5,6 +5,7 @@ import type { EventPayload } from '../events/payloads'
 import type { IdSource } from '../ids'
 import { defineReducer } from '../kernel/incremental'
 import type { BuildStore } from '../store/types'
+import { recoveryStepOf } from '../ports/workspace/recovery-step'
 
 export type InfrastructureOperation = EventPayload<'infrastructure.failed'>['operation']
 export type InfrastructureCause = EventPayload<'infrastructure.failed'>['cause']
@@ -80,7 +81,10 @@ export function normalizeInfrastructureError(error: unknown): string {
     const text = String(value).trim()
     return text === '' ? [] : [text]
   }
-  const messages = [...new Set(collect(error).map((part) => part.trim()))]
+  // A wrapper usually quotes its cause; a cause already said is not repeated.
+  const messages: string[] = []
+  for (const part of collect(error).map((entry) => entry.trim()))
+    if (!messages.some((kept) => kept.includes(part))) messages.push(part)
   return messages.join('; ') || 'provider operation failed without an error message'
 }
 
@@ -112,6 +116,7 @@ export async function recordInfrastructureFailure(
       ).length + 1
     : (input.events as CurrentBuildFacts).infrastructureCount + 1
   const message = normalizeInfrastructureError(input.error)
+  const step = recoveryStepOf(input.error)
   const failure = await deps.store.append(input.slug, {
     actor: DISPATCHER,
     type: 'infrastructure.failed',
@@ -144,7 +149,7 @@ export async function recordInfrastructureFailure(
           phase: 'setup',
           source: 'policy',
           policyCause: 'infrastructure-failure-limit',
-          question: `maxInfrastructureAttempts (${input.maxAttempts}) exhausted during ${input.operation}; provider cleanup/recovery must succeed before retry: ${message}`,
+          question: `maxInfrastructureAttempts (${input.maxAttempts}) exhausted during ${input.operation}${step === undefined ? '' : ` at step ${step}`}; provider cleanup/recovery must succeed before retry: ${message}`,
           refs: [input.workspaceRef],
         },
       }),
