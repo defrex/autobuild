@@ -50,9 +50,23 @@ compare the rendered site with the approved design in `design/website/`, using t
    whose `top` and `height` rows are not contiguous from 0 to the entry's
    `height`, `segments` whose ranges do not cover the page, or missing final
    motion evidence; attach nothing while evidence is incomplete.
+   Every inventory entry whose `frame.reference` is set must also carry a
+   `comparison` with a 64-hex `referenceSha256`, and a 64-hex `captureSha256`
+   unless the entry lists `segments`. Every `imperceptible` or `differs`
+   comparison must list `viewTiles` and `referenceViewTiles`. In each list the
+   `index` values are contiguous `1..count`, each `height` is at most 1568 rows
+   and at most 1,150,000 pixels together with the image width, each tile after the first overlaps its predecessor by
+   exactly 48 rows, and the list covers its image from row 0 to its height
+   (`captureSize` / `referenceSize`). Every listed file must exist and open.
+   A missing or invalid comparison is incomplete evidence under the recovery
+   policy.
 3. Read the materialized spec, `design/website/README.md` and
-   `design/website/design-system.md`. Open **every** PNG named by the inventory
-   with the image-capable file tool and every paired landing reference.
+   `design/website/design-system.md`. Open **every** docs and motion PNG named
+   by the inventory with the image-capable file tool. Reference-paired landing
+   entries are handled in step 4 instead: never judge a whole reference-paired
+   landing PNG or a `design/website/reference-*.png` by eye, because an image
+   tool shrinks those full-height pages until text is unreadable. Open their
+   view tiles when step 4 calls for it.
    An entry with `tiles` is one frame cut into ordered row tiles because the
    whole page would exceed the store's artifact ceiling: open every tile in
    `index` order and judge the frame as one page. Clipping or a seam exactly at
@@ -67,10 +81,35 @@ compare the rendered site with the approved design in `design/website/`, using t
    Check still reduced-motion evidence and all 390px overflow results. Require
    start, midpoint and final samples at both widths for every marked animated
    figure; verify completion acknowledgement and visible state progression.
-   Zero figures must be explicitly reported. Check landing seam and spacing
-   measurements, portrait figures, clipping, copy, section order and colors.
-4. Judge landing frames against their paired references. A deviation passes
-   only if that particular change has authorization: for a leaf, its build
+   Zero figures must be explicitly reported. Check the landing seam and spacing
+   measurements in the report. Landing clipping, copy, section order and
+   colors are judged through the reference comparison in step 4.
+4. Judge landing frames against their paired references, starting from each
+   entry's `comparison.result` (also listed in the report's
+   **Landing reference comparisons** section). The capture tool computed it
+   from the files, so it is not a judgment call:
+
+   | result | meaning | what you record |
+   |---|---|---|
+   | `identical` | capture bytes equal the reference bytes | "exact match", citing both sha256 hashes from the report |
+   | `pixel-identical` | bytes differ, decoded pixels are equal | "exact match (pixels)", citing both hashes |
+   | `imperceptible` | same size, every channel within 2/255 | "pixel-level match", citing both hashes, the differing-pixel count and the max channel delta |
+   | `differs` | a size difference or a channel delta above 2/255 | the visual comparison below |
+
+   An `identical`, `pixel-identical` or `imperceptible` frame receives no
+   visual judgment. It is never a deviation, never missing content and never a
+   `capture-error`, and it never escalates. For a `differs` frame, open every
+   capture view tile together with the reference view tile covering the same
+   rows, in `index` order, starting with the tiles marked `changed`. Each view
+   tile is short enough to read at full size; content must read continuously
+   across each 48-row overlap. Judge the difference under the rules that
+   follow.
+
+   Whatever the comparison result, a reference PNG change in the build-owned
+   diff still needs the authorization below: a changed reference without it
+   fails even when the capture matches it.
+
+   A deviation passes only if that particular change has authorization: for a leaf, its build
    spec; for a node with `nodeVerification`, its node spec, the spec of the
    contribution that introduced it, or an identified hand-pushed maintainer
    commit. Use the index commit mapping and, as needed, history strictly within
@@ -112,6 +151,9 @@ compare the rendered site with the approved design in `design/website/`, using t
    ab artifact put website-frame:<tile-id>:png .ab/website-frames/<tile-id>.png --attach
    ```
 
+   View tiles (`viewTiles`, `referenceViewTiles`, files named `-view-`) are
+   viewing aids only: never attach them and never treat one as a reference.
+
    The capture never leaves a PNG over the store's artifact ceiling, so an
    upload rejection is a capture or tooling failure to report, not a reason to
    drop evidence.
@@ -152,7 +194,8 @@ compare the rendered site with the approved design in `design/website/`, using t
 ## Capture recovery policy
 
 A `classification: capture-error` report means capture evidence is unavailable,
-not a site-defect verdict. Visually suspicious missing landing pixels, a crash,
+not a site-defect verdict. Visually suspicious missing landing pixels, seen in
+the legible view tiles of a `differs` frame, a crash,
 a partial inventory or missing/unopenable frames receive the same recovery:
 preserve the first report and diagnostics under session scratch, rerun
 `bun run capture:website` once, and record both attempts. Inspect the new complete
@@ -168,3 +211,9 @@ no waiver. Use the manifest commit range only to attribute a suspected defect,
 never to recalculate applicability or emit skip. When that range changes none of
 a page's inputs, never fail the build for missing or blank pixels on that page:
 rerun once, then escalate if evidence is still incomplete.
+
+Never apply this recovery, or `capture-error`, to an `identical`,
+`pixel-identical` or `imperceptible` landing frame: its comparison is complete
+evidence that it matches the approved reference. An unchanged site, with every
+paired landing frame an exact or imperceptible match and the docs and motion
+checks passing, passes without escalation.
