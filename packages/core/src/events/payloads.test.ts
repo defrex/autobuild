@@ -1209,6 +1209,76 @@ describe('post-reconcile policy facts', () => {
   })
 })
 
+describe('clean-restack policy facts', () => {
+  const sha = 'a'.repeat(40)
+  const intent = {
+    id: 'restack-1',
+    branch: 'ab/x',
+    oldHead: sha,
+    oldBase: sha,
+    targetBase: sha,
+    changeSha: sha,
+    workspaceHead: sha,
+    localBranchHead: sha,
+    trigger: 'awaiting-landing',
+    cycle: 4,
+    observation: 9,
+    message: 'm',
+    headSha: sha,
+  } as const
+  const lint = { step: 'lint', enabled: true, source: 'verify.lint.afterCleanRestack' }
+  const unit = { step: 'unit', enabled: false, source: 'verify.afterCleanRestack' }
+  const cleanRestackPolicy = { steps: [lint, unit] }
+  const schemas = [
+    eventPayloadSchemas['restack.publish-intended'],
+    eventPayloadSchemas['restack.completed'],
+    {
+      safeParse: (v: object) =>
+        eventPayloadSchemas['restack.rewritten'].safeParse({ ...v, archives: [] }),
+    },
+    {
+      safeParse: (rewrite: object) =>
+        eventPayloadSchemas['publication.requested'].safeParse({
+          operation: 'restack',
+          branch: 'ab/x',
+          sha,
+          rewrite,
+        }),
+    },
+  ]
+  test('an awaiting-landing intent and its facts carry a valid frozen policy', () => {
+    for (const schema of schemas) {
+      expect(schema.safeParse(intent).success).toBe(true)
+      expect(schema.safeParse({ ...intent, cleanRestackPolicy }).success).toBe(true)
+      for (const invalid of [
+        { ...intent, trigger: 'verify-entry', cleanRestackPolicy },
+        { ...intent, trigger: 'wait-resume', cleanRestackPolicy },
+        { ...intent, cleanRestackPolicy: { steps: [lint, lint] } },
+        {
+          ...intent,
+          cleanRestackPolicy: { steps: [{ ...lint, source: 'verify.unit.afterCleanRestack' }] },
+        },
+        { ...intent, cleanRestackPolicy: { steps: [unit] } },
+        { ...intent, cleanRestackPolicy: { steps: [] } },
+      ])
+        expect(schema.safeParse(invalid).success).toBe(false)
+    }
+    expect(
+      eventPayloadSchemas['restack.prepared'].safeParse({ ...intent, cleanRestackPolicy }).success,
+    ).toBe(false)
+  })
+  test('a clean-restack skip classification survives normalization', () => {
+    const payload = {
+      step: 'unit',
+      attempt: 3,
+      outcome: 'skipped',
+      reason: 'skipped by clean-restack policy: verify.afterCleanRestack = false',
+      skipCause: 'clean-restack-policy',
+    } as const
+    expect(normalizeVerifyCompletion(verify(payload).payload)).toEqual(payload)
+  })
+})
+
 test('merged evidence is additive: historical unknown, inspected true and inspected false', () => {
   const schema = eventPayloadSchemas['pr.merged']
   expect(schema.parse({ sha: 'historical' })).toEqual({ sha: 'historical' })
