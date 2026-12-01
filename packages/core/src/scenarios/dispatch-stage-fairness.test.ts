@@ -10,7 +10,7 @@
 import { describe, expect, test } from 'bun:test'
 import { parseConfig } from '../config/load'
 import type { EventWrite } from '../events/catalog'
-import { DISPATCHER, KERNEL } from '../events/envelope'
+import { DISPATCHER, KERNEL, humanActor } from '../events/envelope'
 import type { EventPayload, EventType } from '../events/payloads'
 import { sequentialIds } from '../ids'
 import { FakeForge } from '../ports/forge/fake'
@@ -280,6 +280,29 @@ describe('every stage of a bounded pass gets a share of the window', () => {
     expect(positions.at(-1)?.payload).toEqual({ cursors: {} })
     await h.invoke()
     expect(await h.repoEvents('dispatcher.pass-cursors')).toHaveLength(positions.length)
+  })
+
+  test('a start request whose lookup outlasts the admission share is still claimed', async () => {
+    const h = harness()
+    await seedSaturated(h)
+    h.tickets.add(ticket('START-1'))
+    await h.store.ensureRepo(REPO)
+    await h.store.appendRepo(REPO, {
+      actor: humanActor('operator'),
+      type: 'ticket.start-requested',
+      payload: { ticket: { source: 'fake', id: 'START-1' }, priority: 'manual' },
+    })
+    // The request's own ticket lookup takes longer than admission's share.
+    const get = h.tickets.get.bind(h.tickets)
+    h.tickets.get = async (id: string) => {
+      if (id === 'START-1') h.clock.advance(30_000)
+      return get(id)
+    }
+
+    // Intake is off: only the start pass can claim it, within one pass.
+    await h.invoke({ acceptNewWork: false })
+    expect(await claimed(h, 'START-1')).toBe(true)
+    expect(await h.repoEvents('ticket.start-settled')).toHaveLength(1)
   })
 
   test('slow integration receipt recovery is bounded by the janitor share', async () => {

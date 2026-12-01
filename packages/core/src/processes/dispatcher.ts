@@ -2332,8 +2332,11 @@ export class Dispatcher {
     const lifecycle = ticketLifecycle(config.tickets)
     const candidates: { request: PendingTicketStart; ticket: Ticket }[] = []
     this.pass.total('starts', pending.length)
+    // The stage's share stops further lookups only: every request already
+    // looked up goes on to its claim, so each pass settles or claims its
+    // prefix and the next pass never repeats work this one lost (#1409).
     for (const request of pending) {
-      if (!this.passItem(opts, 'starts')) return
+      if (!this.passItem(opts, 'starts')) break
       let ref: TicketRef | undefined
       try {
         ref = resolveTicketRef(migrations, request.ticket, tickets.name)
@@ -2390,7 +2393,10 @@ export class Dispatcher {
       if (this.preparing(ticket.ref.source, ticket.ref.id)) continue
       candidates.push({ request, ticket })
     }
-    if (candidates.length === 0 || this.outOfBudget(opts)) return
+    // A looked-up request's claim is in-flight work: only the invocation
+    // budget stops it, never the stage's cut.
+    const claimOpts = this.tickOpts.deadlineAt === undefined ? opts : this.tickOpts
+    if (candidates.length === 0 || this.outOfBudget(claimOpts)) return
     // Capacity is measured from the facts this tick's janitor, recovery and
     // lease sweep already read (`servedBuildFacts`): a build is read again
     // only when the tick skipped it or wrote to it since, so neither a wait
@@ -2435,7 +2441,7 @@ export class Dispatcher {
     const scratch = emptyTickReport()
     this.startPass = true
     try {
-      await this.dispatch(scratch, launched, autoMergeUser, paused, opts, undefined, targeted)
+      await this.dispatch(scratch, launched, autoMergeUser, paused, claimOpts, undefined, targeted)
     } finally {
       this.startPass = false
       for (const counter of [
@@ -4950,12 +4956,14 @@ export class Dispatcher {
     // accepted. One clock reading serves every stage of the pass.
     const now = this.deps.clock()
     await this.advanceOptimizationNodes(report, opts, entries, now)
-    if (this.outOfBudget(opts)) return
+    // Between steps only the invocation budget stops admission: each step's
+    // own loop gets its first item past the stage's cut (#1409).
+    if (this.outOfBudget(this.tickOpts)) return
     const builds = (await this.capacityBuilds()).sort((a, b) =>
       a.record.slug < b.record.slug ? -1 : a.record.slug > b.record.slug ? 1 : 0,
     )
     await this.releaseStrandedNodeWorkspaces(builds, now, launched, report, opts)
-    if (this.outOfBudget(opts)) return
+    if (this.outOfBudget(this.tickOpts)) return
     await this.adoptLegacyNodeRunners(builds, now, report)
     // A node asking for a verification slot, and one admitted for
     // verification whose runner never started or was lost: nothing else
