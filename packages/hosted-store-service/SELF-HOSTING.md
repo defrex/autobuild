@@ -193,9 +193,11 @@ first, within half of the window, and provisioning cut off at the budget
 resumes there.
 
 - Each stage of an invocation gets a share of the window, so the janitor
-  cannot starve the lease sweep or ticket intake. A stage cut short continues
-  on the next invocation where it stopped. Each invocation logs a `stages:`
-  line with the time and items per stage.
+  cannot starve the lease sweep or ticket intake. Settlement, the janitor,
+  hand-backs, dispatch recovery, resume and the lease sweep continue on the
+  next invocation after the last item they started; priority-ordered
+  admission and intake loops keep their order. Each invocation logs a
+  `stages:` line with the time and items per stage.
 
 ### Check the endpoint
 

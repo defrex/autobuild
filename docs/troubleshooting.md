@@ -156,7 +156,7 @@ stages: settlement 3.1s 6/11 (executions 5/9, harvest 1/2, sandboxes 0/0) · jan
 ```
 
 - **Time and items:** each stage's seconds and the items it reached out of those it listed.
-- **`(share)`:** the stage used its share of the window and stopped starting items. Its loop continues after the last item it started on the next invocation, so every item is reached within a few passes.
+- **`(share)`:** the stage used its share of the window and stopped starting items. In settlement, the janitor, hand-backs, dispatch recovery, resume and the lease sweep, the loop continues on the next invocation after the last item it started, so it works through its whole listing over successive passes. Priority-ordered loops (node admission, start requests, ready tickets, ticket waits) start from the top again.
 - **`(deadline)`:** the work deadline stopped the pass inside that stage. The `tick: work deadline reached during …` line names the part in flight, such as `settlement: harvest 1 of 2 (6 of 11 overall)`.
 
 **Cause.** One visit in the named stage takes most of the window: usually a slow forge or provider call for one build.
