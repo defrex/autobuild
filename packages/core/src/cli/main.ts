@@ -243,7 +243,7 @@ export function buildControlConfirmation(result: BuildControlResult): string {
       if (result.event.type === 'build.hold-requested' && result.event.payload.reason !== undefined)
         return `build ${result.slug}: merge hold requested (reason: ${result.event.payload.reason})`
       if (result.event.type === 'build.priority-set')
-        return `build ${result.slug}: priority set to ${result.event.payload.priority}`
+        return `build ${result.slug}: priority set to ${result.event.payload.level ?? result.event.payload.priority}`
       return `build ${result.slug}: ${outcome[result.command]}`
     }
     case 'answered': {
@@ -1379,7 +1379,7 @@ async function dispatch(argv: string[], deps: SessionlessCliDeps): Promise<numbe
       const { abTicketStart } = await import('./ticket-start')
       const { parseStartPriorityFlag } = await import('../ports/tickets/priority')
       const usage =
-        'usage: ab start <ticket-id> [--priority manual|urgent|normal] [--cancel] [--json] [--store <ref>]'
+        'usage: ab start <ticket-id> [--priority manual|urgent|high|normal|low] [--cancel] [--json] [--store <ref>]'
       const parsed = parseArgs(
         rest,
         { cancel: 'boolean', json: 'boolean', priority: 'value', store: 'value' },
@@ -1449,7 +1449,7 @@ async function dispatch(argv: string[], deps: SessionlessCliDeps): Promise<numbe
 
     case 'priority': {
       const { parseBuildPriorityFlag } = await import('../ports/tickets/priority')
-      const usage = 'usage: ab priority <slug> urgent|normal [--store <ref>]'
+      const usage = 'usage: ab priority <slug> urgent|high|normal|low [--store <ref>]'
       const parsed = parseArgs(rest, { store: 'value' }, usage)
       if (parsed.positionals.length !== 2) throw new Error(usage)
       const priority = parseBuildPriorityFlag(parsed.positionals[1]!, 'priority')

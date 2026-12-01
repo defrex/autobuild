@@ -95,8 +95,8 @@ export interface Ticket {
    * or unsupported by the source. */
   issueLinks?: IssueLink[]
   /** Priority level. Absent means `normal`; normalized tickets never carry
-   * `normal`. Only `urgent` changes dispatch today: urgent ready work is claimed
-   * first, and every other level is claimed as normal. */
+   * `normal`. Dispatch claims ready work by level, urgent, high, normal, then
+   * low, never preempting a running build. */
   priority?: TicketPriority
   /** Usernames the ticket is assigned to. Present (possibly empty) only for
    * sources with the `assignees` capability; not part of `revision`. */
@@ -106,9 +106,9 @@ export interface Ticket {
 /** A ticket's priority level, highest first. `normal` is the default. */
 export type TicketPriority = 'urgent' | 'high' | 'normal' | 'low'
 
-/** A build's slot-admission tier. A ticket maps onto it through
- * `dispatchPriority`: `urgent` stays urgent, every other level is normal. */
-export type BuildPriority = 'urgent' | 'normal'
+/** A build's slot-admission level, the same four levels as a ticket's. A
+ * build claimed from a ticket takes the ticket's level (`dispatchPriority`). */
+export type BuildPriority = TicketPriority
 
 export type IssueLinkIntent = 'closes' | 'refs'
 

@@ -28,16 +28,18 @@ import {
 import { readBuildFacts } from '../store/reduced-reads'
 import {
   buildPriority,
+  markedPriority,
   slotRequest,
   slotState,
   slotWaitText,
   type CapacityBuild,
+  type MarkedPriority,
   type SlotRequest,
   type SlotState,
 } from '../kernel/dispatch-capacity'
 import { capacityBuildFromFacts } from '../kernel/capacity-build'
 import { openBuildWorkspace, provisionMarkerReducer } from '../processes/dispatcher-selectors'
-import { URGENT_MARK } from './dashboard/queue'
+import { PRIORITY_MARKS } from './dashboard/queue'
 import {
   ticketWaitStatus,
   ticketWaitText,
@@ -196,16 +198,17 @@ export interface BuildSummary {
   lease: LeaseInfo
   /** Durable-event progress, separate from mutable lease renewal. */
   progress: BuildProgress
-  /** A node's or parked build's runner request, admitted ahead of normal
-   * ticket claims (urgent work first: SPEC §12 "Slot admission order"). */
+  /** A node's or parked build's runner request, admitted ahead of its own
+   * level's ticket claims (higher levels first: SPEC §12 "Slot admission
+   * order"). */
   slotWait?: SlotRequest
   /** The build's slot state by the rules the dispatcher admits work by
    * (SPEC §12 "What holds a slot"). Absent for a `done` build, and unknown
    * (never `none`) when absent on any other: a value from an older server,
    * or a caller without the build's capacity facts. */
   slot?: SlotState
-  /** The build's slot-admission priority when urgent; omitted means normal. */
-  priority?: 'urgent'
+  /** The build's slot-admission level; omitted means normal. */
+  priority?: MarkedPriority
   /** The build's ticket wait while it is requested, open, or ended and not
    * yet resumed (SPEC §11 "Ticket waits"); omitted otherwise. */
   wait?: TicketWaitStatus
@@ -551,7 +554,9 @@ export function summarizeFrom(
     progress: buildProgress(record, state),
     ...(slotWait ? { slotWait } : {}),
     ...(slot ? { slot } : {}),
-    ...(buildPriority(state) === 'urgent' ? { priority: 'urgent' as const } : {}),
+    ...(markedPriority(buildPriority(state)) !== undefined
+      ? { priority: markedPriority(buildPriority(state))! }
+      : {}),
     ...(wait !== undefined ? { wait } : {}),
     ...(effectiveStatus(state) === 'waiting' ? { waitOnly: true as const } : {}),
     ...(word !== undefined ? { statusWord: word } : {}),
@@ -980,7 +985,11 @@ export function renderSummaries(
       : ''
     rows.push([
       summary.slug,
-      statusCell(summary, summary.priority === 'urgent' ? ` ${URGENT_MARK}` : '', opts.color),
+      statusCell(
+        summary,
+        summary.priority !== undefined ? ` ${PRIORITY_MARKS[summary.priority]}` : '',
+        opts.color,
+      ),
       slotText(summary) ?? '—',
       summary.kind === 'integration'
         ? `${summary.optimization ? treeVocabulary.optimizationKind : treeVocabulary.integrationKind} ${summary.integration ?? ''}${slotWait}`
@@ -1019,13 +1028,16 @@ export function renderSummaries(
 
 /** A summary's slot state in neutral raw terms, or undefined for a `done`
  * build. An absent value on any other build is `unknown`, never `none`. */
-function slotText(summary: BuildSummary, urgent = (text: string) => `${text} urgent`) {
+function slotText(
+  summary: BuildSummary,
+  marked = (text: string, level: MarkedPriority) => `${text} ${level}`,
+) {
   if (summary.status === 'done') return undefined
   const slot = summary.slot
   if (slot === undefined) return 'unknown'
   if (slot.state !== 'requested') return slot.state
   const text = `requested ${slot.request}`
-  return slot.priority === 'urgent' ? urgent(text) : text
+  return slot.priority !== undefined ? marked(text, slot.priority) : text
 }
 
 /** The status word text renderers print with its note (SPEC §14 "Status
@@ -1163,14 +1175,14 @@ export function renderDetail(d: BuildDetail, now: Date, opts: { color?: boolean 
   }
   const status = statusCell(d, d.outcome !== undefined ? ` (${d.outcome})` : '', opts.color)
   lines.push(`  status:   ${typeof status === 'string' ? status : status.painted}`)
-  const slot = slotText(d, (text) => `${text} (urgent)`)
+  const slot = slotText(d, (text, level) => `${text} (${level})`)
   if (slot !== undefined) lines.push(`  slot:     ${slot}`)
   lines.push(`  phase:    ${phaseCell(d)}`)
   if (d.reopened !== undefined)
     lines.push(
       `  reopened: ${safeStatusText(reopenedText(d.reopened).replace(/^reopened /, ''))} (${d.reopened.at})`,
     )
-  if (d.priority === 'urgent') lines.push('  priority: urgent')
+  if (d.priority !== undefined) lines.push(`  priority: ${d.priority}`)
   if (d.reviewRoundCeilings !== undefined) {
     const ceilings = [
       ...(d.reviewRoundCeilings.plan !== undefined ? [`plan ${d.reviewRoundCeilings.plan}`] : []),
