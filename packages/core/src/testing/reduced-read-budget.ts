@@ -2702,6 +2702,203 @@ export async function deferredWorkReadBudget(): Promise<void> {
   })
 }
 
+/** #1409: carrying the rotated loops' positions between bounded passes, and
+ * checking mixed-version deferral only on the build acted on. Positions come
+ * from the repository facts the tick's refresh already reduced, so carrying
+ * one adds no read; a pass that cuts no loop writes nothing once they are
+ * clear. No listing reads a build's facts for compatibility: settled builds
+ * a newer writer's decisive fact defers are never read, however many there
+ * are. Fresh dispatchers per tick: no per-process cache. */
+export async function passCursorsReadBudget(): Promise<void> {
+  const { newerFact, seedNewerMemoryFact } = await import('./newer-writer')
+  const { MemoryBuildStore } = await import('../store/memory')
+  const repo = '/repos/pass-cursors'
+  const sha = 'a'.repeat(40)
+  const config = parseConfig('[tickets]\nsource = "file"\nreadyState = "Ready"\n')
+  async function world(length: number, settled: number) {
+    let now = Date.parse('2026-12-01T00:00:00.000Z')
+    const clock = () => new Date(now)
+    const store = new MemoryBuildStore({ clock })
+    await store.ensureRepo(repo)
+    const create = async (slug: string) => {
+      const ticket = { source: 'fake', id: `T-${slug}`, title: slug }
+      await store.createBuild({
+        slug,
+        repo,
+        ticket,
+        branch: `ab/${slug}`,
+        created: {
+          actor: DISPATCHER,
+          type: 'build.created',
+          payload: { ticket, repo, baseBranch: 'main' },
+        },
+      })
+      return ticket
+    }
+    const running = async (slug: string) => {
+      const ticket = await create(slug)
+      for (const event of [
+        {
+          type: 'workspace.provisioned',
+          payload: {
+            provider: 'fake',
+            ref: `/ws/ab/${slug}`,
+            branch: `ab/${slug}`,
+            base: { source: 'remote', sha },
+          },
+        },
+        { type: 'spec.imported', payload: { artifact: { kind: 'spec', rev: 0 }, ticket } },
+        { type: 'target.moved', payload: { branch: 'main', sha } },
+        { type: 'slot.admitted', payload: {} },
+      ])
+        await store.append(slug, { actor: DISPATCHER, ...event } as never)
+      await store.append(slug, { actor: KERNEL, type: 'plan.started', payload: { round: 1 } })
+    }
+    // The janitor's work: running leaves with live runners and long histories.
+    const busy = ['busy-a', 'busy-b']
+    for (const slug of busy) {
+      await running(slug)
+      await seedBuildFiller(store, slug, length, INERT_BUILD_FILLER)
+      await store.claimLease(slug, `${slug}-runner`, 365 * 24 * 3_600_000)
+    }
+    // Settled builds a newer writer's decisive fact defers.
+    const deferred: string[] = []
+    for (let i = 1; i <= settled; i++) {
+      const slug = `settled-${i}`
+      await create(slug)
+      await store.append(slug, {
+        actor: DISPATCHER,
+        type: 'build.completed',
+        payload: { outcome: 'merged' },
+      })
+      seedNewerMemoryFact(store, newerFact(3, 'decisive', slug))
+      deferred.push(slug)
+    }
+    // One live build it defers, which the stages reach.
+    await running('live-mixed')
+    seedNewerMemoryFact(
+      store,
+      newerFact((await store.getEvents('live-mixed')).length + 1, 'decisive', 'live-mixed'),
+    )
+    now += 3_600_000
+    // One canonical reduction per key happens before anything is measured.
+    await readRepositoryFacts(store, repo)
+    await readBuildDigests(store, repo)
+    for (const slug of [...busy, 'live-mixed', ...deferred]) await readBuildFacts(store, slug)
+    const forge = new FakeForge()
+    forge.seedBranch('main', sha)
+    const tick = async () => {
+      const dispatcher = new Dispatcher({
+        store,
+        tickets: new FakeTicketSource([]),
+        workspaces: new FakeWorkspaceProvider({
+          root: '/ws',
+          mode: 'logical',
+          base: { source: 'remote', sha },
+        }),
+        forge,
+        config,
+        repo,
+        exec: async () => ({ stdout: `${sha}\trefs/heads/main\n`, stderr: '', exitCode: 0 }),
+        launchRunner: async () => 'scheduled' as const,
+        ids: sequentialIds(),
+        clock,
+      })
+      const facts: Record<string, number> = {}
+      const read = store.getReducerValue.bind(store)
+      store.getReducerValue = async (...args: Parameters<typeof read>) => {
+        const [scope, request] = args
+        if (scope.kind === 'build' && request.reducer === 'buildReadFacts')
+          facts[scope.slug] = (facts[scope.slug] ?? 0) + 1
+        return read(...args)
+      }
+      const positions = async () =>
+        (await store.getRepoEvents(repo)).filter((e) => e.type === 'dispatcher.pass-cursors').length
+      const before = await positions()
+      try {
+        const metrics = await measureStoreReads(store, async () => {
+          await dispatcher.tick({ acceptNewWork: false, deadlineAt: now + 250_000 })
+        })
+        // The store's public reads: what a remote store would serve.
+        const calls = Object.fromEntries(
+          Object.entries(metrics.calls).filter(([name]) =>
+            [
+              'getReducerValue',
+              'getRepoBuildDigests',
+              'listBuilds',
+              'getArtifact',
+              'getRepo',
+              'getEvents',
+              'getRepoEvents',
+              'getBuild',
+            ].includes(name),
+          ),
+        )
+        return { calls, repoRows: metrics.repoRows, facts, wrote: (await positions()) - before }
+      } finally {
+        store.getReducerValue = read
+        now += 60_000
+      }
+    }
+    const carry = (cursors: Record<string, string>) =>
+      store.appendRepo(repo, {
+        actor: DISPATCHER,
+        type: 'dispatcher.pass-cursors',
+        payload: { cursors },
+      })
+    return { tick, carry, deferred }
+  }
+
+  const measured: Record<string, unknown> = {}
+  for (const length of [100, 100_000]) {
+    for (const settled of [20, 200]) {
+      const w = await world(length, settled)
+      // Settle the first tick's own writes (deferral, observations).
+      await w.tick()
+      await w.tick()
+      const plain = await w.tick()
+      // Nothing cut and no position held: nothing written, no new row read.
+      expect(plain.wrote).toBe(0)
+      expect(plain.repoRows).toBe(0)
+      // Settled deferred builds are never read; the live one at most once.
+      for (const slug of w.deferred) expect(plain.facts[slug]).toBeUndefined()
+      expect(plain.facts['live-mixed']).toBe(1)
+      // A carried position reads what a pass after any other new repository
+      // row reads, the refresh's tail, plus the later refresh of the one
+      // append that clears it once every build was reached.
+      await w.carry({})
+      const baseline = await w.tick()
+      expect(baseline.wrote).toBe(0)
+      await w.carry({ janitor: 'busy-a', sweep: 'busy-a' })
+      const carried = await w.tick()
+      expect(carried.wrote).toBe(1)
+      expect(carried.calls).toEqual({
+        ...baseline.calls,
+        getReducerValue: baseline.calls.getReducerValue! + 1,
+        getRepo: baseline.calls.getRepo! + 1,
+      })
+      expect(carried.repoRows).toBe(baseline.repoRows + 1)
+      // The clearing row is read at most once more, then nothing.
+      expect((await w.tick()).repoRows).toBeLessThanOrEqual(baseline.repoRows)
+      const idle = await w.tick()
+      expect(idle).toMatchObject({ wrote: 0, repoRows: 0 })
+      measured[`${length}:${settled}`] = { calls: plain.calls, facts: plain.facts }
+    }
+  }
+  // The same reads at 100 and 100,000 events; the same facts reads whatever
+  // the number of deferred builds (only the store's own digest batch grows
+  // with the fleet).
+  expect(measured['100:20']).toEqual(measured['100000:20'])
+  expect(measured['100:200']).toEqual(measured['100000:200'])
+  const facts = Object.values(measured).map((entry) => (entry as { facts: unknown }).facts)
+  for (const other of facts) expect(other).toEqual(facts[0])
+  console.log('pass cursors read budget', {
+    histories: [100, 100_000],
+    settledDeferred: [20, 200],
+    tick: measured['100:20'],
+  })
+}
+
 /** A provision continuation that reaches its launch for a build at the
  * no-progress limit applies the guard instead of starting a runner. Each
  * continuation is a recurring invocation (every re-provision, every remote

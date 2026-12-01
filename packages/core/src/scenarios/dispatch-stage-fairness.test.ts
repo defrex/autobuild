@@ -1,0 +1,597 @@
+/**
+ * GitHub #1409 (from #1404): no single stage may consume a bounded hosted
+ * pass. The janitor visits every build with work and makes forge calls for
+ * each; with enough builds those visits outlast the work window, and the
+ * lease sweep and intake behind it never ran. Each stage now gets a share of
+ * the window and the rotated loops continue next pass where they stopped.
+ * In-memory: memory store, fakes, logical workspaces, manual clock; each
+ * invocation is a fresh Dispatcher with no process memory.
+ */
+import { describe, expect, test } from 'bun:test'
+import { parseConfig } from '../config/load'
+import type { EventWrite } from '../events/catalog'
+import { DISPATCHER, KERNEL, humanActor } from '../events/envelope'
+import type { EventPayload, EventType } from '../events/payloads'
+import { sequentialIds } from '../ids'
+import { FakeForge } from '../ports/forge/fake'
+import { forgeRequestContext } from '../ports/forge-request-context'
+import { FakeTicketSource } from '../ports/tickets/fake'
+import type { Ticket, WorkspaceProvider } from '../ports/types'
+import { FakeWorkspaceProvider } from '../ports/workspace/fake'
+import { Dispatcher, type TickOpts, type TickReport } from '../processes/dispatcher'
+import { formatDeadlineStop } from '../processes/pass-stages'
+import { MemoryBuildStore } from '../store/memory'
+import { manualClock } from '../testing/fixed'
+import { newerFact, seedNewerMemoryFact } from '../testing/newer-writer'
+
+const REPO = '/repos/origin'
+const BASE = 'a'.repeat(40)
+/** The hosted work window since #1380. */
+const WINDOW = 250_000
+/** One slow janitor visit's forge call. */
+const SLOW = 40_000
+const CONFIG = parseConfig(`
+capacity = 20
+
+[tickets]
+source = "file"
+readyState = "Ready"
+`)
+const BODY = [
+  'Login attempts are currently unlimited; throttle repeated failures.',
+  '',
+  '## Acceptance criteria',
+  '',
+  '- a sixth failed login within five minutes returns 429',
+  '',
+  '## Out of scope',
+  '',
+  '- captcha',
+  '',
+].join('\n')
+
+function ticket(id: string, state = 'Ready'): Ticket {
+  return {
+    revision: 'fixture',
+    ref: { source: 'fake', id, title: id },
+    title: id,
+    body: BODY,
+    state,
+    resolved: false,
+    labels: ['autobuild'],
+  }
+}
+
+function harness(
+  opts: {
+    /** Extend the logical workspace provider, e.g. with a harvest capability. */
+    workspaces?: (base: WorkspaceProvider) => WorkspaceProvider
+  } = {},
+) {
+  const clock = manualClock()
+  const store = new MemoryBuildStore({ clock })
+  const tickets = new FakeTicketSource([])
+  const forge = new FakeForge({})
+  forge.seedBranch('main', BASE)
+  /** Forge calls made inside a janitor visit of these builds cost `SLOW`. */
+  const slow = new Set<string>()
+  const visits: string[][] = []
+  /** A janitor forge call held open until released: still in flight when
+   * the work deadline abandons the pass. */
+  let held: { slug: string; reached: () => void; gate: Promise<void> } | undefined
+  const remote = forge.remoteBranchSha.bind(forge)
+  forge.remoteBranchSha = async (branch) => {
+    const build = forgeRequestContext().build
+    if (build !== undefined && held?.slug === build) {
+      const hold = held
+      held = undefined
+      visits.at(-1)!.push(build)
+      hold.reached()
+      await hold.gate
+    } else if (build !== undefined && slow.has(build)) {
+      visits.at(-1)!.push(build)
+      clock.advance(SLOW)
+    }
+    return remote(branch)
+  }
+  // Each pass lists builds in a different order: coverage must not depend on it.
+  let pass = 0
+  const listBuilds = store.listBuilds.bind(store)
+  store.listBuilds = async (...args: Parameters<typeof listBuilds>) => {
+    const all = await listBuilds(...args)
+    const shift = all.length === 0 ? 0 : (pass * 5) % all.length
+    const rotated = [...all.slice(shift), ...all.slice(0, shift)]
+    return pass % 2 === 0 ? rotated : rotated.reverse()
+  }
+  const launches: string[] = []
+  let onLaunch: ((slug: string) => void) | undefined
+  const base = new FakeWorkspaceProvider({
+    root: '/ws',
+    mode: 'logical',
+    base: { source: 'remote', sha: BASE },
+  })
+  const workspaces = opts.workspaces ? opts.workspaces(base) : base
+  let deadlineAt = 0
+  // One id source across invocations, as a store's ids never repeat.
+  const ids = sequentialIds()
+  const dispatcher = () =>
+    new Dispatcher({
+      store,
+      tickets,
+      workspaces,
+      forge,
+      config: CONFIG,
+      repo: REPO,
+      exec: async () => ({ stdout: `${BASE}\trefs/heads/main\n`, stderr: '', exitCode: 0 }),
+      launchRunner: async (slug) => {
+        onLaunch?.(slug)
+        launches.push(slug)
+        // The launched runner holds a healthy lease from here on.
+        await store.claimLease(slug, `${slug}-launched`, 24 * 60 * 60_000)
+        return 'scheduled'
+      },
+      ids,
+      clock,
+    })
+  const invoke = async (tickOpts: TickOpts = {}): Promise<TickReport> => {
+    await store.ensureRepo(REPO)
+    visits.push([])
+    deadlineAt = clock().getTime() + WINDOW
+    const report = await dispatcher().tick({ acceptNewWork: true, deadlineAt, ...tickOpts })
+    pass++
+    // The next invocation starts a while later.
+    clock.advance(60_000)
+    return report
+  }
+  /** A hosted invocation the work deadline abandons while `slug`'s janitor
+   * forge call is in flight: the pass is not awaited, and bounded teardown
+   * records the live positions through its teardown scope. */
+  const invokeAbandoned = async (slug: string): Promise<void> => {
+    await store.ensureRepo(REPO)
+    visits.push([])
+    let release!: () => void
+    const reached = new Promise<void>((resolve) => {
+      held = { slug, reached: resolve, gate: new Promise((open) => (release = open)) }
+    })
+    const work = new AbortController()
+    const abandoned = dispatcher()
+    deadlineAt = clock().getTime() + WINDOW
+    const ticking = abandoned
+      .tick({
+        acceptNewWork: true,
+        deadlineAt,
+        workSignal: work.signal,
+        teardownWrite: (write) => write(),
+      })
+      .catch(() => undefined)
+    await reached
+    clock.advance(deadlineAt - clock().getTime() + 1)
+    work.abort()
+    await abandoned.persistPassPositions()
+    // Let the abandoned call return so it never races the next invocation.
+    release()
+    await ticking
+    pass++
+    clock.advance(60_000)
+  }
+  const append = <T extends EventType>(slug: string, type: T, payload: EventPayload<T>) =>
+    store.append(slug, { actor: DISPATCHER, type, payload } as EventWrite)
+  const repoEvents = async (type: string) =>
+    (await store.getRepoEvents(REPO)).filter((event) => event.type === type)
+  return {
+    clock,
+    store,
+    tickets,
+    forge,
+    slow,
+    visits,
+    launches,
+    invoke,
+    invokeAbandoned,
+    append,
+    repoEvents,
+    /** Run past the current invocation's work deadline. */
+    pastDeadline: () => clock.advance(deadlineAt - clock().getTime() + 1),
+    onLaunch: (hook: (slug: string) => void) => {
+      onLaunch = hook
+    },
+  }
+}
+
+type Harness = ReturnType<typeof harness>
+
+/** A running leaf mid-plan with a local workspace. `lease` keeps its runner
+ * healthy; without one the lease sweep must relaunch it. */
+async function seedLeaf(h: Harness, slug: string, lease: boolean): Promise<void> {
+  const ref = { source: 'fake', id: `T-${slug}`, title: slug }
+  h.tickets.add(ticket(ref.id, 'In Progress'))
+  await h.store.createBuild({ slug, repo: REPO, ticket: ref, branch: `ab/${slug}` })
+  await h.append(slug, 'build.created', { ticket: ref, repo: REPO, baseBranch: 'main' })
+  await h.append(slug, 'workspace.provisioned', {
+    provider: 'fake',
+    ref: `/ws/ab/${slug}`,
+    branch: `ab/${slug}`,
+    base: { source: 'remote', sha: BASE },
+  })
+  await h.append(slug, 'spec.imported', { artifact: { kind: 'spec', rev: 0 }, ticket: ref })
+  await h.append(slug, 'target.moved', { branch: 'main', sha: BASE })
+  await h.append(slug, 'slot.admitted', {})
+  await h.store.append(slug, {
+    actor: KERNEL,
+    type: 'runner.attached',
+    payload: { instance: `${slug}-runner`, host: 'local' },
+  })
+  await h.store.append(slug, { actor: KERNEL, type: 'plan.started', payload: { round: 1 } })
+  if (lease) await h.store.claimLease(slug, `${slug}-runner`, 24 * 60 * 60_000)
+}
+
+const BUSY = Array.from({ length: 12 }, (_, i) => `busy-${String(i).padStart(2, '0')}`)
+
+/** Twelve leaves whose janitor visits each outlast a sixth of the window,
+ * and a parked leaf with no live runner. */
+async function seedSaturated(h: Harness): Promise<void> {
+  for (const slug of BUSY) {
+    await seedLeaf(h, slug, true)
+    h.slow.add(slug)
+  }
+  await seedLeaf(h, 'parked', false)
+}
+
+/** An opened integration node whose failed verification cycle has no
+ * `integration.verification-failed` receipt yet. */
+async function seedFailedNode(h: Harness, slug: string): Promise<void> {
+  const ref = { source: 'fake', id: `T-${slug}`, title: slug }
+  h.tickets.add({ ...ticket(ref.id, 'In Progress'), kind: 'node' })
+  await h.store.createBuild({ slug, repo: REPO, ticket: ref, branch: `ab-node/${slug}` })
+  await h.append(slug, 'build.created', {
+    ticket: ref,
+    repo: REPO,
+    baseBranch: 'main',
+    kind: 'node',
+  })
+  await h.append(slug, 'node.opened', { sha: BASE })
+  const head = 'c'.repeat(40)
+  await h.append(slug, 'node.compared', { headSha: head, parentSha: BASE, ahead: 1 })
+  await h.append(slug, 'integration.prepared', {
+    id: 'first',
+    head,
+    parent: BASE,
+    config: '{"verify":{"steps":["unit"]}}',
+  })
+  await h.store.append(slug, {
+    actor: KERNEL,
+    type: 'verify.completed',
+    payload: {
+      step: 'unit',
+      attempt: 1,
+      outcome: 'fail',
+      restackId: 'first',
+      headSha: head,
+      baseSha: BASE,
+    },
+  })
+}
+
+const stage = (report: TickReport, name: string) =>
+  report.stages?.find((record) => record.stage === name)
+
+async function claimed(h: Harness, id: string): Promise<boolean> {
+  return (await h.store.listBuilds()).some((record) => record.ticket?.id === id)
+}
+
+describe('every stage of a bounded pass gets a share of the window', () => {
+  test('the sweep and intake run in every pass while the janitor alone would fill it', async () => {
+    const h = harness()
+    await seedSaturated(h)
+    h.tickets.add(ticket('READY-1'))
+
+    const first = await h.invoke()
+    // Within the pass the ticket became claimable in, and the parked leaf
+    // relaunched by the sweep.
+    expect(await claimed(h, 'READY-1')).toBe(true)
+    expect(h.launches).toContain('parked')
+    const janitor = stage(first, 'janitor')!
+    expect(janitor.stopped).toBe('share')
+    expect(janitor.items).toBeLessThan(janitor.total!)
+    expect(stage(first, 'sweep')).toBeDefined()
+    expect(stage(first, 'intake')).toBeDefined()
+
+    // A ticket that becomes ready later is claimed in the next pass.
+    h.tickets.add(ticket('READY-2'))
+    const second = await h.invoke()
+    expect(await claimed(h, 'READY-2')).toBe(true)
+    expect(stage(second, 'janitor')!.stopped).toBe('share')
+    expect(stage(second, 'intake')).toBeDefined()
+  })
+
+  test('a janitor cut short continues next pass, so every build is visited within ⌈12/4⌉ passes', async () => {
+    const h = harness()
+    await seedSaturated(h)
+    // Each pass starts at least ⌈125 s / 40 s⌉ = 4 slow visits.
+    const BOUND = Math.ceil(BUSY.length / 4)
+    for (let i = 0; i < BOUND; i++) await h.invoke()
+    expect(new Set(h.visits.slice(0, BOUND).flat())).toEqual(new Set(BUSY))
+    // Visits continue where the last pass stopped, never restarting.
+    expect(h.visits[1]![0]).not.toBe(h.visits[0]![0])
+
+    // Once the janitor reaches every build in one pass, its position clears;
+    // a pass with nothing to carry then appends no position.
+    h.slow.clear()
+    await h.invoke()
+    const positions = await h.repoEvents('dispatcher.pass-cursors')
+    expect(positions.at(-1)?.payload).toEqual({ cursors: {} })
+    await h.invoke()
+    expect(await h.repoEvents('dispatcher.pass-cursors')).toHaveLength(positions.length)
+  })
+
+  test('a visit the work deadline abandons in flight is not retried first next pass', async () => {
+    const h = harness()
+    await seedSaturated(h)
+    // With no saved position the janitor starts at the first key.
+    await h.invokeAbandoned('busy-00')
+    const positions = await h.repoEvents('dispatcher.pass-cursors')
+    expect(positions.at(-1)?.payload).toMatchObject({ cursors: { janitor: 'busy-00' } })
+    await h.invoke()
+    expect(h.visits[1]![0]).toBe('busy-01')
+    expect(h.visits[1]).not.toContain('busy-00')
+  })
+
+  test('a start request whose lookup outlasts the admission share is still claimed', async () => {
+    const h = harness()
+    await seedSaturated(h)
+    h.tickets.add(ticket('START-1'))
+    await h.store.ensureRepo(REPO)
+    await h.store.appendRepo(REPO, {
+      actor: humanActor('operator'),
+      type: 'ticket.start-requested',
+      payload: { ticket: { source: 'fake', id: 'START-1' }, priority: 'manual' },
+    })
+    // The request's own ticket lookup takes longer than admission's share.
+    const get = h.tickets.get.bind(h.tickets)
+    h.tickets.get = async (id: string) => {
+      if (id === 'START-1') h.clock.advance(30_000)
+      return get(id)
+    }
+
+    // Intake is off: only the start pass can claim it, within one pass.
+    await h.invoke({ acceptNewWork: false })
+    expect(await claimed(h, 'START-1')).toBe(true)
+    expect(await h.repoEvents('ticket.start-settled')).toHaveLength(1)
+  })
+
+  test('slow integration receipt recovery is bounded by the janitor share', async () => {
+    const h = harness()
+    const NODES = Array.from({ length: 10 }, (_, i) => `node-${i}`)
+    for (const slug of NODES) await seedFailedNode(h, slug)
+    // Recording a receipt takes as long as a slow janitor visit.
+    const append = h.store.appendIfCurrent.bind(h.store)
+    h.store.appendIfCurrent = (async (...args: Parameters<typeof append>) => {
+      if (args[2].type === 'integration.verification-failed') h.clock.advance(SLOW)
+      return append(...args)
+    }) as typeof append
+    h.tickets.add(ticket('READY-1'))
+
+    const first = await h.invoke()
+    expect(await claimed(h, 'READY-1')).toBe(true)
+    expect(stage(first, 'sweep')).toBeDefined()
+    expect(stage(first, 'janitor')!.stopped).toBe('share')
+    // Each pass records at least ⌈125 s / 40 s⌉ = 4 receipts.
+    const BOUND = Math.ceil(NODES.length / 4)
+    for (let i = 1; i < BOUND; i++) await h.invoke()
+    for (const slug of NODES)
+      expect((await h.store.getEvents(slug)).map((event) => event.type)).toContain(
+        'integration.verification-failed',
+      )
+  })
+
+  test('slow hand-back settlement is bounded by the recovery share', async () => {
+    const h = harness()
+    await h.store.ensureRepo(REPO)
+    const GONE = Array.from({ length: 10 }, (_, i) => `gone-${i}`)
+    for (const build of GONE)
+      await h.store.appendRepo(REPO, {
+        actor: DISPATCHER,
+        type: 'ticket.handed-back',
+        payload: {
+          ticket: { source: 'fake', id: `T-${build}` },
+          build,
+          cause: 'abort',
+          state: 'Ready',
+          role: 'ready',
+        },
+      })
+    const appendRepo = h.store.appendRepo.bind(h.store)
+    h.store.appendRepo = (async (...args: Parameters<typeof appendRepo>) => {
+      if (args[1].type === 'ticket.handback-settled') h.clock.advance(SLOW)
+      return appendRepo(...args)
+    }) as typeof appendRepo
+    h.tickets.add(ticket('READY-1'))
+
+    const first = await h.invoke()
+    expect(await claimed(h, 'READY-1')).toBe(true)
+    const recovery = stage(first, 'recovery')!
+    expect(recovery.parts?.find((part) => part.part === 'handbacks')?.stopped).toBe('share')
+    // Each pass settles at least ⌈62.5 s / 40 s⌉ = 2 hand-backs.
+    const BOUND = Math.ceil(GONE.length / 2)
+    for (let i = 1; i < BOUND; i++) await h.invoke()
+    expect((await h.repoEvents('ticket.handback-settled')).map((e) => e.payload)).toEqual(
+      expect.arrayContaining(GONE.map((build) => ({ build }))),
+    )
+  })
+
+  test('a final item that crosses the work deadline still names its stage and part', async () => {
+    // The janitor's only visit crosses the deadline: no later gate marks it.
+    const single = harness()
+    await seedLeaf(single, 'only', true)
+    const remote = single.forge.remoteBranchSha.bind(single.forge)
+    single.forge.remoteBranchSha = async (branch) => {
+      if (forgeRequestContext().build === 'only') single.pastDeadline()
+      return remote(branch)
+    }
+    const janitor = await single.invoke({ acceptNewWork: false })
+    expect(formatDeadlineStop(janitor.stages!)).toBe(
+      'work deadline reached during janitor (1 of 1)',
+    )
+
+    // In a grouped stage, the part whose last item crossed it.
+    const grouped = harness()
+    await seedLeaf(grouped, 'r-only', false)
+    grouped.onLaunch(() => grouped.pastDeadline())
+    const recovery = await grouped.invoke({ resumeCurrent: true, acceptNewWork: false })
+    expect(formatDeadlineStop(recovery.stages!)).toBe(
+      'work deadline reached during recovery: resume 1 of 1 (2 of 2 overall)',
+    )
+  })
+
+  test('a grouped stage reports the part the work deadline stopped in flight', async () => {
+    const h = harness()
+    for (const slug of ['r-1', 'r-2', 'r-3']) await seedLeaf(h, slug, false)
+    let launches = 0
+    h.onLaunch(() => {
+      if (launches++ === 0) h.pastDeadline()
+    })
+
+    // The work happens only in startup resume, the third recovery helper.
+    const report = await h.invoke({ resumeCurrent: true, acceptNewWork: false })
+    const recovery = stage(report, 'recovery')!
+    expect(recovery.parts).toEqual([
+      { part: 'handbacks', items: 0, total: 0 },
+      { part: 'dispatches', items: 3, total: 3 },
+      { part: 'resume', items: 1, total: 3, stopped: 'deadline' },
+    ])
+    expect(recovery).toMatchObject({ items: 4, total: 6, stopped: 'deadline' })
+    expect(formatDeadlineStop(report.stages!)).toBe(
+      'work deadline reached during recovery: resume 1 of 3 (4 of 6 overall)',
+    )
+    expect(stage(report, 'sweep')).toBeUndefined()
+  })
+
+  test('settlement names its harvest part, not its first, when the deadline stops it', async () => {
+    const h = harness({
+      workspaces: (base) =>
+        Object.assign(Object.create(base) as WorkspaceProvider, {
+          harvestExecution: {
+            observe: async () => {
+              h.pastDeadline()
+              return { state: 'running' as const }
+            },
+          },
+        }),
+    })
+    await seedLeaf(h, 'worker', true)
+    await h.store.ensureRepo(REPO)
+    for (const execution of ['h-1', 'h-2'])
+      await h.store.appendRepo(REPO, {
+        actor: DISPATCHER,
+        type: 'harvest.execution.started',
+        payload: { execution, provider: 'fake', environmentId: `env-${execution}`, commandId: 'c' },
+      })
+
+    const report = await h.invoke({ acceptNewWork: false })
+    expect(formatDeadlineStop(report.stages!)).toBe(
+      'work deadline reached during settlement: harvest 1 of 2 (2 of 3 overall)',
+    )
+  })
+
+  test('no listing scans the fleet for mixed-version deferral before intake claims', async () => {
+    const h = harness()
+    // Settled builds a newer writer left decisive facts on: reading one costs
+    // 10 s, and a fleet scan of all 30 would outlast the window.
+    const SETTLED = Array.from({ length: 30 }, (_, i) => `settled-${String(i).padStart(2, '0')}`)
+    for (const slug of SETTLED) {
+      const ref = { source: 'fake', id: `T-${slug}` }
+      await h.store.createBuild({ slug, repo: REPO, ticket: ref, branch: `ab/${slug}` })
+      await h.append(slug, 'build.created', { ticket: ref, repo: REPO, baseBranch: 'main' })
+      await h.append(slug, 'build.completed', { outcome: 'merged' })
+      seedNewerMemoryFact(h.store, newerFact(3, 'decisive', slug))
+    }
+    // Live leaves carrying decisive facts: this runtime must not act on them.
+    const MIXED = ['mixed-1', 'mixed-2', 'mixed-3']
+    for (const slug of MIXED) {
+      await seedLeaf(h, slug, false)
+      seedNewerMemoryFact(
+        h.store,
+        newerFact((await h.store.getEvents(slug)).length + 1, 'decisive', slug),
+      )
+    }
+    // A node carrying one, and a ticket that targets it.
+    const node = { source: 'fake', id: 'T-mixed-node', title: 'mixed node' }
+    h.tickets.add({ ...ticket(node.id, 'In Progress'), kind: 'node' })
+    await h.store.createBuild({ slug: 'mixed-node', repo: REPO, ticket: node, branch: 'ab-node/x' })
+    await h.append('mixed-node', 'build.created', {
+      ticket: node,
+      repo: REPO,
+      baseBranch: 'main',
+      kind: 'node',
+    })
+    await h.append('mixed-node', 'node.opened', { sha: BASE })
+    seedNewerMemoryFact(h.store, newerFact(3, 'decisive', 'mixed-node'))
+    await seedLeaf(h, 'parked', false)
+    h.tickets.add(ticket('READY-1'))
+    h.tickets.add({ ...ticket('READY-CHILD'), target: node.id })
+    const before = new Map<string, number>()
+    for (const slug of [...MIXED, 'mixed-node'])
+      before.set(slug, (await h.store.getEvents(slug)).length)
+
+    let settledReads = 0
+    const read = h.store.getReducerValue.bind(h.store)
+    h.store.getReducerValue = async (...args: Parameters<typeof read>) => {
+      const [scope, request] = args
+      if (
+        scope.kind === 'build' &&
+        request.reducer === 'buildReadFacts' &&
+        SETTLED.includes(scope.slug)
+      ) {
+        settledReads++
+        h.clock.advance(10_000)
+      }
+      return read(...args)
+    }
+
+    const first = await h.invoke()
+    expect(await claimed(h, 'READY-1')).toBe(true)
+    expect(h.launches).toContain('parked')
+    expect(stage(first, 'sweep')).toBeDefined()
+    expect(stage(first, 'intake')).toBeDefined()
+    // The targeted ticket waits on its deferred node, and nothing is
+    // created under it.
+    expect(first.dependencyDiagnostics).toContainEqual(
+      expect.stringMatching(/^ticket READY-CHILD: target node T-mixed-node is deferred: /),
+    )
+    expect(await claimed(h, 'READY-CHILD')).toBe(false)
+
+    // Within two passes every live decisive build records its deferral once
+    // per boundary, and receives no other write; none is ever launched.
+    await h.invoke()
+    expect(settledReads).toBe(0)
+    for (const slug of [...MIXED, 'mixed-node']) {
+      const added = (await h.store.getEvents(slug)).slice(before.get(slug)!)
+      expect(added.map((event) => event.type)).toEqual(['build.compatibility-deferred'])
+    }
+    expect(h.launches.filter((slug) => MIXED.includes(slug))).toEqual([])
+  })
+
+  test('an unbounded pass keeps its order, its receipt pre-loop and writes no positions', async () => {
+    const h = harness()
+    await seedSaturated(h)
+    for (const slug of ['node-a', 'node-b']) await seedFailedNode(h, slug)
+    /** Busy builds visited when each receipt was recorded. */
+    const visitedAtReceipt: number[] = []
+    const append = h.store.appendIfCurrent.bind(h.store)
+    h.store.appendIfCurrent = (async (...args: Parameters<typeof append>) => {
+      if (args[2].type === 'integration.verification-failed')
+        visitedAtReceipt.push(h.visits.at(-1)!.length)
+      return append(...args)
+    }) as typeof append
+    const listed = (await h.store.listBuilds())
+      .map((record) => record.slug)
+      .filter((slug) => h.slow.has(slug))
+
+    const report = await h.invoke({ deadlineAt: undefined })
+    expect(report.stages).toBeUndefined()
+    // Every busy build, in listing order, after every receipt.
+    expect(h.visits[0]).toEqual(listed)
+    expect(visitedAtReceipt).toEqual([0, 0])
+    expect(await h.repoEvents('dispatcher.pass-cursors')).toEqual([])
+  })
+})

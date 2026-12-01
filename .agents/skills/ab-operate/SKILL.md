@@ -1135,6 +1135,15 @@ A dispatch log line `build X: resume deferred by the invocation budget` (or
 is normal: nothing is charged and the next invocation runs that build first.
 The same build deferring across several invocations means the hosted budget
 cannot fit that work: report it, and do not retry it.
+Each hosted invocation logs `stages:` with time and items per stage, and `ab
+repository status` shows the latest as `last pass stages:`. `(share)` on a
+stage is normal under load. Settlement, janitor, hand-back, recovery, resume
+and lease-sweep loops continue next invocation after the last item they
+started; priority-ordered admission and intake loops keep their order.
+`tick: work deadline reached during <stage>` names the stage and part the
+deadline stopped. The same stage or part stopping at the deadline on
+invocation after invocation means one visit there outlasts the window: report
+it with those lines.
 
 Leaf restack and reconcile publication retry classified transient forge or transport
 failures six times after the initial attempt, waiting 30, 60, 120, 240, 300 and

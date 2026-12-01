@@ -71,9 +71,21 @@ import {
 } from '../kernel/node-restack-demand'
 import {
   deferMixedVersion,
+  compatibilityDiagnostic,
   mixedVersionDeferred,
   MixedVersionDeferral,
 } from '../kernel/mixed-version'
+import {
+  PassStageTracker,
+  nextPosition,
+  rotateFrom,
+  stageCut,
+  type PassCursors,
+  type PassStage,
+  type PassStagePart,
+  type PassStageRecord,
+  type RotatedPassPart,
+} from './pass-stages'
 import { guardForge, ForgeCooldown } from '../kernel/guarded-forge'
 import {
   CI_FAILURE_PREVIEW,
@@ -731,6 +743,9 @@ export interface TickReport {
   /** Agent-context stage (`processes/agent-context.ts`): typed problems this
    * tick found capturing the base branch's skills and agent instructions. */
   agentContextDiagnostics: AgentContextDiagnostic[]
+  /** A bounded pass's time and items per stage (#1409); absent for an
+   * unbounded pass. Display only: never a reason to publish. */
+  stages?: PassStageRecord[]
 }
 
 export function emptyTickReport(): TickReport {
@@ -1170,11 +1185,15 @@ export class Dispatcher {
       slug: string
       state: Pick<BuildState, 'pollingActivity'>
     }[] = []
-    for (const { record, digest } of await this.repoBuildDigests()) {
+    for (const entry of await this.tickDigests()) {
+      const { record, digest } = entry
       if (record.slug === slug) continue
       // The digest names every node a build ever targeted, so a build it does
       // not name can never be this node's child and needs no facts read.
       if (!digestNodeTargets(digest).includes(slug)) continue
+      // A bounded pass lists unfiltered: a deferred child stays out, as the
+      // filtered listing kept it out.
+      if (this.boundedListings && (await this.checkCompatibility(entry))) continue
       const known = this.nodePollingBuilds.get(record.slug)
       // Only node relationships can move. Unrelated known work never needs
       // another full-facts read, even while it is running.
@@ -1385,6 +1404,20 @@ export class Dispatcher {
   private tickOpts: TickOpts = {}
   /** Serializes hint writes so concurrent deferral notes never race. */
   private deferralWrites: Promise<void> = Promise.resolve()
+  /** Per tick: time and items per stage of a bounded pass (#1409). */
+  private pass = new PassStageTracker(() => this.deps.clock().getTime())
+  /** Per tick: the rotated loops' positions read from the durable
+   * `dispatcher.pass-cursors` hint, and those this pass leaves. */
+  private passCursors: PassCursors = {}
+  private nextPassCursors: PassCursors = {}
+  private passCursorsPersisted = false
+  private passCursorWriteFailure: string | undefined
+  /** True while a bounded pass runs: its listings are unfiltered and each
+   * build acted on is checked for mixed-version deferral itself (#1409). */
+  private boundedListings = false
+  /** Per bounded pass: each build's mixed-version verdict, checked at most
+   * once and only when something acts on that build. */
+  private readonly compatibilityVerdicts = new Map<string, Promise<boolean>>()
   /** Per tick: finished leaves the admission gate turned away or deferred,
    * with their priority. Intake reserves their slots. */
   private readonly slotWaiters = new Map<string, BuildPriority>()
@@ -1622,17 +1655,32 @@ export class Dispatcher {
       }
     }
     this.lastForgeRequests = undefined
+    this.pass = new PassStageTracker(() => this.deps.clock().getTime())
+    this.passCursorsPersisted = false
+    this.passCursorWriteFailure = undefined
+    this.compatibilityVerdicts.clear()
+    this.boundedListings = opts.deadlineAt !== undefined
     try {
       const report = await (this.deps.forge.withReadScope
         ? this.deps.forge.withReadScope(() => this.runTick(opts))
         : this.runTick(opts))
       if (stop || this.deps.config.forge === 'local-git') report.forgeRequests = counts()
+      // Every early return of `runTick` still leaves its positions.
+      if (opts.deadlineAt !== undefined) await this.persistPassCursors()
       this.finishDeferrals(report)
       report.janitorDiagnostics.push(...this.tickAbandonments)
+      const stages = opts.deadlineAt === undefined ? [] : this.pass.summary()
+      if (stages.length > 0) report.stages = stages
       return report
     } catch (error) {
+      try {
+        if (opts.deadlineAt !== undefined) await this.persistPassCursors()
+      } catch {
+        // The tick's own failure is the one reported.
+      }
       throw this.withTickAbandonments(error)
     } finally {
+      this.boundedListings = false
       this.tickAbandonments = []
       if (stop || this.deps.config.forge === 'local-git') this.lastForgeRequests = counts()
       stop?.()
@@ -1693,6 +1741,12 @@ export class Dispatcher {
     this.recordedDeferrals = (this.store.repositoryFacts().deferredWork?.builds ?? []).map(
       ({ slug, step }) => ({ slug, step }),
     )
+    // The rotated loops' positions, from the same reduced facts: no read.
+    this.passCursors =
+      opts.deadlineAt === undefined
+        ? {}
+        : { ...(this.store.repositoryFacts().passCursors?.cursors ?? {}) }
+    this.nextPassCursors = { ...this.passCursors }
     for (const { slug, step } of this.recordedDeferrals)
       if (!this.carriedOutstanding.has(slug))
         this.carriedOutstanding.set(slug, { step, visited: false })
@@ -1703,6 +1757,7 @@ export class Dispatcher {
     )
     const autoMergeUser = undefined
     const report = emptyTickReport()
+    this.inFlightReport = report
     this.restoreScan(report)
     /** Builds already launched this tick — a janitor/startup re-attach must
      * not be doubled by the sweep, nor a fresh dispatch by anything. */
@@ -1739,64 +1794,233 @@ export class Dispatcher {
     if (this.outOfBudget(opts)) return report
     // Stage −1 — DEFERRED WORK: builds whose provision or stopped-sandbox
     // recovery an earlier invocation deferred for budget are swept first,
-    // while nearly the whole work window remains.
-    if (!opts.observationOnly) await this.serviceDeferredWork(report, launched, paused, opts)
+    // within half of the window that remains.
+    if (!opts.observationOnly)
+      await this.runStage('deferred', opts, (stageOpts) =>
+        this.serviceDeferredWork(report, launched, paused, stageOpts),
+      )
     if (this.outOfBudget(opts)) return report
-    await this.settleForeignExecutions(report, opts)
-    if (this.outOfBudget(opts)) return report
-    await this.settleHarvestExecutions(opts)
-    if (this.outOfBudget(opts)) return report
-    await this.settleOrchestratorSandboxes(report, opts)
+    await this.runStage('settlement', opts, async (stageOpts) => {
+      await this.settleForeignExecutions(report, stageOpts)
+      if (this.outOfBudget(opts)) return
+      await this.settleHarvestExecutions(stageOpts)
+      if (this.outOfBudget(opts)) return
+      await this.settleOrchestratorSandboxes(report, stageOpts)
+    })
     if (opts.observationOnly) return report
     if (this.outOfBudget(opts)) return report
-    // The default fan-out runs before the janitor so one tick both records the
-    // consent and lets the janitor act on it (the janitor reduces a fresh read
-    // inside `checkPr`). Independent of intake and `acceptNewWork` — the
-    // durable fact drives it, so a second dispatcher polling the same
-    // repository converges the same state.
+    await this.runStage('preparations', opts, (stageOpts) =>
+      this.recoverTicketPreparations(report, stageOpts),
+    )
     if (this.outOfBudget(opts)) return report
-    await this.recoverTicketPreparations(report, opts)
+    await this.runStage('janitor', opts, (stageOpts) => this.janitor(report, launched, stageOpts))
     if (this.outOfBudget(opts)) return report
-    await this.janitor(report, launched, opts)
+    await this.runStage('recovery', opts, async (stageOpts) => {
+      await this.settleHandbacks(stageOpts)
+      if (this.outOfBudget(opts)) return
+      await this.recoverDispatches(report, launched, paused, stageOpts)
+      if (this.outOfBudget(opts)) return
+      if (opts.resumeCurrent === true) await this.resumeCurrent(report, launched, paused, stageOpts)
+    })
     if (this.outOfBudget(opts)) return report
-    await this.settleHandbacks()
+    await this.runStage('sweep', opts, (stageOpts) =>
+      this.leaseSweep(report, launched, paused, stageOpts),
+    )
+    // Every rotated loop has run: record where the next pass continues.
+    if (opts.deadlineAt !== undefined) await this.persistPassCursors()
     if (this.outOfBudget(opts)) return report
-    await this.recoverDispatches(report, launched, paused, opts)
+    await this.runStage('admission', opts, async (stageOpts) => {
+      // Nodes with a durable verification or propose request take freed slots
+      // before intake, whether or not idle node polling visited them this tick.
+      // The same pass advances optimization nodes' proposers first.
+      await this.admitWaitingNodes(report, launched, stageOpts)
+      if (this.outOfBudget(opts)) return
+      // Operator start requests are independent of intake: they claim only the
+      // named tickets, and read nothing when none is pending. Manual and urgent
+      // requests run here, ahead of ordinary claims; high, normal and low
+      // requests run inside intake, after higher-level claims and before their
+      // own level's ready tickets, or after intake when it reaches no ticket of
+      // their level (SPEC §12 "Slot admission order").
+      await this.honorStartRequests(
+        report,
+        launched,
+        autoMergeUser,
+        paused,
+        stageOpts,
+        EARLY_START_TIERS,
+      )
+    })
     if (this.outOfBudget(opts)) return report
-    if (opts.resumeCurrent === true) await this.resumeCurrent(report, launched, paused, opts)
-    if (this.outOfBudget(opts)) return report
-    await this.leaseSweep(report, launched, paused, opts)
-    if (this.outOfBudget(opts)) return report
-    // Nodes with a durable verification or propose request take freed slots
-    // before intake, whether or not idle node polling visited them this tick.
-    // The same pass advances optimization nodes' proposers first.
-    await this.admitWaitingNodes(report, launched, opts)
-    if (this.outOfBudget(opts)) return report
-    // Operator start requests are independent of intake: they claim only the
-    // named tickets, and read nothing when none is pending. Manual and urgent
-    // requests run here, ahead of ordinary claims; high, normal and low
-    // requests run inside intake, after higher-level claims and before their
-    // own level's ready tickets, or after intake when it reaches no ticket of
-    // their level (SPEC §12 "Slot admission order").
-    await this.honorStartRequests(report, launched, autoMergeUser, paused, opts, EARLY_START_TIERS)
-    if (this.outOfBudget(opts)) return report
-    if (opts.acceptNewWork !== false) {
-      await this.dispatch(report, launched, autoMergeUser, paused, opts, autoMergeSeedFact)
-    }
-    await this.admitDeferredParked(report, launched, paused, opts)
-    // Late tiers intake did not reach: ordinary claims left their reserved
-    // slots free.
-    const lateTiers = LATE_START_TIERS.filter((tier) => !this.lateStartTiersHonored.has(tier))
-    if (!this.outOfBudget(opts) && lateTiers.length > 0)
-      await this.honorStartRequests(report, launched, autoMergeUser, paused, opts, lateTiers)
-    // Fire-and-forget by contract: long synthesize/review sessions must not
-    // stop janitor, lease sweep, ticket dispatch, or signal handling on later
-    // watch ticks. Durable pause and infrastructure-error stops suppress
-    // launch. Pending control commands still launch the runner so the kernel
-    // can settle them under the repository lease.
-    if (!this.budgetSpent(opts)) await this.triggerHarvest()
-    await this.captureAgentContext(report, opts)
+    await this.runStage('intake', opts, async (stageOpts) => {
+      if (opts.acceptNewWork !== false) {
+        await this.dispatch(report, launched, autoMergeUser, paused, stageOpts, autoMergeSeedFact)
+      }
+      await this.admitDeferredParked(report, launched, paused, stageOpts)
+      // Late tiers intake did not reach: ordinary claims left their reserved
+      // slots free.
+      const lateTiers = LATE_START_TIERS.filter((tier) => !this.lateStartTiersHonored.has(tier))
+      if (!this.outOfBudget(opts) && lateTiers.length > 0)
+        await this.honorStartRequests(report, launched, autoMergeUser, paused, stageOpts, lateTiers)
+      // Fire-and-forget by contract: long synthesize/review sessions must not
+      // stop janitor, lease sweep, ticket dispatch, or signal handling on later
+      // watch ticks. Durable pause and infrastructure-error stops suppress
+      // launch. Pending control commands still launch the runner so the kernel
+      // can settle them under the repository lease.
+      if (!this.budgetSpent(opts)) {
+        this.pass.item('harvest-trigger')
+        this.pass.total('harvest-trigger', 1)
+        await this.triggerHarvest()
+      }
+      await this.captureAgentContext(report, stageOpts)
+    })
     return report
+  }
+
+  /** Run one stage of the pass (#1409). A bounded pass gives the stage's
+   * helpers a stage-scoped copy of `opts` whose `deadlineAt` is the stage's
+   * cut, and records the stage's time and items; an unbounded pass passes
+   * `opts` itself and records nothing. A throw leaves the stage running, so
+   * `passSummary` reports it as in flight. */
+  private runStage(
+    stage: PassStage,
+    opts: TickOpts,
+    run: (stageOpts: TickOpts) => Promise<void>,
+  ): Promise<void> {
+    // Unbounded: the helpers' own promise, scheduled exactly as before.
+    if (opts.deadlineAt === undefined) return run(opts)
+    return this.runBoundedStage(stage, opts, opts.deadlineAt, run)
+  }
+
+  private async runBoundedStage(
+    stage: PassStage,
+    opts: TickOpts,
+    deadlineAt: number,
+    run: (stageOpts: TickOpts) => Promise<void>,
+  ): Promise<void> {
+    this.pass.begin(stage)
+    await run({ ...opts, deadlineAt: stageCut(stage, this.deps.clock().getTime(), deadlineAt) })
+    // A final item that crossed the work deadline met no later gate.
+    this.pass.end(this.outOfBudget(this.tickOpts))
+  }
+
+  /** The per-item gate of every stage loop (#1409): stop once the invocation
+   * budget is spent, or once the stage's cut has passed and `part` has
+   * already started an item this pass, so each helper always gets its first
+   * item. Without a deadline this is `outOfBudget(opts)`. */
+  private stageGate(stageOpts: TickOpts, part: PassStagePart): boolean {
+    if (this.outOfBudget(this.tickOpts)) {
+      this.pass.stop(part, 'deadline')
+      return true
+    }
+    if (stageOpts !== this.tickOpts && this.outOfBudget(stageOpts) && this.pass.started(part) > 0) {
+      this.pass.stop(part, 'share')
+      return true
+    }
+    return false
+  }
+
+  /** `stageGate` for one item, counting it when it starts. */
+  private passItem(stageOpts: TickOpts, part: PassStagePart): boolean {
+    if (this.stageGate(stageOpts, part)) return false
+    this.pass.item(part)
+    return true
+  }
+
+  /** A rotated loop's items and continuation (#1409). A bounded pass visits
+   * them in key order after the saved position, wrapping. Each started item's
+   * key becomes the live position at once, so a pass abandoned at the work
+   * deadline mid-visit still continues after it; `finish` clears the
+   * position once every item was reached. An unbounded pass keeps the
+   * listing order and saves nothing. */
+  private rotated<T>(part: RotatedPassPart, list: readonly T[], key: (item: T) => string) {
+    const bounded = this.tickOpts.deadlineAt !== undefined
+    const previous = this.passCursors[part]
+    const items = bounded ? rotateFrom(list, key, previous) : [...list]
+    let lastStarted: string | undefined
+    let stopped = false
+    this.pass.total(part, items.length)
+    return {
+      items,
+      /** Gate `item`; false stops the loop. */
+      start: (stageOpts: TickOpts, item: T): boolean => {
+        if (!this.passItem(stageOpts, part)) {
+          stopped = true
+          return false
+        }
+        lastStarted = key(item)
+        if (bounded) this.nextPassCursors[part] = lastStarted
+        return true
+      },
+      /** An item reached and passed over without starting work. */
+      skip: () => this.pass.item(part, false),
+      finish: () => {
+        if (!bounded) return
+        const next = nextPosition({ lastStarted, reachedAll: !stopped, previous })
+        if (next === undefined) delete this.nextPassCursors[part]
+        else this.nextPassCursors[part] = next
+      },
+    }
+  }
+
+  /** Bounded teardown's write of the live rotated positions (#1409): a pass
+   * the work deadline abandoned mid-visit records where its loops reached,
+   * through the tick's authorized teardown scope. Once a pass, best effort,
+   * and nothing when no position changed or the pass already recorded them. */
+  persistPassPositions(): Promise<void> {
+    return this.persistPassCursors()
+  }
+
+  /** This bounded pass's stage records, with a stage still in flight closed
+   * as stopped by the deadline. Never mutates the pass. */
+  passSummary(): PassStageRecord[] {
+    return this.pass.summary()
+  }
+
+  /** The current tick's report so far, with `passSummary` as its stages: what
+   * bounded teardown records for a pass the work deadline abandoned.
+   * Undefined before a bounded tick starts. */
+  passReport(): TickReport | undefined {
+    if (this.inFlightReport === undefined || this.tickOpts.deadlineAt === undefined)
+      return undefined
+    return { ...structuredClone(this.inFlightReport), stages: this.pass.summary() }
+  }
+
+  private inFlightReport: TickReport | undefined
+
+  /** The repository listing every tick stage reads: unfiltered in a bounded
+   * pass, where each build acted on is checked by `checkCompatibility`;
+   * filtered for mixed-version deferral otherwise. */
+  private tickDigests(): ReturnType<Dispatcher['repoBuildDigests']> {
+    return this.repoBuildDigests(this.boundedListings)
+  }
+
+  /** A bounded pass's targeted mixed-version check (#1409): true when this
+   * runtime must make no decision on the build, recording the deferral once
+   * per boundary. With `state` already read it decides from that state;
+   * otherwise a digest without decisive facts answers false with no read.
+   * At most one facts read per build per pass. Always false in an unbounded
+   * pass, whose listings already excluded deferred builds. */
+  private checkCompatibility(
+    entry: { record: { slug: string }; digest?: BuildDigest },
+    state?: Pick<BuildState, 'compatibility'>,
+  ): Promise<boolean> {
+    if (!this.boundedListings) return Promise.resolve(false)
+    if (
+      state !== undefined
+        ? !mixedVersionDeferred(state)
+        : (entry.digest?.compatibility?.decisiveFacts ?? 0) === 0
+    )
+      return Promise.resolve(false)
+    const slug = entry.record.slug
+    let verdict = this.compatibilityVerdicts.get(slug)
+    if (verdict === undefined) {
+      const store = this.store
+      const readFacts = (slug: string) =>
+        this.startPass ? store.servedBuildFacts(slug) : store.buildFacts(slug)
+      verdict = deferMixedVersion(store, slug, undefined, readFacts)
+      this.compatibilityVerdicts.set(slug, verdict)
+    }
+    return verdict
   }
 
   /** Agent-context stage: contained, so a capture failure never fails the
@@ -1804,6 +2028,8 @@ export class Dispatcher {
   private async captureAgentContext(report: TickReport, opts: TickOpts): Promise<void> {
     const stage = this.deps.agentContext
     if (stage === undefined || this.outOfBudget(opts)) return
+    this.pass.total('context', 1)
+    this.pass.item('context')
     try {
       report.agentContextDiagnostics.push(
         ...(await stage.run({
@@ -1876,10 +2102,8 @@ export class Dispatcher {
 
   /** Builds with no terminal fact: the only ones whose tick duties change
    * their state (decide, resume, lease sweep, capacity). */
-  private async nonterminalBuilds(): Promise<BuildRecord[]> {
-    return (await this.repoBuildDigests())
-      .filter(({ digest }) => digest.terminal === undefined)
-      .map(({ record }) => record)
+  private async nonterminalEntries(): Promise<{ record: BuildRecord; digest: BuildDigest }[]> {
+    return (await this.tickDigests()).filter(({ digest }) => digest.terminal === undefined)
   }
 
   /** Builds that still have work: nonterminal ones, plus terminal builds whose
@@ -1887,10 +2111,10 @@ export class Dispatcher {
    * cleanup's `build.completed`, a `done` build with an unreclaimed release
    * asset, or any build with an execution the provider has not been seen to
    * end. A terminal, settled build costs no event reads. */
-  private async workBuilds(): Promise<BuildRecord[]> {
-    return (await this.repoBuildDigests())
-      .filter(({ digest }) => isWorkDigest(digest) || digest.integrationAuditPending === true)
-      .map(({ record }) => record)
+  private async workEntries(): Promise<{ record: BuildRecord; digest: BuildDigest }[]> {
+    return (await this.tickDigests()).filter(
+      ({ digest }) => isWorkDigest(digest) || digest.integrationAuditPending === true,
+    )
   }
 
   private async sourceCondition(
@@ -2019,17 +2243,24 @@ export class Dispatcher {
 
   /** Settle reported build hand-backs whose build is complete (or gone).
    * Zero reads and appends while no hand-back is open. */
-  private async settleHandbacks(): Promise<void> {
+  private async settleHandbacks(opts: TickOpts = {}): Promise<void> {
     const open = Object.keys(this.store.repositoryFacts().handbacks)
-    if (open.length === 0) return
+    if (open.length === 0) return this.pass.total('handbacks', 0)
     const digests = new Map(
       (await this.repoBuildDigests(true)).map(({ record, digest }) => [record.slug, digest]),
     )
-    for (const identity of open) {
+    const loop = this.rotated('handbacks', open, (identity) => identity)
+    for (const identity of loop.items) {
       const slug = identity.slice('build:'.length)
       const digest = digests.get(slug)
-      if (digest === undefined || digest.terminal === 'done') await this.settleBuildHandback(slug)
+      if (digest !== undefined && digest.terminal !== 'done') {
+        loop.skip()
+        continue
+      }
+      if (!loop.start(opts, identity)) break
+      await this.settleBuildHandback(slug)
     }
+    loop.finish()
   }
 
   /** Admit pending operator start requests of the given tiers through
@@ -2049,6 +2280,7 @@ export class Dispatcher {
     tiers: readonly StartTier[],
   ): Promise<StartPassResult> {
     const result: StartPassResult = { settled: [] }
+    this.pass.total('starts', 0)
     for (const tier of tiers)
       if (LATE_START_TIERS.includes(tier)) this.lateStartTiersHonored.add(tier)
     await this.honorStartRequestTiers(report, launched, autoMergeUser, paused, opts, tiers, result)
@@ -2111,8 +2343,12 @@ export class Dispatcher {
     const identities = this.store.repositoryFacts().ticketStarts.identities
     const lifecycle = ticketLifecycle(config.tickets)
     const candidates: { request: PendingTicketStart; ticket: Ticket }[] = []
+    this.pass.total('starts', pending.length)
+    // The stage's share stops further lookups only: every request already
+    // looked up goes on to its claim, so each pass settles or claims its
+    // prefix and the next pass never repeats work this one lost (#1409).
     for (const request of pending) {
-      if (this.outOfBudget(opts)) return
+      if (!this.passItem(opts, 'starts')) break
       let ref: TicketRef | undefined
       try {
         ref = resolveTicketRef(migrations, request.ticket, tickets.name)
@@ -2169,7 +2405,10 @@ export class Dispatcher {
       if (this.preparing(ticket.ref.source, ticket.ref.id)) continue
       candidates.push({ request, ticket })
     }
-    if (candidates.length === 0 || this.outOfBudget(opts)) return
+    // A looked-up request's claim is in-flight work: only the invocation
+    // budget stops it, never the stage's cut.
+    const claimOpts = this.tickOpts.deadlineAt === undefined ? opts : this.tickOpts
+    if (candidates.length === 0 || this.outOfBudget(claimOpts)) return
     // Capacity is measured from the facts this tick's janitor, recovery and
     // lease sweep already read (`servedBuildFacts`): a build is read again
     // only when the tick skipped it or wrote to it since, so neither a wait
@@ -2214,7 +2453,7 @@ export class Dispatcher {
     const scratch = emptyTickReport()
     this.startPass = true
     try {
-      await this.dispatch(scratch, launched, autoMergeUser, paused, opts, undefined, targeted)
+      await this.dispatch(scratch, launched, autoMergeUser, paused, claimOpts, undefined, targeted)
     } finally {
       this.startPass = false
       for (const counter of [
@@ -2407,7 +2646,8 @@ export class Dispatcher {
   private async activeTicketIdentities(refs: TicketRef[], listed: Ticket[]): Promise<Set<string>> {
     const key = (ref: TicketRef) => `${ref.source}:${ref.id}`
     const migrations = this.store.repositoryFacts().ticketMigrations
-    const records = await this.repoBuildDigests()
+    // Identity only: a deferred build's slug names its own ticket.
+    const records = await this.tickDigests()
     const normalized = refs.map((ref) => {
       try {
         return resolveTicketRef(
@@ -2444,7 +2684,22 @@ export class Dispatcher {
    * disabled. It shares the active-ticket exclusion with dispatch but performs
    * no dependency fetch, claim, bounce, build, workspace, or launch side
    * effect, and deliberately does not alter TickReport compatibility. */
-  async observeReady(opts: Pick<TickOpts, 'viewRefreshed'> = {}): Promise<{
+  async observeReady(opts: Pick<TickOpts, 'viewRefreshed' | 'deadlineAt'> = {}): Promise<{
+    queued: number
+    invalidTickets: number
+    ticketDiagnostics: string[]
+  }> {
+    // A bounded invocation's listings are unfiltered: this observation only
+    // asks which tickets are active, so a deferred build's ticket stays active.
+    this.boundedListings = opts.deadlineAt !== undefined
+    try {
+      return await this.observeReadyListing(opts)
+    } finally {
+      this.boundedListings = false
+    }
+  }
+
+  private async observeReadyListing(opts: Pick<TickOpts, 'viewRefreshed'>): Promise<{
     queued: number
     invalidTickets: number
     ticketDiagnostics: string[]
@@ -2457,7 +2712,7 @@ export class Dispatcher {
     if (checkpoint.due) {
       const listing = await this.listReady()
       const refs: TicketRef[] = []
-      for (const { record, digest } of await this.repoBuildDigests()) {
+      for (const { record, digest } of await this.tickDigests()) {
         if (record.ticket && digest.terminal === undefined) refs.push(record.ticket)
       }
       const activeTicketIds = await this.activeTicketIdentities(refs, listing.tickets)
@@ -2521,7 +2776,8 @@ export class Dispatcher {
   /** `force` makes the scan due now, skipping the interval and the journal
    * deferral: a deferred admission waits on this tick's higher-level claims. */
   private async scanCheckpoint(mode: 'admission' | 'observation', { force = false } = {}) {
-    const digest = (await this.repoBuildDigests())
+    // A fingerprint of readiness digests: no decision reads a build's state.
+    const digest = (await this.tickDigests())
       .filter(({ digest }) => digest.readinessChangeSeq !== undefined)
       .map(({ record, digest }) => [record.slug, digest.readinessChangeSeq] as const)
       .sort(([a], [b]) => a.localeCompare(b))
@@ -2780,13 +3036,19 @@ export class Dispatcher {
    * the stage still settles. */
   private async settleForeignExecutions(report: TickReport, opts: TickOpts = {}): Promise<void> {
     const active = this.deps.activeExecutions?.() ?? new Set<string>()
-    for (const record of await this.workBuilds()) {
-      if (active.has(record.slug)) continue
+    const loop = this.rotated('executions', await this.workEntries(), (entry) => entry.record.slug)
+    for (const entry of loop.items) {
+      const { record } = entry
       // The early stage already observed and settled it this tick.
-      if (this.tickPrioritized.has(record.slug)) continue
-      // Budget gate: once spent, stop settling further foreign executions.
-      if (this.outOfBudget(opts)) break
+      if (active.has(record.slug) || this.tickPrioritized.has(record.slug)) {
+        loop.skip()
+        continue
+      }
+      // Budget gate: once the stage's share or the budget is spent, stop
+      // settling further foreign executions.
+      if (!loop.start(opts, entry)) break
       try {
+        if (this.boundedListings && (await this.checkCompatibility(entry))) continue
         const { open } = await this.store.buildFacts(record.slug)
         if (open === null) continue
         const owner = this.executionOwner(open.provider)
@@ -2814,6 +3076,7 @@ export class Dispatcher {
           await this.noteDeferral(record.slug, recoveryStepOf(error) ?? 'resume', errorText(error))
       }
     }
+    loop.finish()
   }
 
   /** Durable settlement for hosted-harvest executions (AUT-305), next to the
@@ -2834,11 +3097,17 @@ export class Dispatcher {
   private async settleHarvestExecutions(opts: TickOpts = {}): Promise<void> {
     const active = this.deps.activeHarvestExecutions?.() ?? new Set<string>()
     const facts = this.store.repositoryFacts()
-    for (const execution of facts.openHarvest) {
-      if (active.has(execution.execution)) continue
+    const loop = this.rotated('harvest', facts.openHarvest, (execution) =>
+      JSON.stringify(execution.execution),
+    )
+    for (const execution of loop.items) {
+      if (active.has(execution.execution)) {
+        loop.skip()
+        continue
+      }
       // Budget gate: once spent, stop settling further harvest executions;
       // the next tick retries what remains.
-      if (this.outOfBudget(opts)) break
+      if (!loop.start(opts, execution)) break
       try {
         const owner = this.executionOwner(execution.provider)
         const capability = owner?.harvestExecution
@@ -2919,6 +3188,7 @@ export class Dispatcher {
         // settlement stage; the next tick retries it.
       }
     }
+    loop.finish()
   }
 
   /** A foreign hosted-harvest execution still open after this tick's
@@ -2968,15 +3238,20 @@ export class Dispatcher {
     const providerName = this.deps.workspaces.name
     const facts = this.store.repositoryFacts()
     const idleMs = config.orchestrator.sandbox.idleMinutes * 60_000
-    for (let environment of facts.sandboxes) {
-      if (environment.state !== 'live') continue
-      // Budget gate: once spent, stop settling further environments; the
-      // next tick retries what remains.
-      if (this.outOfBudget(opts)) break
+    const loop = this.rotated(
+      'sandboxes',
+      facts.sandboxes.filter((environment) => environment.state === 'live'),
+      (environment) => `${environment.operator}\u0000${environment.environmentId}`,
+    )
+    for (let environment of loop.items) {
       const lastEvidence = Date.parse(environment.lastEvidenceTs)
       if (Number.isFinite(lastEvidence) && this.deps.clock().getTime() - lastEvidence < idleMs) {
+        loop.skip()
         continue
       }
+      // Budget gate: once spent, stop settling further environments; the
+      // next tick retries what remains.
+      if (!loop.start(opts, environment)) break
       try {
         // Other processes may have recorded activity while earlier tick work
         // awaited an outside read. Revalidate only an impending disposition.
@@ -3064,6 +3339,7 @@ export class Dispatcher {
         )
       }
     }
+    loop.finish()
   }
 
   // ── Background provisioning (durable supervision) ──────────────────────────
@@ -3450,16 +3726,15 @@ export class Dispatcher {
     // builds are another dispatcher's duty; settled terminal builds cost no
     // event reads).
     // Unfiltered, so optimization stop enforcement sees terminal attempt builds.
-    const builds = await this.repoBuildDigests()
-    const entries = builds.filter(
+    const allBuilds = await this.tickDigests()
+    const entries = allBuilds.filter(
       ({ digest }) => isWorkDigest(digest) || digest.integrationAuditPending === true,
     )
     this.janitorEntries = entries
     this.nodeChildren = undefined
-    // Receipt reporting requires no forge call, capacity or workspace. Recover
-    // every episode before the transport-budget and janitor-backoff gates.
-    for (const { record, digest } of entries) {
-      if (digest.kind !== 'node' || !digest.nodeOpened || digest.terminal) continue
+    // Receipt reporting requires no forge call, capacity or workspace.
+    const recoverReceipts = async (record: BuildRecord, digest: BuildDigest) => {
+      if (digest.kind !== 'node' || !digest.nodeOpened || digest.terminal) return
       try {
         await reportIntegrationFailures(this.store, record.slug)
       } catch (error) {
@@ -3469,13 +3744,24 @@ export class Dispatcher {
         )
       }
     }
-    for (const { record, digest } of entries) {
+    // A bounded pass recovers each node's receipts at the start of its own
+    // visit, so the janitor's share bounds the work and its rotation covers
+    // every node (#1409). Otherwise every episode is recovered first, before
+    // the transport-budget and janitor-backoff gates.
+    const bounded = this.tickOpts.deadlineAt !== undefined
+    if (!bounded) for (const { record, digest } of entries) await recoverReceipts(record, digest)
+    const loop = this.rotated('janitor', entries, (entry) => entry.record.slug)
+    for (const entry of loop.items) {
+      const { record, digest } = entry
       // Budget gate: the janitor's per-build path issues forge/store transport
-      // calls (PR probes, closePr, deleteBranch); once the budget is spent,
-      // stop starting new ones. The remaining builds stay janitor due — the
-      // next invocation re-runs them (§3.3 idempotency).
-      if (this.outOfBudget(opts)) break
+      // calls (PR probes, closePr, deleteBranch); once its share or the budget
+      // is spent, stop starting new ones. The remaining builds stay janitor
+      // due — the next invocation continues after the last one started
+      // (§3.3 idempotency).
+      if (!loop.start(opts, entry)) break
+      if (this.boundedListings && (await this.checkCompatibility(entry))) continue
       await withForgeRequestContext({ build: record.slug }, async () => {
+        if (bounded) await recoverReceipts(record, digest)
         let previous: BuildState['janitor']
         // The stage in progress, named if this attempt's failure escalates.
         let operation: JanitorOperation = 'build state read'
@@ -3502,6 +3788,9 @@ export class Dispatcher {
           // Every tick, independent of janitor backoff and idle node polling: an
           // hours budget must fire on a node with no other activity.
           if (state.optimization !== undefined && !mixedVersionDeferred(state)) {
+            const builds = this.boundedListings
+              ? await this.compatibleAttempts(record.slug, allBuilds)
+              : allBuilds
             const deps = {
               store: this.store,
               clock: this.deps.clock,
@@ -3601,7 +3890,7 @@ export class Dispatcher {
               incompleteObservation ||
               executionLeaseLive ||
               report.janitorDiagnostics.length !== diagnosticsBefore ||
-              this.outOfBudget(opts)
+              this.outOfBudget(this.tickOpts)
             )
               return
             const current = (await this.store.buildFacts(record.slug)).state
@@ -3814,7 +4103,9 @@ export class Dispatcher {
                 refreshOnly: true,
               })
               ;({ state, workspace, log } = await this.store.buildFacts(record.slug))
-              await this.cascadeNode(record, state, report, launched, opts)
+              // In-flight work is never cancelled at the janitor's cut: the
+              // node transaction answers to the invocation budget.
+              await this.cascadeNode(record, state, report, launched, this.tickOpts)
               loaded = undefined
               ;({ state, workspace, log } = await this.store.buildFacts(record.slug))
             }
@@ -4015,6 +4306,63 @@ export class Dispatcher {
         }
       })
     }
+    loop.finish()
+  }
+
+  /** The intake preflight's dependency listing (#1409). In a bounded pass the
+   * listing is unfiltered, so each ready ticket's blocker build is checked
+   * and a deferred one dropped (an older generation may then answer, as in
+   * the filtered listing). `decidable` tells whether a build may count as
+   * built: one with decisive facts only once checked. Unbounded, the listing
+   * is already filtered and returned as is. */
+  private async compatibleBlockers(
+    entries: { record: BuildRecord; digest: BuildDigest }[],
+    ready: readonly Ticket[],
+    identity: (ref: TicketRef, build?: string) => string,
+  ): Promise<{
+    entries: { record: BuildRecord; digest: BuildDigest }[]
+    decidable: (slug: string, digest: BuildDigest) => boolean
+  }> {
+    if (!this.boundedListings) return { entries, decidable: () => true }
+    const kept = [...entries]
+    const checked = new Set<string>()
+    for (const ticket of ready)
+      for (const id of ticket.blockedBy ?? [])
+        for (;;) {
+          const build = blockerBuild(kept, ticket.ref.source, id, identity)
+          if (build === undefined || typeof build === 'string' || checked.has(build.record.slug))
+            break
+          if (!(this.boundedListings && (await this.checkCompatibility(build)))) {
+            checked.add(build.record.slug)
+            break
+          }
+          kept.splice(kept.indexOf(build as (typeof kept)[number]), 1)
+        }
+    return {
+      entries: kept,
+      decidable: (slug, digest) =>
+        (digest.compatibility?.decisiveFacts ?? 0) === 0 || checked.has(slug),
+    }
+  }
+
+  /** `builds` without the mixed-version deferred builds targeting `node`, in
+   * a bounded pass (#1409): the optimization duties decide and write for a
+   * node's attempt builds, and its unfiltered listing must not hand them a
+   * build this runtime cannot decide. Reads only attempts with decisive facts,
+   * at most once a pass. */
+  private async compatibleAttempts(
+    node: string,
+    builds: { record: BuildRecord; digest: BuildDigest }[],
+  ): Promise<{ record: BuildRecord; digest: BuildDigest }[]> {
+    if (!this.boundedListings) return builds
+    const kept: { record: BuildRecord; digest: BuildDigest }[] = []
+    for (const entry of builds)
+      if (
+        !digestNodeTargets(entry.digest).includes(node) ||
+        !(this.boundedListings && (await this.checkCompatibility(entry)))
+      )
+        kept.push(entry)
+    return kept
   }
 
   /** Priming saves requests but must not block parent recovery or ordinary observations. */
@@ -4547,6 +4895,7 @@ export class Dispatcher {
   ): Promise<void> {
     const deferred = [...this.deferredAdmissions]
     this.deferredAdmissions.clear()
+    this.pass.total('parked', 0)
     if (deferred.length === 0) {
       this.lastForcedDeferralKey = undefined
       return
@@ -4556,8 +4905,9 @@ export class Dispatcher {
     // the parked builds stay durable work for the next invocation.
     if (this.budgetSpent(opts)) return
     this.admissionBoundary = false
+    this.pass.total('parked', deferred.length)
     for (const [slug, kind] of deferred) {
-      if (this.outOfBudget(opts)) return
+      if (!this.passItem(opts, 'parked')) return
       if (launched.has(slug)) continue
       try {
         const record = await this.store.getBuild(slug)
@@ -4607,7 +4957,9 @@ export class Dispatcher {
     launched: Set<string>,
     opts: TickOpts,
   ): Promise<void> {
-    const entries = await this.repoBuildDigests()
+    this.pass.total('nodes', 0)
+    // A deferred node counts as open: it only makes the stage look further.
+    const entries = await this.tickDigests()
     if (!entries.some(({ digest }) => digest.kind === 'node' && digest.terminal === undefined))
       return
     // An optimization node's proposer: exhausted stops, filings and new
@@ -4616,12 +4968,14 @@ export class Dispatcher {
     // accepted. One clock reading serves every stage of the pass.
     const now = this.deps.clock()
     await this.advanceOptimizationNodes(report, opts, entries, now)
-    if (this.outOfBudget(opts)) return
+    // Between steps only the invocation budget stops admission: each step's
+    // own loop gets its first item past the stage's cut (#1409).
+    if (this.outOfBudget(this.tickOpts)) return
     const builds = (await this.capacityBuilds()).sort((a, b) =>
       a.record.slug < b.record.slug ? -1 : a.record.slug > b.record.slug ? 1 : 0,
     )
     await this.releaseStrandedNodeWorkspaces(builds, now, launched, report, opts)
-    if (this.outOfBudget(opts)) return
+    if (this.outOfBudget(this.tickOpts)) return
     await this.adoptLegacyNodeRunners(builds, now, report)
     // A node asking for a verification slot, and one admitted for
     // verification whose runner never started or was lost: nothing else
@@ -4629,9 +4983,11 @@ export class Dispatcher {
     const waiting = builds.filter((build) => nodeRunnerWork(build, now)?.request === 'verification')
     const admitted = new Set<string>()
     this.passNodeAdmissions = admitted
+    this.pass.total('nodes', waiting.length)
     try {
       for (const build of waiting) {
-        if (this.outOfBudget(opts)) return
+        if (!this.passItem(opts, 'nodes')) return
+        if (this.boundedListings && (await this.checkCompatibility(build, build.state))) continue
         await this.admitNode(build, now, report, launched)
       }
     } finally {
@@ -4720,7 +5076,8 @@ export class Dispatcher {
   ): Promise<void> {
     for (const build of builds) {
       if (launched.has(build.record.slug) || !strandedNodeWorkspace(build, now)) continue
-      if (this.outOfBudget(opts)) return
+      this.pass.total('nodes', 1)
+      if (!this.passItem(opts, 'nodes')) return
       const { record } = build
       await withForgeRequestContext({ build: record.slug }, async () => {
         try {
@@ -4770,8 +5127,9 @@ export class Dispatcher {
       startRequests: this.startClaims(),
     })
     let occupied = projection.occupied
+    this.pass.total('nodes', proposers.length)
     for (const build of proposers) {
-      if (this.outOfBudget(opts)) return
+      if (!this.passItem(opts, 'nodes')) return
       const { record, state } = build
       if (
         launched.has(record.slug) ||
@@ -4844,7 +5202,8 @@ export class Dispatcher {
     failure?: string
   }> {
     const holds = new Map<string, { node: string; request: string }>()
-    for (const { record, digest } of await this.repoBuildDigests()) {
+    // Digest signals only: a deferred node's deposit still holds its tickets.
+    for (const { record, digest } of await this.tickDigests()) {
       if (digest.terminal !== undefined) continue
       let signal: ReturnType<typeof digestOptimization>
       try {
@@ -4936,9 +5295,14 @@ export class Dispatcher {
     entries: { record: BuildRecord; digest: BuildDigest }[],
     now: Date,
   ): Promise<void> {
-    const due: { record: BuildRecord; kind: 'exhausted' | 'filing' | 'request' }[] = []
+    const due: {
+      entry: { record: BuildRecord; digest: BuildDigest }
+      record: BuildRecord
+      kind: 'exhausted' | 'filing' | 'request'
+    }[] = []
     try {
-      for (const { record, digest } of entries) {
+      for (const entry of entries) {
+        const { record, digest } = entry
         if (digest.terminal !== undefined || !digest.nodeOpened) continue
         const signal = digestOptimization(digest)
         if (!signal) continue
@@ -4949,17 +5313,19 @@ export class Dispatcher {
           (digest.executionOpen === true || this.hasLiveExecutionLease(record))
         )
           continue
-        if (kind !== undefined) due.push({ record, kind })
+        if (kind !== undefined) due.push({ entry, record, kind })
       }
     } catch (error) {
       if (!(error instanceof BuildDigestCapabilityError)) throw error
       report.janitorDiagnostics.push(`optimization proposing skipped — ${error.message}`)
       return
     }
-    for (const { record, kind } of due) {
-      if (this.outOfBudget(opts)) return
+    this.pass.total('nodes', due.length)
+    for (const { entry, record, kind } of due) {
+      if (!this.passItem(opts, 'nodes')) return
       await withForgeRequestContext({ build: record.slug }, async () => {
         try {
+          if (this.boundedListings && (await this.checkCompatibility(entry))) return
           if (kind === 'exhausted') await this.recordExhausted(record.slug)
           else if (kind === 'filing') await this.fileProposedAttempts(record, now)
           else await this.requestProposal(record, now)
@@ -5378,6 +5744,11 @@ export class Dispatcher {
         for (const other of this.childrenOf(nodeSlug)) {
           if (other.slug === record.slug || !wanted.has(key(other.ticket!))) continue
           const otherState = (await this.store.buildFacts(other.slug)).state
+          if (
+            this.boundedListings &&
+            (await this.checkCompatibility({ record: other }, otherState))
+          )
+            continue
           if (otherState.target?.build !== nodeSlug) continue
           candidates.push({ slug: other.slug, ticket: other.ticket!, state: otherState })
         }
@@ -6147,7 +6518,7 @@ export class Dispatcher {
     kind?: 'work' | 'node',
   ): Promise<{ sha: string; buildTrailerPresent?: boolean }> {
     if (kind === 'node')
-      await this.recoverNodeContributions(await this.repoBuildDigests(), {
+      await this.recoverNodeContributions(await this.tickDigests(), {
         slug: record.slug,
         sha,
       })
@@ -8148,16 +8519,24 @@ export class Dispatcher {
     paused: boolean,
     opts: TickOpts = {},
   ): Promise<void> {
-    for (const record of await this.nonterminalBuilds()) {
+    const loop = this.rotated(
+      'dispatches',
+      await this.nonterminalEntries(),
+      (entry) => entry.record.slug,
+    )
+    for (const entry of loop.items) {
+      const { record } = entry
       if (
         record.ticket === undefined ||
         launched.has(record.slug) ||
         this.continuations.has(record.slug)
       ) {
+        loop.skip()
         continue
       }
       // Budget gate: recovery issues store transport calls per build.
-      if (this.outOfBudget(opts)) break
+      if (!loop.start(opts, entry)) break
+      if (this.boundedListings && (await this.checkCompatibility(entry))) continue
       const { state } = await this.store.buildFacts(record.slug)
       if (
         state.status !== 'queued' ||
@@ -8178,6 +8557,7 @@ export class Dispatcher {
       // must not bypass the unfinished dispatch boundary later in the tick.
       if (outcome === 'failed') launched.add(record.slug)
     }
+    loop.finish()
   }
 
   // ── c. Dispatch-command startup resume (SPEC §2.2, §15.6-C) ────────────────
@@ -8200,10 +8580,20 @@ export class Dispatcher {
     opts: TickOpts = {},
   ): Promise<void> {
     const store = this.store
-    for (const record of await this.nonterminalBuilds()) {
-      if (launched.has(record.slug)) continue
+    const loop = this.rotated(
+      'resume',
+      await this.nonterminalEntries(),
+      (entry) => entry.record.slug,
+    )
+    for (const entry of loop.items) {
+      const { record } = entry
+      if (launched.has(record.slug)) {
+        loop.skip()
+        continue
+      }
       // Budget gate: resume launches runners (transport-backed work).
-      if (this.outOfBudget(opts)) break
+      if (!loop.start(opts, entry)) break
+      if (this.boundedListings && (await this.checkCompatibility(entry))) continue
 
       const facts = await store.buildFacts(record.slug)
       const state = facts.state
@@ -8242,6 +8632,7 @@ export class Dispatcher {
       const result = await this.launch(record.slug, launched, report)
       if (result === 'scheduled') report.resumed += 1
     }
+    loop.finish()
   }
 
   // ── c'. Ticket waits (SPEC §11 "Ticket waits") ─────────────────────────────
@@ -8405,15 +8796,21 @@ export class Dispatcher {
   ): Promise<void> {
     const tickets = this.deps.tickets
     const migrations = this.store.repositoryFacts().ticketMigrations
-    const waiting: { record: BuildRecord; wait: BuildDigestTicketWait; ids: string[] }[] = []
-    for (const { record, digest } of entries) {
+    const waiting: {
+      entry: { record: BuildRecord; digest: BuildDigest }
+      record: BuildRecord
+      wait: BuildDigestTicketWait
+      ids: string[]
+    }[] = []
+    for (const entry of entries) {
+      const { record, digest } = entry
       const wait = digest.ticketWait
       if (digest.terminal !== undefined || digest.kind === 'node' || wait === undefined) continue
       try {
         const ids = wait.tickets.map(
           (ref) => resolveTicketRef(migrations, ref, tickets.name, record.slug).id,
         )
-        waiting.push({ record, wait, ids })
+        waiting.push({ entry, record, wait, ids })
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         report.janitorFailed += 1
@@ -8422,6 +8819,7 @@ export class Dispatcher {
         )
       }
     }
+    this.pass.total('waits', waiting.length)
     if (waiting.length === 0 || this.outOfBudget(opts)) return
     const nodes = new Map<string, DependencyNode>()
     try {
@@ -8436,11 +8834,15 @@ export class Dispatcher {
       report.janitorDiagnostics.push(`ticket waits not checked — ${message}`)
       return
     }
-    for (const { record, wait, ids } of waiting) {
+    for (const { entry, record, wait, ids } of waiting) {
       const release = ticketWaitRelease(ids, nodes)
-      if (release === undefined) continue
-      if (this.outOfBudget(opts)) return
+      if (release === undefined) {
+        this.pass.item('waits', false)
+        continue
+      }
+      if (!this.passItem(opts, 'waits')) return
       try {
+        if (this.boundedListings && (await this.checkCompatibility(entry))) continue
         const { state } = await this.store.buildFacts(record.slug)
         const open = openTicketWait(state)
         if (open?.id !== wait.id) continue
@@ -8509,14 +8911,20 @@ export class Dispatcher {
     opts: TickOpts = {},
   ): Promise<void> {
     const now = this.deps.clock().getTime()
-    const entries = await this.repoBuildDigests()
+    const entries = await this.tickDigests()
     await this.releaseTicketWaits(entries, report, opts)
     // Terminal builds are filtered on the digest before the lease and TTL
     // checks, so a zero TTL cannot fall through to a log read.
-    for (const { record, digest } of entries) {
-      if (digest.terminal !== undefined) continue
+    const loop = this.rotated(
+      'sweep',
+      entries.filter(({ digest }) => digest.terminal === undefined),
+      (entry) => entry.record.slug,
+    )
+    for (const entry of loop.items) {
+      const { record, digest } = entry
       // Budget gate: the sweep re-attaches runners per expired build.
-      if (this.outOfBudget(opts)) break
+      if (!loop.start(opts, entry)) break
+      if (this.boundedListings && (await this.checkCompatibility(entry))) continue
       if (digest.waitPending && digest.kind !== 'node')
         await this.serviceWaitRequests(record, report)
       if (launched.has(record.slug)) continue
@@ -8524,6 +8932,7 @@ export class Dispatcher {
       if (this.tickPrioritized.has(record.slug)) continue
       await this.sweepContained(record, report, launched, paused, now)
     }
+    loop.finish()
   }
 
   /** One build's lease-sweep pass under the sweep's per-build containment:
@@ -8579,14 +8988,15 @@ export class Dispatcher {
     paused: boolean,
     opts: TickOpts,
   ): Promise<void> {
-    if (this.carriedOutstanding.size === 0) return
+    if (this.carriedOutstanding.size === 0) return this.pass.total('deferred', 0)
     // Never the default form: it would run the mixed-version check for every
     // compatibility-bearing build. `sweepBuild` checks each carried build.
     const entries = new Map(
       (await this.repoBuildDigests(true)).map((entry) => [entry.record.slug, entry]),
     )
+    this.pass.total('deferred', this.carriedOutstanding.size)
     for (const slug of [...this.carriedOutstanding.keys()]) {
-      if (this.outOfBudget(opts)) break
+      if (!this.passItem(opts, 'deferred')) break
       const entry = this.carriedOutstanding.get(slug)!
       const found = entries.get(slug)
       if (found === undefined || found.digest.terminal !== undefined) {
@@ -8606,7 +9016,9 @@ export class Dispatcher {
         paused,
         this.deps.clock().getTime(),
       )
-      const interrupted = this.budgetSpent(opts)
+      // The invocation's deadline, not the stage's cut: in-flight work is
+      // never cancelled at a cut.
+      const interrupted = this.budgetSpent(this.tickOpts)
       if (outcome !== 'waiting' && !interrupted && !this.tickDeferrals.has(slug))
         this.retireCarried(slug)
     }
@@ -8662,25 +9074,61 @@ export class Dispatcher {
         )
       )
         return
-      if (this.deps.holdsRepoAuthority?.() === false) return
-      // Past the work deadline, abandoned work writes nothing, except this
-      // hint through the bounded, authorized teardown scope.
-      const late = this.tickOpts.workSignal?.aborted === true
-      const teardown = this.tickOpts.teardownWrite
-      if (late && teardown === undefined) return
-      const append = () =>
+      const outcome = await this.writeHint(() =>
         this.store.appendRepo(this.deps.repo, {
           actor: DISPATCHER,
           type: 'dispatcher.work-deferred',
           payload: { builds: next },
+        }),
+      )
+      if (outcome === true) this.recordedDeferrals = next
+      else if (outcome !== false) this.deferralWriteFailure = outcome
+    })
+    this.deferralWrites = write.catch(() => {})
+    return write
+  }
+
+  /** The write discipline every scheduling hint shares: nothing once
+   * authority is lost; past the work deadline, abandoned work writes only
+   * through the bounded, authorized teardown scope. Best effort: true when
+   * written, false when skipped, the failure text otherwise. An authority
+   * lapse escapes. */
+  private async writeHint(append: () => Promise<unknown>): Promise<boolean | string> {
+    if (this.deps.holdsRepoAuthority?.() === false) return false
+    const late = this.tickOpts.workSignal?.aborted === true
+    const teardown = this.tickOpts.teardownWrite
+    if (late && teardown === undefined) return false
+    try {
+      await (late ? teardown!(append) : append())
+      return true
+    } catch (error) {
+      rethrowAuthorityLapse(error)
+      return errorText(error)
+    }
+  }
+
+  /** Append the rotated loops' positions once per bounded pass, only when one
+   * changed (#1409). A pass that cut no loop leaves them clear and writes
+   * nothing, so the next refresh reads no new row. Best effort: a failure
+   * costs only the continuation, which then restarts from the first key. */
+  private persistPassCursors(): Promise<void> {
+    if (this.passCursorsPersisted || this.tickOpts.deadlineAt === undefined)
+      return Promise.resolve()
+    this.passCursorsPersisted = true
+    const next = { ...this.nextPassCursors }
+    const previous = this.passCursors
+    const keys = new Set([...Object.keys(next), ...Object.keys(previous)]) as Set<RotatedPassPart>
+    if ([...keys].every((key) => next[key] === previous[key])) return Promise.resolve()
+    const write = this.deferralWrites.then(async () => {
+      const outcome = await this.writeHint(async () => {
+        await this.store.ensureRepo(this.deps.repo)
+        await this.store.appendRepo(this.deps.repo, {
+          actor: DISPATCHER,
+          type: 'dispatcher.pass-cursors',
+          payload: { cursors: next },
         })
-      try {
-        await (late ? teardown!(append) : append())
-        this.recordedDeferrals = next
-      } catch (error) {
-        rethrowAuthorityLapse(error)
-        this.deferralWriteFailure = errorText(error)
-      }
+      })
+      if (typeof outcome === 'string') this.passCursorWriteFailure = outcome
     })
     this.deferralWrites = write.catch(() => {})
     return write
@@ -8704,6 +9152,11 @@ export class Dispatcher {
         `deferred work not recorded for the next invocation — ${this.deferralWriteFailure}`,
       )
     this.deferralWriteFailure = undefined
+    if (this.passCursorWriteFailure !== undefined)
+      report.deferredDiagnostics.push(
+        `pass positions not recorded for the next invocation — ${this.passCursorWriteFailure}`,
+      )
+    this.passCursorWriteFailure = undefined
   }
 
   /**
@@ -9052,8 +9505,9 @@ export class Dispatcher {
       )
       .slice(0, 8)
     const failures: unknown[] = []
+    this.pass.total('preparations', pending.length)
     for (const attempt of pending) {
-      if (this.outOfBudget(opts)) break
+      if (!this.passItem(opts, 'preparations')) break
       try {
         await this.recoverTicketPreparation(attempt)
       } catch (error) {
@@ -9253,6 +9707,10 @@ export class Dispatcher {
      * each ticket's outcome. The standing report fields are not published. */
     targeted?: TargetedDispatch,
   ): Promise<void> {
+    // Only ordinary intake counts as the intake stage's `tickets`; a start
+    // pass's targeted dispatch is part of its `starts`.
+    const part = targeted ? undefined : ('tickets' as const)
+    if (part) this.pass.total(part, 0)
     if (!this.claimGateOpen()) return
     const store = this.store
     const { tickets, config } = this.deps
@@ -9518,17 +9976,28 @@ export class Dispatcher {
     // failure must leave the entire ready set unclaimed. Publish dependency
     // diagnostics only after the complete preflight succeeds.
     let scanSuccessful = true
-    const treeEntries = await this.repoBuildDigests()
+    const listed = await this.tickDigests()
+    // Identity: a deferred node still means nodes exist.
     const hasNodes =
-      treeEntries.some(({ digest }) => digest.kind === 'node') ||
+      listed.some(({ digest }) => digest.kind === 'node') ||
       ready.some((ticket) => ticket.kind === 'node')
     let presence: PresenceInputs | undefined
     const migrations = this.store.repositoryFacts().ticketMigrations
     const normalizeTicket = historicalTicketIdentity(migrations, this.deps.tickets.name)
+    // A blocker's build can satisfy a dependency, so a deferred one is
+    // absent, as the filtered listing left it.
+    const dependencyListing = (entries: { record: BuildRecord; digest: BuildDigest }[]) =>
+      this.compatibleBlockers(entries, ready, normalizeTicket)
+    const tree = this.boundedListings
+      ? await dependencyListing(listed)
+      : { entries: listed, decidable: () => true }
+    const treeEntries = tree.entries
     const builtTickets = hasNodes
       ? new Set(
-          treeEntries.flatMap(({ record }) =>
-            record.ticket ? [normalizeTicket(record.ticket, record.slug)] : [],
+          treeEntries.flatMap(({ record, digest }) =>
+            record.ticket && tree.decidable(record.slug, digest)
+              ? [normalizeTicket(record.ticket, record.slug)]
+              : [],
           ),
         )
       : undefined
@@ -9594,25 +10063,33 @@ export class Dispatcher {
         if (hasNodes) {
           if (!presence && needsPresence(ticket)) {
             await this.recoverNodeContributions(treeEntries)
-            const entries = await this.repoBuildDigests()
-            const destinations = ready
-              .filter(
-                (candidate) =>
-                  needsPresence(candidate) &&
-                  !withheld.has(candidate.ref.id) &&
-                  candidate.target !== undefined,
+            const listing = await this.tickDigests()
+            const entries = this.boundedListings
+              ? (await dependencyListing(listing)).entries
+              : listing
+            const destinations: string[] = []
+            for (const candidate of ready) {
+              if (
+                !needsPresence(candidate) ||
+                withheld.has(candidate.ref.id) ||
+                candidate.target === undefined
               )
-              .flatMap((candidate) => {
-                const node = blockerBuild(
-                  entries,
-                  candidate.ref.source,
-                  candidate.target!,
-                  normalizeTicket,
-                )
-                return node && typeof node !== 'string' && node.digest.kind === 'node'
-                  ? [node.record.slug]
-                  : []
-              })
+                continue
+              const node = blockerBuild(
+                entries,
+                candidate.ref.source,
+                candidate.target,
+                normalizeTicket,
+              )
+              // A destination's state is read and decided from.
+              if (
+                node &&
+                typeof node !== 'string' &&
+                node.digest.kind === 'node' &&
+                !(this.boundedListings && (await this.checkCompatibility(node)))
+              )
+                destinations.push(node.record.slug)
+            }
             presence = await presenceInputs(this.store, entries, destinations)
           }
           const inputs = presence ?? {
@@ -9685,8 +10162,9 @@ export class Dispatcher {
       }
     }
     let claimLoopCompleted = true
+    if (part) this.pass.total(part, ready.length)
     for (const ticket of ready) {
-      if (this.outOfBudget(opts)) {
+      if (part ? !this.passItem(opts, part) : this.outOfBudget(opts)) {
         claimLoopCompleted = false
         break
       }
@@ -10081,7 +10559,7 @@ export class Dispatcher {
       (ticket) => ticket.target !== undefined && ticket.kind !== 'node',
     )
     if (candidates.length === 0) return tiers
-    const all = await this.repoBuildDigests()
+    const all = await this.tickDigests()
     const nodes = new Map<string, BuildState>()
     const key = this.attemptIdentity()
     for (const ticket of candidates) {
@@ -10098,6 +10576,8 @@ export class Dispatcher {
         throw error
       }
       if (!signal || signal.stopped) continue
+      // A deferred target node lends no tier; its ticket waits on the target.
+      if (this.boundedListings && (await this.checkCompatibility(latest))) continue
       let state = nodes.get(record.slug)
       if (state === undefined) {
         state = (await this.store.buildFacts(record.slug)).state
@@ -10133,7 +10613,7 @@ export class Dispatcher {
       return `integration requires forge ${forge.name} capabilities createNodeBranch, compareBranches and remoteBranchSha; upgrade the plugin`
     if (ticket.target === undefined) return undefined
     const migrations = this.store.repositoryFacts().ticketMigrations
-    const all = await this.repoBuildDigests()
+    const all = await this.tickDigests()
     const entries = this.targetBuilds(ticket.target, ticket.ref.source, all)
     const latest = entries[0]
     if (latest && entries[1]?.record.createdAt === latest.record.createdAt)
@@ -10143,6 +10623,10 @@ export class Dispatcher {
     if (digest.kind !== 'node') return `target ${ticket.target} is not a node`
     if (digest.terminal || digest.prClosed || digest.merged)
       return `target node ${ticket.target} is ${digest.terminal === 'aborted' ? 'aborted' : digest.merged ? 'landed' : 'closed'}`
+    // The target's state decides the claim: a node this runtime cannot
+    // decide withholds the ticket (#1409).
+    if (this.boundedListings && (await this.checkCompatibility(latest)))
+      return `target node ${ticket.target} is deferred: ${compatibilityDiagnostic(digest.compatibility!) ?? 'kernel decisions deferred'}`
     const state = (await this.store.buildFacts(record.slug)).state
     if (
       state.status === 'done' ||
@@ -10520,9 +11004,10 @@ export class Dispatcher {
       if (result.exitCode !== 0) throw new Error(result.stderr)
       added = true
       const beforeReplay = async (operation: string) => {
-        for (const child of await this.repoBuildDigests()) {
+        for (const child of await this.tickDigests()) {
           if (child.digest.terminal || child.digest.kind === 'node') continue
           const childState = (await this.store.buildFacts(child.record.slug)).state
+          if (this.boundedListings && (await this.checkCompatibility(child, childState))) continue
           if (
             childState.target?.build !== record.slug ||
             !childState.pr ||
@@ -11058,11 +11543,15 @@ export class Dispatcher {
         digest.kind === 'node' && (digest.merged || record.slug === merging?.slug),
     )
     if (candidates.length === 0) return
-    const pending = candidates.filter(
+    const unrecorded = candidates.filter(
       ({ record, digest }) =>
         digest.nodeContribution?.landing !==
         (record.slug === merging?.slug ? merging.sha : digest.mergedSha),
     )
+    // Each node written to is checked first in a bounded pass (#1409).
+    const pending: typeof unrecorded = []
+    for (const entry of unrecorded)
+      if (!(this.boundedListings && (await this.checkCompatibility(entry)))) pending.push(entry)
     if (pending.length === 0) return
     const inputs = await presenceInputs(
       this.store,
@@ -11117,7 +11606,11 @@ export class Dispatcher {
           for (const child of candidates) {
             if (child.record.slug === slug) continue
             const childState = inputs.states.get(child.record.slug)
-            if (childState?.target?.build === slug && childState.mergedSha)
+            if (
+              childState?.target?.build === slug &&
+              childState.mergedSha &&
+              !(this.boundedListings && (await this.checkCompatibility(child, childState)))
+            )
               await recover(child.record.slug)
           }
           const currentIdentities = await ownedContribution(

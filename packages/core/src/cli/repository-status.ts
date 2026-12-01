@@ -1,3 +1,4 @@
+import { deadlineStopDetail, formatPassStages } from '../processes/pass-stages'
 import { startTierOf, type StartTier } from '../ports/tickets/priority'
 import { repositoryReadFactsReducer } from '../kernel/read-facts'
 import {
@@ -525,6 +526,19 @@ function renderUpgradeStatus({ handoff, current, previous }: RepositoryUpgradeSt
   ]
 }
 
+/** The latest bounded pass's per-stage time and items (#1409), and where the
+ * work deadline stopped it. */
+function passStagesStatus(
+  tick: NonNullable<RepositoryStatus['dispatcher']['latestRun']>['lastTick'] | undefined,
+): string[] {
+  const stages = tick?.outcome === 'completed' ? tick.counters.stages : undefined
+  if (stages === undefined || stages.length === 0) return []
+  const stop = deadlineStopDetail(stages)
+  return [
+    `last pass stages: ${formatPassStages(stages)}${stop === undefined ? '' : `; stopped by the work deadline during ${stop}`}`,
+  ]
+}
+
 export function renderRepositoryStatus(status: RepositoryStatus): string[] {
   const tick = (
     status.dispatcher.holder ??
@@ -611,6 +625,7 @@ export function renderRepositoryStatus(status: RepositoryStatus): string[] {
           ]
         : [],
     ),
+    ...passStagesStatus(tick),
     ...(status.dispatcher.latestStoppedRun
       ? [
           `last dispatcher stop: ${status.dispatcher.latestStoppedRun.stoppedAt}; ${status.dispatcher.latestStoppedRun.stop?.outcome}; signal ${status.dispatcher.latestStoppedRun.stop?.signal ?? 'none'}`,

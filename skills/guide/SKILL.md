@@ -1269,7 +1269,18 @@ cut short is stopped or left uncertain for a later fence. The tick counts the
 build as `recoveryDeferred` (or `provisioningDeferred` for a provision that
 needs about 150 s), logs `build <slug>: <step> deferred by the invocation
 budget`, never reports idle, and records it in `dispatcher.work-deferred`, so
-the next invocation runs that build first.
+the next invocation runs that build first, within half of its window.
+No stage consumes a bounded invocation: each starts items only within its share
+of the time left when it begins (half for deferred work, the janitor and the
+lease sweep, a quarter for the others; intake runs to the work deadline), and
+each helper still gets its first item. Loops whose items stay listed (execution
+and harvest settlement, the janitor, hand-backs, dispatch recovery, resume, the
+lease sweep) continue next invocation after the last item they started,
+through the latest-only `dispatcher.pass-cursors` fact, so every build is
+visited within a bounded number of passes. Each pass logs `stages:` with time
+and items per stage; a pass the work deadline cuts short logs `tick: work
+deadline reached during <stage>` naming the part in flight, and `ab repository
+status` shows the latest as `last pass stages:`.
 Fencing is revalidated after restart; a saved receipt alone never authorizes
 cleanup of a newer execution. Current recovery notes are linked by the session
 manifest's `workspaceRecovery` field. Recovery notes apply to the next session
