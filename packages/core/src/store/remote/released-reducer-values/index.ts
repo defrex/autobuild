@@ -3,14 +3,15 @@ import release0 from './1.10.0.json'
 import release1 from './1.11.0.json'
 import release2 from './1.11.1.json'
 import release3 from './1.12.0.json'
-import release4 from './1.2.0.json'
-import release5 from './1.3.0.json'
-import release6 from './1.4.0.json'
-import release7 from './1.5.0.json'
-import release8 from './1.6.0.json'
-import release9 from './1.7.0.json'
-import release10 from './1.8.0.json'
-import release11 from './1.9.0.json'
+import release4 from './1.13.0.json'
+import release5 from './1.2.0.json'
+import release6 from './1.3.0.json'
+import release7 from './1.4.0.json'
+import release8 from './1.5.0.json'
+import release9 from './1.6.0.json'
+import release10 from './1.7.0.json'
+import release11 from './1.8.0.json'
+import release12 from './1.9.0.json'
 import type { ReducerValueCatalog } from '../../reducer-value-validation'
 export interface ReleasedReducerValues extends ReducerValueCatalog {
   versions: Record<string, number>
@@ -20,12 +21,13 @@ export const RELEASED_REDUCER_VALUES: Readonly<Record<string, ReleasedReducerVal
   '1.11.0.json': release1,
   '1.11.1.json': release2,
   '1.12.0.json': release3,
-  '1.2.0.json': release4,
-  '1.3.0.json': release5,
-  '1.4.0.json': release6,
-  '1.5.0.json': release7,
-  '1.6.0.json': release8,
-  '1.7.0.json': release9,
-  '1.8.0.json': release10,
-  '1.9.0.json': release11,
+  '1.13.0.json': release4,
+  '1.2.0.json': release5,
+  '1.3.0.json': release6,
+  '1.4.0.json': release7,
+  '1.5.0.json': release8,
+  '1.6.0.json': release9,
+  '1.7.0.json': release10,
+  '1.8.0.json': release11,
+  '1.9.0.json': release12,
 }

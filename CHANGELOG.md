@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## v1.13.0 — 2026-12-01
+
+This release makes operator attention more accurate and hosted execution more reliable. Tickets now carry four priority levels from every source, and free slots are admitted in that priority order. Operator surfaces now show completed builds that still have open escalations, and they no longer flag routine restack conflicts, unchanged landing captures, or dropped empty commits. Hosted runs now retry transient failures, enforce dispatcher budgets with headroom for teardown, recover completed work from stopped Vercel sandboxes, and cap shared Postgres pools so a saturated pool returns a 503.
+
+- [#1395](https://github.com/defrex/autobuild/pull/1395) — Show completed builds with open escalations across operator surfaces
+- [#1394](https://github.com/defrex/autobuild/pull/1394) — Admit free slots in four priority levels
+- [#1393](https://github.com/defrex/autobuild/pull/1393) — Prevent false escalations for unchanged landing captures
+- [#1392](https://github.com/defrex/autobuild/pull/1392) — Preserve released-client reducer compatibility and stop invalid polls
+- [#1386](https://github.com/defrex/autobuild/pull/1386) — Exclude routine restack conflicts from default operator attention
+- [#1384](https://github.com/defrex/autobuild/pull/1384) — Acknowledge non-running leaf aborts without reprovisioning
+- [#1383](https://github.com/defrex/autobuild/pull/1383) — Recover completed work from stopped Vercel sandboxes
+- [#1381](https://github.com/defrex/autobuild/pull/1381) — Re-verify opted-in checks after clean root-targeting restacks
+- [#1380](https://github.com/defrex/autobuild/pull/1380) — Enforce hosted dispatcher budgets with teardown headroom
+- [#1379](https://github.com/defrex/autobuild/pull/1379) — Retry transient hosted failures without abnormal dispatcher stops
+- [#1378](https://github.com/defrex/autobuild/pull/1378) — Accept dropped empty commits and acknowledge completed-build escalations
+- [#1373](https://github.com/defrex/autobuild/pull/1373) — Add four ticket priority levels across every source
+- [#1371](https://github.com/defrex/autobuild/pull/1371) — Bound shared Postgres pools and return 503 on saturation
+- [#1370](https://github.com/defrex/autobuild/pull/1370) — Retire settled watch cursors and remove per-poll seed reads
+
 ## v1.12.0 — 2026-11-30
 
 This release makes build slot ownership durable: leaf and node builds keep their slots across waits and runner restarts, and they hold them while runner work continues. Status surfaces now report each build's slot state, with status words and colors that show who owns the slot. Dispatcher boot and hot upgrades are faster because independent runtime preparation stages and filesystem work overlap, packaging and compression work less, and only production dependencies are installed. The launcher and dispatcher also notice prepared upgrade targets, yields and predecessor releases more promptly, and several tests are now more deterministic and finer-grained.
