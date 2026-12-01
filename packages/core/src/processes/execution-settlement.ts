@@ -108,6 +108,7 @@ function observationIdentity(open: {
   return {
     provider: open.provider,
     workspaceRef: open.workspaceRef,
+    instance: open.instance,
     ...(open.environmentId !== undefined ? { environmentId: open.environmentId } : {}),
     ...(open.sessionId !== undefined ? { sessionId: open.sessionId } : {}),
     ...(open.commandId !== undefined ? { commandId: open.commandId } : {}),

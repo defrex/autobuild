@@ -6,8 +6,18 @@ import { preserveGitCommits } from '../ports/workspace/commit-preservation'
 import { restoreRetainedHead, retainPreservedCopy } from '../kernel/history-retention'
 import { readBuildFacts } from '../store/reduced-reads'
 import type { BuildStore } from '../store/types'
+import {
+  WorkspaceRecoveryStepError,
+  type WorkspaceRecoveryStep,
+} from '../ports/workspace/recovery-step'
 
-export class WorkspaceFenceUnknown extends Error {}
+/** The fence could not prove the workspace's execution stopped. */
+export class WorkspaceFenceUnknown extends WorkspaceRecoveryStepError {
+  constructor(detail: string) {
+    super('fence', detail)
+    this.name = 'WorkspaceFenceUnknown'
+  }
+}
 
 /** Key-order-independent identity of a preserved head. */
 const headIdentity = (head: WorkspacePreservationHead) => [
@@ -44,6 +54,9 @@ export async function preserveWorkspaceBeforeRelease(deps: {
   exec: Exec
   reason: string
   now?: Date
+  /** Told which recovery step is starting, so a caller can name it when
+   * recording a failure. */
+  onStep?: (step: WorkspaceRecoveryStep) => void
 }): Promise<void> {
   let current = await readBuildFacts(deps.store, deps.slug)
   const source = current.value.latestWorkspace
@@ -62,6 +75,7 @@ export async function preserveWorkspaceBeforeRelease(deps: {
     new Date(record.lease.expiresAt).getTime() > (deps.now ?? new Date()).getTime()
   )
     throw new Error('workspace preservation refused while execution lease is live')
+  deps.onStep?.('fence')
   if (!deps.owner.recovery && current.value.open !== null)
     throw new WorkspaceFenceUnknown('local execution teardown has not been recorded')
   const outcome = deps.owner.recovery
@@ -139,6 +153,7 @@ export async function preserveWorkspaceBeforeRelease(deps: {
   let preserved:
     | { outcome: 'preserved'; heads: import('../ports/types').WorkspacePreservationHead[] }
     | { outcome: 'absent' }
+  deps.onStep?.('preserve')
   if (outcome.outcome === 'absent') preserved = { outcome: 'absent' }
   else if (deps.owner.preservation || deps.owner.publication) {
     const preserve = deps.owner.preservation ?? deps.owner.publication?.preserve
