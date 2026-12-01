@@ -6,8 +6,32 @@ import { preserveGitCommits } from '../ports/workspace/commit-preservation'
 import { restoreRetainedHead, retainPreservedCopy } from '../kernel/history-retention'
 import { readBuildFacts } from '../store/reduced-reads'
 import type { BuildStore } from '../store/types'
+import type { CurrentBuildFacts } from '../store/reduced-reads'
 
 export class WorkspaceFenceUnknown extends Error {}
+
+/** Preservation refused because an execution lease is still live. Never
+ * swallowed: no release may tear down under a live process tree. */
+export class WorkspaceLeaseLive extends Error {}
+
+/** The workspace generation a preservation receipt describes, or `undefined`
+ * when no workspace is open. */
+function preservationSource(current: CurrentBuildFacts) {
+  const source = current.latestWorkspace
+  if (!source || current.workspace === null) return undefined
+  const handle = { ...source.payload, path: source.payload.path ?? source.payload.ref }
+  const execution = current.state.executions.at(-1)
+  const executionSeq = execution?.workspaceRef === source.payload.ref ? execution.seq : 0
+  const metadata = {
+    workspace: source.seq,
+    execution: executionSeq,
+    ref: handle.ref,
+    branch: handle.branch,
+    phase: current.state.phase ?? 'implement',
+    round: current.state.round ?? 1,
+  }
+  return { source, handle, executionSeq, metadata }
+}
 
 /** Key-order-independent identity of a preserved head. */
 const headIdentity = (head: WorkspacePreservationHead) => [
@@ -46,11 +70,9 @@ export async function preserveWorkspaceBeforeRelease(deps: {
   now?: Date
 }): Promise<void> {
   let current = await readBuildFacts(deps.store, deps.slug)
-  const source = current.value.latestWorkspace
-  if (!source || current.value.workspace === null) return
-  const handle = { ...source.payload, path: source.payload.path ?? source.payload.ref }
-  const execution = current.value.state.executions.at(-1)
-  const executionSeq = execution?.workspaceRef === source.payload.ref ? execution.seq : 0
+  const found = preservationSource(current.value)
+  if (!found) return
+  const { source, handle, executionSeq, metadata } = found
   // Any execution on this ref, not only the latest, keeps a reused ref strict.
   const neverExecuted = !current.value.state.executions.some(
     (started) => started.workspaceRef === source.payload.ref,
@@ -61,7 +83,7 @@ export async function preserveWorkspaceBeforeRelease(deps: {
     record?.lease &&
     new Date(record.lease.expiresAt).getTime() > (deps.now ?? new Date()).getTime()
   )
-    throw new Error('workspace preservation refused while execution lease is live')
+    throw new WorkspaceLeaseLive('workspace preservation refused while execution lease is live')
   if (!deps.owner.recovery && current.value.open !== null)
     throw new WorkspaceFenceUnknown('local execution teardown has not been recorded')
   const outcome = deps.owner.recovery
@@ -107,14 +129,6 @@ export async function preserveWorkspaceBeforeRelease(deps: {
       ...(prior?.heads.map((head) => head.sha) ?? []),
     ]),
   ]
-  const metadata = {
-    workspace: source.seq,
-    execution: executionSeq,
-    ref: handle.ref,
-    branch: handle.branch,
-    phase: current.value.state.phase ?? 'implement',
-    round: current.value.state.round ?? 1,
-  }
   const local = deps.forge.name === 'local-git'
   const rewriteCapability = deps.forge.kernelRewrite ?? deps.forge.rewrite
   // Strict store fallback for heads the forge refused to archive; it runs on
@@ -254,4 +268,46 @@ export async function preserveWorkspaceBeforeRelease(deps: {
         }
   if (!(await deps.store.appendIfCurrent(deps.slug, current.cursor, write)))
     throw new Error('workspace changed during commit preservation; retry cleanup')
+}
+
+/** Abort cleanup's paper trail when commit preservation failed: abort discards
+ * the build's work, so the open workspace's unpreserved commits are recorded as
+ * lost and teardown continues. Idempotent per workspace generation and
+ * execution; a lost compare-and-append throws so the cleanup retries. */
+export async function recordAbortPreservationFailure(deps: {
+  store: BuildStore
+  slug: string
+  error: unknown
+}): Promise<void> {
+  const current = await readBuildFacts(deps.store, deps.slug)
+  const found = preservationSource(current.value)
+  if (!found) return
+  const { source, executionSeq, metadata } = found
+  const loss = current.value.workspaceLoss?.payload
+  if (loss?.workspace === source.seq && loss.execution === executionSeq) return
+  const prior = current.value.workspacePreservation?.payload
+  const request = current.value.publication.latestUncompletedRequest()
+  const shas = (
+    request && !current.value.publication.lostRecorded(request) ? [request.payload.sha] : []
+  ).filter((sha) => !prior?.heads.some((head) => head.sha === sha))
+  const message =
+    deps.error instanceof Error
+      ? deps.error.message
+      : typeof deps.error === 'object' && deps.error !== null && 'message' in deps.error
+        ? String((deps.error as { message: unknown }).message)
+        : String(deps.error)
+  const detail = message.length > 2000 ? `${message.slice(0, 2000)}…` : message
+  if (
+    !(await deps.store.appendIfCurrent(deps.slug, current.cursor, {
+      actor: DISPATCHER,
+      type: 'workspace.commits-lost',
+      payload: {
+        ...metadata,
+        shas,
+        inventory: 'additional-shas-unavailable',
+        reason: `abort: commit preservation failed — ${detail || 'no error message'}`,
+      },
+    }))
+  )
+    throw new Error('workspace changed while recording abort commit loss; retry cleanup')
 }

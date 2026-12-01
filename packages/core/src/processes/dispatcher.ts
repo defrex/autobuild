@@ -25,7 +25,12 @@ import {
   type MissingAccountCredential,
 } from '../accounts/availability'
 
-import { preserveWorkspaceBeforeRelease, supersedeRestorationHeads } from './workspace-preservation'
+import {
+  preserveWorkspaceBeforeRelease,
+  recordAbortPreservationFailure,
+  supersedeRestorationHeads,
+  WorkspaceLeaseLive,
+} from './workspace-preservation'
 import { WorkspaceCleanupRequired } from '../ports/types'
 import type { AgentContextCapture } from './agent-context'
 import type { AgentContextDiagnostic } from '../store/agent-context'
@@ -78,6 +83,7 @@ import {
 } from '../kernel/forge-checks'
 import { actionableCommands, leafLandingDeclineReason } from '../kernel/landing-readiness'
 import {
+  dispatcherAcknowledgesAbort,
   escalationsBeyondJanitor,
   janitorBlocked,
   janitorDeferral,
@@ -372,7 +378,10 @@ import { recordInfrastructureFailure as appendInfrastructureFailure } from './in
 import { settleOpenExecution } from './execution-settlement'
 import { isWorkDigest, RepoViewStore } from './repo-view'
 import type { OpenBuildWorkspace, ProvisionMarker } from './dispatcher-selectors'
-import { settlePublicationFactsBeforeRelease } from './publication-loss'
+import {
+  recordPublicationLossBeforeRelease,
+  settlePublicationFactsBeforeRelease,
+} from './publication-loss'
 
 // ── Readiness resolution (SPEC §3.3) ─────────────────────────────────────────
 
@@ -3633,19 +3642,19 @@ export class Dispatcher {
               return
             }
           }
-          // Abort is destructive human judgment and therefore outranks a queued
-          // discard when both requests raced into the same stream.
-          if (
-            !executionLeaseLive &&
-            janitorStatus(state) === 'queued' &&
-            state.pendingCommands.some((command) => command.command === 'abort')
-          ) {
-            const acknowledged = await this.store.append(record.slug, {
+          // The dispatcher acknowledges any leaf abort with no runner to hear
+          // it: queued, paused or blocked with no live execution lease. The
+          // lease sweep and startup resume stand aside for the same builds, so
+          // no workspace is provisioned and no runner started just to
+          // acknowledge. Abort is destructive human judgment and therefore
+          // outranks a queued discard when both requests raced into the same
+          // stream.
+          if (!executionLeaseLive && dispatcherAcknowledgesAbort(state)) {
+            await this.store.append(record.slug, {
               actor: DISPATCHER,
               type: 'build.aborted',
               payload: {},
             } satisfies EventWrite<'build.aborted'>)
-            void acknowledged
             // The view folded the acknowledgement it just appended.
             loaded = undefined
             operation = 'abort cleanup'
@@ -7343,22 +7352,35 @@ export class Dispatcher {
     // pending publication BEFORE any provider cleanup call, while the
     // workspace still exists. The guard's append failure propagates — the
     // release never proceeds past an unrecorded pending request.
-    await preserveWorkspaceBeforeRelease({
-      store: this.store,
-      slug,
-      owner,
-      forge: this.deps.forge,
-      exec: this.deps.exec,
-      reason,
-      now: this.deps.clock(),
-    })
-    events = (await readBuildFacts(this.store, slug)).value
-    events = await settlePublicationFactsBeforeRelease(
-      { store: this.store, settlePublication: this.settlePublication },
-      slug,
-      events,
-      reason,
-    )
+    if (reason === 'abort') {
+      // Abort discards the build's work: preservation is best effort and the
+      // pending publication is recorded lost without settling it, so a broken
+      // workspace, guest or forge never holds the teardown hostage.
+      await this.preserveBeforeAbortRelease(slug, owner)
+      events = await recordPublicationLossBeforeRelease(
+        { store: this.store },
+        slug,
+        (await readBuildFacts(this.store, slug)).value,
+        reason,
+      )
+    } else {
+      await preserveWorkspaceBeforeRelease({
+        store: this.store,
+        slug,
+        owner,
+        forge: this.deps.forge,
+        exec: this.deps.exec,
+        reason,
+        now: this.deps.clock(),
+      })
+      events = (await readBuildFacts(this.store, slug)).value
+      events = await settlePublicationFactsBeforeRelease(
+        { store: this.store, settlePublication: this.settlePublication },
+        slug,
+        events,
+        reason,
+      )
+    }
     const recovery = owner.recovery
     if (recovery !== undefined) {
       const attempt = (events.cleanupCounts[JSON.stringify(open.ref)] ?? 0) + 1
@@ -7411,6 +7433,37 @@ export class Dispatcher {
       type: 'workspace.released',
       payload: { ref: open.ref, reason },
     } satisfies EventWrite<'workspace.released'>)
+  }
+
+  /**
+   * One best-effort preservation attempt ahead of an abort release. Only three
+   * refusals stop the release: lost repository authority, a mixed-version
+   * deferral, and a live execution lease. Every other failure records
+   * `workspace.commits-lost` and returns so teardown continues.
+   *
+   * This is the one place a forge deferral (`ForgeRequestDeferred`, including
+   * `ForgeCooldown`) does not propagate. The guarded forge has already refused
+   * the archive and recorded the degradation, so no further forge call is made;
+   * the archive is best effort under abort, and the release that follows is a
+   * provider call, not a forge call. Do not route this catch through `fail()`
+   * or a shared transient classifier: deferrals would gate teardown again.
+   */
+  private async preserveBeforeAbortRelease(slug: string, owner: WorkspaceProvider): Promise<void> {
+    try {
+      await preserveWorkspaceBeforeRelease({
+        store: this.store,
+        slug,
+        owner,
+        forge: this.deps.forge,
+        exec: this.deps.exec,
+        reason: 'abort',
+        now: this.deps.clock(),
+      })
+    } catch (error) {
+      rethrowAuthorityLapse(error)
+      if (error instanceof MixedVersionDeferral || error instanceof WorkspaceLeaseLive) throw error
+      await recordAbortPreservationFailure({ store: this.store, slug, error })
+    }
   }
 
   /** Only the authoritative forge may resolve a destination tip. */
@@ -7854,6 +7907,9 @@ export class Dispatcher {
       if (
         state.status !== 'queued' ||
         state.discardRequest !== undefined ||
+        // A janitor that failed or ran out of budget before acknowledging
+        // retries next tick; dispatch never provisions to acknowledge abort.
+        dispatcherAcknowledgesAbort(state) ||
         heldByRepositoryPause(state, paused)
       ) {
         continue
@@ -7900,6 +7956,8 @@ export class Dispatcher {
         state.status === 'done' ||
         state.status === 'aborted' ||
         (state.status === 'queued' && state.discardRequest !== undefined) ||
+        // The janitor acknowledges this abort; startup never launches for it.
+        dispatcherAcknowledgesAbort(state) ||
         heldByRepositoryPause(state, paused)
       ) {
         continue
@@ -8291,6 +8349,9 @@ export class Dispatcher {
       await deferMixedVersion(this.store, record.slug)
       return
     }
+    // The janitor owns this abort: a sweep must never reap, provision or
+    // launch a runner only to acknowledge it.
+    if (dispatcherAcknowledgesAbort(state)) return
     if (
       (state.status === 'queued' && state.discardRequest !== undefined) ||
       heldByRepositoryPause(state, paused)

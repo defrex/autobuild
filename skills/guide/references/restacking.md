@@ -197,7 +197,9 @@ displaced heads and the temporary change, best effort, per commit:
   before the guarded update landed abandons the reservation, and the next node
   transaction reserves again from the published branches.
 - Workspace preservation is strict: archive ref, else a `history-objects-<sha>`
-  store copy over the preservation base, else release is refused. Store-kept
+  store copy over the preservation base, else release is refused. Abort cleanup
+  is the one exception: when preservation fails it records
+  `workspace.commits-lost` and releases. Store-kept
   heads go on decisive `workspace.commits-retained`, and replacement
   provisioning restores them on any host.
 
