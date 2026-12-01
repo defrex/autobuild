@@ -5472,9 +5472,9 @@ describe('stopped-sandbox recovery', () => {
         ? hangUntilAbort(params.signal as AbortSignal)
         : undefined
     const deferred = {
-      state: 'running',
+      state: 'running' as const,
       deferred: {
-        step: 'fence',
+        step: 'fence' as const,
         detail: expect.stringContaining('exit record of execution i-read'),
       },
     }

@@ -1126,6 +1126,7 @@ test('populated pre-telemetry SQLite repositories upgrade and share quiet comple
         creationDiagnostics,
         dependencyDiagnostics,
         agentContextDiagnostics,
+        deferredDiagnostics,
         ...counters
       } = emptyTickReport()
       clock.advance(1000)

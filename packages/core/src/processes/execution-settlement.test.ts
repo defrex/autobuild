@@ -288,7 +288,7 @@ describe('settleExecution', () => {
     async (_name, observation, notes) => {
       const h = harness(observation)
       await h.seed()
-      const deferred: string[] = []
+      const deferred: unknown[] = []
       const result = await settleExecution(
         {
           store: h.store,

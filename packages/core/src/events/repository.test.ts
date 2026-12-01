@@ -814,8 +814,8 @@ test('ticket scan measurements validate counters and dispatcher ownership', () =
 
 test('the deferred-work hint is a bounded dispatcher fact naming known steps', () => {
   const builds = [
-    { slug: 'a', step: 'provision' },
-    { slug: 'b', step: 'resume' },
+    { slug: 'a', step: 'provision' as const },
+    { slug: 'b', step: 'resume' as const },
   ]
   const write =
     (payload: unknown, actor = DISPATCHER) =>

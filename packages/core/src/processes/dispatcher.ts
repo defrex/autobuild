@@ -1672,6 +1672,7 @@ export class Dispatcher {
     this.tickDeferrals.clear()
     this.tickPrioritized.clear()
     this.carriedOutstanding.clear()
+    this.deferralWriteFailure = undefined
     this.tickOpts = opts
     this.admissionBoundary = false
     this.claimsEvaluated = false
