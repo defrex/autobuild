@@ -407,7 +407,8 @@ export interface BuildState {
    * clear it: the phase still needs re-running (§15.6-B/C). */
   currentPhase?: PhaseContext
   lastCompletedPhase?: PhaseContext
-  /** In raise order. Non-empty ≡ blocked (§15.5). */
+  /** In raise order. Non-empty ≡ blocked (§15.5). The first
+   * `build.aborted` closes every entry open then, without answering it. */
   openEscalations: OpenEscalation[]
   /** In answer order, with resolutions for engine routing (§15.6-B). */
   answeredEscalations: AnsweredEscalation[]
@@ -435,6 +436,8 @@ export interface BuildState {
   /** seq of the first `target.rewritten` of the open episode: the run of
    * rewrites with the same branch and rejected baseline. */
   targetRewriteSince?: number
+  /** The open janitor failure episode. `build.janitor-recovered` and the
+   * first `build.aborted` end it. */
   janitor?: {
     firstFailureAt: string
     attempt: number
@@ -687,6 +690,8 @@ export interface BuildAcc {
   /** seq of the first `target.rewritten` of the open episode: the run of
    * rewrites with the same branch and rejected baseline. */
   targetRewriteSince?: number
+  /** The open janitor failure episode. `build.janitor-recovered` and the
+   * first `build.aborted` end it. */
   janitor?: {
     firstFailureAt: string
     attempt: number
@@ -1330,6 +1335,15 @@ function foldBuild(acc: BuildAcc, events: readonly AbEvent[]): void {
         pending.resume = []
         break
       case 'build.aborted':
+        // §15.5: the first `build.aborted` accepts the abort. It closes every
+        // escalation open at that moment, janitor ones included, without an
+        // answer, and ends the janitor failure episode, so a cleanup failure
+        // after it escalates under a new id. A repeated abort fact, or one
+        // after completion, closes nothing.
+        if (terminal === undefined) {
+          openEscalations.clear()
+          delete acc.janitor
+        }
         terminal = 'aborted'
         pending.abort = []
         break

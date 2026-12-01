@@ -1118,6 +1118,134 @@ describe('reduceBuild: abort — accepted intent vs acknowledged (D2)', () => {
     )
     expect(state.status).toBe('aborted')
   })
+
+  // #1387: the first `build.aborted` closes every escalation open when the
+  // abort is accepted, unanswered, and ends the janitor failure episode.
+  const raise = (id: string, source: 'agent' | 'policy' = 'agent') =>
+    ev('escalation.raised', {
+      id,
+      phase: 'implement',
+      source,
+      question: `${id}?`,
+      ...(source === 'policy' ? { policyCause: 'execution-no-progress' as const } : {}),
+    })
+  const janitorFailed = (firstFailureAt: string, attempt: number) =>
+    ev('build.janitor-attempt-failed', {
+      firstFailureAt,
+      attempt,
+      message: 'forge unavailable',
+      nextAttemptAt: '2026-07-16T00:00:00.000Z',
+    })
+  const janitorEscalated = (firstFailureAt: string, operation: string) =>
+    ev('build.janitor-escalated', {
+      id: `janitor:${firstFailureAt}`,
+      operation,
+      message: 'forge unavailable',
+      attempt: 3,
+      firstFailureAt,
+      question: `Janitor ${operation} has failed.`,
+    })
+  const A = '2026-07-15T12:00:00.000Z'
+  const B = '2026-07-15T14:00:00.000Z'
+  const ids = (state: BuildState) => state.openEscalations.map((open) => open.id)
+  const abandoned = ev('build.completed', { outcome: 'abandoned' })
+
+  test('the first abort closes every open escalation unanswered and ends the janitor episode', () => {
+    const accepted = [
+      ...prelude(),
+      janitorFailed(A, 1),
+      janitorEscalated(A, 'PR check'),
+      raise('e1'),
+      raise('e2', 'policy'),
+      ev('build.abort-requested', {}),
+      ev('build.aborted', {}),
+    ]
+    const aborted = reduceBuild(toLog(accepted))
+    expect(aborted.status).toBe('aborted')
+    expect(aborted.openEscalations).toEqual([])
+    expect(aborted.answeredEscalations).toEqual([])
+    expect(aborted.janitor).toBeUndefined()
+    const done = reduceBuild(toLog([...accepted, abandoned]))
+    expect(done.status).toBe('done')
+    expect(done.openEscalations).toEqual([])
+
+    // A cleanup failure after the abort is a new episode under a new id.
+    const cleanup = [
+      ...accepted,
+      janitorFailed(B, 1),
+      janitorEscalated(B, 'abort cleanup'),
+      abandoned,
+    ]
+    const failing = reduceBuild(toLog(cleanup))
+    expect(ids(failing)).toEqual([`janitor:${B}`])
+    expect(failing.janitor?.firstFailureAt).toBe(B)
+    expect(failing.status).toBe('done')
+    const recovered = reduceBuild(toLog([...cleanup, ev('build.janitor-recovered', {})]))
+    expect(recovered.openEscalations).toEqual([])
+  })
+
+  test('a repeated or post-completion abort closes nothing raised after the first terminal', () => {
+    const retried = reduceBuild(
+      toLog([
+        ...prelude(),
+        ev('build.aborted', {}),
+        raise('e3'),
+        ev('build.aborted', {}),
+        abandoned,
+      ]),
+    )
+    expect(ids(retried)).toEqual(['e3'])
+    const audited = reduceBuild(
+      toLog([
+        ...prelude(),
+        ev('build.completed', { outcome: 'merged' }),
+        raise('audit'),
+        ev('build.aborted', {}),
+      ]),
+    )
+    expect(ids(audited)).toEqual(['audit'])
+  })
+
+  test('an answer racing the abort neither reopens nor double-closes', () => {
+    const answeredFirst = reduceBuild(
+      toLog([
+        ...prelude(),
+        raise('e1'),
+        ev('build.abort-requested', {}),
+        ev('escalation.answered', { id: 'e1', answer: 'go on', resolution: 'guidance' }),
+        ev('build.aborted', {}),
+      ]),
+    )
+    expect(answeredFirst.openEscalations).toEqual([])
+    expect(answeredFirst.answeredEscalations.map((e) => [e.id, e.resolution])).toEqual([
+      ['e1', 'guidance'],
+    ])
+    const answeredAfter = reduceBuild(
+      toLog([
+        ...prelude(),
+        raise('e1'),
+        ev('build.aborted', {}),
+        ev('escalation.answered', { id: 'e1', answer: 'Abort.', resolution: 'abort' }),
+      ]),
+    )
+    expect(answeredAfter.openEscalations).toEqual([])
+    expect(answeredAfter.answeredEscalations).toEqual([])
+    expect(answeredAfter.pendingCommands).toEqual([])
+  })
+
+  test('an abort through an answer closes the other open escalations too', () => {
+    const state = reduceBuild(
+      toLog([
+        ...prelude(),
+        raise('e2'),
+        raise('e_abort'),
+        ev('escalation.answered', { id: 'e_abort', answer: 'Abort.', resolution: 'abort' }),
+        ev('build.aborted', {}),
+      ]),
+    )
+    expect(state.openEscalations).toEqual([])
+    expect(state.answeredEscalations.map((e) => e.id)).toEqual(['e_abort'])
+  })
 })
 
 describe('reduceBuild: spec revision (§6.3)', () => {
