@@ -8,6 +8,10 @@ import {
 import { watchBuildParent } from '../packages/core/src/processes/build-parent-watch'
 import { BUILD_RUNNER_OPTIONS_ENV } from '../packages/core/src/ports/workspace/local-build-execution'
 import {
+  EXECUTION_EXIT_FILE_ENV,
+  writeExecutionExitSync,
+} from '../packages/core/src/ports/workspace/execution-exit-marker'
+import {
   parseBuildChildLaunch,
   type BuildChildLaunch,
 } from '../packages/core/src/ports/workspace/build-execution'
@@ -51,5 +55,9 @@ if (input.supervision.kind === 'local-parent') {
   } catch {
     exitCode = 1
   }
+  // A stopped persistent sandbox no longer reports the command's exit, so the
+  // runner records it on the environment's own filesystem for re-observation.
+  const exitFile = process.env[EXECUTION_EXIT_FILE_ENV]
+  if (exitFile) writeExecutionExitSync(exitFile, input.instance, exitCode)
   process.exit(exitCode)
 }

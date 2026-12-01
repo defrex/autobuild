@@ -18,6 +18,7 @@ import { LocalAccountOwner, renewLocalAccounts } from '../accounts/local-owner'
 import { accountRedactor, redactAccountStore } from '../store/account-redaction'
 import { capturedBuildConfig } from '../processes/verify-cycle-config'
 import { ForgeRequestDeferred } from '../ports/forge-request-context'
+import { isRecoveryDeferred } from '../ports/workspace/recovery-step'
 import { recordRuntimeRollback } from './dispatch-handoff'
 import { syncRollbackRetention } from './dispatch-runtime-use'
 import { dirname as runtimeDirname } from 'node:path'
@@ -797,6 +798,7 @@ async function defaultWire(
     ...(refusedArchive !== undefined ? { refusedArchive } : {}),
     ...(opened.token !== undefined ? { storeToken: opened.token } : {}),
     ...budgetSeams,
+    ...(opts.deadlineAt !== undefined ? { invocationDeadlineAt: opts.deadlineAt } : {}),
   })
 
   // Builds provisioned before this repository switched providers still hold
@@ -3679,7 +3681,12 @@ class DispatchLoop {
       await this.settlePendingPublication(slug)
     } catch (error) {
       // A lapsed run publishes nothing; the successor settles from durable facts.
-      if (!(error instanceof ForgeRequestDeferred) && !isRepositoryAuthorityLapse(error))
+      // A deadline-deferred recovery parks the request for a later invocation.
+      if (
+        !(error instanceof ForgeRequestDeferred) &&
+        !isRecoveryDeferred(error) &&
+        !isRepositoryAuthorityLapse(error)
+      )
         throw error
     }
   }
@@ -3932,7 +3939,7 @@ class DispatchLoop {
       if (this.activeBuildRuns.get(slug)?.reservation === reservation) {
         this.activeBuildRuns.delete(slug)
       }
-      if (error instanceof ForgeRequestDeferred) {
+      if (error instanceof ForgeRequestDeferred || isRecoveryDeferred(error)) {
         if (leaseClaimed) await this.repoView.releaseLease(slug, instance)
         await this.repoView.refreshBuild(slug)
         return 'already-active'
