@@ -1,7 +1,10 @@
 import { normalizeEffectiveConfigArtifact } from '../config/effective-artifact'
 import { enrichDrainingRow, projectHandoffs } from '../cli/dashboard/handoff'
 import { repositoryQueueDepth } from '../cli/dashboard/header'
-import { enrichIntegrationRows } from '../cli/dashboard/integration-row'
+import {
+  enrichIntegrationRows,
+  unresolvedIntegrationRecords,
+} from '../cli/dashboard/integration-row'
 import {
   dispatchCapacity,
   startClaimDemand,
@@ -59,6 +62,7 @@ import { DISPATCHER_EFFECTIVE_CONFIG_ARTIFACT } from '../store/retention'
 import { reduceDispatchStatus } from '../kernel/dispatch-status'
 import type { RepoViewStore } from '../processes/repo-view'
 import { withOperatorView } from './read-view'
+import { doneEscalatedBuilds } from './done-escalations'
 import type { RepositoryEvent } from '../events/repository'
 import type { BuildRecord, BuildStore, Clock } from '../store/types'
 
@@ -284,12 +288,14 @@ async function readPinnedConfig(
  * AUT-487 digest): `effectiveStatus` maps only `done` outside the visible set
  * (cli/dashboard/model.ts `isVisible`), so `projectBuild` returns null
  * exactly for this state, and a pinned effective-config read for such a
- * build could never be surfaced. One predicate so every consumer cannot
- * diverge from each other or from the row projection: the digest's `terminal`
- * is a third consumer of the same gate — `terminal === 'done'` is exactly
- * `reduceBuild(...).status === 'done'` — and the snapshot uses it to skip a
- * finished build's history and pinned-config reads without weakening this
- * predicate as the authority. If cli/dashboard/model.ts ever adds a
+ * build could never be surfaced. A `done` build with an open escalation
+ * projects as `blocked`, so it passes this gate and renders a row. One
+ * predicate so every consumer cannot diverge from each other or from the row
+ * projection: the digest's `terminal` is a third consumer of the same gate —
+ * the open listing holds no completed build, and the snapshot reads escalated
+ * done builds through the `doneEscalations` rollup instead — so the snapshot
+ * skips a finished build's history and pinned-config reads without weakening
+ * this predicate as the authority. If cli/dashboard/model.ts ever adds a
  * non-visible status, this predicate must follow — the snapshot
  * byte-identical differential test and the done/aborted query tests pin the
  * coupling. */
@@ -459,6 +465,21 @@ async function dashboardFromView(
     )
     if (row !== null) projected.push(decorateWithPinnedMeta(row, pinned))
   }
+  // A done build with an open escalation renders a row until it is
+  // acknowledged, through the `doneEscalations` rollup; it holds no slot.
+  const openSlugs = new Set(open.map(({ record }) => record.slug))
+  for (const { record, facts } of await doneEscalatedBuilds(view, opts.repo, openSlugs)) {
+    const pinned = await readPinnedConfig(view, record.slug, config, facts.state.verify.configPin)
+    const row = projectBuildFromFacts(
+      record,
+      facts.state,
+      { dashboard: facts.dashboard, log: facts.log, deferral: facts.deferral },
+      config,
+      undefined,
+      pinned.config,
+    )
+    if (row !== null) projected.push(decorateWithPinnedMeta(row, pinned))
+  }
   // The pure core writes nothing — a snapshot performs no store writes and
   // never creates or locks the repository record.
   const warningLines = [
@@ -503,16 +524,9 @@ async function integrationRecords(
   rows: readonly DashboardBuild[],
   open: readonly BuildRecord[],
 ): Promise<BuildRecord[]> {
-  const listed = new Set(open.map((record) => record.slug))
-  const wanted = new Set<string>()
-  for (const row of rows)
-    for (const child of row.integrationDetail?.children ?? []) {
-      if (!child.builds?.length) continue
-      if (!child.builds.includes(child.id) && child.title !== 'title unavailable') continue
-      for (const slug of child.builds) if (!listed.has(slug)) wanted.add(slug)
-    }
-  if (wanted.size === 0) return [...open]
-  const settled = await Promise.all([...wanted].map((slug) => view.getBuild(slug)))
+  const wanted = unresolvedIntegrationRecords(rows, new Set(open.map((record) => record.slug)))
+  if (wanted.length === 0) return [...open]
+  const settled = await Promise.all(wanted.map((slug) => view.getBuild(slug)))
   return [
     ...open,
     ...settled.filter((record): record is BuildRecord => record !== null && record.repo === repo),

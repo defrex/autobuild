@@ -107,6 +107,9 @@ export interface StatusBasis {
   reviseSpec?: true
   /** The open ticket wait's tickets, when the build rests `waiting`. */
   waitTickets?: string[]
+  /** A completed build with an open escalation, raised after completion; it
+   * rests `blocked` until an operator acknowledges it. */
+  done?: true
 }
 
 /** The basis a hand-built row without one implies from its status alone. */
@@ -147,6 +150,7 @@ export function buildStatusText(input: {
   const { status } = input
   const basis = input.basis ?? basisFromStatus(status)
   if (basis.resting === 'cleaning') return buildWord(status, 'CLEANING')
+  if (basis.done) return buildWord(status, 'BLOCKED', 'done')
   const slot: SlotState | undefined =
     input.slot ??
     (((basis.resting === 'queued' || basis.resting === 'running') &&

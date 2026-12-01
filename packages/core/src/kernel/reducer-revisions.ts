@@ -85,4 +85,6 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'logIndex/fold/3yvjztpvdb': '#1359 clean-restack re-verification boundary',
   'repositoryAttention/fold/u6bhzf2af0': '#1357 tick-failure episodes span one-tick runs',
   'repositoryReadFacts/fold/4gnmhbji3n': '#1357 tick-failure episodes span one-tick runs',
+  'doneEscalationEntry/shape/4d674ku017': 'Track outcome; abort cleanup is never listed',
+  'doneEscalationEntry/shape/j7xarl33s3': 'Drop outcome; completion closes nothing',
 }

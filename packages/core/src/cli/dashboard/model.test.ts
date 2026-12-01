@@ -40,6 +40,9 @@ import { landingPolicyDisplay, mergeSummary } from './landing-display'
 import { steppingClock } from '../../testing/fixed'
 import { MemoryBuildStore } from '../../store/memory'
 import type { BuildRecord } from '../../store/types'
+import { buildStatusText } from './vocabulary'
+import { projectAttention } from './row-text'
+import { buildActionAvailability } from './actions'
 import {
   decorateSlotWaits,
   buildDashboard,
@@ -524,6 +527,79 @@ describe('projectBuild: the dashboard-visible build filter', () => {
 
     const paused = toLog([...prelude(), ev('build.paused', {})])
     expect(projectBuild(RECORD, reduceBuild(paused), CONFIG, paused)?.status).toBe('paused')
+  })
+
+  test('a done build with an open post-completion escalation is a blocked row until acknowledged', () => {
+    const question = 'Integration result requires attention: verified a, merged b.'
+    const audit = {
+      ...ev('escalation.raised', {
+        id: 'integration-audit',
+        phase: 'verify:integration',
+        source: 'agent',
+        question,
+      }),
+      actor: KERNEL,
+    }
+    const done = [...prelude(), ev('build.completed', { outcome: 'merged' }), audit]
+    const escalated = toLog(done)
+    const row = projectBuild(RECORD, reduceBuild(escalated), CONFIG, escalated)
+    expect(row).toMatchObject({
+      status: 'blocked',
+      statusBasis: { resting: 'blocked', runner: false, done: true },
+      blockers: [question],
+    })
+    expect(row).not.toHaveProperty('slot')
+    expect(buildStatusText({ status: row!.status, basis: row!.statusBasis! })).toMatchObject({
+      word: 'BLOCKED',
+      note: 'done',
+      tone: 'alert',
+    })
+    expect(buildActionAvailability(row!)).toEqual({
+      abort: false,
+      discard: false,
+      autoMerge: false,
+      answer: true,
+    })
+    // A command recorded after completion never reads as aborting or pausing.
+    const commanded = toLog([...done, ev('build.abort-requested', {})])
+    expect(projectBuild(RECORD, reduceBuild(commanded), CONFIG, commanded)?.status).toBe('blocked')
+
+    const acknowledged = toLog([
+      ...done,
+      ev('escalation.answered', { id: 'integration-audit', answer: 'ok', resolution: 'retry' }),
+    ])
+    expect(projectBuild(RECORD, reduceBuild(acknowledged), CONFIG, acknowledged)).toBeNull()
+    // Completion closes nothing: abort cleanup keeps the question visible.
+    const abandoned = toLog([
+      ...prelude(),
+      audit,
+      ev('build.aborted', {}),
+      ev('build.completed', { outcome: 'abandoned' }),
+    ])
+    expect(projectBuild(RECORD, reduceBuild(abandoned), CONFIG, abandoned)).toMatchObject({
+      status: 'blocked',
+      statusBasis: { done: true },
+      blockers: [question],
+    })
+
+    // A landed node: every step done, the question as its row alert, listed
+    // once for attention.
+    const node = toLog([
+      ev('build.created', {
+        ticket: { source: 'linear', id: 'ENG-42', title: 'Auth rate limiting' },
+        repo: '/repos/app',
+        baseBranch: 'main',
+        kind: 'node',
+      }),
+      ev('build.completed', { outcome: 'merged' }),
+      audit,
+    ])
+    const nodeRow = projectBuild(RECORD, reduceBuild(node), CONFIG, node)!
+    expect(nodeRow.integrationRow?.alert).toEqual({ tone: 'red', text: question })
+    expect(nodeRow.integrationRow?.steps.every((step) => step.state === 'done')).toBe(true)
+    expect(projectAttention([nodeRow]).map((item) => [item.kind, item.text])).toEqual([
+      ['escalation', question],
+    ])
   })
 
   test('queued rows name pending boundaries, durable failures, and discard intent', () => {
