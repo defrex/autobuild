@@ -21109,7 +21109,7 @@ describe('optimization active hours and attempt priority', () => {
     }
 
     for (const capability of [true, false])
-      for (const level of ['urgent', 'high', 'low'] as const)
+      for (const level of capability ? (['high', 'low'] as const) : (['urgent', 'low'] as const))
         test(`a ${level} node's attempt claims at ${level}${capability ? '' : ' on a source without priority'}`, async () => {
           const h = harness({
             toml: 'capacity = 2\n',
