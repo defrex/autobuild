@@ -5760,3 +5760,183 @@ describe('decideNext: a leaf on a rewritten target (SPEC §7.4)', () => {
     })
   })
 })
+
+// ── Dirty tracked worktree recovery (SPEC §11 policy/dirty-worktree) ─────────
+
+describe('decideNext: answered dirty-worktree escalation', () => {
+  /** Sequenced without toLog's synthetic entry restack: these fixtures own
+   * their restack facts. */
+  const rawDecide = (writes: EventWrite[]): Decision => {
+    const clock = steppingClock()
+    const log = writes.map(
+      (write, index) =>
+        ({
+          build: BUILD,
+          seq: index + 1,
+          ts: clock().toISOString(),
+          actor: write.actor,
+          type: write.type,
+          payload: write.payload,
+        }) as AbEvent,
+    )
+    checkIncremental(logIndexReducer, log, { stepwise: false })
+    return decideNext(log, config)
+  }
+  const QUESTION = 'setup modified tracked files outside [[generated]]: src/a.ts'
+  const raised = () =>
+    ev('escalation.raised', {
+      id: 'esc_d',
+      phase: 'implement',
+      source: 'policy',
+      policyCause: 'dirty-worktree',
+      question: QUESTION,
+    })
+  const answered = (resolution: 'guidance' | 'retry', answer = 'commit it') =>
+    ev('escalation.answered', { id: 'esc_d', answer, resolution })
+  const approved = (): EventWrite[] => [
+    ...prelude(),
+    ...planApproved(),
+    ...implementRound(1, 'sha-r1'),
+    ...codeReview(1, 'approve'),
+  ]
+  const tx = { ...leafTransaction, id: 'rs-dirty', cycle: 1 }
+  const recovery = (decision: Decision) => {
+    if (decision.kind !== 'run-phase') throw new Error(`unexpected ${decision.kind}`)
+    const feedback = decision.feedback
+    return {
+      phase: decision.phase,
+      round: decision.round,
+      dirtyRecovery: decision.dirtyRecovery,
+      answer: feedback !== undefined && 'guidance' in feedback ? feedback.guidance.answer : '',
+    }
+  }
+
+  test('with nothing frozen, guidance or retry routes implement at the next round', () => {
+    for (const [resolution, answer] of [
+      ['guidance', 'commit it'],
+      ['retry', 'Retry without guidance.'],
+    ] as const) {
+      const result = recovery(rawDecide([...approved(), raised(), answered(resolution, answer)]))
+      expect(result).toMatchObject({ phase: 'implement', round: 2, dirtyRecovery: 'esc_d' })
+      expect(result.answer).toContain('src/a.ts')
+      expect(result.answer).toContain(
+        resolution === 'retry' ? 'Operator answer: retry.' : 'Operator answer: commit it',
+      )
+    }
+  })
+
+  test('while open, the build waits blocked', () => {
+    expect(rawDecide([...approved(), raised()])).toEqual(wait('blocked'))
+  })
+
+  test('an unintended frozen restack is superseded first', () => {
+    const writes = [...approved(), ev('restack.prepared', tx), raised(), answered('guidance')]
+    expect(rawDecide(writes)).toEqual({
+      kind: 'supersede-dirty-preparation',
+      escalation: 'esc_d',
+      attempt: 1,
+      cycle: tx.cycle,
+      restackId: tx.id,
+    })
+    const superseded = [
+      ...writes,
+      ev('reconcile.superseded', {
+        attempt: 1,
+        cycle: tx.cycle,
+        cause: 'dirty-worktree',
+        restackId: tx.id,
+      }),
+    ]
+    expect(recovery(rawDecide(superseded))).toMatchObject({ phase: 'implement', round: 2 })
+  })
+
+  test('an open epilogue reconcile without intent is superseded at its attempt', () => {
+    const writes = [
+      ...approved(),
+      ...verifyAllPass(1),
+      ...finalized(),
+      ev('pr.conflicted', { baseSha: 'sha-main-2' }),
+      ev('reconcile.started', { attempt: 1, baseSha: 'sha-main-2' }),
+      raised(),
+      answered('retry', 'Retry without guidance.'),
+    ]
+    const conflict = writes.findIndex((write) => write.type === 'pr.conflicted') + 1
+    expect(rawDecide(writes)).toEqual({
+      kind: 'supersede-dirty-preparation',
+      escalation: 'esc_d',
+      attempt: 1,
+      cycle: conflict,
+    })
+    const superseded = [
+      ...writes,
+      ev('reconcile.superseded', { attempt: 1, cycle: conflict, cause: 'dirty-worktree' }),
+    ]
+    expect(recovery(rawDecide(superseded))).toMatchObject({ phase: 'implement', round: 2 })
+  })
+
+  test('an intended frozen restack falls through so its candidate settles', () => {
+    const writes = [
+      ...approved(),
+      ev('restack.prepared', tx),
+      ev('restack.replayed', { id: tx.id, conflicted: false }),
+      ev('restack.publish-intended', { ...tx, headSha: 'e'.repeat(40) }),
+      raised(),
+      answered('guidance'),
+    ]
+    expect(rawDecide(writes)).toEqual({ kind: 'restack', trigger: 'verify-entry', cycle: tx.cycle })
+  })
+
+  test('the started recovery round reruns with the same feedback until it completes', () => {
+    const base = [...approved(), raised(), answered('retry', 'Retry without guidance.')]
+    const first = rawDecide(base)
+    if (first.kind !== 'run-phase' || first.feedback === undefined) throw new Error('no recovery')
+    const started = [...base, ev('implement.started', { round: 2, feedback: first.feedback })]
+    expect(rawDecide(started)).toEqual(first)
+    const setAside = [
+      ...started,
+      ev('observation.recorded', {
+        id: 'dirty-worktree:esc_d:set-aside',
+        kind: 'followup',
+        summary: 'set aside',
+      }),
+    ]
+    const rerun = recovery(rawDecide(setAside))
+    expect(rerun).toMatchObject({ round: 2, dirtyRecovery: 'esc_d' })
+    expect(rerun.answer).toContain('src/a.ts')
+    expect(rerun.answer).toContain('ab artifact download "$AB_BUILD" dirty-worktree-esc_d')
+    const completed = [
+      ...started,
+      ev('implement.completed', {
+        round: 2,
+        commits: { base: 'sha-base', head: 'sha-r2' },
+        artifact: { kind: 'implement-notes', rev: 1 },
+      }),
+    ]
+    expect(rawDecide(completed)).toEqual(runPhase('code-review', 2))
+  })
+
+  test('a spec revision after the answer suppresses the recovery', () => {
+    const writes = [
+      ...approved(),
+      raised(),
+      answered('guidance'),
+      ev('escalation.raised', {
+        id: 'e_spec',
+        phase: 'implement',
+        round: 1,
+        source: 'agent',
+        question: 'spec wrong?',
+      }),
+      ev('escalation.answered', {
+        id: 'e_spec',
+        answer: 'Spec updated.',
+        resolution: 'revise-spec',
+      }),
+    ]
+    const revised = [
+      ...writes,
+      ev('spec.revised', { artifact: { kind: 'spec', rev: 1 }, escalation: writes.length - 1 }),
+    ]
+    expect(rawDecide(revised)).toEqual(runPhase('plan', 2))
+  })
+})

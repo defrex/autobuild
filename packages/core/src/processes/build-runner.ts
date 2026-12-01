@@ -60,6 +60,16 @@ import {
 } from '../kernel/consent-revocation'
 import { classifyGenerated, generatedSelectors } from '../kernel/generated-files'
 import {
+  classifyTrackedDirt,
+  dirtyWorktreeArtifact,
+  dirtyWorktreeQuestion,
+  dirtyWorktreeSetAsideObservation,
+  listTrackedDirt,
+  restoreTrackedPaths,
+  TrackedDirtRefusal,
+  type DirtyWorktreeOrigin,
+} from '../kernel/tracked-dirt'
+import {
   regenerateConflict,
   RegenerationInterrupted,
   regenerationReason,
@@ -75,6 +85,7 @@ import {
   publishRestack,
   retainReplay,
   requireRewrite,
+  settleTrackedDirt,
 } from '../kernel/reconcile-restack'
 import { RetainedHistoryUnavailable, restoreRetainedHead } from '../kernel/history-retention'
 import {
@@ -136,7 +147,7 @@ import type { AbEvent, EventEnvelope, EventWrite } from '../events/catalog'
 import type { EventPayload } from '../events/payloads'
 import { KERNEL, agentActor, type Actor } from '../events/envelope'
 import type { IdSource } from '../ids'
-import { decideNextFromFacts, type Decision } from '../kernel/engine'
+import { decideNextFromFacts, dirtyWorktreeRecovery, type Decision } from '../kernel/engine'
 import { continuesVerifyCycle } from '../kernel/pr-summary'
 import { isPhaseTerminalEvent, PHASE_SPECS } from '../kernel/phases'
 import type { BuildState } from '../kernel/reducer'
@@ -942,6 +953,170 @@ export class BuildRunner {
     } satisfies EventWrite<'escalation.raised'>)
   }
 
+  /** Raise the `policy/dirty-worktree` blocker, unless one is already open. */
+  private async raiseDirtyWorktree(
+    input: DirtyWorktreeOrigin & { paths: readonly string[] },
+  ): Promise<void> {
+    const { store, slug } = this.deps
+    const state = (await readBuildFacts(store, slug)).value.state
+    if (state.openEscalations.some((e) => e.policyCause === 'dirty-worktree')) return
+    await store.append(slug, {
+      actor: KERNEL,
+      type: 'escalation.raised',
+      payload: {
+        id: this.deps.ids('esc'),
+        phase: 'implement',
+        source: 'policy',
+        policyCause: 'dirty-worktree',
+        question: dirtyWorktreeQuestion(input),
+      },
+    } satisfies EventWrite<'escalation.raised'>)
+  }
+
+  /** Tracked dirt, or undefined when the workspace cannot report it. */
+  private async trackedDirt(): Promise<string[] | undefined> {
+    try {
+      return await listTrackedDirt(this.deps.exec, this.deps.workspacePath)
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * After a successful `[commands].setup`: raise `policy/dirty-worktree` when
+   * setup newly modified tracked files outside `[[generated]]`. Dirt present
+   * before setup is never blamed on it; generated outputs are left for the
+   * phase and discarded before any replay. Skipped while an answered
+   * dirty-worktree recovery is pending (its implement round handles the
+   * dirt) and for a reconcile, whose resolver works on its own replay.
+   * Git-only; the facts are those the caller already read.
+   */
+  private async checkSetupDirt(
+    setup: string,
+    before: readonly string[] | undefined,
+    facts: Awaited<ReturnType<typeof readBuildFacts>>['value'],
+    decision: Decision,
+    config: Config,
+  ): Promise<boolean> {
+    if (before === undefined) return false
+    const after = await this.trackedDirt()
+    if (after === undefined) return false
+    const prior = new Set(before)
+    const { undeclared } = classifyTrackedDirt(
+      after.filter((path) => !prior.has(path)),
+      config.generated ?? [],
+    )
+    if (undeclared.length === 0) return false
+    if (
+      (decision.kind === 'run-phase' && decision.phase === 'reconcile') ||
+      dirtyWorktreeRecovery(facts.state, facts.log) !== undefined ||
+      facts.state.openEscalations.some((e) => e.policyCause === 'dirty-worktree')
+    )
+      return false
+    await this.raiseDirtyWorktree({ origin: 'setup', command: setup, paths: undeclared })
+    return true
+  }
+
+  /**
+   * A frozen preparation refused undeclared tracked dirt. When its candidate
+   * already recorded a publish intent and an operator answered a
+   * dirty-worktree escalation after that intent, set the dirt aside and
+   * report true so the caller retries the preparation once. Otherwise raise
+   * the escalation (idempotently) and report false.
+   */
+  private async handleDirtRefusal(
+    error: TrackedDirtRefusal,
+    origin: 'restack' | 'reconcile',
+    intentId: string | undefined,
+  ): Promise<boolean> {
+    const facts = (await readBuildFacts(this.deps.store, this.deps.slug)).value
+    if (intentId !== undefined) {
+      const intent = (
+        origin === 'restack' ? facts.restackHistory : facts.reconcileHistory
+      ).findLast(
+        (event) =>
+          (event.type === 'restack.publish-intended' ||
+            event.type === 'reconcile.publish-intended') &&
+          event.payload.id === intentId,
+      )
+      const answered = facts.state.answeredEscalations.findLast(
+        (e) => e.source === 'policy' && e.policyCause === 'dirty-worktree',
+      )
+      if (
+        intent !== undefined &&
+        answered !== undefined &&
+        (answered.resolution === 'guidance' || answered.resolution === 'retry') &&
+        answered.answeredSeq > intent.seq &&
+        !facts.state.openEscalations.some((e) => e.policyCause === 'dirty-worktree')
+      ) {
+        await this.setAsideDirt(answered.id, error.paths)
+        return true
+      }
+    }
+    await this.raiseDirtyWorktree({ origin, paths: error.paths })
+    return false
+  }
+
+  /**
+   * Preserve operator-authorized dirt durably, then reset it so a frozen
+   * publication can settle exactly as recorded: a binary patch artifact and a
+   * deterministic observation, written before anything is restored. A patch
+   * too large to store throws before the tree is touched.
+   */
+  private async setAsideDirt(escalation: string, paths: readonly string[]): Promise<void> {
+    const { store, slug, exec, workspacePath } = this.deps
+    const observation = dirtyWorktreeSetAsideObservation(escalation)
+    const kind = dirtyWorktreeArtifact(escalation)
+    const facts = (await readBuildFacts(store, slug)).value
+    if (!facts.state.observations.some((entry) => entry.id === observation)) {
+      const diff = await exec(['git', 'diff', '--binary', 'HEAD', '--', ...paths], {
+        cwd: workspacePath,
+      })
+      if (diff.exitCode !== 0) throw new Error(`git diff failed: ${diff.stderr || diff.stdout}`)
+      await store.putArtifact(slug, { kind, content: diff.stdout })
+      await store.append(slug, {
+        actor: KERNEL,
+        type: 'observation.recorded',
+        payload: {
+          id: observation,
+          kind: 'followup',
+          summary: `Set aside uncommitted tracked changes as artifact ${kind} so a frozen publication could settle: ${paths.join(', ')}`,
+          files: [...paths],
+          refs: [escalation, kind],
+        },
+      })
+    }
+    await this.assertAutomaticRewriteOwnership(true)
+    await restoreTrackedPaths(exec, workspacePath, paths)
+  }
+
+  /** Abandon a frozen preparation with no publish intent after its
+   * dirty-worktree escalation was answered. The worktree keeps the dirt for
+   * the recovery implement round. */
+  private async supersedeDirtyPreparation(
+    decision: Extract<Decision, { kind: 'supersede-dirty-preparation' }>,
+  ): Promise<void> {
+    const picking = await this.deps.exec(
+      ['git', 'rev-parse', '-q', '--verify', 'CHERRY_PICK_HEAD'],
+      { cwd: this.deps.workspacePath },
+    )
+    if (picking.exitCode === 0)
+      throw new Error(
+        'a cherry-pick occupies the workspace; a dirty preparation cannot be superseded',
+      )
+    await this.assertAutomaticRewriteOwnership()
+    await this.deps.store.append(this.deps.slug, {
+      actor: KERNEL,
+      type: 'reconcile.superseded',
+      payload: {
+        attempt: decision.attempt,
+        cycle: decision.cycle,
+        cause: 'dirty-worktree',
+        ...(decision.restackId === undefined ? {} : { restackId: decision.restackId }),
+      },
+    })
+  }
+
   /** Close every session open in the captured pre-attachment prefix, then
    * announce takeover against that same boundary. If a write is interrupted,
    * no attachment lands; the next runner reduces the newer prefix and closes
@@ -1147,8 +1322,16 @@ export class BuildRunner {
     const setup = config.commands.setup
     const preparedBase = verifyDiffBaseFrom(facts)
     if (setup !== undefined) {
+      const before = await this.trackedDirt()
       const failure = await this.executeSetup(setup, streak + 1)
       if (failure !== undefined) await this.failSetup(failure, config)
+      await this.checkSetupDirt(
+        setup,
+        before,
+        facts,
+        decideNextFromFacts(facts.state, facts.log, config),
+        config,
+      )
     }
 
     if (recovering) {
@@ -1224,14 +1407,16 @@ export class BuildRunner {
     facts: Awaited<ReturnType<typeof readBuildFacts>>['value'],
     decision: Decision,
     config: Config,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const setup = config.commands.setup
     const base = verifyDiffBaseFrom(facts)
-    if (setup === undefined || !preparationStale(this.preparedFor, base, decision)) return
+    if (setup === undefined || !preparationStale(this.preparedFor, base, decision)) return false
     const streak = await readBuildSelector(this.deps.store, this.deps.slug, 'setupStreak')
+    const before = await this.trackedDirt()
     const failure = await this.executeSetup(setup, streak + 1)
     if (failure !== undefined) await this.failSetup(failure, config)
     this.preparedFor = { base }
+    return this.checkSetupDirt(setup, before, facts, decision, config)
   }
 
   /**
@@ -1254,7 +1439,8 @@ export class BuildRunner {
     const config = await this.captureConfig()
     const facts = (await readBuildFacts(store, slug)).value
     const decision = decideNextFromFacts(facts.state, facts.log, config)
-    await this.refreshPreparation(facts, decision, config)
+    if (await this.refreshPreparation(facts, decision, config))
+      return { kind: 'wait', reason: 'blocked' }
     // A requested measurement runs where the pipeline is otherwise parked.
     const parked =
       decision.kind === 'run-measurement' ||
@@ -1353,6 +1539,9 @@ export class BuildRunner {
           return decision
         case 'accept-target-rewrite':
           await this.acceptTargetRewrite(decision)
+          return decision
+        case 'supersede-dirty-preparation':
+          await this.supersedeDirtyPreparation(decision)
           return decision
         case 'capture-reconcile-policy':
           await store.append(slug, {
@@ -1783,6 +1972,31 @@ export class BuildRunner {
     if (phase === 'reconcile' && !this.recovery) {
       const facts = (await readBuildFacts(store, slug)).value
       const active = facts.log.restack.active
+      // A fresh epilogue occurrence refuses undeclared dirt before anything
+      // is frozen; declared generated dirt is discarded.
+      if (
+        active === undefined &&
+        facts.reconcileTransaction?.attempt !== round &&
+        !(
+          facts.state.currentPhase?.phase === 'reconcile' &&
+          facts.state.currentPhase.attempt === round
+        )
+      ) {
+        try {
+          await settleTrackedDirt(
+            {
+              ...this.deps,
+              generated: this.boundaryConfig.generated ?? [],
+              beforeRewrite: () => this.assertAutomaticRewriteOwnership(),
+            },
+            { operation: 'reconcile', id: `attempt-${round}` },
+          )
+        } catch (error) {
+          if (!(error instanceof TrackedDirtRefusal)) throw error
+          await this.raiseDirtyWorktree({ origin: 'reconcile', paths: error.paths })
+          return
+        }
+      }
       if (active !== undefined && facts.reconcileTransaction?.restackId !== active.id) {
         await store.append(slug, {
           actor: KERNEL,
@@ -1819,17 +2033,32 @@ export class BuildRunner {
         const oldBase = await readBuildSelector(store, slug, 'verifyDiffBase')
         if (oldBase === undefined || reconcileBaseSha === undefined)
           throw new Error('missing reconcile contribution base')
-        await prepareRestack(
-          { ...this.deps },
-          {
-            attempt: round,
-            restackId: (await readBuildFacts(store, slug)).value.log.restack.active?.id,
-            branch: this.deps.branch,
-            oldBase,
-            targetBase: reconcileBaseSha,
-            id: this.deps.ids('rewrite').replaceAll('_', '-'),
-          },
-        )
+        const targetBase = reconcileBaseSha
+        const input = {
+          attempt: round,
+          restackId: (await readBuildFacts(store, slug)).value.log.restack.active?.id,
+          branch: this.deps.branch,
+          oldBase,
+          targetBase,
+          id: this.deps.ids('rewrite').replaceAll('_', '-'),
+        }
+        const prepare = () =>
+          prepareRestack({ ...this.deps, generated: this.boundaryConfig.generated ?? [] }, input)
+        try {
+          await prepare()
+        } catch (error) {
+          if (!(error instanceof TrackedDirtRefusal)) throw error
+          const transaction = (await readBuildFacts(store, slug)).value.reconcileTransaction
+          if (
+            !(await this.handleDirtRefusal(
+              error,
+              'reconcile',
+              transaction?.attempt === round ? transaction.id : undefined,
+            ))
+          )
+            return
+          await prepare()
+        }
       } catch (error) {
         await this.failPhase(
           phase,
@@ -2199,12 +2428,11 @@ export class BuildRunner {
     await publicationRetryGate(retryDeps, 'reconcile', rewriteId)
     const publicationDeps = {
       ...this.deps,
+      generated: this.boundaryConfig.generated ?? [],
       beforeRewrite: () => this.assertAutomaticRewriteOwnership(true),
     }
-    // A replacement workspace may still be checked out at the old branch tip.
-    // Restore the frozen resolved intent before the guarded branch update.
-    try {
-      await prepareRestack(publicationDeps, {
+    const restore = () =>
+      prepareRestack(publicationDeps, {
         attempt: intent.payload.attempt,
         branch: intent.payload.branch,
         oldBase: intent.payload.oldBase,
@@ -2212,7 +2440,30 @@ export class BuildRunner {
         id: intent.payload.id,
         restackId: intent.payload.restackId,
       })
+    // A replacement workspace may still be checked out at the old branch tip.
+    // Restore the frozen resolved intent before the guarded branch update.
+    try {
+      try {
+        await restore()
+      } catch (error) {
+        if (!(error instanceof TrackedDirtRefusal)) throw error
+        // Undeclared dirt over an intended candidate: escalate, or set it
+        // aside once an operator answered, then restore the candidate.
+        if (!(await this.handleDirtRefusal(error, 'reconcile', intent.payload.id))) return
+        await restore()
+      }
     } catch (error) {
+      if (error instanceof StoreWriteTooLargeError) {
+        const failures = await readPhaseFailures(store, slug, 'reconcile', intent.payload.attempt)
+        await this.failPhase(
+          'reconcile',
+          intent.payload.attempt,
+          failures.count,
+          `cannot set aside uncommitted tracked changes: ${errorMessage(error)}`,
+          false,
+        )
+        return
+      }
       if (!(error instanceof RetainedHistoryUnavailable)) throw error
       // The resolved candidate is retained nowhere: retire it, and the
       // reconcile replays from the published branch under its replacement id.
@@ -2250,7 +2501,10 @@ export class BuildRunner {
     await completeAutomaticReconcile(store, slug)
   }
 
-  private async restack(decision: Extract<Decision, { kind: 'restack' }>): Promise<void> {
+  private async restack(
+    decision: Extract<Decision, { kind: 'restack' }>,
+    retried = false,
+  ): Promise<void> {
     const { store, slug } = this.deps
     let facts = (await readBuildFacts(store, slug)).value
     if (facts.state.sessions.open.length > 0 || facts.publication.pending())
@@ -2352,9 +2606,12 @@ export class BuildRunner {
       await this.assertAutomaticRewriteOwnership()
       const deps = {
         ...this.deps,
+        generated: this.boundaryConfig.generated ?? [],
         automatic,
         beforeRewrite: () => this.assertAutomaticRewriteOwnership(),
       }
+      // A fresh restack refuses undeclared dirt before anything is frozen.
+      if (transaction === undefined) await settleTrackedDirt(deps, { operation: 'restack', id })
       const prepared = await prepareRestack(deps, {
         attempt: 1,
         branch: this.deps.branch,
@@ -2521,6 +2778,12 @@ export class BuildRunner {
         throw error
       if (error instanceof AutomaticRewriteDeferred || error instanceof RegenerationInterrupted)
         return
+      if (error instanceof TrackedDirtRefusal) {
+        const intent = (await readBuildFacts(store, slug)).value.log.restack.intent
+        if ((await this.handleDirtRefusal(error, 'restack', intent?.id)) && !retried)
+          await this.restack(decision, true)
+        return
+      }
       await this.failPhase(
         'reconcile',
         round,
