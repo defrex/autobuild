@@ -76,12 +76,17 @@ export function assertResumeWindow(scope: SnapshotScope, cursor: number, head: n
   if (cursor < Math.max(0, head - REPOSITORY_TAIL_WINDOW))
     throw new CursorTooOldError(scope, cursor, head)
 }
+/** Errors no retry can cure. A reducer incompatibility (the client cannot
+ * represent the server's canonical value) is classified by name so this module
+ * never imports the remote adapter; the command exits with its upgrade advice
+ * and never falls back to reconstructing the value from history. */
 export function isTerminalEventReadError(error: unknown): boolean {
   return (
     error instanceof CursorTooOldError ||
     error instanceof CheckpointIntegrityError ||
     error instanceof IncompleteEventReadError ||
-    error instanceof RetiredSeedGenerationError
+    error instanceof RetiredSeedGenerationError ||
+    (error instanceof Error && error.name === 'ReducerValueIncompatibilityError')
   )
 }
 
