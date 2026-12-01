@@ -419,6 +419,30 @@ describe('every stage of a bounded pass gets a share of the window', () => {
     )
   })
 
+  test('a final item that crosses the work deadline still names its stage and part', async () => {
+    // The janitor's only visit crosses the deadline: no later gate marks it.
+    const single = harness()
+    await seedLeaf(single, 'only', true)
+    const remote = single.forge.remoteBranchSha.bind(single.forge)
+    single.forge.remoteBranchSha = async (branch) => {
+      if (forgeRequestContext().build === 'only') single.pastDeadline()
+      return remote(branch)
+    }
+    const janitor = await single.invoke({ acceptNewWork: false })
+    expect(formatDeadlineStop(janitor.stages!)).toBe(
+      'work deadline reached during janitor (1 of 1)',
+    )
+
+    // In a grouped stage, the part whose last item crossed it.
+    const grouped = harness()
+    await seedLeaf(grouped, 'r-only', false)
+    grouped.onLaunch(() => grouped.pastDeadline())
+    const recovery = await grouped.invoke({ resumeCurrent: true, acceptNewWork: false })
+    expect(formatDeadlineStop(recovery.stages!)).toBe(
+      'work deadline reached during recovery: resume 1 of 1 (2 of 2 overall)',
+    )
+  })
+
   test('a grouped stage reports the part the work deadline stopped in flight', async () => {
     const h = harness()
     for (const slug of ['r-1', 'r-2', 'r-3']) await seedLeaf(h, slug, false)

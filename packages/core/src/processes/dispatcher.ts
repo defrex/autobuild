@@ -1899,7 +1899,8 @@ export class Dispatcher {
   ): Promise<void> {
     this.pass.begin(stage)
     await run({ ...opts, deadlineAt: stageCut(stage, this.deps.clock().getTime(), deadlineAt) })
-    this.pass.end()
+    // A final item that crossed the work deadline met no later gate.
+    this.pass.end(this.outOfBudget(this.tickOpts))
   }
 
   /** The per-item gate of every stage loop (#1409): stop once the invocation

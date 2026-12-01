@@ -185,6 +185,9 @@ interface RunningStage {
   startedAt: number
   parts: PartState[]
   current?: PartState
+  /** The part whose item started last: the one in flight when a helper
+   * returns after the work deadline. */
+  lastStarted?: PartState
 }
 
 /**
@@ -228,7 +231,10 @@ export class PassStageTracker {
     const state = this.enter(part)
     if (state === undefined) return
     state.items++
-    if (started) state.started++
+    if (started) {
+      state.started++
+      this.running!.lastStarted = state
+    }
   }
 
   /** Items `part` of the running stage has started this pass. */
@@ -242,10 +248,19 @@ export class PassStageTracker {
   }
 
   /** Close the running stage into `records`. */
-  end(): void {
+  /** `deadline` when the stage's helpers returned after the work deadline:
+   * the item that crossed it, the last one started, had no later gate to
+   * mark it, so it is marked here and the stage closes stopped by the
+   * deadline. */
+  end(deadline = false): void {
     const running = this.running
     if (running === undefined) return
-    this.records.push(this.close(running))
+    if (deadline && !running.parts.some((part) => part.stopped === 'deadline')) {
+      const crossed = running.lastStarted ?? running.current
+      if (crossed !== undefined) crossed.stopped = 'deadline'
+    }
+    const record = this.close(running)
+    this.records.push(deadline ? { ...record, stopped: 'deadline' } : record)
     this.running = undefined
   }
 
