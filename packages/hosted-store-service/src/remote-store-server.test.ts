@@ -914,6 +914,7 @@ test('placement negotiation, service publication, and external forgery rejection
   ]) {
     const invalid = new RemoteBuildStore({
       url: 'https://bad.test',
+      retry: false,
       fetchFn: (async (input) =>
         new URL(String(input)).pathname === '/health'
           ? Response.json({ capabilities: ['dispatch-placement-v1'] })
@@ -1002,6 +1003,8 @@ test('placement retries failed health negotiation without masking transport fail
   let probes = 0
   const client = new RemoteBuildStore({
     url: 'https://store.test',
+    // One failed probe, not a retried one: the failure must not be cached.
+    retry: false,
     fetchFn: (async (input, init) => {
       if (new URL(String(input)).pathname === '/health' && ++probes === 1)
         throw new TypeError('network unavailable')
