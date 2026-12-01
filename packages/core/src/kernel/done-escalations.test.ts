@@ -130,6 +130,7 @@ function parity(events: AbEvent[]): void {
     const state = reduceBuild(prefix)
     const entry = entryReducer.reduce(prefix)
     expect(entry.open).toEqual(state.openEscalations.map((open) => open.id))
+    expect(entry.outcome).toBe(state.outcome)
     expect(entry.terminal).toBe(
       state.status === 'done' || state.status === 'aborted' ? state.status : undefined,
     )
@@ -219,6 +220,9 @@ describe('doneEscalations', () => {
     expect(contribution(log(raised('e1')), 'active')).toBeNull()
     expect(contribution(log(raised('e1'), aborted), 'aborted')).toBeNull()
     expect(contribution(log(completed), 'plain')).toBeNull()
+    // Abort cleanup completes `abandoned`: the abort disposed of the question.
+    const abandoned: Write = ['build.completed', { outcome: 'abandoned' }]
+    expect(contribution(log(raised('e1'), aborted, abandoned), 'abandoned')).toBeNull()
     expect(contribution(log(completed, raised('a'), answered('a')), 'acked')).toBeNull()
     const acc = rollup.initial()
     const late = contribution(log(completed, raised('a')), 'z-late')!

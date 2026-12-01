@@ -10255,6 +10255,7 @@
     "$.open[].janitor: boolean",
     "$.open[].session: string",
     "$.open[]: object",
+    "$.outcome: string",
     "$.owners.s_stage: string",
     "$.owners: object",
     "$.terminal: string",

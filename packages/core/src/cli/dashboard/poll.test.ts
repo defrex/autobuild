@@ -347,6 +347,11 @@ readyState = "ready"
     ])
 
     await store.append('alpha', {
+      actor: humanActor('op'),
+      type: 'escalation.answered',
+      payload: { id: 'esc-cache', answer: 'continue', resolution: 'guidance' },
+    })
+    await store.append('alpha', {
       actor: { kind: 'dispatcher' },
       type: 'build.completed',
       payload: { outcome: 'merged' },
