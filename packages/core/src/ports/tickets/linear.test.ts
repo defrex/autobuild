@@ -77,6 +77,7 @@ function gqlIssue(over: Record<string, unknown> = {}) {
       team: { key: string }
       id: string
       identifier: string
+      title?: string
       labels: {
         nodes: { name: string }[]
         pageInfo: { hasNextPage: boolean; endCursor: string | null }
@@ -2325,7 +2326,40 @@ describe('Linear node metadata', () => {
     expect(calls.at(-1)!.variables).toEqual({ id: 'uuid-child', input: { title: 'Unrelated' } })
     await source.update('ENG-2', { target: null })
     expect(calls.at(-1)!.variables).toEqual({ id: 'uuid-child', input: { parentId: null } })
-    expect(calls[0]!.query).toContain('parent { id identifier team { key } labels(first: 50)')
+    expect(calls[0]!.query).toContain('parent { id identifier title team { key } labels(first: 50)')
+  })
+
+  test('completion time and the node title come from the issue read itself', async () => {
+    const { source, calls, issues } = fixture()
+    const child = issues.get('ENG-2')!
+    child.parent!.title = 'Feature'
+    Object.assign(child, {
+      state: { name: 'Done', type: 'completed' },
+      completedAt: '2026-06-01T00:00:00Z',
+      canceledAt: null,
+    })
+    const expected = {
+      resolved: true,
+      resolvedAt: '2026-06-01T00:00:00.000Z',
+      target: 'ENG-1',
+      targetTitle: 'Feature',
+    }
+    expect(await source.get('ENG-2')).toMatchObject(expected)
+    const listed = (await source.listReady({})).tickets.find((t) => t.ref.id === 'ENG-2')
+    expect(listed).toMatchObject(expected)
+    Object.assign(child, {
+      state: { name: 'Canceled', type: 'canceled' },
+      completedAt: null,
+      canceledAt: '2026-06-02T00:00:00Z',
+    })
+    expect((await source.get('ENG-2'))!.resolvedAt).toBe('2026-06-02T00:00:00.000Z')
+    Object.assign(child, { state: { name: 'Ready', type: 'unstarted' } })
+    expect((await source.get('ENG-2'))!.resolvedAt).toBeUndefined()
+    // Every issue selection that builds a ticket asks for both facts.
+    for (const call of calls.filter((c) => /query (GetIssue|ListReady)/.test(c.query)))
+      expect(call.query).toContain(
+        'completedAt canceledAt team { key } parent { id identifier title',
+      )
   })
 
   test('foreign node parents stay grouping relations and do not break the team tree or demotion', async () => {
@@ -2551,7 +2585,9 @@ describe('export snapshots', () => {
       const result = await makeSource(fetchFn).readExportSnapshot()
       expect(result).toHaveLength(count)
       expect(calls.length).toBeLessThanOrEqual(count ? Math.ceil(count / 10) : 1)
-      expect(calls[0]!.query).toContain('nodes { team { key }')
+      expect(calls[0]!.query).toContain(
+        'nodes { completedAt canceledAt team { key } parent { id identifier title',
+      )
       expect(calls[0]!.query).toContain(
         'comments(first: 25, includeArchived: true, orderBy: createdAt)',
       )

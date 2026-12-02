@@ -982,8 +982,12 @@ export class GitHubTicketSource implements TicketSource {
    * parent's label is read from the parent itself, because relabelling it
    * leaves the child's own ETag unchanged.
    */
-  private async targetOf(issue: GitHubIssue, opts: HydrateOptions): Promise<string | undefined> {
-    if (opts.target !== undefined) return opts.target ?? undefined
+  private async targetOf(
+    issue: GitHubIssue,
+    opts: HydrateOptions,
+  ): Promise<{ id: string; title?: string } | undefined> {
+    // A precomputed target (a node's own sub-issue list) carries no title.
+    if (opts.target !== undefined) return opts.target === null ? undefined : { id: opts.target }
     if (opts.resolveTarget === false) return undefined
     const number = this.localParent(issue)
     if (number === undefined) return undefined
@@ -997,7 +1001,9 @@ export class GitHubTicketSource implements TicketSource {
       }
       parent = await read
     }
-    return parent !== null && isNode(parent) ? String(number) : undefined
+    return parent !== null && isNode(parent)
+      ? { id: String(number), title: parent.title }
+      : undefined
   }
 
   private async hydrate(issue: GitHubIssue, opts: HydrateOptions): Promise<Hydrated> {
@@ -1049,19 +1055,25 @@ export class GitHubTicketSource implements TicketSource {
     state: string | undefined,
     blockedBy: string[],
     issueLinks: IssueLink[],
-    target: string | undefined,
+    target: { id: string; title?: string } | undefined,
   ): Ticket {
     const { body, marker } = splitCreationMarker(issue.body)
+    const resolved = state !== undefined && isClosedCompleted(issue)
     const ticket: Ticket = {
       kind: isNode(issue) ? 'node' : 'work',
-      ...(target !== undefined ? { target } : {}),
+      ...(target !== undefined ? { target: target.id } : {}),
+      // Not part of the revision: ticketRevision picks its fields explicitly.
+      ...(target?.title !== undefined ? { targetTitle: target.title } : {}),
       revision: '',
       ref: { source: this.name, id: String(issue.number), url: issue.html_url, title: issue.title },
       ...(marker !== undefined ? { creationKey: marker.key } : {}),
       title: issue.title,
       body,
       ...(state !== undefined ? { state } : {}),
-      resolved: state !== undefined && isClosedCompleted(issue),
+      resolved,
+      ...(resolved && issue.closed_at && !Number.isNaN(Date.parse(issue.closed_at))
+        ? { resolvedAt: new Date(issue.closed_at).toISOString() }
+        : {}),
       labels: ticketLabelsOf(issue),
       ...(blockedBy.length > 0 ? { blockedBy } : {}),
       issueLinks,

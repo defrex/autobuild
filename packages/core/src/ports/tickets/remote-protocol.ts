@@ -6,6 +6,7 @@ import { refineUniqueIssues } from './issue-links'
 import { holdsState } from './lifecycle'
 import { ticketPrioritySchema } from './priority'
 import { TICKET_SEARCH_MAX_LIMIT } from './search'
+import { usesCompletionCriteria } from './completion'
 
 /** Explicit opt-in: released clients through 0.12 use strict decoders without revisions.
  * Source checkouts can share their release version, so version alone is insufficient. */
@@ -91,6 +92,18 @@ export const TICKET_PAGING_CAPABILITY = '1'
 export const TICKET_SEARCH_HEADER = 'x-autobuild-ticket-search'
 export const TICKET_SEARCH_CAPABILITY = '1'
 
+/** Completion listing. A client sends it on every request; only then does a
+ * service answer tickets with `resolvedAt` and `targetTitle`, so released
+ * strict decoders never see them. Services that accept `list-page` completion
+ * criteria (`excludeLabels`, `since`, `until`, order `completed`) echo it on
+ * every ticket response, failures included, and a client sends those criteria
+ * only after a response carried it. A native completion query over more than
+ * its cap answers `409 {kind: 'conflict', code: 'completion-range-too-broad',
+ * error, limit}`; one the backing source cannot honour answers the existing
+ * `409` `paging-unsupported`. */
+export const TICKET_COMPLETION_HEADER = 'x-autobuild-ticket-completion'
+export const TICKET_COMPLETION_CAPABILITY = '1'
+
 /** The node id a client's `list-targeting` negotiation probe names. Hosted
  * readable ids are `<teamKey>-<n>` or legacy `ticket-<uuid>`, so it never
  * names a ticket and the probe is an indexed miss. */
@@ -127,6 +140,10 @@ export const ticketWireSchema = z.strictObject({
   blockedBy: z.array(z.string()).optional(),
   issueLinks: issueLinksWireSchema.optional(),
   priority: ticketPrioritySchema.optional(),
+  /** Only to clients sending `TICKET_COMPLETION_HEADER`. */
+  resolvedAt: z.string().datetime({ offset: true }).optional(),
+  /** Only to clients sending `TICKET_COMPLETION_HEADER`, beside `target`. */
+  targetTitle: z.string().optional(),
 })
 export const ticketListingWireSchema = z.strictObject({
   tickets: z.array(ticketWireSchema),
@@ -170,6 +187,12 @@ export const claimWireSchema = z.strictObject({ claimed: z.boolean() })
 const criteriaSchema = z.strictObject({
   labels: z.array(z.string()).optional(),
   state: z.string().optional(),
+})
+/** `list-page` criteria; released clients never send the completion keys. */
+const pageCriteriaSchema = criteriaSchema.extend({
+  excludeLabels: z.array(z.string()).optional(),
+  since: z.string().datetime({ offset: true }).optional(),
+  until: z.string().datetime({ offset: true }).optional(),
 })
 const idSchema = z.strictObject({ id: z.string().min(1) })
 const draftSchema = z.strictObject({
@@ -232,14 +255,20 @@ export const hostedTicketRequestSchemas = {
   'list-ready': envelope(criteriaSchema),
   'list-targeting': envelope(z.strictObject({ nodeId: z.string().min(1) })),
   'list-page': envelope(
-    z.strictObject({
-      criteria: criteriaSchema,
-      page: z.strictObject({
-        limit: z.number().int().nonnegative(),
-        offset: z.number().int().nonnegative().optional(),
-        order: z.enum(['oldest', 'newest']).optional(),
-      }),
-    }),
+    z
+      .strictObject({
+        criteria: pageCriteriaSchema,
+        page: z.strictObject({
+          limit: z.number().int().nonnegative(),
+          offset: z.number().int().nonnegative().optional(),
+          order: z.enum(['oldest', 'newest', 'completed']).optional(),
+        }),
+      })
+      .refine(
+        (value) =>
+          value.criteria.state !== undefined || !usesCompletionCriteria(value.criteria, value.page),
+        'completion criteria require a state',
+      ),
   ),
   search: envelope(
     z.strictObject({

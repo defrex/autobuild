@@ -30,6 +30,11 @@ import {
   TICKET_PAGING_CAPABILITY,
   TICKET_SEARCH_HEADER,
   TICKET_SEARCH_CAPABILITY,
+  TICKET_COMPLETION_HEADER,
+  TICKET_COMPLETION_CAPABILITY,
+  TICKET_TREE_HEADER,
+  TICKET_TREE_CAPABILITY,
+  TicketCompletionRangeTooBroad,
   TicketSearchCursorInvalid,
   TicketSearchUnsupported,
   searchTickets,
@@ -111,6 +116,9 @@ describeTicketSourceContract('HostedTicketSource (HTTP → FakeTicketSource)', a
     source,
     states: { ready: 'Ready', claimed: 'Doing', completed: 'Done' },
     editableLabel: 'autobuild',
+    // The fake backend records no completion times; the server refuses
+    // completion pages with paging-unsupported.
+    completionPaging: false,
     // The fake backend files in insertion order, without a clock.
     filingIntervalMs: 0,
   }
@@ -1021,4 +1029,63 @@ test('a foreign search cursor maps to search-cursor-invalid through the service'
   const error = await searchTickets(source, { text: 'x', cursor: 'foreign' }).catch((e) => e)
   expect(error).toBeInstanceOf(TicketSearchCursorInvalid)
   expect(error).toMatchObject({ source: 'hosted', cursor: 'foreign' })
+})
+
+test('completion fields reach only clients asking for them, and completion pages refuse typed', async () => {
+  const fake = new FakeTicketSource([], { doneState: 'Done' })
+  const node = await fake.create({ title: 'Feature', body: 'Body', kind: 'node' })
+  const child = await fake.create({ title: 'Child', body: 'Body', target: node.ref.id })
+  await fake.transition(child.ref.id, 'Done')
+  let completionPaging = false
+  Object.defineProperty(fake, 'completionPaging', { get: () => completionPaging })
+  const backend = Object.assign(fake, {
+    integrationTree: true as const,
+    async get(id: string) {
+      const ticket = await FakeTicketSource.prototype.get.call(fake, id)
+      return ticket && ticket.ref.id === child.ref.id
+        ? { ...ticket, resolvedAt: '2026-06-01T00:00:00.000Z', targetTitle: 'Feature' }
+        : ticket
+    },
+    async listPage() {
+      throw new TicketCompletionRangeTooBroad('database', 7)
+    },
+  }) as FakeTicketSource
+  const { server } = harness(backend)
+  const post = (operation: string, input: unknown, completion: boolean) =>
+    server.fetch(
+      new Request(`https://tickets.example/tickets/${operation}`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${operator}`,
+          'content-type': 'application/json',
+          [AUTOBUILD_VERSION_HEADER]: AUTOBUILD_VERSION,
+          [REMOTE_STORE_PROTOCOL_VERSION_HEADER]: REMOTE_STORE_PROTOCOL_VERSION,
+          [TICKET_TREE_HEADER]: TICKET_TREE_CAPABILITY,
+          ...(completion ? { [TICKET_COMPLETION_HEADER]: TICKET_COMPLETION_CAPABILITY } : {}),
+        },
+        body: JSON.stringify({ context: { teamKey: 'ENG' }, input }),
+      }),
+    )
+  for (const completion of [false, true]) {
+    const response = await post('get', { id: child.ref.id }, completion)
+    expect(response.headers.get(TICKET_COMPLETION_HEADER)).toBe(TICKET_COMPLETION_CAPABILITY)
+    const value = (await response.json()) as Record<string, unknown>
+    expect(value.target).toBe(node.ref.id)
+    expect('resolvedAt' in value).toBe(completion)
+    expect('targetTitle' in value).toBe(completion)
+  }
+  const page = { criteria: { state: 'Done', since: '2020-01-01T00:00:00Z' }, page: { limit: 1 } }
+  const unsupported = await post('list-page', page, true)
+  expect(unsupported.status).toBe(409)
+  expect(await unsupported.json()).toMatchObject({ code: 'paging-unsupported' })
+  completionPaging = true
+  const broad = await post('list-page', page, true)
+  expect(broad.status).toBe(409)
+  expect(await broad.json()).toMatchObject({ code: 'completion-range-too-broad', limit: 7 })
+  const stateless = await post(
+    'list-page',
+    { criteria: { excludeLabels: ['internal'] }, page: { limit: 1 } },
+    true,
+  )
+  expect(stateless.status).toBe(400)
 })

@@ -153,6 +153,7 @@ describe('plugin SDK package surface', () => {
           PLUGIN_API_VERSION,
           describeTicketSourceContract,
           TicketSearchCursorInvalid, TicketSearchUnsupported,
+          type TicketPageCriteria, TicketCompletionRangeTooBroad, TICKET_COMPLETION_SCAN_LIMIT,
         } from '@defrex/autobuild/plugin-sdk'
 
         import * as sdk from '@defrex/autobuild/plugin-sdk'
@@ -177,6 +178,10 @@ describe('plugin SDK package surface', () => {
         const listing: TicketPageListing = { tickets: [], diagnostics: [], total: 5 }
         const native: NonNullable<TicketSource['listPage']> = async (_criteria, _page) => listing
         if ((await native(criteria, page)).total !== 5) throw new Error('page types')
+        const digest: TicketPageCriteria = { state: 'Done', excludeLabels: ['internal'], since: '2026-01-01T00:00:00Z' }
+        if ((await native(digest, { limit: 1, order: 'completed' })).total !== 5) throw new Error('completion types')
+        if (new TicketCompletionRangeTooBroad('sample', TICKET_COMPLETION_SCAN_LIMIT).limit !== 5000)
+          throw new Error('completion refusal export')
         const hit: TicketSearchHit = { id: 'T-1', title: 'Rate limit', state: 'Ready', labels: [], kind: 'work' }
         const search: NonNullable<TicketSource['search']> = async (query: TicketSearchQuery) =>
           ({ tickets: [hit], cursor: String(query.limit), diagnostics: [] }) satisfies TicketSearchPage
@@ -206,7 +211,7 @@ describe('plugin SDK package surface', () => {
         const observer: ForgeRequestObserver = (request) => { if (request.build !== context.build) throw new Error('context') }
         observer(context)
         if (!isForgeFailure(new ForgeFailure('limit', details))) throw new Error('missing runtime failure export')
-        if (PLUGIN_API_VERSION !== '1.12.0') {
+        if (PLUGIN_API_VERSION !== '1.13.0') {
           throw new Error(\`unexpected plugin API version: \${PLUGIN_API_VERSION}\`)
         }
         if (typeof FakeTicketSource !== 'function') {

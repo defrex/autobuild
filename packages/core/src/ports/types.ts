@@ -69,6 +69,9 @@ export interface Ticket {
   kind?: TicketKind
   /** Canonical source-local node ticket id; absent means the baseBranch root. */
   target?: string
+  /** The target node's title when the source answered it in the same read. A
+   * listing-time fact, not part of `revision`; present only alongside `target`. */
+  targetTitle?: string
   /** Opaque source version of title, body, labels, state and blockers. */
   revision: string
   /** Complete history oldest first when exposed by this read. Absent means
@@ -85,6 +88,10 @@ export interface Ticket {
   state?: string
   /** Native completion fact, identical to DependencyState.resolved. */
   resolved: boolean
+  /** ISO-8601 time the ticket entered its completed state, when the source
+   * knows it. A listing-time fact, not part of `revision`; present only when
+   * `resolved`. */
+  resolvedAt?: string
   labels: string[]
   /** Listing-time source fact that all declared blockers are resolved. Only
    * true permits skipping dependency reads; consumers fall back when absent. */
@@ -129,11 +136,25 @@ export interface TicketCriteria {
   assignee?: string
 }
 
+/** `listPage` criteria: the dispatch criteria plus completion filters, which
+ * a source honours only when it declares `completionPaging`. */
+export interface TicketPageCriteria extends TicketCriteria {
+  /** Omit every ticket carrying any of these labels. */
+  excludeLabels?: string[]
+  /** Completion range, half-open: `since <= resolvedAt < until`, both
+   * ISO-8601. A ticket without `resolvedAt` never matches. Completion criteria
+   * require `state`. A native source may refuse a range too broad for its
+   * per-request cap with `TicketCompletionRangeTooBroad`. */
+  since?: string
+  until?: string
+}
+
 export interface TicketPage {
   limit: number
   offset?: number
-  /** Dispatch order or newest filed first; see `TicketSource.listPage`. */
-  order?: 'oldest' | 'newest'
+  /** Dispatch order, newest filed first, or most recently completed first;
+   * see `TicketSource.listPage`. */
+  order?: 'oldest' | 'newest' | 'completed'
 }
 
 export interface TicketPageListing extends TicketListing {
@@ -444,8 +465,15 @@ export interface TicketSource {
    * Arguments are nonnegative integers; zero limit returns no tickets with the
    * full matching total. Diagnostics
    * and failures match listReady; a failure must not trigger a full-read fallback.
-   * listReady and listAll remain exhaustive. */
-  listPage?(criteria: TicketCriteria, page: TicketPage): Promise<TicketPageListing>
+   * listReady and listAll remain exhaustive. `completed` (only sent to
+   * sources declaring `completionPaging`) puts tickets with `resolvedAt`
+   * first, most recent first, ties newest filed first; the rest follow newest
+   * filed first. */
+  listPage?(criteria: TicketPageCriteria, page: TicketPage): Promise<TicketPageListing>
+  /** Opt in only when `listPage` honours `excludeLabels`, `since`, `until`
+   * and order `completed`. Callers send them only to sources declaring it;
+   * the rest are filtered over the exhaustive `listReady` listing. */
+  readonly completionPaging?: boolean
   /** Optional text search over every lifecycle state (or `query.state`).
    * A ticket matches when every whitespace-separated term of `query.text`
    * occurs, case-insensitively, in its title or body (each term may hit either

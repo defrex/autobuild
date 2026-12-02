@@ -1393,6 +1393,7 @@ if (testUrl)
       expect(await ids(node.ref.id.toLowerCase())).toEqual([])
       expect(await ids('~negotiate')).toEqual([])
       // Index eligibility, independent of the planner's choice for tiny tables.
+      await sql`ANALYZE ab_tickets`
       const plan = await sql.begin(async (tx) => {
         await tx`SET LOCAL enable_seqscan = off`
         return tx`EXPLAIN SELECT ab_tickets.* FROM ab_tickets

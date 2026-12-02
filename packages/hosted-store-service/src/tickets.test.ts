@@ -61,6 +61,9 @@ describeTicketSourceContract('hosted service composition', async () => {
     source,
     states: { ready: 'Ready', claimed: 'Doing', completed: 'Done' },
     editableLabel: 'autobuild',
+    // The fake backend records no completion times; the server refuses
+    // completion pages with paging-unsupported.
+    completionPaging: false,
     // The fake backend has no state counts; the server answers 409.
     stateCounts: false,
     // The fake backend files in insertion order, without a clock.
