@@ -242,5 +242,16 @@
     "provenance": {
       "tag": "v1.19.0"
     }
+  },
+  {
+    "version": "1.20.0",
+    "publishedAt": "2026-12-02T10:28:39.866Z",
+    "protocol": "7",
+    "contract": "1.20.0.json",
+    "projects": true,
+    "catalogIdentity": "e63c77b6e5de3a6a1acf41775ad8c3aa9ad08b068d60d1ce00c2e8865ac8edb5",
+    "provenance": {
+      "tag": "v1.20.0"
+    }
   }
 ]

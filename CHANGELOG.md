@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v1.20.0 — 2026-12-02
+
+This release makes automated builds safer and more reliable around shutdowns and cleanup. Agents can now stop only processes that their own session started, so they can no longer interrupt work they don't own. Merged builds are fully completed before their workspaces are released. Verify attempts are now kept when an orderly stop interrupts running checks.
+
+- [#1468](https://github.com/defrex/autobuild/pull/1468) — Restrict agents to stopping processes their own session started
+- [#1467](https://github.com/defrex/autobuild/pull/1467) — Complete merged builds before releasing their workspaces
+- [#1463](https://github.com/defrex/autobuild/pull/1463) — Preserve verify attempts when orderly stops interrupt checks
+
 ## v1.19.0 — 2026-12-02
 
 This release makes landing builds more reliable: verify sessions that have already finished are now settled first, so they no longer block a build from landing. It also cuts the temporary storage used by the hot-upgrade integration test fixtures, which makes the test suite lighter to run.
