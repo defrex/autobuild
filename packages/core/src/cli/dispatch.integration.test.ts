@@ -1559,6 +1559,40 @@ describe('abDispatch guards', () => {
     }
   }, 10_000)
 
+  test('a lease claim whose acknowledgement the work deadline cancels is released in teardown and carried', async () => {
+    const clock = manualClock()
+    const fx = await makeFixture([], happyHandlers(), DISPATCH_CONFIG_TOML, clock)
+    const timers = new ManualTimers()
+    const { budget, out, opts } = boundedOnce(fx, clock, timers)
+    await seedDrainBuild(fx, 'cut-claim')
+    // The claim commits; the deadline cancels its response.
+    const claimLease = fx.store.claimLease.bind(fx.store)
+    fx.store.claimLease = async (slug, holder, ttl) => {
+      const claimed = await claimLease(slug, holder, ttl)
+      if (claimed && slug === 'cut-claim') {
+        timers.fire(WORK_MS)
+        throw new Error('work deadline cancelled the claim acknowledgement')
+      }
+      return claimed
+    }
+    const { order, hintSignals } = recordTeardownOrder(fx)
+    let starts = 0
+    const execution: BuildExecution = {
+      async start() {
+        starts++
+        throw new Error('unreachable: no launch starts after the work deadline')
+      },
+    }
+    try {
+      await abDispatch({ ...opts, wire: () => ({ ...fx.wire(), buildExecution: execution }) })
+      expect(starts).toBe(0)
+      await expectCutLaunchCarried(fx, 'cut-claim', budget, out, order, hintSignals)
+      budget.dispose()
+    } finally {
+      await fx.cleanup()
+    }
+  }, 10_000)
+
   test('a launch the work deadline cuts after its provider start is fenced, then released, in teardown', async () => {
     const clock = manualClock()
     const fx = await makeFixture([], happyHandlers(), DISPATCH_CONFIG_TOML, clock)

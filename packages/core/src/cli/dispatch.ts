@@ -3761,6 +3761,8 @@ class DispatchLoop {
     const active: ActiveBuildExecution = { reservation, instance, stopping: false }
     this.activeBuildRuns.set(slug, active)
     let leaseClaimed = false
+    /** The claim was sent but not acknowledged: it may have committed. */
+    let claimUnacknowledged = false
     let cutWorkspace: { provider: string; ref: string } | undefined
     /** Whether the owning provider can fence its workspace (stop a guest
      * that outlives this process). */
@@ -3768,7 +3770,9 @@ class DispatchLoop {
 
     try {
       await this.publishBuildConfig(slug)
+      claimUnacknowledged = true
       leaseClaimed = await this.repoView.claimLease(slug, instance, BUILD_EXECUTION_LEASE_TTL_MS)
+      claimUnacknowledged = false
       if (!leaseClaimed) {
         this.activeBuildRuns.delete(slug)
         await this.appendStatus({
@@ -3986,12 +3990,14 @@ class DispatchLoop {
         return 'already-active'
       }
       if (
-        leaseClaimed &&
+        (leaseClaimed || claimUnacknowledged) &&
         this.opts.invocationBudget?.work.aborted === true &&
         (active.handle === undefined || (await this.releaseCutHandle(active.handle, cutFenceable)))
       ) {
         // The work deadline cut the launch after its lease claim — before
-        // the provider returned, or before `execution.started` committed.
+        // the claim's acknowledgement (it may have committed; the exact-holder
+        // release is a no-op if not), before the provider returned, or
+        // before `execution.started` committed.
         // Record nothing here: the dispatcher fences when the start was
         // requested, releases the exact holder in teardown and carries the
         // launch.
