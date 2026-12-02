@@ -41,6 +41,13 @@ export const RELEASED_VALUE_POLICY: readonly ReleasedValuePolicy[] = [
       'Every supported release knows released, stopped and live. A provisioning or failed sandbox has no usable live environment, which older readers spell stopped: their repository status shows it as stopped, dispatcher idle settlement acts only on live, and an operator open of a stopped environment ensures it again, which is what a failed or unfinished one needs.',
   },
   {
+    kind: 'map',
+    sites: ['repositoryReadFacts:$.deferredWork.builds[].step'],
+    map: { launch: 'resume' },
+    reason:
+      'A launch the work deadline cut (#1415) is carried like any other deferred start. Released readers serve every carried entry through the lease sweep, re-deriving the decision from build state, and use the step only to name it; a resume entry takes exactly that path. They drop the optional cut instance, so they never release a cut holder: its lease expires and their ordinary sweep fences it.',
+  },
+  {
     kind: 'refuse',
     sites: [
       'leafRestack:$.active.trigger',

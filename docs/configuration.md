@@ -1628,7 +1628,10 @@ treated as running:
   the tick counts it as `recoveryDeferred`, logs
   `build <slug>: <step> deferred by the invocation budget`, and records the
   build in the latest-only `dispatcher.work-deferred` fact. The next
-  invocation sweeps those builds first, within half of the window.
+  invocation runs those builds first, within half of the window. A launch the
+  work deadline cuts after claiming the build's execution lease is carried
+  the same way, as step `launch`: teardown fences the sandbox if the start was
+  requested, then releases the lease, or the next invocation does both first.
 - **No redundant stops.** Fence and cleanup skip `stop()` for a sandbox the
   provider already reports stopped.
 - **Failures name their step.** `infrastructure.failed` and the exhaustion
@@ -1657,7 +1660,9 @@ generation, resuming after its last completed stage at the commit it cloned. If 
 consuming `maxInfrastructureAttempts`. A bounded dispatcher invocation does not
 start provisioning with less than about 150 s of budget left; it records
 `provisioningDeferred` in the tick report, logs the build, and records it in
-`dispatcher.work-deferred`, so the next invocation provisions it first.
+`dispatcher.work-deferred`, so the next invocation provisions it first. That
+includes the first provision of a build intake just claimed: the build keeps
+its slot, and the next invocation completes its dispatch first.
 
 The representative actual-provider check is opt-in and must point at an
 independent consuming repository whose `autobuild.toml` selects the universal

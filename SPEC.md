@@ -2005,11 +2005,26 @@ attempt. A tick that defers such work counts it as `provisioningDeferred` or
 reported idle. It records those builds in the latest-only, advisory
 `dispatcher.work-deferred` fact (a deferral noted after the work deadline is
 written in teardown, under the cleanup deadline, while the repository lease is
-still held), and the next invocation sweeps them before its
+still held), and the next invocation serves them before its
 other stages, re-deriving every decision from build state. The fact is a
 scheduling hint, never authority; an entry leaves it only after its own pass
 finishes without deferring again. Carried recoveries start within half of the
 window that remains.
+Every start a bounded pass admits but does not finish is carried this way, so a
+held slot always has its start in progress or first in the next pass. A first
+provision the budget defers right after a claim is carried as `provision`, and
+the next invocation serves a carried build that is still queued by completing
+its dispatch. A launch the work deadline cuts after claiming the build's
+execution lease is carried as `launch`. Bounded teardown awaits it before the
+repository lease is released. A start never requested releases the exact-holder
+lease. A requested start is fenced first and released only after the fence is
+confirmed, because a released but running guest could re-claim the lease beside
+a replacement. When teardown cannot confirm the fence or the release, the entry
+keeps the cut execution's `instance` and the step still owed (`fence` or
+`launch`). The next invocation finishes that exact work first, and only while
+that instance still holds the lease; the lease never waits on its TTL. A
+carried entry retires without launching when its build is aborted, discarded,
+paused or no longer needs the start.
 No stage consumes a bounded pass. Its stages run in order (deferred work,
 settlement, ticket preparations, janitor, recovery, lease sweep, admission,
 intake), and each may start new items only until its share of the time left

@@ -1845,20 +1845,25 @@ export class VercelSandboxProvider implements WorkspaceProvider {
       release: (input) => this.sandboxRelease(input),
     }
     this.recovery = {
-      fence: async (handle) => {
+      fence: async (handle, fenceOpts) => {
         if (handle.provider !== this.name) throw new Error('workspace fence provider mismatch')
+        // In teardown the work deadline has passed: the cleanup scope bounds
+        // the transport, and each call keeps only its own cap.
+        const signal = () =>
+          fenceOpts?.teardown === true
+            ? AbortSignal.timeout(this.operationTimeoutMs())
+            : this.recoveryMetadataSignal()
         try {
           return await this.deadlineAware('fence', async () => {
             // Never trust the in-process handle after restart or another resume.
-            const sandbox = await this.facade.get(handle.ref, this.recoveryMetadataSignal())
+            const sandbox = await this.facade.get(handle.ref, signal())
             if (sandbox === null) {
               this.forget(handle.ref)
               return { outcome: 'absent' as const }
             }
             // A session the provider already reports stopped needs no second
             // stop; asking would only spend the acknowledgement budget.
-            if (sandbox.sessionStatus !== 'stopped')
-              await sandbox.stop({ signal: this.recoveryMetadataSignal() })
+            if (sandbox.sessionStatus !== 'stopped') await sandbox.stop({ signal: signal() })
             this.active.delete(handle.ref)
             this.uncertain.delete(handle.ref)
             this.sessions.set(handle.ref, sandbox)
