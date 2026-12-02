@@ -3512,7 +3512,9 @@ ordinary fresh-session recovery applies. Unrelated open sessions are reclaimed
 without inventing transcripts. An execution that ends never leaves its sessions
 open: with no execution open and no live lease, the dispatcher settles every
 open session in place at its next sweep or janitor visit, without a runner,
-including on a paused or blocked build. An unfinished occurrence with a native
+including on a paused, blocked or aborted build. A done or aborted build, or
+one with an abort pending, resumes nothing, so every such session is ended
+`reclaimed`. Otherwise an unfinished occurrence with a native
 handle — the one the engine runs next, or one with no terminal yet while a
 pause or escalation holds the build — is suspended (`shutdown`, naming the
 ended execution) and resumes as a runner loss; every other open session is

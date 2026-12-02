@@ -34,19 +34,22 @@ export function recoveryMatches(decision: Decision, session: OpenSession): boole
  *   superseded round or attempt, or a session with no handle. These are ended
  *   `reclaimed`.
  *
- * A session whose phase has completed since it started is never suspended:
- * the reducer ignores that suspension. Builds with no recorded execution keep
- * the orphan-relaunch path, and already-suspended sessions are left alone. */
+ * A done or aborted build, or one with an abort pending, resumes nothing, so
+ * every session it left open is ended. A session whose phase has completed since it started is never
+ * suspended: the reducer ignores that suspension. Builds with no recorded
+ * execution keep the orphan-relaunch path, and already-suspended sessions are
+ * left alone. `decision` is absent only for a terminal build. */
 export function endedExecutionSessionSettlement(
   state: BuildState,
-  decision: Decision,
+  decision: Decision | undefined,
   unfinished: ReadonlySet<string> = new Set(),
 ): { suspend: OpenSession[]; end: OpenSession[] } {
   const settlement = { suspend: [] as OpenSession[], end: [] as OpenSession[] }
   if (state.openExecution !== undefined || state.executions.length === 0) return settlement
   for (const session of state.sessions.open)
     (resumable(state, session) &&
-    (recoveryMatches(decision, session) || unfinished.has(session.session))
+    ((decision !== undefined && recoveryMatches(decision, session)) ||
+      unfinished.has(session.session))
       ? settlement.suspend
       : settlement.end
     ).push(session)
@@ -56,16 +59,23 @@ export function endedExecutionSessionSettlement(
 /** Open sessions of an ended execution whose resumability the engine
  * decision does not settle: the caller checks each occurrence's durable
  * terminal and passes the unfinished ones back as `unfinished`. */
-export function settlementTerminalChecks(state: BuildState, decision: Decision): OpenSession[] {
+export function settlementTerminalChecks(
+  state: BuildState,
+  decision: Decision | undefined,
+): OpenSession[] {
   if (state.openExecution !== undefined || state.executions.length === 0) return []
   return state.sessions.open.filter(
-    (session) => resumable(state, session) && !recoveryMatches(decision, session),
+    (session) =>
+      resumable(state, session) && (decision === undefined || !recoveryMatches(decision, session)),
   )
 }
 
 function resumable(state: BuildState, session: OpenSession): boolean {
   const completed = state.lastCompletedPhase
   return (
+    state.status !== 'done' &&
+    state.status !== 'aborted' &&
+    !state.pendingCommands.some((command) => command.command === 'abort') &&
     session.nativeHandle !== undefined &&
     !(completed?.phase === session.phase && completed.seq > session.seq)
   )

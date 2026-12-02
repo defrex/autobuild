@@ -328,4 +328,30 @@ describe('sessions an ended execution left open (#1452)', () => {
           ],
         ])
     })
+  for (const terminal of ['aborted', 'abort pending while paused'] as const)
+    test(`an ${terminal} build's leftover session is ended without a runner`, async () => {
+      const h = harness()
+      await openImplementRound2(h)
+      if (terminal === 'aborted') await h.append('build.aborted', {}, DISPATCHER)
+      else {
+        await h.append('build.pause-requested', {}, humanActor('operator'))
+        await h.append('build.paused', {})
+        await h.append('build.abort-requested', {}, humanActor('operator'))
+      }
+      await endExecution(h, 1)
+
+      await h.tick()
+      await h.tick()
+      // Nothing resumes on an abort: the native session is reclaimed, never
+      // suspended, and the abort itself is acknowledged.
+      expect((await sessionEvents(h)).map((e) => [e.type, e.payload])).toMatchObject([
+        ['session.ended', { session: 's_implement_2', outcome: 'reclaimed' }],
+      ])
+      expect(await facts(h)).toMatchObject({ state: { sessions: { open: [], suspended: [] } } })
+      expect(h.launches).toEqual([])
+      // Settled ahead of the abort cleanup that completes the build.
+      const types = (await h.events()).map((e) => e.type)
+      expect(types.indexOf('session.ended')).toBeLessThan(types.indexOf('build.completed'))
+      expect((await facts(h)).state.status).toBe('done')
+    })
 })

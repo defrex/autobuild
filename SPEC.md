@@ -6353,11 +6353,16 @@ lease claiming stays the exclusivity gate, so a genuinely live old runner
 wins harmlessly.
 
 Sessions open only inside executions, so an execution that ends never leaves
-its sessions open. When a build that is not done or aborted has a recorded
-execution, none is open, no live lease is held and sessions remain open, the
-dispatcher settles every one of them in place at its next sweep or janitor
-visit, without launching a runner. A pause or an open escalation does not
-defer this. An unfinished occurrence that carries a native handle — the one the
+its sessions open. When a build has a recorded execution, none is open, no
+live lease is held and sessions remain open, the dispatcher settles every one
+of them in place at its next sweep or janitor visit, without launching a
+runner. A pause, an open escalation, a pending abort or a terminal status does
+not defer this. A done or aborted build, or one with an abort pending, resumes
+nothing, so every session it left open is ended `reclaimed`; the janitor does
+this before abort cleanup, and the dispatcher that records a terminal build's
+`execution.ended` first ends the sessions that execution left open, so a
+crash between the two leaves the execution open and the build visited. On any
+other build, an unfinished occurrence that carries a native handle — the one the
 engine runs next, or, while a hold keeps the engine waiting, one with no
 durable terminal (an outcome, its own escalation or wait, a failure, or a
 completed phase) — is `session.suspended` with cause `shutdown`, a placeholder

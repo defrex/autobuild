@@ -2781,8 +2781,13 @@ terminal-reached bracket it cannot end with a transcript the same way. Fail-fast
 cancellation records facts before immediate whole-execution teardown and replacement.
 Open sessions of an ended execution are settled in place by the dispatcher,
 without a runner, at the lease sweep and at the janitor visit before landing
-readiness, on running, paused and blocked builds alike. The pure partition is
-`kernel/session-settlement.ts`: an unfinished occurrence with a native handle —
+readiness, on running, paused, blocked and aborted builds alike. Whoever
+records `execution.ended` for a done or aborted build (`settleOpenExecution`
+and the local dispatch exit) first ends its open sessions through
+`endTerminalBuildSessions`, so a crash in between leaves the execution open
+and the build visited. The pure partition is
+`kernel/session-settlement.ts`: a terminal build, or one with an abort pending,
+ends every session; otherwise an unfinished occurrence with a native handle —
 the engine's next one, or one whose terminal guard is still clear while a hold
 keeps the engine waiting — is `session.suspended` (`shutdown`, with the ended
 `execution`, retained by read decoder revision 13) and resumes as a runner

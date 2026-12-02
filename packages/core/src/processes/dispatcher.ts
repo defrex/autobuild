@@ -3976,9 +3976,14 @@ export class Dispatcher {
             const prior = operation
             operation = 'session settlement'
             const facts = await this.store.buildFacts(record.slug)
-            const decision = await this.decideBuild(record.slug, facts.state, facts.log, report)
+            // A done or aborted build resumes nothing: no decision is needed
+            // to end what its ended execution left open.
+            const terminal = facts.state.status === 'done' || facts.state.status === 'aborted'
+            const decision = terminal
+              ? undefined
+              : await this.decideBuild(record.slug, facts.state, facts.log, report)
             if (
-              decision !== undefined &&
+              (terminal || decision !== undefined) &&
               (await this.settleEndedExecutionSessions(record.slug, facts, decision))
             )
               ({ state, log } = await this.store.buildFacts(record.slug))
@@ -9601,18 +9606,19 @@ export class Dispatcher {
   /** `carried` is a deferred-work entry's pass: its facts are already read,
    * and the first-claim grace does not apply. */
   /** Settle, in place and without a runner, every session an ended execution
-   * left open (SPEC §15.6-C), on running and held builds alike: an unfinished
-   * occurrence with a native handle is suspended as resumable, every other
-   * session is ended `reclaimed`. Each write is conditional on the cursor, so a runner that
+   * left open (SPEC §15.6-C), on running, held and terminal builds alike: an
+   * unfinished occurrence with a native handle of a live build is suspended as
+   * resumable, every other session is ended `reclaimed`. A terminal build
+   * needs no `decision`. Each write is conditional on the cursor, so a runner that
    * attached meanwhile wins; the next visit decides again. Returns whether
    * anything was written. */
   private async settleEndedExecutionSessions(
     slug: string,
     facts: CurrentBuildFacts,
-    decision: ReturnType<typeof decideNextFromFacts>,
+    decision: ReturnType<typeof decideNextFromFacts> | undefined,
   ): Promise<boolean> {
     const { state } = facts
-    if (state.status === 'done' || state.status === 'aborted' || facts.open !== null) return false
+    if (facts.open !== null) return false
     // A hold (pause, escalation) keeps the engine waiting, so its decision
     // cannot say whether an occurrence is finished. Its durable terminal can:
     // an unfinished one keeps its native continuation through suspension.
