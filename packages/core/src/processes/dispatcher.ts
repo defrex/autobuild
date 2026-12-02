@@ -146,7 +146,10 @@ import {
   nodeHoldsSlot,
   nodeRunnerWork,
   nodeSlotNeed,
+  nodeSlotTimeDependent,
+  occupiesCapacity,
   reservedAhead,
+  slotRequest,
   settlementDue,
   settlementKey,
   startCapacity,
@@ -395,6 +398,7 @@ import type {
   BuildStore,
   Clock,
 } from '../store/types'
+import { compareChangePositions, type ChangedBuilds } from '../store/build-feed'
 import { creationBuildSlug } from '../kernel/build-creation'
 import { preparePinnedAssets } from '../store/ticket-assets'
 import { resolveRepoOrigin } from '../cli/repo-state'
@@ -1015,6 +1019,36 @@ interface CarriedPreparation {
 /** Most ticket-preparation attempts one hint carries. */
 const MAX_CARRIED_PREPARATIONS = 8
 
+/** The occupancy a bounded pass measured when it deferred a parked
+ * admission (#1435): the repository change position read before the
+ * measurement, the builds holding a slot, those requesting one with their
+ * level, and the open nodes whose slot state can change without an event
+ * (`nodeSlotTimeDependent`). The next pass rebuilds occupancy from it and
+ * the builds changed since, without measuring the fleet. */
+interface ParkedWitness {
+  position: string
+  holders: string[]
+  waiters: { slug: string; level: BuildPriority }[]
+  volatile: string[]
+}
+
+/** The hint's carried parked admissions (#1435). */
+interface ParkedCarry {
+  slugs: string[]
+  witness?: ParkedWitness
+}
+
+/** Most parked admissions one hint carries, and the witness bounds past
+ * which the next pass falls back to the ordinary sweep visit. */
+const MAX_CARRIED_ADMISSIONS = 64
+const MAX_WITNESS_HOLDERS = 256
+const MAX_WITNESS_WAITERS = 64
+const MAX_WITNESS_VOLATILE = 64
+
+function parkedCarryLine(slug: string, level: BuildPriority): string {
+  return `build ${slug} (${level}): parked admission carried to the next pass — this pass's intake did not decide claims`
+}
+
 /** What one ticket preparation reached: a build `started`; the ticket `left`
  * the queue without a build (claim refused or bounced); it was `blocked` by
  * a blocker the claim found; the work deadline `carried` it to the next
@@ -1542,6 +1576,26 @@ export class Dispatcher {
    * "Slot admission order"). Nothing was written for them;
    * `admitDeferredParked` retries each through its generic path. */
   private readonly deferredAdmissions = new Map<string, 'leaf' | 'node' | 'proposer'>()
+  /** Per bounded tick: parked leaves this tick deferred whose retry has not
+   * run, with their level (#1435). Whatever remains when the pass ends is
+   * carried to the next pass (`finalizeParkedCarries`). */
+  private readonly pendingParkedRetries = new Map<string, BuildPriority>()
+  /** Per bounded tick: parked leaves this tick carried to the next pass. */
+  private readonly tickParkedCarries = new Map<string, BuildPriority>()
+  /** Per bounded tick: the repository change position, read once before the
+   * first parked admission's capacity measurement. */
+  private tickPosition: string | undefined
+  /** Per bounded tick: the occupancy the latest deferring measurement saw. */
+  private tickWitness: ParkedWitness | undefined
+  /** Per bounded tick, in carried order: the hint's carried parked
+   * admissions. Their admission boundary stays closed for the whole pass;
+   * one is `decided` once admission evaluated it this pass. */
+  private readonly carriedParked = new Map<string, { decided: boolean }>()
+  /** Per bounded tick: the hint's witness for the carried admissions. */
+  private carriedWitness: ParkedWitness | undefined
+  private parkedCarriesFinalized = false
+  /** The hint's `parked` entry as last read or written. */
+  private recordedParked: ParkedCarry | undefined
   /** Nodes `admitWaitingNodes` admitted in its current verification pass, so
    * proposer admission counts them even when provisioning or launch failed. */
   private passNodeAdmissions: Set<string> | undefined
@@ -1783,8 +1837,13 @@ export class Dispatcher {
         ? this.deps.forge.withReadScope(() => this.runTick(opts))
         : this.runTick(opts))
       if (stop || this.deps.config.forge === 'local-git') report.forgeRequests = counts()
-      // Every early return of `runTick` still leaves its positions.
-      if (opts.deadlineAt !== undefined) await this.persistPassCursors()
+      // Every early return of `runTick` carries the parked admissions it
+      // deferred and did not retry, and leaves its positions.
+      if (opts.deadlineAt !== undefined) {
+        this.finalizeParkedCarries()
+        await this.persistDeferrals()
+        await this.persistPassCursors()
+      }
       this.finishDeferrals(report)
       report.janitorDiagnostics.push(...this.tickAbandonments)
       const stages = opts.deadlineAt === undefined ? [] : this.pass.summary()
@@ -1842,6 +1901,13 @@ export class Dispatcher {
     this.startBarrier = undefined
     this.parkedSettled.clear()
     this.deferredAdmissions.clear()
+    this.pendingParkedRetries.clear()
+    this.tickParkedCarries.clear()
+    this.tickPosition = undefined
+    this.tickWitness = undefined
+    this.carriedParked.clear()
+    this.carriedWitness = undefined
+    this.parkedCarriesFinalized = false
     this.tickDeferrals.clear()
     this.reportedDeferrals.clear()
     this.deferralsFinished = false
@@ -1874,6 +1940,15 @@ export class Dispatcher {
     for (const { ticket, attempt } of this.recordedPreparationCarries)
       if (!this.carriedPreparationsOutstanding.has(attempt))
         this.carriedPreparationsOutstanding.set(attempt, { ticket, visited: false })
+    // Carried parked admissions (#1435): only a bounded pass decides them;
+    // an unbounded one keeps the entry as it is.
+    this.recordedParked =
+      deferredWork?.parked === undefined ? undefined : structuredClone(deferredWork.parked)
+    if (opts.deadlineAt !== undefined && this.recordedParked !== undefined) {
+      for (const slug of this.recordedParked.slugs)
+        if (!this.carriedParked.has(slug)) this.carriedParked.set(slug, { decided: false })
+      this.carriedWitness = this.recordedParked.witness
+    }
     // The rotated loops' positions, from the same reduced facts: no read.
     this.passCursors =
       opts.deadlineAt === undefined
@@ -2133,6 +2208,8 @@ export class Dispatcher {
         report.preparationsCarried = this.tickPreparationCarries.size
       for (const { ticket, detail } of this.tickPreparationCarries.values())
         report.deferredDiagnostics.push(preparationCarryLine(ticket, detail))
+      for (const [slug, level] of this.tickParkedCarries)
+        report.deferredDiagnostics.push(parkedCarryLine(slug, level))
     }
     return { ...report, stages: this.pass.summary() }
   }
@@ -4886,28 +4963,39 @@ export class Dispatcher {
         ? ((allocatedLeaf ? this.store.retainedBuildFacts(record.slug) : undefined) ??
           (await this.store.servedBuildFacts(record.slug)))
         : await this.store.buildFacts(record.slug)
-      // A node's marker no longer holds a slot: it feeds the stranded
-      // workspace release, the proposer skip and the anchor of a runner an
-      // older dispatcher launched (`legacyNodeRunner`).
-      const marker =
-        digest.kind === 'node'
-          ? served
-            ? facts.provisionMarker
-            : (await readBuildFacts(this.store, record.slug)).value.provisionMarker
-          : undefined
-      builds.push({
-        record,
-        state: facts.state,
-        workspace: facts.workspace !== null,
-        provisioning:
-          digest.kind === 'node'
-            ? marker !== undefined
-            : this.continuations.has(record.slug) || !!launched?.has(record.slug),
-        ...(marker !== undefined ? { provisioningSeq: marker.seq } : {}),
-        restackDue: landingRestackDue(facts.state, facts.log),
-      })
+      builds.push(await this.capacityBuildOf(record, digest, facts, launched, served))
     }
     return builds
+  }
+
+  /** One nonterminal build's `CapacityBuild` from facts already read. */
+  private async capacityBuildOf(
+    record: BuildRecord,
+    digest: BuildDigest,
+    facts: CurrentBuildFacts,
+    launched?: ReadonlySet<string>,
+    served = false,
+  ): Promise<CapacityBuild> {
+    // A node's marker no longer holds a slot: it feeds the stranded
+    // workspace release, the proposer skip and the anchor of a runner an
+    // older dispatcher launched (`legacyNodeRunner`).
+    const marker =
+      digest.kind === 'node'
+        ? served
+          ? facts.provisionMarker
+          : (await readBuildFacts(this.store, record.slug)).value.provisionMarker
+        : undefined
+    return {
+      record,
+      state: facts.state,
+      workspace: facts.workspace !== null,
+      provisioning:
+        digest.kind === 'node'
+          ? marker !== undefined
+          : this.continuations.has(record.slug) || !!launched?.has(record.slug),
+      ...(marker !== undefined ? { provisioningSeq: marker.seq } : {}),
+      restackDue: landingRestackDue(facts.state, facts.log),
+    }
   }
 
   /** Whether this tick's start barrier holds back admission of this kind at
@@ -4970,7 +5058,9 @@ export class Dispatcher {
    * order"): for each level, urgent first, its parked work and then its
    * claims. `occupied` counts every other build holding a slot. A waiter
    * defers while claims can run, this tick's dispatch has not yet evaluated
-   * them, and a higher-level claim can exist (`higherClaimsPossible`). */
+   * them, and a higher-level claim can exist (`higherClaimsPossible`). A
+   * parked admission an earlier bounded pass carried never defers again
+   * (#1435): it is decided against the latest durable claim demand. */
   private slotAdmission(
     slug: string,
     priority: BuildPriority,
@@ -4983,6 +5073,7 @@ export class Dispatcher {
       return 'wait'
     const boundary =
       this.admissionBoundary &&
+      !this.carriedParked.has(slug) &&
       this.claimsCanRun({ acceptNewWork: this.tickAcceptsNewWork }, this.tickPaused) &&
       this.higherClaimsPossible(priority, builds)
     return boundary ? 'defer' : 'admit'
@@ -5000,8 +5091,18 @@ export class Dispatcher {
    * unless one is already in flight or another runner's live lease will
    * refuse this launch; an acknowledgement appends none. A denial or
    * deferral is recorded only in memory, for this tick's intake reservation;
-   * a deferral is retried after this tick's dispatch. */
-  private async leafAdmission(slug: string): Promise<'admit' | 'wait' | 'defer'> {
+   * a deferral is retried after this tick's dispatch, and a bounded pass
+   * whose retry does not run carries it to the next pass (#1435).
+   * `measured` is the occupancy a carried admission rebuilt
+   * (`serviceCarriedAdmissions`), used instead of measuring the fleet; an
+   * admission updates its own entry in place. */
+  private async leafAdmission(
+    slug: string,
+    measured?: CapacityBuild[],
+  ): Promise<'admit' | 'wait' | 'defer'> {
+    const carried = this.carriedParked.get(slug)
+    if (carried !== undefined) carried.decided = true
+    this.pendingParkedRetries.delete(slug)
     const facts = await this.store.buildFacts(slug)
     const { state } = facts
     const self = { state, restackDue: landingRestackDue(state, facts.log) }
@@ -5029,7 +5130,12 @@ export class Dispatcher {
       )
     )
       return 'admit'
-    const builds = await this.capacityBuilds(this.tickLaunched)
+    const bounded = this.tickOpts.deadlineAt !== undefined
+    // The position precedes the measurement, so the next pass's
+    // changed-builds feed covers every change the measurement could miss.
+    if (bounded && measured === undefined && this.tickPosition === undefined)
+      this.tickPosition = await this.store.getRepoChangePosition(this.deps.repo)
+    const builds = measured ?? (await this.capacityBuilds(this.tickLaunched))
     const others = builds.filter((build) => build.record.slug !== slug)
     const capacity = this.deps.config.capacity
     const now = this.deps.clock()
@@ -5053,18 +5159,53 @@ export class Dispatcher {
       })
       if (admitted !== null) {
         this.slotWaiters.delete(slug)
+        this.pass.admission('admitted', slug, priority)
         // Retain the admitted facts, so this tick's capacity counts the
         // build as holding its slot from here on.
-        await this.store.servedBuildFacts(slug)
+        const served = await this.store.servedBuildFacts(slug)
+        const entry = measured?.find((build) => build.record.slug === slug)
+        if (entry !== undefined) entry.state = served.state
         return 'admit'
       }
       // The state moved under the decision: decide again next tick.
       outcome = 'wait'
     }
     this.slotWaiters.set(slug, priority)
-    if (outcome === 'defer' && !this.deferredAdmissions.has(slug))
-      this.deferredAdmissions.set(slug, 'leaf')
+    if (outcome === 'defer') {
+      if (!this.deferredAdmissions.has(slug)) this.deferredAdmissions.set(slug, 'leaf')
+      this.pass.admission('deferred', slug, priority)
+      if (bounded) {
+        this.pendingParkedRetries.set(slug, priority)
+        this.tickWitness = this.witnessOf(builds, now)
+      }
+    }
     return outcome
+  }
+
+  /** The occupancy one capacity measurement saw, as the carry hint records
+   * it (#1435); undefined without a position or past the witness bounds. */
+  private witnessOf(builds: readonly CapacityBuild[], now: Date): ParkedWitness | undefined {
+    const position = this.tickPosition
+    if (position === undefined) return undefined
+    const bySlug = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
+    const holders: string[] = []
+    const waiters: ParkedWitness['waiters'] = []
+    const volatile: string[] = []
+    for (const build of builds) {
+      const slug = build.record.slug
+      if (occupiesCapacity(build, now)) holders.push(slug)
+      else if (slotRequest(build, now) !== undefined)
+        waiters.push({ slug, level: buildPriority(build.state) })
+      else if (nodeSlotTimeDependent(build.state)) volatile.push(slug)
+    }
+    if (
+      holders.length > MAX_WITNESS_HOLDERS ||
+      waiters.length > MAX_WITNESS_WAITERS ||
+      volatile.length > MAX_WITNESS_VOLATILE
+    )
+      return undefined
+    waiters.sort((a, b) => priorityRank(a.level) - priorityRank(b.level) || bySlug(a.slug, b.slug))
+    return { position, holders: holders.sort(bySlug), waiters, volatile: volatile.sort(bySlug) }
   }
 
   /**
@@ -5096,10 +5237,15 @@ export class Dispatcher {
     this.pass.total('parked', deferred.length)
     for (const [slug, kind] of deferred) {
       if (!this.passItem(opts, 'parked')) return
-      if (launched.has(slug)) continue
+      if (launched.has(slug)) {
+        this.pendingParkedRetries.delete(slug)
+        continue
+      }
       try {
         const record = await this.store.getBuild(slug)
         if (record === null) continue
+        // The retry runs: nothing is carried for it (#1435).
+        this.pendingParkedRetries.delete(slug)
         if (kind === 'leaf')
           await this.sweepBuild(record, report, launched, paused, this.deps.clock().getTime())
         else if (kind === 'node') {
@@ -9137,7 +9283,7 @@ export class Dispatcher {
     launched: Set<string>,
     paused: boolean,
     now: number,
-    carried?: { facts: CurrentBuildFacts },
+    carried?: { facts: CurrentBuildFacts; measured?: CapacityBuild[] },
   ): Promise<'done' | 'waiting' | 'failed'> {
     try {
       return await this.sweepBuild(record, report, launched, paused, now, carried)
@@ -9198,11 +9344,17 @@ export class Dispatcher {
     opts: TickOpts,
   ): Promise<void> {
     const carriedPreparations = this.carriedPreparationsOutstanding.size
-    if (this.carriedOutstanding.size === 0 && carriedPreparations === 0)
+    const carriedAdmissions = this.carriedParked.size
+    if (this.carriedOutstanding.size === 0 && carriedPreparations === 0 && carriedAdmissions === 0)
       return this.pass.total('deferred', 0)
-    this.pass.total('deferred', this.carriedOutstanding.size + carriedPreparations)
+    this.pass.total(
+      'deferred',
+      this.carriedOutstanding.size + carriedPreparations + carriedAdmissions,
+    )
     if (this.carriedOutstanding.size > 0)
       await this.serviceDeferredBuilds(report, launched, paused, opts)
+    // Carried parked admissions (#1435), decided before any stage can be cut.
+    if (carriedAdmissions > 0) await this.serviceCarriedAdmissions(report, launched, paused, opts)
     // Carried ticket preparations (#1431), after the carried builds: each
     // attempt resumes from its durable boundaries, with no fleet read.
     for (const attempt of [...this.carriedPreparationsOutstanding.keys()]) {
@@ -9231,6 +9383,90 @@ export class Dispatcher {
         this.carriedPreparationsOutstanding.delete(attempt)
     }
     await this.persistDeferrals()
+  }
+
+  /**
+   * Decide the parked admissions the previous bounded pass deferred and did
+   * not retry (#1435), first and without deferring again, against the latest
+   * durable claim demand, start requests and higher-level waiters. Occupancy
+   * is rebuilt from that pass's witness, never by measuring the fleet: one
+   * changed-builds feed call since the witness position (no event rows),
+   * then one reduced read for each witness holder, waiter and time-dependent
+   * node, each build changed since, and each carried waiter. Every other
+   * open build is unchanged since the measurement and its slot state takes
+   * no clock (`nodeSlotTimeDependent`), so it still holds and requests
+   * nothing. An admitted waiter launches through the ordinary sweep pass and
+   * the lease sweep skips it. Without a usable witness (none recorded, or
+   * the feed reports a reset or rejects) nothing is read here: each carried
+   * waiter keeps only its closed boundary, and the sweep decides it on its
+   * ordinary visit.
+   */
+  private async serviceCarriedAdmissions(
+    report: TickReport,
+    launched: Set<string>,
+    paused: boolean,
+    opts: TickOpts,
+  ): Promise<void> {
+    const witness = this.carriedWitness
+    const pending = [...this.carriedParked].filter(([, entry]) => !entry.decided)
+    if (witness === undefined || pending.length === 0) return
+    let changed: ChangedBuilds
+    try {
+      changed = await this.store.listBuildsChangedSince(this.deps.repo, witness.position)
+    } catch (error) {
+      rethrowAuthorityLapse(error)
+      return
+    }
+    if (compareChangePositions(changed.position, witness.position) < 0) return
+    const entries = new Map(
+      (await this.repoBuildDigests(true)).map((entry) => [entry.record.slug, entry]),
+    )
+    const read = new Set([
+      ...witness.holders,
+      ...witness.waiters.map((waiter) => waiter.slug),
+      ...witness.volatile,
+      ...changed.builds.map((build) => build.slug),
+      ...pending.map(([slug]) => slug),
+    ])
+    const measured: CapacityBuild[] = []
+    const facts = new Map<string, CurrentBuildFacts>()
+    for (const slug of read) {
+      const entry = entries.get(slug)
+      if (entry === undefined || entry.digest.terminal !== undefined) continue
+      const current = await this.store.buildFacts(slug)
+      facts.set(slug, current)
+      measured.push(await this.capacityBuildOf(entry.record, entry.digest, current, launched))
+    }
+    const order = pending.map(([slug]) => slug)
+    const waiting: CapacityBuild[] = []
+    for (const slug of order) {
+      const build = measured.find((candidate) => candidate.record.slug === slug)
+      // Terminal or gone: retired.
+      if (build === undefined || build.state.kind === 'node') this.carriedParked.delete(slug)
+      else waiting.push(build)
+    }
+    waiting.sort(
+      (a, b) =>
+        priorityRank(buildPriority(a.state)) - priorityRank(buildPriority(b.state)) ||
+        order.indexOf(a.record.slug) - order.indexOf(b.record.slug),
+    )
+    for (const build of waiting) {
+      const slug = build.record.slug
+      const entry = this.carriedParked.get(slug)
+      if (entry === undefined || entry.decided) continue
+      if (!this.passItem(opts, 'deferred')) break
+      entry.decided = true
+      if (launched.has(slug)) continue
+      this.tickPrioritized.add(slug)
+      await this.sweepContained(
+        build.record,
+        report,
+        launched,
+        paused,
+        this.deps.clock().getTime(),
+        { facts: facts.get(slug)!, measured },
+      )
+    }
   }
 
   /** The carried builds of `serviceDeferredWork`. */
@@ -9473,6 +9709,12 @@ export class Dispatcher {
    * tick report would. No reads; never rejects. */
   async settleCutStarts(): Promise<string[]> {
     while (this.startsInFlight.size > 0) await Promise.allSettled([...this.startsInFlight])
+    // An abandoned pass carries the parked admissions it deferred (#1435);
+    // the write goes through the teardown scope.
+    if (this.tickOpts.deadlineAt !== undefined && this.inFlightReport !== undefined) {
+      this.finalizeParkedCarries()
+      await this.persistDeferrals().catch(() => {})
+    }
     await this.deferralWrites
     const lines: string[] = []
     for (const [slug, deferral] of this.tickDeferrals) {
@@ -9481,7 +9723,53 @@ export class Dispatcher {
       lines.push(deferralLine(slug, deferral))
     }
     lines.push(...this.unreportedPreparationCarries())
+    lines.push(...this.unreportedParkedCarries())
     return lines
+  }
+
+  /** This tick's carried parked admissions not yet named in a report or
+   * teardown line, each marked reported. */
+  private unreportedParkedCarries(): string[] {
+    const lines: string[] = []
+    for (const [slug, level] of this.tickParkedCarries) {
+      const key = `parked:${slug}`
+      if (this.reportedDeferrals.has(key)) continue
+      this.reportedDeferrals.add(key)
+      lines.push(parkedCarryLine(slug, level))
+    }
+    return lines
+  }
+
+  /** Carry every parked admission this bounded pass deferred and did not
+   * retry to the next pass (#1435): named on the stage record and the tick
+   * report, and written with the hint. Once per pass. */
+  private finalizeParkedCarries(): void {
+    if (this.tickOpts.deadlineAt === undefined || this.parkedCarriesFinalized) return
+    this.parkedCarriesFinalized = true
+    for (const [slug, level] of this.pendingParkedRetries) {
+      this.tickParkedCarries.set(slug, level)
+      this.pass.carriedAdmission(slug, level)
+    }
+    this.pendingParkedRetries.clear()
+  }
+
+  /** The hint's `parked` entry this tick would write: carried admissions
+   * this pass has not decided, in carried order, then this pass's carries,
+   * capped. A dropped slug is still a waiter, which a later pass defers and
+   * carries again. The witness is this pass's measurement when it carried
+   * anything new (it describes the fleet, so it serves every slug), else the
+   * carried one. An unbounded tick keeps the entry as read. */
+  private nextParked(): ParkedCarry | undefined {
+    if (this.tickOpts.deadlineAt === undefined) return this.recordedParked
+    const slugs = new Set<string>()
+    for (const [slug, entry] of this.carriedParked) if (!entry.decided) slugs.add(slug)
+    for (const slug of this.tickParkedCarries.keys()) slugs.add(slug)
+    if (slugs.size === 0) return undefined
+    const witness = this.tickParkedCarries.size > 0 ? this.tickWitness : this.carriedWitness
+    return {
+      slugs: [...slugs].slice(0, MAX_CARRIED_ADMISSIONS),
+      ...(witness !== undefined ? { witness } : {}),
+    }
   }
 
   /** This tick's carried preparations not yet named in a report or teardown
@@ -9593,7 +9881,9 @@ export class Dispatcher {
       const recorded = this.recordedDeferrals
       const tickets = this.nextPreparationCarryList()
       const recordedTickets = this.recordedPreparationCarries
+      const parked = this.nextParked()
       if (
+        JSON.stringify(parked ?? null) === JSON.stringify(this.recordedParked ?? null) &&
         next.length === recorded.length &&
         next.every(
           (entry, i) =>
@@ -9615,12 +9905,17 @@ export class Dispatcher {
           actor: DISPATCHER,
           type: 'dispatcher.work-deferred',
           // A hint without carried preparations keeps its earlier payload.
-          payload: { builds: next, ...(tickets.length > 0 ? { tickets } : {}) },
+          payload: {
+            builds: next,
+            ...(tickets.length > 0 ? { tickets } : {}),
+            ...(parked !== undefined ? { parked } : {}),
+          },
         }),
       )
       if (outcome === true) {
         this.recordedDeferrals = next
         this.recordedPreparationCarries = tickets
+        this.recordedParked = parked
       } else if (outcome !== false) this.deferralWriteFailure = outcome
     })
     this.deferralWrites = write.catch(() => {})
@@ -9690,6 +9985,7 @@ export class Dispatcher {
     if (this.tickPreparationCarries.size > 0)
       report.preparationsCarried = this.tickPreparationCarries.size
     report.deferredDiagnostics.push(...this.unreportedPreparationCarries())
+    report.deferredDiagnostics.push(...this.unreportedParkedCarries())
     if (this.deferralWriteFailure !== undefined)
       report.deferredDiagnostics.push(
         `deferred work not recorded for the next invocation — ${this.deferralWriteFailure}`,
@@ -9761,20 +10057,21 @@ export class Dispatcher {
     launched: Set<string>,
     paused: boolean,
     now: number,
-    carried?: { facts: CurrentBuildFacts },
+    carried?: { facts: CurrentBuildFacts; measured?: CapacityBuild[] },
   ): Promise<'done' | 'waiting'> {
     return (await this.sweepBuildPass(record, report, launched, paused, now, carried)) ?? 'done'
   }
 
   /** `carried` is a deferred-work entry's pass: its facts are already read,
-   * and the first-claim grace does not apply. */
+   * and the first-claim grace does not apply. A carried parked admission
+   * (#1435) also brings the occupancy it rebuilt (`measured`). */
   private async sweepBuildPass(
     record: BuildRecord,
     report: TickReport,
     launched: Set<string>,
     paused: boolean,
     now: number,
-    carried?: { facts: CurrentBuildFacts },
+    carried?: { facts: CurrentBuildFacts; measured?: CapacityBuild[] },
   ): Promise<'waiting' | undefined> {
     if (record.lease) {
       if (new Date(record.lease.expiresAt).getTime() > now) return // healthy
@@ -9947,7 +10244,12 @@ export class Dispatcher {
     const runs = decision.kind !== 'wait' || publicationRecoveryDue || orphanRecoveryDue
     // A finished leaf with work to run waits for a slot before anything is
     // reaped, provisioned or launched for it.
-    if (runs && state.kind !== 'node' && (await this.leafAdmission(record.slug)) !== 'admit') return
+    if (
+      runs &&
+      state.kind !== 'node' &&
+      (await this.leafAdmission(record.slug, carried?.measured)) !== 'admit'
+    )
+      return
     // A node relaunches only for work it holds a slot for: a retained
     // workspace confers none. Abort and pause acknowledgements are ungated.
     if (runs && state.kind === 'node' && !this.nodeRelaunchAdmitted(record, facts)) return

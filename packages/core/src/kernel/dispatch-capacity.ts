@@ -277,7 +277,9 @@ function tiersAtOrAbove(level: BuildPriority): readonly StartTier[] {
   return START_TIERS.slice(0, START_TIERS.indexOf(level) + 1)
 }
 
-/** A node's provisioning marker or continuation, or a live lease: a runner is working. */
+/** A node's provisioning marker or continuation, or a live lease: a runner is working.
+ * Reads the clock and a lease: a node whose slot state reaches this is
+ * named by `nodeSlotTimeDependent`. */
 function runnerAllocated(build: CapacityBuild, now: Date): boolean {
   return (
     !!build.provisioning ||
@@ -548,7 +550,9 @@ export function legacyNodeRunner(build: CapacityBuild, now: Date): boolean {
   return legacyNodeRunnerNeed(build, now) !== undefined
 }
 
-/** The need a legacy node runner (`legacyNodeRunner`) is adopted for. */
+/** The need a legacy node runner (`legacyNodeRunner`) is adopted for. Its
+ * evidence can be a live lease: such a node is named by
+ * `nodeSlotTimeDependent`. */
 export function legacyNodeRunnerNeed(build: CapacityBuild, now: Date): NodeSlotNeed | undefined {
   const { state } = build
   if (
@@ -645,10 +649,35 @@ export function nodeSlotNeed(build: CapacityBuild, now: Date): NodeSlotNeed | un
   if (nodeMeasurementDue(state)) return measurementNeed(state)
   // A stale request (stopped, spent or shrunk below its room) reserves
   // nothing; the dispatcher withdraws it. A started session was admitted
-  // already and resumes whatever its eligibility.
+  // already and resumes whatever its eligibility. The clock read here is
+  // why a due proposal is `nodeSlotTimeDependent`.
   if (proposeAdmissible(state.optimization, now)) return proposeNeed(state)
   if (integrationAdmissible(state) && integrationNeedsRunner(state)) return integrationNeed(state)
   return undefined
+}
+
+/** Whether a node's slot state (`occupiesCapacity`, `slotRequest`) can
+ * change without an event on the node: it reads the clock or a lease. True
+ * for a value with no `slotAdmittedSeq` (the older rule calls
+ * `runnerAllocated`), for a never-admitted node with a runner need (a
+ * legacy runner's evidence can be a live lease), and for an optimization
+ * node whose proposal request is due (`proposeAdmissible` reads the clock).
+ * Every other input is a pure function of the node's events:
+ * `nodeRunnerNeeds`, `nodeOutsideWait`, an admitted node's `nodeHoldsSlot`,
+ * `proposeStarted`, `nodeMeasurementDue` and `integrationAdmissible`. A
+ * bounded pass re-reads such nodes when it rebuilds an earlier pass's
+ * occupancy (#1435); a new clock or lease input on these paths belongs here.
+ * False for leaves and terminal builds: a leaf's slot state takes no clock. */
+export function nodeSlotTimeDependent(state: BuildState): boolean {
+  if (state.kind !== 'node' || terminal(state)) return false
+  if (state.slotAdmittedSeq === undefined) return true
+  if (
+    state.slotAdmittedNeed === undefined &&
+    !nodeOutsideWait(state) &&
+    nodeRunnerNeeds(state).length > 0
+  )
+    return true
+  return proposeRunDue(state.optimization)
 }
 
 /** A nonterminal build's slot state, or undefined when it is unknown: a
