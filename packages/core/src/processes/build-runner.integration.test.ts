@@ -6211,9 +6211,11 @@ describe('native suspension and continuation', () => {
         ...ofType(events, 'verify.completed'),
       ].filter((e) => e.payload.step === 'types' || e.payload.step === 'e2e')
       expect(verifyFacts.every((e) => e.payload.attempt === 1)).toBe(true)
-      expect(ofType(events, 'verify.completed').every((e) => e.payload.outcome === 'pass')).toBe(
-        true,
-      )
+      expect(
+        ofType(events, 'verify.completed').every(
+          (e) => normalizeVerifyCompletion(e.payload).outcome === 'pass',
+        ),
+      ).toBe(true)
       expect(reduceBuild(events).verify.maxAttemptSeen).toBe(1)
       unspent(events)
       if (staged)

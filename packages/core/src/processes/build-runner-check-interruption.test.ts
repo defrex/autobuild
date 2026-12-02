@@ -11,6 +11,7 @@ import { DISPATCHER, KERNEL, agentActor } from '../events/envelope'
 import { sequentialIds } from '../ids'
 import type { Decision } from '../kernel/engine'
 import { verifyReportKind } from '../ontology'
+import { normalizeVerifyCompletion } from '../events/payloads'
 import { FakeForge } from '../ports/forge/fake'
 import { ScriptedAgentRunner, defaultTurnResult } from '../ports/runner/fake'
 import type { Exec, ExecResult } from '../ports/workspace/git-worktree'
@@ -179,8 +180,9 @@ describe('a check failure while the runner is not shutting down', () => {
       const events = await store.getEvents(SLUG)
       const completed = ofType(events, 'verify.completed')
       expect(completed).toHaveLength(1)
-      expect(completed[0]!.payload).toMatchObject({ step: 'types', attempt: 1, outcome: 'fail' })
-      const report = completed[0]!.payload.report!
+      const outcome = normalizeVerifyCompletion(completed[0]!.payload)
+      expect(outcome).toMatchObject({ step: 'types', attempt: 1, outcome: 'fail' })
+      const report = outcome.report!
       expect(report.kind).toBe(verifyReportKind('types'))
       expect(await store.getArtifact(SLUG, report.kind, report.rev)).not.toBeNull()
     })
