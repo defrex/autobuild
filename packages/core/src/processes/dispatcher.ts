@@ -1979,6 +1979,7 @@ export class Dispatcher {
     this.pass = new PassStageTracker(() => this.deps.clock().getTime())
     this.janitorPass = new JanitorPassMeter(() => this.janitorClock())
     this.janitorVisitsBuffered = false
+    this.janitorDeposit = undefined
     this.janitorVisitWriteFailure = undefined
     this.passCursorsPersisted = false
     this.passCursorWriteFailure = undefined
@@ -10779,6 +10780,8 @@ export class Dispatcher {
   private janitorDepositedAt: number | undefined
   /** Whether this tick's visits already joined the buffer. */
   private janitorVisitsBuffered = false
+  /** This pass's one deposit attempt, shared by every later caller. */
+  private janitorDeposit: Promise<void> | undefined
   private janitorVisitWriteFailure: string | undefined
 
   /** Deposit the janitor visits this pass finished (#1481): one
@@ -10786,8 +10789,18 @@ export class Dispatcher {
    * reader sees a new row. A bounded pass deposits whenever it visited; an
    * unbounded loop at most once per {@link JANITOR_VISITS_DEPOSIT_INTERVAL_MS}.
    * Best effort, through the scheduling-hint write discipline. Public for
-   * bounded teardown, like `persistPassPositions`. */
-  async persistJanitorVisits(): Promise<void> {
+   * bounded teardown, like `persistPassPositions`.
+   *
+   * A pass makes at most one attempt: the tick's own call and bounded
+   * teardown, which may run while that write is still in flight or after it
+   * failed ambiguously, share it, so one pass never writes twice. Samples a
+   * failed or skipped attempt kept stay buffered for the next pass. */
+  persistJanitorVisits(): Promise<void> {
+    this.janitorDeposit ??= this.depositJanitorVisits()
+    return this.janitorDeposit
+  }
+
+  private async depositJanitorVisits(): Promise<void> {
     if (!this.janitorVisitsBuffered) {
       this.janitorVisitsBuffered = true
       this.janitorBuffer.push(this.janitorPass.samples())

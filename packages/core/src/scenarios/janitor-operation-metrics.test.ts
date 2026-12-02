@@ -155,6 +155,41 @@ describe('every janitor visit records its cost per operation', () => {
     )
   })
 
+  test('teardown shares the pass’s in-flight deposit, so one pass never writes twice', async () => {
+    const h = harness()
+    await h.seedLeaf('leaf')
+    let puts = 0
+    let reached!: () => void
+    const pending = new Promise<void>((resolve) => (reached = resolve))
+    let fail!: (error: Error) => void
+    const put = h.store.putRepoArtifact.bind(h.store)
+    h.store.putRepoArtifact = (async (...args: Parameters<typeof put>) => {
+      if (args[1].kind !== JANITOR_VISITS_ARTIFACT) return put(...args)
+      puts++
+      if (puts > 1) return put(...args)
+      reached()
+      // An ambiguous failure: the request may or may not have landed.
+      await new Promise<void>((_resolve, reject) => (fail = reject))
+    }) as typeof put
+
+    const ticking = h.tick({ deadlineAt: h.clock().getTime() + 250_000 })
+    await pending
+    // Bounded teardown deposits while the tick's own write is in flight.
+    const teardown = h.dispatcher.persistJanitorVisits()
+    fail(new Error('connection reset'))
+    const report = await ticking
+    await teardown
+    // And again after the attempt failed.
+    await h.dispatcher.persistJanitorVisits()
+    expect(puts).toBe(1)
+    expect(report.janitorDiagnostics.join('\n')).toContain('janitor visit samples not recorded')
+
+    // The samples the failed attempt kept go out with the next pass.
+    await h.tick({ deadlineAt: h.clock().getTime() + 250_000 })
+    expect(puts).toBe(2)
+    expect((await readJanitorVisitSamples(h.store, REPO, 'leaf'))!).toHaveLength(1)
+  })
+
   test('an unbounded loop records the same breakdown and deposits at most once a minute', async () => {
     const h = harness()
     await h.seedLeaf('leaf')
