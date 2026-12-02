@@ -4,7 +4,7 @@
   "title": "Workspaces",
   "group": "reference",
   "description": "Provision local git worktrees or Vercel Sandboxes, handle private repositories, and implement a workspace provider.",
-  "textHash": "daf89a9de1775ceb9c1db9c91894ad45aa7f670b20b0f41dd2d4eeefd5ebb3fb",
+  "textHash": "65c30773b25251229c33a27ab77c74a5a066fd8c4a39137cfa88ba7d9f448020",
   "headings": [
     "Responsibility",
     "Shipped adapters",
