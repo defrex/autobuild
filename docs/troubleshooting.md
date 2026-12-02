@@ -138,6 +138,21 @@ A step the invocation deadline defers is not a failure:
 
 See [Vercel sandbox recovery](configuration.md#vercel-sandbox).
 
+A ticket preparation the invocation deadline carries is not a failure either:
+
+- The dispatch log names the ticket: `ticket <id>: preparation carried by the invocation budget`.
+- The tick counts it as `preparationsCarried`, and the `stages:` line shows it, for example `tickets 0/22 carried FLINT-1490`.
+- The ticket isn't handed back to Ready and no other pass claims it. The next invocation prepares it first, before settlement.
+- Don't retry, move or re-file the ticket.
+
+## A ticket is carried on several invocations in a row
+
+**Symptom.** The same ticket logs `preparation carried by the invocation budget` on several invocations in a row, and no build is created.
+
+**Cause.** The deadline keeps cutting its preparation even though it runs first, so one preparation outlasts the hosted invocation budget. The usual culprit is a slow tracker claim or spec authoring.
+
+**Action.** Report it to the instance operator with the stage the carry line names, such as `(claim)`. Retrying the ticket doesn't help.
+
 ## A build stays STARTING with repeated deferral lines
 
 **Symptom.** The same build logs `resume`, `provision` or `launch deferred by the invocation budget` on several invocations in a row, and stays STARTING.
