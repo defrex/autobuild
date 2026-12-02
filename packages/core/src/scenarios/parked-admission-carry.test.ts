@@ -306,10 +306,13 @@ describe('a parked admission deferred by a bounded pass is carried to the next p
       expect(admissions(second, 'deferred')).toEqual([
         { slug: 'waiter', level: 'normal', outcome: 'admitted' },
       ])
-      // The deferred stage read the holders and the waiter, never the node.
-      const deferredReads = reads.slice(0, reads.indexOf('waiter') + 1)
-      expect(deferredReads).toContain(BUSY[0]!)
-      expect(deferredReads).not.toContain('collecting-node')
+      // Continuation classification (#1491) reads each lease-less build once
+      // first; the carried admission then read the holders and the waiter,
+      // never the node.
+      expect(reads.slice(0, 2)).toEqual(['collecting-node', 'waiter'])
+      const admissionReads = reads.slice(2, reads.indexOf('waiter', 2) + 1)
+      expect(admissionReads).toContain(BUSY[0]!)
+      expect(admissionReads).not.toContain('collecting-node')
     }
   })
 })

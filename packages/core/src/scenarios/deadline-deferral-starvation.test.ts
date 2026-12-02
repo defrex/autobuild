@@ -239,6 +239,22 @@ async function seedSlowSibling(h: Harness): Promise<void> {
   expect(await h.store.claimLease(SIBLING, `${SIBLING}-1`, 24 * 60 * 60_000)).toBe(true)
 }
 
+/** A sibling continuation (#1491) that waited longest, so the first stage
+ * launches it first, and whose launch spends as much as the slow stage. */
+async function seedSlowContinuation(h: Harness): Promise<void> {
+  await seedLeaf(h, SIBLING)
+  await openExecution(h, SIBLING, `${SIBLING}-1`)
+  await h.append(SIBLING, 'execution.ended', {
+    instance: `${SIBLING}-1`,
+    workspaceRef: `${SIBLING}-g0`,
+    outcome: 'completed',
+    exitCode: 0,
+  })
+  h.onLaunch.set(SIBLING, async () => {
+    h.clock.advance(SLOW_STAGE)
+  })
+}
+
 /** Lease grace for the seeded builds has passed. */
 function settle(h: Harness): void {
   h.clock.advance(60 * 60_000)
@@ -252,7 +268,7 @@ function expectNothingCharged(events: string[]): void {
 describe('deadline-deferred work runs first in the next invocation', () => {
   test('a pending publication on a stopped sandbox settles and launches within two invocations', async () => {
     const h = harness()
-    await seedSlowSibling(h)
+    await seedSlowContinuation(h)
     await seedStoppedPublication(h, 'stopped-publication')
     h.onLaunch.set('stopped-publication', resumeGate)
     settle(h)
@@ -280,7 +296,7 @@ describe('deadline-deferred work runs first in the next invocation', () => {
 
   test('a released workspace reprovisions and launches within two invocations', async () => {
     const h = harness()
-    await seedSlowSibling(h)
+    await seedSlowContinuation(h)
     await seedReleased(h, 'reprovision')
     settle(h)
 
@@ -349,8 +365,9 @@ describe('deadline-deferred work runs first in the next invocation', () => {
       return write()
     })
     expect(first.recoveryDeferred).toBe(1)
-    // The deferral hint, and the pass's janitor visit samples (#1481).
-    expect(teardownWrites).toBe(2)
+    // The deferral hint. The build is a continuation (#1491), so the pass
+    // ends in its first stage and no janitor visit leaves samples (#1481).
+    expect(teardownWrites).toBe(1)
     expect(await h.hints()).toEqual([[{ slug: 'late-deferral', step: 'resume' }]])
 
     h.onLaunch.delete('late-deferral')

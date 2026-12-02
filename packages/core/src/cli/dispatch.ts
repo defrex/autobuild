@@ -5898,6 +5898,9 @@ class DispatchLoop {
     // A no-op when the pass already recorded its positions; the write itself
     // goes through teardownWrite.
     write('pass positions', () => this.dispatcher.persistPassPositions())
+    // The continuations the pass could not reach run first next pass (#1491);
+    // carried before the summary below, which counts them.
+    write('continuation carries', () => this.dispatcher.persistContinuationCarries())
     write('janitor visit samples', () => this.dispatcher.persistJanitorVisits())
     const cut = this.stagesPrinted ? undefined : this.dispatcher.passReport()
     const stages = cut?.stages
