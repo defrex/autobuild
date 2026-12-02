@@ -2115,21 +2115,42 @@ next pass and settles the pending request from the resumed result without
 another admission lookup. A request the pass never evaluates journals nothing;
 its sequence is carried in `dispatcher.work-deferred.starts` instead.
 No stage consumes a bounded pass. Its stages run in order (deferred work,
-settlement, ticket preparations, janitor, recovery, lease sweep, admission,
-intake). Admission and intake get a floor of every bounded pass that earlier
-stages never spend. With work window W and preparation estimate p (30 s by
-default), the floor is F = min(max(4p, W/3), W/2) and intake's reserve within
-it is I = min(F/2, p + 15 s); the default 210 s window gives F = 105 s and
-I = 45 s. The six earlier stages each may start new items only until their
-share of the time left before the floor when they start (a half for deferred
-work, the janitor and the lease sweep, a quarter for the others), and start
-nothing once the floor begins, first items included. Admission starts nothing,
-its claims included, once intake's reserve begins. Intake stops claiming 5 s
+settlement, continuations, ticket preparations, janitor, recovery, lease
+sweep, admission, intake). Admission and intake get a floor of every bounded
+pass that earlier stages never spend. With work window W and preparation
+estimate p (30 s by default), the floor is F = min(max(4p, W/3), W/2) and
+intake's reserve within it is I = min(F/2, p + 15 s); the default 210 s window
+gives F = 105 s and I = 45 s. The seven earlier stages each may start new
+items only until their share of the time left before the floor when they start
+(all of it for continuations, a half for deferred work, the janitor and the
+lease sweep, a quarter for the others), and start nothing once the floor
+begins, first items included. Admission starts nothing, its claims included,
+once intake's reserve begins. Intake stops claiming 5 s
 before the work deadline (or at its reserve, if later), so its due ticket scan
 completes. Each helper in a stage before the floor still starts its first item
 while its stage's hard stop has not passed, and in-flight work is never
-cancelled at a share. An unbounded pass has no floor, shares or hard stops. Loops whose items stay listed
-after handling (execution, harvest and operator-sandbox settlement, the
+cancelled at a share. An unbounded pass has no floor, shares or hard stops.
+
+A continuation is a queued or running build that holds its slot, has no
+execution open and owes its next run: a leaf between phases, or an admitted
+node whose janitor-owned work (a verification, a proposer run or a reconcile)
+is due and is not paused. A bounded pass launches continuations ahead of every
+admission and ticket claim except urgent and manual start requests, in three
+places: in the deferred-work stage after urgent and manual journaled starts
+and the builds an earlier pass carried; in their own stage after settlement,
+which reads the epoch-cached build listing and checks each candidate's
+compatibility and facts once; and in the floor, after urgent and manual starts
+and before admitting waiting builds. None of these is share-limited: before the
+floor, only the floor and the work deadline stop them, carried builds
+included; in the floor, intake's reserve does. A
+continuation a pass cannot reach, or classifies but cannot launch before its
+cut, is carried in `dispatcher.work-deferred.builds` with step `launch`,
+written when the pass ends or in teardown when the work deadline abandons it;
+the next pass classifies it again in its first stage and launches it if it is
+still a continuation. An unbounded pass has no continuations stage: the lease
+sweep and recovery launch next runs, ahead of admission and intake.
+
+Loops whose items stay listed after handling (execution, harvest and operator-sandbox settlement, the
 janitor, hand-back settlement, dispatch recovery, startup resume and the lease
 sweep) visit their items in key order from the last item they started, so
 every item is reached within a bounded number of passes whatever order the
@@ -2141,7 +2162,9 @@ tickets, parked admission, ticket waits) keep their order. In a bounded pass a
 node's integration receipts are recovered at the start of its own janitor
 visit, and listings are not filtered for mixed-version deferral: the build a
 decision reads, writes or acts on is checked itself, at most once a pass. Each
-bounded pass logs `stages:` with each stage's time and items, and names every
+bounded pass logs `stages:` with each stage's time and items, appends
+`continuations launched N, carried M` to the stage that launched or carried
+continuations, and names every
 parked admission a stage decided with its level and outcome (`admitted`,
 `deferred` or `carried`, the last on intake, where the retry would have run);
 the deferred stage also decides parked admissions an earlier pass carried
@@ -3410,6 +3433,10 @@ optimization attempt's ready ticket claims at its node's level: the node's
 current build priority, any of the four, decided at claim. Nothing is
 reserved for attempts, and they never jump ahead of other work at their level.
 
+A continuation, a build that holds its slot and owes its next run, is outside
+this order: it takes no new slot, so a bounded pass launches it ahead of every
+admission and claim below `manual` and urgent start requests (§8.1).
+
 Each tier keeps its own order: start requests oldest first, parked leaves in
 the tick's visit order, nodes in slug order, tickets in the source's listing
 order. Start requests bypass intake off and open-PR backpressure; ordinary
@@ -4135,9 +4162,10 @@ admission does. Blocked and paused descendants hold none (§12 "What holds a
 slot"), so they never stand between a node and the slot it needs to unblock
 them, and no node uses a descendant's slot. Admission is durable and precedes
 provisioning; a node's workspace never counts toward occupancy. A conflicted
-node that holds its slot with no runner is provisioned and launched by the
-lease sweep, whichever visit recorded the conflict; admission stays with the
-node cascade. Status and both dashboards report
+node that holds its slot with no runner is a continuation: a bounded pass
+provisions and launches it ahead of admissions and claims (§8.1), and an
+unbounded pass's lease sweep does, whichever visit recorded the conflict;
+admission stays with the node cascade. Status and both dashboards report
 occupancy against configured capacity. Status, `ab builds` and both dashboards
 report each node waiting for a slot ahead of ticket claims at its level,
 marking urgent, high and low waiters, the pending start requests of each tier
