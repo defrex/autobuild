@@ -41,6 +41,7 @@ import { resumeAgent } from '../ports/runner/native-session'
 import type { AgentStartOpts, StartPromptOpts } from '../ports/types'
 import { readTerminalGuardBoundary } from '../store/reduced-reads'
 import type { OpenSession } from '../kernel/reducer'
+import { recoveryMatches } from '../kernel/session-settlement'
 import { nativeSessionHandleSchema } from '../ports/runner/native-session'
 import type { NativeSessionObserver } from '../ports/types'
 import { suspendNativeLanding } from '../kernel/landing-publication'
@@ -604,18 +605,15 @@ function isPublicationBoundary(event: AbEvent, spec: SessionSpec, session: strin
   return false
 }
 
-function recoveryMatches(decision: Decision, session: OpenSession): boolean {
-  if (decision.kind === 'run-verify-stage')
-    return decision.members.some((member) =>
-      recoveryMatches(member.kind === 'evaluate-verify' ? member.action : member, session),
-    )
-  return decision.kind === 'run-phase'
-    ? session.phase === decision.phase && session.round === decision.round
-    : decision.kind === 'run-agent-verify'
-      ? session.phase === verifyPhase(decision.step) && session.round === decision.attempt
-      : decision.kind === 'run-finalize-step'
-        ? session.phase === 'finalize' && session.role === decision.step
-        : false
+/** The continuation cause a recovering runner records for `session`. A
+ * session the dispatcher suspended after its execution ended was lost with
+ * its runner, so it resumes as a runner loss, as it would have while open. */
+function recoveryCauseOf(
+  session: OpenSession,
+  suspended: boolean,
+): 'shutdown' | 'pause' | 'runner-loss' {
+  if (!suspended || session.suspendedExecution !== undefined) return 'runner-loss'
+  return session.suspensionCause ?? 'shutdown'
 }
 
 /** One judge panel run's inputs (SPEC §13.1.1). */
@@ -762,9 +760,10 @@ export class BuildRunner {
             continuation: {
               ...write.payload.continuation!,
               handle: current.nativeHandle,
-              cause:
-                current.suspensionCause ??
-                (current.suspendedActiveMs !== undefined ? 'shutdown' : 'runner-loss'),
+              cause: recoveryCauseOf(
+                current,
+                current.suspensionCause !== undefined || current.suspendedActiveMs !== undefined,
+              ),
               activeMs:
                 (current.continuation?.activeMs ?? 0) +
                 (current.suspendedActiveMs ??
@@ -1218,17 +1217,17 @@ export class BuildRunner {
       else {
         this.recoveryBoundaryMs = this.deps.clock().getTime()
         retained.add(candidate.session)
+        const cause = recoveryCauseOf(
+          candidate,
+          state.sessions.suspended.some((s) => s.session === candidate.session),
+        )
         if (decision.kind === 'run-verify-stage')
           this.stageRecoveries.set(verifyMemberKey(candidate.phase!.slice(7), candidate.round!), {
             session: candidate,
-            cause: state.sessions.suspended.some((s) => s.session === candidate.session)
-              ? (candidate.suspensionCause ?? 'shutdown')
-              : 'runner-loss',
+            cause,
           })
         else this.recovery = candidate
-        this.recoveryCause = state.sessions.suspended.some((s) => s.session === candidate.session)
-          ? (candidate.suspensionCause ?? 'shutdown')
-          : 'runner-loss'
+        this.recoveryCause = cause
       }
     }
     for (const session of [...state.sessions.open, ...state.sessions.suspended]) {
@@ -3408,6 +3407,38 @@ export class BuildRunner {
     }
   }
 
+  /** Close the bracket of an occurrence whose outcome is already durable when
+   * no transcript can be deposited: `reclaimed` by this runner, never a
+   * fabricated transcript. The stream closes first. Best effort: whatever an
+   * ended execution still leaves open, the dispatcher settles. */
+  private async endFinishedBracket(
+    session: string,
+    stream?: SessionBracketStream,
+    outcome: StreamOutcome = 'completed',
+  ): Promise<void> {
+    const { store, slug } = this.deps
+    try {
+      await stream?.sink.close(outcome)
+      for (;;) {
+        const facts = await readBuildFacts(store, slug)
+        const { state } = facts.value
+        if (!state.sessions.open.some((open) => open.session === session)) return
+        const ended = await store.appendIfCurrent(slug, facts.cursor, {
+          actor: KERNEL,
+          type: 'session.ended',
+          payload: {
+            session,
+            outcome: 'reclaimed',
+            reclaimedBy: { instance: this.deps.instance, resumedFromSeq: state.lastSeq },
+          },
+        })
+        if (ended) return
+      }
+    } catch {
+      // The durable terminal remains authoritative over bracket cleanup.
+    }
+  }
+
   /** Handles live only here; every scheduling and barrier decision is read
    * from durable facts. A child runner isolates each occurrence's recovery,
    * provider fallback, stream and retry state without another workspace. */
@@ -3554,6 +3585,22 @@ export class BuildRunner {
           entry.runner.closeBracketStream(stream, 'aborted')
         await entry.runner.closeProducerSessions()
       }
+      // A member whose step has its outcome is finished, so its bracket must
+      // not outlive the stage: the next stage or finalize starts only after
+      // it ends. Under parent shutdown, suspension settles each bracket.
+      // Best effort: a failed read must not mask the stage's own error.
+      if (!this.deps.shutdownSignal?.aborted)
+        try {
+          const { state } = (await readBuildFacts(store, slug)).value
+          for (const open of state.sessions.open) {
+            if (!open.phase.startsWith('verify:') || open.round === undefined) continue
+            const key = verifyMemberKey(open.phase.slice(7), open.round)
+            if (inFlight.get(key)?.done && state.verifyStage.outcomes[key] !== undefined)
+              await this.endFinishedBracket(open.session)
+          }
+        } catch {
+          // The dispatcher settles what an ended execution leaves open.
+        }
     }
   }
 
@@ -5390,13 +5437,29 @@ export class BuildRunner {
     activeMs: number,
     cause: 'shutdown' | 'pause',
   ): Promise<void> {
+    const { store, slug } = this.deps
+    const session = started.payload.session
+    const postStep = started.payload.phase === 'finalize' && started.payload.role !== 'finalize'
     if (
       cause === 'shutdown' &&
       (this.deps.workspaceProvider !== 'git-worktree' || this.deps.workspaceRemote === true)
-    )
+    ) {
+      // Nothing here can resume natively. An occurrence whose outcome is
+      // already durable still closes its bracket; an unfinished one stays open
+      // for the dispatcher to settle once the execution ends.
+      const guard = await readTerminalGuardBoundary(
+        store,
+        slug,
+        started.payload.phase,
+        started.payload.round ?? 1,
+        session,
+      )
+      const finished = postStep
+        ? (await readBuildFacts(store, slug)).value.log.finalizeStepsDone.has(started.payload.role)
+        : guard.value.diagnostic !== undefined
+      if (finished) await this.endFinishedBracket(session, this.bracketStreams.get(session))
       return
-    const { store, slug } = this.deps
-    const session = started.payload.session
+    }
     const state = (await readBuildFacts(store, slug)).value.state
     const native = state.sessions.open.find((s) => s.session === session)?.nativeHandle
     const producer = [...this.producerSessions.entries()].find(
@@ -5437,7 +5500,6 @@ export class BuildRunner {
       )
       const facts = await readBuildFacts(store, slug)
       if (facts.cursor !== guard.cursor) continue
-      const postStep = started.payload.phase === 'finalize' && started.payload.role !== 'finalize'
       if (
         postStep
           ? facts.value.log.finalizeStepsDone.has(started.payload.role)
@@ -5456,6 +5518,7 @@ export class BuildRunner {
             usage,
             started.payload.model,
           )
+        else await this.endFinishedBracket(session)
         return
       }
       if (!facts.value.state.sessions.open.some((s) => s.session === session)) return
@@ -5779,8 +5842,10 @@ export class BuildRunner {
             if (spec.producerPhase !== undefined) this.producerSessions.delete(spec.producerPhase)
           }
         } catch (error) {
+          // The durable terminal remains authoritative over optional cleanup;
+          // the finished occurrence's bracket still closes.
+          await this.endFinishedBracket(session, streamBracket)
           if (!(error instanceof StoreWriteTooLargeError)) throw error
-          // The durable terminal remains authoritative over optional cleanup.
         }
         return
       }
@@ -5804,7 +5869,9 @@ export class BuildRunner {
             // and best-effort transcript cleanup.
           }
         }
-        this.closeBracketStream(streamBracket, 'completed')
+        // A terminal with no endable handle or transcript still finishes the
+        // occurrence: close its bracket rather than leave it open.
+        await this.endFinishedBracket(session, streamBracket)
         if (spec.producerPhase !== undefined) this.producerSessions.delete(spec.producerPhase)
         return
       }
@@ -6108,8 +6175,10 @@ export class BuildRunner {
           )
         }
       } catch (error) {
+        // The durable terminal remains authoritative over optional cleanup;
+        // the finished occurrence's bracket still closes.
+        await this.endFinishedBracket(session, streamBracket)
         if (!(error instanceof StoreWriteTooLargeError)) throw error
-        // The durable terminal remains authoritative over optional cleanup.
       }
       return
     }
@@ -6134,7 +6203,9 @@ export class BuildRunner {
           // and best-effort transcript cleanup.
         }
       }
-      this.closeBracketStream(streamBracket, 'completed')
+      // A terminal with no endable handle or transcript still finishes the
+      // occurrence: close its bracket rather than leave it open.
+      await this.endFinishedBracket(session, streamBracket)
       if (spec.producerPhase !== undefined) this.producerSessions.delete(spec.producerPhase)
       return
     }

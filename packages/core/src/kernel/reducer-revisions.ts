@@ -104,4 +104,8 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'repositoryReadFacts/fold/3vtj9fjj4k': '#1431 deferredWork carries tickets',
   'repositoryReadFacts/shape/l3uobdw03l': '#1431 intended records the admitted level',
   'ticketPreparation/shape/3hfd72gfgz': '#1431 intended records the admitted level',
+  'build/shape/arlz7no6sx': '#1452 session.suspended carries the ended execution',
+  'buildReadFacts/shape/ubvhths92u': '#1452 session.suspended carries the ended execution',
+  'buildStreamSeed/shape/65yse1vuyo': '#1452 session.suspended carries the ended execution',
+  'dashboardFacts/shape/d0avr35e2j': '#1452 session.suspended carries the ended execution',
 }

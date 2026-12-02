@@ -228,6 +228,38 @@ describe('settleExecution', () => {
     expect(h.settled).toEqual(['build'])
   })
 
+  for (const terminal of ['done', 'aborted', 'running'] as const)
+    test(`a ${terminal} build's leftover session ${terminal === 'running' ? 'stays for the dispatcher' : 'is ended before the execution'}`, async () => {
+      const h = harness({ state: 'ended', exitCode: 0 })
+      await h.seed()
+      await h.store.append('build', {
+        actor: KERNEL,
+        type: 'session.started',
+        payload: { session: 's1', role: 'implement', runner: 'pi', phase: 'implement', round: 1 },
+      })
+      if (terminal === 'done')
+        await h.store.append('build', {
+          actor: DISPATCHER,
+          type: 'build.completed',
+          payload: { outcome: 'merged' },
+        })
+      else if (terminal === 'aborted')
+        await h.store.append('build', { actor: DISPATCHER, type: 'build.aborted', payload: {} })
+      await settleExecution({ store: h.store, execution: h.execution }, 'build', [
+        started({ instance: 'i1', commandId: 'cmd-1' }),
+      ])
+      const types = (await h.store.getEvents('build'))
+        .filter((e) => e.type === 'session.ended' || e.type === 'execution.ended')
+        .map((e): unknown[] => [
+          e.type,
+          e.type === 'session.ended' && 'outcome' in e.payload ? e.payload.outcome : undefined,
+        ])
+      expect(types).toEqual([
+        ...(terminal === 'running' ? [] : [['session.ended', 'reclaimed']]),
+        ['execution.ended', undefined],
+      ])
+    })
+
   test('a lease held by a DIFFERENT instance is never released', async () => {
     const h = harness({ state: 'ended', exitCode: 1 })
     await h.seed()

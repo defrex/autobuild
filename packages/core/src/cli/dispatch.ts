@@ -247,6 +247,7 @@ import {
   type PassStageRecord,
 } from '../processes/pass-stages'
 import { RepoViewStore } from '../processes/repo-view'
+import { endTerminalBuildSessions } from '../processes/execution-settlement'
 import {
   BuildControlError,
   buildControlUser,
@@ -3991,6 +3992,7 @@ class DispatchLoop {
               const request = (await readBuildFacts(this.repoView, slug)).value.state
                 .drainingExecutions?.[instance]?.relaunch
               const relaunch = !active.stopping && exit.exitCode === 0 && !!request
+              await endTerminalBuildSessions(this.repoView, slug, instance)
               await this.repoView.append(slug, {
                 actor: DISPATCHER,
                 type: 'execution.ended',
