@@ -1850,7 +1850,18 @@ allowance leaves unread is the tick's start barrier (`startBarrier` in
 `kernel/dispatch-capacity.ts`), sampled when the tick starts.
 `admissionBarred` is the one guard that applies it: `slotAdmission` consults it
 for parked leaves, nodes and proposers, intake for ordinary claims, and the
-start passes for lower tiers.
+start passes for lower tiers. A bounded pass sets no barrier (#1460).
+`boundedPassPlan` in `processes/pass-stages.ts` computes its admission and
+intake floor, intake's reserve and the scan-completion cut that
+`boundedStageCut` gives each stage. `startReadOrder` and `honorableStarts` in
+`kernel/dispatch-capacity.ts` order pending requests (tier, then the carried
+`dispatcher.work-deferred.starts`, then sequence) and reserve only those the
+pass has evaluated or can still evaluate; `slotAdmission` defers waiting work
+that only those unevaluated reservations turn away, and `admitDeferredParked`
+decides it again after intake. Bounded admission looks up and claims each
+request in turn, journals a claim whose preparation won't fit as a carried
+preparation that the next pass's deferred stage resumes first, and carries the
+requests it does not evaluate.
 `kernel/build-creation.ts` derives the keyed canonical slug that the dispatcher and
 the hosted server share. The optional `BuildStore.buildCreationIdentity` port says
 whether a store creates at the exact slug (method absent), at that derived slug for

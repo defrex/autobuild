@@ -3,11 +3,14 @@ import {
   PassStageTracker,
   aggregateStage,
   boundStageRecords,
+  boundedPassPlan,
+  boundedStageCut,
   formatDeadlineStop,
   formatPassStages,
   nextPosition,
   rotateFrom,
   stageCut,
+  startFit,
 } from './pass-stages'
 
 test('a stage may start items until its share of the time left; intake runs to the deadline', () => {
@@ -16,6 +19,48 @@ test('a stage may start items until its share of the time left; intake runs to t
   expect(stageCut('intake', 100_000, 300_000)).toBe(300_000)
   // A deadline already past leaves no share.
   expect(stageCut('sweep', 400_000, 300_000)).toBe(400_000)
+})
+
+test('a bounded pass reserves the documented admission and intake floor', () => {
+  const s = 1_000
+  // W → [F, I] at the default 30 s preparation estimate.
+  for (const [window, floor, reserve] of [
+    [210, 105, 45],
+    [750, 250, 45],
+    [100, 50, 25],
+    [40, 20, 10],
+  ] as const) {
+    const plan = boundedPassPlan(window * s, 1_000 * s, 30 * s)
+    expect([plan.floorMs, plan.intakeReserveMs]).toEqual([floor * s, reserve * s])
+    expect(plan.floorAt).toBe((1_000 - floor) * s)
+    expect(plan.intakeAt).toBe((1_000 - reserve) * s)
+    expect(plan.windowStartAt).toBe((1_000 - window) * s)
+  }
+  expect(boundedPassPlan(210 * s, 1_000 * s, 30 * s).intakeCut).toBe(995 * s)
+  // An empty or negative window clamps to nothing.
+  const empty = boundedPassPlan(-5 * s, 1_000 * s, 30 * s)
+  expect([empty.floorMs, empty.intakeReserveMs, empty.floorAt, empty.intakeCut]).toEqual([
+    0,
+    0,
+    1_000 * s,
+    1_000 * s,
+  ])
+})
+
+test('start fit counts whole preparations left in a window, capped', () => {
+  expect(startFit(165_000, 105_000, 30_000, 8)).toBe(2)
+  expect(startFit(1_000_000, 0, 30_000, 8)).toBe(8)
+  expect(startFit(165_000, 170_000, 30_000, 8)).toBe(0)
+  expect(startFit(165_000, 100_000, 0, 8)).toBe(8)
+})
+
+test('bounded stage cuts: pre-floor shares before the floor, admission to intakeAt', () => {
+  const plan = boundedPassPlan(210_000, 210_000, 30_000)
+  expect(boundedStageCut('janitor', 5_000, plan)).toBe(55_000)
+  // A pre-floor stage starting past the floor has no share.
+  expect(boundedStageCut('sweep', 120_000, plan)).toBe(120_000)
+  expect(boundedStageCut('admission', 120_000, plan)).toBe(165_000)
+  expect(boundedStageCut('intake', 170_000, plan)).toBe(205_000)
 })
 
 test('rotation starts after the saved key in key order, whatever the listing order', () => {
