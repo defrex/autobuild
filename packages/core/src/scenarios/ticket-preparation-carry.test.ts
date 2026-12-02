@@ -12,6 +12,7 @@ import { parseConfig } from '../config/load'
 import type { EventWrite } from '../events/catalog'
 import { DISPATCHER, KERNEL } from '../events/envelope'
 import type { EventPayload, EventType } from '../events/payloads'
+import type { RepositoryEventPayload } from '../events/repository'
 import { sequentialIds } from '../ids'
 import { FakeForge } from '../ports/forge/fake'
 import { FakeTicketSource } from '../ports/tickets/fake'
@@ -172,7 +173,7 @@ readyState = "Ready"
     (await repoEvents()).filter((event) => event.type.startsWith('ticket-preparation.'))
   const hint = async () =>
     (await repoEvents()).findLast((event) => event.type === 'dispatcher.work-deferred')?.payload as
-      | EventPayload<'dispatcher.work-deferred'>
+      | RepositoryEventPayload<'dispatcher.work-deferred'>
       | undefined
   const builds = async () =>
     (await store.listBuilds()).map((record) => record.slug).filter((slug) => slug !== SIBLING)
