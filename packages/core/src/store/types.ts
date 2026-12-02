@@ -6,9 +6,17 @@ import type {
   BuildPage,
   BuildPageOptions,
   ChangedBuilds,
+  ChangedBuildsOptions,
   MergedBuildPage,
   MergedBuildPageOptions,
 } from './build-feed'
+import type { WorkBuild, WorkBuildQuery } from './wake-index'
+export type {
+  WorkBuild,
+  WorkBuildDue,
+  WorkBuildQuery,
+  WorkDuty,
+} from './wake-index'
 export type {
   BuildPage,
   BuildPageFilters,
@@ -16,6 +24,7 @@ export type {
   BuildPageOptions,
   ChangedBuild,
   ChangedBuilds,
+  ChangedBuildsOptions,
   MergedBuild,
   MergedBuildPage,
   MergedBuildPageOptions,
@@ -403,8 +412,51 @@ export interface BuildStore extends BoundedEventReads {
    * argument at or above the head answers no builds; a head below the
    * argument means the repository was reset. A non-canonical position rejects
    * with `BuildFeedValidationError`.
+   *
+   * With `{ wake: true }` it is the wake feed (SPEC §7.2): builds whose
+   * latest *wake* position is greater than `position`, ascending, each once
+   * at its latest wake position, and `position` is the repository wake head
+   * read in the same snapshot. A build's wake position is the change position
+   * of its latest wake-class write (`events/wake.ts`), maintained in the
+   * writing transaction for every writer; quiet events never make a build
+   * appear. Same cost and validation as the change feed.
    */
-  listBuildsChangedSince(repo: string, position: string): Promise<ChangedBuilds>
+  listBuildsChangedSince(
+    repo: string,
+    position: string,
+    opts?: ChangedBuildsOptions,
+  ): Promise<ChangedBuilds>
+
+  /**
+   * The repository wake head (SPEC §7.2): the greatest wake position of any
+   * of its builds, also advanced by repository wake events (pause and resume,
+   * configuration reload, a dispatcher runtime change, a held condition
+   * clearing). A canonical unsigned decimal in the change-position space, so
+   * it compares with saved change positions. One keyed read; an unknown
+   * repository answers "0" and creates no state. Scoped handles reject.
+   */
+  getRepoWakeHead(repo: string): Promise<string>
+
+  /**
+   * The work-build index (SPEC §7.2): every open build, and every completed
+   * build that still has a pending workspace release, attachment reclaim,
+   * attempt rejection, open execution or integration audit, ordered by slug.
+   * A query narrows it:
+   *
+   * - `dueBy`: work builds whose earliest due time (janitor backoff, node idle
+   *   poll, execution lease expiry, optimization hours budget) is at or
+   *   before the instant, ascending by due time, then slug;
+   * - `prNumber`, `headSha`, `targetBranch`: work builds carrying that latest
+   *   forge mapping value.
+   *
+   * Every fact is kept in the writing transaction of the event or lease write
+   * that changes it, never from reduced values. Each form reads zero event
+   * rows and costs what its answer costs: finished builds with no duties are
+   * never visited. An unknown repository answers [] and creates no state.
+   * More than one key or an invalid value rejects with
+   * `BuildFeedValidationError`. Scoped handles reject.
+   */
+  listWorkBuilds(repo: string, query?: WorkBuildQuery): Promise<WorkBuild[]>
 
   /**
    * One page of `repo`'s builds, newest first by creation with slug

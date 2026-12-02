@@ -73,11 +73,22 @@ import {
   type BuildPageFilters,
   type BuildPageOptions,
   type ChangedBuilds,
+  type ChangedBuildsOptions,
   type MergedBuild,
   type MergedBuildPage,
   type MergedBuildPageOptions,
   type MergedBuildWindow,
 } from '@defrex/autobuild/store-adapter'
+import {
+  applyOptimizationMaintenance,
+  planOptimizationMaintenance,
+  resolveWorkBuildQuery,
+  workBuildFromRow,
+  type WorkBuild,
+  type WorkBuildQuery,
+  type WorkBuildRow,
+} from '@defrex/autobuild/store-adapter'
+import { OPTIMIZATION_GAP_SQL, WAKE_FEED_SQL, workBuildsQuery } from './wake-index'
 import {
   contentHash,
   humanActor,
@@ -477,9 +488,40 @@ export class PostgresBuildStore implements BuildStore {
     }))
   }
 
-  async listBuildsChangedSince(repo: string, position: string): Promise<ChangedBuilds> {
+  async listBuildsChangedSince(
+    repo: string,
+    position: string,
+    opts?: ChangedBuildsOptions,
+  ): Promise<ChangedBuilds> {
     parseChangePosition(position)
-    return this.run((q) => this.changedBuildsOn(q, repo, position))
+    if (!opts?.wake) return this.run((q) => this.changedBuildsOn(q, repo, position))
+    return this.run(async (q) => {
+      const rows: Row[] = await q.unsafe(WAKE_FEED_SQL, [repo, position])
+      return {
+        position: String(rows[0]?.head ?? '0'),
+        builds: rows.flatMap((row) =>
+          row.slug === null || row.slug === undefined
+            ? []
+            : [{ slug: String(row.slug), position: String(row.position) }],
+        ),
+      }
+    })
+  }
+
+  async getRepoWakeHead(repo: string): Promise<string> {
+    return this.run(async (q) => {
+      const rows: Row[] =
+        await q`SELECT position::text AS position FROM repo_wake_positions WHERE repo = ${repo}`
+      return rows[0] ? String(rows[0].position) : '0'
+    })
+  }
+
+  async listWorkBuilds(repo: string, query?: WorkBuildQuery): Promise<WorkBuild[]> {
+    const { sql: text, params } = workBuildsQuery(repo, resolveWorkBuildQuery(query))
+    return this.run(async (q) => {
+      const rows = (await q.unsafe(text, params)) as unknown as WorkBuildRow[]
+      return rows.flatMap((row) => workBuildFromRow(row) ?? [])
+    })
   }
 
   /** The feed query; shared by the public method and the rollup advance, which
@@ -752,6 +794,14 @@ export class PostgresBuildStore implements BuildStore {
     await q`INSERT INTO events (build, seq, ts, actor, type, payload, compatibility)
       VALUES (${slug}, ${seq}, ${ts}, ${event.actor}, ${event.type}, ${event.payload}, ${event.compatibility ?? null})`
     await q`UPDATE builds SET updated_at = ${ts} WHERE slug = ${slug}`
+    await this.maintainOptimization(q, {
+      build: slug,
+      seq,
+      ts,
+      actor: event.actor,
+      type: event.type,
+      payload: event.payload,
+    } as AbEvent)
     return {
       build: slug,
       seq,
@@ -761,6 +811,58 @@ export class PostgresBuildStore implements BuildStore {
       payload: event.payload,
       compatibility: event.compatibility,
     }
+  }
+
+  /**
+   * Keep a node's persisted optimization state current inside the append
+   * transaction (SPEC §7.2). The build row is already locked, so the facts
+   * row is read and written in the builds → facts lock order: one
+   * primary-key read, and for a node whose state is behind, one read of
+   * exactly the missing fold-type rows.
+   */
+  private async maintainOptimization(q: Exec, appended: AbEvent): Promise<void> {
+    const rows: Row[] = await q`SELECT node, optimization_state AS state,
+      optimization_version AS version,
+      optimization_written_through AS written_through,
+      optimization_folded_through AS folded_through
+      FROM build_dispatch_facts WHERE slug = ${appended.build}`
+    const row = rows[0]
+    const nullable = (value: unknown) => (value === null || value === undefined ? null : num(value))
+    const facts = row && {
+      node: row.node === true,
+      state: row.state,
+      version: nullable(row.version),
+      writtenThrough: nullable(row.written_through),
+      foldedThrough: nullable(row.folded_through),
+    }
+    const plan = planOptimizationMaintenance(facts, appended)
+    if (!plan.fold) return
+    const gap: Row[] = await q.unsafe(OPTIMIZATION_GAP_SQL, [
+      appended.build,
+      plan.afterSeq,
+      plan.beforeSeq,
+    ])
+    const update = applyOptimizationMaintenance(
+      plan,
+      gap.map(
+        (event) =>
+          ({
+            build: appended.build,
+            seq: num(event.seq),
+            ts: iso(event.ts),
+            actor: json(event.actor),
+            type: String(event.type),
+            payload: json(event.payload),
+          }) as AbEvent,
+      ),
+      structuredClone(appended),
+      facts!.writtenThrough,
+    )
+    await q`UPDATE build_dispatch_facts SET optimization_state = ${update.state},
+      optimization_version = ${update.version},
+      optimization_folded_through = ${update.foldedThrough},
+      optimization_due = ${update.due}
+      WHERE slug = ${appended.build}`
   }
 
   async append<T extends EventType>(slug: string, event: EventWrite<T>): Promise<EventEnvelope<T>> {

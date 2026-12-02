@@ -13,6 +13,8 @@ import {
   parseBuildPageLimitParam,
   parseChangePosition,
   parseMergedBuildWindowParams,
+  parseWorkBuildQueryParams,
+  type WorkBuildQuery,
 } from '@defrex/autobuild/remote-store'
 import {
   CursorTooOldError,
@@ -1865,10 +1867,32 @@ export function createStoreServer(opts: StoreServerOptions): StoreServer {
         if (segments[2] === 'changed-builds')
           return json(
             200,
-            await buildFeedRead(() => {
+            await buildFeedRead(async () => {
               const since = url.searchParams.get('since')
               parseChangePosition(since)
-              return store.listBuildsChangedSince(repo, since!)
+              if (url.searchParams.get('wake') !== '1')
+                return store.listBuildsChangedSince(repo, since!)
+              // The echo tells a client this server applied the option.
+              const feed = await store.listBuildsChangedSince(repo, since!, { wake: true })
+              return { ...feed, wake: true }
+            }),
+          )
+        if (segments[2] === 'wake-head')
+          return json(
+            200,
+            await buildFeedRead(async () => ({ position: await store.getRepoWakeHead(repo) })),
+          )
+        if (segments[2] === 'work-builds')
+          return json(
+            200,
+            await buildFeedRead(async () => {
+              const query = parseWorkBuildQueryParams(url.searchParams)
+              return {
+                builds: await store.listWorkBuilds(
+                  repo,
+                  query.kind === 'all' ? {} : ({ [query.kind]: query.value } as WorkBuildQuery),
+                ),
+              }
             }),
           )
         if (segments[2] === 'build-page')

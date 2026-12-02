@@ -1718,6 +1718,27 @@ adapter keeps a sorted merged-slug list. Adding the columns backfills every row
 once. `operator/merged-builds.ts` maps one page into the tool answer with no
 further read, and `operator/repo-argument.ts` holds the `repo` argument
 contract every operator binding reports.
+
+The wake index (SPEC §7.2) is the dispatcher's view of which builds need
+attention. `events/wake.ts` classifies every build and repository event type
+as wake or quiet; `store/wake-index.ts` holds the `WorkBuild` answer shape and
+query codec; `store/dispatch-facts.ts` is the pure per-build fold (duties, due
+components, node-poll observations, forge mapping) that the memory adapter
+runs at each write (`store/memory-wake-index.ts`) and the SQL backfills run
+once; `store/dispatch-optimization.ts` plans and applies the persisted
+`OptimizationState` fold. SQLite (`store/local/wake-index.ts`) and PostgreSQL
+(`packages/postgres-store/src/wake-index.ts`) keep `build_dispatch_facts` (one
+row per build with derived `work` and `due_at` columns and partial indexes over
+work builds), the keyed `build_pending_attachments` and
+`build_pending_rejections`, `node_poll_observations` and `repo_wake_positions`
+with generated triggers whose type lists come from the classification. The
+triggers carry a version suffix (`ab_dispatch_*_v1`): an open or migration
+replaces lower versions, leaves higher ones to the newer binary that installed
+them, and backfills only when it creates the tables. The append transaction
+(`appendInTx` in SQLite, `appendLocked` in PostgreSQL) reads the node's facts
+row by key and folds only an older writer's gap into the persisted state.
+Like the other additive DDL, the PostgreSQL index must be migrated before a
+hosted rollout serves `wake-head` or `work-builds`.
 `detail.ts` projects chronological session history from the same retained log,
 including a distinct transcriptless `reclaimed` ending, and `transcript.ts`
 heuristically presents ordinary opaque transcript artifacts with a raw
