@@ -264,7 +264,8 @@ displaced history under immutable exact archive refs
 - **Workspace preservation** keeps unpublished workspace commits under archive
   refs, else as BuildStore copies. When neither holds them, release is refused,
   except under abort cleanup, which records `workspace.commits-lost` and
-  releases.
+  releases, and merged completion, which releases without preserving: the
+  merged commit is already on the target.
 - There is never a branch or tag fallback. When an environment refuses non-branch
   Git pushes, as Claude Code on the web's GitHub proxy does, the GitHub adapter
   creates the same archive ref through REST ref creation and confirms it by exact

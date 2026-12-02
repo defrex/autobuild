@@ -2259,7 +2259,7 @@ describe('Dispatcher tick-time intake gate', () => {
       ...emptyTickReport(),
       merged: 1,
     })
-    expect((await h.store.getEvents(slug)).at(-1)?.type).toBe('build.completed')
+    expect((await h.store.getEvents(slug)).map((e) => e.type)).toContain('build.completed')
     expect(h.tickets.claims).toEqual([])
   })
 
@@ -3634,7 +3634,7 @@ describe('Dispatcher interrupted-dispatch recovery', () => {
 })
 
 describe('Dispatcher janitor', () => {
-  test('merged PR: pr.merged once, release, Done transition, completed{merged}; second tick no-ops', async () => {
+  test('merged PR: pr.merged once, Done transition, completed{merged}, then release without preservation; second tick no-ops', async () => {
     const h = harness({ tickets: [readyTicket('T-1', { labels: [] })] })
     const slug = await seedBuild(h, {
       ticketId: 'T-1',
@@ -3648,16 +3648,16 @@ describe('Dispatcher janitor', () => {
     expect(report).toEqual({ ...emptyTickReport(), merged: 1 })
 
     const events = await h.store.getEvents(slug)
-    expect(events.map((e) => e.type).slice(-5)).toEqual([
+    // Completion comes first, and a merged workspace is never fenced or
+    // preserved: the merged commit is on the target (#1443).
+    expect(events.map((e) => e.type).slice(-3)).toEqual([
       'pr.merged',
-      'workspace.fenced',
-      'workspace.commits-preserved',
-      'workspace.released',
       'build.completed',
+      'workspace.released',
     ])
     const prMerged = events.find((e) => e.type === 'pr.merged')
     expect(prMerged?.payload).toEqual({ sha: 'squash-1', buildTrailerPresent: false })
-    expect(events.at(-1)?.payload).toEqual({ outcome: 'merged' })
+    expect(events.at(-2)?.payload).toEqual({ outcome: 'merged' })
     expect(h.forge.getPrStateCalls).toEqual([{ workspacePath: '/local/workspace-1', number: 1 }])
     expect(h.workspaces.releases).toEqual([
       {
@@ -3824,15 +3824,19 @@ describe('Dispatcher janitor', () => {
     expect(await h.dispatcher.tick()).toEqual({
       ...emptyTickReport(),
       merged: 1,
-      swept: 1,
+      // The merged, not yet completed build is never relaunched (#1443).
       janitorFailed: 1,
       janitorDiagnostics: ['build ticket-outage: janitor failed — ticket comment unavailable'],
     })
     expect(reduceBuild(await h.store.getEvents(sibling)).status).toBe('done')
     const partial = await h.store.getEvents(failed)
     expect(partial.map((event) => event.type)).toContain('pr.merged')
-    expect(partial.map((event) => event.type)).toContain('workspace.released')
+    // The workspace is released only after completion (#1443).
+    expect(partial.map((event) => event.type)).not.toContain('workspace.released')
     expect(partial.map((event) => event.type)).not.toContain('build.completed')
+    expect(
+      partial.slice(partial.findIndex((event) => event.type === 'pr.merged')).map((e) => e.type),
+    ).not.toContain('slot.admitted')
     expect(h.tickets.transitions.filter((entry) => entry.id === 'T-bad')).toEqual([
       { id: 'T-bad', state: 'Done' },
     ])
@@ -4156,12 +4160,10 @@ describe('Dispatcher janitor', () => {
     expect(h.workspaces.releases).toEqual([])
     await h.store.releaseLease(slug, 'runner-live')
     expect(await h.dispatcher.tick()).toEqual({ ...emptyTickReport(), merged: 1 })
-    expect((await h.store.getEvents(slug)).map((event) => event.type).slice(-5)).toEqual([
+    expect((await h.store.getEvents(slug)).map((event) => event.type).slice(-3)).toEqual([
       'pr.merged',
-      'workspace.fenced',
-      'workspace.commits-preserved',
-      'workspace.released',
       'build.completed',
+      'workspace.released',
     ])
     expect(await gateObservations()).toBe(0)
   })
@@ -4202,14 +4204,12 @@ describe('Dispatcher janitor', () => {
     await h.store.releaseLease(slug, 'runner-live')
     expect(await h.dispatcher.tick()).toEqual({ ...emptyTickReport(), merged: 1 })
     const final = await h.store.getEvents(slug)
-    expect(final.map((e) => e.type).slice(-5)).toEqual([
+    expect(final.map((e) => e.type).slice(-3)).toEqual([
       'pr.merged',
-      'workspace.fenced',
-      'workspace.commits-preserved',
-      'workspace.released',
       'build.completed',
+      'workspace.released',
     ])
-    expect(final.at(-1)?.payload).toEqual({ outcome: 'merged' })
+    expect(final.at(-2)?.payload).toEqual({ outcome: 'merged' })
   })
 
   test('ungated UNSTABLE and BEHIND are safe candidates, but positive mergeability is still required', async () => {
@@ -17311,7 +17311,7 @@ describe('gated landing when GitHub GraphQL is unavailable (AUT-1217)', () => {
     expect(await h.poll()).toMatchObject({ merged: 1 })
     const done = await h.events()
     expect(typesOf(done)).toContain('pr.merged')
-    expect(typesOf(done).at(-1)).toBe('build.completed')
+    expect(typesOf(done)).toContain('build.completed')
     expect(ofType(done, 'landing.human-merge-required')).toEqual([])
   })
 

@@ -73,7 +73,10 @@ ${table === 'verify' && change === 'add' ? 'paths = ["rate-limit.txt"]' : ''}
         before.filter((e) => e.type === 'verify.started' || e.type === 'finalize.step-started')
           .length,
       )
-      expect(after.at(-1)?.type).toBe('build.completed')
+      // Merged completion records build.completed before releasing the workspace.
+      const completed = after.findIndex((e) => e.type === 'build.completed')
+      expect(completed).toBeGreaterThan(-1)
+      expect(after.slice(completed + 1).map((e) => e.type)).toEqual(['workspace.released'])
     } finally {
       await h.cleanup()
     }

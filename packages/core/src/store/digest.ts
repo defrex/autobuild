@@ -50,6 +50,10 @@ export const DIGEST_EVENT_TYPES = [
   'pr-attachment.reclaimed',
   'execution.started',
   'execution.ended',
+  // The open workspace a merged build's completion still has to release.
+  'workspace.provisioned',
+  'workspace.cleanup-required',
+  'workspace.released',
   'wait.requested',
   'wait.refused',
   'wait.entered',
@@ -128,6 +132,9 @@ export interface DigestAcc {
   executionFacts: number
   /** Sorted unique node slugs any target or parent move has named. */
   nodeTargets: string[]
+  /** The latest `workspace.provisioned` / `workspace.cleanup-required` has no
+   * later `workspace.released` (the `openBuildWorkspace` rule). */
+  workspaceOpen: boolean
   /** The latest ticket-wait fact is a request without its outcome. */
   waitPending?: true
   /** The entered ticket wait that has not ended. */
@@ -195,6 +202,7 @@ export const buildDigestReducer: IncrementalReducer<
     openInstance: null,
     executionFacts: 0,
     nodeTargets: [],
+    workspaceOpen: false,
   }),
   fold(acc, events) {
     for (const event of events) {
@@ -266,7 +274,13 @@ export const buildDigestReducer: IncrementalReducer<
           const remaining = acc.pendingRejections.filter((p) => p !== event.attemptProposal)
           acc.pendingRejections = remaining.length > 0 ? remaining : undefined
         }
-      } else if (event.type === 'execution.started') {
+      } else if (
+        event.type === 'workspace.provisioned' ||
+        event.type === 'workspace.cleanup-required'
+      )
+        acc.workspaceOpen = true
+      else if (event.type === 'workspace.released') acc.workspaceOpen = false
+      else if (event.type === 'execution.started') {
         acc.executionFacts += 1
         acc.openInstance = event.instance ?? null
       } else if (event.type === 'execution.ended') {
@@ -299,6 +313,7 @@ export const buildDigestReducer: IncrementalReducer<
     optimization,
     proposerWakeSeq,
     proposerDeferredSeq,
+    workspaceOpen,
   }) => {
     const reclaimedSet = new Set(reclaimed)
     const reclaimPending = hosted.some((seq) => !reclaimedSet.has(seq))
@@ -322,6 +337,9 @@ export const buildDigestReducer: IncrementalReducer<
       ...(waitPending ? { waitPending } : {}),
       ...(ticketWait !== undefined ? { ticketWait: structuredClone(ticketWait) } : {}),
       ...(pendingRejections?.length ? { rejectionsPending: true as const } : {}),
+      ...(terminal === 'done' && merged !== undefined && workspaceOpen
+        ? { releasePending: true as const }
+        : {}),
       nodeTargets: [...nodeTargets],
       ...(kind === 'node'
         ? {
