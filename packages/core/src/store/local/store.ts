@@ -26,11 +26,21 @@ import {
   type BuildPageFilters,
   type BuildPageOptions,
   type ChangedBuilds,
+  type ChangedBuildsOptions,
   type MergedBuild,
   type MergedBuildPage,
   type MergedBuildPageOptions,
   type MergedBuildWindow,
 } from '../build-feed'
+import { workBuildFromRow, type WorkBuildRow } from '../dispatch-facts'
+import { resolveWorkBuildQuery, type WorkBuild, type WorkBuildQuery } from '../wake-index'
+import {
+  ensureDispatchFacts,
+  OPTIMIZATION_GAP_SQL,
+  WAKE_FEED_SQL,
+  WAKE_HEAD_SQL,
+  workBuildsQuery,
+} from './wake-index'
 import type { RepoTickCompletion, RepoTickFinish, RepoTickObservation } from '../types'
 /**
  * The local BuildStore (SPEC §7.2.1): SQLite + blob directory beneath an
@@ -769,6 +779,8 @@ function ticketAssetKey(repo: string, ticketId: string, kind: string, name: stri
 export class SqliteBuildStore implements BuildStore {
   readonly catalogIdentity = READ_CATALOG_IDENTITY
   private readonly sqlite: Database
+  /** Whether the file carries the wake index; checked once, on first append. */
+  private hasDispatchFacts: boolean | undefined
   private readonly db: BunSQLiteDatabase
   /** Per-stream in-process mutex (store/streams/lock.ts): serializes a
    * stream's close against same-process appends (AUT-348). Cross-connection
@@ -809,6 +821,7 @@ export class SqliteBuildStore implements BuildStore {
       ensureBuildChangePositions(this.sqlite)
       ensureBuildListingFacts(this.sqlite)
       ensureBuildListingMergeFacts(this.sqlite)
+      ensureDispatchFacts(this.sqlite)
       for (const table of ['events', 'repo_events']) {
         const columns = this.sqlite.query(`PRAGMA table_info('${table}')`).all() as {
           name: string
@@ -893,6 +906,7 @@ export class SqliteBuildStore implements BuildStore {
       ensureBuildChangePositions(expected)
       ensureBuildListingFacts(expected)
       ensureBuildListingMergeFacts(expected)
+      ensureDispatchFacts(expected)
       // ALTER appends columns, and legacy creation-order columns have a DEFAULT
       // used only for backfill. Neither changes the target's runtime requirements.
       const catalog = (database: Database) => {
@@ -1115,11 +1129,15 @@ export class SqliteBuildStore implements BuildStore {
     return row?.position ?? '0'
   }
 
-  async listBuildsChangedSince(repo: string, position: string): Promise<ChangedBuilds> {
+  async listBuildsChangedSince(
+    repo: string,
+    position: string,
+    opts?: ChangedBuildsOptions,
+  ): Promise<ChangedBuilds> {
     const since = parseChangePosition(position)
     const rows = this.sqlite
       .query<{ head: string; slug: string | null; position: string | null }, [string, bigint]>(
-        CHANGED_BUILDS_SQL,
+        opts?.wake ? WAKE_FEED_SQL : CHANGED_BUILDS_SQL,
       )
       .all(repo, since)
     return {
@@ -1130,6 +1148,19 @@ export class SqliteBuildStore implements BuildStore {
           : [],
       ),
     }
+  }
+
+  async getRepoWakeHead(repo: string): Promise<string> {
+    return (
+      this.sqlite.query<{ position: string }, [string]>(WAKE_HEAD_SQL).get(repo)?.position ?? '0'
+    )
+  }
+
+  async listWorkBuilds(repo: string, query?: WorkBuildQuery): Promise<WorkBuild[]> {
+    const { sql: text, params } = workBuildsQuery(repo, resolveWorkBuildQuery(query))
+    return (this.sqlite.query(text).all(...params) as WorkBuildRow[]).flatMap(
+      (row) => workBuildFromRow(row) ?? [],
+    )
   }
 
   async listBuildsPage(repo: string, opts: BuildPageOptions = {}): Promise<BuildPage> {
@@ -1338,6 +1369,14 @@ export class SqliteBuildStore implements BuildStore {
       })
       .run()
     this.db.update(builds).set({ updatedAt: ts }).where(eq(builds.slug, slug)).run()
+    this.maintainOptimizationInTx(slug, {
+      build: slug,
+      seq,
+      ts,
+      actor: validated.actor,
+      type: validated.type,
+      payload: validated.payload,
+    } as AbEvent)
     return {
       build: slug,
       seq,
@@ -1347,6 +1386,78 @@ export class SqliteBuildStore implements BuildStore {
       payload: validated.payload,
       compatibility: validated.compatibility,
     }
+  }
+
+  /**
+   * Keep a node's persisted optimization state current inside the append
+   * transaction (SPEC §7.2): one primary-key read of the facts row, and for a
+   * node whose state is behind, one indexed read of exactly the missing
+   * fold-type rows. A store opened without bootstrap on a file that lacks the
+   * wake index skips it.
+   */
+  private maintainOptimizationInTx(slug: string, appended: AbEvent): void {
+    this.hasDispatchFacts ??=
+      this.sqlite
+        .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'build_dispatch_facts'")
+        .get() !== null
+    if (!this.hasDispatchFacts) return
+    const optimization = writeValidation.value!.dispatchOptimization
+    const row = this.sqlite
+      .query<
+        {
+          node: number
+          state: string | null
+          version: number | null
+          writtenThrough: number | null
+          foldedThrough: number | null
+        },
+        [string]
+      >(
+        `SELECT node, optimization_state AS state, optimization_version AS version,
+         optimization_written_through AS writtenThrough, optimization_folded_through AS foldedThrough
+         FROM build_dispatch_facts WHERE slug = ?`,
+      )
+      .get(slug)
+    const plan = optimization.planOptimizationMaintenance(
+      row && { ...row, node: row.node === 1 },
+      appended,
+    )
+    if (!plan.fold) return
+    const rows = this.sqlite
+      .query<
+        { seq: number; ts: string; actor: string; type: string; payload: string },
+        [string, number, number]
+      >(OPTIMIZATION_GAP_SQL)
+      .all(slug, plan.afterSeq, plan.beforeSeq)
+      .map(
+        (event) =>
+          ({
+            build: slug,
+            seq: event.seq,
+            ts: event.ts,
+            actor: JSON.parse(event.actor),
+            type: event.type,
+            payload: JSON.parse(event.payload),
+          }) as AbEvent,
+      )
+    const update = optimization.applyOptimizationMaintenance(
+      plan,
+      rows,
+      structuredClone(appended),
+      row!.writtenThrough,
+    )
+    this.sqlite
+      .query(
+        `UPDATE build_dispatch_facts SET optimization_state = ?, optimization_version = ?,
+         optimization_folded_through = ?, optimization_due = ? WHERE slug = ?`,
+      )
+      .run(
+        update.state === null ? null : JSON.stringify(update.state),
+        update.version,
+        update.foldedThrough,
+        update.due,
+        slug,
+      )
   }
 
   async append<T extends EventType>(slug: string, event: EventWrite<T>): Promise<EventEnvelope<T>> {

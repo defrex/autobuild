@@ -1151,9 +1151,12 @@ test('repository counter survives reopen, concurrent handles, SQL rollback and l
   const second = openLocalStore(root)
   try {
     await first.createBuild({ slug: 'counter', repo: 'repo' })
-    expect(await second.getRepoChangePosition('repo')).toBe('1')
+    // Creation is a wake, which advances the counter a second time; only the
+    // order is contracted, so compare positions rather than counting bumps.
+    const created = await second.getRepoChangePosition('repo')
+    expect(BigInt(created)).toBeGreaterThan(0n)
     await second.append('counter', sampleEventWrite())
-    expect(await first.getRepoChangePosition('repo')).toBe('2')
+    expect(BigInt(await first.getRepoChangePosition('repo'))).toBeGreaterThan(BigInt(created))
     // Exercise the existing database write paths directly: triggers own updates.
     const sqlite = (first as unknown as { sqlite: Database }).sqlite
     sqlite.exec("UPDATE repo_change_positions SET position = 9007199254740993 WHERE repo = 'repo'")
@@ -1222,9 +1225,20 @@ function sqliteOf(store: SqliteBuildStore): Database {
   return (store as unknown as { sqlite: Database }).sqlite
 }
 
+/** Remove the wake index, as a database from before it has none. */
+function dropDispatchFacts(sqlite: Database): void {
+  const triggers = sqlite
+    .query("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'ab_dispatch_%'")
+    .all() as { name: string }[]
+  for (const { name } of triggers) sqlite.exec(`DROP TRIGGER "${name}"`)
+  sqlite.exec(`DROP TABLE build_pending_attachments; DROP TABLE build_pending_rejections;
+    DROP TABLE node_poll_observations; DROP TABLE build_dispatch_facts; DROP TABLE repo_wake_positions;`)
+}
+
 test('opening a pre-feed database backfills build positions once at a bumped head', async () => {
   const root = await freshRoot()
   const old = openLocalStore(root)
+  dropDispatchFacts(sqliteOf(old))
   await old.createBuild({ slug: 'old-a', repo: 'repo' })
   await old.createBuild({ slug: 'old-b', repo: 'repo' })
   await old.append('old-a', sampleEventWrite())
