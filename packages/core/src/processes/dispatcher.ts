@@ -9889,6 +9889,43 @@ export class Dispatcher {
     )
   }
 
+  /** The builds that can answer an attempt's creation: at most two point
+   * reads at its proposed slug and the slug its own key derives. */
+  private async creationCandidates(
+    attempt: TicketPreparation,
+    slug: string,
+  ): Promise<BuildRecord[]> {
+    const candidates = attempt.creationKey
+      ? [slug, creationBuildSlug(this.deps.repo, slug, attempt.creationKey)]
+      : [slug]
+    const found: BuildRecord[] = []
+    for (const candidate of candidates) {
+      const record = await this.store.getBuild(candidate)
+      if (record) found.push(record)
+    }
+    return found
+  }
+
+  /** A create the work deadline cut after it may have committed: the one
+   * build this attempt owns, read back under the teardown scope, or
+   * undefined when that cannot be confirmed (preparation recovery then
+   * decides, as for any rejected create). */
+  private async cutCreation(
+    attempt: TicketPreparation,
+    slug: string,
+  ): Promise<BuildRecord | undefined> {
+    try {
+      return await this.scoped(async () => {
+        const found = await this.creationCandidates(attempt, slug)
+        if (found.length !== 1) return undefined
+        return (await this.preparationOwns(attempt, found[0]!)) ? found[0] : undefined
+      })
+    } catch (error) {
+      rethrowAuthorityLapse(error)
+      return undefined
+    }
+  }
+
   private async recoverTicketPreparation(attempt: TicketPreparation): Promise<void> {
     try {
       // A rejected create can have committed. Unavailable or conflicting readback
@@ -9897,14 +9934,7 @@ export class Dispatcher {
       // its own key derives (allocating store): at most two point reads, and
       // never another attempt's build.
       if (attempt.slug) {
-        const candidates = attempt.creationKey
-          ? [attempt.slug, creationBuildSlug(this.deps.repo, attempt.slug, attempt.creationKey)]
-          : [attempt.slug]
-        const found: BuildRecord[] = []
-        for (const slug of candidates) {
-          const record = await this.store.getBuild(slug)
-          if (record) found.push(record)
-        }
+        const found = await this.creationCandidates(attempt, attempt.slug)
         if (found.length > 1)
           return await this.abandonPreparation(
             attempt,
@@ -10767,19 +10797,33 @@ export class Dispatcher {
         // a work deadline that cuts anything after it must carry the start.
         record = await this.trackStart(
           (async () => {
-            const created = await store.createBuild({
-              slug,
-              repo: this.deps.repo,
-              ticket: ticket.ref,
-              branch,
-              ...(repoOrigin !== undefined ? { repoOrigin } : {}),
-              ...(creationKey !== undefined ? { creationKey } : {}),
-              created: {
-                actor: DISPATCHER,
-                type: 'build.created',
-                payload: this.buildCreatedPayload(ticket.ref, this.deps.repo, createdSeed),
-              },
-            })
+            const created = await store
+              .createBuild({
+                slug,
+                repo: this.deps.repo,
+                ticket: ticket.ref,
+                branch,
+                ...(repoOrigin !== undefined ? { repoOrigin } : {}),
+                ...(creationKey !== undefined ? { creationKey } : {}),
+                created: {
+                  actor: DISPATCHER,
+                  type: 'build.created',
+                  payload: this.buildCreatedPayload(ticket.ref, this.deps.repo, createdSeed),
+                },
+              })
+              .catch(async (error: unknown) => {
+                // The deadline may have cut only the acknowledgement: a
+                // committed `build.created` admitted the build, so resolve
+                // the preparation and carry its first provision.
+                if (!this.budgetSpent(this.tickOpts)) throw error
+                const owned = await this.cutCreation(attempt, slug)
+                if (owned === undefined) throw error
+                established = true
+                await this.scoped(() => this.preparationResolved(attempt, 'owned')).catch(
+                  (resolution: unknown) => rethrowAuthorityLapse(resolution),
+                )
+                return this.carryCutFirstDispatch(owned.slug, error)
+              })
             established = true
             await this.preparationResolved(attempt, 'owned').catch((error: unknown) =>
               this.carryCutFirstDispatch(created.slug, error),

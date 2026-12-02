@@ -345,6 +345,41 @@ describe('a first provision deferred after a claim', () => {
     expectNothingCharged(await h.types(slug))
   })
 
+  test('is carried when the deadline cuts the acknowledgement of its committed create', async () => {
+    const h = harness()
+    h.tickets.add(ticket('T-ack'))
+    const create = h.store.createBuild.bind(h.store)
+    let cut = false
+    h.store.createBuild = async (input) => {
+      const record = await create(input)
+      if (!cut) {
+        cut = true
+        h.clock.advance(WINDOW)
+        throw new Error('work deadline cancelled the create acknowledgement')
+      }
+      return record
+    }
+    await h.invoke(true).catch(() => {})
+    const [record] = await h.store.listBuilds()
+    const slug = record!.slug
+    expect(await h.types(slug)).toContain('build.created')
+    expect(h.launches).toEqual([])
+    expect((await h.hints()).at(-1)).toEqual([{ slug, step: 'provision' }])
+    // The preparation resolved as owned: no hand-back, no failure.
+    const preparation = (await h.store.getRepoEvents(REPO))
+      .filter((event) => event.type.startsWith('ticket-preparation.'))
+      .map((event) => event.type)
+    expect(preparation).not.toContain('ticket-preparation.failed')
+    expect(preparation.at(-1)).toBe('ticket-preparation.resolved')
+
+    h.calls.length = 0
+    await h.invoke()
+    expect(h.calls[0]).toBe(`provision:ab/${slug}`)
+    expect(h.launches).toContain(slug)
+    expect((await h.hints()).at(-1)).toEqual([])
+    expectNothingCharged(await h.types(slug))
+  })
+
   test('keeps its slot while carried', async () => {
     // The sibling and the carried build fill both slots.
     const h = harness(2)
