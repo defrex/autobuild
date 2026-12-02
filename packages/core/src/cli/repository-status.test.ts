@@ -27,14 +27,29 @@ test('human output labels the repository and every dispatcher setting', () => {
 test('human repository status shows the latest bounded pass by stage, and where the deadline stopped it', () => {
   const status = projectRepositoryStatus(REPO, [])
   const stages = [
+    {
+      stage: 'continuations',
+      ms: 40_200,
+      items: 2,
+      total: 3,
+      stopped: 'share',
+      continuations: { launched: 2, carried: 0 },
+    },
     { stage: 'janitor', ms: 125_400, items: 4, total: 12, stopped: 'share' },
-    { stage: 'sweep', ms: 124_600, items: 1, total: 3, stopped: 'deadline' },
+    {
+      stage: 'sweep',
+      ms: 124_600,
+      items: 1,
+      total: 3,
+      stopped: 'deadline',
+      continuations: { launched: 0, carried: 1 },
+    },
   ] as const
   status.dispatcher.latestRun = {
     lastTick: { outcome: 'completed', counters: { stages } },
   } as unknown as RepositoryStatus['dispatcher']['latestRun']
   expect(renderRepositoryStatus(status)).toContain(
-    'last pass stages: janitor 125.4s 4/12 (share) · sweep 124.6s 1/3 (deadline); stopped by the work deadline during sweep (1 of 3)',
+    'last pass stages: continuations 40.2s 2/3 (share) continuations launched 2, carried 0 · janitor 125.4s 4/12 (share) · sweep 124.6s 1/3 (deadline) continuations launched 0, carried 1; stopped by the work deadline during sweep (1 of 3)',
   )
 })
 

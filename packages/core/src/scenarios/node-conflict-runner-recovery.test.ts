@@ -4,8 +4,9 @@
  * whichever visit recorded the restack conflict. The janitor visit that
  * replayed the conflict is not the only start path: the lease sweep starts a
  * held conflicted node with no runner, and a start a bounded pass cannot fit
- * is carried in `dispatcher.work-deferred` and runs first next pass. A slow
- * bounded first pass may instead stop before it reaches the node at all.
+ * is carried in `dispatcher.work-deferred` and runs first next pass. A
+ * bounded pass starts a held node with no runner as a continuation (#1491),
+ * before slow settlement can spend its window.
  *
  * The fake forge has no kernel repository capability, so every janitor
  * cascade visit returns before its transaction: each pass reproduces a
@@ -207,6 +208,9 @@ async function seedSlowSibling(h: Harness): Promise<void> {
   expect(await h.store.claimLease(SIBLING, `${SIBLING}-1`, DAY)).toBe(true)
 }
 
+const stage = (report: TickReport, name: string) =>
+  report.stages?.find((record) => record.stage === name)
+
 const nodeCalls = (h: Harness) => h.calls.filter((call) => call.includes(NODE))
 const provisions = async (h: Harness) =>
   (await h.types(NODE)).filter((type) => type === 'workspace.provisioned').length
@@ -233,7 +237,7 @@ describe('a held conflicted node with no runner', () => {
   })
 
   for (const deferred of [false, true])
-    test(`admitted after the conflict, it starts within two passes${deferred ? ' when the first defers' : ''}`, async () => {
+    test(`admitted after the conflict, it starts in the next pass${deferred ? ', ahead of a slow settlement' : ''}`, async () => {
       const h = harness()
       await seedSlowSibling(h)
       await seedConflictedNode(h)
@@ -243,21 +247,11 @@ describe('a held conflicted node with no runner', () => {
       await admit(h)
       h.slow(deferred)
       const first = await h.invoke()
-      if (deferred) {
-        // The slow pass cannot fit the node's start. It either reaches the
-        // provision and defers it into a hint, or, under the bounded pass's
-        // reserved admission and intake floor, never reaches the node. Either
-        // way nothing for the node starts in this pass.
-        expect(nodeCalls(h)).toEqual([])
-        expect(await provisions(h)).toBe(0)
-        const hint = ((await h.hints()).at(-1) ?? []) as Array<{ slug: string; step?: string }>
-        if (first.provisioningDeferred === 0) {
-          expect(hint.filter((entry) => entry.slug === NODE)).toEqual([])
-        } else {
-          expect(first.provisioningDeferred).toBe(1)
-          expect(hint).toEqual([{ slug: NODE, step: 'provision' }])
-        }
-      }
+      // A held node with no runner is a continuation (#1491): the bounded
+      // pass starts it in its first stage, before settlement's slow
+      // observation of the sibling could spend the window.
+      expect(nodeCalls(h)).toEqual([`provision:ab-node/${NODE}`, `launch:${NODE}`])
+      expect(stage(first, 'deferred')?.continuations).toEqual({ launched: 1, carried: 0 })
       h.slow(false)
       await h.invoke()
       expect(nodeCalls(h)).toEqual([`provision:ab-node/${NODE}`, `launch:${NODE}`])

@@ -92,8 +92,8 @@ every pass that earlier stages can't spend: F = min(max(4p, W/3), W/2) for work
 window W and preparation estimate p, with intake's reserve I = min(F/2, p + 15 s)
 inside it. The default 210 s window and 30 s estimate give F = 105 s and I = 45 s.
 Before the floor, the janitor, the lease sweep and deferred work may each start
-items for half of the time left when they begin, the other stages for a
-quarter. Admission stops when intake's reserve begins, and intake stops
+items for half of the time left when they begin, the continuations stage for
+all of it, and the other stages for a quarter. Admission stops when intake's reserve begins, and intake stops
 claiming 5 s before the work deadline so its ticket scan completes. Loops whose items stay listed (settlement, the janitor,
 hand-backs, dispatch recovery, resume and the lease sweep) continue on the next
 invocation after the last item they started; priority-ordered loops (node
@@ -110,6 +110,13 @@ decides it without waiting for intake: first, when it can rebuild slot
 occupancy from what the pass recorded, otherwise on the lease sweep's ordinary
 visit. It's admitted only into a free slot that no recorded higher-level ticket
 demand, start request or waiter takes.
+
+A continuation is a build that holds its slot and owes its next run, such as a
+leaf between phases or a conflicted node waiting to reconcile. Each pass
+launches continuations before it admits waiting builds or claims tickets; only
+manual and urgent start requests go first. A continuation the pass doesn't
+reach is carried, and the next invocation launches it first. The `stages:` line
+counts them as `continuations launched N, carried M`.
 
 ### Origin-mode dispatcher with remote workspaces
 

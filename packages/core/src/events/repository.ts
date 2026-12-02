@@ -57,6 +57,7 @@ import { forgeRequestCountsSchema } from '../ports/forge-telemetry'
 export const PASS_STAGE_NAMES = [
   'deferred',
   'settlement',
+  'continuations',
   'preparations',
   'janitor',
   'recovery',
@@ -83,6 +84,7 @@ export const PASS_STAGE_PART_NAMES = [
   'parked',
   'harvest-trigger',
   'context',
+  'continuations',
 ] as const
 /** The loops that continue from a saved position on the next bounded pass:
  * handling one of their items does not remove it. */
@@ -125,6 +127,9 @@ const passStageRecordSchema = z.strictObject({
     .optional(),
   /** Admissions beyond the ones stored; the dispatch log named them all. */
   admissionsOmitted: passCount.optional(),
+  /** Running builds whose next run this stage launched, and those the pass
+   * carried to the next one (#1491). Display only. */
+  continuations: z.strictObject({ launched: passCount, carried: passCount }).optional(),
   parts: z
     .array(
       z.strictObject({
