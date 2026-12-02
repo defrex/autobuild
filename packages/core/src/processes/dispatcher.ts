@@ -349,6 +349,21 @@ import { isRemoteWorkspace } from '../events/workspace-remote'
 import type { AbEvent, EventWrite } from '../events/catalog'
 import type { AbortDestination, EventPayload, PinnedAsset } from '../events/payloads'
 import type { RepositoryEventPayload, TicketStartOutcome } from '../events/repository'
+import type { JanitorVisitsArtifact } from '../events/repository'
+import { JANITOR_VISITS_ARTIFACT } from '../store/retention'
+import {
+  enterJanitorOperation,
+  failJanitorVisit,
+  JanitorPassMeter,
+  JanitorVisitBuffer,
+  meterExec,
+  meterForge,
+  meterTickets,
+  meterWorkspaces,
+  noteJanitorCall,
+  unmeter,
+  type JanitorPassRecord,
+} from './janitor-meter'
 import { ticketStartKey, type PendingTicketStart, type TicketStarts } from '../kernel/ticket-starts'
 import { handbackIdentity } from '../kernel/ticket-handbacks'
 import type { IdSource } from '../ids'
@@ -782,7 +797,20 @@ export interface TickReport {
   /** A bounded pass's time and items per stage (#1409); absent for an
    * unbounded pass. Display only: never a reason to publish. */
   stages?: PassStageRecord[]
+  /** This pass's janitor visits per operation (#1481), bounded and unbounded
+   * alike; absent when no visit ran. Display only. */
+  janitor?: JanitorPassRecord
 }
+
+/** Whether the janitor's receipt recovery has work for a build: an opened,
+ * unsettled node. Shared by recovery itself and the visit meter (#1481). */
+function receiptsDue(digest: BuildDigest): boolean {
+  return digest.kind === 'node' && digest.nodeOpened === true && digest.terminal === undefined
+}
+
+/** An unbounded (watch or foreground) loop deposits its janitor visit
+ * samples at most this often (#1481). */
+export const JANITOR_VISITS_DEPOSIT_INTERVAL_MS = 60_000
 
 export function emptyTickReport(): TickReport {
   return {
@@ -1788,12 +1816,22 @@ export class Dispatcher {
       deps.store instanceof RepoViewStore
         ? deps.store
         : new RepoViewStore(deps.store, { repo: deps.repo })
-    deps.forge = guardForge(deps.forge, {
-      store: this.store,
-      repo: deps.repo,
-      name: deps.config.forge,
-      now: deps.clock,
-    })
+    // The janitor meter (#1481) sits above the health guard; the guard is
+    // handed the unmetered forge, so its identity memo recognises a forge the
+    // dispatch session already guarded, and metering returns its proxy.
+    deps.forge = meterForge(
+      guardForge(unmeter(deps.forge), {
+        store: this.store,
+        repo: deps.repo,
+        name: deps.config.forge,
+        now: deps.clock,
+      }),
+    )
+    deps.exec = meterExec(deps.exec)
+    deps.workspaces = meterWorkspaces(deps.workspaces)
+    if (deps.retiredWorkspaces !== undefined)
+      deps.retiredWorkspaces = deps.retiredWorkspaces.map(meterWorkspaces)
+    deps.tickets = meterTickets(deps.tickets)
     this.leaseTtlMs = deps.opts?.leaseTtlMs ?? 0
     this.slugNamingTimeoutMs = deps.opts?.slugNamingTimeoutMs ?? DEFAULT_SLUG_NAMING_TIMEOUT_MS
     this.preparationEstimateMs = deps.opts?.preparationEstimateMs ?? DEFAULT_PREPARATION_ESTIMATE_MS
@@ -1903,6 +1941,7 @@ export class Dispatcher {
     let classified = this.deps.forge.name === 'github'
     const stop = this.deps.forge.observeRequests?.((request) => {
       const build = request.build ?? forgeRequestContext().build
+      noteJanitorCall('forge')
       total++
       if (request.outcome) {
         categories[request.outcome]++
@@ -1937,6 +1976,9 @@ export class Dispatcher {
     }
     this.lastForgeRequests = undefined
     this.pass = new PassStageTracker(() => this.deps.clock().getTime())
+    this.janitorPass = new JanitorPassMeter(() => this.deps.clock().getTime())
+    this.janitorVisitsBuffered = false
+    this.janitorVisitWriteFailure = undefined
     this.passCursorsPersisted = false
     this.passCursorWriteFailure = undefined
     this.compatibilityVerdicts.clear()
@@ -1954,10 +1996,18 @@ export class Dispatcher {
         await this.persistDeferrals()
         await this.persistPassCursors()
       }
+      await this.persistJanitorVisits()
       this.finishDeferrals(report)
       report.janitorDiagnostics.push(...this.tickAbandonments)
+      if (this.janitorVisitWriteFailure !== undefined)
+        report.janitorDiagnostics.push(
+          `janitor visit samples not recorded — ${this.janitorVisitWriteFailure}`,
+        )
+      this.janitorVisitWriteFailure = undefined
       const stages = opts.deadlineAt === undefined ? [] : this.pass.summary()
       if (stages.length > 0) report.stages = stages
+      const janitor = this.janitorPass.summary()
+      if (janitor !== undefined) report.janitor = janitor
       return report
     } catch (error) {
       try {
@@ -2379,7 +2429,12 @@ export class Dispatcher {
       for (const [slug, level] of this.tickParkedCarries)
         report.deferredDiagnostics.push(parkedCarryLine(slug, level))
     }
-    return { ...report, stages: this.pass.summary() }
+    const janitor = this.janitorPass.summary()
+    return {
+      ...report,
+      stages: this.pass.summary(),
+      ...(janitor !== undefined ? { janitor } : {}),
+    }
   }
 
   private inFlightReport: TickReport | undefined
@@ -4317,7 +4372,7 @@ export class Dispatcher {
     this.nodeChildren = undefined
     // Receipt reporting requires no forge call, capacity or workspace.
     const recoverReceipts = async (record: BuildRecord, digest: BuildDigest) => {
-      if (digest.kind !== 'node' || !digest.nodeOpened || digest.terminal) return
+      if (!receiptsDue(digest)) return
       try {
         await reportIntegrationFailures(this.store, record.slug)
       } catch (error) {
@@ -4332,7 +4387,15 @@ export class Dispatcher {
     // every node (#1409). Otherwise every episode is recovered first, before
     // the transport-budget and janitor-backoff gates.
     const bounded = this.tickOpts.deadlineAt !== undefined
-    if (!bounded) for (const { record, digest } of entries) await recoverReceipts(record, digest)
+    // Each due recovery is a segment of its build's visit sample (#1481); the
+    // build's own visit below resumes the same sample.
+    if (!bounded)
+      for (const { record, digest } of entries)
+        if (receiptsDue(digest))
+          await this.janitorPass.visit(record.slug, () => {
+            enterJanitorOperation('receipt recovery')
+            return recoverReceipts(record, digest)
+          })
     const loop = this.rotated('janitor', entries, (entry) => entry.record.slug)
     for (const entry of loop.items) {
       const { record, digest } = entry
@@ -4342,538 +4405,258 @@ export class Dispatcher {
       // due — the next invocation continues after the last one started
       // (§3.3 idempotency).
       if (!loop.start(opts, entry)) break
-      if (this.boundedListings && (await this.checkCompatibility(entry))) continue
-      await withForgeRequestContext({ build: record.slug }, async () => {
-        if (bounded) await recoverReceipts(record, digest)
-        let previous: BuildState['janitor']
-        // The stage in progress, named if this attempt's failure escalates.
-        let operation: JanitorOperation = 'build state read'
-        let attempted = false
-        let failed = false
-        try {
-          // Once a record is known, contain its complete janitor path: loading
-          // and reducing facts, cleanup, forge/ticket calls, and store writes.
-          // Existing partial facts leave the same work due on the next tick.
-          const initialFacts = await this.store.buildFacts(record.slug)
-          let { state, workspace, log } = initialFacts
-          previous = state.janitor
-          // A node's janitor acknowledges every pending control itself, a
-          // cancelling resume included; a leaf's resume that only cancelled a
-          // never-acknowledged pause holds nothing back and waits out backoff.
-          const commands = state.kind === 'node' ? state.pendingCommands : actionableCommands(state)
-          const controlDue =
-            commands.length > 0 ||
-            state.discardRequest !== undefined ||
-            (state.declined !== undefined && state.status !== 'done') ||
-            (state.pr &&
-              state.landing?.command &&
-              state.landing.command.seq !== state.landing.acknowledgedSeq)
-          // Every tick, independent of janitor backoff and idle node polling: an
-          // hours budget must fire on a node with no other activity.
-          if (state.optimization !== undefined && !mixedVersionDeferred(state)) {
-            const builds = this.boundedListings
-              ? await this.compatibleAttempts(record.slug, allBuilds)
-              : allBuilds
-            const deps = {
-              store: this.store,
-              clock: this.deps.clock,
-              migrations: this.store.repositoryFacts().ticketMigrations,
-              ticketSource: this.deps.tickets.name,
-            }
-            // Merges no settlement or marker recorded first, so a stopped
-            // node's enforcer and completion see them as they are.
-            if (await reconcileMergedAttempts(deps, record, state, builds))
-              state = (await this.store.buildFacts(record.slug)).state
-            // The active-hours clock: attempt runs since the last pass, and a
-            // stopped node's one settlement, ahead of every early return.
-            try {
-              if (await recordOptimizationActivity(deps, record, state, builds))
-                state = (await this.store.buildFacts(record.slug)).state
-            } catch (error) {
-              if (
-                !(error instanceof BuildDigestCapabilityError) &&
-                !(error instanceof ExecutionFactsMissingError)
-              )
-                throw error
-              report.janitorDiagnostics.push(
-                `build ${record.slug}: optimization activity not recorded — ${error.message}`,
-              )
-            }
-            if (await enforceOptimizationStop(deps, record, state, builds))
-              state = (await this.store.buildFacts(record.slug)).state
+      await this.janitorPass.visit(record.slug, () =>
+        this.janitorVisit(entry, allBuilds, report, launched, bounded, recoverReceipts),
+      )
+    }
+    loop.finish()
+  }
+
+  /** One build's janitor visit, metered per operation (#1481). */
+  private async janitorVisit(
+    entry: { record: BuildRecord; digest: BuildDigest },
+    allBuilds: { record: BuildRecord; digest: BuildDigest }[],
+    report: TickReport,
+    launched: Set<string>,
+    bounded: boolean,
+    recoverReceipts: (record: BuildRecord, digest: BuildDigest) => Promise<void>,
+  ): Promise<void> {
+    const { record, digest } = entry
+    if (this.boundedListings && (await this.checkCompatibility(entry))) return
+    await withForgeRequestContext({ build: record.slug }, async () => {
+      if (bounded && receiptsDue(digest)) {
+        enterJanitorOperation('receipt recovery')
+        await recoverReceipts(record, digest)
+        enterJanitorOperation('build read')
+      }
+      let previous: BuildState['janitor']
+      // The stage in progress, named if this attempt's failure escalates.
+      let operation: JanitorOperation = 'build state read'
+      let attempted = false
+      let failed = false
+      try {
+        // Once a record is known, contain its complete janitor path: loading
+        // and reducing facts, cleanup, forge/ticket calls, and store writes.
+        // Existing partial facts leave the same work due on the next tick.
+        const initialFacts = await this.store.buildFacts(record.slug)
+        let { state, workspace, log } = initialFacts
+        previous = state.janitor
+        // A node's janitor acknowledges every pending control itself, a
+        // cancelling resume included; a leaf's resume that only cancelled a
+        // never-acknowledged pause holds nothing back and waits out backoff.
+        const commands = state.kind === 'node' ? state.pendingCommands : actionableCommands(state)
+        const controlDue =
+          commands.length > 0 ||
+          state.discardRequest !== undefined ||
+          (state.declined !== undefined && state.status !== 'done') ||
+          (state.pr &&
+            state.landing?.command &&
+            state.landing.command.seq !== state.landing.acknowledgedSeq)
+        // Every tick, independent of janitor backoff and idle node polling: an
+        // hours budget must fire on a node with no other activity.
+        if (state.optimization !== undefined && !mixedVersionDeferred(state)) {
+          enterJanitorOperation('optimization')
+          const builds = this.boundedListings
+            ? await this.compatibleAttempts(record.slug, allBuilds)
+            : allBuilds
+          const deps = {
+            store: this.store,
+            clock: this.deps.clock,
+            migrations: this.store.repositoryFacts().ticketMigrations,
+            ticketSource: this.deps.tickets.name,
           }
-          // Read the clock only inside an episode, as before episodes could escalate.
-          if (!controlDue && previous && !janitorDue(previous, this.deps.clock())) return
-          if (mixedVersionDeferred(state)) {
-            await deferMixedVersion(this.store, record.slug)
-            return
-          }
-          // Independent of idle polling: a pending re-acceptance is read from
-          // reduced state, so it survives a crash after `spec.revised`.
-          if (
-            objectiveAcceptancePending(state) &&
-            (await this.acceptRevisedObjective(record, state, report))
-          )
+          // Merges no settlement or marker recorded first, so a stopped
+          // node's enforcer and completion see them as they are.
+          if (await reconcileMergedAttempts(deps, record, state, builds))
             state = (await this.store.buildFacts(record.slug)).state
-          // An optimization node's pending rejected-role moves are a
-          // post-terminal duty, like attachment reclaim: they run for open,
-          // aborted and completed nodes alike, ahead of every early return.
-          // Control commands go first, so a tracker refusing the move never
-          // blocks an abort.
-          if (state.kind === 'node' && state.optimization?.rejections.length && !controlDue) {
-            operation = 'attempt rejection'
-            attempted = true
-            if (await this.sweepAttemptRejections(record, state))
+          // The active-hours clock: attempt runs since the last pass, and a
+          // stopped node's one settlement, ahead of every early return.
+          try {
+            if (await recordOptimizationActivity(deps, record, state, builds))
               state = (await this.store.buildFacts(record.slug)).state
-            // A completed node polled only for this duty has nothing else due.
+          } catch (error) {
             if (
-              state.status === 'done' &&
-              digest.reclaimPending !== true &&
-              digest.releasePending !== true &&
-              digest.integrationAuditPending !== true
+              !(error instanceof BuildDigestCapabilityError) &&
+              !(error instanceof ExecutionFactsMissingError)
             )
-              return
-          }
-          const executionLeaseLive = this.hasLiveExecutionLease(record)
-          attempted = !executionLeaseLive
-          // Raw history, read at most once and only by a branch that acts on it:
-          // the facts above answer every quiet-path question without it.
-          let loaded: CurrentBuildFacts | undefined
-          const history = async (): Promise<CurrentBuildFacts> => {
-            loaded ??= (await readBuildFacts(this.store, record.slug)).value
-            return loaded
-          }
-          // An ended execution's open sessions would hold the leaf's landing
-          // decision; settle them in place before anything below reads it.
-          if (
-            state.kind !== 'node' &&
-            initialFacts.open === null &&
-            !executionLeaseLive &&
-            !launched.has(record.slug) &&
-            state.sessions.open.length > 0 &&
-            state.executions.length > 0
-          ) {
-            const prior = operation
-            operation = 'session settlement'
-            const facts = await this.store.buildFacts(record.slug)
-            // A done or aborted build resumes nothing: no decision is needed
-            // to end what its ended execution left open.
-            const terminal = facts.state.status === 'done' || facts.state.status === 'aborted'
-            const decision = terminal
-              ? undefined
-              : await this.decideBuild(record.slug, facts.state, facts.log, report)
-            if (
-              (terminal || decision !== undefined) &&
-              (await this.settleEndedExecutionSessions(record.slug, facts, decision))
+              throw error
+            report.janitorDiagnostics.push(
+              `build ${record.slug}: optimization activity not recorded — ${error.message}`,
             )
-              ({ state, log } = await this.store.buildFacts(record.slug))
-            operation = prior
           }
-          const pollStart = state
-          const pollChildren =
-            state.kind === 'node' ? await this.nodePollingChildren(record.slug) : []
-          const pollKey = nodeActivityKey(state, pollChildren)
-          const pollSchedule =
-            state.kind === 'node' && !nodePollingUnsettled(state)
-              ? nodePollingSchedule(
-                  state,
-                  pollKey,
-                  this.deps.config.policy,
-                  this.deps.clock(),
-                  executionLeaseLive ||
-                    initialFacts.open !== null ||
-                    initialFacts.publication.pending() ||
-                    initialFacts.publication.abandonedPending() ||
-                    undefined,
-                )
-              : undefined
+          if (await enforceOptimizationStop(deps, record, state, builds))
+            state = (await this.store.buildFacts(record.slug)).state
+          enterJanitorOperation('build read')
+        }
+        // Read the clock only inside an episode, as before episodes could escalate.
+        if (!controlDue && previous && !janitorDue(previous, this.deps.clock())) return
+        if (mixedVersionDeferred(state)) {
+          await deferMixedVersion(this.store, record.slug)
+          return
+        }
+        // Independent of idle polling: a pending re-acceptance is read from
+        // reduced state, so it survives a crash after `spec.revised`.
+        if (objectiveAcceptancePending(state)) {
+          enterJanitorOperation('optimization')
+          if (await this.acceptRevisedObjective(record, state, report))
+            state = (await this.store.buildFacts(record.slug)).state
+          enterJanitorOperation('build read')
+        }
+        // An optimization node's pending rejected-role moves are a
+        // post-terminal duty, like attachment reclaim: they run for open,
+        // aborted and completed nodes alike, ahead of every early return.
+        // Control commands go first, so a tracker refusing the move never
+        // blocks an abort.
+        if (state.kind === 'node' && state.optimization?.rejections.length && !controlDue) {
+          operation = 'attempt rejection'
+          enterJanitorOperation('attempt rejection')
+          attempted = true
+          if (await this.sweepAttemptRejections(record, state))
+            state = (await this.store.buildFacts(record.slug)).state
+          // A completed node polled only for this duty has nothing else due.
           if (
-            state.kind === 'node' &&
-            !controlDue &&
+            state.status === 'done' &&
+            digest.reclaimPending !== true &&
             digest.releasePending !== true &&
-            pollSchedule &&
-            !pollSchedule.due
-          ) {
-            attempted = false
+            digest.integrationAuditPending !== true
+          )
             return
-          }
-          let incompleteObservation = false
-          const diagnosticsBefore = report.janitorDiagnostics.length
-          const completeNodePoll = async () => {
-            if (
-              pollStart.kind !== 'node' ||
-              !pollStart.nodeOpened ||
-              incompleteObservation ||
-              executionLeaseLive ||
-              report.janitorDiagnostics.length !== diagnosticsBefore ||
-              this.outOfBudget(this.tickOpts)
-            )
-              return
-            const current = (await this.store.buildFacts(record.slug)).state
-            if (nodePollingUnsettled(current) && current.status !== 'done') return
-            const children = await this.nodePollingChildren(record.slug, true)
-            const key = nodeActivityKey(current, children)
-            // A command or child event arriving during observation stays due.
-            const commandTypes = [
-              'build.land-requested',
-              'build.hold-requested',
-              'node.restack-requested',
-              'escalation.answered',
-              'node.parent-requested',
-            ]
-            if (
-              commandTypes.some(
-                (type) => current.pollingActivity?.[type] !== pollStart.pollingActivity?.[type],
-              ) ||
-              nodeActivityKey(pollStart, children) !== pollKey
-            )
-              return
-            const now = this.deps.clock().toISOString()
-            const previousCheck = current.nodePolling
-            if (
-              !nodePollingCheckpointRequired(current, key, this.deps.config.policy, new Date(now))
-            )
-              return
-            await this.store.appendIfCurrent(record.slug, current.lastSeq, {
-              actor: DISPATCHER,
-              type: 'node.poll-checked',
-              payload: {
-                activityKey: key,
-                unchangedSince: nodePollingEvidenceValid(
-                  current,
-                  key,
-                  this.deps.config.policy,
-                  new Date(now),
-                )
-                  ? previousCheck!.unchangedSince
-                  : now,
-                nodeIdleAfterSeconds: this.deps.config.policy.nodeIdleAfterSeconds,
-                nodeIdlePollSeconds: this.deps.config.policy.nodeIdlePollSeconds,
-              },
-            })
-          }
-          let observedPr: Awaited<ReturnType<Forge['getPrState']>> | undefined
-          // A replacement head is followed first by a forge read and cancellation,
-          // ahead of node cascade, controls, or any other action for this build.
+        }
+        const executionLeaseLive = this.hasLiveExecutionLease(record)
+        attempted = !executionLeaseLive
+        // Raw history, read at most once and only by a branch that acts on it:
+        // the facts above answer every quiet-path question without it.
+        let loaded: CurrentBuildFacts | undefined
+        const history = async (): Promise<CurrentBuildFacts> => {
+          loaded ??= (await readBuildFacts(this.store, record.slug)).value
+          return loaded
+        }
+        // An ended execution's open sessions would hold the leaf's landing
+        // decision; settle them in place before anything below reads it.
+        if (
+          state.kind !== 'node' &&
+          initialFacts.open === null &&
+          !executionLeaseLive &&
+          !launched.has(record.slug) &&
+          state.sessions.open.length > 0 &&
+          state.executions.length > 0
+        ) {
+          const prior = operation
+          operation = 'session settlement'
+          const priorOp = enterJanitorOperation('session settlement')
+          const facts = await this.store.buildFacts(record.slug)
+          // A done or aborted build resumes nothing: no decision is needed
+          // to end what its ended execution left open.
+          const terminal = facts.state.status === 'done' || facts.state.status === 'aborted'
+          const decision = terminal
+            ? undefined
+            : await this.decideBuild(record.slug, facts.state, facts.log, report)
           if (
-            state.status !== 'done' &&
-            state.status !== 'aborted' &&
-            state.prState === 'open' &&
-            state.pr &&
-            state.landing?.native?.operation
-          ) {
-            operation = 'native auto-merge cancellation'
-            const path = this.forgeWorkspacePathOf(workspace)
-            const observed = await this.deps.forge.getPrState(path, state.pr.number)
-            observedPr = observed
-            if (observed.state !== 'open') {
-              await this.checkPr(
-                record,
-                {
-                  history,
-                  workspace,
-                  executionOpen: initialFacts.open !== null,
-                  observed: (pr) => {
-                    incompleteObservation ||= pr.state === 'open' && pr.mergeable === null
-                  },
-                },
+            (terminal || decision !== undefined) &&
+            (await this.settleEndedExecutionSessions(record.slug, facts, decision))
+          )
+            ({ state, log } = await this.store.buildFacts(record.slug))
+          operation = prior
+          if (priorOp !== undefined) enterJanitorOperation(priorOp)
+        }
+        const pollStart = state
+        const pollChildren =
+          state.kind === 'node' ? await this.nodePollingChildren(record.slug) : []
+        const pollKey = nodeActivityKey(state, pollChildren)
+        const pollSchedule =
+          state.kind === 'node' && !nodePollingUnsettled(state)
+            ? nodePollingSchedule(
                 state,
-                report,
-                launched,
-                executionLeaseLive,
-                observedPr,
+                pollKey,
+                this.deps.config.policy,
+                this.deps.clock(),
+                executionLeaseLive ||
+                  initialFacts.open !== null ||
+                  initialFacts.publication.pending() ||
+                  initialFacts.publication.abandonedPending() ||
+                  undefined,
               )
-              return
-            }
-            const result =
-              observed.nativeAutoMerge === false
-                ? { kind: 'applied' as const }
-                : await this.deps.forge.setAutoMerge(path, state.pr.number, false)
-            if (result.kind !== 'applied')
-              throw new Error('Replacement-head native cancellation unconfirmed')
-            observedPr = { ...observed, nativeAutoMerge: false }
-          }
-          // Pipeline/ticket/workspace state is settled, but release-asset cleanup
-          // has its own crash window after build.completed. Revisit only pending
-          // hosted handles; this never relaunches a runner or consumes capacity.
+            : undefined
+        if (
+          state.kind === 'node' &&
+          !controlDue &&
+          digest.releasePending !== true &&
+          pollSchedule &&
+          !pollSchedule.due
+        ) {
+          attempted = false
+          return
+        }
+        let incompleteObservation = false
+        const diagnosticsBefore = report.janitorDiagnostics.length
+        const completeNodePoll = async () => {
+          enterJanitorOperation('node poll checkpoint')
           if (
-            state.kind === 'node' &&
-            state.integration?.landing?.operation &&
-            !state.integration.audit
-          ) {
-            operation = 'integration landing audit'
-            await this.withKernelRepository((path) =>
-              auditIntegrationLanding({
-                store: this.store,
-                forge: this.kernelForge(),
-                exec: this.kernelForge().kernelExec ?? this.deps.exec,
-                workspacePath: path,
-                slug: record.slug,
-                id: this.deps.ids('esc'),
-              }),
-            )
-          }
-          if (state.status === 'done') {
-            // A merged build's workspace release is a post-terminal duty: its
-            // completion never waited on it (§15.7).
-            if (
-              digest.releasePending === true &&
-              state.prState === 'merged' &&
-              !executionLeaseLive
-            ) {
-              operation = 'merged workspace release'
-              await this.releaseMergedWorkspace(
-                record,
-                state.mergedSha !== undefined ? { sha: state.mergedSha } : {},
-                this.forgeWorkspacePathOf(workspace),
+            pollStart.kind !== 'node' ||
+            !pollStart.nodeOpened ||
+            incompleteObservation ||
+            executionLeaseLive ||
+            report.janitorDiagnostics.length !== diagnosticsBefore ||
+            this.outOfBudget(this.tickOpts)
+          )
+            return
+          const current = (await this.store.buildFacts(record.slug)).state
+          if (nodePollingUnsettled(current) && current.status !== 'done') return
+          const children = await this.nodePollingChildren(record.slug, true)
+          const key = nodeActivityKey(current, children)
+          // A command or child event arriving during observation stays due.
+          const commandTypes = [
+            'build.land-requested',
+            'build.hold-requested',
+            'node.restack-requested',
+            'escalation.answered',
+            'node.parent-requested',
+          ]
+          if (
+            commandTypes.some(
+              (type) => current.pollingActivity?.[type] !== pollStart.pollingActivity?.[type],
+            ) ||
+            nodeActivityKey(pollStart, children) !== pollKey
+          )
+            return
+          const now = this.deps.clock().toISOString()
+          const previousCheck = current.nodePolling
+          if (!nodePollingCheckpointRequired(current, key, this.deps.config.policy, new Date(now)))
+            return
+          await this.store.appendIfCurrent(record.slug, current.lastSeq, {
+            actor: DISPATCHER,
+            type: 'node.poll-checked',
+            payload: {
+              activityKey: key,
+              unchangedSince: nodePollingEvidenceValid(
+                current,
+                key,
+                this.deps.config.policy,
+                new Date(now),
               )
-            }
-            if (digest.reclaimPending === true) {
-              operation = 'PR attachment reclaim'
-              await this.reclaimPrAttachments(record.slug, await history())
-            }
-            return
-          }
-          if (state.kind === 'node' && state.status !== 'aborted') {
-            const command =
-              state.pendingCommands.find((c) => c.command === 'abort') ??
-              state.pendingCommands.at(0)
-            if (command !== undefined && !executionLeaseLive) {
-              operation = 'control command'
-              await this.store.append(record.slug, {
-                actor: DISPATCHER,
-                type:
-                  command.command === 'abort'
-                    ? 'build.aborted'
-                    : command.command === 'pause'
-                      ? 'build.paused'
-                      : 'build.resumed',
-                payload: {},
-              })
-              if (command.command === 'abort') {
-                // The abort ended the janitor episode (§15.5).
-                previous = undefined
-                operation = 'abort cleanup'
-                await this.cleanupAborted(record, await history(), report)
-              }
-              return
-            }
-            if (state.nodeOpened) {
-              operation = 'target observation'
-              let primed = false
-              if (
-                record.branch &&
-                state.baseBranch &&
-                !((state.status === 'paused' || janitorBlocked(state)) && !state.pr)
-              ) {
-                primed = await this.primeNodeReads(record, state, report)
-              }
-              if (
-                primed &&
-                state.pr &&
-                (
-                  await this.deps.forge.getPrState(
-                    this.deps.checkout ?? this.deps.repo,
-                    state.pr.number,
-                  )
-                ).state !== 'open'
-              ) {
-                operation = 'PR check'
-                await this.checkPr(
-                  record,
-                  {
-                    history,
-                    workspace,
-                    executionOpen: initialFacts.open !== null,
-                    observed: (pr) => {
-                      incompleteObservation ||= pr.state === 'open' && pr.mergeable === null
-                    },
-                  },
-                  state,
-                  report,
-                  launched,
-                  executionLeaseLive,
-                )
-                await completeNodePoll()
-                return
-              }
-              const previousParent = state.baseBranch
-              await this.observeTicketTarget(record, state, report)
-              loaded = undefined
-              ;({ state, workspace, log } = await this.store.buildFacts(record.slug))
-              if (record.branch && state.baseBranch && previousParent !== state.baseBranch) {
-                await this.primeNodeReads(record, state, report)
-              }
-            }
-            if ((state.status === 'paused' || janitorBlocked(state)) && !state.pr) return
-            // A merged PR has nothing left to restack onto the target.
-            if (state.nodeOpened && state.baseBranch && state.prState !== 'merged') {
-              operation = 'target observation'
-              if (
-                await this.observeTarget(
-                  record.slug,
-                  state.baseBranch,
-                  log.restack.target?.sha,
-                  report,
-                )
-              ) {
-                loaded = undefined
-                ;({ state, workspace, log } = await this.store.buildFacts(record.slug))
-              }
-            }
-            if (
-              state.nodeOpened &&
-              state.status !== 'paused' &&
-              (!janitorBlocked(state) || integrationFailed(state)) &&
-              state.prState !== 'merged' &&
-              state.prState !== 'closed' &&
-              !executionLeaseLive
-            ) {
-              operation = 'node cascade'
-              await this.prepareIntegration(record, state, report, launched, {
-                refreshOnly: true,
-              })
-              ;({ state, workspace, log } = await this.store.buildFacts(record.slug))
-              // In-flight work is never cancelled at the janitor's cut: the
-              // node transaction answers to the invocation budget.
-              await this.cascadeNode(record, state, report, launched, this.tickOpts)
-              loaded = undefined
-              ;({ state, workspace, log } = await this.store.buildFacts(record.slug))
-            }
-            if (state.nodeOpened && !executionLeaseLive) {
-              operation = 'node integration'
-              await this.prepareIntegration(record, state, report, launched)
-              loaded = undefined
-              ;({ state, workspace, log } = await this.store.buildFacts(record.slug))
-            }
-            if (state.nodeOpened !== undefined && state.pr === undefined) {
-              operation = 'empty node poll'
-              await this.pollEmptyNode(record, state)
-              await completeNodePoll()
-              return
-            }
-          }
-          // The dispatcher acknowledges any leaf abort with no runner to hear
-          // it: queued, paused or blocked with no live execution lease. The
-          // lease sweep and startup resume stand aside for the same builds, so
-          // no workspace is provisioned and no runner started just to
-          // acknowledge. Abort is destructive human judgment and therefore
-          // outranks a queued discard when both requests raced into the same
-          // stream.
-          if (!executionLeaseLive && dispatcherAcknowledgesAbort(state)) {
-            await this.store.append(record.slug, {
-              actor: DISPATCHER,
-              type: 'build.aborted',
-              payload: {},
-            } satisfies EventWrite<'build.aborted'>)
-            // The abort ended the janitor episode (§15.5).
-            previous = undefined
-            // The view folded the acknowledgement it just appended.
-            loaded = undefined
-            operation = 'abort cleanup'
-            await this.cleanupAborted(record, await history(), report)
-            return
-          }
-          // Discard is a queued-only recovery control. A request that raced with
-          // runner attachment is deliberately inert: it must never tear a live
-          // runner's workspace down or return its ticket for a duplicate build.
-          if (
-            !executionLeaseLive &&
-            janitorStatus(state) === 'queued' &&
-            state.discardRequest !== undefined
-          ) {
-            operation = 'discard cleanup'
-            await this.cleanupDiscarded(record, await history(), report)
-            return
-          }
-          if (!executionLeaseLive && state.status === 'aborted') {
-            operation = 'abort cleanup'
-            await this.cleanupAborted(record, await history(), report)
-            return
-          }
-          if (!executionLeaseLive && state.declined !== undefined) {
-            operation = 'decline settlement'
-            await this.settleDeclinedAttempt(record, await history())
-            return
-          }
-          operation = 'target observation'
-          if (state.kind !== 'node' && state.status !== 'aborted')
-            await this.observeTicketTarget(record, state, report)
-          if (
-            state.kind !== 'node' &&
-            state.status !== 'aborted' &&
-            janitorStatus(state) !== 'queued' &&
-            // A merged PR has nothing left to restack onto the target.
-            state.prState !== 'merged'
-          ) {
-            const branch = await readBuildSelector(this.store, record.slug, 'baseBranch')
-            if (branch !== undefined) {
-              if (await this.observeTarget(record.slug, branch, log.restack.target?.sha, report)) {
-                loaded = undefined
-                ;({ state, workspace, log } = await this.store.buildFacts(record.slug))
-              }
-            }
-          }
-          if (
-            state.kind !== 'node' &&
-            janitorStatus(state) !== 'queued' &&
-            state.status !== 'aborted' &&
-            state.prState !== 'merged' &&
-            state.prState !== 'closed'
-          ) {
-            const facts = await this.store.buildFacts(record.slug)
-            const target = facts.log.restack.target
-            if (target && target.branch === facts.state.baseBranch) {
-              let sample = {
-                branch: target.branch,
-                sha: target.sha,
-                head: null,
-                count: null,
-              } as EventPayload<'target.distance'>
-              try {
-                sample = await sampleTargetDistance({
-                  ...target,
-                  buildBranch: record.branch ?? `ab/${record.slug}`,
-                  ...(facts.workspace && !isRemoteWorkspace(facts.workspace)
-                    ? { localPath: this.forgeWorkspacePathOf(facts.workspace) }
-                    : {}),
-                  exec: this.deps.exec,
-                  forge: this.deps.forge,
-                })
-              } catch (error) {
-                rethrowAuthorityLapse(error)
-                if (janitorDeferral(error)) throw error
-                if (facts.log.restack.distance?.count != null)
-                  report.janitorDiagnostics.push(
-                    `build ${record.slug}: target distance failed — ${error instanceof Error ? error.message : String(error)}`,
-                  )
-              }
-              const current = await this.store.buildFacts(record.slug)
-              if (
-                current.state.status !== 'done' &&
-                current.state.status !== 'aborted' &&
-                current.state.prState !== 'merged' &&
-                current.state.prState !== 'closed' &&
-                current.state.baseBranch === target.branch &&
-                current.log.restack.target?.sha === target.sha &&
-                current.log.restack.completedAt === facts.log.restack.completedAt &&
-                current.state.implement.commits?.head === facts.state.implement.commits?.head &&
-                (current.log.restack.distance?.branch !== sample.branch ||
-                  current.log.restack.distance?.sha !== sample.sha ||
-                  current.log.restack.distance?.head !== sample.head ||
-                  current.log.restack.distance?.count !== sample.count)
-              ) {
-                await this.store.append(record.slug, {
-                  actor: DISPATCHER,
-                  type: 'target.distance',
-                  payload: sample,
-                })
-                loaded = undefined
-              }
-            }
-          }
-          if (state.pr) {
-            operation = 'PR check'
+                ? previousCheck!.unchangedSince
+                : now,
+              nodeIdleAfterSeconds: this.deps.config.policy.nodeIdleAfterSeconds,
+              nodeIdlePollSeconds: this.deps.config.policy.nodeIdlePollSeconds,
+            },
+          })
+        }
+        let observedPr: Awaited<ReturnType<Forge['getPrState']>> | undefined
+        // A replacement head is followed first by a forge read and cancellation,
+        // ahead of node cascade, controls, or any other action for this build.
+        if (
+          state.status !== 'done' &&
+          state.status !== 'aborted' &&
+          state.prState === 'open' &&
+          state.pr &&
+          state.landing?.native?.operation
+        ) {
+          operation = 'native auto-merge cancellation'
+          enterJanitorOperation('native auto-merge cancellation')
+          const path = this.forgeWorkspacePathOf(workspace)
+          const observed = await this.deps.forge.getPrState(path, state.pr.number)
+          observedPr = observed
+          if (observed.state !== 'open') {
             await this.checkPr(
               record,
               {
@@ -4890,56 +4673,384 @@ export class Dispatcher {
               executionLeaseLive,
               observedPr,
             )
-          }
-          await completeNodePoll()
-        } catch (error) {
-          // A lapsed repository lease is not this build's janitor failure.
-          if (isRepositoryAuthorityLapse(error)) {
-            attempted = false
-            throw error
-          }
-          // The guarded forge already recorded a classified rate limit as repository
-          // degradation; like the cooldown that follows it, it neither starts nor ages
-          // this build's janitor episode.
-          if (janitorDeferral(error)) {
-            attempted = false
-            if (isRecoveryDeferred(error))
-              await this.noteDeferral(
-                record.slug,
-                recoveryStepOf(error) ?? 'cleanup',
-                errorText(error),
-              )
             return
           }
-          if (error instanceof MixedVersionDeferral) {
-            attempted = false
-            return
-          }
-          failed = true
-          const message =
-            error instanceof Error || isForgeFailure(error) ? error.message : String(error)
-          await recordJanitorFailure(
-            this.store,
-            record.slug,
-            previous,
-            message,
-            this.deps.clock(),
-            this.deps.config.policy,
-            operation,
+          const result =
+            observed.nativeAutoMerge === false
+              ? { kind: 'applied' as const }
+              : await this.deps.forge.setAutoMerge(path, state.pr.number, false)
+          if (result.kind !== 'applied')
+            throw new Error('Replacement-head native cancellation unconfirmed')
+          observedPr = { ...observed, nativeAutoMerge: false }
+        }
+        // Pipeline/ticket/workspace state is settled, but release-asset cleanup
+        // has its own crash window after build.completed. Revisit only pending
+        // hosted handles; this never relaunches a runner or consumes capacity.
+        if (
+          state.kind === 'node' &&
+          state.integration?.landing?.operation &&
+          !state.integration.audit
+        ) {
+          operation = 'integration landing audit'
+          enterJanitorOperation('integration landing audit')
+          await this.withKernelRepository((path) =>
+            auditIntegrationLanding({
+              store: this.store,
+              forge: this.kernelForge(),
+              exec: this.kernelForge().kernelExec ?? this.deps.exec,
+              workspacePath: path,
+              slug: record.slug,
+              id: this.deps.ids('esc'),
+            }),
           )
-          report.janitorFailed += 1
-          report.janitorDiagnostics.push(`build ${record.slug}: janitor failed — ${message}`)
-        } finally {
-          if (attempted && !failed && previous)
+        }
+        if (state.status === 'done') {
+          // A merged build's workspace release is a post-terminal duty: its
+          // completion never waited on it (§15.7).
+          if (digest.releasePending === true && state.prState === 'merged' && !executionLeaseLive) {
+            operation = 'merged workspace release'
+            enterJanitorOperation('workspace release')
+            await this.releaseMergedWorkspace(
+              record,
+              state.mergedSha !== undefined ? { sha: state.mergedSha } : {},
+              this.forgeWorkspacePathOf(workspace),
+            )
+          }
+          if (digest.reclaimPending === true) {
+            operation = 'PR attachment reclaim'
+            enterJanitorOperation('attachment reclaim')
+            await this.reclaimPrAttachments(record.slug, await history())
+          }
+          return
+        }
+        if (state.kind === 'node' && state.status !== 'aborted') {
+          const command =
+            state.pendingCommands.find((c) => c.command === 'abort') ?? state.pendingCommands.at(0)
+          if (command !== undefined && !executionLeaseLive) {
+            operation = 'control command'
+            enterJanitorOperation('control command')
             await this.store.append(record.slug, {
               actor: DISPATCHER,
-              type: 'build.janitor-recovered',
+              type:
+                command.command === 'abort'
+                  ? 'build.aborted'
+                  : command.command === 'pause'
+                    ? 'build.paused'
+                    : 'build.resumed',
               payload: {},
             })
+            if (command.command === 'abort') {
+              // The abort ended the janitor episode (§15.5).
+              previous = undefined
+              operation = 'abort cleanup'
+              enterJanitorOperation('cleanup')
+              await this.cleanupAborted(record, await history(), report)
+            }
+            return
+          }
+          if (state.nodeOpened) {
+            operation = 'target observation'
+            enterJanitorOperation('target observation')
+            let primed = false
+            if (
+              record.branch &&
+              state.baseBranch &&
+              !((state.status === 'paused' || janitorBlocked(state)) && !state.pr)
+            ) {
+              primed = await this.primeNodeReads(record, state, report)
+            }
+            if (
+              primed &&
+              state.pr &&
+              (
+                await this.deps.forge.getPrState(
+                  this.deps.checkout ?? this.deps.repo,
+                  state.pr.number,
+                )
+              ).state !== 'open'
+            ) {
+              operation = 'PR check'
+              enterJanitorOperation('PR check')
+              await this.checkPr(
+                record,
+                {
+                  history,
+                  workspace,
+                  executionOpen: initialFacts.open !== null,
+                  observed: (pr) => {
+                    incompleteObservation ||= pr.state === 'open' && pr.mergeable === null
+                  },
+                },
+                state,
+                report,
+                launched,
+                executionLeaseLive,
+              )
+              await completeNodePoll()
+              return
+            }
+            const previousParent = state.baseBranch
+            enterJanitorOperation('ticket target observation')
+            await this.observeTicketTarget(record, state, report)
+            loaded = undefined
+            ;({ state, workspace, log } = await this.store.buildFacts(record.slug))
+            enterJanitorOperation('target observation')
+            if (record.branch && state.baseBranch && previousParent !== state.baseBranch) {
+              await this.primeNodeReads(record, state, report)
+            }
+          }
+          if ((state.status === 'paused' || janitorBlocked(state)) && !state.pr) return
+          // A merged PR has nothing left to restack onto the target.
+          if (state.nodeOpened && state.baseBranch && state.prState !== 'merged') {
+            operation = 'target observation'
+            enterJanitorOperation('target observation')
+            if (
+              await this.observeTarget(
+                record.slug,
+                state.baseBranch,
+                log.restack.target?.sha,
+                report,
+              )
+            ) {
+              loaded = undefined
+              ;({ state, workspace, log } = await this.store.buildFacts(record.slug))
+            }
+          }
+          if (
+            state.nodeOpened &&
+            state.status !== 'paused' &&
+            (!janitorBlocked(state) || integrationFailed(state)) &&
+            state.prState !== 'merged' &&
+            state.prState !== 'closed' &&
+            !executionLeaseLive
+          ) {
+            operation = 'node cascade'
+            enterJanitorOperation('node integration preparation')
+            await this.prepareIntegration(record, state, report, launched, {
+              refreshOnly: true,
+            })
+            ;({ state, workspace, log } = await this.store.buildFacts(record.slug))
+            enterJanitorOperation('node cascade')
+            // In-flight work is never cancelled at the janitor's cut: the
+            // node transaction answers to the invocation budget.
+            await this.cascadeNode(record, state, report, launched, this.tickOpts)
+            loaded = undefined
+            ;({ state, workspace, log } = await this.store.buildFacts(record.slug))
+          }
+          if (state.nodeOpened && !executionLeaseLive) {
+            operation = 'node integration'
+            enterJanitorOperation('node integration')
+            await this.prepareIntegration(record, state, report, launched)
+            loaded = undefined
+            ;({ state, workspace, log } = await this.store.buildFacts(record.slug))
+          }
+          if (state.nodeOpened !== undefined && state.pr === undefined) {
+            operation = 'empty node poll'
+            enterJanitorOperation('empty node poll')
+            await this.pollEmptyNode(record, state)
+            await completeNodePoll()
+            return
+          }
         }
-      })
-    }
-    loop.finish()
+        // The dispatcher acknowledges any leaf abort with no runner to hear
+        // it: queued, paused or blocked with no live execution lease. The
+        // lease sweep and startup resume stand aside for the same builds, so
+        // no workspace is provisioned and no runner started just to
+        // acknowledge. Abort is destructive human judgment and therefore
+        // outranks a queued discard when both requests raced into the same
+        // stream.
+        if (!executionLeaseLive && dispatcherAcknowledgesAbort(state)) {
+          enterJanitorOperation('cleanup')
+          await this.store.append(record.slug, {
+            actor: DISPATCHER,
+            type: 'build.aborted',
+            payload: {},
+          } satisfies EventWrite<'build.aborted'>)
+          // The abort ended the janitor episode (§15.5).
+          previous = undefined
+          // The view folded the acknowledgement it just appended.
+          loaded = undefined
+          operation = 'abort cleanup'
+          enterJanitorOperation('cleanup')
+          await this.cleanupAborted(record, await history(), report)
+          return
+        }
+        // Discard is a queued-only recovery control. A request that raced with
+        // runner attachment is deliberately inert: it must never tear a live
+        // runner's workspace down or return its ticket for a duplicate build.
+        if (
+          !executionLeaseLive &&
+          janitorStatus(state) === 'queued' &&
+          state.discardRequest !== undefined
+        ) {
+          operation = 'discard cleanup'
+          enterJanitorOperation('cleanup')
+          await this.cleanupDiscarded(record, await history(), report)
+          return
+        }
+        if (!executionLeaseLive && state.status === 'aborted') {
+          operation = 'abort cleanup'
+          enterJanitorOperation('cleanup')
+          await this.cleanupAborted(record, await history(), report)
+          return
+        }
+        if (!executionLeaseLive && state.declined !== undefined) {
+          operation = 'decline settlement'
+          enterJanitorOperation('cleanup')
+          await this.settleDeclinedAttempt(record, await history())
+          return
+        }
+        operation = 'target observation'
+        if (state.kind !== 'node' && state.status !== 'aborted') {
+          enterJanitorOperation('ticket target observation')
+          await this.observeTicketTarget(record, state, report)
+        }
+        enterJanitorOperation('target observation')
+        if (
+          state.kind !== 'node' &&
+          state.status !== 'aborted' &&
+          janitorStatus(state) !== 'queued' &&
+          // A merged PR has nothing left to restack onto the target.
+          state.prState !== 'merged'
+        ) {
+          const branch = await readBuildSelector(this.store, record.slug, 'baseBranch')
+          if (branch !== undefined) {
+            if (await this.observeTarget(record.slug, branch, log.restack.target?.sha, report)) {
+              loaded = undefined
+              ;({ state, workspace, log } = await this.store.buildFacts(record.slug))
+            }
+          }
+        }
+        if (
+          state.kind !== 'node' &&
+          janitorStatus(state) !== 'queued' &&
+          state.status !== 'aborted' &&
+          state.prState !== 'merged' &&
+          state.prState !== 'closed'
+        ) {
+          enterJanitorOperation('target distance')
+          const facts = await this.store.buildFacts(record.slug)
+          const target = facts.log.restack.target
+          if (target && target.branch === facts.state.baseBranch) {
+            let sample = {
+              branch: target.branch,
+              sha: target.sha,
+              head: null,
+              count: null,
+            } as EventPayload<'target.distance'>
+            try {
+              sample = await sampleTargetDistance({
+                ...target,
+                buildBranch: record.branch ?? `ab/${record.slug}`,
+                ...(facts.workspace && !isRemoteWorkspace(facts.workspace)
+                  ? { localPath: this.forgeWorkspacePathOf(facts.workspace) }
+                  : {}),
+                exec: this.deps.exec,
+                forge: this.deps.forge,
+              })
+            } catch (error) {
+              rethrowAuthorityLapse(error)
+              if (janitorDeferral(error)) throw error
+              if (facts.log.restack.distance?.count != null)
+                report.janitorDiagnostics.push(
+                  `build ${record.slug}: target distance failed — ${error instanceof Error ? error.message : String(error)}`,
+                )
+            }
+            const current = await this.store.buildFacts(record.slug)
+            if (
+              current.state.status !== 'done' &&
+              current.state.status !== 'aborted' &&
+              current.state.prState !== 'merged' &&
+              current.state.prState !== 'closed' &&
+              current.state.baseBranch === target.branch &&
+              current.log.restack.target?.sha === target.sha &&
+              current.log.restack.completedAt === facts.log.restack.completedAt &&
+              current.state.implement.commits?.head === facts.state.implement.commits?.head &&
+              (current.log.restack.distance?.branch !== sample.branch ||
+                current.log.restack.distance?.sha !== sample.sha ||
+                current.log.restack.distance?.head !== sample.head ||
+                current.log.restack.distance?.count !== sample.count)
+            ) {
+              await this.store.append(record.slug, {
+                actor: DISPATCHER,
+                type: 'target.distance',
+                payload: sample,
+              })
+              loaded = undefined
+            }
+          }
+        }
+        if (state.pr) {
+          operation = 'PR check'
+          enterJanitorOperation('PR check')
+          await this.checkPr(
+            record,
+            {
+              history,
+              workspace,
+              executionOpen: initialFacts.open !== null,
+              observed: (pr) => {
+                incompleteObservation ||= pr.state === 'open' && pr.mergeable === null
+              },
+            },
+            state,
+            report,
+            launched,
+            executionLeaseLive,
+            observedPr,
+          )
+        }
+        await completeNodePoll()
+      } catch (error) {
+        // A lapsed repository lease is not this build's janitor failure.
+        if (isRepositoryAuthorityLapse(error)) {
+          attempted = false
+          throw error
+        }
+        // The guarded forge already recorded a classified rate limit as repository
+        // degradation; like the cooldown that follows it, it neither starts nor ages
+        // this build's janitor episode.
+        if (janitorDeferral(error)) {
+          attempted = false
+          if (isRecoveryDeferred(error))
+            await this.noteDeferral(
+              record.slug,
+              recoveryStepOf(error) ?? 'cleanup',
+              errorText(error),
+            )
+          return
+        }
+        if (error instanceof MixedVersionDeferral) {
+          attempted = false
+          return
+        }
+        failed = true
+        enterJanitorOperation('episode settlement')
+        failJanitorVisit()
+        const message =
+          error instanceof Error || isForgeFailure(error) ? error.message : String(error)
+        await recordJanitorFailure(
+          this.store,
+          record.slug,
+          previous,
+          message,
+          this.deps.clock(),
+          this.deps.config.policy,
+          operation,
+        )
+        report.janitorFailed += 1
+        report.janitorDiagnostics.push(`build ${record.slug}: janitor failed — ${message}`)
+      } finally {
+        if (attempted && !failed && previous) {
+          enterJanitorOperation('episode settlement')
+          await this.store.append(record.slug, {
+            actor: DISPATCHER,
+            type: 'build.janitor-recovered',
+            payload: {},
+          })
+        }
+      }
+    })
   }
 
   /** The intake preflight's dependency listing (#1409). In a bounded pass the
@@ -10644,6 +10755,55 @@ export class Dispatcher {
     })
     this.deferralWrites = write.catch(() => {})
     return write
+  }
+
+  /** This tick's janitor visits per operation (#1481). */
+  private janitorPass = new JanitorPassMeter(() => this.deps.clock().getTime())
+  /** Visits waiting for a deposit; kept across ticks so an unbounded loop
+   * writes at most one deposit a minute. */
+  private readonly janitorBuffer = new JanitorVisitBuffer()
+  private janitorDepositedAt: number | undefined
+  /** Whether this tick's visits already joined the buffer. */
+  private janitorVisitsBuffered = false
+  private janitorVisitWriteFailure: string | undefined
+
+  /** Deposit the janitor visits this pass finished (#1481): one
+   * retention-managed repository artifact, never an event, so no journal
+   * reader sees a new row. A bounded pass deposits whenever it visited; an
+   * unbounded loop at most once per {@link JANITOR_VISITS_DEPOSIT_INTERVAL_MS}.
+   * Best effort, through the scheduling-hint write discipline. Public for
+   * bounded teardown, like `persistPassPositions`. */
+  async persistJanitorVisits(): Promise<void> {
+    if (!this.janitorVisitsBuffered) {
+      this.janitorVisitsBuffered = true
+      this.janitorBuffer.push(this.janitorPass.samples())
+    }
+    const bounded = this.tickOpts.deadlineAt !== undefined
+    const now = this.deps.clock().getTime()
+    if (
+      !bounded &&
+      this.janitorDepositedAt !== undefined &&
+      now - this.janitorDepositedAt < JANITOR_VISITS_DEPOSIT_INTERVAL_MS
+    )
+      return
+    const pending = this.janitorBuffer.take()
+    if (pending === undefined) return
+    const content: JanitorVisitsArtifact = {
+      at: new Date(now).toISOString(),
+      bounded,
+      visits: pending.visits,
+    }
+    const outcome = await this.writeHint(() =>
+      this.store.putRepoArtifact(this.deps.repo, {
+        kind: JANITOR_VISITS_ARTIFACT,
+        content: JSON.stringify(content),
+        metadata: { builds: pending.builds },
+      }),
+    )
+    if (outcome === true) {
+      this.janitorBuffer.clear()
+      this.janitorDepositedAt = now
+    } else if (outcome !== false) this.janitorVisitWriteFailure = outcome
   }
 
   /** A hint write failure this tick, reported once in the tick's diagnostics. */
