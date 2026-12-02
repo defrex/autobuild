@@ -25,6 +25,13 @@ import {
   type RetentionOutcome,
 } from './history-retention'
 import { readRetainedPack, RetainedCopyInvalid } from './replay-retention'
+import {
+  classifyTrackedDirt,
+  formatPathList,
+  listTrackedDirt,
+  restoreTrackedPaths,
+  TrackedDirtRefusal,
+} from './tracked-dirt'
 
 export type ReconcileTransaction = EventPayload<'reconcile.prepared'>
 export interface RestackDeps {
@@ -36,6 +43,9 @@ export interface RestackDeps {
   instance?: string
   clock?: import('../store/types').Clock
   beforeRewrite?: () => Promise<void>
+  /** Declared `[[generated]]` entries: their tracked dirt is discarded before
+   * a replay instead of refusing preparation. */
+  generated?: readonly GeneratedEntry[]
   probeCandidate?: (input: {
     ref: string
     slug: string
@@ -578,11 +588,15 @@ async function continuePreparation(
       (e) => e.type === 'reconcile.publish-intended' && e.payload.id === transaction.id,
     )
     if (intent?.type === 'reconcile.publish-intended') {
+      // The frozen candidate publishes exactly as recorded, so dirt is
+      // classified even when the workspace already holds it (a same-workspace
+      // relaunch): generated dirt is discarded, undeclared dirt refuses.
+      await settleTrackedDirt(deps, {
+        operation: deps.automatic ? 'restack' : 'reconcile',
+        id: transaction.id,
+        prefix: 'cannot publish an intended replay over local changes',
+      })
       if (currentHead === intent.payload.headSha && parent === transaction.targetBase) return
-      if ((await output(deps, ['status', '--porcelain', '--untracked-files=no'])) !== '')
-        throw new Error(
-          'cannot restore an intended replay over local changes; preserve and inspect them',
-        )
       const candidate = intent.payload.headSha
       await restoreOrRedo(ctx, candidate)
       await deps.beforeRewrite?.()
@@ -593,8 +607,17 @@ async function continuePreparation(
       parent === transaction.targetBase &&
       currentHead !== transaction.workspaceHead &&
       buildTrailers(await output(deps, ['show', '-s', '--format=%B', 'HEAD'])).join() === deps.slug
-    )
+    ) {
+      // A completed automatic replay is about to record its intent: classify
+      // dirt now. A resolver's uncommitted work is left to its session.
+      if (deps.automatic !== undefined)
+        await settleTrackedDirt(deps, {
+          operation: 'restack',
+          id: transaction.id,
+          prefix: 'cannot publish a replay over local changes',
+        })
       return
+    }
     // A replacement workspace without a resolved intent replays the same durable
     // change; no resolver-authored result is discarded.
   }
@@ -626,10 +649,11 @@ async function continuePreparation(
         head !== transaction.workspaceHead
       )
     ) {
-      if ((await output(deps, ['status', '--porcelain', '--untracked-files=no'])) !== '')
-        throw new Error(
-          'reconcile preparation requires a clean tracked worktree; preserve and inspect local work',
-        )
+      await settleTrackedDirt(deps, {
+        operation: deps.automatic ? 'restack' : 'reconcile',
+        id: transaction.id,
+        prefix: 'reconcile preparation requires a clean tracked worktree',
+      })
       await deps.beforeRewrite?.()
       await git(deps, ['checkout', '--detach', transaction.targetBase])
       const result = await commitGit(
@@ -672,6 +696,45 @@ async function continuePreparation(
               .sort(),
           }
         : {}),
+    },
+  })
+}
+
+/**
+ * The pre-replay clean-tree gate. A clean tree passes. Dirt confined to
+ * declared `[[generated]]` paths is restored to HEAD and recorded once as an
+ * observation. Any undeclared dirt refuses with `TrackedDirtRefusal` naming
+ * those paths, and nothing is touched, not even generated paths in the set.
+ */
+export async function settleTrackedDirt(
+  deps: Pick<RestackDeps, 'store' | 'slug' | 'exec' | 'workspacePath' | 'generated'> &
+    Partial<Pick<RestackDeps, 'beforeRewrite'>>,
+  input: { operation: 'restack' | 'reconcile'; id: string; prefix?: string },
+): Promise<void> {
+  const dirt = await listTrackedDirt(deps.exec, deps.workspacePath)
+  if (dirt.length === 0) return
+  const { undeclared } = classifyTrackedDirt(dirt, deps.generated ?? [])
+  if (undeclared.length > 0)
+    throw new TrackedDirtRefusal(
+      input.prefix ?? `${input.operation} preparation requires a clean tracked worktree`,
+      undeclared,
+    )
+  await deps.beforeRewrite?.()
+  await restoreTrackedPaths(deps.exec, deps.workspacePath, dirt)
+  const id = `${input.operation}:${input.id}:generated-dirt:${createHash('sha256')
+    .update(JSON.stringify(dirt))
+    .digest('hex')}`
+  const { observations } = (await readBuildFacts(deps.store, deps.slug)).value
+  if (observations.some((entry) => entry.id === id)) return
+  await deps.store.append(deps.slug, {
+    actor: KERNEL,
+    type: 'observation.recorded',
+    payload: {
+      id,
+      kind: 'followup',
+      summary: `Discarded uncommitted [[generated]] changes before ${input.operation} preparation: ${formatPathList(dirt)}`,
+      files: dirt,
+      refs: [`${input.operation}:${input.id}`],
     },
   })
 }
