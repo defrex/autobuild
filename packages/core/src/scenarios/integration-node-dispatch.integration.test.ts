@@ -2214,3 +2214,217 @@ test('a node restack that resumes after repository authority lapsed rewrites not
     await h.cleanup()
   }
 }, 30_000)
+
+/** A genuine SDK `APIError` for one Vercel provider response. */
+async function vercelSdkError(status: number, body: unknown): Promise<unknown> {
+  const { createVercelSdkFacade } = await import('../ports/workspace/vercel-sandbox')
+  const facade = createVercelSdkFacade(
+    { VERCEL_TOKEN: 'host-only', VERCEL_TEAM_ID: 'team_test', VERCEL_PROJECT_ID: 'prj_test' },
+    (async () =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { 'content-type': 'application/json' },
+      })) as unknown as typeof globalThis.fetch,
+  )
+  return facade.get('named').then(
+    () => {
+      throw new Error(`HTTP ${status} resolved instead of rejecting`)
+    },
+    (error: unknown) => error,
+  )
+}
+
+test('a stopped node workspace whose snapshot expired is released and the node re-verifies in a fresh workspace', async (makeHarness) => {
+  const { GitWorktreeProvider } = await import('../ports/workspace/git-worktree')
+  const { VercelSandboxProvider } = await import('../ports/workspace/vercel-sandbox')
+  type Facade = import('../ports/workspace/vercel-sandbox').VercelSandboxFacade
+  type Handle = import('../ports/workspace/vercel-sandbox').VercelSandboxHandle
+  type WorkspaceHandle = import('../ports/types').WorkspaceHandle
+  // Production responses for an expired session snapshot (FLINT-1504).
+  const resumeRefused = await vercelSdkError(410, {
+    error: { message: 'Cannot resume sandbox: no snapshot available' },
+  })
+  const purgeExpired = await vercelSdkError(400, {
+    error: { message: 'Snapshot expired or deleted' },
+  })
+  const expired = new Set<string>()
+  const seen: string[] = []
+  const untouchable = () => {
+    throw new Error('a snapshot-expired sandbox runs nothing')
+  }
+  const stopped = (name: string): Handle => ({
+    name,
+    sessionStatus: 'stopped',
+    getCommand: untouchable,
+    runCommand: untouchable,
+    writeFiles: untouchable,
+    stop: untouchable,
+    delete: untouchable,
+    update: untouchable,
+    extendTimeout: untouchable,
+  })
+  const facade: Facade = {
+    get: async (name) => (expired.has(name) ? stopped(name) : null),
+    resume: async () => {
+      seen.push('resume-refused')
+      throw resumeRefused
+    },
+    create: async () => {
+      throw new Error('the scenario never creates a sandbox')
+    },
+    deleteByName: async (name) => (expired.delete(name) ? 'confirmed' : 'absent'),
+    listSnapshots: async (name) =>
+      expired.has(name) ? [{ id: `snap-${name}`, sourceSessionId: 's-1', status: 'created' }] : [],
+    deleteSnapshot: async () => {
+      seen.push('purge-expired')
+      throw purgeExpired
+    },
+  }
+  const h = await makeHarness({
+    localGitForge: true,
+    // Handles marked expired are routed to the real Vercel provider over the
+    // fake facade; every other handle keeps trivial recovery over worktrees.
+    createWorkspaceProvider: ({ repoRoot, worktreeRoot }) => {
+      const inner = new GitWorktreeProvider({ root: worktreeRoot })
+      const vercel = new VercelSandboxProvider({
+        config: {
+          image: 'vercel/sandbox/universal:latest',
+          vcpus: 4,
+          timeoutSeconds: 2700,
+          failoverRegions: [],
+          environmentVariables: [],
+        },
+        env: { GITHUB_TOKEN: 'publication-secret' },
+        storeRef: 'https://store.example.test',
+        storeToken: 'scoped-token',
+        delegateCredential: async () => 'delegated-token',
+        repo: repoRoot,
+        facade,
+        exec: async () => {
+          throw new Error('the expired sandbox needs no host command')
+        },
+        observeWaitMs: 25,
+        packageArchive: async () => new Uint8Array([1]),
+      })
+      const asVercel = (handle: WorkspaceHandle) => ({ ...handle, provider: vercel.name })
+      return new Proxy(inner, {
+        get: (target, key, receiver) => {
+          if (key === 'preservation')
+            return async (input: Parameters<NonNullable<typeof vercel.publication.preserve>>[0]) =>
+              expired.has(input.ref)
+                ? vercel.publication.preserve!(input)
+                : { outcome: 'absent' as const }
+          if (key === 'recovery')
+            return {
+              fence: async (handle: WorkspaceHandle) =>
+                expired.has(handle.ref)
+                  ? vercel.recovery.fence!(asVercel(handle))
+                  : { outcome: 'confirmed' as const },
+              reap: async (handle: WorkspaceHandle) => {
+                const outcome = expired.has(handle.ref)
+                  ? await vercel.recovery.reap(asVercel(handle))
+                  : {
+                      outcome: 'confirmed' as const,
+                      snapshots: { outcome: 'confirmed' as const, deleted: 0 },
+                    }
+                await target.release(handle)
+                return outcome
+              },
+            }
+          return Reflect.get(target, key, receiver)
+        },
+      })
+    },
+    handlers: happyHandlers(),
+    tickets: [
+      { ...readyTicket('NODE', { title: 'Expiring node' }), kind: 'node' },
+      { ...readyTicket('CHILD', { title: 'Expiring child' }), target: 'NODE' },
+    ],
+  })
+  try {
+    await h.dispatcher.tick()
+    const node = (await h.store.listBuilds()).find((r) => r.ticket?.id === 'NODE')!
+    h.clock.advance(60_000)
+    await h.dispatcher.tick()
+    await h.dispatcher.drainProvisioning()
+    await h.runLatest()
+    const child = (await h.store.listBuilds()).find((r) => r.ticket?.id === 'CHILD')!
+    const childState = reduceBuild(await h.events(child.slug))
+    await h.forgeAdapter.squashMerge(h.origin, childState.pr!.number, childState.pr!.headSha, {
+      buildSlug: child.slug,
+    })
+    for (let i = 0; i < 3; i++) await h.dispatcher.tick()
+    await h.dispatcher.drainProvisioning()
+    await h.runLatest()
+    const verified = reduceBuild(await h.events(node.slug))
+    const cycle = verified.integration!.cycle!
+    await h.store.append(node.slug, {
+      actor: { kind: 'kernel' },
+      type: 'verify.completed',
+      payload: {
+        step: 'unit',
+        attempt: 2,
+        outcome: 'fail',
+        restackId: cycle.id,
+        headSha: cycle.head,
+        baseSha: cycle.parent,
+      },
+    })
+    expect(reduceBuild(await h.events(node.slug)).status).toBe('blocked')
+    // The blocked cycle's workspace stopped, and its snapshot then expired.
+    expired.add(ofType(await h.events(node.slug), 'workspace.provisioned').at(-1)!.payload.ref)
+    const before = (await h.events(node.slug)).length
+    await controlBuild({
+      store: h.store,
+      repo: h.origin,
+      slug: node.slug,
+      action: {
+        kind: 'answer',
+        resolve: {
+          kind: 'revise-spec',
+          body: {
+            kind: 'supplied',
+            origin: 'replacement.md',
+            read: async () =>
+              '# Revised node\n\n## Acceptance criteria\n- Works.\n\n## Out of scope\n- Other work.\n',
+          },
+        },
+      },
+    })
+    for (let i = 0; i < 4; i++) {
+      await h.dispatcher.tick()
+      await h.dispatcher.drainProvisioning()
+    }
+    await h.runLatest()
+    for (let i = 0; i < 2; i++) await h.dispatcher.tick()
+    const events = await h.events(node.slug)
+    const after = events.slice(before).map((event) => event.type)
+    const order = [
+      'workspace.fenced',
+      'workspace.commits-lost',
+      'infrastructure.cleanup-attempted',
+      'workspace.released',
+      'workspace.provisioned',
+    ] as const
+    const positions = order.map((type) => after.indexOf(type))
+    expect(positions.every((position) => position >= 0)).toBe(true)
+    expect([...positions].sort((a, b) => a - b)).toEqual(positions)
+    expect(
+      ofType(events.slice(before), 'infrastructure.cleanup-attempted')[0]!.payload,
+    ).toMatchObject({ outcome: 'confirmed', snapshots: { outcome: 'confirmed' } })
+    expect(ofType(events, 'build.janitor-attempt-failed')).toHaveLength(0)
+    expect(ofType(events, 'infrastructure.failed')).toHaveLength(0)
+    const prepared = ofType(events, 'integration.prepared')
+    expect(prepared).toHaveLength(2)
+    expect(
+      reduceBuild(events).verify.results.some(
+        (r) => r.restackId === prepared[1]!.payload.id && r.outcome === 'pass',
+      ),
+    ).toBe(true)
+    expect(seen).toContain('resume-refused')
+    expect(seen).toContain('purge-expired')
+    expect(expired.size).toBe(0)
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
