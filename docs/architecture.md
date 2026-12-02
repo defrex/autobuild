@@ -1886,6 +1886,18 @@ decides it again after intake. Bounded admission looks up and claims each
 request in turn, journals a claim whose preparation won't fit as a carried
 preparation that the next pass's deferred stage resumes first, and carries the
 requests it does not evaluate.
+Continuations (#1491) are classified by `continuationDue` (a held leaf) and
+`nodeContinuationNeed` (an admitted node's due janitor-owned work) in
+`kernel/dispatch-capacity.ts`. A bounded pass's `serviceContinuations` reads
+candidates from the epoch-cached listing, checks each one's compatibility and
+facts once a pass, and launches them in priority order in three places: the
+deferred stage's `continuations` part after early start preparations and
+carried builds, the `continuations` stage after settlement, and admission's
+`continuations` part after early starts and before `admitWaitingNodes`.
+`finalizeContinuationCarries` carries what remains as `launch` entries in
+`dispatcher.work-deferred.builds`, and `carriedLaunchNeed` classifies each one
+again when the next pass serves it. The stage record counts them in its
+`continuations` field.
 `kernel/build-creation.ts` derives the keyed canonical slug that the dispatcher and
 the hosted server share. The optional `BuildStore.buildCreationIdentity` port says
 whether a store creates at the exact slug (method absent), at that derived slug for

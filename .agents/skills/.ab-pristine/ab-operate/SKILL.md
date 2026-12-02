@@ -1198,7 +1198,10 @@ A pending `ab start` request may be carried to the next invocation and read
 first, or show a journaled preparation that the next invocation resumes; do
 not cancel or re-file it, and report one still pending two invocations after
 it was first read. Parked work recorded `deferred` and then `admitted` in
-intake is normal. Settlement, janitor, hand-back, recovery, resume
+intake is normal. A stage's `continuations launched N, carried M` counts
+builds owed their next run; carried ones are launched first next invocation,
+so a carry is normal under load. Report a build named in a `launch deferred`
+line that still has not launched after the next invocation. Settlement, janitor, hand-back, recovery, resume
 and lease-sweep loops continue next invocation after the last item they
 started; priority-ordered admission and intake loops keep their order.
 `tick: work deadline reached during <stage>` names the stage and part the

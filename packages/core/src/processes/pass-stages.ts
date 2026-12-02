@@ -55,9 +55,10 @@ export const PASS_STAGE_PARTS: Record<PassStage, readonly PassStagePart[]> = {
 
 /** The share of the time left when a stage starts that it may spend starting
  * new items. Intake's 1 runs it to the work deadline, and continuations' 1 to
- * the floor. A bounded pass applies the seven pre-floor shares to the time before its floor; admission's share is
- * read only by `stageCut`'s unbounded-era callers, since a bounded pass runs
- * admission to `intakeAt` (#1460). */
+ * the floor. A bounded pass applies the seven pre-floor shares to the time
+ * before its floor; admission's share is read only by `stageCut`'s
+ * unbounded-era callers, since a bounded pass runs admission to `intakeAt`
+ * (#1460). */
 export const PASS_STAGE_SHARES: Record<PassStage, number> = {
   deferred: 1 / 2,
   settlement: 1 / 4,
