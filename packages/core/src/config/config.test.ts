@@ -469,6 +469,8 @@ provisioning = [
   { name = "browser packages", command = """apt-get update
 apt-get install -y chromium""" },
   { name = "browser smoke", command = "CHROMIUM_BIN=/usr/bin/chromium ./scripts/browser-smoke.sh" },
+  { name = "quick", command = "true", timeoutSeconds = 1 },
+  { name = "slow", command = "true", timeoutSeconds = 840 },
 ]
 ${READY}`).workspace.config
     expect(config.provisioning).toEqual([
@@ -477,6 +479,8 @@ ${READY}`).workspace.config
         name: 'browser smoke',
         command: 'CHROMIUM_BIN=/usr/bin/chromium ./scripts/browser-smoke.sh',
       },
+      { name: 'quick', command: 'true', timeoutSeconds: 1 },
+      { name: 'slow', command: 'true', timeoutSeconds: 840 },
     ])
     expect(
       vercelSandboxConfigSchema.parse(
@@ -491,6 +495,10 @@ ${READY}`).workspace.config
       'provisioning = [{ name = "blank", command = "   " }]',
       'provisioning = [{ name = "same", command = "one" }, { name = "same", command = "two" }]',
       'provisioning = [{ name = "step", command = "ok", unknown = true }]',
+      'provisioning = [{ name = "step", command = "ok", timeoutSeconds = 0 }]',
+      'provisioning = [{ name = "step", command = "ok", timeoutSeconds = 841 }]',
+      'provisioning = [{ name = "step", command = "ok", timeoutSeconds = 1.5 }]',
+      'provisioning = [{ name = "step", command = "ok", timeoutSeconds = "60" }]',
     ]) {
       expect(() =>
         parseConfig(
