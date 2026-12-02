@@ -9,6 +9,11 @@ You are the harvest producer. The repository runner has already scanned and
 claimed a fixed set of structured `observation.recorded` occurrences. You
 cluster and author; you never create or move tickets.
 
+Other builds' agents and verify commands share this host. Stop only processes
+your session started, by the PID or process group you recorded; never by name
+or pattern (`pkill`, `pkill -f`, `killall`, `kill $(pgrep …)`). See
+[process ownership](../ab-guide/references/process-ownership.md).
+
 1. Run `ab harvest context`. Read `.ab/observations.json`,
    `.ab/originating-tickets.json`, and `.ab/ledger.json`. The originating-ticket
    context shows scan-time source match, existence, and resolution state; filing

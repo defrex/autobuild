@@ -927,6 +927,11 @@ waits, end the message with one line saying so, such as
 - Stop only a dispatcher this session started, only when requested, using a clean
   stop and waiting for drain. Never adopt, restart, kill or manage another
   session's dispatcher. Diagnose and report trouble without process intervention.
+- Other builds' agents and verify commands share this host. Stop only processes
+  your session started, such as `ab watch` and `ab wait` monitors, by the PID or
+  process group you recorded; never by name or pattern (`pkill`, `pkill -f`,
+  `killall`, `kill $(pgrep …)`). See
+  [process ownership](../ab-guide/references/process-ownership.md).
 - `ab web` is always permitted, including while a dispatcher is running; it is a
   read-only surface and does not acquire a dispatcher lease.
 
