@@ -19,7 +19,7 @@ Run `bun ab <command>`; `bun ab help <command>` lists flags and subcommands. See
 - `connect` — Connect to a hosted service with browser approval.
 - `disconnect` — Revoke and remove the saved credential.
 - `secrets` — List metadata, set or remove write-only project secrets. Project members and super users can also use the web Settings tab; renewing refreshing ChatGPT credentials stays in `ab accounts login <account> --project`.
-- `web` — Serve a read-only web UI of this repository's builds on loopback. See [Operator surfaces](operator-surfaces.md).
+- `web` — Serve a read-only web UI of this repository's builds on loopback; `web status` prints the hosted and live local web UI URLs from local metadata. See [Operator surfaces](operator-surfaces.md).
 
 ## For your operator agent
 
@@ -100,3 +100,5 @@ read-only UI without acquiring a dispatcher lease. `ab dispatch --web` serves th
 same UI alongside dispatch; `--plain` keeps the URL on stdout and diagnostics on
 stderr; a TTY dashboard keeps it on its top line. Both default to loopback. Serving beyond loopback has no access control;
 see [operator surfaces](operator-surfaces.md) for binding and refresh details.
+To find a UI that is already running, run `ab web status --json` instead of
+starting another server.

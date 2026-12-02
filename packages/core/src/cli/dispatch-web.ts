@@ -7,7 +7,8 @@ import { projectRepositoryFrame } from '../web/repository-source'
 import { WebPortInUseError, type StartedWebServer, type WebServerStarter } from '../web/server'
 import type { DispatchWebArgs } from './dispatch-args'
 import { launchContext } from './dispatch-launch-contract'
-import { serveRepositoryWeb } from './web'
+import { DEFAULT_WEB_HOST, serveRepositoryWeb } from './web'
+import { publishWebRuntimeRecord, type WebRuntimeHandle, type WebRuntimePort } from './web-runtime'
 
 /** How long a successor generation waits for its predecessor to free the port. */
 export const SUCCESSOR_BIND_RETRY_MS = 100
@@ -22,6 +23,10 @@ export const SUCCESSOR_BIND_ATTEMPTS = 100
  * is connected each of its frames reads one `getRepoChangePosition`, and
  * nothing while nobody watches. Analytics and timeline requests are explicit
  * reads through the attached store.
+ *
+ * A checkout-scoped dispatcher publishes `<localStateRoot>/web/<pid>.json`
+ * once it holds the port and removes it first thing in `close()`, so a
+ * hot-upgrade successor's record replaces its predecessor's on the same port.
  */
 export interface DispatchWeb {
   hub: WebModelHub
@@ -33,7 +38,8 @@ export interface DispatchWeb {
   /** Serve analytics over `store`, once it is open. Until then the routes
    * answer 503. A later call replaces the store. */
   attachStore(store: BuildStore): void
-  /** Stop the server and drop every connection. Idempotent. */
+  /** Remove the runtime record, stop the server and drop every connection.
+   * Idempotent. */
   close(): Promise<void>
 }
 
@@ -45,6 +51,11 @@ export interface StartDispatchWebOpts {
   stderr: (line: string) => void
   start?: WebServerStarter
   sleep?: (ms: number) => Promise<void>
+  /** Publish the local web runtime record under this state root. Unset for
+   * origin-mode dispatch, which has no checkout. */
+  record?: { localStateRoot: string; kind: 'dispatch' | 'viewer' }
+  /** Test seam for the runtime record; defaults to the filesystem. */
+  runtime?: WebRuntimePort
 }
 
 /**
@@ -68,6 +79,29 @@ export async function startDispatchWeb(
   let store: BuildStore | undefined
   const sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms))
   let server: StartedWebServer | undefined
+  let record: WebRuntimeHandle | undefined
+  const target = opts.record
+  // Published once bound and before the URL is announced; a successor
+  // publishes only once it holds the pinned port.
+  const onBound =
+    target === undefined
+      ? undefined
+      : (bound: StartedWebServer) => {
+          record = publishWebRuntimeRecord({
+            localStateRoot: target.localStateRoot,
+            fields: {
+              url: bound.url,
+              host: opts.options.host ?? DEFAULT_WEB_HOST,
+              port: bound.port,
+              launcherPid: context?.launcherPid ?? null,
+              kind: target.kind,
+              repo: opts.repo,
+            },
+            command: 'ab dispatch',
+            stderr: opts.stderr,
+            ...(opts.runtime !== undefined ? { port: opts.runtime } : {}),
+          })
+        }
   for (let attempt = 1; server === undefined; attempt++) {
     try {
       server = await serveRepositoryWeb({
@@ -82,6 +116,7 @@ export async function startDispatchWeb(
         stderr: opts.stderr,
         analytics: () => analytics,
         ...(opts.start !== undefined ? { start: opts.start } : {}),
+        ...(onBound !== undefined ? { onBound } : {}),
       })
     } catch (error) {
       if (!successor || !(error instanceof WebPortInUseError)) {
@@ -143,6 +178,7 @@ export async function startDispatchWeb(
       attached = undefined
       store = undefined
       closing ??= (async () => {
+        record?.remove()
         try {
           await started.stop()
         } finally {

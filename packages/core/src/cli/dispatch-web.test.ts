@@ -5,6 +5,7 @@ import { projectRepositoryFrame } from '../web/repository-source'
 import { WebPortInUseError, webServerUrl, type WebServerStarter } from '../web/server'
 import { DISPATCH_LAUNCH_CONTEXT_ENV } from './dispatch-launch-contract'
 import { SUCCESSOR_BIND_ATTEMPTS, startDispatchWeb } from './dispatch-web'
+import { parseWebRuntimeRecord, type WebRuntimePort } from './web-runtime'
 
 const successorEnv = {
   [DISPATCH_LAUNCH_CONTEXT_ENV]: JSON.stringify({
@@ -180,4 +181,90 @@ test('analytics answer once a store is attached; frames carry the change positio
 
   await web.close()
   expect(analytics!()).toBeUndefined()
+})
+
+/** One shared in-memory state directory; each port is one serving process. */
+function runtimeFiles() {
+  const files = new Map<string, string>()
+  const port = (pid: number): WebRuntimePort => ({
+    pid,
+    now: () => new Date('2026-12-02T16:00:00.000Z'),
+    mkdir: () => {},
+    write: (path, text) => void files.set(path, text),
+    rename: (from, to) => {
+      files.set(to, files.get(from)!)
+      files.delete(from)
+    },
+    remove: (path) => {
+      if (!files.delete(path)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+    },
+    list: () => [],
+    read: (path) => files.get(path)!,
+    alive: () => true,
+  })
+  return { files, port }
+}
+
+test('a checkout dispatcher publishes its runtime record and a successor replaces it', async () => {
+  const { files, port } = runtimeFiles()
+  const record = { localStateRoot: '/checkout/.autobuild', kind: 'dispatch' as const }
+  const first = harness(0)
+  const predecessor = (await startDispatchWeb({
+    ...first.base,
+    options: { port: 0, json: true },
+    env: {},
+    record,
+    runtime: port(100),
+  }))!
+  expect(parseWebRuntimeRecord(files.get('/checkout/.autobuild/web/100.json')!, 100)).toEqual({
+    url: 'http://127.0.0.1:4100/',
+    host: '127.0.0.1',
+    port: 4100,
+    pid: 100,
+    launcherPid: null,
+    kind: 'dispatch',
+    repo: '/checkout',
+    startedAt: '2026-12-02T16:00:00.000Z',
+  })
+
+  // The successor binds the pinned port once it is free; its own record never
+  // disturbs the predecessor's, which only the predecessor's close removes.
+  const launched = JSON.parse(successorEnv[DISPATCH_LAUNCH_CONTEXT_ENV]) as object
+  const next = harness(2)
+  const successor = (await startDispatchWeb({
+    ...next.base,
+    options: { port: 4100, json: true },
+    env: {
+      [DISPATCH_LAUNCH_CONTEXT_ENV]: JSON.stringify({ ...launched, launcherPid: 4242 }),
+    },
+    record,
+    runtime: port(200),
+  }))!
+  expect(files.has('/checkout/.autobuild/web/100.json')).toBe(true)
+  expect(parseWebRuntimeRecord(files.get('/checkout/.autobuild/web/200.json')!, 200)).toMatchObject(
+    { pid: 200, launcherPid: 4242, port: 4100 },
+  )
+  await Promise.all([predecessor.close(), predecessor.close()])
+  expect([...files.keys()]).toEqual(['/checkout/.autobuild/web/200.json'])
+  await successor.close()
+  expect(files.size).toBe(0)
+  expect(first.err.concat(next.err)).toEqual([])
+
+  // No record option (origin mode), or a successor that never binds: nothing written.
+  await (await startDispatchWeb({
+    ...harness(0).base,
+    options: { port: 0, json: true },
+    env: {},
+    runtime: port(300),
+  }))!.close()
+  expect(
+    await startDispatchWeb({
+      ...harness(Number.POSITIVE_INFINITY).base,
+      options: { port: 4100, json: true },
+      env: successorEnv,
+      record,
+      runtime: port(400),
+    }),
+  ).toBeUndefined()
+  expect(files.size).toBe(0)
 })

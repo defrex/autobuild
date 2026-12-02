@@ -5124,6 +5124,18 @@ only while at least one browser is subscribed, fans each changed model out
 over one server-sent event stream. It appends nothing, takes no lease and
 registers no presence.
 
+Every local web server (`ab web`, and checkout-scoped `ab dispatch --web`
+including viewers and hot-upgrade successors) is discoverable through a
+per-process runtime record, `<localStateRoot>/web/<pid>.json`, carrying `url`,
+`host`, `port`, `pid`, `launcherPid`, `kind` (`web`, `dispatch` or `viewer`),
+`repo` and `startedAt`. It is written atomically once the server is bound and
+before the URL is announced, and a clean stop removes only its own file;
+failures warn and never stop serving. `ab web status [--json] [--store <ref>]`
+reports the hosted operator URL (`<service>/?repo=<repo>`, when the selected
+store is HTTP(S)) and every live local server from Git metadata, config and
+those records alone: no BuildStore read and no network request. Dead records
+are pruned; the records never reach the event log.
+
 Its frame is the repository header and notice plus the overview. A fresh
 process starts the overview from the `buildRoster` and `doneEscalations`
 rollups (§7.7) and targeted reads of its live and escalated done builds, then
