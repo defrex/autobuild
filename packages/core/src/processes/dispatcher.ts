@@ -10025,8 +10025,10 @@ export class Dispatcher {
     paused: boolean,
     opts: TickOpts,
   ): Promise<void> {
-    const now = this.deps.clock().getTime()
-    const pending = Object.values(this.store.repositoryFacts().preparation)
+    const attempts = Object.values(this.store.repositoryFacts().preparation)
+    // Read the clock only when an attempt needs scheduling.
+    const now = attempts.length ? this.deps.clock().getTime() : 0
+    const pending = attempts
       .filter(
         (attempt) =>
           // The early stage resumed it this tick.
