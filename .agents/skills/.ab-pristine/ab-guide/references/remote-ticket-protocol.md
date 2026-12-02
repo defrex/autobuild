@@ -547,11 +547,14 @@ negotiated by `x-autobuild-ticket-completion: 1`:
   is most recently completed first, ties newest filed first, then tickets
   without a completion time, newest filed first. Any of them requires
   `criteria.state`, or the request is a `400` validation error.
-- **Cap.** The PostgreSQL backend answers with one index range scan of the
-  state and range, capped at 5,000 tickets. A broader range answers
-  `409 {kind: "conflict", code: "completion-range-too-broad", error, limit}`
-  before reading past the cap; the client reports `TicketCompletionRangeTooBroad`
-  with the `limit`. Narrow `since`/`until`. Within the cap, `total` is exact.
+- **Cap.** The PostgreSQL backend accepts a state and range holding at most
+  5,000 tickets. It answers with up to two index range scans, each stopping at
+  5,001 rows: one counts the matches, the second reads the requested window. A
+  zero `limit` or a refusal stops after the first. When the count scan reaches
+  the 5,001st row, the request answers
+  `409 {kind: "conflict", code: "completion-range-too-broad", error, limit}`;
+  the client reports `TicketCompletionRangeTooBroad` with the `limit`. Narrow
+  `since`/`until`. Within the cap, `total` is exact.
 - **Refusal.** A backing source that cannot honour completion criteria answers
   `409` with `code: "paging-unsupported"`.
 - **Negotiation.** Every `/tickets/*` response, including errors, carries the
