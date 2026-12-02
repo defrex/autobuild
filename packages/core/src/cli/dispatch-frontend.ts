@@ -110,9 +110,10 @@ interface ResumePrompt {
 export interface DispatchFrontendOptions {
   viewer?: { dispatchedBy?: string }
   plainOutput?: (line: string) => void
-  /** `--web`: each frame's repository facts are published to the web UI from
-   * the read this frontend already made; the web adds no store read. A TTY
-   * frontend also pins `url` to the right end of every frame's top line. */
+  /** `--web`: the web UI reads its own overview over the store, and only while
+   * a browser is connected; this frontend never feeds it. A TTY frontend pins
+   * its `url` to the right end of every frame's top line, and closes it
+   * before a handoff. */
   web?: { dispatch: DispatchWeb }
   /** Repository identity (§12): the normalized origin, or the checkout path
    * when there is no origin. Every Store key uses this. */
@@ -451,7 +452,6 @@ export class DispatchFrontend {
               this.repositoryFeed.present ? true : undefined,
             )
           ).value
-        this.opts.web?.dispatch.publishFacts(repositoryFacts, sampledPosition)
         const upgrades = repositoryFacts.upgrades
         const status = this.dispatchStatus
         const ref = status.effectiveConfig
@@ -510,7 +510,7 @@ export class DispatchFrontend {
       const slug = this.abortConfirmation.slug
       if (!validAbortConfirmation(snapshot.states.get(slug))) {
         await this.dismissStaleAbortConfirmation(slug)
-        const position = await this.advanceRepository()
+        await this.advanceRepository()
         repositoryFacts = (
           await readRepositoryFacts(
             this.reader,
@@ -518,7 +518,6 @@ export class DispatchFrontend {
             this.repositoryFeed.present ? true : undefined,
           )
         ).value
-        this.opts.web?.dispatch.publishFacts(repositoryFacts, position)
         upgrades = repositoryFacts.upgrades
         status = this.dispatchStatus
       }
@@ -1120,7 +1119,6 @@ export class DispatchFrontend {
           // One durable warning per failure streak, not per poll: a poll that
           // fails on every tick would otherwise grow the journal it reads.
           // Messages carry moving cursors, so they cannot serve as the dedup key.
-          if (this.refresh?.admitted) this.opts.web?.dispatch.hub.fail(error)
           if (this.refresh?.admitted && !this.renderFailureReported) {
             this.renderFailureReported = true
             await this.report(

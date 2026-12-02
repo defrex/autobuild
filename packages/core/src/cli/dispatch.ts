@@ -603,11 +603,14 @@ export interface DispatchOpts {
    * command or POSTing to its URL (`processes/hook-webhook.ts`). */
   invokeHook?: HookInvoke
   /** `--web`: serve the read-only web UI from this process. It binds before
-   * the repository lease, and frames come from the refresh this dispatcher
-   * already runs; only the kernel path adds one change-position read per
-   * frame while a browser is connected. `start` is a test seam that replaces
-   * the real socket bind. */
-  web?: DispatchWebArgs & { start?: WebServerStarter }
+   * the repository lease and serves `ab web`'s overview over the store once
+   * it is open, reading nothing while no browser is connected. `start`
+   * (the socket bind), `scheduler` and `clock` are test seams. */
+  web?: DispatchWebArgs & {
+    start?: WebServerStarter
+    scheduler?: RefreshScheduler
+    clock?: () => Date
+  }
   /** Private: closes this generation's web server. `abDispatch` sets it; the
    * loop awaits it before `dispatcher.terminal-released`, so a successor can
    * bind the same port. */
@@ -6466,7 +6469,7 @@ async function startOptionalDispatchWeb(
   repo: string,
 ): Promise<DispatchWeb | undefined> {
   if (opts.web === undefined) return undefined
-  const { start, ...options } = opts.web
+  const { start, scheduler, clock, ...options } = opts.web
   return startDispatchWeb({
     options,
     repo,
@@ -6474,6 +6477,8 @@ async function startOptionalDispatchWeb(
     stdout: opts.stdout,
     stderr: opts.stderr,
     ...(start !== undefined ? { start } : {}),
+    ...(scheduler !== undefined ? { scheduler } : {}),
+    ...(clock !== undefined ? { clock } : {}),
   })
 }
 
@@ -6693,10 +6698,6 @@ async function runDispatchKernel(
       // The loop's store-keyed identity (an explicit `repo` pins it).
       repo: resolvedOpts.repo ?? resolvedOpts.targetRepo,
       resident: resolvedOpts.once !== true,
-      // `--web` shows what these journal refreshes read. Their frames carry no
-      // change position, so while a browser is connected each one reads one
-      // `getRepoChangePosition` for the page's refetch signal; nothing else.
-      ...(web !== undefined ? { onRepositoryFacts: (facts) => web.publishFacts(facts) } : {}),
     })
     web?.attachStore(wiring.store)
     let started: Awaited<ReturnType<RepoViewStore['appendRepoWithArtifacts']>>

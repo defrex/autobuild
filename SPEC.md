@@ -5202,18 +5202,14 @@ memory, so its reads are:
 A repeated request on the same UTC day while nothing changed costs one
 `getRepoChangePosition`.
 
-`ab dispatch --web` serves the same server from the dispatcher process, in
-push mode: the hub owns no refresh loop. Its frames carry the repository
-header, notice and change position, not the overview. Frames from the
-dashboard frontend carry the position its refresh already sampled and add no
-store reads. A kernel-only dispatcher's journal refresh samples none, so
-while a browser is connected each of its frames reads one
-`getRepoChangePosition`, and nothing while none is. Analytics and timeline
-requests are explicit reads once its store is open, and answer 503 before. It shows the
-repository facts that a refresh the dispatcher already makes has read: the
-frontend's refresh loop under a TTY, the kernel's repository-view journal
-refreshes in plain mode (so frames update at the dispatcher's tick cadence),
-and the viewer loop for `--viewer`. A TTY keeps the terminal dashboard, which
+`ab dispatch --web` serves the same server from the dispatcher process, over
+the same hub and overview source as `ab web`, reading through the store the
+dispatcher opens. Its frames carry the repository header, notice and
+overview, and it serves no frame before that store is open. While no browser
+is connected it adds no store reads to dispatch; while one is, open tabs share
+exactly the bounded reads tabulated above for `ab web`. Analytics and timeline
+requests are explicit reads once its store is open, and answer 503 before.
+A TTY keeps the terminal dashboard, which
 shows the URL right-aligned on its first line in every generation;
 under `--plain` or without a TTY the web UI is the only presentation. The
 server binds before the repository lease, so a taken port fails dispatch
