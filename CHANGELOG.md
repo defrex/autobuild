@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## v1.22.0 — 2026-12-02
+
+This release is a small reliability fix for Autobuild's conflict-reconciliation epilogue. Conflict runners for held nodes now recover correctly when their start was deferred, so those builds no longer get stuck. Builds that hit a merge conflict while held should keep moving toward merge without anyone stepping in.
+
+- [#1476](https://github.com/defrex/autobuild/pull/1476) — Recover held node conflict runners after deferred starts
+
 ## v1.21.0 — 2026-12-02
 
 This release fixes a scheduling problem in the dispatcher that could leave parked leaf work waiting indefinitely. Bounded dispatcher passes now make sure parked leaves still get their turn, so no work stalls behind other activity.
