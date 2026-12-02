@@ -51,6 +51,7 @@ export const githubIssueSchema = z
     pull_request: z.unknown().optional(),
     repository_url: z.string().optional(),
     created_at: z.string().optional(),
+    closed_at: z.string().nullable().optional(),
     parent_issue_url: z.string().nullable().optional(),
     sub_issues_summary: z
       .object({ total: z.number().int().optional() })
