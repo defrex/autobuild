@@ -8520,6 +8520,7 @@
     "$.reclaimed: array",
     "$.terminal: string",
     "$.ticketWait: undefined",
+    "$.workspaceOpen: boolean",
     "$: object"
   ],
   "sandboxStates": [

@@ -1999,6 +1999,8 @@ describe('f_3535ef75 / merge is gated on drained work', () => {
     expect(basis(settled)?.settled).toBe('decision')
     expect(basis([...settled, ev('build.hold-requested', {})])?.settled).toBe('hold')
     expect(basis([...settled, ev('build.auto-merge-requested', {})])?.settled).toBe('merging')
+    expect(basis(settled)?.merged).toBeUndefined()
+    expect(basis([...settled, ev('pr.merged', { sha: 'squash' })])?.merged).toBe(true)
     const blocked = [
       ...prelude(),
       ev('escalation.raised', { id: 'e1', phase: 'plan', source: 'agent', question: 'q?' }),

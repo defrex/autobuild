@@ -72,7 +72,7 @@ Every nonterminal build row on both dashboards, `ab builds` and `ab build status
 | `ABORTING` | green | held | An abort was requested and the runner is still stopping. |
 | `QUEUED` | teal | requested | Parked work waiting for admission. The note names the request (`resume`, `reconcile`, `verification`, `reopen`, `propose`) and marks urgent, high and low waiters. |
 | `WAITING` | amber | none | A finished pipeline waiting for a merge decision (`merge decision`) or on hold (`on hold`), a ticket wait (`on <ids>`), or a `revise-spec` answer waiting for its revision (`spec revision`). |
-| `MERGING` | amber | none | A finished pipeline with merge consent, waiting for merge gates or the forge. |
+| `MERGING` | amber | none | A finished pipeline with merge consent, waiting for merge gates or the forge, or a merged PR whose completion is pending (note `merged`). |
 | `PAUSED` | amber | none | An acknowledged pause. |
 | `COLLECTING` | amber | none | An integration build collecting child work. |
 | `BLOCKED` | red | none | An open escalation, or a failed node verification waiting for a repair child. The note `done` marks a completed build with an open escalation, such as a post-landing audit or an escalation raised during abort cleanup; the row stays until `ab answer` acknowledges it. |

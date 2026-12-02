@@ -413,6 +413,7 @@ import { settleOpenExecution } from './execution-settlement'
 import { isWorkDigest, RepoViewStore } from './repo-view'
 import type { OpenBuildWorkspace, ProvisionMarker } from './dispatcher-selectors'
 import {
+  mergedHeadCovers,
   recordPublicationLossBeforeRelease,
   settlePublicationFactsBeforeRelease,
 } from './publication-loss'
@@ -4034,6 +4035,7 @@ export class Dispatcher {
             if (
               state.status === 'done' &&
               digest.reclaimPending !== true &&
+              digest.releasePending !== true &&
               digest.integrationAuditPending !== true
             )
               return
@@ -4065,7 +4067,13 @@ export class Dispatcher {
                     undefined,
                 )
               : undefined
-          if (state.kind === 'node' && !controlDue && pollSchedule && !pollSchedule.due) {
+          if (
+            state.kind === 'node' &&
+            !controlDue &&
+            digest.releasePending !== true &&
+            pollSchedule &&
+            !pollSchedule.due
+          ) {
             attempted = false
             return
           }
@@ -4186,6 +4194,20 @@ export class Dispatcher {
             )
           }
           if (state.status === 'done') {
+            // A merged build's workspace release is a post-terminal duty: its
+            // completion never waited on it (§15.7).
+            if (
+              digest.releasePending === true &&
+              state.prState === 'merged' &&
+              !executionLeaseLive
+            ) {
+              operation = 'merged workspace release'
+              await this.releaseMergedWorkspace(
+                record,
+                state.mergedSha !== undefined ? { sha: state.mergedSha } : {},
+                this.forgeWorkspacePathOf(workspace),
+              )
+            }
             if (digest.reclaimPending === true) {
               operation = 'PR attachment reclaim'
               await this.reclaimPrAttachments(record.slug, await history())
@@ -4264,7 +4286,8 @@ export class Dispatcher {
               }
             }
             if ((state.status === 'paused' || janitorBlocked(state)) && !state.pr) return
-            if (state.nodeOpened && state.baseBranch) {
+            // A merged PR has nothing left to restack onto the target.
+            if (state.nodeOpened && state.baseBranch && state.prState !== 'merged') {
               operation = 'target observation'
               if (
                 await this.observeTarget(
@@ -4359,7 +4382,9 @@ export class Dispatcher {
           if (
             state.kind !== 'node' &&
             state.status !== 'aborted' &&
-            janitorStatus(state) !== 'queued'
+            janitorStatus(state) !== 'queued' &&
+            // A merged PR has nothing left to restack onto the target.
+            state.prState !== 'merged'
           ) {
             const branch = await readBuildSelector(this.store, record.slug, 'baseBranch')
             if (branch !== undefined) {
@@ -5029,6 +5054,10 @@ export class Dispatcher {
       )
     )
       return 'admit'
+    // A merged leaf never takes a slot (§12): its completion and cleanup are
+    // the janitor's, and nothing a runner could do remains. Not a slot
+    // waiter either, so it reserves no intake.
+    if (state.prState === 'merged') return 'wait'
     const builds = await this.capacityBuilds(this.tickLaunched)
     const others = builds.filter((build) => build.record.slug !== slug)
     const capacity = this.deps.config.capacity
@@ -6864,7 +6893,13 @@ export class Dispatcher {
     }
     source.observed?.(prState)
     if (state.prState === 'merged' && state.mergedSha)
-      prState = { state: 'merged', sha: state.mergedSha }
+      prState = {
+        state: 'merged',
+        sha: state.mergedSha,
+        ...(prState.state === 'merged' && prState.headSha !== undefined
+          ? { headSha: prState.headSha }
+          : {}),
+      }
     let nativeCancelled = false
     if (
       nodeTarget &&
@@ -7712,7 +7747,6 @@ export class Dispatcher {
         // A merged attempt settles `accepted` with the measurement of the
         // head that landed, before the build can become terminal.
         if (nodeTarget) await this.settleMergedAttempt(record, state, prState.sha)
-        await this.releaseWorkspace(record.slug, events)
         if (record.ticket) {
           await tickets.transition(await this.currentTicketId(record), this.doneState)
           await tickets.comment(
@@ -7720,6 +7754,10 @@ export class Dispatcher {
             `build ${record.slug} merged: ${pr.url}`,
           )
         }
+        // Complete before any workspace work: the merged commit is on the
+        // target, so a stopped or unreachable workspace never holds the
+        // build open (§15.7). Its release follows and, when it cannot
+        // finish, stays pending on the completed build (`releasePending`).
         await store.append(record.slug, {
           actor: DISPATCHER,
           type: 'build.completed',
@@ -7727,6 +7765,7 @@ export class Dispatcher {
         } satisfies EventWrite<'build.completed'>)
         await this.reclaimPrAttachments(record.slug, events)
         report.merged += 1
+        await this.releaseMergedWorkspace(record, prState, workspacePath)
         return
       }
       case 'closed': {
@@ -8147,12 +8186,6 @@ export class Dispatcher {
     // No live provider can act on this ref; leave the fact open rather than
     // claim a release that never happened.
     if (owner === null) return undefined
-    const handle = {
-      provider: open.provider,
-      ref: open.ref,
-      path: open.path ?? open.ref,
-      branch: open.branch,
-    }
     // Last-chance settlement boundary (AUT-328): settle or durably record the
     // pending publication BEFORE any provider cleanup call, while the
     // workspace still exists. The guard's append failure propagates — the
@@ -8185,6 +8218,28 @@ export class Dispatcher {
         events,
         reason,
       )
+    }
+    return this.cleanupAndRelease(slug, open, owner, events, reason, { recordFailure: true })
+  }
+
+  /** The provider cleanup every release ends with: reap (recording the
+   * attempt) or release, then `workspace.released`. A deadline deferral
+   * records nothing and propagates. Any other reap failure records the
+   * unknown cleanup attempt, and with `recordFailure` also charges the
+   * build's infrastructure-failure budget, then propagates. */
+  private async cleanupAndRelease(
+    slug: string,
+    open: OpenBuildWorkspace,
+    owner: WorkspaceProvider,
+    events: CurrentBuildFacts,
+    reason: 'completion' | 'abort' | 'pause' | 'blocked' | 'replacement' | 'discard',
+    options: { recordFailure: boolean },
+  ): Promise<AbEvent> {
+    const handle = {
+      provider: open.provider,
+      ref: open.ref,
+      path: open.path ?? open.ref,
+      branch: open.branch,
     }
     const recovery = owner.recovery
     if (recovery !== undefined) {
@@ -8224,13 +8279,14 @@ export class Dispatcher {
           },
         })
         Object.assign(events, (await readBuildFacts(this.store, slug)).value)
-        await this.recordInfrastructureFailure(slug, events, {
-          provider: open.provider,
-          workspaceRef: open.ref,
-          operation: 'delete',
-          error: failure,
-          cleanupPending: true,
-        })
+        if (options.recordFailure)
+          await this.recordInfrastructureFailure(slug, events, {
+            provider: open.provider,
+            workspaceRef: open.ref,
+            operation: 'delete',
+            error: failure,
+            cleanupPending: true,
+          })
         throw error
       }
     } else {
@@ -8241,6 +8297,63 @@ export class Dispatcher {
       type: 'workspace.released',
       payload: { ref: open.ref, reason },
     } satisfies EventWrite<'workspace.released'>)
+  }
+
+  /** Release a merged build's workspace (SPEC §15.7). The merged commit is on
+   * the target, so nothing is fenced, preserved or resumed. A pending
+   * publication the merged PR already contains is recorded lost without
+   * settlement; one it does not contain is settled as every release does.
+   * Runs after `build.completed`: a deferral or failure here leaves the build
+   * completed with `releasePending` in its digest, and the janitor retries it
+   * under janitor-failure backoff. Log-deduped, so re-runs are no-ops. */
+  private async releaseMergedWorkspace(
+    record: BuildRecord,
+    merged: { sha?: string; headSha?: string },
+    path: string,
+  ): Promise<void> {
+    const slug = record.slug
+    let facts = (await readBuildFacts(this.store, slug)).value
+    const open = openWorkspace(facts)
+    if (open === null) return
+    const owner = this.workspaceOwner(open)
+    if (owner === null)
+      throw new Error(
+        `merged workspace ${open.ref} has no configured provider "${open.provider}"; cleanup stays pending`,
+      )
+    // A live runner still owns the workspace; the next visit releases it.
+    if (this.hasLiveExecutionLease(record)) return
+    const request = facts.publication.latestUncompletedRequest()
+    if (request !== undefined && !facts.publication.lostRecorded(request)) {
+      let headSha = merged.headSha
+      const pr = facts.state.pr
+      if (headSha === undefined && pr !== undefined) {
+        const observed = await this.deps.forge.getPrState(path, pr.number)
+        if (observed.state === 'merged') headSha = observed.headSha
+      }
+      const forge = this.deps.forge
+      const covered = await mergedHeadCovers(
+        request.payload.sha,
+        [headSha, merged.sha],
+        forge.isCommitAncestor
+          ? (ancestor, descendant) => forge.isCommitAncestor!(ancestor, descendant)
+          : undefined,
+      )
+      facts = covered
+        ? await recordPublicationLossBeforeRelease(
+            { store: this.store },
+            slug,
+            facts,
+            `completion: merged PR already contains ${request.payload.sha}`,
+            request,
+          )
+        : await settlePublicationFactsBeforeRelease(
+            { store: this.store, settlePublication: this.settlePublication },
+            slug,
+            facts,
+            'completion',
+          )
+    }
+    await this.cleanupAndRelease(slug, open, owner, facts, 'completion', { recordFailure: false })
   }
 
   /**

@@ -10825,3 +10825,134 @@ export async function waivedTargetObservationReadBudget(): Promise<void> {
     expect(metrics).toEqual({ historicalRows: 0, tailRows: 0 })
   }
 }
+
+/** #1443: a completed merged build whose workspace release is still pending
+ * (`releasePending`) is revisited by the janitor on every pass until its
+ * cleanup lands. Each such visit reads only that build's saved values: no
+ * event row at or below the pass's boundary, and the same reduced reads at
+ * 100 and 100,000 events. The digest that clears it advances over the new
+ * rows alone, and once released nothing is read for it again. Fresh
+ * dispatchers per pass: no per-process cache. */
+export async function mergedReleaseReadBudget(): Promise<void> {
+  const { MemoryBuildStore } = await import('../store/memory')
+  const { WorkspaceRecoveryDeferred } = await import('../ports/workspace/recovery-step')
+  const { isWorkDigest } = await import('../processes/repo-view')
+  const repo = '/repos/merged-release'
+  const slug = 'merged-release'
+  const base = 'a'.repeat(40)
+  const perPass: Record<number, number[]> = {}
+  for (const length of [100, 100_000]) {
+    const clock = (() => {
+      let now = Date.parse('2026-12-01T00:00:00Z')
+      return Object.assign(() => new Date(now), { advance: (ms: number) => (now += ms) })
+    })()
+    const store = new MemoryBuildStore({ clock })
+    await store.ensureRepo(repo)
+    const forge = new FakeForge()
+    forge.seedBranch('main', base)
+    let deferred = true
+    const dispatcher = () =>
+      new Dispatcher({
+        store,
+        tickets: new FakeTicketSource([]),
+        workspaces: {
+          name: 'remote-test',
+          preservation: async () => {
+            throw new Error('a merged build is never preserved')
+          },
+          recovery: {
+            fence: async () => {
+              throw new Error('a merged build is never fenced')
+            },
+            reap: async () => {
+              if (deferred) throw new WorkspaceRecoveryDeferred('cleanup', { remainingMs: 0 })
+              return { outcome: 'confirmed', snapshots: { outcome: 'confirmed', deleted: 0 } }
+            },
+          },
+          async provision() {
+            throw new Error('not used')
+          },
+          async release() {},
+        },
+        forge,
+        config: parseConfig('[tickets]\nsource = "file"\nreadyState = "Ready"'),
+        repo,
+        exec: async () => ({ stdout: `${base}\trefs/heads/main\n`, stderr: '', exitCode: 0 }),
+        launchRunner: async () => 'scheduled',
+        ids: sequentialIds(),
+        clock,
+      })
+    const pass = async () => {
+      clock.advance(60_000)
+      await dispatcher().tick({ acceptNewWork: false })
+    }
+    await store.createBuild({ slug, repo, branch: `ab/${slug}` })
+    const append = (type: string, payload: unknown, actor = DISPATCHER) =>
+      store.append(slug, { actor, type, payload } as never)
+    await append('build.created', {
+      ticket: { source: 'fake', id: 'T-1', title: slug },
+      repo,
+      baseBranch: 'main',
+    })
+    await append('workspace.provisioned', {
+      provider: 'remote-test',
+      ref: `${slug}-g0`,
+      path: '/remote/workspace',
+      branch: `ab/${slug}`,
+      base: { source: 'existing', sha: base },
+    })
+    await append('spec.imported', {
+      artifact: { kind: 'spec', rev: 0 },
+      ticket: { source: 'fake', id: 'T-1', title: slug },
+    })
+    await append('finalize.completed', { pr: { number: 3, url: 'u', headSha: 'h' } }, KERNEL)
+    await seedBuildFiller(store, slug, length, INERT_BUILD_FILLER)
+    forge.setPrState(3, { state: 'merged', sha: 'b'.repeat(40), headSha: 'h' })
+    await pass() // completes; the cleanup defers
+    let digest = (await readBuildDigests(store, repo)).get(slug)!
+    expect(digest.terminal).toBe('done')
+    expect(digest.releasePending).toBe(true)
+    expect(isWorkDigest(digest)).toBe(true)
+
+    const metrics = { historicalRows: 0, tailRows: 0 }
+    let reducerReads = 0
+    const getReducerValue = store.getReducerValue.bind(store)
+    store.getReducerValue = async (...args) => {
+      reducerReads++
+      return getReducerValue(...args)
+    }
+    let boundary = buildEventRows(store, slug).at(-1)!.seq
+    await pass() // warm durable projections
+    const restore = instrumentBuildRows(store, slug, () => boundary, metrics)
+    perPass[length] = []
+    for (let visit = 0; visit < 3; visit++) {
+      boundary = buildEventRows(store, slug).at(-1)!.seq
+      metrics.historicalRows = metrics.tailRows = reducerReads = 0
+      await pass()
+      perPass[length]!.push(reducerReads)
+      expect(metrics.historicalRows).toBe(0)
+    }
+    expect(new Set(perPass[length]).size).toBe(1)
+
+    // The release lands: the digest advances over the new rows alone and
+    // drops the build from the work set.
+    deferred = false
+    boundary = buildEventRows(store, slug).at(-1)!.seq
+    await pass()
+    metrics.historicalRows = metrics.tailRows = 0
+    digest = (await readBuildDigests(store, repo)).get(slug)!
+    expect(digest.releasePending).toBeUndefined()
+    expect(isWorkDigest(digest)).toBe(false)
+    expect(metrics.historicalRows).toBe(0)
+
+    // Released and settled: later passes read nothing of it.
+    boundary = Number.POSITIVE_INFINITY
+    await pass()
+    metrics.historicalRows = metrics.tailRows = 0
+    for (let idle = 0; idle < 2; idle++) await pass()
+    expect(metrics).toEqual({ historicalRows: 0, tailRows: 0 })
+    restore()
+    Reflect.deleteProperty(store, 'getReducerValue')
+  }
+  expect(perPass[100]).toEqual(perPass[100_000])
+}
