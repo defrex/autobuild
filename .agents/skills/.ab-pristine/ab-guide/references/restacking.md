@@ -159,7 +159,8 @@ applies to nodes: a stale node cannot verify or merge; inventory and child merge
 continue while it collects.
 
 Restack and reconcile publication reject tracked modifications with the existing
-clean-worktree error. Nonignored untracked files do not block publication and
+clean-worktree error. Before a replay, preparation handles them as described in
+[Tracked dirt before preparation](#tracked-dirt-before-preparation). Nonignored untracked files do not block publication and
 remain unpublished and untouched; each publication that encounters them records
 a path-bearing `observation.recorded` followup, deduplicated by operation,
 transaction, candidate SHA and exact path list on recovery. The phase-terminal
@@ -341,6 +342,45 @@ committed unchanged.
 and `· N regenerated` or `· regeneration failed` to a node's restack lines.
 `ab watch --event 'restack.*'` or `--event 'node.item-*'` shows each outcome.
 Repositories that declare nothing restack exactly as before.
+
+## Tracked dirt before preparation
+
+Uncommitted changes to tracked files, typically left by `[commands].setup` on
+a relaunch, never strand a restack or reconcile preparation:
+
+| Dirt | Outcome |
+|---|---|
+| Only declared `[[generated]]` paths | Restored to `HEAD`, one `followup` observation recorded, replay proceeds |
+| Any undeclared path | Preparation refuses, touches nothing, raises `policy/dirty-worktree` naming the undeclared paths |
+
+The same classification runs again just before a completed automatic replay
+or an intended candidate publishes, so a relaunch or crash at any point of the
+replay cannot reach publication with dirt. A fresh automatic restack and a
+fresh epilogue reconcile check before
+`restack.prepared` or `reconcile.started`, so a refusal freezes nothing and
+spends no phase-failure budget. Answering the escalation with guidance or a
+bare retry returns the build to `implement`:
+
+- **Nothing frozen.** `implement` runs with the question, its paths and the
+  answer as feedback.
+- **Frozen, no publish intent.** The kernel records `reconcile.superseded
+  {cause: dirty-worktree}`, returns a workspace the replay left detached to
+  the build branch with the changes intact, then runs `implement`. If the
+  target also changed a dirty file, so Git cannot carry it, the changes are
+  first set aside as artifact `dirty-worktree-<escalation>`, as below. The
+  abandoned restack is decided again from the new head.
+- **Frozen, publish intent recorded.** The candidate settles first: the
+  undeclared changes are stored as artifact `dirty-worktree-<escalation>` (a
+  byte-exact binary patch, captured without textconv or external diff
+  drivers) with observation `dirty-worktree:<escalation>:set-aside`,
+  restored, and the frozen candidate publishes as recorded. The `implement`
+  feedback names the artifact and how to re-apply it. If the set-aside runs
+  again before the restore (after a stop, or when relaunch setup rewrote a
+  path), a changed tree is stored as a new artifact revision first; it keeps
+  every file an earlier revision held, so the latest revision is complete.
+
+Autobuild never commits or discards undeclared changes on its own, and the
+escalation never needs an abort.
 
 ## Foreign merges
 

@@ -931,7 +931,13 @@ build status and the dashboard, stop dependent work, and retry up to
 `[policy].maxSetupAttempts`; exhaustion raises a setup-targeted escalation
 without manufacturing a pipeline phase or verdict. An answer from your operator
 agent or you re-arms the budget, and only a later successful setup, recorded as
-a new `runner.attached`, clears the current error. Values are never evaluated as config — they are handed to a
+a new `runner.attached`, clears the current error. Setup must not modify
+tracked files: paths it newly changes outside `[[generated]]` raise a
+`policy/dirty-worktree` escalation naming them before the next phase runs;
+declared generated outputs are tolerated. The check is skipped when that phase
+is a `reconcile`, whose resolver works on its own in-progress replay, and while
+an answered dirty-worktree recovery is pending; restack and reconcile
+preparation still classify tracked dirt before replaying. Values are never evaluated as config — they are handed to a
 shell as written.
 
 Fresh init config deliberately leaves this map empty. The setup agent follows
@@ -968,6 +974,9 @@ index, or leftover conflict markers fails the regeneration; nothing is committed
 ordinary reconcile with the failure reason in its context. A replay that also
 conflicts in undeclared files goes straight to reconcile, whose context lists
 the generated files and commands to run after the other files are resolved.
+Uncommitted changes to declared files, such as outputs setup rewrote, are
+restored to `HEAD` before any restack or reconcile replay; an undeclared
+tracked change refuses preparation with `policy/dirty-worktree` naming it.
 Declarations come from the dispatcher's live configuration, like `[policy]`.
 See [Restacking](references/restacking.md) for the recorded facts.
 
@@ -1687,8 +1696,19 @@ while `round` remains occurrence scope. Answering a runner-failure cause re-arms
 only its matching phase and round. The phase-level `verify-failure-limit` cause
 explicitly re-arms all rounds for its verify target, while
 `reconcile-no-progress`, `publication-retry-limit`, `wait-unresolvable`,
-`measurement-failed`, `target-rewritten` and the setup-only cause reset no
-phase-runner failures.
+`measurement-failed`, `target-rewritten`, `dirty-worktree` and the setup-only
+cause reset no phase-runner failures.
+
+`dirty-worktree` targets `implement`. Setup newly modifying tracked files
+outside `[[generated]]` (except before a `reconcile` session), or a restack or
+reconcile preparation finding them, raises it with the bounded paths. Guidance or a bare retry returns the build to
+`implement` with those paths as feedback. A frozen preparation without a publish
+intent is first superseded (`reconcile.superseded {cause: dirty-worktree}`) and
+the files stay in the worktree. One with an intent settles first, with the
+changes stored as artifact `dirty-worktree-<escalation>` for the agent to
+re-apply. A superseded replay whose target also changed a dirty file stores
+them the same way, because Git cannot carry them back to the build branch. Autobuild never commits or discards them itself, and the escalation
+never needs an abort.
 The closed cause map forces every future policy condition to choose one of these
 semantics instead of inheriting behavior from a missing `round`. Runner failures
 while checking progress or refreshing the base therefore remain counted after a
@@ -3213,7 +3233,8 @@ break.
 `ab answer` answers every escalation that is open when the command runs,
 regardless of `agent`, `stall`, or `policy` source. Its text is joined, trimmed,
 and delivered as authoritative guidance. With no text (or only whitespace), it
-requests a bare retry and supplies no agent guidance. Verify has two explicit
+requests a bare retry and supplies no agent guidance, except for a ticket wait
+and a `dirty-worktree` escalation (below). Verify has two explicit
 answer routes: guidance answering an agent verifier's own `ab escalate` returns
 to that same `verify:<step>` on `verify.started.feedback` and materializes as
 `$AB_CONTEXT_DIR/guidance.json`; the cited start carries it durably across any pre-launch
@@ -3258,9 +3279,14 @@ A producer round has one immediate feedback kind: on a guidance round,
 `$AB_CONTEXT_DIR/guidance.json` takes precedence over findings or the legacy
 single-report feedback. A referenced `verifyStageFailure` receipt remains
 available alongside guidance, with every failed report and cancelled/not-run
-member; it is not erased by feedback precedence. Except for a ticket wait, a
+member; it is not erased by feedback precedence. Except for a ticket wait and a
+`dirty-worktree` escalation, a
 bare retry writes no `$AB_CONTEXT_DIR/guidance.json` and displaces nothing: the resumed round still gets whatever
-the loop was already routing, such as the last review round's findings.
+the loop was already routing, such as the last review round's findings. A bare
+retry of a `dirty-worktree` escalation routes the next `implement` round the
+dirty-file question, its paths, any set-aside artifact's recovery instructions
+and a one-line retry summary as `$AB_CONTEXT_DIR/guidance.json`, exactly as
+guidance would.
 
 `--dismiss` is per escalation. It answers only blockers that cite at least one
 real plan-review or code-review finding; blockers with no such citation remain
