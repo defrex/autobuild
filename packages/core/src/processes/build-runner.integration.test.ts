@@ -4462,6 +4462,84 @@ describe('checks', () => {
       feedback,
     })
   })
+
+  const SIGTERM_STDERR = 'error: script "typecheck" was terminated by signal SIGTERM'
+
+  test('a check killed by an external signal reports it was not the runner shutdown', async () => {
+    const h = await makeHarness({
+      checkExec: async () => ({ stdout: '', stderr: SIGTERM_STDERR, exitCode: 143 }),
+    })
+    await seedPlanApproved(h.store)
+    await seedCodeApproved(h.store)
+    await h.br.step()
+
+    const completed = ofType(await h.store.getEvents(SLUG), 'verify.completed')
+    expect(completed.map((e) => e.payload)).toEqual([
+      {
+        step: 'types',
+        attempt: 1,
+        outcome: 'fail',
+        report: { kind: 'verify-report:types', rev: 0 },
+      },
+    ])
+    const report = await h.store.getArtifact(SLUG, 'verify-report:types', 0)
+    expect(report!.meta.metadata).toEqual({
+      step: 'types',
+      attempt: 1,
+      command: 'bun tsc --noEmit',
+      exitCode: 143,
+      signal: 'SIGTERM',
+      runnerShutdown: false,
+    })
+    const lines = new TextDecoder().decode(report!.content).split('\n')
+    expect(lines[0]).toContain("runner's own shutdown was not in effect")
+    expect(lines[1]).toBe(SIGTERM_STDERR)
+  })
+
+  test('a check the runner shutdown kills leaves an uncounted report and no event', async () => {
+    const shutdown = new AbortController()
+    let exitCode = 143
+    const h = await makeHarness({
+      shutdownSignal: shutdown.signal,
+      checkExec: async () => {
+        shutdown.abort()
+        return { stdout: '', stderr: SIGTERM_STDERR, exitCode }
+      },
+    })
+    await seedPlanApproved(h.store)
+    await seedCodeApproved(h.store)
+    const before = (await h.store.getEvents(SLUG)).length
+    await h.br.step()
+
+    const events = (await h.store.getEvents(SLUG)).slice(before)
+    expect(events.map((e) => e.type)).toEqual(['verify.started'])
+    const report = await h.store.getArtifact(SLUG, 'verify-report:types')
+    expect(report!.meta.metadata).toEqual({
+      step: 'types',
+      attempt: 1,
+      command: 'bun tsc --noEmit',
+      exitCode: 143,
+      signal: 'SIGTERM',
+      runnerShutdown: true,
+    })
+    expect(new TextDecoder().decode(report!.content).split('\n')[0]).toContain(
+      "during the runner's own shutdown",
+    )
+
+    // No attempt was spent: the step reruns at the same attempt, and a
+    // non-signal exit under shutdown deposits nothing, as before.
+    exitCode = 1
+    const revision = report!.meta.revision
+    expect(await h.br.step()).toEqual({
+      kind: 'run-check',
+      step: 'types',
+      command: 'bun tsc --noEmit',
+      attempt: 1,
+    })
+    expect((await h.store.getArtifact(SLUG, 'verify-report:types'))!.meta.revision).toBe(revision)
+    expect(ofType(await h.store.getEvents(SLUG), 'verify.completed')).toEqual([])
+    expect(ofType(await h.store.getEvents(SLUG), 'phase.failed')).toEqual([])
+  })
 })
 
 // ── Approved-plan verify selection ───────────────────────────────────────────

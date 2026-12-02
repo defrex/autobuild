@@ -416,6 +416,9 @@ repositories or configuration through parent directories, including focused test
 and Git probes. Do not relocate required installed tooling or retained evidence;
 manifest-directed artifact paths remain authoritative. Never commit scratch.
 
+Stop only processes the session started, by recorded PID or process group;
+see [process ownership](process-ownership.md).
+
 
 1. Run `ab context` and read `"$AB_CONTEXT_DIR/context.json"`. The verifier receives
    `$AB_CONTEXT_DIR/spec.md`, the configured step,

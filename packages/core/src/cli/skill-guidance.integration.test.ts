@@ -256,3 +256,56 @@ describe('optimization proposer guidance', () => {
     expect(text).toContain('Never create tickets yourself')
   })
 })
+
+describe('process ownership guidance', () => {
+  const REFERENCE_LINK = '../ab-guide/references/process-ownership.md'
+  const linked = [
+    'ab-plan',
+    'ab-plan-review',
+    'ab-implement',
+    'ab-code-review',
+    'ab-reconcile',
+    'ab-finalize',
+    'ab-propose',
+    'ab-harvest',
+    'ab-harvest-review',
+    'ab-operate',
+  ]
+  const forbidsPatternKills = (block: string) =>
+    block.includes('pkill') && block.includes('killall') && block.includes('PID')
+
+  test('every command-running skill forbids pattern kills and links the reference', () => {
+    const missing = linked.filter((name) => {
+      const content = byInstallName.get(name)?.content ?? ''
+      return !content
+        .split(/\n\s*\n/)
+        .some((block) => forbidsPatternKills(block) && block.includes(REFERENCE_LINK))
+    })
+    expect(missing).toEqual([])
+  })
+
+  test('every build phase skill is in the linked set', () => {
+    const phaseSkills = Object.values(PHASE_SPECS)
+      .filter((spec) => spec.kind !== 'agent-verify')
+      .map((spec) => spec.skill)
+    expect(phaseSkills.filter((name) => !linked.includes(name))).toEqual([])
+    expect(setupReference?.content).toContain('(process-ownership.md)')
+  })
+
+  test('ab-judge states the rule inline, without a link', () => {
+    const content = byInstallName.get('ab-judge')?.content ?? ''
+    expect(content.split(/\n\s*\n/).some(forbidsPatternKills)).toBe(true)
+    expect(content).not.toContain('process-ownership.md')
+  })
+
+  test('the shared reference holds the rule once and phase skills do not duplicate it', () => {
+    const reference = guide?.files.find((file) => file.path === 'references/process-ownership.md')
+    expect(reference?.content).toContain('pkill -f')
+    expect(reference?.content).toContain('kill $(pgrep')
+    expect(reference?.content).toContain('process group')
+    const duplicates = [...linked, 'ab-judge'].filter((name) =>
+      byInstallName.get(name)?.content.includes('**Not yours:**'),
+    )
+    expect(duplicates).toEqual([])
+  })
+})
