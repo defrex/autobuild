@@ -505,7 +505,11 @@ files, including development configs, remain exactly as installed.
   a won claim, the selected creation slug and, when the build store attests keyed
   creation, the attempt's creation key are durable boundaries. Caught
   asset-copy, spec-authoring, naming, and build-creation failures return the ticket
-  to configured Ready; a nonconforming spec goes to configured Triage. Recovery
+  to configured Ready; a nonconforming spec goes to configured Triage. A bounded
+  invocation stamps each intent with its work deadline; an attempt that deadline
+  interrupted before `build.created`, with no failure or bounce recorded, is not a
+  failure and is never returned to Ready: it is carried and resumed (§8.1).
+  Recovery
   point-reads the selected slug and, for a keyed attempt, the canonical slug derived
   from the repository, selected slug and key: one matching record and atomic
   `build.created` retain ownership even if creation threw after committing or its
@@ -2049,6 +2053,41 @@ keeps the cut execution's `instance` and the step still owed (`fence` or
 that instance still holds the lease; the lease never waits on its TTL. A
 carried entry retires without launching when its build is aborted, discarded,
 paused or no longer needs the start.
+Ticket preparations are carried the same way, before `build.created`. Intake
+does not start a preparation with less time left before the work deadline than
+a preparation needs (about 30 s, the dispatcher's `preparationEstimateMs`).
+Once the ticket passes every admission gate, capacity included, intake journals
+the admission as a preparation intent with `claimDeferred`, makes no tracker
+call, carries the attempt and stops claiming. A preparation the work deadline
+cuts before `build.created` is carried too, with no failure recorded, no
+recovery and no tracker write. Carried attempts are listed, by ticket and
+attempt, in `dispatcher.work-deferred` and counted as `preparationsCarried`; the
+dispatch log names each ticket and the pass's stage record lists it as
+`carried`. The next invocation resumes each attempt first, after the carried
+builds, from its last durable boundary. An attempt never claimed is claimed
+now: a second intent for the same attempt, without `claimDeferred`, is
+journaled before the claim call, and from then on recovery treats the claim as
+possibly applied. A claim that applied but was never confirmed is confirmed
+from the ticket's state. A claimed attempt continues from its asset pin, and a
+selected creation is read back as in recovery. A deferred attempt whose ticket
+left Ready or reports unresolved blockers, or whose repository turned intake
+off, resolves `lost-claim` with no tracker write, and intake decides the ticket
+again. Admission is decided once, when the intent is written: the intent also
+records the admitted build level (a non-manual start request's own level, or
+the ticket's claim tier), and a carried attempt's build takes that level even
+after its start request settles. Finishing a carried attempt never re-measures
+capacity. Instead, every capacity measurement counts each unresolved carried
+attempt as an occupied slot until it resolves, however many passes its resume
+takes (a tracker outage included), so no intake claim, start request or slot
+admission spends it. A slot request or start request that appears in between
+waits, as it would behind an in-flight claim. The unresolved attempt withholds
+its ticket from other claims meanwhile. The
+work-deadline stamp is the backstop when the hint is lost: preparation recovery
+resumes an attempt whose stamp has passed and that recorded no failure or
+bounce, instead of handing it back. A resumed preparation that fails for real
+takes the ordinary failure path, and one the deadline cuts again is carried
+again under the same attempt. Start requests get the same estimate gate but
+journal nothing; their pending request is already the carry.
 No stage consumes a bounded pass. Its stages run in order (deferred work,
 settlement, ticket preparations, janitor, recovery, lease sweep, admission,
 intake), and each may start new items only until its share of the time left

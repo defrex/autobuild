@@ -1299,6 +1299,16 @@ the release, the entry keeps the cut execution's instance, and the next
 invocation fences or releases it before anything else. A carried build keeps
 its slot. Its entry retires without launching anything when the build is
 aborted, discarded, paused or no longer needs the start.
+Ticket preparations are carried too. Intake starts a preparation only with
+about 30 s left before the work deadline. Otherwise it records the admission
+without claiming, logs `ticket <id>: preparation carried by the invocation
+budget`, counts it as `preparationsCarried` and stops claiming. A preparation
+the deadline cuts before its build exists is carried the same way. The next
+invocation prepares the same attempt first, from where it stopped, without
+re-checking capacity. A carried ticket keeps its slot and is held from other
+claims until its preparation resolves, even across several invocations, and is
+never handed back to Ready for the interruption. It is released untouched if it left
+Ready or gained unresolved blockers before its claim.
 No stage consumes a bounded invocation: each starts items only within its share
 of the time left when it begins (half for deferred work, the janitor and the
 lease sweep, a quarter for the others; intake runs to the work deadline), and
@@ -3211,7 +3221,8 @@ an operator may move it as soon as the event arrives. Act on that event, not on
 `build.aborted` or the build leaving `ab builds`: cleanup is asynchronous. Every
 other non-completion hand-back reports the same event once after its move —
 spec-gate bounces (`spec-bounce`, with `missing`), preparation recovery
-returning a confirmed claim to Ready (`preparation-failed`), closed-unmerged
+returning a confirmed claim to Ready (`preparation-failed`; never for a
+preparation the work deadline cut or deferred, which is carried), closed-unmerged
 PRs (`pr-closed`) and discards (`discard`). Missing
 Forge cleanup capabilities or provider outages leave cleanup pending with an
 actionable diagnostic for the next tick.
@@ -3615,7 +3626,9 @@ The default watch reports actionable conditions only:
   historical ones, and nothing clears or acknowledges it.
 - Repository `ticket.handed-back`: the dispatcher returned a claimed or ready
   ticket other than as completion, and the move is committed. `cause` is
-  `abort`, `spec-bounce`, `preparation-failed`, `pr-closed` or `discard`; the
+  `abort`, `spec-bounce`, `preparation-failed`, `pr-closed` or `discard`
+  (`preparation-failed` never for a preparation the work deadline cut or
+  deferred; that one is carried); the
   payload carries the ticket, the build slug (or the preparation attempt), the
   destination `state` and `role`, `requested` when an abort to ready fell back,
   the spec-standard parts `missing`, and the operator's `reason`. Each hand-back
