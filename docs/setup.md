@@ -123,9 +123,12 @@ Keep package-level and checkout-level bootstrap in an idempotent
 `[commands].setup`. It runs after system provisioning and must remain safe to
 rerun on attachment and after every restack onto a new base. It must not modify
 tracked files: tracked paths it newly changes outside `[[generated]]` block the
-build with `policy/dirty-worktree` before any phase runs, naming the paths.
-Declare tracked codegen outputs it rewrites in `[[generated]]`; those are
-tolerated and discarded before any replay. Do not repeatedly install OS packages there. Expose only
+build with `policy/dirty-worktree` before the next phase runs, naming the paths.
+The check is skipped when that phase is a `reconcile`, whose resolver works on
+its own in-progress replay, and while an answered dirty-worktree recovery is
+pending. A restack or reconcile preparation still classifies any tracked dirt
+before it replays. Declare tracked codegen outputs it rewrites in
+`[[generated]]`; those are tolerated and discarded before any replay. Do not repeatedly install OS packages there. Expose only
 required runtime credentials through
 `[workspace.config].environmentVariables`, keep generated caches disposable,
 and lock dependencies in the repository. A browser-capable repository should

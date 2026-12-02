@@ -1768,8 +1768,12 @@ escalation without creating a phase or verification result. A failure after a
 base move stops dependent work the same way. Only a later successful attachment
 clears the current error projection. Setup must not modify tracked files: paths
 it newly changes outside `[[generated]]` raise `policy/dirty-worktree` naming
-them before any phase runs (see
-[Answering blocked builds](answering-blocked-builds.md#dirty-tracked-worktree)). Other names run only when
+them before the next phase runs (see
+[Answering blocked builds](answering-blocked-builds.md#dirty-tracked-worktree)).
+The check is skipped when that phase is a `reconcile`, whose resolver works on
+its own in-progress replay, and while an answered dirty-worktree recovery is
+pending; restack and reconcile preparation still classify tracked dirt before
+replaying. Other names run only when
 referenced by a configured check. A check's `command` value is the key in this
 map, not an inline shell command. The kernel passes the mapped string to a shell
 as written.

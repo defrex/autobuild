@@ -16,7 +16,7 @@ until the revision lands.
 | Need | Command | Effect |
 |---|---|---|
 | Give the phase a decision or missing information | `ab answer <slug> <text>` | Records `guidance`. In a review loop it feeds the next producer round; a ticket wait's answer instead resumes the phase that declared it, including the same review round. |
-| Try again without guidance | `ab answer <slug>` | Records a bare `retry`; no prose is delivered to an agent, except that a ticket wait's declaring phase, resumed at its original round or attempt, still gets a one-line summary and its `wait` block. A verify or finalize wait that restacked re-runs verification at a new attempt without that block; see [Ending a ticket wait](#ending-a-ticket-wait). |
+| Try again without guidance | `ab answer <slug>` | Records a bare `retry`; no prose is delivered to an agent, with two exceptions. A ticket wait's declaring phase, resumed at its original round or attempt, still gets a one-line summary and its `wait` block; a verify or finalize wait that restacked re-runs verification at a new attempt without that block (see [Ending a ticket wait](#ending-a-ticket-wait)). A `dirty-worktree` escalation's next `implement` round gets the dirty-file question, its paths, any recovery instructions and a one-line retry summary as guidance (see [Dirty tracked worktree](#dirty-tracked-worktree)). |
 | Widen an exhausted review loop | `ab answer <slug> [<text>] --review-round-ceiling <n>` | Answers the open `review-round-limit` escalation and replaces the configured cap with absolute ceiling `n` for that loop and spec revision only. |
 | Retire a review disagreement | `ab answer <slug> --dismiss` | Records `dismiss-finding` for each escalation that cites a real finding id. The next reviewer is told not to re-raise that chain. |
 | Replace the build contract from a file | `ab answer <slug> --revise-spec <file>` | Records the replacement as the next spec revision and restarts leaves at `plan`; nodes recollect and verify. |
@@ -80,7 +80,10 @@ changes outside `[[generated]]`. Its question names the paths (at most 20, then
 `(+N more)`) and the origin:
 
 - **Setup.** `[commands].setup` newly modified them at attach or after a base
-  move, before any phase ran. Code review never sees them.
+  move, before the next phase ran. Code review never sees them. The check is
+  skipped when that phase is a `reconcile`, whose resolver works on its own
+  in-progress replay; restack and reconcile preparation still classify tracked
+  dirt before replaying.
 - **Restack or reconcile preparation.** They were present when a replay was
   about to start. Changes confined to `[[generated]]` never get here; they are
   discarded before the replay.
