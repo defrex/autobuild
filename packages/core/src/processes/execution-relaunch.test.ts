@@ -64,7 +64,7 @@ test('legacy, settled and ended authorizations preserve replay behavior', () => 
   const targeted = {
     ...authorization,
     payload: { ...authorization.payload, targetRuntime: { ...runtime, commit: 'f'.repeat(40) } },
-  } as AbEvent
+  } as unknown as AbEvent
   for (const terminal of [
     { type: 'execution.drain-settled', payload: { instance: 'runner', correlation: 'h' } },
     {
