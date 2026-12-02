@@ -188,3 +188,5 @@ read-only UI without acquiring a dispatcher lease. `ab dispatch --web` serves th
 same UI alongside dispatch; `--plain` keeps the URL on stdout and diagnostics on
 stderr; a TTY dashboard keeps it on its top line. Both default to loopback. Serving beyond loopback has no access control;
 see [operator surfaces](operator-surfaces.md) for binding and refresh details.
+To find a UI that is already running, run `ab web status --json` instead of
+starting another server.
