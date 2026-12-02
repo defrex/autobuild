@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v1.23.0 — 2026-12-02
+
+This release improves how the dispatcher divides its time during bounded passes by reserving part of each pass for admitting new work and intake, so that other processing can't crowd them out. It also restores the conflict recovery assertions that test coverage had lost under bounded admission, which again confirms that held conflict recovery behaves correctly within the new limits.
+
+- [#1479](https://github.com/defrex/autobuild/pull/1479) — Restore conflict recovery assertions under bounded admission
+- [#1477](https://github.com/defrex/autobuild/pull/1477) — Reserve bounded-pass time for admission and intake
+
 ## v1.22.0 — 2026-12-02
 
 This release is a small reliability fix for Autobuild's conflict-reconciliation epilogue. Conflict runners for held nodes now recover correctly when their start was deferred, so those builds no longer get stuck. Builds that hit a merge conflict while held should keep moving toward merge without anyone stepping in.
