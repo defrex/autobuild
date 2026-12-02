@@ -250,7 +250,10 @@ describe('settleExecution', () => {
       ])
       const types = (await h.store.getEvents('build'))
         .filter((e) => e.type === 'session.ended' || e.type === 'execution.ended')
-        .map((e) => [e.type, e.type === 'session.ended' ? e.payload.outcome : undefined])
+        .map((e): unknown[] => [
+          e.type,
+          e.type === 'session.ended' && 'outcome' in e.payload ? e.payload.outcome : undefined,
+        ])
       expect(types).toEqual([
         ...(terminal === 'running' ? [] : [['session.ended', 'reclaimed']]),
         ['execution.ended', undefined],
