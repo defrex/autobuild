@@ -536,6 +536,7 @@ export function statusBasis(state: BuildState): StatusBasis | undefined {
     ...(settled !== undefined ? { settled } : {}),
     ...(reviseSpecPending(state) ? { reviseSpec: true as const } : {}),
     ...(waitTickets?.length ? { waitTickets } : {}),
+    ...(state.prState === 'merged' ? { merged: true as const } : {}),
   }
 }
 

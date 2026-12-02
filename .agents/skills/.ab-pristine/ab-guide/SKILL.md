@@ -584,8 +584,10 @@ The distinctions that change an administrator's answer:
   `node.history-retained` (node) record the non-forge outcomes. Workspace
   preservation of unpublished commits is strict: archive ref, else store copy
   (`workspace.commits-retained`), else the release is refused. Abort cleanup
-  is the one exception: when preservation fails it records
-  `workspace.commits-lost` and releases.
+  is one exception: when preservation fails it records
+  `workspace.commits-lost` and releases. Merged completion is the other: a
+  merged build completes first and its workspace is released without
+  preservation, since the merged commit is on the target.
   `github` publishes through GitHub. `local-git` performs no remote/network/`gh`
   operation: durable PR records live under private Git refs, and the review
   locator is `refs/heads/ab/<slug>`. Once merge authorization (auto or consent;
@@ -2820,7 +2822,7 @@ parenthesized note beside it (`merge decision`) says which case. The header's
 | green | held | `ABORTING` | an abort was requested and the runner is still stopping |
 | teal | requested | `QUEUED` | parked work waiting for admission; the note names the request (`resume`, `reconcile`, `verification`, `reopen`, `propose`) and marks urgent, high and low waiters |
 | amber | none | `WAITING` | a finished pipeline waiting for a merge decision (`merge decision`) or on hold (`on hold`), an entered ticket wait (`on <ids>`), or a `revise-spec` answer waiting for its revision (`spec revision`) |
-| amber | none | `MERGING` | a finished pipeline with merge consent, waiting for merge gates or the forge |
+| amber | none | `MERGING` | a finished pipeline with merge consent, waiting for merge gates or the forge, or a merged PR whose completion is pending (`merged`) |
 | amber | none | `PAUSED` | an acknowledged pause |
 | amber | none | `COLLECTING` | an integration build collecting child work |
 | red | none | `BLOCKED` | an open escalation other than a ticket wait's own, or a failed node verification waiting for a repair child; the note `done` marks a completed build whose open escalation awaits acknowledgement |
