@@ -1,5 +1,5 @@
 ---
-name: ab-guide
+name: guide
 description: Authoritative reference for the autobuild system as installed in this repository - the build lifecycle (grooming, dispatch, plan, plan-review, implement, code-review, verify, finalize, reconcile, merge), the complete autobuild.toml configuration surface, how `ab init` and `ab upgrade` treat config and vendored skills, and what each installed ab-* skill is for. Use when asked about how autobuild works or why a build did what it did; when editing autobuild.toml; when adding or changing a verify or finalize step; when configuring roles, runners, models, policy limits, dispatch, or ticket sources; when reading, editing, or upgrading the installed ab-* skills; when a question mentions autobuild, autobuild.toml, or the `ab` CLI; or when writing the product's own name in prose, documentation, or a UI string.
 ---
 
@@ -1370,7 +1370,18 @@ and items per stage, and each stage names the parked builds it decided, with
 their level, grouped as `admitted`, `deferred` or `carried`; a pass the work
 deadline cuts short logs `tick: work
 deadline reached during <stage>` naming the part in flight, and `ab repository
-status` shows the latest as `last pass stages:`. A hosted store service's
+status` shows the latest as `last pass stages:`. Every pass, bounded or not,
+also measures each janitor visit per named operation (`PR check`, `target
+observation`, `target distance`, `merge settlement`, and so on): its time, its
+forge, store, git, provider and tracker calls, and whether it found a change
+and wrote. Forge counts are the adapter's observed requests where it reports
+them, port calls otherwise. The pass logs the aggregate as `janitor:` (after
+`stages:` in a bounded pass; beside its `tick:` line otherwise), and `ab
+repository status` shows the latest as `last pass janitor:`. Each pass also
+deposits its per-build visits as one `dispatcher-janitor-visits` repository
+artifact, at most one a minute in a watch loop, retention-bounded like other
+dispatcher artifacts; `ab build status <slug>` lists the build's newest visits
+(`janitorVisits` in JSON). Recording adds no store read. A hosted store service's
 request logs attribute each store request to its caller and pass stage
 through the
 [`X-Autobuild-Caller` header](references/remote-store-protocol.md#1-transport-and-conventions).

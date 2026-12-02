@@ -4398,7 +4398,7 @@ export class Dispatcher {
           })
     const loop = this.rotated('janitor', entries, (entry) => entry.record.slug)
     for (const entry of loop.items) {
-      const { record, digest } = entry
+      const { record } = entry
       // Budget gate: the janitor's per-build path issues forge/store transport
       // calls (PR probes, closePr, deleteBranch); once its share or the budget
       // is spent, stop starting new ones. The remaining builds stay janitor

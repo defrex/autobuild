@@ -216,6 +216,16 @@ stages: settlement 3.1s 6/11 (executions 5/9, harvest 1/2, sandboxes 0/0) · jan
 
 **Action.** Report the stage and part to the instance operator with the `stages:` lines from several invocations. A stage stopped by `share` alone is normal under load.
 
+**Reading the janitor breakdown.** Every pass also prints a `janitor:` line (`last pass janitor:` in `ab repository status`), for example:
+
+```text
+janitor: 4 visits 131.4s — PR check 62.0s ×4 (forge 18, store 22; changed 1) · target distance 40.1s ×3 (git 9)
+```
+
+- **Per operation:** total seconds, `×` the visits that ran it, and its calls by kind: `forge`, `store`, `git`, `provider`, `tracker`.
+- **`changed N`:** visits where the operation found a change and wrote. An expensive operation that rarely changes anything is polling.
+- **A slow build:** `ab build status <slug>` lists its newest visits with the same breakdown.
+
 ## Store traffic burst or database pressure
 
 **Symptom.** The store's database is saturated, store requests answer `503`, or request volume jumps with no obvious cause.
