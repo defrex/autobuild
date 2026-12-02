@@ -2541,21 +2541,31 @@ export async function deferredWorkReadBudget(): Promise<void> {
   const sha = 'a'.repeat(40)
   const config = parseConfig('[tickets]\nsource = "file"\nreadyState = "Ready"\n')
   /** `queued`: the carried build was claimed and admitted but never
-   * provisioned (#1415). */
-  async function world(length: number, unrelated: number, carried: 'leaf' | 'queued' = 'leaf') {
+   * provisioned (#1415). `node-conflict`: an integration node whose restack
+   * conflicted holds its reconcile slot, never provisioned (#1471). */
+  async function world(
+    length: number,
+    unrelated: number,
+    carried: 'leaf' | 'queued' | 'node-conflict' = 'leaf',
+  ) {
     let now = Date.parse('2026-12-01T00:00:00.000Z')
     const clock = () => new Date(now)
     const store = new MemoryBuildStore({ clock })
     await store.ensureRepo(repo)
-    const created = (slug: string) => ({
+    const created = (slug: string, node = false) => ({
       slug,
       repo,
       ticket: { source: 'fake', id: `T-${slug}` },
-      branch: slug,
+      branch: node ? `ab-node/${slug}` : slug,
       created: {
         actor: DISPATCHER,
         type: 'build.created' as const,
-        payload: { ticket: { source: 'fake', id: `T-${slug}` }, repo, baseBranch: 'main' },
+        payload: {
+          ticket: { source: 'fake', id: `T-${slug}` },
+          repo,
+          baseBranch: 'main',
+          ...(node ? { kind: 'node' as const } : {}),
+        },
       },
     })
     for (let i = 1; i <= unrelated; i++) {
@@ -2565,7 +2575,7 @@ export async function deferredWorkReadBudget(): Promise<void> {
     // The carried leaf: its execution ended on a sandbox that has since
     // stopped, and it holds its slot.
     const slug = 'carried'
-    await store.createBuild(created(slug))
+    await store.createBuild(created(slug, carried === 'node-conflict'))
     await seedBuildFiller(store, slug, length, INERT_BUILD_FILLER)
     const ticket = { source: 'fake', id: `T-${slug}`, title: slug }
     const seeded = [
@@ -2591,7 +2601,31 @@ export async function deferredWorkReadBudget(): Promise<void> {
         payload: { instance: 'i-1', workspaceRef: 'carried-g0', outcome: 'completed', exitCode: 0 },
       },
     ]
-    for (const event of carried === 'queued' ? seeded.slice(1, 3) : seeded)
+    const conflicted = [
+      { type: 'node.opened', payload: { sha } },
+      {
+        type: 'node.writer-reserved',
+        payload: {
+          id: 'rs',
+          operation: 'restack',
+          expected: sha,
+          parent: 'b'.repeat(40),
+          oldBase: sha,
+          archive: 'archive',
+          changes: [{ sha: 'c'.repeat(40) }],
+          upstreamBuilds: [],
+          merges: [],
+        },
+      },
+      { type: 'node.item-prepared', payload: { id: 'rs', index: 0, base: 'b'.repeat(40) } },
+      { type: 'node.item-conflicted', payload: { id: 'rs', index: 0, base: 'b'.repeat(40) } },
+      { type: 'slot.admitted', payload: { request: 'reconcile', need: 'reconcile:rs' } },
+    ]
+    for (const event of carried === 'queued'
+      ? seeded.slice(1, 3)
+      : carried === 'node-conflict'
+        ? conflicted
+        : seeded)
       await store.append(slug, { actor: DISPATCHER, ...event } as never)
     if (carried === 'leaf')
       await store.append(slug, { actor: KERNEL, type: 'plan.started', payload: { round: 1 } })
@@ -2623,6 +2657,7 @@ export async function deferredWorkReadBudget(): Promise<void> {
         forge: (() => {
           const forge = new FakeForge()
           forge.seedBranch('main', sha)
+          forge.seedBranch(`ab-node/${slug}`, sha)
           return forge
         })(),
         config,
@@ -2735,6 +2770,8 @@ export async function deferredWorkReadBudget(): Promise<void> {
     { kind: 'provision', world: 'queued', entry: { step: 'provision' } },
     { kind: 'launch', world: 'leaf', entry: { step: 'launch' } },
     { kind: 'fence', world: 'leaf', entry: { step: 'fence', instance: 'cut' } },
+    // #1471: a conflicted node's start its conflict visit deferred.
+    { kind: 'node-conflict', world: 'node-conflict', entry: { step: 'provision' } },
   ] as const
   // Both the history length and the fleet size differ between the two.
   for (const [length, unrelated] of [
@@ -2951,6 +2988,7 @@ async function carriedAdmissionReadBudget(): Promise<Record<string, unknown>> {
         forge: (() => {
           const forge = new FakeForge()
           forge.seedBranch('main', sha)
+          forge.seedBranch(`ab-node/${slug}`, sha)
           return forge
         })(),
         config,

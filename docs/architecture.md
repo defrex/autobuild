@@ -856,7 +856,12 @@ holder first, then `attemptDispatchCompletion` for a build still queued (a
 first provision the budget gate deferred after a claim), and the ordinary
 `sweepBuild` pass otherwise, with the facts it already read and without the
 first-claim grace. Settlement, dispatch recovery (`recoverDispatches`) and the
-lease sweep skip what it took up. A resume the deadline cuts short is stopped
+lease sweep skip what it took up. `sweepBuildPass` starts a conflicted node
+that holds its slot with no workspace through `startNodeConflictRunner`, the
+helper the cascade's conflict branch also calls, so a node conflict start the
+conflict visit deferred is carried like any other; such a never-started
+conflict start is exempt from the first-claim grace, and the cascade remains
+the only node-reconcile admission path. A resume the deadline cuts short is stopped
 or left uncertain, and observation reports a budget deferral as a `running`
 observation marked `deferred`.
 A launch the work deadline cuts after `DispatchLoop.launchRunner` claimed the
