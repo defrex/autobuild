@@ -21,6 +21,8 @@ import {
   integrationNodePass,
   targetedCompletenessParity,
   ticketPageReadBudget,
+  TICKET_PAGE_NODE_TITLE,
+  TICKET_PAGE_RECENT_DONE,
   ticketSearchReadBudget,
   ticketSearchRows,
   ticketTargetingReadBudget,
@@ -143,49 +145,157 @@ function recordingPostgres(rows: ReturnType<typeof ticketRows>) {
   return { source, statements: () => statements, reset: () => (statements = 0) }
 }
 
-/** `population` Ready rows with fixed-width ids and titles, so a window's bytes
- * do not depend on the population, filed one second apart. */
-function pageRows(population: number) {
-  return Array.from({ length: population }, (_, i) => {
-    const n = String(i + 1).padStart(6, '0')
+type PageRow = {
+  id: string
+  readable_id: string
+  ticket_number: number
+  revision: string
+  creation_key: null
+  kind: string
+  title: string
+  body: string
+  state: string
+  labels: string[]
+  issue_links: string
+  priority: string
+  created_at: string
+  updated_at: string
+  resolved_at: string | null
+  target_id: string | null
+  target_readable_id: string | null
+  target_title: string | null
+  blockers: string[]
+}
+
+/** The `TicketPageFixture` population contract: `population` Ready rows
+ * filed one second apart, as many older Done rows completed in 2025, the node
+ * `ENG-900000` in Doing, and `TICKET_PAGE_RECENT_DONE` recent Done children
+ * completed on 2026-06-01. Every third Done row is labelled `internal`. Ids,
+ * titles and timestamps are fixed width. */
+function pageRows(population: number): PageRow[] {
+  const at = (base: number, i: number) => new Date(base + i * 1000).toISOString()
+  const row = (
+    number: number,
+    state: string,
+    created: string,
+    options: { resolved?: string; labels?: string[]; kind?: string; target?: boolean } = {},
+  ): PageRow => {
+    const n = String(number).padStart(6, '0')
     return {
       id: `storage-${n}`,
       readable_id: `ENG-${n}`,
+      ticket_number: number,
       revision: '1',
       creation_key: null,
-      kind: 'work',
-      title: `ticket ${n}`,
+      kind: options.kind ?? 'work',
+      title: options.kind === 'node' ? TICKET_PAGE_NODE_TITLE : `ticket ${n}`,
       body: 'Body',
-      state: 'Ready',
-      labels: [],
+      state,
+      labels: options.labels ?? [],
       issue_links: '[]',
       priority: 'normal',
-      created_at: new Date(Date.UTC(2026, 0, 1) + i * 1000).toISOString(),
-      target_id: null,
-      target_readable_id: null,
+      created_at: created,
+      updated_at: options.resolved ?? created,
+      resolved_at: options.resolved ?? null,
+      target_id: options.target ? 'storage-900000' : null,
+      target_readable_id: options.target ? 'ENG-900000' : null,
+      target_title: options.target ? TICKET_PAGE_NODE_TITLE : null,
       blockers: [],
     }
-  })
+  }
+  const internal = (i: number) => (i % 3 === 0 ? ['internal'] : [])
+  return [
+    ...Array.from({ length: population }, (_, i) =>
+      row(i + 1, 'Ready', at(Date.UTC(2026, 0, 1), i)),
+    ),
+    ...Array.from({ length: population }, (_, i) =>
+      row(200_001 + i, 'Done', at(Date.UTC(2024, 0, 1), i), {
+        resolved: at(Date.UTC(2025, 0, 1), i),
+        labels: internal(i),
+      }),
+    ),
+    row(900_000, 'Doing', at(Date.UTC(2024, 0, 1), 0), { kind: 'node' }),
+    ...Array.from({ length: TICKET_PAGE_RECENT_DONE }, (_, i) =>
+      row(900_001 + i, 'Done', at(Date.UTC(2026, 0, 2), i), {
+        resolved: at(Date.UTC(2026, 5, 1), i),
+        labels: internal(i),
+        target: true,
+      }),
+    ),
+  ]
 }
 
-/** A PostgresTicketSource whose SQL answers the paged listing: the state
- * lookup, the count and the window statement (and the targeting probe that
- * settles negotiation). The unbounded listing statement answers only in
- * `fallback` mode; in `native` mode it fails. */
-function pagingPostgres(rows: ReturnType<typeof pageRows>, mode: 'native' | 'fallback') {
+const completionOf = (row: PageRow) => Date.parse(row.resolved_at ?? row.updated_at)
+const bound = (value: string) =>
+  value === '-infinity' ? -Infinity : value === 'infinity' ? Infinity : Date.parse(value)
+
+/** A PostgresTicketSource whose SQL answers the paged listing and charges
+ * each statement the ticket rows it examines:
+ *
+ * - the seed, names-only state resolution and the `states()` count-table read
+ *   examine no ticket rows; any statement that joins or aggregates
+ *   `ab_tickets` for the repository throws;
+ * - the existing count and window statements, and the fallback listing,
+ *   examine every row of the requested state (the state-prefixed scan);
+ * - completion statements model `ab_tickets_completion_idx`: rows of the
+ *   state inside `[lo, hi)`, completion descending, then `ticket_number`
+ *   descending, capped at the scan limit. Parameters: repo, state, lo, hi,
+ *   scan, labels, exclude, then limit and offset for a window.
+ *
+ * The unbounded listing statement answers only in `fallback` mode. */
+function pagingPostgres(rows: PageRow[], mode: 'native' | 'fallback') {
   let statements = 0
+  let examined = 0
   const states = ['Triage', 'Ready', 'Doing', 'Done', 'Rejected']
   const q = Object.assign(
     async (parts: TemplateStringsArray, ...values: unknown[]) => {
       statements++
       const query = parts.join('?')
-      if (query.includes('FROM ab_ticket_states s LEFT JOIN'))
-        return states.map((name) => ({ name, about: null, tickets: 0 }))
-      if (query.includes('SELECT name FROM ab_ticket_states'))
+      if (query.includes('LEFT JOIN ab_tickets') || query.includes('count(t.id)'))
+        throw new Error(`unexpected ticket aggregate: ${query}`)
+      if (query.includes('LEFT JOIN ab_ticket_state_counts'))
+        return states.map((name) => ({
+          name,
+          about: null,
+          tickets: rows.filter((row) => row.state === name).length,
+        }))
+      if (query.includes('SELECT name FROM ab_ticket_states') && query.includes('ANY('))
         return [...(values[1] as string[]), ...(values[2] as string[])].map((name) => ({ name }))
+      if (query.includes('SELECT name FROM ab_ticket_states WHERE repo ='))
+        return states.map((name) => ({ name }))
       if (query.includes('target_id = (SELECT n.id')) return []
       expect(values[0]).toBe('budget')
       const matching = rows.filter((row) => row.state === values[1])
+      if (query.includes('COALESCE(resolved_at, updated_at) >=')) {
+        const [lo, hi, scan, labels, exclude] = values.slice(2, 7) as [
+          string,
+          string,
+          number,
+          string[],
+          string[],
+        ]
+        const taken = matching
+          .filter((row) => completionOf(row) >= bound(lo) && completionOf(row) < bound(hi))
+          .sort((a, b) => completionOf(b) - completionOf(a) || b.ticket_number - a.ticket_number)
+          .slice(0, scan)
+        examined += taken.length
+        const kept = taken.filter(
+          (row) =>
+            labels.every((label) => row.labels.includes(label)) &&
+            !exclude.some((label) => row.labels.includes(label)),
+        )
+        if (query.includes('AS scanned'))
+          return [{ scanned: String(taken.length), total: String(kept.length) }]
+        const outer = query.slice(query.lastIndexOf('FROM scanned'))
+        const ordered = outer.includes('created_at DESC')
+          ? [...kept].sort((a, b) => b.created_at.localeCompare(a.created_at))
+          : outer.includes('CASE priority')
+            ? [...kept].sort((a, b) => a.created_at.localeCompare(b.created_at))
+            : kept
+        const [limit, offset] = values.slice(-2) as [number, number]
+        return ordered.slice(offset, offset + limit)
+      }
+      examined += matching.length
       if (query.includes('count(*)::text AS total')) return [{ total: String(matching.length) }]
       if (query.includes('LIMIT')) {
         const [limit, offset] = values.slice(-2) as [number, number]
@@ -215,7 +325,15 @@ function pagingPostgres(rows: ReturnType<typeof pageRows>, mode: 'native' | 'fal
     lifecycle,
     runner,
   )
-  return { source, statements: () => statements, reset: () => (statements = 0) }
+  return {
+    source,
+    statements: () => statements,
+    rowsExamined: () => examined,
+    reset: () => {
+      statements = 0
+      examined = 0
+    },
+  }
 }
 
 /** A service predating `list-page`: no paging echo and no such route. */
@@ -382,6 +500,7 @@ test('a paged listing through client, service and Postgres reads only its window
       },
       statements: postgres.statements,
       requests: () => [...requests],
+      rowsExamined: postgres.rowsExamined,
     }
   })
 })

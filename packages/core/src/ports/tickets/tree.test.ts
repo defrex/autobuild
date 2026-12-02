@@ -1,7 +1,12 @@
 import { describe, expect, test } from 'bun:test'
 import type { TicketSource } from '../types'
 import { FakeTicketSource } from './fake'
-import { compatibleTicketSource, projectTicketTree, validateTicketTree } from './tree'
+import {
+  compatibleTicketSource,
+  normalizeTicket,
+  projectTicketTree,
+  validateTicketTree,
+} from './tree'
 
 describe('fake tree', () => {
   async function source(): Promise<TicketSource> {
@@ -179,4 +184,26 @@ test('compatibility normalizes targeted listings and preserves the receiver', as
     tickets: [{ ...raw, kind: 'work' }],
     diagnostics: ['excluded'],
   })
+})
+
+test('normalization keeps listing-time completion facts only where they hold', () => {
+  const base = {
+    ref: { source: 'fake', id: 'A' },
+    revision: '1',
+    title: 'A',
+    body: '',
+    labels: [],
+    target: 'N',
+    targetTitle: 'Node',
+    resolvedAt: '2026-06-01T00:00:00.000Z',
+  }
+  expect(normalizeTicket({ ...base, resolved: true })).toMatchObject({
+    targetTitle: 'Node',
+    resolvedAt: '2026-06-01T00:00:00.000Z',
+  })
+  const open = normalizeTicket({ ...base, resolved: false })
+  expect('resolvedAt' in open).toBe(false)
+  // Without tree support the target goes, and its title with it.
+  const flat = normalizeTicket({ ...base, resolved: true }, false)
+  expect('target' in flat || 'targetTitle' in flat).toBe(false)
 })

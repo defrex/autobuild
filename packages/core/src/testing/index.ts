@@ -74,6 +74,8 @@ export {
   targetedCompletenessParity,
   ticketListReadBudget,
   ticketPageReadBudget,
+  TICKET_PAGE_NODE_TITLE,
+  TICKET_PAGE_RECENT_DONE,
   ticketPriorityLabelReadBudget,
   ticketSearchReadBudget,
   ticketSearchRequestBudget,

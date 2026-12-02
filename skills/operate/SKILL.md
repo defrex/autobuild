@@ -640,6 +640,11 @@ that does the job, and say what you are doing before you do it:
 - `tickets.list`, `tickets.get` — read the ticket queue and one ticket, with
   its current assets. A long
   queue pages with `limit`, `offset` and `order`; `total` counts every match.
+  For a "what shipped" digest, pass `since`/`until` (the state defaults to
+  done), `order: "completed"`, `excludeLabels` for repository-defined
+  categories, and `summary: true` to drop bodies; tickets carry `resolvedAt`,
+  and children carry `targetTitle`. On a hosted source, a range over 5,000
+  tickets refuses with `code: "completion-range-too-broad"`, so narrow it.
 - `tickets.search` — search ticket titles and bodies across every state, with
   optional `state`, `labels`, `limit` and `cursor`. Use it to check for
   duplicates before `tickets.create`. A source without search refuses with
