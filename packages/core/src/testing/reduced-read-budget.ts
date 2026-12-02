@@ -2827,7 +2827,209 @@ export async function deferredWorkReadBudget(): Promise<void> {
     queuedCallsPerTick: { withHint: queuedWithHint, withoutHint: queuedWithoutHint },
     carriedPreparationCalls: await carriedPreparationReadBudget(),
     carriedAdmissionCalls: await carriedAdmissionReadBudget(),
+    boundedStartCalls: await boundedStartReadBudget(),
   })
+}
+
+/** #1460: pending start requests in a bounded pass. Admission claims each
+ * candidate as it reads it, which reads no more event rows than one batched
+ * claim, and an unchanged repeat reads none. A carried request, read first,
+ * and the live reservations add the same requests at 100 and 100,000
+ * repository events and at 20 and 200 slot-holding builds, and no event row.
+ * A pass that leaves the carry unchanged writes no hint. Fresh dispatchers
+ * per pass: no per-process cache. */
+async function boundedStartReadBudget(): Promise<Record<string, unknown>> {
+  const { MemoryBuildStore } = await import('../store/memory')
+  const repo = '/repos/bounded-starts'
+  const sha = 'a'.repeat(40)
+  const body = [
+    'Login attempts are currently unlimited; throttle repeated failures.',
+    '',
+    '## Acceptance criteria',
+    '',
+    '- a sixth failed login within five minutes returns 429',
+    '',
+    '## Out of scope',
+    '',
+    '- captcha',
+    '',
+  ].join('\n')
+  const starts = ['T-start-1', 'T-start-2', 'T-start-3']
+  async function world(length: number, fleet: number, free: number) {
+    let now = Date.parse('2026-12-01T00:00:00.000Z')
+    const clock = () => new Date(now)
+    const store = new MemoryBuildStore({ clock })
+    await store.ensureRepo(repo)
+    const config = parseConfig(
+      `capacity = ${fleet + free}\n[tickets]\nsource = "file"\nreadyState = "Ready"\n`,
+    )
+    // Compatible, nonterminal builds holding slots under a live runner.
+    for (let i = 1; i <= fleet; i++) {
+      const slug = `fleet-${i}`
+      const ticket = { source: 'fake', id: `T-${slug}` }
+      await store.createBuild({
+        slug,
+        repo,
+        ticket,
+        branch: slug,
+        created: {
+          actor: DISPATCHER,
+          type: 'build.created',
+          payload: { ticket, repo, baseBranch: 'main' },
+        },
+      })
+      await store.append(slug, {
+        actor: DISPATCHER,
+        type: 'spec.imported',
+        payload: { artifact: { kind: 'spec', rev: 0 }, ticket },
+      })
+      await store.append(slug, { actor: DISPATCHER, type: 'slot.admitted', payload: {} })
+      await store.append(slug, {
+        actor: KERNEL,
+        type: 'runner.attached',
+        payload: { instance: `${slug}-runner`, host: 'remote' },
+      })
+      await store.append(slug, { actor: KERNEL, type: 'plan.started', payload: { round: 1 } })
+      await store.claimLease(slug, `${slug}-runner`, 86_400_000)
+    }
+    await seedRepoFiller(store, repo, length)
+    const tickets = new FakeTicketSource([])
+    const seqs: number[] = []
+    for (const id of starts) {
+      tickets.add({
+        revision: 'fixture',
+        ref: { source: 'fake', id, title: id },
+        title: id,
+        body,
+        state: 'Ready',
+        resolved: false,
+        labels: [],
+      })
+      const requested = await store.appendRepo(repo, {
+        actor: humanActor('operator'),
+        type: 'ticket.start-requested',
+        payload: { ticket: { source: 'fake', id }, priority: 'manual' },
+      })
+      seqs.push(requested.seq)
+    }
+    // One canonical reduction per key happens before anything is measured.
+    await readRepositoryFacts(store, repo)
+    await readBuildDigests(store, repo)
+    for (let i = 1; i <= fleet; i++) await readBuildFacts(store, `fleet-${i}`)
+    await store.getReducerValue({ kind: 'repo', repo }, { reducer: 'forgeHealthValue' })
+    const dispatcher = () =>
+      new Dispatcher({
+        store,
+        tickets,
+        workspaces: {
+          name: 'remote-test',
+          preservation: async () => ({ outcome: 'preserved', heads: [] }),
+          recovery: {
+            fence: async () => ({ outcome: 'confirmed' }),
+            reap: async () => ({
+              outcome: 'confirmed',
+              snapshots: { outcome: 'confirmed', deleted: 0 },
+            }),
+          },
+          provision: async (input) => ({
+            provider: 'remote-test',
+            ref: `${input.branch}-g${input.generation ?? 0}`,
+            path: '/remote/workspace',
+            branch: input.branch,
+            base: { source: 'existing' as const, sha },
+          }),
+          release: async () => {},
+        },
+        forge: (() => {
+          const forge = new FakeForge()
+          forge.seedBranch('main', sha)
+          return forge
+        })(),
+        config,
+        repo,
+        exec: async () => ({ stdout: `${sha}\trefs/heads/main\n`, stderr: '', exitCode: 0 }),
+        launchRunner: async (slug: string) => {
+          // A launched runner holds a healthy lease, so later passes skip it.
+          await store.claimLease(slug, `${slug}-runner`, 86_400_000)
+          return 'scheduled' as const
+        },
+        ids: sequentialIds(),
+        clock,
+      })
+    /** One pass on a fresh dispatcher, intake off: only start requests claim. */
+    const pass = async (bounded: boolean) => {
+      now += 60_000
+      const ticking = dispatcher()
+      return measureStoreReads(store, () =>
+        ticking
+          .tick({ acceptNewWork: false, ...(bounded ? { deadlineAt: now + 210_000 } : {}) })
+          .then(() => ticking.drainProvisioning()),
+      )
+    }
+    const carry = () =>
+      store.appendRepo(repo, {
+        actor: DISPATCHER,
+        type: 'dispatcher.work-deferred',
+        payload: { builds: [], starts: [...seqs].reverse() },
+      })
+    const hints = async () =>
+      (await store.getRepoEvents(repo)).filter((event) => event.type === 'dispatcher.work-deferred')
+        .length
+    const started = async () =>
+      (await store.getRepoEvents(repo)).filter(
+        (event) =>
+          event.type === 'ticket.start-settled' &&
+          (event.payload as { outcome: string }).outcome === 'started',
+      ).length
+    return { pass, carry, hints, started }
+  }
+  const total = (metrics: StoreReadMetrics) =>
+    Object.values(metrics.requests).reduce((sum, calls) => sum + calls, 0)
+  const claims: unknown[] = []
+  const carries: unknown[] = []
+  for (const [length, fleet] of [
+    [100, 20],
+    [100_000, 200],
+  ] as const) {
+    // Three candidates claimed one at a time against one batch.
+    const interleaving = await world(length, fleet, 8)
+    const interleaved = await interleaving.pass(true)
+    const batching = await world(length, fleet, 8)
+    const batched = await batching.pass(false)
+    expect([await interleaving.started(), await batching.started()]).toEqual([3, 3])
+    expect(interleaved.rows).toBeLessThanOrEqual(batched.rows)
+    // An unchanged repeat reads no repository row and no fleet row. (Each
+    // bounded pass re-reads the newest row of a build created since its
+    // last snapshot, as it did before #1460; that row count is the same at
+    // every size.)
+    await interleaving.pass(true)
+    const repeat = await interleaving.pass(true)
+    expect(repeat.repoRows).toBe(0)
+    expect(repeat.read.filter((row) => row.slug.startsWith('fleet-'))).toEqual([])
+    claims.push({
+      addedRows: interleaved.rows - batched.rows,
+      addedRequests: total(interleaved) - total(batched),
+      repeatRows: repeat.rows,
+    })
+
+    // Carried requests waiting for a slot: read first, evaluated, not carried.
+    const plain = await world(length, fleet, 0)
+    const without = await plain.pass(true)
+    const carrying = await world(length, fleet, 0)
+    await carrying.carry()
+    const withCarry = await carrying.pass(true)
+    // The carry adds no event row the same pass without it did not read.
+    expect(withCarry.rows).toBe(without.rows)
+    carries.push({ added: total(withCarry) - total(without) })
+    // Unchanged: the next pass writes no hint.
+    const written = await carrying.hints()
+    await carrying.pass(true)
+    expect(await carrying.hints()).toBe(written)
+  }
+  // The same at every fleet size and log length.
+  expect(claims[1]).toEqual(claims[0])
+  expect(carries[1]).toEqual(carries[0])
+  return { interleavedClaims: claims[0], carry: carries[0] }
 }
 
 /** #1435: a parked admission an earlier bounded pass carried, with the
