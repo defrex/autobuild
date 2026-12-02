@@ -1,5 +1,7 @@
 import { readBuildRange } from '../store/event-reads'
 import { nodeActivityKey, nodePollingSchedule } from '../kernel/node-polling'
+import { formatJanitorVisit, readJanitorVisitSamples } from '../processes/janitor-visits'
+import type { JanitorVisitSample } from '../events/repository'
 import { buildReadFactsReducer } from '../kernel/read-facts'
 import { formatRuntimeIdentity } from '../events/runtime'
 import { projectHandPushed, handPushedText, type HandPushedChange } from './dashboard/hand-pushed'
@@ -328,6 +330,10 @@ export interface BuildDetail extends BuildSummary {
     intervalSeconds: number
     lastChecked?: string
   }
+  /** The build's newest janitor visits per operation (#1481), newest first,
+   * from the retention-bounded `dispatcher-janitor-visits` repository
+   * artifact. Omitted when none was found or it could not be read. */
+  janitorVisits?: JanitorVisitSample[]
   runnerAttaches: import('../kernel/read-facts').RunnerAttach[]
   tree?: TreeProjection
   /** Immutable policy provenance and durable command/native application state. */
@@ -1208,6 +1214,10 @@ export function renderDetail(d: BuildDetail, now: Date, opts: { color?: boolean 
   if (d.lease.holder !== undefined) lease.push(`holder ${d.lease.holder}`)
   if (d.lease.expiresAt !== undefined) lease.push(`expires ${d.lease.expiresAt}`)
   lines.push(lease.join('  '))
+  if (d.janitorVisits !== undefined && d.janitorVisits.length > 0) {
+    lines.push('  janitor visits (newest first):')
+    for (const visit of d.janitorVisits) lines.push(`    ${formatJanitorVisit(visit)}`)
+  }
   lines.push(
     d.progress.heartbeatAt === undefined
       ? '  heartbeat: —'
@@ -1794,9 +1804,13 @@ export async function abBuildStatus(opts: AbBuildStatusOpts): Promise<void> {
           undefined,
       )
     }
+    // Presentation, like streams: one listing of a count-bounded kind and at
+    // most five reads; any failure reads as no samples.
+    const janitorVisits = await readJanitorVisitSamples(context.store, record.repo, opts.slug)
     const d: BuildDetail = {
       ...projected,
       ...(nodePolling ? { nodePolling } : {}),
+      ...(janitorVisits !== undefined && janitorVisits.length > 0 ? { janitorVisits } : {}),
       ...(configMeta?.revision !== undefined ? { effectiveConfigRev: configMeta.revision } : {}),
       ...(configMeta?.pipelineSource !== undefined
         ? { pipelineSource: configMeta.pipelineSource }
