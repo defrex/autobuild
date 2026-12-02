@@ -435,6 +435,9 @@ export const buildDigestWireSchema = z.object({
   // Additive; an older service omits it, and its clients see no pending
   // rejection until the service deploys. Clients never read node logs instead.
   rejectionsPending: z.literal(true).optional(),
+  // Additive; an older service omits it, and its clients retry a merged
+  // build's pending workspace release only once the service deploys.
+  releasePending: z.literal(true).optional(),
   // Additive ticket-wait members; an older service omits both, and its
   // clients then see no pending request and no open wait to release.
   waitPending: z.literal(true).optional(),
