@@ -2112,7 +2112,12 @@ tickets, parked admission, ticket waits) keep their order. In a bounded pass a
 node's integration receipts are recovered at the start of its own janitor
 visit, and listings are not filtered for mixed-version deferral: the build a
 decision reads, writes or acts on is checked itself, at most once a pass. Each
-bounded pass logs `stages:` with each stage's time and items; a pass the work
+bounded pass logs `stages:` with each stage's time and items, and names every
+parked admission a stage decided with its level and outcome (`admitted`,
+`deferred` or `carried`, the last on intake, where the retry would have run);
+the deferred stage also decides parked admissions an earlier pass carried
+(§12 "Slot admission order"). The durable stage record keeps at most 1000
+admissions per stage and counts the rest as `admissionsOmitted`. A pass the work
 deadline cuts short logs `tick: work deadline reached during <stage>` with the
 part in flight and how far it got, records that partial summary in teardown,
 and `ab repository status` shows the latest pass as `last pass stages:`.
@@ -3408,7 +3413,35 @@ nothing and keeps the build's reservation against claims at its level; it
 makes that tick's admission scan due, and the deferred admissions are retried
 after the tick's dispatch only when that scan decided claims at every level
 (its claim loop ran to the end, or it proved no ticket could claim or count as
-demand). Otherwise they are decided again on a later tick. A forced scan is
+demand). Otherwise an unbounded tick decides them again on a later tick. A
+bounded pass, which is a fresh process with no memory of the last one, carries
+instead every deferral whose retry did not run (its intake did not decide
+claims, the budget was spent, or the pass never reached intake): the
+`dispatcher.work-deferred` fact's `parked` entry names each deferred leaf, at
+most 64, with the occupancy its deferring measurement saw. That occupancy is
+the repository change position read before the measurement, the builds holding
+a slot, those requesting one with their level, and the open nodes whose slot
+state can change without an event on the node because it reads a clock or a
+lease (a value with no recorded admission, a never-admitted node whose legacy
+runner a live lease can evidence, and a due proposal whose eligibility reads
+the clock). The next bounded pass decides those leaves first, in its deferred
+stage, and never defers them again. It rebuilds occupancy without measuring
+the fleet: one changed-builds feed call since that position, then one reduced
+read for each recorded holder, waiter and clock-dependent node, each build
+changed since and each carried leaf. Every other open build has not changed
+and its slot state reads no clock, so it still holds and requests nothing. It
+decides against the latest durable claim demand, pending start requests,
+unresolved carried preparations and higher-level waiters, so a carried leaf
+yields to recorded higher-level demand exactly as the order says. A parked
+leaf therefore waits at most one extra pass for an intake that never
+completes. The trade is stale demand: a higher-level ticket that became ready
+after the latest admission scan can lose one slot to a carried leaf once.
+Without a usable occupancy (none recorded because it exceeded 256 holders, 64
+waiters or 64 clock-dependent nodes, or the feed reports a reset), the carried
+leaf only stays undeferred for that pass and the lease sweep decides it on its
+ordinary visit. A decided entry, admitted or not, leaves the fact; the fact is
+written at most once per pass and only when the entry changes, and an
+unbounded tick leaves it unchanged. A forced scan is
 bounded per deferral state: an unchanged set of deferred builds and occupancy
 lists again only when a scan is due on its own. Only gate-passing tickets
 count, so a ticket blocked on a dependency reserves nothing at any level. Free

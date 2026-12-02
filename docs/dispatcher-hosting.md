@@ -100,7 +100,9 @@ Deferred work is every start a pass admitted but didn't finish (a ticket
 preparation, a provision, a launch the work deadline cut, or a stopped-sandbox
 recovery); the next invocation runs it first. A ticket preparation that won't
 fit, or that the deadline cuts, keeps its ticket and is never handed back to
-Ready.
+Ready. A parked build that waited for this pass's intake to rank ticket claims,
+when that intake didn't finish, is carried too: the next invocation admits it
+first unless recorded higher-level demand fills the free slots.
 
 ### Origin-mode dispatcher with remote workspaces
 

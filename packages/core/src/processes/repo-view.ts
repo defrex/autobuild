@@ -136,6 +136,10 @@ export class RepoViewStore implements BuildStore {
   private tickSample: RepoTickObservation['finished']
   private records: BuildRecord[] = []
   private recordsDirty = true
+  /** Records this view's own writes changed since the last listing: the next
+   * `listBuilds` re-reads each one (`getBuild`) instead of the whole roster,
+   * so a write costs one record read, whatever the fleet's size. */
+  private readonly dirtyRecords = new Set<string>()
   private discovery = new Map<string, BuildDigest>()
   private readonly dirtyDigests = new Set<string>()
   private discoveryDirty = true
@@ -186,6 +190,7 @@ export class RepoViewStore implements BuildStore {
     await this.refreshJournal()
     await this.metaChain.run(async () => {
       this.recordsDirty = false
+      this.dirtyRecords.clear()
       this.discoveryDirty = false
       this.dirtyDigests.clear()
       this.records = await this.backing.listBuilds()
@@ -335,7 +340,21 @@ export class RepoViewStore implements BuildStore {
     return this.metaChain.run(async () => {
       if (this.recordsDirty) {
         this.recordsDirty = false
+        this.dirtyRecords.clear()
         this.records = await this.backing.listBuilds()
+      } else {
+        // Own writes since the last listing: one record read each, never the roster.
+        for (const slug of [...this.dirtyRecords]) {
+          this.dirtyRecords.delete(slug)
+          let record: BuildRecord | null
+          try {
+            record = await this.backing.getBuild(slug)
+          } catch (error) {
+            this.dirtyRecords.add(slug)
+            throw error
+          }
+          this.placeRecord(slug, record)
+        }
       }
       return structuredClone(this.records)
     })
@@ -487,13 +506,33 @@ export class RepoViewStore implements BuildStore {
     window.events.push(event)
     window.cursor = event.seq
   }
-  private invalidate(slug?: string): void {
-    this.recordsDirty = true
-    this.openDirty = true
-    if (slug) {
-      this.dirtyDigests.add(slug)
-      this.appends.set(slug, (this.appends.get(slug) ?? 0) + 1)
+  /** Put a re-read record in place: replaced, removed when gone, or inserted
+   * in the listing's creation-then-slug order. */
+  private placeRecord(slug: string, record: BuildRecord | null): void {
+    const at = this.records.findIndex((entry) => entry.slug === slug)
+    if (record === null) {
+      if (at >= 0) this.records.splice(at, 1)
+      return
     }
+    if (at >= 0) {
+      this.records[at] = record
+      return
+    }
+    const after = this.records.findIndex(
+      (entry) =>
+        entry.createdAt.localeCompare(record.createdAt) > 0 ||
+        (entry.createdAt === record.createdAt && entry.slug.localeCompare(record.slug) > 0),
+    )
+    this.records.splice(after < 0 ? this.records.length : after, 0, record)
+  }
+  /** A write through this view changed `slug`'s record and, unless
+   * `recordOnly` (a lease change), its log. */
+  private invalidate(slug: string, recordOnly = false): void {
+    this.openDirty = true
+    this.dirtyRecords.add(slug)
+    if (recordOnly) return
+    this.dirtyDigests.add(slug)
+    this.appends.set(slug, (this.appends.get(slug) ?? 0) + 1)
   }
   async createBuild(input: NewBuildInput): Promise<BuildRecord> {
     const record = await this.backing.createBuild(input)
@@ -625,17 +664,17 @@ export class RepoViewStore implements BuildStore {
   }
   async claimLease(slug: string, holder: string, ttlMs: number): Promise<boolean> {
     const result = await this.backing.claimLease(slug, holder, ttlMs)
-    this.invalidate()
+    this.invalidate(slug, true)
     return result
   }
   async heartbeat(slug: string, holder: string): Promise<boolean> {
     const result = await this.backing.heartbeat(slug, holder)
-    this.invalidate()
+    this.invalidate(slug, true)
     return result
   }
   async releaseLease(slug: string, holder: string): Promise<void> {
     await this.backing.releaseLease(slug, holder)
-    this.invalidate()
+    this.invalidate(slug, true)
   }
   getScanCadence(repo: string) {
     return this.backing.getScanCadence(repo)
