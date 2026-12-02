@@ -145,6 +145,14 @@ See [Vercel sandbox recovery](configuration.md#vercel-sandbox).
 
 **Action.** Report it to the instance operator: the invocation budget is too small for this work. Retrying the build doesn't help.
 
+## A provision is cut off at teardown on several invocations
+
+**Symptom.** A STARTING build's provisioning is abandoned at dispatcher teardown on more than one invocation.
+
+**Cause.** The provision is longer than one invocation. That is normal: each invocation resumes the same sandbox after its last completed stage, at the commit it cloned, so the provision still finishes.
+
+**Action.** If teardown keeps cutting off the same stage, that one stage outlasts the invocation budget. Report the stage to the instance operator.
+
 ## A stage keeps stopping at the work deadline
 
 **Symptom.** Hosted invocations log `tick: work deadline reached during <stage>`, or `ab repository status` shows `last pass stages: … stopped by the work deadline during …` on pass after pass.

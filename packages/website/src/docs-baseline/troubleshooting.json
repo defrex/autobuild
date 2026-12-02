@@ -4,7 +4,7 @@
   "title": "Troubleshooting",
   "group": "reference",
   "description": "Diagnose configuration, idle dispatch, authentication, stalled builds, sandbox recovery steps, and project selection.",
-  "textHash": "e6ec577871379ead2fdd98a8fe86c7bd5a90bf3b5465c8820d57dc6daba23c09",
+  "textHash": "041991bcbf4fd3be556ab269ee326ca7a809c32111592941b9850aebc0b600f1",
   "headings": [
     "Invalid configuration",
     "tick: idle with expected work",
@@ -13,6 +13,7 @@
     "Stuck or wedged builds",
     "Infrastructure escalation names a recovery step",
     "A build stays STARTING with repeated deferral lines",
+    "A provision is cut off at teardown on several invocations",
     "A stage keeps stopping at the work deadline",
     "Remote project access"
   ],

@@ -1652,9 +1652,14 @@ test('a half-provisioned sandbox whose clone lacks the base is released without 
 /** Bounded hosted invocations over the real provider: each invocation is a
  * fresh Dispatcher and provider over one store, facade and manual clock, a
  * tick under a 240 s `deadlineAt`, and a teardown at the deadline. The guest
- * double keeps per-name checkout, marker and Bun state; `gate` holds one
- * provisioning command until the test rejects it. */
-async function boundedInvocations(slug: string) {
+ * double keeps per-name checkout, marker, Bun and checkpoint state, refuses a
+ * checkout of any commit but the one it cloned, and logs each provisioning
+ * stage command it receives in `ran`; `gate` holds one provisioning command
+ * until the test rejects it. `moveMain` advances the remote target. */
+async function boundedInvocations(
+  slug: string,
+  scenario: { provisioning?: Array<{ name: string; command: string }> } = {},
+) {
   const path = await mkdtemp(join(tmpdir(), `ab-vercel-${slug}-`))
   const config = parseConfig(
     '[tickets]\nsource = "file"\nreadyState = "Ready"\n[roles.default]\nruntime = "scripted"\n[policy]\nmaxInfrastructureAttempts = 1\nmaxDispatchAttempts = 10\n',
@@ -1688,12 +1693,23 @@ async function boundedInvocations(slug: string) {
   const launchedInto: Array<string | undefined> = []
   const guests = new Map<
     string,
-    { checkout: boolean; provisioned: boolean; head: string; bun: string; stamp?: string }
+    {
+      checkout: boolean
+      provisioned: boolean
+      head: string
+      cloned: string
+      bun: string
+      stamp?: string
+      checkpoints: Map<string, string>
+      ran: string[]
+    }
   >()
   const sandboxes = new Map<string, VercelSandboxHandle>()
   const control = {
     /** Advanced on each `create`, modelling the provider's wall time. */
     createMs: 0,
+    /** The remote target head `ls-remote refs/heads/main` reports. */
+    mainHead: BASE,
     /** Blocks the matching provisioning command on the returned promise. */
     gate: undefined as
       | ((params: Record<string, unknown>) => Promise<never> | undefined)
@@ -1707,9 +1723,36 @@ async function boundedInvocations(slug: string) {
         throw new Error('no detached commands in this scenario')
       },
       runCommand: async (params) => {
+        const args = (params.args as string[] | undefined) ?? []
+        const stage =
+          params.cmd === 'git' && args[0] === 'checkout'
+            ? 'checkout'
+            : params.cmd === 'npm'
+              ? 'bun'
+              : params.cmd === 'sh' && params.sudo === true
+                ? `step:${args[1]}`
+                : params.cmd === 'tar'
+                  ? 'distribution'
+                  : params.cmd === 'sh' && args[1]?.includes('--frozen-lockfile')
+                    ? 'dependencies'
+                    : params.cmd === 'touch'
+                      ? 'marker'
+                      : undefined
+        if (stage !== undefined) guest.ran.push(stage)
         const held = control.gate?.(params)
         if (held !== undefined) return held
-        const args = (params.args as string[] | undefined) ?? []
+        if (params.cmd === 'sh' && args[2] === 'provision-checkpoint') {
+          guest.checkpoints.set(args[4]!, args[5]!)
+          return { exitCode: 0 }
+        }
+        if (params.cmd === 'sh' && args[2] === 'provision-checkpoints') {
+          const listing = [...guest.checkpoints].map(([key, fp]) => `${key} ${fp}\n`).join('')
+          return { exitCode: 0, stdout: async () => listing, stderr: async () => '' }
+        }
+        if (params.cmd === 'sh' && args[2] === 'provision-checkpoints-clear') {
+          for (const key of args.slice(4)) guest.checkpoints.delete(key)
+          return { exitCode: 0 }
+        }
         if (params.cmd === 'test')
           return {
             exitCode: (
@@ -1737,8 +1780,13 @@ async function boundedInvocations(slug: string) {
           args[4] === VERCEL_DISTRIBUTION_VERSION_MARKER
         )
           guest.stamp = args[3]
-        if (params.cmd === 'git' && args[0] === 'checkout' && args[1] === '-B')
+        if (params.cmd === 'git' && args[0] === 'checkout' && args[1] === '-B') {
+          if (args[3] !== guest.cloned)
+            return { exitCode: 128, stderr: async () => `fatal: not a commit: ${args[3]}` }
           guest.head = args[3]!
+        }
+        if (params.cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--verify')
+          return { exitCode: 0, stdout: async () => `${guest.head}\n`, stderr: async () => '' }
         if (params.cmd === 'git' && args[0] === 'rev-parse' && args.includes('HEAD^{commit}'))
           return { exitCode: 0, stdout: async () => `${guest.head}\n${guest.head}\n` }
         if (params.cmd === 'git' && args.includes('--unset-all')) return { exitCode: 5 }
@@ -1758,7 +1806,16 @@ async function boundedInvocations(slug: string) {
     create: async (input) => {
       created.push(input.name)
       clock.advance(control.createMs)
-      guests.set(input.name, { checkout: true, provisioned: false, head: BASE, bun: 'none' })
+      const revision = (input.source as { revision: string }).revision
+      guests.set(input.name, {
+        checkout: true,
+        provisioned: false,
+        head: revision,
+        cloned: revision,
+        bun: 'none',
+        checkpoints: new Map(),
+        ran: [],
+      })
       sandboxes.set(input.name, double(input.name))
       return sandboxes.get(input.name)!
     },
@@ -1772,7 +1829,7 @@ async function boundedInvocations(slug: string) {
     if (cmd.includes('ls-remote')) {
       const ref = cmd.at(-1)
       return {
-        stdout: ref === 'refs/heads/main' ? `${BASE}\t${ref}\n` : '',
+        stdout: ref === 'refs/heads/main' ? `${control.mainHead}\t${ref}\n` : '',
         stderr: '',
         exitCode: 0,
       }
@@ -1803,6 +1860,7 @@ async function boundedInvocations(slug: string) {
           timeoutSeconds: 2700,
           failoverRegions: [],
           environmentVariables: [],
+          provisioning: scenario.provisioning ?? [],
         },
         env: { GITHUB_TOKEN: 'publication-secret' },
         storeRef: 'https://store.example.test',
@@ -1835,7 +1893,12 @@ async function boundedInvocations(slug: string) {
     return report
   }
   const events = () => store.getEvents(slug)
-  return { invoke, events, created, launchedInto, guests, control }
+  /** Move the remote target branch between invocations. */
+  const moveMain = (sha: string) => {
+    control.mainHead = sha
+    forge.seedBranch('main', sha)
+  }
+  return { invoke, events, created, launchedInto, guests, control, moveMain }
 }
 
 test('a provision the remaining budget cannot cover is deferred and launched by the next invocation', async () => {
@@ -1856,18 +1919,19 @@ test('a provision the remaining budget cannot cover is deferred and launched by 
   expect(events.filter((event) => event.type === 'escalation.raised')).toEqual([])
 })
 
-/** Invocation 1 provisions until the dependency install, which is still
- * running at the deadline and rejects after teardown kills it. */
-async function abandonAtDependencyInstall(slug: string) {
-  const h = await boundedInvocations(slug)
+/** One invocation provisions until the first command `held` matches, which is
+ * still running at the deadline and rejects after teardown kills it. */
+async function invokeUntilTeardown(
+  h: Awaited<ReturnType<typeof boundedInvocations>>,
+  held: (params: Record<string, unknown>) => boolean,
+) {
   let reject!: (error: Error) => void
   let reached!: () => void
   const running = new Promise<void>((resolve) => {
     reached = resolve
   })
   h.control.gate = (params) => {
-    if (params.cmd !== 'sh' || !String((params.args as string[])[1]).includes('install'))
-      return undefined
+    if (!held(params)) return undefined
     reached()
     return new Promise<never>((_, rejectHeld) => {
       reject = rejectHeld
@@ -1881,10 +1945,19 @@ async function abandonAtDependencyInstall(slug: string) {
     },
   })
   expect(first.provisioning).toBe(1)
-  const g0 = h.created[0]!
-  expect(h.guests.get(g0)).toMatchObject({ checkout: true, provisioned: false })
   const torn = await h.events()
   expect(torn.at(-1)?.payload).toMatchObject({ abandoned: 'teardown' })
+}
+
+const isDependencyInstall = (params: Record<string, unknown>) =>
+  params.cmd === 'sh' && String((params.args as string[])[1]).includes('--frozen-lockfile')
+
+/** Invocation 1 provisions until the dependency install and is torn down. */
+async function abandonAtDependencyInstall(slug: string) {
+  const h = await boundedInvocations(slug)
+  await invokeUntilTeardown(h, isDependencyInstall)
+  const g0 = h.created[0]!
+  expect(h.guests.get(g0)).toMatchObject({ checkout: true, provisioned: false })
   return { h, g0 }
 }
 
@@ -1905,6 +1978,52 @@ test('provisioning cut off at teardown is finished in the same generation by the
   ).toEqual([
     expect.objectContaining({ generation: 0 }),
     expect.objectContaining({ generation: 0 }),
+  ])
+})
+
+test('a provision longer than one invocation resumes across invocations without repeating completed stages while main advances', async () => {
+  const NEXT = 'c'.repeat(40)
+  const NEXT2 = 'd'.repeat(40)
+  const h = await boundedInvocations('teardown-resumed', {
+    provisioning: [
+      { name: 'first', command: 'step first' },
+      { name: 'second', command: 'step second' },
+    ],
+  })
+  await invokeUntilTeardown(
+    h,
+    (params) => params.cmd === 'sh' && (params.args as string[])[1] === 'step second',
+  )
+  h.moveMain(NEXT)
+  await invokeUntilTeardown(h, isDependencyInstall)
+  h.moveMain(NEXT2)
+  await h.invoke()
+
+  const g0 = h.created[0]!
+  expect(h.created).toEqual([g0])
+  expect(h.launchedInto).toEqual([g0])
+  const events = await h.events()
+  for (const type of ['workspace.cleanup-required', 'infrastructure.failed', 'escalation.raised'])
+    expect(events.filter((event) => event.type === type)).toEqual([])
+  expect(
+    events
+      .filter((event) => event.type === 'workspace.provision-started')
+      .map((event) => event.payload),
+  ).toEqual([0, 0, 0].map((generation) => expect.objectContaining({ generation })))
+  expect(events.findLast((event) => event.type === 'workspace.provisioned')?.payload).toMatchObject(
+    { base: { sha: BASE } },
+  )
+  // Each stage ran once, except the two a teardown cut off, which reran once.
+  expect(h.guests.get(g0)?.ran).toEqual([
+    'checkout',
+    'bun',
+    'step:step first',
+    'step:step second',
+    'step:step second',
+    'distribution',
+    'dependencies',
+    'dependencies',
+    'marker',
   ])
 })
 

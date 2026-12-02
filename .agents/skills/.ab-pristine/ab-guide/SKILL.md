@@ -1258,8 +1258,9 @@ down. A workspace
 flagged by `workspace.cleanup-required` is never launched into: the dispatcher
 releases it and provisions the next generation. Provisioning cut off by a
 recorded dispatcher teardown is the exception: the next invocation asks the
-provider to verify and finish the same generation, and if it cannot, the
-replacement consumes no infrastructure attempt. A preservation or release
+provider to verify and finish the same generation (the Vercel provider resumes
+after its last completed stage, at the commit it cloned), and if it cannot,
+the replacement consumes no infrastructure attempt. A preservation or release
 failure is recorded against its build, as an infrastructure failure or janitor
 attention, and never stops the dispatcher from advancing other builds. The
 recorded error and the infrastructure-limit escalation name the failed recovery
