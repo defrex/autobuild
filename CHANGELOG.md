@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v1.16.0 — 2026-12-02
+
+This release makes hosted operation more reliable in two places. Builds whose start was deferred now carry into the next hosted dispatcher pass, so they are no longer dropped. Vercel sandbox provisioning that was abandoned partway through now resumes from its cloned base instead of starting over.
+
+- [#1432](https://github.com/defrex/autobuild/pull/1432) — Carry deferred starts into the next hosted dispatcher pass
+- [#1425](https://github.com/defrex/autobuild/pull/1425) — Resume abandoned Vercel sandbox provisioning at its cloned base
+
 ## v1.15.0 — 2026-12-01
 
 This release makes hosted operation more reliable by keeping background janitor work from starving the hosted sweep and intake processes. Routine maintenance can no longer hold up the core work of picking up and advancing builds, so hosted projects should keep moving even while cleanup tasks run.
