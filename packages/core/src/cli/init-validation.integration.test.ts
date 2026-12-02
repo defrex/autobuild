@@ -1326,7 +1326,7 @@ readyState = "ready"
     expect(failure).toBeInstanceOf(Error)
     const diagnostic = (failure as Error).message
     expect(diagnostic).toContain('browser packages')
-    expect(diagnostic).toContain('exit status: 23')
+    expect(diagnostic).toContain('exited 23')
     expect(diagnostic).toContain('[workspace.config].provisioning')
     expect(diagnostic).toContain('ab init --validate')
     expect(diagnostic).toContain('[REDACTED]')

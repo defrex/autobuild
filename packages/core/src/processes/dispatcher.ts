@@ -407,6 +407,7 @@ import {
 } from '../objective'
 export { specConformance, type SpecConformance } from '../spec-standard'
 import { recordInfrastructureFailure as appendInfrastructureFailure } from './infrastructure-failure-budget'
+import { describeProvisionProgress, provisioningAbandonmentMessage } from './provisioning-progress'
 import { settleOpenExecution } from './execution-settlement'
 import { isWorkDigest, RepoViewStore } from './repo-view'
 import type { OpenBuildWorkspace, ProvisionMarker } from './dispatcher-selectors'
@@ -878,6 +879,11 @@ interface ProvisionContinuation {
   readonly instance: string
   readonly controller: AbortController
   promise: Promise<void>
+  /** The provider's latest reported stage and when it began (clock ms);
+   * teardown names it in the abandonment fact. */
+  progress?: { label: string; since: number }
+  /** When teardown signalled this continuation (clock ms). */
+  abortedAt?: number
 }
 
 export interface DispatcherOpts {
@@ -3612,12 +3618,21 @@ export class Dispatcher {
               }
             : {}),
           ...(input.adoptAbandoned ? { adoptAbandoned: true } : {}),
+          signal: entry.controller.signal,
+          onProgress: (progress) => {
+            if (entry.controller.signal.aborted) return
+            entry.progress = {
+              label: describeProvisionProgress(progress),
+              since: this.deps.clock().getTime(),
+            }
+          },
         },
         entry.controller.signal,
       )
-      // The provisioned fact is true and welcome even when a teardown signal
-      // landed mid-call; the token check below still prevents a superseded
-      // supervisor from launching.
+      // Providers receive the teardown signal and usually reject promptly, but
+      // one that ignores it may still complete: the provisioned fact is then
+      // true and welcome even though the signal landed mid-call. The token
+      // check below still prevents a superseded supervisor from launching.
       await store.append(slug, {
         actor: DISPATCHER,
         type: 'workspace.provisioned',
@@ -3754,8 +3769,10 @@ export class Dispatcher {
               payload: {
                 stage: 'workspace',
                 attempt,
-                error:
-                  'provisioning abandoned at dispatcher teardown; the next supervisor adopts the open marker',
+                error: provisioningAbandonmentMessage(
+                  entry.progress,
+                  entry.abortedAt ?? this.deps.clock().getTime(),
+                ),
                 abandoned: 'teardown',
               },
             })
@@ -3779,6 +3796,7 @@ export class Dispatcher {
   abortProvisioning(): void {
     for (const entry of this.continuations.values()) {
       this.abortedContinuations.set(entry.instance, entry)
+      entry.abortedAt ??= this.deps.clock().getTime()
       entry.controller.abort()
     }
   }

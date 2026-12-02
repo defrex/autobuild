@@ -1213,7 +1213,7 @@ environmentVariables = ["AI_GATEWAY_API_KEY"]
 provisioning = [
   { name = "system-install", command = """apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install -y chromium""" },
-  { name = "browser-smoke", command = "CHROMIUM_BIN=/usr/bin/chromium ./scripts/browser-smoke.sh" },
+  { name = "browser-smoke", command = "CHROMIUM_BIN=/usr/bin/chromium ./scripts/browser-smoke.sh", timeoutSeconds = 300 },
 ]
 # Private repositories only:
 gitUsernameEnv = "AB_GIT_READ_USER"
@@ -1376,7 +1376,7 @@ preflight = "test \"$(pi --version)\" = \"0.84.4\" && pi update --models"
 - **Reload:** Dispatcher restart required; startup adapters retain their configuration. Build-owned pipeline: captured from the execution checkout each verify cycle; later base-branch edits do not replace it. Workspace provisioning applies at the next build launch. A running invocation keeps its captured values.
 - **Local override:** Committed only: set in autobuild.toml.
 
-**Description:** ordered strict inline tables `{ name, command }`; names and commands are nonblank and names are unique
+**Description:** ordered strict inline tables `{ name, command, timeoutSeconds? }`; names and commands are nonblank and names are unique
 
 **Constraints:** None beyond the input type.
 
@@ -1407,6 +1407,20 @@ preflight = "test \"$(pi --version)\" = \"0.84.4\" && pi update --models"
 **Description:** Shell command executed in declaration order during provisioning. Must contain a non-whitespace character.
 
 **Constraints:** provisioning step command must be nonblank
+
+#### `workspace.config.provisioning[].timeoutSeconds`
+
+**TOML key:** `workspace.config.provisioning[].timeoutSeconds`
+
+- **Type:** `number`
+- **Default:** `omitted`
+- **Required:** Optional
+- **Reload:** Dispatcher restart required; startup adapters retain their configuration. Build-owned pipeline: captured from the execution checkout each verify cycle; later base-branch edits do not replace it. Workspace provisioning applies at the next build launch. A running invocation keeps its captured values.
+- **Local override:** Committed only: set in autobuild.toml.
+
+**Description:** Optional per-step timeout in seconds (default 600, at most 840). The sandbox kills the step when it elapses, and provisioning fails with the step name, command, elapsed time, and output so far.
+
+**Constraints:** safe integer; ≥ 1; ≤ 840
 
 #### `workspace.config.runtimeProvisioning`
 

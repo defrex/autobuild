@@ -1264,7 +1264,12 @@ releases it and provisions the next generation. Provisioning cut off by a
 recorded dispatcher teardown is the exception: the next invocation asks the
 provider to verify and finish the same generation (the Vercel provider resumes
 after its last completed stage, at the commit it cloned), and if it cannot,
-the replacement consumes no infrastructure attempt. A preservation or release
+the replacement consumes no infrastructure attempt. Its `dispatch.failed`
+names the stage cut off and how long it ran (`provisioning abandoned at
+dispatcher teardown during <stage> after <N>s`). A Vercel `provisioning` step
+that exceeds its `timeoutSeconds` is instead an ordinary, charged
+infrastructure failure. Its message, like every failed sandbox provisioning
+command's, carries the stage, redacted argv and stderr/stdout tails. A preservation or release
 failure is recorded against its build, as an infrastructure failure or janitor
 attention, and never stops the dispatcher from advancing other builds. The
 recorded error and the infrastructure-limit escalation name the failed recovery
