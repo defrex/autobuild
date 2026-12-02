@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { DISPATCHER, KERNEL } from '../events/envelope'
 import { MemoryBuildStore } from '../store/memory'
 import { manualClock } from '../testing/fixed'
-import { buildRegistry, RegistryError } from './registry'
+import { buildRegistry, type RegistryError } from './registry'
 
 const REPO = 'https://github.com/acme/widgets'
 const T0 = '2026-11-30T00:00:00.000Z'
