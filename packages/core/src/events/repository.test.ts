@@ -871,9 +871,15 @@ test('an intended preparation may carry a work-deadline stamp and a deferred cla
       type: 'ticket-preparation.intended',
       payload,
     })
-  const stamped = { ...base, workDeadlineAt: '2026-12-02T01:01:13.000Z', claimDeferred: true }
+  const stamped = {
+    ...base,
+    workDeadlineAt: '2026-12-02T01:01:13.000Z',
+    claimDeferred: true,
+    level: 'urgent',
+  }
   expect(write(stamped)().payload).toEqual(stamped)
   expect(write({ ...base, workDeadlineAt: 'soon' })).toThrow()
+  expect(write({ ...base, level: 'manual' })).toThrow()
   expect(write({ ...base, claimDeferred: false })).toThrow()
   const older = z.strictObject({
     attempt: z.string(),

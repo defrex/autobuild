@@ -2048,8 +2048,11 @@ from the ticket's state. A claimed attempt continues from its asset pin, and a
 selected creation is read back as in recovery. A deferred attempt whose ticket
 left Ready or reports unresolved blockers, or whose repository turned intake
 off, resolves `lost-claim` with no tracker write, and intake decides the ticket
-again. Admission is decided once, when the intent is written, and finishing a
-carried attempt never re-measures capacity: a slot request or start request
+again. Admission is decided once, when the intent is written: the intent also
+records the admitted build level (a non-manual start request's own level, or
+the ticket's claim tier), and a carried attempt's build takes that level even
+after its start request settles. Finishing a carried attempt never re-measures
+capacity: a slot request or start request
 that appears in between waits one pass, as it would behind an in-flight claim.
 The unresolved attempt withholds its ticket from other claims meanwhile. The
 work-deadline stamp is the backstop when the hint is lost: preparation recovery

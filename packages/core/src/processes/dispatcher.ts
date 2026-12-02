@@ -10334,11 +10334,14 @@ export class Dispatcher {
         return 'waiting'
       }
     }
-    // The claim level is re-derived as intake derives it for an ordinary
-    // claim: an optimization attempt's node priority, else the ticket's.
-    const tiers = await this.attemptClaimTiers([ticket])
+    // The level admission decided (a start request's own level included),
+    // recorded with the attempt. An attempt without one is re-derived as
+    // intake derives an ordinary claim's: an optimization attempt's node
+    // priority, else the ticket's.
     const level =
-      tiers.get(ticket.ref.id) ?? (this.deps.tickets.priority ? ticketPriority(ticket) : 'normal')
+      attempt.level ??
+      (await this.attemptClaimTiers([ticket])).get(ticket.ref.id) ??
+      (this.deps.tickets.priority ? ticketPriority(ticket) : 'normal')
     const outcome = await this.prepareTicket({
       ticket,
       attempt,
@@ -11033,6 +11036,7 @@ export class Dispatcher {
       // request is already its carry. Time only shrinks: stop claiming.
       if (this.preparationWontFit()) {
         claimLoopCompleted = false
+        attempt.level = this.claimedLevel(ticket, startTier(ticket), tierOf)
         if (!targeted && (await this.deferPreparation(attempt, part ?? 'tickets'))) {
           report.queued -= 1
           if (ticket.kind !== 'node') for (const entry of TICKET_PRIORITIES) budgets[entry] -= 1
@@ -11096,6 +11100,7 @@ export class Dispatcher {
     const store = this.store
     const { tickets } = this.deps
     if (!resume) {
+      attempt.level = level
       try {
         await this.appendIntended(attempt)
       } catch (error) {
@@ -11373,8 +11378,8 @@ export class Dispatcher {
   }
 
   /** Append an attempt's `intended`, stamped with the work deadline in a
-   * bounded pass. `claimDeferred` journals an admission made without a
-   * claim call. */
+   * bounded pass, with the admitted level (`attempt.level`). `claimDeferred`
+   * journals an admission made without a claim call. */
   private async appendIntended(attempt: TicketPreparation, claimDeferred = false): Promise<void> {
     const deadline = this.tickOpts.deadlineAt
     const workDeadlineAt = deadline !== undefined ? new Date(deadline).toISOString() : undefined
@@ -11388,6 +11393,11 @@ export class Dispatcher {
         claimedState: attempt.claimedState,
         ...(workDeadlineAt !== undefined ? { workDeadlineAt } : {}),
         ...(claimDeferred ? { claimDeferred: true as const } : {}),
+        // Admission's level travels with the stamp, so a carried attempt
+        // resumes at the level it was admitted at.
+        ...(workDeadlineAt !== undefined && attempt.level !== undefined
+          ? { level: attempt.level }
+          : {}),
       },
     })
     if (workDeadlineAt !== undefined) attempt.workDeadlineAt = workDeadlineAt

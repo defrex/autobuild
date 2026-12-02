@@ -10,7 +10,7 @@
 import { describe, expect, test } from 'bun:test'
 import { parseConfig } from '../config/load'
 import type { EventWrite } from '../events/catalog'
-import { DISPATCHER, KERNEL } from '../events/envelope'
+import { DISPATCHER, KERNEL, humanActor } from '../events/envelope'
 import type { EventPayload, EventType } from '../events/payloads'
 import type { RepositoryEventPayload } from '../events/repository'
 import { sequentialIds } from '../ids'
@@ -382,6 +382,26 @@ describe('a ticket preparation the work deadline would cut', () => {
 
     await h.invoke()
     expect(await h.builds()).toHaveLength(1)
+    await expectNeverHandedBack(h)
+  })
+
+  test('a cut start request resumes at the level its request admitted', async () => {
+    const h = await world(LEAVES_ENOUGH)
+    await h.store.appendRepo(REPO, {
+      actor: humanActor('operator'),
+      type: 'ticket.start-requested',
+      payload: { ticket: { source: 'fake', id: ID }, priority: 'urgent' },
+    })
+    h.claimOnce(async () => h.cut('the claim'))
+
+    await h.invoke()
+    expect(h.calls).toContain(`claim:${ID}`)
+    expect(await h.builds()).toEqual([])
+
+    await expectPreparedFirst(h, await attemptOf(h))
+    const [slug] = await h.builds()
+    const created = (await h.store.getEvents(slug!)).find((event) => event.type === 'build.created')
+    expect(created?.payload).toMatchObject({ priority: 'urgent' })
     await expectNeverHandedBack(h)
   })
 

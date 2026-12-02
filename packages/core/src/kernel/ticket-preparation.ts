@@ -27,6 +27,9 @@ export interface TicketPreparation {
   /** Admitted without a claim call (the preparation would not fit before the
    * work deadline); cleared when a later `intended` records the claim start. */
   claimDeferred?: true
+  /** The build level admission decided, recorded by a bounded pass. A
+   * carried attempt resumes with it. */
+  level?: 'urgent' | 'high' | 'normal' | 'low'
 }
 /** Completed attempts leave no historical entries in the canonical value. */
 export const ticketPreparationReducer = defineReducer<

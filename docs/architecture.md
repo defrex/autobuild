@@ -865,7 +865,8 @@ line the tick has not reported, and the cut pass's partial summary counts them.
 Ticket preparations are carried before `build.created` too (#1431). Intake's
 claim loop calls `Dispatcher.prepareTicket`, the one preparation path from the
 `intended` append to the first dispatch, tracked as a start in flight. In a
-bounded pass `appendIntended` stamps `workDeadlineAt`; `preparationWontFit`
+bounded pass `appendIntended` stamps `workDeadlineAt` and the admitted `level`,
+which a resumed attempt reuses; `preparationWontFit`
 compares the time left with `preparationEstimateMs` (default 30 s), and
 `deferPreparation` journals the admission as `intended` with `claimDeferred`
 and no tracker call. A preparation the deadline cuts takes `prepareTicket`'s

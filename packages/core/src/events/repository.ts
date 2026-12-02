@@ -1077,6 +1077,11 @@ export const ticketPreparationEventPayloadSchemas = {
     /** Intake admitted the ticket but made no claim call: the preparation
      * would not fit before the work deadline. The next pass claims it. */
     claimDeferred: z.literal(true).optional(),
+    /** The build level admission decided, written beside `workDeadlineAt`:
+     * a non-manual start request's own level, otherwise the ticket's claim
+     * tier. A carried attempt resumes with it, so its build keeps the level
+     * it was admitted at even after its start request settles. */
+    level: z.enum(['urgent', 'high', 'normal', 'low']).optional(),
   }),
   'ticket-preparation.claimed': z.strictObject(preparationIdentity),
   'ticket-preparation.creation-selected': z.strictObject({

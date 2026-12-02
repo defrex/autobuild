@@ -102,4 +102,6 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'repositoryReadFacts/shape/unl0u1aq73': '#1431 intended workDeadlineAt and claimDeferred',
   'ticketPreparation/shape/o2u9rxe2bv': '#1431 intended workDeadlineAt and claimDeferred',
   'repositoryReadFacts/fold/3vtj9fjj4k': '#1431 deferredWork carries tickets',
+  'repositoryReadFacts/shape/l3uobdw03l': '#1431 intended records the admitted level',
+  'ticketPreparation/shape/3hfd72gfgz': '#1431 intended records the admitted level',
 }
