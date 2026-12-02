@@ -22,8 +22,11 @@ import {
   type Clock,
 } from '@defrex/autobuild/plugin-sdk'
 import {
+  BuildFeedUnsupportedError,
+  BuildFeedValidationError,
   clientIdentityError,
   AUTOBUILD_VERSION_HEADER,
+  parseBuildPageLimitParam,
   REMOTE_STORE_PROTOCOL_VERSION_HEADER,
 } from '@defrex/autobuild/remote-store'
 import {
@@ -52,6 +55,7 @@ import {
   getRepositoryStatus,
   harvestControlRequestSchema,
   listOperatorBuilds,
+  listOperatorMergedBuilds,
   listOperatorTickets,
   mutateOperatorTicket,
   OperatorControlError,
@@ -448,9 +452,33 @@ export function createOperatorServer(opts: OperatorServerOptions): {
     }
 
     if (req.method === 'GET' && rest.length === 1 && rest[0] === 'builds') {
-      const parsed = buildListScopeSchema.safeParse(url.searchParams.get('scope') ?? 'active')
+      const scope = url.searchParams.get('scope') ?? 'active'
+      const window = Object.fromEntries(
+        (['since', 'until', 'cursor'] as const).flatMap((name) => {
+          const value = url.searchParams.get(name)
+          return value === null ? [] : [[name, value]]
+        }),
+      ) as { since?: string; until?: string; cursor?: string }
+      const limit = url.searchParams.get('limit')
+      if (scope === 'merged')
+        return json(
+          200,
+          await listOperatorMergedBuilds({
+            store: opts.store,
+            repo,
+            ...window,
+            ...(limit === null ? {} : { limit: parseBuildPageLimitParam(limit) }),
+          }),
+        )
+      if (Object.keys(window).length > 0 || limit !== null)
+        throw new HttpError(
+          400,
+          'validation',
+          'since, until, limit and cursor apply only to scope "merged"',
+        )
+      const parsed = buildListScopeSchema.safeParse(scope)
       if (!parsed.success)
-        throw new HttpError(400, 'validation', 'scope must be active, queued, or all')
+        throw new HttpError(400, 'validation', 'scope must be active, queued, all, or merged')
       return json(
         200,
         await listOperatorBuilds({ store: opts.store, repo, scope: parsed.data, now: clock() }),
@@ -796,6 +824,10 @@ export function createOperatorServer(opts: OperatorServerOptions): {
               progress: error.progress,
             })
           }
+          if (error instanceof BuildFeedValidationError)
+            return failure(400, 'validation', error.message, { code: 'invalid-page' })
+          if (error instanceof BuildFeedUnsupportedError)
+            return failure(409, 'conflict', error.message, { code: 'store-unsupported' })
           if (error instanceof OperatorQueryError) {
             return failure(
               error.code === 'not-found' ? 404 : 409,

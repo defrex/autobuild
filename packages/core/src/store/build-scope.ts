@@ -29,7 +29,7 @@ import type {
   SubscribeOptions,
   Unsubscribe,
 } from './types'
-import type { BuildPage, ChangedBuilds } from './types'
+import type { BuildPage, ChangedBuilds, MergedBuildPage } from './types'
 import type {
   TicketAsset,
   TicketAssetInput,
@@ -129,6 +129,9 @@ export function createBuildScopedStore(store: BuildStore, scope: string): BuildS
     },
     listBuildsPage(repo: string): Promise<BuildPage> {
       return Promise.reject(new BuildScopeError(scope, 'listBuildsPage', repo))
+    },
+    listMergedBuildsPage(repo: string): Promise<MergedBuildPage> {
+      return Promise.reject(new BuildScopeError(scope, 'listMergedBuildsPage', repo))
     },
     listBuilds(): Promise<BuildRecord[]> {
       return Promise.reject(new BuildScopeError(scope, 'listBuilds'))
@@ -262,7 +265,10 @@ export function createBuildScopedStore(store: BuildStore, scope: string): BuildS
       repo: string,
       _artifacts: ArtifactInput[],
       _makeEvent: (deposited: RepositoryArtifactMeta[]) => RepositoryEventWrite<T>,
-    ): Promise<{ event: RepositoryEventEnvelope<T>; artifacts: RepositoryArtifactMeta[] }> {
+    ): Promise<{
+      event: RepositoryEventEnvelope<T>
+      artifacts: RepositoryArtifactMeta[]
+    }> {
       return Promise.reject(new BuildScopeError(scope, 'appendRepoWithArtifacts', repo))
     },
     getRepoEvents(repo: string, _sinceSeq?: number): Promise<RepositoryEvent[]> {
@@ -412,7 +418,10 @@ export function createBuildScopedStore(store: BuildStore, scope: string): BuildS
       id: string,
       _artifacts: ArtifactInput[],
       _makeEvent: (deposited: SessionArtifactMeta[]) => SessionEventWrite<T>,
-    ): Promise<{ event: SessionEventEnvelope<T>; artifacts: SessionArtifactMeta[] }> {
+    ): Promise<{
+      event: SessionEventEnvelope<T>
+      artifacts: SessionArtifactMeta[]
+    }> {
       return Promise.reject(new BuildScopeError(scope, 'appendSessionWithArtifacts', id))
     },
     putSessionArtifact(id: string, _artifact: ArtifactInput): Promise<SessionArtifactMeta> {

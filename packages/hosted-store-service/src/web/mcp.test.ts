@@ -332,6 +332,22 @@ describe('hosted MCP over OAuth (memory adapter)', () => {
     }
   })
 
+  test('a `repository` argument is refused with the repo contract by SDK validation', async () => {
+    const mcpClient = await connectClient(app, adaTokens!, registered!)
+    try {
+      const result = await mcpClient.callTool({
+        name: 'builds.list',
+        arguments: { repository: REPO },
+      })
+      expect(result.isError).toBe(true)
+      const text = (result.content as { text: string }[])[0]!.text
+      expect(text).toContain('unexpected argument `repository`')
+      expect(text).toContain('/mcp/<host>/<path>')
+    } finally {
+      await mcpClient.close()
+    }
+  })
+
   test('a non-allowlisted operator completes authorization but is refused at the resource', async () => {
     env.AB_WEB_SUPER_USER_EMAILS += ',mallory@example.com'
     const seeded = await seedUser(auth, 'mallory@example.com', db)
