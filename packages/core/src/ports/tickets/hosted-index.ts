@@ -34,8 +34,16 @@ export {
   hostedTicketRequestSchemas,
   TICKET_REVISIONS_HEADER,
   TICKET_REVISIONS_CAPABILITY,
+  TICKET_COMPLETION_HEADER,
+  TICKET_COMPLETION_CAPABILITY,
 } from './remote-protocol'
 export type { HostedTicketContext, HostedTicketOperation } from './remote-protocol'
+
+export {
+  TICKET_COMPLETION_SCAN_LIMIT,
+  TicketCompletionRangeTooBroad,
+  usesCompletionCriteria,
+} from './completion'
 
 export {
   searchTerms,

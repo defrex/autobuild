@@ -185,7 +185,7 @@ The operation names and `input` values are:
 | `state-counts` | `{names: string[]}` (1–16) | `{name, tickets}[]` for the names that resolve |
 | `list-ready` | `{labels?: string[], state?: string}` | `TicketListing` |
 | `list-targeting` | `{nodeId: string}` | `TicketListing` of every state |
-| `list-page` | `{criteria: {labels?, state?}, page: {limit, offset?, order?}}` | `TicketPageListing` (`{tickets, diagnostics, total}`) |
+| `list-page` | `{criteria: {labels?, state?, excludeLabels?, since?, until?}, page: {limit, offset?, order?}}` | `TicketPageListing` (`{tickets, diagnostics, total}`) |
 | `search` | `{text, state?, labels?, limit, cursor?}` | `{tickets: {id, title, state?, labels, kind, target?, priority?}[], cursor?, diagnostics}` |
 | `get` | `{id}` | `Ticket \| null` |
 | `claim` | `{id}` | `{claimed: boolean}` |
@@ -531,6 +531,39 @@ listing takes the `list-ready` path by that explicit decision.
 
 The capability is additive. It does not change the remote BuildStore protocol
 version, and released clients, which never send `list-page`, are unaffected.
+
+## Completion listing
+
+Recently completed work is listed through `list-page` with completion criteria,
+negotiated by `x-autobuild-ticket-completion: 1`:
+
+- **Ticket fields.** `resolvedAt` (ISO-8601, when the ticket entered its done
+  state) and `targetTitle` (the target node's title, beside `target`) appear on
+  tickets in every operation's answer, only for clients that send the header.
+  Released strict decoders never see them. PostgreSQL stamps the completion time
+  on entering the done state and clears it on leaving; a done ticket written
+  before that completes at its last update.
+- **Criteria.** `excludeLabels` drops any ticket carrying any named label.
+  `since` (inclusive) and `until` (exclusive) bound `resolvedAt`, ISO-8601 with
+  an offset; tickets without a completion time never match. `order: "completed"`
+  is most recently completed first, ties newest filed first, then tickets
+  without a completion time, newest filed first. Any of them requires
+  `criteria.state`, or the request is a `400` validation error.
+- **Cap.** The PostgreSQL backend accepts a state and range holding at most
+  5,000 tickets. It answers with up to two index range scans, each stopping at
+  5,001 rows: one counts the matches, the second reads the requested window. A
+  zero `limit` or a refusal stops after the first. When the count scan reaches
+  the 5,001st row, the request answers
+  `409 {kind: "conflict", code: "completion-range-too-broad", error, limit}`;
+  the client reports `TicketCompletionRangeTooBroad` with the `limit`. Narrow
+  `since`/`until`. Within the cap, `total` is exact.
+- **Refusal.** A backing source that cannot honour completion criteria answers
+  `409` with `code: "paging-unsupported"`.
+- **Negotiation.** Every `/tickets/*` response, including errors, carries the
+  header. A client sends completion criteria only after a response carried it
+  and `list-page` is declared; otherwise it fails with `HostedTicketPagingError`
+  (`service-predates`) before any request, and operator listings filter
+  `list-ready` instead.
 
 ## Search
 
