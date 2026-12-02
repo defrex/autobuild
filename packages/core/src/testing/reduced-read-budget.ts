@@ -5792,8 +5792,40 @@ export async function headPathsLandingReadBudget(opts: {
    * after the first warm-up: exactly one `pr.checks-failed` is recorded and
    * an unchanged red head then costs the poll no extra store request. */
   failingChecks?: { set: (checks: import('../ports/types').HeadChecks) => void }
+  /** Seeds an ended execution: `quiet` closed every session, `session` left
+   * a finished verify session open. Warm-up settles that session in place
+   * exactly once; afterwards both cost the poll the same. */
+  endedExecution?: 'quiet' | 'session'
 }) {
   const { store, repo, slug } = opts
+  if (opts.endedExecution) {
+    const execution = { provider: 'fake', workspaceRef: 'budget', instance: 'budget-runner' }
+    await store.append(slug, { actor: DISPATCHER, type: 'execution.started', payload: execution })
+    if (opts.endedExecution === 'session')
+      await store.append(slug, {
+        actor: KERNEL,
+        type: 'session.started',
+        payload: {
+          session: 'budget-verify',
+          role: 'verify-e2e',
+          runner: 'scripted',
+          phase: 'verify:e2e',
+          round: 1,
+        },
+      })
+    await store.append(slug, {
+      actor: DISPATCHER,
+      type: 'execution.ended',
+      payload: { instance: 'budget-runner', workspaceRef: 'budget', outcome: 'completed' },
+    })
+  }
+  const settledSessions = async () =>
+    (await store.getEvents(slug)).filter(
+      (event) =>
+        event.type === 'session.ended' &&
+        'outcome' in event.payload &&
+        event.payload.session === 'budget-verify',
+    ).length
   const ciFailures = async () =>
     (await store.getEvents(slug)).filter((event) => event.type === 'pr.checks-failed').length
   /** The commands that derive a head's path facts. */
@@ -5833,6 +5865,10 @@ export async function headPathsLandingReadBudget(opts: {
           await opts.tick()
         }
         expect(await ciFailures()).toBe(1)
+      }
+      if (opts.endedExecution) {
+        expect(await settledSessions()).toBe(opts.endedExecution === 'session' ? 1 : 0)
+        expect((await readBuildFacts(store, slug)).value.state.sessions.open).toEqual([])
       }
       if (opts.warm) {
         const landing = (await store.getEvents(slug)).filter(

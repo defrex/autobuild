@@ -1126,7 +1126,9 @@ for (const upgrading of [false, true])
   }, 30_000)
 
 // A guest can exit successfully after a verifier's terminal but before its
-// session bracket closes. The next sweep must attach despite awaiting-pr.
+// session bracket closes. The dispatcher settles that bracket in place and
+// the host publishes the summary, with no runner; a verifier that never
+// reported is rerun despite awaiting-pr.
 test.each(['orphaned', 'normal'] as const)(
   'ended remote final verifier is summarized and considered for landing next tick (%s)',
   async (mode) => {
@@ -1282,6 +1284,17 @@ test.each(['orphaned', 'normal'] as const)(
         exec,
         tickets,
         workspaces: new FakeWorkspaceProvider({ root: path, mode: 'logical' }),
+        // The host's publication settlement, as the dispatch loop wires it.
+        settlePublication: (slug) =>
+          settleSummaryRequests({
+            store,
+            forge,
+            slug,
+            workspacePath: path,
+            storeRef: 'https://store.test',
+            clock,
+            holder: 'host',
+          }),
         launchRunner: async () => {
           launches++
           const runner = new BuildRunner({
@@ -1330,7 +1343,8 @@ test.each(['orphaned', 'normal'] as const)(
         },
       })
     const d = dispatcher()
-    expect((await d.tick({ acceptNewWork: false })).swept).toBe(1)
+    // An orphaned bracket is settled in place, without a runner.
+    expect((await d.tick({ acceptNewWork: false })).swept).toBe(mode === 'orphaned' ? 0 : 1)
     await d.tick({ acceptNewWork: false })
     await d.tick({ acceptNewWork: false })
     const events = await store.getEvents(slug)
@@ -1349,8 +1363,9 @@ test.each(['orphaned', 'normal'] as const)(
     expect((await readBuildFacts(store, slug)).value.state.sessions.open).toHaveLength(0)
     await dispatcher().tick({ acceptNewWork: false })
     // The stale verify occurrence coalesces into the rerun verifier's cycle,
-    // so the normal mode no longer spends a launch on its summary handoff.
-    expect(launches).toBe(1)
+    // so the normal mode no longer spends a launch on its summary handoff;
+    // the orphaned mode needs none at all.
+    expect(launches).toBe(mode === 'orphaned' ? 0 : 1)
   },
 )
 

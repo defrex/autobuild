@@ -99,4 +99,8 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'repositoryReadFacts/shape/ez3eddcdoo': '#1409 pass cursors and stage timings',
   'repositoryReadFacts/fold/0xl1c98cpy': '#1409 latest dispatcher.pass-cursors is carried forward',
   'repositoryReadFacts/shape/70jpyc3nd3': '#1415 launch step, cut instance in deferred hint',
+  'build/shape/arlz7no6sx': '#1452 session.suspended carries the ended execution',
+  'buildReadFacts/shape/ubvhths92u': '#1452 session.suspended carries the ended execution',
+  'buildStreamSeed/shape/65yse1vuyo': '#1452 session.suspended carries the ended execution',
+  'dashboardFacts/shape/d0avr35e2j': '#1452 session.suspended carries the ended execution',
 }

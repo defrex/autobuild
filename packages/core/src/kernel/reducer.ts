@@ -169,6 +169,9 @@ export interface OpenSession {
   resumed?: boolean
   suspensionCause?: EventPayload<'session.suspended'>['cause']
   suspendedActiveMs?: number
+  /** The ended execution a dispatcher-settled suspension names; its
+   * continuation is a runner loss. */
+  suspendedExecution?: EventPayload<'session.suspended'>['execution']
   session: string
   role: string
   runner: string
@@ -1478,6 +1481,9 @@ function foldBuild(acc: BuildAcc, events: readonly AbEvent[]): void {
             nativeHandle: event.payload.handle ?? open.nativeHandle,
             suspensionCause: event.payload.cause,
             suspendedActiveMs: event.payload.activeMs,
+            ...(event.payload.execution !== undefined
+              ? { suspendedExecution: event.payload.execution }
+              : {}),
           })
           openSessions.delete(open.session)
         }

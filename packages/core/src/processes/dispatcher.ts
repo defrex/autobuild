@@ -271,7 +271,12 @@ import { readBuildDigests, readForgeHealth } from '../store/reduced-reads'
 import { enforceOptimizationStop } from './optimization-stop'
 import { recordOptimizationActivity } from './optimization-activity'
 import { reconcileMergedAttempts } from './optimization-merges'
-import { readBuildSelector, readBuildFacts, type CurrentBuildFacts } from '../store/reduced-reads'
+import {
+  readBuildSelector,
+  readBuildFacts,
+  readTerminalGuardBoundary,
+  type CurrentBuildFacts,
+} from '../store/reduced-reads'
 import { ensureExecutionProgress } from './execution-no-progress'
 import { ticketIdentity } from '../ports/tickets/identity'
 import { holdsState, ticketLifecycle } from '../ports/tickets/lifecycle'
@@ -339,6 +344,10 @@ import type { IdSource } from '../ids'
 import { recordAutoMergeDeferralObservation } from '../kernel/auto-merge'
 import type { AutoMergeDefaultFact } from '../kernel/auto-merge-default'
 import { decideNextFromFacts, landingRestackDue } from '../kernel/engine'
+import {
+  endedExecutionSessionSettlement,
+  settlementTerminalChecks,
+} from '../kernel/session-settlement'
 import { composeBuildConfig } from '../config/live'
 import { profileConflictDiagnostic, selectProfile } from '../config/profiles'
 import {
@@ -3953,6 +3962,32 @@ export class Dispatcher {
           const history = async (): Promise<CurrentBuildFacts> => {
             loaded ??= (await readBuildFacts(this.store, record.slug)).value
             return loaded
+          }
+          // An ended execution's open sessions would hold the leaf's landing
+          // decision; settle them in place before anything below reads it.
+          if (
+            state.kind !== 'node' &&
+            initialFacts.open === null &&
+            !executionLeaseLive &&
+            !launched.has(record.slug) &&
+            state.sessions.open.length > 0 &&
+            state.executions.length > 0
+          ) {
+            const prior = operation
+            operation = 'session settlement'
+            const facts = await this.store.buildFacts(record.slug)
+            // A done or aborted build resumes nothing: no decision is needed
+            // to end what its ended execution left open.
+            const terminal = facts.state.status === 'done' || facts.state.status === 'aborted'
+            const decision = terminal
+              ? undefined
+              : await this.decideBuild(record.slug, facts.state, facts.log, report)
+            if (
+              (terminal || decision !== undefined) &&
+              (await this.settleEndedExecutionSessions(record.slug, facts, decision))
+            )
+              ({ state, log } = await this.store.buildFacts(record.slug))
+            operation = prior
           }
           const pollStart = state
           const pollChildren =
@@ -9570,6 +9605,116 @@ export class Dispatcher {
 
   /** `carried` is a deferred-work entry's pass: its facts are already read,
    * and the first-claim grace does not apply. */
+  /** Settle, in place and without a runner, every session an ended execution
+   * left open (SPEC §15.6-C), on running, held and terminal builds alike: an
+   * unfinished occurrence with a native handle of a live build is suspended as
+   * resumable, every other session is ended `reclaimed`. A terminal build
+   * needs no `decision`. Each write is conditional on the cursor, so a runner that
+   * attached meanwhile wins; the next visit decides again. Returns whether
+   * anything was written. */
+  private async settleEndedExecutionSessions(
+    slug: string,
+    facts: CurrentBuildFacts,
+    decision: ReturnType<typeof decideNextFromFacts> | undefined,
+  ): Promise<boolean> {
+    const { state } = facts
+    if (facts.open !== null) return false
+    // A hold (pause, escalation) keeps the engine waiting, so its decision
+    // cannot say whether an occurrence is finished. Its durable terminal can:
+    // an unfinished one keeps its native continuation through suspension.
+    const unfinished = new Set<string>()
+    for (const session of settlementTerminalChecks(state, decision)) {
+      const postStep = session.phase === 'finalize' && session.role !== 'finalize'
+      const finished = postStep
+        ? facts.log.finalizeStepsDone.has(session.role)
+        : (
+            await readTerminalGuardBoundary(
+              this.store,
+              slug,
+              session.phase,
+              session.round ?? 1,
+              session.session,
+            )
+          ).value.diagnostic !== undefined
+      if (!finished) unfinished.add(session.session)
+    }
+    const { suspend, end } = endedExecutionSessionSettlement(state, decision, unfinished)
+    if (suspend.length === 0 && end.length === 0) return false
+    const ended = state.executions.at(-1)
+    const outcome = facts.lastExecution
+    if (ended === undefined || outcome === 'open' || outcome === 'none') return false
+    const execution = { instance: ended.instance, outcome }
+    const now = this.deps.clock().getTime()
+    let cursor = state.lastSeq
+    let wrote = false
+    for (const session of end) {
+      const appended = await this.store.appendIfCurrent(slug, cursor, {
+        actor: KERNEL,
+        type: 'session.ended',
+        payload: {
+          session: session.session,
+          outcome: 'reclaimed',
+          reclaimedBy: {
+            instance: this.deps.ids('session-settlement'),
+            resumedFromSeq: state.lastSeq,
+          },
+        },
+      })
+      if (appended === null) return wrote
+      cursor = appended.seq
+      wrote = true
+    }
+    for (const session of suspend) {
+      const { session: id, phase, round, role, runner, model } = session
+      const appended = await this.store.appendWithArtifactsIfCurrent(
+        slug,
+        cursor,
+        [
+          {
+            kind: 'transcript',
+            content: JSON.stringify({ session: id, interrupted: true, execution }),
+            metadata: {
+              session: id,
+              phase,
+              round,
+              role,
+              runner,
+              ...(model !== undefined ? { model } : {}),
+              interrupted: true,
+            },
+          },
+        ],
+        (deposited) => ({
+          actor: KERNEL,
+          type: 'session.suspended',
+          payload: {
+            session: id,
+            phase,
+            ...(round !== undefined ? { round } : {}),
+            handle: session.nativeHandle,
+            cause: 'shutdown',
+            activeMs: Math.max(0, now - Date.parse(session.startedAt)),
+            transcript: { kind: deposited[0]!.kind, rev: deposited[0]!.revision },
+            execution,
+          },
+        }),
+      )
+      if (appended === null) return wrote
+      cursor = appended.event.seq
+      wrote = true
+    }
+    // Settling the last open session can complete a summary boundary the
+    // ended guest never requested. The host's publication settlement repairs
+    // that, as it does before any launch; it is best effort here.
+    if (wrote)
+      try {
+        await this.settlePublication?.(slug)
+      } catch (error) {
+        rethrowAuthorityLapse(error)
+      }
+    return wrote
+  }
+
   private async sweepBuildPass(
     record: BuildRecord,
     report: TickReport,
@@ -9582,7 +9727,7 @@ export class Dispatcher {
       if (new Date(record.lease.expiresAt).getTime() > now) return // healthy
     }
     const facts = carried?.facts ?? (await this.store.buildFacts(record.slug))
-    const state = facts.state
+    let state = facts.state
     if (mixedVersionDeferred(state)) {
       return (await deferMixedVersion(this.store, record.slug)) ? 'waiting' : undefined
     }
@@ -9689,6 +9834,16 @@ export class Dispatcher {
     // proved end settles first (completion facts, lease release, publication)
     // and then falls through to the normal decision; a provider-proved loss
     // falls through to the existing stale path below.
+    // An ended execution's open sessions are settled in place, without a
+    // runner. Orphan relaunch remains for sessions no recorded execution
+    // opened, and for a settlement that lost a race.
+    if (
+      facts.open === null &&
+      !launched.has(record.slug) &&
+      state.sessions.open.length > 0 &&
+      (await this.settleEndedExecutionSessions(record.slug, facts, decision))
+    )
+      state = (await this.store.buildFacts(record.slug)).state
     let orphanRecoveryDue = orphanEligible(state) && facts.open === null
     const foreignExecution = facts.open
     // A provider- or log-proved end in the same generation re-attaches in
@@ -9730,7 +9885,13 @@ export class Dispatcher {
         // Unknown liveness is never proof that an open execution is dead.
         // Settlement may itself raise provider attention. Revalidate cleanup
         // eligibility from the advanced canonical state before admission.
-        orphanRecoveryDue = orphanEligible((await this.store.buildFacts(record.slug)).state)
+        let settled = await this.store.buildFacts(record.slug)
+        if (
+          settled.state.sessions.open.length > 0 &&
+          (await this.settleEndedExecutionSessions(record.slug, settled, decision))
+        )
+          settled = await this.store.buildFacts(record.slug)
+        orphanRecoveryDue = orphanEligible(settled.state)
         if (settlement === 'settled') {
           report.settled += 1
           endedInPlace = true
