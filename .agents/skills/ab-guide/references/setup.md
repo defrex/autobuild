@@ -113,9 +113,15 @@ already has required system tooling.
 Put each selected runtime's immutable install and executable/version check in
 its `runtimeProvisioning` entry. Autobuild runs install then preflight after
 checkout dependencies in every fresh/replacement sandbox and before the
-readiness probe, writes the marker only after success, and reruns every
-preflight before each build runner. A failure names the runtime, selecting
-role/alternate, and field and starts no agent. Runtime provisioning receives
+readiness probe, and writes the marker only after success. Every build-runner
+launch and harvest relaunch reruns each selected runtime's preflight. A
+preflight that fails in an existing sandbox runs that runtime's install and
+then its preflight again; only a failure after that install fails the launch.
+A failure names the runtime, selecting role/alternate, and the failed field
+(`install` or `preflight`) with the command output, and starts no agent. A
+`[roles]` change that selects a new runtime, or a changed pin, takes effect in
+existing workspaces at their next launch; no abort is needed, so keep each
+install safe to run over an older install. Runtime provisioning receives
 allowlisted legacy API credentials named by
 `[workspace.config].environmentVariables` and automatically supplied placeholders
 for every declared account credential variable. Account variables need no

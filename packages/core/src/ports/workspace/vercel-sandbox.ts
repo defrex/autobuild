@@ -1124,18 +1124,30 @@ function redactRuntimeError(error: unknown, env: Record<string, string>): string
  * callers decide which names a guest may see — the build and harvest paths
  * forward `[workspace.config].environmentVariables`, while the operator
  * sandbox passes its credential-free forwarded set only (build-workspace
- * variables never enter a sandbox). */
+ * variables never enter a sandbox).
+ *
+ * `mode` selects the chain. `'install'` provisions a fresh workspace: every
+ * group installs, then preflights. `'repair'` relaunches into an existing
+ * workspace: every group preflights, and a group whose preflight fails installs
+ * in place and preflights again, so a runtime a role change newly selected (or
+ * a changed pin) reaches the workspace at its next launch. Only a failure after
+ * that install fails a repair; a passing preflight is never reinstalled. */
 async function bootstrapRuntimes(
   sandbox: VercelSandboxHandle,
   config: VercelSandboxConfig,
   env: Record<string, string>,
   references: readonly RuntimeReferenceGroup[],
-  install: boolean,
+  mode: 'install' | 'repair',
   signal?: AbortSignal,
   opts: {
     /** Bound for each install and preflight; its stage label is replaced by
-     * `runtime bootstrap <runtime> <install|preflight>`. */
+     * `runtime bootstrap <runtime> <install|preflight>`. In `'repair'` mode it
+     * bounds only the first preflight. */
     bound?: CommandBound
+    /** Bound for the install and second preflight a `'repair'` runs after a
+     * failed preflight; its stage label is replaced by
+     * `runtime repair <runtime> <install|preflight>`. */
+    repairBound?: CommandBound
     /** Reports `<runtime> install` / `<runtime> preflight` before each. */
     onStage?: (step: string) => void
   } = {},
@@ -1149,26 +1161,55 @@ async function bootstrapRuntimes(
         `runtime ${displayName(group.runtime)} selected by ${group.references.join(', ')} has no provisioning; add [workspace.config.runtimeProvisioning.${tomlKey(group.runtime)}] with install and preflight commands`,
       )
     }
-    for (const stage of install ? (['install', 'preflight'] as const) : (['preflight'] as const)) {
+    const selectedBy = group.references.join(', ')
+    const run = async (
+      stage: 'install' | 'preflight',
+      bound: CommandBound | undefined,
+      label: string,
+    ): Promise<void> => {
       const step = `${group.runtime} ${stage}`
       opts.onStage?.(step)
-      try {
-        await readableCommand(sandbox, {
-          cmd: 'sh',
-          args: ['-c', provisioning[stage]],
-          cwd: VERCEL_WORKSPACE_PATH,
-          env,
-          ...(signal === undefined ? {} : { signal }),
-          ...(opts.bound === undefined
-            ? {}
-            : { ...opts.bound, stage: `runtime bootstrap ${step}` }),
-        })
-      } catch (error) {
-        if (signal?.aborted) throw error
-        throw new Error(
-          `runtime ${displayName(group.runtime)} ${stage} failed (selected by ${group.references.join(', ')}); fix workspace.config.runtimeProvisioning.${group.runtime}.${stage}: ${redactRuntimeError(error, env)}`,
-        )
+      await readableCommand(sandbox, {
+        cmd: 'sh',
+        args: ['-c', provisioning[stage]],
+        cwd: VERCEL_WORKSPACE_PATH,
+        env,
+        ...(signal === undefined ? {} : { signal }),
+        ...(bound === undefined ? {} : { ...bound, stage: `${label} ${step}` }),
+      })
+    }
+    const failure = (stage: 'install' | 'preflight', qualifier: string, error: unknown): Error =>
+      new Error(
+        `runtime ${displayName(group.runtime)} ${stage} failed${qualifier} (selected by ${selectedBy}); fix workspace.config.runtimeProvisioning.${group.runtime}.${stage}: ${redactRuntimeError(error, env)}`,
+      )
+    if (mode === 'install') {
+      for (const stage of ['install', 'preflight'] as const) {
+        try {
+          await run(stage, opts.bound, 'runtime bootstrap')
+        } catch (error) {
+          if (signal?.aborted) throw error
+          throw failure(stage, '', error)
+        }
       }
+      continue
+    }
+    try {
+      await run('preflight', opts.bound, 'runtime bootstrap')
+      continue
+    } catch (error) {
+      if (signal?.aborted) throw error
+    }
+    try {
+      await run('install', opts.repairBound, 'runtime repair')
+    } catch (error) {
+      if (signal?.aborted) throw error
+      throw failure('install', ' after its preflight failed in an existing workspace', error)
+    }
+    try {
+      await run('preflight', opts.repairBound, 'runtime repair')
+    } catch (error) {
+      if (signal?.aborted) throw error
+      throw failure('preflight', ' after install', error)
     }
   }
 }
@@ -1575,7 +1616,7 @@ export async function validateVercelSandbox(
         options.env,
       ),
       options.runtimeReferences ?? [],
-      true,
+      'install',
       options.signal,
     )
     const setup = await readableCommand(
@@ -2822,7 +2863,7 @@ export class VercelSandboxProvider implements WorkspaceProvider {
           this.options.config,
           { ...this.guestEnvironment(), AB_TOKEN: scopedToken },
           references,
-          true,
+          'install',
           invocation,
           {
             bound: commandBound(timeouts, timeouts.runtime),
@@ -3258,12 +3299,19 @@ export class VercelSandboxProvider implements WorkspaceProvider {
         )
       }
     }
+    // Every selected runtime preflights before the runner starts. A runtime
+    // whose preflight fails — one a role change newly selected, or a changed
+    // pin — is installed in place and preflighted again, so the change reaches
+    // this existing workspace now instead of failing every relaunch.
+    const repairTimeouts = resolveProvisioningTimeouts(this.options.provisioningTimeouts)
     await bootstrapRuntimes(
       sandbox,
       this.options.config,
       { ...this.guestEnvironment(), AB_TOKEN: scopedToken },
       currentRuntimeReferences(this.options.runtimeReferences),
-      false,
+      'repair',
+      undefined,
+      { repairBound: commandBound(repairTimeouts, repairTimeouts.runtime) },
     )
     this.sessions.set(ref, sandbox)
     const env: Record<string, string> = {
@@ -3534,7 +3582,7 @@ export class VercelSandboxProvider implements WorkspaceProvider {
           this.options.config,
           { ...this.guestEnvironment(), AB_TOKEN: scopedToken },
           currentRuntimeReferences(this.options.runtimeReferences),
-          true,
+          'install',
         )
         await commandOrThrow(sandbox, {
           cmd: 'touch',
@@ -3580,12 +3628,17 @@ export class VercelSandboxProvider implements WorkspaceProvider {
       }
       throw error
     }
+    // A reused harvest sandbox installs a newly selected runtime in place,
+    // exactly as a build relaunch does.
+    const repairTimeouts = resolveProvisioningTimeouts(this.options.provisioningTimeouts)
     await bootstrapRuntimes(
       sandbox,
       this.options.config,
       { ...this.guestEnvironment(), AB_TOKEN: scopedToken },
       currentRuntimeReferences(this.options.runtimeReferences),
-      false,
+      'repair',
+      undefined,
+      { repairBound: commandBound(repairTimeouts, repairTimeouts.runtime) },
     )
     this.sessions.set(name, sandbox)
     const sessionId = sandbox.currentSession?.().sessionId
