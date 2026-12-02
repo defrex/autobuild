@@ -19,6 +19,7 @@ import {
   legacyNodeRunner,
   nodeHoldsSlot,
   nodeRunnerWork,
+  nodeSlotTimeDependent,
   occupiesCapacity,
   reservedAhead,
   settlementDue,
@@ -1074,6 +1075,11 @@ describe('the optimization proposer', () => {
     expect(slotRequest(proposerNode('opt', 2, true), when)).toBe('propose')
   })
 
+  test('a due proposal is time-dependent: its eligibility reads the clock (#1435)', () => {
+    expect(nodeSlotTimeDependent(proposerNode('opt').state)).toBe(true)
+    expect(nodeSlotTimeDependent(admit(proposerNode('opt'), 'propose:r1').state)).toBe(true)
+  })
+
   test('a filed node holding a workspace no work owns is stranded until a runner or request holds it', () => {
     const filedNode = (extra?: (log: OptimizationLogBuilder) => void): CapacityBuild => {
       const log = new OptimizationLogBuilder('opt')
@@ -1669,6 +1675,42 @@ describe('node slot model (SPEC §12 "What holds a slot")', () => {
       { slug: 'waiting', request: 'verification' },
     ])
     expect(intakeCapacity(capacity)).toBeLessThan(0)
+  })
+})
+
+describe('nodeSlotTimeDependent (#1435)', () => {
+  const live = { holder: 'runner', expiresAt: '2026-10-20T16:00:00Z' }
+  const expired = { holder: 'runner', expiresAt: '2026-10-20T14:00:00Z' }
+  const later = new Date(now.getTime() + 24 * 60 * 60_000)
+
+  test('names the node inputs that read a clock or a lease', () => {
+    const older = build('older', 'node')
+    delete older.state.slotAdmittedSeq
+    expect(nodeSlotTimeDependent(older.state)).toBe(true)
+    // Never admitted, with a runner need: a legacy runner's lease can count.
+    expect(nodeSlotTimeDependent(verifying('unadmitted').state)).toBe(true)
+  })
+
+  test('every other slot state is the same at any clock and with any lease', () => {
+    const blocked = conflict('blocked')
+    blocked.state.status = 'blocked'
+    blocked.state.openEscalations = [{ id: 'esc' } as never]
+    const fixtures = [
+      build('idle', 'node', 'collecting'),
+      admit(verifying('holding'), 'integration:cycle:1'),
+      blocked,
+      build('leaf'),
+      build('done', 'node', 'done'),
+    ]
+    for (const fixture of fixtures) {
+      expect(nodeSlotTimeDependent(fixture.state)).toBe(false)
+      const expected = slotState(fixture, now)
+      for (const lease of [live, expired, undefined]) {
+        const variant = { ...fixture, record: { ...fixture.record, lease } }
+        expect(slotState(variant, now)).toEqual(expected)
+        expect(slotState(variant, later)).toEqual(expected)
+      }
+    }
   })
 })
 
