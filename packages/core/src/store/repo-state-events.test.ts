@@ -263,13 +263,14 @@ describe('projectRepositoryStateEvents', () => {
   test('the latest deferred-work hint survives a later run anchor and folds into read facts', async () => {
     const { repositoryReadFactsReducer } = await import('../kernel/read-facts')
     const builds = [{ slug: 'b', step: 'resume' as const }]
-    const older = event('dispatcher.work-deferred', { seq: 20, payload: { builds } })
+    const older = event('dispatcher.work-deferred', { seq: 20, payload: { builds, starts: [7] } })
     const newer = event('dispatcher.work-deferred', { seq: 21, payload: { builds: [] } })
     const anchor = event('dispatcher.run-started', { seq: 22 })
     expect(projectRepositoryStateEvents([older, anchor])).toEqual([older, anchor])
     expect(repositoryReadFactsReducer.reduce([older]).deferredWork).toEqual({
       seq: 20,
       builds,
+      starts: [7],
     })
     // The latest wins; an empty list clears the hint.
     expect(projectRepositoryStateEvents([older, newer, anchor])).toEqual([newer, anchor])

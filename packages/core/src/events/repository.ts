@@ -615,7 +615,10 @@ export const dispatcherStatusEventPayloadSchemas = {
    * bounded pass deferred and whose retry did not run (#1435), with the
    * occupancy that pass measured: the next bounded pass decides them first,
    * from that occupancy plus the builds changed since its position, against
-   * the latest durable claim demand. Absent when none is carried. */
+   * the latest durable claim demand. Absent when none is carried. `starts`
+   * names pending start requests (by request seq, in read order) a bounded
+   * pass could not evaluate (#1460): the next bounded pass reads them first
+   * within their tier. Absent when none is carried. */
   'dispatcher.work-deferred': z.strictObject({
     builds: z
       .array(
@@ -652,6 +655,9 @@ export const dispatcherStatusEventPayloadSchemas = {
           .optional(),
       })
       .optional(),
+    /** Pending start requests a bounded pass could not evaluate; the next
+     * bounded pass reads them first within their tier (#1460). */
+    starts: z.array(z.number().int().positive()).min(1).max(8).optional(),
   }),
   /** A latest-only scheduling hint: where each rotated loop of a bounded
    * pass continues on the next pass, the key of the last item it started.

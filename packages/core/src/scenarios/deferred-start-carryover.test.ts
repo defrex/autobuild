@@ -29,8 +29,10 @@ const REPO = '/repos/origin'
 const BASE = 'a'.repeat(40)
 /** The hosted work window since #1380. */
 const WINDOW = 250_000
-/** What the settlement stage spends observing the sibling. */
-const SLOW_STAGE = 200_000
+/** What the settlement stage spends observing the sibling: it ends before
+ * the admission and intake floor (130 s into the window, #1460), so the
+ * sweep still gets its first item, with 125 s left. */
+const SLOW_STAGE = 125_000
 const PROVISION_NEEDS = 150_000
 const SIBLING = 'a-slow-sibling'
 /** The repository lease TTL the CLI passes as `leaseTtlMs`. */
