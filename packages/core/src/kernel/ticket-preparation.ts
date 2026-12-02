@@ -20,6 +20,16 @@ export interface TicketPreparation {
   missing?: string[]
   /** Its hand-back has been reported (`ticket.handed-back`). */
   reported?: boolean
+  /** The bounded invocation's work deadline (ISO) the latest `intended` was
+   * written under. An attempt past it with no recorded failure or bounce was
+   * interrupted by that deadline: it resumes and is never handed back. */
+  workDeadlineAt?: string
+  /** Admitted without a claim call (the preparation would not fit before the
+   * work deadline); cleared when a later `intended` records the claim start. */
+  claimDeferred?: true
+  /** The build level admission decided, recorded by a bounded pass. A
+   * carried attempt resumes with it. */
+  level?: 'urgent' | 'high' | 'normal' | 'low'
 }
 /** Completed attempts leave no historical entries in the canonical value. */
 export const ticketPreparationReducer = defineReducer<

@@ -457,6 +457,11 @@ point-reads the selected slug and, for a keyed attempt, the canonical slug deriv
 from the repository, selected slug and key: one matching record and atomic
 `build.created` retain ownership even if creation threw after committing or its
 response was lost.
+A bounded hosted invocation may journal an admission without a claim, when the
+preparation would not fit before its work deadline, and stamps every intent with
+that deadline. An attempt the deadline interrupted, with no failure or bounce
+recorded, is carried: the next invocation resumes it first from its durable
+boundaries, and it is never returned to Ready.
 Unavailable or conflicting readback never authorizes release or a replacement
 build. Pending attempts retain the original failure, latest recovery error and
 retry deadline in the canonical repository reduced value; resolved attempts
