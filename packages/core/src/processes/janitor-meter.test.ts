@@ -208,14 +208,14 @@ describe('counting proxies', () => {
       name: 'plain',
       getPrState: async () => ({ state: 'open' }),
       withReadScope: <T>(work: () => T) => work(),
-      rewrite: { push: async () => {} },
+      rewrite: { snapshot: async () => {} },
       kernelExec: exec,
     } as unknown as Forge
     const observed = {
       ...plain,
       name: 'observed',
       observeRequests: () => () => {},
-      rewrite: { push: async () => {} },
+      rewrite: { snapshot: async () => {} },
     } as unknown as Forge
     const a = meterForge(plain)
     const b = meterForge(observed)
@@ -224,11 +224,11 @@ describe('counting proxies', () => {
     const meter = new JanitorVisitMeter('a', manualClock().now)
     await withJanitorVisit(meter, async () => {
       await a.withReadScope!(() => a.getPrState('.', 1))
-      await a.rewrite!.push({} as never)
+      await a.rewrite!.snapshot({} as never)
       await a.kernelExec!(['git', 'fetch'], {})
       await a.kernelExec!(['gh', 'api'], {})
       await b.getPrState('.', 1)
-      await b.rewrite!.push({} as never)
+      await b.rewrite!.snapshot({} as never)
     })
     expect(opOf(meter.finish(), 'build read')?.calls).toEqual({ forge: 1, git: 3 })
   })
