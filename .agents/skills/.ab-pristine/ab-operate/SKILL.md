@@ -1152,6 +1152,11 @@ slow cold resume of a stopped sandbox: retry, or suggest raising
 `recoveryTimeoutMs` within the hosted invocation budget. `at step fence` or
 `at step cleanup` points at sandbox or provider state worth checking before a
 retry; `at step preserve` at the checkout, forge credentials or branch.
+`during start` with `runtime "X" install failed after its preflight failed` or
+`runtime "X" preflight failed after install` means the configured
+`runtimeProvisioning.X` install or preflight is broken, or its pin is wrong:
+fix the config, then retry. A role change by itself never needs an abort; the
+next launch installs the newly selected runtime.
 A dispatch log line `build X: resume deferred by the invocation budget` (or
 `provision deferred`, or `launch deferred` for a launch the work deadline cut),
 counted as `recoveryDeferred` or `provisioningDeferred`, is normal: nothing is

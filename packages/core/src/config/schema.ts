@@ -233,7 +233,8 @@ export const runtimeProvisioningEntrySchema = z.strictObject({
 })
 
 documentFields(runtimeProvisioningEntrySchema, {
-  install: 'required nonblank shell command; use an immutable package version, digest, or commit',
+  install:
+    "required nonblank shell command; use an immutable package version, digest, or commit; also reruns in place when the runtime's preflight fails at a relaunch, so it must be safe to run over an existing install",
   preflight: 'required nonblank shell command; verify the expected executable and exact version',
 })
 documentSchema(runtimeProvisioningEntrySchema, {
