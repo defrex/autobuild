@@ -138,6 +138,11 @@ import { refreshSummaryBoundary } from '../cli/pr-summary-publication'
  * - The D5 retry guard also covers agent-verify steps (keyed `verify:<step>`,
  *   round = attempt): a no-terminal or provider-failed verify session would
  *   otherwise re-run forever, since its `verify.completed` never lands.
+ * - An orderly stop that interrupts a `run-check` (the runner's own
+ *   `shutdownSignal`, which includes a stage's interruption) records nothing,
+ *   re-checked immediately before the `verify.completed` append; the relaunch
+ *   reruns the member at the same attempt. A non-zero exit or a signal kill
+ *   while the runner's own shutdown is not in effect is still a failed cycle.
  * - A throwing Exec in `run-check` propagates: deterministic checks carry no
  *   session to fail (§8.2), and a crashed runner's dangling `verify.started`
  *   simply re-runs the check on re-attach (§15.6-C) — the same crash model
@@ -4543,6 +4548,11 @@ export class BuildRunner {
     const signals = [this.deps.shutdownSignal, landing?.signal].filter(
       (signal): signal is AbortSignal => signal !== undefined,
     )
+    // An orderly dispatcher stop (drain, deadline teardown, or a stage
+    // interrupted by pause) records nothing: the relaunched execution reruns
+    // this member at the same attempt (#1458).
+    const interrupted = () =>
+      this.deps.shutdownSignal?.aborted === true || landing?.signal.aborted === true
     let result: Awaited<ReturnType<typeof exec>>
     try {
       result = await exec(['sh', '-c', command], {
@@ -4554,12 +4564,15 @@ export class BuildRunner {
     } finally {
       if (this.checkAbort === landing) this.checkAbort = undefined
     }
-    if (this.deps.shutdownSignal?.aborted || landing?.signal.aborted) return
+    if (interrupted()) return
     await this.withVerifyWrite(async () => {
       const state = (await readBuildFacts(store, slug)).value.state
       const key = verifyMemberKey(step, attempt)
       if (state.verifyStage.cancellations[key] || state.verifyStage.outcomes[key]) return
       if (nodeLanded(state)) return
+      // A stop can land during the awaits above. Keep this re-check the last
+      // statement before the append, with no await between them.
+      if (interrupted()) return
       if (result.exitCode === 0) {
         await store.append(slug, {
           actor: KERNEL,

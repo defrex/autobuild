@@ -6061,11 +6061,16 @@ test('restart still reclaims and reruns a phase even when a durable native handl
 })
 
 describe('native suspension and continuation', () => {
-  function successor(h: Harness, runner: AgentRunner = h.runner, remote = false) {
+  function successor(
+    h: Harness,
+    runner: AgentRunner = h.runner,
+    remote = false,
+    overrides: { config?: Config; exec?: Exec } = {},
+  ) {
     let id = 100
     return new BuildRunner({
       store: h.store.scopeBuild(SLUG),
-      config,
+      config: overrides.config ?? config,
       runtimes: {
         scripted: { runner, servesModels: ['m-'] },
         pi: { runner, servesModels: ['kimi-'] },
@@ -6076,7 +6081,7 @@ describe('native suspension and continuation', () => {
       workspaceRemote: remote,
       branch: BRANCH,
       slug: SLUG,
-      exec: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+      exec: overrides.exec ?? (async () => ({ exitCode: 0, stdout: '', stderr: '' })),
       forge: h.forge,
       ids: (prefix) => `${prefix}_${++id}`,
       clock: () => new Date(),
@@ -6084,6 +6089,142 @@ describe('native suspension and continuation', () => {
       host: 'sandbox-a',
     })
   }
+
+  // #1458: an orderly dispatcher stop during a check-kind verify step spends no
+  // verify attempt. Drain and deadline teardown both reach the build child as
+  // SIGTERM, which BuildChildShutdown turns into the runner's shutdownSignal;
+  // a pause interrupts the stage, whose members run under that signal too.
+  const orderlyStops = [
+    { stop: 'drain', staged: true },
+    { stop: 'deadline', staged: true },
+    { stop: 'pause', staged: true },
+    { stop: 'drain', staged: false },
+    { stop: 'deadline', staged: false },
+  ] as const
+  for (const { stop, staged } of orderlyStops)
+    test(`a ${stop} during a ${staged ? 'staged' : 'standalone'} check spends no verify attempt; the relaunch reruns it`, async () => {
+      const verifyToml = `${CONFIG_TOML.replace(
+        'steps = ["types", "unit", "e2e"]',
+        staged ? 'steps = [["types", "e2e"], "unit"]' : 'steps = ["types", "e2e", "unit"]',
+      )}\n[policy]\nmaxVerifyAttempts = 1\n`
+      const shutdown = new AbortController()
+      const checks: string[] = []
+      let started!: () => void
+      const ready = new Promise<void>((resolve) => {
+        started = resolve
+      })
+      const seen = new Set<string>()
+      const observe = (name: string) => {
+        seen.add(name)
+        if (seen.size === (staged ? 2 : 1)) started()
+      }
+      let e2eTurns = 0
+      const h = await makeHarness({
+        configToml: verifyToml,
+        nativeSessions: true,
+        workspaceProvider: 'git-worktree',
+        shutdownSignal: shutdown.signal,
+        // Mimics spawnExec under abort: the stopped command exits non-zero, so
+        // only the runner's own shutdown guard keeps it from being recorded.
+        checkExec: async (cmd, opts) => {
+          checks.push(cmd[2]!)
+          observe('types')
+          return new Promise((resolve) => {
+            const killed = () => resolve({ stdout: '', stderr: 'Terminated', exitCode: 143 })
+            if (opts.signal?.aborted) killed()
+            else opts.signal?.addEventListener('abort', killed, { once: true })
+          })
+        },
+        handlers: (store) => ({
+          'ab-verify-e2e': async (ctx) => {
+            if (staged && ++e2eTurns === 1) {
+              observe('e2e')
+              return new Promise(() => {})
+            }
+            await store.append(SLUG, {
+              actor: agentActor('e2e', ctx.opts.env.AB_SESSION!),
+              type: 'verify.completed',
+              payload: { step: 'e2e', attempt: roundOf(ctx), outcome: 'pass' },
+            })
+            return defaultTurnResult()
+          },
+        }),
+      })
+      await seedPlanApproved(h.store)
+      await seedCodeApproved(h.store)
+      const running = h.br.run()
+      await ready
+      if (stop === 'pause')
+        await h.store.append(SLUG, {
+          actor: humanActor('operator'),
+          type: 'build.pause-requested',
+          payload: {},
+        })
+      else shutdown.abort()
+      await running
+
+      const unspent = (events: AbEvent[]) => {
+        expect(ofType(events, 'verify.stage-failed')).toHaveLength(0)
+        expect(
+          ofType(events, 'phase.failed').filter((e) => e.payload.phase.startsWith('verify:')),
+        ).toHaveLength(0)
+        expect(ofType(events, 'escalation.raised')).toHaveLength(0)
+        expect(ofType(events, 'implement.started').map((e) => e.payload.round)).toEqual([1])
+      }
+      const stopped = await h.store.getEvents(SLUG)
+      expect(ofType(stopped, 'verify.completed')).toHaveLength(0)
+      unspent(stopped)
+      if (staged)
+        expect(ofType(stopped, 'session.suspended').map((e) => e.payload.phase)).toEqual([
+          'verify:e2e',
+        ])
+      if (stop === 'pause') {
+        expect(reduceBuild(stopped).status).toBe('paused')
+        await h.store.append(SLUG, {
+          actor: humanActor('operator'),
+          type: 'build.resume-requested',
+          payload: {},
+        })
+      }
+
+      const relaunchConfig = parseConfig(verifyToml)
+      relaunchConfig.roles.default = { runtime: 'scripted' }
+      const next = successor(h, h.runner, false, {
+        config: relaunchConfig,
+        exec: async (cmd) => {
+          if (cmd[0] === 'sh') checks.push(cmd[2]!)
+          return { stdout: '', stderr: '', exitCode: 0 }
+        },
+      })
+      await next.attach()
+      const finished = (events: AbEvent[]) =>
+        ['types', ...(staged ? ['e2e'] : [])].every((step) =>
+          ofType(events, 'verify.completed').some((e) => e.payload.step === step),
+        )
+      for (let steps = 0; steps < 6 && !finished(await h.store.getEvents(SLUG)); steps += 1)
+        await next.step()
+      const events = await h.store.getEvents(SLUG)
+      expect(finished(events)).toBe(true)
+      expect(checks).toEqual(['bun tsc --noEmit', 'bun tsc --noEmit'])
+      const verifyFacts = [
+        ...ofType(events, 'verify.started'),
+        ...ofType(events, 'verify.completed'),
+      ].filter((e) => e.payload.step === 'types' || e.payload.step === 'e2e')
+      expect(verifyFacts.every((e) => e.payload.attempt === 1)).toBe(true)
+      expect(
+        ofType(events, 'verify.completed').every(
+          (e) => normalizeVerifyCompletion(e.payload).outcome === 'pass',
+        ),
+      ).toBe(true)
+      expect(reduceBuild(events).verify.maxAttemptSeen).toBe(1)
+      unspent(events)
+      if (staged)
+        expect(
+          ofType(events, 'session.started')
+            .filter((e) => e.payload.phase === 'verify:e2e')
+            .at(-1)!.payload.round,
+        ).toBe(1)
+    })
 
   test('shutdown waits beyond the old deadlines for suspension persistence', async () => {
     const shutdown = new AbortController()
