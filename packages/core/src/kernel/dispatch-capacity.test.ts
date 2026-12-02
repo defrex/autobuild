@@ -35,6 +35,8 @@ import {
   startsAhead,
   strandedNodeWorkspace,
   claimDemand,
+  continuationDue,
+  nodeContinuationNeed,
   waitingExplanation,
   type CapacityBuild,
   type DispatchCapacity,
@@ -1518,6 +1520,27 @@ describe('leaf slot model (SPEC §12 "What holds a slot")', () => {
     expect(slot(build('merged', 'work', 'done'))).toBeUndefined()
   })
 
+  test('a continuation is a held queued or running leaf with no execution open (#1491)', () => {
+    const due = (build: CapacityBuild) => continuationDue(build)
+    // Its last execution ended, and a freshly claimed one never ran.
+    expect(due(leaf('a', [attached]))).toBe(true)
+    expect(due(leaf('a', [attached], 'expired'))).toBe(true)
+    expect(due(leaf('fresh', []))).toBe(true)
+    expect(leaf('fresh', []).state.status).toBe('queued')
+    for (const other of [
+      leaf('a', [attached, execution]),
+      leaf('a', [attached, raised]),
+      leaf('a', [attached, write('build.pause-requested'), write('build.paused')]),
+      // Released, it requests a slot: a waiter, not a continuation.
+      leaf('a', [attached, raised, answer()]),
+      // Finished, waiting on its merge decision.
+      finished('a', { settled: 10 }),
+      build('merged', 'work', 'done'),
+      conflict('node'),
+    ])
+      expect(due(other)).toBe(false)
+  })
+
   test('the wire keeps every earlier field for clients in the version window and adds slots', () => {
     const node = conflict('node')
     const blocked = leaf('child', [attached, raised])
@@ -1664,6 +1687,23 @@ describe('node slot model (SPEC §12 "What holds a slot")', () => {
       expect([name, legacyNodeRunner(node, now)]).toEqual([name, false])
       expect([name, occupiesCapacity(node, now)]).toEqual([name, false])
     }
+  })
+
+  test('a node continuation is an admitted holder with no execution open (#1491)', () => {
+    expect(nodeContinuationNeed(conflict('node'), now)).toEqual({
+      request: 'reconcile',
+      key: 'reconcile:conflict',
+    })
+    const cycle = admit(verifying('node'), cycleKey)
+    cycle.record.lease = expired
+    expect(nodeContinuationNeed(cycle, now)).toEqual({ request: 'verification', key: cycleKey })
+    const running = admit(verifying('node'), cycleKey)
+    running.state.openExecution = execution(3)
+    const legacy = verifying('node')
+    legacy.record.lease = live
+    delete legacy.state.slotAdmittedSeq
+    for (const node of [conflict('waiting', false), legacy, running, build('leaf')])
+      expect(nodeContinuationNeed(node, now)).toBeUndefined()
   })
 
   test('a value from an older server falls back to an allocated runner; a workspace never counts', () => {

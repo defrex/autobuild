@@ -117,9 +117,10 @@ Admission counts every build that holds a slot, as every admission does.
   dispatcher restart, until that work is done: the cycle verified or failed,
   the measurement recorded, the proposal deposited or the restack settled.
   A restack conflict's runner starts whichever visit recorded the conflict:
-  a conflicted node that holds its slot with no runner is provisioned and
-  launched by the next lease sweep, and a provision or launch a bounded pass
-  deferred runs first in the next pass.
+  a conflicted node that holds its slot with no runner is a continuation,
+  provisioned and launched ahead of admissions and claims in a bounded pass
+  (by the lease sweep in an unbounded one), and a provision or launch a
+  bounded pass deferred runs first in the next pass.
 - **Released on an outside wait.** A paused node, or one blocked on a question
   (a restack conflict's escalation included), holds none. Once answered or
   resumed, it requests its slot again.

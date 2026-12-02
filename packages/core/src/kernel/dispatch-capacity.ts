@@ -498,6 +498,37 @@ export function leafHoldsSlot(build: LeafSlotFacts): boolean {
   )
 }
 
+/** A leaf Autobuild owes its next run now (#1491): `queued` or `running`,
+ * holding its slot (SPEC §12 "What holds a slot"), with no execution open.
+ * The caller has seen no live lease. A bounded pass launches such a leaf
+ * ahead of admitting waiting work or claiming tickets. */
+export function continuationDue(build: LeafSlotFacts): boolean {
+  const { state } = build
+  return (
+    state.kind !== 'node' &&
+    (state.status === 'queued' || state.status === 'running') &&
+    state.openExecution === undefined &&
+    leafHoldsSlot(build)
+  )
+}
+
+/** The runner need of an admitted node Autobuild owes its next run now
+ * (#1491): it was admitted (`slotAdmittedSeq` set), still holds its slot for
+ * that need (`nodeHoldsSlot`), has no execution open and is not paused. A
+ * legacy runner is adopted first (`adoptLegacyNodeRunners`), never here. */
+export function nodeContinuationNeed(build: CapacityBuild, now: Date): NodeSlotNeed | undefined {
+  const { state } = build
+  if (
+    state.kind !== 'node' ||
+    state.slotAdmittedSeq === undefined ||
+    state.openExecution !== undefined ||
+    state.status === 'paused' ||
+    !nodeHoldsSlot(build, now)
+  )
+    return undefined
+  return nodeRunnerWork(build, now)
+}
+
 /** An optimization node's workspace that no work owns: no runner, no open
  * execution, no starting or progress measurement, proposal, restack or integration cycle or intent, and no pause, block
  * or command holding it. Filing releases the proposer's workspace after its
