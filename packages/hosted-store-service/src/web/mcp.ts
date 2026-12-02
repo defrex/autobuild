@@ -30,8 +30,8 @@ import type { ProjectRegistryReader } from '@defrex/autobuild-postgres-store/pro
  *   `repositories.list` names the repositories the operator can reach.
  * - `/mcp/<host>/<path>` (#1224) serves exactly one registered repository,
  *   the identity `https://<host>/<path>`. Its advertised schemas omit `repo`
- *   (the binding supplies it), a `repo` naming another repository is refused
- *   as `validation`, `repositories.list` is not offered, and `sandbox.*` is
+ *   (the binding supplies it), any `repo` or `repository` argument is refused
+ *   as `validation` with code `repo-argument`, `repositories.list` is not offered, and `sandbox.*` is
  *   listed only when that repository's latest deposited effective config
  *   enables `[orchestrator]` (one bounded latest-artifact read per listing).
  *   Schema validation happens once, in the operator server's registry. A
@@ -95,6 +95,7 @@ import {
   contextInstructions,
   promptLabel,
   registerContextPrompts,
+  REPO_ARGUMENT_CONTRACT,
   type ContextEntry,
   type ContextIndex,
   type ContextPromptSource,
@@ -139,7 +140,7 @@ export const MCP_MAX_WAIT_SECONDS = 240
 export const MCP_SERVER_INSTRUCTIONS = [
   'Autobuild operator tools for the repositories this deployment serves: builds, repository and harvest controls, tickets, and operator notes.',
   'Autobuild runs builds from tickets: a dispatcher claims groomed tickets, an embedded agent implements each build through plan/implement/verify rounds, and every durable action is attributed.',
-  'Call `repositories.list` first to discover which repository identities this deployment serves; every tool names its repository explicitly via `repo`.',
+  'Call `repositories.list` first to discover which repository identities this deployment serves; every tool names its repository explicitly via `repo` (never `repository`).',
   'Start with `context.list`: it names the skills and agent instructions to load before acting.',
   'Mutating tools append durable, human-attributed events under the signed-in operator who authorized this client; destructive controls are annotated.',
   'Sandbox tools act in repositories whose latest effective config does not disable `[orchestrator]`; a call for another repository is refused with a typed `sandbox-*` code that names the reason.',
@@ -162,7 +163,7 @@ export function repositoryMcpInstructions(repo: string, context?: ContextEntry):
   const base = [
     `Autobuild operator tools for the repository ${repo}: builds, repository and harvest controls, tickets, and operator notes.`,
     'Autobuild runs builds from tickets: a dispatcher claims groomed tickets, an embedded agent implements each build through plan/implement/verify rounds, and every durable action is attributed.',
-    `This connector serves only ${repo}: every tool acts on it, and no tool takes a \`repo\` argument.`,
+    `This connector serves only ${repo}: every tool acts on it, and no tool takes a \`repo\` argument (nor \`repository\`); a call that passes one is refused.`,
     'Start with `context.list`: it names the skills and agent instructions to load before acting.',
     'Mutating tools append durable, human-attributed events under the signed-in operator who authorized this client; destructive controls are annotated.',
     "Sandbox tools are listed when this repository's latest deposited effective config enables `[orchestrator]`; a sandbox call while it does not is refused with a typed `sandbox-*` code that names the reason.",
@@ -626,11 +627,14 @@ export function createMcpEndpoint(options: McpEndpointOptions): {
         return { content: [{ type: 'text' as const, text: error.message }], isError: true }
       }
       const args = call.params.arguments ?? {}
-      if (args.repo !== undefined && args.repo !== repo) {
+      // The endpoint binds the repository: any `repo` (even this one) or a
+      // `repository` argument is refused with the contract, never ignored.
+      if (Object.hasOwn(args, 'repo') || Object.hasOwn(args, 'repository')) {
         return textResult(
           {
             kind: 'validation',
-            error: `this connector serves "${repo}"; omit \`repo\``,
+            code: 'repo-argument',
+            error: `this connector serves "${repo}" and binds the repository from its URL; do not pass \`repo\`. ${REPO_ARGUMENT_CONTRACT}`,
           },
           true,
         )

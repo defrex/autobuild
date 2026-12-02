@@ -62,14 +62,21 @@ import {
   encodeBuildPageCursor,
   hasBuildPageFilters,
   requireBuildPageCursorOrder,
+  requireMergedCursor,
   resolveBuildPageFilters,
   parseChangePosition,
+  parseListingTarget,
   resolveBuildPageLimit,
+  resolveMergedBuildWindow,
   type BuildPage,
   type BuildPageCursor,
   type BuildPageFilters,
   type BuildPageOptions,
   type ChangedBuilds,
+  type MergedBuild,
+  type MergedBuildPage,
+  type MergedBuildPageOptions,
+  type MergedBuildWindow,
 } from '@defrex/autobuild/store-adapter'
 import {
   contentHash,
@@ -218,6 +225,39 @@ export function filteredBuildPageQuery(
   }
 }
 
+/**
+ * A merged page's candidate statement: one backward range scan of the partial
+ * `build_listing_merged_at` index from the cursor key, else `(until, '')`,
+ * else `infinity`, down to `since` or `-infinity`; at most `limit` entries
+ * joined to `builds` by primary key. It reads no event and no reduced value.
+ * The cursor keeps `merged_at`'s exact text.
+ */
+export function mergedBuildPageQuery(
+  repo: string,
+  limit: number,
+  window: MergedBuildWindow,
+  cursor?: BuildPageCursor,
+): { sql: string; params: (string | number)[] } {
+  return {
+    sql: `SELECT b.*, f.merged_at::text AS cursor_at, f.merged_at AS page_key,
+        f.node AS listing_node, f.pr_number AS listing_pr_number, f.pr_url AS listing_pr_url,
+        f.target AS listing_target
+      FROM build_listing_facts f JOIN builds b ON b.slug = f.slug
+      WHERE f.repo = $1 AND f.merged_at IS NOT NULL
+        AND (f.merged_at, f.slug) < ($2::timestamptz, $3)
+        AND f.merged_at >= $5::timestamptz
+      ORDER BY f.merged_at DESC, f.slug DESC
+      LIMIT $4`,
+    params: [
+      repo,
+      cursor?.at ?? window.until ?? 'infinity',
+      cursor?.slug ?? '',
+      limit,
+      window.since ?? '-infinity',
+    ],
+  }
+}
+
 /** `timestamptz::text` under the ISO DateStyle, the page cursor's sort key. */
 const POSTGRES_TIMESTAMP_TEXT =
   /^\d{4,}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(\.\d{1,6})?([+-]\d{2}(:?\d{2}){0,2}|Z)?( BC)?$/
@@ -334,7 +374,12 @@ export class PostgresBuildStore implements BuildStore {
       updatedAt: iso(row.updated_at),
       ...(row.heartbeat_at ? { heartbeatAt: iso(row.heartbeat_at) } : {}),
       ...(row.lease_holder && row.lease_expires_at
-        ? { lease: { holder: String(row.lease_holder), expiresAt: iso(row.lease_expires_at) } }
+        ? {
+            lease: {
+              holder: String(row.lease_holder),
+              expiresAt: iso(row.lease_expires_at),
+            },
+          }
         : {}),
     }
   }
@@ -347,7 +392,12 @@ export class PostgresBuildStore implements BuildStore {
       updatedAt: iso(row.updated_at),
       ...(row.heartbeat_at ? { heartbeatAt: iso(row.heartbeat_at) } : {}),
       ...(row.lease_holder && row.lease_expires_at
-        ? { lease: { holder: String(row.lease_holder), expiresAt: iso(row.lease_expires_at) } }
+        ? {
+            lease: {
+              holder: String(row.lease_holder),
+              expiresAt: iso(row.lease_expires_at),
+            },
+          }
         : {}),
     }
   }
@@ -421,7 +471,10 @@ export class PostgresBuildStore implements BuildStore {
     // fails the read; it is never answered by listing every build.
     const records = await this.listBuildRecords(repo, true)
     const digests = await readPersistedBuildDigests(this, repo, records)
-    return records.map((record) => ({ record, digest: digests.get(record.slug)! }))
+    return records.map((record) => ({
+      record,
+      digest: digests.get(record.slug)!,
+    }))
   }
 
   async listBuildsChangedSince(repo: string, position: string): Promise<ChangedBuilds> {
@@ -526,7 +579,70 @@ export class PostgresBuildStore implements BuildStore {
         builds: page.map((row) => this.projectedRecord(row)),
         next:
           rows.length > limit && last
-            ? encodeBuildPageCursor({ order, at: String(last.cursor_at), slug: String(last.slug) })
+            ? encodeBuildPageCursor({
+                order,
+                at: String(last.cursor_at),
+                slug: String(last.slug),
+              })
+            : null,
+      }
+    })
+  }
+
+  async listMergedBuildsPage(
+    repo: string,
+    opts: MergedBuildPageOptions = {},
+  ): Promise<MergedBuildPage> {
+    const limit = resolveBuildPageLimit(opts.limit)
+    const window = resolveMergedBuildWindow(opts)
+    const cursor = opts.cursor === undefined ? undefined : requireMergedCursor(opts.cursor)
+    if (cursor && !POSTGRES_TIMESTAMP_TEXT.test(cursor.at))
+      throw new BuildFeedValidationError('malformed build page cursor')
+    const { sql: candidates, params } = mergedBuildPageQuery(repo, limit + 1, window, cursor)
+    return this.run(async (q) => {
+      const rows: Row[] = !(await this.hasReadableTicketSchema(q))
+        ? await q.unsafe(candidates, params)
+        : await q.unsafe(
+            `SELECT p.*, t.readable_id AS projected_ticket_id FROM (${candidates}) p
+            LEFT JOIN LATERAL (
+              SELECT readable_id FROM ab_tickets
+              WHERE p.ticket->>'source' = 'hosted' AND repo = p.repo
+                AND (id = p.ticket->>'id' OR lower(readable_id) = lower(p.ticket->>'id'))
+              LIMIT 1
+            ) t ON true
+            ORDER BY p.page_key DESC, p.slug DESC`,
+            params,
+          )
+      const page = rows.slice(0, limit)
+      const last = page.at(-1)
+      return {
+        builds: page.map((row): MergedBuild => {
+          const target = parseListingTarget(row.listing_target)
+          return {
+            record: this.projectedRecord(row),
+            mergedAt: iso(row.page_key),
+            kind: row.listing_node ? 'node' : 'leaf',
+            ...(row.listing_pr_number !== null &&
+            row.listing_pr_number !== undefined &&
+            row.listing_pr_url !== null &&
+            row.listing_pr_url !== undefined
+              ? {
+                  pr: {
+                    number: Number(row.listing_pr_number),
+                    url: String(row.listing_pr_url),
+                  },
+                }
+              : {}),
+            ...(target ? { target } : {}),
+          }
+        }),
+        next:
+          rows.length > limit && last
+            ? encodeBuildPageCursor({
+                order: 'merged',
+                at: String(last.cursor_at),
+                slug: String(last.slug),
+              })
             : null,
       }
     })
@@ -582,7 +698,10 @@ export class PostgresBuildStore implements BuildStore {
   private projectedRecord(row: Row): BuildRecord {
     const record = this.record(row)
     return record.ticket && row.projected_ticket_id
-      ? { ...record, ticket: { ...record.ticket, id: String(row.projected_ticket_id) } }
+      ? {
+          ...record,
+          ticket: { ...record.ticket, id: String(row.projected_ticket_id) },
+        }
       : record
   }
 
@@ -797,7 +916,9 @@ export class PostgresBuildStore implements BuildStore {
       const deposited: ArtifactMeta[] = []
       for (const artifact of prepared) {
         deposited.push(
-          await this.depositBuildLocked(q, slug, artifact, revisions, { prune: false }),
+          await this.depositBuildLocked(q, slug, artifact, revisions, {
+            prune: false,
+          }),
         )
       }
       const validated = validateEventWrite(makeEvent(structuredClone(deposited)))
@@ -836,7 +957,9 @@ export class PostgresBuildStore implements BuildStore {
       const deposited: ArtifactMeta[] = []
       for (const artifact of prepared) {
         deposited.push(
-          await this.depositBuildLocked(q, slug, artifact, revisions, { prune: false }),
+          await this.depositBuildLocked(q, slug, artifact, revisions, {
+            prune: false,
+          }),
         )
       }
       const validated = validateEventWrite(makeEvent(structuredClone(deposited)))
@@ -1022,7 +1145,12 @@ export class PostgresBuildStore implements BuildStore {
         )
       const observation: RepoTickObservation = {
         run: holder,
-        finished: { ...completion, run: holder, startedAt: previous.open.startedAt, completedAt },
+        finished: {
+          ...completion,
+          run: holder,
+          startedAt: previous.open.startedAt,
+          completedAt,
+        },
       }
       await q`UPDATE repo_streams SET tick=${observation}, updated_at=${completedAt} WHERE repo=${repo}`
       return { observation, events: envelopes }
@@ -1163,7 +1291,14 @@ export class PostgresBuildStore implements BuildStore {
     await q`INSERT INTO session_events (session, seq, ts, actor, type, payload)
       VALUES (${id}, ${seq}, ${ts}, ${event.actor}, ${event.type}, ${event.payload})`
     await q`UPDATE sessions SET updated_at = ${ts} WHERE id = ${id}`
-    return { session: id, seq, ts, actor: event.actor, type: event.type, payload: event.payload }
+    return {
+      session: id,
+      seq,
+      ts,
+      actor: event.actor,
+      type: event.type,
+      payload: event.payload,
+    }
   }
 
   async appendSessionEvent<T extends SessionEventType>(
@@ -1259,7 +1394,10 @@ export class PostgresBuildStore implements BuildStore {
     id: string,
     artifacts: ArtifactInput[],
     makeEvent: (deposited: SessionArtifactMeta[]) => SessionEventWrite<T>,
-  ): Promise<{ event: SessionEventEnvelope<T>; artifacts: SessionArtifactMeta[] }> {
+  ): Promise<{
+    event: SessionEventEnvelope<T>
+    artifacts: SessionArtifactMeta[]
+  }> {
     const prepared: PreparedArtifact[] = []
     for (const artifact of artifacts)
       prepared.push(await this.prepare(artifact, await this.artifactRepo('session', id)))
@@ -1509,7 +1647,10 @@ export class PostgresBuildStore implements BuildStore {
     repo: string,
     artifacts: ArtifactInput[],
     makeEvent: (deposited: RepositoryArtifactMeta[]) => RepositoryEventWrite<T>,
-  ): Promise<{ event: RepositoryEventEnvelope<T>; artifacts: RepositoryArtifactMeta[] }> {
+  ): Promise<{
+    event: RepositoryEventEnvelope<T>
+    artifacts: RepositoryArtifactMeta[]
+  }> {
     const prepared: PreparedArtifact[] = []
     for (const artifact of artifacts) prepared.push(await this.prepare(artifact, repo))
     return this.tx(async (q) => {
@@ -1521,7 +1662,11 @@ export class PostgresBuildStore implements BuildStore {
       const revisions = new Map<string, number>()
       const deposited: RepositoryArtifactMeta[] = []
       for (const artifact of prepared)
-        deposited.push(await this.depositRepoLocked(q, repo, artifact, revisions, { prune: false }))
+        deposited.push(
+          await this.depositRepoLocked(q, repo, artifact, revisions, {
+            prune: false,
+          }),
+        )
       const validated = validateRepositoryEventWrite(makeEvent(structuredClone(deposited)))
       for (const kind of new Set(deposited.map((meta) => meta.kind))) {
         await this.pruneRepoLocked(q, repo, kind)
@@ -1914,7 +2059,10 @@ export class PostgresBuildStore implements BuildStore {
       assertResumeWindow(scope, cursor, current.cursor)
       const { key, identity, reducer, entry } = resolveReducerValue(scope, request)
       const snapshot = await loadSeed(q, scope, key, cursor)
-      const state = snapshot.state as { identity?: unknown; acc?: unknown } | null
+      const state = snapshot.state as {
+        identity?: unknown
+        acc?: unknown
+      } | null
       if (
         snapshot.cursor !== cursor ||
         snapshot.version !== reducer.version ||
@@ -1922,7 +2070,11 @@ export class PostgresBuildStore implements BuildStore {
         !entry.validate(state.acc)
       )
         throw new CheckpointIntegrityError('corrupt stream-seed checkpoint')
-      return { ...current, cursor, value: entry.value(reducer.finish(state.acc)) }
+      return {
+        ...current,
+        cursor,
+        value: entry.value(reducer.finish(state.acc)),
+      }
     })
   }
 
@@ -2054,7 +2206,11 @@ export class PostgresBuildStore implements BuildStore {
       )
       const row = rows[0]
       if (row === undefined) return null
-      return { version: num(row.version), cursor: num(row.cursor), state: json(row.state) }
+      return {
+        version: num(row.version),
+        cursor: num(row.cursor),
+        state: json(row.state),
+      }
     } catch (error) {
       if (PostgresBuildStore.missingSnapshotTable(error)) return null
       throw error
@@ -2389,7 +2545,10 @@ export class PostgresBuildStore implements BuildStore {
         const rows: Row[] =
           await q`SELECT * FROM ticket_assets WHERE repo=${repo} AND ticket_id=${key} AND removed = false ORDER BY kind, name, revision`
         return rows.map((row) =>
-          summarizeTicketAsset({ ...this.ticketAssetMeta(row), ticketId: display }),
+          summarizeTicketAsset({
+            ...this.ticketAssetMeta(row),
+            ticketId: display,
+          }),
         )
       }
       // Current assets: a loose index scan over the primary key visits each
@@ -2609,7 +2768,11 @@ export class PostgresBuildStore implements BuildStore {
         ...(record.artifact !== undefined ? { artifact: record.artifact } : {}),
       }
     }
-    return readStreamWithWait({ read, waitSeconds: opts?.waitSeconds, signal: opts?.signal })
+    return readStreamWithWait({
+      read,
+      waitSeconds: opts?.waitSeconds,
+      signal: opts?.signal,
+    })
   }
 
   async closeStream(streamId: string, outcome: StreamOutcome): Promise<StreamRecord> {

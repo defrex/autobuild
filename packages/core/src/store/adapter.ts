@@ -7,12 +7,19 @@ export {
   repoTickCompletionSchema,
   repoTickObservationSchema,
 } from './repo-tick'
-export type { RepoTickCompletion, RepoTickObservation, RepoTickFinish } from './types'
+export type {
+  RepoTickCompletion,
+  RepoTickObservation,
+  RepoTickFinish,
+} from './types'
 export { validateEventWrite, prepareEventWrite } from '../events/catalog'
 export { humanActor } from '../events/envelope'
 export type { AbEvent, EventEnvelope, EventWrite } from '../events/catalog'
 export type { EventType } from '../events/payloads'
-export { validateRepositoryEventWrite, prepareRepositoryEventWrite } from '../events/repository'
+export {
+  validateRepositoryEventWrite,
+  prepareRepositoryEventWrite,
+} from '../events/repository'
 export type {
   RepositoryEvent,
   RepositoryEventEnvelope,
@@ -103,7 +110,12 @@ export type {
   StreamStatus,
 } from './streams/types'
 export { pollingSubscribe } from './subscribe'
-export { contentHash, systemClock, toBytes, validateExpectedSeq } from './types'
+export {
+  contentHash,
+  systemClock,
+  toBytes,
+  validateExpectedSeq,
+} from './types'
 export type {
   Artifact,
   ArtifactInput,
@@ -136,7 +148,12 @@ export {
   snapshotScopeKey,
   snapshotSupersedes,
 } from './snapshots'
-export type { ReducerSnapshot, ReducerValueScope, RollupScope, SnapshotScope } from './snapshots'
+export type {
+  ReducerSnapshot,
+  ReducerValueScope,
+  RollupScope,
+  SnapshotScope,
+} from './snapshots'
 export { rollupScopeKey } from './snapshots'
 export {
   KeyedMutex,
@@ -175,7 +192,10 @@ export { assertPublicSnapshotReducer } from './snapshots'
 export { readPersistedBuildDigests } from './reduced-reads'
 export { OpenBuildsCapabilityError, openBuildMember } from './open-builds'
 
-export { dispatchPlacementSchema, dispatchPlacementReducer } from '../kernel/dispatch-placement'
+export {
+  dispatchPlacementSchema,
+  dispatchPlacementReducer,
+} from '../kernel/dispatch-placement'
 export type { DispatchPlacement } from '../kernel/dispatch-placement'
 export { dispatchPlacementFactSchema } from '../events/repository'
 export type { DispatchPlacementFact } from '../events/repository'
@@ -197,9 +217,13 @@ export {
   parseBuildPageFilterParams,
   parseBuildPageLimitParam,
   parseChangePosition,
+  parseListingTarget,
+  parseMergedBuildWindowParams,
   requireBuildPageCursorOrder,
+  requireMergedCursor,
   resolveBuildPageFilters,
   resolveBuildPageLimit,
+  resolveMergedBuildWindow,
   sameBuildPageFilters,
 } from './build-feed'
 export type {
@@ -211,4 +235,9 @@ export type {
   BuildPageOrder,
   ChangedBuild,
   ChangedBuilds,
+  MergedBuild,
+  MergedBuildPage,
+  MergedBuildPageOptions,
+  MergedBuildTarget,
+  MergedBuildWindow,
 } from './build-feed'

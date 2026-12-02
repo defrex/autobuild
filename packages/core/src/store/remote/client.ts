@@ -35,13 +35,17 @@ import {
   decodeBuildPageCursor,
   hasBuildPageFilters,
   requireBuildPageCursorOrder,
+  requireMergedCursor,
   resolveBuildPageFilters,
+  resolveMergedBuildWindow,
   sameBuildPageFilters,
   parseChangePosition,
   resolveBuildPageLimit,
   type BuildPage,
   type BuildPageOptions,
   type ChangedBuilds,
+  type MergedBuildPage,
+  type MergedBuildPageOptions,
 } from '../build-feed'
 import {
   operatorPresenceBodySchema,
@@ -165,6 +169,7 @@ import {
   buildDigestListSchema,
   buildPageSchema,
   buildRecordListSchema,
+  mergedBuildPageSchema,
   buildRecordWireSchema,
   openBuildListSchema,
   changedBuildsSchema,
@@ -304,7 +309,10 @@ export class RemoteBuildStore implements BuildStore {
   async inspectDispatcherOverlap(signal: AbortSignal) {
     const response = await this.raw('GET', '/health', undefined, signal)
     if (response.status === 404 || response.status === 405)
-      return { compatible: false, evidence: 'hosted admission metadata unavailable' }
+      return {
+        compatible: false,
+        evidence: 'hosted admission metadata unavailable',
+      }
     if (!response.ok) throw await this.toError(response)
     const health = (await response.json().catch(() => null)) as {
       autobuildVersion?: string
@@ -318,7 +326,10 @@ export class RemoteBuildStore implements BuildStore {
       !releaseVersion(health.autobuildVersion) ||
       !health.protocolVersion
     )
-      return { compatible: false, evidence: 'hosted admission metadata unavailable' }
+      return {
+        compatible: false,
+        evidence: 'hosted admission metadata unavailable',
+      }
     if (classifyClient(this.identity.autobuildVersion, range.data) !== 'supported')
       return {
         compatible: false,
@@ -1106,7 +1117,9 @@ export class RemoteBuildStore implements BuildStore {
     )
     if (!response.ok) throw await this.toError(response)
     const value = reducerValueSchema.parse(await response.json())
-    const request = { reducer: scope.kind === 'build' ? 'buildStreamSeed' : 'repositoryAttention' }
+    const request = {
+      reducer: scope.kind === 'build' ? 'buildStreamSeed' : 'repositoryAttention',
+    }
     const { reducer } = resolveReducerValue(scope, request)
     if (value.version !== reducer.version || diagnoseReducerValue(request.reducer, value.value))
       throw new ReducerValueIncompatibilityError(
@@ -1355,7 +1368,9 @@ export class RemoteBuildStore implements BuildStore {
   }
 
   async listBuildsPage(repo: string, opts: BuildPageOptions = {}): Promise<BuildPage> {
-    const query = new URLSearchParams({ limit: String(resolveBuildPageLimit(opts.limit)) })
+    const query = new URLSearchParams({
+      limit: String(resolveBuildPageLimit(opts.limit)),
+    })
     const filters = resolveBuildPageFilters(opts)
     if (opts.cursor !== undefined) {
       requireBuildPageCursorOrder(decodeBuildPageCursor(opts.cursor), filters)
@@ -1382,15 +1397,53 @@ export class RemoteBuildStore implements BuildStore {
     return { builds: page.builds, next: page.next ?? null }
   }
 
+  async listMergedBuildsPage(
+    repo: string,
+    opts: MergedBuildPageOptions = {},
+  ): Promise<MergedBuildPage> {
+    const query = new URLSearchParams({
+      limit: String(resolveBuildPageLimit(opts.limit)),
+    })
+    const window = resolveMergedBuildWindow(opts)
+    if (opts.cursor !== undefined) {
+      requireMergedCursor(opts.cursor)
+      query.set('cursor', opts.cursor)
+    }
+    if (window.since !== undefined) query.set('since', window.since)
+    if (window.until !== undefined) query.set('until', window.until)
+    // An older server has no route and answers 404: a typed capability error,
+    // never a fallback to listing builds or reading events.
+    const page = await this.buildFeedRequest(
+      'mergedBuildPage',
+      repo,
+      'merged-build-page',
+      query,
+      mergedBuildPageSchema,
+    )
+    // Rebuilt field by field, like `listBuildsPage`.
+    return {
+      builds: page.builds.map((item) => ({
+        record: item.record,
+        mergedAt: item.mergedAt,
+        kind: item.kind,
+        ...(item.pr ? { pr: { number: item.pr.number, url: item.pr.url } } : {}),
+        ...(item.target
+          ? { target: { build: item.target.build, ticket: item.target.ticket } }
+          : {}),
+      })),
+      next: page.next ?? null,
+    }
+  }
+
   /** One request to an additive feed route. A server on this release line
    * that lacks the route answers 501, or 404 from its route table (or, for a
    * journal-less repository, from its existence gate, which the feed routes
    * sit before): that is `BuildFeedUnsupportedError`, never a fallback to
    * listing builds or reading events. */
   private async buildFeedRequest<T>(
-    capability: 'changedBuilds' | 'buildPage' | 'buildPageFilters',
+    capability: 'changedBuilds' | 'buildPage' | 'buildPageFilters' | 'mergedBuildPage',
     repo: string,
-    route: 'changed-builds' | 'build-page',
+    route: 'changed-builds' | 'build-page' | 'merged-build-page',
     query: URLSearchParams,
     schema: { parse: (data: unknown) => T },
   ): Promise<T> {
@@ -1534,7 +1587,11 @@ export class RemoteBuildStore implements BuildStore {
       entries: asset.entries.map((entry) =>
         entry.type === 'dir'
           ? { type: 'dir', path: entry.path }
-          : { type: 'file', path: entry.path, contentBase64: encodeBase64(entry.content) },
+          : {
+              type: 'file',
+              path: entry.path,
+              contentBase64: encodeBase64(entry.content),
+            },
       ),
     })
     if (limits.maxRequestBytes !== undefined) {
@@ -1587,7 +1644,11 @@ export class RemoteBuildStore implements BuildStore {
           `ticket asset ${kind}/${name} revision ${meta.revision} vanished mid-download`,
         )
       }
-      entries.push({ type: 'file', path: entry.path, content: decodeBase64(file.contentBase64) })
+      entries.push({
+        type: 'file',
+        path: entry.path,
+        content: decodeBase64(file.contentBase64),
+      })
     }
     return { meta, entries }
   }
@@ -1630,7 +1691,11 @@ export class RemoteBuildStore implements BuildStore {
           `ticket asset ${kind}/${name} revision ${meta.revision} vanished mid-download`,
         )
       }
-      entries.push({ type: 'file', path: entry.path, content: decodeBase64(file.contentBase64) })
+      entries.push({
+        type: 'file',
+        path: entry.path,
+        content: decodeBase64(file.contentBase64),
+      })
     }
     return { meta, entries }
   }
@@ -1680,7 +1745,11 @@ export class RemoteBuildStore implements BuildStore {
       'POST',
       `${this.repoPath(repo)}/tick/finish`,
       finishRepoTickResponseSchema,
-      { holder, completion, events: events.map((event) => validateRepositoryEventWrite(event)) },
+      {
+        holder,
+        completion,
+        events: events.map((event) => validateRepositoryEventWrite(event)),
+      },
     )) as RepoTickFinish | null
   }
 
@@ -1803,7 +1872,10 @@ export class RemoteBuildStore implements BuildStore {
     id: string,
     artifacts: ArtifactInput[],
     makeEvent: (deposited: SessionArtifactMeta[]) => SessionEventWrite<T>,
-  ): Promise<{ event: SessionEventEnvelope<T>; artifacts: SessionArtifactMeta[] }> {
+  ): Promise<{
+    event: SessionEventEnvelope<T>
+    artifacts: SessionArtifactMeta[]
+  }> {
     const sentinels: SessionArtifactMeta[] = artifacts.map((artifact, index) => ({
       session: id,
       kind: artifact.kind,

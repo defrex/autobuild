@@ -28,7 +28,10 @@ export * from './protocol'
 export { EventValidationError } from '../../events/catalog'
 export type { Via } from '../../events/envelope'
 export type { SessionEvent, SessionEventWrite } from '../../events/sessions'
-export type { RepositoryEvent, RepositoryEventWrite } from '../../events/repository'
+export type {
+  RepositoryEvent,
+  RepositoryEventWrite,
+} from '../../events/repository'
 export { SNAPSHOT_REDUCER_NAME } from '../snapshots'
 export type { ReducerSnapshot, SnapshotScope } from '../snapshots'
 
@@ -42,9 +45,13 @@ export {
   parseBuildPageFilterParams,
   parseBuildPageLimitParam,
   parseChangePosition,
+  parseMergedBuildWindowParams,
 } from '../build-feed'
 
-export { creationBuildSlug, projectBuildSlugBase } from '../../kernel/build-creation'
+export {
+  creationBuildSlug,
+  projectBuildSlugBase,
+} from '../../kernel/build-creation'
 
 export { delegateCredential } from './credentials'
 
@@ -83,7 +90,10 @@ export type {
 } from '../rollups'
 export type { ReducerValueScope, RollupScope } from '../snapshots'
 
-export type { BuildDelegationFacts, HarvestDelegationFacts } from '../../kernel/service-facts'
+export type {
+  BuildDelegationFacts,
+  HarvestDelegationFacts,
+} from '../../kernel/service-facts'
 
 export { delegationFactKey } from '../../kernel/service-facts'
 export {
@@ -107,7 +117,10 @@ export {
 export * from './released-clients'
 
 export { StoreWriteTooLargeError } from './errors'
-export { dispatchPlacementSchema, dispatchPlacementReducer } from '../../kernel/dispatch-placement'
+export {
+  dispatchPlacementSchema,
+  dispatchPlacementReducer,
+} from '../../kernel/dispatch-placement'
 export type { DispatchPlacement } from '../../kernel/dispatch-placement'
 export { dispatchPlacementFactSchema } from '../../events/repository'
 export type { DispatchPlacementFact } from '../../events/repository'
@@ -117,4 +130,7 @@ export * from '../event-reads'
 
 // Sizes the dispatcher's agent-context deposits are held to; the hosted
 // service's artifact ceiling must admit both.
-export { AGENT_CONTEXT_CACHE_SLOT_PAYLOAD, AGENT_CONTEXT_MAX_BYTES } from '../agent-context'
+export {
+  AGENT_CONTEXT_CACHE_SLOT_PAYLOAD,
+  AGENT_CONTEXT_MAX_BYTES,
+} from '../agent-context'

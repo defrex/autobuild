@@ -12,6 +12,7 @@ import {
   parseBuildPageFilterParams,
   parseBuildPageLimitParam,
   parseChangePosition,
+  parseMergedBuildWindowParams,
 } from '@defrex/autobuild/remote-store'
 import {
   CursorTooOldError,
@@ -357,7 +358,10 @@ export function createStoreServer(opts: StoreServerOptions): StoreServer {
   function assetJson(status: number, body: unknown, describe: string): Response {
     const text = JSON.stringify(body)
     checkAssetResponse(text, describe)
-    return new Response(text, { status, headers: { 'content-type': 'application/json' } })
+    return new Response(text, {
+      status,
+      headers: { 'content-type': 'application/json' },
+    })
   }
 
   function checkAssetResponse(text: string, describe: string): void {
@@ -420,7 +424,12 @@ export function createStoreServer(opts: StoreServerOptions): StoreServer {
           }
           return { type: 'file' as const, path: entry.path, content }
         })
-        const input = { kind: body.kind, name: body.name, layout: body.layout, entries }
+        const input = {
+          kind: body.kind,
+          name: body.name,
+          layout: body.layout,
+          entries,
+        }
         validateTicketAssetInput(input, assetLimits)
         // The response carries the manifest: size it (worst case revision and
         // timestamp, real sizes, 64-hex content addresses) BEFORE committing,
@@ -437,7 +446,12 @@ export function createStoreServer(opts: StoreServerOptions): StoreServer {
             entries: entries.map((e) =>
               e.type === 'dir'
                 ? { type: 'dir', path: e.path }
-                : { type: 'file', path: e.path, size: e.content.length, blobRef: '0'.repeat(64) },
+                : {
+                    type: 'file',
+                    path: e.path,
+                    size: e.content.length,
+                    blobRef: '0'.repeat(64),
+                  },
             ),
             createdAt: '2026-01-01T00:00:00.000Z',
           }),
@@ -752,7 +766,12 @@ export function createStoreServer(opts: StoreServerOptions): StoreServer {
     judge: number
     session: string
   } {
-    return { build: grant.id, panel: grant.panel!, judge: grant.judge!, session: grant.session! }
+    return {
+      build: grant.id,
+      panel: grant.panel!,
+      judge: grant.judge!,
+      session: grant.session!,
+    }
   }
 
   /** A judge's one preference (AUT-1245): the lifecycle read and the append
@@ -949,7 +968,13 @@ export function createStoreServer(opts: StoreServerOptions): StoreServer {
 
         validateRepoAdmission(body)
         const actor = enforceVia(scope, body.actor)
-        return json(201, await store.appendRepo(repo, { ...body, actor } as RepositoryEventWrite))
+        return json(
+          201,
+          await store.appendRepo(repo, {
+            ...body,
+            actor,
+          } as RepositoryEventWrite),
+        )
       }
       case 'POST events/conditional': {
         const body = await readBody(req, conditionalRepoEventBodySchema)
@@ -1450,7 +1475,10 @@ export function createStoreServer(opts: StoreServerOptions): StoreServer {
 
         const actor = enforceVia(scope, body.actor)
         if (scope?.kind === 'delegated' && scope.delegation.kind === 'build-judge')
-          return judgeAppend(scope.delegation, { ...body, actor } as EventWrite)
+          return judgeAppend(scope.delegation, {
+            ...body,
+            actor,
+          } as EventWrite)
         return json(201, await store.append(slug, { ...body, actor } as EventWrite))
       }
       case 'POST events/conditional': {
@@ -1577,11 +1605,15 @@ export function createStoreServer(opts: StoreServerOptions): StoreServer {
       }
       case 'POST node-writer/claim': {
         const body = await readBody(req, leaseClaimBodySchema)
-        return json(200, { ok: await store.claimNodeWriter(slug, body.holder, body.ttlMs) })
+        return json(200, {
+          ok: await store.claimNodeWriter(slug, body.holder, body.ttlMs),
+        })
       }
       case 'POST node-writer/heartbeat': {
         const body = await readBody(req, leaseHolderBodySchema)
-        return json(200, { ok: await store.renewNodeWriter(slug, body.holder) })
+        return json(200, {
+          ok: await store.renewNodeWriter(slug, body.holder),
+        })
       }
       case 'POST node-writer/release': {
         const body = await readBody(req, leaseHolderBodySchema)
@@ -1590,7 +1622,9 @@ export function createStoreServer(opts: StoreServerOptions): StoreServer {
       }
       case 'POST lease/claim': {
         const body = await readBody(req, leaseClaimBodySchema)
-        return json(200, { ok: await store.claimLease(slug, body.holder, body.ttlMs) })
+        return json(200, {
+          ok: await store.claimLease(slug, body.holder, body.ttlMs),
+        })
       }
       case 'POST lease/heartbeat': {
         const body = await readBody(req, leaseHolderBodySchema)
@@ -1746,7 +1780,12 @@ export function createStoreServer(opts: StoreServerOptions): StoreServer {
     }
     if (segments.join('/') === 'credentials/delegate' && req.method === 'POST') {
       if (!auth || !opts.secret) return fail(404, 'not-found', 'credential issuance unavailable')
-      return createDelegationHandler({ store, auth, secret: opts.secret, clock })(req)
+      return createDelegationHandler({
+        store,
+        auth,
+        secret: opts.secret,
+        clock,
+      })(req)
     }
     if (['repos', 'builds', 'streams', 'sessions'].includes(segments[0] ?? '')) {
       // Every such route authenticates; a judge grant is decided here first.
@@ -1817,7 +1856,9 @@ export function createStoreServer(opts: StoreServerOptions): StoreServer {
       }
       if (segments.length === 3 && req.method === 'GET') {
         if (segments[2] === 'change-position')
-          return json(200, { position: await store.getRepoChangePosition(repo) })
+          return json(200, {
+            position: await store.getRepoChangePosition(repo),
+          })
         if (segments[2] === 'builds') return json(200, await store.listBuildsForRepo(repo))
         // The changed-builds feed and paged listing answer journal-less
         // repositories like `builds`, before the existence gate.
@@ -1843,6 +1884,18 @@ export function createStoreServer(opts: StoreServerOptions): StoreServer {
               })
               // The echo tells a client this server applied the filters.
               return Object.keys(filters).length === 0 ? page : { ...page, filters }
+            }),
+          )
+        if (segments[2] === 'merged-build-page')
+          return json(
+            200,
+            await buildFeedRead(() => {
+              const cursor = url.searchParams.get('cursor')
+              return store.listMergedBuildsPage(repo, {
+                limit: parseBuildPageLimitParam(url.searchParams.get('limit')),
+                ...(cursor === null ? {} : { cursor }),
+                ...parseMergedBuildWindowParams(url.searchParams),
+              })
             }),
           )
       }

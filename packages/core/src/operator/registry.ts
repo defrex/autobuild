@@ -42,6 +42,13 @@ import { TicketAssigneesUnsupported } from '../ports/tickets/assignees'
  * every mutator, and — for constrained bindings — repository targeting.
  */
 import { z } from 'zod'
+import { listOperatorMergedBuilds } from './merged-builds'
+import {
+  hasRepositoryArgument,
+  missingRepoIssue,
+  REPOSITORY_ARGUMENT_MESSAGE,
+  repoArgumentIssue,
+} from './repo-argument'
 import {
   controlBuild,
   BuildControlError,
@@ -51,6 +58,7 @@ import {
 import type { Via } from '../events/envelope'
 import { bulkControlRepository, BulkWalkError } from '../cli/bulk-control'
 import { systemClock, type BuildStore, type Clock } from '../store/types'
+import { BuildFeedUnsupportedError, BuildFeedValidationError } from '../store/build-feed'
 import { TicketOperationError } from '../ports/tickets/operations'
 import { TicketSearchCursorInvalid, TicketSearchUnsupported } from '../ports/tickets/search'
 import { controlTicketStart } from './ticket-start'
@@ -256,16 +264,25 @@ function extendUnion(schema: z.ZodType, extra: z.ZodRawShape): z.ZodType {
   if (!Array.isArray(options) || options.length === 0) {
     throw new Error('extendUnion requires a union schema with options')
   }
-  return z.union(options.map((option) => option.extend(extra)))
+  return z.union(
+    options.map((option) => option.extend(extra)),
+    { error: repoArgumentIssue },
+  )
+}
+
+/** A tool's top-level input: a strict object whose issues for an input
+ * carrying `repository` state the `repo` contract. */
+function toolInput<Shape extends z.ZodRawShape>(shape: Shape) {
+  return z.strictObject(shape, { error: repoArgumentIssue })
 }
 
 // ── Shared input fields ──────────────────────────────────────────────────────
 
 const repoField = z
-  .string()
+  .string({ error: missingRepoIssue })
   .min(1)
   .describe(
-    'Repository identity as the store keys it: the checkout’s normalized origin URL (e.g. "https://github.com/acme/widgets").',
+    'Repository identity as the store keys it: the checkout’s normalized origin URL (e.g. "https://github.com/acme/widgets"). The argument is `repo`, never `repository`; a repository-scoped MCP endpoint binds the repository from its URL and takes no `repo`.',
   )
 const slugField = z.string().min(1).describe('Build slug identifying one build in the store.')
 const ticketIdField = z
@@ -273,22 +290,59 @@ const ticketIdField = z
   .min(1)
   .describe('Ticket id in the configured ticket source (e.g. "AUT-8").')
 
-const buildListInput = z.strictObject({
+const MERGED_ONLY_FIELDS = ['since', 'until', 'limit', 'cursor'] as const
+
+const buildListInput = toolInput({
   repo: repoField,
   scope: z
-    .enum(['active', 'queued', 'all'])
+    .enum(['active', 'queued', 'all', 'merged'])
     .default('active')
     .describe(
-      'Which builds to include: "active" (running, paused, or blocked — the default), "queued", or "all".',
+      'Which builds to include: "active" (running, paused, or blocked — the default), "queued", "all", or "merged" (most recently merged first, paged; the call for a "what shipped since T" digest — use "active" and "queued" for what lands next).',
     ),
+  since: z
+    .string()
+    .optional()
+    .describe(
+      'Scope "merged" only: an ISO-8601 instant with a zone; include builds merged at or after it.',
+    ),
+  until: z
+    .string()
+    .optional()
+    .describe(
+      'Scope "merged" only: an ISO-8601 instant with a zone; include builds merged before it (exclusive).',
+    ),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(100)
+    .optional()
+    .describe('Scope "merged" only: page size, 1 to 100; default 25.'),
+  cursor: z
+    .string()
+    .min(1)
+    .optional()
+    .describe(
+      'Scope "merged" only: the `next` value from the previous page, requested with the same since and until.',
+    ),
+}).superRefine((value, ctx) => {
+  if (value.scope === 'merged') return
+  for (const field of MERGED_ONLY_FIELDS)
+    if (value[field] !== undefined)
+      ctx.addIssue({
+        code: 'custom',
+        path: [field],
+        message: 'since, until, limit and cursor apply only to scope "merged"',
+      })
 })
 
-const buildDetailInput = z.strictObject({ repo: repoField, slug: slugField })
+const buildDetailInput = toolInput({ repo: repoField, slug: slugField })
 
-const ticketDetailInput = z.strictObject({ repo: repoField, id: ticketIdField })
+const ticketDetailInput = toolInput({ repo: repoField, id: ticketIdField })
 
-const contextListInput = z.strictObject({ repo: repoField })
-const contextReadInput = z.strictObject({
+const contextListInput = toolInput({ repo: repoField })
+const contextReadInput = toolInput({
   repo: repoField,
   path: z
     .string()
@@ -347,7 +401,7 @@ const assetNameField = z
   .string()
   .min(1)
   .describe('Asset name, unique per kind on the ticket (e.g. "checkout-canvas").')
-const ticketAssetAttachInput = z.strictObject({
+const ticketAssetAttachInput = toolInput({
   repo: repoField,
   id: ticketIdField,
   kind: assetKindField,
@@ -377,7 +431,7 @@ const ticketAssetAttachInput = z.strictObject({
     )
     .describe('The asset’s files and explicit directories.'),
 })
-const ticketAssetGetInput = z.strictObject({
+const ticketAssetGetInput = toolInput({
   repo: repoField,
   id: ticketIdField,
   kind: assetKindField,
@@ -392,39 +446,37 @@ const ticketAssetGetInput = z.strictObject({
       'Exact revision to read. Omit for the latest; a removed asset is readable only by revision.',
     ),
 })
-const ticketAssetRemoveInput = z.strictObject({
+const ticketAssetRemoveInput = toolInput({
   repo: repoField,
   id: ticketIdField,
   kind: assetKindField,
   name: assetNameField,
 })
 
-const objectiveReviseInput = z
-  .strictObject({
-    repo: repoField,
-    slug: slugField,
-    threshold: z.number().optional().describe('Stop when the node head reaches this value.'),
-    epsilon: objectiveEpsilonSchema
-      .optional()
-      .describe('The smallest gain that counts: {absolute: n} or {relative: 0 < n < 1}.'),
-    maxAttempts: z.number().int().min(1).optional(),
-    maxHours: z.number().gt(0).optional(),
-    plateau: z
-      .number()
-      .int()
-      .min(1)
-      .optional()
-      .describe('Consecutive no-improvement or declined attempts that stop the node.'),
-    stopMode: z.enum(['abort', 'drain']).optional(),
-    concurrency: z.number().int().min(1).optional().describe('Attempts in flight.'),
-  })
-  .refine(
-    ({ repo: _repo, slug: _slug, ...changes }) =>
-      Object.values(changes).some((value) => value !== undefined),
-    'revise at least one field',
-  )
+const objectiveReviseInput = toolInput({
+  repo: repoField,
+  slug: slugField,
+  threshold: z.number().optional().describe('Stop when the node head reaches this value.'),
+  epsilon: objectiveEpsilonSchema
+    .optional()
+    .describe('The smallest gain that counts: {absolute: n} or {relative: 0 < n < 1}.'),
+  maxAttempts: z.number().int().min(1).optional(),
+  maxHours: z.number().gt(0).optional(),
+  plateau: z
+    .number()
+    .int()
+    .min(1)
+    .optional()
+    .describe('Consecutive no-improvement or declined attempts that stop the node.'),
+  stopMode: z.enum(['abort', 'drain']).optional(),
+  concurrency: z.number().int().min(1).optional().describe('Attempts in flight.'),
+}).refine(
+  ({ repo: _repo, slug: _slug, ...changes }) =>
+    Object.values(changes).some((value) => value !== undefined),
+  'revise at least one field',
+)
 
-const objectiveStopInput = z.strictObject({
+const objectiveStopInput = toolInput({
   repo: repoField,
   slug: slugField,
   mode: z
@@ -435,7 +487,7 @@ const objectiveStopInput = z.strictObject({
     ),
 })
 
-const objectiveSettleUnmeasuredInput = z.strictObject({
+const objectiveSettleUnmeasuredInput = toolInput({
   repo: repoField,
   slug: slugField,
   attempt: z
@@ -448,7 +500,7 @@ const objectiveSettleUnmeasuredInput = z.strictObject({
   note: z.string().max(4000).optional().describe('A note recorded with the settlement.'),
 })
 
-const buildEventsInput = z.strictObject({
+const buildEventsInput = toolInput({
   repo: repoField,
   slug: slugField,
   cursor: z
@@ -470,7 +522,7 @@ const buildEventsInput = z.strictObject({
     ),
 })
 
-const buildArtifactInput = z.strictObject({
+const buildArtifactInput = toolInput({
   repo: repoField,
   slug: slugField,
   kind: z.string().min(1).describe('Artifact kind to download (e.g. "spec", "plan", "notes").'),
@@ -482,7 +534,7 @@ const buildArtifactInput = z.strictObject({
     .describe('Artifact revision to fetch; omit for the latest revision of the kind.'),
 })
 
-const buildControlInput = z.strictObject({
+const buildControlInput = toolInput({
   head: z
     .string()
     .min(1)
@@ -526,7 +578,7 @@ const buildControlInput = z.strictObject({
     ),
 })
 
-const repositoryEventsInput = z.strictObject({
+const repositoryEventsInput = toolInput({
   repo: repoField,
   cursor: z
     .number()
@@ -554,7 +606,7 @@ const repositoryEventsInput = z.strictObject({
     ),
 })
 
-const repositoryAttentionInput = z.strictObject({
+const repositoryAttentionInput = toolInput({
   repo: repoField,
   cursor: z
     .number()
@@ -569,11 +621,15 @@ const repositoryAttentionInput = z.strictObject({
 
 const buildsAnswerInput = extendUnion(answerRequestSchema, { repo: repoField, slug: slugField })
 
-const buildsReopenInput = reopenRequestSchema.extend({ repo: repoField, slug: slugField })
+const buildsReopenInput = toolInput({
+  ...reopenRequestSchema.shape,
+  repo: repoField,
+  slug: slugField,
+})
 
-const repositoryStatusInput = z.strictObject({ repo: repoField })
+const repositoryStatusInput = toolInput({ repo: repoField })
 
-const repositorySettingsInput = z.strictObject({
+const repositorySettingsInput = toolInput({
   repo: repoField,
   setting: z.enum(['intake']).describe('"intake" gates whether new tickets may be claimed.'),
   enabled: z
@@ -582,7 +638,7 @@ const repositorySettingsInput = z.strictObject({
     .describe('Set the value explicitly; omit to toggle the current durable value.'),
 })
 
-const bulkControlInput = z.strictObject({
+const bulkControlInput = toolInput({
   repo: repoField,
   action: z
     .enum(['pause', 'resume'])
@@ -591,11 +647,11 @@ const bulkControlInput = z.strictObject({
     ),
 })
 
-const harvestStatusInput = z.strictObject({ repo: repoField })
+const harvestStatusInput = toolInput({ repo: repoField })
 
 const harvestControlInput = extendUnion(harvestControlRequestSchema, { repo: repoField })
 
-const ticketsListInput = z.strictObject({
+const ticketsListInput = toolInput({
   repo: repoField,
   state: z
     .string()
@@ -624,7 +680,7 @@ const ticketsListInput = z.strictObject({
     ),
 })
 
-const ticketsSearchInput = z.strictObject({
+const ticketsSearchInput = toolInput({
   repo: repoField,
   query: z
     .string()
@@ -651,24 +707,27 @@ const ticketsSearchInput = z.strictObject({
     .describe('The `cursor` from the previous page of the same search.'),
 })
 
-const ticketsCreateInput = ticketCreateRequestSchema.extend({ repo: repoField })
+const ticketsCreateInput = toolInput({ ...ticketCreateRequestSchema.shape, repo: repoField })
 
-const ticketsUpdateInput = ticketUpdateRequestSchema
-  .extend({ repo: repoField, id: ticketIdField })
-  .refine(
-    (value) =>
-      value.title !== undefined ||
-      value.body !== undefined ||
-      value.labels !== undefined ||
-      value.issueLinks !== undefined ||
-      value.priority !== undefined ||
-      value.assignees !== undefined ||
-      value.kind !== undefined ||
-      value.target !== undefined,
-    'update must name at least one field',
-  )
+const ticketsUpdateInput = toolInput({
+  ...ticketUpdateRequestSchema.shape,
+  repo: repoField,
+  id: ticketIdField,
+}).refine(
+  (value) =>
+    value.title !== undefined ||
+    value.body !== undefined ||
+    value.labels !== undefined ||
+    value.issueLinks !== undefined ||
+    value.priority !== undefined ||
+    value.assignees !== undefined ||
+    value.kind !== undefined ||
+    value.target !== undefined,
+  'update must name at least one field',
+)
 
-const ticketsBlockersInput = ticketBlockerRequestSchema.extend({
+const ticketsBlockersInput = toolInput({
+  ...ticketBlockerRequestSchema.shape,
   repo: repoField,
   id: ticketIdField,
   blockerIds: z
@@ -679,7 +738,7 @@ const ticketsBlockersInput = ticketBlockerRequestSchema.extend({
     ),
 })
 
-const ticketsStartInput = z.strictObject({
+const ticketsStartInput = toolInput({
   repo: repoField,
   id: ticketIdField,
   priority: z
@@ -694,23 +753,22 @@ const ticketsStartInput = z.strictObject({
     .describe('Cancel the pending start request for this ticket instead of requesting one.'),
 })
 
-const ticketsMoveInput = ticketMoveRequestShape
-  .extend({
-    repo: repoField,
-    id: ticketIdField,
-    state: z
-      .string()
-      .min(1)
-      .optional()
-      .describe(
-        'Provider state to move the ticket into; give this or `role`, not both. Destructive: moving a ticket into the repository’s configured ready state queues it for dispatch.',
-      ),
-  })
-  .refine(exactlyOneMoveTarget, MOVE_TARGET_MESSAGE)
+const ticketsMoveInput = toolInput({
+  ...ticketMoveRequestShape.shape,
+  repo: repoField,
+  id: ticketIdField,
+  state: z
+    .string()
+    .min(1)
+    .optional()
+    .describe(
+      'Provider state to move the ticket into; give this or `role`, not both. Destructive: moving a ticket into the repository’s configured ready state queues it for dispatch.',
+    ),
+}).refine(exactlyOneMoveTarget, MOVE_TARGET_MESSAGE)
 
-const notesReadInput = z.strictObject({ repo: repoField })
+const notesReadInput = toolInput({ repo: repoField })
 
-const notesWriteInput = z.strictObject({
+const notesWriteInput = toolInput({
   repo: repoField,
   document: z
     .string()
@@ -719,7 +777,7 @@ const notesWriteInput = z.strictObject({
     ),
 })
 
-const sandboxExecInput = z.strictObject({
+const sandboxExecInput = toolInput({
   repo: repoField,
   command: z.string().min(1).describe('Shell command to run inside the operator sandbox.'),
   cwd: z
@@ -739,7 +797,7 @@ const sandboxExecInput = z.strictObject({
     ),
 })
 
-const sandboxStartInput = z.strictObject({
+const sandboxStartInput = toolInput({
   repo: repoField,
   command: z
     .string()
@@ -753,7 +811,7 @@ const sandboxStartInput = z.strictObject({
     ),
 })
 
-const sandboxWaitInput = z.strictObject({
+const sandboxWaitInput = toolInput({
   repo: repoField,
   commandId: z.string().min(1).describe('Command id returned by a previous sandbox.start.'),
   waitSeconds: z
@@ -766,7 +824,7 @@ const sandboxWaitInput = z.strictObject({
     ),
 })
 
-const sandboxReadFileInput = z.strictObject({
+const sandboxReadFileInput = toolInput({
   repo: repoField,
   path: z
     .string()
@@ -774,7 +832,7 @@ const sandboxReadFileInput = z.strictObject({
     .describe('File path relative to the checkout. Absolute paths and ".." escapes are refused.'),
 })
 
-const sandboxWriteFileInput = z.strictObject({
+const sandboxWriteFileInput = toolInput({
   repo: repoField,
   path: z
     .string()
@@ -787,13 +845,13 @@ const sandboxWriteFileInput = z.strictObject({
     .describe('How to decode `content`: "utf8" (default) or "base64".'),
 })
 
-const sandboxResetInput = z.strictObject({ repo: repoField })
-const sandboxOpenInput = z.strictObject({ repo: repoField })
-const sandboxStatusInput = z.strictObject({ repo: repoField })
-const sandboxCloseInput = z.strictObject({ repo: repoField })
-const sandboxRefreshInput = z.strictObject({ repo: repoField })
+const sandboxResetInput = toolInput({ repo: repoField })
+const sandboxOpenInput = toolInput({ repo: repoField })
+const sandboxStatusInput = toolInput({ repo: repoField })
+const sandboxCloseInput = toolInput({ repo: repoField })
+const sandboxRefreshInput = toolInput({ repo: repoField })
 
-const sandboxPublishInput = z.strictObject({
+const sandboxPublishInput = toolInput({
   repo: repoField,
   title: z.string().min(1).max(200).describe('Pull-request title, 1-200 characters.'),
   body: z
@@ -869,11 +927,20 @@ export const TOOLS: readonly ToolEntry[] = [
   ),
   defineTool(
     'builds.list',
-    'List one repository’s builds, newest first, with effective status derived from the build log.',
+    'List one repository’s builds, newest first, with effective status derived from the build log; or, with scope "merged", the builds merged in a time window, most recently merged first, one page at a time.',
     buildListInput,
-    'JSON array of build summaries: slug, ticket ref, effective status, phase/round/attempt, PR number/url/state, updatedAt, lease health, durable-event progress, any ticket wait (`wait` with its state and tickets; `waitOnly` when the wait is the only open escalation), an optimization node’s objective progress (`objective`), and each nonterminal build’s slot state (`slot`: `{state: "held"}`, `{state: "requested", request, priority?: "urgent" | "high" | "low"}` or `{state: "none"}`; absent means unknown, never none).',
+    'Scope "merged": {builds, next}, where each build is {slug, mergedAt, kind: "leaf" | "node", ticket?: {source, id, title?, url?}, pr?: {number, url}, target?: {build, ticket}} (`mergedAt` is when it merged, never a later cleanup; `target` is the node a child build targets), and `next` is a cursor to pass back with the same since and until, or null on the last page. Other scopes: a JSON array of build summaries: slug, ticket ref, effective status, phase/round/attempt, PR number/url/state, updatedAt, lease health, durable-event progress, any ticket wait (`wait` with its state and tickets; `waitOnly` when the wait is the only open escalation), an optimization node’s objective progress (`objective`), and each nonterminal build’s slot state (`slot`: `{state: "held"}`, `{state: "requested", request, priority?: "urgent" | "high" | "low"}` or `{state: "none"}`; absent means unknown, never none).',
     async (raw, ctx) => {
       const input = raw as z.infer<typeof buildListInput>
+      if (input.scope === 'merged')
+        return listOperatorMergedBuilds({
+          store: ctx.store,
+          repo: input.repo,
+          ...(input.since !== undefined ? { since: input.since } : {}),
+          ...(input.until !== undefined ? { until: input.until } : {}),
+          ...(input.limit !== undefined ? { limit: input.limit } : {}),
+          ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+        })
       return listOperatorBuilds({
         store: ctx.store,
         repo: input.repo,
@@ -1136,8 +1203,8 @@ export const TOOLS: readonly ToolEntry[] = [
   defineTool(
     'repository.forge_clear',
     'Explicitly clear erroneous forge cooldown state with an audited reason; does not prove provider recovery.',
-    z.strictObject({
-      repo: z.string().min(1).describe('Exact repository identity.'),
+    toolInput({
+      repo: repoField,
       forge: z.string().trim().min(1).describe('Forge adapter name.'),
       reason: z.string().trim().min(1).describe('Reason for the operator override.'),
     }),
@@ -1273,7 +1340,7 @@ export const TOOLS: readonly ToolEntry[] = [
   defineTool(
     'tickets.states',
     'List all ticket states with ticket counts and optional purposes.',
-    z.strictObject({ repo: z.string().min(1) }),
+    toolInput({ repo: repoField }),
     'Array of {name,tickets,about?}.',
     async (raw, ctx) => {
       const input = raw as { repo: string }
@@ -1287,7 +1354,7 @@ export const TOOLS: readonly ToolEntry[] = [
   defineTool(
     'tickets.state.create',
     'Create a custom ticket state with an optional one-line purpose. Hosted duplicates are refused.',
-    z.strictObject({ repo: z.string().min(1), name: z.string(), about: z.string().optional() }),
+    toolInput({ repo: repoField, name: z.string(), about: z.string().optional() }),
     '{state: {name,tickets,about?},created}.',
     async (raw, ctx) => {
       const input = raw as { repo: string; name: string; about?: string }
@@ -1833,6 +1900,18 @@ function mapDomainError(error: unknown): RegistryError {
       ...(error.state !== undefined ? { state: error.state } : {}),
     })
   }
+  if (error instanceof BuildFeedValidationError)
+    return new RegistryError('domain', error.message, {
+      kind: 'validation',
+      error: error.message,
+      code: 'invalid-page',
+    })
+  if (error instanceof BuildFeedUnsupportedError)
+    return new RegistryError('domain', error.message, {
+      kind: 'conflict',
+      error: error.message,
+      code: 'store-unsupported',
+    })
   if (error instanceof OperatorQueryError) {
     return new RegistryError('domain', error.message, {
       kind: error.code === 'not-found' ? 'not-found' : 'conflict',
@@ -1880,6 +1959,16 @@ export function buildRegistry(options: RegistryOptions): OperatorToolRegistry {
         throw new RegistryError('unknown-tool', `unknown tool "${name}"`, {
           kind: 'not-found',
           error: `unknown tool "${name}"`,
+        })
+      }
+      // The repository argument's name is a contract every binding states the
+      // same way, before any other validation.
+      if (hasRepositoryArgument(input)) {
+        const error = `invalid input for tool "${name}": ${REPOSITORY_ARGUMENT_MESSAGE}`
+        throw new RegistryError('validation', error, {
+          kind: 'validation',
+          error,
+          code: 'repo-argument',
         })
       }
       const parsed = entry.inputSchema.safeParse(input)
