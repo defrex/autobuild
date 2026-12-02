@@ -30,7 +30,7 @@ import type {
   SubscribeOptions,
   Unsubscribe,
 } from './types'
-import type { BuildPage, ChangedBuilds, MergedBuildPage } from './types'
+import type { BuildPage, ChangedBuilds, MergedBuildPage, WorkBuild } from './types'
 import type {
   TicketAsset,
   TicketAssetInput,
@@ -131,6 +131,12 @@ export function createSessionScopedStore(store: BuildStore, scope: string): Sess
     },
     listMergedBuildsPage(repo: string): Promise<MergedBuildPage> {
       return Promise.reject(new SessionScopeError(scope, 'listMergedBuildsPage', repo))
+    },
+    getRepoWakeHead(repo: string): Promise<string> {
+      return Promise.reject(new SessionScopeError(scope, 'getRepoWakeHead', repo))
+    },
+    listWorkBuilds(repo: string): Promise<WorkBuild[]> {
+      return Promise.reject(new SessionScopeError(scope, 'listWorkBuilds', repo))
     },
     listBuilds(): Promise<BuildRecord[]> {
       return Promise.reject(new SessionScopeError(scope, 'listBuilds'))

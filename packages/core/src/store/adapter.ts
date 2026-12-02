@@ -193,6 +193,42 @@ export { readPersistedBuildDigests } from './reduced-reads'
 export { OpenBuildsCapabilityError, openBuildMember } from './open-builds'
 
 export {
+  isWakeBuildEventType,
+  QUIET_BUILD_EVENT_TYPES,
+  sqlTextList,
+  WAKE_REPOSITORY_EVENT_TYPES,
+} from '../events/wake'
+export {
+  POLLING_IGNORED_PREFIXES,
+  POLLING_IGNORED_TYPES,
+  POLLING_OBSERVATION_TYPES,
+} from '../kernel/node-polling'
+export {
+  DISPATCH_FACT_EVENT_TYPES,
+  foldDispatchEvent,
+  initialDispatchFacts,
+  OPTIMIZATION_FOLD_EVENT_TYPES,
+  WORK_BUILD_COLUMNS,
+  workBuildFromRow,
+  workDuties,
+} from './dispatch-facts'
+export type { DispatchFacts, WorkBuildRow } from './dispatch-facts'
+export {
+  applyOptimizationMaintenance,
+  foldOptimizationFacts,
+  OPTIMIZATION_STATE_VERSION,
+  planOptimizationMaintenance,
+} from './dispatch-optimization'
+export { resolveWorkBuildQuery } from './wake-index'
+export type {
+  ResolvedWorkBuildQuery,
+  WorkBuild,
+  WorkBuildDue,
+  WorkBuildQuery,
+  WorkDuty,
+} from './wake-index'
+
+export {
   dispatchPlacementSchema,
   dispatchPlacementReducer,
 } from '../kernel/dispatch-placement'
@@ -235,6 +271,7 @@ export type {
   BuildPageOrder,
   ChangedBuild,
   ChangedBuilds,
+  ChangedBuildsOptions,
   MergedBuild,
   MergedBuildPage,
   MergedBuildPageOptions,

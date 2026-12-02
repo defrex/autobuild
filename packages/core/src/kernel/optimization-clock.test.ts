@@ -13,6 +13,7 @@ import {
   optimizationActivityBatch,
   type ActivityBuildInput,
   optimizationElapsedHours,
+  optimizationHoursDueAt,
   optimizationReducer,
   unionLength,
   unionSpans,
@@ -409,6 +410,60 @@ const clock = (overrides: Partial<OptimizationClock> = {}): OptimizationClock =>
   open: {},
   builds: {},
   ...overrides,
+})
+
+describe('the optimization hours due time', () => {
+  const objective = commandObjective({ budget: { maxHours: 1 } })
+  const opened = () => new OptimizationLogBuilder().accept(objective, 1)
+  const attempts = () => opened().baseline(1, 50, 1).propose('r1', ['a', 'b'])
+  const histories: Record<string, [OptimizationLogBuilder, string | undefined]> = {
+    'no execution': [opened().baseline(1, 50, 1), undefined],
+    'an open node run': [opened().execution('started', 'n').wait(20), iso(60)],
+    'an interrupted run, restarted': [
+      batch(
+        batch(attempts(), 31, [
+          ['attempt-a', 1, 'started', 'i', 0],
+          ['attempt-a', 2, 'ended', 'i', 30],
+        ]),
+        101,
+        [['attempt-b', 1, 'started', 'j', 100]],
+      ),
+      iso(130),
+    ],
+    'overlapping attempt spans': [
+      batch(attempts(), 41, [
+        ['attempt-a', 1, 'started', 'i', 0],
+        ['attempt-b', 1, 'started', 'j', 20],
+        ['attempt-a', 2, 'ended', 'i', 40],
+      ]),
+      iso(60),
+    ],
+    stopped: [opened().execution('started', 'n').wait(20).stop('budget', 'abort'), undefined],
+  }
+
+  for (const [name, [builder, due]] of Object.entries(histories))
+    test(`${name}: due exactly when the elapsed hours reach the budget`, () => {
+      const state = digest(builder)
+      expect(optimizationHoursDueAt(state)).toBe(due)
+      // From the latest write on: a due time is never asked about the past.
+      const written = (Date.parse(builder.events.at(-1)!.ts) - START) / 60_000
+      for (let minute = Math.ceil(written); minute <= 300; minute += 1)
+        expect(hours(state, minute) >= 1).toBe(due !== undefined && at(minute) >= new Date(due))
+    })
+
+  test('a compacted clock past the budget is due at once; no budget, never', () => {
+    const builder = opened().baseline(1, 50, 1).propose('r1', ['a'])
+    for (let run = 0; run < 5; run += 1)
+      batch(builder, run * 60 + 30, [
+        ['attempt-a', run * 2 + 1, 'started', `i${run}`, run * 60],
+        ['attempt-a', run * 2 + 2, 'ended', `i${run}`, run * 60 + 30],
+      ])
+    const state = digest(builder)
+    expect(state.clock.activeMs).toBeGreaterThanOrEqual(3_600_000)
+    expect(optimizationHoursDueAt(state)).toBe(state.clock.watermark ?? state.openedAt)
+    const unbounded = { ...state, objective: { ...state.objective, budget: { maxAttempts: 9 } } }
+    expect(optimizationHoursDueAt(unbounded)).toBeUndefined()
+  })
 })
 
 describe('the activity batch decision', () => {

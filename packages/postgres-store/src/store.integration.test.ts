@@ -922,25 +922,27 @@ if (testUrl)
       try {
         await store.createBuild({ slug: 'counter-a', repo: 'repo' })
         await store.createBuild({ slug: 'counter-b', repo: 'repo' })
+        // A creation advances twice: once for its change and once for its
+        // wake (SPEC §7.2); the quiet worker appends advance once each.
         await Promise.all([
           runWorker(database.url, 'build', 'counter-a', 20),
           runWorker(database.url, 'build', 'counter-b', 20),
         ])
-        expect(await store.getRepoChangePosition('repo')).toBe('42')
+        expect(await store.getRepoChangePosition('repo')).toBe('44')
         await expect(
           sql.begin(async (tx) => {
             await tx`INSERT INTO builds(slug, repo, created_at, updated_at) VALUES ('rollback', 'repo', now(), now())`
             throw new Error('rollback')
           }),
         ).rejects.toThrow('rollback')
-        expect(await store.getRepoChangePosition('repo')).toBe('42')
+        expect(await store.getRepoChangePosition('repo')).toBe('44')
         await sql`UPDATE repo_change_positions SET position = 9007199254740993 WHERE repo = 'repo'`
         expect(await store.getRepoChangePosition('repo')).toBe('9007199254740993')
         await migratePostgres(database.url)
         expect(await store.getRepoChangePosition('repo')).toBe('9007199254740993')
         expect(await sql`SELECT * FROM ab_schema_migrations`).toEqual(marker)
         await sql`INSERT INTO builds(slug, repo, created_at, updated_at) VALUES ('old-writer', 'repo', now(), now())`
-        expect(await store.getRepoChangePosition('repo')).toBe('9007199254740994')
+        expect(await store.getRepoChangePosition('repo')).toBe('9007199254740995')
         expect(await store.getRepoChangePosition('foreign')).toBe('0')
       } finally {
         await store.close()
@@ -985,15 +987,15 @@ if (testUrl)
           DROP TRIGGER events_change_recorded ON events;
           ${PRE_FEED_TRIGGERS}`)
         await store.append('feed-b', sampleEventWrite())
-        expect(await store.getRepoChangePosition('repo')).toBe('4')
+        expect(await store.getRepoChangePosition('repo')).toBe('6')
 
         await migratePostgres(database.url)
-        expect(await store.getRepoChangePosition('repo')).toBe('5')
-        const backfilled = await store.listBuildsChangedSince('repo', '4')
-        expect(backfilled.position).toBe('5')
+        expect(await store.getRepoChangePosition('repo')).toBe('7')
+        const backfilled = await store.listBuildsChangedSince('repo', '6')
+        expect(backfilled.position).toBe('7')
         expect(backfilled.builds.toSorted((a, b) => a.slug.localeCompare(b.slug))).toEqual([
-          { slug: 'feed-a', position: '5' },
-          { slug: 'feed-b', position: '5' },
+          { slug: 'feed-a', position: '7' },
+          { slug: 'feed-b', position: '7' },
         ])
         expect(await sql`SELECT * FROM ab_schema_migrations`).toEqual(marker)
         const triggers =
@@ -1010,28 +1012,28 @@ if (testUrl)
           runWorker(database.url, 'build', 'feed-a', 20),
           runWorker(database.url, 'build', 'feed-b', 20),
         ])
-        expect(await store.getRepoChangePosition('repo')).toBe('45')
-        const concurrent = await store.listBuildsChangedSince('repo', '5')
-        expect(concurrent.position).toBe('45')
+        expect(await store.getRepoChangePosition('repo')).toBe('47')
+        const concurrent = await store.listBuildsChangedSince('repo', '7')
+        expect(concurrent.position).toBe('47')
         expect(concurrent.builds.map((build) => build.slug).toSorted()).toEqual([
           'feed-a',
           'feed-b',
         ])
-        expect(concurrent.builds.at(-1)!.position).toBe('45')
-        expect(BigInt(concurrent.builds[0]!.position)).toBeLessThan(45n)
+        expect(concurrent.builds.at(-1)!.position).toBe('47')
+        expect(BigInt(concurrent.builds[0]!.position)).toBeLessThan(47n)
 
         // A second migrate is a no-op for positions.
         await migratePostgres(database.url)
-        expect(await store.getRepoChangePosition('repo')).toBe('45')
-        expect(await store.listBuildsChangedSince('repo', '45')).toEqual({
-          position: '45',
+        expect(await store.getRepoChangePosition('repo')).toBe('47')
+        expect(await store.listBuildsChangedSince('repo', '47')).toEqual({
+          position: '47',
           builds: [],
         })
 
         // An older release re-running migrate recreates its triggers: each
         // write advances twice, and the feed stays strictly ordered.
         await sql.unsafe(PRE_FEED_TRIGGERS)
-        let previous = '45'
+        let previous = '47'
         for (const write of [
           () => store.append('feed-a', sampleEventWrite()),
           () => store.createBuild({ slug: 'feed-c', repo: 'repo' }),
@@ -1896,4 +1898,144 @@ if (testUrl)
         await database.cleanup()
       }
     }, 20_000)
+  })
+
+/** The wake index's rows, wake positions aside, in comparable form. */
+async function wakeIndexRows(sql: SQL) {
+  const plain = (row: Record<string, unknown>) =>
+    Object.fromEntries(
+      Object.entries(row).map(([key, value]) => [
+        key,
+        value instanceof Date
+          ? value.toISOString()
+          : typeof value === 'bigint'
+            ? String(value)
+            : value,
+      ]),
+    )
+  const facts: Record<string, unknown>[] =
+    await sql`SELECT * FROM build_dispatch_facts ORDER BY slug`
+  return {
+    facts: facts.map(({ wake_position: _, ...row }) => plain(row)),
+    attachments: (await sql`SELECT * FROM build_pending_attachments ORDER BY slug`).map(plain),
+    rejections: (await sql`SELECT * FROM build_pending_rejections ORDER BY slug`).map(plain),
+    observations: (await sql`SELECT * FROM node_poll_observations ORDER BY slug, type`).map(plain),
+  }
+}
+
+if (testUrl)
+  test('the wake index backfill matches its triggers and initializes wake positions once', async () => {
+    const { manualClock, seedWakeHistory } = await import('@defrex/autobuild/testing')
+    const database = await isolatedDatabase()
+    const sql = new SQL(database.url)
+    const clock = manualClock()
+    const store = await openPostgresBuildStore(database.url, new MemoryBlobStore(), { clock })
+    try {
+      const { quietLast } = await seedWakeHistory(store, clock, 'repo')
+      const maintained = await wakeIndexRows(sql)
+      const changeHead = await store.getRepoChangePosition('repo')
+      const changed: { slug: string; position: string }[] =
+        await sql`SELECT slug, position::text AS position FROM build_change_positions`
+      const triggers: { name: string; table: string }[] = await sql`SELECT t.tgname AS name,
+          c.relname AS "table" FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+        WHERE NOT t.tgisinternal AND c.relnamespace = current_schema()::regnamespace
+          AND t.tgname LIKE 'ab\\_dispatch\\_%'`
+      for (const { name, table } of triggers)
+        await sql.unsafe(`DROP TRIGGER "${name}" ON "${table}"`)
+      await sql.unsafe(`DROP TABLE build_pending_attachments, build_pending_rejections,
+        node_poll_observations, build_dispatch_facts, repo_wake_positions`)
+      await migratePostgres(database.url)
+      expect(await wakeIndexRows(sql)).toEqual(maintained)
+      // A build last written by a quiet type starts at 0, every other at its
+      // change position; the head is their greatest and the counter never moves.
+      const wake = async () =>
+        Object.fromEntries(
+          (
+            (await sql`SELECT slug, wake_position::text AS position FROM build_dispatch_facts`) as {
+              slug: string
+              position: string
+            }[]
+          ).map(({ slug, position }) => [slug, position]),
+        )
+      const expected = Object.fromEntries(
+        changed.map(({ slug, position }) => [slug, quietLast.includes(slug) ? '0' : position]),
+      )
+      expect(await wake()).toEqual(expected)
+      const greatest = Object.values(expected).reduce(
+        (max, position) => (BigInt(position) > max ? BigInt(position) : max),
+        0n,
+      )
+      expect(await store.getRepoWakeHead('repo')).toBe(String(greatest))
+      expect(await store.getRepoChangePosition('repo')).toBe(changeHead)
+      // Rerunning migrate changes nothing.
+      await migratePostgres(database.url)
+      expect(await wakeIndexRows(sql)).toEqual(maintained)
+      expect(await wake()).toEqual(expected)
+    } finally {
+      await store.close()
+      await sql.close()
+      await database.cleanup()
+    }
+  })
+
+if (testUrl)
+  test('raw writers keep the wake index exact, leases included', async () => {
+    const { checkRawWakeWriters, DISPATCHER, manualClock } = await import(
+      '@defrex/autobuild/testing'
+    )
+    const database = await isolatedDatabase()
+    const sql = new SQL(database.url)
+    const clock = manualClock()
+    const store = await openPostgresBuildStore(database.url, new MemoryBlobStore(), { clock })
+    try {
+      await checkRawWakeWriters(
+        store,
+        clock,
+        (slug, seq, type, payload) =>
+          sql`INSERT INTO events (build, seq, ts, actor, type, payload)
+            VALUES (${slug}, ${seq}, ${clock().toISOString()}, ${DISPATCHER}, ${type}, ${payload})`,
+      )
+      await sql`UPDATE builds SET lease_holder = 'old', lease_expires_at = '2026-07-15T13:00:00Z'
+        WHERE slug = 'raw'`
+      const leased = (await store.listWorkBuilds('work/raw')).find((build) => build.slug === 'raw')
+      expect(leased?.due).toEqual({ lease: '2026-07-15T13:00:00.000Z' })
+    } finally {
+      await store.close()
+      await sql.close()
+      await database.cleanup()
+    }
+  })
+
+if (testUrl)
+  test('wake reads use the wake and partial work indexes', async () => {
+    const { WAKE_FEED_SQL, workBuildsQuery } = await import('./wake-index')
+    const database = await isolatedDatabase()
+    const sql = new SQL(database.url)
+    try {
+      const plans: [string, string, unknown[]][] = [
+        ['build_dispatch_wake', WAKE_FEED_SQL, ['repo', '0']],
+        ...(
+          [
+            ['build_dispatch_work', { kind: 'all' }],
+            ['build_dispatch_due', { kind: 'dueBy', value: '2026-07-15T12:00:00.000Z' }],
+            ['build_dispatch_pr', { kind: 'prNumber', value: 7 }],
+            ['build_dispatch_sha', { kind: 'headSha', value: 'a' }],
+            ['build_dispatch_branch', { kind: 'targetBranch', value: 'main' }],
+          ] as const
+        ).map(([index, query]): [string, string, unknown[]] => {
+          const { sql: text, params } = workBuildsQuery('repo', query)
+          return [index, text, params]
+        }),
+      ]
+      for (const [index, text, params] of plans) {
+        const plan = await sql.begin(async (tx) => {
+          await tx`SET LOCAL enable_seqscan = off`
+          return (await tx.unsafe(`EXPLAIN ${text}`, params)) as { 'QUERY PLAN': string }[]
+        })
+        expect(plan.map((row) => row['QUERY PLAN']).join('\n')).toContain(index)
+      }
+    } finally {
+      await sql.close()
+      await database.cleanup()
+    }
   })
