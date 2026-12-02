@@ -2419,8 +2419,11 @@ Local git-worktree runners suspend an interrupted agent turn on dispatcher
 SIGINT/SIGTERM. A conditional artifact deposit records `session.suspended`
 with cause `shutdown`, the native handle, active milliseconds, partial transcript
 and any known incremental usage. A terminal fact that lands first prevents
-suspension; suspension fences the old session's terminal credentials permanently.
-Graceful shutdown waits for provider cleanup and durable suspension without a
+suspension and ends the bracket instead, `reclaimed` when no transcript is
+available; a remote shutdown does the same for a finished occurrence.
+Suspension fences the old session's terminal credentials permanently. A
+dispatcher-settled suspension also carries the ended `execution`, and its
+continuation cause is `runner-loss`. Graceful shutdown waits for provider cleanup and durable suspension without a
 wall-clock force-exit deadline. Only after the runner leader exits does bounded
 process-group cleanup reap remaining descendants. Abnormal parent loss retains
 the detached reaper recovery path.
@@ -2771,14 +2774,25 @@ only live per-member handles and recovery contexts; durable starts, outcomes,
 cancellations and failed-stage receipts drive every barrier and restart.
 Normal stage transitions drain terminal-reached agent turns before stage-local
 interruption, retaining session budgets and parent shutdown. This closes session
-brackets and deposits trailing evidence before summary publication. Fail-fast
+brackets and deposits trailing evidence before summary publication. A member
+whose step has an outcome has its bracket ended before the stage returns, as
+`reclaimed` when the adapter yields no transcript; the runner closes any
+terminal-reached bracket it cannot end with a transcript the same way. Fail-fast
 cancellation records facts before immediate whole-execution teardown and replacement.
-The dispatcher's lease sweep treats eligible running orphaned open brackets as
-pending cleanup even on an engine wait. It excludes live leases/executions,
-blocked or paused builds and idle collecting nodes, then uses ordinary runner
-attachment/reclamation. Proved-ended pending work bypasses first-claim grace;
-healthy ended workspaces are reused and lost environments follow fenced recovery.
-The predicate uses existing canonical reduced facts and adds no event-log reads. `kernel/verify-stage-state.ts` owns occurrence/session associations,
+Open sessions of an ended execution are settled in place by the dispatcher,
+without a runner, at the lease sweep and at the janitor visit before landing
+readiness. The pure partition is `kernel/session-settlement.ts`: the engine's
+next occurrence with a native handle is `session.suspended` (`shutdown`, with the
+ended `execution`, retained by read decoder revision 13) and resumes as a runner
+loss; every other session is ended `reclaimed`. Writes are cursor-conditional,
+and the host's publication settlement then repairs any unrequested summary.
+The lease sweep still treats eligible running orphaned open brackets with no
+recorded execution as pending cleanup even on an engine wait. It excludes live
+leases/executions, blocked or paused builds and idle collecting nodes, then uses
+ordinary runner attachment/reclamation. Proved-ended pending work bypasses
+first-claim grace; healthy ended workspaces are reused and lost environments
+follow fenced recovery. Both paths use existing canonical reduced facts and add
+no event-log reads. `kernel/verify-stage-state.ts` owns occurrence/session associations,
 including escalation supersession and complete implement feedback references.
 
 Human access uses `postgres-store/src/organizations.ts` and the shared hosted

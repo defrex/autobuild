@@ -788,7 +788,11 @@ next stage, or finalize after the last, waits for every member to pass or skip.
 On a normal stage transition the runner drains agent turns before stage-local
 shutdown: a terminal may precede trailing artifacts, transcript deposit and
 `session.ended`. Parent shutdown and session budgets still interrupt this drain;
-fail-fast retains immediate whole-execution cancellation.
+fail-fast retains immediate whole-execution cancellation. A member's session is
+ended once its step has an outcome, before the next stage or finalize starts.
+When the adapter yields no endable handle or transcript after the terminal, the
+runner ends it `reclaimed` rather than leaving it open; any agent phase whose
+terminal is durable closes its bracket the same way.
 
 By default a failure lets all siblings finish; the settled stage routes once
 with every failed report, and no later stage runs. `failFast = true` on either
@@ -2687,7 +2691,11 @@ Local git-worktree runners suspend an interrupted agent turn on dispatcher
 SIGINT/SIGTERM. A conditional artifact deposit records `session.suspended`
 with cause `shutdown`, the native handle, active milliseconds, partial transcript
 and any known incremental usage. A terminal fact that lands first prevents
-suspension; suspension fences the old session's terminal credentials permanently.
+suspension and ends the bracket instead, `reclaimed` when no transcript is
+available; a remote shutdown does the same for a finished occurrence.
+Suspension fences the old session's terminal credentials permanently. A
+dispatcher-settled suspension (below) also carries the ended `execution
+{instance, outcome}`; its continuation cause is `runner-loss`.
 Graceful shutdown waits for provider cleanup and durable suspension without a
 wall-clock force-exit deadline. Only after the runner leader exits does bounded
 process-group cleanup reap remaining descendants. Abnormal parent loss retains
@@ -5510,7 +5518,7 @@ with illustrative members:
 | Operator commands [D2] | `build.abort-requested {reason?, to?, origin?: {kind: optimization-stop, node}}` → `build.aborted` (a human, or the dispatcher for an attempt of a stopped optimization node, §13.1.1); `build.pause-requested` → `build.paused`; `build.discard-requested`; `build.hold-requested {reason?}`; `build.priority-set {priority, level?}` (advisory slot-admission level, §12); `build.land-requested` → `landing.command-acknowledged`; decisive human `build.reopened {feedback?, spec?: {artifact, assets?}}` (§15.7); `escalation.answered` (optionally carrying a validated `reviewRoundCeiling`, or the `assets` sampled with a revise-from-ticket authorization) |
 | Merge policy | `landing.decided` (candidate, matched rule/default, labels, target, mode, matched `paths?` summary); advisory `landing.deferred` (candidate, reason, rule, policy); kernel `landing.consent-revoked {commandSeq, source, rule, previousHead, head, consentedHead?, paths}`; `landing.native-enable-started`; `landing.native-applied`; advisory dispatcher `landing.polling-selected {candidate, decisionSeq, commandSeq?, detail}` and `landing.human-merge-required {candidate, decisionSeq, commandSeq?, cause: merge-queue-rule \| merge-queue-activity \| merge-refused, detail}` |
 | Spec | `spec.imported`, `spec.authored`, `spec.revised` (either positive `escalation` sequence or exclusive `operator: {user, via?}` provenance for an idle node or a settled leaf's reopen, §15.7; optionally carrying `assets`, a re-pin of the ticket's assets, §6.3) |
-| Sessions | `session.started` (including optional write-ahead continuation intent, budget ceiling, and the effective first `prompt` the bracket sent: the start prompt, the live continuation message, or the interruption notice); `session.suspended` with partial transcript and active duration; `session.resumed` acceptance (stale reports are inert); reasoned `session.resume-fallback`; kernel-only `session.native-handle-recorded` with bracket and native execution identity; `session.ended` with transcript ref and usage (ordinary completion — the analysis corpus), or `session.ended {outcome: reclaimed, reclaimedBy: {instance, resumedFromSeq}}` (explicit transcriptless takeover) |
+| Sessions | `session.started` (including optional write-ahead continuation intent, budget ceiling, and the effective first `prompt` the bracket sent: the start prompt, the live continuation message, or the interruption notice); `session.suspended` with partial transcript and active duration (and, when the dispatcher settled it after its execution ended, that `execution {instance, outcome}`); `session.resumed` acceptance (stale reports are inert); reasoned `session.resume-fallback`; kernel-only `session.native-handle-recorded` with bracket and native execution identity; `session.ended` with transcript ref and usage (ordinary completion — the analysis corpus), or `session.ended {outcome: reclaimed, reclaimedBy: {instance, resumedFromSeq}}` (explicit transcriptless takeover) |
 | Plan/code loops | `plan.started` … `plan-review.verdict`; `implement.started` … `code-review.verdict`; agent `implement.declined {round, reason, artifact?}` (decisive), an optimization attempt's alternative implement terminal: the build completes `closed-unmerged` and the dispatcher writes `attempt.settled {outcome: declined, note}` on the node (§13.1.1) |
 | Verify/finalize | `verify.started {step, attempt, feedback?, baseSha?, headSha?, restackId?}`, `verify.completed {step, outcome, skipCause?: post-reconcile-policy \| clean-restack-policy, baseSha?, headSha?, restackId?}`, `verify.cancelled {step, attempt, cause: {step}, baseSha?, headSha?, restackId?}`, `verify.stage-failed {attempt, cycle, stage, failed, cancelled, baseSha?, headSha?, restackId?}`, `verify.reconcile-policy-captured {reconcileSeq, steps}`, `finalize.completed {pr}`, `finalize.step-started {step}`, `finalize.step-completed {step, ok, headSha?}` |
 | Integration attention | Kernel/dispatcher `integration.verification-failed {id, head, parent, steps, guidance}`: one durable failed-cycle notification, recovered from exact verification receipts |
@@ -6344,17 +6352,35 @@ every actionable build on its first tick rather than waiting for the sweep;
 lease claiming stays the exclusivity gate, so a genuinely live old runner
 wins harmlessly.
 
-A running, unblocked, unpaused build with an orphaned open session has pending
-kernel cleanup even when the phase engine waits on its PR. With no live lease
-or execution, the next admitted sweep attaches a runner through ordinary session
+Sessions open only inside executions, so an execution that ends never leaves
+its sessions open. When a running build has a recorded execution, none is open,
+no live lease is held and sessions remain open, the dispatcher settles every
+one of them in place at its next sweep or janitor visit, without launching a
+runner. The occurrence the engine runs next, when it carries a native handle,
+is `session.suspended` with cause `shutdown`, a placeholder transcript and the
+ended `execution {instance, outcome}`; the next runner resumes it natively as a
+runner loss, or records the ordinary fallback where native resume is
+unavailable. Every other open session — a step that already has its outcome, a
+superseded round or attempt, a session with no handle — is ended `reclaimed`.
+Each write is conditional on the build's cursor, so a runner that attached
+meanwhile wins and the next visit decides again. The janitor settles before it
+reads landing readiness, so a finished leaf reaches its landing decision in the
+same visit. Once settlement closes a remote guest's last session, the host's
+publication settlement requests and publishes any summary boundary the guest
+never requested.
+
+A running, unblocked, unpaused build with an orphaned open session and no
+recorded execution, or whose settlement lost a race, still has pending kernel
+cleanup even when the phase engine waits on its PR. With no live lease or
+execution, the next admitted sweep attaches a runner through ordinary session
 reclamation before summary and landing readiness can proceed. A provider-proved
 end reuses the healthy workspace; a proved loss uses fenced replacement. An
 unobserved open execution is not proof of death. Intentionally suspended sessions
 and idle collecting nodes do not trigger this cleanup. A proved-ended execution
 with actionable work or eligible cleanup bypasses absent-lease first-claim grace;
-never-attached builds retain grace. Detection uses canonical reduced facts, with
-no history replay or new poll. Existing infrastructure failure attention and
-retry budgets govern failed recovery.
+never-attached builds retain grace. Detection and settlement use canonical
+reduced facts, with no history replay or new poll. Existing infrastructure
+failure attention and retry budgets govern failed recovery.
 
 Verification's current result boundary also advances on `verify.config-captured`
 and `verify.config-superseded` (§16.1). These facts do not change reconcile
