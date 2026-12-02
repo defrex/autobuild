@@ -6,6 +6,7 @@ import type { Exec } from '../ports/workspace/git-worktree'
 import { DISPATCHER } from '../events/envelope'
 import { MemoryBuildStore } from '../store/memory'
 import type { BuildStore } from '../store/types'
+import type { WebRuntimePort } from '../cli/web-runtime'
 
 const REPO = '/web/repo'
 
@@ -15,6 +16,22 @@ const fakeExec: Exec = async (cmd) =>
     : { stdout: `${REPO}/.git\n${REPO}/.git\n${REPO}\n`, stderr: '', exitCode: 0 }
 
 const READ = /^(get|list|read|load|count|close)/u
+
+/** `REPO` is not a real path: keep the runtime record in memory. */
+function memoryRuntime(): WebRuntimePort {
+  const files = new Map<string, string>()
+  return {
+    pid: process.pid,
+    now: () => new Date(),
+    mkdir: () => {},
+    write: (path, text) => void files.set(path, text),
+    rename: (from, to) => void files.set(to, files.get(from)!),
+    remove: (path) => void files.delete(path),
+    list: () => [...files.keys()],
+    read: (path) => files.get(path)!,
+    alive: () => true,
+  }
+}
 
 /** A store that records every call and fails the test on any non-read. */
 function recordingStore() {
@@ -66,6 +83,7 @@ async function serve(
     openStore: () => recorded.proxy,
     signal: controller.signal,
     onListening: listening,
+    runtime: memoryRuntime(),
   })
   const { url, hub } = await Promise.race([
     ready,

@@ -1639,6 +1639,10 @@ types for the web frame, so a term changes in one place.
 (`readRowEnrichment`, `projectRowWithEnrichment`, `repositoryDashboardHeader`
 in `cli/dashboard/poll.ts`), so the terminal and the web project rows the same
 way.
+`cli/web-runtime.ts` owns local web discovery: the `<localStateRoot>/web/<pid>.json`
+record that `ab web` and `ab dispatch --web` (`cli/dispatch-web.ts`) publish
+while serving, and `ab web status`, which reads those records and derives the
+hosted operator URL without opening a store.
 `web/analytics-source.ts` answers the `/api/analytics` and
 `/api/builds/<slug>/timeline` routes in `web/http.ts` from the `stepDurations`
 rollup, one filtered `listBuildsPage` page and saved `buildTimeline` values,

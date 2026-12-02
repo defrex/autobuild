@@ -1,7 +1,7 @@
 import { inheritedGitConfigIsolation } from '../testing/git-config-isolation'
 import { temporaryDirectories as ownTempDirectories } from '../testing/temp-directories'
 import { afterAll, afterEach, expect, test } from 'bun:test'
-import { mkdir, mkdtemp as makeTemporary, writeFile, rm, access } from 'node:fs/promises'
+import { mkdir, mkdtemp as makeTemporary, writeFile, rm, access, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { distributionPath } from '../distribution'
@@ -433,6 +433,13 @@ test('a non-TTY viewer with --web prints only the URL, serves frames, and closes
     output += decoder.decode(chunk.value, { stream: true })
   }
   const { url } = JSON.parse(output.split('\n')[0]!) as { url: string }
+  const recordPath = join(cwd, '.autobuild', 'web', `${child.pid}.json`)
+  expect(JSON.parse(await readFile(recordPath, 'utf8'))).toMatchObject({
+    url,
+    pid: child.pid,
+    launcherPid: null,
+    kind: 'viewer',
+  })
   const page = await fetch(url)
   expect(page.status).toBe(200)
   expect(page.headers.get('content-type')).toContain('text/html')
@@ -461,6 +468,7 @@ test('a non-TTY viewer with --web prints only the URL, serves frames, and closes
   // The web UI is the only presentation: no plain frame text.
   expect(output.trim().split('\n')).toEqual([JSON.stringify({ url })])
   await expect(fetch(url)).rejects.toThrow()
+  await expect(access(recordPath)).rejects.toThrow()
 })
 
 for (const fail of [false, true])

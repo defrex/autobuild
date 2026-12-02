@@ -1189,20 +1189,26 @@ async function dispatch(argv: string[], deps: SessionlessCliDeps): Promise<numbe
     }
 
     // The read-only web UI: store-only like `ab watch`, it appends nothing,
-    // takes no lease and registers no presence. Serves until SIGINT.
+    // takes no lease and registers no presence. Serves until SIGINT, SIGTERM
+    // or SIGHUP. `ab web status` reads only Git metadata, config and the local
+    // runtime records: no store, no network.
     case 'web': {
-      const { abWeb, parseWebPort, WEB_USAGE } = await import('./web')
-      const parsed = parseArgs(
-        rest,
-        { port: 'value', host: 'value', json: 'boolean', store: 'value' },
-        WEB_USAGE,
-      )
-      if (parsed.positionals.length > 0) throw new Error(WEB_USAGE)
-      const port = parseWebPort(stringFlag(parsed, 'port'))
-      const host = stringFlag(parsed, 'host')
-      const storeRef = stringFlag(parsed, 'store')
+      const { abWeb, parseWebCommand } = await import('./web')
+      const parsed = parseWebCommand(rest)
       if (deps.exec === undefined) {
         throw new Error("'ab web' needs an exec seam — this is a wiring bug in the ab binary")
+      }
+      if (parsed.command === 'status') {
+        const { abWebStatus } = await import('./web-runtime')
+        await abWebStatus({
+          targetRepo: deps.workspacePath,
+          exec: deps.exec,
+          env: deps.processEnv ?? {},
+          json: parsed.json,
+          stdout,
+          ...(parsed.storeRef !== undefined ? { storeRef: parsed.storeRef } : {}),
+        })
+        return 0
       }
       await abWeb({
         targetRepo: deps.workspacePath,
@@ -1210,10 +1216,10 @@ async function dispatch(argv: string[], deps: SessionlessCliDeps): Promise<numbe
         exec: deps.exec,
         stdout,
         stderr,
-        port,
-        ...(host !== undefined ? { host } : {}),
-        json: parsed.flags.has('json'),
-        ...(storeRef !== undefined ? { storeRef } : {}),
+        port: parsed.port,
+        ...(parsed.host !== undefined ? { host: parsed.host } : {}),
+        json: parsed.json,
+        ...(parsed.storeRef !== undefined ? { storeRef: parsed.storeRef } : {}),
         ...(deps.openStore !== undefined ? { openStore: deps.openStore } : {}),
         ...(deps.signal !== undefined ? { signal: deps.signal } : {}),
       })

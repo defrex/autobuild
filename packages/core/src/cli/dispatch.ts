@@ -26,6 +26,7 @@ import { releaseDispatchPresentation } from './dispatch-presentation-ownership'
 import type { DispatchWebArgs } from './dispatch-args'
 import { startDispatchWeb, type DispatchWeb } from './dispatch-web'
 import type { WebServerStarter } from '../web/server'
+import type { WebRuntimePort } from './web-runtime'
 import { validateWorkspaceDispatchConfiguration } from './dispatch-readiness'
 import { releasePreparedRuntime } from './dispatch-runtime-use'
 import { authorizeRemoteHandoffs, recoverDispatchDrain } from '../kernel/dispatch-drain-recovery'
@@ -606,8 +607,8 @@ export interface DispatchOpts {
    * the repository lease, and frames come from the refresh this dispatcher
    * already runs; only the kernel path adds one change-position read per
    * frame while a browser is connected. `start` is a test seam that replaces
-   * the real socket bind. */
-  web?: DispatchWebArgs & { start?: WebServerStarter }
+   * the real socket bind; `runtime` replaces the runtime record's filesystem. */
+  web?: DispatchWebArgs & { start?: WebServerStarter; runtime?: WebRuntimePort }
   /** Private: closes this generation's web server. `abDispatch` sets it; the
    * loop awaits it before `dispatcher.terminal-released`, so a successor can
    * bind the same port. */
@@ -6279,7 +6280,10 @@ async function runDispatchViewer(opts: DispatchOpts): Promise<void> {
       ? { AB_TOKEN: projectToken(state.storeRef, state.repo, opts.env) }
       : {}),
   }
-  const web = await startOptionalDispatchWeb(opts, opts.repo ?? state.repo)
+  const web = await startOptionalDispatchWeb(opts, opts.repo ?? state.repo, {
+    localStateRoot: state.localStateRoot,
+    kind: 'viewer',
+  })
   let opened: ReturnType<typeof openStoreForRepoState> | undefined
   try {
     opened = openStoreForRepoState(state, { env })
@@ -6403,7 +6407,10 @@ async function dispatchKernelPath(opts: DispatchOpts): Promise<void> {
           'interactive dashboard: pass --plain or run it without a TTY',
       )
     }
-    const web = await startOptionalDispatchWeb(resolvedOpts, state.repo)
+    const web = await startOptionalDispatchWeb(resolvedOpts, state.repo, {
+      localStateRoot: state.localStateRoot,
+      kind: 'dispatch',
+    })
     let opened: ReturnType<typeof openStoreForRepoState> | undefined
     try {
       opened = openStoreForRepoState(state, { env: resolvedOpts.env })
@@ -6452,7 +6459,13 @@ async function dispatchKernelPath(opts: DispatchOpts): Promise<void> {
 
   // The plain kernel's web UI binds before config, wiring and any lease, and
   // is fed by the repository view's own journal refreshes.
-  const web = await startOptionalDispatchWeb(resolvedOpts, state.repo)
+  const web = await startOptionalDispatchWeb(
+    resolvedOpts,
+    state.repo,
+    opts.repository === undefined
+      ? { localStateRoot: state.localStateRoot, kind: 'dispatch' }
+      : undefined,
+  )
   if (web !== undefined) resolvedOpts.releaseWeb = web.close
   try {
     await runDispatchKernel(opts, resolvedOpts, state, originConfig, web)
@@ -6461,12 +6474,15 @@ async function dispatchKernelPath(opts: DispatchOpts): Promise<void> {
   }
 }
 
+/** Bind `--web` when requested. `record` publishes the checkout's local web
+ * runtime record; origin-mode dispatch passes none. */
 async function startOptionalDispatchWeb(
   opts: DispatchOpts,
   repo: string,
+  record?: { localStateRoot: string; kind: 'dispatch' | 'viewer' },
 ): Promise<DispatchWeb | undefined> {
   if (opts.web === undefined) return undefined
-  const { start, ...options } = opts.web
+  const { start, runtime, ...options } = opts.web
   return startDispatchWeb({
     options,
     repo,
@@ -6474,6 +6490,8 @@ async function startOptionalDispatchWeb(
     stdout: opts.stdout,
     stderr: opts.stderr,
     ...(start !== undefined ? { start } : {}),
+    ...(record !== undefined ? { record } : {}),
+    ...(runtime !== undefined ? { runtime } : {}),
   })
 }
 
