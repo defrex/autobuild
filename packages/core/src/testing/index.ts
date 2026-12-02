@@ -91,6 +91,9 @@ export {
 
 export {
   buildFeedReadBudget,
+  wakeIndexReadBudget,
+  wakeIndexWriteBudget,
+  type WakeIndexReadCost,
   filteredBuildPageReadBudget,
   buildRosterReadBudget,
   rollupReadBudget,

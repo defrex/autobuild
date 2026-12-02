@@ -11,7 +11,7 @@ import type { Objective } from '../objective'
 import { manualClock } from '../testing/fixed'
 import { BuildFeedValidationError, compareChangePositions } from './build-feed'
 import type { BuildStoreFactory } from './contract'
-import type { BuildStore, Clock, WorkBuild } from './types'
+import type { BuildStore, Clock } from './types'
 
 const T0 = '2026-07-15T12:00:00.000Z'
 const SHA = (char: string) => char.repeat(40)

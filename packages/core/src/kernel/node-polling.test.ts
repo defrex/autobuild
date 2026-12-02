@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test'
 import type { AbEvent } from '../events/catalog'
-import { reduceBuild } from './reducer'
+import { foldDispatchEvent, initialDispatchFacts, nodePollDue } from '../store/dispatch-facts'
+import { reduceBuild, type BuildState } from './reducer'
 import {
   advancePollingActivity,
   nodeActivityKey,
@@ -205,5 +206,66 @@ test('dispatcher anchors survive a lagging store clock without accepting future 
     state.nodePolling.unchangedSince = value
     expect(nodePollingSchedule(state, key, policy, at(610)).mode).toBe('active')
     expect(nodePollingCheckpointRequired(state, key, policy, at(610))).toBe(true)
+  }
+})
+
+test('the stored idle-poll due time agrees with the checkpoint rule', () => {
+  type Step = [seconds: number, type: string, payload?: Record<string, unknown>]
+  const compared = { headSha: 'head', parentSha: 'parent', ahead: 0 }
+  const checkpoint = (unchanged: number): Record<string, unknown> => ({
+    ...policy,
+    unchangedSince: at(unchanged).toISOString(),
+  })
+  const opening: Step[] = [
+    [0, 'build.created', { kind: 'node' }],
+    [10, 'node.compared', compared],
+  ]
+  const histories: Step[][] = [
+    [...opening, [590, 'node.poll-checked', checkpoint(0)]],
+    [...opening, [1000, 'node.poll-checked', checkpoint(0)]],
+    [...opening, [590, 'node.poll-checked', checkpoint(0)], [620, 'target.distance', {}]],
+    [...opening, [590, 'node.poll-checked', checkpoint(0)], [620, 'session.started', {}]],
+    [
+      ...opening,
+      [590, 'node.poll-checked', checkpoint(0)],
+      [620, 'node.compared', { ahead: 0, parentSha: 'parent', headSha: 'head' }],
+    ],
+    [
+      ...opening,
+      [590, 'node.poll-checked', checkpoint(0)],
+      [620, 'node.compared', { ...compared, ahead: 2 }],
+      [650, 'node.compared', compared],
+    ],
+    [
+      ...opening,
+      [590, 'node.poll-checked', checkpoint(0)],
+      [620, 'node.compared', { ...compared, ahead: 2 }],
+    ],
+  ]
+  for (const history of histories) {
+    const facts = initialDispatchFacts()
+    const activity: Record<string, string> = {}
+    let check: NonNullable<ReturnType<typeof node>['nodePolling']> | undefined
+    history.forEach(([seconds, type, payload = {}], index) => {
+      const event = { type, seq: index + 1, ts: at(seconds).toISOString(), payload } as AbEvent
+      foldDispatchEvent(facts, event)
+      advancePollingActivity(activity, event)
+      if (type === 'node.poll-checked')
+        check = {
+          ...policy,
+          activityKey: nodeActivityKey({ pollingActivity: activity }, []),
+          checkedAt: event.ts,
+          unchangedSince: String(payload.unchangedSince),
+        }
+    })
+    const due = nodePollDue(facts)
+    const state = { ...node(), nodePolling: check } as unknown as BuildState
+    const key = nodeActivityKey({ pollingActivity: activity }, [])
+    for (let seconds = history.at(-1)![0]; seconds <= 2000; seconds += 5)
+      expect([history.at(-1), seconds, at(seconds) >= new Date(due!)]).toEqual([
+        history.at(-1),
+        seconds,
+        nodePollingCheckpointRequired(state, key, policy, at(seconds)),
+      ])
   }
 })
