@@ -39,6 +39,12 @@ export const DISPATCH_FACT_EVENT_TYPES = [
   'finalize.completed',
   'publication.requested',
   'node.opened',
+  'node.rewritten',
+  'restack.completed',
+  'restack.rewritten',
+  'reconcile.rewritten',
+  'reconcile.completed',
+  'node.parent-accepted',
   'target.moved',
   'target.rewritten',
   'target.rewrite-cleared',
@@ -255,6 +261,26 @@ export function foldDispatchEvent(
     case 'publication.requested':
     case 'node.opened':
       facts.headSha = text(field(payload, 'sha')) ?? facts.headSha
+      break
+    // The facts that move a published head, as the reducer moves `pr.headSha`.
+    case 'node.rewritten':
+      facts.headSha = text(field(payload, 'head')) ?? facts.headSha
+      break
+    case 'restack.completed':
+      facts.headSha = text(field(payload, 'headSha')) ?? facts.headSha
+      break
+    case 'restack.rewritten':
+    case 'reconcile.rewritten':
+      facts.headSha =
+        text(field(payload, 'observedHead')) ?? text(field(payload, 'headSha')) ?? facts.headSha
+      break
+    case 'reconcile.completed':
+      if (!facts.node) facts.headSha = text(field(payload, 'headSha')) ?? facts.headSha
+      break
+    // A node's accepted reparent moves its destination at once.
+    case 'node.parent-accepted':
+      if (facts.node)
+        facts.targetBranch = text(field(payload, 'next', 'branch')) ?? facts.targetBranch
       break
     case 'target.moved':
     case 'target.rewritten':

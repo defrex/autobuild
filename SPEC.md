@@ -1327,10 +1327,14 @@ records the node's latest fold-type seq by trigger; only a current binary
 folds, so after an older binary's writes the next current write folds exactly
 the missing rows once, and a state saved by a lower reducer version is folded
 again once from the start. The migration folds work nodes' state once. The
-mapping fields are the PR number and head SHA from the latest `pr.opened` or
-`finalize.completed`, the head SHA from a later `publication.requested` or
-`node.opened`, and the target branch from `build.created`'s base branch or the
-latest target move. `query` takes at most one of `dueBy` (an instant: the work
+mapping fields follow the latest fact that sets each one. The PR number comes
+from `pr.opened` or `finalize.completed`. The head SHA comes from those, from
+`publication.requested` and `node.opened`, and from every fact that moves a
+published head as the build reducer moves the PR head: `node.rewritten`,
+`restack.completed`, `restack.rewritten` and `reconcile.rewritten` (their
+observed head when recorded) and a leaf's `reconcile.completed`. The target
+branch comes from `build.created`'s base branch, a node's
+`node.parent-accepted` (its next branch), and the target moves. `query` takes at most one of `dueBy` (an instant: the work
 builds due at or before it, ascending by due time then slug), `prNumber`,
 `headSha` or `targetBranch` (forge lookups); with none it lists every work
 build by slug. Each read is one index range over work builds only: it reads

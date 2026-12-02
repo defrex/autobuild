@@ -50,7 +50,7 @@ describe('wake classification', () => {
     const digest = new Bun.CryptoHasher('sha256').update(DISPATCH_FACTS_DDL).digest('hex')
     expect({ version: DISPATCH_FACTS_TRIGGER_VERSION, digest }).toEqual({
       version: 1,
-      digest: '8981845718696c39a517327dc7030471637836a0c5a3cfc1c327e8082207c9a0',
+      digest: '6bf6de46ae81c09f21a595ba047e7f45f8e500272b8a671ff846ec0cfbe0635a',
     })
   })
 })

@@ -9,6 +9,6 @@ test('the generated wake-index DDL is pinned to its trigger version', () => {
   const digest = new Bun.CryptoHasher('sha256').update(DISPATCH_FACTS_DDL).digest('hex')
   expect({ version: DISPATCH_FACTS_TRIGGER_VERSION, digest }).toEqual({
     version: 1,
-    digest: '15050d88b535535e7dc1c975d6dccea74b51fd130ed20c9884973f46bfbff613',
+    digest: 'cfaa8bc6b6227148b839686de2fed196bae575f75a58bde13ec432e9e768faa5',
   })
 })

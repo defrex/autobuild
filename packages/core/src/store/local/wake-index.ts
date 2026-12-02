@@ -222,6 +222,31 @@ ${onEvent(
   `${FACTS} head_sha = COALESCE(${TEXT('$.sha')}, head_sha) ${ROW};`,
 )}
 ${onEvent(
+  'rewritten_head',
+  typeIs('node.rewritten'),
+  `${FACTS} head_sha = COALESCE(${TEXT('$.head')}, head_sha) ${ROW};`,
+)}
+${onEvent(
+  'restacked_head',
+  typeIs('restack.completed'),
+  `${FACTS} head_sha = COALESCE(${TEXT('$.headSha')}, head_sha) ${ROW};`,
+)}
+${onEvent(
+  'observed_head',
+  typeIs('restack.rewritten', 'reconcile.rewritten'),
+  `${FACTS} head_sha = COALESCE(${TEXT('$.observedHead')}, ${TEXT('$.headSha')}, head_sha) ${ROW};`,
+)}
+${onEvent(
+  'reconciled_head',
+  typeIs('reconcile.completed'),
+  `${FACTS} head_sha = COALESCE(${TEXT('$.headSha')}, head_sha) ${ROW} AND node = 0;`,
+)}
+${onEvent(
+  'reparented',
+  typeIs('node.parent-accepted'),
+  `${FACTS} target_branch = COALESCE(${TEXT('$.next.branch')}, target_branch) ${ROW} AND node = 1;`,
+)}
+${onEvent(
   'branch',
   typeIs('target.moved', 'target.rewritten', 'target.rewrite-cleared'),
   `${FACTS} target_branch = COALESCE(${TEXT('$.branch')}, target_branch) ${ROW};`,

@@ -206,6 +206,16 @@ BEGIN
    head_sha = COALESCE(NULLIF(pl->'pr'->>'headSha', ''), head_sha) ${ROW};
  ELSIF t IN ('publication.requested', 'node.opened') THEN
   ${FACTS} head_sha = COALESCE(NULLIF(pl->>'sha', ''), head_sha) ${ROW};
+ ELSIF t = 'node.rewritten' THEN
+  ${FACTS} head_sha = COALESCE(NULLIF(pl->>'head', ''), head_sha) ${ROW};
+ ELSIF t = 'restack.completed' THEN
+  ${FACTS} head_sha = COALESCE(NULLIF(pl->>'headSha', ''), head_sha) ${ROW};
+ ELSIF t IN ('restack.rewritten', 'reconcile.rewritten') THEN
+  ${FACTS} head_sha = COALESCE(NULLIF(pl->>'observedHead', ''), NULLIF(pl->>'headSha', ''), head_sha) ${ROW};
+ ELSIF t = 'reconcile.completed' THEN
+  ${FACTS} head_sha = COALESCE(NULLIF(pl->>'headSha', ''), head_sha) ${ROW} AND NOT node;
+ ELSIF t = 'node.parent-accepted' THEN
+  ${FACTS} target_branch = COALESCE(NULLIF(pl->'next'->>'branch', ''), target_branch) ${ROW} AND node;
  ELSIF t IN ('target.moved', 'target.rewritten', 'target.rewrite-cleared') THEN
   ${FACTS} target_branch = COALESCE(NULLIF(pl->>'branch', ''), target_branch) ${ROW};
  ELSIF t = 'pr-attachment.hosted' THEN

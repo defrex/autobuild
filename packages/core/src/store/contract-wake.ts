@@ -168,6 +168,20 @@ export async function seedWakeHistory(
     }),
   )
   await create('h-node', 'node')
+  await append('h-node', write('node.opened', { sha: SHA('f') }))
+  await append(
+    'h-node',
+    write('node.rewritten', { id: 'tx', previous: SHA('f'), head: SHA('9') }, KERNEL),
+  )
+  await append(
+    'h-node',
+    write('node.parent-accepted', {
+      id: 'pc',
+      old: { target: null, branch: 'main' },
+      next: { target: null, branch: 'release' },
+      revision: 'r1',
+    }),
+  )
   const compared = { parentSha: SHA('a'), headSha: SHA('b'), ahead: 1 }
   await append('h-node', write('node.compared', compared))
   await append('h-node', pollChecked(at(0)))
@@ -658,6 +672,34 @@ export function describeWakeIndexContract(factory: BuildStoreFactory): void {
           'm-b',
           write('target.moved', { branch: 'release', sha: SHA('e') }, KERNEL),
         )
+        // A node's rewrite moves its head and an accepted reparent its
+        // destination; a leaf's reconcile rewrite moves its head.
+        await store.createBuild({ slug: 'm-node', repo, created: created('node', 'main') })
+        await store.append('m-node', write('node.opened', { sha: SHA('f') }))
+        await store.append(
+          'm-node',
+          write('node.rewritten', { id: 'tx', previous: SHA('f'), head: SHA('9') }, KERNEL),
+        )
+        await store.append(
+          'm-node',
+          write('node.parent-accepted', {
+            id: 'pc',
+            old: { target: null, branch: 'main' },
+            next: { target: null, branch: 'release' },
+            revision: 'r1',
+          }),
+        )
+        await store.append(
+          'm-b',
+          write(
+            'reconcile.completed',
+            { headSha: SHA('8'), rewriteId: 'rw', artifact: { kind: 'reconcile-notes', rev: 0 } },
+            KERNEL,
+          ),
+        )
+        expect(slugs(await store.listWorkBuilds(repo, { headSha: SHA('9') }))).toEqual(['m-node'])
+        expect(slugs(await store.listWorkBuilds(repo, { headSha: SHA('f') }))).toEqual([])
+        expect(slugs(await store.listWorkBuilds(repo, { headSha: SHA('8') }))).toEqual(['m-b'])
         expect(slugs(await store.listWorkBuilds(repo, { prNumber: 7 }))).toEqual(['m-a'])
         expect(slugs(await store.listWorkBuilds(repo, { prNumber: 8 }))).toEqual([])
         expect(slugs(await store.listWorkBuilds(repo, { headSha: SHA('d') }))).toEqual(['m-a'])
@@ -665,6 +707,7 @@ export function describeWakeIndexContract(factory: BuildStoreFactory): void {
         expect(slugs(await store.listWorkBuilds(repo, { targetBranch: 'main' }))).toEqual(['m-a'])
         expect(slugs(await store.listWorkBuilds(repo, { targetBranch: 'release' }))).toEqual([
           'm-b',
+          'm-node',
         ])
         const a = await entry(store, repo, 'm-a')
         expect(a).toMatchObject({ prNumber: 7, headSha: SHA('d'), targetBranch: 'main' })
