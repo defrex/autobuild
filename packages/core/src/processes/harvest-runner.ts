@@ -116,13 +116,16 @@ export interface HarvestRunnerDeps {
    * present, the runner skips its own claim and never releases at the end —
    * the owning loop holds the lease for its lifetime. Without
    * `holdsAuthority` it heartbeats with that holder; a prepared hosted guest
-   * instead uses it only to match its durable authorization. Absent keeps the
-   * standalone self-claiming behavior. */
+   * instead uses it only to match its durable authorization. Absent, and
+   * without `holdsAuthority` or `preparedRun`, keeps the standalone
+   * self-claiming behavior. */
   leaseHolder?: string
   /** The owning DispatchLoop's repository authority: synchronous, no I/O.
    * When present, the loop's lease resolver owns reclaiming the adopted
-   * lease, so the runner never claims it itself; a false answer stops the
-   * run before its next turn starts, as a lost lease. */
+   * lease, so the runner never claims, renews on its own behalf, or releases
+   * the repository lease — even when `leaseHolder` is omitted. A false answer
+   * before the run starts returns `held` with no store write; a false answer
+   * later stops the run before its next turn starts, as a lost lease. */
   holdsAuthority?: () => boolean
   /** Provider-native identity of the disposable environment this run
    * executes in (hosted harvest). Stamped into the run's harvest.started
@@ -305,6 +308,22 @@ export class HarvestRunner {
     return this.deps.preparedRun !== undefined && this.deps.holdsAuthority === undefined
   }
 
+  /** Whether this runner claims and releases the repository lease itself.
+   * Three ownership modes, mirroring `ensureLease`:
+   * - owning authority (`holdsAuthority`, with or without `leaseHolder`): the
+   *   dispatcher owns the lease; the runner never claims or releases it;
+   * - prepared hosted guest (`preparedRun` without `holdsAuthority`): its
+   *   authority is a durable execution authorization, never the lease;
+   * - standalone `ab harvest` (none of the three): claims its own lease
+   *   under `instance` and releases it at the end. */
+  private get selfOwnsLease(): boolean {
+    return (
+      this.deps.leaseHolder === undefined &&
+      this.deps.holdsAuthority === undefined &&
+      !this.executionAuthority
+    )
+  }
+
   private currentConfig(): Config {
     return this.deps.getConfig?.() ?? this.deps.config
   }
@@ -321,12 +340,12 @@ export class HarvestRunner {
 
   async run(preparationOnly = false): Promise<HarvestRunnerResult> {
     const { store, repo, instance } = this.deps
+    // An owning authority already lost (e.g. the dispatcher released its
+    // lease before this launch ran): exit without touching the store.
+    if (this.deps.holdsAuthority !== undefined && !this.deps.holdsAuthority())
+      return { outcome: 'held' }
     if (!this.deps.preparedRun) await store.ensureRepo(repo)
-    if (
-      this.deps.leaseHolder === undefined &&
-      !this.executionAuthority &&
-      !(await store.claimRepoLease(repo, instance, this.leaseTtlMs))
-    ) {
+    if (this.selfOwnsLease && !(await store.claimRepoLease(repo, instance, this.leaseTtlMs))) {
       return { outcome: 'held' }
     }
     let initial: 'started' | 'resumed' = 'resumed'
@@ -508,10 +527,10 @@ export class HarvestRunner {
         }
         this.producer = undefined
       }
-      // An adopted holder is released by the owning DispatchLoop, never here;
-      // a prepared hosted guest never held the lease.
-      if (this.deps.leaseHolder === undefined && !this.executionAuthority)
-        await store.releaseRepoLease(repo, instance)
+      // An adopted holder or an owning authority's lease is released by the
+      // owning DispatchLoop, never here; a prepared hosted guest never held
+      // the lease.
+      if (this.selfOwnsLease) await store.releaseRepoLease(repo, instance)
     }
   }
 
@@ -2051,8 +2070,11 @@ export class HarvestRunner {
   }
 
   private async startHeartbeat(): Promise<void> {
-    // A prepared hosted guest never renews the dispatcher's lease.
+    // A prepared hosted guest never renews the dispatcher's lease, and an
+    // owning authority without an adopted holder has nothing of its own to
+    // renew.
     if (this.executionAuthority) return
+    if (this.deps.holdsAuthority !== undefined && this.deps.leaseHolder === undefined) return
     const { store, repo } = this.deps
     const holder = this.deps.leaseHolder ?? this.deps.instance
     if (!(await store.heartbeatRepo(repo, holder))) this.leaseLost = true

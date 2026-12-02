@@ -511,6 +511,10 @@ The distinctions that change an administrator's answer:
   logical credentials, or records a reasoned `harvest.session.resume-fallback`
   and starts fresh. Orderly suspension spends no recovery attempt; real
   crashes retain recovery accounting.
+  A hosted harvest launch that is still preparing stops at its next boundary,
+  and teardown joins it before releasing the lease. A harvest that a
+  dispatcher launches never claims, renews or releases the repository lease
+  on its own behalf.
   Current, distinct previous, held and live-process runtimes survive pruning.
   Cached Bun entries disable auto-install and explicitly pin a neutral compiler
   config. Third-party files remain as installed. `--plain`/non-TTY run directly
