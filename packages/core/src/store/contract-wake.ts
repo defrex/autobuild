@@ -109,7 +109,7 @@ async function entry(store: BuildStore, repo: string, slug: string) {
   return (await store.listWorkBuilds(repo)).find((build) => build.slug === slug)
 }
 
-const slugs = (builds: WorkBuild[]) => builds.map((build) => build.slug)
+const slugs = (builds: readonly { slug: string }[]) => builds.map((build) => build.slug)
 
 export function describeWakeIndexContract(factory: BuildStoreFactory): void {
   describe('wake feed and head', () => {
@@ -127,7 +127,7 @@ export function describeWakeIndexContract(factory: BuildStoreFactory): void {
         await store.createBuild({ slug: 'wake-a', repo, created: created() })
         await store.createBuild({ slug: 'wake-b', repo })
         const afterCreate = await store.listBuildsChangedSince(repo, '0', { wake: true })
-        expect(slugs(afterCreate.builds as WorkBuild[])).toEqual(['wake-a', 'wake-b'])
+        expect(slugs(afterCreate.builds)).toEqual(['wake-a', 'wake-b'])
         expect(afterCreate.position).toBe(await store.getRepoWakeHead(repo))
         expect(afterCreate.builds.at(-1)!.position).toBe(afterCreate.position)
 
@@ -169,7 +169,7 @@ export function describeWakeIndexContract(factory: BuildStoreFactory): void {
         await store.append('wake-b', wake())
         await store.append('wake-a', quiet())
         const twice = await store.listBuildsChangedSince(repo, head, { wake: true })
-        expect(slugs(twice.builds as WorkBuild[])).toEqual(['wake-a', 'wake-b'])
+        expect(slugs(twice.builds)).toEqual(['wake-a', 'wake-b'])
         expect(twice.builds[1]!.position).toBe(twice.position)
         expect(compareChangePositions(twice.builds[0]!.position, twice.builds[1]!.position)).toBe(
           -1,

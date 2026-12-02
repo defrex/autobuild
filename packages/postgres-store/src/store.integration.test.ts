@@ -922,25 +922,27 @@ if (testUrl)
       try {
         await store.createBuild({ slug: 'counter-a', repo: 'repo' })
         await store.createBuild({ slug: 'counter-b', repo: 'repo' })
+        // A creation advances twice: once for its change and once for its
+        // wake (SPEC §7.2); the quiet worker appends advance once each.
         await Promise.all([
           runWorker(database.url, 'build', 'counter-a', 20),
           runWorker(database.url, 'build', 'counter-b', 20),
         ])
-        expect(await store.getRepoChangePosition('repo')).toBe('42')
+        expect(await store.getRepoChangePosition('repo')).toBe('44')
         await expect(
           sql.begin(async (tx) => {
             await tx`INSERT INTO builds(slug, repo, created_at, updated_at) VALUES ('rollback', 'repo', now(), now())`
             throw new Error('rollback')
           }),
         ).rejects.toThrow('rollback')
-        expect(await store.getRepoChangePosition('repo')).toBe('42')
+        expect(await store.getRepoChangePosition('repo')).toBe('44')
         await sql`UPDATE repo_change_positions SET position = 9007199254740993 WHERE repo = 'repo'`
         expect(await store.getRepoChangePosition('repo')).toBe('9007199254740993')
         await migratePostgres(database.url)
         expect(await store.getRepoChangePosition('repo')).toBe('9007199254740993')
         expect(await sql`SELECT * FROM ab_schema_migrations`).toEqual(marker)
         await sql`INSERT INTO builds(slug, repo, created_at, updated_at) VALUES ('old-writer', 'repo', now(), now())`
-        expect(await store.getRepoChangePosition('repo')).toBe('9007199254740994')
+        expect(await store.getRepoChangePosition('repo')).toBe('9007199254740995')
         expect(await store.getRepoChangePosition('foreign')).toBe('0')
       } finally {
         await store.close()
@@ -985,15 +987,15 @@ if (testUrl)
           DROP TRIGGER events_change_recorded ON events;
           ${PRE_FEED_TRIGGERS}`)
         await store.append('feed-b', sampleEventWrite())
-        expect(await store.getRepoChangePosition('repo')).toBe('4')
+        expect(await store.getRepoChangePosition('repo')).toBe('6')
 
         await migratePostgres(database.url)
-        expect(await store.getRepoChangePosition('repo')).toBe('5')
-        const backfilled = await store.listBuildsChangedSince('repo', '4')
-        expect(backfilled.position).toBe('5')
+        expect(await store.getRepoChangePosition('repo')).toBe('7')
+        const backfilled = await store.listBuildsChangedSince('repo', '6')
+        expect(backfilled.position).toBe('7')
         expect(backfilled.builds.toSorted((a, b) => a.slug.localeCompare(b.slug))).toEqual([
-          { slug: 'feed-a', position: '5' },
-          { slug: 'feed-b', position: '5' },
+          { slug: 'feed-a', position: '7' },
+          { slug: 'feed-b', position: '7' },
         ])
         expect(await sql`SELECT * FROM ab_schema_migrations`).toEqual(marker)
         const triggers =
@@ -1010,28 +1012,28 @@ if (testUrl)
           runWorker(database.url, 'build', 'feed-a', 20),
           runWorker(database.url, 'build', 'feed-b', 20),
         ])
-        expect(await store.getRepoChangePosition('repo')).toBe('45')
-        const concurrent = await store.listBuildsChangedSince('repo', '5')
-        expect(concurrent.position).toBe('45')
+        expect(await store.getRepoChangePosition('repo')).toBe('47')
+        const concurrent = await store.listBuildsChangedSince('repo', '7')
+        expect(concurrent.position).toBe('47')
         expect(concurrent.builds.map((build) => build.slug).toSorted()).toEqual([
           'feed-a',
           'feed-b',
         ])
-        expect(concurrent.builds.at(-1)!.position).toBe('45')
-        expect(BigInt(concurrent.builds[0]!.position)).toBeLessThan(45n)
+        expect(concurrent.builds.at(-1)!.position).toBe('47')
+        expect(BigInt(concurrent.builds[0]!.position)).toBeLessThan(47n)
 
         // A second migrate is a no-op for positions.
         await migratePostgres(database.url)
-        expect(await store.getRepoChangePosition('repo')).toBe('45')
-        expect(await store.listBuildsChangedSince('repo', '45')).toEqual({
-          position: '45',
+        expect(await store.getRepoChangePosition('repo')).toBe('47')
+        expect(await store.listBuildsChangedSince('repo', '47')).toEqual({
+          position: '47',
           builds: [],
         })
 
         // An older release re-running migrate recreates its triggers: each
         // write advances twice, and the feed stays strictly ordered.
         await sql.unsafe(PRE_FEED_TRIGGERS)
-        let previous = '45'
+        let previous = '47'
         for (const write of [
           () => store.append('feed-a', sampleEventWrite()),
           () => store.createBuild({ slug: 'feed-c', repo: 'repo' }),
