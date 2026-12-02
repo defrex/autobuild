@@ -78,9 +78,13 @@ import {
 } from '../kernel/mixed-version'
 import {
   PassStageTracker,
+  boundedPassPlan,
+  boundedStageCut,
+  isPreFloorStage,
   nextPosition,
   rotateFrom,
-  stageCut,
+  startFit,
+  type BoundedPassPlan,
   type PassCursors,
   type PassStage,
   type PassStagePart,
@@ -154,6 +158,10 @@ import {
   settlementKey,
   startCapacity,
   startClaimDemand,
+  startDemandOf,
+  startReadOrder,
+  startsAhead,
+  honorableStarts as honorableStartsOf,
   strandedNodeWorkspace,
   type CapacityBuild,
   type ClaimDemand,
@@ -839,6 +847,15 @@ interface TargetedDispatch {
   /** Slots left for each start tier (`startCapacity`). A claim spends only
    * its own tier's: lower tiers already reserved it as a pending request. */
   budgets: Record<StartTier, number>
+  /** Bounded only (#1460): what `preparationWontFit` measures against, when
+   * it differs from the gate deadline of the options the call received. */
+  preparationDeadlineAt?: number
+  /** Bounded only: ticket ids the claim loop reached and decided (prepared,
+   * journaled, or waiting on a gate); a ticket time stopped is removed. */
+  reached?: Set<string>
+  /** Bounded only: each ticket's measured admission lookup, in ms, charged
+   * to the journal budget when its admission is journaled. */
+  lookupMs?: Map<string, number>
 }
 
 /** An active build's ticket ref, normalized through recorded migrations. */
@@ -851,6 +868,23 @@ interface ActiveTicketRef {
 /** Gate-passing ticket claims one admission scan left waiting for a slot, by
  * the levels that reserve ahead of lower-level parked work. */
 type ScanClaimWaiting = { urgent?: number; high?: number; normal?: number }
+
+/** A looked-up start request whose ticket may be claimed. `lookupMs` is its
+ * admission lookup, measured with the dispatcher clock. */
+interface StartCandidate {
+  request: PendingTicketStart
+  ticket: Ticket
+  lookupMs: number
+}
+
+/** What every start lookup of one pass shares, computed once. */
+interface StartLookupContext {
+  refs: ActiveTicketRef[]
+  identified: boolean
+  identities: TicketStarts['identities']
+  lifecycle: ReturnType<typeof ticketLifecycle>
+  migrations: ReturnType<RepoViewStore['repositoryFacts']>['ticketMigrations']
+}
 
 /** Every request one start pass settled: its ticket (`source:id`), seq and
  * tier, and whether it started a build. */
@@ -1048,6 +1082,8 @@ interface ParkedCarry {
   witness?: ParkedWitness
 }
 
+/** Most start requests the hint carries to the next bounded pass (#1460). */
+const MAX_CARRIED_STARTS = 8
 /** Most parked admissions one hint carries, and the witness bounds past
  * which the next pass falls back to the ordinary sweep visit. */
 const MAX_CARRIED_ADMISSIONS = 64
@@ -1655,6 +1691,48 @@ export class Dispatcher {
    * raised by a pass that finds a request filed since unread. Every admission
    * path consults it through `admissionBarred` (SPEC §12). */
   private startBarrier: StartTier | undefined
+  /** Per bounded tick (#1460): the admission and intake floor, computed once
+   * from the work window when the tick starts. Undefined in an unbounded
+   * tick, which has no floor, no live start reservations and no carry. */
+  private passPlan: BoundedPassPlan | undefined
+  /** Per bounded stage: the instant past which the stage starts nothing, not
+   * even a part's first item (`floorAt` before the floor, `intakeAt` in
+   * admission). */
+  private stageHardStopAt: number | undefined
+  /** Per bounded tick: whether admission and intake began and ended, which
+   * opens and closes each window's start fit. */
+  private admissionBegan = false
+  private admissionEnded = false
+  private intakeBegan = false
+  private intakeEnded = false
+  /** Per bounded tick: a start window stopped reading on the journal budget. */
+  private earlyReadsClosed = false
+  private lateReadsClosed = false
+  /** Per bounded tick: pending start requests this pass evaluated (reached a
+   * non-time decision). They reserve while still pending and are not carried. */
+  private readonly startsEvaluated = new Set<number>()
+  /** Per bounded tick: waiting work deferred only behind early start
+   * requests not yet evaluated, retried first after intake's scan. */
+  private readonly startDeferred = new Set<string>()
+  /** Per bounded tick: the hint's carried start requests, in read order. */
+  private carriedStarts: number[] = []
+  /** The hint's `starts` entry as last read or written. */
+  private recordedStarts: number[] | undefined
+  /** Per bounded tick: set once the pass has decided its start carry, so hint
+   * writes earlier in the pass keep the recorded carry. */
+  private startCarryFinal = false
+  /**
+   * Per bounded tick: the journal budget (#1460). The estimated start times
+   * of the start-answering resumes this pass owes the next one, each its own
+   * admission lookup plus the preparation estimate, summed. A pass journals a
+   * start request only while that sum is below `W − F`, so every resume the
+   * next pass owes starts before that pass's floor and every request a pass
+   * reads is honored by the end of the next pass. With 1 s lookups and 30 s
+   * preparations at the default window, a pass prepares one request,
+   * journals four whose resumes start at 0, 31, 62 and 93 s, and carries the
+   * rest, which the next pass reads first. Undefined until seeded.
+   */
+  private startJournalCostMs: number | undefined
   /** Per tick: the janitor's work listing, and the nonterminal children of
    * each node indexed from it on the first landing turn that needs them. The
    * landing gate reads its turn candidates here, never from a new listing. */
@@ -1851,6 +1929,7 @@ export class Dispatcher {
       // deferred and did not retry, and leaves its positions.
       if (opts.deadlineAt !== undefined) {
         this.finalizeParkedCarries()
+        this.startCarryFinal = true
         await this.persistDeferrals()
         await this.persistPassCursors()
       }
@@ -1909,6 +1988,23 @@ export class Dispatcher {
     this.lateStartTiersHonored.clear()
     this.lateStartRequests = START_REQUESTS_PER_TICK
     this.startBarrier = undefined
+    this.passPlan =
+      opts.deadlineAt === undefined
+        ? undefined
+        : boundedPassPlan(
+            opts.deadlineAt - this.deps.clock().getTime(),
+            opts.deadlineAt,
+            this.preparationEstimateMs,
+          )
+    this.stageHardStopAt = undefined
+    this.admissionBegan = this.admissionEnded = false
+    this.intakeBegan = this.intakeEnded = false
+    this.earlyReadsClosed = this.lateReadsClosed = false
+    this.startsEvaluated.clear()
+    this.startDeferred.clear()
+    this.carriedStarts = []
+    this.startCarryFinal = false
+    this.startJournalCostMs = undefined
     this.parkedSettled.clear()
     this.deferredAdmissions.clear()
     this.pendingParkedRetries.clear()
@@ -1959,6 +2055,9 @@ export class Dispatcher {
         if (!this.carriedParked.has(slug)) this.carriedParked.set(slug, { decided: false })
       this.carriedWitness = this.recordedParked.witness
     }
+    // Carried start requests (#1460): only a bounded pass reads or rewrites them.
+    this.recordedStarts = deferredWork?.starts === undefined ? undefined : [...deferredWork.starts]
+    if (opts.deadlineAt !== undefined) this.carriedStarts = [...(this.recordedStarts ?? [])]
     // The rotated loops' positions, from the same reduced facts: no read.
     this.passCursors =
       opts.deadlineAt === undefined
@@ -2000,9 +2099,10 @@ export class Dispatcher {
     this.admissionBoundary = !opts.observationOnly && this.claimsCanRun(opts, paused)
     // Start requests this tick cannot read hold back lower-level admission,
     // whichever stage admits it; they reserve only while they can be
-    // honored (`startClaims`).
+    // honored (`startClaims`). A bounded pass sets no barrier: its requests
+    // reserve only while the pass can still evaluate them (#1460).
     this.startBarrier =
-      Object.keys(this.startClaims()).length > 0
+      opts.deadlineAt === undefined && Object.keys(this.startClaims()).length > 0
         ? startBarrier(Object.values(repoFacts.ticketStarts.pending))
         : undefined
     const autoMergeSeedFact = undefined
@@ -2121,10 +2221,42 @@ export class Dispatcher {
     deadlineAt: number,
     run: (stageOpts: TickOpts) => Promise<void>,
   ): Promise<void> {
+    const plan =
+      this.passPlan ??
+      boundedPassPlan(
+        deadlineAt - this.deps.clock().getTime(),
+        deadlineAt,
+        this.preparationEstimateMs,
+      )
     this.pass.begin(stage)
-    await run({ ...opts, deadlineAt: stageCut(stage, this.deps.clock().getTime(), deadlineAt) })
+    // The floor (#1460): a pre-floor stage starts nothing once the floor
+    // begins, and admission nothing once intake's reserve begins.
+    this.stageHardStopAt = isPreFloorStage(stage)
+      ? plan.floorAt
+      : stage === 'admission'
+        ? plan.intakeAt
+        : undefined
+    if (stage === 'admission') this.admissionBegan = true
+    if (stage === 'intake') this.intakeBegan = true
+    try {
+      await run({
+        ...opts,
+        deadlineAt: boundedStageCut(stage, this.deps.clock().getTime(), plan),
+      })
+    } finally {
+      this.stageHardStopAt = undefined
+      if (stage === 'admission') this.admissionEnded = true
+      if (stage === 'intake') this.intakeEnded = true
+    }
     // A final item that crossed the work deadline met no later gate.
     this.pass.end(this.outOfBudget(this.tickOpts))
+  }
+
+  /** Whether the running bounded stage's hard stop has passed (#1460): the
+   * floor for a pre-floor stage, `intakeAt` for admission. Never in an
+   * unbounded pass or in intake. */
+  private hardStopReached(): boolean {
+    return this.stageHardStopAt !== undefined && this.deps.clock().getTime() >= this.stageHardStopAt
   }
 
   /** The per-item gate of every stage loop (#1409): stop once the invocation
@@ -2134,6 +2266,11 @@ export class Dispatcher {
   private stageGate(stageOpts: TickOpts, part: PassStagePart): boolean {
     if (this.outOfBudget(this.tickOpts)) {
       this.pass.stop(part, 'deadline')
+      return true
+    }
+    // Past a hard stop there is no first-item exemption (#1460).
+    if (this.hardStopReached()) {
+      this.pass.stop(part, 'share')
       return true
     }
     if (stageOpts !== this.tickOpts && this.outOfBudget(stageOpts) && this.pass.started(part) > 0) {
@@ -2538,19 +2675,27 @@ export class Dispatcher {
     result: StartPassResult,
   ): Promise<void> {
     const starts = this.store.repositoryFacts().ticketStarts
+    const plan = this.passPlan
     const rank = (request: PendingTicketStart) => START_TIERS.indexOf(startTierOf(request))
     const late = tiers.every((tier) => LATE_START_TIERS.includes(tier))
     // A higher tier's unread request stays ahead of these tiers' starts.
     const readable = tiers.filter((tier) => !this.admissionBarred('start', tier))
-    const matching = Object.values(starts.pending)
-      .filter((request) => readable.includes(startTierOf(request)))
-      .sort((a, b) => rank(a) - rank(b) || a.seq - b.seq)
+    const unordered = Object.values(starts.pending).filter((request) =>
+      readable.includes(startTierOf(request)),
+    )
+    // A bounded pass reads carried requests first within their tier (#1460).
+    const matching =
+      plan === undefined
+        ? unordered.sort((a, b) => rank(a) - rank(b) || a.seq - b.seq)
+        : startReadOrder(unordered, this.carriedStarts)
     const pending = matching.slice(0, late ? this.lateStartRequests : START_REQUESTS_PER_TICK)
     if (paused) return
     // A request filed since the tick started can push one it sampled out of
-    // the allowance: the barrier rises to the highest unread tier.
+    // the allowance: the barrier rises to the highest unread tier. A bounded
+    // pass has no barrier: an unread request is carried instead.
     const unread = matching[pending.length]
     if (
+      plan === undefined &&
       unread !== undefined &&
       this.claimGateOpen() &&
       (this.startBarrier === undefined || rank(unread) < START_TIERS.indexOf(this.startBarrier))
@@ -2581,75 +2726,199 @@ export class Dispatcher {
     const identified =
       tickets.name !== 'hosted' || (await this.ensureActiveIdentities(refs, active))
     if (identified === 'rate-limited') return
-    const identities = this.store.repositoryFacts().ticketStarts.identities
-    const lifecycle = ticketLifecycle(config.tickets)
-    const candidates: { request: PendingTicketStart; ticket: Ticket }[] = []
-    this.pass.total('starts', pending.length)
-    // The stage's share stops further lookups only: every request already
-    // looked up goes on to its claim, so each pass settles or claims its
-    // prefix and the next pass never repeats work this one lost (#1409).
-    for (const request of pending) {
-      if (!this.passItem(opts, 'starts')) break
-      let ref: TicketRef | undefined
-      try {
-        ref = resolveTicketRef(migrations, request.ticket, tickets.name)
-      } catch {
-        ref = undefined
-      }
-      if (ref === undefined || ref.source !== tickets.name) {
-        await this.settleStartRequest(request, 'missing', {
-          detail: `ticket ${request.ticket.source}:${request.ticket.id} is not in the configured ${tickets.name} ticket source`,
-        })
-        continue
-      }
-      let ticket: Ticket | null
-      try {
-        ticket = await tickets.get(ref.id)
-      } catch (error) {
-        if (error instanceof TicketSourceRateLimitError) {
-          await this.sourceFailure(error, 'dependency-check')
-          return
-        }
-        continue
-      }
-      if (ticket === null) {
-        await this.settleStartRequest(request, 'missing', {
-          detail: `no ticket ${ref.id} in the configured ${tickets.name} ticket source`,
-        })
-        continue
-      }
-      const build = this.targetedActiveBuild(ticket.ref, refs, identities)
-      if (build !== undefined) {
-        // A build created after the request is this request's own claim
-        // whose settlement was lost, or intake's claim in the same window.
-        await this.settleStartRequest(
-          request,
-          Date.parse(build.createdAt) > Date.parse(request.ts) ? 'started' : 'already-building',
-          { slug: build.slug },
-        )
-        continue
-      }
-      // Fail closed: a hosted build whose identity is not yet projected might
-      // embody this ticket under a legacy alias.
-      if (identified !== true) continue
-      // Ingesters propose, humans dispatch: only the ready state starts.
-      if (!holdsState(ticket.state, config.tickets.readyState)) {
-        const terminal =
-          ticket.resolved ||
-          holdsState(ticket.state, this.doneState) ||
-          holdsState(ticket.state, lifecycle.rejected)
-        await this.settleStartRequest(request, terminal ? 'terminal' : 'not-ready', {
-          detail: `ticket ${ticket.ref.id} is in ${ticket.state ?? 'an unreported state'}, not ${config.tickets.readyState}`,
-        })
-        continue
-      }
-      if (this.preparing(ticket.ref.source, ticket.ref.id)) continue
-      candidates.push({ request, ticket })
+    const ctx: StartLookupContext = {
+      refs,
+      identified,
+      identities: this.store.repositoryFacts().ticketStarts.identities,
+      lifecycle: ticketLifecycle(config.tickets),
+      migrations,
     }
-    // A looked-up request's claim is in-flight work: only the invocation
-    // budget stops it, never the stage's cut.
-    const claimOpts = this.tickOpts.deadlineAt === undefined ? opts : this.tickOpts
-    if (candidates.length === 0 || this.outOfBudget(claimOpts)) return
+    this.pass.total('starts', pending.length)
+    const claim = (
+      candidates: StartCandidate[],
+      gateOpts: TickOpts,
+      preparationDeadlineAt?: number,
+    ) =>
+      this.claimStartCandidates(
+        candidates,
+        { report, launched, autoMergeUser, paused, refs, result },
+        gateOpts,
+        preparationDeadlineAt,
+      )
+    if (plan === undefined) {
+      // The stage's share stops further lookups only: every request already
+      // looked up goes on to its claim, so each pass settles or claims its
+      // prefix and the next pass never repeats work this one lost (#1409).
+      const candidates: StartCandidate[] = []
+      for (const request of pending) {
+        if (!this.passItem(opts, 'starts')) break
+        const looked = await this.lookupStartRequest(request, ctx)
+        if (looked === 'rate-limited') return
+        if (typeof looked === 'object') candidates.push(looked)
+      }
+      await claim(candidates, opts)
+      return
+    }
+    // A bounded pass decides each request as it reads it (#1460): a claim
+    // never waits behind later lookups. Every lookup admission starts before
+    // `intakeAt` is decided in this pass: its claim's gates run to
+    // `intakeCut`, and a preparation that cannot finish before `intakeAt`
+    // has its admission journaled instead. Inside intake, late tiers run in
+    // intake's own window.
+    const gateOpts = late ? opts : { ...this.tickOpts, deadlineAt: plan.intakeCut }
+    const preparationDeadlineAt = late ? plan.intakeCut : plan.intakeAt
+    this.seedStartJournalCost()
+    for (const request of pending) {
+      // A journaled request is resumed by the next pass's deferred stage and
+      // settles there: never looked up again.
+      if (this.requestPreparing(request)) {
+        this.startsEvaluated.add(request.seq)
+        this.pass.item('starts', false)
+        continue
+      }
+      // The journal budget: stop reading once the resumes this pass owes the
+      // next one would no longer all start before that pass's floor. The
+      // unread requests are carried and read first next pass.
+      if ((this.startJournalCostMs ?? 0) >= plan.floorAt - plan.windowStartAt) {
+        if (late) this.lateReadsClosed = true
+        else this.earlyReadsClosed = true
+        this.pass.stop('starts', 'share')
+        break
+      }
+      if (!this.passItem(opts, 'starts')) break
+      const looked = await this.lookupStartRequest(request, ctx)
+      if (looked === 'rate-limited') return
+      if (looked === 'waiting') this.startsEvaluated.add(request.seq)
+      if (typeof looked === 'object') await claim([looked], gateOpts, preparationDeadlineAt)
+    }
+  }
+
+  /** Bounded only (#1460): whether a request's ticket already has an
+   * unresolved preparation, matched without source reads. */
+  private requestPreparing(request: PendingTicketStart): boolean {
+    let ref: TicketRef
+    try {
+      ref = resolveTicketRef(
+        this.store.repositoryFacts().ticketMigrations,
+        request.ticket,
+        this.deps.tickets.name,
+      )
+    } catch {
+      return false
+    }
+    return this.preparing(ref.source, ref.id)
+  }
+
+  /** Seed the journal budget once per bounded tick with the start-answering
+   * attempts an earlier pass journaled that are still unresumed, each
+   * counted as one preparation estimate. In memory. */
+  private seedStartJournalCost(): void {
+    if (this.startJournalCostMs !== undefined) return
+    const facts = this.store.repositoryFacts()
+    const own =
+      this.tickOpts.deadlineAt === undefined
+        ? undefined
+        : new Date(this.tickOpts.deadlineAt).toISOString()
+    let cost = 0
+    for (const attempt of Object.values(facts.preparation))
+      if (
+        this.interruptedByDeadline(attempt) &&
+        attempt.workDeadlineAt !== own &&
+        facts.ticketStarts.pending[ticketStartKey(attempt.ticket)] !== undefined
+      )
+        cost += this.preparationEstimateMs
+    this.startJournalCostMs = cost
+  }
+
+  /** Look up one start request and settle it when the lookup decides it:
+   * a candidate to claim, `waiting` on a gate that leaves it pending, or
+   * `rate-limited`. One targeted `get`; a bounded pass measures it. */
+  private async lookupStartRequest(
+    request: PendingTicketStart,
+    ctx: StartLookupContext,
+  ): Promise<StartCandidate | 'settled' | 'waiting' | 'rate-limited'> {
+    const { tickets, config } = this.deps
+    let ref: TicketRef | undefined
+    try {
+      ref = resolveTicketRef(ctx.migrations, request.ticket, tickets.name)
+    } catch {
+      ref = undefined
+    }
+    if (ref === undefined || ref.source !== tickets.name) {
+      await this.settleStartRequest(request, 'missing', {
+        detail: `ticket ${request.ticket.source}:${request.ticket.id} is not in the configured ${tickets.name} ticket source`,
+      })
+      return 'settled'
+    }
+    let ticket: Ticket | null
+    const lookupStart = this.deps.clock().getTime()
+    try {
+      ticket = await tickets.get(ref.id)
+    } catch (error) {
+      if (error instanceof TicketSourceRateLimitError) {
+        await this.sourceFailure(error, 'dependency-check')
+        return 'rate-limited'
+      }
+      return 'waiting'
+    }
+    const lookupMs = Math.max(0, this.deps.clock().getTime() - lookupStart)
+    if (ticket === null) {
+      await this.settleStartRequest(request, 'missing', {
+        detail: `no ticket ${ref.id} in the configured ${tickets.name} ticket source`,
+      })
+      return 'settled'
+    }
+    const build = this.targetedActiveBuild(ticket.ref, ctx.refs, ctx.identities)
+    if (build !== undefined) {
+      // A build created after the request is this request's own claim
+      // whose settlement was lost, or intake's claim in the same window.
+      await this.settleStartRequest(
+        request,
+        Date.parse(build.createdAt) > Date.parse(request.ts) ? 'started' : 'already-building',
+        { slug: build.slug },
+      )
+      return 'settled'
+    }
+    // Fail closed: a hosted build whose identity is not yet projected might
+    // embody this ticket under a legacy alias.
+    if (ctx.identified !== true) return 'waiting'
+    // Ingesters propose, humans dispatch: only the ready state starts.
+    if (!holdsState(ticket.state, config.tickets.readyState)) {
+      const terminal =
+        ticket.resolved ||
+        holdsState(ticket.state, this.doneState) ||
+        holdsState(ticket.state, ctx.lifecycle.rejected)
+      await this.settleStartRequest(request, terminal ? 'terminal' : 'not-ready', {
+        detail: `ticket ${ticket.ref.id} is in ${ticket.state ?? 'an unreported state'}, not ${config.tickets.readyState}`,
+      })
+      return 'settled'
+    }
+    if (this.preparing(ticket.ref.source, ticket.ref.id)) return 'waiting'
+    return { request, ticket, lookupMs }
+  }
+
+  /** Claim looked-up start candidates through `dispatch()`'s gates and
+   * settle each one that reaches a decision. `gateOpts` bounds every gate of
+   * the targeted call; `preparationDeadlineAt`, when set, is what the
+   * preparation estimate is measured against. */
+  private async claimStartCandidates(
+    candidates: StartCandidate[],
+    ctx: {
+      report: TickReport
+      launched: Set<string>
+      autoMergeUser: string | undefined
+      paused: boolean
+      refs: ActiveTicketRef[]
+      result: StartPassResult
+    },
+    gateOpts: TickOpts,
+    preparationDeadlineAt?: number,
+  ): Promise<void> {
+    const { report, launched, autoMergeUser, paused, refs, result } = ctx
+    const { config } = this.deps
+    const starts = this.store.repositoryFacts().ticketStarts
+    const bounded = this.passPlan !== undefined
+    if (candidates.length === 0 || this.outOfBudget(gateOpts)) return
     // Capacity is measured from the facts this tick's janitor, recovery and
     // lease sweep already read (`servedBuildFacts`): a build is read again
     // only when the tick skipped it or wrote to it since, so neither a wait
@@ -2679,6 +2948,11 @@ export class Dispatcher {
           !!ticket.blockedBy?.length &&
           !this.startBlockersChecked.has(request.seq)),
     )
+    // A candidate with no slot in its tier is evaluated: it waits pending.
+    if (bounded)
+      for (const { request } of candidates)
+        if (!passing.some((entry) => entry.request === request))
+          this.startsEvaluated.add(request.seq)
     if (passing.length === 0) return
     for (const { request, ticket } of passing)
       if (!free(request) && ticket.kind !== 'node') this.startBlockersChecked.add(request.seq)
@@ -2690,11 +2964,18 @@ export class Dispatcher {
       outcomes: new Map(),
       measured,
       budgets,
+      ...(bounded
+        ? {
+            reached: new Set<string>(),
+            lookupMs: new Map(passing.map(({ ticket, lookupMs }) => [ticket.ref.id, lookupMs])),
+            ...(preparationDeadlineAt !== undefined ? { preparationDeadlineAt } : {}),
+          }
+        : {}),
     }
     const scratch = emptyTickReport()
     this.startPass = true
     try {
-      await this.dispatch(scratch, launched, autoMergeUser, paused, claimOpts, undefined, targeted)
+      await this.dispatch(scratch, launched, autoMergeUser, paused, gateOpts, undefined, targeted)
     } finally {
       this.startPass = false
       for (const counter of [
@@ -2709,6 +2990,9 @@ export class Dispatcher {
       ] as const)
         report[counter] += scratch[counter]
       for (const { request, ticket } of passing) {
+        // Decided, or waiting on a gate the claim loop reached: evaluated.
+        if (targeted.outcomes.has(ticket.ref.id) || targeted.reached?.has(ticket.ref.id))
+          this.startsEvaluated.add(request.seq)
         const settled = targeted.outcomes.get(ticket.ref.id)
         if (settled === undefined) continue
         const { outcome, ...extra } = settled
@@ -5109,9 +5393,62 @@ export class Dispatcher {
   }
 
   /** Pending operator start requests by tier; nothing while no claim can
-   * run. In memory, like `claims`. */
+   * run. In memory, like `claims`. A bounded pass counts only the requests
+   * it can still honor (`honorableStarts`, #1460). */
   private startClaims(): Partial<Record<StartTier, number>> {
-    return this.claimGateOpen() ? startClaimDemand(this.store.repositoryFacts()) : {}
+    if (!this.claimGateOpen()) return {}
+    const facts = this.store.repositoryFacts()
+    if (this.passPlan === undefined) return startClaimDemand(facts)
+    return facts.settings.paused ? {} : startDemandOf(this.honorableStarts())
+  }
+
+  /**
+   * The pending start requests a bounded pass reserves capacity for (#1460):
+   * every request it already evaluated that is still pending, plus as many
+   * unevaluated requests, in read order, as preparations still fit in the
+   * window that evaluates them. Early tiers (manual, urgent) fit in
+   * admission, until `intakeAt`; late tiers in intake, until `intakeCut`.
+   * Before a window begins it is measured from its own start; once it ended,
+   * or stopped reading on the journal budget, it fits nothing. A request
+   * whose ticket has an interrupted preparation reserves nothing: that
+   * attempt already holds the slot. In memory over the tick's facts.
+   */
+  private honorableStarts(): PendingTicketStart[] {
+    const plan = this.passPlan
+    const facts = this.store.repositoryFacts()
+    const pending = Object.values(facts.ticketStarts.pending)
+    if (plan === undefined || pending.length === 0) return []
+    const now = this.deps.clock().getTime()
+    const p = this.preparationEstimateMs
+    const earlyFit =
+      this.admissionEnded || this.earlyReadsClosed
+        ? 0
+        : startFit(
+            plan.intakeAt,
+            this.admissionBegan ? now : Math.max(now, plan.floorAt),
+            p,
+            START_REQUESTS_PER_TICK,
+          )
+    const lateFit =
+      this.intakeEnded || this.lateReadsClosed
+        ? 0
+        : startFit(
+            plan.intakeCut,
+            this.intakeBegan ? now : Math.max(now, plan.intakeAt),
+            p,
+            START_REQUESTS_PER_TICK,
+          )
+    const excluded = new Set<string>()
+    for (const attempt of Object.values(facts.preparation))
+      if (this.interruptedByDeadline(attempt)) excluded.add(ticketStartKey(attempt.ticket))
+    return honorableStartsOf({
+      pending,
+      carried: this.carriedStarts,
+      evaluated: this.startsEvaluated,
+      earlyFit,
+      lateFit,
+      excluded,
+    })
   }
 
   /** One parked waiter's admission into a free slot (SPEC §12 "Slot admission
@@ -5129,8 +5466,27 @@ export class Dispatcher {
     builds: readonly CapacityBuild[],
   ): 'admit' | 'wait' | 'defer' {
     if (this.admissionBarred('waiting', priority)) return 'wait'
-    if (occupied + reservedAhead(projection, { slug, priority }) >= this.deps.config.capacity)
+    const ahead = reservedAhead(projection, { slug, priority })
+    if (occupied + ahead >= this.deps.config.capacity) {
+      // A bounded pass's early start requests that admission has not yet
+      // evaluated reserve only by prediction (#1460): waiting work they alone
+      // turn away is decided again after intake's scan, once admission has
+      // ended and the prediction is settled.
+      if (this.passPlan !== undefined && !this.admissionEnded) {
+        const unevaluated = startDemandOf(
+          this.honorableStarts().filter(
+            (request) =>
+              EARLY_START_TIERS.includes(startTierOf(request)) &&
+              !this.startsEvaluated.has(request.seq),
+          ),
+        )
+        if (occupied + ahead - startsAhead(unevaluated, priority) < this.deps.config.capacity) {
+          this.startDeferred.add(slug)
+          return 'defer'
+        }
+      }
       return 'wait'
+    }
     const boundary =
       this.admissionBoundary &&
       !this.carriedParked.has(slug) &&
@@ -5279,6 +5635,9 @@ export class Dispatcher {
    * through node admission, a proposer through proposer admission. Without a
    * completed evaluation nothing launches: the waiters stay reserved in
    * `slotWaiters` against claims at their level and are decided again next tick.
+   * A bounded pass's start-deferred waiters (#1460) are retried first and
+   * need no completed evaluation: what held them back was a start request
+   * reservation that admission has since settled.
    */
   private async admitDeferredParked(
     report: TickReport,
@@ -5286,11 +5645,31 @@ export class Dispatcher {
     paused: boolean,
     opts: TickOpts,
   ): Promise<void> {
+    this.pass.total('parked', 0)
+    // Start-deferred waiters first (#1460): once intake's scan is done, so
+    // they never spend its listing, preflight or claim. Admission has ended,
+    // so a start request time stopped no longer reserves. Urgent first.
+    const startDeferred = [...this.deferredAdmissions]
+      .filter(([slug]) => this.startDeferred.has(slug))
+      .sort(([a], [b]) => this.waiterRank(a) - this.waiterRank(b))
+    for (const [slug] of startDeferred) {
+      this.deferredAdmissions.delete(slug)
+      this.startDeferred.delete(slug)
+    }
+    if (startDeferred.length > 0 && !this.budgetSpent(opts)) {
+      // Claims already evaluated: a retry never defers on them again.
+      if (this.claimsEvaluated) this.admissionBoundary = false
+      this.pass.total('parked', startDeferred.length)
+      for (const [slug, kind] of startDeferred) {
+        if (!this.passItem(opts, 'parked')) break
+        await this.retryDeferredAdmission(slug, kind, report, launched, paused, opts)
+      }
+    }
+    // A retry that deferred again on the claims boundary is decided below.
     const deferred = [...this.deferredAdmissions]
     this.deferredAdmissions.clear()
-    this.pass.total('parked', 0)
     if (deferred.length === 0) {
-      this.lastForcedDeferralKey = undefined
+      if (startDeferred.length === 0) this.lastForcedDeferralKey = undefined
       return
     }
     if (!this.claimsEvaluated) return
@@ -5301,42 +5680,64 @@ export class Dispatcher {
     this.pass.total('parked', deferred.length)
     for (const [slug, kind] of deferred) {
       if (!this.passItem(opts, 'parked')) return
-      if (launched.has(slug)) {
-        this.pendingParkedRetries.delete(slug)
-        continue
-      }
-      try {
-        const record = await this.store.getBuild(slug)
-        if (record === null) continue
-        // The retry runs: nothing is carried for it (#1435).
-        this.pendingParkedRetries.delete(slug)
-        if (kind === 'leaf')
-          await this.sweepBuild(record, report, launched, paused, this.deps.clock().getTime())
-        else if (kind === 'node') {
-          const builds = await this.capacityBuilds()
-          const build = builds.find((entry) => entry.record.slug === slug)
-          // A deferred reconcile launches only through the cascade.
-          if (build && nodeSlotNeed(build, this.deps.clock())?.request === 'reconcile')
-            await this.cascadeNode(record, build.state, report, launched, opts)
-          else if (build) await this.admitNode(build, this.deps.clock(), report, launched)
-        } else {
-          const builds = await this.capacityBuilds()
-          await this.admitProposers(builds, this.deps.clock(), report, launched, opts, slug)
-        }
-      } catch (error) {
-        rethrowAuthorityLapse(error)
-        if (isRecoveryDeferred(error)) {
-          await this.noteDeferral(slug, recoveryStepOf(error) ?? 'resume', errorText(error))
-          continue
-        }
-        if (error instanceof ForgeRequestDeferred || error instanceof MixedVersionDeferral) continue
-        if (error instanceof ForgeCooldown) throw error
-        const message =
-          error instanceof Error || isForgeFailure(error) ? error.message : String(error)
-        report.janitorDiagnostics.push(`build ${slug}: deferred admission failed — ${message}`)
-      }
+      await this.retryDeferredAdmission(slug, kind, report, launched, paused, opts)
     }
     if (this.forcedDeferralKey !== undefined) this.lastForcedDeferralKey = this.forcedDeferralKey
+  }
+
+  /** A start-deferred waiter's level rank, from the slot waiters intake
+   * reserved for it; normal when unrecorded (a node or proposer). */
+  private waiterRank(slug: string): number {
+    return priorityRank(
+      this.slotWaiters.get(slug) ?? this.pendingParkedRetries.get(slug) ?? 'normal',
+    )
+  }
+
+  /** One deferred admission's retry through its generic path, with fresh
+   * state: a leaf through the lease sweep's per-build pass, a node through
+   * node admission, a proposer through proposer admission. */
+  private async retryDeferredAdmission(
+    slug: string,
+    kind: 'leaf' | 'node' | 'proposer',
+    report: TickReport,
+    launched: Set<string>,
+    paused: boolean,
+    opts: TickOpts,
+  ): Promise<void> {
+    if (launched.has(slug)) {
+      this.pendingParkedRetries.delete(slug)
+      return
+    }
+    try {
+      const record = await this.store.getBuild(slug)
+      if (record === null) return
+      // The retry runs: nothing is carried for it (#1435).
+      this.pendingParkedRetries.delete(slug)
+      if (kind === 'leaf')
+        await this.sweepBuild(record, report, launched, paused, this.deps.clock().getTime())
+      else if (kind === 'node') {
+        const builds = await this.capacityBuilds()
+        const build = builds.find((entry) => entry.record.slug === slug)
+        // A deferred reconcile launches only through the cascade.
+        if (build && nodeSlotNeed(build, this.deps.clock())?.request === 'reconcile')
+          await this.cascadeNode(record, build.state, report, launched, opts)
+        else if (build) await this.admitNode(build, this.deps.clock(), report, launched)
+      } else {
+        const builds = await this.capacityBuilds()
+        await this.admitProposers(builds, this.deps.clock(), report, launched, opts, slug)
+      }
+    } catch (error) {
+      rethrowAuthorityLapse(error)
+      if (isRecoveryDeferred(error)) {
+        await this.noteDeferral(slug, recoveryStepOf(error) ?? 'resume', errorText(error))
+        return
+      }
+      if (error instanceof ForgeRequestDeferred || error instanceof MixedVersionDeferral) return
+      if (error instanceof ForgeCooldown) throw error
+      const message =
+        error instanceof Error || isForgeFailure(error) ? error.message : String(error)
+      report.janitorDiagnostics.push(`build ${slug}: deferred admission failed — ${message}`)
+    }
   }
 
   /** The deferral key a forced admission scan is bounded by: the deferred
@@ -5366,14 +5767,15 @@ export class Dispatcher {
     // accepted. One clock reading serves every stage of the pass.
     const now = this.deps.clock()
     await this.advanceOptimizationNodes(report, opts, entries, now)
-    // Between steps only the invocation budget stops admission: each step's
-    // own loop gets its first item past the stage's cut (#1409).
-    if (this.outOfBudget(this.tickOpts)) return
+    // Between steps only the invocation budget and intake's reserve stop
+    // admission: each step's own loop gets its first item past the stage's
+    // cut (#1409), never past `intakeAt` (#1460).
+    if (this.outOfBudget(this.tickOpts) || this.hardStopReached()) return
     const builds = (await this.capacityBuilds()).sort((a, b) =>
       a.record.slug < b.record.slug ? -1 : a.record.slug > b.record.slug ? 1 : 0,
     )
     await this.releaseStrandedNodeWorkspaces(builds, now, launched, report, opts)
-    if (this.outOfBudget(this.tickOpts)) return
+    if (this.outOfBudget(this.tickOpts) || this.hardStopReached()) return
     await this.adoptLegacyNodeRunners(builds, now, report)
     // A node asking for a verification slot, and one admitted for
     // verification whose runner never started or was lost: nothing else
@@ -9499,15 +9901,67 @@ export class Dispatcher {
       'deferred',
       this.carriedOutstanding.size + carriedPreparations + carriedAdmissions,
     )
+    // Journaled start admissions first (#1460), in start read order and
+    // ahead of parked work, as operator starts outrank it (SPEC §12): each
+    // one's slot was decided when it was journaled. Only the work deadline
+    // and the floor stop them, never the stage's share, so every request a
+    // pass journaled is honored by the end of the next pass.
+    const answering = this.startAnsweringPreparations()
+    if (answering.length > 0)
+      await this.resumeCarriedPreparations(answering, report, launched, paused, () => {
+        if (this.outOfBudget(this.tickOpts) || this.hardStopReached()) {
+          this.pass.stop('deferred', this.outOfBudget(this.tickOpts) ? 'deadline' : 'share')
+          return false
+        }
+        this.pass.item('deferred')
+        return true
+      })
     if (this.carriedOutstanding.size > 0)
       await this.serviceDeferredBuilds(report, launched, paused, opts)
     // Carried parked admissions (#1435), decided before any stage can be cut.
     if (carriedAdmissions > 0) await this.serviceCarriedAdmissions(report, launched, paused, opts)
     // Carried ticket preparations (#1431), after the carried builds: each
     // attempt resumes from its durable boundaries, with no fleet read.
-    for (const attempt of [...this.carriedPreparationsOutstanding.keys()]) {
-      if (!this.passItem(opts, 'deferred')) break
-      const entry = this.carriedPreparationsOutstanding.get(attempt)!
+    await this.resumeCarriedPreparations(
+      [...this.carriedPreparationsOutstanding.keys()],
+      report,
+      launched,
+      paused,
+      () => this.passItem(opts, 'deferred'),
+    )
+    await this.persistDeferrals()
+  }
+
+  /** In a bounded pass, the carried preparations that answer a pending start
+   * request, in start read order. In memory. */
+  private startAnsweringPreparations(): string[] {
+    if (this.passPlan === undefined) return []
+    const facts = this.store.repositoryFacts()
+    const order = startReadOrder(Object.values(facts.ticketStarts.pending), this.carriedStarts).map(
+      ({ seq }) => seq,
+    )
+    const answering: { attempt: string; index: number }[] = []
+    for (const attempt of this.carriedPreparationsOutstanding.keys()) {
+      const held = facts.preparation[attempt]
+      const request = held === undefined ? undefined : this.pendingStartFor(held)
+      if (request !== undefined) answering.push({ attempt, index: order.indexOf(request.seq) })
+    }
+    return answering.sort((a, b) => a.index - b.index).map(({ attempt }) => attempt)
+  }
+
+  /** Resume carried ticket preparations (#1431) while `gate` allows. */
+  private async resumeCarriedPreparations(
+    attempts: readonly string[],
+    report: TickReport,
+    launched: Set<string>,
+    paused: boolean,
+    gate: () => boolean,
+  ): Promise<void> {
+    for (const attempt of attempts) {
+      const entry = this.carriedPreparationsOutstanding.get(attempt)
+      // Resumed earlier this pass, or retired.
+      if (entry === undefined || this.tickResumedAttempts.has(attempt)) continue
+      if (!gate()) break
       const held = this.store.repositoryFacts().preparation[attempt]
       if (held === undefined) {
         this.carriedPreparationsOutstanding.delete(attempt)
@@ -9530,7 +9984,6 @@ export class Dispatcher {
       if (outcome !== 'waiting' && !interrupted && !this.tickPreparationCarries.has(attempt))
         this.carriedPreparationsOutstanding.delete(attempt)
     }
-    await this.persistDeferrals()
   }
 
   /**
@@ -9920,6 +10373,41 @@ export class Dispatcher {
     }
   }
 
+  /** The hint's `starts` entry this tick would write (#1460): the pending
+   * start requests this bounded pass did not evaluate, in read order, capped
+   * at eight, leaving out any whose ticket has an interrupted preparation
+   * (its resume answers it). Until the pass decides its carry, and in a pass
+   * that is paused or whose claim gate is closed, the recorded entry is kept.
+   * An unbounded tick keeps the entry as read. */
+  private nextStartCarry(): number[] | undefined {
+    if (this.passPlan === undefined || !this.startCarryFinal) return this.recordedStarts
+    if (this.tickPaused || !this.claimGateOpen()) return this.recordedStarts
+    const facts = this.store.repositoryFacts()
+    const excluded = new Set<string>()
+    for (const attempt of Object.values(facts.preparation))
+      if (this.interruptedByDeadline(attempt)) excluded.add(ticketStartKey(attempt.ticket))
+    const carry = startReadOrder(Object.values(facts.ticketStarts.pending), this.carriedStarts)
+      .filter(
+        (request) =>
+          !this.startsEvaluated.has(request.seq) && !excluded.has(ticketStartKey(request.ticket)),
+      )
+      .slice(0, MAX_CARRIED_STARTS)
+    return carry.length > 0 ? carry.map(({ seq }) => seq) : undefined
+  }
+
+  /** The report line naming the start requests this pass carried. */
+  private startCarryLine(): string | undefined {
+    if (this.passPlan === undefined || !this.startCarryFinal) return undefined
+    const carry = this.nextStartCarry()
+    if (carry === undefined || carry.length === 0) return undefined
+    const pending = Object.values(this.store.repositoryFacts().ticketStarts.pending)
+    const ids = carry.flatMap((seq) => {
+      const request = pending.find((entry) => entry.seq === seq)
+      return request === undefined ? [] : [request.ticket.id]
+    })
+    return `start requests carried to the next pass: ${ids.join(', ')}`
+  }
+
   /** This tick's carried preparations not yet named in a report or teardown
    * line, each marked reported. */
   private unreportedPreparationCarries(): string[] {
@@ -10030,8 +10518,10 @@ export class Dispatcher {
       const tickets = this.nextPreparationCarryList()
       const recordedTickets = this.recordedPreparationCarries
       const parked = this.nextParked()
+      const starts = this.nextStartCarry()
       if (
         JSON.stringify(parked ?? null) === JSON.stringify(this.recordedParked ?? null) &&
+        JSON.stringify(starts ?? null) === JSON.stringify(this.recordedStarts ?? null) &&
         next.length === recorded.length &&
         next.every(
           (entry, i) =>
@@ -10057,6 +10547,7 @@ export class Dispatcher {
             builds: next,
             ...(tickets.length > 0 ? { tickets } : {}),
             ...(parked !== undefined ? { parked } : {}),
+            ...(starts !== undefined ? { starts } : {}),
           },
         }),
       )
@@ -10064,6 +10555,7 @@ export class Dispatcher {
         this.recordedDeferrals = next
         this.recordedPreparationCarries = tickets
         this.recordedParked = parked
+        this.recordedStarts = starts
       } else if (outcome !== false) this.deferralWriteFailure = outcome
     })
     this.deferralWrites = write.catch(() => {})
@@ -10134,6 +10626,8 @@ export class Dispatcher {
       report.preparationsCarried = this.tickPreparationCarries.size
     report.deferredDiagnostics.push(...this.unreportedPreparationCarries())
     report.deferredDiagnostics.push(...this.unreportedParkedCarries())
+    const startCarry = this.startCarryLine()
+    if (startCarry !== undefined) report.deferredDiagnostics.push(startCarry)
     if (this.deferralWriteFailure !== undefined)
       report.deferredDiagnostics.push(
         `deferred work not recorded for the next invocation — ${this.deferralWriteFailure}`,
@@ -10851,6 +11345,7 @@ export class Dispatcher {
     if (readback === 'abandoned') return 'done'
     if (readback !== 'absent') {
       await this.preparationResolved(attempt, 'owned')
+      await this.settleResumedStart(attempt, { outcome: 'started', slug: readback.owned.slug })
       return this.serviceCarriedStart(
         readback.owned,
         { step: 'provision' },
@@ -10881,8 +11376,9 @@ export class Dispatcher {
     if (!attempt.claimed) {
       if (is(attempt.readyState)) {
         // Still Ready: no claim applied. A ticket that no longer qualifies
-        // is released with no tracker write, and intake re-evaluates it.
-        if (!this.tickAcceptsNewWork) {
+        // is released with no tracker write, and intake re-evaluates it. A
+        // start request is honored whatever intake says (#1460).
+        if (!this.tickAcceptsNewWork && this.pendingStartFor(attempt) === undefined) {
           await this.preparationResolved(
             attempt,
             'lost-claim',
@@ -10966,6 +11462,7 @@ export class Dispatcher {
       attempt.level ??
       (await this.attemptClaimTiers([ticket])).get(ticket.ref.id) ??
       (this.deps.tickets.priority ? ticketPriority(ticket) : 'normal')
+    let decided: TargetedOutcome | undefined
     const outcome = await this.prepareTicket({
       ticket,
       attempt,
@@ -10973,11 +11470,34 @@ export class Dispatcher {
       level,
       report,
       launched,
-      settle: () => {},
+      settle: (reported) => {
+        decided = reported
+      },
       part,
       resume: true,
     })
+    // A journaled start admission's request settles with its preparation's
+    // decision (#1460); a released attempt leaves it pending for admission.
+    if (decided !== undefined) await this.settleResumedStart(attempt, decided)
     return outcome === 'started' || outcome === 'left' || outcome === 'blocked' ? 'done' : 'waiting'
+  }
+
+  /** The pending start request naming an attempt's ticket, if any. In memory. */
+  private pendingStartFor(attempt: TicketPreparation): PendingTicketStart | undefined {
+    return this.store.repositoryFacts().ticketStarts.pending[ticketStartKey(attempt.ticket)]
+  }
+
+  /** Settle the pending start request a resumed preparation answers (#1460):
+   * the build it created is that request's claim, as the lookup's own rule
+   * reads it. Nothing when no request names the ticket. */
+  private async settleResumedStart(
+    attempt: TicketPreparation,
+    decided: TargetedOutcome,
+  ): Promise<void> {
+    const request = this.pendingStartFor(attempt)
+    if (request === undefined) return
+    const { outcome, ...extra } = decided
+    await this.settleStartRequest(request, outcome, extra)
   }
 
   private async recoverTicketPreparation(attempt: TicketPreparation): Promise<void> {
@@ -11179,13 +11699,22 @@ export class Dispatcher {
     // A ready ticket with a pending non-manual start request is left to the
     // start pass of its tier, which claims requests oldest first ahead of
     // that level's ready tickets. In memory over the tick's repository facts.
-    // The requests the budgets reserved for (`startClaims`).
+    // The requests the budgets reserved for (`startClaims`): in a bounded
+    // pass, those it can still honor, sampled with the demand.
+    const bounded = this.passPlan !== undefined
     const reservedStarts = new Set(
-      Object.keys(startDemand).length > 0 ? Object.values(pendingStarts).map(({ seq }) => seq) : [],
+      bounded
+        ? this.honorableStarts().map(({ seq }) => seq)
+        : Object.keys(startDemand).length > 0
+          ? Object.values(pendingStarts).map(({ seq }) => seq)
+          : [],
     )
+    // A bounded pass leaves every start-requested ticket to admission, which
+    // reads it in order under the journal budget (#1460); an unbounded pass's
+    // start barrier keeps intake off unread manual requests.
     const requested = (ticket: Ticket): boolean => {
       const request = pendingStarts[ticketStartKey(ticket.ref)]
-      return request !== undefined && startTierOf(request) !== 'manual'
+      return request !== undefined && (bounded || startTierOf(request) !== 'manual')
     }
     // Each ready ticket's claim tier: an optimization attempt claims at its
     // node's current build priority, any other ticket at its own priority
@@ -11330,7 +11859,9 @@ export class Dispatcher {
     ) {
       if (checkpoint === undefined) return
       await this.sourceCondition(undefined, 'ready-scan')
-      if (!this.outOfBudget(opts)) {
+      // A bounded intake stops claiming before the work deadline so its due
+      // scan completes (#1460): the scan is gated on the work deadline.
+      if (!this.outOfBudget(this.passPlan !== undefined ? this.tickOpts : opts)) {
         await this.completeScan(checkpoint, report)
         // No ticket can claim or count as demand: this scan decided claims
         // at every level.
@@ -11553,6 +12084,7 @@ export class Dispatcher {
         claimLoopCompleted = false
         break
       }
+      targeted?.reached?.add(ticket.ref.id)
       const level = tierOf(ticket)
       // Before this level's first ready ticket, its own and every higher late
       // start tier claims its pending requests (SPEC §12 "Slot admission
@@ -11655,13 +12187,28 @@ export class Dispatcher {
       // Cancellation and a priority change are checked again before claiming.
       if (targeted && !(await this.startStillPending(targeted, ticket))) continue
       // A bounded pass does not start a preparation it cannot finish before
-      // its work deadline (#1431). Intake's admission is journaled and the
-      // next invocation prepares it first; a start request's own pending
-      // request is already its carry. Time only shrinks: stop claiming.
-      if (this.preparationWontFit()) {
+      // its work deadline (#1431), or, for admission's start claims, before
+      // intake's reserve (#1460). The admission is journaled and the next
+      // invocation prepares it first; a start request's admission likewise,
+      // its request settling when the resumed preparation decides. Time only
+      // shrinks: intake stops claiming; each further start claim is one
+      // append, never a preparation.
+      if (this.preparationWontFit(opts, targeted)) {
         claimLoopCompleted = false
         attempt.level = this.claimedLevel(ticket, startTier(ticket), tierOf)
-        if (!targeted && (await this.deferPreparation(attempt, part ?? 'tickets'))) {
+        if (targeted) {
+          if (await this.deferPreparation(attempt, 'starts')) {
+            if (ticket.kind !== 'node') targeted.budgets[startTier(ticket)] -= 1
+            this.startJournalCostMs =
+              (this.startJournalCostMs ?? 0) +
+              (targeted.lookupMs?.get(ticket.ref.id) ?? 0) +
+              this.preparationEstimateMs
+            continue
+          }
+          targeted.reached?.delete(ticket.ref.id)
+          break
+        }
+        if (await this.deferPreparation(attempt, part ?? 'tickets')) {
           report.queued -= 1
           if (ticket.kind !== 'node') for (const entry of TICKET_PRIORITIES) budgets[entry] -= 1
         }
@@ -11681,6 +12228,7 @@ export class Dispatcher {
       })
       if (outcome === 'blocked') continue
       if (outcome === 'stop') {
+        targeted?.reached?.delete(ticket.ref.id)
         claimLoopCompleted = false
         break
       }
@@ -11695,7 +12243,11 @@ export class Dispatcher {
         break
       }
     }
-    if (checkpoint !== undefined && scanSuccessful && !this.outOfBudget(opts)) {
+    if (
+      checkpoint !== undefined &&
+      scanSuccessful &&
+      !this.outOfBudget(this.passPlan !== undefined ? this.tickOpts : opts)
+    ) {
       await this.completeScan(checkpoint, report, waiting)
       // The only other place this tick authorizes deferred admissions.
       if (claimLoopCompleted) this.claimsEvaluated = true
@@ -12029,13 +12581,14 @@ export class Dispatcher {
     else delete attempt.claimDeferred
   }
 
-  /** Whether a bounded pass has too little time left before its work
-   * deadline to start a ticket preparation. Pure clock arithmetic. */
-  private preparationWontFit(): boolean {
-    const deadline = this.tickOpts.deadlineAt
-    return (
-      deadline !== undefined && deadline - this.deps.clock().getTime() < this.preparationEstimateMs
-    )
+  /** Whether a bounded pass has too little time left to start a ticket
+   * preparation: before the claim's own deadline (a start claim's
+   * preparation deadline, else the claim options' deadline, else the work
+   * deadline). Pure clock arithmetic; never in an unbounded pass. */
+  private preparationWontFit(opts: TickOpts, targeted?: TargetedDispatch): boolean {
+    if (this.tickOpts.deadlineAt === undefined) return false
+    const deadline = targeted?.preparationDeadlineAt ?? opts.deadlineAt ?? this.tickOpts.deadlineAt
+    return deadline - this.deps.clock().getTime() < this.preparationEstimateMs
   }
 
   /** Journal intake's admission of a ticket it has no time to prepare: one
