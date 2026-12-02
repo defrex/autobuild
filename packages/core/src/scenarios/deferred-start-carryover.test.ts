@@ -313,6 +313,38 @@ describe('a first provision deferred after a claim', () => {
     expectNothingCharged(await h.types(slug))
   })
 
+  test('is carried when the deadline cuts its claim after the build was created', async () => {
+    const h = harness()
+    h.tickets.add(ticket('T-gap'))
+    const appendRepo = h.store.appendRepo.bind(h.store)
+    let cut = false
+    h.store.appendRepo = async (repo, write) => {
+      if (
+        !cut &&
+        write.type === 'ticket-preparation.resolved' &&
+        (write.payload as { outcome?: string }).outcome === 'owned'
+      ) {
+        cut = true
+        h.clock.advance(WINDOW)
+        throw new Error('work deadline cancelled preparation resolution')
+      }
+      return appendRepo(repo, write)
+    }
+    await h.invoke(true).catch(() => {})
+    const [record] = await h.store.listBuilds()
+    const slug = record!.slug
+    expect(await h.types(slug)).toContain('build.created')
+    expect(h.launches).toEqual([])
+    expect((await h.hints()).at(-1)).toEqual([{ slug, step: 'provision' }])
+
+    h.calls.length = 0
+    await h.invoke()
+    expect(h.calls[0]).toBe(`provision:ab/${slug}`)
+    expect(h.launches).toContain(slug)
+    expect((await h.hints()).at(-1)).toEqual([])
+    expectNothingCharged(await h.types(slug))
+  })
+
   test('keeps its slot while carried', async () => {
     // The sibling and the carried build fill both slots.
     const h = harness(2)

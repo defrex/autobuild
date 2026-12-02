@@ -9190,6 +9190,20 @@ export class Dispatcher {
     }
   }
 
+  /** A claimed build whose first dispatch the work deadline cut after
+   * `build.created` admitted it (the preparation resolution or the dispatch
+   * completion): it keeps its slot, and the next invocation runs its
+   * provision first. Rethrows `error`. */
+  private async carryCutFirstDispatch(slug: string, error: unknown): Promise<never> {
+    if (this.budgetSpent(this.tickOpts))
+      await this.noteDeferral(
+        slug,
+        'provision',
+        'the work deadline cut the first dispatch after its claim',
+      ).catch(() => {})
+    throw error
+  }
+
   /** Run one write or provider call in the tick's scope: the work window, or
    * the bounded teardown scope once the work signal aborted. */
   private scoped<T>(run: () => Promise<T>): Promise<T> {
@@ -10749,21 +10763,30 @@ export class Dispatcher {
           },
         })
         stage = 'create-build'
-        record = await store.createBuild({
-          slug,
-          repo: this.deps.repo,
-          ticket: ticket.ref,
-          branch,
-          ...(repoOrigin !== undefined ? { repoOrigin } : {}),
-          ...(creationKey !== undefined ? { creationKey } : {}),
-          created: {
-            actor: DISPATCHER,
-            type: 'build.created',
-            payload: this.buildCreatedPayload(ticket.ref, this.deps.repo, createdSeed),
-          },
-        })
-        established = true
-        await this.preparationResolved(attempt, 'owned')
+        // Tracked from the creation on: `build.created` admits the build, so
+        // a work deadline that cuts anything after it must carry the start.
+        record = await this.trackStart(
+          (async () => {
+            const created = await store.createBuild({
+              slug,
+              repo: this.deps.repo,
+              ticket: ticket.ref,
+              branch,
+              ...(repoOrigin !== undefined ? { repoOrigin } : {}),
+              ...(creationKey !== undefined ? { creationKey } : {}),
+              created: {
+                actor: DISPATCHER,
+                type: 'build.created',
+                payload: this.buildCreatedPayload(ticket.ref, this.deps.repo, createdSeed),
+              },
+            })
+            established = true
+            await this.preparationResolved(attempt, 'owned').catch((error: unknown) =>
+              this.carryCutFirstDispatch(created.slug, error),
+            )
+            return created
+          })(),
+        )
         settle(ticket, { outcome: 'started', slug: record.slug })
       } catch (error) {
         // A lapse is not a preparation failure: the successor recovers the
@@ -10812,18 +10835,7 @@ export class Dispatcher {
           body,
           ...(authoredSession !== undefined ? { authoredSession } : {}),
           ...createdSeed,
-        }).catch(async (error: unknown) => {
-          // The work deadline cut the first dispatch after its claim: the
-          // admitted build keeps its slot and the next invocation runs it
-          // first.
-          if (this.budgetSpent(this.tickOpts))
-            await this.noteDeferral(
-              record.slug,
-              'provision',
-              'the work deadline cut the first dispatch after its claim',
-            ).catch(() => {})
-          throw error
-        }),
+        }).catch((error: unknown) => this.carryCutFirstDispatch(record.slug, error)),
       )
       // Accepted dispatches: durable boundaries recorded. A deferred outcome
       // means the remote provisioning continuation owns the rest.
