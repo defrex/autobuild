@@ -1242,8 +1242,8 @@ phase failure or retrying the completed phase. Without a terminal, the oversized
 write follows the parking policy above. Other store statuses retain their
 existing retry policy.
 
-Before releasing or replacing a build workspace, the dispatcher confirms a
-non-destructive execution fence for the exact workspace and execution generation.
+Before releasing or replacing a build workspace, other than completing a
+merged build, the dispatcher confirms a non-destructive execution fence for the exact workspace and execution generation.
 It preserves unpublished branch commits and distinct detached producer candidates
 under immutable `refs/autobuild/archive/<build>/<sha>` refs, verifies their exact
 readback, and records `workspace.commits-preserved` before cleanup. Where the
@@ -1269,7 +1269,12 @@ cleanup records `workspace.commits-preserved` (or `workspace.commits-retained`)
 carrying forward earlier preserved heads, then releases and replaces it. Unknown fencing, inspection, transport, or
 receipt-write outcomes leave the workspace and snapshots intact, except under
 abort cleanup, which records `workspace.commits-lost` and tears the workspace
-down. A workspace
+down. Merged completion skips this ordering: the janitor records
+`build.completed` first, then releases the workspace without a fence,
+preservation or resume, since the merged commit is on the target. A pending
+publication still passes the merged pre-release guard before cleanup, and a
+cleanup the pass cannot finish stays pending (`releasePending`) and retries
+on later janitor visits. A workspace
 flagged by `workspace.cleanup-required` is never launched into: the dispatcher
 releases it and provisions the next generation. Provisioning cut off by a
 recorded dispatcher teardown is the exception: the next invocation asks the

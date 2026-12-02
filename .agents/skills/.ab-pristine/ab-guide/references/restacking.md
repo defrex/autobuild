@@ -202,7 +202,14 @@ displaced heads and the temporary change, best effort, per commit:
   is one exception: when preservation fails it records
   `workspace.commits-lost` and releases. Merged completion is the other: the
   merged commit is on the target, so a merged build's workspace is released
-  without preservation. Store-kept
+  without preservation, after `build.completed` is recorded.
+  Before cleanup, a pending `publication.requested` is covered when its commit
+  equals the merged PR's head or landing, or a host-side forge ancestry proof
+  places it below either. A covered request is recorded `publication.lost`
+  without settlement; an uncovered request, or one whose ancestry is unknown,
+  is settled as every release settles it. A cleanup the pass cannot finish
+  leaves the build completed with `releasePending` set, and later janitor
+  visits retry it. Store-kept
   heads go on decisive `workspace.commits-retained`, and replacement
   provisioning restores them on any host.
 
