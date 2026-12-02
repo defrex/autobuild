@@ -60,7 +60,7 @@ function harness() {
   const tickets = new FakeTicketSource([])
   let deadlineAt = Number.POSITIVE_INFINITY
   const remaining = () => deadlineAt - clock().getTime()
-  const calls = { preservation: 0, fence: 0, reap: 0, settle: 0 }
+  const calls = { preservation: 0, fence: 0, reap: 0, settle: 0, launch: 0 }
   /** The stopped sandbox: preserving its commits needs a resume. */
   const resumeGate = () => {
     if (remaining() < RESUME_NEEDS)
@@ -103,7 +103,10 @@ function harness() {
       config: CONFIG,
       repo: REPO,
       exec: async () => ({ stdout: `${BASE}\trefs/heads/main\n`, stderr: '', exitCode: 0 }),
-      launchRunner: async () => 'scheduled',
+      launchRunner: async () => {
+        calls.launch += 1
+        return 'scheduled'
+      },
       settlePublication: async () => {
         calls.settle += 1
         // Settling a pending publication resumes the stopped sandbox.
@@ -323,6 +326,30 @@ describe('merged completion (#1443)', () => {
     const events = await h.types()
     expect(events.slice(events.indexOf('pr.merged'))).not.toContain('target.moved')
     expect(events).toContain('build.completed')
+  })
+
+  test('a merged leaf with unfinished phase work is never admitted or launched', async () => {
+    const h = harness()
+    await seedSettledLeaf(h)
+    // A spec revision restarts the pipeline, then the PR merges; completion
+    // fails on a tracker outage, so the build stays merged and nonterminal.
+    await h.append(
+      'spec.revised',
+      { artifact: { kind: 'spec', rev: 1 }, operator: { user: 'operator' } },
+      KERNEL,
+    )
+    await h.append('pr.merged', { sha: SQUASH })
+    merge(h)
+    h.tickets.transition = async () => {
+      throw new Error('temporary tracker outage')
+    }
+
+    await h.invoke()
+    const events = await h.types()
+    expect(events).toContain('build.janitor-attempt-failed')
+    expect(events).not.toContain('build.completed')
+    expect(events.slice(events.indexOf('pr.merged'))).not.toContain('slot.admitted')
+    expect(h.calls.launch).toBe(0)
   })
 
   test('closed-unmerged completion keeps preservation', async () => {

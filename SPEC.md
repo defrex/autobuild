@@ -6374,7 +6374,10 @@ Provider cleanup (reap or release) follows, then `workspace.released {reason:
 completion}`. A cleanup the pass cannot finish leaves the build completed with
 `releasePending` in its digest (§15.5): later janitor visits retry it, a
 deadline deferral charges nothing, and a failure is a janitor episode with its
-usual backoff and escalation. Completion never waits on cleanup.
+usual backoff and escalation. Completion never waits on cleanup. Until it is
+recorded, a merged leaf runs nothing: the engine decides `wait awaiting-pr`
+for it after operator commands, whatever phase work its log still shows, and
+the dispatcher never admits it to a slot or launches a runner for it.
 Closed-unmerged completion and every other release (abort, pause, blocked,
 replacement, discard) keep their preservation.
 

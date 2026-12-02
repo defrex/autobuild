@@ -3824,7 +3824,7 @@ describe('Dispatcher janitor', () => {
     expect(await h.dispatcher.tick()).toEqual({
       ...emptyTickReport(),
       merged: 1,
-      swept: 1,
+      // The merged, not yet completed build is never relaunched (#1443).
       janitorFailed: 1,
       janitorDiagnostics: ['build ticket-outage: janitor failed — ticket comment unavailable'],
     })
@@ -3834,6 +3834,9 @@ describe('Dispatcher janitor', () => {
     // The workspace is released only after completion (#1443).
     expect(partial.map((event) => event.type)).not.toContain('workspace.released')
     expect(partial.map((event) => event.type)).not.toContain('build.completed')
+    expect(
+      partial.slice(partial.findIndex((event) => event.type === 'pr.merged')).map((e) => e.type),
+    ).not.toContain('slot.admitted')
     expect(h.tickets.transitions.filter((entry) => entry.id === 'T-bad')).toEqual([
       { id: 'T-bad', state: 'Done' },
     ])

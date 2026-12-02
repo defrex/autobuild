@@ -4958,6 +4958,10 @@ export class Dispatcher {
       )
     )
       return 'admit'
+    // A merged leaf never takes a slot (§12): its completion and cleanup are
+    // the janitor's, and nothing a runner could do remains. Not a slot
+    // waiter either, so it reserves no intake.
+    if (state.prState === 'merged') return 'wait'
     const builds = await this.capacityBuilds(this.tickLaunched)
     const others = builds.filter((build) => build.record.slug !== slug)
     const capacity = this.deps.config.capacity

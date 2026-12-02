@@ -224,7 +224,12 @@ export function decideNextFromFacts(state: BuildState, log: LogIndex, config: Co
   // A requested measurement runs only once the pipeline has nothing else to
   // do, so restack, re-verify and reconcile keep their precedence over it. A
   // request whose baseline a later `target.moved` superseded runs nothing.
-  if (decision.kind === 'wait' && decision.reason === 'awaiting-pr' && state.kind !== 'node') {
+  if (
+    decision.kind === 'wait' &&
+    decision.reason === 'awaiting-pr' &&
+    state.kind !== 'node' &&
+    state.prState !== 'merged'
+  ) {
     const request = pendingMeasurementRequest(state)
     if (request !== undefined) return { kind: 'run-measurement', request }
   }
@@ -290,6 +295,12 @@ function decideNextInternal(state: BuildState, log: LogIndex, config: Config): D
   if (state.pendingCommands.some((c) => c.command === 'pause')) {
     return { kind: 'acknowledge', command: 'pause' }
   }
+
+  // A merged leaf's work is on the target: nothing runs for it again, whatever
+  // its pipeline last decided. The janitor completes it and releases its
+  // workspace (§15.7); no runner, restack or measurement is needed.
+  if (state.kind !== 'node' && state.prState === 'merged')
+    return { kind: 'wait', reason: 'awaiting-pr' }
 
   // A declared ticket wait parks the build until the dispatcher validates it
   // (SPEC §11 "Ticket waits"): accepted, it becomes an open escalation below;
