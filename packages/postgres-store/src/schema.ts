@@ -1730,6 +1730,7 @@ export async function migratePostgres(
       await tx.unsafe(STREAM_SEED_SCHEMA_DDL)
       await ensureBuildChangePositions(tx as SQL)
       await ensureBuildListingFacts(tx as SQL)
+      await ensureBuildListingMergeFacts(tx as SQL)
       await tx.unsafe(AUTH_SCHEMA_DDL)
       const rows: { version: number; checksum: string }[] =
         await tx`SELECT version, checksum FROM ab_schema_migrations WHERE singleton = true FOR UPDATE`
@@ -2309,6 +2310,79 @@ async function ensureBuildListingFacts(tx: SQL): Promise<void> {
     ) m ON true
     ON CONFLICT (slug) DO NOTHING`
 }
+
+/** Applies `BUILD_LISTING_MERGE_FACTS_DDL`, backfilling every row's merge
+ * facts only when `build_listing_facts.merged_at` did not exist before it:
+ * `merged_at` from the latest `build.completed` of a merged row, the PR from
+ * the latest `pr.opened`/`finalize.completed`, and the target from the latest
+ * `build.created` or, on a node, `node.parent-accepted`. Later migrations cost
+ * one `information_schema` lookup. */
+async function ensureBuildListingMergeFacts(tx: SQL): Promise<void> {
+  const [row] = (await tx`SELECT NOT EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = current_schema() AND table_name = 'build_listing_facts'
+        AND column_name = 'merged_at'
+    ) AS fresh`) as { fresh: boolean }[]
+  await tx.unsafe(BUILD_LISTING_MERGE_FACTS_DDL)
+  if (!row?.fresh) return
+  await tx`UPDATE build_listing_facts f SET
+    merged_at = CASE WHEN f.merged THEN (
+      SELECT e.ts FROM events e WHERE e.build = f.slug AND e.type = 'build.completed'
+      ORDER BY e.seq DESC LIMIT 1) END,
+    pr_number = (SELECT (e.payload->'pr'->>'number')::bigint FROM events e
+      WHERE e.build = f.slug AND e.type IN ('pr.opened', 'finalize.completed')
+      ORDER BY e.seq DESC LIMIT 1),
+    pr_url = (SELECT e.payload->'pr'->>'url' FROM events e
+      WHERE e.build = f.slug AND e.type IN ('pr.opened', 'finalize.completed')
+      ORDER BY e.seq DESC LIMIT 1),
+    target = (SELECT NULLIF(CASE WHEN e.type = 'build.created' THEN e.payload->'target'
+        ELSE e.payload->'next'->'target' END, 'null'::jsonb) FROM events e
+      WHERE e.build = f.slug AND (e.type = 'build.created'
+        OR (e.type = 'node.parent-accepted' AND f.node))
+      ORDER BY e.seq DESC LIMIT 1)`
+}
+
+/**
+ * The merged build listing's facts (`listMergedBuildsPage`) on
+ * `build_listing_facts`; additive and independent of the core lockstep marker.
+ * One trigger keeps them in the writing transaction of every path, including
+ * an older release writing to the same database: the latest `build.completed`
+ * sets `merged_at` to its `ts` when merged (else NULL), `build.reopened`
+ * clears it, the latest `pr.opened` or `finalize.completed` sets the PR,
+ * `build.created` sets the target and a node's `node.parent-accepted` replaces
+ * it (a JSON null clears it). The function and trigger carry their own names,
+ * so an older release's migrate, which recreates `ab_build_listing_event`,
+ * never strips them. Event types are tested inside the function, as in
+ * `BUILD_LISTING_DDL`. The partial index makes every merged page one backward
+ * range scan in merge-time order.
+ */
+export const BUILD_LISTING_MERGE_FACTS_DDL = `
+ALTER TABLE build_listing_facts ADD COLUMN IF NOT EXISTS merged_at timestamptz;
+ALTER TABLE build_listing_facts ADD COLUMN IF NOT EXISTS pr_number bigint;
+ALTER TABLE build_listing_facts ADD COLUMN IF NOT EXISTS pr_url text;
+ALTER TABLE build_listing_facts ADD COLUMN IF NOT EXISTS target jsonb;
+CREATE INDEX IF NOT EXISTS build_listing_merged_at ON build_listing_facts(repo, merged_at, slug) WHERE merged_at IS NOT NULL;
+CREATE OR REPLACE FUNCTION ab_build_listing_merge_facts() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF NEW.type = 'build.completed' THEN
+  UPDATE build_listing_facts SET merged_at = CASE WHEN NEW.payload->>'outcome' = 'merged' THEN NEW.ts END
+  WHERE slug = NEW.build;
+ ELSIF NEW.type = 'build.reopened' THEN
+  UPDATE build_listing_facts SET merged_at = NULL WHERE slug = NEW.build;
+ ELSIF NEW.type = 'pr.opened' OR NEW.type = 'finalize.completed' THEN
+  UPDATE build_listing_facts SET pr_number = (NEW.payload->'pr'->>'number')::bigint,
+   pr_url = NEW.payload->'pr'->>'url' WHERE slug = NEW.build;
+ ELSIF NEW.type = 'build.created' THEN
+  UPDATE build_listing_facts SET target = NULLIF(NEW.payload->'target', 'null'::jsonb) WHERE slug = NEW.build;
+ ELSIF NEW.type = 'node.parent-accepted' THEN
+  UPDATE build_listing_facts SET target = NULLIF(NEW.payload->'next'->'target', 'null'::jsonb)
+  WHERE slug = NEW.build AND node;
+ END IF;
+ RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS events_listing_merge_facts ON events;
+CREATE TRIGGER events_listing_merge_facts AFTER INSERT ON events FOR EACH ROW EXECUTE FUNCTION ab_build_listing_merge_facts();
+`
 
 /**
  * Additive listing facts behind the paged build listing's filters

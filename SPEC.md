@@ -1219,8 +1219,26 @@ from 1 to 100 (default 25). Malformed positions, cursors, filters and limits
 reject, as does a cursor issued for the other order. Unknown repositories
 answer empty without creating state. A remote server that cannot filter
 fails a filtered request with `BuildFeedUnsupportedError`; the client never
-filters an unfiltered page itself. Scoped build and session handles reject both
-methods. The feed is what derived reducers advance by (§7.7). Two implementations of one contract (`packages/core/src/store/contract.ts` is the shared
+filters an unfiltered page itself.
+`listMergedBuildsPage(repo, { since?, until?, cursor?, limit? })` returns one
+page of merged builds, most recently merged first (merge time, then slug, both
+descending). Each item is the build record with four more listing facts, each
+written in the same transaction as the event that changes it: `mergedAt`, the
+latest `build.completed`'s `ts` when merged (a non-merged completion or
+`build.reopened` clears it, and no later write moves it); `pr`, number and url
+from the latest `pr.opened` or `finalize.completed`; `target`, from
+`build.created`, replaced on a node by each `node.parent-accepted`'s
+`next.target`; and `kind`. `since` is inclusive and `until` exclusive, both ISO
+instants with a zone on merge time, and the merge-order cursor continues only a
+request with the same window. A page is one bounded range scan of a merge-time
+index: at most `limit + 1` entries, zero event rows and zero reduced values,
+whatever the build count, a build's log length or the writes after its merge.
+A database that predates these facts gains them in one migration that
+backfills every row from its latest relevant events; no read path backfills.
+An invalid window, cursor or limit rejects. A remote server without the route
+answers `BuildFeedUnsupportedError`; the client never lists builds or reads
+events instead. Scoped build and session handles reject all three methods. The
+feed is what derived reducers advance by (§7.7). Two implementations of one contract (`packages/core/src/store/contract.ts` is the shared
 conformance suite):
 
 1. **Local** — one self-contained state tree at `<main-repo>/.autobuild/` by
@@ -1312,7 +1330,9 @@ backfilled once, when its migration creates it; no read path backfills.
 `builds.list` (active and queued), `merges.list`, the dashboard snapshot
 (§16.1) and `repository.status` capacity read it, so their cost follows open
 builds and never settled history. `builds.list --all` is an explicit history
-read and still lists every build. A remote server without the operation
+read and still lists every build. `builds.list` scope `merged` is one
+`listMergedBuildsPage` call per page and reads nothing else, so a "what shipped
+since T" digest costs its page. A remote server without the operation
 answers a typed capability failure, and the client never falls back to
 listing every build or the digest batch.
 
@@ -2551,7 +2571,12 @@ and reads zero event rows when nothing changed since the cursor.
 
 Each registered project also has a per-repository binding at
 `<resource>/<host><path>`, derived from its identity. It serves the same table
-for that one repository: its tool schemas omit `repo`, it offers no
+for that one repository: its tool schemas omit `repo`, and a call that
+passes `repo` (even naming that repository) or `repository` is refused as
+`validation` with code `repo-argument` and the contract text. Every tool
+names its repository `repo`, never `repository`; on every binding a
+`repository` argument or a missing `repo` is refused with that same contract.
+It offers no
 `repositories.list`, and it lists `sandbox.*` only when that repository's
 latest deposited effective config enables `[orchestrator]`, with one bounded
 latest-artifact read per listing. Its tokens are bound to their RFC 8707
@@ -5105,7 +5130,8 @@ catalog lookup. Hosted reads use one GET `/repos/:repo/change-position`
 returning only `{ position: string }`; `/repos/:repo/builds` returns scoped
 build records; `/repos/:repo/changed-builds?since=` and
 `/repos/:repo/build-page?limit=&cursor=&kind=&outcome=&activeSince=` serve the
-feed and the paged listing. All four routes authorize the repository
+feed and the paged listing, and `/repos/:repo/merged-build-page?limit=&cursor=&since=&until=`
+the merged listing. All five routes authorize the repository
 before reading and support repositories with builds but no journal.
 
 Durable operator settings (intake, repository pause, harvest gate) and pending
