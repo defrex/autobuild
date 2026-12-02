@@ -917,7 +917,7 @@ export const SCHEMA_CHECKSUM = new Bun.CryptoHasher('sha256').update(SCHEMA_DDL)
 
 /** Ticket persistence evolves independently so deployed v1 BuildStore markers
  * remain valid while the hosted ticket tables are added. */
-export const TICKET_SCHEMA_VERSION = 9
+export const TICKET_SCHEMA_VERSION = 10
 export const TICKET_SCHEMA_V1_DDL = `
 CREATE TABLE IF NOT EXISTS ab_ticket_schema_migrations (
   singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
@@ -1019,7 +1019,19 @@ const TICKET_PRIORITY_LEVELS_DELTA = `
 ALTER TABLE ab_tickets DROP CONSTRAINT ab_tickets_priority_check;
 ALTER TABLE ab_tickets ADD CONSTRAINT ab_tickets_priority_check CHECK (priority IN ('urgent', 'high', 'normal', 'low'));
 `
-export const TICKET_SCHEMA_DDL = TICKET_SCHEMA_V8_DDL + TICKET_PRIORITY_LEVELS_DELTA
+export const TICKET_SCHEMA_V9_DDL = TICKET_SCHEMA_V8_DDL + TICKET_PRIORITY_LEVELS_DELTA
+export const TICKET_SCHEMA_V9_CHECKSUM = new Bun.CryptoHasher('sha256')
+  .update(TICKET_SCHEMA_V9_DDL)
+  .digest('hex')
+
+/** Completion time: stamped on entering the done state, cleared on leaving it.
+ * A done row without it (written before v10) completes at `updated_at`. The
+ * index serves capped completion scans per state: range, order and limit. */
+const TICKET_COMPLETION_DELTA = `
+ALTER TABLE ab_tickets ADD COLUMN resolved_at timestamptz;
+CREATE INDEX ab_tickets_completion_idx ON ab_tickets (repo, state, (COALESCE(resolved_at, updated_at)) DESC, ticket_number DESC);
+`
+export const TICKET_SCHEMA_DDL = TICKET_SCHEMA_V9_DDL + TICKET_COMPLETION_DELTA
 export const TICKET_SCHEMA_CHECKSUM = new Bun.CryptoHasher('sha256')
   .update(TICKET_SCHEMA_DDL)
   .digest('hex')
@@ -1579,6 +1591,7 @@ export async function assertTicketSchema(sql: SQL): Promise<void> {
       ['target_id', 'text', false],
       ['issue_links', 'jsonb', true],
       ['priority', 'text', true],
+      ['resolved_at', 'timestamp with time zone', false],
     ],
     ab_ticket_counters: [
       ['repo', 'text', true],
@@ -1634,6 +1647,15 @@ export async function assertTicketSchema(sql: SQL): Promise<void> {
     await sql`SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'ab_tickets' AND indexname = 'ab_tickets_target_idx'`
   if (!targetIndexes[0] || !String(targetIndexes[0].indexdef).endsWith('(repo, target_id)'))
     throw schemaError('ticket target index is missing or mismatched')
+  const completionIndexes =
+    await sql`SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'ab_tickets' AND indexname = 'ab_tickets_completion_idx'`
+  if (
+    !completionIndexes[0] ||
+    !String(completionIndexes[0].indexdef).endsWith(
+      '(repo, state, COALESCE(resolved_at, updated_at) DESC, ticket_number DESC)',
+    )
+  )
+    throw schemaError('ticket completion index is missing or mismatched')
   const constraints: { table_name: string; definition: string }[] = await sql`
     SELECT c.relname AS table_name, pg_get_constraintdef(k.oid) AS definition
     FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid
@@ -1981,6 +2003,7 @@ export async function migratePostgres(
         await tx.unsafe(TICKET_ISSUE_LINKS_DELTA)
         await tx.unsafe(TICKET_PRIORITY_DELTA)
         await tx.unsafe(TICKET_PRIORITY_LEVELS_DELTA)
+        await tx.unsafe(TICKET_COMPLETION_DELTA)
         await tx`UPDATE ab_ticket_schema_migrations SET version = ${TICKET_SCHEMA_VERSION},
           checksum = ${TICKET_SCHEMA_CHECKSUM}, applied_at = ${new Date().toISOString()} WHERE singleton = true`
       } else if (
@@ -1994,6 +2017,7 @@ export async function migratePostgres(
         await tx.unsafe(TICKET_ISSUE_LINKS_DELTA)
         await tx.unsafe(TICKET_PRIORITY_DELTA)
         await tx.unsafe(TICKET_PRIORITY_LEVELS_DELTA)
+        await tx.unsafe(TICKET_COMPLETION_DELTA)
         await tx`UPDATE ab_ticket_schema_migrations SET version = ${TICKET_SCHEMA_VERSION}, checksum = ${TICKET_SCHEMA_CHECKSUM}, applied_at = ${new Date().toISOString()} WHERE singleton = true`
       } else if (
         ticketMarker &&
@@ -2005,6 +2029,7 @@ export async function migratePostgres(
         await tx.unsafe(TICKET_ISSUE_LINKS_DELTA)
         await tx.unsafe(TICKET_PRIORITY_DELTA)
         await tx.unsafe(TICKET_PRIORITY_LEVELS_DELTA)
+        await tx.unsafe(TICKET_COMPLETION_DELTA)
         await tx`UPDATE ab_ticket_schema_migrations SET version = ${TICKET_SCHEMA_VERSION}, checksum = ${TICKET_SCHEMA_CHECKSUM}, applied_at = ${new Date().toISOString()} WHERE singleton = true`
       } else if (
         ticketMarker &&
@@ -2016,6 +2041,7 @@ export async function migratePostgres(
         await tx.unsafe(TICKET_ISSUE_LINKS_DELTA)
         await tx.unsafe(TICKET_PRIORITY_DELTA)
         await tx.unsafe(TICKET_PRIORITY_LEVELS_DELTA)
+        await tx.unsafe(TICKET_COMPLETION_DELTA)
         await tx`UPDATE ab_ticket_schema_migrations SET version = ${TICKET_SCHEMA_VERSION}, checksum = ${TICKET_SCHEMA_CHECKSUM}, applied_at = ${new Date().toISOString()} WHERE singleton = true`
       } else if (
         ticketMarker &&
@@ -2026,6 +2052,7 @@ export async function migratePostgres(
         await tx.unsafe(TICKET_ISSUE_LINKS_DELTA)
         await tx.unsafe(TICKET_PRIORITY_DELTA)
         await tx.unsafe(TICKET_PRIORITY_LEVELS_DELTA)
+        await tx.unsafe(TICKET_COMPLETION_DELTA)
         await tx`UPDATE ab_ticket_schema_migrations SET version = ${TICKET_SCHEMA_VERSION}, checksum = ${TICKET_SCHEMA_CHECKSUM}, applied_at = ${new Date().toISOString()} WHERE singleton = true`
       } else if (
         ticketMarker &&
@@ -2035,6 +2062,7 @@ export async function migratePostgres(
         await tx.unsafe(TICKET_ISSUE_LINKS_DELTA)
         await tx.unsafe(TICKET_PRIORITY_DELTA)
         await tx.unsafe(TICKET_PRIORITY_LEVELS_DELTA)
+        await tx.unsafe(TICKET_COMPLETION_DELTA)
         await tx`UPDATE ab_ticket_schema_migrations SET version = ${TICKET_SCHEMA_VERSION}, checksum = ${TICKET_SCHEMA_CHECKSUM}, applied_at = ${new Date().toISOString()} WHERE singleton = true`
       } else if (
         ticketMarker &&
@@ -2043,6 +2071,7 @@ export async function migratePostgres(
       ) {
         await tx.unsafe(TICKET_PRIORITY_DELTA)
         await tx.unsafe(TICKET_PRIORITY_LEVELS_DELTA)
+        await tx.unsafe(TICKET_COMPLETION_DELTA)
         await tx`UPDATE ab_ticket_schema_migrations SET version = ${TICKET_SCHEMA_VERSION}, checksum = ${TICKET_SCHEMA_CHECKSUM}, applied_at = ${new Date().toISOString()} WHERE singleton = true`
       } else if (
         ticketMarker &&
@@ -2050,6 +2079,14 @@ export async function migratePostgres(
         ticketMarker.checksum === TICKET_SCHEMA_V8_CHECKSUM
       ) {
         await tx.unsafe(TICKET_PRIORITY_LEVELS_DELTA)
+        await tx.unsafe(TICKET_COMPLETION_DELTA)
+        await tx`UPDATE ab_ticket_schema_migrations SET version = ${TICKET_SCHEMA_VERSION}, checksum = ${TICKET_SCHEMA_CHECKSUM}, applied_at = ${new Date().toISOString()} WHERE singleton = true`
+      } else if (
+        ticketMarker &&
+        Number(ticketMarker.version) === 9 &&
+        ticketMarker.checksum === TICKET_SCHEMA_V9_CHECKSUM
+      ) {
+        await tx.unsafe(TICKET_COMPLETION_DELTA)
         await tx`UPDATE ab_ticket_schema_migrations SET version = ${TICKET_SCHEMA_VERSION}, checksum = ${TICKET_SCHEMA_CHECKSUM}, applied_at = ${new Date().toISOString()} WHERE singleton = true`
       } else if (ticketMarker) {
         if (Number(ticketMarker.version) !== TICKET_SCHEMA_VERSION) {
@@ -2070,6 +2107,7 @@ export async function migratePostgres(
         await tx.unsafe(TICKET_ISSUE_LINKS_DELTA)
         await tx.unsafe(TICKET_PRIORITY_DELTA)
         await tx.unsafe(TICKET_PRIORITY_LEVELS_DELTA)
+        await tx.unsafe(TICKET_COMPLETION_DELTA)
         await tx`INSERT INTO ab_ticket_schema_migrations
           (singleton, version, checksum, applied_at)
           VALUES (true, ${TICKET_SCHEMA_VERSION}, ${TICKET_SCHEMA_CHECKSUM}, ${new Date().toISOString()})`

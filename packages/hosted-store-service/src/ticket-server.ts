@@ -49,6 +49,10 @@ import {
   TICKET_PAGING_CAPABILITY,
   TICKET_SEARCH_HEADER,
   TICKET_SEARCH_CAPABILITY,
+  TICKET_COMPLETION_HEADER,
+  TICKET_COMPLETION_CAPABILITY,
+  TicketCompletionRangeTooBroad,
+  usesCompletionCriteria,
   searchTickets,
   TicketSearchCursorInvalid,
   TicketSearchUnsupported,
@@ -253,8 +257,11 @@ export function createTicketServer(options: TicketServerOptions): {
         comments: _comments,
         issueLinks: _issueLinks,
         priority: _priority,
+        resolvedAt: _resolvedAt,
+        targetTitle: _targetTitle,
         ...base
       } = ticket
+      const completion = req.headers.get(TICKET_COMPLETION_HEADER) === TICKET_COMPLETION_CAPABILITY
       // Capabilities are independent: released strict decoders receive neither field.
       const projected = {
         ...base,
@@ -262,7 +269,13 @@ export function createTicketServer(options: TicketServerOptions): {
           ? {
               kind: ticket.kind ?? 'work',
               ...(ticket.target === undefined ? {} : { target: ticket.target }),
+              ...(completion && ticket.target !== undefined && ticket.targetTitle !== undefined
+                ? { targetTitle: ticket.targetTitle }
+                : {}),
             }
+          : {}),
+        ...(completion && ticket.resolved && ticket.resolvedAt !== undefined
+          ? { resolvedAt: ticket.resolvedAt }
           : {}),
         ...(req.headers.get(TICKET_REVISIONS_HEADER) === TICKET_REVISIONS_CAPABILITY
           ? { revision: ticket.revision }
@@ -366,7 +379,26 @@ export function createTicketServer(options: TicketServerOptions): {
             error: 'ticket source does not support paged listing',
             code: 'paging-unsupported',
           })
-        const page = await source.listPage(input.criteria, input.page)
+        if (usesCompletionCriteria(input.criteria, input.page) && source.completionPaging !== true)
+          return json(409, {
+            kind: 'conflict',
+            error:
+              'ticket source does not support completion filters (since, until, excludeLabels, order completed) in paged listing',
+            code: 'paging-unsupported',
+          })
+        let page: Awaited<ReturnType<NonNullable<TicketSource['listPage']>>>
+        try {
+          page = await source.listPage(input.criteria, input.page)
+        } catch (error) {
+          if (error instanceof TicketCompletionRangeTooBroad)
+            return json(409, {
+              kind: 'conflict',
+              error: error.message,
+              code: 'completion-range-too-broad',
+              limit: error.limit,
+            })
+          throw error
+        }
         return json(200, { ...page, tickets: page.tickets.map(ticketResponse) })
       }
       case 'search': {
@@ -653,7 +685,7 @@ export function createTicketServer(options: TicketServerOptions): {
   return {
     // Every ticket response, failures included, advertises issue-link,
     // priority, priority-level, policy-role, policy create-label, targeted-listing,
-    // paged-listing and search support so a current client can recognize an
+    // paged-listing, search and completion-listing support so a current client can recognize an
     // older server's strict-schema refusal or missing route.
     async fetch(req: Request): Promise<Response> {
       const response = await server.fetch(req)
@@ -666,6 +698,7 @@ export function createTicketServer(options: TicketServerOptions): {
       headers.set(TICKET_TARGETING_HEADER, TICKET_TARGETING_CAPABILITY)
       headers.set(TICKET_PAGING_HEADER, TICKET_PAGING_CAPABILITY)
       headers.set(TICKET_SEARCH_HEADER, TICKET_SEARCH_CAPABILITY)
+      headers.set(TICKET_COMPLETION_HEADER, TICKET_COMPLETION_CAPABILITY)
       return new Response(response.body, { status: response.status, headers })
     },
   }
