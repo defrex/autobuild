@@ -4414,7 +4414,7 @@ and each build page ends with that build's timeline. The analytics page
 30 days or all retained history), 25 to a page, on a clock or from-start axis,
 and step durations as per-run mean and percentiles or total time; outcome
 (merged or all) and kind (leaf, node or all) filters apply to both. Open tabs share refresh work;
-standalone web serving reads nothing while no browser is connected. While a tab is
+web serving reads nothing while no browser is connected. While a tab is
 open, `ab web` starts its overview from the build roster, reading live builds and
 recently aborted builds that may still be cleaning up. It then reads only changed
 builds, and only the repository change position while idle. Analytics and
@@ -4422,7 +4422,6 @@ timelines are explicit reads, fetched on load and on each filter, window or page
 change, and again for the same query only when the change position moves. A new
 analytics answer reads one rollup value, one listing page and at most 25 saved
 timelines; a build timeline not in memory reads the build and its saved timeline.
-`ab dispatch --web` shows the repository header without the overview. Its
-terminal-dashboard frames add no reads; a plain dispatcher reads one change
-position per tick while a browser is connected; analytics requests are explicit
-reads once its store is open.
+`ab dispatch --web` serves the same overview and build pages as `ab web` once
+its store is open: it adds no store reads while no browser is connected, and
+while one is, it reads exactly as `ab web` does.
