@@ -158,7 +158,8 @@ export const FORGE_READ_ALLOWLIST: readonly string[] = [
   'readBlob',
 ]
 
-const FORGE_CAPABILITIES = ['rewrite', 'kernelRewrite', 'prAttachments']
+/** The forge's nested capability objects. */
+export const FORGE_CAPABILITIES = ['rewrite', 'kernelRewrite', 'prAttachments'] as const
 
 /** A `git push` anywhere in a command line is a publication. */
 function isGitPush(cmd: readonly string[]): boolean {
@@ -203,7 +204,11 @@ function fenceForgeObject(target: object, guard: Guard, reads: ReadonlySet<strin
       get(_facade, key) {
         const value: unknown = Reflect.get(target, key, target)
         const name = String(key)
-        if (value && typeof value === 'object' && FORGE_CAPABILITIES.includes(name)) {
+        if (
+          value &&
+          typeof value === 'object' &&
+          (FORGE_CAPABILITIES as readonly string[]).includes(name)
+        ) {
           const cached = nested.get(key)
           if (cached?.raw === value) return cached.wrapped
           const wrapped = fenceForgeObject(value, guard, new Set())

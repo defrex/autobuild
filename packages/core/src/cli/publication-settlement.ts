@@ -9,7 +9,8 @@ import { completeAutomaticReconcile } from '../kernel/leaf-restack-completion'
 import { readBuildFacts, readPhaseFailures } from '../store/reduced-reads'
 import type { IdSource } from '../ids'
 import { DISPATCHER, KERNEL } from '../events/envelope'
-import type { Forge, WorkspacePublication } from '../ports/types'
+import type { Forge, WorkspaceProvider, WorkspacePublication } from '../ports/types'
+import { settleSummaryRequests } from './pr-summary-publication'
 import type { Exec } from '../ports/workspace/git-worktree'
 import { systemClock, type BuildStore, type Clock } from '../store/types'
 import { completeFinalizePr } from './terminals'
@@ -537,5 +538,50 @@ export async function settlePendingPublication(
   } catch (error) {
     if (!isForgeRejection(error)) throw error
     await raiseFinalizePrRejection(deps, slug, request, baseBranch, finalizeAnchor, error)
+  }
+}
+
+/** The dispatch session's settlement callback, moved here unchanged so it
+ * can be exercised with the session's own (metered) handles (#1481): settle
+ * the build's pending workspace publication, then its PR summary requests.
+ * The caller refreshes its view of the build first. */
+export function sessionPublicationSettler(handles: {
+  store: BuildStore
+  storeRef: string
+  workspaces: WorkspaceProvider
+  forge: Forge
+  exec: Exec
+  ids: IdSource
+  runId: string
+  clock: Clock
+  workspacePath: string
+  checkoutless: boolean
+}): (slug: string, reservation?: string) => Promise<void> {
+  return async (slug, reservation) => {
+    await settlePendingPublication(
+      {
+        store: handles.store,
+        storeRef: handles.storeRef,
+        publication: handles.workspaces.publication,
+        forge: handles.forge,
+        workspacePath: handles.workspacePath,
+        checkoutless: handles.checkoutless,
+        exec: handles.exec,
+        ids: handles.ids,
+        runId: handles.runId,
+        clock: handles.clock,
+      },
+      slug,
+    )
+    await settleSummaryRequests({
+      store: handles.store,
+      forge: handles.forge,
+      slug,
+      workspacePath: handles.workspacePath,
+      storeRef: handles.storeRef,
+      clock: handles.clock,
+      holder: `summary:${handles.runId}`,
+      ...(reservation === undefined ? {} : { reservation }),
+    })
   }
 }

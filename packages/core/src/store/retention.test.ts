@@ -13,8 +13,10 @@ import {
   DISPATCHER_RETENTION_BUILD_KINDS,
   DISPATCHER_RETENTION_REPO_KINDS,
   isRetentionManagedKind,
+  JANITOR_VISITS_ARTIFACT,
   revisionsToPrune,
 } from './retention'
+import { MemoryBuildStore } from './memory'
 
 describe('revisionsToPrune', () => {
   test('at exactly maxRevisions nothing is pruned', () => {
@@ -72,6 +74,17 @@ describe('retention family', () => {
     expect([...AGENT_CONTEXT_RETENTION_REPO_KINDS]).toEqual(['agent-context', 'agent-context-head'])
     for (const kind of [...AGENT_CONTEXT_RETENTION_REPO_KINDS, agentContextCacheKind(0)])
       expect(isRetentionManagedKind(kind)).toBe(true)
+  })
+
+  test('janitor visit samples are retention-managed (#1481)', async () => {
+    expect(isRetentionManagedKind(JANITOR_VISITS_ARTIFACT)).toBe(true)
+    const store = new MemoryBuildStore({ retention: { maxRevisions: 2 } })
+    await store.ensureRepo('r')
+    for (const content of ['a', 'b', 'c'])
+      await store.putRepoArtifact('r', { kind: JANITOR_VISITS_ARTIFACT, content })
+    expect(
+      (await store.listRepoArtifacts('r', JANITOR_VISITS_ARTIFACT)).map((meta) => meta.revision),
+    ).toEqual([1, 2])
   })
 
   test('the default bound is the documented 200 revisions', () => {
