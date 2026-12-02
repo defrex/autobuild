@@ -1,6 +1,7 @@
 import { PublicationRetryPersistenceError } from '../kernel/publication-retry'
 import { ForgeRequestDeferred } from '../ports/forge-request-context'
 import { isRemoteWorkspace } from '../events/workspace-remote'
+import { isRepositoryAuthorityLapse } from '../cli/repo-lease'
 import { isRecoveryDeferred, recoveryStepOf } from '../ports/workspace/recovery-step'
 /**
  * Last-chance publication settlement at the workspace-release boundary
@@ -135,4 +136,32 @@ export async function recordPublicationLossBeforeRelease(
     },
   })
   return (await readBuildFacts(deps.store, slug)).value
+}
+
+/**
+ * Whether a merged PR already contains a pending publication's commit, so its
+ * release needs no settlement (merged completion, SPEC §15.7). True when
+ * `request` equals a merged head, or a host-side ancestry proof shows it below
+ * one. `heads` names the PR's observed head first, then its landing: a squash
+ * landing never descends from the PR's commits, but the PR head does. An absent
+ * capability, an unknown object or a throwing proof is never coverage. A forge
+ * deferral or a lapsed repository lease still propagates.
+ */
+export async function mergedHeadCovers(
+  request: string,
+  heads: readonly (string | undefined)[],
+  isAncestor?: (ancestor: string, descendant: string) => Promise<boolean>,
+): Promise<boolean> {
+  const known = heads.filter((head): head is string => head !== undefined && head !== '')
+  if (known.includes(request)) return true
+  if (isAncestor === undefined) return false
+  for (const head of known) {
+    try {
+      if (await isAncestor(request, head)) return true
+    } catch (error) {
+      if (error instanceof ForgeRequestDeferred || isRepositoryAuthorityLapse(error)) throw error
+      // Unknown ancestry proves nothing; try the next head.
+    }
+  }
+  return false
 }

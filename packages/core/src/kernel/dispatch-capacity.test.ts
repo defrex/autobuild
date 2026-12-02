@@ -413,6 +413,21 @@ test('a parked leaf requests reconcile, a due restack, or verification for an un
   expect(settlementDue(reverify.state)).toBe(false)
 })
 
+test('a build whose PR merged holds and requests no slot (#1443)', () => {
+  const moved = finished('a', { settled: 10, admitted: true })
+  moved.restackDue = true
+  moved.state.verify = { ...moved.state.verify, cycleSince: 20 }
+  expect(occupiesCapacity(moved, now)).toBe(true)
+  moved.state.prState = 'merged'
+  expect(occupiesCapacity(moved, now)).toBe(false)
+  expect(slotRequest(moved, now)).toBeUndefined()
+  const node = admit(verifying('node'), 'integration:cycle:1')
+  expect(occupiesCapacity(node, now)).toBe(true)
+  node.state.prState = 'merged'
+  expect(occupiesCapacity(node, now)).toBe(false)
+  expect(slotRequest(node, now)).toBeUndefined()
+})
+
 test('a deferred parked leaf makes no request; a target-rewritten one resumes unless blocked', () => {
   const deferred = finished('a', { settled: 10 })
   deferred.state.prState = 'conflicted'
