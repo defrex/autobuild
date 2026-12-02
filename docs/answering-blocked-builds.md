@@ -93,7 +93,7 @@ your answer:
 | State when answered | What happens before `implement` |
 |---|---|
 | Nothing frozen | Nothing; `implement` runs at the next round. |
-| A frozen restack or reconcile with no publish intent | `reconcile.superseded {cause: dirty-worktree}`; the workspace returns to the build branch with the files still changed. |
+| A frozen restack or reconcile with no publish intent | `reconcile.superseded {cause: dirty-worktree}`; the workspace returns to the build branch with the files still changed. When the target also changed one of them, the changes are first stored as artifact `dirty-worktree-<escalation>` and restored, as in the next row. |
 | A frozen candidate with a publish intent | The changes are stored as artifact `dirty-worktree-<escalation>`, restored, and the candidate publishes as recorded. The feedback tells the agent to fetch it with `ab artifact download` and `git apply --3way`. |
 
 The agent commits, reverts or regenerates each file, or fixes

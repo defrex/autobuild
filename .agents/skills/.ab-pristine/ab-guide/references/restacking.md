@@ -365,7 +365,10 @@ bare retry returns the build to `implement`:
   answer as feedback.
 - **Frozen, no publish intent.** The kernel records `reconcile.superseded
   {cause: dirty-worktree}`, returns a workspace the replay left detached to
-  the build branch with the changes intact, then runs `implement`. The abandoned restack is decided again from the new head.
+  the build branch with the changes intact, then runs `implement`. If the
+  target also changed a dirty file, so Git cannot carry it, the changes are
+  first set aside as artifact `dirty-worktree-<escalation>`, as below. The
+  abandoned restack is decided again from the new head.
 - **Frozen, publish intent recorded.** The candidate settles first: the
   undeclared changes are stored as artifact `dirty-worktree-<escalation>` (a
   binary patch) with observation `dirty-worktree:<escalation>:set-aside`,

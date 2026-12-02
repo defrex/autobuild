@@ -1680,7 +1680,8 @@ raises it with the bounded paths. Guidance or a bare retry returns the build to
 intent is first superseded (`reconcile.superseded {cause: dirty-worktree}`) and
 the files stay in the worktree. One with an intent settles first, with the
 changes stored as artifact `dirty-worktree-<escalation>` for the agent to
-re-apply. Autobuild never commits or discards them itself, and the escalation
+re-apply. A superseded replay whose target also changed a dirty file stores
+them the same way, because Git cannot carry them back to the build branch. Autobuild never commits or discards them itself, and the escalation
 never needs an abort.
 The closed cause map forces every future policy condition to choose one of these
 semantics instead of inheriting behavior from a missing `round`. Runner failures

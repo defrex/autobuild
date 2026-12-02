@@ -48,7 +48,14 @@ type Env = Parameters<typeof done>[0]['env']
  * approval (`through: 'approved'`) or at implement completion (`'implemented'`).
  * Implement sessions commit src/a.ts and revert gen.txt; code-review approves.
  */
-async function dirtyLeaf(opts: { setup?: string; through?: 'approved' | 'implemented' } = {}) {
+async function dirtyLeaf(
+  opts: {
+    setup?: string
+    through?: 'approved' | 'implemented'
+    /** The target's upstream commit; by default it touches no leaf path. */
+    upstream?: Record<string, string>
+  } = {},
+) {
   const cwd = await mkdtemp(join(tmpdir(), 'ab-dirty-leaf-'))
   const git = async (args: string[]) => {
     const result = await bunExec(['git', ...args], { cwd })
@@ -85,7 +92,7 @@ async function dirtyLeaf(opts: { setup?: string; through?: 'approved' | 'impleme
   await git(['checkout', '-qb', BRANCH])
   const oldHead = await commit({ 'src/b.ts': 'b1\n' }, 'leaf')
   await git(['checkout', '-q', 'main'])
-  const target = await commit({ 'main.txt': 'upstream\n' }, 'upstream')
+  const target = await commit(opts.upstream ?? { 'main.txt': 'upstream\n' }, 'upstream')
   await git(['checkout', '-q', BRANCH])
 
   const store = await seedStore()
@@ -149,6 +156,16 @@ async function dirtyLeaf(opts: { setup?: string; through?: 'approved' | 'impleme
             }
             try {
               if (parsed.phase === 'implement') {
+                // Follow set-aside guidance: re-apply the patch, keep its side.
+                const setAside = guidance.at(-1)?.match(/download \\"\$AB_BUILD\\" (\S+)/)?.[1]
+                if (setAside !== undefined && (await git(['status', '--porcelain'])) === '') {
+                  const patch = `${cwd}-set-aside.patch`
+                  await writeFile(patch, (await store.getArtifact(BUILD, setAside))!.content)
+                  await bunExec(['git', 'apply', '--3way', patch], { cwd })
+                  await rm(patch)
+                  expect(await readFile(join(cwd, 'src/a.ts'), 'utf8')).toContain('dirty')
+                  await writeFile(join(cwd, 'src/a.ts'), 'dirty\n')
+                }
                 await git(['checkout', '-q', 'HEAD', '--', 'gen.txt'])
                 await git(['add', 'src/a.ts'])
                 await git(['commit', '-qm', 'Keep the src/a.ts change'])
@@ -354,22 +371,27 @@ test('generated dirt at an intended head is discarded and the candidate publishe
   expect(facts.state.observations.some((o) => o.id.includes(':generated-dirt:'))).toBe(true)
 })
 
+/** Replay the leaf, stopping the process after its cherry-pick and before
+ * `restack.replayed`; returns the phase-failure count at that point. */
+const interruptReplay = async (leaf: Awaited<ReturnType<typeof dirtyLeaf>>) => {
+  const append = leaf.deps.store.append.bind(leaf.deps.store)
+  let interrupt = true
+  leaf.deps.store.append = (async (slug: string, write: EventWrite) => {
+    if (interrupt && write.type === 'restack.replayed') {
+      interrupt = false
+      throw new Error('process stopped')
+    }
+    return append(slug, write)
+  }) as typeof leaf.deps.store.append
+  await new BuildRunner(leaf.deps).step()
+  expect(await leaf.git(['show', '-s', '--format=%P', 'HEAD'])).not.toBe(leaf.oldHead)
+  return (await leaf.events()).filter((e) => e.type === 'phase.failed').length
+}
+
 for (const dirt of ['generated', 'undeclared'] as const)
   test(`${dirt} dirt after a cherry-pick recovered before its replay fact is classified`, async () => {
     const leaf = await dirtyLeaf()
-    // The cherry-pick succeeds, then the process stops before restack.replayed.
-    const append = leaf.deps.store.append.bind(leaf.deps.store)
-    let interrupt = true
-    leaf.deps.store.append = (async (slug: string, write: EventWrite) => {
-      if (interrupt && write.type === 'restack.replayed') {
-        interrupt = false
-        throw new Error('process stopped')
-      }
-      return append(slug, write)
-    }) as typeof leaf.deps.store.append
-    await new BuildRunner(leaf.deps).step()
-    expect(await leaf.git(['show', '-s', '--format=%P', 'HEAD'])).not.toBe(leaf.oldHead)
-    const failed = (await leaf.events()).filter((e) => e.type === 'phase.failed').length
+    const failed = await interruptReplay(leaf)
     await leaf.dirty(dirt === 'generated' ? { 'gen.txt': 'stale\n' } : { 'src/a.ts': 'dirty\n' })
     await new BuildRunner(leaf.deps).step()
     expect((await leaf.events()).filter((e) => e.type === 'phase.failed')).toHaveLength(failed)
@@ -384,6 +406,30 @@ for (const dirt of ['generated', 'undeclared'] as const)
     await leaf.runToRecovered()
     await recoveredOnBranch(leaf)
   })
+
+test('dirt the target also changed is set aside when the superseded replay returns to the branch', async () => {
+  const leaf = await dirtyLeaf({ upstream: { 'src/a.ts': 'upstream\n' } })
+  const failed = await interruptReplay(leaf)
+  await leaf.dirty({ 'src/a.ts': 'dirty\n' })
+  await new BuildRunner(leaf.deps).step()
+  const [raise] = await leaf.dirtyRaises()
+  await leaf.answer()
+  // Git refuses to carry src/a.ts onto the branch, so the supersede sets it aside.
+  for (let step = 0; step < 6 && !leaf.sessions.includes('implement@2'); step++)
+    await new BuildRunner(leaf.deps).step()
+  const events = await leaf.events()
+  expect(events.some((e) => e.type === 'reconcile.superseded')).toBe(true)
+  expect(events.filter((e) => e.type === 'phase.failed')).toHaveLength(failed)
+  expect(events.some((e) => e.type === 'build.aborted')).toBe(false)
+  const artifact = `dirty-worktree-${raise!.payload.id}`
+  expect(
+    new TextDecoder().decode((await leaf.store.getArtifact(BUILD, artifact))!.content),
+  ).toContain('+dirty')
+  expect(leaf.guidance[0]).toContain(artifact)
+  expect((await leaf.facts()).log.code.rounds.get(2)?.completedSeq).toBeDefined()
+  expect(await leaf.git(['show', `${BRANCH}:src/a.ts`])).toBe('dirty')
+  expect(await leaf.git(['status', '--porcelain', '--untracked-files=no'])).toBe('')
+})
 
 test('setup dirtying an undeclared file on relaunch blocks before code-review and recovers', async () => {
   const setup = 'printf dirty > src/a.ts; printf generated > gen.txt'

@@ -138,7 +138,7 @@ export function dirtyWorktreeGuidance(input: {
   )
   if (input.setAside !== undefined)
     parts.push(
-      `The changes were set aside so a frozen publication could finish. Restore them with ` +
+      `The changes were set aside before the kernel moved the workspace. Restore them with ` +
         `\`ab artifact download "$AB_BUILD" ${input.setAside} --output .ab/${input.setAside}.patch\` and ` +
         `\`git apply --3way .ab/${input.setAside}.patch\`, then decide what to keep.`,
     )

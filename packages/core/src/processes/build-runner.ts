@@ -1059,19 +1059,37 @@ export class BuildRunner {
 
   /**
    * Preserve operator-authorized dirt durably, then reset it so a frozen
-   * publication can settle exactly as recorded: a binary patch artifact and a
+   * publication can settle exactly as recorded, or a superseded replay can
+   * return to the build branch: a binary patch artifact and a
    * deterministic observation, written before anything is restored. A patch
    * too large to store throws before the tree is touched.
    */
-  private async setAsideDirt(escalation: string, paths: readonly string[]): Promise<void> {
+  private async setAsideDirt(
+    escalation: string,
+    paths: readonly string[],
+    reason = 'so a frozen publication could settle',
+  ): Promise<void> {
     const { store, slug, exec, workspacePath } = this.deps
     const observation = dirtyWorktreeSetAsideObservation(escalation)
     const kind = dirtyWorktreeArtifact(escalation)
     const facts = (await readBuildFacts(store, slug)).value
     if (!facts.state.observations.some((entry) => entry.id === observation)) {
-      const diff = await exec(['git', 'diff', '--binary', 'HEAD', '--', ...paths], {
-        cwd: workspacePath,
-      })
+      const diff = await exec(
+        [
+          'git',
+          'diff',
+          '--binary',
+          '--no-ext-diff',
+          '--src-prefix=a/',
+          '--dst-prefix=b/',
+          'HEAD',
+          '--',
+          ...paths,
+        ],
+        {
+          cwd: workspacePath,
+        },
+      )
       if (diff.exitCode !== 0) throw new Error(`git diff failed: ${diff.stderr || diff.stdout}`)
       await store.putArtifact(slug, { kind, content: diff.stdout })
       await store.append(slug, {
@@ -1080,7 +1098,7 @@ export class BuildRunner {
         payload: {
           id: observation,
           kind: 'followup',
-          summary: `Set aside uncommitted tracked changes as artifact ${kind} so a frozen publication could settle: ${paths.join(', ')}`,
+          summary: `Set aside uncommitted tracked changes as artifact ${kind} ${reason}: ${paths.join(', ')}`,
           files: [...paths],
           refs: [escalation, kind],
         },
@@ -1106,15 +1124,29 @@ export class BuildRunner {
       )
     await this.assertAutomaticRewriteOwnership()
     // A replay that already ran left HEAD detached on the abandoned candidate.
-    // Return to the unchanged build branch, carrying the dirt for implement;
-    // Git refuses rather than overwrite a change, so nothing is lost.
+    // Return to the unchanged build branch, carrying the dirt for implement.
+    // When Git refuses because the target changed a dirty file, the dirt is
+    // set aside durably first (patch artifact plus observation) and the
+    // recovery round's feedback names it; nothing is lost either way.
     const { exec, workspacePath, branch } = this.deps
     const current = await exec(['git', 'symbolic-ref', '-q', 'HEAD'], { cwd: workspacePath })
     if (current.exitCode !== 0 || current.stdout.trim() !== `refs/heads/${branch}`) {
-      const checkout = await exec(['git', 'checkout', '-q', branch], { cwd: workspacePath })
-      if (checkout.exitCode !== 0)
+      const checkout = () => exec(['git', 'checkout', '-q', branch], { cwd: workspacePath })
+      let result = await checkout()
+      if (result.exitCode !== 0) {
+        const dirt = await listTrackedDirt(exec, workspacePath)
+        if (dirt.length > 0) {
+          await this.setAsideDirt(
+            decision.escalation,
+            dirt,
+            'so the workspace could return to the build branch',
+          )
+          result = await checkout()
+        }
+      }
+      if (result.exitCode !== 0)
         throw new Error(
-          `cannot return the workspace to ${branch} without overwriting local changes: ${checkout.stderr.trim() || checkout.stdout.trim()}`,
+          `cannot return the workspace to ${branch}: ${result.stderr.trim() || result.stdout.trim()}`,
         )
     }
     await this.deps.store.append(this.deps.slug, {

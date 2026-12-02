@@ -3018,7 +3018,10 @@ itself:
   restack or an open reconcile occurrence) is first superseded with
   `reconcile.superseded {cause: dirty-worktree}`. The runner returns a
   workspace a replay left detached to the unchanged build branch, carrying
-  the changes (Git refuses rather than overwrite one); then `implement` runs.
+  the changes; then `implement` runs. When Git refuses to carry them because
+  the target also changed a dirty file, the runner first sets them aside as
+  below (artifact plus observation, then restore) and the `implement`
+  feedback names the artifact.
 - **A frozen preparation with a publish intent** settles first: the runner
   stores the undeclared changes as a binary patch artifact
   `dirty-worktree-<escalation>`, records observation
