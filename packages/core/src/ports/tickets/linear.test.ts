@@ -2325,7 +2325,7 @@ describe('Linear node metadata', () => {
     expect(calls.at(-1)!.variables).toEqual({ id: 'uuid-child', input: { title: 'Unrelated' } })
     await source.update('ENG-2', { target: null })
     expect(calls.at(-1)!.variables).toEqual({ id: 'uuid-child', input: { parentId: null } })
-    expect(calls[0]!.query).toContain('parent { id identifier team { key } labels(first: 50)')
+    expect(calls[0]!.query).toContain('parent { id identifier title team { key } labels(first: 50)')
   })
 
   test('foreign node parents stay grouping relations and do not break the team tree or demotion', async () => {
@@ -2551,7 +2551,7 @@ describe('export snapshots', () => {
       const result = await makeSource(fetchFn).readExportSnapshot()
       expect(result).toHaveLength(count)
       expect(calls.length).toBeLessThanOrEqual(count ? Math.ceil(count / 10) : 1)
-      expect(calls[0]!.query).toContain('nodes { team { key }')
+      expect(calls[0]!.query).toContain('nodes { completedAt canceledAt team { key }')
       expect(calls[0]!.query).toContain(
         'comments(first: 25, includeArchived: true, orderBy: createdAt)',
       )

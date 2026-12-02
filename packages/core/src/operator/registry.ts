@@ -53,6 +53,10 @@ import { bulkControlRepository, BulkWalkError } from '../cli/bulk-control'
 import { systemClock, type BuildStore, type Clock } from '../store/types'
 import { TicketOperationError } from '../ports/tickets/operations'
 import { TicketSearchCursorInvalid, TicketSearchUnsupported } from '../ports/tickets/search'
+import {
+  TICKET_COMPLETION_SCAN_LIMIT,
+  TicketCompletionRangeTooBroad,
+} from '../ports/tickets/completion'
 import { controlTicketStart } from './ticket-start'
 import {
   attachOperatorTicketAsset,
@@ -595,34 +599,70 @@ const harvestStatusInput = z.strictObject({ repo: repoField })
 
 const harvestControlInput = extendUnion(harvestControlRequestSchema, { repo: repoField })
 
-const ticketsListInput = z.strictObject({
-  repo: repoField,
-  state: z
-    .string()
-    .min(1)
-    .optional()
-    .describe(
-      'Provider state to list; defaults to the effective triage state from the repository’s effective config.',
-    ),
-  labels: z
-    .array(z.string().min(1))
-    .optional()
-    .describe('Narrow the list to tickets carrying every named label.'),
-  limit: z
-    .number()
-    .int()
-    .min(0)
-    .max(200)
-    .optional()
-    .describe('Return at most this many tickets; `total` still counts every match.'),
-  offset: z.number().int().min(0).optional().describe('Skip this many tickets first.'),
-  order: z
-    .enum(['oldest', 'newest'])
-    .optional()
-    .describe(
-      'Priority order, urgent then high then normal then low tickets, each in the source order (the default), or newest filed first regardless of priority.',
-    ),
-})
+/** The largest `tickets.list` page, and the page size used when paging or
+ * filter arguments arrive without `limit`. */
+export const TICKETS_LIST_MAX_LIMIT = 200
+
+const ticketsListInput = z
+  .strictObject({
+    repo: repoField,
+    state: z
+      .string()
+      .min(1)
+      .optional()
+      .describe(
+        'Provider state to list; defaults to the effective triage state from the repository’s effective config, or to the effective done state when `since` or `until` is given.',
+      ),
+    labels: z
+      .array(z.string().min(1))
+      .optional()
+      .describe('Narrow the list to tickets carrying every named label.'),
+    excludeLabels: z
+      .array(z.string().min(1))
+      .optional()
+      .describe('Omit tickets carrying any named label; `total` counts after the exclusion.'),
+    since: z
+      .string()
+      .datetime({ offset: true })
+      .optional()
+      .describe(
+        `Inclusive lower bound on completion time (\`resolvedAt\`), ISO-8601 with offset. Tickets without a completion time never match; defaults \`state\` to done. A hosted range over more than ${TICKET_COMPLETION_SCAN_LIMIT} tickets is refused.`,
+      ),
+    until: z
+      .string()
+      .datetime({ offset: true })
+      .optional()
+      .describe(
+        'Exclusive upper bound on completion time (`resolvedAt`), ISO-8601 with offset; defaults `state` to done.',
+      ),
+    summary: z
+      .boolean()
+      .optional()
+      .describe('Omit ticket bodies and comments, keeping every other field.'),
+    limit: z
+      .number()
+      .int()
+      .min(0)
+      .max(TICKETS_LIST_MAX_LIMIT)
+      .optional()
+      .describe(
+        `Return at most this many tickets; \`total\` still counts every match. Defaults to ${TICKETS_LIST_MAX_LIMIT} when \`offset\`, \`order\`, \`since\`, \`until\` or \`excludeLabels\` is given.`,
+      ),
+    offset: z.number().int().min(0).optional().describe('Skip this many tickets first.'),
+    order: z
+      .enum(['oldest', 'newest', 'completed'])
+      .optional()
+      .describe(
+        'Priority order, urgent then high then normal then low tickets, each in the source order (the default); newest filed first regardless of priority; or most recently completed first, then tickets without a completion time newest filed first.',
+      ),
+  })
+  .refine(
+    (input) =>
+      input.since === undefined ||
+      input.until === undefined ||
+      Date.parse(input.since) < Date.parse(input.until),
+    { message: '`since` must be earlier than `until`', path: ['until'] },
+  )
 
 const ticketsSearchInput = z.strictObject({
   repo: repoField,
@@ -1298,19 +1338,30 @@ export const TOOLS: readonly ToolEntry[] = [
     'tickets.list',
     'List the repository’s ticket grooming queue from the configured ticket source.',
     ticketsListInput,
-    '{states, tickets, diagnostics, criteria, triageState, readyState, doneState, total}: the queue listing (one page when `limit` is set), the effective lifecycle names, the criteria actually applied, and the match count before paging.',
+    `{states, tickets, diagnostics, criteria, triageState, readyState, doneState, total}: the queue listing (one page when \`limit\`, \`offset\`, \`order\`, \`since\`, \`until\` or \`excludeLabels\` is set), the effective lifecycle names, the criteria actually applied (state, labels, excludeLabels, since, until), and the match count before paging. Tickets carry \`resolvedAt\` (completion time) when the source knows it and \`targetTitle\` beside \`target\`; \`summary\` omits \`body\` and \`comments\`. Hosted completion queries (\`since\`/\`until\`, \`order: "completed"\`, \`excludeLabels\`) examine at most ${TICKET_COMPLETION_SCAN_LIMIT} tickets of the state and range; broader ones refuse with \`completion-range-too-broad\` — narrow \`since\`/\`until\`.`,
     async (raw, ctx) => {
       const input = raw as z.infer<typeof ticketsListInput>
+      const paged =
+        input.limit !== undefined ||
+        input.offset !== undefined ||
+        input.order !== undefined ||
+        input.since !== undefined ||
+        input.until !== undefined ||
+        input.excludeLabels !== undefined
       return listOperatorTickets({
         store: ctx.store,
         repo: input.repo,
         backend: ticketsOf(ctx),
         ...(input.state !== undefined ? { state: input.state } : {}),
         ...(input.labels !== undefined ? { labels: input.labels } : {}),
-        ...(input.limit !== undefined
+        ...(input.excludeLabels !== undefined ? { excludeLabels: input.excludeLabels } : {}),
+        ...(input.since !== undefined ? { since: input.since } : {}),
+        ...(input.until !== undefined ? { until: input.until } : {}),
+        ...(input.summary !== undefined ? { summary: input.summary } : {}),
+        ...(paged
           ? {
               page: {
-                limit: input.limit,
+                limit: input.limit ?? TICKETS_LIST_MAX_LIMIT,
                 ...(input.offset !== undefined ? { offset: input.offset } : {}),
                 ...(input.order !== undefined ? { order: input.order } : {}),
               },
@@ -1789,6 +1840,12 @@ function mapDomainError(error: unknown): RegistryError {
       kind: 'refusal',
       error: error.message,
       code: 'search-unsupported',
+    })
+  if (error instanceof TicketCompletionRangeTooBroad)
+    return new RegistryError('domain', error.message, {
+      kind: 'refusal',
+      error: error.message,
+      code: 'completion-range-too-broad',
     })
   if (error instanceof TicketSearchCursorInvalid)
     return new RegistryError('domain', error.message, {

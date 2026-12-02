@@ -5,15 +5,20 @@ import { TicketIssueLinksUnsupported } from './issue-links'
 import { TicketPriorityUnsupported } from './priority'
 import { ticketLifecycle } from './lifecycle'
 import { TicketSearchCursorInvalid, TicketSearchUnsupported } from './search'
+import {
+  TICKET_COMPLETION_SCAN_LIMIT,
+  TicketCompletionRangeTooBroad,
+  usesCompletionCriteria,
+} from './completion'
 import type { TicketsConfig } from '../../config/schema'
 import type {
   DependencyState,
   Ticket,
   TicketCreateOptions,
   TicketDraft,
-  TicketCriteria,
   TicketListing,
   TicketPage,
+  TicketPageCriteria,
   TicketPageListing,
   TicketPriority,
   TicketSearchPage,
@@ -61,6 +66,8 @@ import {
   TICKET_TARGETING_PROBE_NODE,
   TICKET_PAGING_HEADER,
   TICKET_PAGING_CAPABILITY,
+  TICKET_COMPLETION_HEADER,
+  TICKET_COMPLETION_CAPABILITY,
   TICKET_SEARCH_HEADER,
   TICKET_SEARCH_CAPABILITY,
   dependencyStatesWireSchema,
@@ -173,8 +180,10 @@ export class HostedTicketSource implements TicketSource {
   private readonly targeted = (nodeId: string) => this.targetedListing(nodeId)
   /** Unknown until a response settles it; see `noteCapabilities`. */
   private pagingSupport: boolean | undefined
-  private readonly paged = (criteria: TicketCriteria, page: TicketPage) =>
+  private readonly paged = (criteria: TicketPageCriteria, page: TicketPage) =>
     this.pagedListing(criteria, page)
+  /** Unknown until a response settles it; see `noteCapabilities`. */
+  private completionSupport: boolean | undefined
   /** Unknown until a response settles it; see `noteCapabilities`. */
   private searchSupport: boolean | undefined
   private readonly searched = (query: TicketSearchQuery) => this.searchPage(query)
@@ -236,6 +245,12 @@ export class HostedTicketSource implements TicketSource {
     return this.pagingSupport === true ? this.paged : undefined
   }
 
+  /** True only once the service has advertised both `list-page` and its
+   * completion criteria; until then the operator filters `list-ready`. */
+  get completionPaging(): boolean {
+    return this.pagingSupport === true && this.completionSupport === true
+  }
+
   /** Present only once the service has positively advertised `search`; while
    * support is unknown or refused, callers refuse with `TicketSearchUnsupported`
    * before any request. There is never a listing fallback. */
@@ -273,6 +288,9 @@ export class HostedTicketSource implements TicketSource {
     if (response.headers.get(TICKET_SEARCH_HEADER) === TICKET_SEARCH_CAPABILITY)
       this.searchSupport = true
     else if (response.ok) this.searchSupport = false
+    if (response.headers.get(TICKET_COMPLETION_HEADER) === TICKET_COMPLETION_CAPABILITY)
+      this.completionSupport = true
+    else if (response.ok) this.completionSupport = false
   }
 
   private async send(
@@ -306,6 +324,7 @@ export class HostedTicketSource implements TicketSource {
         [TICKET_TARGETING_HEADER]: TICKET_TARGETING_CAPABILITY,
         [TICKET_PAGING_HEADER]: TICKET_PAGING_CAPABILITY,
         [TICKET_SEARCH_HEADER]: TICKET_SEARCH_CAPABILITY,
+        [TICKET_COMPLETION_HEADER]: TICKET_COMPLETION_CAPABILITY,
         [AUTOBUILD_VERSION_HEADER]: AUTOBUILD_VERSION,
         [REMOTE_STORE_PROTOCOL_VERSION_HEADER]: REMOTE_STORE_PROTOCOL_VERSION,
       },
@@ -410,6 +429,11 @@ export class HostedTicketSource implements TicketSource {
               ? body.error
               : 'ticket service cannot page this ticket source',
           )
+        if (body.code === 'completion-range-too-broad')
+          throw new TicketCompletionRangeTooBroad(
+            this.name,
+            typeof body.limit === 'number' ? body.limit : TICKET_COMPLETION_SCAN_LIMIT,
+          )
         if (body.code === 'search-unsupported') throw new TicketSearchUnsupported(this.name)
         if (body.code === 'search-cursor-invalid')
           throw new TicketSearchCursorInvalid(this.name, String(body.cursor ?? ''))
@@ -446,6 +470,7 @@ export class HostedTicketSource implements TicketSource {
           error instanceof TicketIssueLinksUnsupported ||
           error instanceof TicketPriorityUnsupported ||
           error instanceof HostedTicketPagingError ||
+          error instanceof TicketCompletionRangeTooBroad ||
           error instanceof TicketSearchUnsupported ||
           error instanceof TicketSearchCursorInvalid
         )
@@ -489,12 +514,19 @@ export class HostedTicketSource implements TicketSource {
   /** The service's native window: its order and total are canonical, so an
    * answer that contradicts the request fails rather than being repaired. */
   private async pagedListing(
-    criteria: TicketCriteria,
+    criteria: TicketPageCriteria,
     page: TicketPage,
   ): Promise<TicketPageListing> {
     if (criteria.assignee !== undefined) {
       throw new Error('the hosted ticket source does not support an assignee gate')
     }
+    // A strict service predating completion criteria would refuse them, so
+    // they are sent only after a response echoed the completion capability.
+    if (usesCompletionCriteria(criteria, page) && this.completionSupport !== true)
+      throw new HostedTicketPagingError(
+        'service-predates',
+        'ticket service predates completion listing (since, until, excludeLabels, order completed); upgrade the service',
+      )
     const offset = page.offset ?? 0
     const listing = await this.request(
       'list-page',
@@ -502,6 +534,11 @@ export class HostedTicketSource implements TicketSource {
         criteria: {
           ...(criteria.labels !== undefined ? { labels: criteria.labels } : {}),
           ...(criteria.state !== undefined ? { state: criteria.state } : {}),
+          ...(criteria.excludeLabels !== undefined
+            ? { excludeLabels: criteria.excludeLabels }
+            : {}),
+          ...(criteria.since !== undefined ? { since: criteria.since } : {}),
+          ...(criteria.until !== undefined ? { until: criteria.until } : {}),
         },
         page: {
           limit: page.limit,

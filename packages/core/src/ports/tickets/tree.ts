@@ -15,11 +15,21 @@ export function normalizeTicket(
   priority = true,
   assignees = true,
 ): Ticket {
-  const { target, issueLinks: links, priority: level, assignees: assigned, ...rest } = ticket
+  const {
+    target,
+    targetTitle,
+    resolvedAt,
+    issueLinks: links,
+    priority: level,
+    assignees: assigned,
+    ...rest
+  } = ticket
   return {
     ...rest,
     kind: supported ? (ticket.kind ?? 'work') : 'work',
     ...(supported && target !== undefined ? { target } : {}),
+    ...(supported && target !== undefined && targetTitle !== undefined ? { targetTitle } : {}),
+    ...(ticket.resolved && resolvedAt !== undefined ? { resolvedAt } : {}),
     ...(issueLinks && links !== undefined ? { issueLinks: links } : {}),
     // Normal is the absence of the field, so strict wire schemas never see it.
     ...(priority && ticketPriority({ priority: level }) !== 'normal' ? { priority: level } : {}),

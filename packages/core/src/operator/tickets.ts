@@ -11,6 +11,11 @@ import { creationLabels } from '../ports/tickets/labels'
 import type { IssueLink, TicketSearchPage } from '../ports/types'
 import { searchTickets } from '../ports/tickets/search'
 import {
+  matchesPageCriteria,
+  orderCompleted,
+  usesCompletionCriteria,
+} from '../ports/tickets/completion'
+import {
   projectTicketTree,
   compatibleTicketSource,
   type TicketTreeEntry,
@@ -34,6 +39,7 @@ import type {
   TicketSource,
   TicketUpdate,
   TicketPage,
+  TicketPageCriteria,
   TicketPageListing,
 } from '../ports/types'
 import type { BuildStore } from '../store/types'
@@ -58,11 +64,19 @@ export interface OperatorTicketBackend {
   statesFor(context: OperatorTicketContext, source: TicketSource): string[] | Promise<string[]>
 }
 
-export interface OperatorTicketQueue {
+export interface OperatorTicketQueue<T = Ticket> {
   states: string[]
-  tickets: Ticket[]
+  /** Full tickets, or summaries without `body`/`comments` when `summary`. */
+  tickets: T[]
   diagnostics: string[]
-  criteria: { state?: string; labels?: string[] }
+  /** The filters actually applied, including a defaulted state. */
+  criteria: {
+    state?: string
+    labels?: string[]
+    excludeLabels?: string[]
+    since?: string
+    until?: string
+  }
   /** Effective repository lifecycle names; clients must not invent provider states. */
   triageState: string
   readyState: string
@@ -72,7 +86,8 @@ export interface OperatorTicketQueue {
 }
 
 /** A window over a listing. `oldest` (default) is dispatch order: urgent first,
- * then the source's order; `newest` is newest filed first, regardless of urgency. */
+ * then the source's order; `newest` is newest filed first, regardless of urgency;
+ * `completed` is most recently completed first, then the rest newest filed first. */
 export type OperatorTicketPage = TicketPage
 
 export interface OperatorTicketBuild {
@@ -164,51 +179,148 @@ export async function searchOperatorTickets(opts: {
   return { ...page, tickets: page.tickets.map(namedPriority) }
 }
 
-export async function listOperatorTickets(opts: {
+/** `tickets.list` with `summary`: a ticket without its body and comments. */
+export type OperatorTicketSummary = Omit<Ticket, 'body' | 'comments'>
+
+export interface OperatorTicketListOptions {
   store: BuildStore
   repo: string
   backend: OperatorTicketBackend
   state?: string
   labels?: string[]
+  /** Omit tickets carrying any of these labels. */
+  excludeLabels?: string[]
+  /** Half-open completion range over `resolvedAt`; either bound defaults the
+   * state to the effective done state. */
+  since?: string
+  until?: string
+  /** Omit every item's `body` and `comments`. */
+  summary?: boolean
   page?: OperatorTicketPage
-}): Promise<OperatorTicketQueue> {
+}
+
+export async function listOperatorTickets(
+  opts: OperatorTicketListOptions & { summary: true },
+): Promise<OperatorTicketQueue<OperatorTicketSummary>>
+export async function listOperatorTickets(
+  opts: OperatorTicketListOptions & { summary?: false | undefined },
+): Promise<OperatorTicketQueue>
+export async function listOperatorTickets(
+  opts: OperatorTicketListOptions,
+): Promise<OperatorTicketQueue<Ticket | OperatorTicketSummary>>
+export async function listOperatorTickets(
+  opts: OperatorTicketListOptions,
+): Promise<OperatorTicketQueue<Ticket | OperatorTicketSummary>> {
   const { context, source } = await openOperatorTickets(opts)
   const lifecycle = ticketLifecycle(context.tickets)
   const triageState = lifecycle.triage
   const readyState = context.tickets.readyState
+  const ranged = opts.since !== undefined || opts.until !== undefined
   // The operator surface is a grooming queue. Unlike the CLI's ticket list,
   // labels narrow the default state instead of replacing its lifecycle gate.
-  const criteria = {
-    state: opts.state ?? triageState,
+  // A completion range only matches completed tickets, so it defaults to done.
+  const criteria: TicketPageCriteria = {
+    state: opts.state ?? (ranged ? lifecycle.done : triageState),
     ...(opts.labels !== undefined ? { labels: opts.labels } : {}),
+    ...(opts.excludeLabels !== undefined ? { excludeLabels: opts.excludeLabels } : {}),
+    ...(opts.since !== undefined ? { since: new Date(opts.since).toISOString() } : {}),
+    ...(opts.until !== undefined ? { until: new Date(opts.until).toISOString() } : {}),
   }
-  const nativePage = opts.page !== undefined && source.listPage !== undefined
+  const completion = usesCompletionCriteria(criteria, opts.page)
+  const nativePage =
+    opts.page !== undefined &&
+    source.listPage !== undefined &&
+    (!completion || source.completionPaging === true)
+  // A native refusal (TicketCompletionRangeTooBroad) propagates: falling back
+  // would perform the unbounded read the cap exists to prevent.
   const [listing, states] = await Promise.all([
-    nativePage ? source.listPage!(criteria, opts.page!) : source.listReady(criteria),
+    nativePage
+      ? source.listPage!(criteria, opts.page!)
+      : source.listReady({
+          state: criteria.state,
+          ...(criteria.labels !== undefined ? { labels: criteria.labels } : {}),
+        }),
     opts.backend.statesFor(context, source),
   ])
-  // Native pages arrive ordered; the fallback matches a native page's priority
-  // order. listReady is in the source's filing order, so reversing it is newest
-  // filed first.
-  const ordered = nativePage
-    ? listing.tickets
-    : opts.page?.order === 'newest'
-      ? [...listing.tickets].reverse()
-      : byPriority(listing.tickets)
-  const offset = opts.page?.offset ?? 0
+  let tickets: Ticket[]
+  let total: number
+  if (nativePage) {
+    // Native pages arrive filtered and ordered.
+    tickets = listing.tickets
+    total = (listing as TicketPageListing).total
+  } else {
+    // The fallback matches a native page: listReady is in the source's filing
+    // order, so reversing it is newest filed first.
+    const matching = completion
+      ? listing.tickets.filter((ticket) => matchesPageCriteria(ticket, criteria))
+      : listing.tickets
+    const ordered =
+      opts.page?.order === 'completed'
+        ? orderCompleted(matching)
+        : opts.page?.order === 'newest'
+          ? [...matching].reverse()
+          : byPriority(matching)
+    const offset = opts.page?.offset ?? 0
+    tickets = opts.page ? ordered.slice(offset, offset + opts.page.limit) : ordered
+    total = matching.length
+  }
+  const titled = await withTargetTitles(source, tickets, listing.tickets)
   return {
     states,
-    tickets: (opts.page && !nativePage
-      ? ordered.slice(offset, offset + opts.page.limit)
-      : ordered
-    ).map(namedPriority),
+    tickets: titled.map((ticket) => {
+      const named = namedPriority(ticket)
+      if (!opts.summary) return named
+      const { body: _body, comments: _comments, ...summary } = named
+      return summary
+    }),
     diagnostics: listing.diagnostics,
-    criteria,
+    criteria: {
+      state: criteria.state,
+      ...(criteria.labels !== undefined ? { labels: criteria.labels } : {}),
+      ...(criteria.excludeLabels !== undefined ? { excludeLabels: criteria.excludeLabels } : {}),
+      ...(criteria.since !== undefined ? { since: criteria.since } : {}),
+      ...(criteria.until !== undefined ? { until: criteria.until } : {}),
+    },
     triageState,
     readyState,
     doneState: lifecycle.done,
-    total: nativePage ? (listing as TicketPageListing).total : listing.tickets.length,
+    total,
   }
+}
+
+/** Fill `targetTitle` for children whose source did not answer it: first
+ * from tickets already in hand, then one `get` per remaining distinct parent,
+ * bounded by the page. A failed or absent parent leaves the title absent. */
+async function withTargetTitles(
+  source: TicketSource,
+  tickets: Ticket[],
+  inHand: readonly Ticket[],
+): Promise<Ticket[]> {
+  const missing = tickets.filter(
+    (ticket) => ticket.target !== undefined && ticket.targetTitle === undefined,
+  )
+  if (!missing.length) return tickets
+  const titles = new Map<string, string>()
+  for (const ticket of [...inHand, ...tickets])
+    titles.set(ticket.ref.id, ticket.ref.title ?? ticket.title)
+  const unknown = [...new Set(missing.map((ticket) => ticket.target!))].filter(
+    (id) => !titles.has(id),
+  )
+  await Promise.all(
+    unknown.map(async (id) => {
+      try {
+        const parent = await source.get(id)
+        if (parent) titles.set(id, parent.ref.title ?? parent.title)
+      } catch {
+        /* the title is optional; the listing stands without it */
+      }
+    }),
+  )
+  return tickets.map((ticket) => {
+    if (ticket.target === undefined || ticket.targetTitle !== undefined) return ticket
+    const title = titles.get(ticket.target)
+    return title === undefined ? ticket : { ...ticket, targetTitle: title }
+  })
 }
 
 async function matchingBuild(

@@ -199,6 +199,7 @@ describe('HostedTicketSource (client half)', () => {
       expect(call.headers).toEqual({
         'content-type': 'application/json',
         'x-autobuild-ticket-tree': '1',
+        'x-autobuild-ticket-completion': '1',
         'x-autobuild-ticket-comments': '1',
         'x-autobuild-ticket-issue-links': '1',
         'x-autobuild-ticket-priority': '1',
