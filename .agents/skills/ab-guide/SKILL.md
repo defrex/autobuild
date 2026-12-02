@@ -4408,7 +4408,11 @@ only a dispatcher this session started may be cleanly stopped on request.
 lease. `ab dispatch --web` serves the same UI with the dispatcher; `--plain`
 keeps the URL on stdout and diagnostics on stderr, and a TTY dashboard keeps it
 right-aligned on its top line in every view and across runtime upgrades. Loopback binding is the default;
-non-loopback serving has no access control. The overview and build detail show progress,
+non-loopback serving has no access control. Every local `ab web` or
+`ab dispatch --web` server publishes `.autobuild/web/<pid>.json` (url, host,
+port, pid, launcherPid, kind, repo, startedAt) while serving and removes it on a
+clean stop; `ab web status [--json] [--store <ref>]` reports the hosted operator
+URL and every live local server with zero store or network reads. The overview and build detail show progress,
 and each build page ends with that build's timeline. The analytics page
 (`/analytics`) shows a Gantt of builds active in a window (24 hours, 7 days,
 30 days or all retained history), 25 to a page, on a clock or from-start axis,

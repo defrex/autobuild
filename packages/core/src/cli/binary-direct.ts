@@ -101,7 +101,10 @@ async function runDirectBinaryInScope(
     // cleanly at the next tick boundary (§15.6-C: in-flight leases expire and
     // a future dispatch re-attaches).
     const controller = new AbortController()
-    if (command === 'watch') watchTermination = installWatchTermination(controller)
+    // `ab web` (not `ab web status`) catches SIGTERM/SIGHUP too, so its
+    // runtime record is removed before the signal is re-raised.
+    if (command === 'watch' || (command === 'web' && argv[1] !== 'status'))
+      watchTermination = installWatchTermination(controller)
     const onSigint = (): void => controller.abort('SIGINT')
     const ownsSigint = usesGenericSessionlessSigintHandler(command)
     const terminal = processTerminal(process.stdout)

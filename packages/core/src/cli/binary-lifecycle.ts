@@ -46,8 +46,10 @@ export async function withDispatchTerminalRestore<T>(
   }
 }
 
-/** Watch alone catches termination long enough to withdraw advisory presence.
- * SIGTERM/HUP are re-raised after cleanup to retain the shell's signal outcome. */
+/** Watch and `ab web` catch termination long enough to clean up: watch
+ * withdraws advisory presence, `ab web` removes its local runtime record and
+ * closes its server. SIGTERM/HUP are re-raised after cleanup to retain the
+ * shell's signal outcome. */
 export function installWatchTermination(controller: AbortController): {
   close: () => void
   write: (line: string) => void

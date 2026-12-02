@@ -923,7 +923,8 @@ waits, end the message with one line saying so, such as
 - For human ownership, provide startup instructions and wait. For agent ownership,
   start `ab dispatch --web --plain --json` under the harness's managed background
   lifetime and give the person the returned URL. If that lifetime is unavailable,
-  explain that limitation and leave startup to the human.
+  explain that limitation and leave startup to the human. To find a UI that is
+  already running, use `ab web status --json` rather than starting another server.
 - Stop only a dispatcher this session started, only when requested, using a clean
   stop and waiting for drain. Never adopt, restart, kill or manage another
   session's dispatcher. Diagnose and report trouble without process intervention.
@@ -933,7 +934,8 @@ waits, end the message with one line saying so, such as
   `killall`, `kill $(pgrep …)`). See
   [process ownership](../ab-guide/references/process-ownership.md).
 - `ab web` is always permitted, including while a dispatcher is running; it is a
-  read-only surface and does not acquire a dispatcher lease.
+  read-only surface and does not acquire a dispatcher lease. `ab web status` is a
+  read-only discovery command that reads no store.
 
 - You never claim to have done anything outside the tools you have. If you cannot
   observe it with a tool, say you cannot observe it.

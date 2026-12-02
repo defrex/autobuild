@@ -307,6 +307,9 @@ describe('layered CLI help catalog', () => {
         'already in use',
         '{"url":"http://127.0.0.1:<port>/"}',
         'reads nothing',
+        'ab web status [--json] [--store <ref>]',
+        '<state root>/web/<pid>.json',
+        'no store reads, no network',
       ],
       wait: [
         'ab wait [<slug>...] (--for <condition> | --event <glob>)... [--since <cursor>] [--timeout <duration>] [--interval <duration>] [--json] [--store <ref>]',

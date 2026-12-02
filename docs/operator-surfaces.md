@@ -109,6 +109,7 @@ bun ab web
 - Binds `127.0.0.1` on a free port (`--port` picks one) and refuses requests whose Host is not loopback or the bound address.
 - `--host <addr>` serves beyond loopback with no access control; `ab web` warns that anyone who can reach the port can read the repository's builds.
 - `--json` prints one line, `{"url":"http://127.0.0.1:<port>/"}`, for agents that open or hand off the page.
+- Stops cleanly on Ctrl-C, `SIGTERM` or `SIGHUP`.
 - Reads nothing from the store while no browser is connected; open tabs share one refresh loop.
 - While idle, each poll reads only the repository change position.
 - A fresh process starts the overview from the build roster and the `doneEscalations` rollup. It reads each live build, each aborted build among the roster's 10 newest finished builds (to show aborts still cleaning up), and every done build with an open escalation, whatever its age. An older abort still cleaning up appears at its next change. Startup never scans history.
@@ -134,6 +135,27 @@ bun ab web
 - Analytics and build timelines work once the dispatcher's store is open, as explicit reads.
 - Binds before the repository lease; a taken port fails dispatch before it claims anything.
 - The URL keeps working across automatic runtime upgrades. Only the first generation announces it on stdout; a TTY dashboard keeps showing it on its top line, successors included. Ctrl-C closes it. `--once` is refused.
+- Publishes the same runtime record as `ab web` (below), with `kind` `dispatch` or `viewer` and, for a supervised generation, its `launcherPid`. A successor writes its own record once it holds the pinned port; the predecessor removes its own as it retires. Origin-mode dispatch (`--repository`) publishes none.
+
+#### Finding a running web UI (`ab web status`)
+
+Each local web server (`ab web`, `ab dispatch --web`) keeps one record per serving process:
+
+- Path: `<state root>/web/<pid>.json`. The state root is `.autobuild/` in the main checkout (linked worktrees share it), or the local `--store` directory.
+- Fields: `url`, `host`, `port`, `pid`, `launcherPid` (`null` unless a launcher supervises the generation), `kind` (`web`, `dispatch` or `viewer`), `repo`, `startedAt`.
+- Written atomically once the server is bound, before the URL is announced. A clean stop (Ctrl-C, `SIGTERM`, `SIGHUP`, lease yield, upgrade retirement) removes only that process's file.
+- A failed write or removal warns on stderr and never stops serving. A crash leaves a stale file; readers skip it.
+- Records never touch the BuildStore.
+
+```sh
+bun ab web status [--json] [--store <ref>]
+```
+
+- Reads Git metadata, `autobuild.toml` and the records only: no store reads, no network requests.
+- `hostedUrl` is `<service URL>/?repo=<encoded repo>` when the selected store (`--store` > `AB_STORE` > `[store] url`) is an HTTP(S) URL, else `null`.
+- `local` lists live servers: `dispatch`, then `viewer`, then `web`, newest first. Records of exited processes are skipped and pruned; malformed files are ignored.
+- `mode` is `hosted` when `hostedUrl` is set, else `local`. `url` is `hostedUrl` in hosted mode, else the first local server's URL, else `null`.
+- `--json` prints one object, `{"repo","mode","url","hostedUrl","local":[…records]}`, and exits 0 even when nothing is running.
 
 ### Local stdio MCP
 
@@ -219,6 +241,8 @@ read-only UI without acquiring a dispatcher lease. `ab dispatch --web` serves th
 same UI alongside dispatch; `--plain` keeps the URL on stdout and diagnostics on
 stderr; a TTY dashboard keeps it on its top line. Both default to loopback. Serving beyond loopback has no access control;
 see [operator surfaces](operator-surfaces.md) for binding and refresh details.
+To find a UI that is already running, run `ab web status --json` instead of
+starting another server.
 
 ## Timeline and analytics
 
