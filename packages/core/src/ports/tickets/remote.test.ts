@@ -1046,7 +1046,15 @@ describe('hosted completion negotiation', () => {
   }
 
   test('completion paging is declared only after both echoes; criteria need it before any request', async () => {
-    const { source, calls } = await settled(PAGING, [])
+    const page = ticketPageWireSchema.parse({ tickets: [], diagnostics: [], total: 0 })
+    const { source, calls } = await settled(PAGING, [{ body: page, headers: PAGING }])
+    // An empty exclusion is no completion criterion and is never serialized.
+    await source.listPage!({ state: 'Done', excludeLabels: [] }, { limit: 1 })
+    expect(calls[0]!.body).toEqual({
+      context: CONTEXT,
+      input: { criteria: { state: 'Done' }, page: { limit: 1 } },
+    })
+    calls.length = 0
     expect(source.listPage).toBeDefined()
     expect(source.completionPaging).toBe(false)
     const error = await rejectionOf(

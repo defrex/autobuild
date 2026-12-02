@@ -222,7 +222,9 @@ export async function listOperatorTickets(
   const criteria: TicketPageCriteria = {
     state: opts.state ?? (ranged ? lifecycle.done : triageState),
     ...(opts.labels !== undefined ? { labels: opts.labels } : {}),
-    ...(opts.excludeLabels !== undefined ? { excludeLabels: opts.excludeLabels } : {}),
+    // An empty exclusion is no criterion: omitting it keeps the request
+    // within what a service predating completion criteria accepts.
+    ...(opts.excludeLabels?.length ? { excludeLabels: opts.excludeLabels } : {}),
     ...(opts.since !== undefined ? { since: new Date(opts.since).toISOString() } : {}),
     ...(opts.until !== undefined ? { until: new Date(opts.until).toISOString() } : {}),
   }

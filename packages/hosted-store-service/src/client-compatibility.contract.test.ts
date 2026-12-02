@@ -35,6 +35,7 @@ import { withPaging } from './testing/paged-fake'
 import {
   HostedTicketPagingError,
   HostedTicketSource,
+  TICKET_COMPLETION_HEADER,
   TICKET_PAGING_HEADER,
   TICKET_PAGING_CAPABILITY,
   TICKET_SEARCH_HEADER,
@@ -1036,6 +1037,75 @@ test('a current client pages through list-ready against a server predating list-
   expect((refused as HostedTicketPagingError).code).toBe('service-predates')
   expect(operations).toEqual(['list-page'])
   expect(client.listPage).toBeUndefined()
+})
+
+test('the operator keeps an empty exclusion within a v1.14 server and falls back for a real one', async () => {
+  const backend = withPaging(new FakeTicketSource([], { doneState: 'Done' }))
+  for (const [title, labels] of [
+    ['A', []],
+    ['B', ['internal']],
+  ] as const) {
+    const ticket = await backend.create({ title, body: 'Body', labels: [...labels] })
+    await backend.transition(ticket.ref.id, 'Done')
+  }
+  const current = createTicketServer({ secret, sourceFor: () => backend })
+  // Emulates the published v1.14 server: strict request schemas, and no
+  // completion header in either direction.
+  const operations: string[] = []
+  const published = async (req: Request): Promise<Response> => {
+    const operation = new URL(req.url).pathname.slice('/tickets/'.length)
+    operations.push(operation)
+    const schema =
+      ticket114.hostedTicketRequestSchemas[
+        operation as keyof typeof ticket114.hostedTicketRequestSchemas
+      ]
+    const parsed = schema.safeParse(await req.clone().json())
+    if (!parsed.success)
+      return Response.json(
+        { kind: 'validation', error: `invalid request body: ${parsed.error.message}` },
+        { status: 400 },
+      )
+    const forwarded = new Request(req)
+    forwarded.headers.delete(TICKET_COMPLETION_HEADER)
+    const response = await current.fetch(forwarded)
+    const headers = new Headers(response.headers)
+    headers.delete(TICKET_COMPLETION_HEADER)
+    return new Response(response.body, { status: response.status, headers })
+  }
+  const client = new HostedTicketSource({
+    url: 'https://tickets.example',
+    token,
+    teamKey: 'ENG',
+    fetchFn: (input, init) => published(new Request(input.toString(), init)),
+  })
+  await client.listStates()
+  expect(client.listPage).toBeDefined()
+  expect(client.completionPaging).toBe(false)
+  const config = parseConfig(
+    '[tickets]\nsource = "file"\nreadyState = "Ready"\ndoneState = "Done"\n',
+  )
+  const list = (excludeLabels: string[]) =>
+    listOperatorTickets({
+      store: new MemoryBuildStore(),
+      repo: 'repo',
+      state: 'Done',
+      excludeLabels,
+      page: { limit: 5 },
+      backend: {
+        contextFor: async () => ({ repo: 'repo', tickets: config.tickets, teamKey: 'ENG' }),
+        sourceFor: () => client,
+        statesFor: () => [],
+      },
+    })
+  operations.length = 0
+  const unexcluded = await list([])
+  expect(unexcluded.tickets.map((ticket) => ticket.title).sort()).toEqual(['A', 'B'])
+  expect(unexcluded.criteria).not.toHaveProperty('excludeLabels')
+  expect(operations).toEqual(['list-page'])
+  operations.length = 0
+  const excluded = await list(['internal'])
+  expect(excluded.tickets.map((ticket) => ticket.title)).toEqual(['A'])
+  expect(operations).toEqual(['list-ready'])
 })
 
 // Published clients never send list-page or search; the new operations and

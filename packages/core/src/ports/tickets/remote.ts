@@ -534,9 +534,10 @@ export class HostedTicketSource implements TicketSource {
         criteria: {
           ...(criteria.labels !== undefined ? { labels: criteria.labels } : {}),
           ...(criteria.state !== undefined ? { state: criteria.state } : {}),
-          ...(criteria.excludeLabels !== undefined
-            ? { excludeLabels: criteria.excludeLabels }
-            : {}),
+          // Sent only when it excludes something, which the guard above
+          // has already negotiated; an empty list would trip an older
+          // service's strict request schema for no effect.
+          ...(criteria.excludeLabels?.length ? { excludeLabels: criteria.excludeLabels } : {}),
           ...(criteria.since !== undefined ? { since: criteria.since } : {}),
           ...(criteria.until !== undefined ? { until: criteria.until } : {}),
         },
