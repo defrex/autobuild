@@ -4,7 +4,11 @@ import { agentActor, DISPATCHER, humanActor, KERNEL } from '../events/envelope'
 import type { EventType } from '../events/payloads'
 import { FakeForge } from '../ports/forge/fake'
 import { MemoryBuildStore } from '../store/memory'
-import { settlePendingPublication, type PublicationSettlementDeps } from './publication-settlement'
+import {
+  sessionPublicationSettler,
+  settlePendingPublication,
+  type PublicationSettlementDeps,
+} from './publication-settlement'
 import {
   WorkspaceRecoveryDeferred,
   WorkspaceRecoveryStepError,
@@ -580,4 +584,144 @@ test('legacy loss with unavailable-inspection preserves guarded publication beha
   const events = await h.store.getEvents(SLUG)
   expect(events.filter((event) => event.type === 'publication.candidate-retired')).toHaveLength(0)
   expect(events.filter((event) => event.type === 'reconcile.completed')).toHaveLength(0)
+})
+
+describe('the session settler under the janitor meter (#1481)', () => {
+  async function metered(h: Awaited<ReturnType<typeof seed>>) {
+    const { meterDispatchHandles, meterStore } = await import('../processes/janitor-meter')
+    const { RepoViewStore } = await import('../processes/repo-view')
+    const { guardForge } = await import('../kernel/guarded-forge')
+    const { FakeTicketSource } = await import('../ports/tickets/fake')
+    const { parseConfig } = await import('../config/load')
+    const config = parseConfig('[tickets]\nsource = "file"\nreadyState = "Ready"\n')
+    const clock = () => new Date('2026-12-02T10:00:00.000Z')
+    const git: string[][] = []
+    const view = new RepoViewStore(h.store, { repo: '/repo' })
+    const raw = h.deps.publication!
+    const handles = meterDispatchHandles({
+      // Guarded as the dispatch session guards it, on the same view.
+      forge: guardForge(h.forge, { store: view, repo: '/repo', name: config.forge, now: clock }),
+      workspaces: {
+        name: 'vercel-sandbox',
+        publication: raw,
+        provision: async () => {
+          throw new Error('unused')
+        },
+        release: async () => {},
+      } as unknown as import('../ports/types').WorkspaceProvider,
+      tickets: new FakeTicketSource([]),
+      exec: async (cmd) => {
+        if (cmd[0] !== 'git') return { stdout: '', stderr: '', exitCode: 0 }
+        git.push(cmd)
+        // The candidate is gone: no object, no remote ref.
+        return { stdout: '', stderr: '', exitCode: cmd[1] === 'cat-file' ? 1 : 0 }
+      },
+    })
+    const settle = sessionPublicationSettler({
+      ...h.deps,
+      store: meterStore(h.store),
+      workspaces: handles.workspaces,
+      forge: handles.forge,
+      exec: handles.exec,
+      clock,
+      checkoutless: true,
+    })
+    return { handles, settle, git, view, config, clock }
+  }
+
+  async function inVisit(work: () => Promise<void>) {
+    const { JanitorPassMeter, enterJanitorOperation } = await import('../processes/janitor-meter')
+    const pass = new JanitorPassMeter(() => 0)
+    await pass.visit(SLUG, async () => {
+      enterJanitorOperation('session settlement')
+      await work()
+    })
+    return pass.samples()[0]?.operations.find((entry) => entry.op === 'session settlement')
+  }
+
+  test('publication calls count once each as provider calls, and the completion is a change', async () => {
+    const h = await seed()
+    const artifact = await h.store.putArtifact(SLUG, { kind: 'implement-notes', content: 'notes' })
+    await h.store.append(SLUG, {
+      actor: agentActor('implement', 'session-1'),
+      type: 'publication.requested',
+      payload: {
+        operation: 'implement',
+        branch: BRANCH,
+        sha: SHA,
+        round: 1,
+        base: BASE,
+        artifact: { kind: artifact.kind, rev: artifact.revision },
+      },
+    })
+    let providerCalls = 0
+    const raw = h.deps.publication!
+    const { isPublished, publish } = raw
+    raw.isPublished = async (input) => {
+      providerCalls++
+      return isPublished!(input)
+    }
+    raw.publish = async (input) => {
+      providerCalls++
+      return publish(input)
+    }
+    const m = await metered(h)
+    const op = (await inVisit(() => m.settle(SLUG)))!
+    expect(providerCalls).toBeGreaterThanOrEqual(1)
+    expect(op.calls.provider).toBe(providerCalls)
+    expect(op.calls.store).toBeGreaterThanOrEqual(1)
+    expect(op.changed).toBe(true)
+    expect(h.published).toHaveLength(1)
+
+    // The Dispatcher the session constructs holds the very same handles.
+    const { Dispatcher } = await import('../processes/dispatcher')
+    const { meterDispatchHandles } = await import('../processes/janitor-meter')
+    const dispatcher = new Dispatcher({
+      store: m.view,
+      ...m.handles,
+      config: m.config,
+      repo: '/repo',
+      ids: (prefix) => `${prefix}_1`,
+      clock: m.clock,
+      launchRunner: async () => 'scheduled',
+    })
+    const deps = Reflect.get(dispatcher, 'deps')
+    expect(deps.workspaces).toBe(m.handles.workspaces)
+    expect(deps.forge).toBe(m.handles.forge)
+    expect(deps.exec).toBe(m.handles.exec)
+    expect(deps.tickets).toBe(m.handles.tickets)
+    const again = meterDispatchHandles(m.handles)
+    expect(again.forge).toBe(m.handles.forge)
+    expect(again.workspaces).toBe(m.handles.workspaces)
+    providerCalls = 0
+    const single = (await inVisit(async () => {
+      await deps.workspaces.publication.isPublished({ ref: 'x', sha: SHA, branch: BRANCH })
+    }))!
+    expect(single.calls).toEqual({ provider: 1 })
+
+    // Outside a visit nothing is recorded and settlement is unchanged.
+    await m.settle(SLUG)
+    expect(h.published).toHaveLength(1)
+  })
+
+  test('a lost candidate’s git commands count as git calls', async () => {
+    const h = await seedRestackPublication()
+    await h.store.append(SLUG, {
+      actor: DISPATCHER,
+      type: 'publication.lost',
+      payload: {
+        request: h.request.seq,
+        operation: 'reconcile',
+        branch: BRANCH,
+        sha: SHA,
+        reason: 'replacement',
+      },
+    })
+    // No provider probe: recovery inspects the candidate with kernel git.
+    delete h.deps.publication!.recoverCandidate
+    const m = await metered(h)
+    const op = (await inVisit(() => m.settle(SLUG)))!
+    expect(m.git.length).toBeGreaterThanOrEqual(1)
+    expect(op.calls.git).toBe(m.git.length)
+  })
 })
