@@ -10543,6 +10543,274 @@ export async function buildFeedReadBudget(): Promise<{
   return { builds, repeated, paging }
 }
 
+export interface WakeIndexReadCost {
+  calls: Record<string, number>
+  rows: number
+  repoRows: number
+  examined: number
+}
+
+const WAKE_SHA = (char: string) => char.repeat(40)
+const wakeWrite = (type: string, payload: unknown, actor = DISPATCHER) =>
+  ({ actor, type, payload }) as unknown as import('../events/catalog').EventWrite
+const wakeCreated = (kind: 'work' | 'node') =>
+  wakeWrite('build.created', {
+    ticket: { source: 'file', id: 'T-1' },
+    repo: 'acme/app',
+    baseBranch: 'main',
+    kind,
+  })
+
+/**
+ * The wake index's reads (SPEC §7.2) cost the same at 100 and 10,000 builds,
+ * nearly all finished with nothing owed, beside one build carrying 1,000
+ * quiet events: the wake head, an idle wake feed, the feed after one wake and
+ * after one quiet write, `dueBy`, each forge mapping lookup and the full work
+ * listing read 0 event and 0 repository rows, and visit only the entries
+ * they answer (plus the one that ends a walk).
+ */
+export async function wakeIndexReadBudget(): Promise<
+  Record<number, Record<string, WakeIndexReadCost>>
+> {
+  const { MemoryBuildStore } = await import('../store/memory')
+  type Store = import('../store/memory').MemoryBuildStore
+  const repo = 'wake-budget/repo'
+  const measure = async <T>(store: Store, read: () => Promise<T>) => {
+    const feedReads = Reflect.get(store, 'feedReads') as { examined: number }
+    feedReads.examined = 0
+    let result: T | undefined
+    const metrics = await measureStoreReads(store, async () => {
+      result = await read()
+    })
+    const cost: WakeIndexReadCost = {
+      calls: metrics.calls,
+      rows: metrics.rows,
+      repoRows: metrics.repoRows,
+      examined: feedReads.examined,
+    }
+    return { result: result as T, cost }
+  }
+  const costs: Record<number, Record<string, WakeIndexReadCost>> = {}
+  for (const n of [100, 10_000]) {
+    const store = new MemoryBuildStore({ clock: () => new Date('2026-11-23T00:00:00.000Z') })
+    for (let i = 0; i < n; i++) {
+      const slug = `done-${String(i).padStart(5, '0')}`
+      await store.createBuild({ slug, repo, created: wakeCreated('work') as never })
+      await store.append(slug, wakeWrite('build.completed', { outcome: 'abandoned' }))
+    }
+    await store.createBuild({ slug: 'work-pr', repo, created: wakeCreated('work') as never })
+    await store.append(
+      'work-pr',
+      wakeWrite('pr.opened', {
+        pr: { number: 7, url: 'https://example.invalid/7', headSha: WAKE_SHA('c') },
+      }),
+    )
+    for (let i = 0; i < 1_000; i++)
+      await store.append(
+        'work-pr',
+        wakeWrite('target.distance', {
+          branch: 'main',
+          sha: WAKE_SHA('a'),
+          head: WAKE_SHA('b'),
+          count: i,
+        }),
+      )
+    await store.createBuild({ slug: 'work-due', repo, created: wakeCreated('work') as never })
+    await store.append(
+      'work-due',
+      wakeWrite('build.janitor-attempt-failed', {
+        firstFailureAt: '2026-11-23T00:00:00.000Z',
+        attempt: 1,
+        message: 'boom',
+        nextAttemptAt: '2026-11-23T01:00:00.000Z',
+      }),
+    )
+    const run: Record<string, WakeIndexReadCost> = {}
+    const head = await measure(store, () => store.getRepoWakeHead(repo))
+    run.head = head.cost
+    const idle = await measure(store, () =>
+      store.listBuildsChangedSince(repo, head.result, { wake: true }),
+    )
+    expect(idle.result.builds).toEqual([])
+    run.idle = idle.cost
+    await store.append(
+      'work-pr',
+      wakeWrite('build.priority-set', { priority: 'urgent' }, humanActor('ops')),
+    )
+    const woken = await measure(store, () =>
+      store.listBuildsChangedSince(repo, head.result, { wake: true }),
+    )
+    expect(woken.result.builds.map((build) => build.slug)).toEqual(['work-pr'])
+    run.oneWake = woken.cost
+    await store.append(
+      'work-pr',
+      wakeWrite('target.distance', {
+        branch: 'main',
+        sha: WAKE_SHA('a'),
+        head: WAKE_SHA('b'),
+        count: 0,
+      }),
+    )
+    const quiet = await measure(store, () =>
+      store.listBuildsChangedSince(repo, woken.result.position, { wake: true }),
+    )
+    expect(quiet.result.builds).toEqual([])
+    run.afterQuiet = quiet.cost
+    const lookups = {
+      dueBy: { dueBy: '2026-11-24T00:00:00.000Z' },
+      prNumber: { prNumber: 7 },
+      headSha: { headSha: WAKE_SHA('c') },
+      targetBranch: { targetBranch: 'main' },
+      all: {},
+    } as const
+    const answers = {
+      dueBy: ['work-due'],
+      prNumber: ['work-pr'],
+      headSha: ['work-pr'],
+      targetBranch: ['work-due', 'work-pr'],
+      all: ['work-due', 'work-pr'],
+    }
+    for (const [name, query] of Object.entries(lookups)) {
+      const listed = await measure(store, () => store.listWorkBuilds(repo, query))
+      expect(listed.result.map((build) => build.slug)).toEqual(
+        answers[name as keyof typeof answers],
+      )
+      run[name] = listed.cost
+    }
+    for (const cost of Object.values(run)) {
+      expect(cost.rows).toBe(0)
+      expect(cost.repoRows).toBe(0)
+      expect(cost.examined).toBeLessThanOrEqual(2)
+    }
+    costs[n] = run
+  }
+  expect(costs[10_000]).toEqual(costs[100]!)
+  return costs
+}
+
+/**
+ * The wake index's write maintenance is O(1) in a build's history: on one
+ * optimization node, one more rejection pair, one more attachment pair and
+ * one more activity batch, and an abort after a completed history, touch the
+ * same number of index entries and read no event row after 10 and after
+ * 1,000 earlier pairs and batches.
+ */
+export async function wakeIndexWriteBudget(): Promise<Record<number, Record<string, number>>> {
+  const { MemoryBuildStore } = await import('../store/memory')
+  const { manualClock } = await import('./fixed')
+  const repo = 'wake-budget/writes'
+  const costs: Record<number, Record<string, number>> = {}
+  for (const m of [10, 1_000]) {
+    const clock = manualClock('2026-11-23T00:00:00.000Z')
+    const store = new MemoryBuildStore({ clock })
+    const maintenance = (Reflect.get(store, 'wakeIndex') as { maintenance: { examined: number } })
+      .maintenance
+    await store.createBuild({ slug: 'node', repo, created: wakeCreated('node') as never })
+    await store.append(
+      'node',
+      wakeWrite('optimization.objective-accepted', {
+        objective: {
+          purpose: 'p95 latency',
+          metric: {
+            kind: 'command',
+            command: 'bun bench.ts',
+            direction: 'minimize',
+            samples: 3,
+            harness: ['bench/**'],
+          },
+          target: { epsilon: { relative: 0.03 } },
+          budget: { maxHours: 10_000 },
+          stop: { mode: 'abort' },
+          proposer: { concurrency: 2 },
+        },
+        revision: 1,
+        harnessPin: WAKE_SHA('a'),
+        specRev: 0,
+      }),
+    )
+    const ticket = { source: 'file', id: 'T-1' }
+    let n = 0
+    const rejection = async (i: number) => {
+      await store.append(
+        'node',
+        wakeWrite('attempt.settled', {
+          attempt: { proposal: `p${i}`, ticket },
+          outcome: 'declined',
+        }),
+      )
+      await store.append(
+        'node',
+        wakeWrite('attempt.ticket-rejected', { proposal: `p${i}`, ticket, state: 'rejected' }),
+      )
+    }
+    const attachment = async () => {
+      const hosted = await store.append(
+        'node',
+        wakeWrite(
+          'pr-attachment.hosted',
+          {
+            designationSeq: 1,
+            asset: {
+              provider: 'github-release',
+              repository: 'acme/assets',
+              releaseId: 1,
+              assetId: 2,
+              url: 'https://example.invalid/a.png',
+            },
+          },
+          KERNEL,
+        ),
+      )
+      await store.append('node', wakeWrite('pr-attachment.reclaimed', { hostedSeq: hosted.seq }))
+    }
+    const activity = async () => {
+      clock.advance(60_000)
+      const now = clock().toISOString()
+      const before = new Date(clock().getTime() - 30_000).toISOString()
+      n += 2
+      await store.append(
+        'node',
+        wakeWrite('optimization.activity-recorded', {
+          facts: [
+            { build: 'att', n: n - 1, instance: `a${n}`, kind: 'started', at: before },
+            { build: 'att', n, instance: `a${n}`, kind: 'ended', at: now },
+          ],
+          accounted: { att: n },
+          watermark: now,
+        }),
+      )
+    }
+    for (let i = 0; i < m; i++) {
+      await rejection(i)
+      await attachment()
+      await activity()
+    }
+    await store.createBuild({ slug: 'done', repo, created: wakeCreated('work') as never })
+    for (let i = 0; i < m; i++)
+      await store.append(
+        'done',
+        wakeWrite('build.priority-set', { priority: 'urgent' }, humanActor('ops')),
+      )
+    await store.append('done', wakeWrite('build.completed', { outcome: 'abandoned' }))
+    const run: Record<string, number> = {}
+    const measure = async (name: string, write: () => Promise<void>) => {
+      maintenance.examined = 0
+      const metrics = await measureStoreReads(store, write)
+      expect(metrics.rows).toBe(0)
+      run[name] = maintenance.examined
+    }
+    await measure('rejection', () => rejection(m))
+    await measure('attachment', attachment)
+    await measure('activity', activity)
+    await measure('abort', async () => {
+      await store.append('done', wakeWrite('build.aborted', {}, KERNEL))
+    })
+    costs[m] = run
+  }
+  expect(costs[1_000]).toEqual(costs[10]!)
+  return costs
+}
+
 const MERGED_LISTING_WALKS = new Set(['mergedAll', 'mergedSince', 'mergedWindow', 'mergedEmpty'])
 
 /**

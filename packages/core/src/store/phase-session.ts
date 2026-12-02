@@ -50,8 +50,11 @@ import type {
   BuildPage,
   BuildPageOptions,
   ChangedBuilds,
+  ChangedBuildsOptions,
   MergedBuildPage,
   MergedBuildPageOptions,
+  WorkBuild,
+  WorkBuildQuery,
 } from './types'
 import type {
   TicketAsset,
@@ -271,9 +274,21 @@ export function scopeLocalStoreToPhaseSession(
       own('getRepoChangePosition', 'repo', repo)
       return store.getRepoChangePosition(repo)
     },
-    async listBuildsChangedSince(repo: string, position: string): Promise<ChangedBuilds> {
+    async listBuildsChangedSince(
+      repo: string,
+      position: string,
+      opts?: ChangedBuildsOptions,
+    ): Promise<ChangedBuilds> {
       own('listBuildsChangedSince', 'repo', repo)
-      return store.listBuildsChangedSince(repo, position)
+      return store.listBuildsChangedSince(repo, position, opts)
+    },
+    async getRepoWakeHead(repo: string): Promise<string> {
+      own('getRepoWakeHead', 'repo', repo)
+      return store.getRepoWakeHead(repo)
+    },
+    async listWorkBuilds(repo: string, query?: WorkBuildQuery): Promise<WorkBuild[]> {
+      own('listWorkBuilds', 'repo', repo)
+      return store.listWorkBuilds(repo, query)
     },
     async listBuildsPage(repo: string, opts?: BuildPageOptions): Promise<BuildPage> {
       own('listBuildsPage', 'repo', repo)
@@ -730,6 +745,8 @@ const JUDGE_REFUSED: Record<
   listBuildsChangedSince: 'read',
   listBuildsPage: 'read',
   listMergedBuildsPage: 'read',
+  getRepoWakeHead: 'read',
+  listWorkBuilds: 'read',
   appendIfCurrent: 'write',
   appendWithArtifacts: 'write',
   appendWithArtifactsIfCurrent: 'write',

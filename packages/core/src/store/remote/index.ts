@@ -57,6 +57,8 @@ export {
   parseChangePosition,
   parseMergedBuildWindowParams,
 } from '../build-feed'
+export { parseWorkBuildQueryParams } from '../wake-index'
+export type { ResolvedWorkBuildQuery, WorkBuildQuery } from '../wake-index'
 
 export {
   creationBuildSlug,

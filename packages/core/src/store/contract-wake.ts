@@ -1,0 +1,735 @@
+/**
+ * The wake index's shared contract (SPEC §7.2, RFC 0008 §5.1–§5.3): the wake
+ * feed and head, the work-build index's duties and due times, and the forge
+ * mapping. `describeBuildStoreContract` runs it, so every adapter — memory,
+ * SQLite, Postgres, and the remote client over each — answers identically.
+ */
+import { describe, expect, test } from 'bun:test'
+import type { EventWrite } from '../events/catalog'
+import { DISPATCHER, humanActor, KERNEL } from '../events/envelope'
+import type { Objective } from '../objective'
+import { manualClock } from '../testing/fixed'
+import { BuildFeedValidationError, compareChangePositions } from './build-feed'
+import type { BuildStoreFactory } from './contract'
+import type { BuildStore, Clock } from './types'
+
+const T0 = '2026-07-15T12:00:00.000Z'
+const SHA = (char: string) => char.repeat(40)
+const TICKET = { source: 'file', id: 'T-1' }
+
+type ManualClock = Clock & { advance(ms: number): void; set(iso: string): void }
+
+const at = (minutes: number) => new Date(Date.parse(T0) + minutes * 60_000).toISOString()
+
+async function withClockedStore(
+  factory: BuildStoreFactory,
+  run: (store: BuildStore, clock: ManualClock) => Promise<void>,
+): Promise<void> {
+  const clock = manualClock(T0)
+  const { store, cleanup } = await factory({ clock })
+  try {
+    await run(store, clock)
+  } finally {
+    await store.close()
+    await cleanup?.()
+  }
+}
+
+const write = (type: string, payload: unknown, actor = DISPATCHER) =>
+  ({ actor, type, payload }) as unknown as EventWrite
+
+const created = (kind: 'work' | 'node' = 'work', baseBranch = 'main') =>
+  ({
+    actor: DISPATCHER,
+    type: 'build.created',
+    payload: { ticket: TICKET, repo: 'acme/app', baseBranch, kind },
+  }) as EventWrite<'build.created'>
+
+const quiet = (branch = 'main') =>
+  write('target.distance', { branch, sha: SHA('a'), head: SHA('b'), count: 1 })
+const wake = () => write('build.priority-set', { priority: 'urgent' }, humanActor('operator'))
+const completed = (outcome = 'merged') => write('build.completed', { outcome })
+const aborted = () => write('build.aborted', {}, KERNEL)
+const provisioned = (slug: string) =>
+  write('workspace.provisioned', {
+    provider: 'p',
+    ref: 'w',
+    branch: `ab/${slug}`,
+    base: { source: 'remote', sha: SHA('a') },
+  })
+const hosted = () =>
+  write(
+    'pr-attachment.hosted',
+    {
+      designationSeq: 1,
+      asset: {
+        provider: 'github-release',
+        repository: 'acme/assets',
+        releaseId: 1,
+        assetId: 2,
+        url: 'https://example.invalid/a.png',
+      },
+    },
+    KERNEL,
+  )
+const settled = (proposal: string, outcome = 'declined') =>
+  write('attempt.settled', { attempt: { proposal, ticket: TICKET }, outcome })
+const rejected = (proposal: string) =>
+  write('attempt.ticket-rejected', { proposal, ticket: TICKET, state: 'rejected' })
+const started = (instance: string) =>
+  write('execution.started', { provider: 'local', workspaceRef: '/ws', instance })
+const ended = (instance: string) =>
+  write('execution.ended', { instance, workspaceRef: '/ws', outcome: 'completed' })
+const pollChecked = (unchangedSince: string, after = 600, poll = 120) =>
+  write('node.poll-checked', {
+    activityKey: 'k',
+    unchangedSince,
+    nodeIdleAfterSeconds: after,
+    nodeIdlePollSeconds: poll,
+  })
+
+function objective(maxHours: number): Objective {
+  return {
+    purpose: 'p95 latency',
+    metric: {
+      kind: 'command',
+      command: 'bun bench.ts',
+      direction: 'minimize',
+      samples: 3,
+      harness: ['bench/**'],
+    },
+    target: { epsilon: { relative: 0.03 } },
+    budget: { maxHours },
+    stop: { mode: 'abort' },
+    proposer: { concurrency: 2 },
+  }
+}
+
+async function entry(store: BuildStore, repo: string, slug: string) {
+  return (await store.listWorkBuilds(repo)).find((build) => build.slug === slug)
+}
+
+const slugs = (builds: readonly { slug: string }[]) => builds.map((build) => build.slug)
+
+/**
+ * A mixed history touching every dispatch fact, for the SQL adapters'
+ * backfill tests: they rebuild the wake index from the log and compare it
+ * with the trigger-maintained rows. `clock` must be the store's clock.
+ * Returns the builds whose latest write is quiet, which the migration rule
+ * initializes at wake position 0.
+ */
+export async function seedWakeHistory(
+  store: BuildStore,
+  clock: { set(iso: string): void },
+  repo: string,
+): Promise<{ quietLast: string[] }> {
+  let minute = 0
+  const step = () => clock.set(at(++minute))
+  const append = async (slug: string, event: EventWrite) => {
+    step()
+    await store.append(slug, event)
+  }
+  const create = async (slug: string, kind: 'work' | 'node' = 'work') => {
+    step()
+    await store.createBuild({ slug, repo, created: created(kind) })
+  }
+  await create('h-open')
+  await append(
+    'h-open',
+    write('pr.opened', { pr: { number: 7, url: 'https://example.invalid/7', headSha: SHA('a') } }),
+  )
+  expect(await store.claimLease('h-open', 'runner', 60_000)).toBe(true)
+  await create('h-merged')
+  await append('h-merged', provisioned('h-merged'))
+  await append('h-merged', write('pr.merged', { sha: SHA('c') }))
+  await append('h-merged', completed())
+  await create('h-reclaim')
+  await append('h-reclaim', hosted())
+  step()
+  const second = await store.append('h-reclaim', hosted())
+  await append('h-reclaim', write('pr-attachment.reclaimed', { hostedSeq: second.seq }))
+  await append('h-reclaim', completed('abandoned'))
+  await create('h-reject')
+  await append('h-reject', settled('p1'))
+  await append('h-reject', settled('p2'))
+  await append('h-reject', rejected('p1'))
+  await append('h-reject', completed('abandoned'))
+  await create('h-exec')
+  await append('h-exec', started('i1'))
+  await create('h-janitor')
+  await append('h-janitor', completed('abandoned'))
+  await append(
+    'h-janitor',
+    write('build.janitor-attempt-failed', {
+      firstFailureAt: at(0),
+      attempt: 1,
+      message: 'boom',
+      nextAttemptAt: at(500),
+    }),
+  )
+  await create('h-node', 'node')
+  await append('h-node', write('node.opened', { sha: SHA('f') }))
+  await append(
+    'h-node',
+    write('node.rewritten', { id: 'tx', previous: SHA('f'), head: SHA('9') }, KERNEL),
+  )
+  await append(
+    'h-node',
+    write('node.parent-accepted', {
+      id: 'pc',
+      old: { target: null, branch: 'main' },
+      next: { target: null, branch: 'release' },
+      revision: 'r1',
+    }),
+  )
+  const compared = { parentSha: SHA('a'), headSha: SHA('b'), ahead: 1 }
+  await append('h-node', write('node.compared', compared))
+  await append('h-node', pollChecked(at(0)))
+  await append('h-node', write('node.compared', { ...compared, ahead: 2 }))
+  await append(
+    'h-node',
+    write('optimization.objective-accepted', {
+      objective: objective(1),
+      revision: 1,
+      harnessPin: SHA('a'),
+      specRev: 0,
+    }),
+  )
+  await append('h-node', started('n1'))
+  await create('h-quiet')
+  await append('h-quiet', quiet())
+  step()
+  await store.createBuild({ slug: 'h-bare', repo })
+  return { quietLast: ['h-janitor', 'h-quiet'] }
+}
+
+/**
+ * The SQL adapters' older- and newer-writer check: `raw` inserts an event row
+ * the way another binary would, bypassing the store. A newer writer's unknown
+ * type wakes; an older writer's execution start on an optimization node is
+ * recorded but not folded, and the next current append folds that gap.
+ */
+export async function checkRawWakeWriters(
+  store: BuildStore,
+  clock: { advance(ms: number): void },
+  raw: (slug: string, seq: number, type: string, payload: unknown) => Promise<unknown>,
+): Promise<void> {
+  const repo = 'work/raw'
+  await store.createBuild({ slug: 'raw', repo })
+  const head = await store.getRepoWakeHead(repo)
+  await raw('raw', 1, 'future.fixture.control', {})
+  const feed = await store.listBuildsChangedSince(repo, head, { wake: true })
+  expect(slugs(feed.builds)).toEqual(['raw'])
+  expect(compareChangePositions(feed.position, head)).toBe(1)
+
+  await store.createBuild({ slug: 'opt', repo, created: created('node') })
+  await store.append(
+    'opt',
+    write('optimization.objective-accepted', {
+      objective: objective(1),
+      revision: 1,
+      harnessPin: SHA('a'),
+      specRev: 0,
+    }),
+  )
+  const hours = async () => (await entry(store, repo, 'opt'))?.due?.optimizationHours
+  await raw('opt', 3, 'execution.started', {
+    provider: 'local',
+    workspaceRef: '/ws',
+    instance: 'n1',
+  })
+  expect(await hours()).toBeUndefined()
+  clock.advance(60_000)
+  await store.append('opt', wake())
+  expect(await hours()).toBe(at(60))
+}
+
+export function describeWakeIndexContract(factory: BuildStoreFactory): void {
+  describe('wake feed and head', () => {
+    test('quiet events move the change feed only; wake events move the wake feed and head', async () => {
+      await withClockedStore(factory, async (store) => {
+        const repo = 'wake/repo'
+        expect(await store.getRepoWakeHead(repo)).toBe('0')
+        expect(await store.listBuildsChangedSince(repo, '0', { wake: true })).toEqual({
+          position: '0',
+          builds: [],
+        })
+        expect(await store.getRepo(repo)).toBeNull()
+
+        // Creation wakes.
+        await store.createBuild({ slug: 'wake-a', repo, created: created() })
+        await store.createBuild({ slug: 'wake-b', repo })
+        const afterCreate = await store.listBuildsChangedSince(repo, '0', { wake: true })
+        expect(slugs(afterCreate.builds)).toEqual(['wake-a', 'wake-b'])
+        expect(afterCreate.position).toBe(await store.getRepoWakeHead(repo))
+        expect(afterCreate.builds.at(-1)!.position).toBe(afterCreate.position)
+
+        // Quiet: in the change feed, not the wake feed; the head is unchanged.
+        const head = await store.getRepoWakeHead(repo)
+        const change = await store.getRepoChangePosition(repo)
+        await store.append('wake-a', quiet())
+        await store.append(
+          'wake-a',
+          write('observation.recorded', { id: 'o', kind: 'followup', summary: 's' }, KERNEL),
+        )
+        expect(
+          (await store.listBuildsChangedSince(repo, change)).builds.map((b) => b.slug),
+        ).toEqual(['wake-a'])
+        expect(await store.listBuildsChangedSince(repo, head, { wake: true })).toEqual({
+          position: head,
+          builds: [],
+        })
+        expect(await store.getRepoWakeHead(repo)).toBe(head)
+
+        // Wake: strictly after every earlier position, within the change head,
+        // and the build's change position still equals the change head.
+        const before = await store.getRepoChangePosition(repo)
+        await store.append('wake-b', wake())
+        const woken = await store.listBuildsChangedSince(repo, head, { wake: true })
+        expect(woken.builds).toHaveLength(1)
+        const position = woken.builds[0]!
+        expect(position.slug).toBe('wake-b')
+        expect(position.position).toBe(woken.position)
+        expect(compareChangePositions(position.position, before)).toBe(1)
+        const changeHead = await store.getRepoChangePosition(repo)
+        expect(compareChangePositions(position.position, changeHead)).toBeLessThanOrEqual(0)
+        expect((await store.listBuildsChangedSince(repo, before)).builds).toEqual([
+          { slug: 'wake-b', position: changeHead },
+        ])
+
+        // Each build once, at its latest wake position, ascending.
+        await store.append('wake-a', wake())
+        await store.append('wake-b', wake())
+        await store.append('wake-a', quiet())
+        const twice = await store.listBuildsChangedSince(repo, head, { wake: true })
+        expect(slugs(twice.builds)).toEqual(['wake-a', 'wake-b'])
+        expect(twice.builds[1]!.position).toBe(twice.position)
+        expect(compareChangePositions(twice.builds[0]!.position, twice.builds[1]!.position)).toBe(
+          -1,
+        )
+
+        // Unknown repositories answer nothing and create no state.
+        expect(await store.getRepoWakeHead('wake/other')).toBe('0')
+        expect(await store.getRepo('wake/other')).toBeNull()
+      })
+    })
+
+    test('repository wake types raise the head with an empty build feed; quiet ones do not', async () => {
+      await withClockedStore(factory, async (store) => {
+        const repo = 'wake/repo-events'
+        await store.createBuild({ slug: 'wake-r', repo })
+        await store.ensureRepo(repo)
+        const head = await store.getRepoWakeHead(repo)
+        await store.claimRepoLease(repo, 'run', 60_000)
+        await store.beginRepoTick(repo, 'run')
+        await store.finishRepoTick(repo, 'run', { outcome: 'failed', error: 'x' }, [
+          { actor: DISPATCHER, type: 'dispatcher.tick-started', payload: { run: 'run' } },
+          {
+            actor: DISPATCHER,
+            type: 'dispatcher.tick-failed',
+            payload: { run: 'run', error: 'x' },
+          },
+        ])
+        expect(await store.getRepoWakeHead(repo)).toBe(head)
+        await store.appendRepo(repo, {
+          actor: humanActor('operator'),
+          type: 'dispatcher.intake-set',
+          payload: { enabled: false },
+        })
+        const raised = await store.getRepoWakeHead(repo)
+        expect(compareChangePositions(raised, head)).toBe(1)
+        expect(
+          compareChangePositions(raised, await store.getRepoChangePosition(repo)),
+        ).toBeLessThanOrEqual(0)
+        expect(await store.listBuildsChangedSince(repo, head, { wake: true })).toEqual({
+          position: raised,
+          builds: [],
+        })
+      })
+    })
+
+    test('rejects non-canonical positions and scoped handles reject', async () => {
+      await withClockedStore(factory, async (store) => {
+        for (const position of ['01', '-1', 'x', ''])
+          await expect(
+            store.listBuildsChangedSince('wake/repo', position, { wake: true }),
+          ).rejects.toThrow(BuildFeedValidationError)
+        await store.createBuild({ slug: 'scoped', repo: 'wake/repo' })
+        const scoped = store.scopeBuild('scoped')
+        await expect(scoped.getRepoWakeHead('wake/repo')).rejects.toThrow()
+        await expect(scoped.listWorkBuilds('wake/repo')).rejects.toThrow()
+      })
+    })
+  })
+
+  describe('work-build index', () => {
+    test('open builds are work builds; completed builds leave unless a duty holds them', async () => {
+      await withClockedStore(factory, async (store) => {
+        const repo = 'work/duties'
+        expect(await store.listWorkBuilds(repo)).toEqual([])
+        expect(await store.getRepo(repo)).toBeNull()
+        for (const slug of ['plain', 'release', 'reclaim', 'reject', 'exec', 'audit'])
+          await store.createBuild({ slug, repo, created: created() })
+        const listed = await store.listWorkBuilds(repo)
+        expect(slugs(listed)).toEqual(['audit', 'exec', 'plain', 'reclaim', 'reject', 'release'])
+        expect(listed.every((build) => build.duties.join() === 'open')).toBe(true)
+        expect(listed.every((build) => /^[1-9][0-9]*$/.test(build.wakePosition))).toBe(true)
+
+        await store.append('plain', completed())
+        expect(await entry(store, repo, 'plain')).toBeUndefined()
+
+        // A merged build with an open workspace stays until it is released.
+        await store.append('release', provisioned('release'))
+        await store.append('release', write('pr.merged', { sha: SHA('c') }))
+        await store.append('release', completed())
+        expect((await entry(store, repo, 'release'))?.duties).toEqual(['workspace-release'])
+        await store.append('release', write('workspace.released', {}))
+        expect(await entry(store, repo, 'release')).toBeUndefined()
+
+        // Two hosted attachments reclaimed out of order leave only after the second.
+        const first = await store.append('reclaim', hosted())
+        const second = await store.append('reclaim', hosted())
+        await store.append('reclaim', completed())
+        expect((await entry(store, repo, 'reclaim'))?.duties).toEqual(['attachment-reclaim'])
+        await store.append('reclaim', write('pr-attachment.reclaimed', { hostedSeq: second.seq }))
+        expect((await entry(store, repo, 'reclaim'))?.duties).toEqual(['attachment-reclaim'])
+        await store.append('reclaim', write('pr-attachment.reclaimed', { hostedSeq: first.seq }))
+        expect(await entry(store, repo, 'reclaim')).toBeUndefined()
+
+        // A rejection re-pended after an earlier settle-and-reject cycle.
+        await store.append('reject', settled('p1'))
+        await store.append('reject', rejected('p1'))
+        await store.append('reject', completed())
+        expect(await entry(store, repo, 'reject')).toBeUndefined()
+        await store.append('reject', settled('p1'))
+        expect((await entry(store, repo, 'reject'))?.duties).toEqual(['attempt-rejection'])
+        await store.append('reject', rejected('p1'))
+        expect(await entry(store, repo, 'reject')).toBeUndefined()
+
+        // An open execution holds the build until its own instance ends.
+        await store.append('exec', started('i1'))
+        await store.append('exec', completed())
+        expect((await entry(store, repo, 'exec'))?.duties).toEqual(['execution'])
+        await store.append('exec', ended('other'))
+        expect((await entry(store, repo, 'exec'))?.duties).toEqual(['execution'])
+        await store.append('exec', ended('i1'))
+        expect(await entry(store, repo, 'exec')).toBeUndefined()
+
+        // A kernel landing that requested an audit holds it until audited.
+        const landed = (operation?: string) =>
+          write(
+            'integration.landed',
+            {
+              ...(operation !== undefined ? { operation } : {}),
+              head: SHA('a'),
+              landed: SHA('b'),
+              provenance: 'kernel',
+              verified: true,
+              fenced: false,
+            },
+            KERNEL,
+          )
+        await store.append('audit', landed('op-1'))
+        await store.append('audit', completed())
+        expect((await entry(store, repo, 'audit'))?.duties).toEqual(['integration-audit'])
+        await store.append(
+          'audit',
+          write(
+            'integration.audited',
+            { operation: 'op-1', verifiedTree: SHA('c'), landedTree: SHA('c'), identities: [] },
+            KERNEL,
+          ),
+        )
+        expect(await entry(store, repo, 'audit')).toBeUndefined()
+
+        // An abort after completion re-opens membership like `listOpenBuilds`.
+        await store.append('plain', aborted())
+        expect((await entry(store, repo, 'plain'))?.duties).toEqual(['open'])
+      })
+    })
+
+    test('janitor backoff is due at nextAttemptAt until recovery or the first abort', async () => {
+      await withClockedStore(factory, async (store) => {
+        const repo = 'work/janitor'
+        await store.createBuild({ slug: 'jan', repo, created: created() })
+        const failed = (nextAttemptAt: string) =>
+          write('build.janitor-attempt-failed', {
+            firstFailureAt: at(0),
+            attempt: 1,
+            message: 'boom',
+            nextAttemptAt,
+          })
+        await store.append('jan', failed(at(10)))
+        expect((await entry(store, repo, 'jan'))?.due).toEqual({ janitor: at(10) })
+        expect((await entry(store, repo, 'jan'))?.dueAt).toBe(at(10))
+        await store.append('jan', write('build.janitor-recovered', {}))
+        expect((await entry(store, repo, 'jan'))?.due).toBeUndefined()
+        await store.append('jan', failed(at(20)))
+        // The first abort ends the episode.
+        await store.append('jan', aborted())
+        expect((await entry(store, repo, 'jan'))?.due).toBeUndefined()
+        // A failure after it is not cleared by a second abort.
+        await store.append('jan', failed(at(30)))
+        await store.append('jan', aborted())
+        expect((await entry(store, repo, 'jan'))?.due).toEqual({ janitor: at(30) })
+      })
+    })
+
+    test('a node idle poll is due exactly when a checkpoint is required', async () => {
+      await withClockedStore(factory, async (store, clock) => {
+        const repo = 'work/node-poll'
+        const due = async (by: string) =>
+          slugs(await store.listWorkBuilds(repo, { dueBy: by })).includes('node')
+        await store.createBuild({ slug: 'node', repo, created: created('node') })
+        // No checkpoint: due from creation.
+        expect((await entry(store, repo, 'node'))?.due?.nodePoll).toBe(T0)
+        const compared = { parentSha: SHA('a'), headSha: SHA('b'), ahead: 1 }
+        await store.append('node', write('node.compared', compared))
+        // 600 s idle-after, 120 s poll: checked at 590 s, unchanged since 0.
+        clock.set(new Date(Date.parse(T0) + 590_000).toISOString())
+        await store.append('node', pollChecked(T0))
+        const idle = new Date(Date.parse(T0) + 710_000).toISOString()
+        expect((await entry(store, repo, 'node'))?.due?.nodePoll).toBe(idle)
+        for (const seconds of [599, 709])
+          expect(await due(new Date(Date.parse(T0) + seconds * 1000).toISOString())).toBe(false)
+        expect(await due(idle)).toBe(true)
+
+        // An identical observation, keys reordered, leaves it unchanged.
+        clock.advance(5_000)
+        await store.append(
+          'node',
+          write('node.compared', { ahead: 1, headSha: SHA('b'), parentSha: SHA('a') }),
+        )
+        expect((await entry(store, repo, 'node'))?.due?.nodePoll).toBe(idle)
+        // Ignored activity leaves it unchanged.
+        await store.append(
+          'node',
+          write('session.started', { session: 's', role: 'r', runner: 'x', phase: 'plan' }, KERNEL),
+        )
+        expect((await entry(store, repo, 'node'))?.due?.nodePoll).toBe(idle)
+        // A changed observation is due when it arrives; reverting restores the idle poll.
+        clock.advance(5_000)
+        const changedAt = clock().toISOString()
+        await store.append('node', write('node.compared', { ...compared, ahead: 2 }))
+        expect((await entry(store, repo, 'node'))?.due?.nodePoll).toBe(changedAt)
+        clock.advance(5_000)
+        await store.append('node', write('node.compared', compared))
+        expect((await entry(store, repo, 'node'))?.due?.nodePoll).toBe(idle)
+        // A command-kind event, even a quiet one, is due at its time.
+        clock.advance(5_000)
+        const commandAt = clock().toISOString()
+        await store.append('node', quiet())
+        expect((await entry(store, repo, 'node'))?.due?.nodePoll).toBe(commandAt)
+
+        // An idle checkpoint is due a poll interval later.
+        clock.advance(60_000)
+        const checkedAt = clock().toISOString()
+        await store.append('node', pollChecked(T0))
+        expect((await entry(store, repo, 'node'))?.due?.nodePoll).toBe(
+          new Date(Date.parse(checkedAt) + 120_000).toISOString(),
+        )
+      })
+    })
+
+    test('the execution lease is due at its expiry while held', async () => {
+      await withClockedStore(factory, async (store, clock) => {
+        const repo = 'work/lease'
+        await store.createBuild({ slug: 'leased', repo, created: created() })
+        expect((await entry(store, repo, 'leased'))?.due).toBeUndefined()
+        expect(await store.claimLease('leased', 'runner', 60_000)).toBe(true)
+        expect((await entry(store, repo, 'leased'))?.due).toEqual({ lease: at(1) })
+        clock.advance(30_000)
+        expect(await store.heartbeat('leased', 'runner')).toBe(true)
+        expect((await entry(store, repo, 'leased'))?.due).toEqual({
+          lease: new Date(Date.parse(T0) + 90_000).toISOString(),
+        })
+        await store.releaseLease('leased', 'runner')
+        expect((await entry(store, repo, 'leased'))?.due).toBeUndefined()
+      })
+    })
+
+    test('optimization hours are due when active hours reach the budget', async () => {
+      await withClockedStore(factory, async (store, clock) => {
+        const repo = 'work/hours'
+        const hours = async () => (await entry(store, repo, 'opt'))?.due?.optimizationHours
+        await store.createBuild({ slug: 'opt', repo, created: created('node') })
+        await store.append(
+          'opt',
+          write('optimization.objective-accepted', {
+            objective: objective(1),
+            revision: 1,
+            harnessPin: SHA('a'),
+            specRev: 0,
+          }),
+        )
+        // Nothing runs: never due.
+        clock.set(at(120))
+        expect(await hours()).toBeUndefined()
+        expect(slugs(await store.listWorkBuilds(repo, { dueBy: at(120) }))).toEqual(['opt'])
+        await store.append('opt', started('n1'))
+        expect(await hours()).toBe(at(180))
+        clock.set(at(150))
+        await store.append('opt', ended('n1'))
+        expect(await hours()).toBeUndefined()
+        clock.set(at(300))
+        await store.append('opt', started('n2'))
+        expect(await hours()).toBe(at(330))
+        // An attempt span overlapping the node's own run counts once.
+        clock.set(at(310))
+        await store.append(
+          'opt',
+          write('optimization.activity-recorded', {
+            facts: [
+              { build: 'att', n: 1, instance: 'a1', kind: 'started', at: at(280) },
+              { build: 'att', n: 2, instance: 'a1', kind: 'ended', at: at(305) },
+            ],
+            accounted: { att: 2 },
+            watermark: at(305),
+          }),
+        )
+        expect(await hours()).toBe(at(310))
+        await store.append(
+          'opt',
+          write(
+            'optimization.objective-revised',
+            { changes: { maxHours: 2 }, revision: 2 },
+            humanActor('ada'),
+          ),
+        )
+        expect(await hours()).toBe(at(370))
+        await store.append(
+          'opt',
+          write('optimization.stopped', { cause: 'operator', mode: 'abort' }, KERNEL),
+        )
+        expect(await hours()).toBeUndefined()
+      })
+    })
+
+    test('dueBy answers exactly the due builds, ascending by due time then slug', async () => {
+      await withClockedStore(factory, async (store) => {
+        const repo = 'work/due'
+        const failed = (nextAttemptAt: string) =>
+          write('build.janitor-attempt-failed', {
+            firstFailureAt: at(0),
+            attempt: 1,
+            message: 'boom',
+            nextAttemptAt,
+          })
+        for (const [slug, minutes] of [
+          ['d-late', 30],
+          ['d-b', 10],
+          ['d-a', 10],
+          ['d-none', -1],
+        ] as const) {
+          await store.createBuild({ slug, repo, created: created() })
+          if (minutes >= 0) await store.append(slug, failed(at(minutes)))
+        }
+        expect(slugs(await store.listWorkBuilds(repo, { dueBy: at(9) }))).toEqual([])
+        expect(slugs(await store.listWorkBuilds(repo, { dueBy: at(10) }))).toEqual(['d-a', 'd-b'])
+        expect(
+          slugs(await store.listWorkBuilds(repo, { dueBy: '2026-07-15T13:00:00+01:00' })),
+        ).toEqual([])
+        expect(slugs(await store.listWorkBuilds(repo, { dueBy: at(60) }))).toEqual([
+          'd-a',
+          'd-b',
+          'd-late',
+        ])
+        // A finished build is never due.
+        await store.append('d-late', completed('abandoned'))
+        expect(slugs(await store.listWorkBuilds(repo, { dueBy: at(60) }))).toEqual(['d-a', 'd-b'])
+      })
+    })
+
+    test('forge mapping finds work builds by PR number, head SHA and target branch', async () => {
+      await withClockedStore(factory, async (store) => {
+        const repo = 'work/mapping'
+        await store.createBuild({ slug: 'm-a', repo, created: created('work', 'main') })
+        await store.createBuild({ slug: 'm-b', repo, created: created('work', 'main') })
+        await store.createBuild({ slug: 'm-done', repo, created: created('work', 'main') })
+        await store.append('m-done', completed())
+        await store.append(
+          'm-a',
+          write('pr.opened', {
+            pr: { number: 7, url: 'https://example.invalid/7', headSha: SHA('a') },
+          }),
+        )
+        await store.append(
+          'm-a',
+          write(
+            'publication.requested',
+            {
+              operation: 'implement',
+              branch: 'ab/m-a',
+              sha: SHA('d'),
+              base: SHA('0'),
+              round: 1,
+              artifact: { kind: 'implement-notes', rev: 0 },
+            },
+            KERNEL,
+          ),
+        )
+        await store.append(
+          'm-b',
+          write('target.moved', { branch: 'release', sha: SHA('e') }, KERNEL),
+        )
+        // A node's rewrite moves its head and an accepted reparent its
+        // destination; a leaf's reconcile rewrite moves its head.
+        await store.createBuild({ slug: 'm-node', repo, created: created('node', 'main') })
+        await store.append('m-node', write('node.opened', { sha: SHA('f') }))
+        await store.append(
+          'm-node',
+          write('node.rewritten', { id: 'tx', previous: SHA('f'), head: SHA('9') }, KERNEL),
+        )
+        await store.append(
+          'm-node',
+          write('node.parent-accepted', {
+            id: 'pc',
+            old: { target: null, branch: 'main' },
+            next: { target: null, branch: 'release' },
+            revision: 'r1',
+          }),
+        )
+        await store.append(
+          'm-b',
+          write(
+            'reconcile.completed',
+            { headSha: SHA('8'), rewriteId: 'rw', artifact: { kind: 'reconcile-notes', rev: 0 } },
+            KERNEL,
+          ),
+        )
+        expect(slugs(await store.listWorkBuilds(repo, { headSha: SHA('9') }))).toEqual(['m-node'])
+        expect(slugs(await store.listWorkBuilds(repo, { headSha: SHA('f') }))).toEqual([])
+        expect(slugs(await store.listWorkBuilds(repo, { headSha: SHA('8') }))).toEqual(['m-b'])
+        expect(slugs(await store.listWorkBuilds(repo, { prNumber: 7 }))).toEqual(['m-a'])
+        expect(slugs(await store.listWorkBuilds(repo, { prNumber: 8 }))).toEqual([])
+        expect(slugs(await store.listWorkBuilds(repo, { headSha: SHA('d') }))).toEqual(['m-a'])
+        expect(slugs(await store.listWorkBuilds(repo, { headSha: SHA('a') }))).toEqual([])
+        expect(slugs(await store.listWorkBuilds(repo, { targetBranch: 'main' }))).toEqual(['m-a'])
+        expect(slugs(await store.listWorkBuilds(repo, { targetBranch: 'release' }))).toEqual([
+          'm-b',
+          'm-node',
+        ])
+        const a = await entry(store, repo, 'm-a')
+        expect(a).toMatchObject({ prNumber: 7, headSha: SHA('d'), targetBranch: 'main' })
+        expect(await store.listWorkBuilds('work/unknown', { targetBranch: 'main' })).toEqual([])
+      })
+    })
+
+    test('rejects invalid queries', async () => {
+      await withClockedStore(factory, async (store) => {
+        for (const query of [
+          { dueBy: 'yesterday' },
+          { dueBy: '2026-07-15T12:00:00' },
+          { prNumber: 0 },
+          { prNumber: 1.5 },
+          { headSha: '' },
+          { targetBranch: '' },
+          { prNumber: 1, headSha: 'a' },
+        ])
+          await expect(store.listWorkBuilds('work/repo', query as never)).rejects.toThrow(
+            BuildFeedValidationError,
+          )
+      })
+    })
+  })
+}

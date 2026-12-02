@@ -143,6 +143,7 @@ export class PostgresProjectDeletion implements ProjectDeletion {
       if (legacy?.present) await tx`DELETE FROM ticket_team_assignments WHERE repo = ${repo}`
       // Triggers on other deletions may have recreated the position.
       await tx`DELETE FROM repo_change_positions WHERE repo = ${repo}`
+      await tx`DELETE FROM repo_wake_positions WHERE repo = ${repo}`
       await tx`INSERT INTO project_deletion_audit (repo,generation,actor,ts)
         VALUES (${repo},${generation},${operation.actor},${operation.ts}) ON CONFLICT DO NOTHING`
       await tx`DELETE FROM project_deletions WHERE repo = ${repo}`

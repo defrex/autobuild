@@ -31,6 +31,7 @@ import { MemoryBuildStore } from './memory'
 import { summarizeTicketAsset } from './ticket-assets'
 
 import { BuildFeedValidationError, compareChangePositions } from './build-feed'
+import { describeWakeIndexContract } from './contract-wake'
 /**
  * Reusable contract suites for the BuildStore seam (SPEC §7). The in-memory
  * adapter's behavior *is* the contract; every adapter — SQLite (§7.2.1),
@@ -2211,6 +2212,8 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
         })
       })
     })
+
+    describeWakeIndexContract(factory)
 
     describe('rollup values (derived reducers, SPEC §7.7)', () => {
       const repo = 'rollup/repo'

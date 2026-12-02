@@ -32,6 +32,7 @@ import { compatibilityMetadataSchema } from '../../events/policy'
  */
 import { repoTickCompletionSchema, repoTickObservationSchema } from '../repo-tick'
 import { reducerSnapshotWireSchema } from '../snapshots'
+import { WORK_DUTIES } from '../wake-index'
 import { z } from 'zod'
 import { CREATION_KEY } from '../../kernel/build-creation'
 import { actorSchema } from '../../events/envelope'
@@ -182,6 +183,43 @@ export const changedBuildsSchema = z.object({
     z.object({
       slug: z.string(),
       position: z.string().regex(/^(0|[1-9][0-9]*)$/),
+    }),
+  ),
+})
+
+/** `GET repos/:repo/changed-builds?since=P&wake=1`: builds whose latest wake
+ * position is after `P`, with the wake head. The `wake: true` echo tells a
+ * client this server applied the option; an older server ignores it and
+ * answers the change feed without the echo. */
+export const wakeFeedSchema = changedBuildsSchema.extend({ wake: z.literal(true).optional() })
+
+const positionText = z.string().regex(/^(0|[1-9][0-9]*)$/)
+
+/** `GET repos/:repo/wake-head`: the repository's wake head. An older server
+ * has no route and answers 404. */
+export const repoWakeHeadSchema = z.object({ position: positionText })
+
+/** `GET repos/:repo/work-builds[?dueBy=T|prNumber=N|headSha=S|targetBranch=B]`:
+ * the work-build index (SPEC §7.2). An older server has no route and answers
+ * 404. */
+export const workBuildsSchema = z.object({
+  builds: z.array(
+    z.object({
+      slug: z.string(),
+      wakePosition: positionText,
+      duties: z.array(z.enum(WORK_DUTIES)).min(1),
+      dueAt: z.string().optional(),
+      due: z
+        .object({
+          janitor: z.string().optional(),
+          nodePoll: z.string().optional(),
+          lease: z.string().optional(),
+          optimizationHours: z.string().optional(),
+        })
+        .optional(),
+      prNumber: z.number().int().optional(),
+      headSha: z.string().optional(),
+      targetBranch: z.string().optional(),
     }),
   ),
 })

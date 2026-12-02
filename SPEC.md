@@ -1267,7 +1267,84 @@ backfills every row from its latest relevant events; no read path backfills.
 An invalid window, cursor or limit rejects. A remote server without the route
 answers `BuildFeedUnsupportedError`; the client never lists builds or reads
 events instead. Scoped build and session handles reject all three methods. The
-feed is what derived reducers advance by (§7.7). Two implementations of one contract (`packages/core/src/store/contract.ts` is the shared
+feed is what derived reducers advance by (§7.7).
+
+The store also keeps a wake index, which says which builds need the
+dispatcher's attention without reading events. Every build event type is
+classified **wake** or **quiet** in one exhaustive table
+(`packages/core/src/events/wake.ts`); adding a type without classifying it
+fails type checking. Quiet types are visit bookkeeping that needs no
+follow-up: `target.distance`, `node.poll-checked`,
+`build.janitor-attempt-failed`, `build.janitor-failing`,
+`build.janitor-escalated`, `build.janitor-recovered` and
+`observation.recorded`. Every other type wakes, `session.ended` and
+`session.suspended` included, and so does a type the store does not
+recognize. Repository events default the other way: only the listed types
+that unblock dispatch wake (`dispatcher.pause-set`, `dispatcher.intake-set`,
+`dispatcher.auto-merge-default-set`, `dispatcher.config-reloaded`,
+`dispatcher.handoff-completed`, `dispatcher.runtime-rolled-back`,
+`dispatcher.rollback-hold-cleared`, `dispatcher.open-pr-backpressure-cleared`
+and the `account.credentials-recovered`, `dispatcher.forge-recovered`,
+`dispatcher.ticket-source-recovered` and `dispatcher.kernel-git-recovered`
+recoveries); an unrecognized repository type is quiet. Build creation and a
+wake build event advance the repository change position once more and record
+the new position as the build's **wake position**, also raising its change
+position to it; a wake repository event does the same without a build. The
+greatest wake position is the repository's **wake head**. Wake positions share
+the change positions' space and order, and the SQL adapters keep them with
+triggers in the writing transaction, so a write by an older or newer binary
+keeps them exact. When a store first gains the index, each existing build's
+wake position is its change position if its latest event (or, with no events,
+its creation) is a wake type, else 0, and the head is the greatest of them;
+the change counter does not move. `listBuildsChangedSince(repo, position,
+{ wake: true })` answers the same shape from wake positions and the wake head,
+and `getRepoWakeHead(repo)` reads the head alone.
+
+`listWorkBuilds(repo, query?)` lists the **work builds**: every open build,
+plus each completed build that still owes a duty, which is
+`workspace-release` (merged with a workspace never released),
+`attachment-reclaim` (a hosted PR attachment not yet reclaimed, kept as keyed
+pending rows so out-of-order reclaims settle exactly), `attempt-rejection` (a
+settled, unaccepted attempt whose ticket rejection is still owed, also keyed
+by proposal), `execution` (a started execution instance not yet ended) or
+`integration-audit` (a kernel landing whose audit is pending). Each entry
+carries its wake position, its duties in that order, its due time and the
+forge mapping fields. The due time is the earliest of four components: the
+janitor backoff (the latest failure's `nextAttemptAt`, cleared by recovery or
+by the first abort), the execution lease's expiry while a holder is recorded,
+the instant an optimization node's active hours reach `maxHours`, and a
+node's idle poll. The idle poll follows the checkpoint rule: it is the
+earliest of the first command-kind event after the latest `node.poll-checked`,
+the instant the node's observation map last diverged from the checkpoint's
+(observations compare by canonical payload, so reordered keys and reverted
+values are not changes), and `max(checkedAt + nodeIdlePollSeconds,
+unchangedSince + nodeIdleAfterSeconds)`; a node with no checkpoint is due from
+creation. Active-mode cadence is not a due time, because it only spaces work
+the dispatcher already does. The optimization component reads the node's
+`OptimizationState`, persisted on its index row and folded by the reducer's
+own fold inside the append transaction, so reads never fold. Every writer
+records the node's latest fold-type seq by trigger; only a current binary
+folds, so after an older binary's writes the next current write folds exactly
+the missing rows once, and a state saved by a lower reducer version is folded
+again once from the start. The migration folds work nodes' state once. The
+mapping fields follow the latest fact that sets each one. The PR number comes
+from `pr.opened` or `finalize.completed`. The head SHA comes from those, from
+`publication.requested` and `node.opened`, and from every fact that moves a
+published head as the build reducer moves the PR head: `node.rewritten`,
+`restack.completed`, `restack.rewritten` and `reconcile.rewritten` (their
+observed head when recorded) and a leaf's `reconcile.completed`. The target
+branch comes from `build.created`'s base branch, a node's
+`node.parent-accepted` (its next branch), and the target moves. `query` takes at most one of `dueBy` (an instant: the work
+builds due at or before it, ascending by due time then slug), `prNumber`,
+`headSha` or `targetBranch` (forge lookups); with none it lists every work
+build by slug. Each read is one index range over work builds only: it reads
+no event rows, and its cost follows the entries it answers, never the number
+of finished builds or a log's length. Malformed queries reject, unknown
+repositories answer empty, and scoped handles reject both methods. The shared
+contract (`packages/core/src/store/contract-wake.ts`) runs every case on
+every adapter, and the in-memory read and write budgets prove the bounds.
+
+Two implementations of one contract (`packages/core/src/store/contract.ts` is the shared
 conformance suite):
 
 1. **Local** — one self-contained state tree at `<main-repo>/.autobuild/` by
@@ -5360,7 +5437,10 @@ returning only `{ position: string }`; `/repos/:repo/builds` returns scoped
 build records; `/repos/:repo/changed-builds?since=` and
 `/repos/:repo/build-page?limit=&cursor=&kind=&outcome=&activeSince=` serve the
 feed and the paged listing, and `/repos/:repo/merged-build-page?limit=&cursor=&since=&until=`
-the merged listing. All five routes authorize the repository
+the merged listing. `/repos/:repo/changed-builds?since=&wake=1` serves the wake
+feed and echoes `wake: true`, `/repos/:repo/wake-head` the wake head and
+`/repos/:repo/work-builds?dueBy=|prNumber=|headSha=|targetBranch=` the
+work-build index. All of these routes authorize the repository
 before reading and support repositories with builds but no journal.
 
 Durable operator settings (intake, repository pause, harvest gate) and pending
