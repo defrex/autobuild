@@ -9,6 +9,7 @@ export const compatibilityMetadataSchema = z.strictObject({
   classification: z.enum(['advisory', 'decisive']),
 })
 export type CompatibilityMetadata = z.infer<typeof compatibilityMetadataSchema>
+// Every type is also classified wake or quiet in `events/wake.ts`.
 export const buildEventPolicy = {
   'build.compatibility-deferred': 'advisory',
   'build.janitor-attempt-failed': 'decisive',

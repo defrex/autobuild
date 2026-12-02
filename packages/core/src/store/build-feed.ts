@@ -22,6 +22,13 @@ export interface ChangedBuild {
   position: string
 }
 
+/** `listBuildsChangedSince` options. `wake: true` asks for the wake feed:
+ * builds whose latest *wake* position is after the argument, with the
+ * repository wake head as `position` (SPEC §7.2). */
+export interface ChangedBuildsOptions {
+  wake?: boolean
+}
+
 /** `listBuildsChangedSince` answer. `position` is the repository head read in
  * the same snapshot as `builds`, so a caller may save it as its next
  * watermark without missing a change. */
@@ -99,17 +106,27 @@ export class BuildFeedValidationError extends Error {
  * events to answer instead. */
 export class BuildFeedUnsupportedError extends Error {
   constructor(
-    readonly capability: 'changedBuilds' | 'buildPage' | 'buildPageFilters' | 'mergedBuildPage',
+    readonly capability:
+      | 'changedBuilds'
+      | 'buildPage'
+      | 'buildPageFilters'
+      | 'mergedBuildPage'
+      | 'wakeFeed'
+      | 'wakeHead'
+      | 'workBuilds',
   ) {
     super(
       capability === 'buildPageFilters'
         ? 'the remote store does not filter the paged build listing'
         : `the remote store does not serve ${
-            capability === 'changedBuilds'
-              ? 'the changed-builds feed'
-              : capability === 'mergedBuildPage'
-                ? 'the merged build listing'
-                : 'the paged build listing'
+            {
+              changedBuilds: 'the changed-builds feed',
+              mergedBuildPage: 'the merged build listing',
+              buildPage: 'the paged build listing',
+              wakeFeed: 'the wake feed',
+              wakeHead: 'the repository wake head',
+              workBuilds: 'the work-build index',
+            }[capability]
           }`,
     )
     this.name = 'BuildFeedUnsupportedError'
@@ -253,7 +270,7 @@ const ACTIVE_SINCE_PATTERN =
 
 /** Parse an ISO instant with a zone into its `toISOString()` form; anything
  * else rejects naming `field`. */
-function resolveInstant(field: string, value: unknown): string {
+export function resolveInstant(field: string, value: unknown): string {
   const time =
     typeof value === 'string' && ACTIVE_SINCE_PATTERN.test(value) ? Date.parse(value) : NaN
   if (!Number.isFinite(time))

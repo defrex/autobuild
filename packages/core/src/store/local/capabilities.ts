@@ -32,21 +32,25 @@ export class Capability<T> {
 }
 
 /** Build, repository and session event validation, plus the build-creation and
- * tick-finish checks. */
+ * tick-finish checks and the append transaction's optimization maintenance. */
 export const writeValidation = new Capability(async () => {
-  const [catalog, repository, sessions, newBuild, repoTick] = await Promise.all([
-    import('../../events/catalog'),
-    import('../../events/repository'),
-    import('../../events/sessions'),
-    import('../new-build'),
-    import('../repo-tick'),
-  ])
+  const [catalog, repository, sessions, newBuild, repoTick, dispatchOptimization] =
+    await Promise.all([
+      import('../../events/catalog'),
+      import('../../events/repository'),
+      import('../../events/sessions'),
+      import('../new-build'),
+      import('../repo-tick'),
+      import('../dispatch-optimization'),
+    ])
   return {
     validateEventWrite: catalog.prepareEventWrite,
     validateRepositoryEventWrite: repository.prepareRepositoryEventWrite,
     validateSessionEventWrite: sessions.validateSessionEventWrite,
     validateCreatedEvent: newBuild.validateCreatedEvent,
     validateTickFinish: repoTick.validateTickFinish,
+    /** The append transaction's optimization-state maintenance. */
+    dispatchOptimization,
   }
 })
 

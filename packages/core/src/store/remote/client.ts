@@ -1,5 +1,11 @@
 import { StoreWriteTooLargeError } from './errors'
 import {
+  resolveWorkBuildQuery,
+  workBuildQueryParams,
+  type WorkBuild,
+  type WorkBuildQuery,
+} from '../wake-index'
+import {
   RemoteUnavailableError,
   fetchWithRetry,
   isTransientStatus,
@@ -44,6 +50,7 @@ import {
   type BuildPage,
   type BuildPageOptions,
   type ChangedBuilds,
+  type ChangedBuildsOptions,
   type MergedBuildPage,
   type MergedBuildPageOptions,
 } from '../build-feed'
@@ -173,6 +180,9 @@ import {
   buildRecordWireSchema,
   openBuildListSchema,
   changedBuildsSchema,
+  repoWakeHeadSchema,
+  wakeFeedSchema,
+  workBuildsSchema,
   conditionalEventResponseSchema,
   conditionalRepoEventResponseSchema,
   conditionalSessionEventResponseSchema,
@@ -1363,15 +1373,77 @@ export class RemoteBuildStore implements BuildStore {
     return this.requestJson('GET', `${this.repoPath(repo)}/builds`, buildRecordListSchema)
   }
 
-  async listBuildsChangedSince(repo: string, position: string): Promise<ChangedBuilds> {
+  async listBuildsChangedSince(
+    repo: string,
+    position: string,
+    opts?: ChangedBuildsOptions,
+  ): Promise<ChangedBuilds> {
     parseChangePosition(position)
-    return this.buildFeedRequest(
-      'changedBuilds',
+    if (!opts?.wake)
+      return this.buildFeedRequest(
+        'changedBuilds',
+        repo,
+        'changed-builds',
+        new URLSearchParams({ since: position }),
+        changedBuildsSchema,
+      )
+    const feed = await this.buildFeedRequest(
+      'wakeFeed',
       repo,
       'changed-builds',
-      new URLSearchParams({ since: position }),
-      changedBuildsSchema,
+      new URLSearchParams({ since: position, wake: '1' }),
+      wakeFeedSchema,
     )
+    // An older server ignores `wake` and answers the change feed without the
+    // echo: a typed capability error, never the change feed as a wake feed.
+    if (feed.wake !== true) throw new BuildFeedUnsupportedError('wakeFeed')
+    return {
+      position: feed.position,
+      builds: feed.builds.map((build) => ({ slug: build.slug, position: build.position })),
+    }
+  }
+
+  async getRepoWakeHead(repo: string): Promise<string> {
+    const body = await this.buildFeedRequest(
+      'wakeHead',
+      repo,
+      'wake-head',
+      new URLSearchParams(),
+      repoWakeHeadSchema,
+    )
+    return body.position
+  }
+
+  async listWorkBuilds(repo: string, query?: WorkBuildQuery): Promise<WorkBuild[]> {
+    const body = await this.buildFeedRequest(
+      'workBuilds',
+      repo,
+      'work-builds',
+      workBuildQueryParams(resolveWorkBuildQuery(query)),
+      workBuildsSchema,
+    )
+    // Rebuilt field by field, like `listMergedBuildsPage`.
+    return body.builds.map((build) => ({
+      slug: build.slug,
+      wakePosition: build.wakePosition,
+      duties: build.duties,
+      ...(build.dueAt !== undefined ? { dueAt: build.dueAt } : {}),
+      ...(build.due !== undefined
+        ? {
+            due: {
+              ...(build.due.janitor !== undefined ? { janitor: build.due.janitor } : {}),
+              ...(build.due.nodePoll !== undefined ? { nodePoll: build.due.nodePoll } : {}),
+              ...(build.due.lease !== undefined ? { lease: build.due.lease } : {}),
+              ...(build.due.optimizationHours !== undefined
+                ? { optimizationHours: build.due.optimizationHours }
+                : {}),
+            },
+          }
+        : {}),
+      ...(build.prNumber !== undefined ? { prNumber: build.prNumber } : {}),
+      ...(build.headSha !== undefined ? { headSha: build.headSha } : {}),
+      ...(build.targetBranch !== undefined ? { targetBranch: build.targetBranch } : {}),
+    }))
   }
 
   async listBuildsPage(repo: string, opts: BuildPageOptions = {}): Promise<BuildPage> {
@@ -1448,13 +1520,21 @@ export class RemoteBuildStore implements BuildStore {
    * sit before): that is `BuildFeedUnsupportedError`, never a fallback to
    * listing builds or reading events. */
   private async buildFeedRequest<T>(
-    capability: 'changedBuilds' | 'buildPage' | 'buildPageFilters' | 'mergedBuildPage',
+    capability:
+      | 'changedBuilds'
+      | 'buildPage'
+      | 'buildPageFilters'
+      | 'mergedBuildPage'
+      | 'wakeFeed'
+      | 'wakeHead'
+      | 'workBuilds',
     repo: string,
-    route: 'changed-builds' | 'build-page' | 'merged-build-page',
+    route: 'changed-builds' | 'build-page' | 'merged-build-page' | 'wake-head' | 'work-builds',
     query: URLSearchParams,
     schema: { parse: (data: unknown) => T },
   ): Promise<T> {
-    const response = await this.raw('GET', `${this.repoPath(repo)}/${route}?${query}`)
+    const search = query.size === 0 ? '' : `?${query}`
+    const response = await this.raw('GET', `${this.repoPath(repo)}/${route}${search}`)
     if (response.ok) return schema.parse(await response.json())
     const body = errorBodySchema.safeParse(
       await response
