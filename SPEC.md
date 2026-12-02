@@ -3038,13 +3038,53 @@ the matching phase and `round`; a missing round cannot broaden either cause.
 `review-round-limit` retains the same matching-round effect.
 `verify-failure-limit` is the explicit phase-level case and re-arms every
 phase-runner failure round for its verify target. `reconcile-no-progress`,
-`setup-failure-limit`, `wait-unresolvable`, `measurement-failed` and `target-rewritten` have no phase-runner failure-budget effect (setup's own
+`setup-failure-limit`, `wait-unresolvable`, `measurement-failed`, `target-rewritten` and `dirty-worktree` have no phase-runner failure-budget effect (setup's own
 answer/retry accounting remains separate). Agent and stall raises, and
 cause-less historical policy raises, retain the legacy shape rule: a matching
 round resets that round and an absent round resets all rounds for the target.
 The closed `policyCause` union has an exhaustive reset-scope mapping, so adding
 a policy cause requires choosing matching-round, all-round, or no-reset
 semantics rather than acquiring behavior by omitting `round`.
+
+**Dirty tracked worktree.** `policy/dirty-worktree` targets `implement` with no
+`round`. The runner raises it, at most once while one is open, when
+`[commands].setup` newly modifies tracked files outside `[[generated]]` at
+attach or after a base move (§15.6-C), and when a restack or reconcile
+preparation refuses undeclared tracked dirt (§15.7 "Generated-file
+regeneration"). Its question lists the bounded paths (at most 20, then
+`(+N more)`) and the origin. Answering it with guidance or a bare retry returns
+the build to `implement`; Autobuild never commits or discards those files
+itself:
+
+- **Nothing frozen:** `implement` runs at the next round. Its feedback is the
+  question with its paths plus the answer.
+- **A frozen preparation without a publish intent** (an active automatic
+  restack or an open reconcile occurrence) is first superseded with
+  `reconcile.superseded {cause: dirty-worktree}`. The runner returns a
+  workspace a replay left detached to the unchanged build branch, carrying
+  the changes; then `implement` runs. When Git refuses to carry them because
+  the target also changed a dirty file, the runner first sets them aside as
+  below (artifact plus observation, then restore) and the `implement`
+  feedback names the artifact.
+- **A frozen preparation with a publish intent** settles first: the runner
+  stores the undeclared changes as a byte-exact binary patch artifact
+  (`git diff --binary --no-textconv --no-ext-diff`, re-applied with
+  `git apply --binary`) `dirty-worktree-<escalation>`, records observation
+  `dirty-worktree:<escalation>:set-aside`, restores the paths and publishes the
+  frozen candidate as recorded. The `implement` feedback names the artifact.
+
+A set-aside that runs again for the same escalation (a stop before the
+restore, or a later preparation in the same recovery) resets only bytes the
+artifact's latest revision holds. When the tree differs, for example because
+setup rewrote a path on relaunch, the runner first stores a new revision with
+each currently dirty file's change plus every file only an earlier revision
+held.
+
+The recovery round is the first `implement` round started after the answer.
+Until it completes, every rerun is that round with the same feedback, rebuilt
+from durable facts, and the setup dirt check is skipped for it. A spec
+revision after the answer cancels the recovery. Once the round completes, the
+ordinary code loop resumes.
 
 Reconcile has two distinct policy scopes. Runner retry exhaustion and
 non-retryable failures at progress-check or base-refresh boundaries are scoped
@@ -5479,7 +5519,7 @@ with illustrative members:
 | Leaf restacking | `target.moved {branch, sha, lineage?}`, `target.rewritten {branch, previousSha, sha}`, `target.rewrite-cleared {branch, sha, lineage?}`, kernel `target.rewrite-reprovision-prepared {branch, previousSha, base, from, sha}` and `target.rewrite-recovered {branch, previousSha, sha, base, recovery: reprovisioned \| accepted, escalation?, pendingLocal?}`, advisory `target.distance {branch, sha, head, count}`, `restack.prepared`, `restack.replayed`, `restack.publish-intended`, `restack.rewritten`, `restack.contended`, `restack.completed` (trigger `verify-entry`, `wait-resume` or `awaiting-landing`; an awaiting-landing intent, rewrite and completion may carry a frozen `cleanRestackPolicy {steps}`), `restack.advanced {trigger: wait-resume, cycle, observation, branch, from, to}`, kernel `restack.regenerated {id, files, commands, outcome, head?, reason?}`, kernel or dispatcher decisive `history.retained {operation: restack \| reconcile, id, base, store, target, unretained}` (leaf restacks and reconciles, §15.7) |
 | Head path facts | advisory `head.paths-recorded {source, head, destination, mergeBase, total, preview, resolution?, artifact}` |
 | Propose (§5, §13.1.1) | Kernel `propose.started {round, request}`; agent `propose.completed {round, request, proposals, artifact}` (the deposited proposal ids and the `attempts` artifact) |
-| Post-PR [D1] | `pr.merged`, `pr.conflicted`, advisory dispatcher `pr.checks-failed {pr, head, buildHead, checks, total, digest}` and `pr.checks-cleared {pr, head, cause}` (forge CI on finished leaves, §15.7), `reconcile.progress-checked`, `reconcile.started`, `reconcile.prepared`, `reconcile.replayed`, `reconcile.publish-intended`, `reconcile.rewritten`, `reconcile.contended`, `reconcile.completed`, kernel `reconcile.superseded {attempt, cycle, cause: wait-resume, restackId?}` (§11 "Ticket waits") |
+| Post-PR [D1] | `pr.merged`, `pr.conflicted`, advisory dispatcher `pr.checks-failed {pr, head, buildHead, checks, total, digest}` and `pr.checks-cleared {pr, head, cause}` (forge CI on finished leaves, §15.7), `reconcile.progress-checked`, `reconcile.started`, `reconcile.prepared`, `reconcile.replayed`, `reconcile.publish-intended`, `reconcile.rewritten`, `reconcile.contended`, `reconcile.completed`, kernel `reconcile.superseded {attempt, cycle, cause: wait-resume \| dirty-worktree, restackId?}` (§11 "Ticket waits", "Dirty tracked worktree") |
 | Cross-cutting | `observation.recorded`, `escalation.raised`, `phase.failed`, `session.build-read-failed`, `session.build-read-recovered`, `phase.deferred`, `phase.deferral-escalated` |
 | Ticket waits (§11) | Agent `wait.requested {id, phase, round, tickets, reason, publication?: {branch, base, sha, settlement: published \| requested}}`; dispatcher `wait.published {id, sha}`, `wait.refused {id, cause: unknown-ticket \| own-ticket \| completed \| no-source-ticket \| publication-lost, tickets, message}` and `wait.entered {id, escalation, tickets, reason, question}`; dispatcher, kernel or human `wait.ended {id, cause: operator \| automatic, message}`; dispatcher policy `escalation.raised {policyCause: wait-unresolvable}` ends an open wait whose ticket was rejected or deleted |
 | Optimization (§13.1.1) | Dispatcher `optimization.objective-accepted {objective, revision, harnessPin, specRev}`; human `optimization.objective-revised {changes, revision}` (revision ≥ 2; `changes` a nonempty subset of threshold, epsilon, maxAttempts, maxHours, plateau, stopMode, concurrency); `optimization.baseline-measured {revision, head, harnessPin, samples, median, spread, report?}` (a panel records its self-comparison win rate and that rate's distance from 0.5); advisory `optimization.noise-exceeded {revision, head, harnessPin, median, spread, epsilon, effectiveEpsilon}`; dispatcher `optimization.proposal-requested {id, head, room, budgetUsed: {attempts, hours}}` (`hours` is active hours); dispatcher `optimization.proposal-deferred {reason: paused \| blocked \| command \| restack \| integration \| landing \| compatibility}`; dispatcher `optimization.proposal-withdrawn {request, reason: stopped \| budget \| concurrency}`, which clears an undeposited request and never counts as an empty proposal; dispatcher `optimization.attempts-proposed {request, proposals: [{id, ticket, title, strategy}], reason?}`, written after ticket creation, with `reason` required when `proposals` is empty; `attempt.measurement-requested {id, node, candidate, baseline, harnessPin, revision, metric?, purpose?}` (`metric` the node's command or panel metric; `purpose` the objective purpose, required with a panel metric); kernel `attempt.sampled {request, candidate, baseline, harnessPin, revision, samples, medians?: {candidate, baseline}, winRate?, report}` with exactly one of `medians` and `winRate` (`samples` is a panel's judge count); `attempt.measured {request, candidate, baseline, harnessPin, revision, samples, medians?: {candidate, baseline}, winRate?, delta, decision: improved \| no-improvement \| non-regressing \| regressed, spread?, report?}` with exactly one of `medians` and `winRate`; `optimization.progress-measured {revision, head, start, winRate, judges}`; `attempt.settled {attempt: {proposal, ticket, build?, branch?}, outcome: accepted \| no-improvement \| declined \| stopped \| aborted \| merged-unmeasured, measurement?: {revision, baseline, candidate, delta}, policy?: release-unmeasured, mergedSha?, note?, head?}`, with `measurement` required for `accepted` and `no-improvement`, `policy` required and `measurement` forbidden for `merged-unmeasured` (human actor), `policy` and `mergedSha` allowed only with it, `head` (the landed node head) only for `accepted`, and `attempt.branch` only for `declined` and `no-improvement`; `attempt.merged-unmeasured {proposal, ticket, build, sha?, reason: absent \| stale-head \| unrelated \| unresolvable, measuredCandidate?}`, with `sha` absent exactly for `unresolvable`; dispatcher `attempt.ticket-rejected {proposal, ticket, state}`, recording a settled attempt ticket move to rejected; dispatcher `attempt.branch-deleted {proposal, build, branch}` and `attempt.branch-cleanup-failed {proposal, build?, branch, error}` for a settled attempt's branch cleanup obligation; `optimization.stopped {cause: threshold \| plateau \| budget \| exhausted \| operator, mode: abort \| drain}`; dispatcher `optimization.activity-recorded {facts: [{build, n, instance, kind: started \| ended, at}], accounted, released?, watermark, starts?, settles?}`, at most 200 facts sorted by `at`, with `watermark` the bound through which the clock compacts, which records attempt execution facts into the active-hours clock; dispatcher `execution.accounted {count}`, advisory, acknowledging that a node accounted a build's first `count` execution facts. `execution.accounted`, `attempt.measurement-requested`, `attempt.sampled` and `attempt.measured` are on the attempt's log; every other member, including `attempt.settled`, is on the node's log. The dispatcher records `exhausted` after two consecutive empty proposals. All are decisive except advisory `optimization.noise-exceeded` and `execution.accounted`. A measurement failure is a kernel or dispatcher `escalation.raised {phase: measurement, source: policy, policyCause: measurement-failed}`. |
@@ -6163,6 +6203,11 @@ post-restack failure follows the same path as an attach failure: it appends
 `runner.setup-failed` with the next attempt, counts toward
 `policy.maxSetupAttempts`, ends the runner unattached, and only a later
 successful setup's `runner.attached {resumedFromSeq}` clears it.
+A successful setup is followed by a tracked-dirt check: tracked paths setup
+newly modified outside `[[generated]]` raise `policy/dirty-worktree` (§11)
+before any phase runs. Dirt present before setup is never blamed on it,
+declared generated outputs are left for the phase, and the check is skipped
+for a reconcile and while an answered dirty-worktree recovery is pending.
 The setup target belongs only to escalation metadata and is not a pipeline `Phase`.
 
 **D — runner loss and sandbox death:** local git-worktrees first attempt the
@@ -6596,6 +6641,15 @@ and restore the recorded conflict for reconcile, whose context names the
 conflicted generated files with their commands (`generated`) and a failure's
 `regeneration.reason`, both read from the recorded fact's `commands`, never
 from the checkout's `autobuild.toml`. Repositories that declare nothing are unaffected.
+Before a replay, every clean-tree gate classifies uncommitted tracked changes:
+when every dirty path is declared, the runner restores them to `HEAD` and
+records one deduplicated `followup` observation. The same classification runs
+before a completed automatic replay or a frozen intended candidate publishes,
+whatever recovery path reached it; when any path is undeclared,
+preparation refuses without touching anything and raises
+`policy/dirty-worktree` naming those paths (§11). A fresh automatic restack
+and a fresh epilogue reconcile check before `restack.prepared` or
+`reconcile.started`, so that refusal freezes nothing.
 Resolver completion links back to the automatic transaction. Retained commit bytes
 and replay object packs recover disposable-workspace objects before publication.
 Replay retention (`replay-objects-<sha>`) and leaf history retention (`history-objects-<sha>`) store thin Git packs in bounded binary chunks, with a fixed-size completion manifest written only after every chunk is acknowledged. Digest-keyed chunks make interrupted writes retryable; incomplete uploads are never restored. Recovery validates all chunk sizes and the pack digest before installation, and requires the base objects (restoring node prefixes in order). Existing single-artifact base64 packs remain readable. Retained replay and history artifacts are read only when the requested commit is missing locally, never by idle polling.
