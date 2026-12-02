@@ -1501,7 +1501,7 @@ documentFields(configRootSchema, {
   workspace: 'Workspace provider selector and provider-specific configuration.',
   commands: 'Named shell commands used by setup and deterministic checks.',
   generated:
-    'Generated files that a declared command rebuilds. Restack replays that conflict only in these files are regenerated instead of reconciled by an agent.',
+    'Generated files that a declared command rebuilds. Restack replays that conflict only in these files are regenerated instead of reconciled by an agent, and uncommitted changes to them are discarded before a replay.',
   verify:
     'Ordered verification steps and applicability rules. Step names use ASCII letters, digits, ., _ and -; exactly . and .. are forbidden.',
   finalize:

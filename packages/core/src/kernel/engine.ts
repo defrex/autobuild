@@ -10,6 +10,11 @@ import { mixedVersionDeferred } from './mixed-version'
 import { integrationCurrent, integrationConfig, integrationFailed } from './integration-state'
 import { proposeRunDue, proposeStarted } from './optimization'
 import { reopenSpecPending, reviseSpecPending } from './reopen-state'
+import {
+  dirtyWorktreeArtifact,
+  dirtyWorktreeGuidance,
+  dirtyWorktreeSetAsideObservation,
+} from './tracked-dirt'
 /**
  * The kernel pipeline engine (SPEC §8): "read the event log, decide the next
  * phase per the transition table, invoke the AgentRunner with `/{skill}
@@ -136,6 +141,20 @@ export type Decision =
       reconcile?: { attempt: number }
       /** Present iff phase === 'propose': the open request it answers. */
       propose?: { request: string; head: string }
+      /** The answered `policy/dirty-worktree` escalation this implement round
+       * recovers from. Engine-derived, never persisted: the runner skips the
+       * setup dirt check for it, since this round's agent handles the dirt. */
+      dirtyRecovery?: string
+    }
+  /** An answered dirty-worktree escalation abandons a frozen preparation that
+   * has no publish intent. The worktree keeps the dirt; HEAD returns to the
+   * build branch if a replay detached it. */
+  | {
+      kind: 'supersede-dirty-preparation'
+      escalation: string
+      attempt: number
+      cycle: number
+      restackId?: string
     }
   | VerifyAction
   | {
@@ -509,6 +528,41 @@ function decideNextInternal(state: BuildState, log: LogIndex, config: Config): D
 
   // ── 4. Spec (§6.3: dispatch owns the import; `spec` is not a phase §5) ─────
   if (state.specRev === undefined) return { kind: 'wait', reason: 'awaiting-spec' }
+
+  // An answered dirty-worktree escalation returns the build to implement
+  // (SPEC §11): a frozen preparation with no publish intent is superseded
+  // first; one with an intent falls through so its candidate settles (the
+  // runner sets the dirt aside); with nothing frozen, the recovery round runs.
+  const dirtyRecovery = dirtyWorktreeRecovery(state, log)
+  if (dirtyRecovery) {
+    const { escalation, round } = dirtyRecovery
+    const frozen = frozenPreparation(state, log)
+    if (frozen && !frozen.intended) {
+      const { intended: _intended, ...target } = frozen
+      return { kind: 'supersede-dirty-preparation', escalation: escalation.id, ...target }
+    }
+    if (!frozen)
+      return {
+        kind: 'run-phase',
+        phase: 'implement',
+        round,
+        dirtyRecovery: escalation.id,
+        feedback: {
+          guidance: {
+            escalation: escalation.id,
+            answer: dirtyWorktreeGuidance({
+              question: escalation.question,
+              ...(escalation.resolution === 'guidance' ? { answer: escalation.answer } : {}),
+              ...(state.observations.some(
+                (o) => o.id === dirtyWorktreeSetAsideObservation(escalation.id),
+              )
+                ? { setAside: dirtyWorktreeArtifact(escalation.id) }
+                : {}),
+            }),
+          },
+        },
+      }
+  }
 
   // A revised contract invalidates approvals, but an unfinished replay still
   // belongs to its reconcile occurrence. Publish it before opening the new
@@ -1038,6 +1092,70 @@ interface LoopArgs {
   dismissedIds: ReadonlySet<string>
   raisedAfter: (seq: number, source: EscalationSource, phase: EscalationTarget) => boolean
   producerFeedback: () => Feedback | undefined
+}
+
+/**
+ * The recovery an answered `policy/dirty-worktree` escalation selects: the
+ * latest such guidance or retry answer after both restart boundaries, while
+ * the plan loop is approved. The recovery round is the first implement round
+ * started after the answer; until it completes, every rerun is that round.
+ * Once it completes the ordinary loop owns the build.
+ */
+export function dirtyWorktreeRecovery(
+  state: BuildState,
+  log: LogIndex,
+): { escalation: AnsweredEscalation; round: number } | undefined {
+  const escalation = state.answeredEscalations.findLast(
+    (e) => e.source === 'policy' && e.policyCause === 'dirty-worktree',
+  )
+  if (
+    escalation === undefined ||
+    (escalation.resolution !== 'guidance' && escalation.resolution !== 'retry') ||
+    escalation.answeredSeq <= Math.max(log.restartSeq, log.codeRestartSeq)
+  )
+    return undefined
+  if (log.plan.rounds.get(log.plan.maxRound)?.verdict?.verdict !== 'approve') return undefined
+  let designated: number | undefined
+  for (const [round, record] of log.code.rounds)
+    if (
+      record.startedSeq !== undefined &&
+      record.startedSeq > escalation.answeredSeq &&
+      (designated === undefined || round < designated)
+    )
+      designated = round
+  if (designated === undefined)
+    return { escalation, round: (log.code.maxRound || log.code.maxRoundEver) + 1 }
+  if (log.code.rounds.get(designated)?.completedSeq !== undefined) return undefined
+  return { escalation, round: designated }
+}
+
+/** A preparation already frozen in durable state: an active automatic
+ * restack, or an open reconcile occurrence. `intended` when its candidate
+ * recorded a publish intent and must settle rather than be superseded. */
+export function frozenPreparation(
+  state: BuildState,
+  log: LogIndex,
+): { attempt: number; cycle: number; restackId?: string; intended: boolean } | undefined {
+  const active = log.restack.active
+  if (active !== undefined)
+    return {
+      // An unadopted automatic transaction never started a reconcile, so the
+      // next attempt cannot match a completed occurrence's transaction.
+      attempt: log.restack.reconcileAttempt ?? state.reconcileAttempts + 1,
+      cycle: active.cycle,
+      restackId: active.id,
+      intended: log.restack.intent !== undefined || log.openReconcile?.intended === true,
+    }
+  if (state.currentPhase?.phase === 'reconcile' || log.openReconcile !== undefined)
+    return {
+      attempt:
+        (state.currentPhase?.phase === 'reconcile' ? state.currentPhase.attempt : undefined) ??
+        log.openReconcile?.attempt ??
+        state.reconcileAttempts,
+      cycle: log.lastConflict?.seq ?? 0,
+      intended: log.openReconcile?.intended === true,
+    }
+  return undefined
 }
 
 function decideLoop(args: LoopArgs): Decision | 'approved' {
