@@ -322,7 +322,9 @@ values. Reads after an append or lost conditional append consult that boundary
 again, so no process-local memo suppresses a required delta. The adapter owns
 cache persistence and recovery; the view neither writes work bundles nor hydrates
 whole logs for decisions. The dispatcher's discovery (`refresh`) uses persisted
-build digests, including for settled builds. Operator passes discover through
+build digests, including for settled builds. Within an epoch, a write or lease
+change through the view re-reads only that build's record and digest, never the
+whole roster. Operator passes discover through
 `refreshOpen` and the store's `listOpenBuilds`, which never reads a settled
 build. Raw methods forward actual cursor event output.
 
@@ -1026,6 +1028,28 @@ deferral key, and `admitDeferredParked` retries the deferred admissions only
 after the scan decided claims at every level: a leaf
 through the build sweep, a node reconcile through `cascadeNode`, any other node
 need through `admitNode`, and a proposal through `admitProposers`.
+A bounded pass carries the leaf deferrals whose retry did not run (#1435).
+`leafAdmission` records each deferred leaf in `pendingParkedRetries`, and keeps
+the latest deferring measurement's occupancy as a witness (`witnessOf`): the
+repository change position read once before the first such measurement, the
+holders, the waiters with their levels, and the nodes `nodeSlotTimeDependent`
+names, the only node slot states that read a clock or a lease.
+`finalizeParkedCarries` runs once per pass, from `tick()` or from bounded
+teardown's `settleCutStarts`. It moves what remains into the hint's `parked`
+entry through `persistDeferrals`, names it on the intake stage record
+(`PassStageTracker.carriedAdmission`) and adds one deferred-diagnostics line
+per leaf. The next bounded pass loads the entry, closes the admission boundary
+for those slugs in `slotAdmission`, and `serviceCarriedAdmissions` in the
+deferred stage rebuilds occupancy from the witness plus one
+`listBuildsChangedSince` call, reading facts (`capacityBuildOf`) only for the
+witness and changed builds and the carried slugs. It then sweeps each carried
+leaf, highest level first, with that occupancy passed to `leafAdmission` as
+`measured`; the lease sweep skips it through `tickPrioritized`. Without a
+usable witness the carried leaf keeps only its closed boundary for the sweep's
+ordinary visit. Every parked admission a stage decides is recorded through
+`PassStageTracker.admission` as `admitted` or `deferred`. The in-memory record
+is uncapped; `boundStageRecords` bounds the durable copy to 1000 per stage with
+`admissionsOmitted`.
 Ticket waits (SPEC §11) span four seams. `cli/terminals.ts` (`waitOn`, routed
 as `ab wait-on`) appends the agent's terminal `wait.requested`; the build
 digest marks it pending. The dispatcher's lease-sweep pass validates a pending
