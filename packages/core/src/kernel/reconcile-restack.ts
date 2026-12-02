@@ -588,12 +588,15 @@ async function continuePreparation(
       (e) => e.type === 'reconcile.publish-intended' && e.payload.id === transaction.id,
     )
     if (intent?.type === 'reconcile.publish-intended') {
-      if (currentHead === intent.payload.headSha && parent === transaction.targetBase) return
+      // The frozen candidate publishes exactly as recorded, so dirt is
+      // classified even when the workspace already holds it (a same-workspace
+      // relaunch): generated dirt is discarded, undeclared dirt refuses.
       await settleTrackedDirt(deps, {
         operation: deps.automatic ? 'restack' : 'reconcile',
         id: transaction.id,
-        prefix: 'cannot restore an intended replay over local changes',
+        prefix: 'cannot publish an intended replay over local changes',
       })
+      if (currentHead === intent.payload.headSha && parent === transaction.targetBase) return
       const candidate = intent.payload.headSha
       await restoreOrRedo(ctx, candidate)
       await deps.beforeRewrite?.()
@@ -604,8 +607,17 @@ async function continuePreparation(
       parent === transaction.targetBase &&
       currentHead !== transaction.workspaceHead &&
       buildTrailers(await output(deps, ['show', '-s', '--format=%B', 'HEAD'])).join() === deps.slug
-    )
+    ) {
+      // A completed automatic replay is about to record its intent: classify
+      // dirt now. A resolver's uncommitted work is left to its session.
+      if (deps.automatic !== undefined)
+        await settleTrackedDirt(deps, {
+          operation: 'restack',
+          id: transaction.id,
+          prefix: 'cannot publish a replay over local changes',
+        })
       return
+    }
     // A replacement workspace without a resolved intent replays the same durable
     // change; no resolver-authored result is discarded.
   }

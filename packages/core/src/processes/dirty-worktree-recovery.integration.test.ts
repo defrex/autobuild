@@ -289,7 +289,8 @@ test('a frozen restack without intent is superseded, keeping the dirt for implem
   await recoveredOnBranch(leaf)
 })
 
-test('an intended restack settles first with the dirt set aside as an artifact', async () => {
+/** Record a restack's publish intent, then stop before the forge replace. */
+async function intendedLeaf() {
   const leaf = await dirtyLeaf()
   const original = leaf.deps.forge.rewrite
   let interrupt = true
@@ -306,31 +307,51 @@ test('an intended restack settles first with the dirt set aside as an artifact',
     }),
   })
   await new BuildRunner(leaf.deps).step()
-  expect((await leaf.facts()).log.restack.intent).toBeDefined()
-  // A replacement workspace sits at the published old head.
-  await leaf.git(['checkout', '-q', BRANCH])
-  expect(await leaf.git(['rev-parse', 'HEAD'])).toBe(leaf.oldHead)
-  await leaf.dirty({ 'src/a.ts': 'dirty\n' })
-  await new BuildRunner(leaf.deps).step()
-  const [raise] = await leaf.dirtyRaises()
-  expect(raise!.payload.question).toContain('src/a.ts')
-  await leaf.answer()
+  const intent = (await leaf.facts()).log.restack.intent
+  expect(intent).toBeDefined()
+  return { leaf, intent: intent! }
+}
+
+for (const workspace of ['a replacement workspace', 'the same workspace'] as const)
+  test(`an intended restack in ${workspace} settles first with the dirt set aside`, async () => {
+    const { leaf, intent } = await intendedLeaf()
+    if (workspace === 'a replacement workspace') {
+      await leaf.git(['checkout', '-q', BRANCH])
+      expect(await leaf.git(['rev-parse', 'HEAD'])).toBe(leaf.oldHead)
+    } else expect(await leaf.git(['rev-parse', 'HEAD'])).toBe(intent.headSha)
+    await leaf.dirty({ 'src/a.ts': 'dirty\n' })
+    await new BuildRunner(leaf.deps).step()
+    // Only the interrupted forge replace failed; the dirt raised, never failed.
+    expect((await leaf.events()).filter((e) => e.type === 'phase.failed')).toHaveLength(1)
+    const [raise] = await leaf.dirtyRaises()
+    expect(raise!.payload.question).toContain('src/a.ts')
+    await leaf.answer()
+    await new BuildRunner(leaf.deps).step()
+    const facts = await leaf.facts()
+    expect(facts.log.restack.completed?.headSha).toBe(intent.headSha)
+    expect(facts.state.observations.map((o) => o.id)).toContain(
+      `dirty-worktree:${raise!.payload.id}:set-aside`,
+    )
+    const patch = await leaf.store.getArtifact(BUILD, `dirty-worktree-${raise!.payload.id}`)
+    const patchFile = join(leaf.cwd, '.ab', 'set-aside.patch')
+    await mkdir(dirname(patchFile), { recursive: true })
+    await writeFile(patchFile, patch!.content)
+    await leaf.git(['apply', '--3way', patchFile])
+    await rm(patchFile)
+    expect(await readFile(join(leaf.cwd, 'src/a.ts'), 'utf8')).toBe('dirty\n')
+    await leaf.runToRecovered()
+    expect(leaf.guidance[0]).toContain(`dirty-worktree-${raise!.payload.id}`)
+    await recoveredOnBranch(leaf)
+  })
+
+test('generated dirt at an intended head is discarded and the candidate publishes', async () => {
+  const { leaf, intent } = await intendedLeaf()
+  await leaf.dirty({ 'gen.txt': 'stale\n' })
   await new BuildRunner(leaf.deps).step()
   const facts = await leaf.facts()
-  expect(facts.log.restack.completed).toBeDefined()
-  expect(facts.state.observations.map((o) => o.id)).toContain(
-    `dirty-worktree:${raise!.payload.id}:set-aside`,
-  )
-  const patch = await leaf.store.getArtifact(BUILD, `dirty-worktree-${raise!.payload.id}`)
-  const patchFile = join(leaf.cwd, '.ab', 'set-aside.patch')
-  await mkdir(dirname(patchFile), { recursive: true })
-  await writeFile(patchFile, patch!.content)
-  await leaf.git(['apply', '--3way', patchFile])
-  await rm(patchFile)
-  expect(await readFile(join(leaf.cwd, 'src/a.ts'), 'utf8')).toBe('dirty\n')
-  await leaf.runToRecovered()
-  expect(leaf.guidance[0]).toContain(`dirty-worktree-${raise!.payload.id}`)
-  await recoveredOnBranch(leaf)
+  expect(facts.log.restack.completed?.headSha).toBe(intent.headSha)
+  expect(await leaf.dirtyRaises()).toEqual([])
+  expect(facts.state.observations.some((o) => o.id.includes(':generated-dirt:'))).toBe(true)
 })
 
 test('setup dirtying an undeclared file on relaunch blocks before code-review and recovers', async () => {
