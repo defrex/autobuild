@@ -188,7 +188,7 @@ const SESSION_CLOSED_PARTS: readonly StreamPart[] = [
 const HAPPY_EVIDENCE = [
   'intake ON',
   'harvest ON',
-  'active 5/6',
+  'active 4/6',
   'AUT-131',
   'AUT-129',
   'AUT-133',
@@ -264,7 +264,7 @@ export const FRAME_SPECS: readonly FrameSpec[] = [
     columns: 180,
     rows: 42,
     statusVocabulary: true,
-    requires: ['ABORTING', 'MERGING', '(merge decision) WAITING', 'RUNNING', 'active 3/6'],
+    requires: ['ABORTING', 'MERGING', '(merge decision) WAITING', 'RUNNING', 'active 2/6'],
   },
   ...(['escalated', 'failed'] as const).map((outcome) => ({
     id: `harvest-${outcome}-wide`,
