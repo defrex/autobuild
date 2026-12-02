@@ -1,10 +1,10 @@
- [36m> [0m[1mAutobuild[0m  origin  [2mtriage 2 | queue 0 | active 5/6[0m
+ [36m> [0m[1mAutobuild[0m  origin  [2mtriage 2 | queue 0 | active 4/6[0m
    [32mintake ON[0m  [32mharvest ON[0m
 
    [1mHarvest[0m  [2m3 observations[0m                                                                                                [36mHARVESTING[0m
    [32m[x] scan(1s)[0m [1m[36m[>] synthesize(8m20s)[0m[0m [2m[ ] review[0m [2m[ ] file[0m
 
-   [34mAUT-131[0m  [1mcache-warm-on-deploy[0m → main                                                         [32mmerge enabled[0m  ]8;;https://github.com/defrex/autobuild/pull/41PR merged]8;;     [32mRUNNING[0m
+   [34mAUT-131[0m  [1mcache-warm-on-deploy[0m → main                                                [32mmerge enabled[0m  ]8;;https://github.com/defrex/autobuild/pull/41PR merged]8;;     [2m(merged)[0m [33mMERGING[0m
    [32m[x] plan(1s)[0m [32m[x] plan-review(1s)[0m [32m[x] implement(2s)[0m [32m[x] code-review(2s)[0m [32m[x] verify:unit(1s)[0m [32m[x] finalize(1s)[0m [2m[ ] merge(waiting)[0m
 
    [34mAUT-134[0m  [1mdashboard-key-legend[0m → main [2m+7[0m                                                               [36mmerge requested[0m     [32mRUNNING[0m

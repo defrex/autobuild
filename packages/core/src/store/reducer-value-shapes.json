@@ -35177,6 +35177,10 @@
           "type": "8",
           "optional": false
         },
+        "workspaceOpen": {
+          "type": "6",
+          "optional": false
+        },
         "waitPending": {
           "type": "12",
           "optional": true
@@ -35317,6 +35321,10 @@
           "optional": true
         },
         "rejectionsPending": {
+          "type": "12",
+          "optional": true
+        },
+        "releasePending": {
           "type": "12",
           "optional": true
         }

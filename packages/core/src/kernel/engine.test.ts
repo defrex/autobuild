@@ -4993,6 +4993,15 @@ describe('landingRestackDue', () => {
       }),
     ).toBe(true)
   })
+
+  test('never due once the PR merged: the work is already on the target', () => {
+    expect(
+      landingRestackDue(
+        { ...state, prState: 'merged' },
+        { restack: { gates: {}, initialBase: 'a'.repeat(40), target: moved } },
+      ),
+    ).toBe(false)
+  })
 })
 
 describe('decideNext: optimization node starting measurement', () => {
