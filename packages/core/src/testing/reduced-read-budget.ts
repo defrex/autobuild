@@ -3607,8 +3607,10 @@ export async function passCursorsReadBudget(): Promise<void> {
         (await store.getRepoEvents(repo)).filter((e) => e.type === 'dispatcher.pass-cursors').length
       const before = await positions()
       try {
+        let janitor: import('../events/repository').JanitorPassRecord | undefined
         const metrics = await measureStoreReads(store, async () => {
-          await dispatcher.tick({ acceptNewWork: false, deadlineAt: now + 250_000 })
+          janitor = (await dispatcher.tick({ acceptNewWork: false, deadlineAt: now + 250_000 }))
+            .janitor
         })
         // The store's public reads: what a remote store would serve.
         const calls = Object.fromEntries(
@@ -3625,7 +3627,17 @@ export async function passCursorsReadBudget(): Promise<void> {
             ].includes(name),
           ),
         )
-        return { calls, repoRows: metrics.repoRows, facts, wrote: (await positions()) - before }
+        return {
+          calls,
+          repoRows: metrics.repoRows,
+          facts,
+          wrote: (await positions()) - before,
+          // The janitor breakdown (#1481): one artifact write, no artifact read.
+          janitor,
+          deposits: metrics.calls.putRepoArtifact ?? 0,
+          artifactReads:
+            (metrics.calls.listRepoArtifacts ?? 0) + (metrics.calls.getRepoArtifact ?? 0),
+        }
       } finally {
         store.getReducerValue = read
         now += 60_000
@@ -3654,6 +3666,12 @@ export async function passCursorsReadBudget(): Promise<void> {
       // Settled deferred builds are never read; the live one at most once.
       for (const slug of w.deferred) expect(plain.facts[slug]).toBeUndefined()
       expect(plain.facts['live-mixed']).toBe(1)
+      // Recording the janitor breakdown reads nothing and writes one artifact.
+      expect(plain.janitor!.visits).toBeGreaterThanOrEqual(2)
+      const ops = plain.janitor!.operations.map((entry) => entry.op)
+      expect(ops).toContain('build read')
+      expect(ops).toContain('target observation')
+      expect(plain).toMatchObject({ deposits: 1, artifactReads: 0 })
       // A carried position reads what a pass after any other new repository
       // row reads, the refresh's tail, plus the later refresh of the one
       // append that clears it once every build was reached.
@@ -3672,7 +3690,7 @@ export async function passCursorsReadBudget(): Promise<void> {
       // The clearing row is read at most once more, then nothing.
       expect((await w.tick()).repoRows).toBeLessThanOrEqual(baseline.repoRows)
       const idle = await w.tick()
-      expect(idle).toMatchObject({ wrote: 0, repoRows: 0 })
+      expect(idle).toMatchObject({ wrote: 0, repoRows: 0, deposits: 1, artifactReads: 0 })
       measured[`${length}:${settled}`] = { calls: plain.calls, facts: plain.facts }
     }
   }
