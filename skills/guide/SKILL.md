@@ -1346,11 +1346,19 @@ waiters do not take.
 No stage consumes a bounded invocation. Admission and intake get a floor of
 every pass, F = min(max(4p, W/3), W/2) for work window W and preparation
 estimate p (30 s by default), and intake a reserve within it, I = min(F/2,
-p + 15 s); a 210 s window gives F = 105 s and I = 45 s. The six earlier
+p + 15 s); a 210 s window gives F = 105 s and I = 45 s. The seven earlier
 stages start items only within their share of the time left before the floor
-when they begin (half for deferred work, the janitor and the lease sweep, a
-quarter for the others), each helper still getting its first item, and start
-nothing once the floor begins. Admission starts nothing once intake's reserve
+when they begin (all of it for continuations, half for deferred work, the
+janitor and the lease sweep, a quarter for the others), each helper still
+getting its first item, and start nothing once the floor begins.
+A continuation is a build that holds its slot and owes its next run: a leaf
+between phases, or an admitted node whose verification, proposer run or
+reconcile is due. A bounded pass launches continuations ahead of every
+admission and ticket claim except manual and urgent start requests: in its
+deferred stage after those starts and carried builds, in a `continuations`
+stage after settlement, and in the floor before admitting waiting builds. One
+the pass can't reach is carried in `dispatcher.work-deferred` with step
+`launch` and launched first next pass if it is still a continuation. Admission starts nothing once intake's reserve
 begins, and intake stops claiming 5 s before the work deadline so its ticket
 scan completes. In a bounded pass a pending start request reserves a slot
 only while the pass has evaluated it or can still evaluate it, so it never
@@ -1366,7 +1374,8 @@ and harvest settlement, the janitor, hand-backs, dispatch recovery, resume, the
 lease sweep) continue next invocation after the last item they started,
 through the latest-only `dispatcher.pass-cursors` fact, so every build is
 visited within a bounded number of passes. Each pass logs `stages:` with time
-and items per stage, and each stage names the parked builds it decided, with
+and items per stage, `continuations launched N, carried M` on a stage that
+launched or carried continuations, and each stage names the parked builds it decided, with
 their level, grouped as `admitted`, `deferred` or `carried`; a pass the work
 deadline cuts short logs `tick: work
 deadline reached during <stage>` naming the part in flight, and `ab repository

@@ -300,6 +300,18 @@ async function urgentResume(h: Harness, slug: string): Promise<void> {
   })
 }
 
+/** A held leaf whose runner died with its execution open: no end is
+ * recorded, so it is no continuation (#1491) and the lease sweep relaunches
+ * it in rotation. */
+async function lostRunner(h: Harness, slug: string): Promise<void> {
+  await seedLeaf(h, slug, false)
+  await h.append(slug, 'execution.started', {
+    provider: 'fake',
+    workspaceRef: `/ws/ab/${slug}`,
+    instance: `${slug}-runner`,
+  })
+}
+
 const stage = (report: TickReport, name: string) =>
   report.stages?.find((record) => record.stage === name)
 
@@ -413,8 +425,9 @@ describe('a pending start request that cannot be evaluated never holds back wait
     for (const overrun of [true, false]) {
       const h = harness({ capacity: 4 })
       await seedLeaf(h, 'busy-0', true)
-      // Holds its slot with no live runner: the sweep relaunches it last.
-      await seedLeaf(h, 'zz-runner', false)
+      // Holds its slot and lost its runner mid-execution: the sweep
+      // relaunches it last.
+      await lostRunner(h, 'zz-runner')
       await urgentResume(h, 'r-1')
       await urgentResume(h, 'r-2')
       const seqs = await startRequests(h, ['S-A', 'S-B'])
@@ -459,7 +472,7 @@ describe('a pending start request that cannot be evaluated never holds back wait
   test('start-deferred retries run after intake scans, and a retry the cut stops is carried', async () => {
     const h = harness({ capacity: 4 })
     await seedLeaf(h, 'busy-0', true)
-    await seedLeaf(h, 'zz-runner', false)
+    await lostRunner(h, 'zz-runner')
     await urgentResume(h, 'r-1')
     await urgentResume(h, 'r-2')
     // Starts that cannot be honored: read next pass, they settle not-ready.

@@ -211,6 +211,7 @@ stages: settlement 3.1s 6/11 (executions 5/9, harvest 1/2, sandboxes 0/0) · jan
   - `admitted`: the build took a slot. A carried build is decided on the next pass's `deferred` stage when that pass can rebuild slot occupancy, otherwise on its ordinary `sweep` visit. Either way it's admitted only into a free slot that higher-level ticket demand, start requests or waiters don't take.
 
   `ab priority <slug> urgent` isn't needed to unstick such a build.
+- **Continuations:** a stage that launched or carried builds owed their next run appends their counts, for example `continuations 9.4s 3/5 continuations launched 3, carried 2`. Continuations launch before waiting builds are admitted or tickets are claimed. A carried continuation is normal under load: the next invocation launches it first, in its `deferred` stage, and a `build <slug>: launch deferred by the invocation budget; …` line names it.
 
 **Cause.** One visit in the named stage takes most of the window: usually a slow forge or provider call for one build. In `admission` or `intake`, it means one visit outlasted the floor those stages are guaranteed, such as a ticket-source lookup slower than the intake reserve.
 

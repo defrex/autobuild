@@ -444,13 +444,14 @@ describe('every stage of a bounded pass gets a share of the window', () => {
       'work deadline reached during janitor (1 of 1)',
     )
 
-    // In a grouped stage, the part whose last item crossed it.
+    // In a grouped stage, the part whose last item crossed it: a held leaf
+    // with no runner is a continuation, launched in the first stage (#1491).
     const grouped = harness()
     await seedLeaf(grouped, 'r-only', false)
     grouped.onLaunch(() => grouped.pastDeadline())
-    const recovery = await grouped.invoke({ resumeCurrent: true, acceptNewWork: false })
-    expect(formatDeadlineStop(recovery.stages!)).toBe(
-      'work deadline reached during recovery: resume 1 of 1 (2 of 2 overall)',
+    const deferred = await grouped.invoke({ acceptNewWork: false })
+    expect(formatDeadlineStop(deferred.stages!)).toBe(
+      'work deadline reached during deferred: continuations 1 of 1 (1 of 1 overall)',
     )
   })
 
@@ -462,19 +463,18 @@ describe('every stage of a bounded pass gets a share of the window', () => {
       if (launches++ === 0) h.pastDeadline()
     })
 
-    // The work happens only in startup resume, the third recovery helper.
-    const report = await h.invoke({ resumeCurrent: true, acceptNewWork: false })
-    const recovery = stage(report, 'recovery')!
-    expect(recovery.parts).toEqual([
-      { part: 'handbacks', items: 0, total: 0 },
-      { part: 'dispatches', items: 3, total: 3 },
-      { part: 'resume', items: 1, total: 3, stopped: 'deadline' },
+    // The work happens only in the first stage's continuations (#1491).
+    const report = await h.invoke({ acceptNewWork: false })
+    const deferred = stage(report, 'deferred')!
+    expect(deferred.parts).toEqual([
+      { part: 'deferred', items: 0, total: 0 },
+      { part: 'continuations', items: 1, total: 3, stopped: 'deadline' },
     ])
-    expect(recovery).toMatchObject({ items: 4, total: 6, stopped: 'deadline' })
+    expect(deferred).toMatchObject({ items: 1, total: 3, stopped: 'deadline' })
     expect(formatDeadlineStop(report.stages!)).toBe(
-      'work deadline reached during recovery: resume 1 of 3 (4 of 6 overall)',
+      'work deadline reached during deferred: continuations 1 of 3 (1 of 3 overall)',
     )
-    expect(stage(report, 'sweep')).toBeUndefined()
+    expect(stage(report, 'settlement')).toBeUndefined()
   })
 
   test('settlement names its harvest part, not its first, when the deadline stops it', async () => {
