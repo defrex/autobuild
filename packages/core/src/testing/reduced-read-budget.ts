@@ -9023,7 +9023,8 @@ export async function agentContextReadBudget(): Promise<void> {
 
 /** Count the build records and digest entries callers receive from a memory
  * store: record entries from `listBuilds`, `listBuildsForRepo`, a found
- * `getBuild` and `listOpenBuilds`; digest entries from `getRepoBuildDigests`,
+ * `getBuild`, `listOpenBuilds` and `listMergedBuildsPage` items; digest
+ * entries from `getRepoBuildDigests`,
  * `listOpenBuilds` and outer `buildDigest` reductions. Calls the adapter
  * makes to itself are not counted. */
 function memoryListingEntryCounter(store: import('../store/memory').MemoryBuildStore) {
@@ -9049,6 +9050,10 @@ function memoryListingEntryCounter(store: import('../store/memory').MemoryBuildS
     digests += (result as unknown[]).length
   })
   wrap('getRepoBuildDigests', (result) => (digests += (result as Map<string, unknown>).size))
+  wrap(
+    'listMergedBuildsPage',
+    (result) => (records += (result as { builds: unknown[] }).builds.length),
+  )
   wrap('getReducerValue', (_result, args) => {
     if ((args[1] as { reducer: string }).reducer === 'buildDigest') digests++
   })
@@ -9380,7 +9385,152 @@ export async function openBuildListingReadBudget(opts: { commands?: boolean } = 
     }
   // The counter bites: the explicit history listing grows with settled builds.
   expect(history.get(30)).toBeGreaterThan(history.get(1)!)
+  await mergedBuildListingReadBudget()
   return baseline!
+}
+
+/** `builds.list` scope `merged` with `since`, `until` and `limit: 5`, cold
+ * (nothing has read a reducer value) and again after post-merge writes, costs
+ * the same store requests and entries at 10 and 1,000 merged builds and at 100
+ * and 100,000 padding events: exactly one `listMergedBuildsPage` per page and
+ * zero event rows. No warm-up: the first access is the measured one. */
+async function mergedBuildListingReadBudget() {
+  const { MemoryBuildStore } = await import('../store/memory')
+  const repo = '/merged-listing-budget'
+  const t0 = Date.parse('2026-11-30T00:00:00.000Z')
+  const at = (ms: number) => new Date(t0 + ms).toISOString()
+  type Item = { slug: string; mergedAt: string; kind: string; pr?: unknown; target?: unknown }
+  type Vector = { records: number; digests: number; calls: Record<string, number> }
+  let baseline: Vector[] | undefined
+  for (const count of [10, 1000])
+    for (const padding of [100, 100_000]) {
+      let now = at(0)
+      const store = new MemoryBuildStore({ clock: () => new Date(now) })
+      await store.ensureRepo(repo)
+      await seedRepoFiller(store, repo, padding)
+      const ticket = (id: string) => ({ source: 'file', id })
+      const create = (slug: string, extra: Record<string, unknown> = {}) =>
+        store.createBuild({
+          slug,
+          repo,
+          ticket: ticket(slug),
+          created: {
+            actor: DISPATCHER,
+            type: 'build.created',
+            payload: { ticket: ticket(slug), repo, baseBranch: 'main', ...extra },
+          },
+        })
+      const merge = (slug: string, ms: number) => {
+        now = at(ms)
+        return store.append(slug, {
+          actor: DISPATCHER,
+          type: 'build.completed',
+          payload: { outcome: 'merged' },
+        })
+      }
+      for (let i = 0; i < count; i++) {
+        const slug = `merged-${String(i).padStart(4, '0')}`
+        await create(slug)
+        // The most recently merged leaf carries a long log.
+        if (i === count - 1) await seedBuildFiller(store, slug, padding, INERT_BUILD_FILLER)
+        await store.append(slug, {
+          actor: KERNEL,
+          type: 'finalize.completed',
+          payload: { pr: { number: i + 1, url: `https://forge/${i + 1}`, headSha: 'head' } },
+        })
+        await merge(slug, (i + 1) * 1000)
+      }
+      await create('merged-node', { kind: 'node' })
+      await merge('merged-node', (count + 1) * 1000)
+      await create('merged-child', {
+        target: { build: 'merged-node', ticket: ticket('merged-node') },
+      })
+      await merge('merged-child', (count + 2) * 1000)
+      const window = { since: at((count - 4) * 1000), until: at((count + 3) * 1000) }
+      const expected = [
+        [
+          'merged-child',
+          'merged-node',
+          ...[1, 2, 3].map((k) => `merged-${String(count - k).padStart(4, '0')}`),
+        ],
+        [4, 5].map((k) => `merged-${String(count - k).padStart(4, '0')}`),
+      ]
+
+      const rows = memoryRepositoryReadCounter(store, repo)
+      const entries = memoryListingEntryCounter(store)
+      const calls = memoryStoreRequestCounter(store)
+      const vectors: Vector[] = []
+      const pages: Item[][] = []
+      const walk = async () => {
+        let cursor: string | undefined
+        for (const slugs of expected) {
+          // A fresh handle and registry: the stand-in for a fresh process.
+          const fresh = new Proxy(store, {
+            get(target, property) {
+              const value = Reflect.get(target, property)
+              return typeof value === 'function' ? value.bind(target) : value
+            },
+          })
+          rows.reset()
+          entries.reset()
+          calls.reset()
+          const page = (await buildRegistry({ store: fresh }).call('builds.list', {
+            repo,
+            scope: 'merged',
+            limit: 5,
+            ...window,
+            ...(cursor === undefined ? {} : { cursor }),
+          })) as { builds: Item[]; next: string | null }
+          expect(page.builds.map((build) => build.slug)).toEqual(slugs)
+          expect({ rows: rows.rows, buildRows: rows.buildRows }).toEqual({ rows: 0, buildRows: 0 })
+          const vector = { ...entries.vector, calls: calls.vector() }
+          expect(vector).toEqual({
+            records: slugs.length,
+            digests: 0,
+            calls: { listMergedBuildsPage: 1 },
+          })
+          vectors.push(vector)
+          pages.push(page.builds)
+          cursor = page.next ?? undefined
+        }
+        expect(cursor).toBeUndefined()
+      }
+      try {
+        await walk()
+        // Post-merge writes move `updatedAt`, never the merge time.
+        now = at((count + 10) * 1000)
+        for (const slug of ['merged-child', 'merged-node']) {
+          await store.append(slug, {
+            actor: KERNEL,
+            type: 'observation.recorded',
+            payload: { id: `o-${slug}`, kind: 'followup', summary: 'after the merge' },
+          })
+          await store.append(slug, {
+            actor: KERNEL,
+            type: 'escalation.raised',
+            payload: { id: `e-${slug}`, phase: 'implement', source: 'agent', question: 'q' },
+          })
+        }
+        await walk()
+      } finally {
+        calls.restore()
+        entries.restore()
+      }
+      const [cold, , warm] = pages
+      expect(warm).toEqual(cold)
+      expect(cold!.slice(0, 3)).toMatchObject([
+        {
+          slug: 'merged-child',
+          mergedAt: at((count + 2) * 1000),
+          kind: 'leaf',
+          target: { build: 'merged-node', ticket: ticket('merged-node') },
+        },
+        { slug: 'merged-node', mergedAt: at((count + 1) * 1000), kind: 'node' },
+        { kind: 'leaf', pr: { number: count, url: `https://forge/${count}` } },
+      ])
+      if (baseline) expect(vectors).toEqual(baseline)
+      baseline = vectors
+    }
 }
 
 /** The repository-scoped MCP listing gate (`sandboxToolsListed`) over a
@@ -9549,12 +9699,17 @@ export async function buildFeedReadBudget(): Promise<{
   return { builds, repeated, paging }
 }
 
+const MERGED_LISTING_WALKS = new Set(['mergedAll', 'mergedSince', 'mergedWindow', 'mergedEmpty'])
+
 /**
  * A filtered build page costs what its page costs: at most `limit + 1` listing
  * entries and no event row, the same at 100 and 100,000 builds, however many
  * builds match. Covers a rare filter matching only the oldest builds, a rare
  * activity window, a large active set, a rare kind inside it, an empty
- * intersection and later pages. Returns each request's page costs by size.
+ * intersection and later pages. The merged listing (`listMergedBuildsPage`)
+ * is held to the same bound, unbounded, from a recent `since`, inside a
+ * `since`/`until` window deep in history and over an empty window. Returns
+ * each request's page costs by size.
  */
 export async function filteredBuildPageReadBudget(): Promise<
   Record<number, Record<string, BuildFeedReadCost[]>>
@@ -9566,6 +9721,7 @@ export async function filteredBuildPageReadBudget(): Promise<
   const slug = (i: number) => `lf-${String(i).padStart(6, '0')}`
   const t0 = '2026-11-24T00:00:00.000Z'
   const t1 = '2026-11-24T01:00:00.000Z'
+  const t2 = '2026-11-24T02:00:00.000Z'
   const nodes = 30
   const range = (from: number, to: number) =>
     Array.from({ length: from - to + 1 }, (_, i) => slug(from - i))
@@ -9599,6 +9755,38 @@ export async function filteredBuildPageReadBudget(): Promise<
       expect(page.next === null).toBe(!more && index === expected.length - 1)
       cursor = page.next ?? undefined
       costs.push(cost)
+    }
+    return costs
+  }
+
+  /** The same walk over `listMergedBuildsPage`. */
+  const walkMerged = async (
+    store: Store,
+    opts: import('../store/build-feed').MergedBuildPageOptions,
+    expected: string[][],
+  ) => {
+    const costs: BuildFeedReadCost[] = []
+    let cursor: string | undefined
+    for (const [index, slugs] of expected.entries()) {
+      const feedReads = Reflect.get(store, 'feedReads') as { examined: number }
+      feedReads.examined = 0
+      let page: import('../store/build-feed').MergedBuildPage | undefined
+      const metrics = await measureStoreReads(store, async () => {
+        page = await store.listMergedBuildsPage(repo, {
+          ...opts,
+          ...(cursor === undefined ? {} : { cursor }),
+        })
+      })
+      expect(page!.builds.map((build) => build.record.slug)).toEqual(slugs)
+      expect(page!.next === null).toBe(index === expected.length - 1)
+      cursor = page!.next ?? undefined
+      costs.push({
+        calls: metrics.calls,
+        rows: metrics.rows,
+        repoRows: metrics.repoRows,
+        bytes: metrics.bytes,
+        examined: feedReads.examined,
+      })
     }
     return costs
   }
@@ -9658,18 +9846,48 @@ export async function filteredBuildPageReadBudget(): Promise<
       ]),
       recentLeaf: await walk(store, { activeSince: t1, kind: 'leaf' }, [[]]),
     }
+    // The merged listing: thirty leaves merge a minute apart after the nodes,
+    // so merge order differs from creation and update order.
+    const mergedAt = (i: number) => new Date(Date.parse(t2) + i * 60_000).toISOString()
+    for (let i = nodes; i < 2 * nodes; i++) {
+      now = mergedAt(i)
+      await store.append(slug(i), {
+        actor: DISPATCHER,
+        type: 'build.completed',
+        payload: { outcome: 'merged' },
+      })
+    }
+    Object.assign(costs[n]!, {
+      mergedAll: await walkMerged(store, {}, [
+        range(59, 35),
+        [...range(34, 30), ...range(29, 10)],
+        range(9, 0),
+      ]),
+      mergedSince: await walkMerged(store, { since: mergedAt(50) }, [range(59, 50)]),
+      mergedWindow: await walkMerged(store, { since: t0, until: mergedAt(40) }, [
+        [...range(39, 30), ...range(29, 15)],
+        range(14, 0),
+      ]),
+      mergedEmpty: await walkMerged(store, { since: mergedAt(45), until: mergedAt(45) }, [[]]),
+    })
   }
   for (const n of sizes)
     for (const [name, pages] of Object.entries(costs[n]!))
       for (const cost of pages) {
         // `snapshot` is the memory store copying each returned record.
         const { snapshot: copies = 0, ...reads } = cost.calls
-        expect(reads).toEqual({ listBuildsPage: 1 })
+        expect(reads).toEqual(
+          MERGED_LISTING_WALKS.has(name) ? { listMergedBuildsPage: 1 } : { listBuildsPage: 1 },
+        )
         expect(copies).toBeLessThanOrEqual(25)
         expect(cost.rows).toBe(0)
         expect(cost.repoRows).toBe(0)
         expect(cost.examined).toBeLessThanOrEqual(
-          name === 'recent' ? 4 : name === 'mergedLeaf' || name === 'recentLeaf' ? 1 : 26,
+          name === 'recent'
+            ? 4
+            : name === 'mergedLeaf' || name === 'recentLeaf' || name === 'mergedEmpty'
+              ? 1
+              : 26,
         )
       }
   const shape = (pages: BuildFeedReadCost[]) =>

@@ -203,7 +203,25 @@ export const buildPageSchema = z.object({
   filters: buildPageFiltersSchema.optional(),
 })
 
-export const repoHighWaterSchema = z.object({ seq: z.number().int().nonnegative() })
+/** `GET repos/:repo/merged-build-page?limit=N[&cursor=C][&since=T][&until=T]`:
+ * one page of merged builds, most recently merged first, with each build's
+ * listing facts. An older server has no route and answers 404. */
+export const mergedBuildPageSchema = z.object({
+  builds: z.array(
+    z.object({
+      record: buildRecordWireSchema,
+      mergedAt: z.string(),
+      kind: z.enum(['leaf', 'node']),
+      pr: z.object({ number: z.number().int(), url: z.string() }).optional(),
+      target: z.object({ build: z.string(), ticket: ticketRefSchema }).optional(),
+    }),
+  ),
+  next: z.string().nullable(),
+})
+
+export const repoHighWaterSchema = z.object({
+  seq: z.number().int().nonnegative(),
+})
 
 /** `GET builds|repos/:id/snapshots/:reducer?version=N`: the snapshot or `null`. */
 /** `PUT …/snapshots/:reducer` request body. */
@@ -212,7 +230,9 @@ export const reducerSnapshotPutBodySchema = reducerSnapshotWireSchema
 export const reducerSnapshotResponseSchema = reducerSnapshotWireSchema.nullable()
 
 /** `PUT builds|repos/:id/snapshots/:reducer`: whether the row was written. */
-export const reducerSnapshotPutResponseSchema = z.object({ written: z.boolean() })
+export const reducerSnapshotPutResponseSchema = z.object({
+  written: z.boolean(),
+})
 
 export const repositoryArtifactMetaWireSchema = z.object({
   repo: z.string(),
@@ -240,7 +260,11 @@ export const repoDepositsResponseSchema = z.object({
 export const ticketAssetLayoutSchema = z.enum(['file', 'tree'])
 /** An entry on the put request: `{type:'file',path,contentBase64}` or `{type:'dir',path}`. */
 export const ticketAssetEntryWireInputSchema = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('file'), path: z.string(), contentBase64: z.string() }),
+  z.object({
+    type: z.literal('file'),
+    path: z.string(),
+    contentBase64: z.string(),
+  }),
   z.object({ type: z.literal('dir'), path: z.string() }),
 ])
 export const putTicketAssetBodySchema = z.object({
@@ -287,7 +311,10 @@ export const ticketAssetSummaryListSchema = z.array(ticketAssetSummaryWireSchema
 export const ticketAssetManifestResponseSchema = ticketAssetMetaWireSchema.nullable()
 /** `GET …/assets/file` answers one file's bytes; null when absent. */
 export const ticketAssetFileResponseSchema = z.object({ contentBase64: z.string() }).nullable()
-export const removeTicketAssetBodySchema = z.object({ kind: z.string(), name: z.string() })
+export const removeTicketAssetBodySchema = z.object({
+  kind: z.string(),
+  name: z.string(),
+})
 export const removeTicketAssetResponseSchema = ticketAssetMetaWireSchema.nullable()
 export const ticketAssetLimitsWireSchema = z.object({
   maxBytes: z.number().int().nonnegative(),
@@ -449,7 +476,10 @@ export const buildDigestWireSchema = z.object({
           .object({
             request: z.string().min(1),
             deposited: z
-              .object({ ids: z.array(z.string().min(1)), at: z.string().min(1) })
+              .object({
+                ids: z.array(z.string().min(1)),
+                at: z.string().min(1),
+              })
               .optional(),
           })
           .optional(),
@@ -547,7 +577,9 @@ export const streamRecordWireSchema = z.object({
 export const streamRecordListSchema = z.array(streamRecordWireSchema)
 
 export const createStreamBodySchema = z.object({ label: z.string().min(1) })
-export const closeStreamBodySchema = z.object({ outcome: z.enum(['completed', 'aborted']) })
+export const closeStreamBodySchema = z.object({
+  outcome: z.enum(['completed', 'aborted']),
+})
 
 export const streamPartWireSchema = z.looseObject({ type: z.string().min(1) })
 export const appendStreamBodySchema = z.object({
@@ -657,9 +689,14 @@ export const delegateCredentialBodySchema = z.discriminatedUnion('kind', [
   }),
 ])
 export type DelegateCredentialTarget = z.infer<typeof delegateCredentialBodySchema>
-export const delegateCredentialResponseSchema = z.strictObject({ token: z.string().min(1) })
+export const delegateCredentialResponseSchema = z.strictObject({
+  token: z.string().min(1),
+})
 
-export { reducerValueRequestSchema, reducerValueSchema } from '../reducer-values'
+export {
+  reducerValueRequestSchema,
+  reducerValueSchema,
+} from '../reducer-values'
 export const beginRepoTickResponseSchema = z.iso.datetime().nullable()
 export const finishRepoTickBodySchema = z.object({
   holder: z.string().min(1),

@@ -48,6 +48,16 @@ export {
   toggleRepositorySetting,
 } from './control'
 export {
+  listOperatorMergedBuilds,
+  type OperatorMergedBuild,
+  type OperatorMergedBuildPage,
+} from './merged-builds'
+export {
+  REPO_ARGUMENT_CONTRACT,
+  REPOSITORY_ARGUMENT_MESSAGE,
+  hasRepositoryArgument,
+} from './repo-argument'
+export {
   getHarvestStatus,
   getOperatorBuild,
   getOperatorDashboard,

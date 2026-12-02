@@ -30,7 +30,7 @@ import type {
   SubscribeOptions,
   Unsubscribe,
 } from './types'
-import type { BuildPage, ChangedBuilds } from './types'
+import type { BuildPage, ChangedBuilds, MergedBuildPage } from './types'
 import type {
   TicketAsset,
   TicketAssetInput,
@@ -128,6 +128,9 @@ export function createSessionScopedStore(store: BuildStore, scope: string): Sess
     },
     listBuildsPage(repo: string): Promise<BuildPage> {
       return Promise.reject(new SessionScopeError(scope, 'listBuildsPage', repo))
+    },
+    listMergedBuildsPage(repo: string): Promise<MergedBuildPage> {
+      return Promise.reject(new SessionScopeError(scope, 'listMergedBuildsPage', repo))
     },
     listBuilds(): Promise<BuildRecord[]> {
       return Promise.reject(new SessionScopeError(scope, 'listBuilds'))
@@ -229,7 +232,10 @@ export function createSessionScopedStore(store: BuildStore, scope: string): Sess
       repo: string,
       _artifacts: ArtifactInput[],
       _makeEvent: (deposited: RepositoryArtifactMeta[]) => RepositoryEventWrite<T>,
-    ): Promise<{ event: RepositoryEventEnvelope<T>; artifacts: RepositoryArtifactMeta[] }> {
+    ): Promise<{
+      event: RepositoryEventEnvelope<T>
+      artifacts: RepositoryArtifactMeta[]
+    }> {
       return Promise.reject(new SessionScopeError(scope, 'appendRepoWithArtifacts', repo))
     },
     getRepoEvents(repo: string, _sinceSeq?: number): Promise<RepositoryEvent[]> {
@@ -392,7 +398,10 @@ export function createSessionScopedStore(store: BuildStore, scope: string): Sess
       id: string,
       artifacts: ArtifactInput[],
       makeEvent: (deposited: SessionArtifactMeta[]) => SessionEventWrite<T>,
-    ): Promise<{ event: SessionEventEnvelope<T>; artifacts: SessionArtifactMeta[] }> {
+    ): Promise<{
+      event: SessionEventEnvelope<T>
+      artifacts: SessionArtifactMeta[]
+    }> {
       own('appendSessionWithArtifacts', id)
       return store.appendSessionWithArtifacts(id, artifacts, makeEvent)
     },

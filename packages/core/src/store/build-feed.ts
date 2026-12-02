@@ -11,6 +11,8 @@
  * Browser-safe: no `Buffer` and no Bun APIs, because the operator web app
  * bundles the store contract and the remote protocol.
  */
+import { z } from 'zod'
+import { ticketRefSchema, type TicketRef } from '../ontology'
 import type { BuildRecord } from './types'
 
 /** One build whose latest change position is after the requested position. */
@@ -72,11 +74,12 @@ export interface BuildPageOptions extends BuildPageFilters {
   limit?: number
 }
 
-/** The order a page walks: by creation, or by update under `activeSince`. */
-export type BuildPageOrder = 'created' | 'updated'
+/** The order a page walks: by creation, or by update under `activeSince`;
+ * `merged` is the merged listing's merge-time order. */
+export type BuildPageOrder = 'created' | 'updated' | 'merged'
 
-/** The cursor's decoded sort key: the adapter's exact creation or update key
- * and slug, and which of the two orders it continues. */
+/** The cursor's decoded sort key: the adapter's exact creation, update or
+ * merge key and slug, and which order it continues. */
 export interface BuildPageCursor {
   order: BuildPageOrder
   at: string
@@ -95,11 +98,19 @@ export class BuildFeedValidationError extends Error {
  * the paged listing. The client never falls back to listing builds or reading
  * events to answer instead. */
 export class BuildFeedUnsupportedError extends Error {
-  constructor(readonly capability: 'changedBuilds' | 'buildPage' | 'buildPageFilters') {
+  constructor(
+    readonly capability: 'changedBuilds' | 'buildPage' | 'buildPageFilters' | 'mergedBuildPage',
+  ) {
     super(
       capability === 'buildPageFilters'
         ? 'the remote store does not filter the paged build listing'
-        : `the remote store does not serve ${capability === 'changedBuilds' ? 'the changed-builds feed' : 'the paged build listing'}`,
+        : `the remote store does not serve ${
+            capability === 'changedBuilds'
+              ? 'the changed-builds feed'
+              : capability === 'mergedBuildPage'
+                ? 'the merged build listing'
+                : 'the paged build listing'
+          }`,
     )
     this.name = 'BuildFeedUnsupportedError'
   }
@@ -157,8 +168,13 @@ export function parseBuildPageLimitParam(value: string | null): number {
 }
 
 /** Cursor format versions: v1 continues creation order (its bytes predate
- * filters and stay unchanged); v2 continues update order. */
-const CURSOR_VERSIONS: Record<BuildPageOrder, number> = { created: 1, updated: 2 }
+ * filters and stay unchanged); v2 continues update order; v3 continues the
+ * merged listing's merge-time order. */
+const CURSOR_VERSIONS: Record<BuildPageOrder, number> = {
+  created: 1,
+  updated: 2,
+  merged: 3,
+}
 const MAX_CURSOR_LENGTH = 2048
 
 function toBase64Url(text: string): string {
@@ -177,7 +193,11 @@ function fromBase64Url(value: string): string {
 /** Encode an adapter's sort key as an opaque cursor. */
 export function encodeBuildPageCursor(cursor: BuildPageCursor): string {
   return toBase64Url(
-    JSON.stringify({ v: CURSOR_VERSIONS[cursor.order], at: cursor.at, slug: cursor.slug }),
+    JSON.stringify({
+      v: CURSOR_VERSIONS[cursor.order],
+      at: cursor.at,
+      slug: cursor.slug,
+    }),
   )
 }
 
@@ -205,14 +225,15 @@ export function decodeBuildPageCursor(cursor: unknown): BuildPageCursor {
   )
     throw invalid()
   const { v, at, slug } = parsed as Record<string, unknown>
-  const order = v === 1 ? 'created' : v === 2 ? 'updated' : undefined
+  const order = v === 1 ? 'created' : v === 2 ? 'updated' : v === 3 ? 'merged' : undefined
   if (order === undefined || typeof at !== 'string' || typeof slug !== 'string' || at === '')
     throw invalid()
   return { order, at, slug }
 }
 
-/** The order a request with these filters walks. */
-export function buildPageOrder(filters: BuildPageFilters): BuildPageOrder {
+/** The order a request with these filters walks; never `merged`, so a
+ * merged-listing cursor is refused by `listBuildsPage`. */
+export function buildPageOrder(filters: BuildPageFilters): 'created' | 'updated' {
   return filters.activeSince === undefined ? 'created' : 'updated'
 }
 
@@ -229,6 +250,18 @@ export function requireBuildPageCursorOrder(
 
 const ACTIVE_SINCE_PATTERN =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/
+
+/** Parse an ISO instant with a zone into its `toISOString()` form; anything
+ * else rejects naming `field`. */
+function resolveInstant(field: string, value: unknown): string {
+  const time =
+    typeof value === 'string' && ACTIVE_SINCE_PATTERN.test(value) ? Date.parse(value) : NaN
+  if (!Number.isFinite(time))
+    throw new BuildFeedValidationError(
+      `${field} must be an ISO instant with a zone, got ${JSON.stringify(value)}`,
+    )
+  return new Date(time).toISOString()
+}
 
 /**
  * Validate and normalize a request's filters. `activeSince` becomes its
@@ -251,16 +284,8 @@ export function resolveBuildPageFilters(opts: BuildPageFilters = {}): BuildPageF
       )
     filters.outcome = opts.outcome
   }
-  if (opts.activeSince !== undefined) {
-    const value: unknown = opts.activeSince
-    const time =
-      typeof value === 'string' && ACTIVE_SINCE_PATTERN.test(value) ? Date.parse(value) : NaN
-    if (!Number.isFinite(time))
-      throw new BuildFeedValidationError(
-        `build page activeSince must be an ISO instant with a zone, got ${JSON.stringify(value)}`,
-      )
-    filters.activeSince = new Date(time).toISOString()
-  }
+  if (opts.activeSince !== undefined)
+    filters.activeSince = resolveInstant('build page activeSince', opts.activeSince)
   return filters
 }
 
@@ -288,4 +313,105 @@ export function sameBuildPageFilters(
   b: BuildPageFilters | undefined,
 ): boolean {
   return FILTER_PARAMS.every((name) => a?.[name] === b?.[name])
+}
+
+// ── The merged build listing ────────────────────────────────────────────────
+
+/** The merged listing's merge-time window. */
+export interface MergedBuildWindow {
+  /** An ISO instant with a zone; builds merged at or after it (inclusive). */
+  since?: string
+  /** An ISO instant with a zone; builds merged before it (exclusive). */
+  until?: string
+}
+
+export interface MergedBuildPageOptions extends MergedBuildWindow {
+  /** A `next` value from an earlier merged page of the same adapter,
+   * requested with the same window. */
+  cursor?: string
+  /** Page size, 1 to `BUILD_PAGE_MAX_LIMIT`; default `BUILD_PAGE_DEFAULT_LIMIT`. */
+  limit?: number
+}
+
+/** A merged build's node target, as its `build.created` or latest
+ * `node.parent-accepted` recorded it. */
+export interface MergedBuildTarget {
+  build: string
+  ticket: TicketRef
+}
+
+/** One merged build and its listing facts. */
+export interface MergedBuild {
+  record: BuildRecord
+  /** The latest `build.completed` (outcome merged) envelope `ts`, ISO. */
+  mergedAt: string
+  kind: BuildPageKind
+  /** From the latest `pr.opened` or `finalize.completed`; absent without one. */
+  pr?: { number: number; url: string }
+  /** From `build.created`, or a node's latest `node.parent-accepted`. */
+  target?: MergedBuildTarget
+}
+
+/** One page of a repository's merged builds, most recently merged first. */
+export interface MergedBuildPage {
+  builds: MergedBuild[]
+  /** Opaque cursor for the next page; null on the last page. */
+  next: string | null
+}
+
+/** Validate and normalize a merged window: each bound becomes its
+ * `toISOString()` form, and `since` after `until` rejects. Only present
+ * bounds are returned. */
+export function resolveMergedBuildWindow(opts: MergedBuildWindow = {}): MergedBuildWindow {
+  const window: MergedBuildWindow = {}
+  if (opts.since !== undefined) window.since = resolveInstant('merged builds since', opts.since)
+  if (opts.until !== undefined) window.until = resolveInstant('merged builds until', opts.until)
+  if (window.since !== undefined && window.until !== undefined && window.since > window.until)
+    throw new BuildFeedValidationError(
+      `merged builds since (${window.since}) is after until (${window.until})`,
+    )
+  return window
+}
+
+/** Parse `since` and `until` query parameters; an absent parameter is no
+ * bound, and an empty or invalid value rejects. */
+export function parseMergedBuildWindowParams(params: URLSearchParams): MergedBuildWindow {
+  const raw: Record<string, string> = {}
+  for (const name of ['since', 'until'] as const) {
+    const value = params.get(name)
+    if (value !== null) raw[name] = value
+  }
+  return resolveMergedBuildWindow(raw)
+}
+
+/** Decode a merged-listing cursor; a malformed cursor or a cursor of another
+ * order rejects. */
+export function requireMergedCursor(cursor: unknown): BuildPageCursor {
+  const decoded = decodeBuildPageCursor(cursor)
+  if (decoded.order !== 'merged')
+    throw new BuildFeedValidationError('build page cursor belongs to a different ordering')
+  return decoded
+}
+
+const listingTargetSchema = z.strictObject({
+  build: z.string().min(1),
+  ticket: ticketRefSchema,
+})
+
+/** Parse a stored target listing fact (JSON text or an already-parsed value);
+ * null or undefined is no target, and a malformed value throws. */
+export function parseListingTarget(raw: unknown): MergedBuildTarget | undefined {
+  if (raw === null || raw === undefined) return undefined
+  let value: unknown = raw
+  if (typeof raw === 'string') {
+    try {
+      value = JSON.parse(raw)
+    } catch {
+      throw new Error(`malformed build listing target ${JSON.stringify(raw)}`)
+    }
+  }
+  const parsed = listingTargetSchema.safeParse(value)
+  if (!parsed.success) throw new Error(`malformed build listing target ${JSON.stringify(raw)}`)
+  const { build, ticket } = parsed.data
+  return { build, ticket }
 }

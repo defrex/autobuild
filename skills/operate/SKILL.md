@@ -510,10 +510,13 @@ operator tools. Which repository you act on depends on the connector:
 
 - **Per-repository connector** (a URL such as `<origin>/mcp/github.com/acme/widgets`,
   copied from the project's Settings tab): it serves that one repository. Its
-  tools have no `repo` argument; do not add one, because a `repo` naming
-  another repository is refused.
+  tools have no `repo` argument; do not add one, because any `repo`, even
+  naming that repository, is refused with code `repo-argument`.
 - **Deployment-wide connector** (`<origin>/mcp`): every tool requires `repo`.
   Call `repositories.list` to find the identities you can reach.
+
+The argument is `repo`, never `repository`; a `repository` argument is
+refused on both connectors.
 
 Either way, follow each advertised tool schema exactly.
 
@@ -587,7 +590,12 @@ Your tools are the operator registry. The read-only ones are always safe:
 - `repository.attention` — the attention digest: everything waiting on the
   operator, each item naming its resolving tool call. The first call of each
   round.
-- `builds.list` — active, queued, or all builds, with effective status.
+- `builds.list` — active, queued, or all builds, with effective status. Scope
+  `merged` answers "what shipped": merged builds, most recently merged first,
+  each with `mergedAt`, `kind`, `ticket`, `pr` and the node `target` of a child
+  build. Narrow it with `since` (inclusive) and `until` (exclusive) instants
+  and page with `limit` and the returned `next` as `cursor`. Use `active` and
+  `queued` for what lands next.
 - `builds.get` — one build's detail.
 - `builds.events` — one build's event log from a cursor (use a cursor; logs
   are long).

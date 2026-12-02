@@ -163,7 +163,7 @@ describe('per-repository MCP URLs', () => {
     }
   })
 
-  test('calls act on the endpoint repository, attributed, and refuse a foreign repo', async () => {
+  test('calls act on the endpoint repository, attributed, and refuse any repo argument', async () => {
     const h = await harness()
     const flow = await authorizeWithDiscovery(h.app, h.cookie, REPO_URL)
     const scoped = await connectClient(h.app, flow.tokens, flow.client, REPO_URL)
@@ -181,12 +181,19 @@ describe('per-repository MCP URLs', () => {
         `/operator/v1/repos/${REPO}/tools/repository.status`,
         `/operator/v1/repos/${REPO}/tools/repository.status`,
       ])
-      // The endpoint's own identity is accepted and dropped.
-      expect((await call(scoped, 'repository.status', { repo: REPO })).isError).toBe(false)
-
+      // Any repository argument is refused with the contract, the endpoint's
+      // own identity included, and nothing is delegated.
       const before = h.delegated.length
-      const foreign = await call(scoped, 'repository.status', { repo: OTHER })
-      expect(foreign).toMatchObject({ isError: true, body: { kind: 'validation' } })
+      for (const args of [{ repo: REPO }, { repo: OTHER }, { repository: REPO }]) {
+        const refused = await call(scoped, 'repository.status', args)
+        expect(refused).toMatchObject({
+          isError: true,
+          body: { kind: 'validation', code: 'repo-argument' },
+        })
+        const error = (refused.body as { error: string }).error
+        expect(error).toContain(`serves "${REPO}"`)
+        expect(error).toContain('never `repository`')
+      }
       expect(h.delegated.length).toBe(before)
       expect((await scoped.callTool({ name: 'repositories.list', arguments: {} })).isError).toBe(
         true,
