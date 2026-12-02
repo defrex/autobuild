@@ -29,6 +29,7 @@ import * as ticket12 from './compatibility-fixtures/tickets-v0.12'
 import * as ticket13 from './compatibility-fixtures/tickets-v0.13'
 import * as ticket120 from './compatibility-fixtures/tickets-v1.2'
 import * as ticket111 from './compatibility-fixtures/tickets-v1.11'
+import * as ticket114 from './compatibility-fixtures/tickets-v1.14'
 import { listOperatorTickets } from '@defrex/autobuild/operator'
 import { withPaging } from './testing/paged-fake'
 import {
@@ -1207,6 +1208,63 @@ test('a frozen v1.11 client reads high and low tickets as normal and decodes str
     await call('search', { text: 'needle', limit: 10 }),
   )
   expect(hits.tickets).toHaveLength(3)
+})
+
+test('a frozen v1.14 client decodes resolved child tickets strictly, without completion fields', async () => {
+  const latest = RELEASED_CLIENTS.filter((entry) => isSupported(entry.version)).at(-1)!
+  const fake = new FakeTicketSource([], { doneState: 'Done' })
+  const node = await fake.create({ title: 'Feature', body: 'Body', kind: 'node' })
+  const child = await fake.create({ title: 'Child', body: 'Body', target: node.ref.id })
+  await fake.transition(child.ref.id, 'Done')
+  // A current backend answers both listing-time completion facts.
+  const complete = <T extends { ref: { id: string } }>(ticket: T) =>
+    ticket.ref.id === child.ref.id
+      ? { ...ticket, resolvedAt: '2026-06-01T00:00:00.000Z', targetTitle: 'Feature' }
+      : ticket
+  const paged = withPaging(fake)
+  const page = paged.listPage!.bind(paged)
+  const backend = Object.assign(paged, {
+    integrationTree: true as const,
+    async get(id: string) {
+      const ticket = await FakeTicketSource.prototype.get.call(fake, id)
+      return ticket && complete(ticket)
+    },
+    async listPage(...args: Parameters<typeof page>) {
+      const listing = await page(...args)
+      return { ...listing, tickets: listing.tickets.map(complete) }
+    },
+  })
+  const server = createTicketServer({ secret, sourceFor: () => backend })
+  const call = async (operation: 'get' | 'list-page', input: unknown) => {
+    const body = ticket114.hostedTicketRequestSchemas[operation].parse({
+      context: { teamKey: 'ENG' },
+      input,
+    })
+    const req = request(`/tickets/${operation}`, latest.version, body, token, latest.protocol!)
+    // Every capability header a v1.14 client sends; none asks for completion.
+    for (const [header, value] of [
+      [ticket114.TICKET_TREE_HEADER, ticket114.TICKET_TREE_CAPABILITY],
+      [ticket114.TICKET_REVISIONS_HEADER, ticket114.TICKET_REVISIONS_CAPABILITY],
+      [ticket114.TICKET_COMMENTS_HEADER, ticket114.TICKET_COMMENTS_CAPABILITY],
+      [ticket114.TICKET_ISSUE_LINKS_HEADER, ticket114.TICKET_ISSUE_LINKS_CAPABILITY],
+      [ticket114.TICKET_PRIORITY_HEADER, ticket114.TICKET_PRIORITY_CAPABILITY],
+      [ticket114.TICKET_PRIORITY_LEVELS_HEADER, ticket114.TICKET_PRIORITY_LEVELS_CAPABILITY],
+      [ticket114.TICKET_DEPENDENCY_STATE_HEADER, ticket114.TICKET_DEPENDENCY_STATE_CAPABILITY],
+      [ticket114.TICKET_TARGETING_HEADER, ticket114.TICKET_TARGETING_CAPABILITY],
+      [ticket114.TICKET_PAGING_HEADER, ticket114.TICKET_PAGING_CAPABILITY],
+      [ticket114.TICKET_SEARCH_HEADER, ticket114.TICKET_SEARCH_CAPABILITY],
+    ] as const)
+      req.headers.set(header, value)
+    const response = await server.fetch(req)
+    expect(response.ok).toBe(true)
+    return response.json()
+  }
+  const read = ticket114.ticketWireSchema.parse(await call('get', { id: child.ref.id }))
+  expect(read).toMatchObject({ resolved: true, target: node.ref.id })
+  const listing = ticket114.ticketPageWireSchema.parse(
+    await call('list-page', { criteria: { state: 'Done' }, page: { limit: 5 } }),
+  )
+  expect(listing.tickets.map((ticket) => ticket.ref.id)).toEqual([child.ref.id])
 })
 
 test('a current client reports a v1.11 server refusing high and low with a typed error', async () => {

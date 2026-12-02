@@ -72,6 +72,10 @@ export interface TicketSourceContractHarness {
   /** Set false when a forwarding source declares `countStates` but its
    * backend cannot answer it (the hosted client over a backend without counts). */
   stateCounts?: boolean
+  /** Set false when a forwarding source declares `completionPaging` but its
+   * backend cannot answer completion pages (the hosted client over a backend
+   * without them). */
+  completionPaging?: boolean
   /** Allocate a label name that does not yet exist in the source. Live
    * providers may use this seam to track provider-side labels for cleanup. */
   freshLabel?: (purpose: string) => Promise<string> | string
@@ -380,6 +384,75 @@ export function describeTicketSourceContract(
             )
           }
         }
+      })
+    })
+
+    test('native completion pages exclude labels, bound and order by completion when declared', async () => {
+      await withTicketSource(factory, async (harness) => {
+        const source = harness.source
+        if (!source.listPage || !source.completionPaging || harness.completionPaging === false)
+          return
+        const label = await freshLabel(harness, 'completion')
+        const hidden = await freshLabel(harness, 'completion-hidden')
+        const node = source.integrationTree
+          ? await createTracked(
+              harness,
+              {
+                title: contractTicketTitle('completion-node'),
+                body: CONTRACT_TICKET_BODY,
+                kind: 'node',
+              },
+              { state: harness.states.ready },
+            )
+          : undefined
+        const since = new Date(Date.now() - 60_000).toISOString()
+        const completed: string[] = []
+        for (let i = 0; i < 3; i++) {
+          // Distinct completion times, so completed order is deterministic.
+          if (i > 0) await Bun.sleep(5)
+          const ticket = await createTracked(
+            harness,
+            {
+              title: contractTicketTitle('completion'),
+              body: CONTRACT_TICKET_BODY,
+              labels: i === 1 ? [label, hidden] : [label],
+              ...(node ? { target: node.ref.id } : {}),
+            },
+            { state: harness.states.ready },
+          )
+          await source.transition(ticket.ref.id, harness.states.completed)
+          completed.push(ticket.ref.id)
+        }
+        const done = { state: harness.states.completed, labels: [label] }
+        const page = await source.listPage({ ...done, since }, { limit: 10, order: 'completed' })
+        expect(page.tickets.map((ticket) => ticket.ref.id)).toEqual([...completed].reverse())
+        expect(page.total).toBe(3)
+        for (const ticket of page.tickets) {
+          expect(ticket.resolved).toBe(true)
+          expect(Date.parse(ticket.resolvedAt!)).toBeGreaterThanOrEqual(Date.parse(since))
+          if (node) expect(ticket.targetTitle).toBe(node.title)
+        }
+        const excluded = await source.listPage(
+          { ...done, since, excludeLabels: [hidden] },
+          { limit: 10, order: 'completed' },
+        )
+        expect(excluded.tickets.map((ticket) => ticket.ref.id)).toEqual([
+          completed[2],
+          completed[0],
+        ])
+        expect(excluded.total).toBe(2)
+        // `until` is exclusive: the middle completion bounds only the first.
+        const until = page.tickets[1]!.resolvedAt!
+        const bounded = await source.listPage({ ...done, since, until }, { limit: 10 })
+        expect(bounded.tickets.map((ticket) => ticket.ref.id)).toEqual([completed[0]])
+        expect(bounded.total).toBe(1)
+        // Only completed tickets have a completion time.
+        const open = await source.listPage(
+          { state: harness.states.ready, labels: [label], since },
+          { limit: 10 },
+        )
+        expect(open.tickets).toEqual([])
+        expect(open.total).toBe(0)
       })
     })
 

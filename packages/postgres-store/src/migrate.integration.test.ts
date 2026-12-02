@@ -1137,7 +1137,14 @@ if (testUrl) {
             repo,
             ...row,
             ...(key === 'tickets'
-              ? { revision: 1, kind: 'work', target_id: null, issue_links: [], priority: 'normal' }
+              ? {
+                  revision: 1,
+                  kind: 'work',
+                  target_id: null,
+                  issue_links: [],
+                  priority: 'normal',
+                  resolved_at: null,
+                }
               : {}),
           })),
         )
@@ -1605,7 +1612,7 @@ if (testUrl)
       try {
         await migratePostgres(world.url)
         await sql`DROP TABLE ab_ticket_states, ab_ticket_counters`
-        await sql`ALTER TABLE ab_tickets DROP COLUMN readable_id, DROP COLUMN ticket_number, DROP COLUMN kind, DROP COLUMN target_id, DROP COLUMN issue_links, DROP COLUMN priority`
+        await sql`ALTER TABLE ab_tickets DROP COLUMN readable_id, DROP COLUMN ticket_number, DROP COLUMN kind, DROP COLUMN target_id, DROP COLUMN issue_links, DROP COLUMN priority, DROP COLUMN resolved_at`
         await sql`ALTER TABLE ab_tickets DROP COLUMN revision`
         await sql.unsafe(version === 2 ? TICKET_SCHEMA_V2_DDL : TICKET_SCHEMA_V3_DDL)
         if (version === 3)
@@ -1652,7 +1659,7 @@ if (testUrl)
       await migratePostgres(world.url)
       const sql = new SQL(world.url)
       try {
-        await sql`ALTER TABLE ab_tickets DROP COLUMN kind, DROP COLUMN target_id, DROP COLUMN issue_links, DROP COLUMN priority`
+        await sql`ALTER TABLE ab_tickets DROP COLUMN kind, DROP COLUMN target_id, DROP COLUMN issue_links, DROP COLUMN priority, DROP COLUMN resolved_at`
         await sql`UPDATE ab_ticket_schema_migrations SET version = 5, checksum = ${FROZEN.ticket.get(5)!.checksum}`
         await sql`INSERT INTO ab_tickets (repo,id,readable_id,ticket_number,title,body,state,labels,created_at,updated_at,revision) VALUES ('repo','internal','ENG-1',1,'Existing','Body','done',ARRAY[]::text[],now(),now(),42)`
         await sql`INSERT INTO ab_ticket_comments VALUES ('repo','internal',1,'Comment',now())`
@@ -1684,7 +1691,7 @@ if (testUrl)
       await migratePostgres(world.url)
       const sql = new SQL(world.url)
       try {
-        await sql`ALTER TABLE ab_tickets DROP COLUMN issue_links, DROP COLUMN priority`
+        await sql`ALTER TABLE ab_tickets DROP COLUMN issue_links, DROP COLUMN priority, DROP COLUMN resolved_at`
         await sql`UPDATE ab_ticket_schema_migrations SET version = 6, checksum = ${FROZEN.ticket.get(6)!.checksum}`
         await sql`INSERT INTO ab_tickets (repo,id,readable_id,ticket_number,title,body,state,labels,created_at,updated_at,revision) VALUES ('repo','internal','ENG-1',1,'Existing','Body','done',ARRAY[]::text[],now(),now(),42)`
         await migratePostgres(world.url)
@@ -1730,7 +1737,7 @@ if (testUrl)
       await migratePostgres(world.url)
       const sql = new SQL(world.url)
       try {
-        await sql`ALTER TABLE ab_tickets DROP COLUMN priority`
+        await sql`ALTER TABLE ab_tickets DROP COLUMN priority, DROP COLUMN resolved_at`
         await sql`UPDATE ab_ticket_schema_migrations SET version = 7, checksum = ${FROZEN.ticket.get(7)!.checksum}`
         await sql`INSERT INTO ab_tickets (repo,id,readable_id,ticket_number,title,body,state,labels,created_at,updated_at,revision) VALUES ('repo','internal','ENG-1',1,'Existing','Body','done',ARRAY[]::text[],now(),now(),42)`
         await migratePostgres(world.url)
@@ -1775,6 +1782,7 @@ if (testUrl)
       await migratePostgres(world.url)
       const sql = new SQL(world.url)
       try {
+        await sql`ALTER TABLE ab_tickets DROP COLUMN resolved_at`
         await sql`ALTER TABLE ab_tickets DROP CONSTRAINT ab_tickets_priority_check`
         await sql`ALTER TABLE ab_tickets ADD CONSTRAINT ab_tickets_priority_check CHECK (priority IN ('urgent', 'normal'))`
         await sql`UPDATE ab_ticket_schema_migrations SET version = 8, checksum = ${FROZEN.ticket.get(8)!.checksum}`
@@ -1814,6 +1822,46 @@ if (testUrl)
   })
 
 if (testUrl)
+  test('populated frozen ticket v9 gains completion time; legacy done rows complete at updated_at', async () => {
+    const world = await schemaHarness()
+    try {
+      await migratePostgres(world.url)
+      const sql = new SQL(world.url)
+      try {
+        await sql`ALTER TABLE ab_tickets DROP COLUMN resolved_at`
+        await sql`UPDATE ab_ticket_schema_migrations SET version = 9, checksum = ${FROZEN.ticket.get(9)!.checksum}`
+        await sql`INSERT INTO ab_tickets (repo,id,readable_id,ticket_number,title,body,state,labels,created_at,updated_at,revision) VALUES ('repo','legacy','ENG-1',1,'Legacy','Body','done',ARRAY[]::text[],'2025-01-01T00:00:00Z','2025-02-03T04:05:06Z',7)`
+        await migratePostgres(world.url)
+        await assertTicketSchema(sql)
+        const [marker] = await sql`SELECT version, checksum FROM ab_ticket_schema_migrations`
+        expect(Number(marker.version)).toBe(TICKET_SCHEMA_VERSION)
+        expect(marker.checksum).toBe(TICKET_SCHEMA_CHECKSUM)
+        const database = await openPostgresTicketDatabase(world.url)
+        try {
+          const source = database.source({
+            teamKey: 'ENG',
+            repo: 'repo',
+            lifecycle: { triage: 'triage', ready: 'ready', doing: 'doing', done: 'done' },
+          })
+          const legacy = await source.get('ENG-1')
+          expect(legacy).toMatchObject({ revision: '7', resolvedAt: '2025-02-03T04:05:06.000Z' })
+          const page = await source.listPage!(
+            { state: 'done', since: '2025-02-01T00:00:00Z' },
+            { limit: 5, order: 'completed' },
+          )
+          expect(page.tickets.map((ticket) => ticket.ref.id)).toEqual(['ENG-1'])
+        } finally {
+          await database.close()
+        }
+      } finally {
+        await sql.close()
+      }
+    } finally {
+      await world.cleanup()
+    }
+  })
+
+if (testUrl)
   test.each([
     'ALTER TABLE ab_tickets DROP COLUMN priority',
     'ALTER TABLE ab_tickets DROP CONSTRAINT ab_tickets_priority_check',
@@ -1823,6 +1871,8 @@ if (testUrl)
     'ALTER TABLE ab_tickets DROP CONSTRAINT ab_tickets_target_fk',
     'ALTER TABLE ab_tickets DROP CONSTRAINT ab_tickets_target_self_check',
     'DROP INDEX ab_tickets_target_idx',
+    'DROP INDEX ab_tickets_completion_idx',
+    'ALTER TABLE ab_tickets DROP COLUMN resolved_at',
   ])('ticket tree structural guard refuses %s', async (ddl) => {
     const world = await schemaHarness()
     const sql = new SQL(world.url)
