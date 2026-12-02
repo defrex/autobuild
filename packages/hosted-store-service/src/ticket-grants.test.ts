@@ -37,10 +37,14 @@ test('ticket transport enforces runner/phase authority and service-only grants',
   }
   const source = new FakeTicketSource()
   let sourceOpens = 0
+  const observed: string[] = []
   const server = createTicketServer({
     secret: 'secret',
     clock: () => now,
     grants,
+    observePrincipal: (_req, principal) => {
+      if (principal.kind === 'ticket-grant') observed.push(principal.grant.kind)
+    },
     auth: {
       authenticate: async () => {
         throw new Error('ticket grants must not use BuildStore authority')
@@ -87,6 +91,8 @@ test('ticket transport enforces runner/phase authority and service-only grants',
     })
   }
   expect(sourceOpens).toBe(0)
+  // The service's request log learns each grant principal through the hook.
+  expect(observed).toEqual(['runner', 'runner', 'runner'])
   expect((await source.listReady({})).tickets).toEqual([])
   const created = await call('abt_runner', 'create', {
     draft: { title: 'Proposal', body: 'Spec' },

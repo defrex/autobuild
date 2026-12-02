@@ -161,6 +161,7 @@ test('published pages keep navigation on-site and link only declared repository 
       [
         'docs/accounts.md#dispatcher-admission',
         'docs/configuration.md#vercel-sandbox',
+        'docs/remote-store-protocol.md#1-transport-and-conventions',
         'docs/remote-store-protocol.md#7-authentication-and-project-authority',
       ],
     ],

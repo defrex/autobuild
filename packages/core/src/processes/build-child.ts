@@ -1,4 +1,5 @@
 import { composeBuildConfig } from '../config/live'
+import { withStoreCaller } from '../store/caller-attribution'
 import { readVerifyPipeline } from '../config/pipeline-source'
 import { guardForge } from '../kernel/guarded-forge'
 import { isRemoteWorkspace } from '../events/workspace-remote'
@@ -34,11 +35,24 @@ function message(error: unknown): string {
  * guest cannot resolve — guests never construct workspace providers, so a
  * provider plugin configured in autobuild.toml is skipped with a notice
  * instead of failing the build (AUT-517). */
-export async function runBuildChild(
+export function runBuildChild(
   input: BuildExecutionStart,
   env: Record<string, string | undefined> = process.env,
   openStore: (ref: string, token?: string) => BuildStore = openProductionStore,
   opts: { guest?: boolean; shutdownSignal?: AbortSignal } = {},
+): Promise<void> {
+  // Every hosted request this runner makes is attributed to its build.
+  return withStoreCaller(
+    { kind: 'runner', runner: 'build', build: input.slug, execution: input.instance },
+    () => runBuildChildInScope(input, env, openStore, opts),
+  )
+}
+
+async function runBuildChildInScope(
+  input: BuildExecutionStart,
+  env: Record<string, string | undefined>,
+  openStore: (ref: string, token?: string) => BuildStore,
+  opts: { guest?: boolean; shutdownSignal?: AbortSignal },
 ): Promise<void> {
   const fullStore = openStore(input.storeRef, env.AB_TOKEN)
   const store = fullStore.scopeBuild(input.slug)

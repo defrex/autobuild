@@ -114,6 +114,15 @@ Placement is informational and does not change `ab dispatch` behavior.
   body parsing, or resource lookup, the server validates the release-line window and known protocol identity.
   Unsupported or missing values receive `409 {"kind":"conflict","error":"…"}`;
   the diagnostic names the client and server package and protocol versions.
+- Clients may send `X-Autobuild-Caller`, a diagnostic attribution of who made
+  the request: `key=value` pairs joined by `;`, at most 512 characters. Keys
+  are `kind` (`dispatcher`, `runner` or `operator`), `client`, `runner`,
+  `invocation`, `run`, `stage`, `build`, `harvest`, `execution`, `session`,
+  `phase` and `command`; each value is at most 96 characters of
+  `[A-Za-z0-9._:@+/-]`. The shipped client sends it on store, ticket, grant
+  and credential requests. A server must accept requests without it, must
+  treat it as untrusted (bound, sanitize, ignore unknown keys), and must never
+  use it for authorization or routing.
 - Clients send `Content-Type: application/json` for requests with bodies. Every
   response, including errors and `null` artifact results, has
   `Content-Type: application/json`.

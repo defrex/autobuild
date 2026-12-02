@@ -143,6 +143,7 @@ for (const version of [
     const operators = createOperatorServer({ store, secret, projects: testProjects(['repo']) })
     let opens = 0
     const composed = createHostedStoreService({
+      logRequest: () => {},
       openTicketPolicy: async () => new MemoryTicketPolicyStore(),
       openProjectRegistry: async () => testProjects(['repo', 'https://github.com/acme/compat']),
       env: {
@@ -1142,6 +1143,7 @@ for (const serviceVersion of ['1.3.0', '1.4.0']) {
 
 test('outer public health validates source and published identities without opening storage', async () => {
   const service = createHostedStoreService({
+    logRequest: () => {},
     env: {
       AB_STORE_SECRET: secret,
       AB_POSTGRES_URL: 'postgres://unused/test',

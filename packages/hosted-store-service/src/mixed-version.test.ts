@@ -82,6 +82,7 @@ test('released strict parsers accept three-field build/repository answers throug
   })
   const direct = createStoreServer({ store, secret })
   const composed = createHostedStoreService({
+    logRequest: () => {},
     openTicketPolicy: async () => new MemoryTicketPolicyStore(),
     openProjectRegistry: async () => testProjects(['repo']),
     env: {
@@ -738,6 +739,7 @@ test('released clients resume both stream kinds with a seed projected onto their
   const { store, cursors } = await seedFixture()
   const direct = createStoreServer({ store, secret })
   const composed = createHostedStoreService({
+    logRequest: () => {},
     openTicketPolicy: async () => new MemoryTicketPolicyStore(),
     openProjectRegistry: async () => testProjects(['repo']),
     env: {

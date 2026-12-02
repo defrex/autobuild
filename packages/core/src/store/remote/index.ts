@@ -20,6 +20,16 @@ export {
   REMOTE_STORE_PROTOCOL_VERSION,
   REMOTE_STORE_PROTOCOL_VERSION_HEADER,
 } from './version'
+// Diagnostic caller attribution: clients send it, the hosted service parses
+// and logs it, nothing authorizes on it.
+export {
+  STORE_CALLER_HEADER,
+  encodeStoreCaller,
+  parseStoreCaller,
+  sanitizeCallerValue,
+  storeCallerHeaders,
+} from '../caller-attribution'
+export type { StoreCaller } from '../caller-attribution'
 // The whole wire protocol: schemas, error vocabulary, and the placeholder-ref
 // deposit convention. The protocol servers (hosted package) compose these;
 // clients parse them for feedback.

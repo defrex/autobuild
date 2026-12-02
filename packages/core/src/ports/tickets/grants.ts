@@ -1,3 +1,4 @@
+import { storeCallerHeaders } from '../../store/caller-attribution'
 import {
   AUTOBUILD_VERSION,
   AUTOBUILD_VERSION_HEADER,
@@ -19,6 +20,7 @@ export async function ticketGrantRequest(
     headers: {
       authorization: `Bearer ${token}`,
       'content-type': 'application/json',
+      ...storeCallerHeaders(),
       [AUTOBUILD_VERSION_HEADER]: AUTOBUILD_VERSION,
       [REMOTE_STORE_PROTOCOL_VERSION_HEADER]: REMOTE_STORE_PROTOCOL_VERSION,
     },

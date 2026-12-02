@@ -191,6 +191,13 @@ import type { RuntimeRegistry } from '../ports/runner/runtime'
 import { createTicketSource } from '../ports/tickets/create'
 import { dispatcherTicketSource } from './dispatch-tickets'
 import { isTransientRemoteFailure, withRemoteRetryDeadline } from '../store/remote/retry'
+import {
+  currentStoreCaller,
+  type StoreCaller,
+  withCallerStage,
+  withDispatcherRun,
+  withStoreCaller,
+} from '../store/caller-attribution'
 import type {
   Forge,
   TicketSource,
@@ -435,6 +442,8 @@ export interface DispatchWiring {
 export type DispatchNonStoreWiring = Omit<DispatchWiring, 'store' | 'storeRef' | 'token'>
 
 export type { TimerScheduler } from '../processes/invocation-budget'
+export type { StoreCaller } from '../store/caller-attribution'
+export { currentStoreCaller, withDispatcherRun, withStoreCaller } from '../store/caller-attribution'
 export {
   createInvocationBudget,
   teardownReserveMs,
@@ -2878,6 +2887,8 @@ class DispatchLoop {
               url: storeRef,
               token: buildScoped,
               ...(fetchFn !== undefined ? { fetchFn } : {}),
+              // Its ending append and close run after the runner returns.
+              caller: harvestRunnerCaller(prepared.run, harvestDeps.instance),
             })
           }
           const sessionEnv = {
@@ -2970,6 +2981,8 @@ class DispatchLoop {
         url: storeRef,
         token: scoped,
         ...(fetchFn !== undefined ? { fetchFn } : {}),
+        // Its ending append and close run after the runner returns.
+        caller: harvestRunnerCaller(prepared.run, harvestDeps.instance),
       })
       try {
         const runnerTickets =
@@ -5672,7 +5685,11 @@ class DispatchLoop {
         : withInvocationSignal(budget.cleanup, write)
   }
 
-  private async boundedTeardown(budget: InvocationBudget): Promise<void> {
+  private boundedTeardown(budget: InvocationBudget): Promise<void> {
+    return withCallerStage('teardown', () => this.boundedTeardownInScope(budget))
+  }
+
+  private async boundedTeardownInScope(budget: InvocationBudget): Promise<void> {
     // Whether or not the deadline fired, no launch may start during
     // teardown: provisioning abandonment runs beside execution teardown.
     this.onWorkDeadline()
@@ -6059,90 +6076,39 @@ async function resolveOriginModeState(
  */
 export async function abDispatch(opts: DispatchOpts): Promise<void> {
   // The invocation deadline also bounds every hosted retry this run causes.
-  if (opts.deadlineAt === undefined) return abDispatchInScope(opts)
-  return withRemoteRetryDeadline(opts.deadlineAt, () => abDispatchInScope(opts))
+  const run = () =>
+    opts.deadlineAt === undefined
+      ? abDispatchInScope(opts)
+      : withRemoteRetryDeadline(opts.deadlineAt, () => abDispatchInScope(opts))
+  // Hosted requests name their caller: a viewer is an operator client; a
+  // direct kernel entry with no caller yet is a dispatcher.
+  if (opts.viewer) return withStoreCaller(DISPATCH_VIEWER_CALLER, run)
+  if (currentStoreCaller() === undefined) return withStoreCaller({ kind: 'dispatcher' }, run)
+  return run()
+}
+
+/** An in-process harvest runner's store, attributed to the execution even
+ * for the dispatcher-issued append that ends it. */
+const harvestRunnerCaller = (harvest: string, execution: string): StoreCaller => ({
+  kind: 'runner',
+  runner: 'harvest',
+  harvest,
+  execution,
+})
+
+const DISPATCH_VIEWER_CALLER: StoreCaller = {
+  kind: 'operator',
+  client: 'cli',
+  command: 'dispatch-viewer',
 }
 
 async function abDispatchInScope(opts: DispatchOpts): Promise<void> {
   if (opts.kernelRunId === undefined && !launchContext(opts.env)) {
     opts = { ...opts, ...(await selectDispatchMode(opts)) }
   }
-  if (opts.viewer) {
-    if (opts.repository !== undefined)
-      throw new Error('--viewer requires a local checkout; omit --repository')
-    if (opts.intake !== undefined) throw new Error('--viewer cannot set startup intake')
-    if (opts.dispatchedBy !== undefined && !opts.dispatchedBy.trim())
-      throw new Error('--dispatched-by requires a nonblank label')
-    const state = await resolveRepoState({
-      targetRepo: opts.targetRepo,
-      exec: opts.exec,
-      ...(opts.storeRef !== undefined ? { storeRef: opts.storeRef } : {}),
-      ...(opts.env.AB_STORE !== undefined ? { envStore: opts.env.AB_STORE } : {}),
-    })
-    const env = {
-      ...opts.env,
-      AB_STORE: state.storeRef,
-      ...(isRemoteStoreRef(state.storeRef)
-        ? { AB_TOKEN: projectToken(state.storeRef, state.repo, opts.env) }
-        : {}),
-    }
-    const web = await startOptionalDispatchWeb(opts, opts.repo ?? state.repo)
-    let opened: ReturnType<typeof openStoreForRepoState> | undefined
-    try {
-      opened = openStoreForRepoState(state, { env })
-      const interactive =
-        opts.plain !== true && opts.terminal?.interactive === true && opts.input !== undefined
-      // Without a TTY the web UI is the only presentation: the viewer reads
-      // exactly as it would, and its text frames are discarded.
-      const plainOutput = web !== undefined ? () => {} : opts.stdout
-      const store = opened
-      web?.attachStore(store.store)
-      await new DispatchFrontend({
-        viewer: { ...(opts.dispatchedBy !== undefined ? { dispatchedBy: opts.dispatchedBy } : {}) },
-        repo: opts.repo ?? state.repo,
-        checkout: state.checkout,
-        store: store.store,
-        storeRef: store.storeRef,
-        env,
-        terminal: opts.terminal ?? {
-          columns: 100,
-          rows: 24,
-          interactive: false,
-          write: () => {},
-          modes: createTerminalModeController(
-            () => {},
-            () => {},
-          ),
-        },
-        input: opts.input ?? { start: () => () => {} },
-        ...(!interactive ? { plainOutput } : {}),
-        ...(web !== undefined ? { web: { dispatch: web } } : {}),
-        controlTickets: () =>
-          lazyTicketSource(() =>
-            openTicketSource(
-              {
-                targetRepo: state.checkout,
-                exec: opts.exec,
-                env,
-                storeRef: store.storeRef,
-                stdout: opts.stdout,
-              },
-              'ab merge',
-            ),
-          ),
-        once: opts.once === true,
-        ...(opts.intervalMs !== undefined ? { intervalMs: opts.intervalMs } : {}),
-        ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
-        ...(opts.resolveDashboardRenderer !== undefined
-          ? { resolveDashboardRenderer: opts.resolveDashboardRenderer }
-          : {}),
-      }).run()
-    } finally {
-      await web?.close()
-      await opened?.store.close()
-    }
-    return
-  }
+  // A viewer is an operator reading another process's run, even when mode
+  // selection (dispatcher work) chose it.
+  if (opts.viewer) return withStoreCaller(DISPATCH_VIEWER_CALLER, () => runDispatchViewer(opts))
   if (opts.dispatchedBy !== undefined) throw new Error('--dispatched-by requires --viewer')
   const budget = opts.invocationBudget
   if (budget === undefined) return dispatchKernelPath(opts)
@@ -6165,6 +6131,84 @@ async function abDispatchInScope(opts: DispatchOpts): Promise<void> {
       throw new InvocationBudgetExhaustedError(undefined, { cause: error })
     }
     throw error
+  }
+}
+
+/** The viewer half of `abDispatch`: an operator client reading the run
+ * another process dispatches. */
+async function runDispatchViewer(opts: DispatchOpts): Promise<void> {
+  if (opts.repository !== undefined)
+    throw new Error('--viewer requires a local checkout; omit --repository')
+  if (opts.intake !== undefined) throw new Error('--viewer cannot set startup intake')
+  if (opts.dispatchedBy !== undefined && !opts.dispatchedBy.trim())
+    throw new Error('--dispatched-by requires a nonblank label')
+  const state = await resolveRepoState({
+    targetRepo: opts.targetRepo,
+    exec: opts.exec,
+    ...(opts.storeRef !== undefined ? { storeRef: opts.storeRef } : {}),
+    ...(opts.env.AB_STORE !== undefined ? { envStore: opts.env.AB_STORE } : {}),
+  })
+  const env = {
+    ...opts.env,
+    AB_STORE: state.storeRef,
+    ...(isRemoteStoreRef(state.storeRef)
+      ? { AB_TOKEN: projectToken(state.storeRef, state.repo, opts.env) }
+      : {}),
+  }
+  const web = await startOptionalDispatchWeb(opts, opts.repo ?? state.repo)
+  let opened: ReturnType<typeof openStoreForRepoState> | undefined
+  try {
+    opened = openStoreForRepoState(state, { env })
+    const interactive =
+      opts.plain !== true && opts.terminal?.interactive === true && opts.input !== undefined
+    // Without a TTY the web UI is the only presentation: the viewer reads
+    // exactly as it would, and its text frames are discarded.
+    const plainOutput = web !== undefined ? () => {} : opts.stdout
+    const store = opened
+    web?.attachStore(store.store)
+    await new DispatchFrontend({
+      viewer: { ...(opts.dispatchedBy !== undefined ? { dispatchedBy: opts.dispatchedBy } : {}) },
+      repo: opts.repo ?? state.repo,
+      checkout: state.checkout,
+      store: store.store,
+      storeRef: store.storeRef,
+      env,
+      terminal: opts.terminal ?? {
+        columns: 100,
+        rows: 24,
+        interactive: false,
+        write: () => {},
+        modes: createTerminalModeController(
+          () => {},
+          () => {},
+        ),
+      },
+      input: opts.input ?? { start: () => () => {} },
+      ...(!interactive ? { plainOutput } : {}),
+      ...(web !== undefined ? { web: { dispatch: web } } : {}),
+      controlTickets: () =>
+        lazyTicketSource(() =>
+          openTicketSource(
+            {
+              targetRepo: state.checkout,
+              exec: opts.exec,
+              env,
+              storeRef: store.storeRef,
+              stdout: opts.stdout,
+            },
+            'ab merge',
+          ),
+        ),
+      once: opts.once === true,
+      ...(opts.intervalMs !== undefined ? { intervalMs: opts.intervalMs } : {}),
+      ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+      ...(opts.resolveDashboardRenderer !== undefined
+        ? { resolveDashboardRenderer: opts.resolveDashboardRenderer }
+        : {}),
+    }).run()
+  } finally {
+    await web?.close()
+    await opened?.store.close()
   }
 }
 
@@ -6445,224 +6489,230 @@ async function runDispatchKernel(
     launchContext(resolvedOpts.env)?.run ??
     `${hostname()}-dispatch-${wiring.ids('inst')}`
   resolvedOpts.runId = runId
-  // Construction eagerly validates every startup role before repository
-  // settings or runner work can mutate durable state. The publisher is used
-  // only by later watch refreshes.
-  const liveConfig = new LiveConfig(
-    configPath,
-    config,
-    localContent === undefined ? configContent : { committed: configContent, local: localContent },
-    wiring.runtimes,
-    async ({ content, localOverrides, effectiveConfig, restartRequired, effectiveChanged }) => {
-      await wiring.store.appendRepoWithArtifacts(
+  // Every hosted request from here on is attributed to this run; a hosted
+  // invocation id survives and its setup stage ends.
+  return withDispatcherRun(runId, async () => {
+    // Construction eagerly validates every startup role before repository
+    // settings or runner work can mutate durable state. The publisher is used
+    // only by later watch refreshes.
+    const liveConfig = new LiveConfig(
+      configPath,
+      config,
+      localContent === undefined
+        ? configContent
+        : { committed: configContent, local: localContent },
+      wiring.runtimes,
+      async ({ content, localOverrides, effectiveConfig, restartRequired, effectiveChanged }) => {
+        await wiring.store.appendRepoWithArtifacts(
+          state.repo,
+          [
+            {
+              kind: DISPATCHER_CONFIG_ARTIFACT,
+              content,
+              metadata: {
+                restartRequired: [...restartRequired],
+                effectiveChanged,
+                ...(localOverrides ? { localOverrides } : {}),
+              },
+            },
+            {
+              kind: _effectiveConfigKind,
+              content: effectiveBuildConfigContent(effectiveConfig),
+              metadata: {
+                run: runId,
+                effectiveChanged,
+                ...(localOverrides ? { localOverrides } : {}),
+              },
+            },
+          ],
+          (deposited) => {
+            const artifact = deposited[0]
+            const effectiveArtifact = deposited[1]
+            if (artifact === undefined || effectiveArtifact === undefined) {
+              throw new Error('config reload deposit returned incomplete artifacts')
+            }
+            return {
+              actor: DISPATCHER,
+              type: 'dispatcher.config-reloaded',
+              payload: {
+                artifact: { kind: artifact.kind, rev: artifact.revision },
+                restartRequired: [...restartRequired],
+                effectiveChanged,
+                run: runId,
+                effectiveConfig: {
+                  kind: effectiveArtifact.kind,
+                  rev: effectiveArtifact.revision,
+                },
+                roleWarnings: startupWarnings(effectiveConfig, wiring.forge),
+              },
+            }
+          },
+        )
+        wiring.updateRuntimeReferences?.(effectiveConfig)
+      },
+      startupDeprecations,
+      (next) => {
+        assertReadyAssigneeAccepted(next.tickets, wiring.tickets)
+        assertCreateAssigneeAccepted(next.tickets, wiring.tickets)
+        assertHooksDeliverable(next, resolvedOpts)
+      },
+      {
+        ...(localSource !== undefined ? { localSource } : {}),
+        ...(startupLocalOverrides ? { startupLocalOverrides } : {}),
+      },
+    )
+
+    // Every own lifecycle append goes through one view, restored from snapshots
+    // before the first of them, so a quiet invocation reads none of its own
+    // rows back and the final flush covers `run-stopped` too.
+    const view = new RepoViewStore(wiring.store, {
+      // The loop's store-keyed identity (an explicit `repo` pins it).
+      repo: resolvedOpts.repo ?? resolvedOpts.targetRepo,
+      resident: resolvedOpts.once !== true,
+      // `--web` shows what these journal refreshes read. Their frames carry no
+      // change position, so while a browser is connected each one reads one
+      // `getRepoChangePosition` for the page's refetch signal; nothing else.
+      ...(web !== undefined ? { onRepositoryFacts: (facts) => web.publishFacts(facts) } : {}),
+    })
+    web?.attachStore(wiring.store)
+    let started: Awaited<ReturnType<RepoViewStore['appendRepoWithArtifacts']>>
+    try {
+      // Launch flags are durable repository setters. Omission writes nothing, so
+      // another dispatcher cannot clobber the latest operator choice with a value
+      // it inferred at startup. Fresh-repository fallbacks live in the reducer.
+      await wiring.store.ensureRepo(state.repo)
+      await view.startJournal()
+      const actor = humanActor(buildControlUser(resolvedOpts.env))
+      if (resolvedOpts.intake !== undefined) {
+        await view.appendRepo(state.repo, {
+          actor,
+          type: 'dispatcher.intake-set',
+          payload: { enabled: resolvedOpts.intake, run: runId },
+        })
+      }
+
+      started = await view.appendRepoWithArtifacts(
         state.repo,
         [
           {
-            kind: DISPATCHER_CONFIG_ARTIFACT,
-            content,
-            metadata: {
-              restartRequired: [...restartRequired],
-              effectiveChanged,
-              ...(localOverrides ? { localOverrides } : {}),
-            },
-          },
-          {
             kind: _effectiveConfigKind,
-            content: effectiveBuildConfigContent(effectiveConfig),
+            content: effectiveBuildConfigContent(config),
             metadata: {
               run: runId,
-              effectiveChanged,
-              ...(localOverrides ? { localOverrides } : {}),
+              revision: 0,
+              ...(startupLocalOverrides ? { localOverrides: startupLocalOverrides } : {}),
             },
           },
         ],
         (deposited) => {
           const artifact = deposited[0]
-          const effectiveArtifact = deposited[1]
-          if (artifact === undefined || effectiveArtifact === undefined) {
-            throw new Error('config reload deposit returned incomplete artifacts')
-          }
+          if (artifact === undefined) throw new Error('startup config deposit returned no artifact')
           return {
             actor: DISPATCHER,
-            type: 'dispatcher.config-reloaded',
+            type: 'dispatcher.run-started',
             payload: {
-              artifact: { kind: artifact.kind, rev: artifact.revision },
-              restartRequired: [...restartRequired],
-              effectiveChanged,
               run: runId,
-              effectiveConfig: {
-                kind: effectiveArtifact.kind,
-                rev: effectiveArtifact.revision,
-              },
-              roleWarnings: startupWarnings(effectiveConfig, wiring.forge),
+              ...(launchContext(resolvedOpts.env)?.lineage
+                ? { lineage: launchContext(resolvedOpts.env)!.lineage }
+                : {}),
+              pid: process.pid,
+              host: hostname(),
+              effectiveConfig: { kind: artifact.kind, rev: artifact.revision },
+              roleWarnings: startupWarnings(config, wiring.forge),
             },
           }
         },
       )
-      wiring.updateRuntimeReferences?.(effectiveConfig)
-    },
-    startupDeprecations,
-    (next) => {
-      assertReadyAssigneeAccepted(next.tickets, wiring.tickets)
-      assertCreateAssigneeAccepted(next.tickets, wiring.tickets)
-      assertHooksDeliverable(next, resolvedOpts)
-    },
-    {
-      ...(localSource !== undefined ? { localSource } : {}),
-      ...(startupLocalOverrides ? { startupLocalOverrides } : {}),
-    },
-  )
-
-  // Every own lifecycle append goes through one view, restored from snapshots
-  // before the first of them, so a quiet invocation reads none of its own
-  // rows back and the final flush covers `run-stopped` too.
-  const view = new RepoViewStore(wiring.store, {
-    // The loop's store-keyed identity (an explicit `repo` pins it).
-    repo: resolvedOpts.repo ?? resolvedOpts.targetRepo,
-    resident: resolvedOpts.once !== true,
-    // `--web` shows what these journal refreshes read. Their frames carry no
-    // change position, so while a browser is connected each one reads one
-    // `getRepoChangePosition` for the page's refetch signal; nothing else.
-    ...(web !== undefined ? { onRepositoryFacts: (facts) => web.publishFacts(facts) } : {}),
-  })
-  web?.attachStore(wiring.store)
-  let started: Awaited<ReturnType<RepoViewStore['appendRepoWithArtifacts']>>
-  try {
-    // Launch flags are durable repository setters. Omission writes nothing, so
-    // another dispatcher cannot clobber the latest operator choice with a value
-    // it inferred at startup. Fresh-repository fallbacks live in the reducer.
-    await wiring.store.ensureRepo(state.repo)
-    await view.startJournal()
-    const actor = humanActor(buildControlUser(resolvedOpts.env))
-    if (resolvedOpts.intake !== undefined) {
-      await view.appendRepo(state.repo, {
-        actor,
-        type: 'dispatcher.intake-set',
-        payload: { enabled: resolvedOpts.intake, run: runId },
-      })
+    } catch (error) {
+      if (budget === undefined || !budget.work.aborted) throw error
+      // The work deadline cut a startup write off. The `run-started` deposit
+      // may still have committed with its response lost, so the bounded
+      // canonical repository value decides whether this run exists.
+      const recordedStart = await stopAmbiguousStart(budget, wiring.store, state.repo, runId)
+      await finalStep(budget, async () => {
+        await wiring.releaseAccounts?.()
+        if (resolvedOpts.wire === undefined) await wiring.store.close()
+      }).catch(() => {})
+      if (!recordedStart) throw new InvocationBudgetExhaustedError(undefined, { cause: error })
+      if (resolvedOpts.silent !== true)
+        resolvedOpts.stdout(
+          'ab dispatch — invocation work deadline reached during startup; the run stopped, remaining work resumes next invocation',
+        )
+      return
     }
 
-    started = await view.appendRepoWithArtifacts(
-      state.repo,
-      [
-        {
-          kind: _effectiveConfigKind,
-          content: effectiveBuildConfigContent(config),
-          metadata: {
-            run: runId,
-            revision: 0,
-            ...(startupLocalOverrides ? { localOverrides: startupLocalOverrides } : {}),
-          },
-        },
-      ],
-      (deposited) => {
-        const artifact = deposited[0]
-        if (artifact === undefined) throw new Error('startup config deposit returned no artifact')
-        return {
-          actor: DISPATCHER,
-          type: 'dispatcher.run-started',
-          payload: {
-            run: runId,
-            ...(launchContext(resolvedOpts.env)?.lineage
-              ? { lineage: launchContext(resolvedOpts.env)!.lineage }
-              : {}),
-            pid: process.pid,
-            host: hostname(),
-            effectiveConfig: { kind: artifact.kind, rev: artifact.revision },
-            roleWarnings: startupWarnings(config, wiring.forge),
-          },
-        }
-      },
-    )
-  } catch (error) {
-    if (budget === undefined || !budget.work.aborted) throw error
-    // The work deadline cut a startup write off. The `run-started` deposit
-    // may still have committed with its response lost, so the bounded
-    // canonical repository value decides whether this run exists.
-    const recordedStart = await stopAmbiguousStart(budget, wiring.store, state.repo, runId)
-    await finalStep(budget, async () => {
-      await wiring.releaseAccounts?.()
-      if (resolvedOpts.wire === undefined) await wiring.store.close()
-    }).catch(() => {})
-    if (!recordedStart) throw new InvocationBudgetExhaustedError(undefined, { cause: error })
-    if (resolvedOpts.silent !== true)
-      resolvedOpts.stdout(
-        'ab dispatch — invocation work deadline reached during startup; the run stopped, remaining work resumes next invocation',
-      )
-    return
-  }
-
-  try {
-    await view.appendRepo(state.repo, {
-      actor: DISPATCHER,
-      type: 'dispatcher.runtime-recorded',
-      payload: { run: runId, startedSeq: started.event.seq, runtime: runtimeIdentity() },
-    })
-
-    const loop = new DispatchLoop(liveConfig, wiring, resolvedOpts, view)
-    await loop.run()
-    if (loop.stoppedAtDeadline && resolvedOpts.silent !== true) {
-      resolvedOpts.stdout(
-        'ab dispatch — invocation work deadline reached; teardown complete, remaining work resumes next invocation',
-      )
-    }
-    const stopRequest =
-      resolvedOpts.kernelRunId && resolvedOpts.signal?.aborted
-        ? (await readDispatcherRunFacts(wiring.store, state.repo, runId)).value.stopRequest
-        : undefined
-    const stoppedSignal =
-      stopRequest?.type === 'dispatcher.stop-requested'
-        ? stopRequest.payload.signal
-        : typeof resolvedOpts.signal?.reason === 'string'
-          ? resolvedOpts.signal.reason
-          : undefined
-    await finalStep(budget, () =>
-      view.appendRepo(state.repo, {
-        actor: DISPATCHER,
-        type: 'dispatcher.run-stopped',
-        payload: {
-          run: runId,
-          outcome: 'normal',
-          exitCode: 0,
-          ...(stoppedSignal === undefined ? {} : { signal: stoppedSignal }),
-          ...(loop.supersededByPeer ? { reason: 'superseded' as const } : {}),
-        },
-      }),
-    )
-  } catch (error) {
-    // A bounded invocation past its work deadline stopped on budget, however
-    // the adapter wrapped the abort: a clean stop, not a loss.
-    const budgetStop = budget?.work.aborted === true
-    const tickFailed = error instanceof DispatchTickFailedError
-    const original = tickFailed ? error.cause : error
     try {
+      await view.appendRepo(state.repo, {
+        actor: DISPATCHER,
+        type: 'dispatcher.runtime-recorded',
+        payload: { run: runId, startedSeq: started.event.seq, runtime: runtimeIdentity() },
+      })
+
+      const loop = new DispatchLoop(liveConfig, wiring, resolvedOpts, view)
+      await loop.run()
+      if (loop.stoppedAtDeadline && resolvedOpts.silent !== true) {
+        resolvedOpts.stdout(
+          'ab dispatch — invocation work deadline reached; teardown complete, remaining work resumes next invocation',
+        )
+      }
+      const stopRequest =
+        resolvedOpts.kernelRunId && resolvedOpts.signal?.aborted
+          ? (await readDispatcherRunFacts(wiring.store, state.repo, runId)).value.stopRequest
+          : undefined
+      const stoppedSignal =
+        stopRequest?.type === 'dispatcher.stop-requested'
+          ? stopRequest.payload.signal
+          : typeof resolvedOpts.signal?.reason === 'string'
+            ? resolvedOpts.signal.reason
+            : undefined
       await finalStep(budget, () =>
         view.appendRepo(state.repo, {
           actor: DISPATCHER,
           type: 'dispatcher.run-stopped',
-          payload: budgetStop
-            ? { run: runId, outcome: 'normal', exitCode: 0 }
-            : {
-                run: runId,
-                outcome: tickFailed ? 'normal' : 'abnormal',
-                exitCode: 1,
-                error: original instanceof Error ? original.message : String(original),
-              },
+          payload: {
+            run: runId,
+            outcome: 'normal',
+            exitCode: 0,
+            ...(stoppedSignal === undefined ? {} : { signal: stoppedSignal }),
+            ...(loop.supersededByPeer ? { reason: 'superseded' as const } : {}),
+          },
         }),
       )
-    } catch {
-      // Preserve the kernel failure; the supervising frontend records exit.
+    } catch (error) {
+      // A bounded invocation past its work deadline stopped on budget, however
+      // the adapter wrapped the abort: a clean stop, not a loss.
+      const budgetStop = budget?.work.aborted === true
+      const tickFailed = error instanceof DispatchTickFailedError
+      const original = tickFailed ? error.cause : error
+      try {
+        await finalStep(budget, () =>
+          view.appendRepo(state.repo, {
+            actor: DISPATCHER,
+            type: 'dispatcher.run-stopped',
+            payload: budgetStop
+              ? { run: runId, outcome: 'normal', exitCode: 0 }
+              : {
+                  run: runId,
+                  outcome: tickFailed ? 'normal' : 'abnormal',
+                  exitCode: 1,
+                  error: original instanceof Error ? original.message : String(original),
+                },
+          }),
+        )
+      } catch {
+        // Preserve the kernel failure; the supervising frontend records exit.
+      }
+      if (!budgetStop) throw original
+    } finally {
+      // Every append this invocation made, `run-stopped` included, is in the
+      // view; leave the reduced state behind so the next cold process reads
+      // only what is newer than it.
+      await finalStep(budget, async () => {
+        await wiring.releaseAccounts?.()
+        if (resolvedOpts.wire === undefined) await wiring.store.close()
+      })
     }
-    if (!budgetStop) throw original
-  } finally {
-    // Every append this invocation made, `run-stopped` included, is in the
-    // view; leave the reduced state behind so the next cold process reads
-    // only what is newer than it.
-    await finalStep(budget, async () => {
-      await wiring.releaseAccounts?.()
-      if (resolvedOpts.wire === undefined) await wiring.store.close()
-    })
-  }
+  })
 }
 
 /** A bounded invocation whose startup the work deadline cut off: when the

@@ -60,6 +60,7 @@ live(
       )
       const errors: unknown[] = []
       const service = createHostedStoreService({
+        logRequest: () => {},
         env,
         openProjectRegistry: async () => projects,
         openCredentials: async () => credentials,
