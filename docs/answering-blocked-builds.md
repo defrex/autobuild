@@ -21,6 +21,7 @@ until the revision lands.
 | Retire a review disagreement | `ab answer <slug> --dismiss` | Records `dismiss-finding` for each escalation that cites a real finding id. The next reviewer is told not to re-raise that chain. |
 | Replace the build contract from a file | `ab answer <slug> --revise-spec <file>` | Records the replacement as the next spec revision and restarts leaves at `plan`; nodes recollect and verify. |
 | Re-import an amended ticket | `ab answer <slug> --revise-spec-from-ticket` | Reads the build's recorded ticket and performs the same revision. |
+| Recover a dirty tracked worktree | `ab answer <slug> [<text>]` | Answers a `dirty-worktree` escalation; the build returns to `implement` with the dirty paths. See [Dirty tracked worktree](#dirty-tracked-worktree). |
 | Accept a rewritten target | `ab answer <slug> --accept-target` | Answers only a `target-rewritten` escalation; the build's own commits restack onto the current target. See [A rewritten target](#a-rewritten-target). |
 | Abandon the build | `ab abort <slug> [--to ready] [--reason <text>]` | Irrevocably requests abort. Abort closes the build's open escalations without answering them. Cleanup returns the ticket to Triage, or with `--to ready` to Ready with its blockers kept, and then reports `ticket.handed-back`. Ready requires the current ticket to meet the spec standard; otherwise cleanup returns it to Triage, and the comment and event name the requested destination and the missing parts. An [optimization attempt](optimization-nodes.md#landing-and-settlement) is the exception: its abort settles `aborted`, ignores `--to`, reports no `ticket.handed-back`, and the node moves the ticket to Rejected after cleanup. |
 
@@ -71,6 +72,35 @@ the current target before any further verification, or abort the build. Other
 answer forms skip this escalation. If the accept finds unpublished local
 commits that no open phase owns, it is refused with a fresh escalation listing
 them.
+
+## Dirty tracked worktree
+
+A `policy/dirty-worktree` escalation means tracked files have uncommitted
+changes outside `[[generated]]`. Its question names the paths (at most 20, then
+`(+N more)`) and the origin:
+
+- **Setup.** `[commands].setup` newly modified them at attach or after a base
+  move, before any phase ran. Code review never sees them.
+- **Restack or reconcile preparation.** They were present when a replay was
+  about to start. Changes confined to `[[generated]]` never get here; they are
+  discarded before the replay.
+
+Autobuild never commits or discards these files on its own. Answer with
+guidance (`ab answer <slug> <text>`) or a bare retry (`ab answer <slug>`); both
+return the build to `implement`, whose feedback is the question, its paths and
+your answer:
+
+| State when answered | What happens before `implement` |
+|---|---|
+| Nothing frozen | Nothing; `implement` runs at the next round. |
+| A frozen restack or reconcile with no publish intent | `reconcile.superseded {cause: dirty-worktree}`; the files stay in the worktree. |
+| A frozen candidate with a publish intent | The changes are stored as artifact `dirty-worktree-<escalation>`, restored, and the candidate publishes as recorded. The feedback tells the agent to fetch it with `ab artifact download` and `git apply --3way`. |
+
+The agent commits, reverts or regenerates each file, or fixes
+`[commands].setup` or `[[generated]]`. A crash during that round reruns the
+same round with the same feedback, and setup's dirt check is skipped for it.
+The build then continues through code review and a fresh restack. Do not
+abort; aborting discards the build's work for a recoverable condition.
 
 ## Ending a ticket wait
 

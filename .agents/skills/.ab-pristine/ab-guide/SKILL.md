@@ -927,7 +927,10 @@ build status and the dashboard, stop dependent work, and retry up to
 `[policy].maxSetupAttempts`; exhaustion raises a setup-targeted escalation
 without manufacturing a pipeline phase or verdict. An answer from your operator
 agent or you re-arms the budget, and only a later successful setup, recorded as
-a new `runner.attached`, clears the current error. Values are never evaluated as config — they are handed to a
+a new `runner.attached`, clears the current error. Setup must not modify
+tracked files: paths it newly changes outside `[[generated]]` raise a
+`policy/dirty-worktree` escalation naming them before any phase runs; declared
+generated outputs are tolerated. Values are never evaluated as config — they are handed to a
 shell as written.
 
 Fresh init config deliberately leaves this map empty. The setup agent follows
@@ -964,6 +967,9 @@ index, or leftover conflict markers fails the regeneration; nothing is committed
 ordinary reconcile with the failure reason in its context. A replay that also
 conflicts in undeclared files goes straight to reconcile, whose context lists
 the generated files and commands to run after the other files are resolved.
+Uncommitted changes to declared files, such as outputs setup rewrote, are
+restored to `HEAD` before any restack or reconcile replay; an undeclared
+tracked change refuses preparation with `policy/dirty-worktree` naming it.
 Declarations come from the dispatcher's live configuration, like `[policy]`.
 See [Restacking](references/restacking.md) for the recorded facts.
 
@@ -1664,8 +1670,18 @@ while `round` remains occurrence scope. Answering a runner-failure cause re-arms
 only its matching phase and round. The phase-level `verify-failure-limit` cause
 explicitly re-arms all rounds for its verify target, while
 `reconcile-no-progress`, `publication-retry-limit`, `wait-unresolvable`,
-`measurement-failed`, `target-rewritten` and the setup-only cause reset no
-phase-runner failures.
+`measurement-failed`, `target-rewritten`, `dirty-worktree` and the setup-only
+cause reset no phase-runner failures.
+
+`dirty-worktree` targets `implement`. Setup newly modifying tracked files
+outside `[[generated]]`, or a restack or reconcile preparation finding them,
+raises it with the bounded paths. Guidance or a bare retry returns the build to
+`implement` with those paths as feedback. A frozen preparation without a publish
+intent is first superseded (`reconcile.superseded {cause: dirty-worktree}`) and
+the files stay in the worktree. One with an intent settles first, with the
+changes stored as artifact `dirty-worktree-<escalation>` for the agent to
+re-apply. Autobuild never commits or discards them itself, and the escalation
+never needs an abort.
 The closed cause map forces every future policy condition to choose one of these
 semantics instead of inheriting behavior from a missing `round`. Runner failures
 while checking progress or refreshing the base therefore remain counted after a
