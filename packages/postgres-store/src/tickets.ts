@@ -8,7 +8,10 @@ import {
 import { seedTicketStates, lockTicketStates, readTicketStateCounts } from './ticket-states'
 import {
   searchTerms,
+  TICKET_COMPLETION_SCAN_LIMIT,
+  TicketCompletionRangeTooBroad,
   TicketRevisionConflict,
+  usesCompletionCriteria,
   TicketSearchCursorInvalid,
   TicketSearchUnsupported,
 } from '@defrex/autobuild/hosted-tickets'
@@ -22,8 +25,8 @@ import type {
   TicketCreateOptions,
   TicketDraft,
   TicketListing,
-  TicketCriteria,
   TicketPage,
+  TicketPageCriteria,
   TicketPageListing,
   TicketSearchHit,
   TicketSearchPage,
@@ -119,6 +122,8 @@ export class PostgresTicketSource implements TicketSource {
   readonly integrationTree = true
   readonly issueLinks = true
   readonly priority = true
+  /** `listPage` honours completion filters with a capped range scan. */
+  readonly completionPaging = true
   private readonly teamKey: string
   private readonly repo: string
   private readonly claimedState: string
@@ -159,11 +164,18 @@ export class PostgresTicketSource implements TicketSource {
     return seedTicketStates(q, this.repo, this.configured, this.roleStates)
   }
 
+  private lifecycleOrder(): string[] {
+    return [this.lifecycle.triage, this.lifecycle.ready, this.lifecycle.doing, this.lifecycle.done]
+  }
+
+  /** Every state with its ticket count, from the trigger-maintained
+   * `ab_ticket_state_counts`: O(states), never a read of `ab_tickets`. */
   private async states(q: Exec): Promise<TicketStateInfo[]> {
     await this.seed(q)
-    const rows: Row[] = await q`SELECT s.name, s.about, count(t.id)::integer AS tickets
-      FROM ab_ticket_states s LEFT JOIN ab_tickets t ON t.repo = s.repo AND t.state = s.name
-      WHERE s.repo = ${this.repo} GROUP BY s.name, s.about`
+    const rows: Row[] = await q`SELECT s.name, s.about, COALESCE(c.tickets, 0)::integer AS tickets
+      FROM ab_ticket_states s
+      LEFT JOIN ab_ticket_state_counts c ON c.repo = s.repo AND c.state = s.name
+      WHERE s.repo = ${this.repo}`
     const infos = rows.map((row) => ({
       name: String(row.name),
       tickets: Number(row.tickets),
@@ -171,7 +183,7 @@ export class PostgresTicketSource implements TicketSource {
     }))
     return orderStates(
       infos.map((s) => s.name),
-      [this.lifecycle.triage, this.lifecycle.ready, this.lifecycle.doing, this.lifecycle.done],
+      this.lifecycleOrder(),
     ).map((name) => infos.find((s) => s.name === name)!)
   }
 
@@ -207,12 +219,14 @@ export class PostgresTicketSource implements TicketSource {
     })
   }
 
+  /** Resolve a state name from the project's state names only; it never
+   * reads `ab_tickets`. */
   private async state(q: Exec, name: string): Promise<string> {
-    return resolveState(
-      name,
-      (await this.states(q)).map((s) => s.name),
-      'database ticket source',
+    await this.seed(q)
+    const names = (await q`SELECT name FROM ab_ticket_states WHERE repo = ${this.repo}`).map(
+      (row) => String(row.name),
     )
+    return resolveState(name, orderStates(names, this.lifecycleOrder()), 'database ticket source')
   }
 
   private async blockers(executor: Exec, id: string): Promise<string[]> {
@@ -228,6 +242,21 @@ export class PostgresTicketSource implements TicketSource {
     const blockedBy =
       row.blockers === undefined ? await this.blockers(executor, id) : strings(row.blockers)
     const issueLinks = issueLinksOf(row)
+    const resolved = String(row.state) === this.lifecycle.done
+    // A done row written before resolved_at existed completes at updated_at.
+    const completedAt = row.resolved_at ?? row.updated_at
+    let target: { id: string; title?: string } | undefined
+    if (row.target_id != null) {
+      if (row.target_readable_id != null) {
+        target = {
+          id: String(row.target_readable_id),
+          ...(row.target_title != null ? { title: String(row.target_title) } : {}),
+        }
+      } else {
+        const parent = await this.require(executor, String(row.target_id), 'target')
+        target = { id: String(parent.readable_id), title: String(parent.title) }
+      }
+    }
     return {
       ref: { source: this.name, id: String(row.readable_id), title },
       revision: String(row.revision),
@@ -235,18 +264,19 @@ export class PostgresTicketSource implements TicketSource {
         ? { creationKey: String(row.creation_key) }
         : {}),
       kind: row.kind === 'node' ? 'node' : 'work',
-      ...(row.target_id == null
+      ...(target === undefined
         ? {}
         : {
-            target: String(
-              row.target_readable_id ??
-                (await this.require(executor, String(row.target_id), 'target')).readable_id,
-            ),
+            target: target.id,
+            ...(target.title !== undefined ? { targetTitle: target.title } : {}),
           }),
       title,
       body: String(row.body),
       state: String(row.state),
-      resolved: String(row.state) === this.lifecycle.done,
+      resolved,
+      ...(resolved && completedAt != null
+        ? { resolvedAt: new Date(completedAt as string | Date).toISOString() }
+        : {}),
       labels: strings(row.labels),
       ...(blockedBy.length > 0 ? { blockedBy } : {}),
       ...(issueLinks.length > 0 ? { issueLinks } : {}),
@@ -280,6 +310,7 @@ export class PostgresTicketSource implements TicketSource {
       // match keeps the result equal to the listing filtered by `target`.
       const rows: Row[] = await q`SELECT ab_tickets.*, revision::text AS revision,
         (SELECT t.readable_id FROM ab_tickets t WHERE t.repo = ab_tickets.repo AND t.id = ab_tickets.target_id) AS target_readable_id,
+        (SELECT t.title FROM ab_tickets t WHERE t.repo = ab_tickets.repo AND t.id = ab_tickets.target_id) AS target_title,
         ARRAY(SELECT t.readable_id FROM ab_ticket_blockers b JOIN ab_tickets t ON t.repo = b.repo AND t.id = b.blocker_id WHERE b.repo = ab_tickets.repo AND b.ticket_id = ab_tickets.id ORDER BY t.readable_id) AS blockers
         FROM ab_tickets
         WHERE repo = ${this.repo}
@@ -333,10 +364,11 @@ export class PostgresTicketSource implements TicketSource {
     return target
   }
 
-  async listPage(criteria: TicketCriteria, page: TicketPage): Promise<TicketPageListing> {
+  async listPage(criteria: TicketPageCriteria, page: TicketPage): Promise<TicketPageListing> {
     const offset = page.offset ?? 0
     if (!Number.isInteger(page.limit) || page.limit < 0 || !Number.isInteger(offset) || offset < 0)
       throw new Error('ticket page limit and offset must be nonnegative integers')
+    if (usesCompletionCriteria(criteria, page)) return this.completionPage(criteria, page, offset)
     const labels = criteria.labels ?? []
     return this.retry.tx(this.sql, async (q) => {
       if (criteria.state === undefined) await this.seed(q)
@@ -352,16 +384,122 @@ export class PostgresTicketSource implements TicketSource {
         page.order === 'newest'
           ? await q`SELECT ab_tickets.*, revision::text AS revision,
           (SELECT t.readable_id FROM ab_tickets t WHERE t.repo = ab_tickets.repo AND t.id = ab_tickets.target_id) AS target_readable_id,
+        (SELECT t.title FROM ab_tickets t WHERE t.repo = ab_tickets.repo AND t.id = ab_tickets.target_id) AS target_title,
           ARRAY(SELECT t.readable_id FROM ab_ticket_blockers b JOIN ab_tickets t ON t.repo = b.repo AND t.id = b.blocker_id WHERE b.repo = ab_tickets.repo AND b.ticket_id = ab_tickets.id ORDER BY t.readable_id) AS blockers
           FROM ab_tickets WHERE repo = ${this.repo}
           AND (${state}::text IS NULL OR state = ${state}) AND labels @> ${q.array(labels, 'text')}
           ORDER BY created_at DESC, id DESC LIMIT ${page.limit} OFFSET ${offset}`
           : await q`SELECT ab_tickets.*, revision::text AS revision,
           (SELECT t.readable_id FROM ab_tickets t WHERE t.repo = ab_tickets.repo AND t.id = ab_tickets.target_id) AS target_readable_id,
+        (SELECT t.title FROM ab_tickets t WHERE t.repo = ab_tickets.repo AND t.id = ab_tickets.target_id) AS target_title,
           ARRAY(SELECT t.readable_id FROM ab_ticket_blockers b JOIN ab_tickets t ON t.repo = b.repo AND t.id = b.blocker_id WHERE b.repo = ab_tickets.repo AND b.ticket_id = ab_tickets.id ORDER BY t.readable_id) AS blockers
           FROM ab_tickets WHERE repo = ${this.repo}
           AND (${state}::text IS NULL OR state = ${state}) AND labels @> ${q.array(labels, 'text')}
           ORDER BY CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END, created_at, id LIMIT ${page.limit} OFFSET ${offset}`
+      const tickets: Ticket[] = []
+      for (const row of rows) tickets.push(await this.record(q, row))
+      return { tickets, diagnostics: [], total }
+    })
+  }
+
+  /** A completion page (`since`, `until`, `excludeLabels` or order
+   * `completed`): one capped scan of the requested state and completion range
+   * over `ab_tickets_completion_idx`, which examines at most
+   * `TICKET_COMPLETION_SCAN_LIMIT + 1` rows and refuses past the cap, then one
+   * window over the same capped scan. State resolution reads only state names.
+   * Every statement keeps `repo` as parameter 1 and `state` as parameter 2. */
+  private completionPage(
+    criteria: TicketPageCriteria,
+    page: TicketPage,
+    offset: number,
+  ): Promise<TicketPageListing> {
+    for (const [name, value] of [
+      ['since', criteria.since],
+      ['until', criteria.until],
+    ] as const)
+      if (value !== undefined && Number.isNaN(Date.parse(value)))
+        throw new Error(`database ticket source: ${name} must be an ISO-8601 timestamp`)
+    if (criteria.state === undefined)
+      throw new Error('database ticket source: completion filters require a state')
+    const requested = criteria.state
+    const labels = criteria.labels ?? []
+    const exclude = criteria.excludeLabels ?? []
+    const ranged = criteria.since !== undefined || criteria.until !== undefined
+    // Concrete infinities, not `IS NULL OR`, so a generic plan keeps index bounds.
+    const lo = criteria.since === undefined ? '-infinity' : new Date(criteria.since).toISOString()
+    const hi = criteria.until === undefined ? 'infinity' : new Date(criteria.until).toISOString()
+    const scan = TICKET_COMPLETION_SCAN_LIMIT + 1
+    return this.retry.tx(this.sql, async (q) => {
+      const state = await this.state(q, requested)
+      const done = state === this.lifecycle.done
+      // Completion time exists only for done rows: nothing else can match a range.
+      if (ranged && !done) return { tickets: [], diagnostics: [], total: 0 }
+      // Parameters: repo, state, lo, hi, scan, labels, exclude.
+      const counts: Row[] = await q`WITH scanned AS (
+          SELECT labels FROM ab_tickets
+          WHERE repo = ${this.repo} AND state = ${state}
+            AND COALESCE(resolved_at, updated_at) >= ${lo}::timestamptz
+            AND COALESCE(resolved_at, updated_at) < ${hi}::timestamptz
+          ORDER BY COALESCE(resolved_at, updated_at) DESC, ticket_number DESC
+          LIMIT ${scan})
+        SELECT count(*)::text AS scanned,
+          count(*) FILTER (WHERE labels @> ${q.array(labels, 'text')} AND NOT labels && ${q.array(exclude, 'text')})::text AS total
+        FROM scanned`
+      if (Number(counts[0]!.scanned) > TICKET_COMPLETION_SCAN_LIMIT)
+        throw new TicketCompletionRangeTooBroad(this.name, TICKET_COMPLETION_SCAN_LIMIT)
+      const total = Number(counts[0]!.total)
+      if (page.limit === 0) return { tickets: [], diagnostics: [], total }
+      const order =
+        page.order === 'completed' ? (done ? 'completed' : 'newest') : (page.order ?? 'oldest')
+      // Parameters: repo, state, lo, hi, scan, labels, exclude, limit, offset.
+      const rows: Row[] =
+        order === 'completed'
+          ? await q`WITH scanned AS (
+          SELECT * FROM ab_tickets
+          WHERE repo = ${this.repo} AND state = ${state}
+            AND COALESCE(resolved_at, updated_at) >= ${lo}::timestamptz
+            AND COALESCE(resolved_at, updated_at) < ${hi}::timestamptz
+          ORDER BY COALESCE(resolved_at, updated_at) DESC, ticket_number DESC
+          LIMIT ${scan})
+        SELECT scanned.*, revision::text AS revision,
+          (SELECT t.readable_id FROM ab_tickets t WHERE t.repo = scanned.repo AND t.id = scanned.target_id) AS target_readable_id,
+          (SELECT t.title FROM ab_tickets t WHERE t.repo = scanned.repo AND t.id = scanned.target_id) AS target_title,
+          ARRAY(SELECT t.readable_id FROM ab_ticket_blockers b JOIN ab_tickets t ON t.repo = b.repo AND t.id = b.blocker_id WHERE b.repo = scanned.repo AND b.ticket_id = scanned.id ORDER BY t.readable_id) AS blockers
+        FROM scanned
+        WHERE labels @> ${q.array(labels, 'text')} AND NOT labels && ${q.array(exclude, 'text')}
+        ORDER BY COALESCE(resolved_at, updated_at) DESC, ticket_number DESC
+        LIMIT ${page.limit} OFFSET ${offset}`
+          : order === 'newest'
+            ? await q`WITH scanned AS (
+          SELECT * FROM ab_tickets
+          WHERE repo = ${this.repo} AND state = ${state}
+            AND COALESCE(resolved_at, updated_at) >= ${lo}::timestamptz
+            AND COALESCE(resolved_at, updated_at) < ${hi}::timestamptz
+          ORDER BY COALESCE(resolved_at, updated_at) DESC, ticket_number DESC
+          LIMIT ${scan})
+        SELECT scanned.*, revision::text AS revision,
+          (SELECT t.readable_id FROM ab_tickets t WHERE t.repo = scanned.repo AND t.id = scanned.target_id) AS target_readable_id,
+          (SELECT t.title FROM ab_tickets t WHERE t.repo = scanned.repo AND t.id = scanned.target_id) AS target_title,
+          ARRAY(SELECT t.readable_id FROM ab_ticket_blockers b JOIN ab_tickets t ON t.repo = b.repo AND t.id = b.blocker_id WHERE b.repo = scanned.repo AND b.ticket_id = scanned.id ORDER BY t.readable_id) AS blockers
+        FROM scanned
+        WHERE labels @> ${q.array(labels, 'text')} AND NOT labels && ${q.array(exclude, 'text')}
+        ORDER BY created_at DESC, id DESC
+        LIMIT ${page.limit} OFFSET ${offset}`
+            : await q`WITH scanned AS (
+          SELECT * FROM ab_tickets
+          WHERE repo = ${this.repo} AND state = ${state}
+            AND COALESCE(resolved_at, updated_at) >= ${lo}::timestamptz
+            AND COALESCE(resolved_at, updated_at) < ${hi}::timestamptz
+          ORDER BY COALESCE(resolved_at, updated_at) DESC, ticket_number DESC
+          LIMIT ${scan})
+        SELECT scanned.*, revision::text AS revision,
+          (SELECT t.readable_id FROM ab_tickets t WHERE t.repo = scanned.repo AND t.id = scanned.target_id) AS target_readable_id,
+          (SELECT t.title FROM ab_tickets t WHERE t.repo = scanned.repo AND t.id = scanned.target_id) AS target_title,
+          ARRAY(SELECT t.readable_id FROM ab_ticket_blockers b JOIN ab_tickets t ON t.repo = b.repo AND t.id = b.blocker_id WHERE b.repo = scanned.repo AND b.ticket_id = scanned.id ORDER BY t.readable_id) AS blockers
+        FROM scanned
+        WHERE labels @> ${q.array(labels, 'text')} AND NOT labels && ${q.array(exclude, 'text')}
+        ORDER BY CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END, created_at, id
+        LIMIT ${page.limit} OFFSET ${offset}`
       const tickets: Ticket[] = []
       for (const row of rows) tickets.push(await this.record(q, row))
       return { tickets, diagnostics: [], total }
@@ -491,6 +629,7 @@ export class PostgresTicketSource implements TicketSource {
       // Urgent, high, normal, then low, each in filing order, in one statement.
       const rows: Row[] = await q`SELECT *, revision::text AS revision,
         (SELECT t.readable_id FROM ab_tickets t WHERE t.repo = ab_tickets.repo AND t.id = ab_tickets.target_id) AS target_readable_id,
+        (SELECT t.title FROM ab_tickets t WHERE t.repo = ab_tickets.repo AND t.id = ab_tickets.target_id) AS target_title,
         ARRAY(SELECT t.readable_id FROM ab_ticket_blockers b JOIN ab_tickets t ON t.repo = b.repo AND t.id = b.blocker_id WHERE b.repo = ab_tickets.repo AND b.ticket_id = ab_tickets.id ORDER BY t.readable_id) AS blockers FROM ab_tickets
         WHERE repo = ${this.repo}
           AND (${state}::text IS NULL OR state = ${state})
@@ -595,10 +734,11 @@ export class PostgresTicketSource implements TicketSource {
       const id = `ticket-${crypto.randomUUID()}`
       const now = new Date().toISOString()
       const inserted: Row[] = await q`INSERT INTO ab_tickets
-        (repo, id, readable_id, ticket_number, creation_key, title, body, state, labels, created_at, updated_at, kind, target_id, issue_links, priority)
+        (repo, id, readable_id, ticket_number, creation_key, title, body, state, labels, created_at, updated_at, kind, target_id, issue_links, priority, resolved_at)
         VALUES (${this.repo}, ${id}, ${readable}, ${number}::bigint, ${options.idempotencyKey ?? null}, ${draft.title}, ${draft.body},
           ${state}, ${q.array(draft.labels ?? [], 'text')}, ${now}, ${now}, ${draft.kind ?? 'work'}, ${target},
-          ${JSON.stringify(normalizeIssueLinks(draft.issueLinks ?? []))}::jsonb, ${draft.priority ?? 'normal'})
+          ${JSON.stringify(normalizeIssueLinks(draft.issueLinks ?? []))}::jsonb, ${draft.priority ?? 'normal'},
+          ${state === this.lifecycle.done ? now : null}::timestamptz)
         ON CONFLICT (repo, creation_key) DO NOTHING RETURNING *, revision::text AS revision`
       let row = inserted[0]
       if (!row && options.idempotencyKey !== undefined) {
@@ -671,7 +811,9 @@ export class PostgresTicketSource implements TicketSource {
       } else if (mutation.kind === 'transition') {
         changed = row.state !== state
         if (changed)
-          await q`UPDATE ab_tickets SET state = ${state} WHERE repo = ${this.repo} AND id = ${storageId}`
+          await q`UPDATE ab_tickets SET state = ${state},
+            resolved_at = CASE WHEN ${state}::text = ${this.lifecycle.done}::text THEN ${new Date().toISOString()}::timestamptz ELSE NULL END
+            WHERE repo = ${this.repo} AND id = ${storageId}`
       } else if (mutation.kind === 'blockers') {
         const keys = new Set<string>()
         for (const blocker of mutation.ids) {
