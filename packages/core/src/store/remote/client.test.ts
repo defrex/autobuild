@@ -1701,6 +1701,11 @@ describe('changed-builds feed and paged listing compatibility', () => {
       capability: 'buildPageFilters',
       act: (store: RemoteBuildStore) => store.listBuildsPage('org/repo', { kind: 'node' }),
     },
+    {
+      route: 'merged-build-page',
+      capability: 'mergedBuildPage',
+      act: (store: RemoteBuildStore) => store.listMergedBuildsPage('org/repo'),
+    },
   ] as const
   for (const operation of operations)
     for (const [status, kind, error] of unsupported)
@@ -1769,6 +1774,15 @@ describe('changed-builds feed and paged listing compatibility', () => {
     await expect(
       store.listBuildsPage('repo', { cursor: createdOrder, activeSince: '2026-11-24T00:00:00Z' }),
     ).rejects.toThrow(BuildFeedValidationError)
+    for (const opts of [
+      { limit: 0 },
+      { cursor: createdOrder },
+      { since: 'yesterday' },
+      { since: '2026-11-25T00:00:00Z', until: '2026-11-24T00:00:00Z' },
+    ])
+      await expect(store.listMergedBuildsPage('repo', opts)).rejects.toThrow(
+        BuildFeedValidationError,
+      )
     expect(calls).toBe(0)
   })
   test('a filtered page requires the server to echo the filters it applied', async () => {

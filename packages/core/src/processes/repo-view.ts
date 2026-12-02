@@ -66,7 +66,13 @@ import type {
   SubscribeOptions,
   Unsubscribe,
 } from '../store/types'
-import type { BuildPage, BuildPageOptions, ChangedBuilds } from '../store/types'
+import type {
+  BuildPage,
+  BuildPageOptions,
+  ChangedBuilds,
+  MergedBuildPage,
+  MergedBuildPageOptions,
+} from '../store/types'
 
 /** The write committed; only the subsequent local projection refresh failed. */
 export class CommittedRefreshError<T = unknown> extends Error {
@@ -145,7 +151,12 @@ export class RepoViewStore implements BuildStore {
    * `servedBuildFacts` serves them; `buildFacts` always reads. */
   private retained?: Map<
     string,
-    { epoch: number; appends: number; updatedAt?: string; facts: CurrentBuildFacts }
+    {
+      epoch: number
+      appends: number
+      updatedAt?: string
+      facts: CurrentBuildFacts
+    }
   >
   /** Appends this view made per build: a served read must postdate them. */
   private readonly appends = new Map<string, number>()
@@ -308,6 +319,10 @@ export class RepoViewStore implements BuildStore {
 
   listBuildsPage(repo: string, opts?: BuildPageOptions): Promise<BuildPage> {
     return this.backing.listBuildsPage(repo, opts)
+  }
+
+  listMergedBuildsPage(repo: string, opts?: MergedBuildPageOptions): Promise<MergedBuildPage> {
+    return this.backing.listMergedBuildsPage(repo, opts)
   }
 
   listBuildsForRepo(repo: string): Promise<BuildRecord[]> {
@@ -587,7 +602,10 @@ export class RepoViewStore implements BuildStore {
     repo: string,
     artifacts: ArtifactInput[],
     makeEvent: (deposited: RepositoryArtifactMeta[]) => RepositoryEventWrite<T>,
-  ): Promise<{ event: RepositoryEventEnvelope<T>; artifacts: RepositoryArtifactMeta[] }> {
+  ): Promise<{
+    event: RepositoryEventEnvelope<T>
+    artifacts: RepositoryArtifactMeta[]
+  }> {
     const result = await this.backing.appendRepoWithArtifacts(repo, artifacts, makeEvent)
     if (repo === this.repo) {
       this.foldJournalAppend(result.event as RepositoryEvent)
@@ -783,7 +801,10 @@ export class RepoViewStore implements BuildStore {
     id: string,
     artifacts: ArtifactInput[],
     makeEvent: (deposited: SessionArtifactMeta[]) => SessionEventWrite<T>,
-  ): Promise<{ event: SessionEventEnvelope<T>; artifacts: SessionArtifactMeta[] }> {
+  ): Promise<{
+    event: SessionEventEnvelope<T>
+    artifacts: SessionArtifactMeta[]
+  }> {
     return this.backing.appendSessionWithArtifacts(id, artifacts, makeEvent)
   }
   putSessionArtifact(id: string, artifact: ArtifactInput): Promise<SessionArtifactMeta> {

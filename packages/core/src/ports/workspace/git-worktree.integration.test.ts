@@ -1624,7 +1624,22 @@ describe('GitWorktreeProvider operator sandbox', () => {
       })
       expect(Date.now() - started).toBeLessThan(5_000)
       expect(closed).toEqual({ outcome: 'absent', attempt: { state: 'absent', cancelled: true } })
-      expect(() => process.kill(pid, 0)).toThrow()
+      // The killed grandchild is reparented to init and can linger briefly as
+      // an unreaped zombie under load, which still answers signal 0.
+      const alive = () => {
+        try {
+          process.kill(pid, 0)
+        } catch {
+          return false
+        }
+        try {
+          return !/^\d+ \(.*\) Z/.test(readFileSync(`/proc/${pid}/stat`, 'utf8'))
+        } catch {
+          return true
+        }
+      }
+      for (let i = 0; i < 80 && alive(); i++) await Bun.sleep(25)
+      expect(alive()).toBe(false)
       expect(await run(['git', 'worktree', 'list', '--porcelain'], repo)).not.toContain(
         identity.environmentId,
       )

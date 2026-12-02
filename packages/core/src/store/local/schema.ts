@@ -285,7 +285,9 @@ export const buildChangePositions = sqliteTable(
  * triggers in the writing transaction (`BUILD_LISTING_DDL`): kind from
  * `build.created`, merged from the latest `build.completed` (cleared by
  * `build.reopened`), and a mirror of `builds.updated_at`. One index per filter
- * class and order makes every filtered page one bounded range scan. */
+ * class and order makes every filtered page one bounded range scan. The merged
+ * listing's facts (`BUILD_LISTING_MERGE_FACTS_DDL`) add the merge time, PR and
+ * target, with one partial index in merge-time order. */
 export const buildListingFacts = sqliteTable(
   'build_listing_facts',
   {
@@ -295,6 +297,12 @@ export const buildListingFacts = sqliteTable(
     updatedAt: text('updated_at').notNull(),
     node: integer('node').notNull().default(0),
     merged: integer('merged').notNull().default(0),
+    // The merged listing's facts (`BUILD_LISTING_MERGE_FACTS_DDL`), appended
+    // by guarded ALTERs: merge time, PR and node target JSON.
+    mergedAt: text('merged_at'),
+    prNumber: integer('pr_number'),
+    prUrl: text('pr_url'),
+    target: text('target'),
   },
   (t) => [
     index('build_listing_kind_created').on(t.repo, t.node, t.createdAt, t.slug),
@@ -312,6 +320,9 @@ export const buildListingFacts = sqliteTable(
     index('build_listing_merged_kind_updated')
       .on(t.repo, t.node, t.updatedAt, t.slug)
       .where(sql`${t.merged} = 1`),
+    index('build_listing_merged_at')
+      .on(t.repo, t.mergedAt, t.slug)
+      .where(sql`${t.mergedAt} IS NOT NULL`),
   ],
 )
 

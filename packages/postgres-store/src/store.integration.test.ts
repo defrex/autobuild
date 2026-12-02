@@ -11,11 +11,12 @@ import {
   type BlobStore,
   type StreamPart,
 } from '@defrex/autobuild/plugin-sdk'
-import { migratePostgres } from './schema'
+import { BUILD_LISTING_DDL, migratePostgres } from './schema'
 import {
   EVENT_WAIT_POLL_MS,
   PostgresBuildStore,
   filteredBuildPageQuery,
+  mergedBuildPageQuery,
   openPostgresBuildStore,
 } from './store'
 
@@ -1177,6 +1178,117 @@ if (testUrl)
   }, 30_000)
 
 if (testUrl)
+  test('merge facts backfill once, survive an older listing migrate and answer merged pages', async () => {
+    const database = await isolatedDatabase()
+    const sql = new SQL(database.url)
+    try {
+      const store = await openPostgresBuildStore(database.url, new MemoryBlobStore())
+      try {
+        const dispatcher = { kind: 'dispatcher' } as const
+        const ticket = (id: string) => ({ source: 'file' as const, id })
+        const parentA = { build: 'mf-node', ticket: ticket('mf-node') }
+        const parentB = { build: 'mf-root', ticket: ticket('mf-root') }
+        const created = (slug: string, extra: Record<string, unknown> = {}) => ({
+          actor: dispatcher,
+          type: 'build.created' as const,
+          payload: { ticket: ticket(slug), repo: 'repo', baseBranch: 'main', ...extra },
+        })
+        const pr = (number: number) => ({ number, url: `https://forge/pr/${number}`, headSha: 'h' })
+        const complete = (slug: string, outcome: 'merged' | 'closed-unmerged') =>
+          store.append(slug, { actor: dispatcher, type: 'build.completed', payload: { outcome } })
+        await store.createBuild({ slug: 'mf-leaf', repo: 'repo', created: created('mf-leaf') })
+        await store.append('mf-leaf', {
+          actor: dispatcher,
+          type: 'pr.opened',
+          payload: { pr: pr(1) },
+        })
+        await complete('mf-leaf', 'merged')
+        await store.createBuild({
+          slug: 'mf-child',
+          repo: 'repo',
+          created: created('mf-child', { target: parentA }),
+        })
+        await complete('mf-child', 'merged')
+        await store.createBuild({
+          slug: 'mf-node',
+          repo: 'repo',
+          created: created('mf-node', { kind: 'node', target: parentB }),
+        })
+        await store.append('mf-node', {
+          actor: dispatcher,
+          type: 'node.parent-accepted',
+          payload: {
+            id: 'p1',
+            old: { target: parentB, branch: 'main' },
+            next: { target: parentA, branch: 'main' },
+            revision: 'r',
+          },
+        })
+        await complete('mf-node', 'merged')
+        await store.createBuild({
+          slug: 'mf-reopened',
+          repo: 'repo',
+          created: created('mf-reopened'),
+        })
+        await complete('mf-reopened', 'merged')
+        await store.append('mf-reopened', {
+          actor: { kind: 'human', user: 'op' } as const,
+          type: 'build.reopened',
+          payload: { feedback: 'again' },
+        })
+        await store.createBuild({
+          slug: 'mf-abandoned',
+          repo: 'repo',
+          created: created('mf-abandoned'),
+        })
+        await complete('mf-abandoned', 'closed-unmerged')
+        await store.createBuild({ slug: 'mf-open', repo: 'repo', created: created('mf-open') })
+        await store.append('mf-open', {
+          actor: dispatcher,
+          type: 'pr.opened',
+          payload: { pr: pr(7) },
+        })
+        const before = await store.listMergedBuildsPage('repo')
+        expect(before.builds.map((build) => build.record.slug).toSorted()).toEqual([
+          'mf-child',
+          'mf-leaf',
+          'mf-node',
+        ])
+        const facts = () =>
+          sql`SELECT slug, merged_at, pr_number, pr_url, target FROM build_listing_facts ORDER BY slug`
+        const fresh = await facts()
+        // Rebuild a database from before the merge facts.
+        await sql.unsafe(`DROP TRIGGER events_listing_merge_facts ON events;
+          DROP FUNCTION ab_build_listing_merge_facts();
+          ALTER TABLE build_listing_facts DROP COLUMN merged_at, DROP COLUMN pr_number,
+            DROP COLUMN pr_url, DROP COLUMN target;`)
+        await migratePostgres(database.url)
+        expect(await facts()).toEqual(fresh)
+        expect(await store.listMergedBuildsPage('repo')).toEqual(before)
+        // A second migrate does not backfill again.
+        await sql`UPDATE build_listing_facts SET pr_url = 'kept' WHERE slug = 'mf-leaf'`
+        await migratePostgres(database.url)
+        expect(
+          (await sql`SELECT pr_url FROM build_listing_facts WHERE slug = 'mf-leaf'`)[0].pr_url,
+        ).toBe('kept')
+        // An older release's migrate replaces its own listing function and
+        // trigger; the merge facts keep their own and stay current.
+        await sql.unsafe(BUILD_LISTING_DDL)
+        await complete('mf-open', 'merged')
+        expect((await store.listMergedBuildsPage('repo', { limit: 1 })).builds[0]).toMatchObject({
+          record: { slug: 'mf-open' },
+          pr: { number: 7 },
+        })
+      } finally {
+        await store.close()
+      }
+    } finally {
+      await sql.close()
+      await database.cleanup()
+    }
+  }, 30_000)
+
+if (testUrl)
   test('every filtered page range-scans only its class index under a skewed history', async () => {
     const database = await isolatedDatabase()
     const sql = new SQL(database.url)
@@ -1244,6 +1356,46 @@ if (testUrl)
             at: String(rows[24].cursor_at),
             slug: String(rows[24].slug),
           }
+        }
+      }
+      // The merged listing walks only the partial merge-time index, in its
+      // order, for every window.
+      await sql.unsafe('UPDATE build_listing_facts SET merged_at = created_at WHERE merged')
+      await sql.unsafe('ANALYZE')
+      const [{ until }] = await sql.unsafe(
+        "SELECT to_json(min(merged_at) + interval '3 hours') #>> '{}' AS until FROM build_listing_facts",
+      )
+      for (const window of [{}, { since }, { until: new Date(until).toISOString(), since }]) {
+        let cursor: { order: 'merged'; at: string; slug: string } | undefined
+        for (const page of ['first', 'later']) {
+          const query = mergedBuildPageQuery('repo', 26, window, cursor)
+          const [explained] = await sql.unsafe(
+            `EXPLAIN (ANALYZE, FORMAT JSON) ${query.sql}`,
+            query.params,
+          )
+          const plan = explained['QUERY PLAN'][0].Plan as PlanNode
+          const [scan, ...others] = scans(plan)
+          const label = `${JSON.stringify(window)} ${page}`
+          const sorts = (node: PlanNode): number =>
+            (node['Node Type'] === 'Sort' ? 1 : 0) +
+            (node.Plans ?? []).reduce((sum, child) => sum + sorts(child), 0)
+          expect({
+            label,
+            index: scan?.['Index Name'],
+            others: others.length,
+            sorts: sorts(plan),
+            rows: scan?.['Actual Rows'],
+            removed: scan?.['Rows Removed by Filter'] ?? 0,
+          }).toEqual({
+            label,
+            index: 'build_listing_merged_at',
+            others: 0,
+            sorts: 0,
+            rows: 26,
+            removed: 0,
+          })
+          const rows = await sql.unsafe(query.sql, query.params)
+          cursor = { order: 'merged', at: String(rows[24].cursor_at), slug: String(rows[24].slug) }
         }
       }
     } finally {
