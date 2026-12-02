@@ -16,6 +16,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DashboardBuildPollCache } from '../cli/dashboard/poll'
+import { inPresentationRead } from '../cli/dashboard/refresh'
 import { abDispatch } from '../cli/dispatch'
 import { createInvocationBudget } from '../processes/invocation-budget'
 import { createTerminalModeController } from '../cli/terminal-restore'
@@ -1199,8 +1200,11 @@ steps = []
             }
             return target.appendRepo(...args)
           }
+        // The interactive dashboard polls on its own timer, so under load its
+        // reads can land inside a tick window; only the kernel's count.
         if (key === 'getRepoBuildDigests')
           return (...args: Parameters<BuildStore['getRepoBuildDigests']>) => {
+            if (inPresentationRead()) return target.getRepoBuildDigests(...args)
             acquisitions.digests++
             if (budget !== undefined && acquisitions.digests === 1) {
               // The work deadline passes while this read is on the wire; the
@@ -1213,7 +1217,8 @@ steps = []
         if (key === 'getReducerValue')
           return (...args: Parameters<BuildStore['getReducerValue']>) => {
             expect(['dispatcherRunFacts', 'openTick']).not.toContain(args[1].reducer)
-            if (args[1].reducer === 'repositoryReadFacts') acquisitions.facts++
+            if (args[1].reducer === 'repositoryReadFacts' && !inPresentationRead())
+              acquisitions.facts++
             return target.getReducerValue(...args)
           }
         const value = Reflect.get(target, key, target)
