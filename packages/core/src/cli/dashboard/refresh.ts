@@ -7,6 +7,14 @@ export function interactionRead<T>(operation: () => T): T {
   return readIntent.run(true, operation)
 }
 
+/** Whether the caller runs inside a presentation read: a scheduled dashboard
+ * refresh or an explicitly requested interaction read. Kernel work never
+ * does, so read-budget harnesses use this to tell the independent dashboard
+ * poll apart from a tick's own reads. */
+export function inPresentationRead(): boolean {
+  return readIntent.getStore() !== undefined
+}
+
 /** Presentation-only read scheduling. Kernel timers never use this controller. */
 export interface RefreshScheduler {
   now(): number

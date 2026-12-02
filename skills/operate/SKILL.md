@@ -789,7 +789,8 @@ Treat every default-watch record as a call to act:
 - Ticket hand-back (`ticket.handed-back`): the dispatcher returned a claimed or
   ready ticket other than as completion, and the move is already committed.
   `cause` is `abort`, `spec-bounce`, `preparation-failed`, `pr-closed` or
-  `discard`; `state` and `role` say where it went, `requested` the role an abort
+  `discard`. A preparation the work deadline cut or deferred is carried, never
+  handed back as `preparation-failed`. `state` and `role` say where it went, `requested` the role an abort
   asked for when it fell back, `missing` the spec-standard parts, and `reason`
   the operator's text. An abort to ready needs nothing more. For triage, groom
   the ticket and move it on when intended; for a spec bounce, fix the missing
@@ -1159,6 +1160,12 @@ first. The same build deferring across several invocations means the hosted
 budget cannot fit that work: report it, and do not retry it. A `fence` line that
 repeats with an infrastructure failure at step `fence` means the provider
 cannot confirm the sandbox stopped: check the sandbox.
+A line `ticket X: preparation carried by the invocation budget`, counted as
+`preparationsCarried`, is normal too: the hosted invocation had no time to
+finish preparing that ticket, so it holds the ticket and the next invocation
+prepares it first. Do not retry, move or re-file the ticket. The same ticket
+carried across several invocations means its preparation outlasts the hosted
+budget: report it with the stage the line names.
 Each hosted invocation logs `stages:` with time and items per stage, and `ab
 repository status` shows the latest as `last pass stages:`. `(share)` on a
 stage is normal under load. Settlement, janitor, hand-back, recovery, resume

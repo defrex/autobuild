@@ -1,4 +1,4 @@
-import type { TicketPriority } from '../ports/types'
+import type { Ticket, TicketPriority } from '../ports/types'
 import { upgradeGenerationWrites } from './upgrade-generations'
 import { restoreReplay } from '../kernel/replay-retention'
 import { reducerValueForClient } from '../store/remote/compatibility'
@@ -16,6 +16,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DashboardBuildPollCache } from '../cli/dashboard/poll'
+import { inPresentationRead } from '../cli/dashboard/refresh'
 import { abDispatch } from '../cli/dispatch'
 import { createInvocationBudget } from '../processes/invocation-budget'
 import { createTerminalModeController } from '../cli/terminal-restore'
@@ -1199,8 +1200,11 @@ steps = []
             }
             return target.appendRepo(...args)
           }
+        // The interactive dashboard polls on its own timer, so under load its
+        // reads can land inside a tick window; only the kernel's count.
         if (key === 'getRepoBuildDigests')
           return (...args: Parameters<BuildStore['getRepoBuildDigests']>) => {
+            if (inPresentationRead()) return target.getRepoBuildDigests(...args)
             acquisitions.digests++
             if (budget !== undefined && acquisitions.digests === 1) {
               // The work deadline passes while this read is on the wire; the
@@ -1213,7 +1217,8 @@ steps = []
         if (key === 'getReducerValue')
           return (...args: Parameters<BuildStore['getReducerValue']>) => {
             expect(['dispatcherRunFacts', 'openTick']).not.toContain(args[1].reducer)
-            if (args[1].reducer === 'repositoryReadFacts') acquisitions.facts++
+            if (args[1].reducer === 'repositoryReadFacts' && !inPresentationRead())
+              acquisitions.facts++
             return target.getReducerValue(...args)
           }
         const value = Reflect.get(target, key, target)
@@ -2779,7 +2784,198 @@ export async function deferredWorkReadBudget(): Promise<void> {
       Object.entries(starts).map(([kind, runs]) => [kind, runs[0]]),
     ),
     queuedCallsPerTick: { withHint: queuedWithHint, withoutHint: queuedWithoutHint },
+    carriedPreparationCalls: await carriedPreparationReadBudget(),
   })
+}
+
+/** #1431: carried ticket-preparation attempts. The early stage resumes each
+ * from its durable boundaries: one `tickets.get`, no ready listing, no
+ * capacity measurement and no read of any build but the one it creates,
+ * whatever the fleet of compatible, slot-holding builds, the repository log
+ * length or the ready queue. A deferred, never-claimed admission and a
+ * claimed attempt the deadline cut cost the same at every size. */
+async function carriedPreparationReadBudget(): Promise<Record<string, unknown>> {
+  const { MemoryBuildStore } = await import('../store/memory')
+  const repo = '/repos/carried-preparation'
+  const sha = 'a'.repeat(40)
+  const config = parseConfig('[tickets]\nsource = "file"\nreadyState = "Ready"\n')
+  const body = [
+    'Login attempts are currently unlimited; throttle repeated failures.',
+    '',
+    '## Acceptance criteria',
+    '',
+    '- a sixth failed login within five minutes returns 429',
+    '',
+    '## Out of scope',
+    '',
+    '- captcha',
+    '',
+  ].join('\n')
+  const readyTicket = (id: string): Ticket => ({
+    revision: 'fixture',
+    ref: { source: 'fake', id, title: id },
+    title: id,
+    body,
+    state: 'Ready',
+    resolved: false,
+    labels: [],
+  })
+  async function world(length: number, fleet: number, ready: number, kind: 'deferred' | 'cut') {
+    let now = Date.parse('2026-12-01T00:00:00.000Z')
+    const clock = () => new Date(now)
+    const store = new MemoryBuildStore({ clock })
+    await store.ensureRepo(repo)
+    // Compatible, nonterminal builds holding slots under a live runner.
+    for (let i = 1; i <= fleet; i++) {
+      const slug = `fleet-${i}`
+      const ticket = { source: 'fake', id: `T-${slug}` }
+      await store.createBuild({
+        slug,
+        repo,
+        ticket,
+        branch: slug,
+        created: {
+          actor: DISPATCHER,
+          type: 'build.created',
+          payload: { ticket, repo, baseBranch: 'main' },
+        },
+      })
+      await store.append(slug, {
+        actor: DISPATCHER,
+        type: 'spec.imported',
+        payload: { artifact: { kind: 'spec', rev: 0 }, ticket },
+      })
+      await store.append(slug, { actor: DISPATCHER, type: 'slot.admitted', payload: {} })
+      await store.append(slug, {
+        actor: KERNEL,
+        type: 'runner.attached',
+        payload: { instance: `${slug}-runner`, host: 'remote' },
+      })
+      await store.append(slug, { actor: KERNEL, type: 'plan.started', payload: { round: 1 } })
+      await store.claimLease(slug, `${slug}-runner`, 86_400_000)
+    }
+    await seedRepoFiller(store, repo, length)
+    const tickets = new FakeTicketSource([])
+    for (let i = 1; i <= ready; i++) tickets.add(readyTicket(`T-ready-${i}`))
+    const carried = readyTicket('T-carried')
+    tickets.add(carried)
+    const ref = { source: 'fake', id: 'T-carried' }
+    await store.appendRepo(repo, {
+      actor: DISPATCHER,
+      type: 'ticket-preparation.intended',
+      payload: {
+        attempt: 'prep_carried',
+        ticket: ref,
+        readyState: 'Ready',
+        claimedState: 'Doing',
+        workDeadlineAt: new Date(now - 60_000).toISOString(),
+        ...(kind === 'deferred' ? { claimDeferred: true as const } : {}),
+      },
+    })
+    if (kind === 'cut') {
+      await tickets.claim('T-carried')
+      await store.appendRepo(repo, {
+        actor: DISPATCHER,
+        type: 'ticket-preparation.claimed',
+        payload: { attempt: 'prep_carried', ticket: ref },
+      })
+    }
+    await store.appendRepo(repo, {
+      actor: DISPATCHER,
+      type: 'dispatcher.work-deferred',
+      payload: { builds: [], tickets: [{ ticket: ref, attempt: 'prep_carried' }] },
+    })
+    const sourceCalls: Record<string, number> = {}
+    for (const method of ['get', 'listReady', 'claim'] as const) {
+      const original = tickets[method].bind(tickets) as (...args: unknown[]) => Promise<unknown>
+      Reflect.set(tickets, method, (...args: unknown[]) => {
+        sourceCalls[method] = (sourceCalls[method] ?? 0) + 1
+        return original(...args)
+      })
+    }
+    // One canonical reduction per key happens before anything is measured.
+    await readRepositoryFacts(store, repo)
+    await readBuildDigests(store, repo)
+    for (let i = 1; i <= fleet; i++) await readBuildFacts(store, `fleet-${i}`)
+    // The forge guard's health value, which the slug probe reads.
+    await store.getReducerValue({ kind: 'repo', repo }, { reducer: 'forgeHealthValue' })
+    now += 60_000
+    const dispatcher = new Dispatcher({
+      store,
+      tickets,
+      workspaces: {
+        name: 'remote-test',
+        preservation: async () => ({ outcome: 'preserved', heads: [] }),
+        recovery: {
+          fence: async () => ({ outcome: 'confirmed' }),
+          reap: async () => ({
+            outcome: 'confirmed',
+            snapshots: { outcome: 'confirmed', deleted: 0 },
+          }),
+        },
+        provision: async (input) => ({
+          provider: 'remote-test',
+          ref: `${input.branch}-g${input.generation ?? 0}`,
+          path: '/remote/workspace',
+          branch: input.branch,
+          base: { source: 'existing' as const, sha },
+        }),
+        release: async () => {},
+      },
+      forge: (() => {
+        const forge = new FakeForge()
+        forge.seedBranch('main', sha)
+        return forge
+      })(),
+      config,
+      repo,
+      exec: async () => ({ stdout: `${sha}\trefs/heads/main\n`, stderr: '', exitCode: 0 }),
+      launchRunner: async () => 'scheduled' as const,
+      ids: sequentialIds(),
+      clock,
+    })
+    const stage = Reflect.get(dispatcher, 'serviceDeferredWork') as (
+      ...args: unknown[]
+    ) => Promise<void>
+    let early: StoreReadMetrics | undefined
+    let earlySource: Record<string, number> = {}
+    Reflect.set(dispatcher, 'serviceDeferredWork', async (...args: unknown[]) => {
+      const before = { ...sourceCalls }
+      early = await measureStoreReads(store, () => stage.apply(dispatcher, args))
+      earlySource = Object.fromEntries(
+        Object.entries(sourceCalls)
+          .map(([method, n]) => [method, n - (before[method] ?? 0)] as const)
+          .filter(([, n]) => n > 0),
+      )
+    })
+    await dispatcher.tick({ acceptNewWork: true })
+    await dispatcher.drainProvisioning()
+    const owned = (await store.getRepoEvents(repo)).findLast(
+      (event) => event.type === 'ticket-preparation.resolved',
+    )
+    expect(owned?.payload).toMatchObject({ attempt: 'prep_carried', outcome: 'owned' })
+    const fresh = (await store.listBuilds()).filter((record) => !record.slug.startsWith('fleet-'))
+    expect(fresh.map((record) => record.ticket?.id)).toEqual(['T-carried'])
+    return { early: early!, source: earlySource, created: fresh[0]!.slug, length }
+  }
+  const costs: Record<string, unknown> = {}
+  for (const kind of ['deferred', 'cut'] as const) {
+    const runs: unknown[] = []
+    for (const [length, fleet, ready] of [
+      [100, 20, 5],
+      [100_000, 200, 500],
+    ] as const) {
+      const { early, source, created } = await world(length, fleet, ready, kind)
+      // Only the attempt's own new build; never the fleet.
+      expect(Object.keys(early.slugs)).toEqual([created])
+      // One ticket read, and a claim only for the never-claimed admission.
+      expect(source).toEqual(kind === 'deferred' ? { get: 1, claim: 1 } : { get: 1 })
+      runs.push({ calls: early.calls, slugs: Object.values(early.slugs), repoRows: early.repoRows })
+    }
+    expect(runs[1]).toEqual(runs[0])
+    costs[kind] = runs[0]
+  }
+  return costs
 }
 
 /** #1409: carrying the rotated loops' positions between bounded passes, and
