@@ -354,6 +354,37 @@ test('generated dirt at an intended head is discarded and the candidate publishe
   expect(facts.state.observations.some((o) => o.id.includes(':generated-dirt:'))).toBe(true)
 })
 
+for (const dirt of ['generated', 'undeclared'] as const)
+  test(`${dirt} dirt after a cherry-pick recovered before its replay fact is classified`, async () => {
+    const leaf = await dirtyLeaf()
+    // The cherry-pick succeeds, then the process stops before restack.replayed.
+    const append = leaf.deps.store.append.bind(leaf.deps.store)
+    let interrupt = true
+    leaf.deps.store.append = (async (slug: string, write: EventWrite) => {
+      if (interrupt && write.type === 'restack.replayed') {
+        interrupt = false
+        throw new Error('process stopped')
+      }
+      return append(slug, write)
+    }) as typeof leaf.deps.store.append
+    await new BuildRunner(leaf.deps).step()
+    expect(await leaf.git(['show', '-s', '--format=%P', 'HEAD'])).not.toBe(leaf.oldHead)
+    const failed = (await leaf.events()).filter((e) => e.type === 'phase.failed').length
+    await leaf.dirty(dirt === 'generated' ? { 'gen.txt': 'stale\n' } : { 'src/a.ts': 'dirty\n' })
+    await new BuildRunner(leaf.deps).step()
+    expect((await leaf.events()).filter((e) => e.type === 'phase.failed')).toHaveLength(failed)
+    if (dirt === 'generated') {
+      expect((await leaf.facts()).log.restack.completed).toBeDefined()
+      expect(await leaf.dirtyRaises()).toEqual([])
+      return
+    }
+    const [raise] = await leaf.dirtyRaises()
+    expect(raise!.payload.question).toContain('outside [[generated]]: src/a.ts.')
+    await leaf.answer()
+    await leaf.runToRecovered()
+    await recoveredOnBranch(leaf)
+  })
+
 test('setup dirtying an undeclared file on relaunch blocks before code-review and recovers', async () => {
   const setup = 'printf dirty > src/a.ts; printf generated > gen.txt'
   const leaf = await dirtyLeaf({ setup, through: 'implemented' })

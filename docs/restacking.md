@@ -353,7 +353,10 @@ a relaunch, never strand a restack or reconcile preparation:
 | Only declared `[[generated]]` paths | Restored to `HEAD`, one `followup` observation recorded, replay proceeds |
 | Any undeclared path | Preparation refuses, touches nothing, raises `policy/dirty-worktree` naming the undeclared paths |
 
-A fresh automatic restack and a fresh epilogue reconcile check before
+The same classification runs again just before a completed automatic replay
+or an intended candidate publishes, so a relaunch or crash at any point of the
+replay cannot reach publication with dirt. A fresh automatic restack and a
+fresh epilogue reconcile check before
 `restack.prepared` or `reconcile.started`, so a refusal freezes nothing and
 spends no phase-failure budget. Answering the escalation with guidance or a
 bare retry returns the build to `implement`:
@@ -361,8 +364,8 @@ bare retry returns the build to `implement`:
 - **Nothing frozen.** `implement` runs with the question, its paths and the
   answer as feedback.
 - **Frozen, no publish intent.** The kernel records `reconcile.superseded
-  {cause: dirty-worktree}` and leaves the worktree untouched, then runs
-  `implement`. The abandoned restack is decided again from the new head.
+  {cause: dirty-worktree}`, returns a workspace the replay left detached to
+  the build branch with the changes intact, then runs `implement`. The abandoned restack is decided again from the new head.
 - **Frozen, publish intent recorded.** The candidate settles first: the
   undeclared changes are stored as artifact `dirty-worktree-<escalation>` (a
   binary patch) with observation `dirty-worktree:<escalation>:set-aside`,

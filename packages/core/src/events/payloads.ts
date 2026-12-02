@@ -2287,7 +2287,7 @@ export const eventPayloadSchemas = {
    * ticket wait and the target moved before the build resumed; the workspace
    * operation was aborted. `dirty-worktree`: an operator answered a
    * dirty-worktree escalation, so the preparation is abandoned and the
-   * worktree left untouched for the recovery implement round. Nothing was
+   * dirt kept, on the build branch, for the recovery implement round. Nothing was
    * published; `restackId` names the automatic restack it also closes. */
   'reconcile.superseded': z.strictObject({
     attempt,

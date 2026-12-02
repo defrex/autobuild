@@ -3016,8 +3016,9 @@ itself:
   question with its paths plus the answer.
 - **A frozen preparation without a publish intent** (an active automatic
   restack or an open reconcile occurrence) is first superseded with
-  `reconcile.superseded {cause: dirty-worktree}`, leaving the worktree
-  untouched; then `implement` runs.
+  `reconcile.superseded {cause: dirty-worktree}`. The runner returns a
+  workspace a replay left detached to the unchanged build branch, carrying
+  the changes (Git refuses rather than overwrite one); then `implement` runs.
 - **A frozen preparation with a publish intent** settles first: the runner
   stores the undeclared changes as a binary patch artifact
   `dirty-worktree-<escalation>`, records observation
@@ -6585,7 +6586,9 @@ conflicted generated files with their commands (`generated`) and a failure's
 from the checkout's `autobuild.toml`. Repositories that declare nothing are unaffected.
 Before a replay, every clean-tree gate classifies uncommitted tracked changes:
 when every dirty path is declared, the runner restores them to `HEAD` and
-records one deduplicated `followup` observation; when any path is undeclared,
+records one deduplicated `followup` observation. The same classification runs
+before a completed automatic replay or a frozen intended candidate publishes,
+whatever recovery path reached it; when any path is undeclared,
 preparation refuses without touching anything and raises
 `policy/dirty-worktree` naming those paths (§11). A fresh automatic restack
 and a fresh epilogue reconcile check before `restack.prepared` or

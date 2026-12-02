@@ -1105,6 +1105,18 @@ export class BuildRunner {
         'a cherry-pick occupies the workspace; a dirty preparation cannot be superseded',
       )
     await this.assertAutomaticRewriteOwnership()
+    // A replay that already ran left HEAD detached on the abandoned candidate.
+    // Return to the unchanged build branch, carrying the dirt for implement;
+    // Git refuses rather than overwrite a change, so nothing is lost.
+    const { exec, workspacePath, branch } = this.deps
+    const current = await exec(['git', 'symbolic-ref', '-q', 'HEAD'], { cwd: workspacePath })
+    if (current.exitCode !== 0 || current.stdout.trim() !== `refs/heads/${branch}`) {
+      const checkout = await exec(['git', 'checkout', '-q', branch], { cwd: workspacePath })
+      if (checkout.exitCode !== 0)
+        throw new Error(
+          `cannot return the workspace to ${branch} without overwriting local changes: ${checkout.stderr.trim() || checkout.stdout.trim()}`,
+        )
+    }
     await this.deps.store.append(this.deps.slug, {
       actor: KERNEL,
       type: 'reconcile.superseded',
@@ -2657,6 +2669,14 @@ export class BuildRunner {
         facts.log.restack.regeneration?.outcome === 'resolved'
           ? facts.log.restack.regeneration
           : undefined
+      // The automatic replay is complete, whichever recovery path reached it
+      // (a fresh replay, a cherry-pick recovered before its replay fact, an
+      // adopted regeneration): tracked dirt is never part of the candidate.
+      await settleTrackedDirt(deps, {
+        operation: 'restack',
+        id: transaction.id,
+        prefix: 'cannot publish a replay over local changes',
+      })
       const result = await this.deps.exec(['git', 'rev-parse', 'HEAD'], {
         cwd: this.deps.workspacePath,
       })

@@ -147,7 +147,8 @@ export type Decision =
       dirtyRecovery?: string
     }
   /** An answered dirty-worktree escalation abandons a frozen preparation that
-   * has no publish intent. The worktree is left untouched. */
+   * has no publish intent. The worktree keeps the dirt; HEAD returns to the
+   * build branch if a replay detached it. */
   | {
       kind: 'supersede-dirty-preparation'
       escalation: string
