@@ -99,4 +99,7 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'repositoryReadFacts/shape/ez3eddcdoo': '#1409 pass cursors and stage timings',
   'repositoryReadFacts/fold/0xl1c98cpy': '#1409 latest dispatcher.pass-cursors is carried forward',
   'repositoryReadFacts/shape/70jpyc3nd3': '#1415 launch step, cut instance in deferred hint',
+  'repositoryReadFacts/shape/unl0u1aq73': '#1431 intended workDeadlineAt and claimDeferred',
+  'ticketPreparation/shape/o2u9rxe2bv': '#1431 intended workDeadlineAt and claimDeferred',
+  'repositoryReadFacts/fold/3vtj9fjj4k': '#1431 deferredWork carries tickets',
 }

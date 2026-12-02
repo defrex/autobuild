@@ -89,10 +89,13 @@ export interface RepositoryReadAcc {
   scanSeq?: number
   scan?: Extract<RepositoryEvent, { type: 'dispatcher.ticket-scan-completed' }>['payload']
   /** The latest `dispatcher.work-deferred` hint: builds the next tick sweeps
-   * first. */
+   * first, and carried ticket-preparation attempts it resumes first. */
   deferredWork?: {
     seq: number
     builds: Extract<RepositoryEvent, { type: 'dispatcher.work-deferred' }>['payload']['builds']
+    tickets?: NonNullable<
+      Extract<RepositoryEvent, { type: 'dispatcher.work-deferred' }>['payload']['tickets']
+    >
   }
   /** The latest `dispatcher.pass-cursors` hint: where each rotated loop of
    * the next bounded pass continues. */
@@ -259,7 +262,11 @@ export const repositoryReadFactsReducer = defineReducer({
         acc.scanSeq = event.seq
       }
       if (event.type === 'dispatcher.work-deferred')
-        acc.deferredWork = { seq: event.seq, builds: event.payload.builds }
+        acc.deferredWork = {
+          seq: event.seq,
+          builds: event.payload.builds,
+          ...(event.payload.tickets !== undefined ? { tickets: event.payload.tickets } : {}),
+        }
       if (event.type === 'dispatcher.pass-cursors')
         acc.passCursors = { seq: event.seq, cursors: event.payload.cursors }
       if (event.type === 'dispatcher.run-started') acc.latestRun = event.payload.run

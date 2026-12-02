@@ -83,6 +83,8 @@ export interface PassStagePartRecord {
   items: number
   total?: number
   stopped?: PassStop
+  /** Tickets whose preparation this part carried to the next pass. */
+  carried?: string[]
 }
 
 export interface PassStageRecord {
@@ -91,8 +93,13 @@ export interface PassStageRecord {
   items: number
   total?: number
   stopped?: PassStop
+  /** Tickets whose preparation the stage carried to the next pass (#1431). */
+  carried?: string[]
   parts?: PassStagePartRecord[]
 }
+
+/** Most ticket ids one stage or part record carries. */
+const MAX_CARRIED = 8
 
 function strongest(a: PassStop | undefined, b: PassStop | undefined): PassStop | undefined {
   if (a === 'deadline' || b === 'deadline') return 'deadline'
@@ -100,8 +107,9 @@ function strongest(a: PassStop | undefined, b: PassStop | undefined): PassStop |
 }
 
 /** One stage's record from its parts: items and totals add, a part with no
- * reported total leaves the stage total unknown, and the strongest stop
- * marker wins. `parts` is kept only for a stage with more than one part. */
+ * reported total leaves the stage total unknown, the strongest stop marker
+ * wins and carried tickets are unioned (capped). `parts` is kept only for a
+ * stage with more than one part. */
 export function aggregateStage(
   stage: PassStage,
   ms: number,
@@ -110,10 +118,12 @@ export function aggregateStage(
   let items = 0
   let total: number | undefined = 0
   let stopped: PassStop | undefined
+  const carried = new Set<string>()
   for (const part of parts) {
     items += part.items
     total = total === undefined || part.total === undefined ? undefined : total + part.total
     stopped = strongest(stopped, part.stopped)
+    for (const id of part.carried ?? []) carried.add(id)
   }
   return {
     stage,
@@ -121,6 +131,7 @@ export function aggregateStage(
     items,
     ...(total !== undefined ? { total } : {}),
     ...(stopped !== undefined ? { stopped } : {}),
+    ...(carried.size > 0 ? { carried: [...carried].slice(0, MAX_CARRIED) } : {}),
     ...(parts.length > 1 ? { parts: parts.map((part) => ({ ...part })) } : {}),
   }
 }
@@ -128,8 +139,12 @@ export function aggregateStage(
 const progress = (items: number, total: number | undefined) =>
   total === undefined ? `${items}` : `${items}/${total}`
 
+const carriedText = (carried: readonly string[] | undefined) =>
+  carried !== undefined && carried.length > 0 ? ` carried ${carried.join(', ')}` : ''
+
 /** The dispatch log's `stages:` summary, for example
- * `settlement 3.1s 6/11 (executions 5/9, harvest 1/2, sandboxes 0/0) · janitor 131.4s 4/12 (share)`. */
+ * `settlement 3.1s 6/11 (executions 5/9, harvest 1/2, sandboxes 0/0) · janitor 131.4s 4/12 (share)`.
+ * A carried preparation reads `intake 2.4s 0/22 (tickets 0/22 carried FLINT-1490, …)`. */
 export function formatPassStages(records: readonly PassStageRecord[]): string {
   return records
     .map((record) => {
@@ -137,10 +152,10 @@ export function formatPassStages(records: readonly PassStageRecord[]): string {
         ? ` (${record.parts
             .map(
               (part) =>
-                `${part.part} ${progress(part.items, part.total)}${part.stopped ? ` ${part.stopped}` : ''}`,
+                `${part.part} ${progress(part.items, part.total)}${carriedText(part.carried)}${part.stopped ? ` ${part.stopped}` : ''}`,
             )
             .join(', ')})`
-        : ''
+        : carriedText(record.carried)
       const stopped = record.stopped ? ` (${record.stopped})` : ''
       return `${record.stage} ${(record.ms / 1000).toFixed(1)}s ${progress(record.items, record.total)}${parts}${stopped}`
     })
@@ -178,6 +193,7 @@ interface PartState {
   started: number
   total?: number
   stopped?: PassStop
+  carried?: string[]
 }
 
 interface RunningStage {
@@ -242,6 +258,15 @@ export class PassStageTracker {
     return this.running?.parts.find((candidate) => candidate.part === part)?.started ?? 0
   }
 
+  /** Record that `part` carried `ticket`'s preparation to the next pass. */
+  carry(part: PassStagePart, ticket: string): void {
+    const state = this.enter(part)
+    if (state === undefined) return
+    state.carried ??= []
+    if (!state.carried.includes(ticket) && state.carried.length < MAX_CARRIED)
+      state.carried.push(ticket)
+  }
+
   stop(part: PassStagePart, stopped: PassStop): void {
     const state = this.enter(part)
     if (state !== undefined) state.stopped = strongest(state.stopped, stopped)
@@ -283,11 +308,12 @@ export class PassStageTracker {
     return aggregateStage(
       running.stage,
       this.clock() - running.startedAt,
-      running.parts.map(({ part, items, total, stopped }) => ({
+      running.parts.map(({ part, items, total, stopped, carried }) => ({
         part,
         items,
         ...(total !== undefined ? { total } : {}),
         ...(stopped !== undefined ? { stopped } : {}),
+        ...(carried !== undefined ? { carried: [...carried] } : {}),
       })),
     )
   }
