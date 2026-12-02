@@ -144,7 +144,7 @@
     "prepare": "husky",
     "test": "bun tools/test-temp-leaks.ts unit",
     "test:integration": "bun tools/test-temp-leaks.ts integration",
-    "typecheck": "node --max-old-space-size=4096 ./node_modules/typescript/bin/tsc --noEmit",
+    "typecheck": "node --max-old-space-size=8192 ./node_modules/typescript/bin/tsc --noEmit",
     "ui:catalog": "bun packages/ui/scripts/catalog.ts",
     "ui:tokens": "bun packages/ui/scripts/tokens.ts",
     "ui:web": "bun packages/ui/scripts/web.ts"
