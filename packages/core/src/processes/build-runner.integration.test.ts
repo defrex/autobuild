@@ -1086,7 +1086,8 @@ describe('setup command (§16.1)', () => {
     const state = await h.br.run()
     expect(state.status).toBe('running') // full §15.6 pipeline, unimpeded
 
-    expect(h.execCalls[0]).toEqual({
+    // Only the tracked-dirt probe around setup may precede it.
+    expect(h.execCalls.find((c) => c.cmd[1] !== 'status')).toEqual({
       cmd: ['sh', '-c', 'bun install'],
       cwd: h.workspacePath,
     })
@@ -1102,7 +1103,10 @@ describe('setup command (§16.1)', () => {
     const h = await makeHarness({ configToml: TOML_WITH_SETUP })
     await h.br.attach()
     await h.br.attach() // a fresh sandbox resuming would attach again
-    expect(h.execCalls.map((c) => c.cmd[2])).toEqual(['bun install', 'bun install'])
+    expect(h.execCalls.filter((c) => c.cmd[0] === 'sh').map((c) => c.cmd[2])).toEqual([
+      'bun install',
+      'bun install',
+    ])
   })
 
   for (const failure of ['nonzero exit', 'exec exception'] as const) {
