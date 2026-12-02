@@ -675,6 +675,7 @@ test('composed ticket routing binds delegated harvest access to its authenticate
   await f.store.claimRepoLease(A, 'dispatcher', 60000)
   const opened: string[] = []
   const service = createHostedStoreService({
+    logRequest: () => {},
     openTicketPolicy: async () => new MemoryTicketPolicyStore(),
     env: {
       AB_STORE_SECRET: secret,

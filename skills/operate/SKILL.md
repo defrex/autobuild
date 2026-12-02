@@ -1155,6 +1155,11 @@ started; priority-ordered admission and intake loops keep their order.
 deadline stopped. The same stage or part stopping at the deadline on
 invocation after invocation means one visit there outlasts the window: report
 it with those lines.
+The hosted store service logs one `autobuild.store-request` line per request
+naming its caller: dispatcher invocation, run and stage, build or harvest
+runner, or operator client (`cli`, `mcp`, `web`). For a store traffic burst or
+database pressure, report the callers and stages that dominate those lines;
+`caller: null` is an older client.
 
 Leaf restack and reconcile publication retry classified transient forge or transport
 failures six times after the initial attempt, waiting 30, 60, 120, 240, 300 and

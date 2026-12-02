@@ -5,7 +5,9 @@ contract at
 `/operator/v1/repos/{repo}`. It is versioned with remote store protocol **7**.
 Every request must send `X-Autobuild-Version`,
 `X-Autobuild-Protocol-Version: 7`, and `Authorization: Bearer …`. Identity is
-checked before authentication or resource lookup.
+checked before authentication or resource lookup. The optional, diagnostic
+`X-Autobuild-Caller` header follows the remote store protocol's transport
+conventions.
 
 Project credentials are opaque `abp_1_<id>_<secret>` bearer values bound to one
 registered normalized repository. The service stores only a SHA-256 digest of
@@ -210,7 +212,10 @@ deployment can host operator sandboxes, and each call is gated per repository
 on the latest deposited effective config. A closed gate is a `409 refusal`
 with code `sandbox-orchestrator-disabled`, `sandbox-no-effective-config`,
 `sandbox-effective-config-invalid`, `sandbox-credentials-missing` or
-`sandbox-backend-unavailable`.
+`sandbox-backend-unavailable`. Hosted `/mcp` tool calls reach this route
+with the caller attribution `X-Autobuild-Caller: kind=operator;client=mcp`
+(see the remote store protocol's transport conventions), so the service's
+request logs can tell them apart.
 
 ### Per-repository MCP URLs
 
@@ -330,7 +335,9 @@ the browser user's human actor while no token or signing secret reaches client
 code. Responses are private/no-store; 401 requires reauthentication.
 Polling clients may use a two-second interval. The gateway provides no
 streaming transport; `ab watch` polls store event reads client-side. Delegated bearer tokens remain
-server-side.
+server-side. Delegated requests carry `X-Autobuild-Caller:
+kind=operator;client=web`, set by the gateway; a browser cannot choose its
+own attribution.
 
 The API does not expose phase-session commands, runner startup, a push or
 long-poll streaming transport, or a generic event-append operation; event

@@ -271,6 +271,7 @@ test('composed service retries credential-store opening, checks warm revocation,
   let opens = 0
   const backing = new MemoryBuildStore()
   const service = createHostedStoreService({
+    logRequest: () => {},
     openTicketPolicy: async () => new MemoryTicketPolicyStore(),
     env: {
       AB_STORE_SECRET: 'secret',
