@@ -4,7 +4,7 @@
   "title": "Troubleshooting",
   "group": "reference",
   "description": "Diagnose configuration, idle dispatch, authentication, stalled builds, sandbox recovery steps, and project selection.",
-  "textHash": "f074ac9c6a04e0436ebaed44a70c5cc4ba995494a546e0d9d20447c39b1e662d",
+  "textHash": "b41c97793ae6c56da3ec1a958925a2dff58be6ac27a40367573c734f638ac103",
   "headings": [
     "Invalid configuration",
     "tick: idle with expected work",
@@ -12,6 +12,7 @@
     "Authentication failures",
     "Stuck or wedged builds",
     "Infrastructure escalation names a recovery step",
+    "A ticket is carried on several invocations in a row",
     "A build stays STARTING with repeated deferral lines",
     "A provision is cut off at teardown on several invocations",
     "A sandbox provisioning command fails or times out",
