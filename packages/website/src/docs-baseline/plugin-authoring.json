@@ -4,7 +4,7 @@
   "title": "Writing a plugin",
   "group": "guides",
   "description": "Build, contract-test, package, and publish an Autobuild infrastructure adapter.",
-  "textHash": "87ac15ed9298de185e6d22b64485123cb4087c7a7c7ba998c3a6f851f1f6fe10",
+  "textHash": "6eddd9fe25a1f1941e878e0b751370d9ee7bf1b0a3d710a98766359c845d4168",
   "headings": [
     "1. Choose the port and preserve its semantics",
     "2. Create a repository-local module",
