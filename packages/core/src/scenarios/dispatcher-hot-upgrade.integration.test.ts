@@ -1,7 +1,20 @@
 import { inheritedGitConfigIsolation } from '../testing/git-config-isolation'
 import { temporaryDirectories as ownTempDirectories } from '../testing/temp-directories'
 import { afterAll, expect, test } from 'bun:test'
-import { cp, mkdir, readFile, writeFile, rm } from 'node:fs/promises'
+import {
+  chmod,
+  cp,
+  link,
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  readlink,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { prepareRuntime } from '../cli/dispatch-runtime-cache'
@@ -13,24 +26,84 @@ import type { RepositoryEvent } from '../events/repository'
 
 const mkdtempForFile = ownTempDirectories(afterAll)
 
-let seed: Promise<{ root: string; layers: string }> | undefined
-/** Prepares the unmodified distribution once per file and copies it into
+interface Seed {
+  /** The prepared runtime without its `node_modules`: every file a case may rewrite. */
+  code: string
+  /** The dependency layer's `node_modules`, byte-identical to a prepared runtime's. */
+  dependencies: string
+  /** The seed checkout's runtime layer cache. */
+  layers: string
+}
+
+let seed: Promise<Seed> | undefined
+
+/** Recreates `source` at `target` with every regular file hard-linked, so the
+ * copy costs directory inodes and no file data. The linked tree shares its
+ * content with `source` and every other link of it: callers must treat it as
+ * read-only and never write through it. Symlinks are recreated verbatim and
+ * directory modes are applied after their children exist, so a read-only
+ * source directory cannot block linking into it. */
+async function linkTree(source: string, target: string): Promise<void> {
+  const directories: Array<{ path: string; mode: number }> = []
+  const walk = async (from: string, to: string): Promise<void> => {
+    const info = await lstat(from)
+    if (info.isDirectory()) {
+      await mkdir(to)
+      directories.push({ path: to, mode: info.mode & 0o7777 })
+      for (const name of await readdir(from)) await walk(join(from, name), join(to, name))
+    } else if (info.isSymbolicLink()) await symlink(await readlink(from), to)
+    else if (info.isFile()) await link(from, to)
+    else throw new Error(`cannot link unsupported entry ${from}`)
+  }
+  await walk(source, target)
+  for (const { path, mode } of directories.reverse()) await chmod(path, mode)
+}
+
+/** Prepares the unmodified distribution once per file and installs it at
  * `destination`, plus the dependency layer into `repo`'s runtime cache so the
- * launcher's own preparation reuses it, as a per-test preparation would. */
+ * launcher's own preparation reuses it, as a per-test preparation would.
+ *
+ * Everything a case may rewrite (manifests, sources, lockfile, configs) is a
+ * private copy. The immutable dependency trees, `node_modules` and the layer
+ * cache, are hard-linked from the seed: no case or launcher writes them, and
+ * deep copies of them made this file's temporary footprint large enough to
+ * exhaust a shared `/tmp` under concurrent verify (#1453). */
 async function seedInstallation(repo: string, destination: string): Promise<void> {
   seed ??= (async () => {
     const checkout = join(await mkdtempForFile(join(tmpdir(), 'ab-hot-upgrade-seed-')), 'checkout')
     await mkdir(checkout)
     const prepared = await prepareRuntime(distributionRoot(), checkout)
     releasePreparedRuntime(prepared.root)
-    return { root: prepared.root, layers: join(checkout, '.autobuild/runtime/layers') }
+    const layers = join(checkout, '.autobuild/runtime/layers')
+    const entries = await readdir(layers)
+    if (entries.length !== 1)
+      throw new Error(`seed expected exactly one dependency layer, found ${entries.join(', ')}`)
+    // A prepared runtime's node_modules is a verbatim copy of its layer's, so
+    // cases link from the layer and the seed drops its own copy.
+    await rm(join(prepared.root, 'node_modules'), { recursive: true })
+    return {
+      code: prepared.root,
+      dependencies: join(layers, entries[0]!, 'distribution/node_modules'),
+      layers,
+    }
   })()
-  const { root, layers } = await seed
-  await cp(root, destination, { recursive: true, verbatimSymlinks: true })
-  await cp(layers, join(repo, '.autobuild/runtime/layers'), {
-    recursive: true,
-    verbatimSymlinks: true,
-  })
+  const { code, dependencies, layers } = await seed
+  await cp(code, destination, { recursive: true, verbatimSymlinks: true })
+  await linkTree(dependencies, join(destination, 'node_modules'))
+  await mkdir(join(repo, '.autobuild/runtime'), { recursive: true })
+  await linkTree(layers, join(repo, '.autobuild/runtime/layers'))
+  // Guard the copy/link boundary: a linked mutable file would let one case
+  // corrupt the seed and its siblings, and a deep-copied dependency tree
+  // would bring the footprint back.
+  if ((await stat(join(destination, 'package.json'))).nlink !== 1)
+    throw new Error(`seeded ${destination}/package.json must be a private copy`)
+  const probe = 'semver/package.json'
+  const [linked, shared] = await Promise.all([
+    stat(join(destination, 'node_modules', probe)),
+    stat(join(dependencies, probe)),
+  ])
+  if (linked.ino !== shared.ino || linked.dev !== shared.dev)
+    throw new Error(`seeded node_modules must hard-link the seed's dependency layer`)
 }
 
 /** Real 60 s leases make a crashed successor's authority outlive it, so the
