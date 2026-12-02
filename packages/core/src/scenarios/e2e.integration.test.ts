@@ -267,7 +267,7 @@ test('a. happy path: ready ticket → dispatch → pipeline → PR → janitor m
   await h.dispatcher.tick()
   expect(reduceBuild(await h.events(SLUG)).landing?.decision?.mode).toBe('auto')
   expect(h.forge.isAutoMergeEnabled(1)).toBe(true)
-  // Janitor epilogue (§15.7, D1): merged → release → complete → ticket Done.
+  // Janitor epilogue (§15.7, D1): merged → ticket Done → complete → release.
   h.forge.setPrState(1, { state: 'merged', sha: 'squash-1' })
   const tick2 = await h.dispatcher.tick()
   // claimRaces is 0, where it was 1 before the ready state gated the scan.
@@ -289,10 +289,8 @@ test('a. happy path: ready ticket → dispatch → pipeline → PR → janitor m
     // The sweep records the finished pipeline, freeing its capacity slot.
     'pipeline.settled',
     'pr.merged',
-    'workspace.fenced',
-    'workspace.commits-preserved',
-    'workspace.released',
     'build.completed',
+    'workspace.released',
   ])
   expect(ofType(final, 'pr.merged')[0]!.payload).toEqual({
     sha: 'squash-1',
@@ -516,12 +514,10 @@ test('plugin-selected workspace drives runner, PR polling, and terminal release 
       branch: BRANCH,
     },
   ])
-  expect(typesOf(await h.events(SLUG)).slice(-5)).toEqual([
+  expect(typesOf(await h.events(SLUG)).slice(-3)).toEqual([
     'pr.merged',
-    'workspace.fenced',
-    'workspace.commits-preserved',
-    'workspace.released',
     'build.completed',
+    'workspace.released',
   ])
 }, 30_000)
 
@@ -786,13 +782,7 @@ test('local-git defers for missing identity, then merges under repository identi
   // A later independent state read observes the pending landing and completes.
   expect(await h.dispatcher.tick()).toEqual({ ...noRequests, merged: 1 })
   const final = await h.events(SLUG)
-  expect(typesOf(final).slice(-5)).toEqual([
-    'pr.merged',
-    'workspace.fenced',
-    'workspace.commits-preserved',
-    'workspace.released',
-    'build.completed',
-  ])
+  expect(typesOf(final).slice(-3)).toEqual(['pr.merged', 'build.completed', 'workspace.released'])
   expect(ofType(final, 'pr.merged')[0]!.payload.sha).toBe(landed)
   expect(await git(['show', '-s', '--format=%P', landed], h.origin)).toBe(initialBase)
   expect(await git(['show', '-s', '--format=%an <%ae>%n%cn <%ce>', landed], h.origin)).toBe(

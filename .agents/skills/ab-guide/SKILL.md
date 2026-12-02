@@ -584,8 +584,10 @@ The distinctions that change an administrator's answer:
   `node.history-retained` (node) record the non-forge outcomes. Workspace
   preservation of unpublished commits is strict: archive ref, else store copy
   (`workspace.commits-retained`), else the release is refused. Abort cleanup
-  is the one exception: when preservation fails it records
-  `workspace.commits-lost` and releases.
+  is one exception: when preservation fails it records
+  `workspace.commits-lost` and releases. Merged completion is the other: a
+  merged build completes first and its workspace is released without
+  preservation, since the merged commit is on the target.
   `github` publishes through GitHub. `local-git` performs no remote/network/`gh`
   operation: durable PR records live under private Git refs, and the review
   locator is `refs/heads/ab/<slug>`. Once merge authorization (auto or consent;
@@ -1240,8 +1242,8 @@ phase failure or retrying the completed phase. Without a terminal, the oversized
 write follows the parking policy above. Other store statuses retain their
 existing retry policy.
 
-Before releasing or replacing a build workspace, the dispatcher confirms a
-non-destructive execution fence for the exact workspace and execution generation.
+Before releasing or replacing a build workspace, other than completing a
+merged build, the dispatcher confirms a non-destructive execution fence for the exact workspace and execution generation.
 It preserves unpublished branch commits and distinct detached producer candidates
 under immutable `refs/autobuild/archive/<build>/<sha>` refs, verifies their exact
 readback, and records `workspace.commits-preserved` before cleanup. Where the
@@ -1267,7 +1269,12 @@ cleanup records `workspace.commits-preserved` (or `workspace.commits-retained`)
 carrying forward earlier preserved heads, then releases and replaces it. Unknown fencing, inspection, transport, or
 receipt-write outcomes leave the workspace and snapshots intact, except under
 abort cleanup, which records `workspace.commits-lost` and tears the workspace
-down. A workspace
+down. Merged completion skips this ordering: the janitor records
+`build.completed` first, then releases the workspace without a fence,
+preservation or resume, since the merged commit is on the target. A pending
+publication still passes the merged pre-release guard before cleanup, and a
+cleanup the pass cannot finish stays pending (`releasePending`) and retries
+on later janitor visits. A workspace
 flagged by `workspace.cleanup-required` is never launched into: the dispatcher
 releases it and provisions the next generation. Provisioning cut off by a
 recorded dispatcher teardown is the exception: the next invocation asks the
@@ -2843,7 +2850,7 @@ parenthesized note beside it (`merge decision`) says which case. The header's
 | green | held | `ABORTING` | an abort was requested and the runner is still stopping |
 | teal | requested | `QUEUED` | parked work waiting for admission; the note names the request (`resume`, `reconcile`, `verification`, `reopen`, `propose`) and marks urgent, high and low waiters |
 | amber | none | `WAITING` | a finished pipeline waiting for a merge decision (`merge decision`) or on hold (`on hold`), an entered ticket wait (`on <ids>`), or a `revise-spec` answer waiting for its revision (`spec revision`) |
-| amber | none | `MERGING` | a finished pipeline with merge consent, waiting for merge gates or the forge |
+| amber | none | `MERGING` | a finished pipeline with merge consent, waiting for merge gates or the forge, or a merged PR whose completion is pending (`merged`) |
 | amber | none | `PAUSED` | an acknowledged pause |
 | amber | none | `COLLECTING` | an integration build collecting child work |
 | red | none | `BLOCKED` | an open escalation other than a ticket wait's own, or a failed node verification waiting for a repair child; the note `done` marks a completed build whose open escalation awaits acknowledgement |

@@ -793,14 +793,15 @@ lock: a legacy dead session may remain open, while an actual takeover closes it
 explicitly.
 
 `processes/workspace-preservation.ts` owns the non-destructive fence, immutable
-checkpoint and durable receipt ordering shared by both release paths in the
-dispatcher. `ports/workspace/commit-preservation.ts` inventories the unpublished
+checkpoint and durable receipt ordering shared by the dispatcher's release
+paths; merged completion bypasses it (see
+[Leaf and reconcile restacking](#leaf-and-reconcile-restacking)). `ports/workspace/commit-preservation.ts` inventories the unpublished
 change and restores exact refs or store copies, keeping detached producer objects
 separate from the named branch. Provider provisioning and start failures signal
 `WorkspaceCleanupRequired`; they cannot delete an existing build checkout.
 
-Before releasing or replacing a build workspace, the dispatcher confirms a
-non-destructive execution fence for the exact workspace and execution generation.
+Before releasing or replacing a build workspace, other than completing a
+merged build, the dispatcher confirms a non-destructive execution fence for the exact workspace and execution generation.
 It preserves unpublished branch commits and distinct detached producer candidates
 under immutable `refs/autobuild/archive/<build>/<sha>` refs, verifies their exact
 readback, and records `workspace.commits-preserved` before cleanup. Where the
@@ -826,7 +827,12 @@ cleanup records `workspace.commits-preserved` (or `workspace.commits-retained`)
 carrying forward earlier preserved heads, then releases and replaces it. Unknown fencing, inspection, transport, or
 receipt-write outcomes leave the workspace and snapshots intact, except under
 abort cleanup, which records `workspace.commits-lost` and tears the workspace
-down. A workspace
+down. Merged completion skips this ordering: the janitor records
+`build.completed` first, then releases the workspace without a fence,
+preservation or resume, since the merged commit is on the target. A pending
+publication still passes the merged pre-release guard before cleanup, and a
+cleanup the pass cannot finish stays pending (`releasePending`) and retries
+on later janitor visits. A workspace
 flagged by `workspace.cleanup-required` is never launched into: the dispatcher
 releases it and provisions the next generation. Provisioning cut off by a
 recorded dispatcher teardown is the exception: the next invocation asks the
@@ -2197,8 +2203,18 @@ use the same order and record `node.history-retained`; node recovery restores
 reserved inputs before reading them and abandons a reservation whose inputs are
 kept nowhere. Workspace preservation (`preserveRetained`, `retainPreservedCopy`)
 is strict: archive ref, else store copy, else release is refused. Abort cleanup
-is the one exception: when preservation fails, `recordAbortPreservationFailure`
-records `workspace.commits-lost` and the release proceeds. A reused copy
+is one exception: when preservation fails, `recordAbortPreservationFailure`
+records `workspace.commits-lost` and the release proceeds. Merged completion is
+the other: `releaseMergedWorkspace` runs after `build.completed` and never
+fences, preserves or resumes, because the merged commit is on the target.
+Its pre-release publication guard (`mergedHeadCovers`) treats a pending
+`publication.requested` as covered when its commit equals the merged PR's head
+or landing, or a host-side forge ancestry proof places it below either. A
+covered request is recorded `publication.lost` without settlement; an uncovered
+request, or one whose ancestry is unknown, is settled as every release settles
+it. The guard runs before provider cleanup. Completion is already recorded, so
+a cleanup the pass cannot finish leaves `releasePending` on the build's digest
+and later janitor visits retry it. A reused copy
 keeps its saved base, which preservation retains in turn and
 `restoreRetainedHead` follows to a bounded depth.
 GitHub uses explicit Git transport leases; local-git uses shared-database
