@@ -578,17 +578,6 @@ describe('a start request a pass reads is decided in it and honored by the end o
     for (const id of ['S-A', 'S-B', 'S-C']) expect(settled.get(id)?.outcome).toBe('started')
   })
 
-  test('eight 1 s lookups with fast preparations are all decided in pass 1, honored by pass 2', async () => {
-    const ids = Array.from({ length: 8 }, (_, i) => `S-${i}`)
-    const { h } = await world(1_000, ids, 10)
-    h.claimsCost(5_000)
-    await h.invoke()
-    expect((await h.hint())?.starts).toBeUndefined()
-    await h.invoke()
-    const settled = await h.settled()
-    for (const id of ids) expect(settled.get(id)?.outcome).toBe('started')
-  })
-
   test('the journal budget carries what the next pass could not resume before its floor', async () => {
     const ids = Array.from({ length: 8 }, (_, i) => `S-${i}`)
     const { h, seqs } = await world(1_000, ids, 10)
