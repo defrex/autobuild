@@ -131,19 +131,22 @@ See [answering blocked builds](operating.md#answer-and-pause). Preserve event lo
 A step the invocation deadline defers is not a failure:
 
 - It charges no infrastructure attempt.
-- The dispatch log names it: `build <slug>: <step> deferred by the invocation budget`.
+- The dispatch log names it: `build <slug>: <step> deferred by the invocation budget`. The step is `provision`, `launch` or a recovery step.
 - The tick counts it as `recoveryDeferred` (or `provisioningDeferred`) and never reports `tick: idle`.
-- The next invocation runs that build first.
+- The build keeps its slot, and the next invocation runs it first.
+- A `launch` the deadline cut never waits on a lease TTL. Teardown fences the sandbox when the start was requested, then releases the lease; the next invocation's first stage finishes whatever teardown couldn't.
 
 See [Vercel sandbox recovery](configuration.md#vercel-sandbox).
 
 ## A build stays STARTING with repeated deferral lines
 
-**Symptom.** The same build logs `resume deferred by the invocation budget` or `provision deferred by the invocation budget` on several invocations in a row, and stays STARTING.
+**Symptom.** The same build logs `resume`, `provision` or `launch deferred by the invocation budget` on several invocations in a row, and stays STARTING.
 
 **Cause.** Even with the build served first, the hosted invocation budget can't fit the work. A provision needs about 150 s; a resume needs about 105 s by default (a realistic resume plus the cleanup reserve).
 
 **Action.** Report it to the instance operator: the invocation budget is too small for this work. Retrying the build doesn't help.
+
+A repeating `fence deferred by the invocation budget` line with an infrastructure failure at step `fence` is different: the provider can't confirm the sandbox stopped, so the cut launch's lease is kept and nothing relaunches. Check the sandbox in the provider.
 
 ## A stage keeps stopping at the work deadline
 

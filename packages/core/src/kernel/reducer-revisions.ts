@@ -98,4 +98,5 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'repositoryReadFacts/fold/5porrk9y1h': '#1406 latest dispatcher.work-deferred is carried forward',
   'repositoryReadFacts/shape/ez3eddcdoo': '#1409 pass cursors and stage timings',
   'repositoryReadFacts/fold/0xl1c98cpy': '#1409 latest dispatcher.pass-cursors is carried forward',
+  'repositoryReadFacts/shape/70jpyc3nd3': '#1415 launch step, cut instance in deferred hint',
 }

@@ -2531,7 +2531,9 @@ export async function deferredWorkReadBudget(): Promise<void> {
   const repo = '/repos/deferred-work'
   const sha = 'a'.repeat(40)
   const config = parseConfig('[tickets]\nsource = "file"\nreadyState = "Ready"\n')
-  async function world(length: number, unrelated: number) {
+  /** `queued`: the carried build was claimed and admitted but never
+   * provisioned (#1415). */
+  async function world(length: number, unrelated: number, carried: 'leaf' | 'queued' = 'leaf') {
     let now = Date.parse('2026-12-01T00:00:00.000Z')
     const clock = () => new Date(now)
     const store = new MemoryBuildStore({ clock })
@@ -2557,7 +2559,7 @@ export async function deferredWorkReadBudget(): Promise<void> {
     await store.createBuild(created(slug))
     await seedBuildFiller(store, slug, length, INERT_BUILD_FILLER)
     const ticket = { source: 'fake', id: `T-${slug}`, title: slug }
-    for (const event of [
+    const seeded = [
       {
         type: 'workspace.provisioned',
         payload: {
@@ -2579,9 +2581,11 @@ export async function deferredWorkReadBudget(): Promise<void> {
         type: 'execution.ended',
         payload: { instance: 'i-1', workspaceRef: 'carried-g0', outcome: 'completed', exitCode: 0 },
       },
-    ])
+    ]
+    for (const event of carried === 'queued' ? seeded.slice(1, 3) : seeded)
       await store.append(slug, { actor: DISPATCHER, ...event } as never)
-    await store.append(slug, { actor: KERNEL, type: 'plan.started', payload: { round: 1 } })
+    if (carried === 'leaf')
+      await store.append(slug, { actor: KERNEL, type: 'plan.started', payload: { round: 1 } })
     now += 3_600_000
     const launches: string[] = []
     const dispatcher = () =>
@@ -2598,9 +2602,13 @@ export async function deferredWorkReadBudget(): Promise<void> {
               snapshots: { outcome: 'confirmed', deleted: 0 },
             }),
           },
-          provision: async () => {
-            throw new Error('not used')
-          },
+          provision: async (input) => ({
+            provider: 'remote-test',
+            ref: `${input.branch}-g${input.generation ?? 0}`,
+            path: '/remote/workspace',
+            branch: input.branch,
+            base: { source: 'existing' as const, sha },
+          }),
           release: async () => {},
         },
         forge: (() => {
@@ -2623,7 +2631,19 @@ export async function deferredWorkReadBudget(): Promise<void> {
     await readBuildDigests(store, repo)
     await readBuildFacts(store, slug)
     for (let i = 1; i <= unrelated; i++) await readBuildFacts(store, `deferred-${i}`)
-    const carry = (builds: { slug: string; step: 'resume' }[]) =>
+    // The dispatch budget the carried build's dispatch completion reads.
+    if (carried === 'queued')
+      await store.getReducerValue(
+        { kind: 'build', slug },
+        { reducer: 'dispatchFailureBudget', args: { infrastructureOwnsWorkspace: true } },
+      )
+    const carry = (
+      builds: {
+        slug: string
+        step: 'resume' | 'provision' | 'launch' | 'fence'
+        instance?: string
+      }[],
+    ) =>
       store.appendRepo(repo, {
         actor: DISPATCHER,
         type: 'dispatcher.work-deferred',
@@ -2642,6 +2662,7 @@ export async function deferredWorkReadBudget(): Promise<void> {
       })
       const whole = await measureStoreReads(store, async () => {
         await ticking.tick({ acceptNewWork: false })
+        await ticking.drainProvisioning()
       })
       return { early: early!, carriedCalls: whole.slugs[slug] ?? 0 }
     }
@@ -2694,11 +2715,70 @@ export async function deferredWorkReadBudget(): Promise<void> {
   const withoutHint = (await swept.tick()).carriedCalls
   expect(carried.launches).toEqual(swept.launches)
   expect(withHint).toBeLessThanOrEqual(withoutHint)
+
+  // #1415: carried starts. A first provision on a claimed, never-provisioned
+  // build; a launch the work deadline cut; and a cut launch whose fence is
+  // still owed while its instance holds the lease. Each costs the same at
+  // every history length and fleet size, reads only the carried build's
+  // tail, and finishes its start in the early stage.
+  const starts: Record<string, unknown[]> = {}
+  const carriedStarts = [
+    { kind: 'provision', world: 'queued', entry: { step: 'provision' } },
+    { kind: 'launch', world: 'leaf', entry: { step: 'launch' } },
+    { kind: 'fence', world: 'leaf', entry: { step: 'fence', instance: 'cut' } },
+  ] as const
+  // Both the history length and the fleet size differ between the two.
+  for (const [length, unrelated] of [
+    [100, 20],
+    [100_000, 200],
+  ] as const)
+    for (const { kind, world: shape, entry } of carriedStarts) {
+      const w = await world(length, unrelated, shape)
+      if (shape === 'leaf') {
+        // Warm the leaf's launch values once, as the resume case does.
+        await w.carry([])
+        await w.tick()
+        w.launches.length = 0
+      }
+      if (kind === 'fence') expect(await w.store.claimLease(w.slug, 'cut', 86_400_000)).toBe(true)
+      await w.carry([{ slug: w.slug, ...entry }])
+      const { early, carriedCalls } = await w.tick()
+      expect(w.launches).toEqual([w.slug])
+      expect((await w.store.getBuild(w.slug))?.lease).toBeUndefined()
+      // Only the tail the setup appended, never the seeded history.
+      expect({
+        kind,
+        history: early.read.filter((row) => row.slug === w.slug && row.seq <= length).length,
+      }).toEqual({ kind, history: 0 })
+      const latest = (await w.store.getRepoEvents(repo)).findLast(
+        (event) => event.type === 'dispatcher.work-deferred',
+      )
+      expect(latest?.payload).toEqual({ builds: [] })
+      const runs = starts[kind] ?? []
+      runs.push({ calls: early.calls, slugs: early.slugs, carriedCalls })
+      starts[kind] = runs
+    }
+  for (const runs of Object.values(starts))
+    for (const other of runs.slice(1)) expect(other).toEqual(runs[0])
+
+  // The carried first provision replaces the recovery stage's dispatch
+  // completion, which then skips the build: no extra reads of it.
+  const queuedCarried = await world(100, 0, 'queued')
+  await queuedCarried.carry([{ slug: queuedCarried.slug, step: 'provision' }])
+  const queuedRecovered = await world(100, 0, 'queued')
+  const queuedWithHint = (await queuedCarried.tick()).carriedCalls
+  const queuedWithoutHint = (await queuedRecovered.tick()).carriedCalls
+  expect(queuedCarried.launches).toEqual(queuedRecovered.launches)
+  expect(queuedWithHint).toBeLessThanOrEqual(queuedWithoutHint)
   console.log('deferred work read budget', {
     histories: [100, 100_000],
     unrelated: [20, 200],
     earlyStageCalls: first!.calls,
     carriedCallsPerTick: { withHint, withoutHint },
+    carriedStartCalls: Object.fromEntries(
+      Object.entries(starts).map(([kind, runs]) => [kind, runs[0]]),
+    ),
+    queuedCallsPerTick: { withHint: queuedWithHint, withoutHint: queuedWithoutHint },
   })
 }
 

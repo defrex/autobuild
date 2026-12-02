@@ -360,6 +360,7 @@ import {
   recoveryStepOf,
   type WorkspaceRecoveryStep,
 } from '../ports/workspace/recovery-step'
+import { isLaunchCutByDeadline, type CutLaunch } from './launch-cut'
 import type {
   DependencyState,
   Forge,
@@ -686,14 +687,18 @@ export interface TickReport {
   provisioning: number
   /** Builds whose provisioning start was deferred because the bounded
    * invocation's remaining budget was shorter than the provider's
-   * provisioning estimate. Nothing is written; a later invocation starts it. */
+   * provisioning estimate, including a first provision right after a claim.
+   * The build is recorded in `dispatcher.work-deferred` and the next tick
+   * provisions it first. */
   provisioningDeferred: number
   /** Builds whose stopped-sandbox recovery, or a launch waiting on one, the
-   * invocation budget deferred this tick. Nothing is charged; the build is
-   * recorded in `dispatcher.work-deferred` and the next tick runs it first. */
+   * invocation budget deferred this tick, or whose launch the work deadline
+   * cut after its execution lease was claimed. Nothing is charged; the build
+   * is recorded in `dispatcher.work-deferred` and the next tick runs it
+   * first. */
   recoveryDeferred: number
-  /** One line per build whose deadline-gated work (a provision or a recovery
-   * step) this tick deferred for budget, naming the step. */
+  /** One line per build whose deadline-gated work (a provision, a cut launch
+   * or a recovery step) this tick deferred for budget, naming the step. */
   deferredDiagnostics: string[]
   /** Dispatch (§12): builds created and launched. With durable supervision
    * this counts ACCEPTED dispatches — durable boundaries recorded — not
@@ -963,8 +968,17 @@ export interface TickOpts {
 }
 
 /** Deadline-gated work a bounded invocation can defer for budget: a
- * provision, or a stopped-sandbox recovery step. */
-export type DeferredWorkStep = 'provision' | WorkspaceRecoveryStep
+ * provision, a runner launch the work deadline cut, or a stopped-sandbox
+ * recovery step. */
+export type DeferredWorkStep = 'provision' | 'launch' | WorkspaceRecoveryStep
+
+/** One `dispatcher.work-deferred` entry. `instance` names a deadline-cut
+ * execution whose exact-holder lease teardown could not settle. */
+interface DeferredWorkEntry {
+  slug: string
+  step: DeferredWorkStep
+  instance?: string
+}
 
 /** Most entries one `dispatcher.work-deferred` hint carries. */
 const MAX_DEFERRED_WORK = 64
@@ -1124,6 +1138,14 @@ export const SWEEP_PIN_CACHE_CAPACITY = 128
  * of recording a failure. */
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/** The report and dispatch-log line naming one deferral by build and step. */
+function deferralLine(slug: string, deferral: { step: DeferredWorkStep; detail?: string }): string {
+  return (
+    `build ${slug}: ${deferral.step} deferred by the invocation budget; the next invocation runs it first` +
+    (deferral.detail !== undefined ? ` — ${deferral.detail}` : '')
+  )
 }
 
 function stepAttributed(step: WorkspaceRecoveryStep, error: unknown): unknown {
@@ -1387,7 +1409,16 @@ export class Dispatcher {
   private tickLaunched: ReadonlySet<string> = new Set()
   /** Per tick, in insertion order: builds whose deadline-gated work this tick
    * deferred for budget, with the first step seen and an optional detail. */
-  private readonly tickDeferrals = new Map<string, { step: DeferredWorkStep; detail?: string }>()
+  private readonly tickDeferrals = new Map<
+    string,
+    { step: DeferredWorkStep; detail?: string; instance?: string }
+  >()
+  /** Per tick: deferrals already named in a report or teardown line. */
+  private readonly reportedDeferrals = new Set<string>()
+  /** Runner starts in flight in this process, including a deadline-cut
+   * launch's settlement and an intake claim's first dispatch. Bounded
+   * teardown awaits them (`settleCutStarts`). */
+  private readonly startsInFlight = new Set<Promise<unknown>>()
   /** Per tick: carried builds the early stage took up, which the lease sweep
    * then skips so no build is swept twice in one tick. */
   private readonly tickPrioritized = new Set<string>()
@@ -1396,10 +1427,10 @@ export class Dispatcher {
    * after its own early-stage pass showed it no longer needs priority. */
   private readonly carriedOutstanding = new Map<
     string,
-    { step: DeferredWorkStep; visited: boolean }
+    { step: DeferredWorkStep; visited: boolean; instance?: string }
   >()
   /** The durable hint as last read or written. */
-  private recordedDeferrals: { slug: string; step: DeferredWorkStep }[] = []
+  private recordedDeferrals: DeferredWorkEntry[] = []
   /** The current tick's options, for writes made from deferral sites. */
   private tickOpts: TickOpts = {}
   /** Serializes hint writes so concurrent deferral notes never race. */
@@ -1523,7 +1554,8 @@ export class Dispatcher {
   }
 
   /**
-   * One cron-friendly pass (§3.3): deferred deadline-gated work → settlement →
+   * One cron-friendly pass (§3.3): deferred deadline-gated work (carried
+   * provisions, cut launches and recoveries) → settlement →
    * janitor → interrupted dispatch recovery → optional startup resume →
    * lease sweep → dispatch. Startup resume is opt-in
    * because the CLI invokes it
@@ -1725,6 +1757,8 @@ export class Dispatcher {
     this.parkedSettled.clear()
     this.deferredAdmissions.clear()
     this.tickDeferrals.clear()
+    this.reportedDeferrals.clear()
+    this.deferralsFinished = false
     this.tickPrioritized.clear()
     this.carriedOutstanding.clear()
     this.deferralWriteFailure = undefined
@@ -1739,7 +1773,11 @@ export class Dispatcher {
     // The durable deferral hint from the previous invocation: zero extra
     // reads, it is part of the repository facts the refresh reduced.
     this.recordedDeferrals = (this.store.repositoryFacts().deferredWork?.builds ?? []).map(
-      ({ slug, step }) => ({ slug, step }),
+      ({ slug, step, instance }) => ({
+        slug,
+        step,
+        ...(instance !== undefined ? { instance } : {}),
+      }),
     )
     // The rotated loops' positions, from the same reduced facts: no read.
     this.passCursors =
@@ -1747,9 +1785,13 @@ export class Dispatcher {
         ? {}
         : { ...(this.store.repositoryFacts().passCursors?.cursors ?? {}) }
     this.nextPassCursors = { ...this.passCursors }
-    for (const { slug, step } of this.recordedDeferrals)
+    for (const { slug, step, instance } of this.recordedDeferrals)
       if (!this.carriedOutstanding.has(slug))
-        this.carriedOutstanding.set(slug, { step, visited: false })
+        this.carriedOutstanding.set(slug, {
+          step,
+          visited: false,
+          ...(instance !== undefined ? { instance } : {}),
+        })
     // A pending start request measures capacity from the facts this tick's
     // fleet-wide stages read anyway; keep them only then.
     this.store.retainBuildFacts(
@@ -1792,9 +1834,9 @@ export class Dispatcher {
     // open the first record listing of the next stage; each stage's own
     // per-iteration gate (below) covers a deadline that passes mid-stage.
     if (this.outOfBudget(opts)) return report
-    // Stage −1 — DEFERRED WORK: builds whose provision or stopped-sandbox
-    // recovery an earlier invocation deferred for budget are swept first,
-    // within half of the window that remains.
+    // Stage −1 — DEFERRED WORK: builds whose provision, cut launch or
+    // stopped-sandbox recovery an earlier invocation deferred for budget are
+    // served first, within half of the window that remains.
     if (!opts.observationOnly)
       await this.runStage('deferred', opts, (stageOpts) =>
         this.serviceDeferredWork(report, launched, paused, stageOpts),
@@ -1982,10 +2024,20 @@ export class Dispatcher {
   passReport(): TickReport | undefined {
     if (this.inFlightReport === undefined || this.tickOpts.deadlineAt === undefined)
       return undefined
-    return { ...structuredClone(this.inFlightReport), stages: this.pass.summary() }
+    const report = structuredClone(this.inFlightReport)
+    // The deferrals so far, counted as the finished tick would count them;
+    // a finished tick already counted them on its report.
+    if (!this.deferralsFinished)
+      for (const [slug, deferral] of this.tickDeferrals) {
+        if (deferral.step !== 'provision') report.recoveryDeferred += 1
+        report.deferredDiagnostics.push(deferralLine(slug, deferral))
+      }
+    return { ...report, stages: this.pass.summary() }
   }
 
   private inFlightReport: TickReport | undefined
+  /** Whether this tick's report already counts its deferrals. */
+  private deferralsFinished = false
 
   /** The repository listing every tick stage reads: unfiltered in a bounded
    * pass, where each build acted on is checked by `checkCompatibility`;
@@ -2995,7 +3047,22 @@ export class Dispatcher {
   /** The one guarded runner start. Every dispatcher path that starts a runner
    * goes through here, so the no-progress policy cannot depend on which path
    * runs. */
-  private async startRunner(slug: string, report: TickReport): Promise<LaunchRunnerResult> {
+  private startRunner(slug: string, report: TickReport): Promise<LaunchRunnerResult> {
+    return this.trackStart(this.guardedStart(slug, report))
+  }
+
+  /** Register a start in flight until it settles, so bounded teardown can
+   * await a launch the work deadline cut mid-flight (`settleCutStarts`). */
+  private trackStart<T>(start: Promise<T>): Promise<T> {
+    this.startsInFlight.add(start)
+    const forget = () => {
+      this.startsInFlight.delete(start)
+    }
+    start.then(forget, forget)
+    return start
+  }
+
+  private async guardedStart(slug: string, report: TickReport): Promise<LaunchRunnerResult> {
     if (
       !(await ensureExecutionProgress(
         this.store,
@@ -3010,6 +3077,13 @@ export class Dispatcher {
     try {
       return await this.deps.launchRunner(slug)
     } catch (error) {
+      // A launch the work deadline cut after claiming its execution lease:
+      // settle that lease in teardown and carry the launch to the next
+      // invocation, which runs it first.
+      if (isLaunchCutByDeadline(error)) {
+        await this.settleCutLaunch(error.cut)
+        return 'already-active'
+      }
       // A launch waiting on a stopped-sandbox recovery the budget deferred:
       // nothing started and nothing is charged. Record it so the next
       // invocation runs it first; callers see the same result as before.
@@ -8529,7 +8603,9 @@ export class Dispatcher {
       if (
         record.ticket === undefined ||
         launched.has(record.slug) ||
-        this.continuations.has(record.slug)
+        this.continuations.has(record.slug) ||
+        // The early stage already served it this tick.
+        this.tickPrioritized.has(record.slug)
       ) {
         loop.skip()
         continue
@@ -8947,40 +9023,59 @@ export class Dispatcher {
     launched: Set<string>,
     paused: boolean,
     now: number,
+    carried?: { facts: CurrentBuildFacts },
   ): Promise<'done' | 'waiting' | 'failed'> {
     try {
-      return await this.sweepBuild(record, report, launched, paused, now)
+      return await this.sweepBuild(record, report, launched, paused, now, carried)
     } catch (error) {
-      rethrowAuthorityLapse(error)
-      if (isRecoveryDeferred(error)) {
-        await this.noteDeferral(record.slug, recoveryStepOf(error) ?? 'resume', errorText(error))
-        return 'waiting'
-      }
-      if (error instanceof ForgeRequestDeferred || error instanceof MixedVersionDeferral)
-        return 'waiting'
-      if (error instanceof ForgeCooldown) throw error
-      const message =
-        error instanceof Error || isForgeFailure(error) ? error.message : String(error)
-      report.janitorFailed += 1
-      report.janitorDiagnostics.push(`build ${record.slug}: lease sweep failed — ${message}`)
-      return 'failed'
+      return this.containBuildFailure(record.slug, report, error, 'lease sweep')
     }
+  }
+
+  /** The per-build containment the lease sweep and the deferred stage share:
+   * an authority lapse or a repository-wide forge cooldown escapes; a budget
+   * deferral is noted for the next invocation; a forge or mixed-version
+   * deferral waits; anything else is reported as this build's failure. */
+  private async containBuildFailure(
+    slug: string,
+    report: TickReport,
+    error: unknown,
+    what: string,
+  ): Promise<'waiting' | 'failed'> {
+    rethrowAuthorityLapse(error)
+    if (isRecoveryDeferred(error)) {
+      await this.noteDeferral(slug, recoveryStepOf(error) ?? 'resume', errorText(error))
+      return 'waiting'
+    }
+    if (error instanceof ForgeRequestDeferred || error instanceof MixedVersionDeferral)
+      return 'waiting'
+    if (error instanceof ForgeCooldown) throw error
+    const message = error instanceof Error || isForgeFailure(error) ? error.message : String(error)
+    report.janitorFailed += 1
+    report.janitorDiagnostics.push(`build ${slug}: ${what} failed — ${message}`)
+    return 'failed'
   }
 
   /**
    * Stage −1 — deferred deadline-gated work. Builds the previous invocation
-   * recorded in `dispatcher.work-deferred` (a provision or a stopped-sandbox
-   * recovery the budget deferred) get the ordinary `sweepBuild` pass first,
-   * before settlement and the janitor spend the window. The hint is never
-   * authority: each pass re-derives every decision from fresh build state,
-   * and a stale entry does nothing and is retired.
+   * recorded in `dispatcher.work-deferred` (a provision, a launch the work
+   * deadline cut, or a stopped-sandbox recovery the budget deferred) are
+   * served first, before settlement and the janitor spend the window, by the
+   * path that finishes their start (`serviceCarriedStart`): a cut launch's
+   * exact-holder lease first, dispatch completion for a build still queued,
+   * the ordinary `sweepBuild` pass otherwise. The hint is never authority:
+   * each pass re-derives every decision from fresh build state, and a stale
+   * entry does nothing and is retired.
    *
    * Per-tick cost: zero reads when nothing is carried (the hint comes from
    * the repository facts the tick already reduced). Otherwise the record
    * listing and digests from this tick's epoch cache, with no fleet-wide
    * compatibility pass, plus one reduced `buildFacts` read per carried build
-   * visited — a read the lease sweep would otherwise make later, and which
-   * it now skips. Writes: at most one hint append when the list changes.
+   * visited — a read the recovery stage or the lease sweep would otherwise
+   * make later, and which both now skip. A cut holder still holding its
+   * lease adds at most one provider fence, one exact-holder release and one
+   * record read. At most `MAX_DEFERRED_WORK` entries. Writes: at most one
+   * hint append when the list changes.
    */
   private async serviceDeferredWork(
     report: TickReport,
@@ -9009,13 +9104,7 @@ export class Dispatcher {
         this.retireCarried(slug)
         continue
       }
-      const outcome = await this.sweepContained(
-        found.record,
-        report,
-        launched,
-        paused,
-        this.deps.clock().getTime(),
-      )
+      const outcome = await this.serviceCarriedStart(found.record, entry, report, launched, paused)
       // The invocation's deadline, not the stage's cut: in-flight work is
       // never cancelled at a cut.
       const interrupted = this.budgetSpent(this.tickOpts)
@@ -9025,6 +9114,221 @@ export class Dispatcher {
     await this.persistDeferrals()
   }
 
+  /**
+   * One carried entry's early-stage pass, by the path that finishes its
+   * start. A cut launch's exact holder is settled first (fenced when its
+   * entry still owes the fence, then released), never from attach history.
+   * A build still `queued` completes its dispatch through the same
+   * fact-driven helper as `recoverDispatches`, so a first provision the
+   * budget deferred after a claim is provisioned here rather than retired
+   * by a sweep that never completes a dispatch. Anything else gets the
+   * ordinary sweep pass, without the first-claim grace: a carried entry
+   * names a start this dispatcher deferred or cut, with no runner pending.
+   */
+  private async serviceCarriedStart(
+    record: BuildRecord,
+    entry: { step: DeferredWorkStep; instance?: string },
+    report: TickReport,
+    launched: Set<string>,
+    paused: boolean,
+  ): Promise<'done' | 'waiting' | 'failed'> {
+    const slug = record.slug
+    // A provision already in flight in this process owns the start.
+    if (this.continuations.has(slug)) return 'waiting'
+    try {
+      let facts: CurrentBuildFacts | undefined
+      if (entry.instance !== undefined && record.lease?.holder === entry.instance) {
+        facts = await this.store.buildFacts(slug)
+        const owed = entry.step === 'fence' ? 'fence' : 'launch'
+        if ((await this.settleCutHolder(slug, entry.instance, owed, facts)) !== 'released')
+          return 'waiting'
+        delete entry.instance
+        // The release appended nothing: only the record's lease changed.
+        record = (await this.store.getBuild(slug)) ?? record
+      } else if (entry.instance !== undefined) {
+        // Someone else's lease is the exclusivity gate; the ordinary pass
+        // decides. The cut holder no longer holds anything to settle.
+        delete entry.instance
+      }
+      facts ??= await this.store.buildFacts(slug)
+      const state = facts.state
+      // A mixed-version deferral keeps the entry waiting, as the sweep does.
+      if (state.status !== 'queued' || mixedVersionDeferred(state))
+        return await this.sweepContained(
+          record,
+          report,
+          launched,
+          paused,
+          this.deps.clock().getTime(),
+          { facts },
+        )
+      if (
+        record.ticket === undefined ||
+        state.discardRequest !== undefined ||
+        dispatcherAcknowledgesAbort(state) ||
+        heldByRepositoryPause(state, paused)
+      )
+        return 'done'
+      const outcome = await this.attemptDispatchCompletion(record, launched, report)
+      switch (outcome) {
+        case 'completed':
+          report.recovered += 1
+          return 'done'
+        case 'deferred':
+          // A budget wait re-noted it; a kicked, in-flight or foreign-live
+          // provision is owned elsewhere.
+          return 'done'
+        case 'parked':
+          // Missing accounts hold the start; anything else is a durable park.
+          return this.accountsAvailable() ? 'done' : 'waiting'
+        case 'failed':
+          launched.add(slug)
+          return 'failed'
+      }
+    } catch (error) {
+      return this.containBuildFailure(slug, report, error, 'deferred start')
+    }
+  }
+
+  /** A claimed build whose first dispatch the work deadline cut after
+   * `build.created` admitted it (the preparation resolution or the dispatch
+   * completion): it keeps its slot, and the next invocation runs its
+   * provision first. Rethrows `error`. */
+  private async carryCutFirstDispatch(slug: string, error: unknown): Promise<never> {
+    if (this.budgetSpent(this.tickOpts))
+      await this.noteDeferral(
+        slug,
+        'provision',
+        'the work deadline cut the first dispatch after its claim',
+      ).catch(() => {})
+    throw error
+  }
+
+  /** Run one write or provider call in the tick's scope: the work window, or
+   * the bounded teardown scope once the work signal aborted. */
+  private scoped<T>(run: () => Promise<T>): Promise<T> {
+    if (this.tickOpts.workSignal?.aborted !== true) return run()
+    const teardown = this.tickOpts.teardownWrite
+    if (teardown === undefined)
+      return Promise.reject(new Error('no teardown scope for work after the work deadline'))
+    return teardown(run)
+  }
+
+  /**
+   * Settle a launch the work deadline cut after it claimed the build's
+   * execution lease (GitHub #1415). Runs in bounded teardown, before the
+   * repository lease is released: a start never requested only releases the
+   * exact holder; a requested start is fenced first, and released only once
+   * the fence is confirmed. Whatever teardown cannot finish is carried with
+   * the cut instance, and the next invocation finishes it first.
+   */
+  private async settleCutLaunch(cut: CutLaunch): Promise<void> {
+    const outcome = await this.settleCutHolder(
+      cut.slug,
+      cut.instance,
+      cut.startRequested ? 'fence' : 'launch',
+    )
+    if (outcome === 'released')
+      await this.noteDeferral(
+        cut.slug,
+        'launch',
+        `the work deadline cut the launch ${cut.startRequested ? 'after its provider start; the sandbox was fenced and' : 'before its provider start;'} its execution lease was released`,
+      )
+  }
+
+  /**
+   * Fence (when `owed` is `fence`) and release a cut launch's exact-holder
+   * execution lease. A lease is released only for a start never requested
+   * or after a confirmed or absent fence, so a released-but-running guest can
+   * never re-claim it beside a replacement. A pending outcome is noted with
+   * the instance and the step still owed. Every call goes through `scoped`.
+   */
+  private async settleCutHolder(
+    slug: string,
+    instance: string,
+    owed: 'launch' | 'fence',
+    known?: CurrentBuildFacts,
+  ): Promise<'released' | 'fence-pending' | 'release-pending'> {
+    const kept = (step: 'fence' | 'launch', detail: string) =>
+      this.noteDeferral(
+        slug,
+        step,
+        `${detail}; execution lease kept for the next invocation to ${step === 'fence' ? 'fence' : 'release'}`,
+        instance,
+      )
+    if (owed === 'fence') {
+      try {
+        const facts = known ?? (await this.scoped(() => this.store.buildFacts(slug)))
+        const open = openWorkspace(facts)
+        const recovery = open === null ? undefined : this.workspaceOwner(open)?.recovery
+        // No open workspace, or a local provider: nothing remote can run.
+        if (open !== null && recovery !== undefined) {
+          if (recovery.fence === undefined) {
+            if (!(await this.scoped(() => this.reapStaleWorkspace(slug, facts, 'replacement')))) {
+              await kept('fence', 'the sandbox could not be reaped')
+              return 'fence-pending'
+            }
+          } else {
+            const teardown = this.tickOpts.workSignal?.aborted === true
+            const fenced = await this.scoped(() =>
+              recovery.fence!(
+                {
+                  provider: open.provider,
+                  ref: open.ref,
+                  path: open.path ?? open.ref,
+                  ...(open.localPath !== undefined ? { localPath: open.localPath } : {}),
+                  branch: open.branch,
+                },
+                teardown ? { teardown } : undefined,
+              ),
+            )
+            if (fenced.outcome === 'unknown') {
+              await this.scoped(() =>
+                this.recordInfrastructureFailure(slug, facts, {
+                  provider: open.provider,
+                  workspaceRef: open.ref,
+                  operation: 'reconcile',
+                  error: stepAttributed('fence', new Error(fenced.error)),
+                  cleanupPending: true,
+                }),
+              ).catch((error: unknown) => rethrowAuthorityLapse(error))
+              await kept('fence', `the sandbox stop is unconfirmed — ${fenced.error}`)
+              return 'fence-pending'
+            }
+          }
+        }
+      } catch (error) {
+        rethrowAuthorityLapse(error)
+        await kept('fence', errorText(error))
+        return 'fence-pending'
+      }
+    }
+    try {
+      await this.scoped(() => this.store.releaseLease(slug, instance))
+    } catch (error) {
+      rethrowAuthorityLapse(error)
+      await kept('launch', `the execution lease release failed — ${errorText(error)}`)
+      return 'release-pending'
+    }
+    return 'released'
+  }
+
+  /** Bounded teardown (#1415): wait for runner starts the work deadline cut
+   * mid-flight to settle (fence, lease release, hint) and for hint writes to
+   * finish, then name each deferral this tick has not yet reported, as the
+   * tick report would. No reads; never rejects. */
+  async settleCutStarts(): Promise<string[]> {
+    while (this.startsInFlight.size > 0) await Promise.allSettled([...this.startsInFlight])
+    await this.deferralWrites
+    const lines: string[] = []
+    for (const [slug, deferral] of this.tickDeferrals) {
+      if (this.reportedDeferrals.has(slug)) continue
+      this.reportedDeferrals.add(slug)
+      lines.push(deferralLine(slug, deferral))
+    }
+    return lines
+  }
+
   /** A carried hint entry whose own pass showed it no longer needs priority.
    * Never writes: the next hint write simply omits it. */
   private retireCarried(slug: string): void {
@@ -9032,10 +9336,22 @@ export class Dispatcher {
   }
 
   /** Record that this tick deferred `slug`'s deadline-gated `step` for
-   * budget, and keep the durable hint current. */
-  private async noteDeferral(slug: string, step: DeferredWorkStep, detail?: string): Promise<void> {
-    if (!this.tickDeferrals.has(slug))
-      this.tickDeferrals.set(slug, { step, ...(detail !== undefined ? { detail } : {}) })
+   * budget, and keep the durable hint current. `instance` names a cut
+   * execution whose lease the next invocation settles first. */
+  private async noteDeferral(
+    slug: string,
+    step: DeferredWorkStep,
+    detail?: string,
+    instance?: string,
+  ): Promise<void> {
+    // The first step noted wins, except that a kept cut-execution lease
+    // always reaches the hint: the next invocation must settle it first.
+    if (!this.tickDeferrals.has(slug) || instance !== undefined)
+      this.tickDeferrals.set(slug, {
+        step,
+        ...(detail !== undefined ? { detail } : {}),
+        ...(instance !== undefined ? { instance } : {}),
+      })
     await this.persistDeferrals()
   }
 
@@ -9043,18 +9359,22 @@ export class Dispatcher {
    * carried order; then visited carried entries that are still outstanding
    * (re-deferred or interrupted); then this tick's new deferrals. Capped
    * from the tail, so new entries are dropped first. */
-  private nextDeferralList(): { slug: string; step: DeferredWorkStep }[] {
-    const list: { slug: string; step: DeferredWorkStep }[] = []
+  private nextDeferralList(): DeferredWorkEntry[] {
+    const list: DeferredWorkEntry[] = []
     const seen = new Set<string>()
-    const push = (slug: string, step: DeferredWorkStep) => {
+    const push = (slug: string, entry: { step: DeferredWorkStep; instance?: string }) => {
       if (seen.has(slug)) return
       seen.add(slug)
-      list.push({ slug, step })
+      list.push({
+        slug,
+        step: entry.step,
+        ...(entry.instance !== undefined ? { instance: entry.instance } : {}),
+      })
     }
-    for (const [slug, entry] of this.carriedOutstanding) if (!entry.visited) push(slug, entry.step)
+    for (const [slug, entry] of this.carriedOutstanding) if (!entry.visited) push(slug, entry)
     for (const [slug, entry] of this.carriedOutstanding)
-      if (entry.visited) push(slug, this.tickDeferrals.get(slug)?.step ?? entry.step)
-    for (const [slug, { step }] of this.tickDeferrals) push(slug, step)
+      if (entry.visited) push(slug, this.tickDeferrals.get(slug) ?? entry)
+    for (const [slug, deferral] of this.tickDeferrals) push(slug, deferral)
     return list.slice(0, MAX_DEFERRED_WORK)
   }
 
@@ -9070,7 +9390,10 @@ export class Dispatcher {
       if (
         next.length === recorded.length &&
         next.every(
-          (entry, i) => entry.slug === recorded[i]!.slug && entry.step === recorded[i]!.step,
+          (entry, i) =>
+            entry.slug === recorded[i]!.slug &&
+            entry.step === recorded[i]!.step &&
+            entry.instance === recorded[i]!.instance,
         )
       )
         return
@@ -9140,12 +9463,13 @@ export class Dispatcher {
   /** Count and name this tick's deferrals on its report. Runs in `tick()`,
    * so every early return of `runTick` is covered. */
   private finishDeferrals(report: TickReport): void {
-    for (const [slug, { step, detail }] of this.tickDeferrals) {
-      if (step !== 'provision') report.recoveryDeferred += 1
-      report.deferredDiagnostics.push(
-        `build ${slug}: ${step} deferred by the invocation budget; the next invocation runs it first` +
-          (detail !== undefined ? ` — ${detail}` : ''),
-      )
+    this.deferralsFinished = true
+    for (const [slug, deferral] of this.tickDeferrals) {
+      if (deferral.step !== 'provision') report.recoveryDeferred += 1
+      // Bounded teardown may already have named it.
+      if (this.reportedDeferrals.has(slug)) continue
+      this.reportedDeferrals.add(slug)
+      report.deferredDiagnostics.push(deferralLine(slug, deferral))
     }
     if (this.deferralWriteFailure !== undefined)
       report.deferredDiagnostics.push(
@@ -9218,21 +9542,25 @@ export class Dispatcher {
     launched: Set<string>,
     paused: boolean,
     now: number,
+    carried?: { facts: CurrentBuildFacts },
   ): Promise<'done' | 'waiting'> {
-    return (await this.sweepBuildPass(record, report, launched, paused, now)) ?? 'done'
+    return (await this.sweepBuildPass(record, report, launched, paused, now, carried)) ?? 'done'
   }
 
+  /** `carried` is a deferred-work entry's pass: its facts are already read,
+   * and the first-claim grace does not apply. */
   private async sweepBuildPass(
     record: BuildRecord,
     report: TickReport,
     launched: Set<string>,
     paused: boolean,
     now: number,
+    carried?: { facts: CurrentBuildFacts },
   ): Promise<'waiting' | undefined> {
     if (record.lease) {
       if (new Date(record.lease.expiresAt).getTime() > now) return // healthy
     }
-    const facts = await this.store.buildFacts(record.slug)
+    const facts = carried?.facts ?? (await this.store.buildFacts(record.slug))
     const state = facts.state
     if (mixedVersionDeferred(state)) {
       return (await deferMixedVersion(this.store, record.slug)) ? 'waiting' : undefined
@@ -9307,6 +9635,7 @@ export class Dispatcher {
       (facts.lastExecution === 'completed' || facts.lastExecution === 'relaunch')
     const cleanup = state.verifyStage.cleanupExecutionSeq
     if (
+      carried === undefined &&
       !record.lease &&
       now - new Date(record.updatedAt).getTime() < this.leaseTtlMs &&
       facts.lastExecution !== 'relaunch' &&
@@ -9560,6 +9889,43 @@ export class Dispatcher {
     )
   }
 
+  /** The builds that can answer an attempt's creation: at most two point
+   * reads at its proposed slug and the slug its own key derives. */
+  private async creationCandidates(
+    attempt: TicketPreparation,
+    slug: string,
+  ): Promise<BuildRecord[]> {
+    const candidates = attempt.creationKey
+      ? [slug, creationBuildSlug(this.deps.repo, slug, attempt.creationKey)]
+      : [slug]
+    const found: BuildRecord[] = []
+    for (const candidate of candidates) {
+      const record = await this.store.getBuild(candidate)
+      if (record) found.push(record)
+    }
+    return found
+  }
+
+  /** A create the work deadline cut after it may have committed: the one
+   * build this attempt owns, read back under the teardown scope, or
+   * undefined when that cannot be confirmed (preparation recovery then
+   * decides, as for any rejected create). */
+  private async cutCreation(
+    attempt: TicketPreparation,
+    slug: string,
+  ): Promise<BuildRecord | undefined> {
+    try {
+      return await this.scoped(async () => {
+        const found = await this.creationCandidates(attempt, slug)
+        if (found.length !== 1) return undefined
+        return (await this.preparationOwns(attempt, found[0]!)) ? found[0] : undefined
+      })
+    } catch (error) {
+      rethrowAuthorityLapse(error)
+      return undefined
+    }
+  }
+
   private async recoverTicketPreparation(attempt: TicketPreparation): Promise<void> {
     try {
       // A rejected create can have committed. Unavailable or conflicting readback
@@ -9568,14 +9934,7 @@ export class Dispatcher {
       // its own key derives (allocating store): at most two point reads, and
       // never another attempt's build.
       if (attempt.slug) {
-        const candidates = attempt.creationKey
-          ? [attempt.slug, creationBuildSlug(this.deps.repo, attempt.slug, attempt.creationKey)]
-          : [attempt.slug]
-        const found: BuildRecord[] = []
-        for (const slug of candidates) {
-          const record = await this.store.getBuild(slug)
-          if (record) found.push(record)
-        }
+        const found = await this.creationCandidates(attempt, attempt.slug)
         if (found.length > 1)
           return await this.abandonPreparation(
             attempt,
@@ -10434,21 +10793,44 @@ export class Dispatcher {
           },
         })
         stage = 'create-build'
-        record = await store.createBuild({
-          slug,
-          repo: this.deps.repo,
-          ticket: ticket.ref,
-          branch,
-          ...(repoOrigin !== undefined ? { repoOrigin } : {}),
-          ...(creationKey !== undefined ? { creationKey } : {}),
-          created: {
-            actor: DISPATCHER,
-            type: 'build.created',
-            payload: this.buildCreatedPayload(ticket.ref, this.deps.repo, createdSeed),
-          },
-        })
-        established = true
-        await this.preparationResolved(attempt, 'owned')
+        // Tracked from the creation on: `build.created` admits the build, so
+        // a work deadline that cuts anything after it must carry the start.
+        record = await this.trackStart(
+          (async () => {
+            const created = await store
+              .createBuild({
+                slug,
+                repo: this.deps.repo,
+                ticket: ticket.ref,
+                branch,
+                ...(repoOrigin !== undefined ? { repoOrigin } : {}),
+                ...(creationKey !== undefined ? { creationKey } : {}),
+                created: {
+                  actor: DISPATCHER,
+                  type: 'build.created',
+                  payload: this.buildCreatedPayload(ticket.ref, this.deps.repo, createdSeed),
+                },
+              })
+              .catch(async (error: unknown) => {
+                // The deadline may have cut only the acknowledgement: a
+                // committed `build.created` admitted the build, so resolve
+                // the preparation and carry its first provision.
+                if (!this.budgetSpent(this.tickOpts)) throw error
+                const owned = await this.cutCreation(attempt, slug)
+                if (owned === undefined) throw error
+                established = true
+                await this.scoped(() => this.preparationResolved(attempt, 'owned')).catch(
+                  (resolution: unknown) => rethrowAuthorityLapse(resolution),
+                )
+                return this.carryCutFirstDispatch(owned.slug, error)
+              })
+            established = true
+            await this.preparationResolved(attempt, 'owned').catch((error: unknown) =>
+              this.carryCutFirstDispatch(created.slug, error),
+            )
+            return created
+          })(),
+        )
         settle(ticket, { outcome: 'started', slug: record.slug })
       } catch (error) {
         // A lapse is not a preparation failure: the successor recovers the
@@ -10491,12 +10873,14 @@ export class Dispatcher {
       report.queued -= 1
       if (ticket.kind !== 'node' && targeted) targeted.budgets[startTier(ticket)] -= 1
       else if (ticket.kind !== 'node') for (const entry of TICKET_PRIORITIES) budgets[entry] -= 1
-      const outcome = await this.attemptDispatchCompletion(record, launched, report, {
-        ticket,
-        body,
-        ...(authoredSession !== undefined ? { authoredSession } : {}),
-        ...createdSeed,
-      })
+      const outcome = await this.trackStart(
+        this.attemptDispatchCompletion(record, launched, report, {
+          ticket,
+          body,
+          ...(authoredSession !== undefined ? { authoredSession } : {}),
+          ...createdSeed,
+        }).catch((error: unknown) => this.carryCutFirstDispatch(record.slug, error)),
+      )
       // Accepted dispatches: durable boundaries recorded. A deferred outcome
       // means the remote provisioning continuation owns the rest.
       if (outcome === 'completed' || outcome === 'deferred') report.dispatched += 1

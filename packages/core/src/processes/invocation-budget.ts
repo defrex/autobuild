@@ -174,3 +174,9 @@ export function untilAborted<T>(
     )
   })
 }
+
+export {
+  LaunchCutByDeadline,
+  isLaunchCutByDeadline,
+  type CutLaunch,
+} from './launch-cut'
