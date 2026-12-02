@@ -2694,8 +2694,9 @@ export async function deferredWorkReadBudget(): Promise<void> {
         payload: { builds },
       })
     /** One tick on a fresh dispatcher: the early stage's own store traffic
-     * and the whole tick's requests naming the carried build. */
-    const tick = async () => {
+     * and the whole tick's requests naming the carried build. A `bounded`
+     * tick has a work deadline, so it serves continuations (#1491). */
+    const tick = async (bounded = false) => {
       const ticking = dispatcher()
       const stage = Reflect.get(ticking, 'serviceDeferredWork') as (
         ...args: unknown[]
@@ -2705,10 +2706,13 @@ export async function deferredWorkReadBudget(): Promise<void> {
         early = await measureStoreReads(store, () => stage.apply(ticking, args))
       })
       const whole = await measureStoreReads(store, async () => {
-        await ticking.tick({ acceptNewWork: false })
+        await ticking.tick({
+          acceptNewWork: false,
+          ...(bounded ? { deadlineAt: now + 210_000 } : {}),
+        })
         await ticking.drainProvisioning()
       })
-      return { early: early!, carriedCalls: whole.slugs[slug] ?? 0 }
+      return { early: early!, whole, carriedCalls: whole.slugs[slug] ?? 0 }
     }
     return { store, slug, launches, carry, tick }
   }
@@ -2807,6 +2811,74 @@ export async function deferredWorkReadBudget(): Promise<void> {
   for (const runs of Object.values(starts))
     for (const other of runs.slice(1)) expect(other).toEqual(runs[0])
 
+  // #1491: a bounded pass launches an uncarried continuation (the leaf whose
+  // execution ended, the held conflicted node) in its first stage. Each
+  // costs the same at every history length and fleet size, no more requests
+  // naming it than when carried, reads only its tail, and reads an
+  // unrelated mixed-version build only for its compatibility verdict. Once
+  // the runner holds its lease, the next pass's first stage reads no event
+  // row and the pass writes no hint.
+  const continuations: Record<string, unknown[]> = {}
+  for (const [length, unrelated] of [
+    [100, 20],
+    [100_000, 200],
+  ] as const)
+    for (const shape of ['leaf', 'node-conflict'] as const) {
+      const carriedWorld = await world(length, unrelated, shape)
+      const w = await world(length, unrelated, shape)
+      for (const each of [carriedWorld, w])
+        if (shape === 'leaf') {
+          await each.carry([])
+          await each.tick()
+          each.launches.length = 0
+        }
+      await carriedWorld.carry([{ slug: carriedWorld.slug, step: 'launch' }])
+      const carriedCalls = (await carriedWorld.tick(true)).carriedCalls
+      const hints = (await w.store.getRepoEvents(repo)).length
+      const { early, whole } = await w.tick(true)
+      expect(w.launches).toEqual([w.slug])
+      expect(carriedWorld.launches).toEqual([w.slug])
+      expect(whole.slugs[w.slug] ?? 0).toBeLessThanOrEqual(carriedCalls)
+      expect(early.read.filter((row) => row.slug === w.slug && row.seq <= length)).toEqual([])
+      // An unrelated mixed-version build costs its compatibility verdict, the
+      // same for every such build and at every size (compared below): the
+      // stage moves the bounded pass's existing per-pass verdict earlier.
+      const unrelatedCalls = {
+        early: early.slugs['deferred-1'] ?? 0,
+        whole: whole.slugs['deferred-1'] ?? 0,
+      }
+      for (let i = 1; i <= unrelated; i++) {
+        expect(early.slugs[`deferred-${i}`] ?? 0).toBe(unrelatedCalls.early)
+        expect(whole.slugs[`deferred-${i}`] ?? 0).toBe(unrelatedCalls.whole)
+      }
+      expect(
+        (await w.store.getRepoEvents(repo))
+          .slice(hints)
+          .filter((event) => event.type === 'dispatcher.work-deferred'),
+      ).toEqual([])
+      expect(await w.store.claimLease(w.slug, 'runner', 86_400_000)).toBe(true)
+      const after = (await w.store.getRepoEvents(repo)).length
+      const followUp = await w.tick(true)
+      expect(followUp.early.rows).toBe(0)
+      expect(
+        (await w.store.getRepoEvents(repo))
+          .slice(after)
+          .filter((event) => event.type === 'dispatcher.work-deferred'),
+      ).toEqual([])
+      const runs = continuations[shape] ?? []
+      runs.push({
+        unrelatedCalls,
+        slug: whole.slugs[w.slug],
+        followUp: {
+          carried: followUp.early.slugs[w.slug] ?? 0,
+          unrelated: followUp.early.slugs['deferred-1'] ?? 0,
+        },
+      })
+      continuations[shape] = runs
+    }
+  for (const runs of Object.values(continuations))
+    for (const other of runs.slice(1)) expect(other).toEqual(runs[0])
+
   // The carried first provision replaces the recovery stage's dispatch
   // completion, which then skips the build: no extra reads of it.
   const queuedCarried = await world(100, 0, 'queued')
@@ -2825,6 +2897,9 @@ export async function deferredWorkReadBudget(): Promise<void> {
       Object.entries(starts).map(([kind, runs]) => [kind, runs[0]]),
     ),
     queuedCallsPerTick: { withHint: queuedWithHint, withoutHint: queuedWithoutHint },
+    continuationCalls: Object.fromEntries(
+      Object.entries(continuations).map(([shape, runs]) => [shape, runs[0]]),
+    ),
     carriedPreparationCalls: await carriedPreparationReadBudget(),
     carriedAdmissionCalls: await carriedAdmissionReadBudget(),
     boundedStartCalls: await boundedStartReadBudget(),
