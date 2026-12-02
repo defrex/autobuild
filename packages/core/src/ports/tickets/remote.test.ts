@@ -34,6 +34,8 @@ import {
   TICKET_TARGETING_PROBE_NODE,
   TICKET_PAGING_HEADER,
   TICKET_PAGING_CAPABILITY,
+  TICKET_COMPLETION_HEADER,
+  TICKET_COMPLETION_CAPABILITY,
   TICKET_SEARCH_HEADER,
   TICKET_SEARCH_CAPABILITY,
   dependencyStatesWireSchema,
@@ -57,6 +59,7 @@ import {
 } from './remote'
 import type { TicketSource } from '../types'
 import { TicketSearchCursorInvalid, TicketSearchUnsupported } from './search'
+import { TicketCompletionRangeTooBroad } from './completion'
 import { ticketsSchema } from '../../config/schema'
 
 // ── The fake fetch ───────────────────────────────────────────────────────────
@@ -200,6 +203,7 @@ describe('HostedTicketSource (client half)', () => {
       expect(call.headers).toEqual({
         'content-type': 'application/json',
         'x-autobuild-ticket-tree': '1',
+        'x-autobuild-ticket-completion': '1',
         'x-autobuild-ticket-comments': '1',
         'x-autobuild-ticket-issue-links': '1',
         'x-autobuild-ticket-priority': '1',
@@ -1027,6 +1031,89 @@ describe('hosted native paging negotiation', () => {
       'the hosted ticket source does not support an assignee gate',
     )
     expect(calls).toHaveLength(0)
+  })
+})
+
+describe('hosted completion negotiation', () => {
+  const PAGING = { [TICKET_PAGING_HEADER]: TICKET_PAGING_CAPABILITY }
+  const BOTH = { ...PAGING, [TICKET_COMPLETION_HEADER]: TICKET_COMPLETION_CAPABILITY }
+  const DONE = ticketWireSchema.parse({
+    ...TICKET,
+    state: 'Done',
+    resolved: true,
+    resolvedAt: '2026-06-01T00:00:00.000Z',
+    kind: 'work',
+    target: 'ENG-1',
+    targetTitle: 'Feature',
+  })
+
+  async function settled(headers: Record<string, string>, responses: CannedResponse[]) {
+    const made = makeSource([{ body: OK, headers }, ...responses])
+    await made.source.comment('ENG-1', 'settle')
+    made.calls.length = 0
+    return made
+  }
+
+  test('completion paging is declared only after both echoes; criteria need it before any request', async () => {
+    const page = ticketPageWireSchema.parse({ tickets: [], diagnostics: [], total: 0 })
+    const { source, calls } = await settled(PAGING, [{ body: page, headers: PAGING }])
+    // An empty exclusion is no completion criterion and is never serialized.
+    await source.listPage!({ state: 'Done', excludeLabels: [] }, { limit: 1 })
+    expect(calls[0]!.body).toEqual({
+      context: CONTEXT,
+      input: { criteria: { state: 'Done' }, page: { limit: 1 } },
+    })
+    calls.length = 0
+    expect(source.listPage).toBeDefined()
+    expect(source.completionPaging).toBe(false)
+    const error = await rejectionOf(
+      source.listPage!({ state: 'Done', excludeLabels: ['internal'] }, { limit: 1 }),
+    )
+    expect((error as HostedTicketPagingError).code).toBe('service-predates')
+    expect(calls).toHaveLength(0)
+  })
+
+  test('a declared completion page forwards its criteria and decodes completion fields', async () => {
+    const page = ticketPageWireSchema.parse({ tickets: [DONE], diagnostics: [], total: 1 })
+    const { source, calls } = await settled(BOTH, [{ body: page, headers: BOTH }])
+    expect(source.completionPaging).toBe(true)
+    const criteria = {
+      state: 'Done',
+      excludeLabels: ['internal'],
+      since: '2026-06-01T00:00:00.000Z',
+      until: '2026-06-02T00:00:00.000Z',
+    }
+    const listing = await source.listPage!(criteria, { limit: 1, order: 'completed' })
+    expect(calls[0]!.headers[TICKET_COMPLETION_HEADER]).toBe(TICKET_COMPLETION_CAPABILITY)
+    expect(calls[0]!.body).toEqual({
+      context: CONTEXT,
+      input: { criteria, page: { limit: 1, order: 'completed' } },
+    })
+    expect(listing.tickets[0]).toMatchObject({
+      resolvedAt: '2026-06-01T00:00:00.000Z',
+      targetTitle: 'Feature',
+    })
+  })
+
+  test('a range too broad fails typed with the service limit after one request', async () => {
+    const { source, calls } = await settled(BOTH, [
+      {
+        status: 409,
+        body: {
+          kind: 'conflict',
+          error: 'database ticket source refuses a completion query over more than 7 tickets',
+          code: 'completion-range-too-broad',
+          limit: 7,
+        },
+        headers: BOTH,
+      },
+    ])
+    const error = await rejectionOf(
+      source.listPage!({ state: 'Done', since: '2020-01-01T00:00:00Z' }, { limit: 1 }),
+    )
+    expect(error).toBeInstanceOf(TicketCompletionRangeTooBroad)
+    expect((error as TicketCompletionRangeTooBroad).limit).toBe(7)
+    expect(calls).toHaveLength(1)
   })
 })
 

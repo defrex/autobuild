@@ -1755,7 +1755,7 @@ if (testUrl)
         })
         await ticketClient.listStates()
         const stateCountLists = () =>
-          statements.filter((text) => text.includes('LEFT JOIN ab_tickets')).length
+          statements.filter((text) => text.includes('LEFT JOIN ab_ticket_state_counts')).length
         expect(stateCountLists()).toBe(1)
         for (const operation of [
           () => ticketClient.get('BUD-999'),
@@ -1768,7 +1768,7 @@ if (testUrl)
         }
         statements.length = 0
         await ticketClient.create({ title: 'No eager listing', body: 'Body' })
-        expect(stateCountLists()).toBe(1) // state resolution only
+        expect(stateCountLists()).toBe(0) // state resolution reads names only
         expect(projectQueryCounts(statements).admissions).toBe(1)
         expect(projectQueryCounts(statements).lifecycleLocks).toBe(0)
         expect(projectQueryCounts(statements).boundaries).toBeGreaterThan(0)
