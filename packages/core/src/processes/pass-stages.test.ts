@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test'
 import {
   PassStageTracker,
   aggregateStage,
+  boundStageRecords,
   formatDeadlineStop,
   formatPassStages,
   nextPosition,
@@ -109,11 +110,54 @@ test('carried preparations are named on their part and unioned, capped, on the s
   ).toHaveLength(8)
 })
 
+test('parked admissions are named per stage, latest outcome per build, uncapped in memory', () => {
+  const tracker = new PassStageTracker(() => 0)
+  tracker.begin('sweep')
+  tracker.total('sweep', 3)
+  tracker.admission('admitted', 'b', 'high')
+  tracker.admission('deferred', 'c', 'normal')
+  tracker.admission('deferred', 'b', 'high')
+  tracker.admission('admitted', 'b', 'high')
+  tracker.end()
+  tracker.begin('admission')
+  // No intake stage ran: the carry lands on the stage still running.
+  tracker.carriedAdmission('c', 'normal')
+  expect(tracker.summary().at(-1)?.admissions).toEqual([
+    { slug: 'c', level: 'normal', outcome: 'carried' },
+  ])
+  tracker.end()
+  tracker.begin('intake')
+  tracker.total('parked', 0)
+  tracker.end()
+  // Once intake closed, a carry lands on its record.
+  tracker.carriedAdmission('c', 'normal')
+  const [sweep, , intake] = tracker.summary()
+  expect(sweep?.admissions).toEqual([
+    { slug: 'b', level: 'high', outcome: 'admitted', part: 'sweep' },
+    { slug: 'c', level: 'normal', outcome: 'deferred', part: 'sweep' },
+  ])
+  expect(intake?.admissions).toEqual([{ slug: 'c', level: 'normal', outcome: 'carried' }])
+  expect(formatPassStages([sweep!])).toBe('sweep 0.0s 0/3 admitted b high; deferred c normal')
+
+  // The durable copy keeps the first 1000 and counts the rest.
+  const many = Array.from({ length: 1003 }, (_, i) => ({
+    slug: `w${i}`,
+    level: 'normal' as const,
+    outcome: 'carried' as const,
+  }))
+  const [bounded] = boundStageRecords([{ ...intake!, admissions: many }])
+  expect(bounded?.admissions).toHaveLength(1000)
+  expect(bounded?.admissionsOmitted).toBe(3)
+  expect(formatPassStages([bounded!])).toEndWith('; and 3 more admissions')
+})
+
 test('an unbounded pass opens no stage, so the tracker records nothing', () => {
   const tracker = new PassStageTracker(() => 0)
   tracker.total('janitor', 3)
   tracker.item('janitor')
   tracker.carry('tickets', 'T-1')
+  tracker.admission('deferred', 'w', 'normal')
+  tracker.carriedAdmission('w', 'normal')
   expect(tracker.started('janitor')).toBe(0)
   expect(tracker.summary()).toEqual([])
 })

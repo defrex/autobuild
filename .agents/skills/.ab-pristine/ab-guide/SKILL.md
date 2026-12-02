@@ -109,7 +109,10 @@ spec → plan ⇄ plan-review → implement ⇄ code-review → verify:* → fin
   other steps of its verify stage, or a recorded launch and its execution.
   Such a build keeps its slot through the answer and requests nothing. When
   a wait ends it waits for a slot again ahead of ticket claims at its level, so
-  occupancy never exceeds `capacity`. Priority never preempts a running build.
+  occupancy never exceeds `capacity`. In a hosted invocation whose intake does
+  not finish, a waiting build held back for higher-level tickets is carried,
+  and the next invocation admits it first against the last recorded ticket
+  demand. Priority never preempts a running build.
   With `[policy].maxOpenPrs` set, open-PR backpressure pauses new ordinary
   claims of `high`, `normal` and `low` tickets (not `ab start` requests) once that many root PRs are open and unmerged, until
   the count drains to `resumeOpenPrs` (below `maxOpenPrs` when the two are
@@ -1315,6 +1318,14 @@ re-checking capacity. A carried ticket keeps its slot and is held from other
 claims until its preparation resolves, even across several invocations, and is
 never handed back to Ready for the interruption. It is released untouched if it left
 Ready or gained unresolved blockers before its claim.
+Parked admissions are carried too. Below urgent, a waiting build that fits a
+free slot waits for the pass's intake to rank higher-level tickets first. When
+that intake does not finish, the build is logged as `build <slug> (<level>):
+parked admission carried to the next pass` and recorded in the hint with the
+occupancy the pass measured. The next invocation decides it first, without
+waiting for intake. It is admitted unless recorded higher-level ticket demand,
+start requests or higher-level waiters fill the free slots, so it waits at most
+one extra invocation.
 No stage consumes a bounded invocation: each starts items only within its share
 of the time left when it begins (half for deferred work, the janitor and the
 lease sweep, a quarter for the others; intake runs to the work deadline), and
@@ -1323,7 +1334,9 @@ and harvest settlement, the janitor, hand-backs, dispatch recovery, resume, the
 lease sweep) continue next invocation after the last item they started,
 through the latest-only `dispatcher.pass-cursors` fact, so every build is
 visited within a bounded number of passes. Each pass logs `stages:` with time
-and items per stage; a pass the work deadline cuts short logs `tick: work
+and items per stage, and each stage names the parked builds it decided, with
+their level, grouped as `admitted`, `deferred` or `carried`; a pass the work
+deadline cuts short logs `tick: work
 deadline reached during <stage>` naming the part in flight, and `ab repository
 status` shows the latest as `last pass stages:`. A hosted store service's
 request logs attribute each store request to its caller and pass stage

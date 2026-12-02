@@ -99,6 +99,9 @@ export const ROTATED_PASS_PARTS = [
 const passCount = z.number().int().nonnegative()
 const passStopSchema = z.enum(['share', 'deadline'])
 const passCarriedSchema = z.array(z.string().min(1)).max(8)
+const buildLevelSchema = z.enum(['urgent', 'high', 'normal', 'low'])
+/** Most parked admissions one durable stage record names (#1435). */
+export const MAX_STAGE_ADMISSIONS = 1000
 const passStageRecordSchema = z.strictObject({
   stage: z.enum(PASS_STAGE_NAMES),
   ms: passCount,
@@ -107,6 +110,21 @@ const passStageRecordSchema = z.strictObject({
   stopped: passStopSchema.optional(),
   /** Tickets whose preparation the stage carried to the next pass (#1431). */
   carried: passCarriedSchema.optional(),
+  /** Parked admissions this stage decided (#1435): each build once, with its
+   * level and latest outcome, and the part that decided it. */
+  admissions: z
+    .array(
+      z.strictObject({
+        slug: z.string().min(1),
+        level: buildLevelSchema,
+        outcome: z.enum(['admitted', 'deferred', 'carried']),
+        part: z.enum(PASS_STAGE_PART_NAMES).optional(),
+      }),
+    )
+    .max(MAX_STAGE_ADMISSIONS)
+    .optional(),
+  /** Admissions beyond the ones stored; the dispatch log named them all. */
+  admissionsOmitted: passCount.optional(),
   parts: z
     .array(
       z.strictObject({
@@ -593,7 +611,11 @@ export const dispatcherStatusEventPayloadSchemas = {
    * intake journaled but did not start because the preparation would not fit
    * before the work deadline, or a preparation the deadline cut. The next
    * tick resumes each attempt first from its durable boundaries; absent when
-   * none is carried. */
+   * none is carried. `parked` names parked leaves whose slot admission a
+   * bounded pass deferred and whose retry did not run (#1435), with the
+   * occupancy that pass measured: the next bounded pass decides them first,
+   * from that occupancy plus the builds changed since its position, against
+   * the latest durable claim demand. Absent when none is carried. */
   'dispatcher.work-deferred': z.strictObject({
     builds: z
       .array(
@@ -607,6 +629,28 @@ export const dispatcherStatusEventPayloadSchemas = {
     tickets: z
       .array(z.strictObject({ ticket: ticketRefSchema, attempt: z.string().min(1) }))
       .max(8)
+      .optional(),
+    parked: z
+      .strictObject({
+        /** Leaves whose parked admission a bounded pass deferred and did not retry. */
+        slugs: z.array(z.string().min(1)).min(1).max(64),
+        /** The occupancy the deferring pass measured; absent means none is usable. */
+        witness: z
+          .strictObject({
+            /** Repository change position taken before that measurement. */
+            position: z.string().min(1),
+            /** Builds holding a slot then. */
+            holders: z.array(z.string().min(1)).max(256),
+            /** Builds requesting a slot then, with their level. */
+            waiters: z
+              .array(z.strictObject({ slug: z.string().min(1), level: buildLevelSchema }))
+              .max(64),
+            /** Open nodes whose slot state can change without an event on
+             * the node (`nodeSlotTimeDependent`); the next pass re-reads them. */
+            volatile: z.array(z.string().min(1)).max(64),
+          })
+          .optional(),
+      })
       .optional(),
   }),
   /** A latest-only scheduling hint: where each rotated loop of a bounded
