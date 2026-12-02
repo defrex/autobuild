@@ -1860,8 +1860,9 @@ describe('Dispatcher invocation budget', () => {
         }) as FakeTicketSource,
     })
 
-    // Enough budget to start one preparation (the 30 s default estimate).
-    const deadline = h.clock().getTime() + 31_000
+    // Enough budget to start one preparation (the 30 s default estimate)
+    // before intake's scan-completion reserve (5 s, #1460).
+    const deadline = h.clock().getTime() + 36_000
     const report = await h.dispatcher.tick({ deadlineAt: deadline })
 
     // Ticket 1 dispatched; ticket 2's claim (a transport call) never started.
@@ -1947,8 +1948,9 @@ describe('Dispatcher invocation budget', () => {
         return source
       },
     })
-    // Enough budget to start one preparation (the 30 s default estimate).
-    const report = await h.dispatcher.tick({ deadlineAt: h.clock().getTime() + 31_000 })
+    // Enough budget to start one preparation (the 30 s default estimate)
+    // before intake's scan-completion reserve (5 s, #1460).
+    const report = await h.dispatcher.tick({ deadlineAt: h.clock().getTime() + 36_000 })
     expect(report.dispatched).toBe(1)
     expect(harvests).toBe(0)
   })

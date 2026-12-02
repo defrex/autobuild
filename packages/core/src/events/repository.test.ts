@@ -882,6 +882,11 @@ test('the deferred-work hint is a bounded dispatcher fact naming known steps', (
   ])
     expect(write({ builds: [], parked })).toThrow()
   expect(projectPayload(older, { builds: [], parked: { slugs: ['w'] } })).toEqual({ builds: [] })
+  // Carried start requests (#1460): one to eight positive seqs.
+  expect(write({ builds: [], starts: [3, 1] })().payload).toEqual({ builds: [], starts: [3, 1] })
+  for (const starts of [[], [0], [1.5], Array.from({ length: 9 }, (_, i) => i + 1)])
+    expect(write({ builds: [], starts })).toThrow()
+  expect(projectPayload(older, { builds: [], starts: [1] })).toEqual({ builds: [] })
 })
 
 test('an intended preparation may carry a work-deadline stamp and a deferred claim', () => {

@@ -111,4 +111,6 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'buildDigest/shape/gfei8y6315': 'buildDigest tracks open workspace for releasePending (#1443)',
   'repositoryReadFacts/shape/de4i5wkgb2': '#1435 deferredWork carries parked admissions',
   'repositoryReadFacts/fold/c51adpvz2s': '#1435 deferredWork carries parked admissions',
+  'repositoryReadFacts/shape/0efant8rdq': '#1460 deferredWork carries start requests',
+  'repositoryReadFacts/fold/ktq20w43nq': '#1460 deferredWork carries start requests',
 }
