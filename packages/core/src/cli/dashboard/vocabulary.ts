@@ -110,6 +110,8 @@ export interface StatusBasis {
   /** A completed build with an open escalation, raised after completion; it
    * rests `blocked` until an operator acknowledges it. */
   done?: true
+  /** The PR merged; completion is pending. A merged build holds no slot. */
+  merged?: true
 }
 
 /** The basis a hand-built row without one implies from its status alone. */
@@ -174,6 +176,7 @@ export function buildStatusText(input: {
     )
   // No slot: a pending pause or abort waits for its acknowledgement.
   if (basis.resting === 'blocked') return buildWord(status, 'BLOCKED')
+  if (basis.merged) return buildWord(status, 'MERGING', 'merged')
   if (basis.resting === 'waiting')
     return buildWord(
       status,
