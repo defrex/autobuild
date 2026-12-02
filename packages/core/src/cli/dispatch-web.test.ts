@@ -1,7 +1,9 @@
 import { expect, test } from 'bun:test'
-import { repositoryReadFactsReducer } from '../kernel/read-facts'
+import { DISPATCHER } from '../events/envelope'
 import { MemoryBuildStore } from '../store/memory'
-import { projectRepositoryFrame } from '../web/repository-source'
+import { FakeRefreshScheduler } from '../testing/refresh-scheduler'
+import { OverviewFrameSource } from '../web/overview-source'
+import { readOnlyStore } from '../web/read-only'
 import { WebPortInUseError, webServerUrl, type WebServerStarter } from '../web/server'
 import { DISPATCH_LAUNCH_CONTEXT_ENV } from './dispatch-launch-contract'
 import { SUCCESSOR_BIND_ATTEMPTS, startDispatchWeb } from './dispatch-web'
@@ -48,13 +50,14 @@ function harness(busyAttempts: number) {
 
 test('a first generation announces once and fails on a taken port', async () => {
   const ok = harness(0)
-  const web = await startDispatchWeb({ ...ok.base, options: { port: 0, json: true }, env: {} })
+  const web = await startDispatchWeb({
+    ...ok.base,
+    scheduler: new FakeRefreshScheduler(),
+    options: { port: 0, json: true },
+    env: {},
+  })
   expect(ok.out).toEqual([JSON.stringify({ url: 'http://127.0.0.1:4100/' })])
-  const facts = repositoryReadFactsReducer.finish(repositoryReadFactsReducer.initial())
-  const received: string[] = []
-  web!.hub.subscribe((json) => received.push(json))
-  web!.publishFacts(facts)
-  expect(received).toEqual([JSON.stringify(projectRepositoryFrame('/checkout', facts).frame)])
+  web!.hub.subscribe(() => {})
   await Promise.all([web!.close(), web!.close()])
   expect(ok.calls.stops).toBe(1)
   expect(web!.hub.subscribers).toBe(0)
@@ -99,85 +102,99 @@ test('a successor waits for the pinned port, stays silent, and gives up with one
   expect(held.err[0]).toStartWith('ab dispatch: web UI unavailable after handoff:')
 })
 
-const flush = async () => {
-  for (let i = 0; i < 10; i++) await Promise.resolve()
+async function configuredStore() {
+  const store = new MemoryBuildStore()
+  await store.ensureRepo('/checkout')
+  const config = await store.putRepoArtifact('/checkout', {
+    kind: 'config',
+    content: JSON.stringify({
+      capacity: 2,
+      roles: { default: { runtime: 'claude' } },
+      tickets: { source: 'file', readyState: 'ready' },
+    }),
+  })
+  await store.appendRepo('/checkout', {
+    actor: DISPATCHER,
+    type: 'dispatcher.run-started',
+    payload: {
+      run: 'run-1',
+      pid: 1,
+      roleWarnings: [],
+      effectiveConfig: { kind: config.kind, rev: config.revision },
+    },
+  })
+  let reads = 0
+  const counted = new Proxy(store, {
+    get(target, key, receiver) {
+      const value = Reflect.get(target, key, receiver)
+      if (typeof value !== 'function') return value
+      return (...args: unknown[]) => {
+        reads++
+        return Reflect.apply(value, target, args)
+      }
+    },
+  })
+  return { store, counted, reads: () => reads }
 }
 
-test('analytics answer once a store is attached; frames carry the change position', async () => {
+test('the overview reads the attached store only while a browser is connected', async () => {
   const ok = harness(0)
   let analytics: (() => unknown) | undefined
   const start: WebServerStarter = async (opts) => {
     analytics = opts.analytics
     return ok.base.start(opts)
   }
+  const time = new FakeRefreshScheduler()
+  const clock = () => new Date(1000)
   const web = (await startDispatchWeb({
     ...ok.base,
     start,
+    scheduler: time,
+    clock,
     options: { port: 0, json: true },
     env: {},
   }))!
-  expect(analytics!()).toBeUndefined()
-  const facts = repositoryReadFactsReducer.finish(repositoryReadFactsReducer.initial())
-  const received: string[] = []
-  web.hub.subscribe((json) => received.push(json))
-  const frame = (position?: string) =>
-    JSON.stringify({
-      ...projectRepositoryFrame('/checkout', facts).frame,
-      ...(position !== undefined ? { position } : {}),
-    })
-
-  // No store: published as is, with no read.
-  web.publishFacts(facts)
-  // A build-only change leaves the header alone and still pushes a frame.
-  web.publishFacts(facts, '5')
-  web.publishFacts(facts, '6')
-  expect(received).toEqual([frame(), frame('5'), frame('6')])
-
-  // The kernel path reads one position per frame, single-flight, only while
-  // a browser is connected; a failed read still publishes.
-  const store = new MemoryBuildStore()
-  await store.ensureRepo('/checkout')
-  let reads = 0
-  let fail = false
-  let release: (() => void) | undefined
-  const read = store.getRepoChangePosition.bind(store)
-  store.getRepoChangePosition = async (repo) => {
-    reads++
-    await new Promise<void>((resolve) => {
-      release = resolve
-    })
-    if (fail) throw new Error('store down')
-    return read(repo)
-  }
-  web.attachStore(store)
-  expect(analytics!()).toBeDefined()
-  const position = await read('/checkout')
-  const later = { ...facts, config: { ...facts.config, run: 'run-1' } }
-  web.publishFacts(facts)
-  web.publishFacts(later)
-  expect(reads).toBe(1)
-  release!()
-  await flush()
-  expect(received.at(-1)).toBe(
-    JSON.stringify({ ...projectRepositoryFrame('/checkout', later).frame, position }),
+  const { store, counted, reads } = await configuredStore()
+  const expected = JSON.stringify(
+    (await new OverviewFrameSource(readOnlyStore(store), '/checkout', { clock }).read()).frame,
   )
-  fail = true
-  web.publishFacts(facts)
-  release!()
-  await flush()
-  expect(received.at(-1)).toBe(frame())
-  expect(reads).toBe(2)
 
-  const idle = harness(0)
-  const quiet = (await startDispatchWeb({
-    ...idle.base,
-    options: { port: 0, json: true },
-    env: {},
-  }))!
-  quiet.attachStore(store)
-  quiet.publishFacts(facts)
-  expect(reads).toBe(2)
+  // A browser connected before the store opens gets no frame and causes no read.
+  const early: string[] = []
+  const leaveEarly = web.hub.subscribe((json) => early.push(json))
+  await time.advance(10_000)
+  expect(early).toEqual([])
+  expect(analytics!()).toBeUndefined()
+  web.attachStore(counted)
+  expect(analytics!()).toBeDefined()
+  await time.advance(1_000)
+  await web.hub.join()
+  expect(early).toEqual([expected])
+  expect(JSON.parse(early[0]!).overview).toBeDefined()
+  leaveEarly()
 
+  // No browser: no read and no timer, however long it idles.
+  const idle = reads()
+  await time.advance(60_000)
+  expect(reads()).toBe(idle)
+  expect(time.tasks.size).toBe(0)
+
+  // A new browser gets the same frame `ab web` serves; leaving stops reads.
+  const received: string[] = []
+  const leave = web.hub.subscribe((json) => received.push(json))
+  await web.hub.join()
+  expect(received).toEqual([expected])
+  expect(reads()).toBeGreaterThan(idle)
+  leave()
+  const left = reads()
+  await time.advance(60_000)
+  expect(reads()).toBe(left)
+
+  // Closed: analytics answer 503 and a late subscriber reads nothing.
   await web.close()
   expect(analytics!()).toBeUndefined()
+  web.hub.subscribe(() => {})
+  await time.advance(60_000)
+  expect(reads()).toBe(left)
+  expect(time.tasks.size).toBe(0)
 })
