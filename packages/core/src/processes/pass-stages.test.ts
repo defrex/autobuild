@@ -82,10 +82,38 @@ test('the summary closes a stage in flight at its running part, and the lines na
   ).toBe('work deadline reached during janitor (1 of 1)')
 })
 
+test('carried preparations are named on their part and unioned, capped, on the stage', () => {
+  const tracker = new PassStageTracker(() => 2_400)
+  tracker.begin('intake')
+  tracker.total('tickets', 22)
+  tracker.carry('tickets', 'FLINT-1490')
+  tracker.carry('tickets', 'FLINT-1490')
+  tracker.total('parked', 0)
+  tracker.end()
+  tracker.begin('deferred')
+  tracker.total('deferred', 1)
+  tracker.carry('deferred', 'FLINT-7')
+  tracker.end()
+  const [intake, deferred] = tracker.summary()
+  expect(intake?.carried).toEqual(['FLINT-1490'])
+  expect(intake?.parts?.[0]?.carried).toEqual(['FLINT-1490'])
+  expect(formatPassStages([intake!, deferred!])).toBe(
+    'intake 0.0s 0/22 (tickets 0/22 carried FLINT-1490, parked 0/0) · deferred 0.0s 0/1 carried FLINT-7',
+  )
+  const many = Array.from({ length: 6 }, (_, i) => `T-${i}`)
+  expect(
+    aggregateStage('intake', 0, [
+      { part: 'tickets', items: 0, carried: many },
+      { part: 'starts', items: 0, carried: [...many.slice(0, 2), 'S-1', 'S-2', 'S-3'] },
+    ]).carried,
+  ).toHaveLength(8)
+})
+
 test('an unbounded pass opens no stage, so the tracker records nothing', () => {
   const tracker = new PassStageTracker(() => 0)
   tracker.total('janitor', 3)
   tracker.item('janitor')
+  tracker.carry('tickets', 'T-1')
   expect(tracker.started('janitor')).toBe(0)
   expect(tracker.summary()).toEqual([])
 })

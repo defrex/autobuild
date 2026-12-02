@@ -697,8 +697,15 @@ export interface TickReport {
    * is recorded in `dispatcher.work-deferred` and the next tick runs it
    * first. */
   recoveryDeferred: number
+  /** Ticket preparations this bounded tick carried to the next invocation
+   * (#1431): an admission the work deadline left no time to prepare, or a
+   * preparation the deadline cut. Recorded in `dispatcher.work-deferred`;
+   * the next tick resumes each first, and none is handed back. Absent when
+   * none was carried. */
+  preparationsCarried?: number
   /** One line per build whose deadline-gated work (a provision, a cut launch
-   * or a recovery step) this tick deferred for budget, naming the step. */
+   * or a recovery step) this tick deferred for budget, naming the step, and
+   * one per carried ticket preparation, naming the ticket. */
   deferredDiagnostics: string[]
   /** Dispatch (§12): builds created and launched. With durable supervision
    * this counts ACCEPTED dispatches — durable boundaries recorded — not
@@ -843,6 +850,11 @@ const IDENTITY_RELEASES_PER_APPEND = 256
 // ── Dispatcher ───────────────────────────────────────────────────────────────
 
 const DEFAULT_SLUG_NAMING_TIMEOUT_MS = 10_000
+/** What one ticket preparation (claim, asset pin, spec import, the slug
+ * naming ceiling and its store writes) needs, with headroom: a bounded pass
+ * with less time left before its work deadline carries the admission
+ * instead of starting it (#1431). */
+const DEFAULT_PREPARATION_ESTIMATE_MS = 30_000
 /** Bound on -2/-3/… candidates one claim may probe for a free slug. */
 const MAX_SLUG_CANDIDATES = 100
 /** Body of the comment dispatch posts on every claimed ticket. The
@@ -903,6 +915,10 @@ export interface DispatcherOpts {
   /** Internal deadline for the optional pre-build naming seam. Production is
    * fixed; injection exists only so timeout behavior is deterministic in tests. */
   slugNamingTimeoutMs?: number
+  /** The time a bounded pass needs left before its work deadline to start a
+   * ticket preparation; with less, intake journals the admission and the
+   * next invocation prepares it first (#1431). Default 30 s. */
+  preparationEstimateMs?: number
   /** Must match the HarvestRunner's durable outer recovery budget. */
   maxHarvestRecoveryAttempts?: number
   /** Backstop for the crash window between a `workspace.provision-started`
@@ -982,6 +998,42 @@ interface DeferredWorkEntry {
 
 /** Most entries one `dispatcher.work-deferred` hint carries. */
 const MAX_DEFERRED_WORK = 64
+
+/** One carried ticket-preparation attempt in `dispatcher.work-deferred`. */
+interface CarriedPreparation {
+  ticket: TicketRef
+  attempt: string
+}
+
+/** Most ticket-preparation attempts one hint carries. */
+const MAX_CARRIED_PREPARATIONS = 8
+
+/** What one ticket preparation reached: a build `started`; the ticket `left`
+ * the queue without a build (claim refused or bounced); it was `blocked` by
+ * a blocker the claim found; the work deadline `carried` it to the next
+ * invocation; or nothing durable was started and the loop must `stop`. */
+type PreparationOutcome = 'started' | 'left' | 'blocked' | 'carried' | 'stop'
+
+/** One ticket preparation's inputs: the ticket sample it prepares from, its
+ * attempt, the node target and claim level admission resolved, and how the
+ * caller records outcomes. `resume` marks a carried attempt the deferred
+ * stage or preparation recovery continues (#1431). */
+interface PreparationInput {
+  ticket: Ticket
+  attempt: TicketPreparation
+  target:
+    | { target: NonNullable<EventPayload<'build.created'>['target']>; branch: string }
+    | undefined
+  level: BuildPriority
+  report: TickReport
+  launched: Set<string>
+  settle: (outcome: TargetedOutcome) => void
+  /** The pass part a carry is recorded on. */
+  part: PassStagePart
+  resume?: true
+  autoMergeUser?: string
+  autoMergeSeedFact?: AutoMergeDefaultFact
+}
 
 /** Process-local launch coordination result. Durable lease acquisition remains
  * the BuildRunner's responsibility; "scheduled" means only that this process
@@ -1138,6 +1190,14 @@ export const SWEEP_PIN_CACHE_CAPACITY = 128
  * of recording a failure. */
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/** The report and dispatch-log line naming one carried ticket preparation. */
+function preparationCarryLine(ticket: TicketRef, detail?: string): string {
+  return (
+    `ticket ${ticket.id}: preparation carried by the invocation budget; the next invocation runs it first` +
+    (detail !== undefined ? ` — ${detail}` : '')
+  )
 }
 
 /** The report and dispatch-log line naming one deferral by build and step. */
@@ -1399,6 +1459,7 @@ export class Dispatcher {
     )
   }
   private readonly slugNamingTimeoutMs: number
+  private readonly preparationEstimateMs: number
   private readonly maxHarvestRecoveryAttempts: number
   private readonly provisionStaleMs: number
   /** Process-local background provisioning, keyed by slug. A tick that sees a
@@ -1431,6 +1492,23 @@ export class Dispatcher {
   >()
   /** The durable hint as last read or written. */
   private recordedDeferrals: DeferredWorkEntry[] = []
+  /** Per tick, keyed by attempt: ticket preparations this tick carried to
+   * the next invocation (#1431), with the reason. */
+  private readonly tickPreparationCarries = new Map<
+    string,
+    { ticket: TicketRef; detail?: string }
+  >()
+  /** Per tick, in carried order: the hint's carried preparation attempts not
+   * yet retired. */
+  private readonly carriedPreparationsOutstanding = new Map<
+    string,
+    { ticket: TicketRef; visited: boolean }
+  >()
+  /** Per tick: carried attempts the early stage resumed, which preparation
+   * recovery then skips. */
+  private readonly tickResumedAttempts = new Set<string>()
+  /** The hint's preparation entries as last read or written. */
+  private recordedPreparationCarries: CarriedPreparation[] = []
   /** The current tick's options, for writes made from deferral sites. */
   private tickOpts: TickOpts = {}
   /** Serializes hint writes so concurrent deferral notes never race. */
@@ -1548,6 +1626,7 @@ export class Dispatcher {
     })
     this.leaseTtlMs = deps.opts?.leaseTtlMs ?? 0
     this.slugNamingTimeoutMs = deps.opts?.slugNamingTimeoutMs ?? DEFAULT_SLUG_NAMING_TIMEOUT_MS
+    this.preparationEstimateMs = deps.opts?.preparationEstimateMs ?? DEFAULT_PREPARATION_ESTIMATE_MS
     this.maxHarvestRecoveryAttempts =
       deps.opts?.maxHarvestRecoveryAttempts ?? DEFAULT_MAX_HARVEST_RECOVERY_ATTEMPTS
     this.provisionStaleMs = deps.opts?.provisionStaleMs ?? DEFAULT_PROVISION_STALE_MS
@@ -1761,6 +1840,9 @@ export class Dispatcher {
     this.deferralsFinished = false
     this.tickPrioritized.clear()
     this.carriedOutstanding.clear()
+    this.tickPreparationCarries.clear()
+    this.carriedPreparationsOutstanding.clear()
+    this.tickResumedAttempts.clear()
     this.deferralWriteFailure = undefined
     this.tickOpts = opts
     this.admissionBoundary = false
@@ -1772,13 +1854,19 @@ export class Dispatcher {
     if (opts.viewRefreshed !== true) await this.store.refresh()
     // The durable deferral hint from the previous invocation: zero extra
     // reads, it is part of the repository facts the refresh reduced.
-    this.recordedDeferrals = (this.store.repositoryFacts().deferredWork?.builds ?? []).map(
-      ({ slug, step, instance }) => ({
-        slug,
-        step,
-        ...(instance !== undefined ? { instance } : {}),
-      }),
-    )
+    const deferredWork = this.store.repositoryFacts().deferredWork
+    this.recordedDeferrals = (deferredWork?.builds ?? []).map(({ slug, step, instance }) => ({
+      slug,
+      step,
+      ...(instance !== undefined ? { instance } : {}),
+    }))
+    this.recordedPreparationCarries = (deferredWork?.tickets ?? []).map(({ ticket, attempt }) => ({
+      ticket,
+      attempt,
+    }))
+    for (const { ticket, attempt } of this.recordedPreparationCarries)
+      if (!this.carriedPreparationsOutstanding.has(attempt))
+        this.carriedPreparationsOutstanding.set(attempt, { ticket, visited: false })
     // The rotated loops' positions, from the same reduced facts: no read.
     this.passCursors =
       opts.deadlineAt === undefined
@@ -1852,7 +1940,7 @@ export class Dispatcher {
     if (opts.observationOnly) return report
     if (this.outOfBudget(opts)) return report
     await this.runStage('preparations', opts, (stageOpts) =>
-      this.recoverTicketPreparations(report, stageOpts),
+      this.recoverTicketPreparations(report, launched, paused, stageOpts),
     )
     if (this.outOfBudget(opts)) return report
     await this.runStage('janitor', opts, (stageOpts) => this.janitor(report, launched, stageOpts))
@@ -2027,11 +2115,16 @@ export class Dispatcher {
     const report = structuredClone(this.inFlightReport)
     // The deferrals so far, counted as the finished tick would count them;
     // a finished tick already counted them on its report.
-    if (!this.deferralsFinished)
+    if (!this.deferralsFinished) {
       for (const [slug, deferral] of this.tickDeferrals) {
         if (deferral.step !== 'provision') report.recoveryDeferred += 1
         report.deferredDiagnostics.push(deferralLine(slug, deferral))
       }
+      if (this.tickPreparationCarries.size > 0)
+        report.preparationsCarried = this.tickPreparationCarries.size
+      for (const { ticket, detail } of this.tickPreparationCarries.values())
+        report.deferredDiagnostics.push(preparationCarryLine(ticket, detail))
+    }
     return { ...report, stages: this.pass.summary() }
   }
 
@@ -2470,7 +2563,7 @@ export class Dispatcher {
     // checked, needs the pass.
     const now = this.deps.clock()
     const measured = await this.capacityBuilds(launched, true)
-    const projection = dispatchCapacity(measured, config.capacity, now, {
+    const projection = this.measureCapacity(measured, config.capacity, now, {
       claims: this.claims(),
       startRequests: this.startClaims(),
     })
@@ -4923,8 +5016,8 @@ export class Dispatcher {
     let outcome = this.slotAdmission(
       slug,
       priority,
-      dispatchCapacity(others, capacity, now).occupied,
-      dispatchCapacity(builds, capacity, now, {
+      this.measureCapacity(others, capacity, now).occupied,
+      this.measureCapacity(builds, capacity, now, {
         claims: this.claims(),
         startRequests: this.startClaims(),
       }),
@@ -5196,7 +5289,7 @@ export class Dispatcher {
         (only === undefined || build.record.slug === only),
     )
     if (proposers.length === 0) return
-    const projection = dispatchCapacity(builds, this.deps.config.capacity, now, {
+    const projection = this.measureCapacity(builds, this.deps.config.capacity, now, {
       claims: this.claims(),
       startRequests: this.startClaims(),
     })
@@ -5626,12 +5719,12 @@ export class Dispatcher {
     const outcome = this.slotAdmission(
       slug,
       buildPriority(node.state),
-      dispatchCapacity(
+      this.measureCapacity(
         builds.filter((build) => build.record.slug !== slug),
         capacity,
         now,
       ).occupied,
-      dispatchCapacity(builds, capacity, now, {
+      this.measureCapacity(builds, capacity, now, {
         claims: this.claims(),
         startRequests: this.startClaims(),
       }),
@@ -9083,13 +9176,54 @@ export class Dispatcher {
     paused: boolean,
     opts: TickOpts,
   ): Promise<void> {
-    if (this.carriedOutstanding.size === 0) return this.pass.total('deferred', 0)
+    const carriedPreparations = this.carriedPreparationsOutstanding.size
+    if (this.carriedOutstanding.size === 0 && carriedPreparations === 0)
+      return this.pass.total('deferred', 0)
+    this.pass.total('deferred', this.carriedOutstanding.size + carriedPreparations)
+    if (this.carriedOutstanding.size > 0)
+      await this.serviceDeferredBuilds(report, launched, paused, opts)
+    // Carried ticket preparations (#1431), after the carried builds: each
+    // attempt resumes from its durable boundaries, with no fleet read.
+    for (const attempt of [...this.carriedPreparationsOutstanding.keys()]) {
+      if (!this.passItem(opts, 'deferred')) break
+      const entry = this.carriedPreparationsOutstanding.get(attempt)!
+      const held = this.store.repositoryFacts().preparation[attempt]
+      if (held === undefined) {
+        this.carriedPreparationsOutstanding.delete(attempt)
+        continue
+      }
+      entry.visited = true
+      this.tickResumedAttempts.add(attempt)
+      let outcome: 'done' | 'waiting' | 'failed'
+      try {
+        outcome = await this.resumeCarriedPreparation(held, report, launched, paused, 'deferred')
+      } catch (error) {
+        rethrowAuthorityLapse(error)
+        // Contained like a recovery failure; the attempt's stamp resumes it
+        // in a later pass.
+        report.janitorFailed += 1
+        report.janitorDiagnostics.push(String(error))
+        outcome = 'failed'
+      }
+      const interrupted = this.budgetSpent(this.tickOpts)
+      if (outcome !== 'waiting' && !interrupted && !this.tickPreparationCarries.has(attempt))
+        this.carriedPreparationsOutstanding.delete(attempt)
+    }
+    await this.persistDeferrals()
+  }
+
+  /** The carried builds of `serviceDeferredWork`. */
+  private async serviceDeferredBuilds(
+    report: TickReport,
+    launched: Set<string>,
+    paused: boolean,
+    opts: TickOpts,
+  ): Promise<void> {
     // Never the default form: it would run the mixed-version check for every
     // compatibility-bearing build. `sweepBuild` checks each carried build.
     const entries = new Map(
       (await this.repoBuildDigests(true)).map((entry) => [entry.record.slug, entry]),
     )
-    this.pass.total('deferred', this.carriedOutstanding.size)
     for (const slug of [...this.carriedOutstanding.keys()]) {
       if (!this.passItem(opts, 'deferred')) break
       const entry = this.carriedOutstanding.get(slug)!
@@ -9111,7 +9245,6 @@ export class Dispatcher {
       if (outcome !== 'waiting' && !interrupted && !this.tickDeferrals.has(slug))
         this.retireCarried(slug)
     }
-    await this.persistDeferrals()
   }
 
   /**
@@ -9326,7 +9459,57 @@ export class Dispatcher {
       this.reportedDeferrals.add(slug)
       lines.push(deferralLine(slug, deferral))
     }
+    lines.push(...this.unreportedPreparationCarries())
     return lines
+  }
+
+  /** This tick's carried preparations not yet named in a report or teardown
+   * line, each marked reported. */
+  private unreportedPreparationCarries(): string[] {
+    const lines: string[] = []
+    for (const [attempt, { ticket, detail }] of this.tickPreparationCarries) {
+      const key = `prep:${attempt}`
+      if (this.reportedDeferrals.has(key)) continue
+      this.reportedDeferrals.add(key)
+      lines.push(preparationCarryLine(ticket, detail))
+    }
+    return lines
+  }
+
+  /** Record that this tick carried `attempt`'s ticket preparation to the
+   * next invocation (#1431), and keep the durable hint current. The first
+   * reason noted wins. */
+  private async notePreparationCarry(
+    attempt: string,
+    ticket: TicketRef,
+    detail?: string,
+  ): Promise<void> {
+    if (!this.tickPreparationCarries.has(attempt))
+      this.tickPreparationCarries.set(attempt, {
+        ticket,
+        ...(detail !== undefined ? { detail } : {}),
+      })
+    await this.persistDeferrals()
+  }
+
+  /** The hint's preparation entries this tick would write, ordered as
+   * `nextDeferralList` orders builds and capped from the tail. A dropped
+   * entry is still resumed: its attempt carries the work-deadline stamp
+   * preparation recovery resumes from. */
+  private nextPreparationCarryList(): CarriedPreparation[] {
+    const list: CarriedPreparation[] = []
+    const seen = new Set<string>()
+    const push = (attempt: string, ticket: TicketRef) => {
+      if (seen.has(attempt)) return
+      seen.add(attempt)
+      list.push({ ticket, attempt })
+    }
+    for (const [attempt, entry] of this.carriedPreparationsOutstanding)
+      if (!entry.visited) push(attempt, entry.ticket)
+    for (const [attempt, entry] of this.carriedPreparationsOutstanding)
+      if (entry.visited) push(attempt, entry.ticket)
+    for (const [attempt, { ticket }] of this.tickPreparationCarries) push(attempt, ticket)
+    return list.slice(0, MAX_CARRIED_PREPARATIONS)
   }
 
   /** A carried hint entry whose own pass showed it no longer needs priority.
@@ -9387,6 +9570,8 @@ export class Dispatcher {
     const write = this.deferralWrites.then(async () => {
       const next = this.nextDeferralList()
       const recorded = this.recordedDeferrals
+      const tickets = this.nextPreparationCarryList()
+      const recordedTickets = this.recordedPreparationCarries
       if (
         next.length === recorded.length &&
         next.every(
@@ -9394,6 +9579,13 @@ export class Dispatcher {
             entry.slug === recorded[i]!.slug &&
             entry.step === recorded[i]!.step &&
             entry.instance === recorded[i]!.instance,
+        ) &&
+        tickets.length === recordedTickets.length &&
+        tickets.every(
+          (entry, i) =>
+            entry.attempt === recordedTickets[i]!.attempt &&
+            entry.ticket.source === recordedTickets[i]!.ticket.source &&
+            entry.ticket.id === recordedTickets[i]!.ticket.id,
         )
       )
         return
@@ -9401,11 +9593,14 @@ export class Dispatcher {
         this.store.appendRepo(this.deps.repo, {
           actor: DISPATCHER,
           type: 'dispatcher.work-deferred',
-          payload: { builds: next },
+          // A hint without carried preparations keeps its earlier payload.
+          payload: { builds: next, ...(tickets.length > 0 ? { tickets } : {}) },
         }),
       )
-      if (outcome === true) this.recordedDeferrals = next
-      else if (outcome !== false) this.deferralWriteFailure = outcome
+      if (outcome === true) {
+        this.recordedDeferrals = next
+        this.recordedPreparationCarries = tickets
+      } else if (outcome !== false) this.deferralWriteFailure = outcome
     })
     this.deferralWrites = write.catch(() => {})
     return write
@@ -9471,6 +9666,9 @@ export class Dispatcher {
       this.reportedDeferrals.add(slug)
       report.deferredDiagnostics.push(deferralLine(slug, deferral))
     }
+    if (this.tickPreparationCarries.size > 0)
+      report.preparationsCarried = this.tickPreparationCarries.size
+    report.deferredDiagnostics.push(...this.unreportedPreparationCarries())
     if (this.deferralWriteFailure !== undefined)
       report.deferredDiagnostics.push(
         `deferred work not recorded for the next invocation — ${this.deferralWriteFailure}`,
@@ -9821,10 +10019,24 @@ export class Dispatcher {
 
   /** Retry a fixed batch under the same repository ownership as intake.
    * No provider calls for parked deadlines; no history or orphan scans. */
-  private async recoverTicketPreparations(report: TickReport, opts: TickOpts): Promise<void> {
-    const pending = Object.values(this.store.repositoryFacts().preparation)
+  private async recoverTicketPreparations(
+    report: TickReport,
+    launched: Set<string>,
+    paused: boolean,
+    opts: TickOpts,
+  ): Promise<void> {
+    const attempts = Object.values(this.store.repositoryFacts().preparation)
+    // Read the clock only when an attempt needs scheduling.
+    const now = attempts.length ? this.deps.clock().getTime() : 0
+    const pending = attempts
       .filter(
-        (attempt) => !attempt.retryAt || Date.parse(attempt.retryAt) <= this.deps.clock().getTime(),
+        (attempt) =>
+          // The early stage resumed it this tick.
+          !this.tickResumedAttempts.has(attempt.attempt) &&
+          // A deadline stamp not yet passed belongs to an invocation still
+          // running (or a skewed clock): a later pass decides it.
+          !(this.interruptedByDeadline(attempt) && Date.parse(attempt.workDeadlineAt!) > now) &&
+          (!attempt.retryAt || Date.parse(attempt.retryAt) <= now),
       )
       .sort(
         (a, b) =>
@@ -9838,7 +10050,12 @@ export class Dispatcher {
     for (const attempt of pending) {
       if (!this.passItem(opts, 'preparations')) break
       try {
-        await this.recoverTicketPreparation(attempt)
+        // A preparation its invocation's work deadline interrupted resumes,
+        // even when its carry hint was lost (#1431); everything else
+        // recovers as before.
+        if (this.interruptedByDeadline(attempt))
+          await this.resumeCarriedPreparation(attempt, report, launched, paused, 'preparations')
+        else await this.recoverTicketPreparation(attempt)
       } catch (error) {
         rethrowAuthorityLapse(error)
         failures.push(error)
@@ -9926,39 +10143,251 @@ export class Dispatcher {
     }
   }
 
+  /** Whether an attempt's selected creation committed: the one build it
+   * owns, `absent` when no build answers it (or it selected no slug), or
+   * `abandoned` once an ambiguous, conflicting or unprovable outcome was
+   * durably abandoned. */
+  private async creationReadback(
+    attempt: TicketPreparation,
+  ): Promise<{ owned: BuildRecord } | 'absent' | 'abandoned'> {
+    // A rejected create can have committed. Unavailable or conflicting readback
+    // is never absence and must not authorize a ticket transition. A keyed
+    // attempt's build is at its proposed slug (exact-slug store) or the slug
+    // its own key derives (allocating store): at most two point reads, and
+    // never another attempt's build.
+    if (!attempt.slug) return 'absent'
+    const found = await this.creationCandidates(attempt, attempt.slug)
+    if (found.length > 1) {
+      await this.abandonPreparation(
+        attempt,
+        `Ambiguous creation identity: builds at ${found.map((record) => record.slug).join(' and ')} both answer this attempt; ticket unchanged. Inspect ownership before manually retrying. Original failure: ${attempt.error ?? 'unknown'}`,
+      )
+      return 'abandoned'
+    }
+    const [record] = found
+    if (record) {
+      if (!(await this.preparationOwns(attempt, record))) {
+        await this.abandonPreparation(
+          attempt,
+          `Conflicting build ownership at ${record.slug}; ticket unchanged. Inspect ownership before manually retrying. Original failure: ${attempt.error ?? 'unknown'}`,
+        )
+        return 'abandoned'
+      }
+      return { owned: record }
+    }
+    // Absence is evidence only where the creation slug is known: an
+    // allocating store may have committed an unkeyed create under a slug
+    // no point read can find, and enumerating builds is never a fallback.
+    if (!attempt.creationKey && (await this.store.buildCreationIdentity?.()) !== undefined) {
+      await this.abandonPreparation(
+        attempt,
+        `Creation outcome unknown: the build store allocates canonical slugs and this attempt recorded no creation key, so a build created under an unrecorded slug cannot be ruled out; ticket unchanged. Inspect the repository's builds for ticket ${attempt.ticket.id} before manually retrying. Original failure: ${attempt.error ?? 'unknown'}`,
+      )
+      return 'abandoned'
+    }
+    return 'absent'
+  }
+
+  /** `dispatchCapacity` with every outstanding admitted preparation holding
+   * its slot (#1431). A carried attempt was admitted when its `intended` was
+   * written and finishes without re-measuring capacity, so until it resolves
+   * no later admission (intake, start requests, parked or node slot
+   * admission) may spend its slot, however many passes its resume takes.
+   * In memory over the tick's repository facts: no read. */
+  private measureCapacity(
+    ...args: Parameters<typeof dispatchCapacity>
+  ): ReturnType<typeof dispatchCapacity> {
+    const capacity = dispatchCapacity(...args)
+    const reserved = this.reservedPreparations()
+    return reserved === 0 ? capacity : { ...capacity, occupied: capacity.occupied + reserved }
+  }
+
+  /** Unresolved ticket preparations a bounded pass admitted and its work
+   * deadline interrupted (or deferred), each holding one slot until it
+   * resolves. A node ticket's attempt reserves too, at most until its next
+   * resume: the attempt does not record the ticket's kind. */
+  private reservedPreparations(): number {
+    let reserved = 0
+    for (const attempt of Object.values(this.store.repositoryFacts().preparation))
+      if (this.interruptedByDeadline(attempt)) reserved++
+    return reserved
+  }
+
+  /** Whether the work deadline of the invocation that wrote this attempt
+   * interrupted it (#1431): stamped by a bounded pass, that deadline passed,
+   * and no failure or bounce was recorded. Such an attempt resumes; it is
+   * never handed back. */
+  private interruptedByDeadline(attempt: TicketPreparation): boolean {
+    return (
+      attempt.workDeadlineAt !== undefined &&
+      attempt.stage === undefined &&
+      attempt.handback === undefined
+    )
+  }
+
+  /**
+   * Continue one carried ticket preparation (#1431) from its last durable
+   * boundary: the claim, the claim confirmation, or the creation readback.
+   * Admission was decided when its `intended` was written, so nothing here
+   * re-measures capacity. Never hands a ticket back for the interruption;
+   * a resumed preparation that fails for real takes the ordinary failure
+   * path, and one the deadline cuts again is carried again under the same
+   * attempt. Reads: one `tickets.get`, plus the existing creation readback
+   * when a slug was selected and a target node's facts for a node child.
+   */
+  private async resumeCarriedPreparation(
+    held: TicketPreparation,
+    report: TickReport,
+    launched: Set<string>,
+    paused: boolean,
+    part: PassStagePart,
+  ): Promise<'done' | 'waiting' | 'failed'> {
+    // Nothing claims while the repository is paused; the entry waits.
+    if (paused) return 'waiting'
+    const attempt: TicketPreparation = structuredClone(held)
+    // A selected bounce is a real outcome: finish it.
+    if (attempt.handback !== undefined) {
+      await this.recoverTicketPreparation(attempt)
+      return 'done'
+    }
+    const readback = await this.creationReadback(attempt)
+    if (readback === 'abandoned') return 'done'
+    if (readback !== 'absent') {
+      await this.preparationResolved(attempt, 'owned')
+      return this.serviceCarriedStart(
+        readback.owned,
+        { step: 'provision' },
+        report,
+        launched,
+        paused,
+      )
+    }
+    const ref = resolveTicketRef(
+      this.store.repositoryFacts().ticketMigrations,
+      attempt.ticket,
+      this.deps.tickets.name,
+      attempt.slug ?? attempt.attempt,
+    )
+    const ticket = await this.deps.tickets.get(ref.id)
+    if (!ticket) {
+      await this.abandonPreparation(attempt, 'Ticket no longer exists; ticket unchanged.')
+      return 'done'
+    }
+    if (ticket.state === undefined) {
+      await this.abandonPreparation(
+        attempt,
+        'Ticket state is unavailable; ticket unchanged. Inspect the provider record before manually retrying.',
+      )
+      return 'done'
+    }
+    const is = (state: string) => ticket.state!.toLowerCase() === state.toLowerCase()
+    if (!attempt.claimed) {
+      if (is(attempt.readyState)) {
+        // Still Ready: no claim applied. A ticket that no longer qualifies
+        // is released with no tracker write, and intake re-evaluates it.
+        if (!this.tickAcceptsNewWork) {
+          await this.preparationResolved(
+            attempt,
+            'lost-claim',
+            'intake turned off before its carried claim',
+          )
+          return 'done'
+        }
+        if (ticket.blockersResolved === false) {
+          await this.preparationResolved(
+            attempt,
+            'lost-claim',
+            'unresolved blockers before its carried claim',
+          )
+          return 'done'
+        }
+      } else if (attempt.claimDeferred) {
+        // No claim call was ever made: the ticket is not ours.
+        await this.preparationResolved(
+          attempt,
+          'lost-claim',
+          `ticket left ${attempt.readyState} (${ticket.state}) before its carried claim`,
+        )
+        return 'done'
+      } else if (is(attempt.claimedState)) {
+        // The claim applied but its confirmation was cut.
+        await this.store.appendRepo(this.deps.repo, {
+          actor: DISPATCHER,
+          type: 'ticket-preparation.claimed',
+          payload: { attempt: attempt.attempt, ticket: attempt.ticket },
+        })
+        attempt.claimed = true
+      } else {
+        await this.abandonPreparation(
+          attempt,
+          `Claim outcome uncertain: the claim request did not confirm and the provider may have applied it; ticket observed in state ${ticket.state}; ticket unchanged. Inspect ownership before manually retrying. Original failure: ${attempt.error ?? 'unknown'}`,
+        )
+        return 'done'
+      }
+    } else if (!is(attempt.claimedState)) {
+      await this.abandonPreparation(
+        attempt,
+        `Confirmed claim but ticket externally changed to state ${ticket.state}; ticket unchanged. Inspect ownership before manually retrying. Original failure: ${attempt.error ?? 'unknown'}`,
+      )
+      return 'done'
+    }
+    const target = await this.resolveNodeTarget(ticket, {
+      listed: new Set(),
+      foreign: new Map(),
+      generation: ++this.foreignScanGeneration,
+    })
+    if (typeof target === 'string') {
+      if (!attempt.claimed) {
+        await this.preparationResolved(attempt, 'lost-claim', target)
+        return 'done'
+      }
+      return this.failPreparation(attempt, 'target', new Error(target))
+    }
+    if (!attempt.claimed && attempt.claimDeferred) {
+      // The claim-started boundary: from here on the claim may have applied,
+      // so recovery confirms it from the ticket's state rather than
+      // releasing the ticket. Nothing has reached the tracker yet.
+      try {
+        await this.appendIntended(attempt)
+      } catch (error) {
+        rethrowAuthorityLapse(error)
+        if (!this.budgetSpent(this.tickOpts)) throw error
+        await this.notePreparationCarry(
+          attempt.attempt,
+          attempt.ticket,
+          'the work deadline cut its preparation (claim)',
+        ).catch(() => {})
+        this.pass.carry(part, attempt.ticket.id)
+        return 'waiting'
+      }
+    }
+    // The level admission decided (a start request's own level included),
+    // recorded with the attempt. An attempt without one is re-derived as
+    // intake derives an ordinary claim's: an optimization attempt's node
+    // priority, else the ticket's.
+    const level =
+      attempt.level ??
+      (await this.attemptClaimTiers([ticket])).get(ticket.ref.id) ??
+      (this.deps.tickets.priority ? ticketPriority(ticket) : 'normal')
+    const outcome = await this.prepareTicket({
+      ticket,
+      attempt,
+      target,
+      level,
+      report,
+      launched,
+      settle: () => {},
+      part,
+      resume: true,
+    })
+    return outcome === 'started' || outcome === 'left' || outcome === 'blocked' ? 'done' : 'waiting'
+  }
+
   private async recoverTicketPreparation(attempt: TicketPreparation): Promise<void> {
     try {
-      // A rejected create can have committed. Unavailable or conflicting readback
-      // is never absence and must not authorize a ticket transition. A keyed
-      // attempt's build is at its proposed slug (exact-slug store) or the slug
-      // its own key derives (allocating store): at most two point reads, and
-      // never another attempt's build.
-      if (attempt.slug) {
-        const found = await this.creationCandidates(attempt, attempt.slug)
-        if (found.length > 1)
-          return await this.abandonPreparation(
-            attempt,
-            `Ambiguous creation identity: builds at ${found.map((record) => record.slug).join(' and ')} both answer this attempt; ticket unchanged. Inspect ownership before manually retrying. Original failure: ${attempt.error ?? 'unknown'}`,
-          )
-        const [record] = found
-        if (record) {
-          if (!(await this.preparationOwns(attempt, record)))
-            return await this.abandonPreparation(
-              attempt,
-              `Conflicting build ownership at ${record.slug}; ticket unchanged. Inspect ownership before manually retrying. Original failure: ${attempt.error ?? 'unknown'}`,
-            )
-          await this.preparationResolved(attempt, 'owned')
-          return
-        }
-        // Absence is evidence only where the creation slug is known: an
-        // allocating store may have committed an unkeyed create under a slug
-        // no point read can find, and enumerating builds is never a fallback.
-        if (!attempt.creationKey && (await this.store.buildCreationIdentity?.()) !== undefined)
-          return await this.abandonPreparation(
-            attempt,
-            `Creation outcome unknown: the build store allocates canonical slugs and this attempt recorded no creation key, so a build created under an unrecorded slug cannot be ruled out; ticket unchanged. Inspect the repository's builds for ticket ${attempt.ticket.id} before manually retrying. Original failure: ${attempt.error ?? 'unknown'}`,
-          )
-      }
+      const readback = await this.creationReadback(attempt)
+      if (readback === 'abandoned') return
+      if (readback !== 'absent') return await this.preparationResolved(attempt, 'owned')
       // A committed `ticket.handed-back` whose acknowledgement or resolution
       // was lost means the hand-back already happened, and a watcher may have
       // moved the ticket since. Resolve without touching the ticket.
@@ -10081,7 +10510,7 @@ export class Dispatcher {
     if (!targeted && this.deferredAdmissions.size > 0) {
       deferralBuilds = await this.capacityBuilds(launched)
       const key = this.deferralKey(
-        dispatchCapacity(deferralBuilds, config.capacity, this.deps.clock()).occupied,
+        this.measureCapacity(deferralBuilds, config.capacity, this.deps.clock()).occupied,
       )
       if (key !== this.lastForcedDeferralKey) {
         force = true
@@ -10126,7 +10555,7 @@ export class Dispatcher {
     // tell a reserved request from one filed since.
     const pendingStarts = this.store.repositoryFacts().ticketStarts.pending
     const startDemand = this.startClaims()
-    const projection = dispatchCapacity(capacityBuilds, config.capacity, this.deps.clock(), {
+    const projection = this.measureCapacity(capacityBuilds, config.capacity, this.deps.clock(), {
       openPrs: { policy: config.policy, engaged },
       startRequests: startDemand,
     })
@@ -10628,23 +11057,94 @@ export class Dispatcher {
       }
       // Cancellation and a priority change are checked again before claiming.
       if (targeted && !(await this.startStillPending(targeted, ticket))) continue
-      await store.appendRepo(this.deps.repo, {
-        actor: DISPATCHER,
-        type: 'ticket-preparation.intended',
-        payload: {
-          attempt: attempt.attempt,
-          ticket: attempt.ticket,
-          readyState: attempt.readyState,
-          claimedState: attempt.claimedState,
-        },
+      // A bounded pass does not start a preparation it cannot finish before
+      // its work deadline (#1431). Intake's admission is journaled and the
+      // next invocation prepares it first; a start request's own pending
+      // request is already its carry. Time only shrinks: stop claiming.
+      if (this.preparationWontFit()) {
+        claimLoopCompleted = false
+        attempt.level = this.claimedLevel(ticket, startTier(ticket), tierOf)
+        if (!targeted && (await this.deferPreparation(attempt, part ?? 'tickets'))) {
+          report.queued -= 1
+          if (ticket.kind !== 'node') for (const entry of TICKET_PRIORITIES) budgets[entry] -= 1
+        }
+        break
+      }
+      const outcome = await this.prepareTicket({
+        ticket,
+        attempt,
+        target,
+        level: this.claimedLevel(ticket, startTier(ticket), tierOf),
+        report,
+        launched,
+        settle: (outcome) => settle(ticket, outcome),
+        part: part ?? 'starts',
+        ...(autoMergeUser !== undefined ? { autoMergeUser } : {}),
+        ...(autoMergeSeedFact !== undefined ? { autoMergeSeedFact } : {}),
       })
-      let stage = 'claim'
-      let established = false
-      let record: BuildRecord
-      let body = ticket.body
-      let authoredSession: string | undefined
-      let createdSeed: Parameters<Dispatcher['buildCreatedPayload']>[2]
+      if (outcome === 'blocked') continue
+      if (outcome === 'stop') {
+        claimLoopCompleted = false
+        break
+      }
+      report.queued -= 1
+      if (outcome === 'left') continue
+      // A carried admission holds its slot until the next invocation
+      // prepares it.
+      if (ticket.kind !== 'node' && targeted) targeted.budgets[startTier(ticket)] -= 1
+      else if (ticket.kind !== 'node') for (const entry of TICKET_PRIORITIES) budgets[entry] -= 1
+      if (outcome === 'carried') {
+        claimLoopCompleted = false
+        break
+      }
+    }
+    if (checkpoint !== undefined && scanSuccessful && !this.outOfBudget(opts)) {
+      await this.completeScan(checkpoint, report, waiting)
+      // The only other place this tick authorizes deferred admissions.
+      if (claimLoopCompleted) this.claimsEvaluated = true
+    }
+  }
+
+  /**
+   * One ticket preparation (SPEC §6.3), from the `intended` append through
+   * the first dispatch: claim → `.claimed` → asset pin → spec → naming →
+   * `.creation-selected` → `createBuild` → `.resolved owned` → first
+   * dispatch. With `resume`, a carried attempt (#1431) continues from its
+   * claim when unclaimed, or from its asset pin when claimed, appending no
+   * `intended`. Tracked as a start in flight, so bounded teardown awaits a
+   * preparation the work deadline cut. A preparation the deadline cuts
+   * before `build.created` is carried to the next invocation: nothing is
+   * marked failed, nothing is handed back and the tracker is not touched.
+   * Every other failure keeps its failure record and recovery.
+   */
+  private prepareTicket(input: PreparationInput): Promise<PreparationOutcome> {
+    return this.trackStart(this.runPreparation(input))
+  }
+
+  private async runPreparation(input: PreparationInput): Promise<PreparationOutcome> {
+    const { ticket, attempt, target, level, report, launched, settle, resume } = input
+    const { autoMergeUser, autoMergeSeedFact } = input
+    const store = this.store
+    const { tickets } = this.deps
+    if (!resume) {
+      attempt.level = level
       try {
+        await this.appendIntended(attempt)
+      } catch (error) {
+        rethrowAuthorityLapse(error)
+        // Nothing durable began: the next scan admits the ticket again.
+        if (this.budgetSpent(this.tickOpts)) return 'stop'
+        throw error
+      }
+    }
+    let stage = attempt.claimed ? 'assets' : 'claim'
+    let established = false
+    let record: BuildRecord
+    let body = ticket.body
+    let authoredSession: string | undefined
+    let createdSeed: Parameters<Dispatcher['buildCreatedPayload']>[2]
+    try {
+      if (!attempt.claimed) {
         let claimed: boolean
         try {
           claimed = await tickets.claim(ticket.ref.id, { blockedBy: ticket.blockedBy ?? [] })
@@ -10656,18 +11156,17 @@ export class Dispatcher {
           await this.preparationResolved(attempt, 'lost-claim', error.message)
           report.dependencyBlocked += 1
           report.dependencyDiagnostics.push(detail)
-          settle(ticket, { outcome: 'blocked', detail })
-          continue
+          settle({ outcome: 'blocked', detail })
+          return 'blocked'
         }
         if (!claimed) {
           await this.preparationResolved(attempt, 'lost-claim')
-          settle(ticket, {
+          settle({
             outcome: 'claim-refused',
             detail: `the ${tickets.name} ticket source refused the claim of ${ticket.ref.id}`,
           })
           report.claimRaces += 1
-          report.queued -= 1
-          continue
+          return 'left'
         }
         attempt.claimed = true
         stage = 'claim-confirmation'
@@ -10676,220 +11175,297 @@ export class Dispatcher {
           type: 'ticket-preparation.claimed',
           payload: { attempt: attempt.attempt, ticket: attempt.ticket },
         })
-        stage = 'assets'
-        // Freeze the ticket's assets at the claim (SPEC §6.3): sampled before the
-        // spec-authoring interval so edits made during it are never pinned.
-        const assets = await preparePinnedAssets(tickets, store, this.deps.repo, ticket.ref.id)
+      }
+      stage = 'assets'
+      // Freeze the ticket's assets at the claim (SPEC §6.3): sampled before the
+      // spec-authoring interval so edits made during it are never pinned.
+      const assets = await preparePinnedAssets(tickets, store, this.deps.repo, ticket.ref.id)
 
-        // Quality gate (§6.3): import a conforming ticket body as the spec;
-        // author one for thin-but-groomed tickets; otherwise bounce.
-        stage = 'spec'
-        // An objective refusal bounces before any authoring: an authored spec
-        // could strip the block and open a plain node instead (SPEC §13.1).
-        const refusals = objectiveRefusals(body, {
-          kind: ticket.kind ?? 'work',
-          rejectedState: this.rejectedState(),
-        })
-        let conformance =
-          refusals.length > 0 ? { conforms: false, missing: refusals } : specConformance(body)
-        if (
-          !conformance.conforms &&
-          refusals.length === 0 &&
-          objectiveBlocks(body).length === 0 &&
-          this.deps.authorSpec
-        ) {
-          const authored = await this.deps.authorSpec(ticket)
-          // An authored spec never gains the marker the ticket did not carry.
-          if (authored !== null && objectiveBlocks(authored).length === 0) {
-            conformance = specConformance(authored)
-            if (conformance.conforms) {
-              body = authored
-              authoredSession = this.deps.ids('s')
-            }
+      // Quality gate (§6.3): import a conforming ticket body as the spec;
+      // author one for thin-but-groomed tickets; otherwise bounce.
+      stage = 'spec'
+      // An objective refusal bounces before any authoring: an authored spec
+      // could strip the block and open a plain node instead (SPEC §13.1).
+      const refusals = objectiveRefusals(body, {
+        kind: ticket.kind ?? 'work',
+        rejectedState: this.rejectedState(),
+      })
+      let conformance =
+        refusals.length > 0 ? { conforms: false, missing: refusals } : specConformance(body)
+      if (
+        !conformance.conforms &&
+        refusals.length === 0 &&
+        objectiveBlocks(body).length === 0 &&
+        this.deps.authorSpec
+      ) {
+        const authored = await this.deps.authorSpec(ticket)
+        // An authored spec never gains the marker the ticket did not carry.
+        if (authored !== null && objectiveBlocks(authored).length === 0) {
+          conformance = specConformance(authored)
+          if (conformance.conforms) {
+            body = authored
+            authoredSession = this.deps.ids('s')
           }
         }
-        if (!conformance.conforms) {
-          attempt.handback = this.triageState()
-          const missing = conformance.missing.length > 0 ? conformance.missing : undefined
-          if (missing) attempt.missing = missing
-          await store.appendRepo(this.deps.repo, {
-            actor: DISPATCHER,
-            type: 'ticket-preparation.handback-selected',
-            payload: {
-              attempt: attempt.attempt,
-              ticket: attempt.ticket,
-              state: attempt.handback,
-              ...(missing ? { missing } : {}),
-            },
-          })
-          stage = 'bounce'
-          await this.bounce(ticket, conformance.missing, refusals.length > 0)
-          stage = 'handback-report'
-          await this.reportPreparationHandback(attempt, {
-            ticket: ticket.ref,
-            attempt: attempt.attempt,
-            cause: 'spec-bounce',
-            state: attempt.handback,
-            role: 'triage',
-            ...(missing ? { missing } : {}),
-          })
-          await this.preparationResolved(attempt, 'bounced')
-          settle(ticket, {
-            outcome: 'invalid',
-            detail: `bounced to ${attempt.handback}${
-              conformance.missing.length > 0 ? `; missing: ${conformance.missing.join('; ')}` : ''
-            }`,
-          })
-          report.bounced += 1
-          report.queued -= 1
-          continue
-        }
-
-        stage = 'naming'
-        const baseSlug = await this.chooseSlugBase(ticket.title, body)
-        const prefix = ticket.kind === 'node' ? 'ab-node' : 'ab'
-        const slug = await this.uniqueSlug(baseSlug, prefix)
-        const branch = `${prefix}/${slug}`
-        const repoOrigin = await this.resolveRepoOriginOnce()
-        // Recorded only on the store's attestation, so recovery never treats
-        // an unkeyed creation's absence at the derived slug as evidence.
-        const creationKey =
-          (await store.buildCreationIdentity?.()) === 'keyed' ? attempt.attempt : undefined
-        createdSeed = {
-          ...(ticket.kind === 'node' ? { kind: ticket.kind } : {}),
-          ...(target !== undefined ? { target: target.target, baseBranch: target.branch } : {}),
-          ...(autoMergeUser !== undefined ? { autoMergeUser } : {}),
-          // Claim-time provenance: the newest durable default fact that agrees
-          // with the launch sample, recorded on `build.created` so the fan-out's
-          // seq comparison sees the claim as already answering that fact — and
-          // so a newer opposite fact (an interleaved toggle) stays strictly
-          // ahead of it and reconciles this build on the next tick (f_b851c0e8).
-          ...(autoMergeSeedFact !== undefined
-            ? { autoMergeDefaultSeq: autoMergeSeedFact.seq }
-            : {}),
-          assets,
-          // Frozen from the same claimed ticket sample as the body (SPEC
-          // "Forge issue links"); later ticket edits never reach this build.
-          ...(ticket.issueLinks !== undefined ? { issueLinks: ticket.issueLinks } : {}),
-          // Fixed at claim from the same sample: relabelling never changes it.
-          ...this.selectedProfile(ticket),
-          // `manual` is admission-only: a build started by any other request
-          // takes the request's level, every other build its ticket's.
-          ...createdPriorityFields(this.claimedLevel(ticket, startTier(ticket), tierOf)),
-        }
-        // `build.created` rides with the record so the pinned assets and the
-        // record exist together or not at all.
-        stage = 'creation-identity'
-        attempt.slug = slug
-        if (creationKey !== undefined) attempt.creationKey = creationKey
+      }
+      if (!conformance.conforms) {
+        attempt.handback = this.triageState()
+        const missing = conformance.missing.length > 0 ? conformance.missing : undefined
+        if (missing) attempt.missing = missing
         await store.appendRepo(this.deps.repo, {
           actor: DISPATCHER,
-          type: 'ticket-preparation.creation-selected',
+          type: 'ticket-preparation.handback-selected',
           payload: {
             attempt: attempt.attempt,
             ticket: attempt.ticket,
-            slug,
-            ...(creationKey !== undefined ? { creationKey } : {}),
+            state: attempt.handback,
+            ...(missing ? { missing } : {}),
           },
         })
-        stage = 'create-build'
-        // Tracked from the creation on: `build.created` admits the build, so
-        // a work deadline that cuts anything after it must carry the start.
-        record = await this.trackStart(
-          (async () => {
-            const created = await store
-              .createBuild({
-                slug,
-                repo: this.deps.repo,
-                ticket: ticket.ref,
-                branch,
-                ...(repoOrigin !== undefined ? { repoOrigin } : {}),
-                ...(creationKey !== undefined ? { creationKey } : {}),
-                created: {
-                  actor: DISPATCHER,
-                  type: 'build.created',
-                  payload: this.buildCreatedPayload(ticket.ref, this.deps.repo, createdSeed),
-                },
-              })
-              .catch(async (error: unknown) => {
-                // The deadline may have cut only the acknowledgement: a
-                // committed `build.created` admitted the build, so resolve
-                // the preparation and carry its first provision.
-                if (!this.budgetSpent(this.tickOpts)) throw error
-                const owned = await this.cutCreation(attempt, slug)
-                if (owned === undefined) throw error
-                established = true
-                await this.scoped(() => this.preparationResolved(attempt, 'owned')).catch(
-                  (resolution: unknown) => rethrowAuthorityLapse(resolution),
-                )
-                return this.carryCutFirstDispatch(owned.slug, error)
-              })
-            established = true
-            await this.preparationResolved(attempt, 'owned').catch((error: unknown) =>
-              this.carryCutFirstDispatch(created.slug, error),
-            )
-            return created
-          })(),
-        )
-        settle(ticket, { outcome: 'started', slug: record.slug })
-      } catch (error) {
-        // A lapse is not a preparation failure: the successor recovers the
-        // intended attempt through `recoverTicketPreparations`.
-        rethrowAuthorityLapse(error)
-        // Settlement and completion errors after successful creation cannot
-        // release the claim. A later tick settles the retained creation identity.
-        if (established) throw error
-        const errors: unknown[] = [error]
-        attempt.error =
-          (error instanceof Error ? error.message : String(error)).slice(0, 4000) ||
-          'unknown preparation failure'
-        attempt.stage = stage
-        try {
-          await store.appendRepo(this.deps.repo, {
-            actor: DISPATCHER,
-            type: 'ticket-preparation.failed',
-            payload: {
-              attempt: attempt.attempt,
-              ticket: attempt.ticket,
-              stage,
-              claimed: attempt.claimed,
-              handback: attempt.handback ?? attempt.readyState,
-              error: attempt.error,
-            },
-          })
-        } catch (diagnosticError) {
-          errors.push(diagnosticError)
-        }
-        try {
-          await this.recoverTicketPreparation(attempt)
-        } catch (recoveryError) {
-          errors.push(recoveryError)
-        }
-        throw new AggregateError(
-          errors,
-          `ticket preparation failed (${stage}): ${errors.map(String).join('; ')}`,
-        )
+        stage = 'bounce'
+        await this.bounce(ticket, conformance.missing, refusals.length > 0)
+        stage = 'handback-report'
+        await this.reportPreparationHandback(attempt, {
+          ticket: ticket.ref,
+          attempt: attempt.attempt,
+          cause: 'spec-bounce',
+          state: attempt.handback,
+          role: 'triage',
+          ...(missing ? { missing } : {}),
+        })
+        await this.preparationResolved(attempt, 'bounced')
+        settle({
+          outcome: 'invalid',
+          detail: `bounced to ${attempt.handback}${
+            conformance.missing.length > 0 ? `; missing: ${conformance.missing.join('; ')}` : ''
+          }`,
+        })
+        report.bounced += 1
+        return 'left'
       }
-      report.queued -= 1
-      if (ticket.kind !== 'node' && targeted) targeted.budgets[startTier(ticket)] -= 1
-      else if (ticket.kind !== 'node') for (const entry of TICKET_PRIORITIES) budgets[entry] -= 1
-      const outcome = await this.trackStart(
-        this.attemptDispatchCompletion(record, launched, report, {
-          ticket,
-          body,
-          ...(authoredSession !== undefined ? { authoredSession } : {}),
-          ...createdSeed,
-        }).catch((error: unknown) => this.carryCutFirstDispatch(record.slug, error)),
+
+      stage = 'naming'
+      const baseSlug = await this.chooseSlugBase(ticket.title, body)
+      const prefix = ticket.kind === 'node' ? 'ab-node' : 'ab'
+      const slug = await this.uniqueSlug(baseSlug, prefix)
+      const branch = `${prefix}/${slug}`
+      const repoOrigin = await this.resolveRepoOriginOnce()
+      // Recorded only on the store's attestation, so recovery never treats
+      // an unkeyed creation's absence at the derived slug as evidence.
+      const creationKey =
+        (await store.buildCreationIdentity?.()) === 'keyed' ? attempt.attempt : undefined
+      createdSeed = {
+        ...(ticket.kind === 'node' ? { kind: ticket.kind } : {}),
+        ...(target !== undefined ? { target: target.target, baseBranch: target.branch } : {}),
+        ...(autoMergeUser !== undefined ? { autoMergeUser } : {}),
+        // Claim-time provenance: the newest durable default fact that agrees
+        // with the launch sample, recorded on `build.created` so the fan-out's
+        // seq comparison sees the claim as already answering that fact — and
+        // so a newer opposite fact (an interleaved toggle) stays strictly
+        // ahead of it and reconciles this build on the next tick (f_b851c0e8).
+        ...(autoMergeSeedFact !== undefined ? { autoMergeDefaultSeq: autoMergeSeedFact.seq } : {}),
+        assets,
+        // Frozen from the same claimed ticket sample as the body (SPEC
+        // "Forge issue links"); later ticket edits never reach this build.
+        ...(ticket.issueLinks !== undefined ? { issueLinks: ticket.issueLinks } : {}),
+        // Fixed at claim from the same sample: relabelling never changes it.
+        ...this.selectedProfile(ticket),
+        // `manual` is admission-only: a build started by any other request
+        // takes the request's level, every other build its ticket's.
+        ...createdPriorityFields(level),
+      }
+      // `build.created` rides with the record so the pinned assets and the
+      // record exist together or not at all.
+      stage = 'creation-identity'
+      attempt.slug = slug
+      if (creationKey !== undefined) attempt.creationKey = creationKey
+      await store.appendRepo(this.deps.repo, {
+        actor: DISPATCHER,
+        type: 'ticket-preparation.creation-selected',
+        payload: {
+          attempt: attempt.attempt,
+          ticket: attempt.ticket,
+          slug,
+          ...(creationKey !== undefined ? { creationKey } : {}),
+        },
+      })
+      stage = 'create-build'
+      // Tracked from the creation on: `build.created` admits the build, so
+      // a work deadline that cuts anything after it must carry the start.
+      record = await this.trackStart(
+        (async () => {
+          const created = await store
+            .createBuild({
+              slug,
+              repo: this.deps.repo,
+              ticket: ticket.ref,
+              branch,
+              ...(repoOrigin !== undefined ? { repoOrigin } : {}),
+              ...(creationKey !== undefined ? { creationKey } : {}),
+              created: {
+                actor: DISPATCHER,
+                type: 'build.created',
+                payload: this.buildCreatedPayload(ticket.ref, this.deps.repo, createdSeed),
+              },
+            })
+            .catch(async (error: unknown) => {
+              // The deadline may have cut only the acknowledgement: a
+              // committed `build.created` admitted the build, so resolve
+              // the preparation and carry its first provision.
+              if (!this.budgetSpent(this.tickOpts)) throw error
+              const owned = await this.cutCreation(attempt, slug)
+              if (owned === undefined) throw error
+              established = true
+              await this.scoped(() => this.preparationResolved(attempt, 'owned')).catch(
+                (resolution: unknown) => rethrowAuthorityLapse(resolution),
+              )
+              return this.carryCutFirstDispatch(owned.slug, error)
+            })
+          established = true
+          await this.preparationResolved(attempt, 'owned').catch((error: unknown) =>
+            this.carryCutFirstDispatch(created.slug, error),
+          )
+          return created
+        })(),
       )
-      // Accepted dispatches: durable boundaries recorded. A deferred outcome
-      // means the remote provisioning continuation owns the rest.
-      if (outcome === 'completed' || outcome === 'deferred') report.dispatched += 1
+      settle({ outcome: 'started', slug: record.slug })
+    } catch (error) {
+      // A lapse is not a preparation failure: the successor recovers the
+      // intended attempt through `recoverTicketPreparations`.
+      rethrowAuthorityLapse(error)
+      // Settlement and completion errors after successful creation cannot
+      // release the claim. A later tick settles the retained creation identity.
+      if (established) throw error
+      // The work deadline cut the preparation before `build.created`: carry
+      // the attempt, which resumes first next invocation from its durable
+      // boundaries. Its `workDeadlineAt` stamp is the backstop when this
+      // hint write is lost.
+      if (this.budgetSpent(this.tickOpts)) {
+        await this.notePreparationCarry(
+          attempt.attempt,
+          ticket.ref,
+          `the work deadline cut its preparation (${stage})`,
+        ).catch(() => {})
+        this.pass.carry(input.part, ticket.ref.id)
+        return 'carried'
+      }
+      return this.failPreparation(attempt, stage, error)
     }
-    if (checkpoint !== undefined && scanSuccessful && !this.outOfBudget(opts)) {
-      await this.completeScan(checkpoint, report, waiting)
-      // The only other place this tick authorizes deferred admissions.
-      if (claimLoopCompleted) this.claimsEvaluated = true
+    const outcome = await this.trackStart(
+      this.attemptDispatchCompletion(record, launched, report, {
+        ticket,
+        body,
+        ...(authoredSession !== undefined ? { authoredSession } : {}),
+        ...createdSeed,
+      }).catch((error: unknown) => this.carryCutFirstDispatch(record.slug, error)),
+    )
+    // Accepted dispatches: durable boundaries recorded. A deferred outcome
+    // means the remote provisioning continuation owns the rest.
+    if (outcome === 'completed' || outcome === 'deferred') report.dispatched += 1
+    return 'started'
+  }
+
+  /** A real preparation failure (SPEC §6.3): record it, then recover the
+   * attempt at once, handing a confirmed claim back. Always throws. */
+  private async failPreparation(
+    attempt: TicketPreparation,
+    stage: string,
+    error: unknown,
+  ): Promise<never> {
+    const errors: unknown[] = [error]
+    attempt.error =
+      (error instanceof Error ? error.message : String(error)).slice(0, 4000) ||
+      'unknown preparation failure'
+    attempt.stage = stage
+    try {
+      await this.store.appendRepo(this.deps.repo, {
+        actor: DISPATCHER,
+        type: 'ticket-preparation.failed',
+        payload: {
+          attempt: attempt.attempt,
+          ticket: attempt.ticket,
+          stage,
+          claimed: attempt.claimed,
+          handback: attempt.handback ?? attempt.readyState,
+          error: attempt.error,
+        },
+      })
+    } catch (diagnosticError) {
+      errors.push(diagnosticError)
     }
+    try {
+      await this.recoverTicketPreparation(attempt)
+    } catch (recoveryError) {
+      errors.push(recoveryError)
+    }
+    throw new AggregateError(
+      errors,
+      `ticket preparation failed (${stage}): ${errors.map(String).join('; ')}`,
+    )
+  }
+
+  /** Append an attempt's `intended`, stamped with the work deadline in a
+   * bounded pass, with the admitted level (`attempt.level`). `claimDeferred`
+   * journals an admission made without a claim call. */
+  private async appendIntended(attempt: TicketPreparation, claimDeferred = false): Promise<void> {
+    const deadline = this.tickOpts.deadlineAt
+    const workDeadlineAt = deadline !== undefined ? new Date(deadline).toISOString() : undefined
+    await this.store.appendRepo(this.deps.repo, {
+      actor: DISPATCHER,
+      type: 'ticket-preparation.intended',
+      payload: {
+        attempt: attempt.attempt,
+        ticket: attempt.ticket,
+        readyState: attempt.readyState,
+        claimedState: attempt.claimedState,
+        ...(workDeadlineAt !== undefined ? { workDeadlineAt } : {}),
+        ...(claimDeferred ? { claimDeferred: true as const } : {}),
+        // Admission's level travels with the stamp, so a carried attempt
+        // resumes at the level it was admitted at.
+        ...(workDeadlineAt !== undefined && attempt.level !== undefined
+          ? { level: attempt.level }
+          : {}),
+      },
+    })
+    if (workDeadlineAt !== undefined) attempt.workDeadlineAt = workDeadlineAt
+    if (claimDeferred) attempt.claimDeferred = true
+    else delete attempt.claimDeferred
+  }
+
+  /** Whether a bounded pass has too little time left before its work
+   * deadline to start a ticket preparation. Pure clock arithmetic. */
+  private preparationWontFit(): boolean {
+    const deadline = this.tickOpts.deadlineAt
+    return (
+      deadline !== undefined && deadline - this.deps.clock().getTime() < this.preparationEstimateMs
+    )
+  }
+
+  /** Journal intake's admission of a ticket it has no time to prepare: one
+   * `intended` with `claimDeferred` and no tracker call (#1431). The
+   * unresolved attempt withholds the ticket from later scans, and the next
+   * invocation claims and prepares it first. True when the admission was
+   * journaled. */
+  private deferPreparation(attempt: TicketPreparation, part: PassStagePart): Promise<boolean> {
+    return this.trackStart(
+      (async () => {
+        const remaining = Math.max(0, (this.tickOpts.deadlineAt ?? 0) - this.deps.clock().getTime())
+        try {
+          await this.appendIntended(attempt, true)
+        } catch (error) {
+          rethrowAuthorityLapse(error)
+          if (this.budgetSpent(this.tickOpts)) return false
+          throw error
+        }
+        await this.notePreparationCarry(
+          attempt.attempt,
+          attempt.ticket,
+          `${remaining} ms remain but a ticket preparation needs about ${this.preparationEstimateMs} ms`,
+        )
+        this.pass.carry(part, attempt.ticket.id)
+        return true
+      })(),
+    )
   }
 
   /** Builds whose ticket resolves to `target` under the repository's
