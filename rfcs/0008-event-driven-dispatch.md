@@ -63,28 +63,34 @@ Whether a build needs attention depends on what happened, not on who wrote it. M
 
 - **Classification.** Every build event type is classified `wake` or `quiet` in an exhaustive table beside `buildEventPolicy`, checked at compile time so a new type cannot be added unclassified.
   - **Wake:** a fact that can change what the dispatcher should do next. Phase completions and verdicts, `execution.ended`, `pr.*`, `build.completed`, answers, consent, holds, aborts, restack outcomes, `forge.signaled` (§6.1), and settlement facts.
-  - **Quiet:** bookkeeping that records a visit's own observation and needs no follow-up: `target.distance`, `node.poll-checked`, janitor episode and attempt records, observations, `session.ended`.
-- **Wake position.** Each build gains a wake position: the change position of its latest wake event, set in the same transaction as the event. The repository gains a wake head: the greatest wake position, also moved by repository wake events (pause and resume, configuration reload, a project secret set, a runtime change from a dispatcher upgrade, a held condition cleared).
+  - **Quiet:** bookkeeping that records a visit's own observation and needs no follow-up: `target.distance`, `node.poll-checked`, janitor episode and attempt records, observations.
+  - `session.ended` and `session.suspended` are wake: open sessions block landing decisions and trigger session settlement (#1461).
+  - A type the store does not recognize counts as wake, so an older server never hides a newer progress event.
+- **Wake position.** Each build gains a wake position: the change position of its latest wake event. Like today's change position and open-build set, it is maintained by store triggers in both stores (SQL in Postgres, `json_extract` in SQLite), not by reducers, so it is exact as of every write, including writes from older server binaries. The trigger carries the quiet-type list. The repository gains a wake head: the greatest wake position, also moved by repository wake events: pause and resume, configuration reload, a runtime change from a dispatcher upgrade, and a held condition cleared. Setting a project secret writes no event, so each invocation compares the secrets it resolves at start against held account conditions and records a clearing as a repository wake event.
 - **Feed.** `listBuildsChangedSince` gains a `wake` option that compares wake positions. It is additive, so existing callers are unaffected.
 - **No loops.** A wake event records a transition, and transitions do not repeat without new input. Proof: visiting an unchanged build twice writes no wake event.
-- **No gaps.** Proof: every event type that today leads a later visit to act is classified `wake`.
+- **No gaps.** Classification is a judgment, so it gets a backstop as well as tests. A slow sweep visits every work build (§5.3) once per `policy.dispatchBackstopSeconds` (default 3600), reading digests only and acting where today's rules would. A misclassified type then costs bounded lag, never a stranded build. Tests cover every type that today leads a later visit to act.
 
 ### 5.2 Fan-out to nodes
 
 A child's `pr.merged`, `build.completed` or restack outcome wakes the integration nodes it targets. The pass reads them from the child's digest (`nodeTargets`), so fan-out costs nothing beyond the child's digest.
 
-### 5.3 Due times, derived from facts
+### 5.3 The work-build index and due times
 
-Clock-driven checks become a due time the reducer computes from facts already in the log, stored as an indexed column on the open-build index and kept in the same transaction as the events:
+**Work builds.** Today's `open_builds` set drops a build at `build.completed`, but completed builds can still owe work: a pending workspace release, attachment reclaim, attempt rejection, open execution or integration audit. A **work-build index** replaces it for dispatch: open builds plus completed builds with any such duty. It is maintained by store triggers like `open_builds`, and a build leaves it when its last duty settles. Full passes, due times and the backstop all use it.
 
-| Due time | Derived from |
+**Due times.** Clock-driven checks become an indexed due-time column on the work-build index. Store triggers project it from explicit payload fields, never from reducer output:
+
+| Due time | Projected from |
 |---|---|
-| Janitor failure backoff | Janitor attempt facts (today's `janitorDue`) |
-| Node idle poll | Node activity and `node.poll-checked` (today's rule) |
-| Execution lease expiry | The execution's lease facts |
-| Optimization hours budget | The node's objective and start |
+| Janitor failure backoff | `build.janitor-attempt-failed.nextAttemptAt` |
+| Node idle poll | The `node.poll-checked` payload and the node's latest wake position |
+| Execution lease expiry | `builds.lease_expires_at`, which is mutable liveness, not an event |
+| Optimization hours budget | The node's objective and start facts |
 
-A pass asks the store for open builds due by now: a bounded, indexed read proportional to the answer. Nothing is stored as dispatcher state that the log can recompute, so losing dispatcher state never loses a due check.
+A pass asks for work builds due by now: an indexed read proportional to the answer. Every projected column joins the shared store contract (`store/contract.ts`), so both stores must pass it. Nothing the log or the lease column can recompute is held as dispatcher state, so losing dispatcher state never loses a due check.
+
+**Webhook mapping fields** (§6.1) are projected the same way: PR number from `pr.opened`, target branch from `target.moved` and creation, head SHA from publication requests.
 
 ### 5.4 Dispatcher state, best-effort
 
@@ -99,8 +105,9 @@ One repository fact carries what a pass hands to the next, replacing `dispatcher
 
 - A pass reads it once and writes it once, only when something changed. An idle pass writes nothing.
 - The watermark advances to the wake head read at pass start. A build read but not finished goes into `pending`, so advancing never drops work.
-- **Cold start and reset.** Missing state, or a wake head below the watermark (the store was reset or the project reconnected), runs one full pass over `listOpenBuilds`, as every pass does today, then records the head.
-- **Repository wake.** A repository wake event also runs one full pass: it can release builds held by a repository-level condition, and it is rare.
+- **Full passes.** Missing state, a wake head below the watermark (the store was reset or the project reconnected), or a repository wake puts every work build into `pending`. A full pass on hosted is the #1404 workload and will be cut, so `pending` drains over as many passes as it needs, at the due-builds place in the queue (§8). Meanwhile new wakes keep their own places.
+- **Advancing safely.** The watermark records the wake head read at pass start. A build reached neither by this pass nor by `pending` cannot be dropped, because `pending` holds every build the pass was owed.
+- **Writes at the deadline.** State written after the work deadline goes through the teardown scope, as `dispatcher.work-deferred` does today.
 
 ### 5.5 Coverage
 
@@ -111,14 +118,15 @@ Every check the dispatcher makes today, and what triggers it under this design:
 | PR check, merge settlement, auto-merge cancellation, attachment reclaim | Forge signal (§6.1) or safety poll |
 | Target observation and distance; node cascade and integration | `push` signal, child wake via fan-out, or safety poll |
 | Ticket target observation | GitHub `issues` signal, otherwise the ticket scan cadence |
-| Workspace release, cleanup, control commands, session settlement, receipt and landing audits, publication settlement, attempt rejection | Wake events on the build |
+| Workspace release, cleanup, control commands, session settlement, receipt and landing audits, publication settlement, attempt rejection | Wake events on the build, then backoff due times; completed builds stay in the work-build index until these settle |
 | Janitor failure retries, node idle polls, optimization budgets | Due times (§5.3) |
 | Liveness of open executions | Every pass, over open executions only: bounded by the slot limit, not by builds |
 | Expired execution leases (lease sweep) | Lease-expiry due time |
-| Ticket waits | Every ticket scan, over waiting builds only |
+| Ticket waits | On the ticket-scan cadence, over waiting builds only, before the floor, whether or not intake is on |
 | Mixed-version deferrals | Repository wake on a runtime change |
 | Harvest executions, orchestrator-sandbox idle stops | Every pass, bounded by the harvest and sandbox counts |
 | Repository conditions (pause, configuration, missing secrets) | Repository wake |
+| Anything a misclassified event type would hide | Backstop sweep (§5.1) |
 
 ## 6. Forge signals
 
@@ -127,7 +135,7 @@ Every check the dispatcher makes today, and what triggers it under this design:
 A webhook delivery becomes a `forge.signaled` wake fact on each affected build, with the delivery id, event kind and subject. It records what the forge said, not what it means. Every decision still re-reads current forge state, as visits do today.
 
 - **Always append.** Each delivery appends; there is no coalescing at the endpoint. The feed already returns each build once at its latest position, so a burst costs one visit. Volume stays low by subscribing to completed suites rather than individual check runs.
-- **Mapping.** The open-build index gains indexed PR number, head SHA and target branch columns (a reducer revision through `tools/reducer-revision.ts`). A delivery maps to builds with an indexed lookup proportional to the matches.
+- **Mapping.** The work-build index carries trigger-projected PR number, head SHA and target branch columns (§5.3). A delivery maps to builds with an indexed lookup proportional to the matches.
 - **Own pushes.** A `push` or `synchronize` whose SHA the kernel itself published for that build is dropped, so the dispatcher's own pushes never re-queue their build.
 
 | Forge event | Builds signaled | Checks it triggers |
@@ -160,7 +168,7 @@ A webhook delivery becomes a `forge.signaled` wake fact on each affected build, 
 
 - The cron route gains a single-repository mode.
 - After appending, the endpoint triggers that mode for its project through `after()` (or `waitUntil`), so the request survives the response.
-- It triggers only when the project has no live lease holder, and at most once per 10 s per project. A pass that already holds the lease picks the signal up through its mid-pass check (§8). Repeated deliveries therefore never become a burst of invocations or `tick-yielded` writes.
+- It triggers only when the project has no live lease holder, and at most once per 10 s per project. The limit is durable, because serverless instances share no memory: a conditional update of the project row's `last_triggered_at`, older than 10 s, and the trigger fires only when it updated a row. A pass that already holds the lease picks the signal up through its mid-pass check (§8). Repeated deliveries therefore never become a burst of invocations or `tick-yielded` writes.
 - Cron stays at once a minute, as the heartbeat for due times, safety polls and unverified repositories.
 
 ### 7.2 Local wake
@@ -177,16 +185,21 @@ Fixed stages and per-stage shares give way to one queue, worked in priority orde
 
 | Order | Work | Limit |
 |---|---|---|
-| 1 | **Continuations:** a running build's next phase or relaunch, and relaunches after an expired lease | First |
-| 2 | Settlement of ended executions, and liveness of open executions | Store work unlimited; provider and forge cleanup until half the time left |
-| 3 | Signaled builds and repository-scoped wake work, by build priority | Until half the time left |
-| 4 | Due builds and safety polls | Until half the time left |
+| 1 | Store-only settlement of ended executions: the facts that reveal which builds now need a continuation | First |
+| 2 | **Continuations:** a running build's next phase or relaunch, and relaunches after an expired lease | Until the floor |
+| 3 | Provider and forge settlement and cleanup; liveness of open executions | Until half the time left |
+| 4 | Ticket waits, on the ticket-scan cadence | First item, then half the time left |
+| 5 | Signaled builds and repository-scoped wake work, by build priority | Until half the time left |
+| 6 | Due builds, safety polls, `pending` from a full pass, and the backstop | Until half the time left |
 
 **Inside the floor**, items start in this order:
 
-1. continuations not yet served;
-2. admission (start-request tiers, node admission, waiting builds) until `intakeAt`;
-3. intake until `intakeCut`, as #1460 defines.
+1. urgent and manual start requests (`EARLY_START_TIERS`);
+2. continuations not yet served;
+3. the rest of admission (other start-request tiers, node admission, waiting builds) until `intakeAt`;
+4. intake until `intakeCut`, as #1460 defines.
+
+Continuations may use all the time before the floor, so a relaunch storm after an upgrade can delay signaled and due work for a pass or two. Inside the floor they yield to urgent and manual starts, so a storm never starves an operator's explicit request.
 
 **Every loop has a place:**
 
@@ -194,7 +207,7 @@ Fixed stages and per-stage shares give way to one queue, worked in priority orde
 |---|---|
 | Hand-backs | Settlement |
 | Ticket preparations | Inside the floor, with admission |
-| Ticket waits | Evaluated on the ticket scan, inside intake |
+| Ticket waits | Order 4, before the floor, independent of `acceptNewWork` |
 | Harvest settlement | Settlement |
 | Harvest triggers | Intake |
 
@@ -205,7 +218,9 @@ Fixed stages and per-stage shares give way to one queue, worked in priority orde
 - **Cut work.** An item the deadline cuts goes to `pending` and is served first in its place next pass.
 - **Overrun.** A started visit is not preempted, as today. A 100–120 s node visit can still overrun its place. Fewer, change-driven node visits are the remedy here, and §12 names the follow-up if that's not enough.
 
-**Tests:** the behavioral assertions of the scenario tests for #1404, #1409, #1460 and #1488 carry over: what launches, within how many passes, and what is never starved. Assertions about stage mechanics are rewritten: stage records, `stopped: 'share'`, pass-cursor and deferred-work events.
+**Tests:** the behavioral assertions of the scenario tests for #1404, #1409, #1460 and #1488 carry over: what launches, within how many passes, and what is never starved. Assertions about stage mechanics are rewritten: stage records, `stopped: 'share'`, pass-cursor and deferred-work events. Two assertions are deliberately relaxed and must be rewritten, not deleted:
+- #1406's limit of carried provisioning to half the remaining window. Continuations now take the time before the floor instead.
+- #1460's rule that nothing outside admission and intake starts inside the floor. Continuations now may.
 
 ## 9. Store read cost
 
@@ -216,12 +231,15 @@ Every recurring read the design adds or changes:
 | Dispatcher state | Pass start | One reduced value, bounded by active builds |
 | Wake head | Pass start, between queue items; every second while a local-store loop sleeps | Constant; one value |
 | Wake feed past the watermark | When the wake head moved | Proportional to builds woken; no event rows |
-| Due by now | Pass start | Indexed; proportional to builds due |
+| Due by now | Pass start | Indexed on the work-build index; proportional to builds due |
+| Backstop | Once per `policy.dispatchBackstopSeconds` | Digests of work builds; no event rows, no forge calls unless a rule acts |
 | Digests for queued builds | Pass start and on feed growth | Proportional to queued builds |
 | Webhook mapping | Per delivery | Indexed lookup proportional to matches; no event rows |
 | Open executions | Every pass | Bounded by the slot limit |
 
-Removed from every pass: the listing of every build in `RepoViewStore.refresh` (kept for cold start and repository wakes), the janitor's rotation over all builds, and `tickets.get` for builds no `issues` signal names.
+Removed from every pass: the listing of every build in `RepoViewStore.refresh` (replaced by the work-build index for full passes and the backstop), the janitor's rotation over all builds, and `tickets.get` for builds no `issues` signal names.
+
+Two reads scale with the number of work builds: the backstop, hourly, and a full pass, only after a cold start, reset or repository wake. Work builds are live work (open builds plus completed builds with unsettled duties), never history, and today every pass already reads them all. Neither read touches event rows.
 
 Proofs extend the in-memory read-budget harnesses in `packages/core/src/testing/`:
 - An idle pass at 10 and at 1,000 builds performs the same reads and no writes.
@@ -233,11 +251,11 @@ Proofs extend the in-memory read-budget harnesses in `packages/core/src/testing/
 
 | Document | Change |
 |---|---|
-| `SPEC.md` §7.2 | Wake classification, wake positions and head, the `wake` feed option, the due index, indexed PR, SHA and target fields |
+| `SPEC.md` §7.2 | Wake classification, wake positions and head, the `wake` feed option, the work-build index with its due-time and mapping columns, and their store-contract tests |
 | `SPEC.md` §12 | The work queue and floor, dispatcher state, cold start, safety poll and delivery health; retire stage shares, pass cursors and the deferred-work carry |
 | `SPEC.md` §8.10 | Webhook endpoint, signing key, `ab forge webhook` |
 | `docs/dispatcher-hosting.md` | Pass model, fast path, webhook setup, delivery health |
-| `docs/configuration.md` | `policy.forgeSafetyPollSeconds` |
+| `docs/configuration.md` | `policy.forgeSafetyPollSeconds`, `policy.dispatchBackstopSeconds` |
 | Installed skills | `ab-guide` and `ab-operate` passages on passes, stages, deferral and the janitor, in all three copies |
 
 ## 11. Out of scope
@@ -274,17 +292,17 @@ Sequential root tickets with `blockedBy`, not a node: every step ships value on 
 | # | Ticket | Blocked by | Ships |
 |---|---|---|---|
 | 0 | #1488: continuations ahead of admission in the current stage model | — | Immediate relief for running builds |
-| 1 | Wake classification, wake positions and head, `wake` feed option, the due index | — | Store primitives and both-direction proofs |
-| 2 | Dispatcher state, cold start, change-driven visit selection; safety poll every pass | 1 | Idle cost constant for store-only waits; same behavior otherwise |
+| 1 | Wake classification, wake positions and head, `wake` feed option, the work-build index with due-time and mapping columns | — | Store primitives, contract tests and both-direction proofs |
+| 2 | Dispatcher state, full passes, the backstop, change-driven visit selection; safety poll every pass | 1 | Idle cost constant for store-only waits; same behavior otherwise |
 | 3 | Prioritized work queue replacing stages, shares and carries | 2 | #1488 subsumed; mid-pass pickup |
-| 4 | Signal facts, indexed mapping fields, the webhook endpoint and signing key, `ab forge webhook`, delivery health | 2 | Signals feed the queue |
+| 4 | Signal facts, the webhook endpoint and signing key, the durable trigger limit, `ab forge webhook`, delivery health | 2 | Signals feed the queue |
 | 5 | Hosted single-repository fast path | 3, 4 | Seconds of forge latency |
 | 6 | Widen the safety poll on verified delivery | 4 | Forge calls drop to signaled builds plus one poll per interval |
 | 7 | Local wake on the wake head | 2 | Local phase-to-phase latency drops from up to 10 s to about 1 s |
 
 ## 15. Risks
 
-- **A misclassified event type.** A progress event marked quiet strands builds until a cold start; a quiet event marked wake loops. The exhaustive table and both-direction proofs are the guard.
+- **A misclassified event type.** A progress event marked quiet is caught by the backstop sweep within an hour; a quiet event marked wake loops until the no-loop proof catches it. The exhaustive table, unknown-is-wake and the backstop bound both.
 - **Missed signals become lag**, bounded by the safety poll and surfaced by delivery health.
 - **Signal storms** from pushes to busy targets. The feed collapses repeats per build, and order limits bound each place in the queue.
 - **Deployment burden.** Webhook setup per repository. Everything works without it, at today's latency.
