@@ -3,6 +3,7 @@ import {
   STORE_CALLER_HEADER,
   STORE_CALLER_HEADER_MAX,
   STORE_CALLER_VALUE_MAX,
+  type StoreCaller,
   cliStoreCaller,
   currentStoreCaller,
   encodeStoreCaller,
@@ -15,7 +16,7 @@ import {
 
 describe('caller codec', () => {
   test('each caller kind round-trips through the server parse', () => {
-    for (const caller of [
+    const callers: StoreCaller[] = [
       { kind: 'dispatcher', invocation: 'inv_1', run: 'host-dispatch-a', stage: 'janitor' },
       {
         kind: 'runner',
@@ -28,7 +29,8 @@ describe('caller codec', () => {
       },
       { kind: 'runner', runner: 'harvest', harvest: 'harvest-1', execution: 'inst-2' },
       { kind: 'operator', client: 'mcp' },
-    ] as const) {
+    ]
+    for (const caller of callers) {
       expect(parseStoreCaller(encodeStoreCaller(caller))).toEqual({ ...caller } as Record<
         string,
         string

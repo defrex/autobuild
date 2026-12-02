@@ -744,7 +744,7 @@ describe('HarvestRunner', () => {
       outcome: 'completed',
       run: seeded.run,
     })
-    const execution = { kind: 'runner', runner: 'harvest', execution: instance }
+    const execution: StoreCaller = { kind: 'runner', runner: 'harvest', execution: instance }
     const claimed = { ...execution, harvest: seeded.run }
     expect(seen.filter(({ via }) => via === 'tickets').length).toBeGreaterThan(0)
     for (const { via, caller } of seen) {
