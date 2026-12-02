@@ -136,8 +136,8 @@ applying a thin replay pack whose base is missing, and return true for an
 available leaf candidate even when archiving it is refused. Missing capabilities fail
 safely at destructive boundaries. `WorkspaceRecovery.fence(handle)` reports
 confirmed, absent, or unknown without deleting an environment or its snapshots.
-Only dispatcher-authorized reap follows the durable fence and preservation/loss
-receipt. `provision` accepts exact `restoration` heads; branch ancestry must be
+Outside merged completion, dispatcher-authorized reap follows only the durable
+fence and preservation/loss receipt. `provision` accepts exact `restoration` heads; branch ancestry must be
 verified, and detached producer objects must never overwrite the named branch.
 `provision` also receives `restorationArchives`: `local` for the local-git
 forge, whose repository already holds the archive refs and must not be fetched
@@ -158,9 +158,16 @@ archive transport refuses a head's archive ref, call it with your trusted Git
 transport. It keeps the head as a BuildStore copy and resolves to the copy's
 exclusion base; record the head with that `storeBase` in place of `remoteRef`.
 It throws when the head cannot be kept; rethrow so release is refused. A
-provider that ignores it preserves strictly. Abort cleanup is the exception:
+provider that ignores it preserves strictly. Abort cleanup is one exception:
 when preservation fails, the dispatcher records the commits as lost
-(`workspace.commits-lost`) and releases anyway. A `restoration` head may name
+(`workspace.commits-lost`) and releases anyway. Merged completion is the other:
+the merged commit is on the target, so the dispatcher records `build.completed`
+first, then reaps the workspace with no fence, `preserve` call or resume. A
+pending publication passes the merged pre-release guard before reap. For a
+merged build, `reap` can rely only on that guard having run and on the build
+being terminal; it must not expect a fence or receipt, and a reap that cannot
+finish stays pending and is retried on later janitor visits. Every other
+release keeps the strict ordering above. A `restoration` head may name
 `storeBase` instead of `remoteRef`. Then `provision` receives
 `restoreStored({ exec, workspacePath, sha })`: when the commit is absent, call
 it with your trusted transport, and fail provisioning when it resolves false.
