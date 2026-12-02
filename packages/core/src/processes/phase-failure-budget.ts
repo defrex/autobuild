@@ -21,6 +21,7 @@ export const POLICY_PHASE_FAILURE_RESET_SCOPES = {
   'wait-unresolvable': 'none',
   'measurement-failed': 'none',
   'target-rewritten': 'none',
+  'dirty-worktree': 'none',
 } as const satisfies Record<PolicyEscalationCause, PhaseFailureBudgetResetScope>
 
 export interface PhaseFailureResetEscalation {

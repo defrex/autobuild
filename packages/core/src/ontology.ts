@@ -119,6 +119,7 @@ export const policyEscalationCauseSchema = z.enum([
   'wait-unresolvable',
   'measurement-failed',
   'target-rewritten',
+  'dirty-worktree',
 ])
 export type PolicyEscalationCause = z.infer<typeof policyEscalationCauseSchema>
 

@@ -2282,14 +2282,17 @@ export const eventPayloadSchemas = {
     conflicted: z.boolean(),
     archives: z.array(archiveEntry),
   }),
-  /** The kernel abandoned an open reconcile occurrence with no publish
-   * intent because its session declared a ticket wait and the target moved
-   * before the build resumed. The workspace operation was aborted and nothing
-   * was published; `restackId` names the automatic restack it also closes. */
+  /** The kernel abandoned an open reconcile occurrence (or frozen automatic
+   * restack) with no publish intent. `wait-resume`: its session declared a
+   * ticket wait and the target moved before the build resumed; the workspace
+   * operation was aborted. `dirty-worktree`: an operator answered a
+   * dirty-worktree escalation, so the preparation is abandoned and the
+   * dirt kept, on the build branch, for the recovery implement round. Nothing was
+   * published; `restackId` names the automatic restack it also closes. */
   'reconcile.superseded': z.strictObject({
     attempt,
     cycle: z.number().int().nonnegative(),
-    cause: z.literal('wait-resume'),
+    cause: z.enum(['wait-resume', 'dirty-worktree']),
     restackId: z.string().min(1).optional(),
   }),
   'propose.started': z.strictObject({
