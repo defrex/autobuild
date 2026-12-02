@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## v1.23.1 — 2026-12-02
+
+This release fixes how Autobuild recovers when a Vercel snapshot has expired. Recovery now treats an expired snapshot as absent instead of failing on it, so interrupted work can resume.
+
+- [#1484](https://github.com/defrex/autobuild/pull/1484) — Treat expired Vercel snapshots as absent during recovery
+
 ## v1.23.0 — 2026-12-02
 
 This release improves how the dispatcher divides its time during bounded passes by reserving part of each pass for admitting new work and intake, so that other processing can't crowd them out. It also restores the conflict recovery assertions that test coverage had lost under bounded admission, which again confirms that held conflict recovery behaves correctly within the new limits.
