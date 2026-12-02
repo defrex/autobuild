@@ -43,6 +43,25 @@ describe('sandbox command diagnostics (#1399)', () => {
     )
   })
 
+  test('redacts credentials inside an sh -c command string, quoted values whole', () => {
+    const message = formatSandboxCommandFailure({
+      cmd: 'sh',
+      args: [
+        '-c',
+        `installer --password hunter2 --github-token=abc123 --api-key 'k e y' && curl -H "Authorization: Bearer t0k" https://x.test && export DB_PASSWORD="hello world" && login --secret "two words"`,
+      ],
+      outcome: { kind: 'exit', code: 1 },
+    })
+    for (const leaked of ['hunter2', 'abc123', 'k e y', 't0k', 'hello', 'world', 'two words'])
+      expect(message).not.toContain(leaked)
+    expect(message).toContain(
+      `argv: sh -c "installer --password [REDACTED] --github-token=[REDACTED] --api-key [REDACTED] && curl -H \\"Authorization: Bearer [REDACTED]\\" https://x.test && export DB_PASSWORD=[REDACTED] && login --secret [REDACTED]"`,
+    )
+    expect(redactSandboxText(`password='a b' user=me --author Ada`)).toBe(
+      'password=[REDACTED] user=me --author Ada',
+    )
+  })
+
   test('keeps the last lines of output within both bounds', () => {
     const lines = Array.from({ length: 30 }, (_, index) => `line ${index + 1}`).join('\n')
     expect(outputTail(lines)).toBe(

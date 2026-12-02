@@ -9,10 +9,18 @@
 export const REDACTED = '[REDACTED]'
 
 const SECRET_KEY = /(token|password|passwd|secret|credential|api[_-]?key|auth)/i
-const SECRET_FLAG = /^--?(token|password|passwd|secret|api-key|auth)$/i
+/** A credential-bearing flag name, optionally prefixed (`--github-token`). */
+const SECRET_FLAG_NAME =
+  '--?(?:[A-Za-z0-9]+[-_])*(?:token|password|passwd|secret|api[-_]?key|auth|credentials?)'
+const SECRET_FLAG = new RegExp(`^${SECRET_FLAG_NAME}$`, 'i')
+/** One value as a shell command line spells it: double- or single-quoted
+ * (spaces included), or a bare word. */
+const VALUE = String.raw`(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"'&;|]+)`
 
 /** Redact explicit secret values plus the credential shapes a command line
- * or its output commonly carries. */
+ * or its output commonly carries. Works on whole shell command strings too
+ * (`sh -c "installer --password x"`), so flag and quoted values inside one
+ * argv element are covered. */
 export function redactSandboxText(text: string, secrets: readonly string[] = []): string {
   let redacted = text
   for (const secret of [...secrets]
@@ -25,13 +33,23 @@ export function redactSandboxText(text: string, secrets: readonly string[] = [])
       // URL userinfo: scheme://user:pass@host
       .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, `$1${REDACTED}@`)
       // Authorization headers, including git's http[.<url>].extraheader values.
-      .replace(/(authorization\s*[:=]\s*)(?:(basic|bearer)\s+)?\S+/gi, (_match, head, scheme) =>
-        scheme === undefined ? `${head}${REDACTED}` : `${head}${scheme} ${REDACTED}`,
+      .replace(
+        new RegExp(`(authorization\\s*[:=]\\s*)(?:(basic|bearer)\\s+)?${VALUE}`, 'gi'),
+        (_match, head: string, scheme: string | undefined) =>
+          scheme === undefined ? `${head}${REDACTED}` : `${head}${scheme} ${REDACTED}`,
       )
       .replace(/\b(bearer|basic)\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=-]+/gi, `$1 ${REDACTED}`)
-      // key=value where the key names a credential.
-      .replace(/([A-Za-z0-9_.-]*)=([^\s&]+)/g, (match, key: string, value: string) =>
-        SECRET_KEY.test(key) && value !== REDACTED ? `${key}=${REDACTED}` : match,
+      // A credential flag followed by its value, inside one command string.
+      .replace(
+        new RegExp(`(^|[\\s"'])(${SECRET_FLAG_NAME})(\\s+|=)${VALUE}`, 'gi'),
+        (_match, lead: string, flag: string, separator: string) =>
+          `${lead}${flag}${separator}${REDACTED}`,
+      )
+      // key=value where the key names a credential; quoted values whole.
+      .replace(
+        new RegExp(`([A-Za-z0-9_.-]*)=(${VALUE})`, 'g'),
+        (match, key: string, value: string) =>
+          SECRET_KEY.test(key) && value !== REDACTED ? `${key}=${REDACTED}` : match,
       )
   )
 }
