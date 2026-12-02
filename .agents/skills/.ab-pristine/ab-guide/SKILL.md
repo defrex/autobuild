@@ -1381,8 +1381,11 @@ and repeat hydration within it; empty checkpoints produce no note. Checkpoints s
 repeated replacement until a published reconcile or restack rewrite retires them,
 so an old preserved branch cannot overwrite that rewrite. Before the first
 branch publication, preservation compares against the recorded workspace base.
-A confirmed `snapshot_not_found` response means the sandbox filesystem is gone;
-cleanup records loss and deletes its stale name before replacement.
+A confirmed `snapshot_not_found` lookup, or a resume refused because no
+snapshot is available, means the sandbox filesystem is gone; cleanup records
+loss and deletes its stale name before replacement. A snapshot purge refused
+as expired or deleted counts that snapshot as already purged, so cleanup
+completes.
 
 Ordinary silence, provider failures and session timeouts retain the runner's
 phase failure limit (`BuildRunnerOpts.maxPhaseAttempts`, default 2). This is
