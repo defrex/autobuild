@@ -2044,7 +2044,8 @@ scheduling hint, never authority; an entry leaves it only after its own pass
 finishes without deferring again. Carried recoveries start within half of the
 window that remains.
 Every start a bounded pass admits but does not finish is carried this way, so a
-held slot always has its start in progress or first in the next pass. A first
+held slot always has its start in progress or first in the next pass. That
+includes a conflicted integration node's reconcile start (#1471). A first
 provision the budget defers right after a claim is carried as `provision`, and
 the next invocation serves a carried build that is still queued by completing
 its dispatch. A launch the work deadline cuts after claiming the build's
@@ -4097,7 +4098,10 @@ claim at its level or below. A node's admission counts every build that holds a 
 admission does. Blocked and paused descendants hold none (§12 "What holds a
 slot"), so they never stand between a node and the slot it needs to unblock
 them, and no node uses a descendant's slot. Admission is durable and precedes
-provisioning; a node's workspace never counts toward occupancy. Status and both dashboards report
+provisioning; a node's workspace never counts toward occupancy. A conflicted
+node that holds its slot with no runner is provisioned and launched by the
+lease sweep, whichever visit recorded the conflict; admission stays with the
+node cascade. Status and both dashboards report
 occupancy against configured capacity. Status, `ab builds` and both dashboards
 report each node waiting for a slot ahead of ticket claims at its level,
 marking urgent, high and low waiters, the pending start requests of each tier
