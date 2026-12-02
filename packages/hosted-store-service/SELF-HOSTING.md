@@ -197,7 +197,8 @@ resumes there.
   hand-backs, dispatch recovery, resume and the lease sweep continue on the
   next invocation after the last item they started; priority-ordered
   admission and intake loops keep their order. Each invocation logs a
-  `stages:` line with the time and items per stage.
+  `stages:` line with the time and items per stage, and a `janitor:` line with
+  the janitor's cost per operation.
 
 ### Check the endpoint
 

@@ -543,6 +543,34 @@ describe('detail', () => {
     )
   })
 
+  test('detail renders the build’s janitor visits newest first, and nothing without them (#1481)', async () => {
+    const store = new MemoryBuildStore({ clock: steppingClock() })
+    await seedBuild(store, { slug: 'b1' })
+    const d = detail((await store.getBuild('b1'))!, await store.getEvents('b1'), NOW)
+    expect(renderDetail(d, NOW).join('\n')).not.toContain('janitor visits')
+    const lines = renderDetail(
+      {
+        ...d,
+        janitorVisits: [
+          {
+            slug: 'b1',
+            at: '2026-12-02T10:00:00.000Z',
+            ms: 31_200,
+            operations: [
+              { op: 'PR check', ms: 18_400, calls: { forge: 6, store: 4 }, changed: true },
+            ],
+          },
+        ],
+      },
+      NOW,
+    )
+    const at = lines.indexOf('  janitor visits (newest first):')
+    expect(at).toBeGreaterThan(-1)
+    expect(lines[at + 1]).toBe(
+      '    2026-12-02T10:00:00.000Z 31.2s — PR check 18.4s (forge 6, store 4; changed)',
+    )
+  })
+
   test('a failed step in the current attempt surfaces as a failure', async () => {
     const store = new MemoryBuildStore({ clock: steppingClock() })
     await seedBuild(store, { slug: 'b1' })

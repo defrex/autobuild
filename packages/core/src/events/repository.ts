@@ -139,11 +139,97 @@ const passStageRecordSchema = z.strictObject({
     .max(8)
     .optional(),
 })
+/** The named operations of one janitor visit (#1481), in rough visit order. */
+export const JANITOR_OPERATION_NAMES = [
+  'build read',
+  'receipt recovery',
+  'optimization',
+  'attempt rejection',
+  'session settlement',
+  'native auto-merge cancellation',
+  'integration landing audit',
+  'workspace release',
+  'attachment reclaim',
+  'control command',
+  'ticket target observation',
+  'target observation',
+  'target distance',
+  'node integration preparation',
+  'node cascade',
+  'node integration',
+  'empty node poll',
+  'node poll checkpoint',
+  'cleanup',
+  'PR check',
+  'publication settlement',
+  'merge settlement',
+  'episode settlement',
+] as const
+export type JanitorOperationName = (typeof JANITOR_OPERATION_NAMES)[number]
+/** The port calls a janitor operation is charged for (#1481). */
+export const JANITOR_CALL_KINDS = ['forge', 'store', 'git', 'provider', 'tracker'] as const
+export type JanitorCallKind = (typeof JANITOR_CALL_KINDS)[number]
+/** Calls by kind; a kind with no calls is omitted. */
+const janitorCallsSchema = z.strictObject({
+  forge: passCount.optional(),
+  store: passCount.optional(),
+  git: passCount.optional(),
+  provider: passCount.optional(),
+  tracker: passCount.optional(),
+})
+export type JanitorCalls = z.infer<typeof janitorCallsSchema>
+const janitorOperationTotalSchema = z.strictObject({
+  op: z.enum(JANITOR_OPERATION_NAMES),
+  ms: passCount,
+  /** Visits (builds) that ran the operation this pass. */
+  visits: passCount,
+  /** Visits where the operation found a change and wrote. */
+  changed: passCount,
+  calls: janitorCallsSchema,
+})
+/** One pass's janitor visits aggregated per operation (#1481). */
+export const janitorPassSchema = z.strictObject({
+  visits: passCount,
+  ms: passCount,
+  failed: passCount.optional(),
+  operations: z.array(janitorOperationTotalSchema).max(JANITOR_OPERATION_NAMES.length),
+})
+export type JanitorPassRecord = z.infer<typeof janitorPassSchema>
+/** Most visits one `dispatcher-janitor-visits` deposit carries. */
+export const MAX_JANITOR_VISITS_PER_DEPOSIT = 32
+/** One build's janitor visit in one pass, per operation (#1481). */
+export const janitorVisitSampleSchema = z.strictObject({
+  slug: z.string().min(1),
+  at: z.iso.datetime(),
+  ms: passCount,
+  failed: z.literal(true).optional(),
+  operations: z
+    .array(
+      z.strictObject({
+        op: z.enum(JANITOR_OPERATION_NAMES),
+        ms: passCount,
+        calls: janitorCallsSchema,
+        changed: z.literal(true).optional(),
+      }),
+    )
+    .max(JANITOR_OPERATION_NAMES.length),
+})
+export type JanitorVisitSample = z.infer<typeof janitorVisitSampleSchema>
+/** The content of one `dispatcher-janitor-visits` repository artifact. */
+export const janitorVisitsArtifactSchema = z.strictObject({
+  at: z.iso.datetime(),
+  bounded: z.boolean(),
+  visits: z.array(janitorVisitSampleSchema).max(MAX_JANITOR_VISITS_PER_DEPOSIT),
+})
+export type JanitorVisitsArtifact = z.infer<typeof janitorVisitsArtifactSchema>
 const tickCountersSchema = z.strictObject({
   forgeRequests: forgeRequestCountsSchema.optional(),
   /** Per-stage time and items of a bounded pass (#1409); display only.
    * Optional so historical tick facts replay. */
   stages: z.array(passStageRecordSchema).max(16).optional(),
+  /** Per-operation janitor breakdown (#1481); display only. Optional so
+   * historical tick facts replay. */
+  janitor: janitorPassSchema.optional(),
   merged: z.number().int().nonnegative(),
   closed: z.number().int().nonnegative(),
   conflicted: z.number().int().nonnegative(),

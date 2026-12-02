@@ -16994,7 +16994,8 @@ test('a failing janitor costs fresh dispatchers the pinned requests at 100 and 1
   // never escalated: each class is the failing tick at the same point in the
   // scenario. The threshold tick adds exactly the one escalation append.
   // After a write the view re-reads that build's record (`getBuild`), never
-  // the whole roster again (#1435).
+  // the whole roster again (#1435). Each fresh dispatcher's pass deposits its
+  // janitor visit samples once, a write and never a read (#1481).
   const failingTick = {
     append: 1,
     getBuild: 1,
@@ -17003,6 +17004,7 @@ test('a failing janitor costs fresh dispatchers the pinned requests at 100 and 1
     getRepo: 4,
     getRepoBuildDigests: 1,
     listBuilds: 1,
+    putRepoArtifact: 1,
   }
   expect(result.vectors).toEqual({
     start: failingTick,
@@ -17023,6 +17025,7 @@ test('a failing janitor costs fresh dispatchers the pinned requests at 100 and 1
       getRepo: 7,
       getRepoBuildDigests: 1,
       listBuilds: 1,
+      putRepoArtifact: 1,
     },
   })
   expect(result.escalations).toEqual([1, 1])

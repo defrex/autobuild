@@ -310,7 +310,8 @@ is not exposed there, and its
   `propose`, maybe with its `urgent`, `high` or `low` level) or holds none, by the rules the dispatcher admits
   work by. `unknown`, or no `slot`, means an older server; never read it as none.
 - `ab build status <slug> [--events N]` — one build's detail, its `slot:` line
-  (`slot` in JSON), chronological runner attaches with runtime identity, and
+  (`slot` in JSON), chronological runner attaches with runtime identity, its
+  newest janitor visits per operation (`janitorVisits` in JSON), and
   recent events. Historical runtime is null in JSON and unrecorded in human
   output.
 - `ab repository status` — the repository's derived status, including the lease
@@ -1186,7 +1187,11 @@ into a free slot that higher-level ticket demand, start requests and waiters do
 not take. Do not raise it with `ab priority … urgent`
 for that; priority is for expediting, not for a build carried this way.
 Each hosted invocation logs `stages:` with time and items per stage, and `ab
-repository status` shows the latest as `last pass stages:`. `(share)` on a
+repository status` shows the latest as `last pass stages:`. A `janitor:` line
+(`last pass janitor:` in status) splits the janitor's time and forge, store,
+git, provider and tracker calls by operation, with how many visits found a
+change; to attribute a slow build, read its recent visits in `ab build status
+<slug>`. `(share)` on a
 stage is normal under load; on a stage before admission it includes reaching
 the admission and intake floor, and on admission reaching intake's reserve.
 A pending `ab start` request may be carried to the next invocation and read

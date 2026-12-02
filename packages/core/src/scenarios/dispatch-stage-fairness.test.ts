@@ -12,6 +12,7 @@ import { parseConfig } from '../config/load'
 import type { EventWrite } from '../events/catalog'
 import { DISPATCHER, KERNEL, humanActor } from '../events/envelope'
 import type { EventPayload, EventType } from '../events/payloads'
+import type { JanitorPassRecord } from '../events/repository'
 import { sequentialIds } from '../ids'
 import { FakeForge } from '../ports/forge/fake'
 import { forgeRequestContext } from '../ports/forge-request-context'
@@ -20,6 +21,7 @@ import type { Ticket, WorkspaceProvider } from '../ports/types'
 import { FakeWorkspaceProvider } from '../ports/workspace/fake'
 import { Dispatcher, type TickOpts, type TickReport } from '../processes/dispatcher'
 import { formatDeadlineStop } from '../processes/pass-stages'
+import { readJanitorVisitSamples } from '../processes/janitor-visits'
 import { MemoryBuildStore } from '../store/memory'
 import { manualClock } from '../testing/fixed'
 import { newerFact, seedNewerMemoryFact } from '../testing/newer-writer'
@@ -112,6 +114,7 @@ function harness(
   })
   const workspaces = opts.workspaces ? opts.workspaces(base) : base
   let deadlineAt = 0
+  let janitor: JanitorPassRecord | undefined
   // One id source across invocations, as a store's ids never repeat.
   const ids = sequentialIds()
   const dispatcher = () =>
@@ -132,12 +135,15 @@ function harness(
       },
       ids,
       clock,
+      opts: { janitorClock: () => clock().getTime() },
     })
   const invoke = async (tickOpts: TickOpts = {}): Promise<TickReport> => {
     await store.ensureRepo(REPO)
     visits.push([])
     deadlineAt = clock().getTime() + WINDOW
-    const report = await dispatcher().tick({ acceptNewWork: true, deadlineAt, ...tickOpts })
+    const invoked = dispatcher()
+    const report = await invoked.tick({ acceptNewWork: true, deadlineAt, ...tickOpts })
+    janitor = invoked.janitorPassSummary()
     pass++
     // The next invocation starts a while later.
     clock.advance(60_000)
@@ -188,6 +194,8 @@ function harness(
     launches,
     invoke,
     invokeAbandoned,
+    /** The last invocation's janitor breakdown (#1481). */
+    janitor: () => janitor,
     append,
     repoEvents,
     /** Run past the current invocation's work deadline. */
@@ -596,5 +604,60 @@ describe('every stage of a bounded pass gets a share of the window', () => {
     expect(h.visits[0]).toEqual(listed)
     expect(visitedAtReceipt).toEqual([0, 0])
     expect(await h.repoEvents('dispatcher.pass-cursors')).toEqual([])
+  })
+
+  test('an unbounded pass charges its receipt pre-loop to each node’s one visit sample (#1481)', async () => {
+    const h = harness()
+    await seedSaturated(h)
+    for (const slug of ['node-a', 'node-b']) await seedFailedNode(h, slug)
+    const visitedAtReceipt: number[] = []
+    const append = h.store.appendIfCurrent.bind(h.store)
+    h.store.appendIfCurrent = (async (...args: Parameters<typeof append>) => {
+      if (args[2].type === 'integration.verification-failed') {
+        visitedAtReceipt.push(h.visits.at(-1)!.length)
+        h.clock.advance(5_000)
+      }
+      return append(...args)
+    }) as typeof append
+
+    await h.invoke({ deadlineAt: undefined })
+    expect(visitedAtReceipt).toEqual([0, 0])
+    const receipts = h.janitor()!.operations.find((entry) => entry.op === 'receipt recovery')!
+    expect(receipts.ms).toBeGreaterThanOrEqual(10_000)
+    expect(receipts).toMatchObject({ visits: 2, changed: 2 })
+    expect(receipts.calls.store).toBeGreaterThanOrEqual(4)
+    // Each node counts once though recovery and its visit are two segments.
+    expect(h.janitor()!.visits).toBe(BUSY.length + 3)
+    const samples = (await readJanitorVisitSamples(h.store, REPO, 'node-a'))!
+    expect(samples).toHaveLength(1)
+    const ops = new Map(samples[0]!.operations.map((entry) => [entry.op, entry]))
+    expect(ops.get('receipt recovery')).toMatchObject({ changed: true })
+    expect(ops.get('receipt recovery')!.ms).toBeGreaterThanOrEqual(5_000)
+    expect(ops.has('build read')).toBe(true)
+  })
+
+  test('a receipt another writer recorded first is a call, not a change (#1481)', async () => {
+    const h = harness()
+    await seedFailedNode(h, 'node-a')
+    const append = h.store.appendIfCurrent.bind(h.store)
+    let raced = false
+    h.store.appendIfCurrent = (async (...args: Parameters<typeof append>) => {
+      if (args[2].type === 'integration.verification-failed' && !raced) {
+        raced = true
+        // A concurrent writer records the same receipt; this stale call misses.
+        await append(args[0], args[1], args[2])
+      }
+      return append(...args)
+    }) as typeof append
+
+    await h.invoke({ deadlineAt: undefined })
+    expect(raced).toBe(true)
+    const receipts = h.janitor()!.operations.find((entry) => entry.op === 'receipt recovery')!
+    expect(receipts.changed).toBe(0)
+    expect(receipts.calls.store).toBeGreaterThanOrEqual(3)
+    const [sample] = (await readJanitorVisitSamples(h.store, REPO, 'node-a'))!
+    expect(
+      sample!.operations.find((entry) => entry.op === 'receipt recovery')!.changed,
+    ).toBeUndefined()
   })
 })

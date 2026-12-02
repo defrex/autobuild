@@ -1348,6 +1348,12 @@ describe('abDispatch guards', () => {
       const lines = out.join('\n')
       expect(lines).toContain('tick: work deadline reached during recovery: resume 1 of 1')
       expect(out.filter((line) => line.startsWith('stages: '))).toHaveLength(1)
+      // The janitor's per-operation breakdown follows it, once (#1481).
+      const janitorLines = out.filter((line) => line.startsWith('janitor: '))
+      expect(janitorLines).toHaveLength(1)
+      expect(out.indexOf(janitorLines[0]!)).toBe(
+        out.findIndex((line) => line.startsWith('stages: ')) + 1,
+      )
       expect(lines).not.toContain('tick: idle')
       const finished = (await fx.store.getRepo(fx.origin))?.tick?.finished
       expect(finished?.outcome === 'completed' && finished.counters.stages?.at(-1)).toMatchObject({
