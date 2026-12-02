@@ -9,7 +9,13 @@
  * the work deadline has not passed, so one helper cannot starve its siblings
  * and no stage can consume a whole pass.
  */
-import { PASS_STAGE_NAMES, PASS_STAGE_PART_NAMES, ROTATED_PASS_PARTS } from '../events/repository'
+import {
+  MAX_STAGE_ADMISSIONS,
+  PASS_STAGE_NAMES,
+  PASS_STAGE_PART_NAMES,
+  ROTATED_PASS_PARTS,
+} from '../events/repository'
+import type { BuildPriority } from '../ports/types'
 
 export { PASS_STAGE_NAMES, PASS_STAGE_PART_NAMES, ROTATED_PASS_PARTS }
 
@@ -87,6 +93,16 @@ export interface PassStagePartRecord {
   carried?: string[]
 }
 
+/** One parked admission a stage decided (#1435): `admitted` took a slot,
+ * `deferred` waited for this pass's intake to evaluate claims, `carried`
+ * left the deferral to the next pass. */
+export interface PassAdmission {
+  slug: string
+  level: BuildPriority
+  outcome: 'admitted' | 'deferred' | 'carried'
+  part?: PassStagePart
+}
+
 export interface PassStageRecord {
   stage: PassStage
   ms: number
@@ -95,6 +111,12 @@ export interface PassStageRecord {
   stopped?: PassStop
   /** Tickets whose preparation the stage carried to the next pass (#1431). */
   carried?: string[]
+  /** Every parked admission the stage decided, each build once with its
+   * latest outcome. Uncapped in memory; `boundStageRecords` bounds the
+   * durable copy. */
+  admissions?: PassAdmission[]
+  /** Admissions the durable record omitted beyond its bound. */
+  admissionsOmitted?: number
   parts?: PassStagePartRecord[]
 }
 
@@ -114,6 +136,7 @@ export function aggregateStage(
   stage: PassStage,
   ms: number,
   parts: readonly PassStagePartRecord[],
+  admissions: readonly PassAdmission[] = [],
 ): PassStageRecord {
   let items = 0
   let total: number | undefined = 0
@@ -132,8 +155,24 @@ export function aggregateStage(
     ...(total !== undefined ? { total } : {}),
     ...(stopped !== undefined ? { stopped } : {}),
     ...(carried.size > 0 ? { carried: [...carried].slice(0, MAX_CARRIED) } : {}),
+    ...(admissions.length > 0 ? { admissions: admissions.map((entry) => ({ ...entry })) } : {}),
     ...(parts.length > 1 ? { parts: parts.map((part) => ({ ...part })) } : {}),
   }
+}
+
+/** The records as they become durable: each keeps its first
+ * `MAX_STAGE_ADMISSIONS` admissions and counts the rest in
+ * `admissionsOmitted`. The in-memory records keep every admission. */
+export function boundStageRecords(records: readonly PassStageRecord[]): PassStageRecord[] {
+  return records.map((record) => {
+    const admissions = record.admissions
+    if (admissions === undefined || admissions.length <= MAX_STAGE_ADMISSIONS) return record
+    return {
+      ...record,
+      admissions: admissions.slice(0, MAX_STAGE_ADMISSIONS),
+      admissionsOmitted: (record.admissionsOmitted ?? 0) + admissions.length - MAX_STAGE_ADMISSIONS,
+    }
+  })
 }
 
 const progress = (items: number, total: number | undefined) =>
@@ -142,9 +181,27 @@ const progress = (items: number, total: number | undefined) =>
 const carriedText = (carried: readonly string[] | undefined) =>
   carried !== undefined && carried.length > 0 ? ` carried ${carried.join(', ')}` : ''
 
+const ADMISSION_OUTCOMES = ['admitted', 'deferred', 'carried'] as const
+
+/** A stage's parked admissions grouped by outcome, each `slug level`, for
+ * example ` admitted a high, b normal; deferred c normal`. */
+function admissionsText(record: PassStageRecord): string {
+  const groups = ADMISSION_OUTCOMES.flatMap((outcome) => {
+    const named = (record.admissions ?? []).filter((entry) => entry.outcome === outcome)
+    return named.length === 0
+      ? []
+      : [`${outcome} ${named.map((entry) => `${entry.slug} ${entry.level}`).join(', ')}`]
+  })
+  if (record.admissionsOmitted !== undefined && record.admissionsOmitted > 0)
+    groups.push(`and ${record.admissionsOmitted} more admissions`)
+  return groups.length === 0 ? '' : ` ${groups.join('; ')}`
+}
+
 /** The dispatch log's `stages:` summary, for example
  * `settlement 3.1s 6/11 (executions 5/9, harvest 1/2, sandboxes 0/0) · janitor 131.4s 4/12 (share)`.
- * A carried preparation reads `intake 2.4s 0/22 (tickets 0/22 carried FLINT-1490, …)`. */
+ * A carried preparation reads `intake 2.4s 0/22 (tickets 0/22 carried FLINT-1490, …)`.
+ * Parked admissions follow the stage, grouped by outcome:
+ * `sweep 41.0s 12/30 (waits 0/0, sweep 12/30) (share) admitted a high; deferred b normal`. */
 export function formatPassStages(records: readonly PassStageRecord[]): string {
   return records
     .map((record) => {
@@ -157,7 +214,7 @@ export function formatPassStages(records: readonly PassStageRecord[]): string {
             .join(', ')})`
         : carriedText(record.carried)
       const stopped = record.stopped ? ` (${record.stopped})` : ''
-      return `${record.stage} ${(record.ms / 1000).toFixed(1)}s ${progress(record.items, record.total)}${parts}${stopped}`
+      return `${record.stage} ${(record.ms / 1000).toFixed(1)}s ${progress(record.items, record.total)}${parts}${stopped}${admissionsText(record)}`
     })
     .join(' · ')
 }
@@ -204,6 +261,8 @@ interface RunningStage {
   /** The part whose item started last: the one in flight when a helper
    * returns after the work deadline. */
   lastStarted?: PartState
+  /** Parked admissions decided in this stage, latest outcome per slug. */
+  admissions: Map<string, PassAdmission>
 }
 
 /**
@@ -219,7 +278,7 @@ export class PassStageTracker {
   constructor(private readonly clock: () => number) {}
 
   begin(stage: PassStage): void {
-    this.running = { stage, startedAt: this.clock(), parts: [] }
+    this.running = { stage, startedAt: this.clock(), parts: [], admissions: new Map() }
   }
 
   /** `part` of the running stage, opened if new, and made the part in flight. */
@@ -265,6 +324,36 @@ export class PassStageTracker {
     state.carried ??= []
     if (!state.carried.includes(ticket) && state.carried.length < MAX_CARRIED)
       state.carried.push(ticket)
+  }
+
+  /** Record a parked admission the running stage decided, against the part
+   * in flight. Each slug keeps its latest outcome. */
+  admission(outcome: PassAdmission['outcome'], slug: string, level: BuildPriority): void {
+    const running = this.running
+    if (running === undefined) return
+    const part = running.current?.part
+    running.admissions.set(slug, { slug, level, outcome, ...(part !== undefined ? { part } : {}) })
+  }
+
+  /** Record that the pass carried `slug`'s parked admission to the next
+   * pass: on the intake stage, running or closed, where the retry would have
+   * run; otherwise on the stage still running, or the last one closed. */
+  carriedAdmission(slug: string, level: BuildPriority): void {
+    const entry: PassAdmission = { slug, level, outcome: 'carried' }
+    const running = this.running
+    if (running?.stage === 'intake') {
+      running.admissions.set(slug, entry)
+      return
+    }
+    const record =
+      this.records.find((candidate) => candidate.stage === 'intake') ??
+      (running === undefined ? this.records.at(-1) : undefined)
+    if (record === undefined) {
+      running?.admissions.set(slug, entry)
+      return
+    }
+    const admissions = (record.admissions ?? []).filter((candidate) => candidate.slug !== slug)
+    record.admissions = [...admissions, entry]
   }
 
   stop(part: PassStagePart, stopped: PassStop): void {
@@ -315,6 +404,7 @@ export class PassStageTracker {
         ...(stopped !== undefined ? { stopped } : {}),
         ...(carried !== undefined ? { carried: [...carried] } : {}),
       })),
+      [...running.admissions.values()],
     )
   }
 }

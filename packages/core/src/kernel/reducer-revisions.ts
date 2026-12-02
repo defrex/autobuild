@@ -109,4 +109,6 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'buildStreamSeed/shape/65yse1vuyo': '#1452 session.suspended carries the ended execution',
   'dashboardFacts/shape/d0avr35e2j': '#1452 session.suspended carries the ended execution',
   'buildDigest/shape/gfei8y6315': 'buildDigest tracks open workspace for releasePending (#1443)',
+  'repositoryReadFacts/shape/de4i5wkgb2': '#1435 deferredWork carries parked admissions',
+  'repositoryReadFacts/fold/c51adpvz2s': '#1435 deferredWork carries parked admissions',
 }
