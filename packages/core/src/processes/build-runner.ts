@@ -185,7 +185,8 @@ import type {
 } from '../ports/types'
 import { BUILD_EXECUTION_LEASE_TTL_MS } from '../ports/workspace/build-execution'
 import { phaseScratchRejection, scratchPathsTouchedInRange } from '../ports/workspace/phase-scratch'
-import type { Exec } from '../ports/workspace/git-worktree'
+import type { Exec, ExecResult } from '../ports/workspace/git-worktree'
+import { describeCheckTermination } from './check-termination'
 import type { BuildScopedStore, Clock } from '../store/types'
 import {
   attemptPanelId,
@@ -440,6 +441,13 @@ const GIT_OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/** A failed check's combined output, capped to its tail. */
+function reportTail(result: ExecResult): string {
+  const output = [result.stdout, result.stderr].filter((s) => s !== '').join('\n')
+  const content = output.length > REPORT_TAIL_CHARS ? output.slice(-REPORT_TAIL_CHARS) : output
+  return content || '(no output)'
 }
 
 /** Bound one captured diff section: unchanged within the cap, otherwise the
@@ -4552,7 +4560,10 @@ export class BuildRunner {
 
   /** Deterministic check (§8.2): NO session, NO CLI — the kernel runs the
    * command directly with `AB_VERIFY_BASE` set to the verify diff base, or
-   * unset when none exists; a failure deposits the output tail as the report. */
+   * unset when none exists; a failure deposits the output tail as the report.
+   * A signal-killed command's report names the signal and whether the
+   * runner's own shutdown was in effect when it died; one the shutdown
+   * stopped leaves an uncounted report and no event. */
   private async runCheck(decision: RunCheckDecision): Promise<void> {
     await this.withKernelPhaseFailure(verifyPhase(decision.step), decision.attempt, () =>
       this.runCheckOperation(decision),
@@ -4601,7 +4612,14 @@ export class BuildRunner {
     } finally {
       if (this.checkAbort === landing) this.checkAbort = undefined
     }
-    if (this.deps.shutdownSignal?.aborted || landing?.signal.aborted) return
+    // Sampled where the command died, before any await: whether the runner's
+    // own shutdown could have sent a terminating signal.
+    const runnerShutdown = this.deps.shutdownSignal?.aborted === true
+    if (runnerShutdown) {
+      await this.depositInterruptedCheckReport(step, attempt, command, result)
+      return
+    }
+    if (landing?.signal.aborted) return
     await this.withVerifyWrite(async () => {
       const state = (await readBuildFacts(store, slug)).value.state
       const key = verifyMemberKey(step, attempt)
@@ -4616,8 +4634,8 @@ export class BuildRunner {
         return
       }
 
-      const output = [result.stdout, result.stderr].filter((s) => s !== '').join('\n')
-      const content = output.length > REPORT_TAIL_CHARS ? output.slice(-REPORT_TAIL_CHARS) : output
+      const termination = describeCheckTermination(result.exitCode, false)
+      const tail = reportTail(result)
       // Atomic deposit (D6): report artifact + verify.completed in one bundle;
       // the report routes back to implement via the engine (§15.6-A).
       await store.appendWithArtifacts(
@@ -4625,8 +4643,14 @@ export class BuildRunner {
         [
           {
             kind: verifyReportKind(step),
-            content: content || '(no output)',
-            metadata: { step, attempt, command, exitCode: result.exitCode },
+            content: termination ? `${termination.line}\n${tail}` : tail,
+            metadata: {
+              step,
+              attempt,
+              command,
+              exitCode: result.exitCode,
+              ...termination?.metadata,
+            },
           },
         ],
         (deposited) => {
@@ -4646,6 +4670,29 @@ export class BuildRunner {
         },
       )
     })
+  }
+
+  /** A check the runner's own shutdown killed by signal leaves an uncounted
+   * report: an artifact revision with no event, so no `verify.completed`, no
+   * failed cycle and no spent attempt. Best-effort — the stop stays orderly
+   * when the store refuses the write. */
+  private async depositInterruptedCheckReport(
+    step: string,
+    attempt: number,
+    command: string,
+    result: ExecResult,
+  ): Promise<void> {
+    const termination = describeCheckTermination(result.exitCode, true)
+    if (termination === undefined) return
+    try {
+      await this.deps.store.putArtifact(this.deps.slug, {
+        kind: verifyReportKind(step),
+        content: `${termination.line}\n${reportTail(result)}`,
+        metadata: { step, attempt, command, exitCode: result.exitCode, ...termination.metadata },
+      })
+    } catch {
+      // A lost diagnosis must never turn an orderly stop into phase.failed.
+    }
   }
 
   /** Agent-verify step (§5): a session with a pass/fail/skip verdict. */
