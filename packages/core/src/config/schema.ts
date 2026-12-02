@@ -192,15 +192,28 @@ const envNameSchema = z
 const nonblankProvisioningString = (field: string) =>
   z.string().refine((value) => value.trim().length > 0, `${field} must be nonblank`)
 
+/** Default and ceiling for one declared Vercel provisioning step's timeout.
+ * The ceiling stays under the ~15-minute request timeout Bun's native fetch
+ * puts on the SDK's command long-poll. */
+export const VERCEL_PROVISIONING_STEP_TIMEOUT_DEFAULT_SECONDS = 600
+export const VERCEL_PROVISIONING_STEP_TIMEOUT_MAX_SECONDS = 840
+
 export const vercelProvisioningStepSchema = z.strictObject({
   name: nonblankProvisioningString('provisioning step name'),
   command: nonblankProvisioningString('provisioning step command'),
+  timeoutSeconds: z
+    .number()
+    .int()
+    .min(1)
+    .max(VERCEL_PROVISIONING_STEP_TIMEOUT_MAX_SECONDS)
+    .optional(),
 })
 
 documentFields(vercelProvisioningStepSchema, {
   name: 'Unique provisioning step name. Must contain a non-whitespace character.',
   command:
     'Shell command executed in declaration order during provisioning. Must contain a non-whitespace character.',
+  timeoutSeconds: `Optional per-step timeout in seconds (default ${VERCEL_PROVISIONING_STEP_TIMEOUT_DEFAULT_SECONDS}, at most ${VERCEL_PROVISIONING_STEP_TIMEOUT_MAX_SECONDS}). The sandbox kills the step when it elapses, and provisioning fails with the step name, command, elapsed time, and output so far.`,
 })
 export type VercelProvisioningStep = z.infer<typeof vercelProvisioningStepSchema>
 
@@ -342,7 +355,7 @@ documentFields(vercelSandboxConfigSchema, {
   environmentVariables:
     'unique API-credential variable names copied into runtime and agent/check commands',
   provisioning:
-    'ordered strict inline tables `{ name, command }`; names and commands are nonblank and names are unique',
+    'ordered strict inline tables `{ name, command, timeoutSeconds? }`; names and commands are nonblank and names are unique',
   runtimeProvisioning:
     'open map keyed by every effective role/alternate runtime; each entry requires `install` and `preflight`',
   gitUsernameEnv:

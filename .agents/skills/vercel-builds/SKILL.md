@@ -249,7 +249,8 @@ that keeps recording `infrastructure.failed` or `infrastructure.cleanup-attempte
 
 A `dispatch.failed` with `abandoned: "teardown"` is a normal pause, not a cleanup cycle: the next
 invocation finishes it, and the expected trail is a second `workspace.provision-started` for the
-same generation, then `workspace.provisioned`.
+same generation, then `workspace.provisioned`. Its error names the stage cut off and how long it
+ran; the same stage on every invocation means it hangs or outlasts the budget.
 
 If automatic cleanup keeps failing, use the exact environment identity from durable events when
 querying the Vercel team/project. Do not delete by a title prefix or guess. Confirm the original,

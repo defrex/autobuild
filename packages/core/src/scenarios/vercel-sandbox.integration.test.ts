@@ -591,10 +591,18 @@ test.each([
       expect(remote.head).toBe('c'.repeat(40))
       const detached = commands.filter((command) => command.detached === true)
       expect(detached).toHaveLength(5)
-      expect(commands).toContainEqual({
-        cmd: 'npm',
-        args: ['install', '--prefix', VERCEL_BUN_PREFIX, '--no-save', `bun@${VERCEL_BUN_VERSION}`],
-      })
+      expect(commands).toContainEqual(
+        expect.objectContaining({
+          cmd: 'npm',
+          args: [
+            'install',
+            '--prefix',
+            VERCEL_BUN_PREFIX,
+            '--no-save',
+            `bun@${VERCEL_BUN_VERSION}`,
+          ],
+        }),
+      )
       expect(commands.filter((command) => command.cmd === 'npm')).toHaveLength(
         bun === 'stale' ? 2 : 1,
       )
@@ -1710,9 +1718,16 @@ async function boundedInvocations(
     createMs: 0,
     /** The remote target head `ls-remote refs/heads/main` reports. */
     mainHead: BASE,
-    /** Blocks the matching provisioning command on the returned promise. */
+    /** Blocks the matching provisioning command on the returned promise,
+     * which may also supply the command's result. */
     gate: undefined as
-      | ((params: Record<string, unknown>) => Promise<never> | undefined)
+      | ((params: Record<string, unknown>) =>
+          | Promise<{
+              exitCode: number
+              stdout?: () => Promise<string>
+              stderr?: () => Promise<string>
+            }>
+          | undefined)
       | undefined,
   }
   const double = (name: string): VercelSandboxHandle => {
@@ -1924,6 +1939,8 @@ test('a provision the remaining budget cannot cover is deferred and launched by 
 async function invokeUntilTeardown(
   h: Awaited<ReturnType<typeof boundedInvocations>>,
   held: (params: Record<string, unknown>) => boolean,
+  /** The stage the abandonment fact must name. */
+  during: string,
 ) {
   let reject!: (error: Error) => void
   let reached!: () => void
@@ -1946,7 +1963,14 @@ async function invokeUntilTeardown(
   })
   expect(first.provisioning).toBe(1)
   const torn = await h.events()
-  expect(torn.at(-1)?.payload).toMatchObject({ abandoned: 'teardown' })
+  expect(torn.at(-1)?.payload).toMatchObject({
+    abandoned: 'teardown',
+    error: expect.stringMatching(
+      new RegExp(
+        `^provisioning abandoned at dispatcher teardown during ${during} after \\d+s; the next supervisor adopts the open marker$`,
+      ),
+    ),
+  })
 }
 
 const isDependencyInstall = (params: Record<string, unknown>) =>
@@ -1955,7 +1979,7 @@ const isDependencyInstall = (params: Record<string, unknown>) =>
 /** Invocation 1 provisions until the dependency install and is torn down. */
 async function abandonAtDependencyInstall(slug: string) {
   const h = await boundedInvocations(slug)
-  await invokeUntilTeardown(h, isDependencyInstall)
+  await invokeUntilTeardown(h, isDependencyInstall, 'dependency install')
   const g0 = h.created[0]!
   expect(h.guests.get(g0)).toMatchObject({ checkout: true, provisioned: false })
   return { h, g0 }
@@ -1993,9 +2017,10 @@ test('a provision longer than one invocation resumes across invocations without 
   await invokeUntilTeardown(
     h,
     (params) => params.cmd === 'sh' && (params.args as string[])[1] === 'step second',
+    'system provisioning step second',
   )
   h.moveMain(NEXT)
-  await invokeUntilTeardown(h, isDependencyInstall)
+  await invokeUntilTeardown(h, isDependencyInstall, 'dependency install')
   h.moveMain(NEXT2)
   await h.invoke()
 
@@ -2042,4 +2067,33 @@ test('an abandoned sandbox that cannot be finished is replaced without consuming
   expect(h.launchedInto).toEqual([h.created[1]])
   expect(events.filter((event) => event.type === 'infrastructure.failed')).toEqual([])
   expect(events.filter((event) => event.type === 'escalation.raised')).toEqual([])
+})
+
+test('a failed provisioning command reaches dispatch.failed with its argv and stderr (#1399)', async () => {
+  const h = await boundedInvocations('bun-install-failed')
+  h.control.gate = (params) =>
+    params.cmd === 'npm'
+      ? Promise.resolve({
+          exitCode: 1,
+          stdout: async () => '',
+          stderr: async () => 'npm ERR! 503 Service Unavailable',
+        })
+      : undefined
+
+  await h.invoke()
+
+  const events = await h.events()
+  const failed = events.findLast((event) => event.type === 'dispatch.failed')
+  const escalation = events.findLast((event) => event.type === 'escalation.raised')
+  for (const part of [
+    'requires dispatcher-authorized cleanup',
+    'could not provision Bun',
+    'sandbox command npm exited 1',
+    `argv: npm install --prefix ${VERCEL_BUN_PREFIX} --no-save bun@${VERCEL_BUN_VERSION}`,
+    'npm ERR! 503 Service Unavailable',
+  ])
+    expect((failed?.payload as { error?: string } | undefined)?.error).toContain(part)
+  expect(escalation?.payload).toMatchObject({
+    question: expect.stringContaining('npm ERR! 503 Service Unavailable'),
+  })
 })
