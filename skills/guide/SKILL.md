@@ -1287,8 +1287,9 @@ without claiming, logs `ticket <id>: preparation carried by the invocation
 budget`, counts it as `preparationsCarried` and stops claiming. A preparation
 the deadline cuts before its build exists is carried the same way. The next
 invocation prepares the same attempt first, from where it stopped, without
-re-checking capacity. A carried ticket is held from other claims and is never
-handed back to Ready for the interruption. It is released untouched if it left
+re-checking capacity. A carried ticket keeps its slot and is held from other
+claims until its preparation resolves, even across several invocations, and is
+never handed back to Ready for the interruption. It is released untouched if it left
 Ready or gained unresolved blockers before its claim.
 No stage consumes a bounded invocation: each starts items only within its share
 of the time left when it begins (half for deferred work, the janitor and the

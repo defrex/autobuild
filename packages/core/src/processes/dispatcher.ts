@@ -2563,7 +2563,7 @@ export class Dispatcher {
     // checked, needs the pass.
     const now = this.deps.clock()
     const measured = await this.capacityBuilds(launched, true)
-    const projection = dispatchCapacity(measured, config.capacity, now, {
+    const projection = this.measureCapacity(measured, config.capacity, now, {
       claims: this.claims(),
       startRequests: this.startClaims(),
     })
@@ -5016,8 +5016,8 @@ export class Dispatcher {
     let outcome = this.slotAdmission(
       slug,
       priority,
-      dispatchCapacity(others, capacity, now).occupied,
-      dispatchCapacity(builds, capacity, now, {
+      this.measureCapacity(others, capacity, now).occupied,
+      this.measureCapacity(builds, capacity, now, {
         claims: this.claims(),
         startRequests: this.startClaims(),
       }),
@@ -5289,7 +5289,7 @@ export class Dispatcher {
         (only === undefined || build.record.slug === only),
     )
     if (proposers.length === 0) return
-    const projection = dispatchCapacity(builds, this.deps.config.capacity, now, {
+    const projection = this.measureCapacity(builds, this.deps.config.capacity, now, {
       claims: this.claims(),
       startRequests: this.startClaims(),
     })
@@ -5719,12 +5719,12 @@ export class Dispatcher {
     const outcome = this.slotAdmission(
       slug,
       buildPriority(node.state),
-      dispatchCapacity(
+      this.measureCapacity(
         builds.filter((build) => build.record.slug !== slug),
         capacity,
         now,
       ).occupied,
-      dispatchCapacity(builds, capacity, now, {
+      this.measureCapacity(builds, capacity, now, {
         claims: this.claims(),
         startRequests: this.startClaims(),
       }),
@@ -10186,6 +10186,31 @@ export class Dispatcher {
     return 'absent'
   }
 
+  /** `dispatchCapacity` with every outstanding admitted preparation holding
+   * its slot (#1431). A carried attempt was admitted when its `intended` was
+   * written and finishes without re-measuring capacity, so until it resolves
+   * no later admission (intake, start requests, parked or node slot
+   * admission) may spend its slot, however many passes its resume takes.
+   * In memory over the tick's repository facts: no read. */
+  private measureCapacity(
+    ...args: Parameters<typeof dispatchCapacity>
+  ): ReturnType<typeof dispatchCapacity> {
+    const capacity = dispatchCapacity(...args)
+    const reserved = this.reservedPreparations()
+    return reserved === 0 ? capacity : { ...capacity, occupied: capacity.occupied + reserved }
+  }
+
+  /** Unresolved ticket preparations a bounded pass admitted and its work
+   * deadline interrupted (or deferred), each holding one slot until it
+   * resolves. A node ticket's attempt reserves too, at most until its next
+   * resume: the attempt does not record the ticket's kind. */
+  private reservedPreparations(): number {
+    let reserved = 0
+    for (const attempt of Object.values(this.store.repositoryFacts().preparation))
+      if (this.interruptedByDeadline(attempt)) reserved++
+    return reserved
+  }
+
   /** Whether the work deadline of the invocation that wrote this attempt
    * interrupted it (#1431): stamped by a bounded pass, that deadline passed,
    * and no failure or bounce was recorded. Such an attempt resumes; it is
@@ -10483,7 +10508,7 @@ export class Dispatcher {
     if (!targeted && this.deferredAdmissions.size > 0) {
       deferralBuilds = await this.capacityBuilds(launched)
       const key = this.deferralKey(
-        dispatchCapacity(deferralBuilds, config.capacity, this.deps.clock()).occupied,
+        this.measureCapacity(deferralBuilds, config.capacity, this.deps.clock()).occupied,
       )
       if (key !== this.lastForcedDeferralKey) {
         force = true
@@ -10528,7 +10553,7 @@ export class Dispatcher {
     // tell a reserved request from one filed since.
     const pendingStarts = this.store.repositoryFacts().ticketStarts.pending
     const startDemand = this.startClaims()
-    const projection = dispatchCapacity(capacityBuilds, config.capacity, this.deps.clock(), {
+    const projection = this.measureCapacity(capacityBuilds, config.capacity, this.deps.clock(), {
       openPrs: { policy: config.policy, engaged },
       startRequests: startDemand,
     })

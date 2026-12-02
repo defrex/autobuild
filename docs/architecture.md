@@ -879,6 +879,10 @@ the attempt's durable boundaries require (journaling a second `intended` as
 the claim-started boundary of a deferred claim), and re-enters `prepareTicket`
 with `resume`. It uses `creationReadback`, the readback it shares with
 `recoverTicketPreparation`.
+Every capacity measurement goes through `measureCapacity`, which adds
+`reservedPreparations()` (unresolved, deadline-stamped attempts with no failure
+or bounce) to the occupied slots, so a carried admission keeps its slot until
+it resolves.
 Stage fairness lives in `processes/pass-stages.ts` (pure: shares, rotation,
 the stage record and its rendering). `Dispatcher.runTick` wraps each stage in
 `runStage`, which hands its helpers a copy of the tick options whose

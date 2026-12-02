@@ -58,9 +58,9 @@ function ticket(id: string): Ticket {
   }
 }
 
-function harness() {
+function harness(capacity = 20) {
   const config = parseConfig(`
-capacity = 20
+capacity = ${capacity}
 
 [tickets]
 source = "file"
@@ -234,8 +234,8 @@ async function seedSlowSibling(h: Harness): Promise<void> {
   expect(await h.store.claimLease(SIBLING, `${SIBLING}-1`, DAY)).toBe(true)
 }
 
-async function world(leave: number): Promise<Harness> {
-  const h = harness()
+async function world(leave: number, capacity?: number): Promise<Harness> {
+  const h = harness(capacity)
   await seedSlowSibling(h)
   h.clock.advance(60 * 60_000)
   h.leave(leave)
@@ -402,6 +402,33 @@ describe('a ticket preparation the work deadline would cut', () => {
     const [slug] = await h.builds()
     const created = (await h.store.getEvents(slug!)).find((event) => event.type === 'build.created')
     expect(created?.payload).toMatchObject({ priority: 'urgent' })
+    await expectNeverHandedBack(h)
+  })
+
+  test('a carried admission keeps its slot while a ticket outage stalls its resume', async () => {
+    // The sibling and the carried admission fill both slots.
+    const h = await world(LEAVES_TOO_LITTLE, 2)
+    h.tickets.add(ticket('T-second'))
+    await h.invoke()
+    expect(h.tickets.claims).toEqual([])
+
+    const get = h.tickets.get.bind(h.tickets)
+    h.tickets.get = async (id) => {
+      if (id === ID) throw new Error('tracker unavailable')
+      return get(id)
+    }
+    h.leave(LEAVES_ENOUGH)
+    const stalled = await h.invoke()
+    expect(stalled.janitorDiagnostics.join('\n')).toContain('tracker unavailable')
+    expect(h.tickets.claims).toEqual([])
+    expect(await h.builds()).toEqual([])
+
+    h.tickets.get = get
+    await h.invoke()
+    expect(h.tickets.claims).toEqual([ID])
+    const [slug] = await h.builds()
+    expect(await h.builds()).toHaveLength(1)
+    expect((await h.store.getBuild(slug!))?.ticket?.id).toBe(ID)
     await expectNeverHandedBack(h)
   })
 

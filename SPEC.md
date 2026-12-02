@@ -2052,9 +2052,12 @@ again. Admission is decided once, when the intent is written: the intent also
 records the admitted build level (a non-manual start request's own level, or
 the ticket's claim tier), and a carried attempt's build takes that level even
 after its start request settles. Finishing a carried attempt never re-measures
-capacity: a slot request or start request
-that appears in between waits one pass, as it would behind an in-flight claim.
-The unresolved attempt withholds its ticket from other claims meanwhile. The
+capacity. Instead, every capacity measurement counts each unresolved carried
+attempt as an occupied slot until it resolves, however many passes its resume
+takes (a tracker outage included), so no intake claim, start request or slot
+admission spends it. A slot request or start request that appears in between
+waits, as it would behind an in-flight claim. The unresolved attempt withholds
+its ticket from other claims meanwhile. The
 work-deadline stamp is the backstop when the hint is lost: preparation recovery
 resumes an attempt whose stamp has passed and that recorded no failure or
 bounce, instead of handing it back. A resumed preparation that fails for real
