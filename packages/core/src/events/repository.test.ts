@@ -861,7 +861,7 @@ test('the deferred-work hint is a bounded dispatcher fact naming known steps', (
   const witness = {
     position: '45',
     holders: ['a'],
-    waiters: [{ slug: 'w', level: 'high' }],
+    waiters: [{ slug: 'w', level: 'high' as const }],
     volatile: ['n'],
   }
   for (const parked of [{ slugs: ['w'] }, { slugs: ['w'], witness }])
