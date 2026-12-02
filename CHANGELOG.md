@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v1.24.0 — 2026-12-02
+
+This release makes Autobuild's web UI easier to find and cheaper to run. Running `ab dispatch --web` now serves the build overview using bounded reads, so polling it costs the same no matter how long the event log grows. The new `ab web status` command shows the URLs of any running web UIs. Janitor visits now record a cost for each operation, which makes their store usage visible.
+
+- [#1490](https://github.com/defrex/autobuild/pull/1490) — Record per-operation costs for janitor visits
+- [#1489](https://github.com/defrex/autobuild/pull/1489) — Serve the build overview from ab dispatch --web with bounded reads
+- [#1487](https://github.com/defrex/autobuild/pull/1487) — Expose running web UI URLs through ab web status
+
 ## v1.23.1 — 2026-12-02
 
 This release fixes how Autobuild recovers when a Vercel snapshot has expired. Recovery now treats an expired snapshot as absent instead of failing on it, so interrupted work can resume.
