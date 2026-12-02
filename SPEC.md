@@ -197,7 +197,8 @@ forge-side backup of displaced leaf and node history and of unpublished
 workspace commits: where the forge refuses them, rewrites and node writes keep a
 BuildStore copy or warn and proceed, and workspace preservation keeps a
 BuildStore copy or refuses the release, except under abort cleanup, which
-records the commits lost and releases (§15.7). Results are pass, fail, or unknown; incomplete
+records the commits lost and releases, and merged completion, which needs no
+preservation (§15.7). Results are pass, fail, or unknown; incomplete
 inspection never proves permission. Local Git passes trivially; legacy plugins
 report unknown. Known hard failures fail init validation and produce one durable
 `dispatcher.forge-readiness-failed` repository fact per run/check; historical
@@ -3466,7 +3467,12 @@ A build releases its slot as soon as it waits on the outside world:
 | another ticket | an entered ticket wait (§11) |
 | the forge | a finished pipeline waiting for merge gates or for the forge to merge |
 | its children | an integration build with no cycle, conflict, measurement or proposal that needs a runner: collecting child work, or waiting for a repair child |
-| nothing | `done` or `aborted`; abort cleanup holds no slot |
+| nothing | `done` or `aborted`; abort cleanup holds no slot; a build whose PR merged, before its completion is recorded |
+
+A build whose PR merged holds and requests no slot: its work is on the target,
+and only the dispatcher's completion and cleanup remain. The janitor stops
+observing its target, so a target move after the merge raises no restack or
+`verification` request.
 
 A pipeline is finished once every verify step and every finalize post-step for
 the current spec has passed. The dispatcher records the finish as an advisory
@@ -5423,7 +5429,7 @@ using a slot and the word tells why.
 | | held | `ABORTING` | an abort was requested and the runner is still stopping |
 | teal (`live`) | requested | `QUEUED` | parked work waiting for admission; the note names the request (`resume`, `reconcile`, `verification`, `reopen`, `propose`) and marks urgent, high and low waiters |
 | amber (`held`) | none | `WAITING` | a finished pipeline waiting for a merge decision or on hold, an entered ticket wait, or a `revise-spec` answer waiting for its revision; the note says which (`merge decision`, `on hold`, `on <tickets>`, `spec revision`) |
-| | none | `MERGING` | a finished pipeline with merge consent, waiting for merge gates or for the forge to merge |
+| | none | `MERGING` | a finished pipeline with merge consent, waiting for merge gates or for the forge to merge, or a merged PR whose completion is pending (note `merged`) |
 | | none | `PAUSED` | an acknowledged pause |
 | | none | `COLLECTING` | an integration build collecting child work |
 | red (`alert`) | none | `BLOCKED` | an open escalation, other than a ticket wait's own, or a failed node verification waiting for a repair child; the note `done` marks a completed build whose escalation awaits acknowledgement |
@@ -5436,7 +5442,8 @@ holding a slot shows them. A build without a slot keeps its word until the
 acknowledgement, which is not gated. A resumed pause is `QUEUED` until it is
 admitted again; there is no separate resuming word. The reducer's `queued` and
 `running` statuses are lifecycle facts, not display words: a newly claimed
-build shows `STARTING`, and a settled build shows `WAITING` or `MERGING`.
+build shows `STARTING`, a settled build shows `WAITING` or `MERGING`, and a
+merged build not yet completed shows `MERGING` whatever its consent.
 
 A harvest run is never a build and never holds a slot. Its row shows
 `HARVESTING` (teal) while it works, `PAUSED` or `SUSPENDED` (amber) while it is
@@ -5974,6 +5981,14 @@ janitor's work set until the moves commit, and a settlement recorded on an
 already completed node re-arms it through the node's incrementally advanced
 digest, with no repository scan.
 
+**Pending merged release in the build digest.** The digest also folds
+`workspace.provisioned`, `workspace.cleanup-required` and `workspace.released`
+into `releasePending`, set while a completed build whose PR merged still has
+an open workspace. Like a pending attachment reclaim, it is a post-terminal
+duty: the build stays in the janitor's work set until its release lands
+(§15.7), and the flag clears through the build's incrementally advanced
+digest, with no repository scan.
+
 **Optimization read cost.** The digest's size does not grow with settled
 attempts: admission caps `inFlight` plus `rejections` at the objective's concurrency, and
 settled attempts leave only counters. The dispatcher, the dashboards, status
@@ -6102,7 +6117,7 @@ code-review.started{r1} → code-review.verdict{approve}
 verify.started{types} → verify.completed{outcome:pass} → …unit
 verify.started{acceptance} → pr-attachment.designated{artifact,filename,mediaType} → verify.completed{outcome:pass}
 finalize.started → pr-attachment.hosted{designationSeq,asset} → finalize.completed{pr} → finalize.step-completed{release-notes}
-(later, janitor:) pr.merged → workspace.released → build.completed{merged} → pr-attachment.reclaimed{hostedSeq}
+(later, janitor:) pr.merged → build.completed{merged} → pr-attachment.reclaimed{hostedSeq} → workspace.released
 ```
 
 **Interrupted dispatch:** if the log stops after `build.created`, a later
@@ -6261,8 +6276,8 @@ The setup target belongs only to escalation metadata and is not a pipeline `Phas
 native continuation described in §9. The following remote-sandbox recovery
 retains its fresh-session fallback.
 
-Before releasing or replacing a build workspace, the dispatcher confirms a
-non-destructive execution fence for the exact workspace and execution generation.
+Before releasing or replacing a build workspace, other than completing a merged
+build (§15.7), the dispatcher confirms a non-destructive execution fence for the exact workspace and execution generation.
 It preserves unpublished branch commits and distinct detached producer candidates
 under immutable `refs/autobuild/archive/<build>/<sha>` refs, verifies their exact
 readback, and records `workspace.commits-preserved` before cleanup. Where the
@@ -6465,6 +6480,26 @@ correlated facts; a failed delete remains pending and retries on later ticks,
 including after the build is already done. A fixup request for a merged or
 closed PR is a *new ticket*, never a reopened build.
 
+**Merged completion.** When the janitor sees a build's PR merged and no
+execution is live, it records `pr.merged`, moves the ticket to done and records
+`build.completed {outcome: merged}` **before** touching the workspace. The
+merged commit is on the target, so it never fences, preserves or resumes a
+merged build's workspace. Release then runs the pre-release publication guard
+without a guest resume where it can: a pending `publication.requested` whose
+commit equals the merged PR's head or landing, or that a host-side forge
+ancestry proof places below either, is recorded `publication.lost` without
+settlement; any other pending request is settled as every release settles it.
+Provider cleanup (reap or release) follows, then `workspace.released {reason:
+completion}`. A cleanup the pass cannot finish leaves the build completed with
+`releasePending` in its digest (§15.5): later janitor visits retry it, a
+deadline deferral charges nothing, and a failure is a janitor episode with its
+usual backoff and escalation. Completion never waits on cleanup. Until it is
+recorded, a merged leaf runs nothing: the engine decides `wait awaiting-pr`
+for it after operator commands, whatever phase work its log still shows, and
+the dispatcher never admits it to a slot or launches a runner for it.
+Closed-unmerged completion and every other release (abort, pause, blocked,
+replacement, discard) keep their preservation.
+
 **Reopening a settled leaf.** An operator who wants changes to a leaf that
 finished its pipeline and waits for its merge decision sends it back with
 `ab reopen <slug> --feedback <text>`, optionally with `--revise-spec <file>` or
@@ -6606,8 +6641,9 @@ Workspace commit preservation (§12 D) is the strict exception: its unpublished
 commits may exist nowhere else. It tries the forge archive ref, then a
 `history-objects-<sha>` store copy excluding the preservation base, and never
 classifies a commit as `target` or proceeds unretained. When both fail, release
-is refused and cleanup stays pending. Abort cleanup is the one exception: it
-records `workspace.commits-lost` and releases. A history copy is identified by its head:
+is refused and cleanup stays pending. Abort cleanup is one exception: it
+records `workspace.commits-lost` and releases. Merged completion is the other:
+the merged commit is on the target, so it releases without preserving (§15.7). A history copy is identified by its head:
 a later retention of the same commit reuses the existing copy and its saved
 base. Preservation records that base and, when it is no longer an ancestor of
 the current preservation base, retains the base itself the same way, to a

@@ -108,4 +108,5 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'buildReadFacts/shape/ubvhths92u': '#1452 session.suspended carries the ended execution',
   'buildStreamSeed/shape/65yse1vuyo': '#1452 session.suspended carries the ended execution',
   'dashboardFacts/shape/d0avr35e2j': '#1452 session.suspended carries the ended execution',
+  'buildDigest/shape/gfei8y6315': 'buildDigest tracks open workspace for releasePending (#1443)',
 }
