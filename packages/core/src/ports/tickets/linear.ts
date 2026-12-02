@@ -112,10 +112,13 @@ interface Connection<T> {
 }
 
 interface GqlIssue {
+  completedAt?: string | null
+  canceledAt?: string | null
   team?: { key: string }
   parent?: {
     id: string
     identifier: string
+    title?: string
     team?: { key: string }
     labels: { nodes: Array<{ name: string }>; pageInfo?: PageInfo }
   } | null
@@ -223,8 +226,10 @@ interface LinearTeamInfo {
  * listings exhaust relations so they can safely report blocker completion. */
 export const LINEAR_RELATION_PAGE_SIZE = 250
 
+// Every issue selection that builds a ticket carries the completion scalars
+// and the parent's title, so `resolvedAt` and `targetTitle` cost no extra read.
 const METADATA_FIELDS =
-  'team { key } parent { id identifier team { key } labels(first: 50) { nodes { name } pageInfo { hasNextPage endCursor } } }'
+  'completedAt canceledAt team { key } parent { id identifier title team { key } labels(first: 50) { nodes { name } pageInfo { hasNextPage endCursor } } }'
 
 const ISSUE_FIELDS =
   `${METADATA_FIELDS} id identifier title description url priority state { name type } labels(first: 50) { nodes { name } pageInfo { hasNextPage endCursor } } ` +
@@ -232,6 +237,8 @@ const ISSUE_FIELDS =
 
 // Linear computes complexity from requested bounds, not returned counts:
 // https://linear.app/developers/rate-limiting. Scalars cost .1, objects 1.
+// The metadata's completedAt, canceledAt and parent title add .3 per issue
+// (at most 25 * .3 = 7.5), which leaves every bound below.
 // Dependency: 25 * (1.2 + 1.1 + 100 * 2.2 + 1.2) + wrappers < 5,600.
 // Ready: 10 * (10 + 50 * 1.1 + 100 * 3.5 + 1.2) + wrappers < 4,200.
 // Continuations: <=25 * (2 + 100 * 2.2 + 1.2) < 5,600, or
@@ -1598,9 +1605,15 @@ export class LinearTicketSource implements TicketSource {
         ? issue.parent.identifier
         : undefined
     const priority = linearLevel(issue.priority)
+    const resolved = RESOLVED_STATE_TYPES.has(issue.state?.type ?? '')
+    const completedAt = resolved ? (issue.completedAt ?? issue.canceledAt) : undefined
     return {
       kind,
       ...(target !== undefined ? { target } : {}),
+      // Neither listing-time fact is part of the revision.
+      ...(target !== undefined && issue.parent?.title !== undefined
+        ? { targetTitle: issue.parent.title }
+        : {}),
       revision: ticketRevision({
         kind,
         target,
@@ -1621,7 +1634,10 @@ export class LinearTicketSource implements TicketSource {
       title: issue.title,
       body: issue.description ?? '',
       state: issue.state?.name,
-      resolved: RESOLVED_STATE_TYPES.has(issue.state?.type ?? ''),
+      resolved,
+      ...(completedAt && !Number.isNaN(Date.parse(completedAt))
+        ? { resolvedAt: new Date(completedAt).toISOString() }
+        : {}),
       labels: issue.labels.nodes.map((label) => label.name),
       ...(blockedBy.length > 0 ? { blockedBy } : {}),
       ...(priority ? { priority } : {}),
