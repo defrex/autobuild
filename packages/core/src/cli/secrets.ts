@@ -1,3 +1,4 @@
+import { storeCallerHeaders } from '../store/caller-attribution'
 import { SECRET_NAME_EXPLANATION } from '../secret-name'
 import { connectedProject } from './connect'
 import { ProjectCredentials } from './project-credentials'
@@ -128,6 +129,7 @@ export async function abSecrets(
         headers: {
           'content-type': 'application/json',
           authorization: `Bearer ${credential.token}`,
+          ...storeCallerHeaders(),
           [AUTOBUILD_VERSION_HEADER]: AUTOBUILD_VERSION,
           [REMOTE_STORE_PROTOCOL_VERSION_HEADER]: REMOTE_STORE_PROTOCOL_VERSION,
         },

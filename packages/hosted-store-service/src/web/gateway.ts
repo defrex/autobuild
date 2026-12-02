@@ -6,6 +6,8 @@ import {
   mintToken,
   REMOTE_STORE_PROTOCOL_VERSION,
   REMOTE_STORE_PROTOCOL_VERSION_HEADER,
+  STORE_CALLER_HEADER,
+  encodeStoreCaller,
 } from '@defrex/autobuild/remote-store'
 import { normalizeEmail, parseWebAuthEnv, type WebEnv } from './config'
 
@@ -131,6 +133,9 @@ export function createWebGateway(options: WebGatewayOptions): {
       if (contentType) headers.set('content-type', contentType)
       headers.set(AUTOBUILD_VERSION_HEADER, AUTOBUILD_VERSION)
       headers.set(REMOTE_STORE_PROTOCOL_VERSION_HEADER, REMOTE_STORE_PROTOCOL_VERSION)
+      // Fixed attribution: the delegated request is built fresh, so a
+      // browser can never choose what it is logged as.
+      headers.set(STORE_CALLER_HEADER, encodeStoreCaller({ kind: 'operator', client: 'web' }))
       const token = mintToken(storeSecret, {
         version: 1,
         internalOperator: { user: email, repo },

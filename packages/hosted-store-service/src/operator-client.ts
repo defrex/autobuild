@@ -27,6 +27,8 @@ import {
   AUTOBUILD_VERSION_HEADER,
   REMOTE_STORE_PROTOCOL_VERSION,
   REMOTE_STORE_PROTOCOL_VERSION_HEADER,
+  type StoreCaller,
+  storeCallerHeaders,
 } from '@defrex/autobuild/remote-store'
 import type { SessionRecord, StreamRead } from '@defrex/autobuild/plugin-sdk'
 import type { OperatorSessionView } from './operator-sessions'
@@ -47,6 +49,9 @@ export interface OperatorApiClientOptions {
   url: string
   token: string
   fetchFn?: typeof fetch
+  /** Caller attribution sent on every request; falls back to the ambient
+   * caller scope. Diagnostic only. */
+  caller?: StoreCaller
 }
 
 export interface DownloadedArtifact {
@@ -77,6 +82,8 @@ export class OperatorApiClient {
 
   private async request<T>(repo: string, suffix: string, init: RequestInit = {}): Promise<T> {
     const headers = new Headers(init.headers)
+    for (const [name, value] of Object.entries(storeCallerHeaders(this.options.caller)))
+      headers.set(name, value)
     headers.set(AUTOBUILD_VERSION_HEADER, AUTOBUILD_VERSION)
     headers.set(REMOTE_STORE_PROTOCOL_VERSION_HEADER, REMOTE_STORE_PROTOCOL_VERSION)
     headers.set('authorization', `Bearer ${this.options.token}`)
@@ -299,6 +306,7 @@ export class OperatorApiClient {
   ): Promise<DownloadedArtifact> {
     const suffix = `builds/${encodeURIComponent(slug)}/artifacts/${encodeURIComponent(kind)}${rev === undefined ? '' : `?rev=${rev}`}`
     const headers = new Headers({
+      ...storeCallerHeaders(this.options.caller),
       [AUTOBUILD_VERSION_HEADER]: AUTOBUILD_VERSION,
       [REMOTE_STORE_PROTOCOL_VERSION_HEADER]: REMOTE_STORE_PROTOCOL_VERSION,
       authorization: `Bearer ${this.options.token}`,

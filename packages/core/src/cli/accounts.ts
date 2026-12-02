@@ -1,3 +1,4 @@
+import { storeCallerHeaders } from '../store/caller-attribution'
 import { join } from 'node:path'
 import { connectedProject } from './connect'
 import { parseLayeredConfig, readLocalConfig } from '../config/local'
@@ -55,6 +56,7 @@ export async function abAccountsLogin(
       {
         headers: {
           authorization: `Bearer ${credential!.token}`,
+          ...storeCallerHeaders(),
           [AUTOBUILD_VERSION_HEADER]: AUTOBUILD_VERSION,
           [REMOTE_STORE_PROTOCOL_VERSION_HEADER]: REMOTE_STORE_PROTOCOL_VERSION,
         },
@@ -125,6 +127,7 @@ export async function abAccountsLogin(
         headers: {
           'content-type': 'application/json',
           authorization: `Bearer ${credential!.token}`,
+          ...storeCallerHeaders(),
           [AUTOBUILD_VERSION_HEADER]: AUTOBUILD_VERSION,
           [REMOTE_STORE_PROTOCOL_VERSION_HEADER]: REMOTE_STORE_PROTOCOL_VERSION,
         },
