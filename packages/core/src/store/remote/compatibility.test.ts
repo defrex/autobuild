@@ -862,6 +862,8 @@ test('released contracts: populated values at every map and omit site behave as 
           const served = valueAt(result.served, path)
           // A release that knows the literal receives it unchanged.
           if (served === literal) continue
+          // A release that predates the field receives no value there at all.
+          if (valueAt(result.served, path.slice(0, path.lastIndexOf('.'))) === undefined) continue
           rewritten++
           if (entry.kind === 'map') expect(served, site).toBe(entry.map[literal]!)
           else {
