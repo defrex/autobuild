@@ -19,6 +19,11 @@ capacity = 5             # concurrent builds
 [commands]
 setup = "bun install"
 lint = "./scripts/verify-bun.sh bun run check"
+# The tsc heap cap lives in the package.json `typecheck` script, so local runs
+# and the types step stay identical. A cold full check peaked near 4.7 GB heap
+# and 5.1 GB RSS on 2026-12-01 (#1446); 8192 MB keeps at least 30% headroom.
+# types shares stage 1 with lint only. Before raising the cap again, re-measure
+# with `tsc --noEmit --extendedDiagnostics` after deleting tsconfig.tsbuildinfo.
 typecheck = "./scripts/verify-bun.sh bun run typecheck"
 test = "./scripts/verify-bun.sh bun run test"
 build = "./scripts/verify-bun.sh bun run check:build"
