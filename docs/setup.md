@@ -101,10 +101,12 @@ Use the supported `vercel/sandbox/universal` image. Other managed images and
 custom VCR images are rejected. Autobuild remains stack-neutral. For Vercel,
 put repository-specific operating-system packages and machine-level tooling in
 the ordered `[workspace.config].provisioning` list. Each strict `{ name,
-command }` entry runs from the checkout through `sh -c` with provider root
-authority after pinned Bun is verified and before dependency bootstrap,
-`[commands].setup`, or an agent. It runs once per fresh environment and repeats
-on every replacement. Commands are declarative TOML string data, not evaluated
+command, timeoutSeconds? }` entry runs from the checkout through `sh -c` with
+provider root authority after pinned Bun is verified and before dependency
+bootstrap, `[commands].setup`, or an agent. It runs once per fresh environment
+and repeats on every replacement. A step runs under `timeoutSeconds` (default
+600, at most 840); one that fails reports its name, redacted command and
+output tails, and one that overruns also reports its elapsed time. Commands are declarative TOML string data, not evaluated
 configuration logic. Local git worktrees never run this list; ensure their host
 already has required system tooling.
 
@@ -162,7 +164,7 @@ For Vercel it identifies and permanently deletes a fresh unnamed sandbox, even
 when system or runtime provisioning, setup, or a probe fails; cleanup failures
 name the environment for manual deletion. Its `system provisioning` check lists
 completed step names (or says none were declared) before guest setup checks. A
-failed step reports its name, command, status, labeled stdout/stderr, and
+failed step reports its name, command, status or timeout, stderr/stdout tails, and
 remediation without marking the environment ready. It provisions/preflights
 every effective primary and alternate runtime, then runs `commands.setup`, loads
 repository plugins, and checks every
