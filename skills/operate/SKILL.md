@@ -1185,13 +1185,20 @@ not take. Do not raise it with `ab priority … urgent`
 for that; priority is for expediting, not for a build carried this way.
 Each hosted invocation logs `stages:` with time and items per stage, and `ab
 repository status` shows the latest as `last pass stages:`. `(share)` on a
-stage is normal under load. Settlement, janitor, hand-back, recovery, resume
+stage is normal under load; on a stage before admission it includes reaching
+the admission and intake floor, and on admission reaching intake's reserve.
+A pending `ab start` request may be carried to the next invocation and read
+first, or show a journaled preparation that the next invocation resumes; do
+not cancel or re-file it, and report one still pending two invocations after
+it was first read. Parked work recorded `deferred` and then `admitted` in
+intake is normal. Settlement, janitor, hand-back, recovery, resume
 and lease-sweep loops continue next invocation after the last item they
 started; priority-ordered admission and intake loops keep their order.
 `tick: work deadline reached during <stage>` names the stage and part the
 deadline stopped. The same stage or part stopping at the deadline on
-invocation after invocation means one visit there outlasts the window: report
-it with those lines.
+invocation after invocation means one visit there outlasts the window, and in
+`admission` or `intake` that one visit outlasts the floor: report it with
+those lines.
 The hosted store service logs one `autobuild.store-request` line per request
 naming its caller: dispatcher invocation, run and stage, build or harvest
 runner, or operator client (`cli`, `mcp`, `web`). For a store traffic burst or

@@ -26,8 +26,9 @@ const BASE = 'a'.repeat(40)
 const WINDOW = 250_000
 const ESTIMATE = 30_000
 /** Settlement leaves intake more than the estimate, but less than a slow
- * claim takes. */
-const LEAVES_ENOUGH = 200_000
+ * claim takes. It ends before the admission and intake floor (130 s into
+ * the window, #1460), so preparation recovery still gets its turn. */
+const LEAVES_ENOUGH = 100_000
 /** Settlement leaves intake less than the estimate. */
 const LEAVES_TOO_LITTLE = 235_000
 const SIBLING = 'a-slow-sibling'

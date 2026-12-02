@@ -304,11 +304,12 @@ describe('every stage of a bounded pass gets a share of the window', () => {
     expect(stage(second, 'intake')).toBeDefined()
   })
 
-  test('a janitor cut short continues next pass, so every build is visited within ⌈12/4⌉ passes', async () => {
+  test('a janitor cut short continues next pass, so every build is visited within ⌈12/2⌉ passes', async () => {
     const h = harness()
     await seedSaturated(h)
-    // Each pass starts at least ⌈125 s / 40 s⌉ = 4 slow visits.
-    const BOUND = Math.ceil(BUSY.length / 4)
+    // The floor leaves the earlier stages 130 s of the 250 s window (#1460):
+    // each pass starts at least ⌈65 s / 40 s⌉ = 2 slow visits.
+    const BOUND = Math.ceil(BUSY.length / 2)
     for (let i = 0; i < BOUND; i++) await h.invoke()
     expect(new Set(h.visits.slice(0, BOUND).flat())).toEqual(new Set(BUSY))
     // Visits continue where the last pass stopped, never restarting.
@@ -375,8 +376,9 @@ describe('every stage of a bounded pass gets a share of the window', () => {
     expect(await claimed(h, 'READY-1')).toBe(true)
     expect(stage(first, 'sweep')).toBeDefined()
     expect(stage(first, 'janitor')!.stopped).toBe('share')
-    // Each pass records at least ⌈125 s / 40 s⌉ = 4 receipts.
-    const BOUND = Math.ceil(NODES.length / 4)
+    // Each pass records at least ⌈65 s / 40 s⌉ = 2 receipts: the janitor's
+    // share of the 130 s before the floor (#1460).
+    const BOUND = Math.ceil(NODES.length / 2)
     for (let i = 1; i < BOUND; i++) await h.invoke()
     for (const slug of NODES)
       expect((await h.store.getEvents(slug)).map((event) => event.type)).toContain(
@@ -411,8 +413,9 @@ describe('every stage of a bounded pass gets a share of the window', () => {
     expect(await claimed(h, 'READY-1')).toBe(true)
     const recovery = stage(first, 'recovery')!
     expect(recovery.parts?.find((part) => part.part === 'handbacks')?.stopped).toBe('share')
-    // Each pass settles at least ⌈62.5 s / 40 s⌉ = 2 hand-backs.
-    const BOUND = Math.ceil(GONE.length / 2)
+    // Each pass settles at least one hand-back: the recovery share of the
+    // 130 s before the floor is 32.5 s (#1460).
+    const BOUND = GONE.length
     for (let i = 1; i < BOUND; i++) await h.invoke()
     expect((await h.repoEvents('ticket.handback-settled')).map((e) => e.payload)).toEqual(
       expect.arrayContaining(GONE.map((build) => ({ build }))),
