@@ -87,10 +87,14 @@ next tick recovers automatically without spending build infrastructure attempts.
 Project account slots never fall back to service-environment credentials.
 Observation, controls and cleanup continue during the hold.
 
-Each hosted invocation is one bounded pass. Its stages share the window: the
-janitor, the lease sweep and deferred work may each start items for half of the
-time left when they begin, the other stages for a quarter, and intake runs to
-the work deadline. Loops whose items stay listed (settlement, the janitor,
+Each hosted invocation is one bounded pass. Admission and intake get a floor of
+every pass that earlier stages can't spend: F = min(max(4p, W/3), W/2) for work
+window W and preparation estimate p, with intake's reserve I = min(F/2, p + 15 s)
+inside it. The default 210 s window and 30 s estimate give F = 105 s and I = 45 s.
+Before the floor, the janitor, the lease sweep and deferred work may each start
+items for half of the time left when they begin, the other stages for a
+quarter. Admission stops when intake's reserve begins, and intake stops
+claiming 5 s before the work deadline so its ticket scan completes. Loops whose items stay listed (settlement, the janitor,
 hand-backs, dispatch recovery, resume and the lease sweep) continue on the next
 invocation after the last item they started; priority-ordered loops (node
 admission, start requests, ready tickets, ticket waits) keep their order. Each

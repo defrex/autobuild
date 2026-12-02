@@ -201,16 +201,18 @@ stages: settlement 3.1s 6/11 (executions 5/9, harvest 1/2, sandboxes 0/0) · jan
 ```
 
 - **Time and items:** each stage's seconds and the items it reached out of those it listed.
-- **`(share)`:** the stage used its share of the window and stopped starting items. In settlement, the janitor, hand-backs, dispatch recovery, resume and the lease sweep, the loop continues on the next invocation after the last item it started, so it works through its whole listing over successive passes. Priority-ordered loops (node admission, start requests, ready tickets, ticket waits) start from the top again.
+- **`(share)`:** the stage used its share of the window and stopped starting items. A stage before admission also stops at the admission and intake floor, and admission stops at intake's reserve. In settlement, the janitor, hand-backs, dispatch recovery, resume and the lease sweep, the loop continues on the next invocation after the last item it started, so it works through its whole listing over successive passes. Priority-ordered loops (node admission, start requests, ready tickets, ticket waits) start from the top again.
 - **`(deadline)`:** the work deadline stopped the pass inside that stage. The `tick: work deadline reached during …` line names the part in flight, such as `settlement: harvest 1 of 2 (6 of 11 overall)`.
 - **Parked admissions:** a stage that decided parked builds names them after its items, grouped by outcome, each with its level, for example `sweep 41.0s 12/30 (waits 0/0, sweep 12/30) (share) admitted a-fix high; deferred b-docs normal`.
-  - `deferred`: the build waited for this pass's intake to rank ticket claims.
+  - `deferred`: the build waited for one of two things:
+    - This pass's intake to rank ticket claims.
+    - At any level, start requests that admission hadn't evaluated yet, when their reservations alone left no free slot. After intake's scan the pass decides the build again. By then admission has ended, and only the requests it could evaluate still reserve a slot.
   - `carried`: that intake didn't finish, so a later pass decides the build without waiting for intake. A `build <slug> (<level>): parked admission carried to the next pass` line names it too.
   - `admitted`: the build took a slot. A carried build is decided on the next pass's `deferred` stage when that pass can rebuild slot occupancy, otherwise on its ordinary `sweep` visit. Either way it's admitted only into a free slot that higher-level ticket demand, start requests or waiters don't take.
 
   `ab priority <slug> urgent` isn't needed to unstick such a build.
 
-**Cause.** One visit in the named stage takes most of the window: usually a slow forge or provider call for one build.
+**Cause.** One visit in the named stage takes most of the window: usually a slow forge or provider call for one build. In `admission` or `intake`, it means one visit outlasted the floor those stages are guaranteed, such as a ticket-source lookup slower than the intake reserve.
 
 **Action.** Report the stage and part to the instance operator with the `stages:` lines from several invocations. A stage stopped by `share` alone is normal under load.
 

@@ -1343,10 +1343,25 @@ when it can rebuild occupancy from that record and the builds changed since,
 otherwise on the lease sweep's ordinary visit. It is admitted only into a free
 slot that recorded higher-level ticket demand, start requests and higher-level
 waiters do not take.
-No stage consumes a bounded invocation: each starts items only within its share
-of the time left when it begins (half for deferred work, the janitor and the
-lease sweep, a quarter for the others; intake runs to the work deadline), and
-each helper still gets its first item. Loops whose items stay listed (execution
+No stage consumes a bounded invocation. Admission and intake get a floor of
+every pass, F = min(max(4p, W/3), W/2) for work window W and preparation
+estimate p (30 s by default), and intake a reserve within it, I = min(F/2,
+p + 15 s); a 210 s window gives F = 105 s and I = 45 s. The six earlier
+stages start items only within their share of the time left before the floor
+when they begin (half for deferred work, the janitor and the lease sweep, a
+quarter for the others), each helper still getting its first item, and start
+nothing once the floor begins. Admission starts nothing once intake's reserve
+begins, and intake stops claiming 5 s before the work deadline so its ticket
+scan completes. In a bounded pass a pending start request reserves a slot
+only while the pass has evaluated it or can still evaluate it, so it never
+holds back waiting work the pass can't honor it ahead of: work turned away by
+an unevaluated request is decided again after intake. Admission looks up and
+claims each request in turn; a claim whose preparation won't fit is journaled
+and resumed first next pass, which settles the request without reading it
+again, and a pass journals no more than the next can begin resuming before
+its floor. Requests a pass doesn't evaluate (at most eight) are carried in
+`dispatcher.work-deferred.starts` and read first next pass. So a request is
+decided in the first pass that reads it and honored by the end of the next. Loops whose items stay listed (execution
 and harvest settlement, the janitor, hand-backs, dispatch recovery, resume, the
 lease sweep) continue next invocation after the last item they started,
 through the latest-only `dispatcher.pass-cursors` fact, so every build is
