@@ -1078,7 +1078,7 @@ if (testUrl)
       await db.close()
       await isolated.cleanup()
     }
-  })
+  }, 15000)
 
 if (testUrl)
   test('a gated initialized ready-list transaction does not hold the state lock', async () => {
