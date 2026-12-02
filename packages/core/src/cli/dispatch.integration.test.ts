@@ -3530,6 +3530,11 @@ async function runPipelineFallbackScenario(
               const open = selectOpenWorkspace(events)
               if (open !== null) {
                 workspacePath = open.path
+                // Hidden from the worktree without becoming tracked dirt, which
+                // would block the build's restack on a dirty-worktree escalation.
+                await spawnExec(['git', 'update-index', '--skip-worktree', 'autobuild.toml'], {
+                  cwd: open.path,
+                })
                 await rename(
                   join(open.path, 'autobuild.toml'),
                   join(open.path, 'autobuild.toml.pinned-test'),
@@ -3576,6 +3581,9 @@ async function runPipelineFallbackScenario(
                 join(workspacePath, 'autobuild.toml.pinned-test'),
                 join(workspacePath, 'autobuild.toml'),
               )
+              await spawnExec(['git', 'update-index', '--no-skip-worktree', 'autobuild.toml'], {
+                cwd: workspacePath,
+              })
             }
           } else if (followup !== undefined) {
             // The quiet fallback went loud — stop the poisoning and let the
