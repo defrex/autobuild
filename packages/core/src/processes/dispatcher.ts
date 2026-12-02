@@ -1641,6 +1641,12 @@ export class Dispatcher {
   /** Per bounded tick, in classification order: candidates a gate stopped
    * before their classification read. */
   private readonly continuationUnreached = new Map<string, BuildRecord>()
+  /** Per bounded tick: the continuation whose serve is in flight, which a
+   * pass the work deadline abandons before its launch began still carries. */
+  private continuationServing: string | undefined
+  /** Per tick: builds whose guarded runner start began, which a cut launch's
+   * own settlement carries (`settleCutLaunch`). */
+  private readonly tickStartsBegun = new Set<string>()
   /** Per bounded tick: builds the lease sweep started, or dispatch recovery
    * processed as queued. */
   private readonly tickSwept = new Set<string>()
@@ -2124,6 +2130,8 @@ export class Dispatcher {
     this.continuationClassified.clear()
     this.continuationQueue.clear()
     this.continuationUnreached.clear()
+    this.continuationServing = undefined
+    this.tickStartsBegun.clear()
     this.tickSwept.clear()
     this.tickSettled.clear()
     this.tickContinuationCarries.clear()
@@ -3666,6 +3674,7 @@ export class Dispatcher {
    * goes through here, so the no-progress policy cannot depend on which path
    * runs. */
   private startRunner(slug: string, report: TickReport): Promise<LaunchRunnerResult> {
+    this.tickStartsBegun.add(slug)
     return this.trackStart(this.guardedStart(slug, report))
   }
 
@@ -9804,14 +9813,16 @@ export class Dispatcher {
       if (!gate()) break
       this.continuationQueue.delete(slug)
       this.tickPrioritized.add(slug)
+      this.continuationServing = slug
       const outcome = await this.serveContinuation(record, facts, node, report, launched, paused)
+      this.continuationServing = undefined
       if (outcome !== 'failed' && this.runnerStarting(slug, launched))
         this.pass.continuation('launched')
     }
   }
 
   /** One continuation's launch, by the path that owns its kind of start: a
-   * queued leaf completes its dispatch; a running leaf and a node's held
+   * queued leaf with a ticket completes its dispatch; any other leaf and a node's held
    * reconcile get the lease sweep's pass, with the first-claim grace kept; a
    * node's verification or propose runner starts through node admission's
    * own path, with no fleet measurement since it holds its slot. Failures
@@ -9826,7 +9837,10 @@ export class Dispatcher {
   ): Promise<'done' | 'waiting' | 'failed'> {
     const { state } = facts
     const now = this.deps.clock()
-    if (state.kind !== 'node' && state.status === 'queued') {
+    // A queued leaf completes its dispatch; one whose record names no ticket
+    // has no dispatch to complete and gets the lease sweep's pass, as
+    // dispatch recovery leaves it to.
+    if (state.kind !== 'node' && state.status === 'queued' && record.ticket !== undefined) {
       try {
         return await this.completeQueuedDispatch(record, state, report, launched, paused)
       } catch (error) {
@@ -9849,8 +9863,9 @@ export class Dispatcher {
     return 'done'
   }
 
-  /** Carry every continuation this bounded pass classified and did not
-   * serve, then every candidate it never classified, to the next pass as a
+  /** Carry the continuation whose serve the work deadline cut before its
+   * launch began, every continuation this bounded pass classified and did
+   * not serve, then every candidate it never classified, to the next pass as a
    * `launch` entry of the deferred-work hint, which that pass's first stage
    * serves (re-classifying each). Counted on the stage records. Once a
    * pass; the hint write follows with the pass's own. */
@@ -9867,6 +9882,23 @@ export class Dispatcher {
       if (skip(slug)) return
       this.tickDeferrals.set(slug, { step: 'launch', detail })
       this.tickContinuationCarries.add(slug)
+    }
+    // A serve the work deadline cut before its runner start began: no cut
+    // launch settlement, provision continuation or noted deferral owns it,
+    // so it is carried like the rest.
+    const serving = this.continuationServing
+    if (
+      serving !== undefined &&
+      !this.tickStartsBegun.has(serving) &&
+      !this.continuations.has(serving) &&
+      !this.tickDeferrals.has(serving) &&
+      !this.carriedOutstanding.has(serving)
+    ) {
+      this.tickDeferrals.set(serving, {
+        step: 'launch',
+        detail: 'the work deadline cut its launch',
+      })
+      this.tickContinuationCarries.add(serving)
     }
     for (const { record } of this.continuationOrder())
       carry(record.slug, 'its next run did not fit this pass')

@@ -1893,16 +1893,18 @@ describe('Dispatcher invocation budget', () => {
     const deadline = h.clock().getTime() + 1000
     const report = await h.dispatcher.tick({ deadlineAt: deadline })
 
-    // Only the first build was probed (and settled — merged is its durable
-    // boundary); the second build's forge probe was never started, and no
-    // later stage (recovery, resume, sweep, dispatch) ran either.
+    // Both builds owe their next run, so the deferred stage launched them as
+    // continuations (#1491) before the janitor. Only the first build was then
+    // probed (and settled — merged is its durable boundary); the second
+    // build's forge probe was never started, and no later stage (recovery,
+    // resume, sweep, dispatch) ran either.
     const { stages, ...counts } = report
-    expect(counts).toEqual({ ...emptyTickReport(), merged: 1 })
+    expect(counts).toEqual({ ...emptyTickReport(), merged: 1, swept: 2 })
     expect(stages?.at(-1)).toMatchObject({ stage: 'janitor', items: 1, stopped: 'deadline' })
     expect(h.forge.getPrStateCalls).toEqual([
       { workspacePath: '/ws/ab/pr-probe-first', number: 11 },
     ])
-    expect(h.launches).toEqual([])
+    expect(h.launches).toEqual(['pr-probe-first', 'pr-probe-second'])
     expect(h.tickets.claims).toEqual([])
   })
 
@@ -1921,6 +1923,14 @@ describe('Dispatcher invocation budget', () => {
     }) as BuildStore
     const h = harness({ clock, store, tickets: [readyTicket('T-1')] })
     await seedBuild(h, { slug: 'pr-probe', pr: { ...PR, number: 11 } })
+    // A recorded execution still open: no continuation, so the lease sweep
+    // reads it.
+    await seedBuild(h, { slug: 'open-run' })
+    await h.store.append('open-run', {
+      actor: DISPATCHER,
+      type: 'execution.started',
+      payload: { provider: 'fake', workspaceRef: '/ws/ab/open-run', instance: 'open-run-1' },
+    })
     seen.length = 0
     await withStoreCaller({ kind: 'dispatcher', run: 'r' }, () =>
       h.dispatcher.tick({ deadlineAt: clock().getTime() + 60_000 }),

@@ -1332,6 +1332,9 @@ describe('abDispatch guards', () => {
     const timers = new ManualTimers()
     const { budget, out, opts } = boundedOnce(fx, clock, timers)
     await seedDrainBuild(fx, 'slow-resume')
+    // An earlier runner's unexpired lease: not a continuation, so startup
+    // resume is the first stage to attempt it (#1491).
+    expect(await fx.store.claimLease('slow-resume', 'earlier-runner', 600_000)).toBe(true)
     // Startup resume's target read for the build stalls until the deadline.
     let stalled = false
     const remote = fx.forge.remoteBranchSha.bind(fx.forge)
@@ -1385,11 +1388,12 @@ describe('abDispatch guards', () => {
     const { budget, opts } = boundedOnce(fx, clock, timers)
     await seedDrainBuild(fx, 'resume-a')
     await seedDrainBuild(fx, 'resume-b')
-    // The first resume launches a live execution; the second stalls past the
-    // work deadline, and teardown's cursor write stalls until cleanup ends.
+    // Both owe their next run (#1491): the first continuation launches a live
+    // execution; the second stalls past the work deadline, and teardown's
+    // write carrying it stalls until cleanup ends.
     let started = false
     let stalled = false
-    let cursorStalled = false
+    let carryStalled = false
     let stops = 0
     const completion = deferred()
     const remote = fx.forge.remoteBranchSha.bind(fx.forge)
@@ -1400,8 +1404,8 @@ describe('abDispatch guards', () => {
     }
     const appendRepo = fx.store.appendRepo.bind(fx.store)
     fx.store.appendRepo = (repo, write) => {
-      if (write.type !== 'dispatcher.pass-cursors') return appendRepo(repo, write)
-      cursorStalled = true
+      if (write.type !== 'dispatcher.work-deferred') return appendRepo(repo, write)
+      carryStalled = true
       return stallUntilPhaseEnds()
     }
     const execution: BuildExecution = {
@@ -1425,9 +1429,9 @@ describe('abDispatch guards', () => {
         ...opts,
         wire: () => ({ ...fx.wire(), buildExecution: execution }),
       })
-      await pumpUntil(() => stalled, 'the stalled second resume')
+      await pumpUntil(() => stalled, 'the stalled second continuation')
       timers.fire(WORK_MS)
-      await pumpUntil(() => cursorStalled, 'the stalled cursor write')
+      await pumpUntil(() => carryStalled, 'the stalled carry write')
       await pumpUntil(() => stops > 0, 'execution cleanup while cleanup time remains')
       timers.fire(CLEANUP_MS)
       await dispatch
