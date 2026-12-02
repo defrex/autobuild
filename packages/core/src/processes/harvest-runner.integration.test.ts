@@ -1525,6 +1525,104 @@ describe('HarvestRunner', () => {
     expect((await store.getRepo('/repo'))?.lease?.holder).toBe('dispatch-run-1')
   })
 
+  /** A store that counts every lease call (#1385: a dispatcher-launched
+   * harvest must never claim, renew or release the lease on its own behalf). */
+  function leaseCountingStore(): {
+    store: MemoryBuildStore
+    calls: { claim: string[]; release: string[]; heartbeat: string[] }
+  } {
+    const store = new MemoryBuildStore({ clock: steppingClock() })
+    const calls = { claim: [] as string[], release: [] as string[], heartbeat: [] as string[] }
+    const claim = store.claimRepoLease.bind(store)
+    store.claimRepoLease = async (repo, holder, ...rest) => {
+      calls.claim.push(holder)
+      return claim(repo, holder, ...rest)
+    }
+    const release = store.releaseRepoLease.bind(store)
+    store.releaseRepoLease = async (repo, holder, ...rest) => {
+      calls.release.push(holder)
+      return release(repo, holder, ...rest)
+    }
+    const heartbeat = store.heartbeatRepo.bind(store)
+    store.heartbeatRepo = async (repo, holder, ...rest) => {
+      calls.heartbeat.push(holder)
+      return heartbeat(repo, holder, ...rest)
+    }
+    return { store, calls }
+  }
+
+  test('an owning authority already lost, with no adopted holder, exits held without touching the lease', async () => {
+    const { store, calls } = leaseCountingStore()
+    await store.ensureRepo('/repo')
+    await seedObservation(store, 'released', 'the dispatcher released its lease first')
+    const before = await store.getRepoEvents('/repo')
+    const runner = () =>
+      new HarvestRunner({
+        store,
+        tickets: new FakeTicketSource(),
+        config: config(1),
+        runtimes: {
+          scripted: {
+            runner: new ScriptedAgentRunner({ script: () => defaultTurnResult('done') }),
+            servesModels: [''],
+          },
+        },
+        repo: '/repo',
+        workspacePath: '/never-touched',
+        ids: sequentialIds(),
+        uuids: randomUuids(),
+        clock: steppingClock(),
+        instance: '169.254.4.63-harvest-inst_7f5d3ef1',
+        // The dispatcher's lease is already released: no `leaseHolder`.
+        holdsAuthority: () => false,
+      })
+
+    expect(await runner().run(true)).toEqual({ outcome: 'held' })
+    expect(await runner().run()).toEqual({ outcome: 'held' })
+    expect(calls).toEqual({ claim: [], release: [], heartbeat: [] })
+    expect((await store.getRepo('/repo'))?.lease).toBeUndefined()
+    expect(await store.getRepoEvents('/repo')).toEqual(before)
+  })
+
+  test('an owning authority lapsing mid-run, with no adopted holder, never claims the lease', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'ab-harvest-authority-noholder-'))
+    roots.push(workspace)
+    const { store, calls } = leaseCountingStore()
+    await store.ensureRepo('/repo')
+    let held = true
+    const append = store.appendRepo.bind(store)
+    store.appendRepo = async (repo, event) => {
+      const appended = await append(repo, event)
+      if (event.type === 'harvest.session.started') held = false
+      return appended
+    }
+    await seedObservation(store, 'lapsing', 'the dispatcher releases mid-run')
+
+    const result = await new HarvestRunner({
+      store,
+      tickets: new FakeTicketSource(),
+      config: config(1),
+      runtimes: {
+        scripted: {
+          runner: new ScriptedAgentRunner({ script: () => defaultTurnResult('done') }),
+          servesModels: [''],
+        },
+      },
+      repo: '/repo',
+      workspacePath: workspace,
+      ids: sequentialIds(),
+      uuids: randomUuids(),
+      clock: steppingClock(),
+      instance: 'host-harvest-inst_1',
+      opts: { heartbeatMs: 100_000 },
+      holdsAuthority: () => held,
+    }).run()
+
+    expect(result).toEqual({ outcome: 'held' })
+    expect(calls).toEqual({ claim: [], release: [], heartbeat: [] })
+    expect((await store.getRepo('/repo'))?.lease).toBeUndefined()
+  })
+
   test('a rejected heartbeat is contained and a later false beat stops at the next durable boundary', async () => {
     const workspace = await mkdtemp(join(tmpdir(), 'ab-harvest-heartbeat-loss-'))
     roots.push(workspace)

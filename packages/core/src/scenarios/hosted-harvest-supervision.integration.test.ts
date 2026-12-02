@@ -7,6 +7,7 @@ import { expect, test } from 'bun:test'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { abDispatch, type TimerScheduler } from '../cli/dispatch'
+import { readDispatcherLiveness } from '../cli/dispatcher-liveness'
 import { resolveHarvestCliEnv } from '../cli/env'
 import { runCli } from '../cli/main'
 import { DISPATCHER, agentActor } from '../events/envelope'
@@ -23,6 +24,8 @@ import type {
   HarvestExecutionStart,
 } from '../ports/workspace/harvest-execution'
 import { HarvestRunner } from '../processes/harvest-runner'
+import { createInvocationBudget } from '../processes/invocation-budget'
+import type { BuildStore } from '../store/types'
 import { CONFIG_TOML, makeHarness } from './harness'
 
 const LOSS = 'harvest agent interrupted by runner loss'
@@ -45,12 +48,17 @@ const until = async (check: () => Promise<boolean>, what: string): Promise<void>
 
 /** A hosted-style fixture: the harness wiring plus a provider
  * `harvestExecution` whose first start runs a real in-process HarvestRunner
- * guest that keeps working after its launching invocation detaches. */
+ * guest that keeps working after its launching invocation detaches. With
+ * `lateStart`, `start` instead waits on that promise (rejecting with it) and
+ * returns a guest-less handle. The dispatcher's store is wrapped to record
+ * its lease calls and repository appends, and to gate the hosted pre-launch
+ * pressure read on `prelaunchGate`. */
 async function hostedFixture(
   guestOpts: { heartbeatMs: number; leaseTtlMs: number } = {
     heartbeatMs: 3_600_000,
     leaseTtlMs: 3_600_000,
   },
+  fixtureOpts: { lateStart?: Promise<void>; prelaunchGate?: Promise<void> } = {},
 ) {
   const h = await makeHarness({
     handlers: {},
@@ -120,7 +128,9 @@ async function hostedFixture(
     start: async (input) => {
       starts.push(input)
       const completion = deferred<{ exitCode: number }>()
-      if (starts.length === 1) {
+      if (fixtureOpts.lateStart !== undefined) {
+        await fixtureOpts.lateStart
+      } else if (starts.length === 1) {
         guest = new HarvestRunner({
           store: h.store,
           tickets: h.tickets,
@@ -185,6 +195,33 @@ async function hostedFixture(
     },
   })
 
+  /** Every lease call and repository append the dispatcher issues, in order. */
+  const calls: Array<{ method: string; detail: string }> = []
+  let prelaunchReached = false
+  const store = new Proxy(h.wiring.store, {
+    get(target, key, receiver) {
+      const value = Reflect.get(target, key, receiver)
+      if (typeof value !== 'function') return value
+      return (...args: unknown[]) => {
+        const method = String(key)
+        if (/RepoLease$/.test(method)) calls.push({ method, detail: String(args[1]) })
+        if (method === 'appendRepo')
+          calls.push({ method, detail: (args[1] as { type: string }).type })
+        // The hosted pre-launch threshold read, before `prepareHarvest`.
+        if (
+          method === 'ensureRepo' &&
+          fixtureOpts.prelaunchGate !== undefined &&
+          !prelaunchReached &&
+          new Error().stack?.includes('evaluateHarvestPressureFromStore')
+        ) {
+          prelaunchReached = true
+          return fixtureOpts.prelaunchGate.then(() => value.apply(target, args))
+        }
+        return value.apply(target, args)
+      }
+    },
+  }) as BuildStore
+
   const repoEvents = (): Promise<RepositoryEvent[]> => h.store.getRepoEvents(h.remote)
   const count = async (type: RepositoryEvent['type']) =>
     (await repoEvents()).filter((event) => event.type === type).length
@@ -199,8 +236,14 @@ async function hostedFixture(
   }
 
   /** One hosted cron invocation: `--once` bounded by a deadline whose expiry
-   * the test fires. With `expireWhen`, the timer fires once that holds. */
-  const invoke = async (expireWhen?: () => Promise<boolean>): Promise<string[]> => {
+   * the test fires. With `expireWhen`, the timer fires once that holds.
+   * `bounded` runs it under an invocation budget (hosted cron); with
+   * `everyDeadline`, every budget deadline (work, cleanup, final) fires,
+   * repeatedly, until the invocation settles. */
+  const invoke = async (
+    expireWhen?: () => Promise<boolean>,
+    mode: { bounded?: boolean; everyDeadline?: boolean } = {},
+  ): Promise<string[]> => {
     const armed = new Map<number, () => void>()
     let next = 0
     const timers: TimerScheduler = {
@@ -214,6 +257,7 @@ async function hostedFixture(
       },
     }
     const stderr: string[] = []
+    const deadlineAt = h.clock().getTime() + 30 * 24 * 3_600_000
     const invocation = abDispatch({
       targetRepo: h.origin,
       env: {},
@@ -221,16 +265,38 @@ async function hostedFixture(
       stdout: () => {},
       stderr: (line) => stderr.push(line),
       once: true,
-      deadlineAt: h.clock().getTime() + 30 * 24 * 3_600_000,
+      ...(mode.bounded || mode.everyDeadline
+        ? {
+            invocationBudget: createInvocationBudget({
+              workDeadlineAt: deadlineAt,
+              hardDeadlineAt: deadlineAt + 60_000,
+              now: () => h.clock().getTime(),
+              timers,
+            }),
+          }
+        : { deadlineAt }),
       timers,
-      wire: () => ({ ...h.wiring, workspaces }),
+      wire: () => ({ ...h.wiring, workspaces, store }),
     })
-    if (expireWhen !== undefined) {
-      await until(async () => armed.size > 0 && (await expireWhen()), 'the deadline to arm')
+    const fire = () => {
       for (const [handle, handler] of [...armed]) {
         armed.delete(handle)
         handler()
       }
+    }
+    if (expireWhen !== undefined) {
+      await until(async () => armed.size > 0 && (await expireWhen()), 'the deadline to arm')
+      fire()
+    }
+    if (mode.everyDeadline) {
+      let settled = false
+      void invocation.finally(() => {
+        settled = true
+      })
+      await until(async () => {
+        fire()
+        return settled
+      }, 'the invocation to settle')
     }
     await invocation
     return stderr
@@ -259,6 +325,8 @@ async function hostedFixture(
 
   return {
     h,
+    calls,
+    prelaunchReached: async () => prelaunchReached,
     starts,
     reaps,
     observed,
@@ -403,3 +471,97 @@ test('a killed hosted execution records exactly one runner loss and recovers', a
     await fx.h.cleanup()
   }
 }, 60_000)
+
+/** No harvest instance ever held or claimed the lease, the dispatcher wrote
+ * nothing to the repository after its lease release, and no lost dispatcher
+ * is projected once every lease would have expired (#1385). */
+async function assertLeaseNeverHarvest(
+  fx: Awaited<ReturnType<typeof hostedFixture>>,
+): Promise<void> {
+  const claims = fx.calls.filter((call) => call.method === 'claimRepoLease')
+  expect(claims.filter((call) => call.detail.includes('-harvest-'))).toEqual([])
+  const release = fx.calls.findIndex((call) => call.method === 'releaseRepoLease')
+  expect(release).toBeGreaterThanOrEqual(0)
+  const after = fx.calls
+    .slice(release + 1)
+    .filter((call) => call.method === 'appendRepo' && call.detail !== 'dispatcher.run-stopped')
+  expect(after).toEqual([])
+  expect((await fx.h.store.getRepo(fx.h.remote))?.lease?.holder ?? '').not.toContain('-harvest-')
+  const later = new Date(fx.h.clock().getTime() + 365 * 24 * 3_600_000)
+  const { dispatcher } = await readDispatcherLiveness(fx.h.store, fx.h.remote, later)
+  expect(dispatcher.state).not.toBe('lost')
+  expect(dispatcher.expiredHolder).toBeNull()
+}
+
+const settle = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+test.each([true, false])(
+  'hosted pre-launch overlapping teardown (bounded: %p) never claims the lease as a harvest instance',
+  async (bounded) => {
+    const gate = deferred()
+    const fx = await hostedFixture(undefined, { prelaunchGate: gate.promise })
+    try {
+      await fx.seed()
+      // The work deadline fires while pre-launch is gated; the cleanup deadline
+      // does not, so bounded teardown waits on its join.
+      const invocation = fx.invoke(fx.prelaunchReached, { bounded })
+      // Teardown must join the gated pre-launch; open the gate once it either
+      // finished without joining or had ample time to.
+      await Promise.race([invocation, settle(200)])
+      gate.resolve()
+      await invocation
+      // Give an unjoined continuation time to act.
+      await settle(100)
+
+      expect(fx.starts).toEqual([])
+      await assertLeaseNeverHarvest(fx)
+    } finally {
+      gate.resolve()
+      await fx.h.cleanup()
+    }
+  },
+  60_000,
+)
+
+test.each(['resolves', 'rejects'] as const)(
+  'a provider start pending across every teardown deadline %s without a write after lease release',
+  async (outcome) => {
+    const late = deferred()
+    const lateStart = late.promise.then(() => {
+      if (outcome === 'rejects') throw new Error('provider start failed late')
+    })
+    lateStart.catch(() => {})
+    const fx = await hostedFixture(undefined, { lateStart })
+    try {
+      await fx.seed()
+      await fx.invoke(async () => fx.starts.length === 1, { everyDeadline: true })
+      const seq = (await fx.repoEvents()).at(-1)!.seq
+      expect(await fx.count('harvest.execution.authorized')).toBe(1)
+
+      late.resolve()
+      if (outcome === 'resolves') {
+        // The late guest is torn down provider-side.
+        await until(
+          async () => fx.reaps.length === 1 || (await fx.count('harvest.execution.started')) > 0,
+          'the late guest to be reaped or recorded',
+        )
+        expect(fx.reaps).toHaveLength(1)
+      }
+      await settle(100)
+
+      const lateWrites = (await fx.repoEvents()).filter(
+        (event) =>
+          event.seq > seq &&
+          (event.type === 'harvest.execution.started' ||
+            event.type === 'harvest.execution.released' ||
+            event.type === 'dispatcher.harvest-runner-failed'),
+      )
+      expect(lateWrites).toEqual([])
+      await assertLeaseNeverHarvest(fx)
+    } finally {
+      late.resolve()
+      await fx.h.cleanup()
+    }
+  },
+  60_000,
+)
