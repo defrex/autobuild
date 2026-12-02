@@ -1182,6 +1182,21 @@ function openWorkspace(events: CurrentBuildFacts): OpenBuildWorkspace | null {
   return events.workspace
 }
 
+/** A conflicted integration node the engine routes to its reconcile runner
+ * (#1471): the lease sweep may start it once it holds its slot. A blocked or
+ * paused node decides `wait` first and is excluded. */
+function nodeConflictRunnerDue(
+  state: BuildState,
+  decision: ReturnType<typeof decideNextFromFacts>,
+): boolean {
+  return (
+    state.kind === 'node' &&
+    state.nodeRestack?.conflict !== undefined &&
+    decision.kind === 'run-phase' &&
+    decision.phase === 'reconcile'
+  )
+}
+
 /** The open workspace is the one a provider flagged `cleanup-required`: it
  * must be reaped and replaced, never launched into. */
 function cleanupRequiredWorkspace(events: CurrentBuildFacts): boolean {
@@ -6009,6 +6024,20 @@ export class Dispatcher {
     return nodeHoldsSlot(build, now) || legacyNodeRunner(build, now)
   }
 
+  /** A held conflicted node's start that no path has begun (#1471): no
+   * recorded execution, workspace or provision marker. Each start leaves one
+   * of those before its runner takes a lease, so their absence means nothing
+   * is in flight and the sweep's first-claim grace protects nothing. Reads
+   * only the facts the sweep already holds. */
+  private unstartedConflictStart(record: BuildRecord, facts: CurrentBuildFacts): boolean {
+    return (
+      facts.open === null &&
+      facts.workspace === null &&
+      this.openProvisionMarker(facts) === undefined &&
+      this.nodeRelaunchAdmitted(record, facts)
+    )
+  }
+
   private hasLiveExecutionLease(record: BuildRecord): boolean {
     return (
       record.lease !== undefined &&
@@ -10408,18 +10437,23 @@ export class Dispatcher {
       facts.open === null &&
       (facts.lastExecution === 'completed' || facts.lastExecution === 'relaunch')
     const cleanup = state.verifyStage.cleanupExecutionSeq
+    const conflictDue = nodeConflictRunnerDue(state, decision)
     if (
       carried === undefined &&
       !record.lease &&
       now - new Date(record.updatedAt).getTime() < this.leaseTtlMs &&
       facts.lastExecution !== 'relaunch' &&
       !(cleanup !== undefined && state.verifyStage.executionSeq <= cleanup) &&
-      !(provedEnded && (decision.kind !== 'wait' || orphanEligible(state)))
+      !(provedEnded && (decision.kind !== 'wait' || orphanEligible(state))) &&
+      // A held conflict start no path has begun leaves no start evidence: a
+      // fresh admission bumps `updatedAt`, and the grace must not hold it.
+      !(conflictDue && this.unstartedConflictStart(record, facts))
     )
       return // preserve first-claim grace, but never postpone proved-ended work
 
     if (
       state.kind === 'node' &&
+      !conflictDue &&
       (!integrationCurrent(state) || facts.workspace === null) &&
       decision.kind !== 'wait' &&
       // An ended or crashed node measurement re-attaches to its workspace.
@@ -10428,7 +10462,9 @@ export class Dispatcher {
         facts.workspace !== null
       )
     )
-      return // cascade owns node runner admission
+      // The cascade owns node runner admission and the in-visit start; the
+      // sweep restarts a conflict runner only for a node holding its slot.
+      return
     // Raw history, read at most once and only by a branch that acts on it.
     let loaded: CurrentBuildFacts | undefined
     const history = async (): Promise<CurrentBuildFacts> => {
@@ -10574,6 +10610,34 @@ export class Dispatcher {
     // reaped. Every other path that reaches this line with a wait decision
     // already continued earlier.
     if (decision.kind === 'wait' && !publicationRecoveryDue && !orphanRecoveryDue) return
+    // A held conflicted node with no workspace: the start its conflict visit
+    // could not finish (#1471). The slot gate above already returned for a
+    // node that does not hold its slot.
+    if (conflictDue && facts.workspace === null) {
+      if (!record.branch) return
+      try {
+        const started = await this.startNodeConflictRunner(
+          record,
+          await history(),
+          report,
+          launched,
+          {
+            repo: this.deps.checkout ?? this.deps.repo,
+            baseBranch: state.baseBranch ?? record.branch,
+            branch: record.branch,
+          },
+          { admitted: true },
+        )
+        if (started === 'kicked' || started === 'scheduled') report.swept += 1
+      } catch (error) {
+        rethrowAuthorityLapse(error)
+        if (await this.holdForMissingAccounts(error)) return
+        const message =
+          error instanceof Error || isForgeFailure(error) ? error.message : String(error)
+        if (!(await this.raiseNodeRefusal(record.slug, message))) throw error
+      }
+      return
+    }
     if (
       facts.workspace === null &&
       this.deps.workspaces.recovery !== undefined &&
@@ -12624,102 +12688,18 @@ export class Dispatcher {
       }
       if (outcome === 'conflict') {
         const facts = (await readBuildFacts(this.store, record.slug)).value
-        const node = facts.state.nodeRestack!
-        const conflict = node.conflict!
-        const change = node.active!.changes[conflict.index]!
-        if (change.build) {
-          if (!(await this.store.getBuild(change.build)))
-            throw new Error(`missing source build identity ${change.build}`)
-          const source = (await readBuildFacts(this.store, change.build)).value.state
-          if (
-            source.specRev === undefined ||
-            source.plan.artifactRev === undefined ||
-            !source.plan.approved ||
-            source.implement.artifactRev === undefined
-          )
-            throw new Error(`missing source build identity context for ${change.build}`)
-          for (const [kind, revision] of [
-            ['spec', source.specRev],
-            ['plan', source.plan.artifactRev],
-            ['implement-notes', source.implement.artifactRev],
-          ] as const) {
-            const contextKind = `node-source-${node.active!.id}-${conflict.index}-${kind}`
-            if (await this.store.getArtifact(record.slug, contextKind)) continue
-            const artifact = await this.store.getArtifact(change.build, kind, revision)
-            if (!artifact)
-              throw new Error(`missing source build identity context ${kind} for ${change.build}`)
-            await this.store.putArtifact(record.slug, {
-              kind: contextKind,
-              content: artifact.content,
-            })
-          }
-        }
-
-        if (!this.accountsAvailable()) return
-        if ((await this.nodeAdmission(record.slug)) !== 'admit') return
-        // `launch()` refuses a flagged workspace and leaves the reap to its
-        // callers; this is the node's caller for conflict work.
-        const current = await this.replaceFlaggedWorkspace(record, facts, launched)
-        if (current === undefined) return
-        if (openWorkspace(current) === null && this.deps.workspaces.recovery) {
-          const kicked = await this.ensureProvisionContinuation(record, current, 'launch')
-          if (kicked === 'kicked') report.provisioning += 1
-          else if (kicked === 'budget-wait') report.provisioningDeferred += 1
-          // After a reap, this tick's sweep leaves the replacement alone.
-          if (kicked === 'kicked' && current !== facts) launched.add(record.slug)
-        } else {
-          if (openWorkspace(current) === null) {
-            const handle = await this.provisionWorkspace(record.slug, {
-              repo: checkout,
-              baseBranch: state.baseBranch!,
-              branch: record.branch!,
-            })
-            await this.store.append(record.slug, {
-              actor: DISPATCHER,
-              type: 'workspace.provisioned',
-              payload: {
-                provider: handle.provider,
-                ref: handle.ref,
-                path: handle.path,
-                localPath: handle.localPath,
-                remote: false,
-                branch: handle.branch,
-                base: handle.base,
-                ...(handle.restorationSkipped?.length
-                  ? { restorationSkipped: handle.restorationSkipped }
-                  : {}),
-              },
-            })
-          }
-          await this.launch(record.slug, launched, report)
-        }
+        await this.startNodeConflictRunner(record, facts, report, launched, {
+          repo: checkout,
+          baseBranch: state.baseBranch!,
+          branch: record.branch!,
+        })
       }
     } catch (error) {
       rethrowAuthorityLapse(error)
       if (await this.holdForMissingAccounts(error)) return
       const message =
         error instanceof Error || isForgeFailure(error) ? error.message : String(error)
-      // Safety refusals require human judgment. Infrastructure failures remain
-      // retryable dispatch failures and retain their active reservation.
-      if (
-        message.includes('node restack refused') ||
-        message.includes('contribution base') ||
-        message.includes('build identity')
-      ) {
-        await this.store.refreshBuild(record.slug)
-        const current = (await this.store.buildFacts(record.slug)).state
-        if (!escalationsBeyondJanitor(current).length)
-          await this.store.append(record.slug, {
-            actor: KERNEL,
-            type: 'escalation.raised',
-            payload: {
-              id: this.deps.ids('esc'),
-              phase: 'reconcile',
-              source: 'agent',
-              question: message,
-            },
-          })
-      } else throw error
+      if (!(await this.raiseNodeRefusal(record.slug, message))) throw error
     } finally {
       if (added)
         await this.deps.exec(['git', 'worktree', 'remove', '--force', workspacePath], {
@@ -12728,6 +12708,122 @@ export class Dispatcher {
       await rm(root, { recursive: true, force: true })
       if (claimed) await this.store.releaseNodeWriter(record.slug, holder)
     }
+  }
+
+  /** Copy a conflicted node restack's source context (the conflicting
+   * change's build spec, plan and implement notes) into the node, once: an
+   * artifact already copied costs one read and is skipped. A foreign change
+   * has no source context. */
+  private async copyNodeConflictContext(slug: string, state: BuildState): Promise<void> {
+    const node = state.nodeRestack!
+    const conflict = node.conflict!
+    const change = node.active!.changes[conflict.index]!
+    if (!change.build) return
+    if (!(await this.store.getBuild(change.build)))
+      throw new Error(`missing source build identity ${change.build}`)
+    const source = (await readBuildFacts(this.store, change.build)).value.state
+    if (
+      source.specRev === undefined ||
+      source.plan.artifactRev === undefined ||
+      !source.plan.approved ||
+      source.implement.artifactRev === undefined
+    )
+      throw new Error(`missing source build identity context for ${change.build}`)
+    for (const [kind, revision] of [
+      ['spec', source.specRev],
+      ['plan', source.plan.artifactRev],
+      ['implement-notes', source.implement.artifactRev],
+    ] as const) {
+      const contextKind = `node-source-${node.active!.id}-${conflict.index}-${kind}`
+      if (await this.store.getArtifact(slug, contextKind)) continue
+      const artifact = await this.store.getArtifact(change.build, kind, revision)
+      if (!artifact)
+        throw new Error(`missing source build identity context ${kind} for ${change.build}`)
+      await this.store.putArtifact(slug, { kind: contextKind, content: artifact.content })
+    }
+  }
+
+  /** Safety refusals of node restack work require human judgment: raise one
+   * reconcile escalation unless one is already open, and return true.
+   * Infrastructure failures (false) remain retryable dispatch failures and
+   * retain their active reservation. */
+  private async raiseNodeRefusal(slug: string, message: string): Promise<boolean> {
+    if (
+      !message.includes('node restack refused') &&
+      !message.includes('contribution base') &&
+      !message.includes('build identity')
+    )
+      return false
+    await this.store.refreshBuild(slug)
+    const current = (await this.store.buildFacts(slug)).state
+    if (!escalationsBeyondJanitor(current).length)
+      await this.store.append(slug, {
+        actor: KERNEL,
+        type: 'escalation.raised',
+        payload: {
+          id: this.deps.ids('esc'),
+          phase: 'reconcile',
+          source: 'agent',
+          question: message,
+        },
+      })
+    return true
+  }
+
+  /** Start a conflicted node restack's conflict runner (#1471): copy its
+   * source context, admit the node unless the caller proved it holds its
+   * slot, reap a flagged workspace, then provision and launch. The cascade
+   * calls it in the visit whose replay conflicted; the lease sweep calls it
+   * for a held conflicted node no runner serves, so a start that visit could
+   * not finish is never stranded. A recovery-capable provider provisions and
+   * launches in its background continuation, and a budget wait is carried
+   * in the deferred-work hint. Returns what the start did, for the caller's
+   * counters. */
+  private async startNodeConflictRunner(
+    record: BuildRecord,
+    facts: CurrentBuildFacts,
+    report: TickReport,
+    launched: Set<string>,
+    provision: { repo: string; baseBranch: string; branch: string },
+    opts: { admitted?: boolean } = {},
+  ): Promise<'kicked' | LaunchRunnerResult | undefined> {
+    const node = facts.state.nodeRestack
+    if (node?.conflict === undefined || node.active === undefined) return undefined
+    await this.copyNodeConflictContext(record.slug, facts.state)
+    if (!this.accountsAvailable()) return undefined
+    if (!opts.admitted && (await this.nodeAdmission(record.slug)) !== 'admit') return undefined
+    // `launch()` refuses a flagged workspace and leaves the reap to its
+    // callers; this is the node's caller for conflict work.
+    const current = await this.replaceFlaggedWorkspace(record, facts, launched)
+    if (current === undefined) return undefined
+    if (openWorkspace(current) === null && this.deps.workspaces.recovery) {
+      const kicked = await this.ensureProvisionContinuation(record, current, 'launch')
+      if (kicked === 'kicked') report.provisioning += 1
+      else if (kicked === 'budget-wait') report.provisioningDeferred += 1
+      // After a reap, this tick's sweep leaves the replacement alone.
+      if (kicked === 'kicked' && current !== facts) launched.add(record.slug)
+      return kicked === 'kicked' ? 'kicked' : undefined
+    }
+    if (openWorkspace(current) === null) {
+      const handle = await this.provisionWorkspace(record.slug, provision)
+      await this.store.append(record.slug, {
+        actor: DISPATCHER,
+        type: 'workspace.provisioned',
+        payload: {
+          provider: handle.provider,
+          ref: handle.ref,
+          path: handle.path,
+          localPath: handle.localPath,
+          remote: false,
+          branch: handle.branch,
+          base: handle.base,
+          ...(handle.restorationSkipped?.length
+            ? { restorationSkipped: handle.restorationSkipped }
+            : {}),
+        },
+      })
+    }
+    return this.launch(record.slug, launched, report)
   }
 
   private async prepareIntegration(

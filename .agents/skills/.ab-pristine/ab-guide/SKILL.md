@@ -1317,7 +1317,10 @@ launch the work deadline cuts after its execution lease was claimed, logged as
 step `launch`. Teardown releases that lease, after fencing the sandbox when the
 provider start was already requested. When teardown cannot confirm the fence or
 the release, the entry keeps the cut execution's instance, and the next
-invocation fences or releases it before anything else. A carried build keeps
+invocation fences or releases it before anything else. It also includes an
+integration node's restack conflict runner, whose deferred provision or launch
+the next pass runs first; the lease sweep also starts a conflicted node that
+holds its slot with no runner. A carried build keeps
 its slot. Its entry retires without launching anything when the build is
 aborted, discarded, paused or no longer needs the start.
 Ticket preparations are carried too. Intake starts a preparation only with
