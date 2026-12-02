@@ -174,7 +174,8 @@ it with your trusted transport, and fail provisioning when it resolves false.
 The store is read dispatcher-side, so the guest never holds store credentials.
 Provision/start failures signal `WorkspaceCleanupRequired` rather than deleting
 or implicitly recreating an existing checkout. A confirmed `snapshot_not_found`
-lookup establishes filesystem absence, while retaining the stale name for
+lookup, or a resume refused because no snapshot is available, establishes
+filesystem absence, while retaining the stale name for
 dispatcher-authorized deletion. Other provider failures remain unknown and must
 never be converted into loss evidence. Credentials stay in trusted transport policy,
 never guest environment or agent commands.
