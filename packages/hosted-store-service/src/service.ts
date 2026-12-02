@@ -41,7 +41,19 @@ import {
   openPostgresCredentialStoreFromEnv,
   type CredentialReader,
 } from '@defrex/autobuild-postgres-store/credentials'
-import { createMachineAuth, MachineAuthError, requireProject } from './machine-auth'
+import {
+  createMachineAuth,
+  type MachineAuth,
+  MachineAuthError,
+  type MachinePrincipal,
+  requireProject,
+} from './machine-auth'
+import {
+  type PrincipalLogFields,
+  principalLogFields,
+  requestCaller,
+  storeRequestLine,
+} from './request-log'
 import { normalizeProjectRepository } from '@defrex/autobuild-postgres-store/projects'
 import {
   openPostgresProjectRegistryFromEnv,
@@ -98,6 +110,10 @@ export interface HostedStoreErrorContext {
   backend: HostedBackend
   method: string
   pathname: string
+  /** The caller the request named for itself (untrusted, bounded). */
+  caller: Record<string, string> | null
+  /** The authenticated principal's kind and opaque identifiers, once known. */
+  principal: PrincipalLogFields | null
 }
 
 export interface HostedStoreServiceOptions {
@@ -129,6 +145,11 @@ export interface HostedStoreServiceOptions {
   ) => unknown | Promise<unknown>
   /** Receives one JSON line per browser error report. Defaults to `console.error`. */
   logBrowserError?: (line: string) => void
+  /** Receives one structured JSON line per request
+   * (`autobuild.store-request`). Defaults to `console.log`. */
+  logRequest?: (line: string) => void
+  /** Millisecond clock for request durations; defaults to `performance.now`. */
+  requestTimer?: () => number
   /** The platform's background seam (Next's `after()`): receives each
    * operator sandbox attempt's settle promise so the function outlives the
    * `sandbox.open` response for the attempt's host phase and settlement. */
@@ -507,18 +528,35 @@ export function createHostedStoreService(options: HostedStoreServiceOptions = {}
     }
     return delegationStore
   }
-  const machineAuth = () =>
-    createMachineAuth({
+  // The principal each request authenticated as, for its request log line
+  // and internal-error context. Recorded from authentication the handlers do
+  // anyway: no extra read.
+  const principals = new WeakMap<Request, MachinePrincipal>()
+  const observePrincipal = (req: Request, principal: MachinePrincipal) => {
+    principals.set(req, principal)
+  }
+  const machineAuth = (): MachineAuth => {
+    const auth = createMachineAuth({
       secret: parseHostedStoreEnv(env).secret,
       projects,
       credentials,
       store: authorityStore,
       ...(options.clock ? { clock: options.clock } : {}),
     })
+    return {
+      async authenticate(req) {
+        const principal = await auth.authenticate(req)
+        observePrincipal(req, principal)
+        return principal
+      },
+    }
+  }
 
   const opener = options.openStore ?? openPostgresBuildStoreFromEnv
   const openTicketStore = authorityStore
   const ticketOpener = options.openTicketDatabase ?? openPostgresTicketDatabase
+  const logRequest = options.logRequest ?? ((line: string) => console.log(line))
+  const requestTimer = options.requestTimer ?? (() => performance.now())
   const reporter =
     options.reportInternalError ??
     ((error: unknown, context: HostedStoreErrorContext) => {
@@ -545,6 +583,8 @@ export function createHostedStoreService(options: HostedStoreServiceOptions = {}
         backend,
         method: req.method,
         pathname: new URL(req.url).pathname,
+        caller: requestCaller(req),
+        principal: principalLogFields(principals.get(req)),
       })
     } catch {
       // Diagnostics must never alter the public response.
@@ -859,6 +899,7 @@ export function createHostedStoreService(options: HostedStoreServiceOptions = {}
       const config = parseHostedStoreEnv(env)
       return createTicketServer({
         auth: machineAuth(),
+        observePrincipal,
         secret: config.secret,
         grants: await (options.openTicketGrants
           ? options.openTicketGrants(config.postgres.url)
@@ -1003,6 +1044,81 @@ export function createHostedStoreService(options: HostedStoreServiceOptions = {}
     return closed
   }
 
+  /** Every request's route; `route.backend` names what served it for the
+   * request log. */
+  function handle(req: Request, route: { backend: string | null }): Promise<Response> {
+    if (closing) return Promise.resolve(saturatedResponse())
+    return track(() =>
+      withHostedProjectContext(() =>
+        withRepositoryReads(async () => {
+          const url = new URL(req.url)
+          if (url.pathname.startsWith('/secrets/v1/')) {
+            route.backend = 'secrets'
+            return secretHandler(req)
+          }
+          if (url.pathname.startsWith('/connect/v1/')) {
+            route.backend = 'connections'
+            return connectionHandler(req)
+          }
+          // Unauthenticated and store-free: one bounded log line per report.
+          if (req.method === 'POST' && url.pathname === BROWSER_ERROR_ENDPOINT) {
+            route.backend = 'client-errors'
+            return handleBrowserErrorReport(req, {
+              log: options.logBrowserError ?? ((line) => console.error(line)),
+              serverDeployment: deploymentIdentity(env),
+            })
+          }
+          if (req.method === 'GET' && url.pathname === '/health') {
+            route.backend = 'health'
+            return Response.json({
+              ok: true,
+              capabilities: [
+                BUILD_CREATION_KEY_CAPABILITY,
+                ...(options.syncPlacement || !options.openStore
+                  ? [DISPATCH_PLACEMENT_CAPABILITY]
+                  : []),
+              ],
+              ...healthIdentity(
+                req.headers.get(AUTOBUILD_VERSION_HEADER),
+                req.headers.get(REMOTE_STORE_PROTOCOL_VERSION_HEADER),
+              ),
+            })
+          }
+
+          const backend = hostedBackend(req, url.pathname)
+          if (backend === undefined) return notFound(req, url.pathname)
+          route.backend = backend
+
+          const clientAutobuild = req.headers.get(AUTOBUILD_VERSION_HEADER)
+          const clientProtocol = req.headers.get(REMOTE_STORE_PROTOCOL_VERSION_HEADER)
+          const mismatch = clientIdentityError(clientAutobuild, clientProtocol)
+          if (mismatch !== undefined) {
+            return Response.json(
+              {
+                error: mismatch,
+                kind: 'conflict',
+              },
+              { status: 409 },
+            )
+          }
+
+          try {
+            const response =
+              backend === 'tickets'
+                ? await (await openTicketHandler())(req)
+                : await (await openStoreHandler())(req)
+            const failure = requestsWithInternalFailures.get(req)
+            if (response.status < 500 || failure === undefined) return response
+            return failure ? saturatedResponse() : internalError()
+          } catch (error) {
+            await report(error, req, backend)
+            return isPostgresSaturationError(error) ? saturatedResponse() : internalError()
+          }
+        }),
+      ),
+    )
+  }
+
   return {
     projects,
     machineAuth,
@@ -1017,66 +1133,34 @@ export function createHostedStoreService(options: HostedStoreServiceOptions = {}
       )
     },
     fetch(req: Request): Promise<Response> {
-      if (closing) return Promise.resolve(saturatedResponse())
-      return track(() =>
-        withHostedProjectContext(() =>
-          withRepositoryReads(async () => {
-            const url = new URL(req.url)
-            if (url.pathname.startsWith('/secrets/v1/')) return secretHandler(req)
-            if (url.pathname.startsWith('/connect/v1/')) return connectionHandler(req)
-            // Unauthenticated and store-free: one bounded log line per report.
-            if (req.method === 'POST' && url.pathname === BROWSER_ERROR_ENDPOINT) {
-              return handleBrowserErrorReport(req, {
-                log: options.logBrowserError ?? ((line) => console.error(line)),
-                serverDeployment: deploymentIdentity(env),
-              })
-            }
-            if (req.method === 'GET' && url.pathname === '/health') {
-              return Response.json({
-                ok: true,
-                capabilities: [
-                  BUILD_CREATION_KEY_CAPABILITY,
-                  ...(options.syncPlacement || !options.openStore
-                    ? [DISPATCH_PLACEMENT_CAPABILITY]
-                    : []),
-                ],
-                ...healthIdentity(
-                  req.headers.get(AUTOBUILD_VERSION_HEADER),
-                  req.headers.get(REMOTE_STORE_PROTOCOL_VERSION_HEADER),
-                ),
-              })
-            }
-
-            const backend = hostedBackend(req, url.pathname)
-            if (backend === undefined) return notFound(req, url.pathname)
-
-            const clientAutobuild = req.headers.get(AUTOBUILD_VERSION_HEADER)
-            const clientProtocol = req.headers.get(REMOTE_STORE_PROTOCOL_VERSION_HEADER)
-            const mismatch = clientIdentityError(clientAutobuild, clientProtocol)
-            if (mismatch !== undefined) {
-              return Response.json(
-                {
-                  error: mismatch,
-                  kind: 'conflict',
-                },
-                { status: 409 },
-              )
-            }
-
-            try {
-              const response =
-                backend === 'tickets'
-                  ? await (await openTicketHandler())(req)
-                  : await (await openStoreHandler())(req)
-              const failure = requestsWithInternalFailures.get(req)
-              if (response.status < 500 || failure === undefined) return response
-              return failure ? saturatedResponse() : internalError()
-            } catch (error) {
-              await report(error, req, backend)
-              return isPostgresSaturationError(error) ? saturatedResponse() : internalError()
-            }
-          }),
-        ),
+      const startedAt = requestTimer()
+      const route: { backend: string | null } = { backend: null }
+      const logged = (status: number) => {
+        try {
+          logRequest(
+            storeRequestLine({
+              method: req.method,
+              path: new URL(req.url).pathname,
+              backend: route.backend,
+              status,
+              ms: requestTimer() - startedAt,
+              caller: requestCaller(req),
+              principal: principalLogFields(principals.get(req)),
+            }),
+          )
+        } catch {
+          // Diagnostics must never alter the public response.
+        }
+      }
+      return handle(req, route).then(
+        (response) => {
+          logged(response.status)
+          return response
+        },
+        (error: unknown) => {
+          logged(500)
+          throw error
+        },
       )
     },
   }

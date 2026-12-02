@@ -4,6 +4,7 @@ import { ArtifactMetaUnsupportedError } from '../artifact-meta'
 import { OpenBuildsCapabilityError } from '../open-builds'
 import { READ_CATALOG_IDENTITY } from '../../events/compatibility'
 import { CATALOG_IDENTITY_HEADER } from './version'
+import { STORE_CALLER_HEADER, withCallerStage, withStoreCaller } from '../caller-attribution'
 /**
  * Client-only unit coverage for RemoteBuildStore (SPEC §7.2 adapter 2): the
  * client is driven against a recording fake `fetchFn` whose canned responses
@@ -339,6 +340,41 @@ describe('request construction', () => {
       [REMOTE_STORE_PROTOCOL_VERSION_HEADER]: REMOTE_STORE_PROTOCOL_VERSION,
       'content-type': 'application/json',
     })
+  })
+
+  test('requests carry the ambient caller at call time; an explicit caller wins', async () => {
+    const { store, calls } = makeStore([{ body: wireBuild() }, { body: wireBuild() }], {
+      token: 't0k',
+    })
+    await withStoreCaller({ kind: 'dispatcher', run: 'r1' }, () =>
+      withCallerStage('janitor', () => store.createBuild(sampleBuildInput('build-a'))),
+    )
+    expect(calls[0]?.headers[STORE_CALLER_HEADER]).toBe('kind=dispatcher;run=r1;stage=janitor')
+    expect(calls[0]?.headers[STORE_CALLER_HEADER]).not.toContain('t0k')
+    await withStoreCaller({ kind: 'dispatcher' }, () => store.createBuild(sampleBuildInput('b')))
+    expect(calls[1]?.headers[STORE_CALLER_HEADER]).toBe('kind=dispatcher')
+
+    const pinned: string[] = []
+    const fetchFn = (async (_input: unknown, init?: RequestInit) => {
+      pinned.push(new Headers(init?.headers).get(STORE_CALLER_HEADER) ?? '')
+      return pinned.length === 1
+        ? Response.json({ error: 'unavailable', kind: 'error' }, { status: 503 })
+        : Response.json(wireBuild())
+    }) as unknown as typeof fetch
+    const runnerStore = new RemoteBuildStore({
+      url: 'http://store.test',
+      fetchFn,
+      caller: { kind: 'runner', runner: 'harvest', harvest: 'h1', execution: 'e1' },
+      retry: { sleep: async () => {} },
+    })
+    await withStoreCaller({ kind: 'dispatcher', stage: 'intake' }, () =>
+      runnerStore.getBuild('build-a'),
+    )
+    // The retried attempt carries the same attribution.
+    expect(pinned).toEqual([
+      'kind=runner;runner=harvest;harvest=h1;execution=e1',
+      'kind=runner;runner=harvest;harvest=h1;execution=e1',
+    ])
   })
 
   test('a trailing slash on the base URL is normalized away', async () => {

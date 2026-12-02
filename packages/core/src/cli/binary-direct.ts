@@ -10,6 +10,7 @@ import { openProductionStore } from './store-opening'
  */
 import { join } from 'node:path'
 import { isSessionlessInvocation, runCli } from './main'
+import { cliStoreCaller, withStoreCaller } from '../store/caller-attribution'
 import { createUpgradeAgentResolver } from './upgrade-agent'
 import { loadDotEnv } from './dotenv'
 import {
@@ -43,10 +44,22 @@ import {
   withDispatchTerminalRestore,
 } from './binary-lifecycle'
 
-export async function runDirectBinary(
+/** Every hosted request this invocation makes is attributed to the command
+ * that made it (a runner session, an operator command, or a dispatcher). */
+export function runDirectBinary(
   argv: string[],
   resolveDashboardRenderer?: DashboardRendererResolver,
   options: { supervised?: boolean } = {},
+): Promise<number> {
+  return withStoreCaller(cliStoreCaller(argv, process.env), () =>
+    runDirectBinaryInScope(argv, resolveDashboardRenderer, options),
+  )
+}
+
+async function runDirectBinaryInScope(
+  argv: string[],
+  resolveDashboardRenderer: DashboardRendererResolver | undefined,
+  options: { supervised?: boolean },
 ): Promise<number> {
   const command = argv[0]
   // Version identity is installation-local and offline; do not inspect even a

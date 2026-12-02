@@ -378,6 +378,52 @@ dependency that is installed outside that root fails the build by name.
    and assign projects to it. See
    [organization management](https://github.com/defrex/autobuild/blob/main/docs/operator-api.md#organization-management-browser).
 
+## Request logs
+
+The service writes one JSON line per request to its runtime log (on Vercel,
+the function logs). Filter on `"type":"autobuild.store-request"`.
+
+| Field | Meaning |
+| --- | --- |
+| `method`, `path` | Request method and path; never the query string |
+| `backend` | `store`, `operator`, `tickets`, `secrets`, `connections`, `health`, `client-errors`, or `null` for an unknown route |
+| `status` | Response status |
+| `ms` | Time to the response object, rounded; a streamed body may finish later |
+| `caller` | Who the client says it is, from the `X-Autobuild-Caller` header; `null` for an older client or a non-Autobuild caller |
+| `principal` | Who it authenticated as; `null` before authentication or when it failed |
+
+`caller` is untrusted and diagnostic only: the service bounds and sanitizes it
+and never authorizes on it.
+
+| `caller.kind` | Keys | Sent by |
+| --- | --- | --- |
+| `dispatcher` | `invocation`, `run`, `stage` | A dispatcher pass; `invocation` on a hosted dispatcher |
+| `runner` | `runner` (`build` or `harvest`), `build`, `harvest`, `execution`, `session`, `phase`, `command` | Build and harvest runners, and `ab` commands inside their sessions |
+| `operator` | `client` (`cli`, `mcp` or `web`), `command` | `ab` commands, MCP tool calls and the operator app |
+
+`stage` is a pass stage (`deferred`, `settlement`, `preparations`,
+`janitor`, `recovery`, `sweep`, `admission`, `intake`), `setup` for hosted
+setup before a run starts, or `teardown`. A dispatcher line without `stage` is
+pass bookkeeping outside a stage: the lease, the tick boundary, hooks.
+Provisioning, landing and harvest triggers carry the stage that started them;
+the harvest runner's own traffic is `kind: runner`.
+
+`principal` carries a `kind` and opaque identifiers only: `purpose` and
+`credential` (id) for a project credential, `delegation.kind` and
+`delegation.id` (build slug or harvest run) for a delegated runner token,
+`grant` for a ticket grant, `via` for an operator session. User identities,
+tokens and authorization headers are never logged. `Hosted store internal
+error` lines carry the same `caller` and `principal`.
+
+To find a traffic burst, group a window of lines by `caller.kind` and
+`caller.stage`, then by `caller.run` or `caller.build`:
+
+```sh
+jq -r 'select(.type == "autobuild.store-request")
+  | [.caller.kind, .caller.stage // .caller.runner // .caller.client] | @tsv' \
+  requests.jsonl | sort | uniq -c | sort -rn
+```
+
 ## Browser errors
 
 Uncaught errors and unhandled promise rejections in the operator app's

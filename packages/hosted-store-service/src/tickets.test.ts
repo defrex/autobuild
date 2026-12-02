@@ -32,6 +32,7 @@ describeTicketSourceContract('hosted service composition', async () => {
   const backend = withPaging(withTargeting(new FakeTicketSource([], { doneState: 'Done' })))
   const project = await ticketProject('https://github.com/acme/tickets', secret, () => now)
   const service = createHostedStoreService({
+    logRequest: () => {},
     ...project,
     env,
     clock: () => now,
@@ -87,6 +88,7 @@ test.each([true, undefined])('real hosted transport preserves listing hint %s', 
   })
   const project = await ticketProject('https://github.com/acme/tickets', secret, () => now)
   const service = createHostedStoreService({
+    logRequest: () => {},
     ...project,
     env,
     clock: () => now,

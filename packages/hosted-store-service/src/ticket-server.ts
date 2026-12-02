@@ -68,6 +68,9 @@ import {
 export interface TicketServerOptions {
   secret: string
   auth?: MachineAuth
+  /** Sees the principal a ticket grant authenticates as; `auth` principals
+   * are its own concern. Diagnostic only. */
+  observePrincipal?: (req: Request, principal: MachinePrincipal) => void
   sourceFor(
     context: HostedTicketContext,
     principal: MachinePrincipal,
@@ -152,7 +155,14 @@ export function createTicketServer(options: TicketServerOptions): {
     if (token?.startsWith('abt_')) {
       const grant = await options.grants?.authenticate(token, clock())
       if (!grant) throw new MachineAuthError(401, 'ticket grant expired or revoked')
-      return { kind: 'ticket-grant', repo: grant.repo, user: 'ticket-grant', grant }
+      const principal: MachinePrincipal = {
+        kind: 'ticket-grant',
+        repo: grant.repo,
+        user: 'ticket-grant',
+        grant,
+      }
+      options.observePrincipal?.(req, principal)
+      return principal
     }
     return auth.authenticate(req)
   }

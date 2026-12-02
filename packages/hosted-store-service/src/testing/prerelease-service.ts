@@ -17,6 +17,7 @@ const project = await ticketProject(repo, secret)
 const source = new FakeTicketSource()
 const ticket = await source.create({ title: 'Beta ticket', body: 'Body' })
 const service = createHostedStoreService({
+  logRequest: () => {},
   ...project,
   env: {
     AB_STORE_SECRET: secret,
