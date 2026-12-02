@@ -915,6 +915,40 @@ export class DispatchTickFailedError extends Error {
   }
 }
 
+/** One hosted harvest launch's repository write fence. Every repository
+ * stream or lease-affecting operation the launch makes runs through `run`:
+ * once `releaseRepoLease()` closes the fence, `run` refuses synchronously
+ * (as an authority lapse) without issuing the operation, and `settled()`
+ * joins every operation issued before the close. Provider calls stay
+ * outside it so a late guest can still be torn down. Per launch, never per
+ * process: closing one never blocks a successor launch. */
+class HostedHarvestFence {
+  open = true
+  private readonly pending = new Set<Promise<unknown>>()
+
+  run<T>(op: () => Promise<T>): Promise<T> {
+    if (!this.open)
+      throw new RepositoryAuthorityLapsed(
+        'repository lease released; hosted harvest write not started',
+      )
+    const promise = op()
+    this.pending.add(promise)
+    const forget = (): void => {
+      this.pending.delete(promise)
+    }
+    promise.then(forget, forget)
+    return promise
+  }
+
+  close(): void {
+    this.open = false
+  }
+
+  async settled(): Promise<void> {
+    while (this.pending.size > 0) await Promise.allSettled([...this.pending])
+  }
+}
+
 class DispatchLoop {
   private readonly dispatcher: Dispatcher
   /** The incremental repository view (AUT-647) the dispatcher and this
@@ -937,7 +971,10 @@ class DispatchLoop {
    * before awaits; the durable lease remains the cross-kernel exclusion gate. */
   private readonly activeBuildRuns = new Map<string, ActiveBuildExecution>()
   private acceptingBuildLaunches = true
-  /** Process-local fast path; the repository lease is the cross-process gate. */
+  /** Process-local fast path; the repository lease is the cross-process gate.
+   * Also cancels hosted harvest pre-launch: a hosted launch captures this
+   * signal once, when it starts, and stops at its next boundary once it is
+   * aborted, so a later re-creation never un-cancels a joined launch. */
   private localHarvestShutdown = new AbortController()
   private localHarvestFailure: unknown
   private harvestInFlight: Promise<void> | undefined
@@ -950,6 +987,13 @@ class DispatchLoop {
   private hostedHarvest:
     | { execution: string; handle: BuildExecutionHandle; detached: { value: boolean } }
     | undefined
+  /** Resolves once an in-flight hosted harvest launch has durably recorded
+   * its guest (`harvest.execution.started`) or ended without one. Teardown
+   * awaits it before lease release. Never rejects. */
+  private hostedHarvestPrelaunch: Promise<void> | undefined
+  /** The current hosted harvest launch's repository write fence, closed by
+   * `releaseRepoLease()` before the store release is issued. */
+  private hostedHarvestFence: HostedHarvestFence | undefined
   /** Execution ids THIS process supervises; the dispatcher's harvest
    * settlement stage skips them (their completion chain owns the facts). */
   private readonly hostedHarvestExecutions = new Set<string>()
@@ -2740,8 +2784,22 @@ class DispatchLoop {
     // dispatch process is independently excluded by the repository lease.
     if (this.stopped || this.harvestInFlight !== undefined || this.missingAccounts().length) return
 
+    // Hosted pre-launch is joined by teardown: the window opens here,
+    // synchronously, before the first await of the continuation.
+    const hosted =
+      this.wiring.workspaces.harvestExecution !== undefined
+        ? {
+            prelaunch: Promise.withResolvers<void>(),
+            fence: new HostedHarvestFence(),
+            shutdown: this.localHarvestShutdown.signal,
+          }
+        : undefined
+    if (hosted !== undefined) {
+      this.hostedHarvestPrelaunch = hosted.prelaunch.promise
+      this.hostedHarvestFence = hosted.fence
+    }
     let tracked: Promise<void>
-    tracked = this.launchHarvestIfNeeded()
+    tracked = this.launchHarvestIfNeeded(hosted)
       .catch((error: unknown) => {
         if (isRepositoryAuthorityLapse(error)) return
         if (this.stopped || this.localHarvestShutdown.signal.aborted)
@@ -2757,12 +2815,22 @@ class DispatchLoop {
       .finally(() => {
         this.inFlight.delete(tracked)
         if (this.harvestInFlight === tracked) this.harvestInFlight = undefined
+        if (hosted !== undefined) {
+          hosted.prelaunch.resolve()
+          if (this.hostedHarvestPrelaunch === hosted.prelaunch.promise)
+            this.hostedHarvestPrelaunch = undefined
+          if (this.hostedHarvestFence === hosted.fence) this.hostedHarvestFence = undefined
+        }
       })
     this.harvestInFlight = tracked
     this.inFlight.add(tracked)
   }
 
-  private async launchHarvestIfNeeded(): Promise<void> {
+  private async launchHarvestIfNeeded(hostedLaunch?: {
+    prelaunch: { resolve: () => void }
+    fence: HostedHarvestFence
+    shutdown: AbortSignal
+  }): Promise<void> {
     const state = this.repoView.repositoryFacts().harvest
     const control = decideHarvestControl(state, this.maxHarvestRecoveryAttempts)
     if (control.kind === 'park') return
@@ -2774,13 +2842,13 @@ class DispatchLoop {
       })
       if (pressure.trigger === undefined) return
     }
-    if (this.stopped) return
+    if (this.stopped || hostedLaunch?.shutdown.aborted === true) return
     const hosted = this.wiring.workspaces.harvestExecution
-    if (hosted !== undefined) {
+    if (hosted !== undefined && hostedLaunch !== undefined) {
       const execution = `${this.host}-harvest-${this.wiring.ids('inst')}`
       this.hostedHarvestExecutions.add(execution)
       try {
-        await this.launchHostedHarvest(hosted, execution)
+        await this.launchHostedHarvest(hosted, execution, hostedLaunch)
       } finally {
         this.hostedHarvestExecutions.delete(execution)
       }
@@ -3079,9 +3147,18 @@ class DispatchLoop {
   private async launchHostedHarvest(
     harvestExecution: HarvestExecution,
     execution: string,
+    launch: {
+      prelaunch: { resolve: () => void }
+      fence: HostedHarvestFence
+      shutdown: AbortSignal
+    },
   ): Promise<void> {
     const { store, storeRef } = this.wiring
     const repo = this.repoIdentity
+    const { fence, shutdown } = launch
+    // Teardown requested (or the lease already released): stop at the next
+    // boundary, quietly — nothing started, like an authority lapse.
+    const cancelled = (): boolean => this.stopped || shutdown.aborted || !fence.open
     let handle: BuildExecutionHandle | undefined
     let startedSeq: number | undefined
     let ticketAuthority: { url: string; token: string; id: string } | undefined
@@ -3091,6 +3168,7 @@ class DispatchLoop {
     // entry is cleared, or the chain would classify and reap a live guest.
     const detached = { value: false }
     try {
+      if (cancelled()) return
       // Threshold gate before any provisioning — with resume precedence. The
       // runner's real check runs in the guest after a full provisioning
       // chain, and its order is resume-first, pressure-second: it settles
@@ -3105,6 +3183,7 @@ class DispatchLoop {
       // reduces durable types only. Take the journal delta first — guests and
       // other dispatchers write harvest facts between ticks.
       await this.repoView.refreshJournal()
+      if (cancelled()) return
       const events = this.repoView.repositoryFacts().harvest
       const state = events
       const control = decideHarvestControl(state, this.maxHarvestRecoveryAttempts)
@@ -3126,34 +3205,46 @@ class DispatchLoop {
           policy: this.currentConfig().config.policy,
         })
         if (pressure.trigger === undefined) return
+        if (cancelled()) return
       }
 
-      const prepared = await this.prepareHarvest(execution)
-      if (prepared.outcome !== 'prepared') return
+      if (cancelled()) return
       this.requireRepoAuthority()
-      await this.repoView.appendRepo(repo, {
-        actor: DISPATCHER,
-        type: 'harvest.execution.authorized',
-        payload: {
-          execution,
-          run: prepared.run,
-          launch: prepared.launch,
-          leaseHolder: this.repoLeaseHolder ?? execution,
-        },
-      })
+      const prepared = await fence.run(() => this.prepareHarvest(execution))
+      if (prepared.outcome !== 'prepared') return
+      // An authorized-but-unstarted execution left by a cancellation here is
+      // the same state a delegation failure leaves: the next authorization
+      // replaces it and the open run resumes.
+      if (cancelled()) return
+      this.requireRepoAuthority()
+      const leaseHolder = this.repoLeaseHolder ?? execution
+      await fence.run(() =>
+        this.repoView.appendRepo(repo, {
+          actor: DISPATCHER,
+          type: 'harvest.execution.authorized',
+          payload: {
+            execution,
+            run: prepared.run,
+            launch: prepared.launch,
+            leaseHolder,
+          },
+        }),
+      )
       const launchAuth = /^https?:/i.test(storeRef)
         ? {
-            token: await (this.wiring.credentialIssuer ?? delegateCredential)(
-              storeRef,
-              this.wiring.token,
-              {
-                kind: 'harvest-runner',
-                execution,
-                repo,
-                id: prepared.run,
-                leaseHolder: this.repoLeaseHolder ?? execution,
-              },
-              this.wiring.budgetSeams?.fetchFn,
+            token: await fence.run(() =>
+              (this.wiring.credentialIssuer ?? delegateCredential)(
+                storeRef,
+                this.wiring.token,
+                {
+                  kind: 'harvest-runner',
+                  execution,
+                  repo,
+                  id: prepared.run,
+                  leaseHolder,
+                },
+                this.wiring.budgetSeams?.fetchFn,
+              ),
             ),
           }
         : undefined
@@ -3189,6 +3280,9 @@ class DispatchLoop {
           })
         }, 60_000)
       }
+      // The provider call stays unfenced so a guest that starts late can
+      // still be torn down; no launch begins once teardown has started.
+      if (cancelled()) return
       handle = await harvestExecution.start(
         {
           preparedRun: { run: prepared.run },
@@ -3214,18 +3308,22 @@ class DispatchLoop {
         )
       }
       this.hostedHarvest = { execution, handle, detached }
-      const started = await this.repoView.appendRepo(repo, {
-        actor: DISPATCHER,
-        type: 'harvest.execution.started',
-        payload: {
-          execution,
-          provider: identity.provider,
-          environmentId: identity.environmentId,
-          ...(identity.sessionId !== undefined ? { sessionId: identity.sessionId } : {}),
-          commandId: identity.commandId,
-        },
-      })
+      const startedPayload = {
+        execution,
+        provider: identity.provider,
+        environmentId: identity.environmentId,
+        ...(identity.sessionId !== undefined ? { sessionId: identity.sessionId } : {}),
+        commandId: identity.commandId,
+      }
+      const started = await fence.run(() =>
+        this.repoView.appendRepo(repo, {
+          actor: DISPATCHER,
+          type: 'harvest.execution.started',
+          payload: startedPayload,
+        }),
+      )
       startedSeq = started.seq
+      launch.prelaunch.resolve()
 
       await handle.completion
       if (detached.value) {
@@ -3252,7 +3350,7 @@ class DispatchLoop {
         if (result.outcome === 'failed') this.failureNotice(line)
         else this.say(line)
       }
-      await this.releaseHostedHarvest(repo, execution, handle)
+      await this.releaseHostedHarvest(repo, execution, handle, fence)
     } catch (error) {
       // Launch or wait failure: best-effort release attempt, the existing
       // durable failure event + warn path, retried on a later threshold tick.
@@ -3260,26 +3358,29 @@ class DispatchLoop {
       // next run's get-or-create; a marked-but-unlaunched one is reused.
       if (handle !== undefined) {
         try {
-          await this.releaseHostedHarvest(repo, execution, handle)
+          await this.releaseHostedHarvest(repo, execution, handle, fence)
         } catch {
           // Left open: durable settlement re-proves and reaps it later.
         }
       }
+      // Nothing started without authority, or the lease is already released
+      // (closed fence): no repository write may follow; a later tick retries.
+      if (isRepositoryAuthorityLapse(error) || !fence.open) return
       if (error instanceof MissingAccountCredentialsError) {
-        await this.dispatcher.holdForMissingAccounts(error)
+        await fence.run(() => this.dispatcher.holdForMissingAccounts(error))
         return
       }
-      // Nothing started without authority; a later tick retries.
-      if (isRepositoryAuthorityLapse(error)) return
       this.pendingHarvest.harvestFailed += 1
-      await this.appendStatus({
-        actor: DISPATCHER,
-        type: 'dispatcher.harvest-runner-failed',
-        payload: {
-          run: this.runId,
-          error: error instanceof Error ? error.message : String(error),
-        },
-      })
+      await fence.run(() =>
+        this.appendStatus({
+          actor: DISPATCHER,
+          type: 'dispatcher.harvest-runner-failed',
+          payload: {
+            run: this.runId,
+            error: error instanceof Error ? error.message : String(error),
+          },
+        }),
+      )
       if (!this.stopped) {
         this.warn(
           `harvest runner failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -3319,34 +3420,40 @@ class DispatchLoop {
   }
 
   /** Release the disposable environment through the owning provider's reap
-   * path and journal the close fact with the snapshot purge outcome. */
+   * path and journal the close fact with the snapshot purge outcome. The
+   * provider reap always runs; the journal append goes through the launch's
+   * write fence, so it is refused once the repository lease is released. */
   private async releaseHostedHarvest(
     repo: string,
     execution: string,
     handle: BuildExecutionHandle,
+    fence?: HostedHarvestFence,
   ): Promise<void> {
     const identity = handle.identity
-    if (identity === undefined || identity.environmentId === undefined) return
+    const environmentId = identity?.environmentId
+    if (identity === undefined || environmentId === undefined) return
     const workspaceHandle: WorkspaceHandle = {
       provider: identity.provider,
-      ref: identity.environmentId,
-      path: identity.environmentId,
+      ref: environmentId,
+      path: environmentId,
       branch: '',
     }
     const reap = await this.reapHostedWorkspace(workspaceHandle)
-    await this.repoView.appendRepo(repo, {
-      actor: DISPATCHER,
-      type: 'harvest.execution.released',
-      payload: {
-        execution,
-        environmentId: identity.environmentId,
-        snapshots: {
-          outcome: reap.snapshots.outcome === 'unknown' ? 'unknown' : 'confirmed',
-          ...(reap.snapshots.deleted !== undefined ? { deleted: reap.snapshots.deleted } : {}),
-          ...(reap.snapshots.error !== undefined ? { error: reap.snapshots.error } : {}),
+    const append = () =>
+      this.repoView.appendRepo(repo, {
+        actor: DISPATCHER,
+        type: 'harvest.execution.released',
+        payload: {
+          execution,
+          environmentId,
+          snapshots: {
+            outcome: reap.snapshots.outcome === 'unknown' ? 'unknown' : 'confirmed',
+            ...(reap.snapshots.deleted !== undefined ? { deleted: reap.snapshots.deleted } : {}),
+            ...(reap.snapshots.error !== undefined ? { error: reap.snapshots.error } : {}),
+          },
         },
-      },
-    })
+      })
+    await (fence !== undefined ? fence.run(append) : append())
   }
 
   /** Reap through the provider's recovery capability when it reports the
@@ -3379,7 +3486,13 @@ class DispatchLoop {
     if (this.localHarvestFailure !== undefined) throw this.localHarvestFailure
   }
 
+  /** Stop hosted harvest before lease release: cancel any launch still
+   * preparing (it stops at its next boundary), join it until its guest is
+   * durably recorded or it ends without one, then detach the live wait — the
+   * guest keeps running and a later invocation settles it. */
   private async stopHostedHarvest(): Promise<void> {
+    this.localHarvestShutdown.abort()
+    await this.hostedHarvestPrelaunch
     const entry = this.hostedHarvest
     if (entry === undefined) return
     entry.detached.value = true
@@ -5030,11 +5143,17 @@ class DispatchLoop {
   }
 
   private async releaseRepoLease(): Promise<void> {
+    // Invariant: once the store release is issued, no hosted harvest
+    // repository write is issued, and every one issued earlier has settled.
+    // Close the launch's fence synchronously, then drain its issued writes.
+    const fence = this.hostedHarvestFence
+    fence?.close()
     this.stopRepoLeaseHeartbeat()
     const holder = this.repoLeaseHolder
     this.repoLeaseHolder = undefined
     this.repoLeaseValidUntil = 0
     this.leaseGeneration++
+    await fence?.settled()
     if (holder === undefined) return
     try {
       await this.wiring.store.releaseRepoLease(this.repoIdentity, holder)
