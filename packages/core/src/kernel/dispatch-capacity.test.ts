@@ -27,9 +27,12 @@ import {
   slotRequest,
   slotState,
   slotWaitText,
+  honorableStarts,
   startBarrier,
   startCapacity,
   startClaimDemand,
+  startReadOrder,
+  startsAhead,
   strandedNodeWorkspace,
   claimDemand,
   waitingExplanation,
@@ -1726,6 +1729,64 @@ describe('nodeSlotTimeDependent (#1435)', () => {
         expect(slotState(variant, later)).toEqual(expected)
       }
     }
+  })
+})
+
+describe('bounded start reservations (#1460)', () => {
+  const request = (seq: number, tier: 'manual' | 'urgent' | 'high' | 'normal') => ({
+    seq,
+    priority: tier === 'high' ? ('normal' as const) : tier,
+    ...(tier === 'high' ? { level: tier } : {}),
+    ticket: { source: 'fake', id: `T-${seq}` },
+  })
+  const pending = [
+    request(1, 'urgent'),
+    request(2, 'manual'),
+    request(3, 'manual'),
+    request(4, 'manual'),
+    request(5, 'high'),
+    request(6, 'normal'),
+  ]
+  const seqs = (requests: { seq: number }[]) => requests.map(({ seq }) => seq)
+
+  test('carried requests are read first within their tier, never ahead of a higher tier', () => {
+    expect(seqs(startReadOrder(pending, [4, 1]))).toEqual([4, 2, 3, 1, 5, 6])
+    expect(seqs(startReadOrder(pending, []))).toEqual([2, 3, 4, 1, 5, 6])
+  })
+
+  test('evaluated requests and the first fit of each window reserve; the rest do not', () => {
+    const honorable = (
+      evaluated: number[],
+      earlyFit: number,
+      lateFit: number,
+      excluded: string[] = [],
+    ) =>
+      seqs(
+        honorableStarts({
+          pending,
+          carried: [4],
+          evaluated: new Set(evaluated),
+          earlyFit,
+          lateFit,
+          excluded: new Set(excluded),
+        }),
+      )
+    expect(honorable([], 2, 1)).toEqual([4, 2, 5])
+    expect(honorable([1], 0, 0)).toEqual([1])
+    expect(honorable([3], 1, 0)).toEqual([4, 3])
+    // An interrupted preparation already holds the ticket's slot.
+    expect(honorable([], 2, 0, ['fake:T-4'])).toEqual([2, 3])
+  })
+
+  test('starts ahead of a waiter is the start part of reservedAhead', () => {
+    const demand = startClaimDemand({
+      ticketStarts: { pending: Object.fromEntries(pending.map((r) => [r.seq, r])) },
+      settings: { paused: false },
+    })
+    expect(startsAhead(demand, 'urgent')).toBe(3)
+    expect(startsAhead(demand, 'normal')).toBe(5)
+    const capacity = { ...dispatchCapacity([], 10, new Date(0)), startRequests: demand }
+    expect(reservedAhead(capacity, { slug: 'w', priority: 'normal' })).toBe(5)
   })
 })
 
