@@ -268,13 +268,13 @@ Proofs extend the in-memory read-budget harnesses in `packages/core/src/testing/
 
 #1481's per-operation meter (`janitor:` pass lines, `ab build status` samples) is the baseline and the acceptance measure:
 
-- **Before ticket 2:** record, per operation, the share of visits that changed nothing, on this repository and on Flint. That share is the cost the design removes.
-- **After ticket 2:** an idle pass shows zero janitor operations.
-- **After ticket 6:** forge calls per pass scale with signals, not builds, and a verified repository records no unannounced changes.
+- **Before #1493:** record, per operation, the share of visits that changed nothing, on this repository and on Flint. That share is the cost the design removes.
+- **After #1493:** an idle pass shows zero janitor operations.
+- **After #1496:** forge calls per pass scale with signals, not builds, and a verified repository records no unannounced changes.
 
 Two follow-ups are filed only if the measurement calls for them:
 
-- **Durable forge validators** for hosted safety polls, if safety polls still account for more than a quarter of forge time after ticket 6.
+- **Durable forge validators** for hosted safety polls, if safety polls still account for more than a quarter of forge time after #1496.
 - **A kernel git worker** that moves node integration out of the pass, if signaled node visits still exceed a quarter of a pass's work window.
 
 ## 13. Targets
@@ -291,14 +291,15 @@ Sequential root tickets with `blockedBy`, not a node: every step ships value on 
 
 | # | Ticket | Blocked by | Ships |
 |---|---|---|---|
-| 0 | #1488: continuations ahead of admission in the current stage model | — | Immediate relief for running builds |
-| 1 | Wake classification, wake positions and head, `wake` feed option, the work-build index with due-time and mapping columns | — | Store primitives, contract tests and both-direction proofs |
-| 2 | Dispatcher state, full passes, the backstop, change-driven visit selection; safety poll every pass | 1 | Idle cost constant for store-only waits; same behavior otherwise |
-| 3 | Prioritized work queue replacing stages, shares and carries | 2 | #1488 subsumed; mid-pass pickup |
-| 4 | Signal facts, the webhook endpoint and signing key, the durable trigger limit, `ab forge webhook`, delivery health | 2 | Signals feed the queue |
-| 5 | Hosted single-repository fast path | 3, 4 | Seconds of forge latency |
-| 6 | Widen the safety poll on verified delivery | 4 | Forge calls drop to signaled builds plus one poll per interval |
-| 7 | Local wake on the wake head | 2 | Local phase-to-phase latency drops from up to 10 s to about 1 s |
+| 0 | #1491 (for #1488): continuations ahead of admission in the current stage model | — | Immediate relief for running builds |
+| 1 | #1492: wake classification, wake positions and head, `wake` feed option, the work-build index with due-time and mapping columns | — | Store primitives, contract tests and both-direction proofs |
+| 2 | #1493: dispatcher state, full passes, the backstop, change-driven visit selection; safety poll every pass | #1492 | Idle cost constant for store-only waits; same behavior otherwise |
+| 3 | #1495: prioritized work queue replacing stages, shares and carries | #1493 | #1488 subsumed; mid-pass pickup |
+| 4 | #1496: signal facts, the webhook endpoint and signing key, `ab forge webhook`, delivery health, and widening the safety poll on verified delivery | #1493 | Signals feed the queue; forge calls drop to signaled builds plus one poll per interval |
+| 5 | #1497: hosted single-repository fast path with a durable trigger limit | #1496 | Seconds of forge latency |
+| 6 | #1494: local wake on the wake head | #1492 | Local phase-to-phase latency drops from up to 10 s to about 1 s |
+
+Widening the safety poll folded into #1496, since it depends on that ticket's delivery health. The fast path depends only on the endpoint, not the queue, which keeps the longest blocker chain at four.
 
 ## 15. Risks
 
