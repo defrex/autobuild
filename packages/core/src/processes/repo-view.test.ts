@@ -187,6 +187,36 @@ test('own appends refresh only the changed digest; leases do not repeat discover
   expect(singles).toEqual(['a'])
 })
 
+test('own writes re-read only the changed records, never the roster', async () => {
+  const store = new MemoryBuildStore()
+  await store.ensureRepo('repo')
+  for (const slug of ['a', 'c']) await store.createBuild({ slug, repo: 'repo' })
+  const calls: string[] = []
+  const counted = new Proxy(store, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target)
+      if (key !== 'listBuilds' && key !== 'getBuild')
+        return typeof value === 'function' ? value.bind(target) : value
+      return async (...args: unknown[]) => {
+        calls.push(args.length ? `${String(key)}:${String(args[0])}` : String(key))
+        return (value as (...args: unknown[]) => unknown).apply(target, args)
+      }
+    },
+  })
+  const view = new RepoViewStore(counted, { repo: 'repo' })
+  await view.refresh()
+  calls.length = 0
+  await view.append('c', { actor: KERNEL, type: 'build.paused', payload: {} })
+  await view.claimLease('a', 'holder', 60000)
+  await view.createBuild({ slug: 'b', repo: 'repo' })
+  const listed = await view.listBuilds()
+  expect(calls.sort()).toEqual(['getBuild:a', 'getBuild:b', 'getBuild:c'])
+  expect(listed).toEqual(await store.listBuilds())
+  calls.length = 0
+  await view.listBuilds()
+  expect(calls).toEqual([])
+})
+
 test('journal refresh samples metadata once and publishes facts atomically', async () => {
   const { store, view } = await setup()
   const calls: string[] = []

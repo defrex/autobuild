@@ -322,7 +322,9 @@ values. Reads after an append or lost conditional append consult that boundary
 again, so no process-local memo suppresses a required delta. The adapter owns
 cache persistence and recovery; the view neither writes work bundles nor hydrates
 whole logs for decisions. The dispatcher's discovery (`refresh`) uses persisted
-build digests, including for settled builds. Operator passes discover through
+build digests, including for settled builds. Within an epoch, a write or lease
+change through the view re-reads only that build's record and digest, never the
+whole roster. Operator passes discover through
 `refreshOpen` and the store's `listOpenBuilds`, which never reads a settled
 build. Raw methods forward actual cursor event output.
 

@@ -3004,8 +3004,11 @@ async function carriedAdmissionReadBudget(): Promise<Record<string, unknown>> {
     return { store, launches, position, pass }
   }
 
-  /** Store requests the carry adds to the whole pass. */
-  const added: Record<string, number> = {}
+  /** What the carry adds to the whole pass: external store requests, every
+   * store call including the store's calls to itself (a roster listing costs
+   * one record snapshot per build), and bytes returned. */
+  const added: Record<string, { requests: number; calls: Record<string, number>; bytes: number }> =
+    {}
   let stage: Record<string, number> | undefined
   for (const length of [100, 100_000])
     for (const unrelated of [2, 40]) {
@@ -3027,13 +3030,37 @@ async function carriedAdmissionReadBudget(): Promise<Record<string, unknown>> {
       expect(withCarry.early!.calls).toEqual(stage)
       const total = (metrics: StoreReadMetrics) =>
         Object.values(metrics.requests).reduce((sum, calls) => sum + calls, 0)
-      added[`${length}:${unrelated}`] = total(withCarry.whole) - total(without.whole)
+      const calls: Record<string, number> = {}
+      for (const name of new Set([
+        ...Object.keys(withCarry.whole.calls),
+        ...Object.keys(without.whole.calls),
+      ])) {
+        const more = (withCarry.whole.calls[name] ?? 0) - (without.whole.calls[name] ?? 0)
+        if (more !== 0) calls[name] = more
+      }
+      added[`${length}:${unrelated}`] = {
+        requests: total(withCarry.whole) - total(without.whole),
+        calls,
+        bytes: withCarry.whole.bytes - without.whole.bytes,
+      }
       // The carry reads no build event row the same pass without it did not.
       const seen = new Set(without.whole.read.map((row) => `${row.slug}:${row.seq}`))
       expect(withCarry.whole.read.filter((row) => !seen.has(`${row.slug}:${row.seq}`))).toEqual([])
     }
-  expect(new Set(Object.values(added)).size).toBe(1)
-  return { stageCalls: stage, requestsAddedPerPass: Object.values(added)[0] }
+  // The same at every fleet size and log length: no added roster re-listing.
+  // The same at every fleet size and log length: no added roster re-listing
+  // (a listing snapshots every build) and no data that grows with the fleet.
+  // Returned bytes vary only by the digit widths of positions, sequence numbers
+  // and timestamps inside the reduced values, a few dozen bytes at most.
+  const [first, ...rest] = Object.values(added)
+  for (const other of rest) {
+    expect({ requests: other.requests, calls: other.calls }).toEqual({
+      requests: first!.requests,
+      calls: first!.calls,
+    })
+    expect(Math.abs(other.bytes - first!.bytes)).toBeLessThan(200)
+  }
+  return { stageCalls: stage, addedPerPass: first }
 }
 
 /** #1431: carried ticket-preparation attempts. The early stage resumes each
@@ -4150,9 +4177,13 @@ export async function nodeChildDiscoveryReadBudget(opts: {
     'getLatestArtifactMeta',
     'listArtifacts',
     'getRepoBuildDigests',
+    // A roster listing reads every build; a write must not add one.
+    'listBuilds',
   ] as const
   let baseline: Record<string, number> | undefined
-  for (const count of [10, 1000]) {
+  // The first round is a warm-up: after it, every observation records the
+  // same node write, so the 10- and 1,000-build rounds compare steady state.
+  for (const [round, count] of [10, 10, 1000].entries()) {
     while (unrelated.size <= count) {
       const slug = `unrelated-${unrelated.size}`
       await terminal(slug, unrelated.size % 2 ? 'unrelated-node' : undefined)
@@ -4217,7 +4248,7 @@ export async function nodeChildDiscoveryReadBudget(opts: {
       expect(rows).toBe(0)
       expect(strays).toBe(0)
       if (baseline) expect(costs).toEqual(baseline)
-      baseline = costs
+      if (round > 0) baseline = costs
     } finally {
       for (const { events } of logs) Reflect.deleteProperty(events, 'slice')
       for (const method of methods) Reflect.deleteProperty(store, method)

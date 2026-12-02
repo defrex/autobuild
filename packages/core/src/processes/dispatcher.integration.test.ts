@@ -17027,13 +17027,16 @@ test('a failing janitor costs fresh dispatchers the pinned requests at 100 and 1
   // Pinned from the implementation before janitor escalation existed, which
   // never escalated: each class is the failing tick at the same point in the
   // scenario. The threshold tick adds exactly the one escalation append.
+  // After a write the view re-reads that build's record (`getBuild`), never
+  // the whole roster again (#1435).
   const failingTick = {
     append: 1,
+    getBuild: 1,
     getLatestArtifactMeta: 1,
     getReducerValue: 15,
     getRepo: 4,
     getRepoBuildDigests: 1,
-    listBuilds: 2,
+    listBuilds: 1,
   }
   expect(result.vectors).toEqual({
     start: failingTick,
@@ -17048,11 +17051,12 @@ test('a failing janitor costs fresh dispatchers the pinned requests at 100 and 1
     recovery: {
       append: 1,
       getArtifact: 2,
+      getBuild: 1,
       getLatestArtifactMeta: 1,
       getReducerValue: 24,
       getRepo: 7,
       getRepoBuildDigests: 1,
-      listBuilds: 2,
+      listBuilds: 1,
     },
   })
   expect(result.escalations).toEqual([1, 1])
@@ -18203,9 +18207,11 @@ describe('capacity counts builds running work, not builds parked for a merge dec
       const parked = await conflictedParked(h, 'a-parked', 2)
       h.tickets.add(readyTicket('N1'))
       const getBuild = h.store.getBuild.bind(h.store)
+      // Reads once the deadline passed; earlier record refreshes are the
+      // listing's, not deferred admission's.
       const reads: string[] = []
       h.store.getBuild = async (slug) => {
-        reads.push(slug)
+        if (work.signal.aborted) reads.push(slug)
         return getBuild(slug)
       }
       await h.dispatcher.tick({ workSignal: work.signal })
