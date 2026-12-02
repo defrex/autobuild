@@ -490,23 +490,59 @@ function withSessionMetadata(sandbox: object): VercelSandboxHandle {
   return sandbox as VercelSandboxHandle
 }
 
-export function isUnavailableVercelSnapshot(error: unknown): boolean {
-  if (error === null || typeof error !== 'object') return false
+/** The provider's error fields: `response.status` plus the response body's
+ * `error.code` and `error.message`, the wire contract rather than the SDK's
+ * formatted `Error.message`. */
+function vercelProviderError(error: unknown): {
+  status?: number | undefined
+  code?: string | undefined
+  message?: string | undefined
+} {
+  if (error === null || typeof error !== 'object') return {}
   const candidate = error as {
-    response?: { status?: number }
-    json?: { error?: { code?: string } }
+    response?: { status?: unknown }
+    json?: { error?: { code?: unknown; message?: unknown } }
   }
-  return candidate.response?.status === 410 && candidate.json?.error?.code === 'snapshot_not_found'
+  const status = candidate.response?.status
+  const code = candidate.json?.error?.code
+  const message = candidate.json?.error?.message
+  return {
+    status: typeof status === 'number' ? status : undefined,
+    code: typeof code === 'string' ? code : undefined,
+    message: typeof message === 'string' ? message : undefined,
+  }
 }
 
-/** Confirmed filesystem absence; an expired snapshot may still reserve the name. */
+// Production responses for an expired session snapshot (FLINT-1504, hosted
+// 1.23.0): resuming answers `410 Cannot resume sandbox: no snapshot available`
+// and deleting the snapshot answers `400 Snapshot expired or deleted`. Neither
+// carries an error code, so the status and these phrases identify them.
+const NO_SNAPSHOT_AVAILABLE = /no snapshot available/i
+const SNAPSHOT_EXPIRED_OR_DELETED = /snapshot expired or deleted/i
+
+/** The sandbox's filesystem snapshot is gone: a `snapshot_not_found` lookup or
+ * a resume refused because no snapshot is available. Every other 410 keeps
+ * its meaning. */
+export function isUnavailableVercelSnapshot(error: unknown): boolean {
+  const { status, code, message } = vercelProviderError(error)
+  if (status !== 410) return false
+  return code === 'snapshot_not_found' || NO_SNAPSHOT_AVAILABLE.test(message ?? '')
+}
+
+/** A snapshot purge target that is already gone: a delete refused as expired
+ * or deleted, or an unavailable snapshot. Applies to snapshot purges only; it
+ * says nothing about the sandbox itself. */
+export function isGoneVercelSnapshot(error: unknown): boolean {
+  const { status, message } = vercelProviderError(error)
+  if (status === 400 && SNAPSHOT_EXPIRED_OR_DELETED.test(message ?? '')) return true
+  return isUnavailableVercelSnapshot(error)
+}
+
+/** Confirmed filesystem absence: a 404, or an unavailable snapshot (including
+ * a resume refused because no snapshot is available). An expired snapshot may
+ * still reserve the name. */
 export function isMissingVercelSandbox(error: unknown): boolean {
-  if (error === null || typeof error !== 'object') return false
-  const candidate = error as {
-    response?: { status?: number }
-    json?: { error?: { code?: string } }
-  }
-  return candidate.response?.status === 404 || isUnavailableVercelSnapshot(error)
+  return vercelProviderError(error).status === 404 || isUnavailableVercelSnapshot(error)
 }
 
 export function createVercelSdkFacade(
@@ -627,9 +663,12 @@ function describeError(error: unknown): string {
 /**
  * Delete every `created` snapshot listed under the exact sandbox name, then
  * re-list to prove absence, repeating a bounded number of times to absorb the
- * provider's snapshot materialization lag. Any SDK failure — or a name that
- * still lists live snapshots after the bounded passes — is reported as
- * `unknown` so callers can retry rather than silently claim a purge.
+ * provider's snapshot materialization lag. A snapshot whose delete the
+ * provider refuses as expired or deleted counts as already purged, even if
+ * it is still listed. Any other SDK failure — or a name that still lists live
+ * snapshots after the bounded passes — is reported as `unknown` so callers
+ * can retry rather than silently claim a purge. `deleted` counts only
+ * snapshots this call deleted.
  */
 export async function purgeEnvironmentSnapshots(
   facade: VercelSandboxFacade,
@@ -637,6 +676,7 @@ export async function purgeEnvironmentSnapshots(
   signal?: AbortSignal,
 ): Promise<VercelSnapshotPurge> {
   let deleted = 0
+  const gone = new Set<string>()
   for (let pass = 0; ; pass += 1) {
     let listed: VercelSnapshotInfo[]
     try {
@@ -644,7 +684,9 @@ export async function purgeEnvironmentSnapshots(
     } catch (error) {
       return { outcome: 'unknown', deleted, error: describeError(error) }
     }
-    const live = listed.filter((snapshot) => snapshot.status === LIVE_SNAPSHOT_STATUS)
+    const live = listed.filter(
+      (snapshot) => snapshot.status === LIVE_SNAPSHOT_STATUS && !gone.has(snapshot.id),
+    )
     if (live.length === 0) return { outcome: 'confirmed', deleted }
     if (pass >= SNAPSHOT_PURGE_PASSES) {
       return {
@@ -660,6 +702,10 @@ export async function purgeEnvironmentSnapshots(
         await facade.deleteSnapshot(snapshot.id, signal)
         deleted += 1
       } catch (error) {
+        if (isGoneVercelSnapshot(error)) {
+          gone.add(snapshot.id)
+          continue
+        }
         return { outcome: 'unknown', deleted, error: describeError(error) }
       }
     }
@@ -2257,7 +2303,7 @@ export class VercelSandboxProvider implements WorkspaceProvider {
               throw new Error('candidate recovery requires confirmed teardown')
             const found = await this.facade.get(input.ref, this.recoveryMetadataSignal())
             const signal = this.recoveryWorkSignal()
-            const sandbox = found && (await this.resumeForRecovery(input.ref, found, signal))
+            const sandbox = found && (await this.resumeOrAbsent(input.ref, found, signal))
             if (!sandbox) throw new Error('candidate recovery awaits replacement workspace')
             return this.withTrustedGit(sandbox, input.ref, signal, async (exec) => {
               const archiveRef = `refs/autobuild/archive/${input.slug}/${input.sha}`
@@ -2293,7 +2339,7 @@ export class VercelSandboxProvider implements WorkspaceProvider {
             // recovery budget, never implicitly by the first guest command
             // under the short acknowledgement cap.
             const signal = this.recoveryWorkSignal()
-            const sandbox = found && (await this.resumeForRecovery(input.ref, found, signal))
+            const sandbox = found && (await this.resumeOrAbsent(input.ref, found, signal))
             if (sandbox === null) return { outcome: 'absent' as const }
             const heads = await this.withTrustedGit(sandbox, input.ref, signal, async (exec) => {
               // A VM whose provisioning stopped before the checkout was moved
@@ -3036,7 +3082,9 @@ export class VercelSandboxProvider implements WorkspaceProvider {
   /** Bring a stopped persistent sandbox back explicitly, under the recovery
    * budget rather than the short metadata cap. A running handle (or one from
    * a facade without session metadata) is returned unchanged; null means the
-   * environment is gone. */
+   * environment is gone. A missing error, including a resume refused because
+   * no snapshot is available, propagates for the caller to classify as
+   * absent or lost. */
   private async resumeForRecovery(
     ref: string,
     sandbox: VercelSandboxHandle,
@@ -3086,6 +3134,23 @@ export class VercelSandboxProvider implements WorkspaceProvider {
     }
     this.sessions.set(ref, resumed)
     return resumed
+  }
+
+  /** `resumeForRecovery` for preservation and candidate recovery, where a
+   * missing environment — including a snapshot that expired while the session
+   * was stopped — is absence, never a retryable resume failure. */
+  private async resumeOrAbsent(
+    ref: string,
+    sandbox: VercelSandboxHandle,
+    signal: AbortSignal,
+  ): Promise<VercelSandboxHandle | null> {
+    try {
+      return await this.resumeForRecovery(ref, sandbox, signal)
+    } catch (error) {
+      if (!isMissingVercelSandbox(error)) throw error
+      this.forget(ref)
+      return null
+    }
   }
 
   /** Stop/delete and then prove absence by exact deterministic name — for the

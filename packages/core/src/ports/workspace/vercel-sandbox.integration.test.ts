@@ -48,6 +48,7 @@ import {
   VercelSandboxProvider,
   harvestSandboxName,
   validateVercelSandbox,
+  isGoneVercelSnapshot,
   isMissingVercelSandbox,
   isUnavailableVercelSnapshot,
   createVercelSdkFacade,
@@ -86,6 +87,31 @@ import {
 } from '../../operator/sandbox'
 
 const SHA = 'a'.repeat(40)
+
+/** A genuine SDK `APIError` for one provider response, captured from a facade
+ * lookup so fixtures match what the SDK actually throws. */
+async function vercelSdkError(status: number, body: unknown): Promise<unknown> {
+  const facade = createVercelSdkFacade(
+    { VERCEL_TOKEN: 'host-only', VERCEL_TEAM_ID: 'team_test', VERCEL_PROJECT_ID: 'prj_test' },
+    (async () =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { 'content-type': 'application/json' },
+      })) as unknown as typeof globalThis.fetch,
+  )
+  return facade.get('named').then(
+    () => {
+      throw new Error(`HTTP ${status} resolved instead of rejecting`)
+    },
+    (error: unknown) => error,
+  )
+}
+
+/** Production responses for an expired session snapshot (FLINT-1504). */
+const resumeRefused = () =>
+  vercelSdkError(410, { error: { message: 'Cannot resume sandbox: no snapshot available' } })
+const purgeExpired = () =>
+  vercelSdkError(400, { error: { message: 'Snapshot expired or deleted' } })
 
 class FakeSandbox implements VercelSandboxHandle {
   readonly name = 'sandbox'
@@ -930,6 +956,40 @@ describe('VercelSandboxProvider', () => {
     ).toBe(true)
     expect(isMissingVercelSandbox({ response: { status: 410 } })).toBe(false)
     expect(isMissingVercelSandbox({ code: 'not_found' })).toBe(false)
+  })
+
+  test('classifies the production expired-snapshot responses as gone and nothing else', async () => {
+    const refused = await resumeRefused()
+    expect((refused as Error).message).toBe(
+      'Status code 410 is not ok: Cannot resume sandbox: no snapshot available',
+    )
+    expect(isUnavailableVercelSnapshot(refused)).toBe(true)
+    expect(isMissingVercelSandbox(refused)).toBe(true)
+    expect(isGoneVercelSnapshot(refused)).toBe(true)
+
+    const expired = await purgeExpired()
+    expect((expired as Error).message).toBe(
+      'Status code 400 is not ok: Snapshot expired or deleted',
+    )
+    expect(isGoneVercelSnapshot(expired)).toBe(true)
+    // A refused snapshot delete says nothing about the sandbox itself.
+    expect(isMissingVercelSandbox(expired)).toBe(false)
+    expect(isUnavailableVercelSnapshot(expired)).toBe(false)
+
+    // Other 400 and 410 responses keep their meaning.
+    const others = [
+      await vercelSdkError(410, {
+        error: { code: 'sandbox_stopped', message: 'Sandbox is stopped' },
+      }),
+      await vercelSdkError(410, {}),
+      await vercelSdkError(400, { error: { message: 'Invalid request' } }),
+      { response: { status: 404 }, json: { error: { message: 'Snapshot expired or deleted' } } },
+    ]
+    for (const other of others) {
+      expect(isGoneVercelSnapshot(other)).toBe(false)
+      expect(isUnavailableVercelSnapshot(other)).toBe(false)
+    }
+    expect(others.slice(0, 3).map(isMissingVercelSandbox)).toEqual([false, false, false])
   })
 
   test('provisions from an exact authoritative revision and returns a remote-only location', async () => {
@@ -3195,6 +3255,50 @@ describe('VercelSandboxProvider', () => {
     expect(outcome.snapshots.deleted).toBeGreaterThan(0)
     expect(h.sandbox.deletes).toBe(1)
     expect(h.sandbox.snapshots).toEqual([])
+  })
+
+  test('a snapshot the provider refuses to delete as expired counts as purged', async () => {
+    const expired = await purgeExpired()
+    const stale = { id: 'snap-expired', sourceSessionId: 'session-1', status: 'created' } as const
+    const deletes: string[] = []
+    const expire = (h: ReturnType<typeof harness>) => {
+      // The provider keeps listing the expired row as `created`.
+      h.facade.deleteSnapshot = async (id) => {
+        deletes.push(id)
+        throw expired
+      }
+    }
+
+    const stopped = harness()
+    const workspace = await stopped.provider.provision({
+      repo: '/repo',
+      baseBranch: 'main',
+      branch: 'ab/remote-build',
+    })
+    stopped.sandbox.sessionStatus = 'stopped'
+    stopped.sandbox.snapshots.push(stale)
+    expire(stopped)
+    expect(await stopped.provider.recovery.reap(workspace)).toEqual({
+      outcome: 'confirmed',
+      snapshots: { outcome: 'confirmed', deleted: 0 },
+    })
+    expect(stopped.sandbox.deletes).toBe(1)
+    expect(deletes.filter((id) => id === 'snap-expired')).toHaveLength(2)
+
+    // The sandbox already gone with only the expired snapshot listed.
+    const gone = harness({ facadeGet: async () => null })
+    const absent = await gone.provider.provision({
+      repo: '/repo',
+      baseBranch: 'main',
+      branch: 'ab/remote-build',
+    })
+    gone.sandbox.snapshots.push(stale)
+    expire(gone)
+    // A fresh provider holds no session handle for the vanished sandbox.
+    expect(await gone.restart().recovery.reap(absent)).toEqual({
+      outcome: 'absent',
+      snapshots: { outcome: 'confirmed', deleted: 0 },
+    })
   })
 
   test('reap retains an interrupted stop for a later confirmed retry', async () => {
@@ -5775,6 +5879,50 @@ describe('stopped-sandbox recovery', () => {
       branch: workspace.branch,
     }
   }
+
+  test('a resume refused for an expired snapshot is absence for observation, preservation and fencing', async () => {
+    const refused = await resumeRefused()
+    const h = harness()
+    const { identity, ref, branch } = await startedExecution(h, 'i-expired')
+    h.sandbox.sessionStatus = 'stopped'
+    h.resumeControl.gate = async () => {
+      throw refused
+    }
+    const commands = h.sandbox.commands.length
+    // A fresh provider: the launching one still holds the execution active.
+    const recovering = h.restart()
+    expect(await recovering.buildExecution.observe!(identity)).toEqual({ state: 'lost' })
+    expect(
+      await recovering.publication.preserve({
+        ref,
+        slug: 'remote-build',
+        branch,
+        base: SHA,
+        candidates: [],
+        replaced: [],
+        neverExecuted: false,
+      }),
+    ).toEqual({ outcome: 'absent' })
+    await expect(
+      recovering.publication.recoverCandidate!({ ref, slug: 'remote-build', branch, sha: SHA }),
+    ).rejects.toThrow('candidate recovery awaits replacement workspace')
+    expect(h.resumes).toHaveLength(3)
+    expect(h.sandbox.commands).toHaveLength(commands)
+
+    const fenced = harness({
+      facadeGet: async () => {
+        throw refused
+      },
+    })
+    expect(
+      await fenced.provider.recovery.fence!({
+        provider: 'vercel-sandbox',
+        ref,
+        path: VERCEL_WORKSPACE_PATH,
+        branch,
+      }),
+    ).toEqual({ outcome: 'absent' })
+  })
 
   test('the launch names the exit record, and no forwarded variable can redirect it', async () => {
     const h = harness({
