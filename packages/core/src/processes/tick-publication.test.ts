@@ -66,6 +66,17 @@ test('first sample, queue transitions and unchanged nonempty queues', () => {
   expect(
     decide({ ...report, stages: [{ stage: 'janitor', ms: 125_000, items: 4, total: 12 }] }),
   ).toBe(false)
+  // Nor is the janitor's per-operation breakdown (#1481).
+  expect(
+    decide({
+      ...report,
+      janitor: {
+        visits: 1,
+        ms: 30_000,
+        operations: [{ op: 'PR check', ms: 30_000, visits: 1, changed: 1, calls: { forge: 3 } }],
+      },
+    }),
+  ).toBe(false)
 })
 test('a sampled triage count is standing state: changes publish, repeats stay idle', () => {
   const sampled = { ...baseline, payload: { ...baseline.payload, triage: 3 } }

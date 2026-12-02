@@ -38,6 +38,32 @@ test('human repository status shows the latest bounded pass by stage, and where 
   )
 })
 
+test('human repository status shows the latest pass’s janitor breakdown after its stages (#1481)', () => {
+  const status = projectRepositoryStatus(REPO, [])
+  const stages = [{ stage: 'janitor', ms: 125_400, items: 4, total: 12 }] as const
+  status.dispatcher.latestRun = {
+    lastTick: { outcome: 'completed', counters: { stages } },
+  } as unknown as RepositoryStatus['dispatcher']['latestRun']
+  expect(renderRepositoryStatus(status).some((line) => line.startsWith('last pass janitor:'))).toBe(
+    false,
+  )
+  const janitor = {
+    visits: 4,
+    ms: 125_400,
+    operations: [
+      { op: 'PR check', ms: 62_000, visits: 4, changed: 1, calls: { forge: 18, store: 22 } },
+    ],
+  }
+  status.dispatcher.latestRun = {
+    lastTick: { outcome: 'completed', counters: { stages, janitor } },
+  } as unknown as RepositoryStatus['dispatcher']['latestRun']
+  const lines = renderRepositoryStatus(status)
+  const at = lines.findIndex((line) => line.startsWith('last pass stages:'))
+  expect(lines[at + 1]).toBe(
+    'last pass janitor: 4 visits 125.4s — PR check 62.0s ×4 (forge 18, store 22; changed 1)',
+  )
+})
+
 test('human repository status reports slot holders against configured capacity', () => {
   const status = projectRepositoryStatus(REPO, [])
   expect(status.capacity).toBeUndefined()
