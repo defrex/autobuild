@@ -886,8 +886,11 @@ Every effective primary/alternate runtime needs a strict
 `runtimeProvisioning` entry with pinned `install` and exact-version `preflight`
 commands; runtime names remain open for plugins. Install/preflight runs before
 the marker in every fresh/replacement/readiness sandbox, and preflight reruns
-before every child. Failures name the runtime, role/alternate, and field and
-start no agent. Keep runtime installation out of `commands.setup`. Pi over
+before every child. A relaunch whose preflight fails installs that runtime in
+place and preflights again, so a `[roles]` change takes effect in existing
+workspaces at their next launch; only a failure after that install fails the
+launch. Failures name the runtime, role/alternate, and field (`install` or
+`preflight`) with the command output and start no agent. Keep runtime installation out of `commands.setup`. Pi over
 `vercel-ai-gateway/...` uses `AI_GATEWAY_API_KEY`; never copy Pi state or Pi OAuth refresh tokens. Claude Code can select named [accounts](references/accounts.md): subscription tokens or region-bound Kimi Code keys stay on the dispatcher, with placeholders in the guest and exact-host/header egress transforms. Use the unmodified runtime, your own subscription and ordinary individual usage. Provision Claude/Kimi credentials manually; Autobuild never invokes `claude setup-token`. Codex can explicitly select a ChatGPT Plus/Pro account authorized with `bun ab accounts login NAME [--local|--project]`; exactly one dispatcher or hosted refreshing secret owns its renewal. The clone identity is upload-pack-only and
 scrubbed from Git config before an agent starts. Agents cannot push. Remote phase terminals deposit a durable
 publication request and park; that successful `ab done` is the one terminal and
