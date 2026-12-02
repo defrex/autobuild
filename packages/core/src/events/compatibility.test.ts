@@ -58,6 +58,21 @@ describe('mixed-version read catalog', () => {
     })
     expect(() => projectPayload(union, { value: { foo: 123, future: true } })).toThrow()
   })
+  test('a reader without the settled execution drops it from a session suspension', () => {
+    const current = eventPayloadSchemas['session.suspended']
+    const payload = {
+      session: 's',
+      phase: 'plan',
+      round: 1,
+      cause: 'shutdown',
+      activeMs: 1,
+      transcript: { kind: 'transcript', rev: 0 },
+      execution: { instance: 'runner-1', outcome: 'lost' },
+    }
+    expect(projectPayload(current, payload)).toEqual(payload)
+    const { execution: _execution, ...older } = payload
+    expect(projectPayload(current.omit({ execution: true }), payload)).toEqual(older)
+  })
   test('decoding validates changed known fields on every call', () => {
     const event = {
       ...newerFact(1),

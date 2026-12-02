@@ -9670,6 +9670,15 @@ export class Dispatcher {
       cursor = appended.event.seq
       wrote = true
     }
+    // Settling the last open session can complete a summary boundary the
+    // ended guest never requested. The host's publication settlement repairs
+    // that, as it does before any launch; it is best effort here.
+    if (wrote)
+      try {
+        await this.settlePublication?.(slug)
+      } catch (error) {
+        rethrowAuthorityLapse(error)
+      }
     return wrote
   }
 

@@ -2945,12 +2945,18 @@ describe('durable terminal followed by a runtime throw', () => {
         ofType(events, 'phase.failed').filter((event) => event.payload.phase === 'plan'),
       ).toEqual([])
       expect(planStarts[0]?.payload.substitution).toBeUndefined()
-      // A rejected start exposes no handle through the current port, so the
-      // durable open bracket remains for crash recovery rather than inventing
-      // an unavailable transcript.
+      // A rejected start exposes no handle through the current port. The
+      // finished occurrence still closes its bracket, as reclaimed rather than
+      // with an invented transcript.
+      const planEnds = ofType(events, 'session.ended').filter(
+        (event) => event.payload.session === planStarts[0]?.payload.session,
+      )
+      expect(planEnds.map((event) => 'outcome' in event.payload && event.payload.outcome)).toEqual([
+        'reclaimed',
+      ])
       expect(
-        ofType(events, 'session.ended').filter(
-          (event) => event.payload.session === planStarts[0]?.payload.session,
+        (await h.store.listArtifacts(SLUG, 'transcript')).filter(
+          (artifact) => artifact.metadata.session === planStarts[0]?.payload.session,
         ),
       ).toEqual([])
     })
@@ -3051,11 +3057,12 @@ describe('durable terminal followed by a runtime throw', () => {
       ofType(events, 'phase.failed').filter((event) => event.payload.phase === 'implement'),
     ).toEqual([])
     const unrecoveredSession = implementStarts[1]!.payload.session
+    // The finished occurrence's bracket closes as reclaimed, with no transcript.
     expect(
-      ofType(events, 'session.ended').filter(
-        (event) => event.payload.session === unrecoveredSession,
-      ),
-    ).toEqual([])
+      ofType(events, 'session.ended')
+        .filter((event) => event.payload.session === unrecoveredSession)
+        .map((event) => 'outcome' in event.payload && event.payload.outcome),
+    ).toEqual(['reclaimed'])
     expect(
       (await h.store.listArtifacts(SLUG, 'transcript')).filter(
         (artifact) => artifact.metadata.session === unrecoveredSession,
@@ -5332,8 +5339,13 @@ describe('coalesced summary boundaries', () => {
       const events = await h.store.getEvents(SLUG)
       expect(calls).toBe(1)
       if (shutdown) {
-        // Genuine remote execution shutdown keeps the bracket for recovery.
-        expect(reduceBuild(events).sessions.open).toHaveLength(1)
+        // Remote shutdown cannot resume natively, but the verdict already
+        // finished the occurrence: its bracket closes reclaimed, never
+        // left open without a cause.
+        expect(reduceBuild(events).sessions.open).toHaveLength(0)
+        expect(events.filter((e) => e.type === 'session.suspended')).toHaveLength(0)
+        const ended = events.findLast((e) => e.type === 'session.ended')!
+        expect('outcome' in ended.payload && ended.payload.outcome).toBe('reclaimed')
         expect(events.filter((e) => e.type === 'pr-summary.requested')).toHaveLength(1)
         return
       }
@@ -6061,10 +6073,15 @@ test('restart still reclaims and reruns a phase even when a durable native handl
 })
 
 describe('native suspension and continuation', () => {
-  function successor(h: Harness, runner: AgentRunner = h.runner, remote = false) {
+  function successor(
+    h: Harness,
+    runner: AgentRunner = h.runner,
+    remote = false,
+    store: BuildStore = h.store,
+  ) {
     let id = 100
     return new BuildRunner({
-      store: h.store.scopeBuild(SLUG),
+      store: store.scopeBuild(SLUG),
       config,
       runtimes: {
         scripted: { runner, servesModels: ['m-'] },
@@ -6265,6 +6282,76 @@ describe('native suspension and continuation', () => {
       // The continued bracket records the interruption notice it actually sent.
       if (cause === 'shutdown') expect(continuation.payload.prompt).toBe(journal.messages[0])
     })
+
+  test('a session the dispatcher suspended after its execution ended resumes natively as a runner loss', async () => {
+    let ready!: () => void
+    const waiting = new Promise<void>((resolve) => {
+      ready = resolve
+    })
+    let destination!: MemoryBuildStore
+    const h = await makeHarness({
+      nativeSessions: true,
+      workspaceProvider: 'git-worktree',
+      handlers: () => ({
+        'ab-plan': async (ctx) => {
+          if (ctx.message) return happyHandlers(destination).plan!(ctx)
+          ready()
+          return new Promise(() => {})
+        },
+      }),
+    })
+    void h.br.run()
+    await waiting
+    // The runner is lost mid-turn: carry its durable prefix to a fresh store,
+    // then settle the open session the way the dispatcher does once the
+    // execution has ended.
+    destination = new MemoryBuildStore()
+    await destination.createBuild({ slug: SLUG, repo: 'acme/app', ticket: TICKET, branch: BRANCH })
+    for (const event of await h.store.getEvents(SLUG))
+      await destination.append(SLUG, {
+        actor: event.actor,
+        type: event.type,
+        payload: event.payload,
+      } as EventWrite)
+    const open = reduceBuild(await destination.getEvents(SLUG)).sessions.open[0]!
+    expect(open.nativeHandle).toBeDefined()
+    await destination.appendWithArtifacts(
+      SLUG,
+      [{ kind: 'transcript', content: '{}' }],
+      (deposited) => ({
+        actor: KERNEL,
+        type: 'session.suspended',
+        payload: {
+          session: open.session,
+          phase: 'plan',
+          round: 1,
+          handle: open.nativeHandle,
+          cause: 'shutdown',
+          activeMs: 25,
+          transcript: { kind: 'transcript', rev: deposited[0]!.revision },
+          execution: { instance: 'runner-0', outcome: 'lost' },
+        },
+      }),
+    )
+    const next = successor(h, h.runner, false, destination)
+    await next.attach()
+    await next.step()
+    const log = await destination.getEvents(SLUG)
+    expect(ofType(log, 'session.resume-fallback')).toEqual([])
+    expect(ofType(log, 'session.started').at(-1)!.payload.continuation).toMatchObject({
+      predecessor: open.session,
+      root: open.session,
+      handle: open.nativeHandle,
+      cause: 'runner-loss',
+      activeMs: 25,
+    })
+    const acceptance = ofType(log, 'session.resumed')[0]!
+    expect(acceptance.payload.cause).toBe('runner-loss')
+    const journal = h.runner.sessions.get(acceptance.payload.handle.nativeId)!
+    expect(journal.messages[0]).toContain('interrupted (runner-loss)')
+    expect(ofType(log, 'plan.completed')).toHaveLength(1)
+    await destination.close()
+  })
 
   for (const countermanded of [false, true]) {
     test(`pause before session.started is ${countermanded ? 'countermanded by resume' : 'honored without waiting for the phase'}`, async () => {
@@ -8043,6 +8130,39 @@ test('two agent verifiers start concurrently in one workspace with separate cont
   release()
   await work
   expect((await h.store.getEvents(SLUG)).some((e) => e.type === 'phase.failed')).toBe(false)
+})
+
+test('a stage member that throws after its verdict ends its bracket before finalize starts', async () => {
+  const h = await makeHarness({
+    configToml: `${CONFIG_TOML.replace(
+      'steps = ["types", "unit", "e2e"]',
+      'steps = ["types", "unit", ["e2e", "other"]]',
+    )}\n[verify.other]\nkind="agent"\nskill="verify-other"\n`,
+    handlers: (store) => ({
+      ...happyHandlers(store),
+      'verify-other': async (ctx) => {
+        await store.append(SLUG, {
+          actor: agentActor('verify-other', sessionOf(ctx)),
+          type: 'verify.completed',
+          payload: { step: 'other', attempt: roundOf(ctx), outcome: 'pass' },
+        })
+        throw new Error('runtime transport failed after the verdict')
+      },
+    }),
+  })
+  await seedPlanApproved(h.store)
+  await seedCodeApproved(h.store)
+  await h.br.run()
+  const events = await h.store.getEvents(SLUG)
+  const started = ofType(events, 'session.started')
+  const other = started.find((e) => e.payload.phase === 'verify:other')!
+  const ends = ofType(events, 'session.ended').filter(
+    (e) => e.payload.session === other.payload.session,
+  )
+  expect(ends.map((e) => 'outcome' in e.payload && e.payload.outcome)).toEqual(['reclaimed'])
+  expect(ends[0]!.seq).toBeLessThan(started.find((e) => e.payload.phase === 'finalize')!.seq)
+  expect(ofType(events, 'phase.failed')).toEqual([])
+  expect(reduceBuild(events).sessions.open).toEqual([])
 })
 
 for (const interruption of ['crash', 'shutdown'] as const) {

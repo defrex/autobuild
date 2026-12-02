@@ -6368,36 +6368,6 @@ describe('Dispatcher startup resume', () => {
 
 // ── Lease sweep (§15.6-C) ────────────────────────────────────────────────────
 
-async function attachParkedRunner(h: Harness, slug: string, store: BuildStore, toml: string) {
-  const { BuildRunner } = await import('./build-runner')
-  const { ScriptedAgentRunner } = await import('../ports/runner/fake')
-  const runner = new BuildRunner({
-    store: store.scopeBuild(slug),
-    config: parseConfig(withReadyState(toml)),
-    runtimes: {
-      scripted: {
-        runner: new ScriptedAgentRunner({
-          script: async () => {
-            throw new Error('must not rerun verifier')
-          },
-        }),
-        servesModels: [],
-      },
-    },
-    workspacePath: `/ws/ab/${slug}`,
-    branch: `ab/${slug}`,
-    slug,
-    exec: async () => ({ stdout: '', stderr: '', exitCode: 0 }),
-    forge: h.forge,
-    ids: sequentialIds(),
-    clock: h.clock,
-    instance: 'replacement',
-    host: 'test',
-  })
-  await runner.attach()
-  await store.releaseLease(slug, 'replacement')
-}
-
 describe('Dispatcher lease sweep', () => {
   for (const guard of [
     'paused',
@@ -6429,16 +6399,20 @@ describe('Dispatcher lease sweep', () => {
             round: 1,
           },
         })
-      await h.store.append(slug, {
-        actor: DISPATCHER,
-        type: 'execution.started',
-        payload: { provider: 'fake', workspaceRef: 'old', instance: 'old' },
-      })
-      await h.store.append(slug, {
-        actor: DISPATCHER,
-        type: 'execution.ended',
-        payload: { workspaceRef: 'old', instance: 'old', outcome: 'completed', exitCode: 0 },
-      })
+      // An ended execution's sessions are settled in place; orphan relaunch,
+      // and so its start failure, applies only with no recorded execution.
+      if (guard !== 'start-failure') {
+        await h.store.append(slug, {
+          actor: DISPATCHER,
+          type: 'execution.started',
+          payload: { provider: 'fake', workspaceRef: 'old', instance: 'old' },
+        })
+        await h.store.append(slug, {
+          actor: DISPATCHER,
+          type: 'execution.ended',
+          payload: { workspaceRef: 'old', instance: 'old', outcome: 'completed', exitCode: 0 },
+        })
+      }
       if (guard === 'paused')
         await h.store.append(slug, { actor: KERNEL, type: 'build.paused', payload: {} })
       if (guard === 'blocked')
@@ -6506,15 +6480,9 @@ describe('Dispatcher lease sweep', () => {
 
   for (const lease of ['absent', 'expired', 'live'] as const)
     for (const outcome of ['completed', 'relaunch'] as const)
-      test(`orphaned parked session after ${outcome} with ${lease} lease recovers once`, async () => {
+      test(`orphaned parked session after ${outcome} with ${lease} lease is settled in place once`, async () => {
         const toml = '[roles.default]\nruntime = "scripted"\n'
-        const h = harness({
-          toml,
-          opts: { leaseTtlMs: 60_000 },
-          onLaunch: async (slug, store) => {
-            await attachParkedRunner(h, slug, store, toml)
-          },
-        })
+        const h = harness({ toml, opts: { leaseTtlMs: 60_000 } })
         const slug = await seedAwaitingPr(h)
         await h.store.append(slug, {
           actor: KERNEL,
@@ -6544,22 +6512,24 @@ describe('Dispatcher lease sweep', () => {
         expect(
           decideNext(await h.store.getEvents(slug), parseConfig(withReadyState(toml))),
         ).toEqual({ kind: 'wait', reason: 'awaiting-pr' })
-        expect((await h.dispatcher.tick({ acceptNewWork: false })).swept).toBe(
-          lease === 'live' ? 0 : 1,
-        )
-        expect(h.launches).toHaveLength(lease === 'live' ? 0 : 1)
+        // No runner is launched: a live lease leaves the session alone, and
+        // otherwise the ended execution's session is ended in place.
+        expect((await h.dispatcher.tick({ acceptNewWork: false })).swept).toBe(0)
+        expect(h.launches).toEqual([])
         const events = await h.store.getEvents(slug)
-        if (lease !== 'live') {
-          expect(reduceBuild(events).sessions.open).toHaveLength(0)
-          expect(events.findLast((e) => e.type === 'session.ended')?.payload).toMatchObject({
-            outcome: 'reclaimed',
-          })
-        }
+        expect(reduceBuild(events).sessions.open).toHaveLength(lease === 'live' ? 1 : 0)
+        if (lease !== 'live')
+          expect(
+            events.filter((e) => e.type === 'session.ended').map((e) => e.payload),
+          ).toMatchObject([{ session: 'orphan', outcome: 'reclaimed' }])
         await h.dispatcher.tick({ acceptNewWork: false })
         const restarted = harness({ store: h.store, clock: h.clock, toml })
         await restarted.dispatcher.tick({ acceptNewWork: false })
         expect(restarted.launches).toEqual([])
-        expect(h.launches).toHaveLength(lease === 'live' ? 0 : 1)
+        expect(h.launches).toEqual([])
+        expect(
+          (await h.store.getEvents(slug)).filter((e) => e.type === 'session.ended'),
+        ).toHaveLength(lease === 'live' ? 0 : 1)
       })
 
   // Pairwise cover of operation × retry state × command. The sweep derives the
@@ -6754,17 +6724,8 @@ describe('Dispatcher lease sweep', () => {
         round: 1,
       },
     })
+    // No recorded execution: an ended one's session would be settled in place.
     await h.store.append(slug, { actor: DISPATCHER, type: 'workspace.released', payload: {} })
-    await h.store.append(slug, {
-      actor: DISPATCHER,
-      type: 'execution.started',
-      payload: { provider: 'remote-test', workspaceRef: 'lost', instance: 'old' },
-    })
-    await h.store.append(slug, {
-      actor: DISPATCHER,
-      type: 'execution.ended',
-      payload: { workspaceRef: 'lost', instance: 'old', outcome: 'completed', exitCode: 0 },
-    })
     expect((await h.dispatcher.tick({ acceptNewWork: false })).provisioning).toBe(1)
     await h.dispatcher.drainProvisioning()
     const events = await h.store.getEvents(slug)
@@ -10961,22 +10922,15 @@ command = "run"
           type: 'execution.ended',
           payload: { instance: 'old', workspaceRef: 'old', outcome: 'completed', exitCode: 0 },
         })
-        const recovery = harness({
-          store,
-          clock,
-          forge: h.forge,
-          onLaunch: (slug, store) =>
-            attachParkedRunner(h, slug, store, '[roles.default]\nruntime = "scripted"\n'),
-        })
+        // The ended execution's session is settled in place, without a runner.
+        const recovery = harness({ store, clock, forge: h.forge })
         await recovery.dispatcher.tick({ acceptNewWork: false })
-        expect(recovery.launches).toEqual([slug])
-        // The janitor observes the repaired bracket on its following pass.
-        await recovery.dispatcher.tick({ acceptNewWork: false })
+        expect((await readBuildFacts(store, slug)).value.state.sessions.open).toEqual([])
         const seq = (await readBuildFacts(store, slug)).value.state.lastSeq
         await recovery.dispatcher.tick({ acceptNewWork: false })
         await harness({ store, clock, forge: h.forge }).dispatcher.tick({ acceptNewWork: false })
         expect((await readBuildFacts(store, slug)).value.state.lastSeq).toBe(seq)
-        expect(recovery.launches).toEqual([slug])
+        expect(recovery.launches).toEqual([])
       },
     })
   }, 30_000)
@@ -16915,12 +16869,20 @@ mode = "consent"
     const vectors: Record<string, number>[] = []
     // A third variant keeps a recorded head red on the forge: the CI
     // observation adds no store request while the failure is unchanged.
-    const variants = [
+    // Two more start from an ended execution; one left a finished verify
+    // session open. Settled once in warm-up, it then adds no cost.
+    const variants: { recorded: boolean; failing: boolean; ended?: 'quiet' | 'session' }[] = [
       { recorded: true, failing: false },
       { recorded: false, failing: false },
-      ...(toml === undefined ? [{ recorded: true, failing: true }] : []),
+      ...(toml === undefined
+        ? [
+            { recorded: true, failing: true },
+            { recorded: true, failing: false, ended: 'quiet' as const },
+            { recorded: true, failing: false, ended: 'session' as const },
+          ]
+        : []),
     ]
-    for (const { recorded, failing } of variants) {
+    for (const { recorded, failing, ended } of variants) {
       const git: string[][] = []
       const exec: Exec = async (cmd) => {
         if (cmd[0] === 'git') git.push(cmd)
@@ -16973,6 +16935,7 @@ mode = "consent"
           ...(failing
             ? { failingChecks: { set: (checks) => h.forge.setHeadChecks(head, checks) } }
             : {}),
+          ...(ended ? { endedExecution: ended } : {}),
           tick: () =>
             harness({
               store: h.store,
@@ -16989,6 +16952,7 @@ mode = "consent"
     // poll exactly the same.
     expect(vectors[0]).toEqual(vectors[1])
     if (vectors[2]) expect(vectors[2]).toEqual(vectors[0]!)
+    if (vectors[4]) expect(vectors[4]).toEqual(vectors[3]!)
   }
 }, 240_000)
 
@@ -18030,18 +17994,17 @@ describe('capacity counts builds running work, not builds parked for a merge dec
     expect(await released(h, finished)).toBe(0)
   })
 
-  test('orphan recovery on a finished build waits for a slot before reaping or provisioning', async () => {
+  test("an ended execution's session on a finished build is settled without a slot, reap or provisioning", async () => {
     const effects: string[] = []
     const h = remoteHarness(effects)
     const first = await parkedBuild(h, 'a-orphan', 2, true)
     const second = await parkedBuild(h, 'b-orphan', 3, true)
-    const busy = await busyBuild(h, 'c-busy')
+    await busyBuild(h, 'c-busy')
     await h.dispatcher.tick()
     expect(await settlements(h, first)).toBe(1)
     expect(await settlements(h, second)).toBe(1)
     for (const slug of [first, second]) {
-      await lostExecution(h, slug)
-      // An open, unsuspended session with no live execution is an orphan.
+      // An open, unsuspended session left by an execution that has ended.
       await h.store.append(slug, {
         actor: KERNEL,
         type: 'session.started',
@@ -18053,30 +18016,21 @@ describe('capacity counts builds running work, not builds parked for a merge dec
           round: 1,
         },
       })
+      await lostExecution(h, slug)
     }
     h.tickets.add(readyTicket('T-next'))
-    for (let tick = 0; tick < 3; tick++) {
-      h.clock.advance(60_000)
-      expect((await h.dispatcher.tick()).dispatched).toBe(0)
-      await h.dispatcher.drainProvisioning()
-    }
-    expect(effects).toEqual([])
-    expect(h.launches).toEqual([])
-    for (const slug of [first, second]) {
-      expect(await types(h, slug)).not.toContain('workspace.provision-started')
-      expect(await failures(h, slug)).toEqual([])
-    }
-
-    await finish(h, busy)
     h.clock.advance(60_000)
     expect((await h.dispatcher.tick()).dispatched).toBe(0)
     await h.dispatcher.drainProvisioning()
-    // Exactly one waiting build is admitted: its stale environment is reaped
-    // and the continuation's tail starts its runner.
-    expect(effects).toEqual(['reap', 'provision'])
-    expect(h.launches).toHaveLength(1)
-    const waiting = h.launches[0] === first ? second : first
-    expect(await types(h, waiting)).not.toContain('workspace.provision-started')
+    // Every slot is taken, yet both sessions are settled in place: no runner,
+    // reap or provisioning is needed to close them.
+    expect(effects).toEqual([])
+    expect(h.launches).toEqual([])
+    for (const slug of [first, second]) {
+      expect((await readBuildFacts(h.store, slug)).value.state.sessions.open).toEqual([])
+      expect(await types(h, slug)).not.toContain('workspace.provision-started')
+      expect(await failures(h, slug)).toEqual([])
+    }
   })
 
   // SPEC §12 "Slot admission order": urgent parked work, urgent claims,
