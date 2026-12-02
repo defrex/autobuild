@@ -3762,6 +3762,9 @@ class DispatchLoop {
     this.activeBuildRuns.set(slug, active)
     let leaseClaimed = false
     let cutWorkspace: { provider: string; ref: string } | undefined
+    /** Whether the owning provider can fence its workspace (stop a guest
+     * that outlives this process). */
+    let cutFenceable = false
 
     try {
       await this.publishBuildConfig(slug)
@@ -3784,7 +3787,11 @@ class DispatchLoop {
       // provisioned before a provider switch still runs where it lives.
       const owning =
         workspaceProvider === undefined || workspaceProvider === this.wiring.workspaces.name
-          ? { name: this.wiring.workspaces.name, execution: this.wiring.buildExecution }
+          ? {
+              name: this.wiring.workspaces.name,
+              execution: this.wiring.buildExecution,
+              recovery: this.wiring.workspaces.recovery,
+            }
           : (() => {
               const retired = this.wiring.retiredWorkspaces?.find(
                 (runtime) => runtime.provider.name === workspaceProvider,
@@ -3794,9 +3801,14 @@ class DispatchLoop {
                   `build ${slug} workspace ${workspaceRef} belongs to provider "${workspaceProvider}", which is no longer configured`,
                 )
               }
-              return { name: retired.provider.name, execution: retired.execution }
+              return {
+                name: retired.provider.name,
+                execution: retired.execution,
+                recovery: retired.provider.recovery,
+              }
             })()
       cutWorkspace = { provider: owning.name, ref: workspaceRef }
+      cutFenceable = owning.recovery !== undefined
       // A prior publication acknowledgement may have been lost after its push
       // reached the durable branch. Reconcile that fact before a replacement
       // runner can rerun the phase and create a non-fast-forward successor.
@@ -3975,12 +3987,14 @@ class DispatchLoop {
       }
       if (
         leaseClaimed &&
-        active.handle === undefined &&
-        this.opts.invocationBudget?.work.aborted === true
+        this.opts.invocationBudget?.work.aborted === true &&
+        (active.handle === undefined || (await this.releaseCutHandle(active.handle, cutFenceable)))
       ) {
-        // The work deadline cut the launch after its lease claim. Record
-        // nothing here: the dispatcher fences when the start was requested,
-        // releases the exact holder in teardown and carries the launch.
+        // The work deadline cut the launch after its lease claim — before
+        // the provider returned, or before `execution.started` committed.
+        // Record nothing here: the dispatcher fences when the start was
+        // requested, releases the exact holder in teardown and carries the
+        // launch.
         throw new LaunchCutByDeadline({
           slug,
           instance,
@@ -4019,6 +4033,28 @@ class DispatchLoop {
         },
       })
       throw error
+    }
+  }
+
+  /** A handle whose `execution.started` the work deadline cut: nothing will
+   * settle it, so stop supervising it. A guest that outlives this process is
+   * detached for the dispatcher's workspace fence; a local child is stopped
+   * here. False when neither can prove the execution gone — the ordinary
+   * start failure then keeps the lease until its TTL fences it. */
+  private async releaseCutHandle(
+    handle: BuildExecutionHandle,
+    fenceable: boolean,
+  ): Promise<boolean> {
+    handle.completion.catch(() => {})
+    if (handle.supervision === 'environment') {
+      if (!fenceable) return false
+      await handle.detach().catch(() => {})
+      return true
+    }
+    try {
+      return (await handle.stop())?.outcome !== 'unknown'
+    } catch {
+      return false
     }
   }
 

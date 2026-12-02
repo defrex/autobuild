@@ -1617,6 +1617,84 @@ describe('abDispatch guards', () => {
     }
   }, 10_000)
 
+  test('a launch the work deadline cuts before execution.started commits is detached, fenced and carried', async () => {
+    const clock = manualClock()
+    const fx = await makeFixture([], happyHandlers(), DISPATCH_CONFIG_TOML, clock)
+    const timers = new ManualTimers()
+    const { budget, out, opts } = boundedOnce(fx, clock, timers)
+    await seedDrainBuild(fx, 'cut-handle', 'remote-test')
+    for (const event of [
+      {
+        type: 'execution.started',
+        payload: { provider: 'remote-test', workspaceRef: 'ws-g0', instance: 'cut-handle-1' },
+      },
+      {
+        type: 'execution.ended',
+        payload: {
+          instance: 'cut-handle-1',
+          workspaceRef: 'ws-g0',
+          outcome: 'completed',
+          exitCode: 0,
+        },
+      },
+    ])
+      await fx.store.append('cut-handle', { actor: DISPATCHER, ...event } as never)
+    const { order, hintSignals } = recordTeardownOrder(fx)
+    const remote = blockingRemote()
+    const provider: WorkspaceProvider = {
+      ...remote.provider,
+      recovery: {
+        ...remote.provider.recovery!,
+        fence: async () => {
+          order.push('fence')
+          return { outcome: 'confirmed' }
+        },
+      },
+    }
+    // The provider returned its handle; the deadline cancels the durable
+    // start record.
+    const append = fx.store.append.bind(fx.store)
+    fx.store.append = async (slug, write) => {
+      if (write.type === 'execution.started' && slug === 'cut-handle') {
+        timers.fire(WORK_MS)
+        throw new Error('work deadline cancelled execution.started')
+      }
+      return append(slug, write)
+    }
+    const handleCalls: string[] = []
+    const execution: BuildExecution = {
+      async start() {
+        return {
+          supervision: 'environment',
+          identity: { provider: 'remote-test', workspaceRef: 'ws-g0' },
+          completion: new Promise(() => {}),
+          detach: async () => {
+            handleCalls.push('detach')
+          },
+          stop: async () => {
+            handleCalls.push('stop')
+            return { outcome: 'confirmed' }
+          },
+        }
+      },
+    }
+    try {
+      await abDispatch({
+        ...opts,
+        wire: () => ({ ...fx.wire(), workspaces: provider, buildExecution: execution }),
+      })
+      // Detached (teardown may also detach it), never stopped: the fence stops the guest.
+      expect(handleCalls).toContain('detach')
+      expect(handleCalls).not.toContain('stop')
+      expect(order.indexOf('fence')).toBeGreaterThanOrEqual(0)
+      expect(order.indexOf('fence')).toBeLessThan(order.indexOf('release:cut-handle'))
+      await expectCutLaunchCarried(fx, 'cut-handle', budget, out, order, hintSignals)
+      budget.dispose()
+    } finally {
+      await fx.cleanup()
+    }
+  }, 10_000)
+
   test('a build launch whose credential delegation stalls is cancelled at the work deadline', async () => {
     const clock = manualClock()
     const fx = await makeFixture(
