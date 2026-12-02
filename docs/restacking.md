@@ -198,8 +198,10 @@ displaced heads and the temporary change, best effort, per commit:
   transaction reserves again from the published branches.
 - Workspace preservation is strict: archive ref, else a `history-objects-<sha>`
   store copy over the preservation base, else release is refused. Abort cleanup
-  is the one exception: when preservation fails it records
-  `workspace.commits-lost` and releases. Store-kept
+  is one exception: when preservation fails it records
+  `workspace.commits-lost` and releases. Merged completion is the other: the
+  merged commit is on the target, so a merged build's workspace is released
+  without preservation. Store-kept
   heads go on decisive `workspace.commits-retained`, and replacement
   provisioning restores them on any host.
 
