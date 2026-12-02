@@ -258,6 +258,8 @@ import {
   budgetedFetch,
   DEFAULT_TIMERS,
   InvocationBudgetExhaustedError,
+  InvocationDeadlineError,
+  LaunchCutByDeadline,
   invocationSignal,
   untilAborted,
   withInvocationSignal,
@@ -442,6 +444,9 @@ export {
   budgetedFetch,
   InvocationDeadlineError,
   InvocationBudgetExhaustedError,
+  LaunchCutByDeadline,
+  isLaunchCutByDeadline,
+  type CutLaunch,
   type InvocationBudget,
 } from '../processes/invocation-budget'
 
@@ -883,6 +888,9 @@ interface ActiveBuildExecution {
   detaching?: boolean
   /** A wait failure being recorded; teardown lets it finish rather than drop it. */
   recording?: Promise<void>
+  /** Set immediately before the provider start is requested: from here a
+   * deadline-cut launch may have a guest running and must be fenced. */
+  startRequested?: boolean
 }
 
 /** The dispatch loop owns deterministic decisions and supervises one
@@ -3753,6 +3761,7 @@ class DispatchLoop {
     const active: ActiveBuildExecution = { reservation, instance, stopping: false }
     this.activeBuildRuns.set(slug, active)
     let leaseClaimed = false
+    let cutWorkspace: { provider: string; ref: string } | undefined
 
     try {
       await this.publishBuildConfig(slug)
@@ -3787,6 +3796,7 @@ class DispatchLoop {
               }
               return { name: retired.provider.name, execution: retired.execution }
             })()
+      cutWorkspace = { provider: owning.name, ref: workspaceRef }
       // A prior publication acknowledgement may have been lost after its push
       // reached the durable branch. Reconcile that fact before a replacement
       // runner can rerun the phase and create a non-fast-forward successor.
@@ -3804,6 +3814,9 @@ class DispatchLoop {
             ),
           }
         : undefined
+      // No launch starts after the work deadline (teardown's invariant).
+      if (!this.acceptingBuildLaunches) throw new InvocationDeadlineError('work')
+      active.startRequested = true
       const handle = await owning.execution.start(
         {
           slug,
@@ -3959,6 +3972,21 @@ class DispatchLoop {
         // (its step and build) and reports it as `already-active`.
         if (isRecoveryDeferred(error)) throw error
         return 'already-active'
+      }
+      if (
+        leaseClaimed &&
+        active.handle === undefined &&
+        this.opts.invocationBudget?.work.aborted === true
+      ) {
+        // The work deadline cut the launch after its lease claim. Record
+        // nothing here: the dispatcher fences when the start was requested,
+        // releases the exact holder in teardown and carries the launch.
+        throw new LaunchCutByDeadline({
+          slug,
+          instance,
+          startRequested: active.startRequested === true,
+          ...(cutWorkspace !== undefined ? { workspace: cutWorkspace } : {}),
+        })
       }
       if (leaseClaimed) {
         // The runner appended through its own handle: take the delta.
@@ -5606,9 +5634,18 @@ class DispatchLoop {
     // Whether or not the deadline fired, no launch may start during
     // teardown: provisioning abandonment runs beside execution teardown.
     this.onWorkDeadline()
+    // Runner starts the work deadline cut mid-flight settle their execution
+    // leases (fence, exact-holder release) and carry the launch in the
+    // deferred-work hint while the repository lease is still held.
+    const starts = untilAborted(
+      withInvocationSignal(budget.cleanup, async () => {
+        for (const line of await this.dispatcher.settleCutStarts()) this.say(line)
+      }),
+      budget.cleanup,
+    )
     // The cut pass's lines print now; its advisory writes race beside the
     // other cleanup, so a stalled write never postpones unrelated teardown.
-    const summary = this.reportCutPass(budget)
+    const summary = this.reportCutPass(budget, starts)
     const provisioning = untilAborted(
       withInvocationSignal(budget.cleanup, () => this.dispatcher.stopProvisioning()),
       budget.cleanup,
@@ -5624,7 +5661,7 @@ class DispatchLoop {
       }),
       budget.cleanup,
     )
-    const cleanup = await Promise.allSettled([provisioning, optional, summary])
+    const cleanup = await Promise.allSettled([provisioning, optional, summary, starts])
     await untilAborted(
       withInvocationSignal(budget.final, () => this.releaseRepoLease()),
       budget.final,
@@ -5639,7 +5676,7 @@ class DispatchLoop {
    * the pass's loops reached and close the still-open tick boundary with
    * that partial summary, so `ab repository status` shows it. Never rejects:
    * a concurrent abandoned publication may already have closed the boundary. */
-  private reportCutPass(budget: InvocationBudget): Promise<void> {
+  private reportCutPass(budget: InvocationBudget, starts: Promise<unknown>): Promise<void> {
     const writes: Promise<void>[] = []
     const write = (what: string, run: () => Promise<unknown>) =>
       writes.push(
@@ -5652,24 +5689,30 @@ class DispatchLoop {
     // A no-op when the pass already recorded its positions; the write itself
     // goes through teardownWrite.
     write('pass positions', () => this.dispatcher.persistPassPositions())
-    const partial = this.stagesPrinted ? undefined : this.dispatcher.passReport()
-    if (partial?.stages !== undefined && partial.stages.length > 0) {
-      this.printStages(partial.stages)
+    const stages = this.stagesPrinted ? undefined : this.dispatcher.passReport()?.stages
+    if (stages !== undefined && stages.length > 0) {
+      this.printStages(stages)
       if (this.tickStartedAt !== undefined) {
-        const {
-          queued: _queued,
-          janitorDiagnostics: _janitorDiagnostics,
-          blockedDiagnostics: _blockedDiagnostics,
-          ticketDiagnostics: _ticketDiagnostics,
-          creationDiagnostics: _creationDiagnostics,
-          dependencyDiagnostics: _dependencyDiagnostics,
-          agentContextDiagnostics: _agentContextDiagnostics,
-          deferredDiagnostics: _deferredDiagnostics,
-          ...counters
-        } = partial
-        write('partial pass summary', () =>
-          this.teardownWrite(budget)(() => this.finishTick({ outcome: 'completed', counters }, [])),
-        )
+        write('partial pass summary', async () => {
+          // The closed tick counts the starts teardown carried.
+          await starts.catch(() => {})
+          const partial = this.dispatcher.passReport()
+          if (partial === undefined) return
+          const {
+            queued: _queued,
+            janitorDiagnostics: _janitorDiagnostics,
+            blockedDiagnostics: _blockedDiagnostics,
+            ticketDiagnostics: _ticketDiagnostics,
+            creationDiagnostics: _creationDiagnostics,
+            dependencyDiagnostics: _dependencyDiagnostics,
+            agentContextDiagnostics: _agentContextDiagnostics,
+            deferredDiagnostics: _deferredDiagnostics,
+            ...counters
+          } = partial
+          await this.teardownWrite(budget)(() =>
+            this.finishTick({ outcome: 'completed', counters }, []),
+          )
+        })
       }
     }
     return Promise.all(writes).then(() => undefined)

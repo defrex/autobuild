@@ -108,6 +108,7 @@ import {
   InvocationBudgetExhaustedError,
   InvocationDeadlineError,
   invocationSignal,
+  type InvocationBudget,
 } from '../processes/invocation-budget'
 import { stallingFetch } from '../testing/invocation-budget'
 import { FakeRefreshScheduler } from '../testing/refresh-scheduler'
@@ -1097,7 +1098,11 @@ describe('abDispatch guards', () => {
 
   /** Seed the mid-drain fixture build: created → provisioned → spec imported
    * → plan started, enough log for startup resume to attach a runner. */
-  async function seedDrainBuild(fx: Fixture, slug: string): Promise<void> {
+  async function seedDrainBuild(
+    fx: Fixture,
+    slug: string,
+    provider = 'git-worktree',
+  ): Promise<void> {
     const branch = `ab/${slug}`
     await fx.store.createBuild({ slug, repo: fx.origin, branch })
     await fx.store.append(slug, {
@@ -1113,7 +1118,7 @@ describe('abDispatch guards', () => {
       actor: DISPATCHER,
       type: 'workspace.provisioned',
       payload: {
-        provider: 'git-worktree',
+        provider,
         ref: 'ws-g0',
         path: '/deadline/workspace',
         branch,
@@ -1454,6 +1459,158 @@ describe('abDispatch guards', () => {
         (event) => event.type === 'dispatcher.work-deferred',
       )
       expect(hint?.payload).toEqual({ builds: [{ slug: 'late-deferral', step: 'resume' }] })
+      budget.dispose()
+    } finally {
+      await fx.cleanup()
+    }
+  }, 10_000)
+
+  /** #1415: a launch the work deadline cuts after its execution-lease claim
+   * is settled in bounded teardown under the cleanup signal, before the
+   * repository lease is released, and carried as a `launch` entry. */
+  async function expectCutLaunchCarried(
+    fx: Fixture,
+    slug: string,
+    budget: InvocationBudget,
+    out: string[],
+    order: string[],
+    hintSignals: (AbortSignal | undefined)[],
+  ): Promise<void> {
+    expect((await fx.store.getBuild(slug))?.lease).toBeUndefined()
+    const repoEvents = await fx.store.getRepoEvents(fx.origin)
+    expect(
+      repoEvents.findLast((event) => event.type === 'dispatcher.work-deferred')?.payload,
+    ).toEqual({ builds: [{ slug, step: 'launch' }] })
+    expect(hintSignals).toEqual([budget.cleanup])
+    expect(
+      out.filter((line) =>
+        line.startsWith(`build ${slug}: launch deferred by the invocation budget`),
+      ),
+    ).toHaveLength(1)
+    // The closed tick of the cut pass counts the carried launch.
+    const finished = (await fx.store.getRepo(fx.origin))?.tick?.finished
+    expect(finished?.outcome === 'completed' && finished.counters.recoveryDeferred).toBe(1)
+    const types = (await fx.store.getEvents(slug)).map((event) => event.type)
+    expect(types).not.toContain('infrastructure.failed')
+    expect(
+      repoEvents.some(
+        (event) =>
+          event.type === 'dispatcher.runner-settled' &&
+          (event.payload as { outcome: string }).outcome === 'launch-failed',
+      ),
+    ).toBe(false)
+    // Teardown settled the cut before the repository lease was released.
+    expect(order.indexOf(`release:${slug}`)).toBeGreaterThanOrEqual(0)
+    expect(order.indexOf(`release:${slug}`)).toBeLessThan(order.indexOf('repo-release'))
+    expect(order.indexOf('hint')).toBeLessThan(order.indexOf('repo-release'))
+  }
+
+  function recordTeardownOrder(fx: Fixture) {
+    const order: string[] = []
+    const hintSignals: (AbortSignal | undefined)[] = []
+    const appendRepo = fx.store.appendRepo.bind(fx.store)
+    fx.store.appendRepo = async (repo, write) => {
+      if (write.type === 'dispatcher.work-deferred') {
+        hintSignals.push(invocationSignal())
+        order.push('hint')
+      }
+      return appendRepo(repo, write)
+    }
+    const releaseLease = fx.store.releaseLease.bind(fx.store)
+    fx.store.releaseLease = async (slug, holder) => {
+      order.push(`release:${slug}`)
+      return releaseLease(slug, holder)
+    }
+    const releaseRepoLease = fx.store.releaseRepoLease.bind(fx.store)
+    fx.store.releaseRepoLease = async (...args) => {
+      order.push('repo-release')
+      return releaseRepoLease(...args)
+    }
+    return { order, hintSignals }
+  }
+
+  test('a launch the work deadline cuts before its provider start releases its lease in teardown', async () => {
+    const clock = manualClock()
+    const fx = await makeFixture([], happyHandlers(), DISPATCH_CONFIG_TOML, clock)
+    const timers = new ManualTimers()
+    const { budget, out, opts } = boundedOnce(fx, clock, timers)
+    await seedDrainBuild(fx, 'cut-early')
+    const claimLease = fx.store.claimLease.bind(fx.store)
+    fx.store.claimLease = async (slug, holder, ttl) => {
+      const claimed = await claimLease(slug, holder, ttl)
+      if (claimed && slug === 'cut-early') timers.fire(WORK_MS)
+      return claimed
+    }
+    const { order, hintSignals } = recordTeardownOrder(fx)
+    let starts = 0
+    const execution: BuildExecution = {
+      async start() {
+        starts++
+        throw new Error('unreachable: no launch starts after the work deadline')
+      },
+    }
+    try {
+      await abDispatch({ ...opts, wire: () => ({ ...fx.wire(), buildExecution: execution }) })
+      expect(starts).toBe(0)
+      await expectCutLaunchCarried(fx, 'cut-early', budget, out, order, hintSignals)
+      budget.dispose()
+    } finally {
+      await fx.cleanup()
+    }
+  }, 10_000)
+
+  test('a launch the work deadline cuts after its provider start is fenced, then released, in teardown', async () => {
+    const clock = manualClock()
+    const fx = await makeFixture([], happyHandlers(), DISPATCH_CONFIG_TOML, clock)
+    const timers = new ManualTimers()
+    const { budget, out, opts } = boundedOnce(fx, clock, timers)
+    await seedDrainBuild(fx, 'cut-late', 'remote-test')
+    // Its last execution ended: the build relaunches in its sandbox.
+    for (const event of [
+      {
+        type: 'execution.started',
+        payload: { provider: 'remote-test', workspaceRef: 'ws-g0', instance: 'cut-late-1' },
+      },
+      {
+        type: 'execution.ended',
+        payload: {
+          instance: 'cut-late-1',
+          workspaceRef: 'ws-g0',
+          outcome: 'completed',
+          exitCode: 0,
+        },
+      },
+    ])
+      await fx.store.append('cut-late', { actor: DISPATCHER, ...event } as never)
+    const { order, hintSignals } = recordTeardownOrder(fx)
+    const fenceSignals: (AbortSignal | undefined)[] = []
+    const remote = blockingRemote()
+    const provider: WorkspaceProvider = {
+      ...remote.provider,
+      recovery: {
+        ...remote.provider.recovery!,
+        fence: async () => {
+          fenceSignals.push(invocationSignal())
+          order.push('fence')
+          return { outcome: 'confirmed' }
+        },
+      },
+    }
+    const execution: BuildExecution = {
+      async start() {
+        // The start is in flight when the work deadline cancels it.
+        timers.fire(WORK_MS)
+        throw invocationSignal()?.reason ?? new Error('no ambient signal')
+      },
+    }
+    try {
+      await abDispatch({
+        ...opts,
+        wire: () => ({ ...fx.wire(), workspaces: provider, buildExecution: execution }),
+      })
+      expect(fenceSignals).toEqual([budget.cleanup])
+      expect(order.indexOf('fence')).toBeLessThan(order.indexOf('release:cut-late'))
+      await expectCutLaunchCarried(fx, 'cut-late', budget, out, order, hintSignals)
       budget.dispose()
     } finally {
       await fx.cleanup()

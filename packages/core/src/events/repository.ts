@@ -152,7 +152,9 @@ const tickCountersSchema = z.strictObject({
    * provisioning estimate. Optional so historical tick facts replay. */
   provisioningDeferred: z.number().int().nonnegative().optional(),
   /** Builds whose stopped-sandbox recovery (or a launch waiting on one) the
-   * invocation budget deferred. Optional so historical tick facts replay. */
+   * invocation budget deferred, or whose launch the work deadline cut after
+   * its execution lease was claimed. Optional so historical tick facts
+   * replay. */
   recoveryDeferred: z.number().int().nonnegative().optional(),
   /** Operator sandboxes idly stopped this tick. Added with the operator
    * sandbox; optional so historical tick facts replay. */
@@ -570,16 +572,20 @@ export const orchestratorSandboxEventPayloadSchemas = {
 
 export const dispatcherStatusEventPayloadSchemas = {
   /** A latest-only scheduling hint: the builds whose deadline-gated work
-   * (a provision or a stopped-sandbox recovery step) a bounded invocation
-   * deferred for budget. The next tick sweeps these builds first, re-deriving
-   * every decision from fresh build state; it is never authority. An empty
-   * list clears it. */
+   * (a provision, a runner launch the work deadline cut, or a stopped-sandbox
+   * recovery step) a bounded invocation deferred for budget. The next tick
+   * serves these builds first, re-deriving every decision from fresh build
+   * state; it is never authority. An empty list clears it. `instance` names a
+   * deadline-cut execution whose exact-holder lease teardown could not
+   * settle: the next tick fences it first (step `fence`) or only releases it
+   * (step `launch`), and only while that instance still holds the lease. */
   'dispatcher.work-deferred': z.strictObject({
     builds: z
       .array(
         z.strictObject({
           slug: z.string().min(1),
-          step: z.enum(['provision', 'resume', 'fence', 'preserve', 'cleanup']),
+          step: z.enum(['provision', 'launch', 'resume', 'fence', 'preserve', 'cleanup']),
+          instance: z.string().min(1).optional(),
         }),
       )
       .max(64),
