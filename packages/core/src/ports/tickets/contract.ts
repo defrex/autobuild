@@ -437,14 +437,14 @@ export function describeTicketSourceContract(
           { limit: 10, order: 'completed' },
         )
         expect(excluded.tickets.map((ticket) => ticket.ref.id)).toEqual([
-          completed[2],
-          completed[0],
+          completed[2]!,
+          completed[0]!,
         ])
         expect(excluded.total).toBe(2)
         // `until` is exclusive: the middle completion bounds only the first.
         const until = page.tickets[1]!.resolvedAt!
         const bounded = await source.listPage({ ...done, since, until }, { limit: 10 })
-        expect(bounded.tickets.map((ticket) => ticket.ref.id)).toEqual([completed[0]])
+        expect(bounded.tickets.map((ticket) => ticket.ref.id)).toEqual([completed[0]!])
         expect(bounded.total).toBe(1)
         // Only completed tickets have a completion time.
         const open = await source.listPage(

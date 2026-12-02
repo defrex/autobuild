@@ -143,7 +143,7 @@ describe('listOperatorTickets completion filters', () => {
     const failing = source({ parents: { P: new Error('gone') } })
     const without = await list(failing.value, { state: 'Done', page: { limit: 5 } })
     expect(without.tickets.find((t) => t.ref.id === 'C')!.targetTitle).toBeUndefined()
-    expect(without.tickets.find((t) => t.ref.id === 'A')!.body).toBe('body A')
+    expect((without.tickets.find((t) => t.ref.id === 'A') as Ticket).body).toBe('body A')
   })
 
   test('completion criteria take the native page only from a source declaring completionPaging', async () => {
@@ -212,13 +212,23 @@ describe('tickets.list tool input', () => {
 
   test('rejects malformed and inverted ranges with clear messages', async () => {
     const { call } = registry(empty)
-    const invalid = await call({ since: 'yesterday' }).catch((error) => error)
+    const invalid = await call({ since: 'yesterday' }).then(
+      () => {
+        throw new Error('expected a refusal')
+      },
+      (error: RegistryError) => error,
+    )
     expect(invalid).toBeInstanceOf(RegistryError)
     expect(invalid.message).toContain('since')
     const inverted = await call({
       since: '2026-06-02T00:00:00Z',
       until: '2026-06-01T00:00:00Z',
-    }).catch((error) => error)
+    }).then(
+      () => {
+        throw new Error('expected a refusal')
+      },
+      (error: RegistryError) => error,
+    )
     expect(inverted.message).toContain('`since` must be earlier than `until`')
   })
 
@@ -240,7 +250,12 @@ describe('tickets.list tool input', () => {
         },
       }).value,
     )
-    const refusal = await call({ since: '2020-01-01T00:00:00Z' }).catch((error) => error)
+    const refusal = await call({ since: '2020-01-01T00:00:00Z' }).then(
+      () => {
+        throw new Error('expected a refusal')
+      },
+      (error: RegistryError) => error,
+    )
     expect(refusal).toBeInstanceOf(RegistryError)
     expect(refusal.body).toMatchObject({ kind: 'refusal', code: 'completion-range-too-broad' })
     expect(refusal.message).toContain('narrow since/until')
