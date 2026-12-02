@@ -166,3 +166,24 @@ test('a bounce records its missing parts and its hand-back report until resoluti
   ])
   expect(resolved).toEqual({})
 })
+
+test('a later intended for the same attempt supersedes a deferred claim', () => {
+  const intended = (extra: Record<string, unknown>): RepositoryEventWrite =>
+    ({
+      actor: DISPATCHER,
+      type: 'ticket-preparation.intended',
+      payload: { attempt: 'prep', ticket, readyState: 'Ready', claimedState: 'Doing', ...extra },
+    }) as RepositoryEventWrite
+  const events = [
+    intended({ claimDeferred: true, workDeadlineAt: '2026-12-02T01:00:00.000Z' }),
+    intended({ workDeadlineAt: '2026-12-02T01:05:00.000Z' }),
+    { actor: DISPATCHER, type: 'ticket-preparation.claimed', payload: { attempt: 'prep', ticket } },
+  ].map((write, index) => event(write as RepositoryEventWrite, index + 1))
+  expect(ticketPreparationReducer.reduce(events.slice(0, 1)).prep).toMatchObject({
+    claimDeferred: true,
+    claimed: false,
+  })
+  const prep = ticketPreparationReducer.reduce(events).prep
+  expect(prep?.claimDeferred).toBeUndefined()
+  expect(prep).toMatchObject({ workDeadlineAt: '2026-12-02T01:05:00.000Z', claimed: true })
+})

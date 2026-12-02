@@ -1859,7 +1859,8 @@ describe('Dispatcher invocation budget', () => {
         }) as FakeTicketSource,
     })
 
-    const deadline = h.clock().getTime() + 1000
+    // Enough budget to start one preparation (the 30 s default estimate).
+    const deadline = h.clock().getTime() + 31_000
     const report = await h.dispatcher.tick({ deadlineAt: deadline })
 
     // Ticket 1 dispatched; ticket 2's claim (a transport call) never started.
@@ -1920,7 +1921,8 @@ describe('Dispatcher invocation budget', () => {
         return source
       },
     })
-    const report = await h.dispatcher.tick({ deadlineAt: h.clock().getTime() + 1000 })
+    // Enough budget to start one preparation (the 30 s default estimate).
+    const report = await h.dispatcher.tick({ deadlineAt: h.clock().getTime() + 31_000 })
     expect(report.dispatched).toBe(1)
     expect(harvests).toBe(0)
   })
@@ -10997,7 +10999,7 @@ command = "run"
     expect({ reaps, launches }).toEqual({ reaps: 0, launches: 0 })
   }, 60_000)
 
-  test('the deferred-work stage reads only carried builds at 100 and 100,000 events', async () => {
+  test('the deferred-work stage reads only carried builds and attempts at 100 and 100,000 events', async () => {
     await deferredWorkReadBudget()
   }, 60_000)
 
