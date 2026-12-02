@@ -2144,35 +2144,74 @@ export async function ticketTargetingReadBudget(
   expect(costs[1]).toEqual(costs[0]!)
 }
 
-/** One fixture per population and listing path: a fresh source over
- * `population` tickets, all in `Ready`, none urgent. `native` is a service
- * answering `list-page`; `fallback` is one predating it. `requests` are the
- * ticket-service operations the source issued since `reset`, with their
- * response sizes; window rows must not vary in size with the population. */
+/** One fixture per population and listing path. `native` is a service
+ * answering `list-page` with completion criteria; `fallback` is one predating
+ * `list-page`. For population `P` the backing store holds:
+ *
+ * - `P` `Ready` tickets, none urgent, filed one second apart;
+ * - `P` older `Done` tickets completed in 2025, one second apart, every third
+ *   labelled `internal`;
+ * - one node `ENG-900000` in `Doing`, titled `TICKET_PAGE_NODE_TITLE`;
+ * - `TICKET_PAGE_RECENT_DONE` (9) recent `Done` tickets completed on
+ *   2026-06-01, one second apart, every third labelled `internal`, all
+ *   targeting the node.
+ *
+ * Ids, titles and timestamps are fixed width, so a window's bytes do not
+ * vary with the population. `requests` are the ticket-service operations the
+ * source issued since `reset`, with their response sizes; `rowsExamined` is
+ * the ticket rows the backing store examined since `reset`, across every
+ * statement. */
 export interface TicketPageFixture {
   source: TicketSource
   reset(): void
   statements(): number
   requests(): { operation: string; bytes: number }[]
+  rowsExamined(): number
 }
+
+/** The node title every `TicketPageFixture` population carries. */
+export const TICKET_PAGE_NODE_TITLE = 'node 900000'
+/** Recent done tickets in every `TicketPageFixture` population. */
+export const TICKET_PAGE_RECENT_DONE = 9
 
 /** A paged operator listing (per operator request and per dashboard page view)
  * through a hosted service that pages natively costs one `list-page` request
  * whose statements are the same, and whose bytes differ only by the width of
  * the total's digits, at 10 and 10,000 tickets. Against a service predating it,
- * the same listing reads every ticket through one `list-ready`. */
+ * the same listing reads every ticket through one `list-ready`.
+ *
+ * A completion digest (per operator or agent request: `since`/`until`,
+ * `excludeLabels`, order `completed`, `summary`) examines the same ticket
+ * rows at 10 and 10,000, across every statement of the request, the
+ * `states` prerequisite included, and reads no event. A range broader than
+ * `TICKET_COMPLETION_SCAN_LIMIT` refuses after examining at most the cap
+ * plus one rows, before any window statement. */
 export async function ticketPageReadBudget(
   fixture: (population: number, mode: 'native' | 'fallback') => Promise<TicketPageFixture>,
 ): Promise<void> {
   const { MemoryBuildStore } = await import('../store/memory')
   const { listOperatorTickets } = await import('../operator/tickets')
   const { ticketsSchema } = await import('../config/schema')
-  const tickets = ticketsSchema.parse({ source: 'hosted', teamKey: 'ENG', readyState: 'Ready' })
+  const { TICKET_COMPLETION_SCAN_LIMIT, TicketCompletionRangeTooBroad } = await import(
+    '../ports/tickets/completion'
+  )
+  const tickets = ticketsSchema.parse({
+    source: 'hosted',
+    teamKey: 'ENG',
+    readyState: 'Ready',
+    doneState: 'Done',
+  })
+  const contextFor = async () => ({ repo: 'repo', tickets, teamKey: 'ENG' })
   const populations = [10, 10_000] as const
+  const recent = TICKET_PAGE_RECENT_DONE
   const costs = new Map<string, { statements: number; bytes: number; ids: string[] }>()
+  const digests = new Map<
+    string,
+    { statements: number; bytes: number; stateBytes: number; rows: number; ids: string[] }
+  >()
   for (const mode of ['native', 'fallback'] as const)
     for (const population of populations) {
-      const { source, reset, statements, requests } = await fixture(population, mode)
+      const { source, reset, statements, requests, rowsExamined } = await fixture(population, mode)
       if (mode === 'native') expect(source.listPage).toBeDefined()
       else expect(source.listPage).toBeUndefined()
       for (const order of ['oldest', 'newest'] as const) {
@@ -2182,11 +2221,7 @@ export async function ticketPageReadBudget(
           repo: 'repo',
           state: 'Ready',
           page: { limit: 3, offset: 2, order },
-          backend: {
-            contextFor: async () => ({ repo: 'repo', tickets, teamKey: 'ENG' }),
-            sourceFor: () => source,
-            statesFor: () => ['Ready'],
-          },
+          backend: { contextFor, sourceFor: () => source, statesFor: () => ['Ready'] },
         })
         expect(queue.tickets).toHaveLength(3)
         expect(queue.total).toBe(population)
@@ -2199,6 +2234,80 @@ export async function ticketPageReadBudget(
           ids: queue.tickets.map((ticket) => ticket.ref.id),
         })
       }
+      // The completion digest, with the operator's `states` prerequisite
+      // served by the source as production serves it.
+      const backend = {
+        contextFor,
+        sourceFor: () => source,
+        statesFor: async () =>
+          source.listStates ? (await source.listStates()).map((state) => state.name) : ['Ready'],
+      }
+      for (const window of [
+        { since: '2026-06-01T00:00:00Z', until: '2026-06-02T00:00:00Z' },
+        { since: '2026-01-01T00:00:00Z' },
+      ]) {
+        reset()
+        const counting = countingStore(new MemoryBuildStore())
+        const queue = await listOperatorTickets({
+          store: counting.proxy,
+          repo: 'repo',
+          state: 'Done',
+          ...window,
+          excludeLabels: ['internal'],
+          summary: true,
+          page: { limit: 3, order: 'completed' },
+          backend,
+        })
+        expect(counting.calls).toEqual([])
+        expect(
+          requests()
+            .map((request) => request.operation)
+            .sort(),
+        ).toEqual([mode === 'native' ? 'list-page' : 'list-ready', 'states'])
+        expect(queue.total).toBe(recent - Math.ceil(recent / 3))
+        expect(queue.tickets).toHaveLength(3)
+        const times = queue.tickets.map((ticket) => Date.parse(ticket.resolvedAt!))
+        for (let i = 1; i < times.length; i++) expect(times[i]!).toBeLessThan(times[i - 1]!)
+        for (const ticket of queue.tickets) {
+          expect('body' in ticket).toBe(false)
+          expect(ticket.labels).not.toContain('internal')
+          expect(ticket.targetTitle).toBe(TICKET_PAGE_NODE_TITLE)
+        }
+        const bytesOf = (states: boolean) =>
+          requests()
+            .filter((request) => (request.operation === 'states') === states)
+            .reduce((total, request) => total + request.bytes, 0)
+        digests.set(`${mode}:${population}:${window.until ?? 'open'}`, {
+          statements: statements(),
+          bytes: bytesOf(false),
+          stateBytes: bytesOf(true),
+          rows: rowsExamined(),
+          ids: queue.tickets.map((ticket) => ticket.ref.id),
+        })
+      }
+      if (mode !== 'native') continue
+      // A range holding more rows than the cap: refused after the capped count
+      // scan. A window statement would examine another capped scan, so an exact
+      // row count of cap + 1 also proves no window ran.
+      reset()
+      const broad = listOperatorTickets({
+        store: new MemoryBuildStore(),
+        repo: 'repo',
+        state: 'Done',
+        since: '2025-01-01T00:00:00Z',
+        page: { limit: 3, order: 'completed' },
+        backend,
+      })
+      if (population + recent > TICKET_COMPLETION_SCAN_LIMIT) {
+        const refusal = await broad.catch((error: unknown) => error)
+        expect(refusal).toBeInstanceOf(TicketCompletionRangeTooBroad)
+        expect((refusal as InstanceType<typeof TicketCompletionRangeTooBroad>).limit).toBe(
+          TICKET_COMPLETION_SCAN_LIMIT,
+        )
+        expect(rowsExamined()).toBe(TICKET_COMPLETION_SCAN_LIMIT + 1)
+      } else {
+        expect((await broad).total).toBe(population + recent)
+      }
     }
   const digits = String(populations[1]).length - String(populations[0]).length
   for (const order of ['oldest', 'newest'] as const) {
@@ -2210,6 +2319,23 @@ export async function ticketPageReadBudget(
     // every ticket to produce it.
     const fallback = costs.get(`fallback:${populations[1]}:${order}`)!
     expect(fallback.ids).toEqual(large.ids)
+    expect(fallback.bytes).toBeGreaterThan(large.bytes * 100)
+  }
+  for (const until of ['2026-06-02T00:00:00Z', 'open']) {
+    const small = digests.get(`native:${populations[0]}:${until}`)!
+    const large = digests.get(`native:${populations[1]}:${until}`)!
+    expect(large.statements).toBe(small.statements)
+    // The page's total is the same at both sizes; the `states` answer differs
+    // only by the digits of its per-state counts.
+    expect(large.bytes).toBe(small.bytes)
+    expect(large.stateBytes - small.stateBytes).toBeLessThanOrEqual(digits * 5)
+    // The capped count scan and the window each examine the range only:
+    // unrelated older done and ready rows never enter any statement.
+    expect(small.rows).toBe(2 * recent)
+    expect(large.rows).toBe(2 * recent)
+    const fallback = digests.get(`fallback:${populations[1]}:${until}`)!
+    expect(fallback.ids).toEqual(large.ids)
+    expect(fallback.rows).toBeGreaterThanOrEqual(large.rows * 100)
     expect(fallback.bytes).toBeGreaterThan(large.bytes * 100)
   }
 }
@@ -2246,9 +2372,10 @@ export function ticketSearchRows(population: number): TicketSearchRow[] {
   })
 }
 
-/** Same shape as `TicketPageFixture`: a fresh source over `tickets`;
- * `native` is a service answering `search`, `predating` one without it. */
-export type TicketSearchFixture = TicketPageFixture
+/** Same shape as `TicketPageFixture` without row accounting: a fresh source
+ * over `tickets`; `native` is a service answering `search`, `predating` one
+ * without it. */
+export type TicketSearchFixture = Omit<TicketPageFixture, 'rowsExamined'>
 
 /** A search page (per operator or agent request) through a hosted service
  * that searches costs exactly one `search` request and one bounded statement,

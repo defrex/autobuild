@@ -180,6 +180,10 @@ export {
 } from '../ports/tickets/priority-labels'
 export { TicketSearchCursorInvalid, TicketSearchUnsupported } from '../ports/tickets/search'
 export {
+  TICKET_COMPLETION_SCAN_LIMIT,
+  TicketCompletionRangeTooBroad,
+} from '../ports/tickets/completion'
+export {
   TicketAssigneesUnsupported,
   refuseUnsupportedAssignees,
 } from '../ports/tickets/assignees'

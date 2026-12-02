@@ -133,6 +133,13 @@ function etagOf(json: unknown, link: string | undefined): string {
     .digest('hex')}"`
 }
 
+/** GitHub's `closed_at`: when the issue last closed, null while open. */
+function closedAt(issue: FakeIssue): string | null {
+  if (issue.state !== 'closed') return null
+  const closed = issue.history.findLast((entry) => entry.state === 'closed')
+  return closed === undefined ? null : new Date(closed.at).toISOString()
+}
+
 export class FakeGitHubIssues {
   readonly owner: string
   readonly name: string
@@ -1233,6 +1240,7 @@ export class FakeGitHubIssues {
       comments: issue.comments,
       created_at: issue.created_at,
       updated_at: issue.updated_at,
+      closed_at: closedAt(issue),
       ...(issue.pull_request
         ? { pull_request: { url: `${API}/repos/${repo}/pulls/${issue.number}` } }
         : {}),
