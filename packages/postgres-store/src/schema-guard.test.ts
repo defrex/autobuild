@@ -69,6 +69,8 @@ import {
   TICKET_SCHEMA_V7_CHECKSUM,
   TICKET_SCHEMA_V8_DDL,
   TICKET_SCHEMA_V8_CHECKSUM,
+  TICKET_SCHEMA_V9_DDL,
+  TICKET_SCHEMA_V9_CHECKSUM,
   TICKET_SCHEMA_V4_DDL,
   TICKET_SCHEMA_V4_CHECKSUM,
   TICKET_SCHEMA_V3_DDL,
@@ -128,6 +130,7 @@ export const FROZEN: Record<'build' | 'ticket' | 'auth', Map<number, FrozenSchem
     [6, { ddl: TICKET_SCHEMA_V6_DDL, checksum: TICKET_SCHEMA_V6_CHECKSUM }],
     [7, { ddl: TICKET_SCHEMA_V7_DDL, checksum: TICKET_SCHEMA_V7_CHECKSUM }],
     [8, { ddl: TICKET_SCHEMA_V8_DDL, checksum: TICKET_SCHEMA_V8_CHECKSUM }],
+    [9, { ddl: TICKET_SCHEMA_V9_DDL, checksum: TICKET_SCHEMA_V9_CHECKSUM }],
   ]),
   auth: new Map([
     [3, { ddl: AUTH_SCHEMA_V3_DDL, checksum: AUTH_SCHEMA_V3_CHECKSUM }],
@@ -166,8 +169,8 @@ const PINNED: Record<'build' | 'ticket' | 'auth', { version: number; checksum: s
     checksum: 'ea9891236d2aeca324f723735f205f10eeba6dfe4208e48c4cc249f20a79f466',
   },
   ticket: {
-    version: 9,
-    checksum: 'bc1fda2fa71e428e1c650d8379ba109f4fe57831afa346dd093b3344b0fac420',
+    version: 10,
+    checksum: 'c7301b36c46f1ba9d4e0f433a33e40c3b64234a363c36620a2aad723db48b6b8',
   },
   auth: {
     version: 4,

@@ -191,3 +191,29 @@ describe('github create with blockers into the ready state', () => {
     expect(github.count('create-issue')).toBe(1)
   })
 })
+
+describe('github completion facts', () => {
+  test('a completed child carries closed_at and its node title; open and not-planned do not', async () => {
+    const { github, tickets } = setup()
+    const node = github.fileIssue({ title: 'Feature', labels: ['node', 'autobuild:doing'] })
+    const child = ready(github)
+    github.uiAddSubIssue(node, child)
+    github.uiClose(child)
+    const done = await tickets.get(String(child))
+    expect(done).toMatchObject({
+      resolved: true,
+      resolvedAt: new Date(CLOCK).toISOString(),
+      target: String(node),
+      targetTitle: 'Feature',
+    })
+    // A listing reads the parent from its batch, title included.
+    const listed = (await tickets.listReady({ state: 'done' })).tickets
+    expect(listed.find((ticket) => ticket.ref.id === String(child))?.targetTitle).toBe('Feature')
+    const open = await tickets.get(String(ready(github)))
+    expect(open && 'resolvedAt' in open).toBe(false)
+    const declined = github.fileIssue({ state: 'closed', state_reason: 'not_planned' })
+    const rejected = await tickets.get(String(declined))
+    expect(rejected?.resolved).toBe(false)
+    expect(rejected && 'resolvedAt' in rejected).toBe(false)
+  })
+})
