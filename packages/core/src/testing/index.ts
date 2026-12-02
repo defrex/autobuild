@@ -164,3 +164,5 @@ export {
   encodeAgentContext,
   type AgentContextRecord,
 } from '../store/agent-context'
+
+export { checkRawWakeWriters, seedWakeHistory } from '../store/contract-wake'

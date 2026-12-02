@@ -1899,3 +1899,143 @@ if (testUrl)
       }
     }, 20_000)
   })
+
+/** The wake index's rows, wake positions aside, in comparable form. */
+async function wakeIndexRows(sql: SQL) {
+  const plain = (row: Record<string, unknown>) =>
+    Object.fromEntries(
+      Object.entries(row).map(([key, value]) => [
+        key,
+        value instanceof Date
+          ? value.toISOString()
+          : typeof value === 'bigint'
+            ? String(value)
+            : value,
+      ]),
+    )
+  const facts: Record<string, unknown>[] =
+    await sql`SELECT * FROM build_dispatch_facts ORDER BY slug`
+  return {
+    facts: facts.map(({ wake_position: _, ...row }) => plain(row)),
+    attachments: (await sql`SELECT * FROM build_pending_attachments ORDER BY slug`).map(plain),
+    rejections: (await sql`SELECT * FROM build_pending_rejections ORDER BY slug`).map(plain),
+    observations: (await sql`SELECT * FROM node_poll_observations ORDER BY slug, type`).map(plain),
+  }
+}
+
+if (testUrl)
+  test('the wake index backfill matches its triggers and initializes wake positions once', async () => {
+    const { manualClock, seedWakeHistory } = await import('@defrex/autobuild/testing')
+    const database = await isolatedDatabase()
+    const sql = new SQL(database.url)
+    const clock = manualClock()
+    const store = await openPostgresBuildStore(database.url, new MemoryBlobStore(), { clock })
+    try {
+      const { quietLast } = await seedWakeHistory(store, clock, 'repo')
+      const maintained = await wakeIndexRows(sql)
+      const changeHead = await store.getRepoChangePosition('repo')
+      const changed: { slug: string; position: string }[] =
+        await sql`SELECT slug, position::text AS position FROM build_change_positions`
+      const triggers: { name: string; table: string }[] = await sql`SELECT t.tgname AS name,
+          c.relname AS "table" FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+        WHERE NOT t.tgisinternal AND c.relnamespace = current_schema()::regnamespace
+          AND t.tgname LIKE 'ab\\_dispatch\\_%'`
+      for (const { name, table } of triggers)
+        await sql.unsafe(`DROP TRIGGER "${name}" ON "${table}"`)
+      await sql.unsafe(`DROP TABLE build_pending_attachments, build_pending_rejections,
+        node_poll_observations, build_dispatch_facts, repo_wake_positions`)
+      await migratePostgres(database.url)
+      expect(await wakeIndexRows(sql)).toEqual(maintained)
+      // A build last written by a quiet type starts at 0, every other at its
+      // change position; the head is their greatest and the counter never moves.
+      const wake = async () =>
+        Object.fromEntries(
+          (
+            (await sql`SELECT slug, wake_position::text AS position FROM build_dispatch_facts`) as {
+              slug: string
+              position: string
+            }[]
+          ).map(({ slug, position }) => [slug, position]),
+        )
+      const expected = Object.fromEntries(
+        changed.map(({ slug, position }) => [slug, quietLast.includes(slug) ? '0' : position]),
+      )
+      expect(await wake()).toEqual(expected)
+      const greatest = Object.values(expected).reduce(
+        (max, position) => (BigInt(position) > max ? BigInt(position) : max),
+        0n,
+      )
+      expect(await store.getRepoWakeHead('repo')).toBe(String(greatest))
+      expect(await store.getRepoChangePosition('repo')).toBe(changeHead)
+      // Rerunning migrate changes nothing.
+      await migratePostgres(database.url)
+      expect(await wakeIndexRows(sql)).toEqual(maintained)
+      expect(await wake()).toEqual(expected)
+    } finally {
+      await store.close()
+      await sql.close()
+      await database.cleanup()
+    }
+  })
+
+if (testUrl)
+  test('raw writers keep the wake index exact, leases included', async () => {
+    const { checkRawWakeWriters, DISPATCHER, manualClock } = await import(
+      '@defrex/autobuild/testing'
+    )
+    const database = await isolatedDatabase()
+    const sql = new SQL(database.url)
+    const clock = manualClock()
+    const store = await openPostgresBuildStore(database.url, new MemoryBlobStore(), { clock })
+    try {
+      await checkRawWakeWriters(
+        store,
+        clock,
+        (slug, seq, type, payload) =>
+          sql`INSERT INTO events (build, seq, ts, actor, type, payload)
+            VALUES (${slug}, ${seq}, ${clock().toISOString()}, ${DISPATCHER}, ${type}, ${payload})`,
+      )
+      await sql`UPDATE builds SET lease_holder = 'old', lease_expires_at = '2026-07-15T13:00:00Z'
+        WHERE slug = 'raw'`
+      const leased = (await store.listWorkBuilds('work/raw')).find((build) => build.slug === 'raw')
+      expect(leased?.due).toEqual({ lease: '2026-07-15T13:00:00.000Z' })
+    } finally {
+      await store.close()
+      await sql.close()
+      await database.cleanup()
+    }
+  })
+
+if (testUrl)
+  test('wake reads use the wake and partial work indexes', async () => {
+    const { WAKE_FEED_SQL, workBuildsQuery } = await import('./wake-index')
+    const database = await isolatedDatabase()
+    const sql = new SQL(database.url)
+    try {
+      const plans: [string, string, unknown[]][] = [
+        ['build_dispatch_wake', WAKE_FEED_SQL, ['repo', '0']],
+        ...(
+          [
+            ['build_dispatch_work', { kind: 'all' }],
+            ['build_dispatch_due', { kind: 'dueBy', value: '2026-07-15T12:00:00.000Z' }],
+            ['build_dispatch_pr', { kind: 'prNumber', value: 7 }],
+            ['build_dispatch_sha', { kind: 'headSha', value: 'a' }],
+            ['build_dispatch_branch', { kind: 'targetBranch', value: 'main' }],
+          ] as const
+        ).map(([index, query]): [string, string, unknown[]] => {
+          const { sql: text, params } = workBuildsQuery('repo', query)
+          return [index, text, params]
+        }),
+      ]
+      for (const [index, text, params] of plans) {
+        const plan = await sql.begin(async (tx) => {
+          await tx`SET LOCAL enable_seqscan = off`
+          return (await tx.unsafe(`EXPLAIN ${text}`, params)) as { 'QUERY PLAN': string }[]
+        })
+        expect(plan.map((row) => row['QUERY PLAN']).join('\n')).toContain(index)
+      }
+    } finally {
+      await sql.close()
+      await database.cleanup()
+    }
+  })

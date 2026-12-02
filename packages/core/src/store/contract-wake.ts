@@ -111,6 +111,125 @@ async function entry(store: BuildStore, repo: string, slug: string) {
 
 const slugs = (builds: readonly { slug: string }[]) => builds.map((build) => build.slug)
 
+/**
+ * A mixed history touching every dispatch fact, for the SQL adapters'
+ * backfill tests: they rebuild the wake index from the log and compare it
+ * with the trigger-maintained rows. `clock` must be the store's clock.
+ * Returns the builds whose latest write is quiet, which the migration rule
+ * initializes at wake position 0.
+ */
+export async function seedWakeHistory(
+  store: BuildStore,
+  clock: { set(iso: string): void },
+  repo: string,
+): Promise<{ quietLast: string[] }> {
+  let minute = 0
+  const step = () => clock.set(at(++minute))
+  const append = async (slug: string, event: EventWrite) => {
+    step()
+    await store.append(slug, event)
+  }
+  const create = async (slug: string, kind: 'work' | 'node' = 'work') => {
+    step()
+    await store.createBuild({ slug, repo, created: created(kind) })
+  }
+  await create('h-open')
+  await append(
+    'h-open',
+    write('pr.opened', { pr: { number: 7, url: 'https://example.invalid/7', headSha: SHA('a') } }),
+  )
+  expect(await store.claimLease('h-open', 'runner', 60_000)).toBe(true)
+  await create('h-merged')
+  await append('h-merged', provisioned('h-merged'))
+  await append('h-merged', write('pr.merged', { sha: SHA('c') }))
+  await append('h-merged', completed())
+  await create('h-reclaim')
+  await append('h-reclaim', hosted())
+  step()
+  const second = await store.append('h-reclaim', hosted())
+  await append('h-reclaim', write('pr-attachment.reclaimed', { hostedSeq: second.seq }))
+  await append('h-reclaim', completed('abandoned'))
+  await create('h-reject')
+  await append('h-reject', settled('p1'))
+  await append('h-reject', settled('p2'))
+  await append('h-reject', rejected('p1'))
+  await append('h-reject', completed('abandoned'))
+  await create('h-exec')
+  await append('h-exec', started('i1'))
+  await create('h-janitor')
+  await append('h-janitor', completed('abandoned'))
+  await append(
+    'h-janitor',
+    write('build.janitor-attempt-failed', {
+      firstFailureAt: at(0),
+      attempt: 1,
+      message: 'boom',
+      nextAttemptAt: at(500),
+    }),
+  )
+  await create('h-node', 'node')
+  const compared = { parentSha: SHA('a'), headSha: SHA('b'), ahead: 1 }
+  await append('h-node', write('node.compared', compared))
+  await append('h-node', pollChecked(at(0)))
+  await append('h-node', write('node.compared', { ...compared, ahead: 2 }))
+  await append(
+    'h-node',
+    write('optimization.objective-accepted', {
+      objective: objective(1),
+      revision: 1,
+      harnessPin: SHA('a'),
+      specRev: 0,
+    }),
+  )
+  await append('h-node', started('n1'))
+  await create('h-quiet')
+  await append('h-quiet', quiet())
+  step()
+  await store.createBuild({ slug: 'h-bare', repo })
+  return { quietLast: ['h-janitor', 'h-quiet'] }
+}
+
+/**
+ * The SQL adapters' older- and newer-writer check: `raw` inserts an event row
+ * the way another binary would, bypassing the store. A newer writer's unknown
+ * type wakes; an older writer's execution start on an optimization node is
+ * recorded but not folded, and the next current append folds that gap.
+ */
+export async function checkRawWakeWriters(
+  store: BuildStore,
+  clock: { advance(ms: number): void },
+  raw: (slug: string, seq: number, type: string, payload: unknown) => Promise<unknown>,
+): Promise<void> {
+  const repo = 'work/raw'
+  await store.createBuild({ slug: 'raw', repo })
+  const head = await store.getRepoWakeHead(repo)
+  await raw('raw', 1, 'future.fixture.control', {})
+  const feed = await store.listBuildsChangedSince(repo, head, { wake: true })
+  expect(slugs(feed.builds)).toEqual(['raw'])
+  expect(compareChangePositions(feed.position, head)).toBe(1)
+
+  await store.createBuild({ slug: 'opt', repo, created: created('node') })
+  await store.append(
+    'opt',
+    write('optimization.objective-accepted', {
+      objective: objective(1),
+      revision: 1,
+      harnessPin: SHA('a'),
+      specRev: 0,
+    }),
+  )
+  const hours = async () => (await entry(store, repo, 'opt'))?.due?.optimizationHours
+  await raw('opt', 3, 'execution.started', {
+    provider: 'local',
+    workspaceRef: '/ws',
+    instance: 'n1',
+  })
+  expect(await hours()).toBeUndefined()
+  clock.advance(60_000)
+  await store.append('opt', wake())
+  expect(await hours()).toBe(at(60))
+}
+
 export function describeWakeIndexContract(factory: BuildStoreFactory): void {
   describe('wake feed and head', () => {
     test('quiet events move the change feed only; wake events move the wake feed and head', async () => {
