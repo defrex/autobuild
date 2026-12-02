@@ -4,7 +4,8 @@
  * whichever visit recorded the restack conflict. The janitor visit that
  * replayed the conflict is not the only start path: the lease sweep starts a
  * held conflicted node with no runner, and a start a bounded pass cannot fit
- * is carried in `dispatcher.work-deferred` and runs first next pass.
+ * is carried in `dispatcher.work-deferred` and runs first next pass. A slow
+ * bounded first pass may instead stop before it reaches the node at all.
  *
  * The fake forge has no kernel repository capability, so every janitor
  * cascade visit returns before its transaction: each pass reproduces a
@@ -243,9 +244,19 @@ describe('a held conflicted node with no runner', () => {
       h.slow(deferred)
       const first = await h.invoke()
       if (deferred) {
+        // The slow pass cannot fit the node's start. It either reaches the
+        // provision and defers it into a hint, or, under the bounded pass's
+        // reserved admission and intake floor, never reaches the node. Either
+        // way nothing for the node starts in this pass.
         expect(nodeCalls(h)).toEqual([])
-        expect(first.provisioningDeferred).toBe(1)
-        expect((await h.hints()).at(-1)).toEqual([{ slug: NODE, step: 'provision' }])
+        expect(await provisions(h)).toBe(0)
+        const hint = ((await h.hints()).at(-1) ?? []) as Array<{ slug: string; step?: string }>
+        if (first.provisioningDeferred === 0) {
+          expect(hint.filter((entry) => entry.slug === NODE)).toEqual([])
+        } else {
+          expect(first.provisioningDeferred).toBe(1)
+          expect(hint).toEqual([{ slug: NODE, step: 'provision' }])
+        }
       }
       h.slow(false)
       await h.invoke()
