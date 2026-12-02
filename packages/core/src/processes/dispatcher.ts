@@ -10795,6 +10795,9 @@ export class Dispatcher {
       now - this.janitorDepositedAt < JANITOR_VISITS_DEPOSIT_INTERVAL_MS
     )
       return
+    // A repository with no record yet has nowhere to keep them; the samples
+    // stay buffered. Known from this tick's journal refresh, never a read.
+    if (!this.store.journalRecorded()) return
     const pending = this.janitorBuffer.take()
     if (pending === undefined) return
     const content: JanitorVisitsArtifact = {
