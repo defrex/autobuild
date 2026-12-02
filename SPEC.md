@@ -2202,6 +2202,14 @@ The verdict vocabulary is phase-dependent and the CLI enforces it: review
 phases accept `approve|revise|escalate`; agent-verify steps accept
 `pass|fail|skip` (`fail` requires a report; `skip` requires a reason).
 Deterministic checks never touch the CLI — the kernel runs them directly.
+When a check's command dies from a signal (exit status 128+N), its
+`verify-report:<step>` names the signal on its first line and records
+`signal` and `runnerShutdown` in artifact metadata. `runnerShutdown: false`
+means the runner's own shutdown was not in effect, so another process sent
+the signal; the failure is counted as usual. A check the runner's own
+shutdown kills deposits only an uncounted report artifact with
+`runnerShutdown: true` and appends no event, so no attempt is spent and the
+step reruns after relaunch. No event payload changes.
 Exact flags and validation live with the CLI implementation and its tests.
 
 ### 8.3 What `ab context` materializes
