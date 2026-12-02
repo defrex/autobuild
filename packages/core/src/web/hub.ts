@@ -7,8 +7,10 @@ export interface WebModelHubOptions {
   /** Pull mode: the hub reads frames itself while anyone is connected. Absent
    * is push mode: the hub reads nothing and serves what `publish` hands it. */
   source?: WebFrameSource
-  /** The store reads over a network; the refresh cadence adapts as the viewer's does. */
-  networkReads?: boolean
+  /** The store reads over a network; the refresh cadence adapts as the viewer's
+   * does. A thunk is evaluated each time a refresh loop starts, for an owner
+   * whose store opens after the hub. */
+  networkReads?: boolean | (() => boolean)
   scheduler?: RefreshScheduler
   /** Called once per failure streak; a later success resets it. */
   onError?: (error: unknown) => void
@@ -26,8 +28,7 @@ export interface WebModelHubOptions {
  * stops at its next store stage.
  *
  * Without a source the hub is in push mode: it owns no loop and reads
- * nothing, and its owner publishes frames from reads it already makes
- * (`ab dispatch --web`).
+ * nothing, and its owner publishes frames from reads it already makes.
  */
 export class WebModelHub {
   private readonly listeners = new Set<WebFrameListener>()
@@ -60,7 +61,9 @@ export class WebModelHub {
       this.refresh = new DashboardRefresh(
         () => this.tick(),
         this.opts.scheduler,
-        this.opts.networkReads,
+        typeof this.opts.networkReads === 'function'
+          ? this.opts.networkReads()
+          : this.opts.networkReads,
       )
       void this.refresh.request()
     }

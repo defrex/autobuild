@@ -10,8 +10,8 @@ import type { WebFrame } from './protocol'
 /**
  * The web UI's repository frame for `facts`, the repository value a store
  * read returned: the dashboard header facts that come from repository-scope
- * values only, plus the notice. Pure. `ab dispatch --web` pushes exactly this
- * frame; `ab web` adds the overview to it (`overview-source.ts`). `live` asks
+ * values only, plus the notice. Pure. The overview source (`overview-source.ts`)
+ * adds the overview to it for `ab web` and `ab dispatch --web`. `live` asks
  * for the fast cadence.
  */
 export function projectRepositoryFrame(
