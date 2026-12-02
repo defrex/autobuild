@@ -1738,6 +1738,40 @@ describe('VercelSandboxProvider', () => {
         expect(timeout.message).toContain(part)
     })
 
+    test('a failing or hung Bun version check after the install keeps its diagnostics', async () => {
+      const isVersionCheck = (params: Record<string, unknown>) =>
+        params.cmd === VERCEL_BUN_EXECUTABLE &&
+        (params.args as string[] | undefined)?.[0] === '--version'
+      const failed = harness()
+      failed.sandbox.failCommand = isVersionCheck
+      failed.sandbox.failureStderr = 'version probe failed'
+
+      const failure = await rejection(failed.provider.provision(request))
+
+      expect(failure).toBeInstanceOf(WorkspaceCleanupRequired)
+      for (const part of [
+        'could not verify provisioned Bun 1.4.4',
+        `sandbox command ${VERCEL_BUN_EXECUTABLE} exited 1`,
+        `argv: ${VERCEL_BUN_EXECUTABLE} --version`,
+        'version probe failed',
+      ])
+        expect(failure.message).toContain(part)
+      expect(failure.message).not.toContain('reports no version')
+
+      const hung = harness({ provisioningTimeouts: { bun: 50, grace: 20 } })
+      hung.sandbox.commandGate = (params) =>
+        isVersionCheck(params) ? parkUntilAborted().park(params) : undefined
+
+      const timeout = await rejection(hung.provider.provision(request))
+
+      for (const part of [
+        'could not verify provisioned Bun 1.4.4',
+        `sandbox command ${VERCEL_BUN_EXECUTABLE} exceeded its`,
+        'provisioning timeout',
+      ])
+        expect(timeout.message).toContain(part)
+    })
+
     test('an invocation abort stops a parked step promptly and runs nothing after it', async () => {
       const h = harness({ provisioning: [{ name: 'browser-deps', command: 'apt-get update' }] })
       const gate = parkUntilAborted()
@@ -2731,7 +2765,7 @@ describe('VercelSandboxProvider', () => {
           command.cmd === VERCEL_BUN_EXECUTABLE &&
           (command.args as string[] | undefined)?.[0] === '--version'
       },
-      messages: [/found no version \(pin 1\.4\.4\).*release and reprovision/],
+      messages: [/found no version \(pin 1\.4\.4\).*exited 1.*release and reprovision/s],
     },
     {
       name: 'cannot reach the pin',

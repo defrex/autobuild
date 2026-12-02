@@ -1026,22 +1026,33 @@ function bunProvisioningError(image: string, operation: string, error: unknown):
 }
 
 /** The trimmed `bun --version` output of the provisioned executable, or
- * undefined when it cannot run or prints nothing. */
+ * undefined when it prints nothing. A command that fails or times out
+ * rejects with the runner's diagnostics. */
+async function bunVersion(
+  sandbox: VercelSandboxHandle,
+  signal?: AbortSignal,
+  bound?: CommandBound,
+): Promise<string | undefined> {
+  const version = (
+    await readableCommand(sandbox, {
+      cmd: VERCEL_BUN_EXECUTABLE,
+      args: ['--version'],
+      ...(signal === undefined ? {} : { signal }),
+      ...bound,
+    })
+  ).trim()
+  return version === '' ? undefined : version
+}
+
+/** {@link bunVersion} for an optional preflight: undefined when the
+ * executable cannot run, so the caller reinstalls at the pin. */
 async function reportedBunVersion(
   sandbox: VercelSandboxHandle,
   signal?: AbortSignal,
   bound?: CommandBound,
 ): Promise<string | undefined> {
   try {
-    const version = (
-      await readableCommand(sandbox, {
-        cmd: VERCEL_BUN_EXECUTABLE,
-        args: ['--version'],
-        ...(signal === undefined ? {} : { signal }),
-        ...bound,
-      })
-    ).trim()
-    return version === '' ? undefined : version
+    return await bunVersion(sandbox, signal, bound)
   } catch (error) {
     if (signal?.aborted) throw error
     return undefined
@@ -1069,7 +1080,15 @@ async function provisionBun(
     if (signal?.aborted) throw error
     throw bunProvisioningError(image, 'provision', error)
   }
-  const reported = await reportedBunVersion(sandbox, signal, bound)
+  // Verification after an install is mandatory: a failing or hung version
+  // check keeps its command diagnostics instead of reading as "no version".
+  let reported: string | undefined
+  try {
+    reported = await bunVersion(sandbox, signal, bound)
+  } catch (error) {
+    if (signal?.aborted) throw error
+    throw bunProvisioningError(image, 'verify provisioned', error)
+  }
   if (reported !== VERCEL_BUN_VERSION) {
     throw bunProvisioningError(
       image,
