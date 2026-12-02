@@ -13,7 +13,6 @@ import { readOnlyStore } from '../web/read-only'
 import { OverviewFrameSource } from '../web/overview-source'
 import { DashboardBuildPollCache, type DashboardPollSnapshot } from '../cli/dashboard/poll'
 import { configSchema } from '../config/schema'
-import { projectRepositoryFrame } from '../web/repository-source'
 import { finishedOutcomeText } from '../cli/dashboard/vocabulary'
 import { measureStoreReads } from './reduced-read-budget'
 import type { WebServerStarter } from '../web/server'
@@ -28,6 +27,8 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { FakeRefreshScheduler } from './refresh-scheduler'
+import type { RefreshScheduler } from '../cli/dashboard/refresh'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import type { BuildStore } from '../store/types'
 import type { RepositoryEvent } from '../events/repository'
 import type { DashboardModel } from '../cli/dashboard/model'
@@ -745,8 +746,12 @@ const overviewBuildReads = (slug: string) => [
 
 /** Count every store call by name; reduced-value reads also by scope kind,
  * with `reducers` by reducer name too, and with `slugs` every build-scope
- * call also by the build it names. */
-function countingStore(store: BuildStore, opts: { reducers?: boolean; slugs?: boolean } = {}) {
+ * call also by the build it names. `record` also sees each label as it is
+ * called, in the caller's async context. */
+function countingStore(
+  store: BuildStore,
+  opts: { reducers?: boolean; slugs?: boolean; record?: (name: string) => void } = {},
+) {
   const calls: string[] = []
   const label = (name: string, args: unknown[]): string => {
     const scope = args[0] as string | { kind?: string; slug?: string; build?: string }
@@ -768,7 +773,9 @@ function countingStore(store: BuildStore, opts: { reducers?: boolean; slugs?: bo
       const value = Reflect.get(target, key, receiver)
       if (typeof value !== 'function') return value
       return (...args: unknown[]) => {
-        calls.push(label(String(key), args))
+        const name = label(String(key), args)
+        calls.push(name)
+        opts.record?.(name)
         return Reflect.apply(value, target, args)
       }
     },
@@ -1232,30 +1239,48 @@ async function webOverviewReadBudget(store: BuildStore, backing: BuildStore): Pr
   expect(results[100_000]).toEqual(results[100]!)
 }
 
-/** Subscribers to a push hub: one from the start, ten more joining mid-run. */
-class WebSubscribers {
+/** The async context of the dispatcher hub's reads in `webPresentationParity`:
+ * its scheduler callbacks and subscriptions run inside it, so every store call
+ * they cause is attributed to the web, and every other call to dispatch. */
+const hubRead = new AsyncLocalStorage<true>()
+
+/** The store methods `ab web`'s overview may call (`OverviewFrameReader`). */
+const OVERVIEW_READS = new Set([
+  'getRepoChangePosition',
+  'getRepo',
+  'getReducerValue',
+  'getRepoArtifact',
+  'getBuild',
+  'listBuildsChangedSince',
+  'listStreams',
+  'getArtifact',
+])
+
+/** Browser tabs on the dispatcher's hub: one from the start, ten more
+ * joining mid-run. They subscribe inside the hub's read context. */
+class WebTabs {
   readonly early: string[] = []
   readonly late: string[][] = []
-  /** Frames handed to the hub, including unchanged ones it does not fan out. */
-  published = 0
+  private readonly offs: (() => void)[] = []
   constructor(private readonly hub: DispatchWeb['hub']) {
-    const publish = hub.publish.bind(hub)
-    hub.publish = (frame) => {
-      this.published++
-      publish(frame)
-    }
-    hub.subscribe((json) => this.early.push(json))
+    this.subscribe(this.early)
+  }
+  private subscribe(list: string[]): void {
+    this.offs.push(hubRead.run(true, () => this.hub.subscribe((json) => list.push(json))))
   }
   join(): void {
     for (let i = 0; i < 10; i++) {
       const list: string[] = []
       this.late.push(list)
-      this.hub.subscribe((json) => list.push(json))
+      this.subscribe(list)
     }
   }
-  /** Every subscriber saw the same frames from when it joined, ending at the
-   * repository frame (header and notice) for the repository's current facts. */
-  async expectConsistent(store: BuildStore, repo: string): Promise<void> {
+  leave(): void {
+    for (const off of this.offs.splice(0)) off()
+  }
+  /** Every tab saw the same frames from when it joined, the last carrying
+   * `overview`; returns that last frame. */
+  consistent(): WebFrame {
     expect(this.early.length).toBeGreaterThan(0)
     expect(this.late).toHaveLength(10)
     for (const list of this.late) {
@@ -1263,101 +1288,293 @@ class WebSubscribers {
       expect(list.length).toBeGreaterThan(0)
       expect(this.early.slice(this.early.length - list.length)).toEqual(list)
     }
-    const facts = (await readRepositoryFacts(store, repo)).value
-    // The change position is the browser's refetch signal, stamped on top.
-    const { position: _position, ...last } = JSON.parse(this.early.at(-1)!) as WebFrame
-    expect(last).toEqual(JSON.parse(JSON.stringify(projectRepositoryFrame(repo, facts).frame)))
+    const last = JSON.parse(this.early.at(-1)!) as WebFrame
+    expect(last.overview).toBeDefined()
+    return last
   }
+}
+
+type ParityRun = 'plain' | 'idle' | 'subscribed'
+type ParitySize = 'small' | 'large'
+interface ParityWindow {
+  calls: Record<string, number>
+  rows: number
+}
+interface ParityResult {
+  /** Dispatch's own store calls: every call outside the hub's context. */
+  dispatch: Record<string, number>
+  /** Journal rows outside the hub's poll windows. */
+  rows: number
+  windows: Record<string, ParityWindow>
 }
 
 interface ParityContext {
   /** The counted store the run must read through. */
   store: BuildStore
   repo: string
-  /** Absent for the run without a web UI. Binds no socket. */
-  start: WebServerStarter | undefined
-  /** The web a frontend mode serves, as `abDispatch` would start it. */
+  /** `abDispatch`'s `web` options; absent for the run without a web UI. */
+  web: NonNullable<Parameters<typeof abDispatch>[0]['web']> | undefined
+  /** The web a frontend mode serves, as `abDispatch` would start it, with
+   * the counted store attached. */
   openWeb(): Promise<DispatchWeb | undefined>
+  /** One hub refresh at a quiescent point of the mode's script, recorded
+   * under `label`. A no-op unless a browser is connected. */
+  poll(label: string): Promise<void>
   /** Ten more browser tabs connect. */
   join(): void
+  /** A build created and completed between two polls. */
+  blink(): Promise<void>
+  /** The last window: the served frame matches `ab web`'s for the current
+   * state, then every tab leaves and the hub reads nothing more. */
+  finish(): Promise<void>
 }
 
 /**
- * `ab dispatch --web` adds no store reads beyond its frames' change position
- * (RFC 0007 §4.4, §9.3). In each mode the same script runs twice on fresh,
- * identical repositories, once without the web UI and once with one
- * subscriber from the start and ten joining mid-run. The store-call
- * histograms and journal rows must be equal, except that the kernel path,
- * whose journal refresh samples no position, reads one
- * `getRepoChangePosition` per frame it publishes to a connected browser; the
- * frontends pass the position their refresh sampled. The frame the web
- * serves must be the repository frame for the repository's facts: `ab
- * dispatch --web` pushes the header and notice, not the overview.
+ * `ab dispatch --web` serves `ab web`'s overview at `ab web`'s bounded cost,
+ * and reads nothing while no browser is connected (SPEC §14). Each mode's
+ * script runs on fresh repositories:
+ *
+ * - `plain` without the web UI, `idle` with it bound but never subscribed,
+ *   and `subscribed` with one tab from the start and ten joining mid-run,
+ *   all at the small size;
+ * - `subscribed` again at the large size, whose repository adds finished
+ *   builds and neutral journal events before the run. Every saved value the
+ *   overview reads is materialized first at both sizes.
+ *
+ * `idle` makes exactly `plain`'s store calls and journal rows, and its hub
+ * never starts a loop. In `subscribed`, the hub reads only inside the
+ * script's poll windows, at quiescent points, through `ab web`'s overview
+ * reads and never history: a cold start reads both rollups; an unchanged poll
+ * reads only the change position and no rows; repository activity reads the
+ * repository facts and the changed-builds feed; a build created and completed
+ * between polls reads that build and one roster; once the tabs leave nothing
+ * is read. Its other calls equal `plain`'s, with no more rows (the hub may
+ * advance a shared saved value first). The windows are the same at both
+ * sizes, and the last frame is the one a fresh `ab web` source serves.
  */
 async function webPresentationParity(store: BuildStore, backing: BuildStore): Promise<void> {
   const slices = countJournalSlices(backing)
+  const clock = () => new Date(1000)
   const parity = async (
     mode: string,
-    prepare: (repo: string) => Promise<void>,
+    configure: ((repo: string) => Promise<void>) | undefined,
     run: (context: ParityContext) => Promise<void>,
   ) => {
-    const results: { calls: Record<string, number>; rows: number }[] = []
-    let frames = 0
-    for (const withWeb of [false, true]) {
-      const repo = `https://github.com/budget/web-parity-${mode}-${withWeb ? 'web' : 'plain'}`
+    const cases: [ParityRun, ParitySize][] = [
+      ['plain', 'small'],
+      ['idle', 'small'],
+      ['subscribed', 'small'],
+      ['subscribed', 'large'],
+    ]
+    const results: Partial<Record<`${ParityRun}@${ParitySize}`, ParityResult>> = {}
+    for (const [runKind, size] of cases) {
+      const name = `web-parity-${mode}-${runKind}-${size}`
+      const repo = `https://github.com/budget/${name}`
+      // Slugs are store-wide; histograms drop this prefix so runs compare.
+      const prefix = `${name}-`
       await backing.ensureRepo(repo)
-      await prepare(repo)
-      // The one canonical materialization precedes either run.
+      if (size === 'large') {
+        for (let i = 0; i < 30; i++) {
+          const slug = `${prefix}done-${i}`
+          await backing.createBuild({
+            slug,
+            repo,
+            created: {
+              actor: DISPATCHER,
+              type: 'build.created',
+              payload: {
+                ticket: { source: 'file', id: slug, title: slug },
+                repo,
+                baseBranch: 'main',
+              },
+            },
+          })
+          await backing.append(slug, {
+            actor: DISPATCHER,
+            type: 'build.completed',
+            payload: { outcome: 'merged' },
+          })
+        }
+        for (let i = 0; i < 500; i++) await activity(repo, i % 2 === 0)
+      }
+      await configure?.(repo)
+      // The canonical materializations precede every run.
       await readRepositoryFacts(store, repo)
-      const counter = countingStore(store, { reducers: true })
-      let subscribers: WebSubscribers | undefined
+      await store.getReducerValue({ kind: 'rollup', repo }, { reducer: 'buildRoster' })
+      await store.getReducerValue({ kind: 'rollup', repo }, { reducer: 'doneEscalations' })
+
+      const dispatchCalls: string[] = []
+      const strayHub: string[] = []
+      const inWindow: string[] = []
+      let window: string[] | undefined
+      const counter = countingStore(store, {
+        reducers: true,
+        slugs: true,
+        record: (call) => {
+          if (hubRead.getStore() === true) (window ?? strayHub).push(call)
+          else {
+            dispatchCalls.push(call)
+            if (window !== undefined) inWindow.push(call)
+          }
+        },
+      })
+      const time = new FakeRefreshScheduler()
+      const scheduler: RefreshScheduler = {
+        now: () => time.now(),
+        set: (callback, delay) => time.set(() => hubRead.run(true, callback), delay),
+        clear: (handle) => time.clear(handle),
+      }
+      let hub: DispatchWeb['hub'] | undefined
+      let tabs: WebTabs | undefined
       const start: WebServerStarter = async (opts) => {
-        subscribers = new WebSubscribers(opts.hub)
+        hub = opts.hub
+        if (runKind === 'subscribed') tabs = new WebTabs(opts.hub)
         return { url: 'http://127.0.0.1:1/', port: 1, stop: async () => {} }
+      }
+      const web = runKind === 'plain' ? undefined : { port: 0, json: true, start, scheduler, clock }
+      const windows: Record<string, ParityWindow> = {}
+      let excludedRows = 0
+      const normalize = (calls: string[]) => {
+        const counts: Record<string, number> = {}
+        for (const call of [...calls].sort()) {
+          const key = call.replaceAll(prefix, '')
+          counts[key] = (counts[key] ?? 0) + 1
+        }
+        return counts
+      }
+      const poll = async (label: string) => {
+        if (tabs === undefined) return
+        expect(windows[label]).toBeUndefined()
+        // Exactly the hub's next scheduled refresh.
+        expect(time.tasks.size).toBe(1)
+        const due = [...time.tasks.values()][0]!.at
+        const calls: string[] = []
+        window = calls
+        const before = slices?.rows() ?? 0
+        await time.advance(due - time.current + 1)
+        await hub!.join()
+        const rows = (slices?.rows() ?? 0) - before
+        window = undefined
+        excludedRows += rows
+        // A dispatch read inside a window would blur its row count.
+        expect({ label, dispatch: inWindow.splice(0) }).toEqual({ label, dispatch: [] })
+        windows[label] = { calls: normalize(calls), rows }
       }
       slices?.reset()
       await run({
         store: counter.proxy,
         repo,
-        start: withWeb ? start : undefined,
-        openWeb: async () =>
-          withWeb
-            ? startDispatchWeb({
-                options: { port: 0, json: true },
+        web,
+        openWeb: async () => {
+          if (web === undefined) return undefined
+          const opened = await startDispatchWeb({
+            options: { port: web.port, json: web.json },
+            repo,
+            env: {},
+            stdout: () => {},
+            stderr: () => {},
+            start,
+            scheduler,
+            clock,
+          })
+          opened?.attachStore(counter.proxy)
+          return opened
+        },
+        poll,
+        join: () => tabs?.join(),
+        blink: async () => {
+          const slug = `${prefix}blink`
+          await backing.createBuild({
+            slug,
+            repo,
+            created: {
+              actor: DISPATCHER,
+              type: 'build.created',
+              payload: {
+                ticket: { source: 'file', id: slug, title: slug },
                 repo,
-                env: {},
-                stdout: () => {},
-                stderr: () => {},
-                start,
-              })
-            : undefined,
-        join: () => subscribers?.join(),
+                baseBranch: 'main',
+              },
+            },
+          })
+          await backing.append(slug, {
+            actor: DISPATCHER,
+            type: 'build.completed',
+            payload: { outcome: 'merged' },
+          })
+        },
+        finish: async () => {
+          await poll('final')
+          if (tabs === undefined) return
+          const last = tabs.consistent()
+          // `ab web` over the same state, as a fresh process would serve it.
+          const before = slices?.rows() ?? 0
+          const served = (
+            await new OverviewFrameSource(readOnlyStore(store), repo, { clock }).read()
+          ).frame
+          excludedRows += (slices?.rows() ?? 0) - before
+          expect(last).toEqual(JSON.parse(JSON.stringify(served)))
+          tabs.leave()
+          expect(hub!.subscribers).toBe(0)
+          await time.advance(60_000)
+          await hub!.join()
+          expect(time.tasks.size).toBe(0)
+        },
       })
-      const rows = slices?.rows() ?? 0
-      if (withWeb) {
-        await subscribers!.expectConsistent(store, repo)
-        frames = subscribers!.published
+      const rows = (slices?.rows() ?? 0) - excludedRows
+      expect(strayHub).toEqual([])
+      if (hub !== undefined) {
+        expect(time.tasks.size).toBe(0)
+        if (runKind === 'idle') expect(hub.subscribers).toBe(0)
       }
-      const calls = counter.histogram()
+      const dispatch = normalize(dispatchCalls)
       // The frontend's upgrade-release check runs on a wall-clock timer, not
       // per refresh, so a slow run may add one; it is not a presentation read.
-      delete calls['getReducerValue:repo:dispatchUpgrade']
-      results.push({ calls, rows })
+      delete dispatch['getReducerValue:repo:dispatchUpgrade']
+      results[`${runKind}@${size}`] = { dispatch, rows, windows }
     }
-    if (mode === 'kernel') {
-      const position = (result: { calls: Record<string, number> }) => {
-        const count = result.calls.getRepoChangePosition ?? 0
-        delete result.calls.getRepoChangePosition
-        return count
-      }
-      const added = position(results[1]!) - position(results[0]!)
-      // At most one per frame handed to the hub (it fans out only changed
-      // frames, so delivered frames undercount); at least one, so the signal
-      // is real.
-      expect(added).toBeGreaterThan(0)
-      expect(added).toBeLessThanOrEqual(frames)
-    }
-    expect({ mode, ...results[1] }).toEqual({ mode, ...results[0] })
+    const plain = results['plain@small']!
+    const idle = results['idle@small']!
+    const small = results['subscribed@small']!
+    const large = results['subscribed@large']!
+    // No browser: exactly dispatch's own reads.
+    expect({ mode, dispatch: idle.dispatch, rows: idle.rows, windows: idle.windows }).toEqual({
+      mode,
+      dispatch: plain.dispatch,
+      rows: plain.rows,
+      windows: {},
+    })
+    // A browser adds only the hub's windows.
+    expect({ mode, dispatch: small.dispatch }).toEqual({ mode, dispatch: plain.dispatch })
+    expect(small.rows).toBeLessThanOrEqual(plain.rows)
+    // Bounded: the same windows at both sizes.
+    expect({ mode, windows: large.windows }).toEqual({ mode, windows: small.windows })
+    const { windows } = small
+    expect(Object.keys(windows)).toEqual(['cold', 'idle', 'activity', 'membership', 'final'])
+    for (const [label, window] of Object.entries(windows))
+      for (const call of Object.keys(window.calls))
+        expect({ label, call, overview: OVERVIEW_READS.has(call.split(':')[0]!) }).toEqual({
+          label,
+          call,
+          overview: true,
+        })
+    const buildScope = (calls: Record<string, number>) =>
+      Object.keys(calls).filter((call) =>
+        /^(getBuild|getArtifact|listStreams|getReducerValue:build):/u.test(call),
+      )
+    const cold = windows.cold!.calls
+    expect(cold['getReducerValue:rollup:buildRoster']).toBe(1)
+    expect(cold['getReducerValue:rollup:doneEscalations']).toBe(1)
+    expect(buildScope(cold)).toEqual([])
+    expect(windows.idle).toEqual({ calls: { getRepoChangePosition: 1 }, rows: 0 })
+    const moved = windows.activity!.calls
+    expect(moved.listBuildsChangedSince).toBe(1)
+    expect(buildScope(moved)).toEqual([])
+    expect(moved['getReducerValue:rollup:buildRoster']).toBeUndefined()
+    const membership = windows.membership!.calls
+    expect(buildScope(membership).length).toBeGreaterThan(0)
+    expect(buildScope(membership).every((call) => call.endsWith(':blink'))).toBe(true)
+    expect(membership['getReducerValue:rollup:buildRoster']).toBe(1)
   }
   const configured = async (repo: string) => {
     const config = await backing.putRepoArtifact(repo, {
@@ -1379,12 +1596,13 @@ async function webPresentationParity(store: BuildStore, backing: BuildStore): Pr
       },
     })
   }
-  const activity = (repo: string, enabled: boolean) =>
-    backing.appendRepo(repo, {
+  function activity(repo: string, enabled: boolean) {
+    return backing.appendRepo(repo, {
       actor: humanActor('budget'),
       type: 'dispatcher.pause-set',
       payload: { enabled },
     })
+  }
   const terminal = (interactive: boolean) => ({
     columns: 100,
     rows: 24,
@@ -1396,62 +1614,64 @@ async function webPresentationParity(store: BuildStore, backing: BuildStore): Pr
     ),
   })
 
-  // TTY dispatch: the frontend's own refreshes feed the web.
-  await parity(
-    'tty',
-    async () => {},
-    async ({ store, repo, openWeb, join }) => {
-      const web = await openWeb()
-      let now = 0
-      let finish!: (result: DispatchChildResult) => void
-      let started!: () => void
-      const startup = new Promise<void>((resolve) => {
-        started = resolve
-      })
-      const frontend = new DispatchFrontend({
-        repo,
-        storeRef: 'test',
-        store,
-        env: {},
-        once: true,
-        clock: () => new Date(now),
-        input: { start: () => () => {} },
-        terminal: terminal(true),
-        ...(web ? { web: { dispatch: web } } : {}),
-        launchChild: () => {
-          const completed = new Promise<DispatchChildResult>((resolve) => {
-            finish = resolve
-          })
-          void configured(repo).then(started)
-          return { completed, stop: async () => {} }
-        },
-      })
-      const running = frontend.run()
-      await startup
-      const refresh = () => (frontend as unknown as { renderOnce(): Promise<void> }).renderOnce()
-      await refresh()
-      await activity(repo, true)
-      now += 6000
-      await refresh()
-      join()
-      await activity(repo, false)
-      now += 6000
-      await refresh()
-      now += 500
-      await refresh()
-      finish({ outcome: 'normal', exitCode: 0 })
-      await running
-      await web?.close()
-    },
-  )
+  // TTY dispatch: the frontend's own refreshes run beside the hub's.
+  await parity('tty', undefined, async ({ store, repo, openWeb, poll, join, blink, finish }) => {
+    const web = await openWeb()
+    let now = 0
+    let complete!: (result: DispatchChildResult) => void
+    let started!: () => void
+    const startup = new Promise<void>((resolve) => {
+      started = resolve
+    })
+    const frontend = new DispatchFrontend({
+      repo,
+      storeRef: 'test',
+      store,
+      env: {},
+      once: true,
+      clock: () => new Date(now),
+      input: { start: () => () => {} },
+      terminal: terminal(true),
+      ...(web ? { web: { dispatch: web } } : {}),
+      launchChild: () => {
+        const completed = new Promise<DispatchChildResult>((resolve) => {
+          complete = resolve
+        })
+        void configured(repo).then(started)
+        return { completed, stop: async () => {} }
+      },
+    })
+    const running = frontend.run()
+    await startup
+    const refresh = () => (frontend as unknown as { renderOnce(): Promise<void> }).renderOnce()
+    await refresh()
+    await poll('cold')
+    await poll('idle')
+    await activity(repo, true)
+    await poll('activity')
+    now += 6000
+    await refresh()
+    join()
+    await blink()
+    await poll('membership')
+    await activity(repo, false)
+    now += 6000
+    await refresh()
+    now += 500
+    await refresh()
+    await finish()
+    complete({ outcome: 'normal', exitCode: 0 })
+    await running
+    await web?.close()
+  })
 
-  // Viewers: the viewer loop feeds the web. Without a TTY, abDispatch
+  // Viewers: the viewer loop runs beside the hub. Without a TTY, abDispatch
   // discards the text frames; the sink here only marks the first frame.
   for (const interactive of [true, false])
     await parity(
       interactive ? 'tty-viewer' : 'plain-viewer',
       configured,
-      async ({ store, repo, openWeb, join }) => {
+      async ({ store, repo, openWeb, poll, join, blink, finish }) => {
         const web = await openWeb()
         let now = 0
         const controller = new AbortController()
@@ -1492,22 +1712,34 @@ async function webPresentationParity(store: BuildStore, backing: BuildStore): Pr
         const readFrame = () => (frontend as unknown as { readFrame(): Promise<void> }).readFrame()
         const running = frontend.run()
         await firstFrame
+        // The first frame paints mid-read, then the refresh loop starts with
+        // a read of its own; both finish before the first window.
+        const loop = frontend as unknown as { refresh?: { join(): Promise<void> } }
+        for (let i = 0; loop.refresh === undefined && i < 5000; i++) await Bun.sleep(1)
+        await loop.refresh!.join()
+        await poll('cold')
+        await poll('idle')
         await activity(repo, true)
+        await poll('activity')
         now += 500
         await readFrame()
         join()
+        await blink()
+        await poll('membership')
         await activity(repo, false)
         now += 500
         await readFrame()
         now += 500
         await readFrame()
+        await finish()
         controller.abort()
         await running
         await web?.close()
       },
     )
 
-  // Plain dispatch: the kernel's repository-view refreshes feed the web.
+  // Plain dispatch: the kernel's loop runs beside the hub; each window sits
+  // in the loop's sleep, between ticks.
   const directory = await mkdtemp(join(tmpdir(), 'ab-web-parity-'))
   try {
     await writeFile(
@@ -1525,8 +1757,8 @@ steps = []
     )
     await parity(
       'kernel',
-      async () => {},
-      async ({ store, repo, start, join: joinTabs }) => {
+      undefined,
+      async ({ store, repo, web, poll, join: joinTabs, blink, finish }) => {
         const stop = new AbortController()
         let ticks = 0
         const stdout: string[] = []
@@ -1547,12 +1779,23 @@ steps = []
           once: false,
           plain: true,
           signal: stop.signal,
-          ...(start ? { web: { port: 0, json: true, start } } : {}),
+          ...(web ? { web } : {}),
           sleep: async () => {
             ticks++
-            if (ticks === 1) joinTabs()
-            if (ticks < 3) await activity(repo, ticks % 2 === 0)
-            else stop.abort()
+            if (ticks === 1) {
+              await poll('cold')
+              await poll('idle')
+              await activity(repo, false)
+              await poll('activity')
+              joinTabs()
+            } else if (ticks === 2) {
+              await blink()
+              await poll('membership')
+              await activity(repo, true)
+            } else {
+              await finish()
+              stop.abort()
+            }
           },
           storeRef: '/budget',
           wire: () => ({
@@ -1580,7 +1823,7 @@ steps = []
         expect(ticks).toBe(3)
         // Under --web the URL line is the plain kernel's only stdout; without
         // it the line-oriented presentation still prints.
-        if (start) {
+        if (web) {
           expect(stdout).toHaveLength(1)
           expect(JSON.parse(stdout[0] ?? '{}').url).toBe('http://127.0.0.1:1/')
         } else {
