@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## v1.21.0 — 2026-12-02
+
+This release fixes a scheduling problem in the dispatcher that could leave parked leaf work waiting indefinitely. Bounded dispatcher passes now make sure parked leaves still get their turn, so no work stalls behind other activity.
+
+- [#1469](https://github.com/defrex/autobuild/pull/1469) — Prevent parked leaf starvation in bounded dispatcher passes
+
 ## v1.20.0 — 2026-12-02
 
 This release makes automated builds safer and more reliable around shutdowns and cleanup. Agents can now stop only processes that their own session started, so they can no longer interrupt work they don't own. Merged builds are fully completed before their workspaces are released. Verify attempts are now kept when an orderly stop interrupts running checks.
