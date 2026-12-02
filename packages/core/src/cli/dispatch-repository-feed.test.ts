@@ -566,14 +566,19 @@ test('completed dispatcher generations keep saved upgrade values and the idle co
   await upgradeGenerationReadBudget()
 })
 
-// The release budget's observation steps, split so each test stays well under
-// the default timeout; together the parts observe every step at both lengths.
+// The release budget's observation steps, split into parts that together
+// observe every step at both journal lengths. Each part makes about 88
+// in-memory observations at each of two lengths and takes about 1.5-2.3 s
+// alone; parallel verify load (load average ~18) pushed parts past 7 s and
+// the 5 s default timeout. Each part therefore gets an explicit 30 s timeout
+// instead of a thinner fixture or fewer observed steps, either of which would
+// weaken the every-step, both-lengths coverage.
 const releaseBudgetParts = 3
 for (let part = 0; part < releaseBudgetParts; part++)
   test(`successor release observation part ${part + 1} of ${releaseBudgetParts} reads no event rows and costs the same at both journal lengths`, async () => {
     const { releaseObservationBudget } = await import('../testing/dispatch-read-budget')
     await releaseObservationBudget(part, releaseBudgetParts)
-  })
+  }, 30_000)
 
 test('runtime-owned reader commands cost the same at both journal lengths', async () => {
   const { readerCommandReadBudget } = await import('../testing/dispatch-read-budget')
