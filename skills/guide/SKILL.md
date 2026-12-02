@@ -110,9 +110,10 @@ spec → plan ⇄ plan-review → implement ⇄ code-review → verify:* → fin
   Such a build keeps its slot through the answer and requests nothing. When
   a wait ends it waits for a slot again ahead of ticket claims at its level, so
   occupancy never exceeds `capacity`. In a hosted invocation whose intake does
-  not finish, a waiting build held back for higher-level tickets is carried,
-  and the next invocation admits it first against the last recorded ticket
-  demand. Priority never preempts a running build.
+  not finish, a parked leaf build held back for higher-level tickets is
+  carried, and a later invocation decides it without waiting for intake,
+  against the last recorded ticket demand. Waiting nodes and proposals are not
+  carried. Priority never preempts a running build.
   With `[policy].maxOpenPrs` set, open-PR backpressure pauses new ordinary
   claims of `high`, `normal` and `low` tickets (not `ab start` requests) once that many root PRs are open and unmerged, until
   the count drains to `resumeOpenPrs` (below `maxOpenPrs` when the two are
@@ -1325,14 +1326,16 @@ re-checking capacity. A carried ticket keeps its slot and is held from other
 claims until its preparation resolves, even across several invocations, and is
 never handed back to Ready for the interruption. It is released untouched if it left
 Ready or gained unresolved blockers before its claim.
-Parked admissions are carried too. Below urgent, a waiting build that fits a
-free slot waits for the pass's intake to rank higher-level tickets first. When
-that intake does not finish, the build is logged as `build <slug> (<level>):
-parked admission carried to the next pass` and recorded in the hint with the
-occupancy the pass measured. The next invocation decides it first, without
-waiting for intake. It is admitted unless recorded higher-level ticket demand,
-start requests or higher-level waiters fill the free slots, so it waits at most
-one extra invocation.
+Parked leaf admissions are carried too; waiting nodes and proposals are not.
+Below urgent, a parked leaf build that fits a free slot waits for the pass's
+intake to rank higher-level tickets first. When that intake does not finish,
+the build is logged as `build <slug> (<level>): parked admission carried to the
+next pass` and recorded in the hint with the occupancy the pass measured. A
+later invocation decides it without waiting for intake: in its deferred stage
+when it can rebuild occupancy from that record and the builds changed since,
+otherwise on the lease sweep's ordinary visit. It is admitted only into a free
+slot that recorded higher-level ticket demand, start requests and higher-level
+waiters do not take.
 No stage consumes a bounded invocation: each starts items only within its share
 of the time left when it begins (half for deferred work, the janitor and the
 lease sweep, a quarter for the others; intake runs to the work deadline), and

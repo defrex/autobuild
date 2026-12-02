@@ -205,8 +205,8 @@ stages: settlement 3.1s 6/11 (executions 5/9, harvest 1/2, sandboxes 0/0) · jan
 - **`(deadline)`:** the work deadline stopped the pass inside that stage. The `tick: work deadline reached during …` line names the part in flight, such as `settlement: harvest 1 of 2 (6 of 11 overall)`.
 - **Parked admissions:** a stage that decided parked builds names them after its items, grouped by outcome, each with its level, for example `sweep 41.0s 12/30 (waits 0/0, sweep 12/30) (share) admitted a-fix high; deferred b-docs normal`.
   - `deferred`: the build waited for this pass's intake to rank ticket claims.
-  - `carried`: that intake didn't finish, so the next pass decides the build first. A `build <slug> (<level>): parked admission carried to the next pass` line names it too.
-  - `admitted`: the build took a slot. A carried build shows `admitted` on the next pass's `deferred` stage, unless higher-level ticket demand fills the free slots.
+  - `carried`: that intake didn't finish, so a later pass decides the build without waiting for intake. A `build <slug> (<level>): parked admission carried to the next pass` line names it too.
+  - `admitted`: the build took a slot. A carried build is decided on the next pass's `deferred` stage when that pass can rebuild slot occupancy, otherwise on its ordinary `sweep` visit. Either way it's admitted only into a free slot that higher-level ticket demand, start requests or waiters don't take.
 
   `ab priority <slug> urgent` isn't needed to unstick such a build.
 

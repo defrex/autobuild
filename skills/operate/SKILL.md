@@ -1172,9 +1172,11 @@ prepares it first. Do not retry, move or re-file the ticket. The same ticket
 carried across several invocations means its preparation outlasts the hosted
 budget: report it with the stage the line names.
 A line `build X (<level>): parked admission carried to the next pass` is normal
-too: that invocation's intake did not finish ranking ticket claims, so the next
-invocation decides the waiting build first and admits it unless higher-level
-ticket demand fills the free slots. Do not raise it with `ab priority … urgent`
+too: that invocation's intake did not finish ranking ticket claims, so a later
+invocation decides the parked build without waiting for intake (early when it
+can rebuild slot occupancy, otherwise on its lease-sweep visit) and admits it
+into a free slot that higher-level ticket demand, start requests and waiters do
+not take. Do not raise it with `ab priority … urgent`
 for that; priority is for expediting, not for a build carried this way.
 Each hosted invocation logs `stages:` with time and items per stage, and `ab
 repository status` shows the latest as `last pass stages:`. `(share)` on a
