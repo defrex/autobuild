@@ -36,6 +36,7 @@ import {
   BUILD_PAGE_SQL,
   CHANGED_BUILDS_SQL,
   filteredBuildPageQuery,
+  mergedBuildPageQuery,
   openLocalStore,
   SqliteBuildStore,
 } from './store'
@@ -1365,6 +1366,120 @@ test('opening a database without listing facts backfills them once', async () =>
   }
 })
 
+test('opening a database without merge facts backfills them once and matches a fresh catalog', async () => {
+  const root = await freshRoot()
+  const old = openLocalStore(root)
+  const ticket = (id: string) => ({ source: 'file' as const, id })
+  const parentA = { build: 'mf-node', ticket: ticket('mf-node') }
+  const parentB = { build: 'mf-root', ticket: ticket('mf-root') }
+  const created = (slug: string, extra: Record<string, unknown> = {}) => ({
+    actor: DISPATCHER,
+    type: 'build.created' as const,
+    payload: { ticket: ticket(slug), repo: 'repo', baseBranch: 'main', ...extra },
+  })
+  const pr = (number: number) => ({ number, url: `https://forge/pr/${number}`, headSha: 'h' })
+  const complete = (slug: string, outcome: 'merged' | 'closed-unmerged') =>
+    old.append(slug, { actor: DISPATCHER, type: 'build.completed', payload: { outcome } })
+  await old.createBuild({ slug: 'mf-leaf', repo: 'repo', created: created('mf-leaf') })
+  await old.append('mf-leaf', { actor: DISPATCHER, type: 'pr.opened', payload: { pr: pr(1) } })
+  await complete('mf-leaf', 'merged')
+  await old.createBuild({
+    slug: 'mf-child',
+    repo: 'repo',
+    created: created('mf-child', { target: parentA }),
+  })
+  await complete('mf-child', 'merged')
+  await old.createBuild({
+    slug: 'mf-node',
+    repo: 'repo',
+    created: created('mf-node', { kind: 'node', target: parentB }),
+  })
+  await old.append('mf-node', {
+    actor: DISPATCHER,
+    type: 'node.parent-accepted',
+    payload: {
+      id: 'p1',
+      old: { target: parentB, branch: 'main' },
+      next: { target: parentA, branch: 'main' },
+      revision: 'r',
+    },
+  })
+  await complete('mf-node', 'merged')
+  await old.createBuild({ slug: 'mf-reopened', repo: 'repo', created: created('mf-reopened') })
+  await complete('mf-reopened', 'merged')
+  await old.append('mf-reopened', {
+    actor: humanActor('op'),
+    type: 'build.reopened',
+    payload: { feedback: 'again' },
+  })
+  await old.createBuild({ slug: 'mf-abandoned', repo: 'repo', created: created('mf-abandoned') })
+  await complete('mf-abandoned', 'closed-unmerged')
+  await old.createBuild({ slug: 'mf-open', repo: 'repo', created: created('mf-open') })
+  await old.append('mf-open', { actor: DISPATCHER, type: 'pr.opened', payload: { pr: pr(7) } })
+  const before = await old.listMergedBuildsPage('repo')
+  expect(before.builds.map((build) => build.record.slug).sort()).toEqual([
+    'mf-child',
+    'mf-leaf',
+    'mf-node',
+  ])
+  const facts = (store: SqliteBuildStore) =>
+    sqliteOf(store)
+      .query(
+        'SELECT slug, merged_at, pr_number, pr_url, target FROM build_listing_facts ORDER BY slug',
+      )
+      .all()
+  const freshFacts = facts(old)
+  sqliteOf(old).exec(`DROP TRIGGER events_listing_merge_facts_completed;
+    DROP TRIGGER events_listing_merge_facts_reopened;
+    DROP TRIGGER events_listing_merge_facts_pr;
+    DROP TRIGGER events_listing_merge_facts_created;
+    DROP TRIGGER events_listing_merge_facts_parent;
+    DROP INDEX build_listing_merged_at;
+    ALTER TABLE build_listing_facts DROP COLUMN merged_at;
+    ALTER TABLE build_listing_facts DROP COLUMN pr_number;
+    ALTER TABLE build_listing_facts DROP COLUMN pr_url;
+    ALTER TABLE build_listing_facts DROP COLUMN target;`)
+  await old.close()
+  const upgraded = openLocalStore(root)
+  try {
+    expect(facts(upgraded)).toEqual(freshFacts)
+    expect(await upgraded.listMergedBuildsPage('repo')).toEqual(before)
+    expect((await upgraded.inspectDispatcherOverlap(new AbortController().signal)).compatible).toBe(
+      true,
+    )
+    // Merging the open build after the upgrade keeps its pre-upgrade PR.
+    await upgraded.append('mf-open', {
+      actor: DISPATCHER,
+      type: 'build.completed',
+      payload: { outcome: 'merged' },
+    })
+    expect((await upgraded.listMergedBuildsPage('repo', { limit: 1 })).builds[0]).toMatchObject({
+      record: { slug: 'mf-open' },
+      pr: { number: 7 },
+    })
+  } finally {
+    await upgraded.close()
+  }
+  // A later open finds the column and does not backfill again.
+  const reopened = openLocalStore(root)
+  try {
+    sqliteOf(reopened).exec("UPDATE build_listing_facts SET pr_url = 'kept' WHERE slug = 'mf-leaf'")
+  } finally {
+    await reopened.close()
+  }
+  const third = openLocalStore(root)
+  try {
+    expect(
+      sqliteOf(third)
+        .query("SELECT pr_url AS url FROM build_listing_facts WHERE slug = 'mf-leaf'")
+        .get(),
+    ).toEqual({ url: 'kept' })
+  } finally {
+    await third.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('feed and page statements range-scan their indexes', async () => {
   const root = await freshRoot()
   const store = openLocalStore(root)
@@ -1418,6 +1533,19 @@ test('feed and page statements range-scan their indexes', async () => {
             expect(page.some((detail) => /TEMP B-TREE/.test(detail))).toBe(false)
             expect(page.some((detail) => /\bevents\b/.test(detail))).toBe(false)
           }
+    // The merged listing, every window and a later page: one search of the
+    // partial merge-time index.
+    for (const window of [{}, { since: at }, { until: at }, { since: at, until: at }])
+      for (const cursor of [undefined, { order: 'merged' as const, at, slug: 'slug' }]) {
+        const query = mergedBuildPageQuery('repo', 26, window, cursor)
+        const page = plan(query.sql, ...query.params)
+        expect(
+          page.some((detail) => /SEARCH f USING INDEX build_listing_merged_at/.test(detail)),
+        ).toBe(true)
+        expect(page.some((detail) => /\bSCAN\b/.test(detail))).toBe(false)
+        expect(page.some((detail) => /TEMP B-TREE/.test(detail))).toBe(false)
+        expect(page.some((detail) => /\bevents\b/.test(detail))).toBe(false)
+      }
   } finally {
     await store.close()
     await rm(root, { recursive: true, force: true })

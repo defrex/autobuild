@@ -15,14 +15,21 @@ import {
   encodeBuildPageCursor,
   hasBuildPageFilters,
   requireBuildPageCursorOrder,
+  requireMergedCursor,
   resolveBuildPageFilters,
   parseChangePosition,
+  parseListingTarget,
   resolveBuildPageLimit,
+  resolveMergedBuildWindow,
   type BuildPage,
   type BuildPageCursor,
   type BuildPageFilters,
   type BuildPageOptions,
   type ChangedBuilds,
+  type MergedBuild,
+  type MergedBuildPage,
+  type MergedBuildPageOptions,
+  type MergedBuildWindow,
 } from '../build-feed'
 import type { RepoTickCompletion, RepoTickFinish, RepoTickObservation } from '../types'
 /**
@@ -363,6 +370,126 @@ export function ensureBuildListingFacts(sqlite: Database): void {
 }
 
 /**
+ * The merged listing's facts (`listMergedBuildsPage`), added to
+ * `build_listing_facts` by guarded `ALTER`s so fresh and migrated databases
+ * reach one catalog. Triggers keep them in the writing transaction of every
+ * path, including an older runtime on the same file: the latest
+ * `build.completed` sets `merged_at` to its `ts` when merged (else NULL),
+ * `build.reopened` clears it, the latest `pr.opened` or `finalize.completed`
+ * sets the PR, `build.created` sets the target and a node's
+ * `node.parent-accepted` replaces it. The trigger names are new, so an older
+ * release never drops them. One partial index makes every merged page one
+ * backward range scan in merge-time order.
+ */
+export const BUILD_LISTING_MERGE_FACTS_DDL = `
+ALTER TABLE build_listing_facts ADD COLUMN merged_at TEXT;
+ALTER TABLE build_listing_facts ADD COLUMN pr_number INTEGER;
+ALTER TABLE build_listing_facts ADD COLUMN pr_url TEXT;
+ALTER TABLE build_listing_facts ADD COLUMN target TEXT;
+CREATE INDEX IF NOT EXISTS build_listing_merged_at ON build_listing_facts(repo, merged_at, slug) WHERE merged_at IS NOT NULL;
+CREATE TRIGGER IF NOT EXISTS events_listing_merge_facts_completed AFTER INSERT ON events
+ WHEN NEW.type = 'build.completed'
+ BEGIN UPDATE build_listing_facts SET merged_at = CASE WHEN json_extract(NEW.payload, '$.outcome') = 'merged' THEN NEW.ts END
+ WHERE slug = NEW.build; END;
+CREATE TRIGGER IF NOT EXISTS events_listing_merge_facts_reopened AFTER INSERT ON events
+ WHEN NEW.type = 'build.reopened'
+ BEGIN UPDATE build_listing_facts SET merged_at = NULL WHERE slug = NEW.build; END;
+CREATE TRIGGER IF NOT EXISTS events_listing_merge_facts_pr AFTER INSERT ON events
+ WHEN NEW.type IN ('pr.opened', 'finalize.completed')
+ BEGIN UPDATE build_listing_facts SET pr_number = json_extract(NEW.payload, '$.pr.number'),
+ pr_url = json_extract(NEW.payload, '$.pr.url') WHERE slug = NEW.build; END;
+CREATE TRIGGER IF NOT EXISTS events_listing_merge_facts_created AFTER INSERT ON events
+ WHEN NEW.type = 'build.created'
+ BEGIN UPDATE build_listing_facts SET target = json_extract(NEW.payload, '$.target')
+ WHERE slug = NEW.build; END;
+CREATE TRIGGER IF NOT EXISTS events_listing_merge_facts_parent AFTER INSERT ON events
+ WHEN NEW.type = 'node.parent-accepted'
+ BEGIN UPDATE build_listing_facts SET target = json_extract(NEW.payload, '$.next.target')
+ WHERE slug = NEW.build AND node = 1; END;
+`
+
+/** Runs once, when `merged_at` is first added: every existing row's merge
+ * facts from that build's latest relevant events, mirroring the triggers. */
+const BUILD_LISTING_MERGE_FACTS_BACKFILL = `
+UPDATE build_listing_facts SET
+ merged_at = CASE WHEN merged = 1 THEN (SELECT e.ts FROM events e
+   WHERE e.build = build_listing_facts.slug AND e.type = 'build.completed'
+   ORDER BY e.seq DESC LIMIT 1) END,
+ pr_number = (SELECT json_extract(e.payload, '$.pr.number') FROM events e
+   WHERE e.build = build_listing_facts.slug AND e.type IN ('pr.opened', 'finalize.completed')
+   ORDER BY e.seq DESC LIMIT 1),
+ pr_url = (SELECT json_extract(e.payload, '$.pr.url') FROM events e
+   WHERE e.build = build_listing_facts.slug AND e.type IN ('pr.opened', 'finalize.completed')
+   ORDER BY e.seq DESC LIMIT 1),
+ target = (SELECT CASE WHEN e.type = 'build.created' THEN json_extract(e.payload, '$.target')
+   ELSE json_extract(e.payload, '$.next.target') END FROM events e
+   WHERE e.build = build_listing_facts.slug AND (e.type = 'build.created'
+   OR (e.type = 'node.parent-accepted' AND build_listing_facts.node = 1))
+   ORDER BY e.seq DESC LIMIT 1);
+`
+
+/**
+ * Install the merged listing's facts on `build_listing_facts`. Process start
+ * costs one `pragma_table_info` lookup once the column exists; only a database
+ * that lacks it takes a write transaction, rechecked under BEGIN IMMEDIATE,
+ * and backfills once. Call after `ensureBuildListingFacts`.
+ */
+export function ensureBuildListingMergeFacts(sqlite: Database): void {
+  const present = () =>
+    sqlite
+      .query(
+        "SELECT 1 AS present FROM pragma_table_info('build_listing_facts') WHERE name = 'merged_at'",
+      )
+      .get() !== null
+  if (present()) return
+  sqlite
+    .transaction(() => {
+      if (present()) return
+      sqlite.exec(BUILD_LISTING_MERGE_FACTS_DDL)
+      sqlite.exec(BUILD_LISTING_MERGE_FACTS_BACKFILL)
+    })
+    .immediate()
+}
+
+/**
+ * One merged page: a backward range scan of `build_listing_merged_at` from
+ * the cursor key, else `(until, '')`, stopping below `since`; at most
+ * `limit + 1` entries joined to `builds` by primary key. No event or reduced
+ * value is read.
+ */
+export function mergedBuildPageQuery(
+  repo: string,
+  limit: number,
+  window: MergedBuildWindow,
+  cursor?: BuildPageCursor,
+): { sql: string; params: (string | number)[] } {
+  const where = ['f.repo = ?', 'f.merged_at IS NOT NULL']
+  const params: (string | number)[] = [repo]
+  const upper = cursor
+    ? { at: cursor.at, slug: cursor.slug }
+    : window.until !== undefined
+      ? { at: window.until, slug: '' }
+      : undefined
+  if (upper) {
+    where.push('(f.merged_at, f.slug) < (?, ?)')
+    params.push(upper.at, upper.slug)
+  }
+  if (window.since !== undefined) {
+    where.push('f.merged_at >= ?')
+    params.push(window.since)
+  }
+  params.push(limit)
+  return {
+    sql: `SELECT ${BUILD_PAGE_COLUMNS_B}, f.merged_at AS mergedAt, f.node AS listingNode,
+ f.pr_number AS prNumber, f.pr_url AS prUrl, f.target AS listingTarget
+FROM build_listing_facts f INDEXED BY build_listing_merged_at JOIN builds b ON b.slug = f.slug
+WHERE ${where.join(' AND ')}
+ORDER BY f.merged_at DESC, f.slug DESC LIMIT ?`,
+    params,
+  }
+}
+
+/**
  * A filtered build page: one backward range scan of the listing-facts index
  * for the filter class and order, at most `limit + 1` entries, joined to
  * `builds` by primary key. `INDEXED BY` makes a plan that cannot use the
@@ -681,6 +808,7 @@ export class SqliteBuildStore implements BuildStore {
       }
       ensureBuildChangePositions(this.sqlite)
       ensureBuildListingFacts(this.sqlite)
+      ensureBuildListingMergeFacts(this.sqlite)
       for (const table of ['events', 'repo_events']) {
         const columns = this.sqlite.query(`PRAGMA table_info('${table}')`).all() as {
           name: string
@@ -764,6 +892,7 @@ export class SqliteBuildStore implements BuildStore {
       for (const ddl of BOOTSTRAP_DDL) expected.exec(ddl)
       ensureBuildChangePositions(expected)
       ensureBuildListingFacts(expected)
+      ensureBuildListingMergeFacts(expected)
       // ALTER appends columns, and legacy creation-order columns have a DEFAULT
       // used only for backfill. Neither changes the target's runtime requirements.
       const catalog = (database: Database) => {
@@ -1011,7 +1140,10 @@ export class SqliteBuildStore implements BuildStore {
         ? undefined
         : requireBuildPageCursorOrder(decodeBuildPageCursor(opts.cursor), filters)
     const order = buildPageOrder(filters)
-    type PageRow = Omit<BuildRecordRow, 'ticket'> & { ticket: string | null; cursorAt?: string }
+    type PageRow = Omit<BuildRecordRow, 'ticket'> & {
+      ticket: string | null
+      cursorAt?: string
+    }
     let rows: PageRow[]
     if (hasBuildPageFilters(filters)) {
       const query = filteredBuildPageQuery(repo, limit + 1, filters, cursor)
@@ -1025,14 +1157,68 @@ export class SqliteBuildStore implements BuildStore {
     }
     const page = rows.slice(0, limit)
     const builds = page.map(({ cursorAt: _, ...row }) =>
-      this.toRecord({ ...row, ticket: row.ticket === null ? null : JSON.parse(row.ticket) }),
+      this.toRecord({
+        ...row,
+        ticket: row.ticket === null ? null : JSON.parse(row.ticket),
+      }),
     )
     const last = page.at(-1)
     return {
       builds,
       next:
         rows.length > limit && last
-          ? encodeBuildPageCursor({ order, at: last.cursorAt ?? last.createdAt, slug: last.slug })
+          ? encodeBuildPageCursor({
+              order,
+              at: last.cursorAt ?? last.createdAt,
+              slug: last.slug,
+            })
+          : null,
+    }
+  }
+
+  async listMergedBuildsPage(
+    repo: string,
+    opts: MergedBuildPageOptions = {},
+  ): Promise<MergedBuildPage> {
+    const limit = resolveBuildPageLimit(opts.limit)
+    const window = resolveMergedBuildWindow(opts)
+    const cursor = opts.cursor === undefined ? undefined : requireMergedCursor(opts.cursor)
+    type MergedRow = Omit<BuildRecordRow, 'ticket'> & {
+      ticket: string | null
+      mergedAt: string
+      listingNode: number
+      prNumber: number | null
+      prUrl: string | null
+      listingTarget: string | null
+    }
+    const query = mergedBuildPageQuery(repo, limit + 1, window, cursor)
+    const rows = this.sqlite.query<MergedRow, (string | number)[]>(query.sql).all(...query.params)
+    const page = rows.slice(0, limit)
+    const builds = page.map(
+      ({ mergedAt, listingNode, prNumber, prUrl, listingTarget, ...row }): MergedBuild => {
+        const target = parseListingTarget(listingTarget)
+        return {
+          record: this.toRecord({
+            ...row,
+            ticket: row.ticket === null ? null : JSON.parse(row.ticket),
+          }),
+          mergedAt,
+          kind: listingNode ? 'node' : 'leaf',
+          ...(prNumber !== null && prUrl !== null ? { pr: { number: prNumber, url: prUrl } } : {}),
+          ...(target ? { target } : {}),
+        }
+      },
+    )
+    const last = page.at(-1)
+    return {
+      builds,
+      next:
+        rows.length > limit && last
+          ? encodeBuildPageCursor({
+              order: 'merged',
+              at: last.mergedAt,
+              slug: last.slug,
+            })
           : null,
     }
   }
@@ -1062,22 +1248,28 @@ export class SqliteBuildStore implements BuildStore {
     const row = (
       beforePrevious !== undefined
         ? this.sqlite
-            .query(`SELECT payload FROM events
+            .query(
+              `SELECT payload FROM events
           WHERE type = 'node.rewritten' AND build = ? AND seq < (
             SELECT seq FROM events WHERE type = 'node.rewritten' AND build = ?
               AND json_extract(payload, '$.previous') = ? ORDER BY seq DESC LIMIT 1
-          ) ORDER BY seq DESC LIMIT 1`)
+          ) ORDER BY seq DESC LIMIT 1`,
+            )
             .get(slug, slug, beforePrevious)
         : previous === undefined
           ? this.sqlite
-              .query(`SELECT payload FROM events
-          WHERE type = 'node.rewritten' AND build = ? ORDER BY seq DESC LIMIT 1`)
+              .query(
+                `SELECT payload FROM events
+          WHERE type = 'node.rewritten' AND build = ? ORDER BY seq DESC LIMIT 1`,
+              )
               .get(slug)
           : this.sqlite
-              .query(`SELECT payload FROM events
+              .query(
+                `SELECT payload FROM events
           WHERE type = 'node.rewritten' AND build = ?
             AND json_extract(payload, '$.previous') = ?
-          ORDER BY seq DESC LIMIT 1`)
+          ORDER BY seq DESC LIMIT 1`,
+              )
               .get(slug, previous)
     ) as { payload: string } | null
     return row ? eventPayloadSchemas['node.rewritten'].parse(JSON.parse(row.payload)) : null
@@ -1094,7 +1286,10 @@ export class SqliteBuildStore implements BuildStore {
       .all()
       .map((row) => this.toRecord(row.build))
     const digests = await readPersistedBuildDigests(this, repo, records)
-    return records.map((record) => ({ record, digest: digests.get(record.slug)! }))
+    return records.map((record) => ({
+      record,
+      digest: digests.get(record.slug)!,
+    }))
   }
 
   async getRepoBuildDigests(repo: string): Promise<Map<string, BuildDigest>> {
@@ -1605,11 +1800,13 @@ export class SqliteBuildStore implements BuildStore {
     this.writeTx(() => {
       this.requireRepo(repo)
       this.sqlite
-        .query(`INSERT INTO scan_cadence (repo,value) VALUES (?1,?2)
+        .query(
+          `INSERT INTO scan_cadence (repo,value) VALUES (?1,?2)
         ON CONFLICT(repo) DO UPDATE SET value=excluded.value
         WHERE CASE WHEN json_valid(scan_cadence.value) THEN COALESCE(
           json_extract(scan_cadence.value,'$.scanSeq') <> ?3 OR ?4
-          OR json_extract(scan_cadence.value,'$.startedAt') <= ?5, 1) ELSE 1 END`)
+          OR json_extract(scan_cadence.value,'$.startedAt') <= ?5, 1) ELSE 1 END`,
+        )
         .run(
           repo,
           JSON.stringify(cadence),
@@ -1629,10 +1826,12 @@ export class SqliteBuildStore implements BuildStore {
     if (!repo) throw new Error('repo is required')
     const identity = operatorIdentitySchema.parse(input)
     const row = this.sqlite
-      .query(`INSERT INTO operator_presence (repo,id,host,pid,started_at,heartbeat_at)
+      .query(
+        `INSERT INTO operator_presence (repo,id,host,pid,started_at,heartbeat_at)
       VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(repo,id) DO UPDATE SET
       host=excluded.host, pid=excluded.pid, heartbeat_at=MAX(operator_presence.heartbeat_at,excluded.heartbeat_at)
-      RETURNING repo,id,host,pid,started_at AS startedAt,heartbeat_at AS heartbeatAt`)
+      RETURNING repo,id,host,pid,started_at AS startedAt,heartbeat_at AS heartbeatAt`,
+      )
       .get(repo, identity.id, identity.host, identity.pid, identity.startedAt, this.now())
     return row as OperatorPresence
   }
@@ -1644,8 +1843,10 @@ export class SqliteBuildStore implements BuildStore {
 
   async listOperatorPresence(repo: string): Promise<OperatorPresence[]> {
     return this.sqlite
-      .query(`SELECT repo,id,host,pid,started_at AS startedAt,heartbeat_at AS heartbeatAt
-      FROM operator_presence WHERE repo=?1 AND heartbeat_at>?2 ORDER BY id`)
+      .query(
+        `SELECT repo,id,host,pid,started_at AS startedAt,heartbeat_at AS heartbeatAt
+      FROM operator_presence WHERE repo=?1 AND heartbeat_at>?2 ORDER BY id`,
+      )
       .all(
         repo,
         new Date(this.clock().getTime() - OPERATOR_PRESENCE_TTL_MS).toISOString(),
@@ -1973,7 +2174,10 @@ export class SqliteBuildStore implements BuildStore {
         } catch {
           /* malformed cache */
         }
-        return { snapshot: { version: row.version, cursor: row.cursor, state }, token: row.state }
+        return {
+          snapshot: { version: row.version, cursor: row.cursor, state },
+          token: row.state,
+        }
       },
       repair: async (key, observed, snapshot) => {
         return this.sqlite.transaction(() => {
@@ -2043,7 +2247,10 @@ export class SqliteBuildStore implements BuildStore {
       }
     }
     const writeLease = (key: string, holder: string, observed: string | null): boolean => {
-      const state = JSON.stringify({ holder, expiresAt: this.clock().getTime() + ROLLUP_LEASE_MS })
+      const state = JSON.stringify({
+        holder,
+        expiresAt: this.clock().getTime() + ROLLUP_LEASE_MS,
+      })
       const now = this.clock().toISOString()
       if (observed === null)
         return (
@@ -2195,7 +2402,11 @@ export class SqliteBuildStore implements BuildStore {
     } | null
     if (row === null || row.version !== version || row.cursor > tail) return null
     try {
-      return { version: row.version, cursor: row.cursor, state: JSON.parse(row.state) }
+      return {
+        version: row.version,
+        cursor: row.cursor,
+        state: JSON.parse(row.state),
+      }
     } catch {
       return null
     }
@@ -2612,7 +2823,12 @@ export class SqliteBuildStore implements BuildStore {
       ) as RepositoryEvent[]
       const observation: RepoTickObservation = {
         run: holder,
-        finished: { ...completion, run: holder, startedAt: row.tick.open.startedAt, completedAt },
+        finished: {
+          ...completion,
+          run: holder,
+          startedAt: row.tick.open.startedAt,
+          completedAt,
+        },
       }
       this.db
         .update(repoStreams)
@@ -2913,7 +3129,10 @@ export class SqliteBuildStore implements BuildStore {
     id: string,
     artifactInputs: ArtifactInput[],
     makeEvent: (deposited: SessionArtifactMeta[]) => SessionEventWrite<T>,
-  ): Promise<{ event: SessionEventEnvelope<T>; artifacts: SessionArtifactMeta[] }> {
+  ): Promise<{
+    event: SessionEventEnvelope<T>
+    artifacts: SessionArtifactMeta[]
+  }> {
     const { validateSessionEventWrite } = writeValidation.value ?? (await writeValidation.load())
     const prepared: PreparedArtifact[] = []
     for (const input of artifactInputs) {
@@ -3129,7 +3348,12 @@ export class SqliteBuildStore implements BuildStore {
         }
         this.db
           .insert(streamChunks)
-          .values({ stream: streamId, seq: chunk.seq, ts: chunk.ts, parts: chunk.parts })
+          .values({
+            stream: streamId,
+            seq: chunk.seq,
+            ts: chunk.ts,
+            parts: chunk.parts,
+          })
           .run()
         return chunk
       }),
@@ -3161,7 +3385,11 @@ export class SqliteBuildStore implements BuildStore {
         ...(record.artifact !== undefined ? { artifact: record.artifact } : {}),
       }
     }
-    return readStreamWithWait({ read, waitSeconds: opts?.waitSeconds, signal: opts?.signal })
+    return readStreamWithWait({
+      read,
+      waitSeconds: opts?.waitSeconds,
+      signal: opts?.signal,
+    })
   }
 
   async closeStream(streamId: string, outcome: StreamOutcome): Promise<StreamRecord> {
@@ -3241,7 +3469,10 @@ export class SqliteBuildStore implements BuildStore {
               })
               .where(eq(streams.id, streamId))
               .run()
-            return { stale: false, record: this.toStreamRecord(this.requireStream(streamId)) }
+            return {
+              stale: false,
+              record: this.toStreamRecord(this.requireStream(streamId)),
+            }
           },
         )
         if (committed.stale === false) return committed.record
@@ -3361,7 +3592,11 @@ export async function inspectLocalStoreSnapshot(rootDir: string): Promise<LocalS
  */
 export function openLocalStore(
   rootDir: string,
-  opts: { clock?: Clock; retention?: { maxRevisions?: number }; bootstrap?: boolean } = {},
+  opts: {
+    clock?: Clock
+    retention?: { maxRevisions?: number }
+    bootstrap?: boolean
+  } = {},
 ): SqliteBuildStore {
   if (opts.bootstrap !== false) mkdirSync(rootDir, { recursive: true })
   const database = new Database(join(rootDir, 'autobuild.sqlite'), {

@@ -2,7 +2,13 @@ import type { ScanCadence } from './scan-cadence'
 import type { BoundedEventReads } from './event-reads'
 import type { OperatorIdentity, OperatorPresence } from './operator-presence'
 export type { OperatorIdentity, OperatorPresence } from './operator-presence'
-import type { BuildPage, BuildPageOptions, ChangedBuilds } from './build-feed'
+import type {
+  BuildPage,
+  BuildPageOptions,
+  ChangedBuilds,
+  MergedBuildPage,
+  MergedBuildPageOptions,
+} from './build-feed'
 export type {
   BuildPage,
   BuildPageFilters,
@@ -10,6 +16,10 @@ export type {
   BuildPageOptions,
   ChangedBuild,
   ChangedBuilds,
+  MergedBuild,
+  MergedBuildPage,
+  MergedBuildPageOptions,
+  MergedBuildTarget,
 } from './build-feed'
 import type { ReducerValueRequest, ReducerValue } from './reducer-values'
 /**
@@ -214,7 +224,11 @@ export interface RepoTickObservation {
   run: string
   open?: { startedAt: string }
   /** Retained across begin, even when the next run has a different holder. */
-  finished?: RepoTickCompletion & { run: string; startedAt: string; completedAt: string }
+  finished?: RepoTickCompletion & {
+    run: string
+    startedAt: string
+    completedAt: string
+  }
 }
 export interface RepoTickFinish {
   observation: RepoTickObservation
@@ -417,6 +431,34 @@ export interface BuildStore extends BoundedEventReads {
    * `BuildFeedValidationError`.
    */
   listBuildsPage(repo: string, opts?: BuildPageOptions): Promise<BuildPage>
+
+  /**
+   * One page of `repo`'s merged builds, most recently merged first: merge
+   * time descending, then slug descending. Served from the same per-build
+   * listing facts as `listBuildsPage`, each written in the same transaction
+   * as the event that changes it:
+   *
+   * - `mergedAt`: the latest `build.completed` envelope `ts` when its outcome
+   *   is merged; cleared by a non-merged completion or `build.reopened`. Later
+   *   writes (workspace release, PR-attachment reclaim, escalations) never
+   *   move it.
+   * - `pr`: number and url of the latest `pr.opened` or `finalize.completed`.
+   * - `target`: `build.created`'s target, replaced on a node build by each
+   *   `node.parent-accepted` `next.target` (null clears it).
+   * - `kind`: `node` when `build.created` kind is `node`, else `leaf`.
+   *
+   * `since` is inclusive and `until` exclusive, both on merge time. Records
+   * match `listBuildsForRepo` records, including the ticket projection. A
+   * cursor is opaque and continues only a request with the same window. A
+   * page is one bounded range scan over at most `limit + 1` entries, and reads
+   * zero event rows and zero reduced values, whatever the repository's build
+   * count, a build's log length, or the writes after its merge. An unknown
+   * repository answers `{builds: [], next: null}` and creates no state. An
+   * invalid instant, `since` after `until`, a malformed cursor, a cursor of
+   * another order or a limit outside 1..100 rejects with
+   * `BuildFeedValidationError`. Scoped handles reject.
+   */
+  listMergedBuildsPage(repo: string, opts?: MergedBuildPageOptions): Promise<MergedBuildPage>
 
   /**
    * Append one validated event; the store assigns `seq` (per-build,
@@ -785,7 +827,10 @@ export interface BuildStore extends BoundedEventReads {
     id: string,
     artifacts: ArtifactInput[],
     makeEvent: (deposited: SessionArtifactMeta[]) => SessionEventWrite<T>,
-  ): Promise<{ event: SessionEventEnvelope<T>; artifacts: SessionArtifactMeta[] }>
+  ): Promise<{
+    event: SessionEventEnvelope<T>
+    artifacts: SessionArtifactMeta[]
+  }>
   putSessionArtifact(id: string, artifact: ArtifactInput): Promise<SessionArtifactMeta>
   /** Latest revision when `rev` is omitted; null if kind (or rev) absent. */
   getSessionArtifact(id: string, kind: string, rev?: number): Promise<SessionArtifact | null>

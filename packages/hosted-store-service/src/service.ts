@@ -224,6 +224,7 @@ const storeResourceRoutes = new Set([
   // answers an empty feed or page rather than this service's generic 404.
   'GET changed-builds',
   'GET build-page',
+  'GET merged-build-page',
   'GET placement',
   'GET builds',
   // The bounded repository-journal read (AUT-489); unlike build-digests this
@@ -578,7 +579,10 @@ export function createHostedStoreService(options: HostedStoreServiceOptions = {}
       { kind: 'repo', repo },
       { reducer: 'effectiveConfig' },
     )
-    return result.value as { run?: string; reference?: { kind: string; rev: number } }
+    return result.value as {
+      run?: string
+      reference?: { kind: string; rev: number }
+    }
   }
   const ticketConfiguration = async (store: BuildStore, repo: string) => {
     const facts = (await store.getRepo(repo)) ? await configReference(store, repo) : {}
@@ -779,7 +783,10 @@ export function createHostedStoreService(options: HostedStoreServiceOptions = {}
                 ).syncDispatchPlacement(repo, desired)
             : undefined)
         let placementConfiguration:
-          | { selection: ReturnType<typeof dispatcherSelection>; origin: string }
+          | {
+              selection: ReturnType<typeof dispatcherSelection>
+              origin: string
+            }
           | false
           | undefined
         const storeServer = createStoreServer({

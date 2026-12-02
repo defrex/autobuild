@@ -213,7 +213,11 @@ export function runStartedWrite(
 }
 
 export function messagePostedWrite(text = 'hello'): SessionEventWrite<'message.posted'> {
-  return { actor: humanActor('operator'), type: 'message.posted', payload: { text } }
+  return {
+    actor: humanActor('operator'),
+    type: 'message.posted',
+    payload: { text },
+  }
 }
 
 export function turnStartedWrite(
@@ -275,7 +279,12 @@ export function representativeStreamParts(): StreamPart[] {
     { type: 'reasoning-start', id: 'r1' },
     { type: 'reasoning-delta', id: 'r1', delta: 'considering' },
     { type: 'reasoning-end', id: 'r1' },
-    { type: 'tool-input-available', toolCallId: 'c1', toolName: 'read', input: { path: 'a.ts' } },
+    {
+      type: 'tool-input-available',
+      toolCallId: 'c1',
+      toolName: 'read',
+      input: { path: 'a.ts' },
+    },
     { type: 'tool-output-available', toolCallId: 'c1', output: { lines: 10 } },
     { type: 'data-probe', id: 'd1', data: { n: 1 } },
     { type: 'error', errorText: 'transient' },
@@ -346,11 +355,20 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
       const clock = manualClock()
       await withStore(factory, { clock }, async (store) => {
         const repo = 'presence-repo'
-        const identity = { id: 'a', host: 'host-a', pid: 42, startedAt: clock().toISOString() }
+        const identity = {
+          id: 'a',
+          host: 'host-a',
+          pid: 42,
+          startedAt: clock().toISOString(),
+        }
         expect(await store.listOperatorPresence(repo)).toEqual([])
         expect(await store.getRepo(repo)).toBeNull()
         const initial = await store.upsertOperatorPresence(repo, identity)
-        expect(initial).toEqual({ ...identity, repo, heartbeatAt: clock().toISOString() })
+        expect(initial).toEqual({
+          ...identity,
+          repo,
+          heartbeatAt: clock().toISOString(),
+        })
         expect(await store.getRepo(repo)).toBeNull()
         expect(await store.listOperatorPresence('foreign-repo')).toEqual([])
         await store.ensureRepo(repo)
@@ -369,7 +387,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             pid: 43,
             startedAt: clock().toISOString(),
           }),
-          store.upsertOperatorPresence(repo, { ...identity, id: 'b', host: 'host-b' }),
+          store.upsertOperatorPresence(repo, {
+            ...identity,
+            id: 'b',
+            host: 'host-b',
+          }),
           store.upsertOperatorPresence(repo, identity),
         ])
         expect(revived.startedAt).toBe(identity.startedAt)
@@ -385,9 +407,17 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
     test('operator withdrawal is idempotent, isolated and permits re-registration without journal writes', async () => {
       const clock = manualClock()
       await withStore(factory, { clock }, async (store) => {
-        const identity = { id: 'one', host: 'host', pid: 1, startedAt: clock().toISOString() }
+        const identity = {
+          id: 'one',
+          host: 'host',
+          pid: 1,
+          startedAt: clock().toISOString(),
+        }
         await store.upsertOperatorPresence('withdraw', identity)
-        await store.upsertOperatorPresence('withdraw', { ...identity, id: 'two' })
+        await store.upsertOperatorPresence('withdraw', {
+          ...identity,
+          id: 'two',
+        })
         await store.upsertOperatorPresence('other', identity)
         await store.ensureRepo('withdraw')
         await store.claimRepoLease('withdraw', 'dispatcher', 900_000)
@@ -410,8 +440,12 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
         expect(await store.listOperatorPresence('withdraw')).toEqual([])
         const restartedAt = clock().toISOString()
         expect(
-          (await store.upsertOperatorPresence('withdraw', { ...identity, startedAt: restartedAt }))
-            .startedAt,
+          (
+            await store.upsertOperatorPresence('withdraw', {
+              ...identity,
+              startedAt: restartedAt,
+            })
+          ).startedAt,
         ).toBe(restartedAt)
         expect(await store.getRepo('withdraw')).toEqual(before)
         expect(await store.getRepoEvents('withdraw')).toEqual(events)
@@ -420,7 +454,12 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
 
     test('operator presence validates identity before mutation', async () => {
       await withStore(factory, undefined, async (store) => {
-        const identity = { id: 'ok', host: 'host', pid: 1, startedAt: CONTRACT_T0 }
+        const identity = {
+          id: 'ok',
+          host: 'host',
+          pid: 1,
+          startedAt: CONTRACT_T0,
+        }
         for (const bad of [
           { id: '' },
           { host: '' },
@@ -430,7 +469,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           { id: 'x'.repeat(257) },
         ]) {
           await expect(
-            store.upsertOperatorPresence('invalid-presence', { ...identity, ...bad }),
+            store.upsertOperatorPresence('invalid-presence', {
+              ...identity,
+              ...bad,
+            }),
           ).rejects.toThrow()
         }
         expect(await store.listOperatorPresence('invalid-presence')).toEqual([])
@@ -493,7 +535,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           // native serialization happens to retain insertion order.
           expect(
             sameParentRejection(
-              { reason: previous!.reason, target: previous!.target, revision: previous!.revision },
+              {
+                reason: previous!.reason,
+                target: previous!.target,
+                revision: previous!.revision,
+              },
               rejection,
             ),
           ).toBe(true)
@@ -539,14 +585,21 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
                 repo: input.repo,
                 baseBranch: 'main',
                 kind: 'node',
-                target: { ticket: { source: 'file', id: 'parent' }, build: 'parent-build' },
+                target: {
+                  ticket: { source: 'file', id: 'parent' },
+                  build: 'parent-build',
+                },
               },
             },
           })
           await store.append(input.slug, {
             actor: DISPATCHER,
             type: 'node.opening',
-            payload: { branch: 'ab-node/integration-node', parent: 'main', sha: 'opening' },
+            payload: {
+              branch: 'ab-node/integration-node',
+              parent: 'main',
+              sha: 'opening',
+            },
           })
           await readBuildFacts(store, input.slug)
           await store.append(input.slug, {
@@ -571,10 +624,18 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             actor: DISPATCHER,
             type: 'pr.opened',
             payload: {
-              pr: { number: 1, url: 'https://example.test/pr/1', headSha: 'child' },
+              pr: {
+                number: 1,
+                url: 'https://example.test/pr/1',
+                headSha: 'child',
+              },
             },
           })
-          await store.append(input.slug, { actor: DISPATCHER, type: 'pr.closed', payload: {} })
+          await store.append(input.slug, {
+            actor: DISPATCHER,
+            type: 'pr.closed',
+            payload: {},
+          })
           expect((await store.getRepoBuildDigests(input.repo)).get(input.slug)?.prClosed).toBe(true)
           expect((await store.getBuild(input.slug))?.lease).toBeUndefined()
         })
@@ -624,7 +685,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
       test('createBuild appends an initial build.created as seq 1, atomically with the record', async () => {
         await withStore(factory, undefined, async (store) => {
           const created = buildCreatedWrite()
-          await store.createBuild({ ...sampleBuildInput('with-created'), created })
+          await store.createBuild({
+            ...sampleBuildInput('with-created'),
+            created,
+          })
           const events = await store.getEvents('with-created')
           expect(events.map((event) => [event.seq, event.type])).toEqual([[1, 'build.created']])
           expect(events[0]?.payload).toEqual(created.payload)
@@ -644,13 +708,21 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           await expect(
             store.createBuild({
               ...sampleBuildInput('bad-created'),
-              created: { actor: DISPATCHER, type: 'build.created', payload: { nope: 1 } } as never,
+              created: {
+                actor: DISPATCHER,
+                type: 'build.created',
+                payload: { nope: 1 },
+              } as never,
             }),
           ).rejects.toThrow()
           await expect(
             store.createBuild({
               ...sampleBuildInput('wrong-type'),
-              created: { actor: DISPATCHER, type: 'build.completed', payload: {} } as never,
+              created: {
+                actor: DISPATCHER,
+                type: 'build.completed',
+                payload: {},
+              } as never,
             }),
           ).rejects.toThrow()
           expect(await store.getBuild('bad-created')).toBeNull()
@@ -777,13 +849,22 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
               },
             }
           }
-          await store.createBuild({ ...sampleBuildInput('n1', { repo }), created: created() })
-          await store.createBuild({ ...sampleBuildInput('work', { repo }), created: created('n1') })
+          await store.createBuild({
+            ...sampleBuildInput('n1', { repo }),
+            created: created(),
+          })
+          await store.createBuild({
+            ...sampleBuildInput('work', { repo }),
+            created: created('n1'),
+          })
           await store.createBuild({
             ...sampleBuildInput('moved', { repo }),
             created: created('n1', 'node'),
           })
-          await store.createBuild({ ...sampleBuildInput('plain', { repo }), created: created() })
+          await store.createBuild({
+            ...sampleBuildInput('plain', { repo }),
+            created: created(),
+          })
           const ticket = buildCreatedWrite().payload.ticket
           const move = {
             id: 'move-1',
@@ -919,7 +1000,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             type: 'build.completed',
             payload: { outcome: 'merged' },
           })
-          await store.append('ob-aborted', { actor: KERNEL, type: 'build.aborted', payload: {} })
+          await store.append('ob-aborted', {
+            actor: KERNEL,
+            type: 'build.aborted',
+            payload: {},
+          })
           expect((await expectOpenMatchesDigests(store, repo)).sort()).toEqual([
             'ob-aborted',
             'ob-queued',
@@ -958,7 +1043,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           // clears a terminal.
           await store.append(slug, reopen)
           expect(await expectOpenMatchesDigests(store, repo)).toEqual([])
-          await store.append(slug, { actor: KERNEL, type: 'build.aborted', payload: {} })
+          await store.append(slug, {
+            actor: KERNEL,
+            type: 'build.aborted',
+            payload: {},
+          })
           expect(await expectOpenMatchesDigests(store, repo)).toEqual([slug])
           await store.append(slug, reopen)
           expect(await expectOpenMatchesDigests(store, repo)).toEqual([slug])
@@ -1003,7 +1092,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             commit: 'unknown',
             source: { kind: 'package' as const, location: '/old' },
           }
-          const targetRuntime = { ...runtime, source: { ...runtime.source, location: '/new' } }
+          const targetRuntime = {
+            ...runtime,
+            source: { ...runtime.source, location: '/new' },
+          }
           await store.append(slug, {
             actor: DISPATCHER,
             type: 'execution.started',
@@ -1012,9 +1104,20 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           await store.append(slug, {
             actor: DISPATCHER,
             type: 'execution.drain-authorized',
-            payload: { instance: 'i', correlation: 'h', run: 'old', runtime, targetRuntime },
+            payload: {
+              instance: 'i',
+              correlation: 'h',
+              run: 'old',
+              runtime,
+              targetRuntime,
+            },
           })
-          const request = { instance: 'i', correlation: 'h', from: runtime, to: targetRuntime }
+          const request = {
+            instance: 'i',
+            correlation: 'h',
+            from: runtime,
+            to: targetRuntime,
+          }
           await store.append(slug, {
             actor: KERNEL,
             type: 'execution.relaunch-requested',
@@ -1026,7 +1129,12 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           await store.append(slug, {
             actor: DISPATCHER,
             type: 'execution.ended',
-            payload: { instance: 'i', workspaceRef: 'w', outcome: 'relaunch', exitCode: 0 },
+            payload: {
+              instance: 'i',
+              workspaceRef: 'w',
+              outcome: 'relaunch',
+              exitCode: 0,
+            },
           })
           const facts = (await readBuildFacts(store, slug)).value
           expect(facts.lastExecution).toBe('relaunch')
@@ -1042,7 +1150,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           const slug = 'dg-work'
           await store.createBuild(sampleBuildInput(slug, { repo }))
           await store.append(slug, buildCreatedWrite())
-          const flags = async (): Promise<{ executionOpen?: true; reclaimPending?: true }> => {
+          const flags = async (): Promise<{
+            executionOpen?: true
+            reclaimPending?: true
+          }> => {
             const digest = (await store.getRepoBuildDigests(repo)).get(slug)!
             return {
               ...(digest.executionOpen ? { executionOpen: true as const } : {}),
@@ -1156,7 +1267,14 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
                 attempt: { proposal, ticket },
                 outcome,
                 ...(outcome === 'accepted'
-                  ? { measurement: { revision: 1, baseline: 50, candidate: 40, delta: 10 } }
+                  ? {
+                      measurement: {
+                        revision: 1,
+                        baseline: 50,
+                        candidate: 40,
+                        delta: 10,
+                      },
+                    }
                   : {}),
               },
             })
@@ -1527,7 +1645,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           await expect(scoped.beginRepoTick(repo, 'owner')).rejects.toThrow()
           const failure = { outcome: 'failed' as const, error: 'failed' }
           await expect(scoped.finishRepoTick(repo, 'owner', failure, [])).rejects.toThrow()
-          const session = await store.createSession({ repo, operator: 'operator' })
+          const session = await store.createSession({
+            repo,
+            operator: 'operator',
+          })
           await expect(
             store.scopeSession(session.id).upsertOperatorPresence(repo, {
               id: 'op',
@@ -1548,7 +1669,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           const before = await store.getRepo(repo)
           await expect(
             store.finishRepoTick(repo, 'owner', failure, [
-              { actor: DISPATCHER, type: 'dispatcher.tick-started', payload: { run: 'owner' } },
+              {
+                actor: DISPATCHER,
+                type: 'dispatcher.tick-started',
+                payload: { run: 'owner' },
+              },
               {
                 actor: humanActor('operator'),
                 type: 'dispatcher.intake-set',
@@ -1909,7 +2034,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           await store.beginRepoTick(repo, 'two')
           await stable()
           await store.finishRepoTick(repo, 'two', { outcome: 'failed', error: 'test' }, [
-            { actor: DISPATCHER, type: 'dispatcher.tick-started', payload: { run: 'two' } },
+            {
+              actor: DISPATCHER,
+              type: 'dispatcher.tick-started',
+              payload: { run: 'two' },
+            },
             {
               actor: DISPATCHER,
               type: 'dispatcher.tick-failed',
@@ -1919,7 +2048,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           await repoAdvanced()
           await store.releaseRepoLease(repo, 'two')
           await repoAdvanced()
-          await store.createBuild({ slug: 'position-foreign', repo: 'foreign' })
+          await store.createBuild({
+            slug: 'position-foreign',
+            repo: 'foreign',
+          })
           await store.ensureRepo('foreign')
           await store.appendRepo('foreign', event)
           await store.claimRepoLease('foreign', 'peer', 1000)
@@ -1944,14 +2076,21 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
 
           await store.createBuild({ slug: 'feed-a', repo })
           await store.createBuild({ slug: 'feed-b', repo })
-          await store.createBuild({ slug: 'feed-foreign', repo: 'feed/other' })
+          await store.createBuild({
+            slug: 'feed-foreign',
+            repo: 'feed/other',
+          })
           const p0 = await store.getRepoChangePosition(repo)
           const all = await store.listBuildsChangedSince(repo, '0')
           expect(all.position).toBe(p0)
           expect(all.builds.map((build) => build.slug)).toEqual(['feed-a', 'feed-b'])
           expect(all.builds.at(-1)!.position).toBe(p0)
 
-          await store.append('feed-a', { actor: KERNEL, type: 'build.aborted', payload: {} })
+          await store.append('feed-a', {
+            actor: KERNEL,
+            type: 'build.aborted',
+            payload: {},
+          })
           const afterAppend = await store.listBuildsChangedSince(repo, p0)
           expect(afterAppend.builds).toEqual([{ slug: 'feed-a', position: afterAppend.position }])
           expect(compareChangePositions(afterAppend.position, p0)).toBe(1)
@@ -1968,9 +2107,21 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           expect(afterCreate.builds).toEqual([{ slug: 'feed-c', position: afterCreate.position }])
 
           // Changed twice: once, at the latest position, after a later build.
-          await store.append('feed-b', { actor: KERNEL, type: 'build.aborted', payload: {} })
-          await store.append('feed-a', { actor: KERNEL, type: 'build.aborted', payload: {} })
-          await store.append('feed-b', { actor: KERNEL, type: 'build.aborted', payload: {} })
+          await store.append('feed-b', {
+            actor: KERNEL,
+            type: 'build.aborted',
+            payload: {},
+          })
+          await store.append('feed-a', {
+            actor: KERNEL,
+            type: 'build.aborted',
+            payload: {},
+          })
+          await store.append('feed-b', {
+            actor: KERNEL,
+            type: 'build.aborted',
+            payload: {},
+          })
           const twice = await store.listBuildsChangedSince(repo, afterCreate.position)
           expect(twice.builds.map((build) => build.slug)).toEqual(['feed-a', 'feed-b'])
           expect(twice.builds.at(-1)!.position).toBe(twice.position)
@@ -2032,7 +2183,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
         round: number,
         clock: Clock & { advance(ms: number): void },
       ) => {
-        await store.append(slug, { actor: KERNEL, type: 'plan.started', payload: { round } })
+        await store.append(slug, {
+          actor: KERNEL,
+          type: 'plan.started',
+          payload: { round },
+        })
         clock.advance(90_000)
         await store.append(slug, {
           actor: agentActor('plan', 's'),
@@ -2077,9 +2232,17 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           expect(first.cursor).toBe(0)
           expect(first.value).toEqual(await expected(store, ['rollup-a', 'rollup-b'], clock()))
           await plan(store, 'rollup-b', 2, clock)
-          await store.append('rollup-a', { actor: KERNEL, type: 'build.paused', payload: {} })
+          await store.append('rollup-a', {
+            actor: KERNEL,
+            type: 'build.paused',
+            payload: {},
+          })
           clock.advance(30_000)
-          await store.append('rollup-a', { actor: KERNEL, type: 'build.resumed', payload: {} })
+          await store.append('rollup-a', {
+            actor: KERNEL,
+            type: 'build.resumed',
+            payload: {},
+          })
           const next = await store.getReducerValue(scope, request)
           expect(next.value).toEqual(await expected(store, ['rollup-a', 'rollup-b'], clock()))
           expect(next.value).not.toEqual(first.value)
@@ -2111,7 +2274,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           const answer = (await store.getReducerValue(scope, merged))
             .value as unknown as StepDurationsValue
           expect(answer.steps).toEqual([
-            expect.objectContaining({ step: 'plan', count: 2, totalMs: 180_000 }),
+            expect.objectContaining({
+              step: 'plan',
+              count: 2,
+              totalMs: 180_000,
+            }),
           ])
           expect(answer as unknown).toEqual(await expected(store, ['rollup-reopen'], clock(), {}))
         })
@@ -2146,7 +2313,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             { reducer: 'stepDurations' },
           )
           expect(answer.cursor).toBe(0)
-          expect(answer.value).toEqual({ position: '0', window: '7d', steps: [] })
+          expect(answer.value).toEqual({
+            position: '0',
+            window: '7d',
+            steps: [],
+          })
           expect(await store.getRepo('rollup/nobody')).toBeNull()
           await expect(store.getReducerValue(scope, { reducer: 'unknownRollup' })).rejects.toThrow()
         })
@@ -2167,7 +2338,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
         }
         const finish = (store: BuildStore, slug: string, type: 'merged' | 'aborted') =>
           type === 'aborted'
-            ? store.append(slug, { actor: KERNEL, type: 'build.aborted', payload: {} })
+            ? store.append(slug, {
+                actor: KERNEL,
+                type: 'build.aborted',
+                payload: {},
+              })
             : store.append(slug, {
                 actor: DISPATCHER,
                 type: 'build.completed',
@@ -2286,7 +2461,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             await raise(store, 'de-active')
             await complete(store, 'de-late')
             await raise(store, 'de-aborted')
-            await store.append('de-aborted', { actor: KERNEL, type: 'build.aborted', payload: {} })
+            await store.append('de-aborted', {
+              actor: KERNEL,
+              type: 'build.aborted',
+              payload: {},
+            })
             // The abort closed its escalation, so cleanup's completion lists nothing.
             await store.append('de-aborted', {
               actor: DISPATCHER,
@@ -2304,7 +2483,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             await store.append('de-late', {
               actor: humanActor('op'),
               type: 'escalation.answered',
-              payload: { id: 'de-late-esc', answer: 'ack', resolution: 'retry' },
+              payload: {
+                id: 'de-late-esc',
+                answer: 'ack',
+                resolution: 'retry',
+              },
             })
             const answered = await read(store)
             expect(answered.builds).toEqual([])
@@ -2352,7 +2535,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
         const clock = manualClock(CONTRACT_T0)
         await withStore(factory, { clock }, async (store) => {
           const repo = 'page/repo'
-          expect(await store.listBuildsPage(repo)).toEqual({ builds: [], next: null })
+          expect(await store.listBuildsPage(repo)).toEqual({
+            builds: [],
+            next: null,
+          })
           expect(await store.getRepo(repo)).toBeNull()
           await store.createBuild({ slug: 'page-a', repo })
           clock.advance(1)
@@ -2370,9 +2556,15 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           expect(first.next).not.toBeNull()
           // A build created after page 1 neither repeats nor drops later rows.
           await store.createBuild({ slug: 'page-f', repo })
-          const second = await store.listBuildsPage(repo, { limit: 2, cursor: first.next! })
+          const second = await store.listBuildsPage(repo, {
+            limit: 2,
+            cursor: first.next!,
+          })
           expect(second.builds.map((build) => build.slug)).toEqual(['page-c', 'page-b'])
-          const third = await store.listBuildsPage(repo, { limit: 2, cursor: second.next! })
+          const third = await store.listBuildsPage(repo, {
+            limit: 2,
+            cursor: second.next!,
+          })
           expect(third.builds.map((build) => build.slug)).toEqual(['page-a'])
           expect(third.next).toBeNull()
 
@@ -2432,7 +2624,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
         },
       })
       const complete = (store: BuildStore, slug: string, outcome: 'merged' | 'closed-unmerged') =>
-        store.append(slug, { actor: DISPATCHER, type: 'build.completed', payload: { outcome } })
+        store.append(slug, {
+          actor: DISPATCHER,
+          type: 'build.completed',
+          payload: { outcome },
+        })
       const reopen = (store: BuildStore, slug: string) =>
         store.append(slug, {
           actor: humanActor('op'),
@@ -2524,15 +2720,28 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             'act-a',
           ])
           expect(
-            slugs(await walkPages(store, repo, { activeSince: since, outcome: 'merged' })),
+            slugs(
+              await walkPages(store, repo, {
+                activeSince: since,
+                outcome: 'merged',
+              }),
+            ),
           ).toEqual(['act-a'])
-          expect(slugs(await walkPages(store, repo, { activeSince: since, kind: 'node' }))).toEqual(
-            [],
-          )
+          expect(
+            slugs(
+              await walkPages(store, repo, {
+                activeSince: since,
+                kind: 'node',
+              }),
+            ),
+          ).toEqual([])
 
           // A build written mid-traversal jumps ahead of the cursor; the walk
           // continues from the saved key, so consumers dedupe by slug.
-          const first = await store.listBuildsPage(repo, { activeSince: since, limit: 1 })
+          const first = await store.listBuildsPage(repo, {
+            activeSince: since,
+            limit: 1,
+          })
           expect(slugs(first.builds)).toEqual(['act-d'])
           await reopen(store, 'act-a')
           const second = await store.listBuildsPage(repo, {
@@ -2550,8 +2759,12 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           await store.createBuild({ slug: 'reject-a', repo })
           await store.createBuild({ slug: 'reject-b', repo })
           const created = (await store.listBuildsPage(repo, { limit: 1 })).next!
-          const updated = (await store.listBuildsPage(repo, { limit: 1, activeSince: CONTRACT_T0 }))
-            .next!
+          const updated = (
+            await store.listBuildsPage(repo, {
+              limit: 1,
+              activeSince: CONTRACT_T0,
+            })
+          ).next!
           for (const opts of [
             { limit: 0 },
             { limit: 101 },
@@ -2572,6 +2785,292 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           ])
             await expect(
               store.listBuildsPage(repo, opts as import('./build-feed').BuildPageOptions),
+            ).rejects.toThrow(BuildFeedValidationError)
+        })
+      })
+    })
+
+    describe('merged build listing', () => {
+      const ticket = (id: string) => ({
+        source: 'file' as const,
+        id,
+        title: `Ticket ${id}`,
+      })
+      const created = (
+        slug: string,
+        repo: string,
+        opts: {
+          kind?: 'node'
+          target?: { build: string; ticket: ReturnType<typeof ticket> }
+        } = {},
+      ) => ({
+        actor: DISPATCHER,
+        type: 'build.created' as const,
+        payload: {
+          ticket: ticket(slug),
+          repo,
+          baseBranch: 'main',
+          ...(opts.kind ? { kind: opts.kind } : {}),
+          ...(opts.target ? { target: opts.target } : {}),
+        },
+      })
+      const complete = (store: BuildStore, slug: string, outcome: 'merged' | 'closed-unmerged') =>
+        store.append(slug, {
+          actor: DISPATCHER,
+          type: 'build.completed',
+          payload: { outcome },
+        })
+      const pr = (number: number) => ({
+        number,
+        url: `https://forge.example/pr/${number}`,
+        headSha: `sha${number}`,
+      })
+      const slugs = (page: import('./build-feed').MergedBuildPage) =>
+        page.builds.map((build) => build.record.slug)
+      const walk = async (
+        store: BuildStore,
+        repo: string,
+        opts: import('./build-feed').MergedBuildPageOptions,
+      ) => {
+        const walked: string[] = []
+        let cursor: string | undefined
+        do {
+          const page = await store.listMergedBuildsPage(repo, {
+            ...opts,
+            ...(cursor === undefined ? {} : { cursor }),
+          })
+          walked.push(...slugs(page))
+          cursor = page.next ?? undefined
+        } while (cursor !== undefined)
+        return walked
+      }
+
+      test('orders by merge time with a slug tiebreak and carries every listing fact', async () => {
+        const clock = manualClock(CONTRACT_T0)
+        await withStore(factory, { clock }, async (store) => {
+          const repo = 'merged/repo'
+          expect(await store.listMergedBuildsPage(repo)).toEqual({
+            builds: [],
+            next: null,
+          })
+          expect(await store.getRepo(repo)).toBeNull()
+          const parent = { build: 'm-node', ticket: ticket('m-node') }
+          await store.createBuild({
+            slug: 'm-node',
+            repo,
+            ticket: ticket('m-node'),
+            created: created('m-node', repo, { kind: 'node' }),
+          })
+          await store.createBuild({
+            slug: 'm-child',
+            repo,
+            ticket: ticket('m-child'),
+            created: created('m-child', repo, { target: parent }),
+          })
+          await store.createBuild({
+            slug: 'm-leaf',
+            repo,
+            created: created('m-leaf', repo),
+          })
+          await store.createBuild({
+            slug: 'm-open',
+            repo,
+            created: created('m-open', repo),
+          })
+          await store.createBuild({
+            slug: 'm-closed',
+            repo,
+            created: created('m-closed', repo),
+          })
+          await store.createBuild({
+            slug: 'm-tie',
+            repo,
+            created: created('m-tie', repo),
+          })
+          await store.createBuild({ slug: 'm-other', repo: 'merged/other' })
+          clock.advance(1000)
+
+          await store.append('m-child', {
+            actor: DISPATCHER,
+            type: 'pr.opened',
+            payload: { pr: pr(1) },
+          })
+          await store.append('m-child', {
+            actor: KERNEL,
+            type: 'finalize.completed',
+            payload: { pr: pr(2) },
+          })
+          await store.append('m-open', {
+            actor: DISPATCHER,
+            type: 'pr.opened',
+            payload: { pr: pr(9) },
+          })
+          // Merged in the reverse of creation order; m-tie shares m-leaf's instant.
+          await complete(store, 'm-child', 'merged')
+          const childMergedAt = clock().toISOString()
+          clock.advance(10)
+          await complete(store, 'm-tie', 'merged')
+          await complete(store, 'm-leaf', 'merged')
+          const leafMergedAt = clock().toISOString()
+          clock.advance(10)
+          await complete(store, 'm-closed', 'closed-unmerged')
+          await complete(store, 'm-node', 'merged')
+          await complete(store, 'm-other', 'merged')
+          clock.advance(10)
+          // Later writes move updatedAt but never the merge time.
+          await store.append('m-child', sampleEventWrite('after the merge'))
+          expect(await store.claimLease('m-leaf', 'runner', 60_000)).toBe(true)
+
+          const page = await store.listMergedBuildsPage(repo)
+          expect(slugs(page)).toEqual(['m-node', 'm-tie', 'm-leaf', 'm-child'])
+          expect(page.next).toBeNull()
+          const bySlug = new Map(page.builds.map((build) => [build.record.slug, build]))
+          const records = new Map(
+            (await store.listBuildsForRepo(repo)).map((record) => [record.slug, record]),
+          )
+          for (const build of page.builds)
+            expect(build.record).toEqual(records.get(build.record.slug)!)
+          expect(bySlug.get('m-child')).toMatchObject({
+            mergedAt: childMergedAt,
+            kind: 'leaf',
+            pr: { number: 2, url: 'https://forge.example/pr/2' },
+            target: parent,
+          })
+          expect(bySlug.get('m-leaf')!.mergedAt).toBe(leafMergedAt)
+          expect(bySlug.get('m-leaf')!.pr).toBeUndefined()
+          expect(bySlug.get('m-leaf')!.target).toBeUndefined()
+          expect(bySlug.get('m-node')!.kind).toBe('node')
+          expect(await walk(store, repo, { limit: 1 })).toEqual(slugs(page))
+
+          // `since` is inclusive and `until` exclusive; bounds normalize.
+          expect(await walk(store, repo, { since: leafMergedAt, limit: 1 })).toEqual([
+            'm-node',
+            'm-tie',
+            'm-leaf',
+          ])
+          expect(await walk(store, repo, { until: leafMergedAt, limit: 1 })).toEqual(['m-child'])
+          const offset = new Date(Date.parse(leafMergedAt) + 3_600_000).toISOString()
+          expect(
+            await walk(store, repo, {
+              since: childMergedAt,
+              until: `${offset.slice(0, 23)}+01:00`,
+              limit: 1,
+            }),
+          ).toEqual(['m-child'])
+          expect(
+            slugs(
+              await store.listMergedBuildsPage(repo, {
+                since: leafMergedAt,
+                until: leafMergedAt,
+              }),
+            ),
+          ).toEqual([])
+        })
+      })
+
+      test('a reopen or a later unmerged completion removes a build, a re-merge moves it, and node targets follow parent acceptance', async () => {
+        const clock = manualClock(CONTRACT_T0)
+        await withStore(factory, { clock }, async (store) => {
+          const repo = 'merged/moves'
+          const old = { build: 'parent-a', ticket: ticket('parent-a') }
+          const next = { build: 'parent-b', ticket: ticket('parent-b') }
+          await store.createBuild({
+            slug: 'mv-node',
+            repo,
+            created: created('mv-node', repo, { kind: 'node', target: old }),
+          })
+          await store.createBuild({
+            slug: 'mv-leaf',
+            repo,
+            created: created('mv-leaf', repo, { target: old }),
+          })
+          await store.createBuild({
+            slug: 'mv-gone',
+            repo,
+            created: created('mv-gone', repo),
+          })
+          const accept = (slug: string, from: typeof old | null, to: typeof old | null) =>
+            store.append(slug, {
+              actor: DISPATCHER,
+              type: 'node.parent-accepted',
+              payload: {
+                id: `${slug}-${to?.build ?? 'root'}`,
+                old: { target: from, branch: 'main' },
+                next: { target: to, branch: 'main' },
+                revision: 'r',
+              },
+            })
+          clock.advance(1)
+          await complete(store, 'mv-node', 'merged')
+          clock.advance(1)
+          await complete(store, 'mv-leaf', 'merged')
+          clock.advance(1)
+          await complete(store, 'mv-gone', 'merged')
+          clock.advance(1)
+          await store.append('mv-gone', {
+            actor: humanActor('op'),
+            type: 'build.reopened',
+            payload: { feedback: 'again' },
+          })
+          expect(slugs(await store.listMergedBuildsPage(repo))).toEqual(['mv-leaf', 'mv-node'])
+
+          // A leaf ignores parent acceptance; a node takes `next.target`.
+          await accept('mv-node', old, next)
+          await accept('mv-leaf', old, next)
+          let page = await store.listMergedBuildsPage(repo)
+          expect(page.builds.map((build) => build.target)).toEqual([old, next])
+
+          await store.append('mv-node', {
+            actor: humanActor('op'),
+            type: 'build.reopened',
+            payload: { feedback: 'again' },
+          })
+          await accept('mv-node', next, null)
+          clock.advance(1)
+          await complete(store, 'mv-node', 'merged')
+          const remergedAt = clock().toISOString()
+          await complete(store, 'mv-leaf', 'closed-unmerged')
+          page = await store.listMergedBuildsPage(repo)
+          expect(slugs(page)).toEqual(['mv-node'])
+          expect(page.builds[0]!.mergedAt).toBe(remergedAt)
+          expect(page.builds[0]!.target).toBeUndefined()
+        })
+      })
+
+      test('rejects an invalid window, a foreign cursor or an out-of-range limit', async () => {
+        await withStore(factory, undefined, async (store) => {
+          const repo = 'merged/reject'
+          for (const slug of ['rj-a', 'rj-b']) {
+            await store.createBuild({ slug, repo })
+            await complete(store, slug, 'merged')
+          }
+          const merged = (await store.listMergedBuildsPage(repo, { limit: 1 })).next!
+          const createdCursor = (await store.listBuildsPage(repo, { limit: 1 })).next!
+          const updated = (
+            await store.listBuildsPage(repo, {
+              limit: 1,
+              activeSince: CONTRACT_T0,
+            })
+          ).next!
+          await expect(store.listBuildsPage(repo, { cursor: merged })).rejects.toThrow(
+            BuildFeedValidationError,
+          )
+          for (const opts of [
+            { limit: 0 },
+            { limit: 101 },
+            { cursor: 'not a cursor' },
+            { cursor: createdCursor },
+            { cursor: updated },
+            { since: 'yesterday' },
+            { until: '2026-11-24T00:00:00' },
+            { since: 1 },
+            { since: atT0(1), until: atT0(0) },
+          ])
+            await expect(
+              store.listMergedBuildsPage(
+                repo,
+                opts as import('./build-feed').MergedBuildPageOptions,
+              ),
             ).rejects.toThrow(BuildFeedValidationError)
         })
       })
@@ -2641,7 +3140,12 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           await store.append(slug, {
             actor: KERNEL,
             type: 'session.native-handle-recorded',
-            payload: { session: 's_native', phase: 'implement', round: 1, handle },
+            payload: {
+              session: 's_native',
+              phase: 'implement',
+              round: 1,
+              handle,
+            },
           })
           expect(
             (await readBuildFacts(store, slug)).value.state.sessions.open[0]?.nativeHandle,
@@ -2748,7 +3252,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           })
           expect(await readBuildSelector(store, slug, 'publishedBranchHead')).toBe(head)
           expect(await readBuildSelector(store, slug, 'verifyDiffBase')).toBe(old)
-          await store.append(slug, { actor: KERNEL, type: 'restack.completed', payload: intent })
+          await store.append(slug, {
+            actor: KERNEL,
+            type: 'restack.completed',
+            payload: intent,
+          })
           expect(await readBuildSelector(store, slug, 'verifyDiffBase')).toBe(base)
           const evidence = {
             step: 'unit',
@@ -2757,7 +3265,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             headSha: head,
             restackId: transaction.id,
           }
-          await store.append(slug, { actor: KERNEL, type: 'verify.started', payload: evidence })
+          await store.append(slug, {
+            actor: KERNEL,
+            type: 'verify.started',
+            payload: evidence,
+          })
           await store.append(slug, {
             actor: KERNEL,
             type: 'verify.completed',
@@ -2772,7 +3284,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             headSha: head,
             restackId: transaction.id,
           })
-          expect(facts.state.verify.results.at(-1)).toMatchObject({ ...evidence, outcome: 'pass' })
+          expect(facts.state.verify.results.at(-1)).toMatchObject({
+            ...evidence,
+            outcome: 'pass',
+          })
         })
       })
 
@@ -2830,7 +3345,12 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             await store.append(slug, {
               actor: KERNEL,
               type: 'reconcile.publish-intended',
-              payload: { ...transaction, headSha: head, conflicted: true, artifact },
+              payload: {
+                ...transaction,
+                headSha: head,
+                conflicted: true,
+                artifact,
+              },
             })
             await store.append(slug, {
               actor: KERNEL,
@@ -2864,7 +3384,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             const facts = (await readBuildFacts(store, slug)).value
             expect(facts.gitTips).toContain(old)
             expect(facts.gitTips).toContain(head)
-            expect(facts.reconcileReplay).toEqual({ id: transaction.id, conflicted: true })
+            expect(facts.reconcileReplay).toEqual({
+              id: transaction.id,
+              conflicted: true,
+            })
           })
         },
       )
@@ -2920,7 +3443,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
               const events = scope.kind === 'repo' ? repoEvents : buildEvents
               const expected = JSON.parse(JSON.stringify(resolved.reducer.reduce(events)))
               const answer = await store.getReducerValue(scope, request)
-              const canonical = { version: resolved.reducer.version, value: expected }
+              const canonical = {
+                version: resolved.reducer.version,
+                value: expected,
+              }
               // A remote server answers this source client, whose value contract
               // matches the current package release, in that release's versions,
               // so a fold revision made since the release reads as the published one.
@@ -2956,7 +3482,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             store.putReducerSnapshot(scope, resolved.key, {
               version: resolved.reducer.version,
               cursor: 1,
-              state: { identity: resolved.identity, acc: resolved.reducer.initial() },
+              state: {
+                identity: resolved.identity,
+                acc: resolved.reducer.initial(),
+              },
             }),
           ).rejects.toThrow('reserved')
           await expect(
@@ -3058,7 +3587,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             type: 'dispatcher.intake-set',
             payload: { enabled: false },
           })
-          const state = { counts: { a: 1 }, list: [1, 'two', null], flag: true }
+          const state = {
+            counts: { a: 1 },
+            list: [1, 'two', null],
+            flag: true,
+          }
           expect(
             await store.putReducerSnapshot(buildScope('snap-rt'), 'build', {
               version: 2,
@@ -3100,27 +3633,47 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
         await withStore(factory, undefined, async (store) => {
           await buildWithEvents(store, 'snap-ver', 5)
           const scope = buildScope('snap-ver')
-          await store.putReducerSnapshot(scope, 'build', { version: 1, cursor: 3, state: 'v1' })
+          await store.putReducerSnapshot(scope, 'build', {
+            version: 1,
+            cursor: 3,
+            state: 'v1',
+          })
           expect(await store.getReducerSnapshot(scope, 'build', 2)).toBeNull()
           // Same cursor, lower version: no-op.
           expect(
-            await store.putReducerSnapshot(scope, 'build', { version: 1, cursor: 3, state: 'x' }),
+            await store.putReducerSnapshot(scope, 'build', {
+              version: 1,
+              cursor: 3,
+              state: 'x',
+            }),
           ).toBe(false)
           // Higher version at an unchanged cursor replaces the old shape.
           expect(
-            await store.putReducerSnapshot(scope, 'build', { version: 2, cursor: 3, state: 'v2' }),
+            await store.putReducerSnapshot(scope, 'build', {
+              version: 2,
+              cursor: 3,
+              state: 'v2',
+            }),
           ).toBe(true)
           expect(await store.getReducerSnapshot(scope, 'build', 1)).toBeNull()
           expect((await store.getReducerSnapshot(scope, 'build', 2))?.state).toBe('v2')
           // A lower version cannot replace a newer cache, even at a later cursor.
           expect(
-            await store.putReducerSnapshot(scope, 'build', { version: 1, cursor: 4, state: 'v1b' }),
+            await store.putReducerSnapshot(scope, 'build', {
+              version: 1,
+              cursor: 4,
+              state: 'v1b',
+            }),
           ).toBe(false)
           expect((await store.getReducerSnapshot(scope, 'build', 2))?.state).toBe('v2')
           expect(await store.getReducerSnapshot(scope, 'build', 1)).toBeNull()
           // But never at a lower cursor, whatever its version.
           expect(
-            await store.putReducerSnapshot(scope, 'build', { version: 9, cursor: 2, state: 'old' }),
+            await store.putReducerSnapshot(scope, 'build', {
+              version: 9,
+              cursor: 2,
+              state: 'old',
+            }),
           ).toBe(false)
           expect((await store.getReducerSnapshot(scope, 'build', 2))?.state).toBe('v2')
         })
@@ -3131,13 +3684,25 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           await buildWithEvents(store, 'snap-mono', 4)
           const scope = buildScope('snap-mono')
           expect(
-            await store.putReducerSnapshot(scope, 'build', { version: 1, cursor: 3, state: 'a' }),
+            await store.putReducerSnapshot(scope, 'build', {
+              version: 1,
+              cursor: 3,
+              state: 'a',
+            }),
           ).toBe(true)
           expect(
-            await store.putReducerSnapshot(scope, 'build', { version: 1, cursor: 3, state: 'b' }),
+            await store.putReducerSnapshot(scope, 'build', {
+              version: 1,
+              cursor: 3,
+              state: 'b',
+            }),
           ).toBe(false)
           expect(
-            await store.putReducerSnapshot(scope, 'build', { version: 1, cursor: 2, state: 'c' }),
+            await store.putReducerSnapshot(scope, 'build', {
+              version: 1,
+              cursor: 2,
+              state: 'c',
+            }),
           ).toBe(false)
           expect(await store.getReducerSnapshot(scope, 'build', 1)).toEqual({
             version: 1,
@@ -3145,7 +3710,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             state: 'a',
           })
           expect(
-            await store.putReducerSnapshot(scope, 'build', { version: 1, cursor: 4, state: 'd' }),
+            await store.putReducerSnapshot(scope, 'build', {
+              version: 1,
+              cursor: 4,
+              state: 'd',
+            }),
           ).toBe(true)
         })
       })
@@ -3155,12 +3724,20 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           await buildWithEvents(store, 'snap-ahead', 2)
           const scope = buildScope('snap-ahead')
           expect(
-            await store.putReducerSnapshot(scope, 'build', { version: 1, cursor: 3, state: 'x' }),
+            await store.putReducerSnapshot(scope, 'build', {
+              version: 1,
+              cursor: 3,
+              state: 'x',
+            }),
           ).toBe(false)
           expect(await store.getReducerSnapshot(scope, 'build', 1)).toBeNull()
           // Within the tail it is accepted, and stays readable as the log grows.
           expect(
-            await store.putReducerSnapshot(scope, 'build', { version: 1, cursor: 2, state: 'ok' }),
+            await store.putReducerSnapshot(scope, 'build', {
+              version: 1,
+              cursor: 2,
+              state: 'ok',
+            }),
           ).toBe(true)
           await store.append('snap-ahead', sampleEventWrite('more'))
           expect((await store.getReducerSnapshot(scope, 'build', 1))?.cursor).toBe(2)
@@ -3216,12 +3793,19 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           )
           await Promise.all(
             writes.map((write) =>
-              store.putReducerSnapshot(scope, 'build', { ...write, state: write }),
+              store.putReducerSnapshot(scope, 'build', {
+                ...write,
+                state: write,
+              }),
             ),
           )
           // The cursor is the max; at that cursor the highest version won.
           const final = await store.getReducerSnapshot(scope, 'build', 3)
-          expect(final).toEqual({ version: 3, cursor: tail, state: { version: 3, cursor: tail } })
+          expect(final).toEqual({
+            version: 3,
+            cursor: tail,
+            state: { version: 3, cursor: tail },
+          })
         })
       })
     })
@@ -3241,7 +3825,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
               roleWarnings: [],
             },
           },
-          { actor: DISPATCHER, type: 'dispatcher.tick-started', payload: { run } },
+          {
+            actor: DISPATCHER,
+            type: 'dispatcher.tick-started',
+            payload: { run },
+          },
           {
             actor: DISPATCHER,
             type: 'dispatcher.tick-completed',
@@ -3270,7 +3858,12 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           await store.appendRepo(repo, {
             actor: DISPATCHER,
             type: 'ticket-preparation.intended',
-            payload: { attempt: 'prep', ticket, readyState: 'Ready', claimedState: 'Doing' },
+            payload: {
+              attempt: 'prep',
+              ticket,
+              readyState: 'Ready',
+              claimedState: 'Doing',
+            },
           })
           await store.appendRepo(repo, {
             actor: DISPATCHER,
@@ -3348,7 +3941,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           await store.appendRepo(repo, {
             actor: DISPATCHER,
             type: 'dispatcher.ticket-source-recovered',
-            payload: { source: 'fake', cause: 'rate-limited', operation: 'dependency-check' },
+            payload: {
+              source: 'fake',
+              cause: 'rate-limited',
+              operation: 'dependency-check',
+            },
           })
           expect(
             (await store.getRepoStateEvents(repo)).filter((event) =>
@@ -3429,7 +4026,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           await store.appendRepo(repo, {
             actor: DISPATCHER,
             type: 'dispatcher.upgrade-failed',
-            payload: { ...identity, run: 'foreign', reason: 'registry unavailable' },
+            payload: {
+              ...identity,
+              run: 'foreign',
+              reason: 'registry unavailable',
+            },
           })
           await store.appendRepo(repo, {
             actor: DISPATCHER,
@@ -3437,7 +4038,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             payload: {
               run: 'foreign',
               lineage: identity.lineage,
-              target: { ...identity.target, mode: 'source', sha: 'b'.repeat(40) },
+              target: {
+                ...identity.target,
+                mode: 'source',
+                sha: 'b'.repeat(40),
+              },
             },
           })
           const first = (await readRepositoryFacts(store, repo)).value.upgrades
@@ -3574,12 +4179,24 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
         await withStore(factory, undefined, async (store) => {
           await store.ensureRepo('acme/no-anchor')
           for (const write of [
-            { actor: humanActor('op'), type: 'dispatcher.intake-set', payload: { enabled: false } },
-            { actor: KERNEL, type: 'harvest.started', payload: harvestStartedWrite('h1').payload },
+            {
+              actor: humanActor('op'),
+              type: 'dispatcher.intake-set',
+              payload: { enabled: false },
+            },
+            {
+              actor: KERNEL,
+              type: 'harvest.started',
+              payload: harvestStartedWrite('h1').payload,
+            },
             // Run-scoped fact with no anchor anywhere in the journal: if the
             // read degenerated into a whole-journal select, this would leak
             // into the result.
-            { actor: DISPATCHER, type: 'dispatcher.tick-started', payload: { run: 'r1' } },
+            {
+              actor: DISPATCHER,
+              type: 'dispatcher.tick-started',
+              payload: { run: 'r1' },
+            },
           ] as RepositoryEventWrite[]) {
             await store.appendRepo('acme/no-anchor', write)
           }
@@ -3596,12 +4213,25 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           await store.ensureRepo('acme/state')
           for (const write of [
             ...noopInvocation('r1'),
-            { actor: humanActor('op'), type: 'dispatcher.intake-set', payload: { enabled: false } },
-            { actor: KERNEL, type: 'harvest.started', payload: harvestStartedWrite('h1').payload },
+            {
+              actor: humanActor('op'),
+              type: 'dispatcher.intake-set',
+              payload: { enabled: false },
+            },
+            {
+              actor: KERNEL,
+              type: 'harvest.started',
+              payload: harvestStartedWrite('h1').payload,
+            },
             {
               actor: humanActor('op'),
               type: 'orchestrator.sandbox.provisioned',
-              payload: { operator: 'op', environmentId: 'env', provider: 'p', workspacePath: '/w' },
+              payload: {
+                operator: 'op',
+                environmentId: 'env',
+                provider: 'p',
+                workspacePath: '/w',
+              },
             },
             ...noopInvocation('r2'),
             {
@@ -3665,7 +4295,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           const sha = 'c'.repeat(40),
             from = 'b'.repeat(40)
           const lineage = [
-            { node: 'parent', from, receipts: [{ id: 'tx', previous: from, head: sha }] },
+            {
+              node: 'parent',
+              from,
+              receipts: [{ id: 'tx', previous: from, head: sha }],
+            },
           ]
           await store.append(slug, {
             actor: KERNEL,
@@ -3695,7 +4329,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           await store.createBuild(sampleBuildInput(slug))
           const previous = 'a'.repeat(40)
           const receipt = { id: 'tx', previous, head: 'b'.repeat(40) }
-          const write = { actor: KERNEL, type: 'node.rewritten', payload: receipt } as const
+          const write = {
+            actor: KERNEL,
+            type: 'node.rewritten',
+            payload: receipt,
+          } as const
           expect(await store.getNodeRewrite(slug, previous)).toBeNull()
           await store.append(slug, write)
           expect(await store.getNodeRewrite(slug, previous)).toEqual(receipt)
@@ -3719,7 +4357,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           copy!.id = 'mutated'
           expect((await store.getNodeRewrite(slug, previous))?.id).toBe('tx-4')
           expect((await store.getNodeRewrite(slug, undefined, previous))?.id).toBe('tx-3')
-          const later = { id: 'tx-5', previous: 'c'.repeat(40), head: 'd'.repeat(40) }
+          const later = {
+            id: 'tx-5',
+            previous: 'c'.repeat(40),
+            head: 'd'.repeat(40),
+          }
           await store.append(slug, { ...write, payload: later })
           expect(await store.getNodeRewrite(slug, undefined, later.previous)).toEqual({
             ...receipt,
@@ -3749,7 +4391,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           await store.createBuild(sampleBuildInput('envelope'))
           const envelope = await store.append('envelope', buildCreatedWrite())
           expect(envelope).toEqual({
-            compatibility: { writerVersion: AUTOBUILD_VERSION, classification: 'decisive' },
+            compatibility: {
+              writerVersion: AUTOBUILD_VERSION,
+              classification: 'decisive',
+            },
             build: 'envelope',
             seq: 1,
             ts: CONTRACT_T0,
@@ -3974,7 +4619,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
               sha: 'landed',
               ...(evidence === undefined ? {} : { buildTrailerPresent: evidence }),
             }
-            await store.append(slug, { actor: DISPATCHER, type: 'pr.merged', payload })
+            await store.append(slug, {
+              actor: DISPATCHER,
+              type: 'pr.merged',
+              payload,
+            })
             const events = await store.getEvents(slug)
             expect(events.at(-1)?.payload).toEqual(payload)
             const historical = events.map((event) =>
@@ -4010,7 +4659,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
         await withStore(factory, undefined, async (store) => {
           await store.createBuild(sampleBuildInput('val-dispatcher-answer'))
           for (const payload of [
-            { id: 'esc_1', answer: 'continue', resolution: 'guidance' as const },
+            {
+              id: 'esc_1',
+              answer: 'continue',
+              resolution: 'guidance' as const,
+            },
             { id: 'esc_1', answer: 'retry', resolution: 'retry' as const },
           ]) {
             const err = await store
@@ -4129,7 +4782,9 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
       test('an append during the wait returns early carrying that event', async () => {
         await withStore(factory, undefined, async (store) => {
           await store.createBuild(sampleBuildInput('evt-wait-wake'))
-          const pending = store.getEvents('evt-wait-wake', 0, { waitSeconds: 5 })
+          const pending = store.getEvents('evt-wait-wake', 0, {
+            waitSeconds: 5,
+          })
           await Bun.sleep(100)
           const event = await store.append('evt-wait-wake', sampleEventWrite('wake'))
           expect(await pending).toEqual([event])
@@ -4140,16 +4795,20 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
         await withStore(factory, undefined, async (store) => {
           await store.ensureRepo('acme/evt-wait')
           const started = Date.now()
-          const pending = store.getRepoEvents('acme/evt-wait', 0, { waitSeconds: 5 })
+          const pending = store.getRepoEvents('acme/evt-wait', 0, {
+            waitSeconds: 5,
+          })
           await Bun.sleep(100)
           const event = await store.appendRepo('acme/evt-wait', harvestStartedWrite('h_wait'))
           expect(await pending).toEqual([event])
           // Events past since still answer immediately.
           expect(Date.now() - started).toBeLessThan(5_000)
           const immediateStart = Date.now()
-          expect(await store.getRepoEvents('acme/evt-wait', event.seq, { waitSeconds: 1 })).toEqual(
-            [],
-          )
+          expect(
+            await store.getRepoEvents('acme/evt-wait', event.seq, {
+              waitSeconds: 1,
+            }),
+          ).toEqual([])
           // Nothing newer exists, so this is a held read answered at the
           // bound — the symmetric quiet-stream assertion.
           expect(Date.now() - immediateStart).toBeGreaterThanOrEqual(950)
@@ -4166,16 +4825,25 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
         await withStore(factory, undefined, async (store) => {
           await store.createBuild(sampleBuildInput('abort-pre'))
           await store.ensureRepo('acme/abort-pre')
-          const session = await store.createSession({ repo: 'acme/abort-pre', operator: 'op' })
+          const session = await store.createSession({
+            repo: 'acme/abort-pre',
+            operator: 'op',
+          })
           const stream = await store.createStream({ kind: 'build', build: 'abort-pre' }, 's')
           const controller = new AbortController()
           controller.abort()
           const started = Date.now()
           await expect(
-            store.getEvents('abort-pre', 0, { waitSeconds: 5, signal: controller.signal }),
+            store.getEvents('abort-pre', 0, {
+              waitSeconds: 5,
+              signal: controller.signal,
+            }),
           ).resolves.toEqual([])
           await expect(
-            store.getRepoEvents('acme/abort-pre', 0, { waitSeconds: 5, signal: controller.signal }),
+            store.getRepoEvents('acme/abort-pre', 0, {
+              waitSeconds: 5,
+              signal: controller.signal,
+            }),
           ).resolves.toEqual([])
           await expect(
             store.getSessionEvents(session.id, 1, {
@@ -4198,7 +4866,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
       test('a mid-hold abort on a quiet session read resolves empty well under the bound', async () => {
         await withStore(factory, undefined, async (store) => {
           await store.ensureRepo('acme/abort-mid')
-          const session = await store.createSession({ repo: 'acme/abort-mid', operator: 'op' })
+          const session = await store.createSession({
+            repo: 'acme/abort-mid',
+            operator: 'op',
+          })
           const controller = new AbortController()
           // since=1: the session's own creation event is backlog; the hold
           // must establish past it or there is nothing held to abort.
@@ -4243,9 +4914,18 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
       test('revisions are 0-based per kind (§6.3): first deposit rev 0, next rev 1', async () => {
         await withStore(factory, undefined, async (store) => {
           await store.createBuild(sampleBuildInput('revs'))
-          const p0 = await store.putArtifact('revs', { kind: 'plan', content: 'plan v0' })
-          const p1 = await store.putArtifact('revs', { kind: 'plan', content: 'plan v1' })
-          const s0 = await store.putArtifact('revs', { kind: 'spec', content: 'spec v0' })
+          const p0 = await store.putArtifact('revs', {
+            kind: 'plan',
+            content: 'plan v0',
+          })
+          const p1 = await store.putArtifact('revs', {
+            kind: 'plan',
+            content: 'plan v1',
+          })
+          const s0 = await store.putArtifact('revs', {
+            kind: 'spec',
+            content: 'spec v0',
+          })
           expect(p0.revision).toBe(0)
           expect(p1.revision).toBe(1)
           expect(s0.revision).toBe(0)
@@ -4255,8 +4935,14 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
       test('same content twice yields the same blobRef (content-addressed, §7.1) but distinct revisions', async () => {
         await withStore(factory, undefined, async (store) => {
           await store.createBuild(sampleBuildInput('dedupe'))
-          const a = await store.putArtifact('dedupe', { kind: 'plan', content: 'identical' })
-          const b = await store.putArtifact('dedupe', { kind: 'plan', content: 'identical' })
+          const a = await store.putArtifact('dedupe', {
+            kind: 'plan',
+            content: 'identical',
+          })
+          const b = await store.putArtifact('dedupe', {
+            kind: 'plan',
+            content: 'identical',
+          })
           expect(a.blobRef).toBe(contentHash(toBytes('identical')))
           expect(b.blobRef).toBe(a.blobRef)
           expect([a.revision, b.revision]).toEqual([0, 1])
@@ -4267,7 +4953,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
         await withStore(factory, undefined, async (store) => {
           await store.createBuild(sampleBuildInput('meta'))
           const metadata = { phase: 'plan', round: 2, tags: ['a', 'b'] }
-          await store.putArtifact('meta', { kind: 'plan', content: 'p', metadata })
+          await store.putArtifact('meta', {
+            kind: 'plan',
+            content: 'p',
+            metadata,
+          })
           const artifact = await store.getArtifact('meta', 'plan')
           expect(artifact?.meta.metadata).toEqual(metadata)
         })
@@ -4325,7 +5015,12 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           for (const run of ['run-0', 'run-1', 'run-2']) {
             const { artifacts } = await store.appendRepoWithArtifacts(
               'acme/retention',
-              [{ kind: 'dispatcher-effective-config', content: `cfg-${run}` }],
+              [
+                {
+                  kind: 'dispatcher-effective-config',
+                  content: `cfg-${run}`,
+                },
+              ],
               (deposited) => runStartedWrite(run, deposited),
             )
             expect(artifacts.map((a) => a.revision)).toEqual([Number(run.slice(-1))])
@@ -4689,7 +5384,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
       test('failure: an invalid event rolls back the whole deposit and propagates the error', async () => {
         await withStore(factory, undefined, async (store) => {
           await store.createBuild(sampleBuildInput('rollback'))
-          await store.putArtifact('rollback', { kind: 'plan', content: 'original plan' })
+          await store.putArtifact('rollback', {
+            kind: 'plan',
+            content: 'original plan',
+          })
           await store.append('rollback', sampleEventWrite('pre-existing'))
 
           const err = await store
@@ -4914,7 +5612,12 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             size: 6,
           })
           expect(meta.entries).toEqual([
-            { type: 'file', path: 'shot.png', size: 6, blobRef: contentHash(binary) },
+            {
+              type: 'file',
+              path: 'shot.png',
+              size: 6,
+              blobRef: contentHash(binary),
+            },
           ])
           const got = await store.getTicketAsset(REPO, 'T-1', 'design', 'shot.png')
           expect(got?.meta).toEqual(meta)
@@ -4937,8 +5640,16 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             treeAsset(
               'site',
               [
-                { type: 'file', path: 'index.html', content: enc('<h1>hi</h1>') },
-                { type: 'file', path: 'img/a.png', content: Uint8Array.from([1, 2, 3]) },
+                {
+                  type: 'file',
+                  path: 'index.html',
+                  content: enc('<h1>hi</h1>'),
+                },
+                {
+                  type: 'file',
+                  path: 'img/a.png',
+                  content: Uint8Array.from([1, 2, 3]),
+                },
               ],
               [{ type: 'dir', path: 'img/empty' }],
             ),
@@ -4954,11 +5665,19 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           ])
           expect(site?.entries).toEqual([
             { type: 'file', path: 'index.html', content: enc('<h1>hi</h1>') },
-            { type: 'file', path: 'img/a.png', content: Uint8Array.from([1, 2, 3]) },
+            {
+              type: 'file',
+              path: 'img/a.png',
+              content: Uint8Array.from([1, 2, 3]),
+            },
             { type: 'dir', path: 'img/empty' },
           ])
           const hollow = await store.getTicketAsset(REPO, 'T-1', 'design', 'hollow')
-          expect(hollow?.meta).toMatchObject({ layout: 'tree', size: 0, entries: [] })
+          expect(hollow?.meta).toMatchObject({
+            layout: 'tree',
+            size: 0,
+            entries: [],
+          })
           expect(hollow?.entries).toEqual([])
 
           const list = await store.listTicketAssets(REPO, 'T-1')
@@ -4987,7 +5706,9 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
 
           const current = await store.listTicketAssets(REPO, 'T-1')
           expect(current.map((a) => [a.name, a.revision, a.size])).toEqual([['a', 1, 4]])
-          const all = await store.listTicketAssets(REPO, 'T-1', { revisions: true })
+          const all = await store.listTicketAssets(REPO, 'T-1', {
+            revisions: true,
+          })
           expect(all.map((a) => a.revision)).toEqual([0, 1])
         })
       })
@@ -5018,13 +5739,19 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           await store.putTicketAsset(REPO, 'T-1', fileAsset('a', enc('one')))
           await store.putTicketAsset(REPO, 'T-1', fileAsset('a', enc('two')))
           const removed = await store.removeTicketAsset(REPO, 'T-1', 'design', 'a')
-          expect(removed).toMatchObject({ kind: 'design', name: 'a', revision: 1 })
+          expect(removed).toMatchObject({
+            kind: 'design',
+            name: 'a',
+            revision: 1,
+          })
           expect(await store.getTicketAsset(REPO, 'T-1', 'design', 'a')).toBeNull()
           expect(await store.listTicketAssets(REPO, 'T-1')).toEqual([])
           const pinned = await store.getTicketAsset(REPO, 'T-1', 'design', 'a', 0)
           expect(pinned?.entries[0]).toMatchObject({ content: enc('one') })
           const pinnedLatest = await store.getTicketAsset(REPO, 'T-1', 'design', 'a', 1)
-          expect(pinnedLatest?.entries[0]).toMatchObject({ content: enc('two') })
+          expect(pinnedLatest?.entries[0]).toMatchObject({
+            content: enc('two'),
+          })
           // Tombstones are not revisions to list.
           expect(
             (await store.listTicketAssets(REPO, 'T-1', { revisions: true })).map((a) => a.revision),
@@ -5090,7 +5817,12 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             ['a/xy', 2],
             ['c/x', 0],
           ])
-          expect(current[2]).toMatchObject({ layout: 'tree', fileCount: 1, dirCount: 1, size: 3 })
+          expect(current[2]).toMatchObject({
+            layout: 'tree',
+            fileCount: 1,
+            dirCount: 1,
+            size: 3,
+          })
           expect(
             (await store.listTicketAssets(REPO, 'T-1', { revisions: true })).map(
               (a) => `${a.kind}/${a.name}@${a.revision}`,
@@ -5126,7 +5858,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
 
       test('rejects invalid names, paths and structures, storing nothing', async () => {
         await withStore(factory, undefined, async (store) => {
-          const f = (path: string) => ({ type: 'file' as const, path, content: enc('x') })
+          const f = (path: string) => ({
+            type: 'file' as const,
+            path,
+            content: enc('x'),
+          })
           const bad = [
             { ...fileAsset('a', enc('x')), name: 'has space' },
             { ...fileAsset('a', enc('x')), kind: '' },
@@ -5155,7 +5891,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
         await withStore(factory, undefined, async (store) => {
           await store.putTicketAsset(REPO, 'T-1', fileAsset('a', enc('ok')))
           await expect(
-            store.putTicketAsset(REPO, 'T-1', { ...fileAsset('a', enc('x')), name: 'a b' }),
+            store.putTicketAsset(REPO, 'T-1', {
+              ...fileAsset('a', enc('x')),
+              name: 'a b',
+            }),
           ).rejects.toThrow()
           expect(
             (await store.putTicketAsset(REPO, 'T-1', fileAsset('a', enc('ok2')))).revision,
@@ -5211,7 +5950,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
         const created = buildCreatedWrite()
         await store.createBuild({
           ...sampleBuildInput(slug),
-          created: { ...created, payload: { ...created.payload, repo: REPO, assets } },
+          created: {
+            ...created,
+            payload: { ...created.payload, repo: REPO, assets },
+          },
         })
       }
 
@@ -5227,7 +5969,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           await store.append('snapshot-pin', {
             actor: KERNEL,
             type: 'spec.revised',
-            payload: { artifact: { kind: 'spec', rev: 1 }, escalation: 1, assets: newer },
+            payload: {
+              artifact: { kind: 'spec', rev: 1 },
+              escalation: 1,
+              assets: newer,
+            },
           })
           await source.removeTicketAsset(REPO, 'TICK-1', 'design', 'a.txt')
           expect(text(await store.getPinnedTicketAsset('snapshot-pin', 'design', 'a.txt'))).toBe(
@@ -5274,7 +6020,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
       test('a build with no pin and an unknown build', async () => {
         await withStore(factory, undefined, async (store) => {
           await store.putTicketAsset(REPO, 'TICK-1', file('a.txt', 'one'))
-          await store.createBuild({ ...sampleBuildInput('pin-none'), created: buildCreatedWrite() })
+          await store.createBuild({
+            ...sampleBuildInput('pin-none'),
+            created: buildCreatedWrite(),
+          })
           expect(await store.getPinnedTicketAsset('pin-none', 'design', 'a.txt')).toBeNull()
           await expect(store.getPinnedTicketAsset('never', 'design', 'a.txt')).rejects.toThrow()
         })
@@ -5288,7 +6037,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           await store.append('pin-c', {
             actor: KERNEL,
             type: 'spec.revised',
-            payload: { artifact: { kind: 'spec', rev: 1 }, escalation: 1, assets: [pinOf(v1)] },
+            payload: {
+              artifact: { kind: 'spec', rev: 1 },
+              escalation: 1,
+              assets: [pinOf(v1)],
+            },
           })
           expect(text(await store.getPinnedTicketAsset('pin-c', 'design', 'a.txt'))).toBe('two')
           expect(text(await store.getPinnedTicketAsset('pin-c', 'design', 'a.txt', 0))).toBe('one')
@@ -5296,7 +6049,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           await store.append('pin-c', {
             actor: KERNEL,
             type: 'spec.revised',
-            payload: { artifact: { kind: 'spec', rev: 2 }, escalation: 1, assets: [] },
+            payload: {
+              artifact: { kind: 'spec', rev: 2 },
+              escalation: 1,
+              assets: [],
+            },
           })
           expect(await store.getPinnedTicketAsset('pin-c', 'design', 'a.txt')).toBeNull()
           expect(text(await store.getPinnedTicketAsset('pin-c', 'design', 'a.txt', 1))).toBe('two')
@@ -5329,7 +6086,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           expect(scoped.buildScope).toBe('scope-own')
           expect(await scoped.getBuild('scope-own')).not.toBeNull()
           await scoped.append('scope-own', sampleEventWrite())
-          await scoped.putArtifact('scope-own', { kind: 'notes', content: 'owned' })
+          await scoped.putArtifact('scope-own', {
+            kind: 'notes',
+            content: 'owned',
+          })
           expect(textContent((await scoped.getArtifact('scope-own', 'notes'))!)).toBe('owned')
           expect(await scoped.claimLease('scope-own', 'runner', 1000)).toBe(true)
           expect(await scoped.heartbeat('scope-own', 'runner')).toBe(true)
@@ -5502,7 +6262,12 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             (await store.listStreams({ kind: 'build', build: 'st-tie-b' })).map((s) => s.id),
           ).toEqual([b.id])
           expect(
-            (await store.listStreams({ kind: 'repo', repo: 'acme/rate-limiter' })).map((s) => s.id),
+            (
+              await store.listStreams({
+                kind: 'repo',
+                repo: 'acme/rate-limiter',
+              })
+            ).map((s) => s.id),
           ).toEqual([r.id])
           // Distinct-timestamp ordering is unchanged.
           clock.advance(1)
@@ -5526,7 +6291,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           clock.advance(1000)
           const parts: StreamPart[] = [
             { type: 'text-delta', id: 't', delta: 'hello' },
-            { type: 'data-probe', data: { nested: true, extra: 'keys survive' } },
+            {
+              type: 'data-probe',
+              data: { nested: true, extra: 'keys survive' },
+            },
           ]
           const c1 = await store.appendStreamParts(a.id, parts)
           clock.advance(1000)
@@ -5879,7 +6647,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           ])
           clock.advance(1000)
           const record = await store.closeStream(stream.id, 'aborted')
-          expect(record.scope).toEqual({ kind: 'repo', repo: 'acme/rate-limiter' })
+          expect(record.scope).toEqual({
+            kind: 'repo',
+            repo: 'acme/rate-limiter',
+          })
           expect(record.outcome).toBe('aborted')
           const artifact = await store.getRepoArtifact('acme/rate-limiter', `stream:${stream.id}`)
           expect(artifact?.meta.metadata).toMatchObject({
@@ -5896,7 +6667,12 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             },
           ])
           expect(
-            (await store.listStreams({ kind: 'repo', repo: 'acme/rate-limiter' })).map((r) => r.id),
+            (
+              await store.listStreams({
+                kind: 'repo',
+                repo: 'acme/rate-limiter',
+              })
+            ).map((r) => r.id),
           ).toEqual([stream.id])
         })
       })
@@ -5921,7 +6697,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           ])
           clock.advance(1000)
           const record = await store.closeStream(stream.id, 'completed')
-          expect(record.scope).toEqual({ kind: 'session', session: session.id })
+          expect(record.scope).toEqual({
+            kind: 'session',
+            session: session.id,
+          })
           expect(record.outcome).toBe('completed')
           const artifact = await store.getSessionArtifact(session.id, `stream:${stream.id}`)
           expect(artifact?.meta.metadata).toMatchObject({
@@ -5981,10 +6760,22 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
           const clock = manualClock(CONTRACT_T0)
           await withStore(factory, { clock }, async (store) => {
             expect(await store.getSession('os_never')).toBeNull()
-            const a = await store.createSession({ repo: 'acme/a', operator: 'op' })
-            const a2 = await store.createSession({ repo: 'acme/a', operator: 'op' })
-            const a3 = await store.createSession({ repo: 'acme/a', operator: 'op' })
-            const b = await store.createSession({ repo: 'acme/b', operator: 'op' })
+            const a = await store.createSession({
+              repo: 'acme/a',
+              operator: 'op',
+            })
+            const a2 = await store.createSession({
+              repo: 'acme/a',
+              operator: 'op',
+            })
+            const a3 = await store.createSession({
+              repo: 'acme/a',
+              operator: 'op',
+            })
+            const b = await store.createSession({
+              repo: 'acme/b',
+              operator: 'op',
+            })
             expect([a.createdAt, a2.createdAt, a3.createdAt, b.createdAt]).toEqual([
               CONTRACT_T0,
               CONTRACT_T0,
@@ -6000,9 +6791,15 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             expect(await store.listSessions('acme/never')).toEqual([])
             // Distinct-timestamp ordering is unchanged.
             clock.advance(1)
-            const a4 = await store.createSession({ repo: 'acme/a', operator: 'op' })
+            const a4 = await store.createSession({
+              repo: 'acme/a',
+              operator: 'op',
+            })
             clock.advance(1)
-            const a5 = await store.createSession({ repo: 'acme/a', operator: 'op' })
+            const a5 = await store.createSession({
+              repo: 'acme/a',
+              operator: 'op',
+            })
             expect(a4.createdAt > a2.createdAt).toBe(true)
             expect(a5.createdAt > a4.createdAt).toBe(true)
             expect((await store.listSessions('acme/a')).map((s) => s.id)).toEqual([
@@ -6027,8 +6824,14 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
         test('per-session sequencing is independent across sessions and updates the record', async () => {
           const clock = manualClock(CONTRACT_T0)
           await withStore(factory, { clock }, async (store) => {
-            const a = await store.createSession({ repo: 'acme/a', operator: 'op' })
-            const b = await store.createSession({ repo: 'acme/a', operator: 'op' })
+            const a = await store.createSession({
+              repo: 'acme/a',
+              operator: 'op',
+            })
+            const b = await store.createSession({
+              repo: 'acme/a',
+              operator: 'op',
+            })
             clock.advance(1000)
             const a2 = await store.appendSessionEvent(a.id, messagePostedWrite('first'))
             clock.advance(1000)
@@ -6045,7 +6848,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
 
         test('appendSessionEvent validation rejects unknown types, malformed payloads, and wrong actor kinds, leaving the log untouched', async () => {
           await withStore(factory, undefined, async (store) => {
-            const session = await store.createSession({ repo: 'acme/a', operator: 'op' })
+            const session = await store.createSession({
+              repo: 'acme/a',
+              operator: 'op',
+            })
             const cases = [
               // Unknown type.
               {
@@ -6054,7 +6860,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
                 payload: {},
               },
               // Malformed payload: message.posted requires nonempty text.
-              { actor: humanActor('op'), type: 'message.posted', payload: { text: '' } },
+              {
+                actor: humanActor('op'),
+                type: 'message.posted',
+                payload: { text: '' },
+              },
               // Wrong actor kind: only humans post messages.
               {
                 actor: agentActor('orchestrator', 'os_t'),
@@ -6094,7 +6904,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
 
         test('appendSessionEventIfCurrent (atomic session compare-and-append): win, stale miss leaves the log untouched, concurrent race yields exactly one winner', async () => {
           await withStore(factory, undefined, async (store) => {
-            const session = await store.createSession({ repo: 'acme/a', operator: 'op' })
+            const session = await store.createSession({
+              repo: 'acme/a',
+              operator: 'op',
+            })
             // session.created is seq 1, so the current tail is 1.
             const won = await store.appendSessionEventIfCurrent(
               session.id,
@@ -6161,9 +6974,14 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
 
         test('bounded-wait session event read: early return on append, waits out the bound when empty, clamps above 30', async () => {
           await withStore(factory, undefined, async (store) => {
-            const session = await store.createSession({ repo: 'acme/a', operator: 'op' })
+            const session = await store.createSession({
+              repo: 'acme/a',
+              operator: 'op',
+            })
             // Early return when an event lands during the wait.
-            const pending = store.getSessionEvents(session.id, 1, { waitSeconds: 5 })
+            const pending = store.getSessionEvents(session.id, 1, {
+              waitSeconds: 5,
+            })
             await Bun.sleep(100)
             const appended = await store.appendSessionEvent(session.id, messagePostedWrite('wake'))
             const woke = await pending
@@ -6171,7 +6989,9 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
 
             // Waits out the bound when nothing arrives.
             const started = Date.now()
-            const empty = await store.getSessionEvents(session.id, 99, { waitSeconds: 1 })
+            const empty = await store.getSessionEvents(session.id, 99, {
+              waitSeconds: 1,
+            })
             expect(empty).toEqual([])
             expect(Date.now() - started).toBeGreaterThanOrEqual(950)
           })
@@ -6179,7 +6999,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
 
         test('session deposits are atomic: success, invalid-event rollback, validation-before-prune', async () => {
           await withStore(factory, undefined, async (store) => {
-            const session = await store.createSession({ repo: 'acme/a', operator: 'op' })
+            const session = await store.createSession({
+              repo: 'acme/a',
+              operator: 'op',
+            })
             const { event, artifacts } = await store.appendSessionWithArtifacts(
               session.id,
               [{ kind: 'turn-context', content: '{"turn":"t1"}' }],
@@ -6224,7 +7047,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
 
         test('session artifacts version per kind and read latest/pinned', async () => {
           await withStore(factory, undefined, async (store) => {
-            const session = await store.createSession({ repo: 'acme/a', operator: 'op' })
+            const session = await store.createSession({
+              repo: 'acme/a',
+              operator: 'op',
+            })
             const a0 = await store.putSessionArtifact(session.id, {
               kind: 'context',
               content: 'v0',
@@ -6250,8 +7076,14 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
 
         test('session-scoped handles touch only their own session and reject everything else', async () => {
           await withStore(factory, undefined, async (store) => {
-            const own = await store.createSession({ repo: 'acme/a', operator: 'op' })
-            const foreign = await store.createSession({ repo: 'acme/a', operator: 'op' })
+            const own = await store.createSession({
+              repo: 'acme/a',
+              operator: 'op',
+            })
+            const foreign = await store.createSession({
+              repo: 'acme/a',
+              operator: 'op',
+            })
             await store.ensureRepo('acme/a')
             await store.createBuild(sampleBuildInput('scope-build'))
             const scoped = store.scopeSession(own.id)
@@ -6260,7 +7092,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             // Own operations work.
             expect(await scoped.getSession(own.id)).not.toBeNull()
             await scoped.appendSessionEvent(own.id, messagePostedWrite('mine'))
-            await scoped.putSessionArtifact(own.id, { kind: 'notes', content: 'owned' })
+            await scoped.putSessionArtifact(own.id, {
+              kind: 'notes',
+              content: 'owned',
+            })
             expect((await scoped.getSessionArtifact(own.id, 'notes'))?.meta.revision).toBe(0)
             const ownStream = await scoped.createStream(
               { kind: 'session', session: own.id },
@@ -6309,7 +7144,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
 
         test('build-scoped handles reject session operations and session-scoped streams', async () => {
           await withStore(factory, undefined, async (store) => {
-            const session = await store.createSession({ repo: 'acme/a', operator: 'op' })
+            const session = await store.createSession({
+              repo: 'acme/a',
+              operator: 'op',
+            })
             await store.createBuild(sampleBuildInput('bscope'))
             const scoped = store.scopeBuild('bscope')
             const sessionStream = await store.createStream(
@@ -6321,7 +7159,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
               () => scoped.appendSessionEvent(session.id, messagePostedWrite()),
               () => scoped.listSessions('acme/a'),
               () => scoped.createSession({ repo: 'acme/a', operator: 'op' }),
-              () => scoped.putSessionArtifact(session.id, { kind: 'x', content: 'x' }),
+              () =>
+                scoped.putSessionArtifact(session.id, {
+                  kind: 'x',
+                  content: 'x',
+                }),
               () => scoped.listSessionArtifacts(session.id),
               () => scoped.createStream({ kind: 'session', session: session.id }, 'x'),
               () =>
@@ -6341,7 +7183,10 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
 
         test('session streams never list under build or repo scopes and vice versa', async () => {
           await withStore(factory, undefined, async (store) => {
-            const session = await store.createSession({ repo: 'acme/a', operator: 'op' })
+            const session = await store.createSession({
+              repo: 'acme/a',
+              operator: 'op',
+            })
             await store.createBuild(sampleBuildInput('st-mix'))
             await store.ensureRepo('acme/a')
             const sessionStream = await store.createStream(
@@ -6353,7 +7198,12 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
               'phase',
             )
             expect(
-              (await store.listStreams({ kind: 'session', session: session.id })).map((r) => r.id),
+              (
+                await store.listStreams({
+                  kind: 'session',
+                  session: session.id,
+                })
+              ).map((r) => r.id),
             ).toEqual([sessionStream.id])
             expect(
               (await store.listStreams({ kind: 'build', build: 'st-mix' })).map((r) => r.id),
@@ -6421,13 +7271,19 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
                   type: 'build.pause-requested',
                   payload: {},
                 })
-                expect(plain.actor).toEqual({ kind: 'human', user: 'operator' })
+                expect(plain.actor).toEqual({
+                  kind: 'human',
+                  user: 'operator',
+                })
                 const repoPlain = await store.appendRepo('acme/via', {
                   actor: humanActor('operator'),
                   type: 'dispatcher.intake-set',
                   payload: { enabled: false },
                 })
-                expect(repoPlain.actor).toEqual({ kind: 'human', user: 'operator' })
+                expect(repoPlain.actor).toEqual({
+                  kind: 'human',
+                  user: 'operator',
+                })
                 return
               }
               // Token carrying a via (kept for future harnesses): the token is
@@ -6444,13 +7300,21 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
                   baseBranch: 'main',
                 },
               })
-              expect(envelope.actor).toEqual({ kind: 'human', user: 'operator', via: tokenVia })
+              expect(envelope.actor).toEqual({
+                kind: 'human',
+                user: 'operator',
+                via: tokenVia,
+              })
               const stamped = await store.append('via-build', {
                 actor: humanActor('operator'),
                 type: 'build.pause-requested',
                 payload: {},
               })
-              expect(stamped.actor).toEqual({ kind: 'human', user: 'operator', via: tokenVia })
+              expect(stamped.actor).toEqual({
+                kind: 'human',
+                user: 'operator',
+                via: tokenVia,
+              })
               const mismatch = await store
                 .append('via-build', {
                   actor: humanActor('operator', other),
@@ -6476,7 +7340,11 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
                   baseBranch: 'main',
                 },
               })
-              expect(envelope.actor).toEqual({ kind: 'human', user: 'operator', via })
+              expect(envelope.actor).toEqual({
+                kind: 'human',
+                user: 'operator',
+                via,
+              })
               await store.appendRepo('acme/via', {
                 actor: humanActor('operator', via),
                 type: 'dispatcher.intake-set',
@@ -6510,7 +7378,12 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
             await store.ensureRepo('acme/via')
             for (const actor of [
               { kind: 'kernel', via: viaSession },
-              { kind: 'agent', role: 'implement', session: 's_1', via: viaSession },
+              {
+                kind: 'agent',
+                role: 'implement',
+                session: 's_1',
+                via: viaSession,
+              },
               { kind: 'dispatcher', via: viaMcp },
               { kind: 'ingester', source: 'webhook', via: viaMcp },
             ]) {

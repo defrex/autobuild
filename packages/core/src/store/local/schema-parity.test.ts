@@ -46,11 +46,21 @@ import {
   streams,
   ticketAssets,
 } from './schema'
-import { BOOTSTRAP_DDL, BUILD_CHANGE_DDL, BUILD_LISTING_DDL } from './store'
+import {
+  BOOTSTRAP_DDL,
+  BUILD_CHANGE_DDL,
+  BUILD_LISTING_DDL,
+  BUILD_LISTING_MERGE_FACTS_DDL,
+} from './store'
 
 /** Everything an opened store creates: the bootstrap DDL, then the build
  * change positions and listing facts the `ensure*` steps install. */
-const STORE_DDL = [...BOOTSTRAP_DDL, BUILD_CHANGE_DDL, BUILD_LISTING_DDL] as const
+const STORE_DDL = [
+  ...BOOTSTRAP_DDL,
+  BUILD_CHANGE_DDL,
+  BUILD_LISTING_DDL,
+  BUILD_LISTING_MERGE_FACTS_DDL,
+] as const
 
 const tables: Record<string, SQLiteTable> = {
   builds,
