@@ -182,7 +182,7 @@ readyState = "Ready"
     const all = await store.getRepoEvents(REPO)
     return all.slice(passes[n - 1]!.from, passes[n]?.from ?? all.length)
   }
-  const requestStart = async (id: string, priority: 'manual' | 'urgent' = 'manual') => {
+  const requestStart = async (id: string, priority: 'manual' | 'urgent' | 'normal' = 'manual') => {
     await store.ensureRepo(REPO)
     return (
       await store.appendRepo(REPO, {
@@ -576,6 +576,24 @@ describe('a start request a pass reads is decided in it and honored by the end o
     await h.invoke()
     const settled = await h.settled()
     for (const id of ['S-A', 'S-B', 'S-C']) expect(settled.get(id)?.outcome).toBe('started')
+  })
+
+  test('a late start journaled inside intake holds its slot against intake claims', async () => {
+    const h = harness({ capacity: 1 })
+    // Intake begins with 25 s before its cut: no late start fits, so none is
+    // reserved when intake samples its budgets.
+    h.preFloorEndsAt(180_000)
+    h.tickets.add(ticket('START-1'))
+    h.tickets.add(ticket('READY-1'))
+    await h.requestStart('START-1', 'normal')
+
+    await h.invoke()
+    const events = await h.passEvents(1)
+    expect(journaled(events, 'START-1')).toBe(true)
+    expect(journaled(events, 'READY-1')).toBe(false)
+    expect(h.tickets.claims).not.toContain('READY-1')
+    await h.invoke()
+    expect((await h.settled()).get('START-1')).toMatchObject({ outcome: 'started', pass: 2 })
   })
 
   test('the journal budget carries what the next pass could not resume before its floor', async () => {

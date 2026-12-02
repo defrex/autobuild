@@ -856,6 +856,9 @@ interface TargetedDispatch {
   /** Bounded only: each ticket's measured admission lookup, in ms, charged
    * to the journal budget when its admission is journaled. */
   lookupMs?: Map<string, number>
+  /** Bounded only: ticket ids whose slot-taking admission the claim loop
+   * journaled as a carried preparation, request still pending. */
+  journaled?: Set<string>
 }
 
 /** An active build's ticket ref, normalized through recorded migrations. */
@@ -887,9 +890,12 @@ interface StartLookupContext {
 }
 
 /** Every request one start pass settled: its ticket (`source:id`), seq and
- * tier, and whether it started a build. */
+ * tier, and whether it started a build; and every request whose admission it
+ * journaled as a carried preparation (#1460). That request stays pending, but
+ * its attempt already holds a slot, as a start does. */
 interface StartPassResult {
   settled: { ticket: string; seq: number; tier: StartTier; started: boolean }[]
+  journaled: { seq: number; tier: StartTier }[]
 }
 
 /** Hosted active-build identities one tick resolves; each build once in its life. */
@@ -2657,7 +2663,7 @@ export class Dispatcher {
     opts: TickOpts,
     tiers: readonly StartTier[],
   ): Promise<StartPassResult> {
-    const result: StartPassResult = { settled: [] }
+    const result: StartPassResult = { settled: [], journaled: [] }
     this.pass.total('starts', 0)
     for (const tier of tiers)
       if (LATE_START_TIERS.includes(tier)) this.lateStartTiersHonored.add(tier)
@@ -2967,6 +2973,7 @@ export class Dispatcher {
       ...(bounded
         ? {
             reached: new Set<string>(),
+            journaled: new Set<string>(),
             lookupMs: new Map(passing.map(({ ticket, lookupMs }) => [ticket.ref.id, lookupMs])),
             ...(preparationDeadlineAt !== undefined ? { preparationDeadlineAt } : {}),
           }
@@ -2993,6 +3000,8 @@ export class Dispatcher {
         // Decided, or waiting on a gate the claim loop reached: evaluated.
         if (targeted.outcomes.has(ticket.ref.id) || targeted.reached?.has(ticket.ref.id))
           this.startsEvaluated.add(request.seq)
+        if (targeted.journaled?.has(ticket.ref.id))
+          result.journaled.push({ seq: request.seq, tier: startTierOf(request) })
         const settled = targeted.outcomes.get(ticket.ref.id)
         if (settled === undefined) continue
         const { outcome, ...extra } = settled
@@ -12118,6 +12127,12 @@ export class Dispatcher {
             if (!reserved && decision.started) budgets[entry] -= 1
           }
         }
+        // A journaled admission holds its slot until its resume settles the
+        // request next pass: like a start, it occupies the reservation it
+        // had, or a slot of every level when it had none.
+        for (const decision of pass.journaled)
+          if (!reservedStarts.has(decision.seq))
+            for (const entry of TICKET_PRIORITIES) budgets[entry] -= 1
         if (this.outOfBudget(opts)) {
           claimLoopCompleted = false
           break
@@ -12198,7 +12213,10 @@ export class Dispatcher {
         attempt.level = this.claimedLevel(ticket, startTier(ticket), tierOf)
         if (targeted) {
           if (await this.deferPreparation(attempt, 'starts')) {
-            if (ticket.kind !== 'node') targeted.budgets[startTier(ticket)] -= 1
+            if (ticket.kind !== 'node') {
+              targeted.budgets[startTier(ticket)] -= 1
+              targeted.journaled?.add(ticket.ref.id)
+            }
             this.startJournalCostMs =
               (this.startJournalCostMs ?? 0) +
               (targeted.lookupMs?.get(ticket.ref.id) ?? 0) +
