@@ -133,6 +133,7 @@ function harness(
       },
       ids,
       clock,
+      opts: { janitorClock: () => clock().getTime() },
     })
   const invoke = async (tickOpts: TickOpts = {}): Promise<TickReport> => {
     await store.ensureRepo(REPO)

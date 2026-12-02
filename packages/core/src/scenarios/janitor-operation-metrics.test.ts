@@ -58,6 +58,7 @@ function harness() {
     launchRunner: async () => 'scheduled',
     ids: sequentialIds(),
     clock,
+    opts: { janitorClock: () => clock().getTime() },
   })
   const tick = async (opts: TickOpts = {}) => {
     await store.ensureRepo(REPO)

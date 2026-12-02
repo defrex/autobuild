@@ -1010,6 +1010,10 @@ export interface DispatcherOpts {
   preparationEstimateMs?: number
   /** Must match the HarvestRunner's durable outer recovery budget. */
   maxHarvestRecoveryAttempts?: number
+  /** The janitor meter's time source in epoch milliseconds (#1481). Default
+   * `Date.now`: telemetry never reads the injected `clock`, so it cannot move
+   * a stepping test clock. Tests that assert on metered time pass their own. */
+  janitorClock?: () => number
   /** Backstop for the crash window between a `workspace.provision-started`
    * append and its owner's lease claim: an open marker with NO lease is
    * adopted only once it is older than this. The primary adoption gate is the
@@ -1976,7 +1980,7 @@ export class Dispatcher {
     }
     this.lastForgeRequests = undefined
     this.pass = new PassStageTracker(() => this.deps.clock().getTime())
-    this.janitorPass = new JanitorPassMeter(() => this.deps.clock().getTime())
+    this.janitorPass = new JanitorPassMeter(() => this.janitorClock())
     this.janitorVisitsBuffered = false
     this.janitorVisitWriteFailure = undefined
     this.passCursorsPersisted = false
@@ -10767,7 +10771,10 @@ export class Dispatcher {
   }
 
   /** This tick's janitor visits per operation (#1481). */
-  private janitorPass = new JanitorPassMeter(() => this.deps.clock().getTime())
+  private get janitorClock(): () => number {
+    return this.deps.opts?.janitorClock ?? Date.now
+  }
+  private janitorPass = new JanitorPassMeter(() => this.janitorClock())
   /** Visits waiting for a deposit; kept across ticks so an unbounded loop
    * writes at most one deposit a minute. */
   private readonly janitorBuffer = new JanitorVisitBuffer()
@@ -10788,7 +10795,7 @@ export class Dispatcher {
       this.janitorBuffer.push(this.janitorPass.samples())
     }
     const bounded = this.tickOpts.deadlineAt !== undefined
-    const now = this.deps.clock().getTime()
+    const now = this.janitorClock()
     if (
       !bounded &&
       this.janitorDepositedAt !== undefined &&
