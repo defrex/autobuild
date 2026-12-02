@@ -923,9 +923,12 @@ describe('VercelSandboxProvider', () => {
         (command.args as string[] | undefined)?.[0] === 'install',
     )
     const marker = h.sandbox.commands.findIndex((command) => command.cmd === 'touch')
+    // Every provisioning stage reaches the SDK with its server-side bound (#1400).
     expect(h.sandbox.commands[npmInstall]).toEqual({
       cmd: 'npm',
       args: ['install', '--prefix', VERCEL_BUN_PREFIX, '--no-save', `bun@${VERCEL_BUN_VERSION}`],
+      signal: expect.any(AbortSignal),
+      timeoutMs: 300_000,
     })
     expect(npmInstall).toBeGreaterThan(-1)
     expect(verification).toBeGreaterThan(npmInstall)
@@ -938,6 +941,7 @@ describe('VercelSandboxProvider', () => {
     expect((repositoryBootstrap!.args as string[])[1]).toContain(
       `${VERCEL_BUN_EXECUTABLE} install --frozen-lockfile`,
     )
+    expect(repositoryBootstrap!.timeoutMs).toBe(600_000)
   })
 
   test('runs named provisioning serially as root between Bun verification and bootstrap', async () => {
@@ -961,6 +965,8 @@ describe('VercelSandboxProvider', () => {
         args: ['-c', step.command],
         cwd: VERCEL_WORKSPACE_PATH,
         sudo: true,
+        signal: expect.any(AbortSignal),
+        timeoutMs: 600_000,
       })),
     )
     const verification = h.sandbox.commands.findIndex(
@@ -1002,7 +1008,12 @@ describe('VercelSandboxProvider', () => {
     // The matching version marker is read and nothing else runs: no archive
     // fetch, no reinstall, no declared provisioning.
     expect(h.sandbox.commands.slice(commandCount)).toEqual([
-      { cmd: 'test', args: ['-f', VERCEL_PROVISIONED_MARKER] },
+      {
+        cmd: 'test',
+        args: ['-f', VERCEL_PROVISIONED_MARKER],
+        signal: expect.any(AbortSignal),
+        timeoutMs: 120_000,
+      },
       {
         cmd: 'git',
         args: ['rev-parse', 'HEAD^{commit}', 'refs/heads/ab/remote-build^{commit}'],
@@ -1377,7 +1388,7 @@ describe('VercelSandboxProvider', () => {
     await expect(
       h.provider.provision({ repo: '/repo', baseBranch: 'main', branch: 'ab/remote-build' }),
     ).rejects.toThrow(
-      /browser smoke[\s\S]*exit status: 1[\s\S]*server started[\s\S]*chromium missing[\s\S]*ab init --validate/,
+      /browser smoke[\s\S]*exited 1[\s\S]*chromium missing[\s\S]*server started[\s\S]*ab init --validate/,
     )
     expect(h.sandbox.deletes).toBe(0)
     expect(h.sandbox.provisioned).toBe(false)

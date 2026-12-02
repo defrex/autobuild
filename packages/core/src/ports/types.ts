@@ -673,6 +673,14 @@ export interface WorkspaceRecovery {
   reap(handle: WorkspaceHandle): Promise<WorkspaceReapOutcome>
 }
 
+/** The provisioning stage a provider is about to run, such as
+ * `{ stage: 'system provisioning step', step: 'browser-deps' }`. Process-local
+ * teardown diagnostics only; never persisted as state. */
+export interface WorkspaceProvisionProgress {
+  stage: string
+  step?: string
+}
+
 export interface WorkspaceProvider {
   /** Local adapters may provide the same boundary capability without becoming
    * a remote-publication provider. */
@@ -760,6 +768,13 @@ export interface WorkspaceProvider {
      * `baseBranch` and keeps the old tip under a private ref (#1261).
      * Providers that cannot honor it rely on claim-time deduplication. */
     fresh?: { owner: string }
+    /** The invocation's teardown token: abort in-flight provisioning
+     * promptly. The dispatcher records the abandonment; the provider must
+     * not record a failure. Providers that ignore it may still complete. */
+    signal?: AbortSignal
+    /** Report the stage about to run, for teardown diagnostics; must never
+     * block or throw into provisioning. */
+    onProgress?: (progress: WorkspaceProvisionProgress) => void
   }): Promise<WorkspaceProvisionResult>
   release(handle: WorkspaceHandle): Promise<void>
 }

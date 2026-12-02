@@ -591,10 +591,18 @@ test.each([
       expect(remote.head).toBe('c'.repeat(40))
       const detached = commands.filter((command) => command.detached === true)
       expect(detached).toHaveLength(5)
-      expect(commands).toContainEqual({
-        cmd: 'npm',
-        args: ['install', '--prefix', VERCEL_BUN_PREFIX, '--no-save', `bun@${VERCEL_BUN_VERSION}`],
-      })
+      expect(commands).toContainEqual(
+        expect.objectContaining({
+          cmd: 'npm',
+          args: [
+            'install',
+            '--prefix',
+            VERCEL_BUN_PREFIX,
+            '--no-save',
+            `bun@${VERCEL_BUN_VERSION}`,
+          ],
+        }),
+      )
       expect(commands.filter((command) => command.cmd === 'npm')).toHaveLength(
         bun === 'stale' ? 2 : 1,
       )
