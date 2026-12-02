@@ -26,13 +26,21 @@ import { displayName, tomlKey, type RuntimeReferenceGroup } from '../../config/r
 import {
   type VercelProvisioningStep,
   type VercelSandboxConfig,
+  VERCEL_PROVISIONING_STEP_TIMEOUT_DEFAULT_SECONDS,
+  VERCEL_PROVISIONING_STEP_TIMEOUT_MAX_SECONDS,
   vercelSandboxConfigSchema,
 } from '../../config/schema'
 import { distributionStampFor, resolveDistributionArchive } from './distribution-archive'
+import {
+  formatSandboxCommandFailure,
+  type SandboxCommandFailure,
+  type SandboxCommandOutcome,
+} from './vercel-command-diagnostics'
 import type {
   ForgeRewrite,
   WorkspaceHandle,
   WorkspaceProvider,
+  WorkspaceProvisionProgress,
   WorkspaceProvisionResult,
   WorkspacePublication,
   WorkspaceReapOutcome,
@@ -198,6 +206,9 @@ export interface VercelSandboxHandle {
     detached?: true
     sudo?: boolean
     signal?: AbortSignal
+    /** Server-side kill bound (SDK `timeoutMs`): the sandbox SIGKILLs the
+     * command when it elapses, whether or not the request is still awaited. */
+    timeoutMs?: number
   }): Promise<VercelCommand | { exitCode: number }>
   writeFiles(
     files: { path: string; content: Uint8Array }[],
@@ -271,6 +282,83 @@ export const VERCEL_OBSERVE_WAIT_MS = 5_000
  * too low only costs an uncharged teardown abandonment the next invocation
  * finishes. */
 export const VERCEL_PROVISION_ESTIMATE_MS = 150_000
+
+// Provisioning command bounds (#1400). Each is passed to the SDK as the
+// server-side kill (`timeoutMs`) and backed by a host timer `grace` later.
+// Every bound stays under the ~15-minute request timeout Bun's native fetch
+// puts on the SDK's `wait=true` command request (see `waitForCommandExit`).
+
+/** Small provisioning commands: checkout, remote and config scrub, mkdir,
+ * checkpoints, the completion marker, relocation, and adoption probes. */
+export const VERCEL_PROVISION_COMMAND_TIMEOUT_MS = 120_000
+/** `npm install bun@<pin>` and its version check. */
+export const VERCEL_BUN_INSTALL_TIMEOUT_MS = 300_000
+/** Each distribution install command: extraction, production install, and
+ * the identity marker write and readback. */
+export const VERCEL_DISTRIBUTION_INSTALL_TIMEOUT_MS = 300_000
+/** The repository's lockfile dependency install. */
+export const VERCEL_DEPENDENCY_INSTALL_TIMEOUT_MS = 600_000
+/** Each runtime install and each runtime preflight. */
+export const VERCEL_RUNTIME_BOOTSTRAP_TIMEOUT_MS = 600_000
+/** How long past the server-side kill the host waits for the response. */
+export const VERCEL_COMMAND_TIMEOUT_GRACE_MS = 15_000
+/** Bound on every command output read: a read opens its own log stream that
+ * inherits neither the command's signal nor its server-side timeout. */
+export const VERCEL_COMMAND_OUTPUT_READ_MS = 30_000
+
+/** Per-stage provisioning command bounds in milliseconds. A composition and
+ * test seam, not configuration: a declared step's `timeoutSeconds` beats
+ * `step`, which beats the default. */
+export interface VercelProvisioningTimeouts {
+  command: number
+  bun: number
+  step: number
+  distribution: number
+  dependencies: number
+  runtime: number
+  grace: number
+  outputRead: number
+}
+
+function resolveProvisioningTimeouts(
+  overrides: Partial<VercelProvisioningTimeouts> = {},
+): VercelProvisioningTimeouts {
+  return {
+    command: VERCEL_PROVISION_COMMAND_TIMEOUT_MS,
+    bun: VERCEL_BUN_INSTALL_TIMEOUT_MS,
+    step: VERCEL_PROVISIONING_STEP_TIMEOUT_DEFAULT_SECONDS * 1000,
+    distribution: VERCEL_DISTRIBUTION_INSTALL_TIMEOUT_MS,
+    dependencies: VERCEL_DEPENDENCY_INSTALL_TIMEOUT_MS,
+    runtime: VERCEL_RUNTIME_BOOTSTRAP_TIMEOUT_MS,
+    grace: VERCEL_COMMAND_TIMEOUT_GRACE_MS,
+    outputRead: VERCEL_COMMAND_OUTPUT_READ_MS,
+    ...overrides,
+  }
+}
+
+/** How one guest command is bounded and labelled for diagnostics. */
+interface CommandBound {
+  /** Server-side kill and timeout classification; absent leaves the command
+   * bounded only by its signal. */
+  timeoutMs?: number
+  graceMs?: number
+  outputReadMs?: number
+  /** Provisioning stage named in a failure. */
+  stage?: string
+}
+
+function commandBound(
+  timeouts: VercelProvisioningTimeouts,
+  timeoutMs: number,
+  stage?: string,
+): CommandBound {
+  return {
+    timeoutMs,
+    graceMs: timeouts.grace,
+    outputReadMs: timeouts.outputRead,
+    ...(stage === undefined ? {} : { stage }),
+  }
+}
 
 /** Default ceiling for one stopped-sandbox recovery: an explicit cold resume
  * plus the guest git work that follows it (`recoveryTimeoutMs`). A bounded
@@ -692,6 +780,7 @@ async function relocateCheckout(
   sandbox: VercelSandboxHandle,
   directory: string,
   signal?: AbortSignal,
+  bound?: CommandBound,
 ): Promise<void> {
   const sourcePath = sourceCheckoutPath(sandbox, directory)
   try {
@@ -705,6 +794,7 @@ async function relocateCheckout(
         VERCEL_WORKSPACE_PATH,
       ],
       ...(signal === undefined ? {} : { signal }),
+      ...bound,
     })
   } catch (error) {
     throw new Error(
@@ -740,28 +830,197 @@ async function guestCloneCheckout(
   })
 }
 
-async function commandOrThrow(
-  sandbox: VercelSandboxHandle,
-  params: {
-    cmd: string
-    args?: string[]
-    cwd?: string
-    env?: Record<string, string>
-    sudo?: boolean
-    signal?: AbortSignal
-  },
-): Promise<void> {
-  const result = await sandbox.runCommand(params)
-  if (result.exitCode === null || result.exitCode === undefined) {
-    throw new Error(`sandbox command ${params.cmd} did not return an exit status`)
-  }
-  if (result.exitCode !== 0)
-    throw new Error(`sandbox command ${params.cmd} exited ${result.exitCode}`)
+type SandboxCommandParams = {
+  cmd: string
+  args?: string[]
+  cwd?: string
+  env?: Record<string, string>
+  sudo?: boolean
+  /** The caller's cancellation: an abort rethrows promptly, unformatted, and
+   * reads no output. */
+  signal?: AbortSignal
+  /** Values redacted from any failure text, besides every `env` value. */
+  secrets?: readonly string[]
+  /** Read and return stdout on success. */
+  readStdout?: boolean
+  /** Exit codes that count as success; default only 0. A timeout always
+   * fails. */
+  accept?: (exitCode: number) => boolean
+} & CommandBound
+
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new Error('aborted')
 }
 
+function anySignal(signals: Array<AbortSignal | undefined>): AbortSignal | undefined {
+  const present = signals.filter((signal): signal is AbortSignal => signal !== undefined)
+  if (present.length === 0) return undefined
+  return present.length === 1 ? present[0] : AbortSignal.any(present)
+}
+
+/** One output stream, bounded by `signal` even when the reader ignores it. */
+function boundedRead(
+  read: ((opts?: { signal?: AbortSignal }) => Promise<string>) | undefined,
+  signal: AbortSignal,
+): Promise<string> {
+  if (read === undefined) return Promise.resolve('')
+  if (signal.aborted) return Promise.reject(abortReason(signal))
+  return new Promise<string>((resolve, reject) => {
+    const onAbort = () => reject(abortReason(signal))
+    signal.addEventListener('abort', onAbort, { once: true })
+    read({ signal }).then(
+      (output) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(output)
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
+}
+
+/** The one guest-command runner behind `commandOrThrow` and
+ * `readableCommand`. Failures (non-zero exit, missing status, timeout, request
+ * failure) throw a diagnostic naming the redacted argv, cwd, stage, and
+ * bounded stderr/stdout tails (#1399). With `timeoutMs`, the sandbox kills the
+ * command and a host backstop bounds the response (#1400): a result arriving
+ * at or past `timeoutMs` is a timeout whatever its exit code, because the SDK
+ * reads a killed command's missing exit code as 0. */
+async function runSandboxCommand(
+  sandbox: VercelSandboxHandle,
+  params: SandboxCommandParams,
+): Promise<{ stdout: string; exitCode: number }> {
+  const {
+    signal,
+    secrets,
+    readStdout,
+    accept,
+    timeoutMs,
+    graceMs,
+    outputReadMs,
+    stage,
+    ...command
+  } = params
+  if (signal?.aborted) throw abortReason(signal)
+  const redact = [...(secrets ?? []), ...Object.values(command.env ?? {})]
+  const readMs = outputReadMs ?? VERCEL_COMMAND_OUTPUT_READ_MS
+  const fail = (
+    outcome: SandboxCommandOutcome,
+    output: Pick<SandboxCommandFailure, 'stdout' | 'stderr' | 'outputUnavailable'>,
+    cause?: unknown,
+  ): Error =>
+    new Error(
+      formatSandboxCommandFailure({
+        cmd: command.cmd,
+        ...(command.args === undefined ? {} : { args: command.args }),
+        ...(command.cwd === undefined ? {} : { cwd: command.cwd }),
+        ...(stage === undefined ? {} : { stage }),
+        secrets: redact,
+        outcome,
+        ...output,
+      }),
+      cause === undefined ? undefined : { cause },
+    )
+  const hostTimer =
+    timeoutMs === undefined
+      ? undefined
+      : AbortSignal.timeout(timeoutMs + (graceMs ?? VERCEL_COMMAND_TIMEOUT_GRACE_MS))
+  const combined = anySignal([signal, hostTimer])
+  const started = Date.now()
+  let result: VercelCommand | { exitCode: number }
+  try {
+    result = await sandbox.runCommand({
+      ...command,
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      ...(combined === undefined ? {} : { signal: combined }),
+    })
+  } catch (error) {
+    if (signal?.aborted) throw error
+    if (timeoutMs !== undefined && hostTimer?.aborted)
+      throw fail(
+        { kind: 'timeout', timeoutMs, elapsedMs: Date.now() - started },
+        { outputUnavailable: 'the command did not report back before the host backstop' },
+        error,
+      )
+    // Unbounded callers keep the provider's own error for classification.
+    if (timeoutMs === undefined) throw error
+    throw fail(
+      { kind: 'error', message: error instanceof Error ? error.message : String(error) },
+      { outputUnavailable: 'the command request failed' },
+      error,
+    )
+  }
+  const elapsedMs = Date.now() - started
+  const outputs = result as Partial<Pick<VercelCommand, 'stdout' | 'stderr'>>
+  const exitCode = result.exitCode as number | null | undefined
+  const timedOut = timeoutMs !== undefined && elapsedMs >= timeoutMs
+  const ok =
+    !timedOut &&
+    exitCode !== null &&
+    exitCode !== undefined &&
+    (accept ?? ((code) => code === 0))(exitCode)
+  if (ok) {
+    if (readStdout !== true) return { stdout: '', exitCode }
+    const outputSignal = anySignal([signal, AbortSignal.timeout(readMs)])!
+    try {
+      return { stdout: await boundedRead(outputs.stdout?.bind(result), outputSignal), exitCode }
+    } catch (error) {
+      if (signal?.aborted) throw error
+      if (!outputSignal.aborted) throw error
+      throw fail(
+        {
+          kind: 'error',
+          message: `command exited 0 but its output could not be read within ${Math.round(readMs / 1000)}s`,
+        },
+        { outputUnavailable: 'output read deadline' },
+        error,
+      )
+    }
+  }
+  const outputSignal = anySignal([signal, AbortSignal.timeout(readMs)])!
+  let output: Pick<SandboxCommandFailure, 'stdout' | 'stderr' | 'outputUnavailable'>
+  try {
+    const [stderr, stdout] = await Promise.all([
+      boundedRead(outputs.stderr?.bind(result), outputSignal),
+      boundedRead(outputs.stdout?.bind(result), outputSignal),
+    ])
+    output = { stderr, stdout }
+  } catch (error) {
+    if (signal?.aborted) throw signal.reason ?? error
+    output = {
+      outputUnavailable: outputSignal.aborted
+        ? `output could not be read within ${Math.round(readMs / 1000)}s`
+        : error instanceof Error
+          ? error.message
+          : String(error),
+    }
+  }
+  throw fail(
+    timedOut
+      ? { kind: 'timeout', timeoutMs: timeoutMs!, elapsedMs }
+      : exitCode === null || exitCode === undefined
+        ? { kind: 'no-status' }
+        : { kind: 'exit', code: exitCode },
+    output,
+  )
+}
+
+async function commandOrThrow(
+  sandbox: VercelSandboxHandle,
+  params: Omit<SandboxCommandParams, 'readStdout'>,
+): Promise<void> {
+  await runSandboxCommand(sandbox, params)
+}
+
+/** The cause's message rides on its own line: `WorkspaceCleanupRequired` and
+ * `dispatch.failed` copy only the visible message, never `cause`. */
 function bunProvisioningError(image: string, operation: string, error: unknown): Error {
   return new Error(
-    `vercel-sandbox could not ${operation} Bun ${VERCEL_BUN_VERSION} on image ${JSON.stringify(image)}; Autobuild supports the universal managed image with working Node/npm, shell, filesystem, and package-registry access`,
+    `vercel-sandbox could not ${operation} Bun ${VERCEL_BUN_VERSION} on image ${JSON.stringify(image)}; Autobuild supports the universal managed image with working Node/npm, shell, filesystem, and package-registry access\n${
+      error instanceof Error ? error.message : String(error)
+    }`,
     { cause: error },
   )
 }
@@ -771,6 +1030,7 @@ function bunProvisioningError(image: string, operation: string, error: unknown):
 async function reportedBunVersion(
   sandbox: VercelSandboxHandle,
   signal?: AbortSignal,
+  bound?: CommandBound,
 ): Promise<string | undefined> {
   try {
     const version = (
@@ -778,6 +1038,7 @@ async function reportedBunVersion(
         cmd: VERCEL_BUN_EXECUTABLE,
         args: ['--version'],
         ...(signal === undefined ? {} : { signal }),
+        ...bound,
       })
     ).trim()
     return version === '' ? undefined : version
@@ -795,17 +1056,20 @@ async function provisionBun(
   sandbox: VercelSandboxHandle,
   image: string,
   signal?: AbortSignal,
+  bound?: CommandBound,
 ): Promise<void> {
   try {
     await commandOrThrow(sandbox, {
       cmd: 'npm',
       args: ['install', '--prefix', VERCEL_BUN_PREFIX, '--no-save', `bun@${VERCEL_BUN_VERSION}`],
       ...(signal === undefined ? {} : { signal }),
+      ...bound,
     })
   } catch (error) {
+    if (signal?.aborted) throw error
     throw bunProvisioningError(image, 'provision', error)
   }
-  const reported = await reportedBunVersion(sandbox, signal)
+  const reported = await reportedBunVersion(sandbox, signal, bound)
   if (reported !== VERCEL_BUN_VERSION) {
     throw bunProvisioningError(
       image,
@@ -849,6 +1113,13 @@ async function bootstrapRuntimes(
   references: readonly RuntimeReferenceGroup[],
   install: boolean,
   signal?: AbortSignal,
+  opts: {
+    /** Bound for each install and preflight; its stage label is replaced by
+     * `runtime bootstrap <runtime> <install|preflight>`. */
+    bound?: CommandBound
+    /** Reports `<runtime> install` / `<runtime> preflight` before each. */
+    onStage?: (step: string) => void
+  } = {},
 ): Promise<void> {
   for (const group of [...references].sort((left, right) =>
     left.runtime < right.runtime ? -1 : left.runtime > right.runtime ? 1 : 0,
@@ -860,6 +1131,8 @@ async function bootstrapRuntimes(
       )
     }
     for (const stage of install ? (['install', 'preflight'] as const) : (['preflight'] as const)) {
+      const step = `${group.runtime} ${stage}`
+      opts.onStage?.(step)
       try {
         await readableCommand(sandbox, {
           cmd: 'sh',
@@ -867,8 +1140,12 @@ async function bootstrapRuntimes(
           cwd: VERCEL_WORKSPACE_PATH,
           env,
           ...(signal === undefined ? {} : { signal }),
+          ...(opts.bound === undefined
+            ? {}
+            : { ...opts.bound, stage: `runtime bootstrap ${step}` }),
         })
       } catch (error) {
+        if (signal?.aborted) throw error
         throw new Error(
           `runtime ${displayName(group.runtime)} ${stage} failed (selected by ${group.references.join(', ')}); fix workspace.config.runtimeProvisioning.${group.runtime}.${stage}: ${redactRuntimeError(error, env)}`,
         )
@@ -881,39 +1158,50 @@ async function runSystemProvisioning(
   sandbox: VercelSandboxHandle,
   steps: readonly VercelProvisioningStep[],
   signal?: AbortSignal,
+  bound?: CommandBound,
 ): Promise<string[]> {
   const completed: string[] = []
   for (const step of steps) {
-    await runSystemProvisioningStep(sandbox, step, signal)
+    await runSystemProvisioningStep(sandbox, step, signal, bound)
     completed.push(step.name)
   }
   return completed
 }
 
+/** Run one declared system provisioning step under its own timeout:
+ * `timeoutSeconds` when declared, else `bound.timeoutMs`, else the default. */
 async function runSystemProvisioningStep(
   sandbox: VercelSandboxHandle,
   step: VercelProvisioningStep,
   signal?: AbortSignal,
+  bound?: CommandBound,
 ): Promise<void> {
-  const result = (await sandbox.runCommand({
-    cmd: 'sh',
-    args: ['-c', step.command],
-    cwd: VERCEL_WORKSPACE_PATH,
-    sudo: true,
-    ...(signal === undefined ? {} : { signal }),
-  })) as VercelCommand
-  if (result.exitCode !== 0) {
-    const [stdout, stderr] = await Promise.all([
-      result.stdout?.() ?? Promise.resolve(''),
-      result.stderr?.() ?? Promise.resolve(''),
-    ])
+  const timeoutMs =
+    step.timeoutSeconds !== undefined
+      ? step.timeoutSeconds * 1000
+      : (bound?.timeoutMs ?? VERCEL_PROVISIONING_STEP_TIMEOUT_DEFAULT_SECONDS * 1000)
+  try {
+    await commandOrThrow(sandbox, {
+      cmd: 'sh',
+      args: ['-c', step.command],
+      cwd: VERCEL_WORKSPACE_PATH,
+      sudo: true,
+      ...(signal === undefined ? {} : { signal }),
+      ...bound,
+      timeoutMs,
+      stage: `system provisioning step ${step.name}`,
+    })
+  } catch (error) {
+    if (signal?.aborted) throw error
+    const detail = error instanceof Error ? error.message : String(error)
+    const timedOut = /^sandbox command \S+ exceeded its /.test(detail)
     throw new Error(
-      `system provisioning step ${JSON.stringify(step.name)} failed\n` +
-        `command: ${step.command}\n` +
-        `exit status: ${result.exitCode ?? '(missing)'}\n` +
-        `stdout:\n${stdout.trim() === '' ? '(empty)' : stdout}\n` +
-        `stderr:\n${stderr.trim() === '' ? '(empty)' : stderr}\n` +
-        'remediation: fix [workspace.config].provisioning and rerun ab init --validate',
+      `system provisioning step ${JSON.stringify(step.name)} failed\n${detail}\n` +
+        'remediation: fix [workspace.config].provisioning and rerun ab init --validate' +
+        (timedOut
+          ? `; if the step hangs on an upstream mirror, check that mirror or raise the step's timeoutSeconds (at most ${VERCEL_PROVISIONING_STEP_TIMEOUT_MAX_SECONDS})`
+          : ''),
+      { cause: error },
     )
   }
 }
@@ -927,12 +1215,14 @@ async function ensurePinnedBun(
   sandbox: VercelSandboxHandle,
   image: string,
   signal?: AbortSignal,
+  bound?: CommandBound,
 ): Promise<void> {
-  const reported = await reportedBunVersion(sandbox, signal)
+  const reported = await reportedBunVersion(sandbox, signal, bound)
   if (reported === VERCEL_BUN_VERSION) return
   try {
-    await provisionBun(sandbox, image, signal)
+    await provisionBun(sandbox, image, signal, bound)
   } catch (error) {
+    if (signal?.aborted) throw error
     const cause = error instanceof Error && error.cause instanceof Error ? error.cause : error
     throw new Error(
       `vercel-sandbox Bun preflight on image ${JSON.stringify(image)} found ${describeBunVersion(reported)} (pin ${VERCEL_BUN_VERSION}) and could not bring it to the pin: ${
@@ -973,28 +1263,9 @@ export interface VercelReadinessResult {
 
 async function readableCommand(
   sandbox: VercelSandboxHandle,
-  params: {
-    cmd: string
-    args?: string[]
-    cwd?: string
-    env?: Record<string, string>
-    sudo?: boolean
-    signal?: AbortSignal
-  },
+  params: Omit<SandboxCommandParams, 'readStdout'>,
 ): Promise<string> {
-  const result = (await sandbox.runCommand(params)) as VercelCommand
-  const output = params.signal === undefined ? undefined : { signal: params.signal }
-  const stderr = result.stderr === undefined ? '' : await result.stderr(output)
-  const stdout = result.stdout === undefined ? '' : await result.stdout(output)
-  if (result.exitCode === null || result.exitCode === undefined) {
-    throw new Error(`sandbox command ${params.cmd} did not return an exit status`)
-  }
-  if (result.exitCode !== 0) {
-    throw new Error(
-      `sandbox command ${params.cmd} exited ${result.exitCode}: ${stderr.trim() || stdout.trim() || '(no output)'}`,
-    )
-  }
-  return stdout
+  return (await runSandboxCommand(sandbox, { ...params, readStdout: true })).stdout
 }
 
 /** The commit the guest checkout is actually on: HEAD and the build branch
@@ -1064,6 +1335,7 @@ async function writeProvisionCheckpoint(
   key: string,
   fingerprint: string,
   signal?: AbortSignal,
+  bound?: CommandBound,
 ): Promise<void> {
   await commandOrThrow(sandbox, {
     cmd: 'sh',
@@ -1076,6 +1348,7 @@ async function writeProvisionCheckpoint(
       fingerprint,
     ],
     ...(signal === undefined ? {} : { signal }),
+    ...bound,
   })
 }
 
@@ -1083,6 +1356,7 @@ async function writeProvisionCheckpoint(
 async function readProvisionCheckpoints(
   sandbox: VercelSandboxHandle,
   signal?: AbortSignal,
+  bound?: CommandBound,
 ): Promise<Map<string, string>> {
   const stdout = await readableCommand(sandbox, {
     cmd: 'sh',
@@ -1093,6 +1367,7 @@ async function readProvisionCheckpoints(
       VERCEL_PROVISION_CHECKPOINT_DIR,
     ],
     ...(signal === undefined ? {} : { signal }),
+    ...bound,
   })
   const checkpoints = new Map<string, string>()
   for (const line of stdout.split('\n')) {
@@ -1113,6 +1388,7 @@ async function clearProvisionCheckpoints(
   sandbox: VercelSandboxHandle,
   keys: readonly string[],
   signal?: AbortSignal,
+  bound?: CommandBound,
 ): Promise<void> {
   if (keys.length === 0) return
   for (const key of keys) {
@@ -1129,6 +1405,7 @@ async function clearProvisionCheckpoints(
       ...keys,
     ],
     ...(signal === undefined ? {} : { signal }),
+    ...bound,
   })
 }
 
@@ -1378,33 +1655,45 @@ async function installDistribution(
   archive: Uint8Array,
   identity: string,
   signal?: AbortSignal,
+  opts: {
+    /** Bound for each guest command. */
+    bound?: CommandBound
+    /** The archive upload's signal; defaults to `signal`. */
+    writeSignal?: AbortSignal
+  } = {},
 ): Promise<void> {
-  await sandbox.writeFiles([{ path: '/tmp/autobuild.tgz', content: archive }], {
+  const writeSignal = opts.writeSignal ?? signal
+  const guest = {
     ...(signal === undefined ? {} : { signal }),
+    ...opts.bound,
+  }
+  await sandbox.writeFiles([{ path: '/tmp/autobuild.tgz', content: archive }], {
+    ...(writeSignal === undefined ? {} : { signal: writeSignal }),
   })
   await commandOrThrow(sandbox, {
     cmd: 'mkdir',
     args: ['-p', VERCEL_AUTOBUILD_PATH],
-    ...(signal === undefined ? {} : { signal }),
+    ...guest,
   })
   await commandOrThrow(sandbox, {
     cmd: 'tar',
     args: ['-xzf', '/tmp/autobuild.tgz', '--strip-components=1', '-C', VERCEL_AUTOBUILD_PATH],
-    ...(signal === undefined ? {} : { signal }),
+    ...guest,
   })
   await commandOrThrow(sandbox, {
     cmd: VERCEL_BUN_EXECUTABLE,
     args: ['install', '--production', '--ignore-scripts'],
     cwd: VERCEL_AUTOBUILD_PATH,
-    ...(signal === undefined ? {} : { signal }),
+    ...guest,
   })
-  await writeDistributionVersionMarker(sandbox, identity, signal)
+  await writeDistributionVersionMarker(sandbox, identity, signal, opts.bound)
 }
 
 async function writeDistributionVersionMarker(
   sandbox: VercelSandboxHandle,
   identity: string,
   signal?: AbortSignal,
+  bound?: CommandBound,
 ): Promise<void> {
   await commandOrThrow(sandbox, {
     cmd: 'sh',
@@ -1416,11 +1705,13 @@ async function writeDistributionVersionMarker(
       VERCEL_DISTRIBUTION_VERSION_MARKER,
     ],
     ...(signal === undefined ? {} : { signal }),
+    ...bound,
   })
   const readback = await readableCommand(sandbox, {
     cmd: 'cat',
     args: [VERCEL_DISTRIBUTION_VERSION_MARKER],
     ...(signal === undefined ? {} : { signal }),
+    ...bound,
   })
   if (readback.trim() !== identity) {
     throw new Error(
@@ -1432,10 +1723,12 @@ async function writeDistributionVersionMarker(
 
 /** The installed distribution's identity stamp, or `undefined` when the marker
  * is unreadable — which includes every guest provisioned before the marker
- * existed and is treated as a mismatch by the reuse and restart paths. */
+ * existed and is treated as a mismatch by the reuse and restart paths. An
+ * abort of `cancel` is never read as an unreadable marker: it rethrows. */
 async function readDistributionVersionMarker(
   sandbox: VercelSandboxHandle,
   signal?: AbortSignal,
+  cancel?: AbortSignal,
 ): Promise<string | undefined> {
   try {
     const content = await readableCommand(sandbox, {
@@ -1445,7 +1738,8 @@ async function readDistributionVersionMarker(
     })
     const trimmed = content.trim()
     return trimmed === '' ? undefined : trimmed
-  } catch {
+  } catch (error) {
+    if (cancel?.aborted) throw error
     return undefined
   }
 }
@@ -1700,6 +1994,10 @@ export interface VercelSandboxProviderOptions {
   /** Test seam: the expected wall time of one `provision`. Defaults to
    * `VERCEL_PROVISION_ESTIMATE_MS`. */
   provisionEstimateMs?: number
+  /** Composition and test seam, never configuration: per-stage provisioning
+   * command bounds in milliseconds over the `VERCEL_*_TIMEOUT_MS` defaults. A
+   * declared step's `timeoutSeconds` still beats `step`. */
+  provisioningTimeouts?: Partial<VercelProvisioningTimeouts>
   /** Test seam: the expected wall time of one stopped-sandbox recovery, used
    * to admit it in a bounded invocation. Defaults to
    * `VERCEL_RECOVERY_ESTIMATE_MS`; `recoveryTimeoutMs` stays the ceiling. */
@@ -1999,7 +2297,19 @@ export class VercelSandboxProvider implements WorkspaceProvider {
     restorationArchives?: 'local' | 'remote'
     restoreStored?: Parameters<WorkspaceProvider['provision']>[0]['restoreStored']
     adoptAbandoned?: boolean
+    signal?: AbortSignal
+    onProgress?: (progress: WorkspaceProvisionProgress) => void
   }): Promise<WorkspaceProvisionResult> {
+    const invocation = opts.signal
+    const report = (stage: string, step?: string): void => {
+      try {
+        opts.onProgress?.(step === undefined ? { stage } : { stage, step })
+      } catch {
+        // An observer never fails provisioning.
+      }
+    }
+    const timeouts = resolveProvisioningTimeouts(this.options.provisioningTimeouts)
+    const small = commandBound(timeouts, timeouts.command)
     const scopedToken = await (this.options.delegateCredential ?? delegateCredential)(
       this.options.storeRef,
       this.options.storeToken,
@@ -2042,9 +2352,12 @@ export class VercelSandboxProvider implements WorkspaceProvider {
 
     let checkedOut = base
     if (sandbox !== null) {
-      const marker = await sandbox.runCommand({
+      const marker = await runSandboxCommand(sandbox, {
         cmd: 'test',
         args: ['-f', VERCEL_PROVISIONED_MARKER],
+        accept: () => true,
+        ...(invocation === undefined ? {} : { signal: invocation }),
+        ...small,
       })
       if (marker.exitCode === 0) {
         // A completed sandbox from an attempt that recorded nothing keeps the
@@ -2052,7 +2365,11 @@ export class VercelSandboxProvider implements WorkspaceProvider {
         // since. Read it before any stop: a command after stop would resume
         // the persistent guest.
         try {
-          checkedOut = await checkedOutBranchHead(sandbox, opts.branch, this.operationSignal())
+          checkedOut = await checkedOutBranchHead(
+            sandbox,
+            opts.branch,
+            this.stageSignal(invocation),
+          )
         } catch (error) {
           throw new WorkspaceCleanupRequired(
             {
@@ -2065,23 +2382,31 @@ export class VercelSandboxProvider implements WorkspaceProvider {
             error,
           )
         }
-        const installed = await readDistributionVersionMarker(sandbox, this.operationSignal())
+        const installed = await readDistributionVersionMarker(
+          sandbox,
+          this.stageSignal(invocation),
+          invocation,
+        )
         if (installed === distributionIdentity) {
-          await sandbox.stop({ signal: this.operationSignal() })
+          await sandbox.stop({ signal: this.stageSignal(invocation) })
         } else {
           // A completed sandbox whose installed distribution disagrees with
           // what the current system would deliver — including legacy guests
           // without a marker — is refreshed in place. Any refresh failure
           // deletes the sandbox so the next pass rematerializes cleanly.
+          report('distribution refresh')
           try {
-            await ensurePinnedBun(sandbox, this.options.config.image, this.operationSignal())
-            const archive = await this.archiveBytes()
-            await installDistribution(
+            await ensurePinnedBun(
               sandbox,
-              archive,
-              distributionIdentity,
-              this.operationSignal(),
+              this.options.config.image,
+              invocation,
+              commandBound(timeouts, timeouts.bun, 'bun install'),
             )
+            const archive = await this.archiveBytes()
+            await installDistribution(sandbox, archive, distributionIdentity, invocation, {
+              bound: commandBound(timeouts, timeouts.distribution, 'distribution install'),
+              writeSignal: this.stageSignal(invocation),
+            })
           } catch (error) {
             throw new WorkspaceCleanupRequired(
               {
@@ -2094,7 +2419,7 @@ export class VercelSandboxProvider implements WorkspaceProvider {
               error,
             )
           }
-          await sandbox.stop({ signal: this.operationSignal() })
+          await sandbox.stop({ signal: this.stageSignal(invocation) })
         }
       } else if (!opts.adoptAbandoned) {
         // A named VM without the marker is a crashed/legacy provisioning
@@ -2114,13 +2439,17 @@ export class VercelSandboxProvider implements WorkspaceProvider {
         // its own teardown, and its lease is gone. Finish the same sandbox in
         // place at the commit it cloned, resuming after its last completed
         // stage, but only after verification; any doubt still reaps it.
+        report('adopt')
         try {
           // Quiesce first: stopping ends any command the dead invocation left
           // running, and the persistent guest resumes on the next command.
-          await sandbox.stop({ signal: this.operationSignal() })
-          const checkout = await sandbox.runCommand({
+          await sandbox.stop({ signal: this.stageSignal(invocation) })
+          const checkout = await runSandboxCommand(sandbox, {
             cmd: 'test',
             args: ['-e', `${VERCEL_WORKSPACE_PATH}/.git`],
+            accept: () => true,
+            ...(invocation === undefined ? {} : { signal: invocation }),
+            ...small,
           })
           if (checkout.exitCode !== 0)
             throw new Error('abandoned provisioning left no checkout to finish')
@@ -2131,6 +2460,9 @@ export class VercelSandboxProvider implements WorkspaceProvider {
             distributionIdentity,
             scopedToken,
             resume: true,
+            ...(invocation === undefined ? {} : { signal: invocation }),
+            report,
+            timeouts,
           })
         } catch (error) {
           throw new WorkspaceCleanupRequired(
@@ -2160,6 +2492,9 @@ export class VercelSandboxProvider implements WorkspaceProvider {
         password === undefined
           ? undefined
           : `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`
+      // Create stays on its own acknowledgement bound: aborting it mid-flight
+      // would leave a half-created VM nothing addresses.
+      report('create')
       sandbox = await this.facade.create({
         name,
         source: {
@@ -2184,13 +2519,17 @@ export class VercelSandboxProvider implements WorkspaceProvider {
         signal: this.operationSignal(),
       })
       try {
-        await relocateCheckout(sandbox, origin.directory)
+        report('relocate')
+        await relocateCheckout(sandbox, origin.directory, invocation, small)
         checkedOut = await this.completeProvisioning(sandbox, {
           origin,
           branch: opts.branch,
           base,
           distributionIdentity,
           scopedToken,
+          ...(invocation === undefined ? {} : { signal: invocation }),
+          report,
+          timeouts,
         })
       } catch (error) {
         throw new WorkspaceCleanupRequired(
@@ -2208,31 +2547,38 @@ export class VercelSandboxProvider implements WorkspaceProvider {
     let provisionHead = checkedOut
     let restorationSkipped: import('../types').RestorationSkip[] = []
     if (opts.restoration?.length) {
-      provisionHead = await this.withTrustedGit(sandbox, name, undefined, async (exec) => {
-        restorationSkipped = (
-          await restoreGitCommits({
-            exec,
-            workspacePath: VERCEL_WORKSPACE_PATH,
-            branch: opts.branch,
-            heads: opts.restoration!,
-            replaced: opts.restorationReplaced,
-            // Store copies are read host-side and applied over the trusted
-            // transport; the guest never holds store credentials.
-            ...(opts.restoreStored
-              ? {
-                  restoreStored: (sha: string) =>
-                    opts.restoreStored!({ exec, workspacePath: VERCEL_WORKSPACE_PATH, sha }),
-                }
-              : {}),
-          })
-        ).skipped
-        const result = await exec(
-          ['git', 'rev-parse', '--verify', `refs/heads/${opts.branch}^{commit}`],
-          { cwd: VERCEL_WORKSPACE_PATH },
-        )
-        if (result.exitCode !== 0) throw new Error('cannot confirm restored workspace branch')
-        return result.stdout.trim()
-      })
+      report('restoration')
+      provisionHead = await this.withTrustedGit(
+        sandbox,
+        name,
+        undefined,
+        async (exec) => {
+          restorationSkipped = (
+            await restoreGitCommits({
+              exec,
+              workspacePath: VERCEL_WORKSPACE_PATH,
+              branch: opts.branch,
+              heads: opts.restoration!,
+              replaced: opts.restorationReplaced,
+              // Store copies are read host-side and applied over the trusted
+              // transport; the guest never holds store credentials.
+              ...(opts.restoreStored
+                ? {
+                    restoreStored: (sha: string) =>
+                      opts.restoreStored!({ exec, workspacePath: VERCEL_WORKSPACE_PATH, sha }),
+                  }
+                : {}),
+            })
+          ).skipped
+          const result = await exec(
+            ['git', 'rev-parse', '--verify', `refs/heads/${opts.branch}^{commit}`],
+            { cwd: VERCEL_WORKSPACE_PATH },
+          )
+          if (result.exitCode !== 0) throw new Error('cannot confirm restored workspace branch')
+          return result.stdout.trim()
+        },
+        invocation,
+      )
     }
     this.origins.set(name, origin)
     this.sessions.set(name, sandbox)
@@ -2272,19 +2618,28 @@ export class VercelSandboxProvider implements WorkspaceProvider {
       /** Finish an abandoned attempt: keep the cloned commit, skip completed
        * stages, and require no tracked modifications. */
       resume?: boolean
+      /** The invocation's teardown signal: every guest command stops on it. */
+      signal?: AbortSignal
+      /** Reports the stage (and step) about to run. */
+      report: (stage: string, step?: string) => void
+      timeouts: VercelProvisioningTimeouts
     },
   ): Promise<string> {
-    const { origin, branch, distributionIdentity, scopedToken } = input
+    const { origin, branch, distributionIdentity, scopedToken, report, timeouts } = input
     const resume = input.resume === true
-    const head = resume ? await guestHeadCommit(sandbox, this.operationSignal()) : input.base
+    const invocation = input.signal
+    const cancel = invocation === undefined ? {} : { signal: invocation }
+    const small = commandBound(timeouts, timeouts.command)
+    const head = resume ? await guestHeadCommit(sandbox, this.stageSignal(invocation)) : input.base
     const checkpoints = resume
-      ? await readProvisionCheckpoints(sandbox, this.operationSignal())
+      ? await readProvisionCheckpoints(sandbox, invocation, small)
       : new Map<string, string>()
     let previous = ''
     let executing = !resume
     const kept = new Set<string>()
     const stage = async (
       key: string,
+      label: { stage: string; step?: string },
       inputs: unknown,
       run: () => Promise<void>,
       skipped?: () => Promise<void>,
@@ -2301,49 +2656,59 @@ export class VercelSandboxProvider implements WorkspaceProvider {
           await clearProvisionCheckpoints(
             sandbox,
             [...checkpoints.keys()].filter((existing) => !kept.has(existing)),
-            this.operationSignal(),
+            invocation,
+            small,
           )
           executing = true
         }
+        report(label.stage, label.step)
         await run()
-        await writeProvisionCheckpoint(sandbox, key, fingerprint, this.operationSignal())
+        await writeProvisionCheckpoint(sandbox, key, fingerprint, invocation, small)
       }
       previous = fingerprint
     }
 
+    const checkout = commandBound(timeouts, timeouts.command, 'checkout')
     await stage(
       '01-checkout',
+      { stage: 'checkout' },
       { branch, origin: origin.url, head },
       async () => {
         await commandOrThrow(sandbox, {
           cmd: 'git',
           args: ['checkout', '-B', branch, head],
           cwd: VERCEL_WORKSPACE_PATH,
+          ...cancel,
+          ...checkout,
         })
-        const checked = await checkedOutBranchHead(sandbox, branch, this.operationSignal())
+        const checked = await checkedOutBranchHead(sandbox, branch, this.stageSignal(invocation))
         if (checked !== head)
           throw new Error(`checked out ${branch} at ${checked}, expected selected base ${head}`)
         await commandOrThrow(sandbox, {
           cmd: 'git',
           args: ['remote', 'set-url', 'origin', origin.url],
           cwd: VERCEL_WORKSPACE_PATH,
+          ...cancel,
+          ...checkout,
         })
         for (const key of [
           'credential.helper',
           'http.extraheader',
           `http.${origin.url}.extraheader`,
         ]) {
-          const result = await sandbox.runCommand({
+          // Exit 5: the key was not set.
+          await commandOrThrow(sandbox, {
             cmd: 'git',
             args: ['config', '--local', '--unset-all', key],
             cwd: VERCEL_WORKSPACE_PATH,
+            accept: (code) => code === 0 || code === 5,
+            ...cancel,
+            ...checkout,
           })
-          if (result.exitCode !== 0 && result.exitCode !== 5)
-            throw new Error(`failed to scrub git config ${key}`)
         }
       },
       async () => {
-        const checked = await checkedOutBranchHead(sandbox, branch, this.operationSignal())
+        const checked = await checkedOutBranchHead(sandbox, branch, this.stageSignal(invocation))
         if (checked !== head)
           throw new Error(`checked out ${branch} at ${checked}, expected cloned head ${head}`)
       },
@@ -2351,40 +2716,69 @@ export class VercelSandboxProvider implements WorkspaceProvider {
     if (resume) {
       // A finished abandoned attempt must not expose tracked edits the dead
       // invocation may have left behind.
-      const diff = await sandbox.runCommand({
+      const diff = await runSandboxCommand(sandbox, {
         cmd: 'git',
         args: ['diff', '--quiet', 'HEAD', '--'],
         cwd: VERCEL_WORKSPACE_PATH,
+        accept: () => true,
+        ...cancel,
+        ...small,
       })
       if (diff.exitCode !== 0) throw new Error('abandoned provisioning left tracked modifications')
     }
     const image = this.options.config.image
-    await stage('02-bun', { version: VERCEL_BUN_VERSION, image }, () =>
-      provisionBun(sandbox, image),
+    await stage('02-bun', { stage: 'bun install' }, { version: VERCEL_BUN_VERSION, image }, () =>
+      provisionBun(sandbox, image, invocation, commandBound(timeouts, timeouts.bun, 'bun install')),
     )
     const steps = this.options.config.provisioning ?? []
     for (const [index, step] of steps.entries()) {
-      await stage(`03-step-${index}`, { name: step.name, command: step.command }, () =>
-        runSystemProvisioningStep(sandbox, step),
+      // The fingerprint deliberately omits `timeoutSeconds`: a bound change
+      // never reruns a completed step.
+      await stage(
+        `03-step-${index}`,
+        { stage: 'system provisioning step', step: step.name },
+        { name: step.name, command: step.command },
+        () =>
+          runSystemProvisioningStep(
+            sandbox,
+            step,
+            invocation,
+            commandBound(timeouts, timeouts.step),
+          ),
       )
     }
-    await stage('04-distribution', { identity: distributionIdentity }, async () => {
-      const archive = await this.archiveBytes()
-      await installDistribution(sandbox, archive, distributionIdentity, this.operationSignal())
-    })
+    await stage(
+      '04-distribution',
+      { stage: 'distribution install' },
+      { identity: distributionIdentity },
+      async () => {
+        const archive = await this.archiveBytes()
+        await installDistribution(sandbox, archive, distributionIdentity, invocation, {
+          bound: commandBound(timeouts, timeouts.distribution, 'distribution install'),
+          writeSignal: this.stageSignal(invocation),
+        })
+      },
+    )
     // Repository dependencies precede branch-owned package plugin loading.
     // The fixed bootstrap supports the consuming repository's lockfile; its
     // configured setup command still runs at every runner attachment.
-    await stage('05-dependencies', { command: DEPENDENCY_INSTALL_COMMAND }, () =>
-      commandOrThrow(sandbox, {
-        cmd: 'sh',
-        args: ['-c', DEPENDENCY_INSTALL_COMMAND],
-        cwd: VERCEL_WORKSPACE_PATH,
-      }),
+    await stage(
+      '05-dependencies',
+      { stage: 'dependency install' },
+      { command: DEPENDENCY_INSTALL_COMMAND },
+      () =>
+        commandOrThrow(sandbox, {
+          cmd: 'sh',
+          args: ['-c', DEPENDENCY_INSTALL_COMMAND],
+          cwd: VERCEL_WORKSPACE_PATH,
+          ...cancel,
+          ...commandBound(timeouts, timeouts.dependencies, 'dependency install'),
+        }),
     )
     const references = currentRuntimeReferences(this.options.runtimeReferences)
     await stage(
       '06-runtimes',
+      { stage: 'runtime bootstrap' },
       [...references]
         .sort((left, right) =>
           left.runtime < right.runtime ? -1 : left.runtime > right.runtime ? 1 : 0,
@@ -2405,13 +2799,21 @@ export class VercelSandboxProvider implements WorkspaceProvider {
           { ...this.guestEnvironment(), AB_TOKEN: scopedToken },
           references,
           true,
+          invocation,
+          {
+            bound: commandBound(timeouts, timeouts.runtime),
+            onStage: (step) => report('runtime bootstrap', step),
+          },
         ),
     )
+    report('finalize')
     await commandOrThrow(sandbox, {
       cmd: 'touch',
       args: [VERCEL_PROVISIONED_MARKER],
+      ...cancel,
+      ...commandBound(timeouts, timeouts.command, 'finalize'),
     })
-    await sandbox.stop({ signal: this.operationSignal() })
+    await sandbox.stop({ signal: this.stageSignal(invocation) })
     return head
   }
 
@@ -2422,6 +2824,14 @@ export class VercelSandboxProvider implements WorkspaceProvider {
 
   private operationSignal(): AbortSignal {
     return AbortSignal.timeout(this.operationTimeoutMs())
+  }
+
+  /** A metadata call inside provisioning: its own acknowledgement bound, and
+   * stopped by the invocation's teardown signal. */
+  private stageSignal(invocation?: AbortSignal): AbortSignal {
+    return invocation === undefined
+      ? this.operationSignal()
+      : AbortSignal.any([this.operationSignal(), invocation])
   }
 
   private operationTimeoutMs(): number {
@@ -4886,6 +5296,9 @@ export class VercelSandboxProvider implements WorkspaceProvider {
     ref: string,
     signal: AbortSignal | undefined,
     effect: (exec: Exec) => Promise<T>,
+    /** Also stops each guest command (provisioning restore at teardown);
+     * each keeps its own acknowledgement cap. */
+    cancel?: AbortSignal,
   ): Promise<T> {
     const { origin } = await this.normalNetworkPolicy(ref)
     const token = this.options.env.GITHUB_TOKEN || this.options.env.GH_TOKEN
@@ -4922,7 +5335,11 @@ export class VercelSandboxProvider implements WorkspaceProvider {
         { signal: this.recoveryMetadataSignal() },
       )
       return await effect(async (cmd) => {
-        const bound = signal ?? this.operationSignal()
+        const bound =
+          signal ??
+          (cancel === undefined
+            ? this.operationSignal()
+            : AbortSignal.any([this.operationSignal(), cancel]))
         const result = await sandbox.runCommand({
           cmd: cmd[0]!,
           args: cmd.slice(1),
