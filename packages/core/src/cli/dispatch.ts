@@ -242,6 +242,7 @@ import {
   type TickReport,
 } from '../processes/dispatcher'
 import {
+  boundStageRecords,
   formatDeadlineStop,
   formatPassStages,
   type PassStageRecord,
@@ -3579,6 +3580,7 @@ class DispatchLoop {
       deferredDiagnostics: _deferredDiagnostics,
       ...counters
     } = merged
+    if (counters.stages !== undefined) counters.stages = boundStageRecords(counters.stages)
     const completed = {
       actor: DISPATCHER,
       type: 'dispatcher.tick-completed' as const,
@@ -5887,6 +5889,7 @@ class DispatchLoop {
             deferredDiagnostics: _deferredDiagnostics,
             ...counters
           } = partial
+          if (counters.stages !== undefined) counters.stages = boundStageRecords(counters.stages)
           await this.teardownWrite(budget)(() =>
             this.finishTick({ outcome: 'completed', counters }, []),
           )

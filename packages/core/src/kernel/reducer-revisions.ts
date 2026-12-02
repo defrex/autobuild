@@ -104,4 +104,6 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'repositoryReadFacts/fold/3vtj9fjj4k': '#1431 deferredWork carries tickets',
   'repositoryReadFacts/shape/l3uobdw03l': '#1431 intended records the admitted level',
   'ticketPreparation/shape/3hfd72gfgz': '#1431 intended records the admitted level',
+  'repositoryReadFacts/shape/de4i5wkgb2': '#1435 deferredWork carries parked admissions',
+  'repositoryReadFacts/fold/c51adpvz2s': '#1435 deferredWork carries parked admissions',
 }
