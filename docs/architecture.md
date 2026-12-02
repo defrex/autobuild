@@ -702,6 +702,10 @@ clean stop. The next generation resumes eligible native sessions with fresh
 logical credentials, or records a reasoned `harvest.session.resume-fallback`
 and starts fresh. Orderly suspension spends no recovery attempt; real crashes
 retain recovery accounting.
+A hosted harvest launch that is still preparing stops at its next boundary, and
+teardown joins it before releasing the lease. A harvest that a dispatcher
+launches never claims, renews or releases the repository lease on its own
+behalf.
 
 The advisory
 `dispatcher.upgrade-target-resolved` fact independently retains each run's latest

@@ -893,6 +893,10 @@ waits, end the message with one line saying so, such as
   logical credentials, or records a reasoned `harvest.session.resume-fallback`
   and starts fresh. Orderly suspension spends no recovery attempt; real
   crashes retain recovery accounting.
+  A hosted harvest launch that is still preparing stops at its next boundary,
+  and teardown joins it before releasing the lease. A harvest that a
+  dispatcher launches never claims, renews or releases the repository lease
+  on its own behalf.
 - Human checkout dispatch defaults to viewer for hosted placement. Humans can use
   `--takeover` to dispatch locally with a displacement warning; unreadable placement
   fails closed and names `--viewer` and `--takeover` as explicit recovery choices.
