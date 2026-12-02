@@ -24,6 +24,11 @@ repositories or configuration through parent directories, including focused test
 and Git probes. Do not relocate required installed tooling or retained evidence;
 manifest-directed artifact paths remain authoritative. Never commit scratch.
 
+Other builds' agents and verify commands share this host. Stop only processes
+your session started, by the PID or process group you recorded; never by name
+or pattern (`pkill`, `pkill -f`, `killall`, `kill $(pgrep …)`). See
+[process ownership](../ab-guide/references/process-ownership.md).
+
 
 ## Session shape
 

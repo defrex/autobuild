@@ -11,6 +11,11 @@ never touch the forge).
 
 Guidance is an external operator answer, from the operator agent or a human.
 
+Other builds' agents and verify commands share this host. Stop only processes
+your session started, by the PID or process group you recorded; never by name
+or pattern (`pkill`, `pkill -f`, `killall`, `kill $(pgrep …)`). See
+[process ownership](../ab-guide/references/process-ownership.md).
+
 ## Session shape
 
 1. Run `ab context`. You get `$AB_CONTEXT_DIR/spec.md`, `$AB_CONTEXT_DIR/plan.md`, every verify report (including earlier failed cycles),

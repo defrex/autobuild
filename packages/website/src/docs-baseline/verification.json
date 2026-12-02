@@ -4,7 +4,7 @@
   "title": "Verification",
   "group": "concepts",
   "description": "Configure verification gates, understand setup defaults, and collect evidence that your application meets its spec.",
-  "textHash": "88b507c512acc680b09a0dd461eb08525d0950c15c0371a7e79824eef5c4ffb0",
+  "textHash": "dbe96c718857918dd33150cd74f704c8fe30d629d30ffcf8c8e751dcc76b0031",
   "headings": [
     "Steps and outcomes",
     "Select what a build needs",
