@@ -1,7 +1,8 @@
 /**
  * GitHub #1481: every janitor visit records what each of its operations cost
  * — time, and forge, store, git, provider and tracker calls — and whether the
- * operation found a change. The pass aggregate rides the tick report, in
+ * operation found a change. The pass aggregate is the dispatcher's pass summary,
+ * which the dispatch session records on the tick fact, in
  * bounded and unbounded passes alike; each pass's per-build samples are one
  * retention-managed repository artifact `ab build status` reads.
  * In-memory: memory store, fakes, logical workspaces, manual clock.
@@ -125,8 +126,8 @@ describe('every janitor visit records its cost per operation', () => {
       return getPrState(path, number)
     }
 
-    const report = await h.tick({ deadlineAt: h.clock().getTime() + 250_000 })
-    const janitor = report.janitor!
+    await h.tick({ deadlineAt: h.clock().getTime() + 250_000 })
+    const janitor = h.dispatcher.janitorPassSummary()!
     expect(janitor.visits).toBe(3)
     expect(janitor.failed).toBe(1)
     const prCheck = op(janitor, 'PR check')!
@@ -162,12 +163,14 @@ describe('every janitor visit records its cost per operation', () => {
 
     const first = await h.tick()
     expect(first.stages).toBeUndefined()
-    expect(first.janitor?.visits).toBe(1)
-    expect(op(first.janitor, 'target observation')).toBeDefined()
+    const pass = h.dispatcher.janitorPassSummary()
+    expect(pass?.visits).toBe(1)
+    expect(op(pass, 'target observation')).toBeDefined()
     expect(await deposits()).toBe(1)
 
     h.clock.advance(10_000)
-    expect((await h.tick()).janitor?.visits).toBe(1)
+    await h.tick()
+    expect(h.dispatcher.janitorPassSummary()?.visits).toBe(1)
     expect(await deposits()).toBe(1)
 
     h.clock.advance(60_000)

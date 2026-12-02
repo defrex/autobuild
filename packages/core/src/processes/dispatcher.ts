@@ -797,9 +797,6 @@ export interface TickReport {
   /** A bounded pass's time and items per stage (#1409); absent for an
    * unbounded pass. Display only: never a reason to publish. */
   stages?: PassStageRecord[]
-  /** This pass's janitor visits per operation (#1481), bounded and unbounded
-   * alike; absent when no visit ran. Display only. */
-  janitor?: JanitorPassRecord
 }
 
 /** Whether the janitor's receipt recovery has work for a build: an opened,
@@ -2010,8 +2007,6 @@ export class Dispatcher {
       this.janitorVisitWriteFailure = undefined
       const stages = opts.deadlineAt === undefined ? [] : this.pass.summary()
       if (stages.length > 0) report.stages = stages
-      const janitor = this.janitorPass.summary()
-      if (janitor !== undefined) report.janitor = janitor
       return report
     } catch (error) {
       try {
@@ -2433,12 +2428,15 @@ export class Dispatcher {
       for (const [slug, level] of this.tickParkedCarries)
         report.deferredDiagnostics.push(parkedCarryLine(slug, level))
     }
-    const janitor = this.janitorPass.summary()
-    return {
-      ...report,
-      stages: this.pass.summary(),
-      ...(janitor !== undefined ? { janitor } : {}),
-    }
+    return { ...report, stages: this.pass.summary() }
+  }
+
+  /** The current or latest pass's janitor visits per operation (#1481),
+   * bounded and unbounded alike; undefined when no visit ran. Kept off the
+   * tick report: it is wall-clock telemetry, never activity, and the dispatch
+   * session attaches it to the published counters and the log. */
+  janitorPassSummary(): JanitorPassRecord | undefined {
+    return this.janitorPass.summary()
   }
 
   private inFlightReport: TickReport | undefined

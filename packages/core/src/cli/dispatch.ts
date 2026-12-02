@@ -3598,10 +3598,14 @@ class DispatchLoop {
       ...counters
     } = merged
     if (counters.stages !== undefined) counters.stages = boundStageRecords(counters.stages)
+    // The pass's janitor breakdown (#1481): display only, carried by the
+    // completion the pass writes anyway, so it costs no write of its own.
+    const janitor = settlementOnly ? undefined : this.dispatcher.janitorPassSummary()
+    const recorded = { ...counters, ...(janitor !== undefined ? { janitor } : {}) }
     const completed = {
       actor: DISPATCHER,
       type: 'dispatcher.tick-completed' as const,
-      payload: { run: this.runId, ...this.lastTickStatus, counters },
+      payload: { run: this.runId, ...this.lastTickStatus, counters: recorded },
     }
     if (settlementOnly) {
       await this.appendStatus(completed)
@@ -3625,9 +3629,9 @@ class DispatchLoop {
             completed,
           ]
         : []
-      let result = await this.finishTick({ outcome: 'completed', counters }, events)
+      let result = await this.finishTick({ outcome: 'completed', counters: recorded }, events)
       if (result === null && (await this.reconfirmRepoLease()))
-        result = await this.finishTick({ outcome: 'completed', counters }, events)
+        result = await this.finishTick({ outcome: 'completed', counters: recorded }, events)
       if (result === null) throw new Error('repository tick lease lost')
       this.tickStartedAt = undefined
     }
@@ -4559,8 +4563,9 @@ class DispatchLoop {
     // The janitor's per-operation breakdown (#1481): after the stages line
     // of a bounded pass; an unbounded pass prints it only beside its `tick:`
     // line, so a quiet watch loop stays quiet.
-    if (report.janitor !== undefined && (report.stages !== undefined || printed))
-      this.printJanitor(report.janitor)
+    const janitor = this.dispatcher.janitorPassSummary()
+    if (janitor !== undefined && (report.stages !== undefined || printed))
+      this.printJanitor(janitor)
     return printed
   }
 
@@ -4595,7 +4600,6 @@ class DispatchLoop {
       deferredDiagnostics,
       queued: _queued,
       stages: _stages,
-      janitor: _janitor,
       ...counts
     } = report
     for (const line of janitorDiagnostics) this.routineDiagnostic(line)
@@ -5893,7 +5897,8 @@ class DispatchLoop {
     const stages = cut?.stages
     if (stages !== undefined && stages.length > 0) {
       this.printStages(stages)
-      if (cut?.janitor !== undefined) this.printJanitor(cut.janitor)
+      const janitor = this.dispatcher.janitorPassSummary()
+      if (janitor !== undefined) this.printJanitor(janitor)
       if (this.tickStartedAt !== undefined) {
         write('partial pass summary', async () => {
           // The closed tick counts the starts teardown carried.
@@ -5912,8 +5917,15 @@ class DispatchLoop {
             ...counters
           } = partial
           if (counters.stages !== undefined) counters.stages = boundStageRecords(counters.stages)
+          const janitor = this.dispatcher.janitorPassSummary()
           await this.teardownWrite(budget)(() =>
-            this.finishTick({ outcome: 'completed', counters }, []),
+            this.finishTick(
+              {
+                outcome: 'completed',
+                counters: { ...counters, ...(janitor !== undefined ? { janitor } : {}) },
+              },
+              [],
+            ),
           )
         })
       }

@@ -267,14 +267,6 @@ function harness(
     clock,
     ...(opts.opts ? { opts: opts.opts } : {}),
   })
-  // The janitor's per-operation breakdown (#1481) is display-only telemetry
-  // with its own coverage (scenarios/janitor-operation-metrics.test.ts); these
-  // tests compare whole reports, so the harness sets it aside.
-  const tick = dispatcher.tick.bind(dispatcher)
-  dispatcher.tick = async (...args) => {
-    const { janitor: _janitor, ...report } = await tick(...args)
-    return report
-  }
   return { clock, store, tickets, workspaces, forge, launches, execCalls, execCwds, dispatcher }
 }
 

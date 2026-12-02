@@ -3609,8 +3609,8 @@ export async function passCursorsReadBudget(): Promise<void> {
       try {
         let janitor: import('../events/repository').JanitorPassRecord | undefined
         const metrics = await measureStoreReads(store, async () => {
-          janitor = (await dispatcher.tick({ acceptNewWork: false, deadlineAt: now + 250_000 }))
-            .janitor
+          await dispatcher.tick({ acceptNewWork: false, deadlineAt: now + 250_000 })
+          janitor = dispatcher.janitorPassSummary()
         })
         // The store's public reads: what a remote store would serve.
         const calls = Object.fromEntries(

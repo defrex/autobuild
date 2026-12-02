@@ -12,6 +12,7 @@ import { parseConfig } from '../config/load'
 import type { EventWrite } from '../events/catalog'
 import { DISPATCHER, KERNEL, humanActor } from '../events/envelope'
 import type { EventPayload, EventType } from '../events/payloads'
+import type { JanitorPassRecord } from '../events/repository'
 import { sequentialIds } from '../ids'
 import { FakeForge } from '../ports/forge/fake'
 import { forgeRequestContext } from '../ports/forge-request-context'
@@ -113,6 +114,7 @@ function harness(
   })
   const workspaces = opts.workspaces ? opts.workspaces(base) : base
   let deadlineAt = 0
+  let janitor: JanitorPassRecord | undefined
   // One id source across invocations, as a store's ids never repeat.
   const ids = sequentialIds()
   const dispatcher = () =>
@@ -139,7 +141,9 @@ function harness(
     await store.ensureRepo(REPO)
     visits.push([])
     deadlineAt = clock().getTime() + WINDOW
-    const report = await dispatcher().tick({ acceptNewWork: true, deadlineAt, ...tickOpts })
+    const invoked = dispatcher()
+    const report = await invoked.tick({ acceptNewWork: true, deadlineAt, ...tickOpts })
+    janitor = invoked.janitorPassSummary()
     pass++
     // The next invocation starts a while later.
     clock.advance(60_000)
@@ -190,6 +194,8 @@ function harness(
     launches,
     invoke,
     invokeAbandoned,
+    /** The last invocation's janitor breakdown (#1481). */
+    janitor: () => janitor,
     append,
     repoEvents,
     /** Run past the current invocation's work deadline. */
@@ -614,14 +620,14 @@ describe('every stage of a bounded pass gets a share of the window', () => {
       return append(...args)
     }) as typeof append
 
-    const report = await h.invoke({ deadlineAt: undefined })
+    await h.invoke({ deadlineAt: undefined })
     expect(visitedAtReceipt).toEqual([0, 0])
-    const receipts = report.janitor!.operations.find((entry) => entry.op === 'receipt recovery')!
+    const receipts = h.janitor()!.operations.find((entry) => entry.op === 'receipt recovery')!
     expect(receipts.ms).toBeGreaterThanOrEqual(10_000)
     expect(receipts).toMatchObject({ visits: 2, changed: 2 })
     expect(receipts.calls.store).toBeGreaterThanOrEqual(4)
     // Each node counts once though recovery and its visit are two segments.
-    expect(report.janitor!.visits).toBe(BUSY.length + 3)
+    expect(h.janitor()!.visits).toBe(BUSY.length + 3)
     const samples = (await readJanitorVisitSamples(h.store, REPO, 'node-a'))!
     expect(samples).toHaveLength(1)
     const ops = new Map(samples[0]!.operations.map((entry) => [entry.op, entry]))
@@ -644,9 +650,9 @@ describe('every stage of a bounded pass gets a share of the window', () => {
       return append(...args)
     }) as typeof append
 
-    const report = await h.invoke({ deadlineAt: undefined })
+    await h.invoke({ deadlineAt: undefined })
     expect(raced).toBe(true)
-    const receipts = report.janitor!.operations.find((entry) => entry.op === 'receipt recovery')!
+    const receipts = h.janitor()!.operations.find((entry) => entry.op === 'receipt recovery')!
     expect(receipts.changed).toBe(0)
     expect(receipts.calls.store).toBeGreaterThanOrEqual(3)
     const [sample] = (await readJanitorVisitSamples(h.store, REPO, 'node-a'))!
