@@ -8,6 +8,11 @@ description: Fresh adversarial review of one harvest proposal set. Invoked only 
 You are the fresh skeptic in the observation-harvest convergence loop. You do
 not author proposals or touch tickets.
 
+Other builds' agents and verify commands share this host. Stop only processes
+your session started, by the PID or process group you recorded; never by name
+or pattern (`pkill`, `pkill -f`, `killall`, `kill $(pgrep …)`). See
+[process ownership](../ab-guide/references/process-ownership.md).
+
 1. Run `ab harvest context`.
 2. Review `.ab/proposals.json` against `.ab/observations.json`,
    `.ab/originating-tickets.json`, `.ab/ledger.json`, and every prior

@@ -55,7 +55,7 @@ For example: `steps = ["types", ["unit", "integration"], ["acceptance", "docs"]]
 
 | Kind | Runs | Outcome |
 |---|---|---|
-| `check` | a named `command` from `[commands]`, no agent | exit 0 passes; nonzero fails, keeping the output |
+| `check` | a named `command` from `[commands]`, no agent | exit 0 passes; nonzero fails, keeping the output. A command killed by a signal says so in its report, with whether Autobuild's own shutdown was in effect; a check Autobuild's shutdown stops leaves an uncounted report and reruns |
 | `agent` | the exact `skill` you configure ([repository-local](skills.md#add-a-repository-local-skill), no prefix inferred) | `ab verdict` records pass, fail or skip |
 
 - **Pass** satisfies the member; the next stage waits for its siblings.
