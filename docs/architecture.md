@@ -862,6 +862,27 @@ holder before anything else. Starts are tracked in flight, and bounded
 teardown awaits `Dispatcher.settleCutStarts()` as a racer beside provisioning
 abandonment, before the repository lease is released; it prints each deferral
 line the tick has not reported, and the cut pass's partial summary counts them.
+Ticket preparations are carried before `build.created` too (#1431). Intake's
+claim loop calls `Dispatcher.prepareTicket`, the one preparation path from the
+`intended` append to the first dispatch, tracked as a start in flight. In a
+bounded pass `appendIntended` stamps `workDeadlineAt` and the admitted `level`,
+which a resumed attempt reuses; `preparationWontFit`
+compares the time left with `preparationEstimateMs` (default 30 s), and
+`deferPreparation` journals the admission as `intended` with `claimDeferred`
+and no tracker call. A preparation the deadline cuts takes `prepareTicket`'s
+cut branch instead of `failPreparation`. Both note the attempt through
+`notePreparationCarry`, which writes the hint's `tickets` list beside its
+builds and records the ticket on the pass's stage part (`PassStageTracker.carry`).
+`serviceDeferredWork` resumes carried attempts after carried builds through
+`resumeCarriedPreparation`, which re-reads the ticket, confirms or claims as
+the attempt's durable boundaries require (journaling a second `intended` as
+the claim-started boundary of a deferred claim), and re-enters `prepareTicket`
+with `resume`. It uses `creationReadback`, the readback it shares with
+`recoverTicketPreparation`.
+Every capacity measurement goes through `measureCapacity`, which adds
+`reservedPreparations()` (unresolved, deadline-stamped attempts with no failure
+or bounce) to the occupied slots, so a carried admission keeps its slot until
+it resolves.
 Stage fairness lives in `processes/pass-stages.ts` (pure: shares, rotation,
 the stage record and its rendering). `Dispatcher.runTick` wraps each stage in
 `runStage`, which hands its helpers a copy of the tick options whose
@@ -1773,7 +1794,11 @@ and `ab context` writes them under `$AB_CONTEXT_DIR/assets/`.
 
 `kernel/ticket-preparation.ts` projects unfinished `ticket-preparation.*` facts
 through `repositoryReadFacts`; `processes/dispatcher.ts` retries them under the
-existing repository ownership before intake. This pre-record recovery differs
+existing repository ownership before intake. An attempt stamped with a passed
+`workDeadlineAt` and no recorded failure or bounce was interrupted by its
+bounded invocation's deadline: `recoverTicketPreparations` resumes it through
+`resumeCarriedPreparation` instead of handing it back, unless the deferred
+stage already did this tick. This pre-record recovery differs
 from `dispatch.failed`, which completes an already established build.
 `kernel/ticket-starts.ts` reduces operator single-ticket start requests
 (`ticket.start-*`) and the durable canonical identities of hosted active builds

@@ -841,6 +841,53 @@ test('the deferred-work hint is a bounded dispatcher fact naming known steps', (
   expect(projectPayload(older, { builds: [builds[3]] })).toEqual({
     builds: [{ slug: 'd', step: 'fence' }],
   })
+  // Carried ticket preparations (#1431): bounded, strict, and dropped by an
+  // older reader.
+  const ticket = { source: 'fake', id: 'T-1' }
+  const tickets = [{ ticket, attempt: 'prep_1' }]
+  expect(write({ builds: [], tickets })().payload).toEqual({ builds: [], tickets })
+  expect(write({ builds: [], tickets: [{ ticket, attempt: '' }] })).toThrow()
+  expect(write({ builds: [], tickets: [{ ticket }] })).toThrow()
+  expect(write({ builds: [], tickets: [{ ticket, attempt: 'p', extra: 1 }] })).toThrow()
+  expect(
+    write({
+      builds: [],
+      tickets: Array.from({ length: 9 }, (_, i) => ({ ticket, attempt: `p${i}` })),
+    }),
+  ).toThrow()
+  expect(projectPayload(older, { builds: [], tickets })).toEqual({ builds: [] })
+})
+
+test('an intended preparation may carry a work-deadline stamp and a deferred claim', () => {
+  const base = {
+    attempt: 'prep_1',
+    ticket: { source: 'fake', id: 'T-1' },
+    readyState: 'Ready',
+    claimedState: 'Doing',
+  }
+  const write = (payload: unknown) => () =>
+    validateRepositoryEventWrite({
+      actor: DISPATCHER,
+      type: 'ticket-preparation.intended',
+      payload,
+    })
+  const stamped = {
+    ...base,
+    workDeadlineAt: '2026-12-02T01:01:13.000Z',
+    claimDeferred: true,
+    level: 'urgent',
+  }
+  expect(write(stamped)().payload).toEqual(stamped)
+  expect(write({ ...base, workDeadlineAt: 'soon' })).toThrow()
+  expect(write({ ...base, level: 'manual' })).toThrow()
+  expect(write({ ...base, claimDeferred: false })).toThrow()
+  const older = z.strictObject({
+    attempt: z.string(),
+    ticket: z.strictObject({ source: z.string(), id: z.string() }),
+    readyState: z.string(),
+    claimedState: z.string(),
+  })
+  expect(projectPayload(older, stamped)).toEqual(base)
 })
 
 test('pass positions are a dispatcher fact over rotated loops; stage records are bounded', () => {

@@ -1662,7 +1662,12 @@ start provisioning with less than about 150 s of budget left; it records
 `provisioningDeferred` in the tick report, logs the build, and records it in
 `dispatcher.work-deferred`, so the next invocation provisions it first. That
 includes the first provision of a build intake just claimed: the build keeps
-its slot, and the next invocation completes its dispatch first.
+its slot, and the next invocation completes its dispatch first. Intake starts a
+ticket preparation (claim, spec import, build creation) only with about 30 s
+left. Otherwise it holds the admitted ticket, logs
+`ticket <id>: preparation carried by the invocation budget`, and the next
+invocation prepares it first. A preparation the work deadline cuts is carried
+the same way. Neither is handed back to Ready.
 
 The representative actual-provider check is opt-in and must point at an
 independent consuming repository whose `autobuild.toml` selects the universal

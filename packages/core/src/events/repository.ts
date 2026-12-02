@@ -98,12 +98,15 @@ export const ROTATED_PASS_PARTS = [
 ] as const
 const passCount = z.number().int().nonnegative()
 const passStopSchema = z.enum(['share', 'deadline'])
+const passCarriedSchema = z.array(z.string().min(1)).max(8)
 const passStageRecordSchema = z.strictObject({
   stage: z.enum(PASS_STAGE_NAMES),
   ms: passCount,
   items: passCount,
   total: passCount.optional(),
   stopped: passStopSchema.optional(),
+  /** Tickets whose preparation the stage carried to the next pass (#1431). */
+  carried: passCarriedSchema.optional(),
   parts: z
     .array(
       z.strictObject({
@@ -111,6 +114,8 @@ const passStageRecordSchema = z.strictObject({
         items: passCount,
         total: passCount.optional(),
         stopped: passStopSchema.optional(),
+        /** Tickets whose preparation this part carried to the next pass. */
+        carried: passCarriedSchema.optional(),
       }),
     )
     .max(8)
@@ -156,6 +161,11 @@ const tickCountersSchema = z.strictObject({
    * its execution lease was claimed. Optional so historical tick facts
    * replay. */
   recoveryDeferred: z.number().int().nonnegative().optional(),
+  /** Ticket preparations a bounded invocation carried to the next one: an
+   * admission the work deadline left no time to prepare, or a preparation
+   * the deadline cut. Never handed back. Optional so historical tick facts
+   * replay. */
+  preparationsCarried: z.number().int().nonnegative().optional(),
   /** Operator sandboxes idly stopped this tick. Added with the operator
    * sandbox; optional so historical tick facts replay. */
   sandboxIdleStops: z.number().int().nonnegative().optional(),
@@ -578,7 +588,12 @@ export const dispatcherStatusEventPayloadSchemas = {
    * state; it is never authority. An empty list clears it. `instance` names a
    * deadline-cut execution whose exact-holder lease teardown could not
    * settle: the next tick fences it first (step `fence`) or only releases it
-   * (step `launch`), and only while that instance still holds the lease. */
+   * (step `launch`), and only while that instance still holds the lease.
+   * `tickets` names carried ticket-preparation attempts (#1431): an admission
+   * intake journaled but did not start because the preparation would not fit
+   * before the work deadline, or a preparation the deadline cut. The next
+   * tick resumes each attempt first from its durable boundaries; absent when
+   * none is carried. */
   'dispatcher.work-deferred': z.strictObject({
     builds: z
       .array(
@@ -589,6 +604,10 @@ export const dispatcherStatusEventPayloadSchemas = {
         }),
       )
       .max(64),
+    tickets: z
+      .array(z.strictObject({ ticket: ticketRefSchema, attempt: z.string().min(1) }))
+      .max(8)
+      .optional(),
   }),
   /** A latest-only scheduling hint: where each rotated loop of a bounded
    * pass continues on the next pass, the key of the last item it started.
@@ -1042,10 +1061,27 @@ const preparationIdentity = {
   ticket: ticketRefSchema,
 }
 export const ticketPreparationEventPayloadSchemas = {
+  /** An admitted ticket's preparation attempt. It may be appended again for
+   * the same attempt, without `claimDeferred`, immediately before a carried
+   * claim is made: the later event supersedes the earlier one, and from then
+   * on recovery treats the claim as possibly applied. */
   'ticket-preparation.intended': z.strictObject({
     ...preparationIdentity,
     readyState: z.string().min(1),
     claimedState: z.string().min(1),
+    /** The bounded invocation's work deadline, written only by a bounded
+     * pass. Recovery tells a preparation that deadline interrupted (no
+     * failure recorded) from a failed one, and resumes it instead of
+     * handing it back. */
+    workDeadlineAt: z.string().datetime().optional(),
+    /** Intake admitted the ticket but made no claim call: the preparation
+     * would not fit before the work deadline. The next pass claims it. */
+    claimDeferred: z.literal(true).optional(),
+    /** The build level admission decided, written beside `workDeadlineAt`:
+     * a non-manual start request's own level, otherwise the ticket's claim
+     * tier. A carried attempt resumes with it, so its build keeps the level
+     * it was admitted at even after its start request settles. */
+    level: z.enum(['urgent', 'high', 'normal', 'low']).optional(),
   }),
   'ticket-preparation.claimed': z.strictObject(preparationIdentity),
   'ticket-preparation.creation-selected': z.strictObject({
