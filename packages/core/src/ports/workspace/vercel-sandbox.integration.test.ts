@@ -178,7 +178,9 @@ class FakeSandbox implements VercelSandboxHandle {
   resumingAgeSeconds: number | undefined
   /** When set, a matching command waits for the returned promise first: a
    * slow guest step another process can observe meanwhile. */
-  commandGate: ((params: Record<string, unknown>) => Promise<void> | undefined) | undefined
+  commandGate:
+    | ((params: Record<string, unknown>) => Promise<void | Record<string, unknown>> | undefined)
+    | undefined
   /** The `host` heartbeat: its step and age in guest seconds. */
   hostHeartbeat: { step: string; ageSeconds: number } | undefined
   /** The tail's log, read back by a failed probe. */
@@ -317,7 +319,11 @@ class FakeSandbox implements VercelSandboxHandle {
     if (this.autoResume && this.sessionStatus === 'stopped') this.sessionStatus = 'running'
     this.commands.push(params)
     const gate = this.commandGate?.(params)
-    if (gate !== undefined) await gate
+    if (gate !== undefined) {
+      // A gate may also supply the command's result.
+      const supplied = await gate
+      if (supplied !== undefined) return supplied as { exitCode: number }
+    }
     const label = (params.args as string[] | undefined)?.[2]
     if (params.cmd === 'sh' && (params.args as string[])?.[0] === '-c') {
       const args = params.args as string[]
@@ -566,7 +572,7 @@ function harness(
     existingSha?: string | null
     provisionRuntimes?: boolean
     runtimeReferences?: () => ReturnType<typeof runtimeReferenceFixtures>
-    provisioning?: Array<{ name: string; command: string }>
+    provisioning?: Array<{ name: string; command: string; timeoutSeconds?: number }>
     /** The session cwd the fake reports; undefined models an SDK without one. */
     cwd?: string
     /** Overrides the facade's get; e.g. to model an unreachable provider. */
@@ -602,6 +608,10 @@ function harness(
       recoveryEstimateMs?: number
       invocationDeadlineAt?: number
     }
+    /** Provisioning command bounds threaded to the provider (ms). */
+    provisioningTimeouts?: ConstructorParameters<
+      typeof VercelSandboxProvider
+    >[0]['provisioningTimeouts']
     /** Overrides the store's credential delegation; e.g. to record targets. */
     delegateCredential?: (
       storeRef: string,
@@ -705,7 +715,9 @@ function harness(
     throw new Error(`unexpected host command: ${cmd.join(' ')}`)
   }
   const makeProvider = (
-    overrides: { provisioning?: Array<{ name: string; command: string }> } = {},
+    overrides: {
+      provisioning?: Array<{ name: string; command: string; timeoutSeconds?: number }>
+    } = {},
   ) =>
     scopedProvider({
       config: {
@@ -787,6 +799,9 @@ function harness(
       ...(options.recovery?.recoveryEstimateMs === undefined
         ? {}
         : { recoveryEstimateMs: options.recovery.recoveryEstimateMs }),
+      ...(options.provisioningTimeouts === undefined
+        ? {}
+        : { provisioningTimeouts: options.provisioningTimeouts }),
     })
   const provider = makeProvider()
   return {
@@ -947,7 +962,7 @@ describe('VercelSandboxProvider', () => {
   test('runs named provisioning serially as root between Bun verification and bootstrap', async () => {
     const steps = [
       { name: 'packages', command: 'apt-get update && apt-get install -y chromium' },
-      { name: 'browser smoke', command: './scripts/browser-smoke.sh' },
+      { name: 'browser smoke', command: './scripts/browser-smoke.sh', timeoutSeconds: 30 },
     ]
     const h = harness({ provisioning: steps })
     await h.provider.provision({
@@ -966,7 +981,8 @@ describe('VercelSandboxProvider', () => {
         cwd: VERCEL_WORKSPACE_PATH,
         sudo: true,
         signal: expect.any(AbortSignal),
-        timeoutMs: 600_000,
+        // A declared timeoutSeconds beats the 600 s default.
+        timeoutMs: step.timeoutSeconds === undefined ? 600_000 : step.timeoutSeconds * 1000,
       })),
     )
     const verification = h.sandbox.commands.findIndex(
@@ -1606,6 +1622,250 @@ describe('VercelSandboxProvider', () => {
     expect(h.sandbox.commands.some((command) => command.detached === true)).toBe(false)
   })
 
+  describe('provisioning diagnostics and bounds (#1399, #1400)', () => {
+    const request = { repo: '/repo', baseBranch: 'main', branch: 'ab/remote-build' }
+    const argsOf = (command: Record<string, unknown>) =>
+      (command.args as string[] | undefined) ?? []
+    /** A gate that parks until the command's own signal aborts, then rejects
+     * with its reason; `reached` resolves when it parks. */
+    function parkUntilAborted() {
+      let reach!: () => void
+      const reached = new Promise<void>((resolve) => {
+        reach = resolve
+      })
+      const park = (params: Record<string, unknown>) => {
+        reach()
+        const signal = params.signal as AbortSignal
+        return new Promise<never>((_resolve, reject) => {
+          if (signal.aborted) reject(signal.reason)
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+      }
+      return { reached, park }
+    }
+    const rejection = async (promise: Promise<unknown>) => {
+      const error = await promise.then(
+        () => undefined,
+        (failure: unknown) => failure,
+      )
+      expect(error).toBeInstanceOf(Error)
+      return error as Error
+    }
+
+    test('a failed checkout names its argv and stderr in the cleanup message', async () => {
+      const h = harness()
+      h.sandbox.cloned = 'c'.repeat(40)
+
+      const error = await rejection(h.provider.provision(request))
+
+      expect(error).toBeInstanceOf(WorkspaceCleanupRequired)
+      expect(error.message).toContain('requires dispatcher-authorized cleanup')
+      expect(error.message).toContain('sandbox command git exited 128')
+      expect(error.message).toContain(`argv: git checkout -B ab/remote-build ${SHA}`)
+      expect(error.message).toContain(`fatal: not a commit: ${SHA}`)
+    })
+
+    test('a hung system step fails at its own timeout with its partial output', async () => {
+      const h = harness({
+        provisioning: [{ name: 'browser-deps', command: 'apt-get update' }],
+        provisioningTimeouts: { step: 50 },
+      })
+      h.sandbox.commandGate = (params) =>
+        params.sudo === true
+          ? (async () => {
+              // The sandbox kills the command at the bound it was given.
+              await Bun.sleep(params.timeoutMs as number)
+              return {
+                exitCode: 137,
+                stdout: async () => 'Reading package lists…',
+                stderr: async () => 'Get:1 http://archive.ubuntu.com noble InRelease',
+              }
+            })()
+          : undefined
+
+      const error = await rejection(h.provider.provision(request))
+
+      expect(h.sandbox.commands.find((command) => command.sudo === true)?.timeoutMs).toBe(50)
+      for (const part of [
+        'system provisioning step "browser-deps" failed',
+        'sandbox command sh exceeded its',
+        'provisioning timeout after',
+        'argv: sh -c "apt-get update"',
+        'Get:1 http://archive.ubuntu.com noble InRelease',
+        'Reading package lists…',
+        'timeoutSeconds',
+      ])
+        expect(error.message).toContain(part)
+      expect(h.sandbox.provisioned).toBe(false)
+      expect(h.sandbox.checkpoints.has('03-step-0')).toBe(false)
+    })
+
+    test('a Bun install failure or timeout keeps the runner detail visible through the wrappers', async () => {
+      const failed = harness()
+      failed.sandbox.failCommand = (command) => command.cmd === 'npm'
+      failed.sandbox.failureStderr = 'npm ERR! network ETIMEDOUT'
+      failed.sandbox.failureStdout = 'npm notice'
+
+      const failure = await rejection(failed.provider.provision(request))
+
+      expect(failure).toBeInstanceOf(WorkspaceCleanupRequired)
+      for (const part of [
+        'could not provision Bun 1.4.4',
+        'sandbox command npm exited 1',
+        'stage: bun install',
+        `argv: npm install --prefix ${VERCEL_BUN_PREFIX} --no-save bun@1.4.4`,
+        'npm ERR! network ETIMEDOUT',
+        'npm notice',
+      ])
+        expect(failure.message).toContain(part)
+
+      // A response that never arrives is cut off by the host backstop.
+      const hung = harness({ provisioningTimeouts: { bun: 50, grace: 20 } })
+      hung.sandbox.commandGate = (params) =>
+        params.cmd === 'npm' ? parkUntilAborted().park(params) : undefined
+      const started = Date.now()
+
+      const timeout = await rejection(hung.provider.provision(request))
+
+      expect(Date.now() - started).toBeLessThan(1_000)
+      for (const part of [
+        'could not provision Bun',
+        'sandbox command npm exceeded its',
+        'provisioning timeout',
+        'stage: bun install',
+        'output: unavailable',
+      ])
+        expect(timeout.message).toContain(part)
+    })
+
+    test('an invocation abort stops a parked step promptly and runs nothing after it', async () => {
+      const h = harness({ provisioning: [{ name: 'browser-deps', command: 'apt-get update' }] })
+      const gate = parkUntilAborted()
+      h.sandbox.commandGate = (params) => (params.sudo === true ? gate.park(params) : undefined)
+      const controller = new AbortController()
+
+      const provisioning = rejection(
+        h.provider.provision({ ...request, signal: controller.signal }),
+      )
+      await gate.reached
+      const count = h.sandbox.commands.length
+      controller.abort(new Error('dispatcher teardown'))
+      const error = await provisioning
+
+      expect((error.cause as Error).message).toBe('dispatcher teardown')
+      expect(error.message).not.toContain('exceeded its')
+      expect(h.sandbox.commands).toHaveLength(count)
+    })
+
+    test('a reuse-path refresh stops at the invocation abort', async () => {
+      for (const parked of ['tar', 'npm'] as const) {
+        const h = harness()
+        await h.provider.provision(request)
+        h.distributionIdentity = '2.0.0'
+        if (parked === 'npm') h.sandbox.bunVersion = '1.0.0'
+        const gate = parkUntilAborted()
+        h.sandbox.commandGate = (params) => (params.cmd === parked ? gate.park(params) : undefined)
+        const controller = new AbortController()
+        const started = Date.now()
+
+        const provisioning = rejection(
+          h.provider.provision({ ...request, signal: controller.signal }),
+        )
+        await gate.reached
+        const count = h.sandbox.commands.length
+        controller.abort(new Error('dispatcher teardown'))
+        const error = await provisioning
+
+        expect(Date.now() - started, parked).toBeLessThan(1_000)
+        expect((error.cause as Error).message, parked).toBe('dispatcher teardown')
+        expect(h.sandbox.commands, parked).toHaveLength(count)
+        expect(h.sandbox.distributionVersion, parked).toBe('1.2.3')
+      }
+    })
+
+    test('output reads are bounded and stop at the invocation abort', async () => {
+      const hangingRead = (opts?: { signal?: AbortSignal }) =>
+        new Promise<string>((_resolve, reject) => {
+          opts?.signal?.addEventListener('abort', () => reject(opts.signal!.reason), {
+            once: true,
+          })
+        })
+      const isPreflight = (params: Record<string, unknown>) =>
+        argsOf(params)[1] === 'pi --version 0.84.4'
+
+      const bounded = harness({ provisionRuntimes: true, provisioningTimeouts: { outputRead: 50 } })
+      bounded.sandbox.commandGate = (params) =>
+        isPreflight(params)
+          ? Promise.resolve({ exitCode: 0, stdout: hangingRead, stderr: hangingRead })
+          : undefined
+      const unread = await rejection(bounded.provider.provision(request))
+      expect(unread.message).toContain('stage: runtime bootstrap pi preflight')
+      expect(unread.message).toContain('output could not be read within')
+
+      const failing = harness({ provisionRuntimes: true, provisioningTimeouts: { outputRead: 50 } })
+      failing.sandbox.commandGate = (params) =>
+        isPreflight(params)
+          ? Promise.resolve({ exitCode: 2, stdout: hangingRead, stderr: hangingRead })
+          : undefined
+      const unavailable = await rejection(failing.provider.provision(request))
+      expect(unavailable.message).toContain('sandbox command sh exited 2')
+      expect(unavailable.message).toContain('output: unavailable (output could not be read within')
+
+      const aborted = harness({ provisionRuntimes: true })
+      const controller = new AbortController()
+      aborted.sandbox.commandGate = (params) => {
+        if (!isPreflight(params)) return undefined
+        queueMicrotask(() => controller.abort(new Error('dispatcher teardown')))
+        return Promise.resolve({ exitCode: 0, stdout: hangingRead, stderr: hangingRead })
+      }
+      const started = Date.now()
+      const abort = await rejection(
+        aborted.provider.provision({ ...request, signal: controller.signal }),
+      )
+      expect(Date.now() - started).toBeLessThan(1_000)
+      expect((abort.cause as Error).message).toBe('dispatcher teardown')
+    })
+
+    test('reports each stage before it runs; a throwing observer changes nothing', async () => {
+      const seen: string[] = []
+      const h = harness({
+        provisionRuntimes: true,
+        provisioning: [{ name: 'browser-deps', command: 'apt-get update' }],
+      })
+      await h.provider.provision({
+        ...request,
+        onProgress: (progress) =>
+          seen.push(
+            progress.step === undefined ? progress.stage : `${progress.stage}/${progress.step}`,
+          ),
+      })
+      expect(seen).toEqual([
+        'create',
+        'relocate',
+        'checkout',
+        'bun install',
+        'system provisioning step/browser-deps',
+        'distribution install',
+        'dependency install',
+        'runtime bootstrap',
+        'runtime bootstrap/pi install',
+        'runtime bootstrap/pi preflight',
+        'runtime bootstrap/plugin install',
+        'runtime bootstrap/plugin preflight',
+        'finalize',
+      ])
+
+      const throwing = harness()
+      await throwing.provider.provision({
+        ...request,
+        onProgress: () => {
+          throw new Error('observer failed')
+        },
+      })
+      expect(throwing.sandbox.provisioned).toBe(true)
+    })
+  })
+
   describe('finishing a teardown-abandoned attempt', () => {
     const request = { repo: '/repo', baseBranch: 'main', branch: 'ab/remote-build' }
     const STEPS = [
@@ -1640,7 +1900,7 @@ describe('VercelSandboxProvider', () => {
       })
     const adopt = (
       h: ReturnType<typeof harness>,
-      provisioning?: Array<{ name: string; command: string }>,
+      provisioning?: Array<{ name: string; command: string; timeoutSeconds?: number }>,
     ) =>
       h
         .restart(provisioning === undefined ? {} : { provisioning })
@@ -1735,6 +1995,12 @@ describe('VercelSandboxProvider', () => {
         'runtime:install-plugin@abc123',
         'marker',
       ])
+
+      // A step's timeout is a bound, not an input: changing it reruns nothing.
+      const rebounded = make()
+      await abandoned(rebounded)
+      await adopt(rebounded, [STEPS[0]!, { ...STEPS[1]!, timeoutSeconds: 30 }])
+      expect(stages(rebounded.sandbox.commands)).toEqual(['marker'])
     })
 
     test('an interrupted rerun leaves no skippable downstream checkpoint', async () => {

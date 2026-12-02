@@ -865,14 +865,20 @@ function boundedRead(
 ): Promise<string> {
   if (read === undefined) return Promise.resolve('')
   if (signal.aborted) return Promise.reject(abortReason(signal))
-  const reading = read({ signal })
-  reading.catch(() => {})
-  return Promise.race([
-    reading,
-    new Promise<never>((_resolve, reject) => {
-      signal.addEventListener('abort', () => reject(abortReason(signal)), { once: true })
-    }),
-  ])
+  return new Promise<string>((resolve, reject) => {
+    const onAbort = () => reject(abortReason(signal))
+    signal.addEventListener('abort', onAbort, { once: true })
+    read({ signal }).then(
+      (output) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(output)
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
 }
 
 /** The one guest-command runner behind `commandOrThrow` and
@@ -1125,7 +1131,7 @@ async function bootstrapRuntimes(
       )
     }
     for (const stage of install ? (['install', 'preflight'] as const) : (['preflight'] as const)) {
-      const step = `${displayName(group.runtime)} ${stage}`
+      const step = `${group.runtime} ${stage}`
       opts.onStage?.(step)
       try {
         await readableCommand(sandbox, {

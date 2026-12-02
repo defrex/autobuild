@@ -51,7 +51,7 @@ describe('sandbox command diagnostics (#1399)', () => {
         ...Array.from({ length: 20 }, (_, i) => `line ${i + 11}`),
       ].join('\n'),
     )
-    expect(outputTail('a'.repeat(50) + 'END', { maxChars: 10 })).toBe(`…${'a'.repeat(7)}END`)
+    expect(outputTail(`${'a'.repeat(50)}END`, { maxChars: 10 })).toBe(`…${'a'.repeat(7)}END`)
     expect(outputTail('  \n\t')).toBe('(empty)')
   })
 

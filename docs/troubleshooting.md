@@ -147,11 +147,30 @@ See [Vercel sandbox recovery](configuration.md#vercel-sandbox).
 
 ## A provision is cut off at teardown on several invocations
 
-**Symptom.** A STARTING build's provisioning is abandoned at dispatcher teardown on more than one invocation.
+**Symptom.** A STARTING build records `provisioning abandoned at dispatcher teardown during <stage> after <N>s` on more than one invocation.
 
 **Cause.** The provision is longer than one invocation. That is normal: each invocation resumes the same sandbox after its last completed stage, at the commit it cloned, so the provision still finishes.
 
-**Action.** If teardown keeps cutting off the same stage, that one stage outlasts the invocation budget. Report the stage to the instance operator.
+**Action.** If the same stage repeats, it outlasts the invocation or hangs, for example a `provisioning` step stuck on an unreachable package mirror:
+
+1. Set that step's `timeoutSeconds` below the invocation budget. A hang then fails promptly as a charged infrastructure failure with its output, and escalates after `maxInfrastructureAttempts`.
+2. Report the stage to the instance operator.
+
+## A sandbox provisioning command fails or times out
+
+**Symptom.** `bun ab build status`, `dispatch.failed`, a `requires dispatcher-authorized cleanup` message, an infrastructure failure, or a setup escalation quotes `sandbox command <cmd> exited <N>` or `sandbox command <cmd> exceeded its <T>s provisioning timeout after <E>s`.
+
+**Reading it.** The message carries:
+
+- `stage:` the provisioning stage, such as `checkout`, `bun install`, `system provisioning step <name>`, `dependency install` or `runtime bootstrap <runtime> preflight`
+- `argv:` the command line, with tokens, passwords and authorization headers redacted
+- `cwd:` the guest working directory
+- `stderr (tail):` and `stdout (tail):` the last lines of output, or `output: unavailable (…)` when it could not be read
+
+**Action.**
+
+- **Exit status:** fix the cause the stderr tail names. For a `provisioning` step, reproduce with `bun ab init --validate`.
+- **Timeout:** check the upstream service the step depends on. Raise its `timeoutSeconds` (at most 840) only when it is genuinely that slow.
 
 ## A stage keeps stopping at the work deadline
 
