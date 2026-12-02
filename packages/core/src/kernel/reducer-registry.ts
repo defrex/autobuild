@@ -351,6 +351,8 @@ export const EXCLUDED: Record<string, string> = {
   projectDispatcherLiveness:
     'combines mutable repository lease metadata and an explicit clock with correlated facts; cannot be restored from an event-only snapshot',
   decideNext: 'a decision function over config; returns a Decision, not a state',
+  applyOptimizationMaintenance:
+    'advances a persisted optimization state over one append gap through the registered optimizationReducer fold and returns the dispatch-facts columns to save; not a separate projection',
   harvestCreationsDuringReadyScan:
     'a derived query over two reduceHarvest states (before/after), which is already incremental',
   classifyHarvestOutcome: 'a decision over reduceHarvest state plus an input; returns a result',

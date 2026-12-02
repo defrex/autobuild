@@ -665,6 +665,14 @@
     "kind": "reduction",
     "reason": "Registered incremental build-digest definition; folds each delta event handed to it by the persisted prefix into the nested optimization accumulator."
   },
+  "packages/core/src/store/dispatch-optimization.ts::applyOptimizationMaintenance::advanceOptimization": {
+    "kind": "reduction",
+    "reason": "Folds a node's persisted optimization state forward over only the gap rows after its saved foldedThrough, inside the append transaction; the result is saved on the dispatch-facts row and reads never fold."
+  },
+  "packages/core/src/store/dispatch-optimization.ts::foldOptimizationFacts::advanceOptimization": {
+    "kind": "reduction",
+    "reason": "One-time fold of a work node's fold-type rows for the wake-index backfill or the in-memory adapter's per-event index; the result is saved and later appends advance it incrementally."
+  },
   "packages/core/src/kernel/verify-diff-base.ts::selectVerifyDiffBase::reduce": {
     "kind": "reduction",
     "reason": "Pure reference reducer/selector over caller-supplied events; store-backed current decisions use typed persisted reads."
