@@ -6268,8 +6268,8 @@ The setup target belongs only to escalation metadata and is not a pipeline `Phas
 native continuation described in §9. The following remote-sandbox recovery
 retains its fresh-session fallback.
 
-Before releasing or replacing a build workspace, the dispatcher confirms a
-non-destructive execution fence for the exact workspace and execution generation.
+Before releasing or replacing a build workspace, other than completing a merged
+build (§15.7), the dispatcher confirms a non-destructive execution fence for the exact workspace and execution generation.
 It preserves unpublished branch commits and distinct detached producer candidates
 under immutable `refs/autobuild/archive/<build>/<sha>` refs, verifies their exact
 readback, and records `workspace.commits-preserved` before cleanup. Where the
