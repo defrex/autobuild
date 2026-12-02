@@ -29,11 +29,13 @@ const REPO = '/repos/origin'
 const BASE = 'a'.repeat(40)
 /** The hosted work window since #1380. */
 const WINDOW = 250_000
-/** What the pre-sweep settlement stage spends observing the sibling. */
-const SLOW_STAGE = 200_000
-/** A resume (45 s) plus the cleanup reserve (60 s). */
-const RESUME_NEEDS = 105_000
-const PROVISION_NEEDS = 150_000
+/** What the pre-sweep settlement stage spends observing the sibling: it
+ * ends before the admission and intake floor (130 s into the window,
+ * #1460), so the sweep still gets its first item, with 125 s left. */
+const SLOW_STAGE = 125_000
+/** A resume (70 s) plus the cleanup reserve (60 s). */
+const RESUME_NEEDS = 130_000
+const PROVISION_NEEDS = 200_000
 const SIBLING = 'a-slow-sibling'
 
 const CONFIG = parseConfig(`

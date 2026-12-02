@@ -8,6 +8,13 @@
  * loop or single-call helper) inside a stage always gets its first item while
  * the work deadline has not passed, so one helper cannot starve its siblings
  * and no stage can consume a whole pass.
+ *
+ * A bounded pass also reserves a floor at the end of its window for
+ * admission and intake (#1460, `boundedPassPlan`): the six earlier stages
+ * take their shares of the time before the floor and start nothing once it
+ * begins, not even a part's first item; admission starts nothing after
+ * `intakeAt`; intake stops claiming `SCAN_COMPLETION_RESERVE_MS` before the
+ * work deadline so its due scan completes.
  */
 import {
   MAX_STAGE_ADMISSIONS,
@@ -38,7 +45,10 @@ export const PASS_STAGE_PARTS: Record<PassStage, readonly PassStagePart[]> = {
 }
 
 /** The share of the time left when a stage starts that it may spend starting
- * new items. Intake's 1 runs it to the work deadline. */
+ * new items. Intake's 1 runs it to the work deadline. A bounded pass applies
+ * the six pre-floor shares to the time before its floor; admission's share is
+ * read only by `stageCut`'s unbounded-era callers, since a bounded pass runs
+ * admission to `intakeAt` (#1460). */
 export const PASS_STAGE_SHARES: Record<PassStage, number> = {
   deferred: 1 / 2,
   settlement: 1 / 4,
@@ -55,6 +65,97 @@ export const PASS_STAGE_SHARES: Record<PassStage, number> = {
 export function stageCut(stage: PassStage, startedAt: number, deadlineAt: number): number {
   if (stage === 'intake') return deadlineAt
   return startedAt + PASS_STAGE_SHARES[stage] * Math.max(0, deadlineAt - startedAt)
+}
+
+/** The stages that run before a bounded pass's admission and intake floor. */
+export const PRE_FLOOR_STAGES: readonly PassStage[] = [
+  'deferred',
+  'settlement',
+  'preparations',
+  'janitor',
+  'recovery',
+  'sweep',
+]
+
+export function isPreFloorStage(stage: PassStage): boolean {
+  return PRE_FLOOR_STAGES.includes(stage)
+}
+
+/** What intake keeps after its last claim so its due scan completes. */
+export const SCAN_COMPLETION_RESERVE_MS = 5_000
+/** Intake's ready listing and preflight, inside its reserve. */
+export const INTAKE_LISTING_SLACK_MS = 10_000
+
+/**
+ * One bounded pass's admission and intake floor (#1460). With `W` the work
+ * window and `p` the preparation estimate:
+ *
+ * ```
+ * F = min( max(4p, W/3), W/2 )        admission + intake floor
+ * I = min( F/2, p + 10 s + 5 s )      intake's reserve inside the floor
+ * ```
+ *
+ * At the hosted default (W = 210 s, p = 30 s): F = 105 s and I = 45 s, so the
+ * earlier stages share the first 105 s, admission may start work until 165 s
+ * and intake claims until 205 s. `floorAt = deadlineAt − F`,
+ * `intakeAt = deadlineAt − I`, `intakeCut = deadlineAt − 5 s` (never before
+ * `intakeAt`). Every duration is clamped at zero.
+ */
+export interface BoundedPassPlan {
+  windowStartAt: number
+  floorMs: number
+  intakeReserveMs: number
+  floorAt: number
+  intakeAt: number
+  intakeCut: number
+}
+
+export function boundedPassPlan(
+  windowMs: number,
+  deadlineAt: number,
+  preparationEstimateMs: number,
+): BoundedPassPlan {
+  const window = Math.max(0, windowMs)
+  const p = Math.max(0, preparationEstimateMs)
+  const floorMs = Math.min(Math.max(4 * p, window / 3), window / 2)
+  const intakeReserveMs = Math.min(
+    floorMs / 2,
+    p + INTAKE_LISTING_SLACK_MS + SCAN_COMPLETION_RESERVE_MS,
+  )
+  const intakeAt = deadlineAt - intakeReserveMs
+  return {
+    windowStartAt: deadlineAt - window,
+    floorMs,
+    intakeReserveMs,
+    floorAt: deadlineAt - floorMs,
+    intakeAt,
+    intakeCut: Math.max(intakeAt, deadlineAt - SCAN_COMPLETION_RESERVE_MS),
+  }
+}
+
+/** How many preparations of `preparationEstimateMs` fit between `from` and
+ * `windowEndAt`, at most `max`. A disabled estimate (≤ 0) fits `max` while
+ * the window is open. */
+export function startFit(
+  windowEndAt: number,
+  from: number,
+  preparationEstimateMs: number,
+  max: number,
+): number {
+  if (preparationEstimateMs <= 0) return from < windowEndAt ? max : 0
+  return Math.min(max, Math.max(0, Math.floor((windowEndAt - from) / preparationEstimateMs)))
+}
+
+/** A bounded stage's cut (#1460): a pre-floor stage's share of the time
+ * before the floor, admission's `intakeAt`, intake's `intakeCut`. */
+export function boundedStageCut(
+  stage: PassStage,
+  startedAt: number,
+  plan: BoundedPassPlan,
+): number {
+  if (stage === 'admission') return plan.intakeAt
+  if (stage === 'intake') return Math.max(startedAt, plan.intakeCut)
+  return stageCut(stage, startedAt, plan.floorAt)
 }
 
 /** `items` in canonical key order (plain code-unit comparison), starting at

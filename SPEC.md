@@ -616,6 +616,22 @@ node or proposer), and L's own ready tickets wait too. L's waiting work keeps
 its place ahead of L's claims, and higher levels are unaffected. The barrier
 adds no reads; a later tick reads the request once the requests ahead of it
 settle.
+A bounded pass sets no barrier. Its start requests reserve slots only while
+the pass can still evaluate them: every request it has evaluated and left
+pending, plus as many unevaluated ones, in read order, as fit the time left
+for admission or intake. Read order is tier order, then requests the previous
+pass carried, in carried order, then oldest first. Waiting work turned away
+only by an unevaluated request's reservation is deferred and decided again
+after intake. Admission reads each request and claims it before reading the
+next. An eligible request whose preparation won't fit before intake's reserve
+has its admission journaled as a carried preparation, which the next pass
+resumes first, before its floor, and the resume settles the request without
+reading it again. A pass journals no more start admissions than the next pass
+can begin resuming before its floor; it stops reading there. Requests a
+bounded pass doesn't evaluate are carried, at most eight, in
+`dispatcher.work-deferred.starts` and read first by the next pass, so a
+request is decided in the first pass that reads it and honored by the end of
+the next. Bounded intake leaves every start-requested ticket to admission.
 Ordinary intake leaves a ticket with a pending non-`manual` request to the
 start pass. A request settled without starting frees the slot that intake had
 reserved for it. Each request belongs to one pass. With none pending a pass
@@ -2095,11 +2111,19 @@ again under the same attempt. Start requests get the same estimate gate but
 journal nothing; their pending request is already the carry.
 No stage consumes a bounded pass. Its stages run in order (deferred work,
 settlement, ticket preparations, janitor, recovery, lease sweep, admission,
-intake), and each may start new items only until its share of the time left
-when it starts: a half for deferred work, the janitor and the lease sweep, a
-quarter for the others, and intake runs to the work deadline. Each helper in a
-stage still starts its first item while the work deadline has not passed, and
-in-flight work is never cancelled at a share. Loops whose items stay listed
+intake). Admission and intake get a floor of every bounded pass that earlier
+stages never spend. With work window W and preparation estimate p (30 s by
+default), the floor is F = min(max(4p, W/3), W/2) and intake's reserve within
+it is I = min(F/2, p + 15 s); the default 210 s window gives F = 105 s and
+I = 45 s. The six earlier stages each may start new items only until their
+share of the time left before the floor when they start (a half for deferred
+work, the janitor and the lease sweep, a quarter for the others), and start
+nothing once the floor begins, first items included. Admission starts nothing,
+its claims included, once intake's reserve begins. Intake stops claiming 5 s
+before the work deadline (or at its reserve, if later), so its due ticket scan
+completes. Each helper in a stage before the floor still starts its first item
+while its stage's hard stop has not passed, and in-flight work is never
+cancelled at a share. An unbounded pass has no floor, shares or hard stops. Loops whose items stay listed
 after handling (execution, harvest and operator-sandbox settlement, the
 janitor, hand-back settlement, dispatch recovery, startup resume and the lease
 sweep) visit their items in key order from the last item they started, so

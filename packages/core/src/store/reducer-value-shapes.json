@@ -3721,6 +3721,10 @@
         "parked": {
           "type": "328",
           "optional": true
+        },
+        "starts": {
+          "type": "102",
+          "optional": true
         }
       }
     },
@@ -6379,13 +6383,13 @@
         "499",
         "500",
         "501",
-        "480",
         "502",
+        "480",
         "503",
+        "504",
         "481",
         "482",
         "484",
-        "504",
         "505",
         "506",
         "507",
@@ -6406,31 +6410,31 @@
     },
     "500": {
       "kind": "literal",
-      "value": "executions"
+      "value": "starts"
     },
     "501": {
       "kind": "literal",
-      "value": "sandboxes"
+      "value": "executions"
     },
     "502": {
       "kind": "literal",
-      "value": "handbacks"
+      "value": "sandboxes"
     },
     "503": {
       "kind": "literal",
-      "value": "dispatches"
+      "value": "handbacks"
     },
     "504": {
       "kind": "literal",
-      "value": "waits"
+      "value": "dispatches"
     },
     "505": {
       "kind": "literal",
-      "value": "nodes"
+      "value": "waits"
     },
     "506": {
       "kind": "literal",
-      "value": "starts"
+      "value": "nodes"
     },
     "507": {
       "kind": "literal",
@@ -6482,13 +6486,13 @@
         "499",
         "500",
         "501",
-        "480",
         "502",
+        "480",
         "503",
+        "504",
         "481",
         "482",
         "484",
-        "504",
         "505",
         "506",
         "507",
@@ -13283,6 +13287,10 @@
         },
         "parked": {
           "type": "328",
+          "optional": true
+        },
+        "starts": {
+          "type": "102",
           "optional": true
         }
       }

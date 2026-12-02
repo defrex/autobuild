@@ -206,13 +206,88 @@ export function startClaimDemand(facts: {
   }
   settings: { paused: boolean }
 }): Partial<Record<StartTier, number>> {
+  if (facts.settings.paused) return {}
+  return startDemandOf(Object.values(facts.ticketStarts.pending))
+}
+
+/** Start requests by tier: the one tally every start demand uses. */
+export function startDemandOf(
+  requests: Iterable<{ priority: TicketStartPriority; level?: 'high' | 'low' }>,
+): Partial<Record<StartTier, number>> {
   const demand: Partial<Record<StartTier, number>> = {}
-  if (facts.settings.paused) return demand
-  for (const request of Object.values(facts.ticketStarts.pending)) {
+  for (const request of requests) {
     const tier = startTierOf(request)
     demand[tier] = (demand[tier] ?? 0) + 1
   }
   return demand
+}
+
+/** The start requests of tiers ranked strictly above `priority` in a demand
+ * tally: exactly the start part `reservedAhead` counts for a waiter. */
+export function startsAhead(
+  demand: Partial<Record<StartTier, number>>,
+  priority: BuildPriority,
+): number {
+  return tiersAbove(priority).reduce((sum, tier) => sum + (demand[tier] ?? 0), 0)
+}
+
+type StartRequestLike = {
+  seq: number
+  priority: TicketStartPriority
+  level?: 'high' | 'low'
+  ticket: { source: string; id: string }
+}
+
+/** A bounded pass's start read order (#1460): tier rank, then the requests
+ * the previous pass carried, in carried order, then the rest by `seq`. A
+ * carried request never moves ahead of a higher tier. */
+export function startReadOrder<T extends Omit<StartRequestLike, 'ticket'>>(
+  pending: Iterable<T>,
+  carried: readonly number[],
+): T[] {
+  const rank = (request: T) => START_TIERS.indexOf(startTierOf(request))
+  const carriedAt = (request: T) => {
+    const index = carried.indexOf(request.seq)
+    return index < 0 ? carried.length : index
+  }
+  return [...pending].sort(
+    (a, b) => rank(a) - rank(b) || carriedAt(a) - carriedAt(b) || a.seq - b.seq,
+  )
+}
+
+/** The pending start requests that reserve capacity in a bounded pass
+ * (#1460): every request the pass already evaluated, plus the first
+ * `earlyFit` unevaluated early-tier and `lateFit` unevaluated late-tier
+ * requests in read order: those the pass can still evaluate in time. A
+ * request whose ticket (`source:id`) is in `excluded` already holds its slot
+ * through an interrupted preparation and reserves nothing more. */
+export function honorableStarts<T extends StartRequestLike>(input: {
+  pending: Iterable<T>
+  carried: readonly number[]
+  evaluated: ReadonlySet<number>
+  earlyFit: number
+  lateFit: number
+  excluded: ReadonlySet<string>
+}): T[] {
+  let early = input.earlyFit
+  let late = input.lateFit
+  const honorable: T[] = []
+  for (const request of startReadOrder(input.pending, input.carried)) {
+    if (input.excluded.has(`${request.ticket.source}:${request.ticket.id}`)) continue
+    if (input.evaluated.has(request.seq)) {
+      honorable.push(request)
+      continue
+    }
+    if (EARLY_START_TIERS.includes(startTierOf(request))) {
+      if (early <= 0) continue
+      early--
+    } else {
+      if (late <= 0) continue
+      late--
+    }
+    honorable.push(request)
+  }
+  return honorable
 }
 
 /** Start requests the early start pass (manual, urgent) evaluates in one
@@ -809,7 +884,7 @@ export function reservedAhead(
     (capacity.waitingNodes ?? []).filter(ahead).length +
     (capacity.waitingBuilds ?? []).filter(ahead).length +
     above.reduce((sum, level) => sum + claimsAt(capacity, level), 0) +
-    startsOf(capacity, tiersAbove(waiter.priority))
+    startsAhead(capacity.startRequests ?? {}, waiter.priority)
   )
 }
 
