@@ -7900,8 +7900,10 @@ describe('Dispatcher durable supervision', () => {
     const provisioned = new Promise<void>((resolve) => {
       releaseProvision = resolve
     })
-    const workspaceProvider = scriptedProvider([], () => {
+    const calls: ProvisionOpts[] = []
+    const workspaceProvider = scriptedProvider(calls, (opts) => {
       operations.push('provision')
+      opts.onProgress?.({ stage: 'system provisioning step', step: 'browser-deps' })
       return provisioned
     })
     const h = harness({ workspaceProvider })
@@ -7917,15 +7919,20 @@ describe('Dispatcher durable supervision', () => {
     // The tick registers the continuation and its body is parked inside the
     // provision call; teardown then signals it and releases its lease.
     await h.dispatcher.tick({ acceptNewWork: false })
+    h.clock.advance(180_000)
     await h.dispatcher.stopProvisioning()
+    // The provider received the teardown token, now aborted.
+    expect(calls[0]?.signal?.aborted).toBe(true)
     // A provision call already in flight when the signal landed may complete:
     // its fact is true and welcome, but the token check prevents the launch.
     releaseProvision()
     await h.dispatcher.drainProvisioning()
     const events = await h.store.getEvents(slug)
+    // The abandonment names the reported stage and how long it ran (#1400).
     expect(events.findLast((event) => event.type === 'dispatch.failed')?.payload).toMatchObject({
       stage: 'workspace',
-      error: expect.stringContaining('teardown'),
+      error:
+        'provisioning abandoned at dispatcher teardown during system provisioning step browser-deps after 180s; the next supervisor adopts the open marker',
       abandoned: 'teardown',
     })
     expect(events.some((event) => event.type === 'workspace.provisioned')).toBe(true)
