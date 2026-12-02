@@ -1460,7 +1460,7 @@ preflight = "test \"$(pi --version)\" = \"0.84.4\" && pi update --models"
 - **Reload:** Dispatcher restart required; startup adapters retain their configuration. Build-owned pipeline: captured from the execution checkout each verify cycle; later base-branch edits do not replace it. Workspace provisioning applies at the next build launch. A running invocation keeps its captured values.
 - **Local override:** Committed only: set in autobuild.toml.
 
-**Description:** required nonblank shell command; use an immutable package version, digest, or commit
+**Description:** required nonblank shell command; use an immutable package version, digest, or commit; also reruns in place when the runtime's preflight fails at a relaunch, so it must be safe to run over an existing install
 
 **Constraints:** install must be nonblank
 
@@ -1561,7 +1561,10 @@ Autobuild distribution and dependency bootstrap. Then runtime provisioning runs
 each referenced runtime's `install` and `preflight` commands in sorted
 runtime-name order from the checkout. Only `environmentVariables` values enter
 runtime commands. The same sequence runs in fresh readiness sandboxes and every
-replacement sandbox. Provisioning writes its readiness marker only after all
+replacement sandbox. A relaunch into an existing sandbox reruns each selected
+runtime's `preflight`; when one fails, that runtime's `install` runs in place
+and its `preflight` runs again, so a `[roles]` change that selects a new
+runtime reaches existing sandboxes at their next launch. Provisioning writes its readiness marker only after all
 scrubbing, Bun verification, system steps, distribution installation,
 dependency bootstrap, and runtime preflights complete; distribution
 packing/install disables package lifecycle scripts so
