@@ -76,11 +76,7 @@ import { HookSupervisor, type HookInvoke } from '../processes/hooks'
 import { hookInvoker } from '../processes/hook-webhook'
 import { watchSelection } from './watch'
 import { projectToken } from './project-credentials'
-import {
-  readLaunchFence,
-  settleSummaryRequests,
-  summaryHandoffPending,
-} from './pr-summary-publication'
+import { readLaunchFence, summaryHandoffPending } from './pr-summary-publication'
 import { readDispatcherLiveness, StandbyIdentityResolver } from './dispatcher-liveness'
 import { formatDispatcherIdentity } from '../kernel/dispatcher-liveness'
 /**
@@ -178,7 +174,13 @@ import { dashboardSelections, moveSelection, reconcileSelection } from './dashbo
 import { LiveRegion, paintableRows } from './dashboard/live'
 import { createKeyboardProtocol, type KeyboardProtocol } from './keyboard'
 import { recordInfrastructureFailure as appendInfrastructureFailure } from '../processes/infrastructure-failure-budget'
-import { settlePendingPublication as settleWorkspacePublication } from './publication-settlement'
+import { sessionPublicationSettler } from './publication-settlement'
+import {
+  formatJanitorPass,
+  meterDispatchHandles,
+  meterExec,
+  meterWorkspaces,
+} from '../processes/janitor-meter'
 import type { TerminalInput, TerminalInputEvent, TerminalOut } from './terminal'
 import { createForge, resolveForgeRegistration } from '../ports/forge/create'
 import {
@@ -1237,7 +1239,7 @@ class DispatchLoop {
           }),
     }
     this.wiring = wiring
-    this.exec = fenceExec(opts.exec, guard)
+    this.exec = meterExec(fenceExec(opts.exec, guard))
     const config = liveConfig.current().config
     this.startupRootBranch = config.baseBranch
     // Minted exactly once per invocation: `wiring.ids` is `randomIds()` and a
@@ -1303,12 +1305,28 @@ class DispatchLoop {
     )
     // The fence sits under the health guard, so the Dispatcher's own
     // `guardForge` call recognises this object and adds no second wrapper.
-    wiring.forge = guardForge(fenceForge(wiring.forge, guard), {
-      store: this.repoView,
-      repo: this.repoIdentity,
-      name: config.forge,
-      now: wiring.clock,
+    // The janitor meter (#1481) sits above the guard, and the Dispatcher
+    // unmeters before guarding; every session path below reads the same
+    // metered handles the Dispatcher holds.
+    const metered = meterDispatchHandles({
+      forge: guardForge(fenceForge(wiring.forge, guard), {
+        store: this.repoView,
+        repo: this.repoIdentity,
+        name: config.forge,
+        now: wiring.clock,
+      }),
+      workspaces: wiring.workspaces,
+      tickets: wiring.tickets,
+      exec: this.exec,
     })
+    wiring.forge = metered.forge
+    wiring.workspaces = metered.workspaces
+    wiring.tickets = metered.tickets
+    if (wiring.retiredWorkspaces !== undefined)
+      wiring.retiredWorkspaces = wiring.retiredWorkspaces.map((runtime) => ({
+        ...runtime,
+        provider: meterWorkspaces(runtime.provider),
+      }))
     this.dispatcher = new Dispatcher({
       store: this.repoView,
       tickets: wiring.tickets,
@@ -3798,31 +3816,18 @@ class DispatchLoop {
   private async settlePendingPublication(slug: string, reservation?: string): Promise<void> {
     // The guest appended through its own handle; settle against fresh state.
     await this.repoView.refreshBuild(slug)
-    await settleWorkspacePublication(
-      {
-        store: this.repoView,
-        storeRef: this.wiring.storeRef,
-        publication: this.wiring.workspaces.publication,
-        forge: this.wiring.forge,
-        workspacePath: this.opts.targetRepo,
-        checkoutless: this.opts.repository !== undefined,
-        exec: this.exec,
-        ids: this.wiring.ids,
-        runId: this.runId,
-        clock: this.wiring.clock,
-      },
-      slug,
-    )
-    await settleSummaryRequests({
+    await sessionPublicationSettler({
       store: this.repoView,
-      forge: this.wiring.forge,
-      slug,
-      workspacePath: this.opts.targetRepo,
       storeRef: this.wiring.storeRef,
+      workspaces: this.wiring.workspaces,
+      forge: this.wiring.forge,
+      workspacePath: this.opts.targetRepo,
+      checkoutless: this.opts.repository !== undefined,
+      exec: this.exec,
+      ids: this.wiring.ids,
+      runId: this.runId,
       clock: this.wiring.clock,
-      holder: `summary:${this.runId}`,
-      ...(reservation === undefined ? {} : { reservation }),
-    })
+    })(slug, reservation)
   }
 
   /** A parked publication is durable work for a later tick, not a failed guest. */

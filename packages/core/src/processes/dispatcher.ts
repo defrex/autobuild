@@ -7989,122 +7989,128 @@ export class Dispatcher {
       !executionLeaseLive &&
       record.branch
     ) {
-      if (target?.branch && target.branch === state.baseBranch) {
-        if (!recoverLanding && !(await canApply())) {
-          const intent = state.integration?.intent
-          if (integration && intent)
-            await store.append(record.slug, {
-              actor: KERNEL,
-              type: 'integration.abandoned',
-              payload: {
-                id: intent.id,
-                reason: 'Nested merge eligibility changed before reservation',
-              },
-            })
-          return
-        }
-        // A child of an optimization node also needs a fresh, decisive
-        // measurement of its exact pair. Readiness above stays independent of
-        // it, so a newly ready child reaches its first request.
-        let measured: { candidate: string; baseline: string } | undefined
-        let closure: Awaited<ReturnType<NonNullable<Forge['closePr']>>> | undefined
-        const optimized = (await store.buildFacts(target.slug)).state.optimization !== undefined
-        if (!recoverLanding && optimized) {
-          const gate = await this.optimizationLandingGate(
-            record,
-            target.slug,
-            workspacePath,
-            pr.number,
-          )
-          if (gate.kind === 'wait') return
-          if (gate.kind === 'land') measured = gate.measured
-          else closure = gate.result
-        }
-        if (closure === undefined) {
-          // Recovery of a reserved landing still publishes only a pair the
-          // current gate lands: a revised epsilon or ruler since the
-          // reservation makes the writer abandon it rather than publish, and
-          // the next poll measures or settles it. A write that already
-          // happened is recovered by readback before this check runs.
-          const pair =
-            recoverLanding && optimized && reservation
-              ? { candidate: reservation.parent, baseline: reservation.expected }
-              : measured
-          const preflight = recoverLanding
-            ? undefined
-            : await preflightNodeLanding(
-                this.kernelForge(),
-                workspacePath,
-                pr.number,
-                record.branch,
-                target.branch,
-              )
-          const reason =
-            preflight ??
-            (await this.withKernelRepository((kernelPath) =>
-              landIntoNode({
-                store,
-                forge: this.kernelForge(),
-                exec: forge.kernelExec ?? this.deps.exec,
-                workspacePath: kernelPath,
-                slug: record.slug,
-                node: target.slug,
-                branch: record.branch!,
-                destination: target.branch!,
-                pr: pr.number,
-                holder: this.deps.ids('node-writer'),
-                id: this.deps.ids('node-landing').replaceAll('_', '-'),
-                ...(integration
-                  ? {
-                      stack: {
-                        head: state.integration!.cycle!.head,
-                        parent: state.integration!.cycle!.parent,
-                        cycle: state.integration!.cycle!.id,
-                      },
-                    }
-                  : {}),
-                ...(pair !== undefined ? { measured: pair } : {}),
-                eligible:
-                  pair === undefined
-                    ? canApply
-                    : async () =>
-                        (await canApply()) &&
-                        (await this.measuredPairCurrent(record, target.slug, pair)),
-              }),
-            ))
-          if (reason && commandSeq !== undefined)
-            await recordAutoMergeDeferralObservation(
-              store,
-              record.slug,
-              reason,
-              pr.number,
-              commandSeq,
-              this.deps.ids('obs'),
-            )
-          if (
-            (await store.buildFacts(target.slug)).state.nodeRestack?.active?.source === record.slug
-          )
+      const priorOp = enterJanitorOperation('publication settlement')
+      try {
+        if (target?.branch && target.branch === state.baseBranch) {
+          if (!recoverLanding && !(await canApply())) {
+            const intent = state.integration?.intent
+            if (integration && intent)
+              await store.append(record.slug, {
+                actor: KERNEL,
+                type: 'integration.abandoned',
+                payload: {
+                  id: intent.id,
+                  reason: 'Nested merge eligibility changed before reservation',
+                },
+              })
             return
+          }
+          // A child of an optimization node also needs a fresh, decisive
+          // measurement of its exact pair. Readiness above stays independent of
+          // it, so a newly ready child reaches its first request.
+          let measured: { candidate: string; baseline: string } | undefined
+          let closure: Awaited<ReturnType<NonNullable<Forge['closePr']>>> | undefined
+          const optimized = (await store.buildFacts(target.slug)).state.optimization !== undefined
+          if (!recoverLanding && optimized) {
+            const gate = await this.optimizationLandingGate(
+              record,
+              target.slug,
+              workspacePath,
+              pr.number,
+            )
+            if (gate.kind === 'wait') return
+            if (gate.kind === 'land') measured = gate.measured
+            else closure = gate.result
+          }
+          if (closure === undefined) {
+            // Recovery of a reserved landing still publishes only a pair the
+            // current gate lands: a revised epsilon or ruler since the
+            // reservation makes the writer abandon it rather than publish, and
+            // the next poll measures or settles it. A write that already
+            // happened is recovered by readback before this check runs.
+            const pair =
+              recoverLanding && optimized && reservation
+                ? { candidate: reservation.parent, baseline: reservation.expected }
+                : measured
+            const preflight = recoverLanding
+              ? undefined
+              : await preflightNodeLanding(
+                  this.kernelForge(),
+                  workspacePath,
+                  pr.number,
+                  record.branch,
+                  target.branch,
+                )
+            const reason =
+              preflight ??
+              (await this.withKernelRepository((kernelPath) =>
+                landIntoNode({
+                  store,
+                  forge: this.kernelForge(),
+                  exec: forge.kernelExec ?? this.deps.exec,
+                  workspacePath: kernelPath,
+                  slug: record.slug,
+                  node: target.slug,
+                  branch: record.branch!,
+                  destination: target.branch!,
+                  pr: pr.number,
+                  holder: this.deps.ids('node-writer'),
+                  id: this.deps.ids('node-landing').replaceAll('_', '-'),
+                  ...(integration
+                    ? {
+                        stack: {
+                          head: state.integration!.cycle!.head,
+                          parent: state.integration!.cycle!.parent,
+                          cycle: state.integration!.cycle!.id,
+                        },
+                      }
+                    : {}),
+                  ...(pair !== undefined ? { measured: pair } : {}),
+                  eligible:
+                    pair === undefined
+                      ? canApply
+                      : async () =>
+                          (await canApply()) &&
+                          (await this.measuredPairCurrent(record, target.slug, pair)),
+                }),
+              ))
+            if (reason && commandSeq !== undefined)
+              await recordAutoMergeDeferralObservation(
+                store,
+                record.slug,
+                reason,
+                pr.number,
+                commandSeq,
+                this.deps.ids('obs'),
+              )
+            if (
+              (await store.buildFacts(target.slug)).state.nodeRestack?.active?.source ===
+              record.slug
+            )
+              return
+          }
+          await store.refreshBuild(record.slug)
+          state = (await store.buildFacts(record.slug)).state
+          if (closure !== undefined) prState = closure
+          if (state.prState === 'merged') {
+            if (state.mergedSha) prState = { state: 'merged', sha: state.mergedSha }
+          }
+        } else if (commandSeq !== undefined) {
+          await recordAutoMergeDeferralObservation(
+            store,
+            record.slug,
+            {
+              code: 'unproven-gate-state',
+              detail:
+                'Frozen destination node generation is unavailable or disagrees with its branch. Native merge is withheld; human action required.',
+            },
+            pr.number,
+            commandSeq,
+            this.deps.ids('obs'),
+          )
         }
-        await store.refreshBuild(record.slug)
-        state = (await store.buildFacts(record.slug)).state
-        if (closure !== undefined) prState = closure
-        if (state.prState === 'merged') {
-          if (state.mergedSha) prState = { state: 'merged', sha: state.mergedSha }
-        }
-      } else if (commandSeq !== undefined) {
-        await recordAutoMergeDeferralObservation(
-          store,
-          record.slug,
-          {
-            code: 'unproven-gate-state',
-            detail:
-              'Frozen destination node generation is unavailable or disagrees with its branch. Native merge is withheld; human action required.',
-          },
-          pr.number,
-          commandSeq,
-          this.deps.ids('obs'),
-        )
+      } finally {
+        if (priorOp !== undefined) enterJanitorOperation(priorOp)
       }
     }
     const native = state.landing?.native
@@ -8388,6 +8394,9 @@ export class Dispatcher {
       if (state.prState === 'merged' && state.mergedSha)
         prState = { state: 'merged', sha: state.mergedSha }
     }
+    // A merged or closed PR's settlement is the rest of the check; every
+    // caller names its own next operation (#1481).
+    if (prState.state !== 'open') enterJanitorOperation('merge settlement')
     let landed = integration && state.integration?.landing !== undefined
     if (integration && prState.state === 'merged' && !state.integration?.landing) {
       const head = prState.headSha
