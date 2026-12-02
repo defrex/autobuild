@@ -1,10 +1,11 @@
-import type { RepositoryReadFacts } from '../store/reduced-reads'
 import type { BuildStore } from '../store/types'
 import { WebAnalyticsSource } from '../web/analytics-source'
 import { readOnlyStore } from '../web/read-only'
 import { WebModelHub } from '../web/hub'
-import { projectRepositoryFrame } from '../web/repository-source'
+import { OverviewFrameSource } from '../web/overview-source'
+import type { WebFrameSource } from '../web/protocol'
 import { WebPortInUseError, type StartedWebServer, type WebServerStarter } from '../web/server'
+import type { RefreshScheduler } from './dashboard/refresh'
 import type { DispatchWebArgs } from './dispatch-args'
 import { launchContext } from './dispatch-launch-contract'
 import { serveRepositoryWeb } from './web'
@@ -14,24 +15,23 @@ export const SUCCESSOR_BIND_RETRY_MS = 100
 export const SUCCESSOR_BIND_ATTEMPTS = 100
 
 /**
- * The web UI a dispatcher serves in process (`ab dispatch --web`). Its hub is
- * in push mode and shows the repository facts that a refresh the dispatcher
- * already performs read from the store. Frames from the dashboard frontend
- * carry the change position that refresh sampled, so they add no read. A
- * kernel-only dispatcher's journal refresh samples none, so while a browser
- * is connected each of its frames reads one `getRepoChangePosition`, and
- * nothing while nobody watches. Analytics and timeline requests are explicit
- * reads through the attached store.
+ * The web UI a dispatcher serves in process (`ab dispatch --web`): the same
+ * pull hub and overview source as `ab web`, over the store the dispatcher
+ * attaches once it is open. Until then it serves no frame and reads nothing.
+ *
+ * The hub's refresh loop exists only while a browser is connected, so with
+ * none it adds no store reads to dispatch. While one is, every open tab
+ * shares `ab web`'s bounded reads: the change position on an unchanged poll,
+ * the roster and escalation rollups on a cold start, and the builds the
+ * changed-builds feed names afterwards. Analytics and timeline requests are
+ * explicit reads through the attached store.
  */
 export interface DispatchWeb {
   hub: WebModelHub
   url: string
-  /** Serve the frame for facts a dispatcher refresh just read, stamped with
-   * `position` when the refresh sampled one. Without one, and only while a
-   * browser is connected and a store is attached, one position read. */
-  publishFacts(facts: RepositoryReadFacts, position?: string): void
-  /** Serve analytics over `store`, once it is open. Until then the routes
-   * answer 503. A later call replaces the store. */
+  /** Serve the overview and analytics over `store`, once it is open. Until
+   * then the frame stream is silent and analytics answer 503. A later call
+   * with another store replaces it and cold-starts the overview once. */
   attachStore(store: BuildStore): void
   /** Stop the server and drop every connection. Idempotent. */
   close(): Promise<void>
@@ -45,6 +45,27 @@ export interface StartDispatchWebOpts {
   stderr: (line: string) => void
   start?: WebServerStarter
   sleep?: (ms: number) => Promise<void>
+  /** Test seams: the hub's refresh timers and the overview's capacity clock. */
+  scheduler?: RefreshScheduler
+  clock?: () => Date
+}
+
+/** The overview over whichever store is attached; no frame and no read
+ * before one is. */
+class AttachableOverviewSource implements WebFrameSource {
+  private current: OverviewFrameSource | undefined
+
+  attach(source: OverviewFrameSource): void {
+    this.current = source
+  }
+
+  detach(): void {
+    this.current = undefined
+  }
+
+  read(admitted?: () => boolean): ReturnType<WebFrameSource['read']> {
+    return this.current?.read(admitted) ?? Promise.resolve(undefined)
+  }
 }
 
 /**
@@ -62,10 +83,16 @@ export async function startDispatchWeb(
     context?.predecessor !== undefined ||
     context?.recovery !== undefined ||
     context?.rollback !== undefined
-  const hub = new WebModelHub({})
-  let analytics: WebAnalyticsSource | undefined
+  const source = new AttachableOverviewSource()
   let attached: BuildStore | undefined
-  let store: BuildStore | undefined
+  // No `onError`: a failed read becomes the browser's notice frame, and
+  // nothing reaches stdout or stderr, which `--plain` and the TTY own.
+  const hub = new WebModelHub({
+    source,
+    networkReads: () => attached?.networkReads === true,
+    ...(opts.scheduler !== undefined ? { scheduler: opts.scheduler } : {}),
+  })
+  let analytics: WebAnalyticsSource | undefined
   const sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms))
   let server: StartedWebServer | undefined
   for (let attempt = 1; server === undefined; attempt++) {
@@ -98,50 +125,26 @@ export async function startDispatchWeb(
   }
   const started = server
   let closing: Promise<void> | undefined
-  const publish = (facts: RepositoryReadFacts, position?: string) => {
-    const frame = projectRepositoryFrame(opts.repo, facts).frame
-    hub.publish(position !== undefined ? { ...frame, position } : frame)
-  }
-  // The kernel path's position read: single-flight, latest facts win.
-  let reading = false
-  let pending: RepositoryReadFacts | undefined
-  const stampAndPublish = (facts: RepositoryReadFacts) => {
-    pending = facts
-    if (reading) return
-    const reader = store
-    if (reader === undefined) return
-    reading = true
-    void (async () => {
-      let position: string | undefined
-      try {
-        position = await reader.getRepoChangePosition(opts.repo)
-      } catch {
-        // Presentation only: the frame goes out without its refetch signal.
-      }
-      reading = false
-      const latest = pending!
-      pending = undefined
-      publish(latest, position)
-    })()
-  }
   return {
     hub,
     url: started.url,
-    publishFacts: (facts, position) => {
-      if (position !== undefined || store === undefined || hub.subscribers === 0)
-        publish(facts, position)
-      else stampAndPublish(facts)
-    },
     attachStore: (next) => {
       if (closing !== undefined || next === attached) return
       attached = next
-      store = readOnlyStore(next)
+      const store = readOnlyStore(next)
       analytics = new WebAnalyticsSource(store, opts.repo)
+      source.attach(
+        new OverviewFrameSource(
+          store,
+          opts.repo,
+          opts.clock !== undefined ? { clock: opts.clock } : {},
+        ),
+      )
     },
     close: () => {
       analytics = undefined
       attached = undefined
-      store = undefined
+      source.detach()
       closing ??= (async () => {
         try {
           await started.stop()
