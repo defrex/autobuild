@@ -1,5 +1,7 @@
 import { expect, test } from 'bun:test'
 import {
+  PASS_STAGE_NAMES,
+  PRE_FLOOR_STAGES,
   PassStageTracker,
   aggregateStage,
   boundStageRecords,
@@ -61,6 +63,49 @@ test('bounded stage cuts: pre-floor shares before the floor, admission to intake
   expect(boundedStageCut('sweep', 120_000, plan)).toBe(120_000)
   expect(boundedStageCut('admission', 120_000, plan)).toBe(165_000)
   expect(boundedStageCut('intake', 170_000, plan)).toBe(205_000)
+})
+
+test('continuations run after settlement and before the floor, to the floor (#1491)', () => {
+  expect(PASS_STAGE_NAMES.indexOf('continuations')).toBe(PASS_STAGE_NAMES.indexOf('settlement') + 1)
+  expect(PRE_FLOOR_STAGES).toContain('continuations')
+  const plan = boundedPassPlan(210_000, 210_000, 30_000)
+  expect(boundedStageCut('continuations', 5_000, plan)).toBe(plan.floorAt)
+})
+
+test('continuations launched and carried are counted per stage and rendered (#1491)', () => {
+  const tracker = new PassStageTracker(() => 0)
+  tracker.begin('deferred')
+  tracker.total('deferred', 0)
+  tracker.total('continuations', 3)
+  tracker.item('continuations')
+  tracker.continuation('launched')
+  tracker.item('continuations')
+  tracker.continuation('launched')
+  tracker.stop('continuations', 'share')
+  tracker.end()
+  tracker.begin('janitor')
+  tracker.end()
+  // No admission stage ran: the carry lands on the stage still running.
+  tracker.begin('sweep')
+  tracker.carriedContinuations(1)
+  expect(tracker.summary().at(-1)?.continuations).toEqual({ launched: 0, carried: 1 })
+  tracker.end()
+  tracker.begin('admission')
+  tracker.end()
+  tracker.begin('intake')
+  tracker.end()
+  // Once admission closed, a carry lands on its record.
+  tracker.carriedContinuations(2)
+  tracker.carriedContinuations(0)
+  const [deferred, janitor, sweep, admission] = tracker.summary()
+  expect(deferred?.continuations).toEqual({ launched: 2, carried: 0 })
+  // Zero counts are omitted.
+  expect(janitor?.continuations).toBeUndefined()
+  expect(sweep?.continuations).toEqual({ launched: 0, carried: 1 })
+  expect(admission?.continuations).toEqual({ launched: 0, carried: 2 })
+  expect(formatPassStages([deferred!])).toBe(
+    'deferred 0.0s 2/3 (deferred 0/0, continuations 2/3 share) (share) continuations launched 2, carried 0',
+  )
 })
 
 test('rotation starts after the saved key in key order, whatever the listing order', () => {

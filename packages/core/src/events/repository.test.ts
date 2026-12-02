@@ -1002,6 +1002,23 @@ test('pass positions are a dispatcher fact over rotated loops; stage records are
   ).not.toThrow()
   expect(completed([{ ...recovery, admissions: admissions(1001) }])).toThrow()
   expect(completed([{ ...recovery, admissions: [{ ...admission, outcome: 'won' }] }])).toThrow()
+  // Continuations (#1491): their stage, part and display counts.
+  const continuations = {
+    stage: 'continuations',
+    ms: 40_000,
+    items: 2,
+    total: 3,
+    stopped: 'share',
+    continuations: { launched: 2, carried: 1 },
+  }
+  expect(completed([continuations])).not.toThrow()
+  expect(
+    completed([{ ...recovery, parts: [{ part: 'continuations', items: 1, total: 1 }] }]),
+  ).not.toThrow()
+  expect(completed([{ ...continuations, continuations: { launched: -1, carried: 0 } }])).toThrow()
+  expect(
+    completed([{ ...continuations, continuations: { launched: 1, carried: 0, lost: 1 } }]),
+  ).toThrow()
   // The janitor breakdown per operation (#1481), bounded by the operation enum.
   const withJanitor = (janitor: unknown) => () =>
     validateRepositoryEventWrite({
