@@ -1101,8 +1101,10 @@ command and do not fail verification or finalize. BuildStore artifacts remain
 the authoritative copies under the store's own retention policy.
 Retention-managed kinds keep their latest 200 revisions
 (`AB_ARTIFACT_RETENTION_MAX_REVISIONS` overrides the bound): dispatcher
-run/config, hook progress, operator notes, and the agent-context record,
-pointer and continuation slots. Other kinds are never pruned.
+run/config, the dispatcher's janitor visit samples
+(`dispatcher-janitor-visits`), hook progress, operator notes, and the
+agent-context record, pointer and continuation slots. Other kinds are never
+pruned.
 
 ## `[workspace]`
 

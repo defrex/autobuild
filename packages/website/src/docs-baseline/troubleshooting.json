@@ -4,7 +4,7 @@
   "title": "Troubleshooting",
   "group": "reference",
   "description": "Diagnose configuration, idle dispatch, authentication, stalled builds, sandbox recovery steps, and project selection.",
-  "textHash": "5d749063ce6c8f5595b55b788aa08e9990a9b0e518e3a8805d5214160726bdbb",
+  "textHash": "8e9281a0a81da4a5423acb73c3e978a1aa9532c2cd2bad76f00baac183db9a6d",
   "headings": [
     "Invalid configuration",
     "tick: idle with expected work",
@@ -25,6 +25,7 @@
     "bun ab repository status\nbun ab builds --queued\nbun ab harvest status",
     "bun ab build status my-build\nbun ab builds --queued",
     "stages: settlement 3.1s 6/11 (executions 5/9, harvest 1/2, sandboxes 0/0) · janitor 131.4s 4/12 (share) · sweep 40.2s 9/9 · intake 12.0s 1/1",
+    "janitor: 4 visits 131.4s — PR check 62.0s ×4 (forge 18, store 22; changed 1) · target distance 40.1s ×3 (git 9)",
     "{\"type\":\"autobuild.store-request\",\"method\":\"GET\",\"path\":\"/repos/…/events\",\"backend\":\"store\",\"status\":200,\"ms\":41,\"caller\":{\"kind\":\"dispatcher\",\"run\":\"host-dispatch-a1\",\"stage\":\"janitor\"},\"principal\":{\"kind\":\"project\",\"purpose\":\"dispatcher\",\"credential\":\"…\"}}"
   ]
 }

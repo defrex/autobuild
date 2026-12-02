@@ -20,7 +20,7 @@
  * deposit recency, so recency is preserved without a clock in the decision,
  * the boundary is deterministic, and an age rule would still only ever fire on
  * a deposit (there is no sweeper). Hook progress kinds (`hook-progress.*`)
- * follow the same rule. Events and journal entries are never
+ * and the dispatcher's janitor visit samples follow the same rule. Events and journal entries are never
  * pruned — historical payloads may reference a revision that no longer
  * resolves; the current run's snapshot is always among the newest deposits.
  */
@@ -56,6 +56,17 @@ export const DISPATCHER_RETENTION_REPO_KINDS = [
   'dispatcher-effective-config',
   'dispatcher-config',
 ] as const
+
+/**
+ * Dispatcher telemetry (#1481): each pass that finished a janitor visit
+ * deposits one `dispatcher-janitor-visits` repository artifact with that
+ * pass's per-operation visit breakdowns. Only `ab build status` reads it, so
+ * the count bound is the whole retention story: the newest `maxRevisions`
+ * passes survive, whatever the log's length. Restated here (no runtime
+ * imports) because this module is bundled into the browser.
+ */
+export const JANITOR_VISITS_ARTIFACT = 'dispatcher-janitor-visits'
+export const DISPATCHER_TELEMETRY_REPO_KINDS = [JANITOR_VISITS_ARTIFACT] as const
 
 /** Repository-scoped kinds retained for the operator surface (see above). */
 export const OPERATOR_RETENTION_REPO_KINDS = [OPERATOR_NOTES_REPO_KIND] as const
@@ -106,6 +117,7 @@ export function isRetentionManagedKind(kind: string): boolean {
   return (
     (DISPATCHER_RETENTION_REPO_KINDS as readonly string[]).includes(kind) ||
     (OPERATOR_RETENTION_REPO_KINDS as readonly string[]).includes(kind) ||
+    (DISPATCHER_TELEMETRY_REPO_KINDS as readonly string[]).includes(kind) ||
     (DISPATCHER_RETENTION_BUILD_KINDS as readonly string[]).includes(kind) ||
     (AGENT_CONTEXT_RETENTION_REPO_KINDS as readonly string[]).includes(kind) ||
     kind.startsWith(HOOK_PROGRESS_KIND_PREFIX) ||
