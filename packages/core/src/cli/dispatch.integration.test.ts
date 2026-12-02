@@ -12852,7 +12852,7 @@ test('a child that exits after a peer took over settles nothing on the forge', a
   }
 })
 
-for (const failingRead of ['listBuilds', 'getReducerValue'] as const) {
+for (const failingRead of ['getBuild', 'getReducerValue'] as const) {
   test(`harvest launch gate contains a transient ${failingRead} failure and retries next tick`, async () => {
     const fx = await makeFixture(readyTicket('gate-read-failure'), happyHandlers())
     const stop = new AbortController()
@@ -12862,8 +12862,9 @@ for (const failingRead of ['listBuilds', 'getReducerValue'] as const) {
     const create = fx.store.createBuild.bind(fx.store)
     fx.store.createBuild = async (...args) => {
       const result = await create(...args)
-      // Creating a build dirties the view's records/digests after the tick's
-      // initial refresh, so the launch gate must read the backing store.
+      // Creating a build dirties the view's digests and that build's record
+      // after the tick's initial refresh, so the launch gate must read the
+      // backing store (one getBuild for the record, not a roster listing).
       failGateRead = true
       return result
     }
@@ -12875,7 +12876,7 @@ for (const failingRead of ['listBuilds', 'getReducerValue'] as const) {
           const digestRead =
             key === 'getReducerValue' &&
             (args[1] as { reducer?: string } | undefined)?.reducer === 'buildDigest'
-          if (failGateRead && (failingRead === 'listBuilds' ? key === 'listBuilds' : digestRead)) {
+          if (failGateRead && (failingRead === 'getBuild' ? key === 'getBuild' : digestRead)) {
             failGateRead = false
             failures++
             throw new Error('transient gate read outage')
