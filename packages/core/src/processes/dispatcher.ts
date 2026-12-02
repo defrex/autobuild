@@ -271,7 +271,12 @@ import { readBuildDigests, readForgeHealth } from '../store/reduced-reads'
 import { enforceOptimizationStop } from './optimization-stop'
 import { recordOptimizationActivity } from './optimization-activity'
 import { reconcileMergedAttempts } from './optimization-merges'
-import { readBuildSelector, readBuildFacts, type CurrentBuildFacts } from '../store/reduced-reads'
+import {
+  readBuildSelector,
+  readBuildFacts,
+  readTerminalGuardBoundary,
+  type CurrentBuildFacts,
+} from '../store/reduced-reads'
 import { ensureExecutionProgress } from './execution-no-progress'
 import { ticketIdentity } from '../ports/tickets/identity'
 import { holdsState, ticketLifecycle } from '../ports/tickets/lifecycle'
@@ -339,7 +344,10 @@ import type { IdSource } from '../ids'
 import { recordAutoMergeDeferralObservation } from '../kernel/auto-merge'
 import type { AutoMergeDefaultFact } from '../kernel/auto-merge-default'
 import { decideNextFromFacts, landingRestackDue } from '../kernel/engine'
-import { endedExecutionSessionSettlement } from '../kernel/session-settlement'
+import {
+  endedExecutionSessionSettlement,
+  settlementTerminalChecks,
+} from '../kernel/session-settlement'
 import { composeBuildConfig } from '../config/live'
 import { profileConflictDiagnostic, selectProfile } from '../config/profiles'
 import {
@@ -9593,9 +9601,9 @@ export class Dispatcher {
   /** `carried` is a deferred-work entry's pass: its facts are already read,
    * and the first-claim grace does not apply. */
   /** Settle, in place and without a runner, every session an ended execution
-   * left open (SPEC §15.6-C): the engine's next occurrence with a native
-   * handle is suspended as resumable, every other session is ended
-   * `reclaimed`. Each write is conditional on the cursor, so a runner that
+   * left open (SPEC §15.6-C), on running and held builds alike: an unfinished
+   * occurrence with a native handle is suspended as resumable, every other
+   * session is ended `reclaimed`. Each write is conditional on the cursor, so a runner that
    * attached meanwhile wins; the next visit decides again. Returns whether
    * anything was written. */
   private async settleEndedExecutionSessions(
@@ -9604,8 +9612,27 @@ export class Dispatcher {
     decision: ReturnType<typeof decideNextFromFacts>,
   ): Promise<boolean> {
     const { state } = facts
-    if (state.status !== 'running' || facts.open !== null) return false
-    const { suspend, end } = endedExecutionSessionSettlement(state, decision)
+    if (state.status === 'done' || state.status === 'aborted' || facts.open !== null) return false
+    // A hold (pause, escalation) keeps the engine waiting, so its decision
+    // cannot say whether an occurrence is finished. Its durable terminal can:
+    // an unfinished one keeps its native continuation through suspension.
+    const unfinished = new Set<string>()
+    for (const session of settlementTerminalChecks(state, decision)) {
+      const postStep = session.phase === 'finalize' && session.role !== 'finalize'
+      const finished = postStep
+        ? facts.log.finalizeStepsDone.has(session.role)
+        : (
+            await readTerminalGuardBoundary(
+              this.store,
+              slug,
+              session.phase,
+              session.round ?? 1,
+              session.session,
+            )
+          ).value.diagnostic !== undefined
+      if (!finished) unfinished.add(session.session)
+    }
+    const { suspend, end } = endedExecutionSessionSettlement(state, decision, unfinished)
     if (suspend.length === 0 && end.length === 0) return false
     const ended = state.executions.at(-1)
     const outcome = facts.lastExecution

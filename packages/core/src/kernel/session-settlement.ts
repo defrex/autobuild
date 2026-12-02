@@ -25,25 +25,48 @@ export function recoveryMatches(decision: Decision, session: OpenSession): boole
  * recorded and none is open, every open session belongs to an ended one and
  * no runner owns it. The dispatcher settles each without launching a runner:
  *
- * - `suspend`: the occurrence the engine runs next, with a recorded native
- *   handle. Suspending keeps it the native continuation candidate; the next
+ * - `suspend`: an unfinished occurrence with a recorded native handle — the
+ *   one the engine runs next, or one the caller found unfinished
+ *   (`unfinished`) while a pause, escalation or other hold keeps the engine
+ *   waiting. Suspending keeps it the native continuation candidate; the next
  *   runner resumes it as a runner loss.
  * - `end`: everything else — a step that already has its outcome, a
  *   superseded round or attempt, or a session with no handle. These are ended
  *   `reclaimed`.
  *
- * Builds with no recorded execution keep the orphan-relaunch path, and
- * already-suspended sessions are left alone. */
+ * A session whose phase has completed since it started is never suspended:
+ * the reducer ignores that suspension. Builds with no recorded execution keep
+ * the orphan-relaunch path, and already-suspended sessions are left alone. */
 export function endedExecutionSessionSettlement(
   state: BuildState,
   decision: Decision,
+  unfinished: ReadonlySet<string> = new Set(),
 ): { suspend: OpenSession[]; end: OpenSession[] } {
   const settlement = { suspend: [] as OpenSession[], end: [] as OpenSession[] }
   if (state.openExecution !== undefined || state.executions.length === 0) return settlement
   for (const session of state.sessions.open)
-    (session.nativeHandle !== undefined && recoveryMatches(decision, session)
+    (resumable(state, session) &&
+    (recoveryMatches(decision, session) || unfinished.has(session.session))
       ? settlement.suspend
       : settlement.end
     ).push(session)
   return settlement
+}
+
+/** Open sessions of an ended execution whose resumability the engine
+ * decision does not settle: the caller checks each occurrence's durable
+ * terminal and passes the unfinished ones back as `unfinished`. */
+export function settlementTerminalChecks(state: BuildState, decision: Decision): OpenSession[] {
+  if (state.openExecution !== undefined || state.executions.length === 0) return []
+  return state.sessions.open.filter(
+    (session) => resumable(state, session) && !recoveryMatches(decision, session),
+  )
+}
+
+function resumable(state: BuildState, session: OpenSession): boolean {
+  const completed = state.lastCompletedPhase
+  return (
+    session.nativeHandle !== undefined &&
+    !(completed?.phase === session.phase && completed.seq > session.seq)
+  )
 }

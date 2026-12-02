@@ -4,7 +4,7 @@ import { validateEventWrite } from '../events/catalog'
 import { DISPATCHER, KERNEL } from '../events/envelope'
 import type { Decision } from './engine'
 import { reduceBuild } from './reducer'
-import { endedExecutionSessionSettlement } from './session-settlement'
+import { endedExecutionSessionSettlement, settlementTerminalChecks } from './session-settlement'
 
 const handle = {
   version: 1 as const,
@@ -114,5 +114,38 @@ describe('endedExecutionSessionSettlement', () => {
       suspend: ['verify'],
       end: ['current', 'bare'],
     })
+  })
+  test('a hold defers to the durable terminal check, never past a completed phase', () => {
+    const writes = [
+      ...execution(false),
+      started('current', 'implement', 2),
+      recorded('current', 'implement', 2),
+      ...execution(true).slice(1),
+    ]
+    const held = reduceBuild(log(writes))
+    // The waiting engine cannot settle it: the caller checks its terminal.
+    expect(settlementTerminalChecks(held, awaitingPr).map((s) => s.session)).toEqual(['current'])
+    expect(
+      sessionsOf(endedExecutionSessionSettlement(held, awaitingPr, new Set(['current']))),
+    ).toEqual({ suspend: ['current'], end: [] })
+    // A completion after the session started would make the suspension inert.
+    const completed = reduceBuild(
+      log([
+        ...writes,
+        validateEventWrite({
+          actor: { kind: 'agent', role: 'implement', session: 'other' },
+          type: 'implement.completed',
+          payload: {
+            round: 2,
+            commits: { base: 'a'.repeat(40), head: 'b'.repeat(40) },
+            artifact: { kind: 'implement-notes', rev: 0 },
+          },
+        }),
+      ]),
+    )
+    expect(settlementTerminalChecks(completed, awaitingPr)).toEqual([])
+    expect(
+      sessionsOf(endedExecutionSessionSettlement(completed, implement2, new Set(['current']))),
+    ).toEqual({ suspend: [], end: ['current'] })
   })
 })

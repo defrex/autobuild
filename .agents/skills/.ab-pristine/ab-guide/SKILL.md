@@ -3511,10 +3511,12 @@ why native continuation could not be used (including remote workspaces), then
 ordinary fresh-session recovery applies. Unrelated open sessions are reclaimed
 without inventing transcripts. An execution that ends never leaves its sessions
 open: with no execution open and no live lease, the dispatcher settles every
-open session of a running build in place at its next sweep or janitor visit,
-without a runner. The occurrence the engine runs next, if it has a native
-handle, is suspended (`shutdown`, naming the ended execution) and resumes as a
-runner loss; every other open session is ended `reclaimed`. A session left
+open session in place at its next sweep or janitor visit, without a runner,
+including on a paused or blocked build. An unfinished occurrence with a native
+handle — the one the engine runs next, or one with no terminal yet while a
+pause or escalation holds the build — is suspended (`shutdown`, naming the
+ended execution) and resumes as a runner loss; every other open session is
+ended `reclaimed`. A session left
 open by an ended execution therefore never holds a landing decision. A running,
 unblocked, unpaused build with an open bracket and no recorded execution is
 still actionable cleanup even when the engine waits on a PR: the next admitted

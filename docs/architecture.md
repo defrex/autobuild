@@ -2781,9 +2781,11 @@ terminal-reached bracket it cannot end with a transcript the same way. Fail-fast
 cancellation records facts before immediate whole-execution teardown and replacement.
 Open sessions of an ended execution are settled in place by the dispatcher,
 without a runner, at the lease sweep and at the janitor visit before landing
-readiness. The pure partition is `kernel/session-settlement.ts`: the engine's
-next occurrence with a native handle is `session.suspended` (`shutdown`, with the
-ended `execution`, retained by read decoder revision 13) and resumes as a runner
+readiness, on running, paused and blocked builds alike. The pure partition is
+`kernel/session-settlement.ts`: an unfinished occurrence with a native handle —
+the engine's next one, or one whose terminal guard is still clear while a hold
+keeps the engine waiting — is `session.suspended` (`shutdown`, with the ended
+`execution`, retained by read decoder revision 13) and resumes as a runner
 loss; every other session is ended `reclaimed`. Writes are cursor-conditional,
 and the host's publication settlement then repairs any unrequested summary.
 The lease sweep still treats eligible running orphaned open brackets with no

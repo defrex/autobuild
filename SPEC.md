@@ -6353,15 +6353,19 @@ lease claiming stays the exclusivity gate, so a genuinely live old runner
 wins harmlessly.
 
 Sessions open only inside executions, so an execution that ends never leaves
-its sessions open. When a running build has a recorded execution, none is open,
-no live lease is held and sessions remain open, the dispatcher settles every
-one of them in place at its next sweep or janitor visit, without launching a
-runner. The occurrence the engine runs next, when it carries a native handle,
-is `session.suspended` with cause `shutdown`, a placeholder transcript and the
-ended `execution {instance, outcome}`; the next runner resumes it natively as a
-runner loss, or records the ordinary fallback where native resume is
-unavailable. Every other open session — a step that already has its outcome, a
-superseded round or attempt, a session with no handle — is ended `reclaimed`.
+its sessions open. When a build that is not done or aborted has a recorded
+execution, none is open, no live lease is held and sessions remain open, the
+dispatcher settles every one of them in place at its next sweep or janitor
+visit, without launching a runner. A pause or an open escalation does not
+defer this. An unfinished occurrence that carries a native handle — the one the
+engine runs next, or, while a hold keeps the engine waiting, one with no
+durable terminal (an outcome, its own escalation or wait, a failure, or a
+completed phase) — is `session.suspended` with cause `shutdown`, a placeholder
+transcript and the ended `execution {instance, outcome}`; the next runner
+resumes it natively as a runner loss, or records the ordinary fallback where
+native resume is unavailable. Every other open session — a step that already
+has its outcome, a superseded round or attempt, a session with no handle — is
+ended `reclaimed`.
 Each write is conditional on the build's cursor, so a runner that attached
 meanwhile wins and the next visit decides again. The janitor settles before it
 reads landing readiness, so a finished leaf reaches its landing decision in the

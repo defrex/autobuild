@@ -8,7 +8,7 @@
 import { describe, expect, test } from 'bun:test'
 import { parseConfig } from '../config/load'
 import type { EventWrite } from '../events/catalog'
-import { DISPATCHER, KERNEL, agentActor, type Actor } from '../events/envelope'
+import { DISPATCHER, KERNEL, agentActor, humanActor, type Actor } from '../events/envelope'
 import type { EventPayload, EventType } from '../events/payloads'
 import { sequentialIds } from '../ids'
 import { decideNextFromFacts } from '../kernel/engine'
@@ -161,6 +161,28 @@ const endExecution = (h: Harness, exitCode: number) =>
 
 const facts = async (h: Harness) => (await readBuildFacts(h.store, SLUG)).value
 
+/** Implement round 2 is running in a session with a native handle. */
+async function openImplementRound2(h: Harness) {
+  await seed(h, 'revise')
+  await h.append('implement.started', { round: 2 })
+  await h.append('session.started', {
+    session: 's_implement_2',
+    role: 'implement',
+    runner: 'claude',
+    phase: 'implement',
+    round: 2,
+  })
+  await h.append('session.native-handle-recorded', {
+    session: 's_implement_2',
+    phase: 'implement',
+    round: 2,
+    handle,
+  })
+}
+
+const sessionEvents = async (h: Harness) =>
+  (await h.events()).filter((e) => e.type === 'session.suspended' || e.type === 'session.ended')
+
 describe('sessions an ended execution left open (#1452)', () => {
   test('a finished verify session no longer holds the landing decision', async () => {
     const h = harness()
@@ -228,21 +250,7 @@ describe('sessions an ended execution left open (#1452)', () => {
 
   test('the next occurrence with a native handle is suspended as resumable', async () => {
     const h = harness()
-    await seed(h, 'revise')
-    await h.append('implement.started', { round: 2 })
-    await h.append('session.started', {
-      session: 's_implement_2',
-      role: 'implement',
-      runner: 'claude',
-      phase: 'implement',
-      round: 2,
-    })
-    await h.append('session.native-handle-recorded', {
-      session: 's_implement_2',
-      phase: 'implement',
-      round: 2,
-      handle,
-    })
+    await openImplementRound2(h)
     await endExecution(h, 1)
     const before = await facts(h)
     expect(decideNextFromFacts(before.state, before.log, CONFIG)).toMatchObject({
@@ -278,4 +286,46 @@ describe('sessions an ended execution left open (#1452)', () => {
     // The engine still runs implement, so the normal path launches a runner.
     expect(h.launches).toEqual([SLUG])
   })
+  for (const hold of ['paused', 'blocked', 'escalated by its agent'] as const)
+    test(`a held build settles without a runner (${hold})`, async () => {
+      const h = harness()
+      await openImplementRound2(h)
+      if (hold === 'paused') {
+        await h.append('build.pause-requested', {}, humanActor('operator'))
+        await h.append('build.paused', {})
+      } else
+        await h.append(
+          'escalation.raised',
+          { id: 'hold', phase: 'implement', source: 'agent', question: 'Which API?' },
+          hold === 'blocked' ? KERNEL : agentActor('implement', 's_implement_2'),
+        )
+      await endExecution(h, 1)
+      const status = (await facts(h)).state.status
+      expect(status).toBe(hold === 'paused' ? 'paused' : 'blocked')
+
+      await h.tick()
+      await h.tick()
+      const settled = await sessionEvents(h)
+      expect(h.launches).toEqual([])
+      expect((await facts(h)).state.sessions.open).toEqual([])
+      expect((await facts(h)).state.status).toBe(status)
+      if (hold === 'escalated by its agent')
+        // Its escalation was the occurrence's terminal: nothing to resume.
+        expect(settled.map((e) => e.payload)).toMatchObject([
+          { session: 's_implement_2', outcome: 'reclaimed' },
+        ])
+      // Unfinished: the native continuation survives the hold.
+      else
+        expect(settled.map((e) => [e.type, e.payload])).toMatchObject([
+          [
+            'session.suspended',
+            {
+              session: 's_implement_2',
+              handle,
+              cause: 'shutdown',
+              execution: { instance: 'runner-1', outcome: 'completed' },
+            },
+          ],
+        ])
+    })
 })
