@@ -856,6 +856,32 @@ test('the deferred-work hint is a bounded dispatcher fact naming known steps', (
     }),
   ).toThrow()
   expect(projectPayload(older, { builds: [], tickets })).toEqual({ builds: [] })
+  // Carried parked admissions (#1435), with or without a witness; bounded,
+  // strict, and dropped by an older reader.
+  const witness = {
+    position: '45',
+    holders: ['a'],
+    waiters: [{ slug: 'w', level: 'high' as const }],
+    volatile: ['n'],
+  }
+  for (const parked of [{ slugs: ['w'] }, { slugs: ['w'], witness }])
+    expect(write({ builds: [], parked })().payload).toEqual({ builds: [], parked })
+  const many = (n: number) => Array.from({ length: n }, (_, i) => `s${i}`)
+  for (const parked of [
+    { slugs: [] },
+    { slugs: [''] },
+    { slugs: many(65) },
+    { slugs: ['w'], witness: { ...witness, holders: many(257) } },
+    {
+      slugs: ['w'],
+      witness: { ...witness, waiters: many(65).map((slug) => ({ slug, level: 'low' })) },
+    },
+    { slugs: ['w'], witness: { ...witness, volatile: many(65) } },
+    { slugs: ['w'], witness: { ...witness, waiters: [{ slug: 'w', level: 'top' }] } },
+    { slugs: ['w'], extra: 1 },
+  ])
+    expect(write({ builds: [], parked })).toThrow()
+  expect(projectPayload(older, { builds: [], parked: { slugs: ['w'] } })).toEqual({ builds: [] })
 })
 
 test('an intended preparation may carry a work-deadline stamp and a deferred claim', () => {
@@ -956,6 +982,15 @@ test('pass positions are a dispatcher fact over rotated loops; stage records are
   expect(completed([{ ...recovery, stage: 'cleanup' }])).toThrow()
   expect(completed([{ ...recovery, parts: [{ part: 'janitor-ish', items: 0 }] }])).toThrow()
   expect(completed(Array.from({ length: 17 }, () => recovery))).toThrow()
+  // Parked admissions (#1435): bounded, with an explicit omitted count.
+  const admission = { slug: 'w', level: 'normal', outcome: 'carried', part: 'parked' }
+  const admissions = (n: number) =>
+    Array.from({ length: n }, (_, i) => ({ ...admission, slug: `w${i}` }))
+  expect(
+    completed([{ ...recovery, admissions: admissions(1000), admissionsOmitted: 3 }]),
+  ).not.toThrow()
+  expect(completed([{ ...recovery, admissions: admissions(1001) }])).toThrow()
+  expect(completed([{ ...recovery, admissions: [{ ...admission, outcome: 'won' }] }])).toThrow()
 })
 
 test('source degradation requires strict cause-specific reset evidence', () => {
