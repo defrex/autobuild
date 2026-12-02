@@ -1,4 +1,5 @@
 import { ForgeRequestDeferred } from '../ports/forge-request-context'
+import { currentStoreCaller, type StoreCaller, withStoreCaller } from '../store/caller-attribution'
 import { readBuildFacts, readRepositoryFacts } from '../store/reduced-reads'
 import { missingAccountCredentials, MissingAccountCredentialsError } from '../accounts/availability'
 import {
@@ -57,7 +58,7 @@ import { parseConfig } from '../config/load'
 import type { Config } from '../config/schema'
 import type { AbEvent, EventEnvelope, EventWrite } from '../events/catalog'
 import type { EventPayload, EventType } from '../events/payloads'
-import type { RepositoryEvent } from '../events/repository'
+import { PASS_STAGE_NAMES, type RepositoryEvent } from '../events/repository'
 import { DISPATCHER, KERNEL, agentActor, humanActor } from '../events/envelope'
 import { waitGuidance } from '../kernel/ticket-wait'
 import { sequentialIds } from '../ids'
@@ -1901,6 +1902,31 @@ describe('Dispatcher invocation budget', () => {
     ])
     expect(h.launches).toEqual([])
     expect(h.tickets.claims).toEqual([])
+  })
+
+  test('hosted store calls inside each pass stage name that stage and keep the run', async () => {
+    const clock = manualClock()
+    const seen: (StoreCaller | undefined)[] = []
+    const store = new Proxy(new MemoryBuildStore({ clock }), {
+      get(target, key) {
+        const value = Reflect.get(target, key, target) as unknown
+        if (typeof value !== 'function') return value
+        return (...args: unknown[]) => {
+          seen.push(currentStoreCaller())
+          return value.apply(target, args)
+        }
+      },
+    }) as BuildStore
+    const h = harness({ clock, store, tickets: [readyTicket('T-1')] })
+    await seedBuild(h, { slug: 'pr-probe', pr: { ...PR, number: 11 } })
+    seen.length = 0
+    await withStoreCaller({ kind: 'dispatcher', run: 'r' }, () =>
+      h.dispatcher.tick({ deadlineAt: clock().getTime() + 60_000 }),
+    )
+    const stages = new Set(seen.map((caller) => (caller as { stage?: string } | undefined)?.stage))
+    for (const stage of stages) expect([undefined, ...PASS_STAGE_NAMES]).toContain(stage as never)
+    for (const stage of ['janitor', 'sweep', 'intake']) expect(stages).toContain(stage)
+    expect(seen.every((caller) => caller?.kind === 'dispatcher' && caller.run === 'r')).toBe(true)
   })
 
   test('a claim that spends the budget leaves the harvest trigger unstarted', async () => {

@@ -309,6 +309,7 @@ describe('hosted MCP endpoint tool binding', () => {
       via: { kind: 'mcp', client: 'Claude web' },
       exp: Date.parse('2029-01-01T00:00:30Z'),
     })
+    expect(delegated!.headers.get('x-autobuild-caller')).toBe('kind=operator;client=mcp')
     expect(await delegated!.json()).toEqual({
       repo: 'https://github.com/owner/repo',
       setting: 'intake',

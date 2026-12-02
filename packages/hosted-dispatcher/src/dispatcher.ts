@@ -50,6 +50,7 @@ import {
   InvocationBudgetExhaustedError,
   teardownReserveMs,
   untilAborted,
+  withStoreCaller,
   type DispatchOpts,
   type TimerScheduler,
 } from '@defrex/autobuild/cli'
@@ -428,7 +429,11 @@ export function createHostedDispatcher(options: HostedDispatcherOptions = {}): {
         ...(options.timers !== undefined ? { timers: options.timers } : {}),
       })
       try {
-        return await tickWithin(invocation, credentials, config, budget)
+        // Hosted requests name this invocation; its setup stage lasts until
+        // a repository's dispatcher run starts.
+        return await withStoreCaller({ kind: 'dispatcher', invocation, stage: 'setup' }, () =>
+          tickWithin(invocation, credentials, config, budget),
+        )
       } finally {
         budget.dispose()
       }
@@ -660,33 +665,35 @@ export function createHostedDispatcher(options: HostedDispatcherOptions = {}): {
         }
         await setup(resolver!.markSupplied(snapshot))
         const ran = await untilAborted(
-          dispatch({
-            // `targetRepo` here is a caller-facing identity token, not a
-            // path: origin mode (AUT-302) has no checkout. `abDispatch`
-            // replaces it with the per-origin scratch root before plugin
-            // loading or any other filesystem consumer runs, so the token
-            // never participates in cwd-relative disk resolution (AUT-604).
-            targetRepo: '<hosted-dispatcher>',
-            repository,
-            once: true,
-            plain: true,
-            env: childEnv,
-            exec,
-            stdout: (line) => stdout(redact(line).replaceAll(token, '[redacted]')),
-            stderr: (line) => stderr(redact(line).replaceAll(token, '[redacted]')),
-            kernelRunId: runId,
-            // Work stops at the work deadline; the kernel finishes teardown
-            // under the budget's cleanup and final signals.
-            deadlineAt: workDeadlineAt,
-            invocationBudget: budget,
-            // A hosted dispatcher cannot run repository-configured local
-            // commands: command hooks are a config error here; url hooks are
-            // delivered from this dispatcher's environment.
-            localCommands: false,
-            // A hosted deployment serves these projects: an unset
-            // `[orchestrator].enabled` resolves enabled here.
-            orchestratorHost: 'hosted',
-          }),
+          withStoreCaller({ kind: 'dispatcher', invocation, run: runId, stage: 'setup' }, () =>
+            dispatch({
+              // `targetRepo` here is a caller-facing identity token, not a
+              // path: origin mode (AUT-302) has no checkout. `abDispatch`
+              // replaces it with the per-origin scratch root before plugin
+              // loading or any other filesystem consumer runs, so the token
+              // never participates in cwd-relative disk resolution (AUT-604).
+              targetRepo: '<hosted-dispatcher>',
+              repository,
+              once: true,
+              plain: true,
+              env: childEnv,
+              exec,
+              stdout: (line) => stdout(redact(line).replaceAll(token, '[redacted]')),
+              stderr: (line) => stderr(redact(line).replaceAll(token, '[redacted]')),
+              kernelRunId: runId,
+              // Work stops at the work deadline; the kernel finishes teardown
+              // under the budget's cleanup and final signals.
+              deadlineAt: workDeadlineAt,
+              invocationBudget: budget,
+              // A hosted dispatcher cannot run repository-configured local
+              // commands: command hooks are a config error here; url hooks are
+              // delivered from this dispatcher's environment.
+              localCommands: false,
+              // A hosted deployment serves these projects: an unset
+              // `[orchestrator].enabled` resolves enabled here.
+              orchestratorHost: 'hosted',
+            }),
+          ),
           budget.final,
         )
         if (!ran.settled) {

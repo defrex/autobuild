@@ -45,6 +45,7 @@ describe('web operator gateway', () => {
             'content-type': 'application/json',
             authorization: 'Bearer attacker',
             'x-autobuild-version': 'attacker',
+            'x-autobuild-caller': 'kind=dispatcher;stage=attacker',
           },
           body: JSON.stringify({ action: 'pause' }),
         },
@@ -55,6 +56,8 @@ describe('web operator gateway', () => {
     expect(new URL(delegated!.url).pathname).toBe(
       '/operator/v1/repos/https%3A%2F%2Fgithub.com%2Fowner%2Frepo/builds/demo/control',
     )
+    // The browser cannot choose its attribution.
+    expect(delegated!.headers.get('x-autobuild-caller')).toBe('kind=operator;client=web')
     const raw = delegated!.headers.get('authorization')!.replace(/^Bearer /, '')
     expect(raw).not.toBe('attacker')
     expect(verifyToken(storeSecret, raw, new Date('2029-01-01T00:00:01Z'))).toEqual({

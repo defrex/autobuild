@@ -359,6 +359,7 @@ test('the cron endpoint drives the real kernel: claim, launch, observe, settle, 
   const credentials = testCredentials(credentialRegistry, storeEnv.AB_STORE_SECRET, clock).store
   const openDispatcherCredentials = async () => credentials
   const service = createHostedStoreService({
+    logRequest: () => {},
     openTicketPolicy: async () => new MemoryTicketPolicyStore(),
     openCredentials: async () => credentials,
     openProjectRegistry: async () => credentialRegistry,

@@ -38,6 +38,7 @@ test('tickets and operator tools work before dispatch without service build hist
   const backend = new FakeTicketSource()
   const contexts: string[] = []
   const service = createHostedStoreService({
+    logRequest: () => {},
     env,
     openStore: async () => store,
     openProjectRegistry: async () => projects,
@@ -157,6 +158,7 @@ test('a local harvest files proposals and origin blockers through read/create ti
   }
   const paths: string[] = []
   const service = createHostedStoreService({
+    logRequest: () => {},
     env,
     openStore: async () => serviceStore,
     openProjectRegistry: async () => testProjects([repo]),
@@ -362,6 +364,7 @@ test('policy publication uses named config existence, preserves decode errors an
       throw new Error('raw state reads are forbidden')
     }
     const service = createHostedStoreService({
+      logRequest: () => {},
       env,
       openStore: async () => store,
       openProjectRegistry: async () => projects,
@@ -396,6 +399,7 @@ test('policy roles reach operator role moves and survive publishers predating th
   const backend = new FakeTicketSource()
   const diagnostics: string[] = []
   const service = createHostedStoreService({
+    logRequest: () => {},
     env,
     openStore: async () => store,
     openProjectRegistry: async () => projects,
@@ -527,6 +531,7 @@ test('hosted role-aware ticks and triage samples cost no extra ticket request at
       },
     )
     const service = createHostedStoreService({
+      logRequest: () => {},
       env,
       openStore: async () => store,
       openProjectRegistry: async () => projects,

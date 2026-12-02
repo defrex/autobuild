@@ -54,6 +54,7 @@ async function runScenario(mode: 'direct' | 'hosted'): Promise<ScenarioResult> {
       const secret = 'cli-parity-secret'
       const project = await ticketProject(repo, secret)
       const service = createHostedStoreService({
+        logRequest: () => {},
         ...project,
         env: {
           AB_STORE_SECRET: secret,
@@ -246,6 +247,7 @@ test('ticket assets attach, list, download and remove over the hosted store and 
   const secret = 'cli-assets-secret'
   const project = await ticketProject(repo, secret)
   const service = createHostedStoreService({
+    logRequest: () => {},
     ...project,
     env: {
       AB_STORE_SECRET: secret,
@@ -351,6 +353,7 @@ test('CLI lists and creates hosted states with purpose and duplicate refusal', a
   })
   const project = await ticketProject(repo, 'states-secret')
   const service = createHostedStoreService({
+    logRequest: () => {},
     ...project,
     env: {
       AB_STORE_SECRET: 'states-secret',
@@ -418,6 +421,7 @@ test('CLI reports hosted role states and moves by role onto mapped states', asyn
   const parked = await backend.create({ title: 'Parked', body: 'Body' }, { state: 'icebox' })
   const project = await ticketProject(repo, 'roles-secret')
   const service = createHostedStoreService({
+    logRequest: () => {},
     ...project,
     env: {
       AB_STORE_SECRET: 'roles-secret',
@@ -492,6 +496,7 @@ test('file export imports Linear-style ids and states through hosted HTTP with c
   const secret = 'migration-http-secret'
   const project = await ticketProject(root, secret)
   const service = createHostedStoreService({
+    logRequest: () => {},
     ...project,
     env: {
       AB_STORE_SECRET: secret,

@@ -1,4 +1,5 @@
 import { Dispatcher } from './dispatcher'
+import { currentStoreCaller, type StoreCaller, withStoreCaller } from '../store/caller-attribution'
 import { FakeForge } from '../ports/forge/fake'
 import { FakeWorkspaceProvider } from '../ports/workspace/fake'
 import { temporaryDirectories as ownTempDirectories } from '../testing/temp-directories'
@@ -27,6 +28,7 @@ import { GitHubTicketSource } from '../ports/tickets/github'
 import { ticketLifecycle } from '../ports/tickets/lifecycle'
 import { ticketsSchema } from '../config/schema'
 import { MemoryBuildStore } from '../store/memory'
+import type { BuildStore } from '../store/types'
 import { manualClock, steppingClock } from '../testing/fixed'
 import { HARVEST_PROPOSAL_LABEL, HarvestRunner } from './harvest-runner'
 import { EventValidationError } from '../events/catalog'
@@ -677,6 +679,84 @@ describe('HarvestRunner', () => {
     expect(tickets.claims).toEqual([])
     const ready = await tickets.listReady({ state: 'Ready', labels: [HARVEST_PROPOSAL_LABEL] })
     expect(ready.tickets.map((ticket) => ticket.ref.id)).toEqual(['fake-1'])
+  })
+
+  test('runner traffic is attributed to the harvest execution; preparation stays dispatcher work', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'ab-harvest-caller-'))
+    roots.push(workspace)
+    const seen: { via: string; caller: StoreCaller | undefined }[] = []
+    const recording = <T extends object>(target: T, via: string): T =>
+      new Proxy(target, {
+        get(inner, key) {
+          const value = Reflect.get(inner, key, inner) as unknown
+          if (typeof value !== 'function') return value
+          return (...args: unknown[]) => {
+            seen.push({ via, caller: currentStoreCaller() })
+            return value.apply(inner, args)
+          }
+        },
+      })
+    const backing = new MemoryBuildStore({ clock: steppingClock() })
+    const fakeTickets = new FakeTicketSource()
+    const ids = sequentialIds()
+    const seeded = await seedOpenRun({
+      store: backing,
+      tickets: fakeTickets,
+      ids,
+      workspace,
+      stage: 'reviewed',
+    })
+    const runner = (instance: string) =>
+      new HarvestRunner({
+        store: recording(backing as BuildStore, 'store'),
+        tickets: recording(fakeTickets, 'tickets'),
+        config: config(1),
+        runtimes: {
+          scripted: {
+            runner: new ScriptedAgentRunner({
+              script: () => {
+                throw new Error('an approved run files without another agent')
+              },
+            }),
+            servesModels: [''],
+          },
+        },
+        repo: '/repo',
+        workspacePath: workspace,
+        ids,
+        uuids: randomUuids(),
+        clock: steppingClock(),
+        instance,
+        opts: { heartbeatMs: 100_000 },
+      })
+    const dispatcher: StoreCaller = { kind: 'dispatcher', run: 'd', stage: 'intake' }
+
+    const instance = ids('instance')
+    expect(await withStoreCaller(dispatcher, () => runner(instance).run(true))).toMatchObject({
+      outcome: 'prepared',
+      run: seeded.run,
+    })
+    expect(seen.length).toBeGreaterThan(0)
+    expect(seen.every(({ caller }) => caller === dispatcher)).toBe(true)
+
+    seen.length = 0
+    expect(await withStoreCaller(dispatcher, () => runner(instance).run())).toMatchObject({
+      outcome: 'completed',
+      run: seeded.run,
+    })
+    const execution: StoreCaller = { kind: 'runner', runner: 'harvest', execution: instance }
+    const claimed = { ...execution, harvest: seeded.run }
+    expect(seen.filter(({ via }) => via === 'tickets').length).toBeGreaterThan(0)
+    for (const { via, caller } of seen) {
+      if (via === 'tickets') expect(caller).toEqual(claimed)
+      else expect(caller).toMatchObject(execution)
+    }
+    expect(
+      seen.some(
+        ({ via, caller }) =>
+          via === 'store' && caller?.kind === 'runner' && caller.harvest === seeded.run,
+      ),
+    ).toBe(true)
   })
 
   test('createAssignee = "me" assigns a filed proposal to the dispatcher credential owner', async () => {

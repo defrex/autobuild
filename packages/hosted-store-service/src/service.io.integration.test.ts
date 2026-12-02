@@ -63,6 +63,7 @@ describe('hosted store service', () => {
     let opens = 0
     const backing = new MemoryBuildStore({ clock })
     const service = createHostedStoreService({
+      logRequest: () => {},
       openTicketPolicy: async () => new MemoryTicketPolicyStore(),
       issueDispatcherCredential: async () => 'abp_1_fixture',
       openProjectRegistry: async () => testProjects([repo, 'acme/repo']),
@@ -96,6 +97,7 @@ describe('hosted store service', () => {
     let opens = 0
     const backing = new MemoryBuildStore({ clock })
     const service = createHostedStoreService({
+      logRequest: () => {},
       openTicketPolicy: async () => new MemoryTicketPolicyStore(),
       issueDispatcherCredential: async () => 'abp_1_fixture',
       openProjectRegistry: async () => testProjects([repo, 'acme/repo']),
@@ -150,6 +152,7 @@ describe('hosted store service', () => {
   test('routes the generic tools POST to the operator server', async () => {
     const backing = new MemoryBuildStore({ clock })
     const service = createHostedStoreService({
+      logRequest: () => {},
       openTicketPolicy: async () => new MemoryTicketPolicyStore(),
       issueDispatcherCredential: async () => 'abp_1_fixture',
       openProjectRegistry: async () => testProjects([repo, 'acme/repo']),
@@ -195,6 +198,7 @@ describe('hosted store service', () => {
     }
     const reports: unknown[][] = []
     const service = createHostedStoreService({
+      logRequest: () => {},
       openTicketPolicy: async () => new MemoryTicketPolicyStore(),
       issueDispatcherCredential: async () => 'abp_1_fixture',
       openProjectRegistry: async () => testProjects([repo, 'acme/repo']),
@@ -227,8 +231,10 @@ describe('hosted store service', () => {
         failure,
         {
           backend: 'operator',
+          caller: null,
           method: 'GET',
           pathname: '/operator/v1/repos/acme%2Frepo/status',
+          principal: { kind: 'internal' },
         },
       ],
     ])
@@ -237,6 +243,7 @@ describe('hosted store service', () => {
   test('unknown and unsupported routes return 404 without opening persistence', async () => {
     let opens = 0
     const service = createHostedStoreService({
+      logRequest: () => {},
       openTicketPolicy: async () => new MemoryTicketPolicyStore(),
       issueDispatcherCredential: async () => 'abp_1_fixture',
       openProjectRegistry: async () => testProjects([repo, 'acme/repo']),
@@ -272,6 +279,7 @@ describe('hosted store service', () => {
   test('scan cadence routes reach the store with cold reads and replaceable writes', async () => {
     const backing = new MemoryBuildStore({ clock })
     const service = createHostedStoreService({
+      logRequest: () => {},
       openTicketPolicy: async () => new MemoryTicketPolicyStore(),
       issueDispatcherCredential: async () => 'abp_1_fixture',
       openProjectRegistry: async () => testProjects([repo]),
@@ -306,6 +314,7 @@ describe('hosted store service', () => {
   test('operator presence collection is classified without requiring a journal', async () => {
     const backing = new MemoryBuildStore({ clock })
     const service = createHostedStoreService({
+      logRequest: () => {},
       openTicketPolicy: async () => new MemoryTicketPolicyStore(),
       issueDispatcherCredential: async () => 'abp_1_fixture',
       openProjectRegistry: async () => testProjects([repo]),
@@ -348,6 +357,7 @@ describe('hosted store service', () => {
     const backing = new MemoryBuildStore({ clock })
     let opens = 0
     const service = createHostedStoreService({
+      logRequest: () => {},
       openTicketPolicy: async () => new MemoryTicketPolicyStore(),
       issueDispatcherCredential: async () => 'abp_1_fixture',
       openProjectRegistry: async () => testProjects([repo, 'acme/repo']),
@@ -378,6 +388,7 @@ describe('hosted store service', () => {
     const backing = new MemoryBuildStore({ clock })
     let opens = 0
     const service = createHostedStoreService({
+      logRequest: () => {},
       openTicketPolicy: async () => new MemoryTicketPolicyStore(),
       issueDispatcherCredential: async () => 'abp_1_fixture',
       openProjectRegistry: async () => testProjects([repo, 'acme/repo', 'acme/never']),
@@ -431,6 +442,7 @@ describe('hosted store service', () => {
     let opens = 0
     const backing = new MemoryBuildStore({ clock })
     const service = createHostedStoreService({
+      logRequest: () => {},
       openTicketPolicy: async () => new MemoryTicketPolicyStore(),
       issueDispatcherCredential: async () => 'abp_1_fixture',
       openProjectRegistry: async () => testProjects([repo, 'acme/repo']),
@@ -460,6 +472,7 @@ describe('hosted store service', () => {
     const backing = new MemoryBuildStore({ clock })
     const deferred = Promise.withResolvers<MemoryBuildStore>()
     const service = createHostedStoreService({
+      logRequest: () => {},
       openTicketPolicy: async () => new MemoryTicketPolicyStore(),
       issueDispatcherCredential: async () => 'abp_1_fixture',
       openProjectRegistry: async () => testProjects([repo, 'acme/repo']),
@@ -485,6 +498,7 @@ describe('hosted store service', () => {
   test('round-trips 1 MiB and rejects ceiling-plus-one without mutation', async () => {
     const backing = new MemoryBuildStore({ clock })
     const service = createHostedStoreService({
+      logRequest: () => {},
       openTicketPolicy: async () => new MemoryTicketPolicyStore(),
       issueDispatcherCredential: async () => 'abp_1_fixture',
       openProjectRegistry: async () => testProjects([repo, 'acme/repo']),
@@ -511,6 +525,7 @@ describe('hosted store service', () => {
 
   test('reports package skew before authentication and redacts opener failures', async () => {
     const service = createHostedStoreService({
+      logRequest: () => {},
       openTicketPolicy: async () => new MemoryTicketPolicyStore(),
       issueDispatcherCredential: async () => 'abp_1_fixture',
       openProjectRegistry: async () => testProjects([repo, 'acme/repo']),
@@ -527,6 +542,7 @@ describe('hosted store service', () => {
     const failure = new Error('postgres://user:password@secret-host/db')
     const reports: unknown[][] = []
     const failed = createHostedStoreService({
+      logRequest: () => {},
       openTicketPolicy: async () => new MemoryTicketPolicyStore(),
       issueDispatcherCredential: async () => 'abp_1_fixture',
       openProjectRegistry: async () => testProjects([repo, 'acme/repo']),
@@ -544,7 +560,12 @@ describe('hosted store service', () => {
       error: 'hosted store is unavailable',
       kind: 'internal',
     })
-    expect(reports).toEqual([[failure, { backend: 'store', method: 'GET', pathname: '/builds' }]])
+    expect(reports).toEqual([
+      [
+        failure,
+        { backend: 'store', caller: null, method: 'GET', pathname: '/builds', principal: null },
+      ],
+    ])
   })
 
   test('redacts backing-provider failures while retaining original diagnostics', async () => {
@@ -558,6 +579,7 @@ describe('hosted store service', () => {
     }
     const reports: unknown[][] = []
     const service = createHostedStoreService({
+      logRequest: () => {},
       openTicketPolicy: async () => new MemoryTicketPolicyStore(),
       issueDispatcherCredential: async () => 'abp_1_fixture',
       openProjectRegistry: async () => testProjects([repo, 'acme/repo']),
@@ -580,12 +602,24 @@ describe('hosted store service', () => {
     for (const sensitive of ['SELECT', 'credential', 'db.internal', 'S3 bucket']) {
       expect(text).not.toContain(sensitive)
     }
-    expect(reports).toEqual([[failure, { backend: 'store', method: 'GET', pathname: '/builds' }]])
+    expect(reports).toEqual([
+      [
+        failure,
+        {
+          backend: 'store',
+          caller: null,
+          method: 'GET',
+          pathname: '/builds',
+          principal: { kind: 'admin' },
+        },
+      ],
+    ])
     expect((reports[0]![0] as Error).cause).toBe(failure.cause)
   })
 
   test('passes expected protocol errors through unchanged', async () => {
     const service = createHostedStoreService({
+      logRequest: () => {},
       openTicketPolicy: async () => new MemoryTicketPolicyStore(),
       issueDispatcherCredential: async () => 'abp_1_fixture',
       openProjectRegistry: async () => testProjects([repo, 'acme/repo']),
@@ -671,6 +705,7 @@ enabled = true
   ) {
     const reports: unknown[][] = []
     const service = createHostedStoreService({
+      logRequest: () => {},
       composeOperatorSandbox: async (options) => {
         const backend = await createHostedOperatorSandboxService(options)
         composed.push(backend)
@@ -829,6 +864,7 @@ test('project discovery opens independently of blobs and retries failed initiali
   let attempts = 0
   const projects = testProjects(['https://github.com/acme/one'])
   const service = createHostedStoreService({
+    logRequest: () => {},
     openTicketPolicy: async () => new MemoryTicketPolicyStore(),
     issueDispatcherCredential: async () => 'abp_1_fixture',
     env: {},
@@ -854,6 +890,7 @@ test('hosted HTTP preserves tree validation refusals without reporting internal 
   const reports: unknown[] = []
   const responses: { status: number; body: unknown }[] = []
   const service = createHostedStoreService({
+    logRequest: () => {},
     ...project,
     env,
     clock,
@@ -930,6 +967,7 @@ test('first placement read publishes configuration without cron or account secre
   const publications: unknown[] = []
   let enumerations = 0
   const service = createHostedStoreService({
+    logRequest: () => {},
     env: { ...env, CRON_SECRET: 'cron-secret', AB_DISPATCHER_ORIGIN: 'https://service.test' },
     clock,
     openStore: async () => backing,
@@ -964,6 +1002,7 @@ test('excluded placement and invalid configuration do not require dispatcher cre
   for (const selection of ['https://github.com/acme/selected', '']) {
     const publications: unknown[] = []
     const service = createHostedStoreService({
+      logRequest: () => {},
       env: {
         ...env,
         AB_DISPATCHER_ORIGIN: 'https://service.test',
@@ -1003,6 +1042,7 @@ test('disabled dispatcher publishes false with or without an origin and never en
     for (const origin of [undefined, 'https://service.test']) {
       const publications: unknown[] = []
       const service = createHostedStoreService({
+        logRequest: () => {},
         env: { ...env, CRON_SECRET: cronSecret, AB_DISPATCHER_ORIGIN: origin },
         clock,
         openStore: async () => new MemoryBuildStore(),
