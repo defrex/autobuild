@@ -205,6 +205,11 @@ export interface BuildDigest {
    * has not moved to the rejected role yet: a post-terminal duty that keeps
    * a completed node polled, like `reclaimPending`. Absent otherwise. */
   rejectionsPending?: true
+  /** A completed build whose PR merged still has an open workspace (its
+   * latest `workspace.provisioned` / `workspace.cleanup-required` has no
+   * later `workspace.released`): a post-terminal cleanup duty that keeps the
+   * build janitor-visited, like `reclaimPending`. Absent otherwise. */
+  releasePending?: true
 }
 
 export type RepoTickCompletion =

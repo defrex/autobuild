@@ -2197,8 +2197,10 @@ use the same order and record `node.history-retained`; node recovery restores
 reserved inputs before reading them and abandons a reservation whose inputs are
 kept nowhere. Workspace preservation (`preserveRetained`, `retainPreservedCopy`)
 is strict: archive ref, else store copy, else release is refused. Abort cleanup
-is the one exception: when preservation fails, `recordAbortPreservationFailure`
-records `workspace.commits-lost` and the release proceeds. A reused copy
+is one exception: when preservation fails, `recordAbortPreservationFailure`
+records `workspace.commits-lost` and the release proceeds. Merged completion is
+the other: `releaseMergedWorkspace` runs after `build.completed` and never
+fences, preserves or resumes, because the merged commit is on the target. A reused copy
 keeps its saved base, which preservation retains in turn and
 `restoreRetainedHead` follows to a bounded depth.
 GitHub uses explicit Git transport leases; local-git uses shared-database
