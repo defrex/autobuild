@@ -541,7 +541,7 @@ test('scripted dispatch capture is deterministic, mixed-state, paired, and sourc
   expect(headline).not.toContain('auto merge ON')
   expect(headline).toContain('harvest ON')
   expect(headline).toContain('triage 2 | queue')
-  expect(headline).toContain('active 5/6')
+  expect(headline).toContain('active 4/6')
   expect(headline).not.toMatch(/observations \d+\/\d+/)
   expect(headline).toMatch(/Harvest\s+3 observations\s+HARVESTING/)
   expect(headline).toMatch(/\[x\] scan\([^)]*\) \[>\] synthesize/)

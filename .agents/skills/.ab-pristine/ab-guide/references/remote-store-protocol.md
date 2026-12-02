@@ -899,6 +899,13 @@ The member is additive and keeps the protocol version. A digest without it is
 an older service's answer: the activity pass fails closed with a typed
 capability error and never reads the build's events instead.
 
+`releasePending` is `true` on a completed build whose PR merged while its
+workspace is still open (no `workspace.released` after its latest
+`workspace.provisioned` or `workspace.cleanup-required`). It keeps the build in
+the dispatcher's janitor work set until its release lands. The member is
+additive and keeps the protocol version; an older service omits it, and its
+clients retry a merged build's pending release only once the service deploys.
+
 The digest is derived from the event log on every call — the server persists
 nothing and there is no refresh step. Protocol version `3` reshaped the
 digest's `observations` from bare sequence numbers to `{seq, ts}` pairs and
