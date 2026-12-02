@@ -374,6 +374,7 @@ function refineRegeneration(
 }
 
 const attempt = z.number().int().positive()
+const executionOutcome = z.enum(['completed', 'stopped', 'lost', 'relaunch'])
 const dispatchStage = z.enum(['create', 'workspace', 'spec', 'comment', 'branch', 'launch'])
 const infrastructureOperation = z.enum([
   'provision',
@@ -1451,7 +1452,7 @@ export const eventPayloadSchemas = {
   'execution.ended': z.strictObject({
     instance: z.string().min(1),
     workspaceRef: z.string().min(1),
-    outcome: z.enum(['completed', 'stopped', 'lost', 'relaunch']),
+    outcome: executionOutcome,
     exitCode: z.number().int().nullable().optional(),
   }),
   /** Advisory: an optimization node has accounted this build's first `count`
@@ -1880,6 +1881,11 @@ export const eventPayloadSchemas = {
         outputTokens: z.number().int().nonnegative(),
         turns: z.number().int().nonnegative(),
       })
+      .optional(),
+    /** Present only when the dispatcher suspended a session whose execution
+     * had already ended; its continuation is a runner loss. */
+    execution: z
+      .strictObject({ instance: z.string().min(1), outcome: executionOutcome })
       .optional(),
   }),
   'session.resumed': z.strictObject({

@@ -14,7 +14,9 @@ import { buildEventPolicy, repositoryEventPolicy } from './policy'
 // Revision 11 retains optional forge rate-limit snapshots on tick telemetry
 // and the optional continued marker on forge degradation.
 // Revision 12 retains the optional build priority and urgent scan demand.
-export const READ_DECODER_REVISION = 12
+// Revision 13 retains the optional ended execution on dispatcher-settled
+// session suspensions.
+export const READ_DECODER_REVISION = 13
 export function catalogIdentity(
   build: Record<string, string> = buildEventPolicy,
   repository: Record<string, string> = repositoryEventPolicy,

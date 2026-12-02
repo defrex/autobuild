@@ -2484,6 +2484,52 @@ test('handle-free pause suspension replays incrementally and preserves an observ
   }
 })
 
+test('a dispatcher-settled suspension retains the ended execution', () => {
+  const handle = {
+    version: 1 as const,
+    runner: 'pi',
+    nativeId: 'native',
+    host: 'host',
+    workspacePath: '/repo',
+  }
+  const execution = { instance: 'runner-1', outcome: 'completed' as const }
+  const state = reduceBuild(
+    toLog([
+      ...prelude(),
+      ev('plan.started', { round: 1 }),
+      ev('session.started', { session: 's', role: 'plan', runner: 'pi', phase: 'plan', round: 1 }),
+      ev('session.suspended', {
+        session: 's',
+        phase: 'plan',
+        round: 1,
+        handle,
+        cause: 'shutdown',
+        activeMs: 42,
+        transcript: { kind: 'transcript', rev: 0 },
+        execution,
+      }),
+    ]),
+  )
+  expect(state.sessions.open).toEqual([])
+  expect(state.sessions.suspended[0]).toMatchObject({
+    nativeHandle: handle,
+    suspensionCause: 'shutdown',
+    suspendedActiveMs: 42,
+    suspendedExecution: execution,
+  })
+  expect(() =>
+    ev('session.suspended', {
+      session: 's',
+      phase: 'plan',
+      round: 1,
+      cause: 'shutdown',
+      activeMs: 0,
+      transcript: { kind: 'transcript', rev: 0 },
+      execution: { instance: 'runner-1', outcome: 'vanished' as 'lost' },
+    }),
+  ).toThrow()
+})
+
 test('node polling checkpoints replay incrementally without becoming activity', () => {
   const log = toLog([
     ev('node.opened', { sha: 'head' }),

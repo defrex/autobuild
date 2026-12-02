@@ -28,6 +28,35 @@ import { readBuildFacts } from '../store/reduced-reads'
 import { defineReducer } from '../kernel/incremental'
 import type { BuildStore } from '../store/types'
 
+/** A done or aborted build resumes nothing, so the sessions an exited
+ * execution left open are ended `reclaimed` (SPEC §15.6-C). Callers run this
+ * once the provider proves the execution exited and before they record
+ * `execution.ended`: a crash in between leaves the execution open, so the
+ * build stays visited and the next settlement repeats this. One reduced read
+ * per call, and a CAS write per leftover session. */
+export async function endTerminalBuildSessions(
+  store: Pick<BuildStore, 'appendIfCurrent'> & Parameters<typeof readBuildFacts>[0],
+  slug: string,
+  instance: string,
+): Promise<void> {
+  for (;;) {
+    const facts = await readBuildFacts(store, slug)
+    const { state } = facts.value
+    if (state.status !== 'done' && state.status !== 'aborted') return
+    const session = state.sessions.open[0]
+    if (session === undefined) return
+    await store.appendIfCurrent(slug, facts.cursor, {
+      actor: KERNEL,
+      type: 'session.ended',
+      payload: {
+        session: session.session,
+        outcome: 'reclaimed',
+        reclaimedBy: { instance, resumedFromSeq: state.lastSeq },
+      },
+    })
+  }
+}
+
 export interface OpenExecution {
   instance: string
   workspaceRef: string
@@ -218,6 +247,7 @@ export async function settleOpenExecution(
   const request = (await readBuildFacts(deps.store, slug)).value.state.drainingExecutions?.[
     open.instance
   ]?.relaunch
+  await endTerminalBuildSessions(deps.store, slug, open.instance)
   const ended: EventWrite<'execution.ended'> =
     observation.state === 'ended'
       ? {
