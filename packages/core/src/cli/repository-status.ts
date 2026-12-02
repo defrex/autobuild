@@ -1,4 +1,5 @@
 import { deadlineStopDetail, formatPassStages } from '../processes/pass-stages'
+import { formatJanitorPass } from '../processes/janitor-visits'
 import { startTierOf, type StartTier } from '../ports/tickets/priority'
 import { repositoryReadFactsReducer } from '../kernel/read-facts'
 import {
@@ -539,6 +540,14 @@ function passStagesStatus(
   ]
 }
 
+/** The latest pass's janitor breakdown per operation (#1481). */
+function passJanitorStatus(
+  tick: NonNullable<RepositoryStatus['dispatcher']['latestRun']>['lastTick'] | undefined,
+): string[] {
+  const janitor = tick?.outcome === 'completed' ? tick.counters.janitor : undefined
+  return janitor === undefined ? [] : [`last pass janitor: ${formatJanitorPass(janitor)}`]
+}
+
 export function renderRepositoryStatus(status: RepositoryStatus): string[] {
   const tick = (
     status.dispatcher.holder ??
@@ -626,6 +635,7 @@ export function renderRepositoryStatus(status: RepositoryStatus): string[] {
         : [],
     ),
     ...passStagesStatus(tick),
+    ...passJanitorStatus(tick),
     ...(status.dispatcher.latestStoppedRun
       ? [
           `last dispatcher stop: ${status.dispatcher.latestStoppedRun.stoppedAt}; ${status.dispatcher.latestStoppedRun.stop?.outcome}; signal ${status.dispatcher.latestStoppedRun.stop?.signal ?? 'none'}`,

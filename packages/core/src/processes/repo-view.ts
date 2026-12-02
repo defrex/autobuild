@@ -29,6 +29,7 @@ import type { BuildState } from '../kernel/reducer'
 import { createBuildScopedStore } from '../store/build-scope'
 import type { ReducerSnapshot, SnapshotScope } from '../store/snapshots'
 import { createSessionScopedStore } from '../store/session-handle'
+import { meterStore } from './janitor-meter'
 import type {
   StreamChunk,
   StreamOutcome,
@@ -159,10 +160,12 @@ export class RepoViewStore implements BuildStore {
   >
   /** Appends this view made per build: a served read must postdate them. */
   private readonly appends = new Map<string, number>()
-  constructor(
-    private readonly backing: BuildStore,
-    opts: RepoViewOptions,
-  ) {
+  /** The backing store, metered (#1481): inside a janitor visit each call
+   * counts as one store call of the operation in progress. */
+  private readonly backing: BuildStore
+  constructor(backing: BuildStore, opts: RepoViewOptions) {
+    backing = meterStore(backing)
+    this.backing = backing
     this.getBuildEventPage = backing.getBuildEventPage?.bind(backing)
     this.buildCreationIdentity = backing.buildCreationIdentity?.bind(backing)
     this.getRepositoryTail = backing.getRepositoryTail?.bind(backing)

@@ -2150,6 +2150,14 @@ admissions per stage and counts the rest as `admissionsOmitted`. A pass the work
 deadline cuts short logs `tick: work deadline reached during <stage>` with the
 part in flight and how far it got, records that partial summary in teardown,
 and `ab repository status` shows the latest pass as `last pass stages:`.
+Every pass, bounded or unbounded, also meters each janitor visit per named
+operation: its time, its forge, store, git, provider and tracker calls, and
+whether it found a change and wrote. The pass aggregate rides the tick's
+counters as `janitor` (logged as `janitor:`, shown as `last pass janitor:`), and
+the pass's per-build visits are deposited as one retention-managed
+`dispatcher-janitor-visits` repository artifact (at most one a minute in a watch
+loop) that `ab build status <slug>` reads. Recording adds no store read and at
+most that one write per pass.
 A budget stop is a normal run stop. Credential deletion then gets the remaining
 budget and at least 5 seconds; issuance or deletion unsettled by then is
 reported and left to the capped expiry. Each served tick

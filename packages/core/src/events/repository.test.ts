@@ -3,7 +3,13 @@ import { z } from 'zod'
 import { projectPayload } from './compatibility'
 import { EventValidationError } from './catalog'
 import { DISPATCHER, KERNEL, agentActor, humanActor } from './envelope'
-import { isHarvestEvent, validateRepositoryEventWrite, type RepositoryEvent } from './repository'
+import {
+  isHarvestEvent,
+  JANITOR_OPERATION_NAMES,
+  janitorVisitsArtifactSchema,
+  validateRepositoryEventWrite,
+  type RepositoryEvent,
+} from './repository'
 
 const request = {
   run: 'h_1',
@@ -996,6 +1002,38 @@ test('pass positions are a dispatcher fact over rotated loops; stage records are
   ).not.toThrow()
   expect(completed([{ ...recovery, admissions: admissions(1001) }])).toThrow()
   expect(completed([{ ...recovery, admissions: [{ ...admission, outcome: 'won' }] }])).toThrow()
+  // The janitor breakdown per operation (#1481), bounded by the operation enum.
+  const withJanitor = (janitor: unknown) => () =>
+    validateRepositoryEventWrite({
+      actor: DISPATCHER,
+      type: 'dispatcher.tick-completed',
+      payload: {
+        run: 'r',
+        queued: 0,
+        counters: { ...zero, janitor },
+        janitorDiagnostics: [],
+        ticketDiagnostics: [],
+        dependencyDiagnostics: [],
+      },
+    })
+  const op = { op: 'PR check', ms: 62_000, visits: 4, changed: 1, calls: { forge: 18, store: 22 } }
+  const record = (operations: unknown[]) => ({ visits: 4, ms: 131_400, failed: 1, operations })
+  expect(withJanitor(record([op]))).not.toThrow()
+  expect(withJanitor(record([{ ...op, op: 'coffee break' }]))).toThrow()
+  expect(withJanitor(record([{ ...op, calls: { telepathy: 1 } }]))).toThrow()
+  expect(withJanitor(record([{ ...op, changed: -1 }]))).toThrow()
+  expect(
+    completed(record(Array.from({ length: JANITOR_OPERATION_NAMES.length + 1 }, () => op))),
+  ).toThrow()
+  const visit = { slug: 'a', at: '2026-12-02T10:00:00.000Z', ms: 1, operations: [] }
+  const artifact = (n: number) =>
+    janitorVisitsArtifactSchema.safeParse({
+      at: visit.at,
+      bounded: true,
+      visits: Array.from({ length: n }, () => visit),
+    }).success
+  expect(artifact(32)).toBe(true)
+  expect(artifact(33)).toBe(false)
 })
 
 test('source degradation requires strict cause-specific reset evidence', () => {
