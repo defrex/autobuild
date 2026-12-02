@@ -838,11 +838,30 @@ counted as `provisioningDeferred` or `recoveryDeferred` with one diagnostic line
 per build, and carried in the latest-only `dispatcher.work-deferred` fact; one
 noted after the work signal aborts is written through the tick's
 `teardownWrite` scope under the cleanup signal. The
-next tick's first stage, `serviceDeferredWork`, runs the ordinary `sweepBuild`
-pass for those builds before settlement and the janitor; the lease sweep and
-settlement skip what it took up. A resume the deadline cuts short is stopped or
-left uncertain, and observation reports a budget deferral as a `running`
+next tick's first stage, `serviceDeferredWork`, serves those builds before
+settlement and the janitor through `serviceCarriedStart`: a carried cut
+holder first, then `attemptDispatchCompletion` for a build still queued (a
+first provision the budget gate deferred after a claim), and the ordinary
+`sweepBuild` pass otherwise, with the facts it already read and without the
+first-claim grace. Settlement, dispatch recovery (`recoverDispatches`) and the
+lease sweep skip what it took up. A resume the deadline cuts short is stopped
+or left uncertain, and observation reports a budget deferral as a `running`
 observation marked `deferred`.
+A launch the work deadline cuts after `DispatchLoop.launchRunner` claimed the
+build's execution lease records nothing itself: it throws `LaunchCutByDeadline`
+(`processes/launch-cut.ts`) carrying the instance and whether the provider
+start was requested, and `launchRunner` re-checks `acceptingBuildLaunches`
+immediately before that start. `Dispatcher.startRunner` catches it and runs
+`settleCutLaunch`, and `settleCutHolder` does the work through the tick's
+teardown scope: it fences a requested start with the owning provider's
+`recovery.fence` (passing `{ teardown: true }`, so Vercel bounds the calls by
+its operation timeout and the cleanup scope), then releases the exact-holder
+lease. What it cannot finish is noted with the cut `instance` and the step
+still owed, and the next invocation's `serviceCarriedStart` settles that exact
+holder before anything else. Starts are tracked in flight, and bounded
+teardown awaits `Dispatcher.settleCutStarts()` as a racer beside provisioning
+abandonment, before the repository lease is released; it prints each deferral
+line the tick has not reported, and the cut pass's partial summary counts them.
 Stage fairness lives in `processes/pass-stages.ts` (pure: shares, rotation,
 the stage record and its rendering). `Dispatcher.runTick` wraps each stage in
 `runStage`, which hands its helpers a copy of the tick options whose

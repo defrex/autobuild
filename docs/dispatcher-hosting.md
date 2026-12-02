@@ -96,6 +96,9 @@ invocation after the last item they started; priority-ordered loops (node
 admission, start requests, ready tickets, ticket waits) keep their order. Each
 pass logs a `stages:` line; see
 [a stage keeps stopping at the work deadline](troubleshooting.md#a-stage-keeps-stopping-at-the-work-deadline).
+Deferred work is every start a pass admitted but didn't finish (a provision, a
+launch the work deadline cut, or a stopped-sandbox recovery); the next
+invocation runs it first.
 
 ### Origin-mode dispatcher with remote workspaces
 

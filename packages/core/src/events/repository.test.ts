@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'bun:test'
+import { z } from 'zod'
+import { projectPayload } from './compatibility'
 import { EventValidationError } from './catalog'
 import { DISPATCHER, KERNEL, agentActor, humanActor } from './envelope'
 import { isHarvestEvent, validateRepositoryEventWrite, type RepositoryEvent } from './repository'
@@ -816,6 +818,8 @@ test('the deferred-work hint is a bounded dispatcher fact naming known steps', (
   const builds = [
     { slug: 'a', step: 'provision' as const },
     { slug: 'b', step: 'resume' as const },
+    { slug: 'c', step: 'launch' as const },
+    { slug: 'd', step: 'fence' as const, instance: 'host-d-inst_1' },
   ]
   const write =
     (payload: unknown, actor = DISPATCHER) =>
@@ -824,10 +828,19 @@ test('the deferred-work hint is a bounded dispatcher fact naming known steps', (
   expect(write({ builds })().payload).toEqual({ builds })
   expect(write({ builds: [] })().payload).toEqual({ builds: [] })
   expect(write({ builds }, KERNEL)).toThrow()
-  expect(write({ builds: [{ slug: 'a', step: 'launch' }] })).toThrow()
+  expect(write({ builds: [{ slug: 'a', step: 'start' }] })).toThrow()
+  expect(write({ builds: [{ slug: 'a', step: 'launch', instance: '' }] })).toThrow()
+  expect(write({ builds: [{ slug: 'a', step: 'launch', extra: 1 }] })).toThrow()
   expect(
     write({ builds: Array.from({ length: 65 }, (_, i) => ({ slug: `b${i}`, step: 'resume' })) }),
   ).toThrow()
+  // An older reader's entry schema drops the cut instance and keeps the step.
+  const older = z.strictObject({
+    builds: z.array(z.strictObject({ slug: z.string(), step: z.string() })),
+  })
+  expect(projectPayload(older, { builds: [builds[3]] })).toEqual({
+    builds: [{ slug: 'd', step: 'fence' }],
+  })
 })
 
 test('pass positions are a dispatcher fact over rotated loops; stage records are bounded', () => {

@@ -665,8 +665,12 @@ export interface WorkspaceReapOutcome {
 }
 
 export interface WorkspaceRecovery {
-  /** Stops execution without deleting the workspace or its snapshots. */
-  fence?(handle: WorkspaceHandle): Promise<WorkspaceFenceOutcome>
+  /** Stops execution without deleting the workspace or its snapshots.
+   * `teardown`: the dispatcher calls it during a bounded invocation's
+   * teardown, after the work deadline, to settle a launch that deadline cut.
+   * Bound the calls by the provider's own operation timeout and the ambient
+   * teardown scope, not by the invocation's work deadline. */
+  fence?(handle: WorkspaceHandle, opts?: { teardown?: boolean }): Promise<WorkspaceFenceOutcome>
 
   /** Fence an unavailable environment. Unknown outcomes must reject so the
    * dispatcher retains the lease/workspace fact and retries after its fence. */

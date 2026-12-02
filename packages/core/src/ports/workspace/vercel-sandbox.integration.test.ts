@@ -5857,6 +5857,26 @@ describe('recovery never outlives the invocation deadline', () => {
     expect(Date.now() - started).toBeLessThan(200)
   })
 
+  test('a teardown fence after the work deadline still stops the sandbox (#1415)', async () => {
+    const h = hanging(-1)
+    // A stop the provider acknowledges after 10 ms, unless cancelled first.
+    h.sandbox.stop = (opts?: { signal?: AbortSignal }) =>
+      new Promise<undefined>((resolve, reject) => {
+        const timer = setTimeout(() => resolve(undefined), 10)
+        opts?.signal?.addEventListener('abort', () => {
+          clearTimeout(timer)
+          reject(opts.signal!.reason)
+        })
+      })
+    await expect(h.provider.recovery.fence!(workspace)).rejects.toBeInstanceOf(
+      WorkspaceRecoveryDeferred,
+    )
+    // Bounded by its own 50 ms cap and the ambient teardown scope instead.
+    expect(await h.provider.recovery.fence!(workspace, { teardown: true })).toEqual({
+      outcome: 'confirmed',
+    })
+  })
+
   test('a stalled command output stream never holds recovery past the deadline', async () => {
     // Observation reads the exit record on a newer running session.
     const observed = hanging(250)
