@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## v1.18.0 — 2026-12-02
+
+This release makes completed tickets queryable and returns them in a more compact form in tickets.list. Hosted ticket preparations now carry over across invocation deadlines instead of being cut short. Relaunching an existing workspace now repairs any missing runtimes. Repository typechecks get more heap headroom, and successor observation tests get more generous timeouts, which makes them more reliable.
+
+- [#1457](https://github.com/defrex/autobuild/pull/1457) — Repair missing runtimes when relaunching existing workspaces
+- [#1456](https://github.com/defrex/autobuild/pull/1456) — Give successor observation tests timeout headroom
+- [#1454](https://github.com/defrex/autobuild/pull/1454) — Give repository typechecks more heap headroom
+- [#1450](https://github.com/defrex/autobuild/pull/1450) — Carry hosted ticket preparations across invocation deadlines
+- [#1436](https://github.com/defrex/autobuild/pull/1436) — Make completed tickets queryable and compact in tickets.list
+
 ## v1.17.0 — 2026-12-02
 
 This release makes builds more reliable: they now recover when setup leaves tracked files dirty, and sandbox provisioning is time-bounded and keeps its failure diagnostics. A harvest launched by the dispatcher can no longer take ownership of the repository lease. Hosted store requests are now attributed to the callers that made them. A new merged-build listing returns a limited number of results, and the descriptions of MCP repository arguments are clearer.
