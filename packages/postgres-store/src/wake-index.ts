@@ -1,0 +1,588 @@
+/**
+ * The Postgres wake index (SPEC §7.2): the same per-build dispatch facts,
+ * duty side tables, node-poll observations and per-repository wake head as
+ * the SQLite adapter, kept by plpgsql triggers inside the writing
+ * transaction, so an older server binary's writes keep them exact. Only the
+ * persisted optimization state is folded by a current binary
+ * (`appendLocked`); every writer moves `optimization_written_through`, so a
+ * gap is folded once later.
+ *
+ * Additive and outside the core lockstep marker, like `OPEN_BUILDS_DDL`.
+ * Event types are tested inside the functions, never in `WHEN` or
+ * `UPDATE OF` clauses (see `BUILD_LISTING_DDL`). Functions and triggers carry
+ * a version suffix: a binary replaces only lower versions and leaves higher
+ * ones to the newer binary that installed them.
+ */
+import {
+  DISPATCH_FACT_EVENT_TYPES,
+  foldDispatchEvent,
+  foldOptimizationFacts,
+  initialDispatchFacts,
+  isWakeBuildEventType,
+  OPTIMIZATION_FOLD_EVENT_TYPES,
+  OPTIMIZATION_STATE_VERSION,
+  POLLING_IGNORED_PREFIXES,
+  POLLING_IGNORED_TYPES,
+  POLLING_OBSERVATION_TYPES,
+  QUIET_BUILD_EVENT_TYPES,
+  sqlTextList,
+  WAKE_REPOSITORY_EVENT_TYPES,
+  WORK_BUILD_COLUMNS,
+  workDuties,
+  type AbEvent,
+  type DispatchFacts,
+  type ResolvedWorkBuildQuery,
+} from '@defrex/autobuild/store-adapter'
+import type { SQL } from 'bun'
+
+export const DISPATCH_FACTS_TRIGGER_VERSION = 1
+
+const V = `_v${DISPATCH_FACTS_TRIGGER_VERSION}`
+const FACTS = 'UPDATE build_dispatch_facts SET'
+const ROW = 'WHERE slug = NEW.build'
+const SECONDS = (path: string) => `make_interval(secs => (pl->>'${path}')::double precision)`
+
+const trigger = (name: string, table: string, timing: string, fn: string) =>
+  `DROP TRIGGER IF EXISTS ab_dispatch_${name}${V} ON ${table};
+CREATE TRIGGER ab_dispatch_${name}${V} ${timing} ON ${table} FOR EACH ROW EXECUTE FUNCTION ab_dispatch_${fn}${V}();`
+
+/** Advance the repository's change counter to a fresh position `p` and
+ * stamp it as the build's wake position (SPEC §7.2). */
+const WAKE = `INSERT INTO repo_change_positions(repo, position) VALUES (r, 1)
+  ON CONFLICT(repo) DO UPDATE SET position = repo_change_positions.position + 1
+  RETURNING position INTO p;
+  ${FACTS} wake_position = p ${ROW};
+  UPDATE build_change_positions SET position = GREATEST(position, p) ${ROW};
+  INSERT INTO repo_wake_positions(repo, position) VALUES (r, p)
+  ON CONFLICT(repo) DO UPDATE SET position = GREATEST(repo_wake_positions.position, EXCLUDED.position);`
+
+/**
+ * The tables, indexes, functions and triggers. Pure text; a change to it
+ * must bump `DISPATCH_FACTS_TRIGGER_VERSION`, which makes every binary
+ * replace lower-version triggers.
+ */
+export const DISPATCH_FACTS_DDL = `
+CREATE TABLE IF NOT EXISTS build_dispatch_facts (
+  slug text PRIMARY KEY REFERENCES builds(slug) ON DELETE CASCADE,
+  repo text NOT NULL,
+  wake_position bigint NOT NULL DEFAULT 0,
+  node boolean NOT NULL DEFAULT false,
+  is_open boolean NOT NULL DEFAULT true,
+  merged_seen boolean NOT NULL DEFAULT false,
+  workspace_open boolean NOT NULL DEFAULT false,
+  terminal_seen boolean NOT NULL DEFAULT false,
+  reclaim_pending boolean NOT NULL DEFAULT false,
+  rejection_pending boolean NOT NULL DEFAULT false,
+  execution_instance text,
+  audit_pending boolean NOT NULL DEFAULT false,
+  janitor_due timestamptz,
+  node_idle_due timestamptz,
+  node_command_at timestamptz,
+  node_diverged_at timestamptz,
+  lease_due timestamptz,
+  optimization_state jsonb,
+  optimization_version integer,
+  optimization_written_through bigint,
+  optimization_folded_through bigint,
+  optimization_due timestamptz,
+  pr_number bigint,
+  head_sha text,
+  target_branch text,
+  work boolean NOT NULL DEFAULT true,
+  due_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS build_dispatch_wake ON build_dispatch_facts(repo, wake_position);
+CREATE INDEX IF NOT EXISTS build_dispatch_work ON build_dispatch_facts(repo, slug) WHERE work;
+CREATE INDEX IF NOT EXISTS build_dispatch_due ON build_dispatch_facts(repo, due_at, slug) WHERE work AND due_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS build_dispatch_pr ON build_dispatch_facts(repo, pr_number, slug) WHERE work;
+CREATE INDEX IF NOT EXISTS build_dispatch_sha ON build_dispatch_facts(repo, head_sha, slug) WHERE work;
+CREATE INDEX IF NOT EXISTS build_dispatch_branch ON build_dispatch_facts(repo, target_branch, slug) WHERE work;
+CREATE TABLE IF NOT EXISTS build_pending_attachments (
+  slug text NOT NULL REFERENCES builds(slug) ON DELETE CASCADE,
+  hosted_seq bigint NOT NULL,
+  PRIMARY KEY (slug, hosted_seq)
+);
+CREATE TABLE IF NOT EXISTS build_pending_rejections (
+  slug text NOT NULL REFERENCES builds(slug) ON DELETE CASCADE,
+  proposal text NOT NULL,
+  PRIMARY KEY (slug, proposal)
+);
+CREATE TABLE IF NOT EXISTS node_poll_observations (
+  slug text NOT NULL REFERENCES builds(slug) ON DELETE CASCADE,
+  type text NOT NULL,
+  current jsonb NOT NULL,
+  at_checkpoint jsonb,
+  diverged boolean NOT NULL DEFAULT true,
+  PRIMARY KEY (slug, type)
+);
+CREATE TABLE IF NOT EXISTS repo_wake_positions (repo text PRIMARY KEY, position bigint NOT NULL);
+CREATE OR REPLACE FUNCTION ab_dispatch_derive${V}() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ NEW.work := NEW.is_open OR (NEW.merged_seen AND NEW.workspace_open) OR NEW.reclaim_pending
+  OR NEW.rejection_pending OR NEW.execution_instance IS NOT NULL OR NEW.audit_pending;
+ NEW.due_at := LEAST(NEW.janitor_due, NEW.lease_due, NEW.optimization_due,
+  CASE WHEN NEW.node THEN NEW.node_command_at END,
+  CASE WHEN NEW.node THEN NEW.node_diverged_at END,
+  CASE WHEN NEW.node THEN NEW.node_idle_due END);
+ RETURN NEW;
+END $$;
+CREATE OR REPLACE FUNCTION ab_dispatch_build_created${V}() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE p bigint;
+BEGIN
+ INSERT INTO repo_change_positions(repo, position) VALUES (NEW.repo, 1)
+ ON CONFLICT(repo) DO UPDATE SET position = repo_change_positions.position + 1
+ RETURNING position INTO p;
+ INSERT INTO build_dispatch_facts(slug, repo, wake_position) VALUES (NEW.slug, NEW.repo, p)
+ ON CONFLICT(slug) DO UPDATE SET wake_position = EXCLUDED.wake_position;
+ UPDATE build_change_positions SET position = GREATEST(position, p) WHERE slug = NEW.slug;
+ INSERT INTO repo_wake_positions(repo, position) VALUES (NEW.repo, p)
+ ON CONFLICT(repo) DO UPDATE SET position = GREATEST(repo_wake_positions.position, EXCLUDED.position);
+ RETURN NULL;
+END $$;
+CREATE OR REPLACE FUNCTION ab_dispatch_lease${V}() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF OLD.lease_holder IS DISTINCT FROM NEW.lease_holder
+  OR OLD.lease_expires_at IS DISTINCT FROM NEW.lease_expires_at THEN
+  UPDATE build_dispatch_facts SET lease_due = CASE WHEN NEW.lease_holder IS NOT NULL
+   THEN NEW.lease_expires_at END WHERE slug = NEW.slug;
+ END IF;
+ RETURN NULL;
+END $$;
+CREATE OR REPLACE FUNCTION ab_dispatch_open${V}() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF TG_OP = 'INSERT' THEN
+  INSERT INTO build_dispatch_facts(slug, repo, is_open) VALUES (NEW.slug, NEW.repo, true)
+  ON CONFLICT(slug) DO UPDATE SET is_open = true;
+ ELSE
+  UPDATE build_dispatch_facts SET is_open = false WHERE slug = OLD.slug;
+ END IF;
+ RETURN NULL;
+END $$;
+CREATE OR REPLACE FUNCTION ab_dispatch_repo_wake${V}() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE p bigint;
+BEGIN
+ IF NEW.type IN (${sqlTextList(WAKE_REPOSITORY_EVENT_TYPES)}) THEN
+  INSERT INTO repo_change_positions(repo, position) VALUES (NEW.repo, 1)
+  ON CONFLICT(repo) DO UPDATE SET position = repo_change_positions.position + 1
+  RETURNING position INTO p;
+  INSERT INTO repo_wake_positions(repo, position) VALUES (NEW.repo, p)
+  ON CONFLICT(repo) DO UPDATE SET position = GREATEST(repo_wake_positions.position, EXCLUDED.position);
+ END IF;
+ RETURN NULL;
+END $$;
+CREATE OR REPLACE FUNCTION ab_dispatch_event${V}() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE r text; p bigint; t text := NEW.type; pl jsonb := NEW.payload;
+BEGIN
+ SELECT repo INTO r FROM build_dispatch_facts ${ROW};
+ IF r IS NULL THEN RETURN NULL; END IF;
+ IF t NOT IN (${sqlTextList(QUIET_BUILD_EVENT_TYPES)}) THEN
+  ${WAKE}
+ END IF;
+ IF t = 'build.created' THEN
+  ${FACTS} node = COALESCE(pl->>'kind' = 'node', false),
+   target_branch = COALESCE(NULLIF(pl->>'baseBranch', ''), target_branch),
+   node_command_at = CASE WHEN pl->>'kind' = 'node' THEN COALESCE(node_command_at, NEW.ts)
+    ELSE node_command_at END ${ROW};
+ ELSIF t = 'build.completed' THEN
+  ${FACTS} terminal_seen = true ${ROW};
+ ELSIF t = 'build.aborted' THEN
+  ${FACTS} janitor_due = CASE WHEN terminal_seen THEN janitor_due END, terminal_seen = true ${ROW};
+ ELSIF t = 'pr.merged' THEN
+  ${FACTS} merged_seen = true ${ROW};
+ ELSIF t IN ('workspace.provisioned', 'workspace.cleanup-required') THEN
+  ${FACTS} workspace_open = true ${ROW};
+ ELSIF t = 'workspace.released' THEN
+  ${FACTS} workspace_open = false ${ROW};
+ ELSIF t = 'integration.landed' THEN
+  ${FACTS} audit_pending = COALESCE(pl->>'operation' <> '', false) ${ROW};
+ ELSIF t = 'integration.audited' THEN
+  ${FACTS} audit_pending = false ${ROW};
+ ELSIF t = 'build.janitor-attempt-failed' THEN
+  ${FACTS} janitor_due = (pl->>'nextAttemptAt')::timestamptz ${ROW};
+ ELSIF t = 'build.janitor-recovered' THEN
+  ${FACTS} janitor_due = NULL ${ROW};
+ ELSIF t IN ('pr.opened', 'finalize.completed') THEN
+  ${FACTS} pr_number = COALESCE((pl->'pr'->>'number')::bigint, pr_number),
+   head_sha = COALESCE(NULLIF(pl->'pr'->>'headSha', ''), head_sha) ${ROW};
+ ELSIF t IN ('publication.requested', 'node.opened') THEN
+  ${FACTS} head_sha = COALESCE(NULLIF(pl->>'sha', ''), head_sha) ${ROW};
+ ELSIF t = 'node.rewritten' THEN
+  ${FACTS} head_sha = COALESCE(NULLIF(pl->>'head', ''), head_sha) ${ROW};
+ ELSIF t = 'restack.completed' THEN
+  ${FACTS} head_sha = COALESCE(NULLIF(pl->>'headSha', ''), head_sha) ${ROW};
+ ELSIF t IN ('restack.rewritten', 'reconcile.rewritten') THEN
+  ${FACTS} head_sha = COALESCE(NULLIF(pl->>'observedHead', ''), NULLIF(pl->>'headSha', ''), head_sha) ${ROW};
+ ELSIF t = 'reconcile.completed' THEN
+  ${FACTS} head_sha = COALESCE(NULLIF(pl->>'headSha', ''), head_sha) ${ROW} AND NOT node;
+ ELSIF t = 'node.parent-accepted' THEN
+  ${FACTS} target_branch = COALESCE(NULLIF(pl->'next'->>'branch', ''), target_branch) ${ROW} AND node;
+ ELSIF t IN ('target.moved', 'target.rewritten', 'target.rewrite-cleared') THEN
+  ${FACTS} target_branch = COALESCE(NULLIF(pl->>'branch', ''), target_branch) ${ROW};
+ ELSIF t = 'pr-attachment.hosted' THEN
+  INSERT INTO build_pending_attachments(slug, hosted_seq) VALUES (NEW.build, NEW.seq) ON CONFLICT DO NOTHING;
+  ${FACTS} reclaim_pending = true ${ROW};
+ ELSIF t = 'pr-attachment.reclaimed' THEN
+  DELETE FROM build_pending_attachments WHERE slug = NEW.build
+   AND hosted_seq = (pl->>'hostedSeq')::bigint AND hosted_seq < NEW.seq;
+  ${FACTS} reclaim_pending = EXISTS (SELECT 1 FROM build_pending_attachments ${ROW}) ${ROW};
+ ELSIF t = 'execution.started' THEN
+  ${FACTS} execution_instance = NULLIF(pl->>'instance', '') ${ROW};
+ ELSIF t = 'execution.ended' THEN
+  ${FACTS} execution_instance = CASE WHEN execution_instance = pl->>'instance' THEN NULL
+   ELSE execution_instance END ${ROW};
+ ELSIF t = 'attempt.settled' THEN
+  IF COALESCE(NULLIF(pl->'attempt'->>'proposal', '') IS NOT NULL
+   AND pl->>'outcome' NOT IN ('accepted', 'merged-unmeasured'), false) THEN
+   INSERT INTO build_pending_rejections(slug, proposal) VALUES (NEW.build, pl->'attempt'->>'proposal')
+   ON CONFLICT DO NOTHING;
+   ${FACTS} rejection_pending = true ${ROW};
+  END IF;
+ ELSIF t = 'attempt.ticket-rejected' THEN
+  DELETE FROM build_pending_rejections WHERE slug = NEW.build AND proposal = pl->>'proposal';
+  ${FACTS} rejection_pending = EXISTS (SELECT 1 FROM build_pending_rejections ${ROW}) ${ROW};
+ END IF;
+ IF t IN (${sqlTextList(OPTIMIZATION_FOLD_EVENT_TYPES)}) THEN
+  ${FACTS} optimization_written_through = GREATEST(COALESCE(optimization_written_through, 0), NEW.seq) ${ROW};
+ END IF;
+ IF t = 'node.poll-checked' THEN
+  UPDATE node_poll_observations SET at_checkpoint = current, diverged = false ${ROW};
+  ${FACTS} node_command_at = NULL, node_diverged_at = NULL,
+   node_idle_due = CASE WHEN pl->>'unchangedSince' IS NULL OR pl->>'nodeIdlePollSeconds' IS NULL
+    OR pl->>'nodeIdleAfterSeconds' IS NULL THEN NULL
+    ELSE GREATEST(NEW.ts + ${SECONDS('nodeIdlePollSeconds')},
+     (pl->>'unchangedSince')::timestamptz + ${SECONDS('nodeIdleAfterSeconds')}) END
+   ${ROW} AND node;
+ ELSIF t IN (${sqlTextList(POLLING_OBSERVATION_TYPES)}) THEN
+  IF EXISTS (SELECT 1 FROM build_dispatch_facts ${ROW} AND node) THEN
+   INSERT INTO node_poll_observations(slug, type, current) VALUES (NEW.build, t, pl)
+   ON CONFLICT(slug, type) DO UPDATE SET current = EXCLUDED.current;
+   UPDATE node_poll_observations SET diverged = (at_checkpoint IS NULL OR current IS DISTINCT FROM at_checkpoint)
+   ${ROW} AND type = t;
+   ${FACTS} node_diverged_at = CASE WHEN EXISTS (SELECT 1 FROM node_poll_observations ${ROW} AND diverged)
+    THEN COALESCE(node_diverged_at, NEW.ts) END ${ROW};
+  END IF;
+ ELSIF t NOT IN (${sqlTextList(POLLING_IGNORED_TYPES)})
+  AND ${POLLING_IGNORED_PREFIXES.map((prefix) => `left(t, ${prefix.length}) <> '${prefix}'`).join(' AND ')} THEN
+  ${FACTS} node_command_at = NEW.ts ${ROW} AND node AND node_command_at IS NULL;
+ END IF;
+ RETURN NULL;
+END $$;
+${trigger('derive', 'build_dispatch_facts', 'BEFORE INSERT OR UPDATE', 'derive')}
+${trigger('build_created', 'builds', 'AFTER INSERT', 'build_created')}
+${trigger('lease', 'builds', 'AFTER UPDATE', 'lease')}
+${trigger('open', 'open_builds', 'AFTER INSERT OR DELETE', 'open')}
+${trigger('repo_wake', 'repo_events', 'AFTER INSERT', 'repo_wake')}
+${trigger('event', 'events', 'AFTER INSERT', 'event')}
+`
+
+/** The wake feed: the wake head plus an index range scan, one snapshot. */
+export const WAKE_FEED_SQL = `SELECT h.head AS head, f.slug AS slug, f.wake_position::text AS position
+FROM (SELECT COALESCE((SELECT position FROM repo_wake_positions WHERE repo = $1), 0)::text AS head) h
+LEFT JOIN build_dispatch_facts f ON f.repo = $1 AND f.wake_position > $2::bigint
+ORDER BY f.wake_position`
+
+/** The fold-type rows of one node strictly between two seqs: the gap an
+ * append folds into the persisted optimization state. */
+export const OPTIMIZATION_GAP_SQL = `SELECT seq, ts, actor, type, payload FROM events
+WHERE build = $1 AND seq > $2 AND seq < $3 AND type IN (${sqlTextList(OPTIMIZATION_FOLD_EVENT_TYPES)})
+ORDER BY seq`
+
+/** One `listWorkBuilds` statement per query kind, each a range of a partial
+ * index over work builds only. */
+export function workBuildsQuery(
+  repo: string,
+  query: ResolvedWorkBuildQuery,
+): { sql: string; params: (string | number)[] } {
+  const select = (where: string, order: string) =>
+    `SELECT ${WORK_BUILD_COLUMNS} FROM build_dispatch_facts f
+WHERE f.repo = $1 AND f.work${where} ORDER BY ${order}`
+  switch (query.kind) {
+    case 'all':
+      return { sql: select('', 'f.slug'), params: [repo] }
+    case 'dueBy':
+      return {
+        sql: select(
+          ' AND f.due_at IS NOT NULL AND f.due_at <= $2::timestamptz',
+          'f.due_at, f.slug',
+        ),
+        params: [repo, query.value],
+      }
+    case 'prNumber':
+      return { sql: select(' AND f.pr_number = $2', 'f.slug'), params: [repo, query.value] }
+    case 'headSha':
+      return { sql: select(' AND f.head_sha = $2', 'f.slug'), params: [repo, query.value] }
+    case 'targetBranch':
+      return { sql: select(' AND f.target_branch = $2', 'f.slug'), params: [repo, query.value] }
+  }
+}
+
+const VERSIONED = /^ab_dispatch_.*_v(\d+)$/
+
+/**
+ * Install the wake index inside the migration transaction, which holds the
+ * migration advisory lock. Later migrations cost one `pg_trigger` lookup once
+ * triggers at this version or higher exist; a newer binary's higher version
+ * is left alone. Otherwise lower-version triggers are dropped, the objects
+ * are created and, only when the tables are new, existing builds are
+ * backfilled once. `CREATE TRIGGER` blocks build and event writes until
+ * commit, so none lands between the backfill and the triggers.
+ */
+export async function ensureDispatchFacts(tx: SQL): Promise<void> {
+  const installed = (await tx`SELECT t.tgname AS name, c.relname AS "table"
+    FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+    WHERE NOT t.tgisinternal AND c.relnamespace = current_schema()::regnamespace
+      AND t.tgname LIKE 'ab\\_dispatch\\_%'`) as { name: string; table: string }[]
+  const versions = installed.flatMap(({ name }) => {
+    const match = VERSIONED.exec(name)
+    return match ? [Number(match[1])] : []
+  })
+  if (Math.max(0, ...versions) >= DISPATCH_FACTS_TRIGGER_VERSION) return
+  for (const { name, table } of installed)
+    await tx.unsafe(`DROP TRIGGER IF EXISTS "${name}" ON "${table}"`)
+  const [row] = (await tx`SELECT to_regclass('build_dispatch_facts') IS NULL AS fresh`) as {
+    fresh: boolean
+  }[]
+  await tx.unsafe(DISPATCH_FACTS_DDL)
+  if (row?.fresh) await backfillDispatchFacts(tx)
+}
+
+const PAGE = 5000
+const iso = (value: unknown): string =>
+  value instanceof Date ? value.toISOString() : new Date(String(value)).toISOString()
+
+interface EventRow {
+  build: string
+  seq: number | string
+  ts: unknown
+  type: string
+  payload: unknown
+  actor?: unknown
+}
+
+const json = (value: unknown): unknown => (typeof value === 'string' ? JSON.parse(value) : value)
+const asEvent = (row: EventRow) => ({
+  build: row.build,
+  seq: Number(row.seq),
+  ts: iso(row.ts),
+  type: row.type,
+  payload: json(row.payload),
+  ...(row.actor !== undefined ? { actor: json(row.actor) } : {}),
+})
+
+/** Every row of a type-filtered events select, paged by `(build, seq)` so
+ * the migration never holds a whole log in one result. */
+async function* eventPages(
+  tx: SQL,
+  where: string,
+  params: unknown[],
+  columns = 'build, seq, ts, type, payload',
+): AsyncGenerator<EventRow> {
+  let after: [string, number] = ['', 0]
+  for (;;) {
+    const at = params.length
+    const rows = (await tx.unsafe(
+      `SELECT ${columns} FROM events WHERE ${where} AND (build, seq) > ($${at + 1}, $${at + 2})
+       ORDER BY build, seq LIMIT ${PAGE}`,
+      [...params, ...after],
+    )) as EventRow[]
+    yield* rows
+    if (rows.length < PAGE) return
+    const last = rows.at(-1)!
+    after = [last.build, Number(last.seq)]
+  }
+}
+
+/**
+ * The one-time backfill (SPEC §7.2 migration rule), the same rules as the
+ * SQLite adapter's: a build's wake position is its change position when its
+ * latest write is a wake type (an unknown type counts as wake; a build
+ * without events was last written by its creation), else 0; the repository
+ * wake head is the greatest of them and the change counter never moves.
+ * Facts come from the TypeScript fold over the relevant event types; work
+ * node builds fold their whole log once for the node-poll inputs, and their
+ * optimization state once. Rows are inserted in batches.
+ */
+async function backfillDispatchFacts(tx: SQL): Promise<void> {
+  const builds = (await tx`SELECT b.slug, b.repo, b.lease_holder, b.lease_expires_at,
+      COALESCE(c.position, 0)::text AS position, o.slug IS NOT NULL AS open
+    FROM builds b LEFT JOIN build_change_positions c ON c.slug = b.slug
+    LEFT JOIN open_builds o ON o.slug = b.slug`) as {
+    slug: string
+    repo: string
+    lease_holder: string | null
+    lease_expires_at: unknown
+    position: string
+    open: boolean
+  }[]
+  if (builds.length === 0) return
+  const latest = new Map(
+    (
+      (await tx`SELECT DISTINCT ON (build) build, type FROM events ORDER BY build, seq DESC`) as {
+        build: string
+        type: string
+      }[]
+    ).map((row) => [row.build, row.type]),
+  )
+  const written = new Map(
+    (
+      (await tx.unsafe(
+        `SELECT build, MAX(seq)::bigint AS seq FROM events
+         WHERE type IN (${sqlTextList(OPTIMIZATION_FOLD_EVENT_TYPES)}) GROUP BY build`,
+      )) as { build: string; seq: number | string }[]
+    ).map((row) => [row.build, Number(row.seq)]),
+  )
+  const facts = new Map<string, DispatchFacts>()
+  const seed = (build: (typeof builds)[number]) => {
+    const fresh = initialDispatchFacts()
+    fresh.open = build.open
+    fresh.leaseDue =
+      build.lease_holder !== null && build.lease_expires_at !== null
+        ? iso(build.lease_expires_at)
+        : null
+    return fresh
+  }
+  for (const build of builds) facts.set(build.slug, seed(build))
+  for await (const row of eventPages(
+    tx,
+    `type IN (${sqlTextList(DISPATCH_FACT_EVENT_TYPES)})`,
+    [],
+  )) {
+    const target = facts.get(row.build)
+    if (target) foldDispatchEvent(target, asEvent(row), { nodePoll: false })
+  }
+  const workNodes = builds.filter((build) => {
+    const state = facts.get(build.slug)!
+    return state.node && workDuties(state).length > 0
+  })
+  const optimization = new Map<string, { state: unknown; due: string | null; folded: number }>()
+  for (const build of workNodes) {
+    // A node's polling inputs depend on nearly every type, so its whole log
+    // is folded once; the scalar facts fold again to the same values.
+    const state = seed(build)
+    for await (const row of eventPages(tx, 'build = $1', [build.slug], '*'))
+      foldDispatchEvent(state, asEvent(row))
+    facts.set(build.slug, state)
+    if (!written.has(build.slug)) continue
+    const events: AbEvent[] = []
+    for await (const row of eventPages(
+      tx,
+      `build = $1 AND type IN (${sqlTextList(OPTIMIZATION_FOLD_EVENT_TYPES)})`,
+      [build.slug],
+      'build, seq, ts, actor, type, payload',
+    ))
+      events.push(asEvent(row) as unknown as AbEvent)
+    const folded = foldOptimizationFacts(undefined, events)
+    optimization.set(build.slug, {
+      state: folded.state ?? null,
+      due: folded.due,
+      folded: written.get(build.slug)!,
+    })
+  }
+  const workNodeSlugs = new Set(workNodes.map((build) => build.slug))
+  const rows: Record<string, unknown>[] = []
+  const attachments: { slug: string; hosted_seq: number }[] = []
+  const rejections: { slug: string; proposal: string }[] = []
+  const observations: Record<string, unknown>[] = []
+  const heads = new Map<string, bigint>()
+  for (const build of builds) {
+    const state = facts.get(build.slug)!
+    const type = latest.get(build.slug)
+    const wake = type === undefined || isWakeBuildEventType(type) ? BigInt(build.position) : 0n
+    if (wake > (heads.get(build.repo) ?? 0n)) heads.set(build.repo, wake)
+    const node = workNodeSlugs.has(build.slug)
+    const opt = optimization.get(build.slug)
+    rows.push({
+      slug: build.slug,
+      repo: build.repo,
+      wake_position: wake.toString(),
+      node: state.node,
+      is_open: state.open,
+      merged_seen: state.mergedSeen,
+      workspace_open: state.workspaceOpen,
+      terminal_seen: state.terminalSeen,
+      reclaim_pending: state.pendingAttachments.size > 0,
+      rejection_pending: state.pendingRejections.size > 0,
+      execution_instance: state.executionInstance,
+      audit_pending: state.auditPending,
+      janitor_due: state.janitorDue,
+      node_idle_due: node ? state.nodeIdleDue : null,
+      node_command_at: node ? state.nodeCommandAt : null,
+      node_diverged_at: node ? state.nodeDivergedAt : null,
+      lease_due: state.leaseDue,
+      optimization_state: opt ? opt.state : null,
+      optimization_version: opt ? OPTIMIZATION_STATE_VERSION : null,
+      optimization_written_through: written.get(build.slug) ?? null,
+      optimization_folded_through: opt ? opt.folded : null,
+      optimization_due: opt ? opt.due : null,
+      pr_number: state.prNumber,
+      head_sha: state.headSha,
+      target_branch: state.targetBranch,
+    })
+    for (const seq of state.pendingAttachments)
+      attachments.push({ slug: build.slug, hosted_seq: seq })
+    for (const proposal of state.pendingRejections) rejections.push({ slug: build.slug, proposal })
+    if (node)
+      for (const [type, entry] of state.observations)
+        observations.push({
+          slug: build.slug,
+          type,
+          current: entry.current,
+          at_checkpoint: entry.atCheckpoint,
+          diverged: entry.current !== entry.atCheckpoint,
+        })
+  }
+  await insertBatches(
+    tx,
+    `INSERT INTO build_dispatch_facts (slug, repo, wake_position, node, is_open, merged_seen,
+      workspace_open, terminal_seen, reclaim_pending, rejection_pending, execution_instance,
+      audit_pending, janitor_due, node_idle_due, node_command_at, node_diverged_at, lease_due,
+      optimization_state, optimization_version, optimization_written_through,
+      optimization_folded_through, optimization_due, pr_number, head_sha, target_branch)
+     SELECT * FROM jsonb_to_recordset($1::text::jsonb) AS x(slug text, repo text, wake_position bigint,
+      node boolean, is_open boolean, merged_seen boolean, workspace_open boolean,
+      terminal_seen boolean, reclaim_pending boolean, rejection_pending boolean,
+      execution_instance text, audit_pending boolean, janitor_due timestamptz,
+      node_idle_due timestamptz, node_command_at timestamptz, node_diverged_at timestamptz,
+      lease_due timestamptz, optimization_state jsonb, optimization_version integer,
+      optimization_written_through bigint, optimization_folded_through bigint,
+      optimization_due timestamptz, pr_number bigint, head_sha text, target_branch text)
+     ON CONFLICT (slug) DO NOTHING`,
+    rows,
+  )
+  await insertBatches(
+    tx,
+    `INSERT INTO build_pending_attachments (slug, hosted_seq)
+     SELECT * FROM jsonb_to_recordset($1::text::jsonb) AS x(slug text, hosted_seq bigint)
+     ON CONFLICT DO NOTHING`,
+    attachments,
+  )
+  await insertBatches(
+    tx,
+    `INSERT INTO build_pending_rejections (slug, proposal)
+     SELECT * FROM jsonb_to_recordset($1::text::jsonb) AS x(slug text, proposal text)
+     ON CONFLICT DO NOTHING`,
+    rejections,
+  )
+  await insertBatches(
+    tx,
+    `INSERT INTO node_poll_observations (slug, type, current, at_checkpoint, diverged)
+     SELECT slug, type, current::jsonb, at_checkpoint::jsonb, diverged
+     FROM jsonb_to_recordset($1::text::jsonb) AS x(slug text, type text, current text, at_checkpoint text, diverged boolean)
+     ON CONFLICT DO NOTHING`,
+    observations,
+  )
+  await insertBatches(
+    tx,
+    `INSERT INTO repo_wake_positions (repo, position)
+     SELECT * FROM jsonb_to_recordset($1::text::jsonb) AS x(repo text, position bigint)
+     ON CONFLICT (repo) DO UPDATE SET position = GREATEST(repo_wake_positions.position, EXCLUDED.position)`,
+    [...heads].map(([repo, position]) => ({ repo, position: position.toString() })),
+  )
+}
+
+const BATCH = 1000
+
+async function insertBatches(tx: SQL, text: string, rows: readonly unknown[]): Promise<void> {
+  for (let start = 0; start < rows.length; start += BATCH)
+    await tx.unsafe(text, [JSON.stringify(rows.slice(start, start + BATCH))])
+}

@@ -1742,6 +1742,22 @@ describe('changed-builds feed and paged listing compatibility', () => {
       capability: 'mergedBuildPage',
       act: (store: RemoteBuildStore) => store.listMergedBuildsPage('org/repo'),
     },
+    {
+      route: 'changed-builds',
+      capability: 'wakeFeed',
+      act: (store: RemoteBuildStore) =>
+        store.listBuildsChangedSince('org/repo', '0', { wake: true }),
+    },
+    {
+      route: 'wake-head',
+      capability: 'wakeHead',
+      act: (store: RemoteBuildStore) => store.getRepoWakeHead('org/repo'),
+    },
+    {
+      route: 'work-builds',
+      capability: 'workBuilds',
+      act: (store: RemoteBuildStore) => store.listWorkBuilds('org/repo', { prNumber: 7 }),
+    },
   ] as const
   for (const operation of operations)
     for (const [status, kind, error] of unsupported)
@@ -1820,6 +1836,33 @@ describe('changed-builds feed and paged listing compatibility', () => {
         BuildFeedValidationError,
       )
     expect(calls).toBe(0)
+  })
+  test('the wake feed requires the server to echo the wake option', async () => {
+    const urls: string[] = []
+    let echo = false
+    const store = new RemoteBuildStore({
+      url: 'http://store.test',
+      fetchFn: (async (input: RequestInfo | URL) => {
+        urls.push(String(input))
+        return Response.json({
+          position: '9',
+          builds: [{ slug: 'b', position: '9' }],
+          ...(echo ? { wake: true } : {}),
+        })
+      }) as unknown as typeof fetch,
+    })
+    // An older server ignores `wake` and answers the change feed.
+    const failure = await store
+      .listBuildsChangedSince('repo', '3', { wake: true })
+      .catch((caught: unknown) => caught)
+    expect(failure).toBeInstanceOf(BuildFeedUnsupportedError)
+    expect((failure as BuildFeedUnsupportedError).capability).toBe('wakeFeed')
+    expect(Object.fromEntries(new URL(urls[0]!).searchParams)).toEqual({ since: '3', wake: '1' })
+    echo = true
+    expect(await store.listBuildsChangedSince('repo', '3', { wake: true })).toEqual({
+      position: '9',
+      builds: [{ slug: 'b', position: '9' }],
+    })
   })
   test('a filtered page requires the server to echo the filters it applied', async () => {
     const urls: string[] = []

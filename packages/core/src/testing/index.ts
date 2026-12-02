@@ -91,6 +91,9 @@ export {
 
 export {
   buildFeedReadBudget,
+  wakeIndexReadBudget,
+  wakeIndexWriteBudget,
+  type WakeIndexReadCost,
   filteredBuildPageReadBudget,
   buildRosterReadBudget,
   rollupReadBudget,
@@ -161,3 +164,5 @@ export {
   encodeAgentContext,
   type AgentContextRecord,
 } from '../store/agent-context'
+
+export { checkRawWakeWriters, seedWakeHistory } from '../store/contract-wake'

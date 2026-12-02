@@ -29,7 +29,7 @@ import type {
   SubscribeOptions,
   Unsubscribe,
 } from './types'
-import type { BuildPage, ChangedBuilds, MergedBuildPage } from './types'
+import type { BuildPage, ChangedBuilds, MergedBuildPage, WorkBuild } from './types'
 import type {
   TicketAsset,
   TicketAssetInput,
@@ -132,6 +132,12 @@ export function createBuildScopedStore(store: BuildStore, scope: string): BuildS
     },
     listMergedBuildsPage(repo: string): Promise<MergedBuildPage> {
       return Promise.reject(new BuildScopeError(scope, 'listMergedBuildsPage', repo))
+    },
+    getRepoWakeHead(repo: string): Promise<string> {
+      return Promise.reject(new BuildScopeError(scope, 'getRepoWakeHead', repo))
+    },
+    listWorkBuilds(repo: string): Promise<WorkBuild[]> {
+      return Promise.reject(new BuildScopeError(scope, 'listWorkBuilds', repo))
     },
     listBuilds(): Promise<BuildRecord[]> {
       return Promise.reject(new BuildScopeError(scope, 'listBuilds'))

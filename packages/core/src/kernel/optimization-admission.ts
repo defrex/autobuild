@@ -115,6 +115,47 @@ export function optimizationElapsedHours(state: OptimizationState, now: Date): n
   return activeHours(clockView(state.clock), now)
 }
 
+/**
+ * The instant the node's active hours reach `objective.budget.maxHours`,
+ * given the recorded clock, in `toISOString()` form: the wake index's
+ * optimization-hours due time (SPEC §7.2). Undefined without an hours
+ * budget, once the node has stopped, or while budget remains and nothing
+ * runs. A budget the compacted hours already exhaust is due at the clock's
+ * watermark, never later than the write that recorded it. Otherwise the
+ * recorded spans and each open interval, running unbounded, are walked in
+ * order until the budget is reached. For every `now`, `now >= due` exactly
+ * when `optimizationElapsedHours(state, now) >= maxHours`.
+ */
+export function optimizationHoursDueAt(state: OptimizationState): string | undefined {
+  const maxHours = state.objective.budget.maxHours
+  if (maxHours === undefined || state.stopped !== undefined) return undefined
+  const { clock } = state
+  const target = maxHours * HOUR_MS
+  if (clock.activeMs >= target)
+    return new Date(Date.parse(clock.watermark ?? state.openedAt)).toISOString()
+  const stop = clock.stoppedAt === undefined ? Infinity : Date.parse(clock.stoppedAt)
+  const intervals: [number, number][] = [
+    ...clock.spans.map(([start, end]) => [Date.parse(start), Date.parse(end)] as [number, number]),
+    ...Object.values(clock.open).map(
+      ({ start }) => [Date.parse(start), Infinity] as [number, number],
+    ),
+  ]
+    .map(([start, end]) => [start, Math.min(end, stop)] as [number, number])
+    .filter(([start, end]) => start < end)
+    .sort((a, b) => a[0] - b[0])
+  let accumulated = clock.activeMs
+  let covered = -Infinity
+  for (const [start, end] of intervals) {
+    const from = Math.max(start, covered)
+    if (end <= from) continue
+    if (accumulated + (end - from) >= target)
+      return new Date(from + (target - accumulated)).toISOString()
+    accumulated += end - from
+    covered = end
+  }
+  return undefined
+}
+
 /** Most attempt execution facts one `optimization.activity-recorded` carries. */
 export const ACTIVITY_FACTS_PER_EVENT = 200
 

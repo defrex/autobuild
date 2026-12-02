@@ -8,7 +8,7 @@ export interface NodePollingPolicy {
 }
 
 /** Canonical serialization also survives JSONB key reordering. */
-function canonical(value: unknown): string {
+export function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`
   if (value !== null && typeof value === 'object')
     return `{${Object.entries(value)
@@ -18,7 +18,8 @@ function canonical(value: unknown): string {
   return JSON.stringify(value) ?? 'null'
 }
 
-const observations = new Set([
+/** The event types whose payload, not identity, is node polling activity. */
+export const POLLING_OBSERVATION_TYPES = [
   'node.compared',
   'node.parent-distance',
   'integration.observed',
@@ -27,21 +28,37 @@ const observations = new Set([
   'landing.decided',
   'landing.deferred',
   'node.parent-rejected',
-])
+] as const
+
+const observations = new Set<string>(POLLING_OBSERVATION_TYPES)
+
+/** Exact-type and prefix rules for activity the polling key ignores. */
+export const POLLING_IGNORED_TYPES = ['node.poll-checked', 'observation.recorded'] as const
+export const POLLING_IGNORED_PREFIXES = [
+  'session.',
+  'runner.',
+  'workspace.',
+  'build.janitor-',
+] as const
+
+/** How an event of `type` moves a node's polling activity: `ignored` never
+ * moves it, an `observation` replaces that type's canonical payload, and a
+ * `command` (every other type, unknown ones included) records its seq. */
+export function pollingActivityKind(type: string): 'ignored' | 'observation' | 'command' {
+  if (
+    (POLLING_IGNORED_TYPES as readonly string[]).includes(type) ||
+    POLLING_IGNORED_PREFIXES.some((prefix) => type.startsWith(prefix))
+  )
+    return 'ignored'
+  return observations.has(type) ? 'observation' : 'command'
+}
 
 /** Commands retain identity, even repeated holds. Observations retain meaning.
  * The bounded map has at most one entry per event type, never per log entry. */
 export function advancePollingActivity(activity: Record<string, string>, event: AbEvent): void {
-  if (
-    event.type === 'node.poll-checked' ||
-    event.type === 'observation.recorded' ||
-    event.type.startsWith('session.') ||
-    event.type.startsWith('runner.') ||
-    event.type.startsWith('workspace.') ||
-    event.type.startsWith('build.janitor-')
-  )
-    return
-  activity[event.type] = observations.has(event.type) ? canonical(event.payload) : String(event.seq)
+  const kind = pollingActivityKind(event.type)
+  if (kind === 'ignored') return
+  activity[event.type] = kind === 'observation' ? canonical(event.payload) : String(event.seq)
 }
 
 export function nodeActivityKey(
