@@ -251,6 +251,7 @@ A plugin relying on a capability declares an `apiVersion` range containing its v
 - **1.10** Optional ticket-source ready-assignee capability (`readyAssignee`, with `prepareReadyAssignee`, `readyAssigneeRefusal` and `describeReadyAssignee`); sources without it refuse `[tickets].readyAssignee`. Also optional targeted ticket listing (`listTargeting`); older tree sources are observed through `listAll`.
 - **1.11** Optional ticket-source search (`search`); callers refuse sources without it and never fall back to a listing.
 - **1.12** Host-provided factory-context `fetch` and `invocationSignal` for bounded-invocation cancellation.
+- **1.13** Optional ticket completion listing (`completionPaging`, with `TicketPageCriteria`, order `completed` and the `TicketCompletionRangeTooBroad` refusal), and the listing-time `Ticket.resolvedAt` and `Ticket.targetTitle`; callers filter the exhaustive listing for sources without it.
 
 ## 2. Create a repository-local module
 
@@ -650,7 +651,7 @@ for any other label.
 ## Optional ticket paging capability
 
 Native paging is an optional API 1.9 ticket-source capability:
-`listPage?(criteria: TicketCriteria, page: TicketPage): Promise<TicketPageListing>`.
+`listPage?(criteria: TicketPageCriteria, page: TicketPage): Promise<TicketPageListing>`.
 The SDK exports these types; the result is `TicketListing & { total: number }`.
 Criteria retain state, labels (AND), and assignee semantics. The page has a
 nonnegative integer `limit`, optional nonnegative integer `offset` (default 0),
@@ -673,6 +674,33 @@ source counts matches without bodies and reads only the SQL-bounded window.
 File, Linear and GitHub retain fallback; the remote `HostedTicketSource`
 forwards pages to the service's native paging (`list-page`), falling back only
 against a service predating it. The POST list-ready protocol stays exhaustive.
+
+Completion listing is an optional API 1.13 extension of native paging.
+`listPage` takes `TicketPageCriteria`: the criteria above plus
+`excludeLabels` (drop any ticket carrying any named label), and `since`
+(inclusive) and `until` (exclusive) bounds on `Ticket.resolvedAt`; tickets
+without a completion time never match. `TicketPage.order` adds `completed`:
+tickets with `resolvedAt` first, most recent first, ties newest filed first,
+then the rest newest filed first. Declare `completionPaging: true` only when
+`listPage` honours all of these; callers send them only to sources declaring it
+and otherwise filter the exhaustive listing with the SDK's shared semantics. A
+native source may refuse a range broader than its per-request cap with
+`TicketCompletionRangeTooBroad` (the SDK exports it and
+`TICKET_COMPLETION_SCAN_LIMIT`); callers surface it as the
+`completion-range-too-broad` refusal and never fall back. The shared contract
+suite checks declared completion paging.
+
+Tickets may carry two listing-time facts outside `revision`: `resolvedAt`, the
+ISO-8601 time the ticket entered its completed state (only when `resolved`),
+and `targetTitle`, the target node's title (only beside `target`). Return them
+when your read already has them. The hosted PostgreSQL source records
+`resolvedAt` when a ticket enters the done state, uses the last update for done
+tickets that predate it, and projects `targetTitle` in its listing statements.
+GitHub reports `closed_at` for completed issues and the parent title it reads
+for targeting; Linear reports `completedAt` (or `canceledAt`) and the parent's
+title. The file source reports no `resolvedAt`; operator listings fill a
+missing `targetTitle` from tickets already listed, then with one `get` per
+remaining parent.
 
 ## Optional ticket search capability
 
