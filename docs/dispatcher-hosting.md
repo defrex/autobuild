@@ -98,7 +98,7 @@ claiming 5 s before the work deadline so its ticket scan completes. Loops whose 
 hand-backs, dispatch recovery, resume and the lease sweep) continue on the next
 invocation after the last item they started; priority-ordered loops (node
 admission, start requests, ready tickets, ticket waits) keep their order. Each
-pass logs a `stages:` line and a per-operation `janitor:` line; see
+pass logs a `stages:` line, plus a per-operation `janitor:` line when it visited builds; see
 [a stage keeps stopping at the work deadline](troubleshooting.md#a-stage-keeps-stopping-at-the-work-deadline).
 Deferred work is every start a pass admitted but didn't finish (a ticket
 preparation, a provision, a launch the work deadline cut, or a stopped-sandbox

@@ -216,7 +216,7 @@ stages: settlement 3.1s 6/11 (executions 5/9, harvest 1/2, sandboxes 0/0) · jan
 
 **Action.** Report the stage and part to the instance operator with the `stages:` lines from several invocations. A stage stopped by `share` alone is normal under load.
 
-**Reading the janitor breakdown.** Every pass also prints a `janitor:` line (`last pass janitor:` in `ab repository status`), for example:
+**Reading the janitor breakdown.** A pass that visited builds also prints a `janitor:` line: a bounded pass after its `stages:` line, a watch or foreground pass only beside a printed `tick:` line. Quiet watch passes and passes with no visits print none. `ab repository status` shows the latest as `last pass janitor:`. For example:
 
 ```text
 janitor: 4 visits 131.4s — PR check 62.0s ×4 (forge 18, store 22; changed 1) · target distance 40.1s ×3 (git 9)
