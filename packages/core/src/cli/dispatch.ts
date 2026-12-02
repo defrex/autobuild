@@ -76,11 +76,7 @@ import { HookSupervisor, type HookInvoke } from '../processes/hooks'
 import { hookInvoker } from '../processes/hook-webhook'
 import { watchSelection } from './watch'
 import { projectToken } from './project-credentials'
-import {
-  readLaunchFence,
-  settleSummaryRequests,
-  summaryHandoffPending,
-} from './pr-summary-publication'
+import { readLaunchFence, summaryHandoffPending } from './pr-summary-publication'
 import { readDispatcherLiveness, StandbyIdentityResolver } from './dispatcher-liveness'
 import { formatDispatcherIdentity } from '../kernel/dispatcher-liveness'
 /**
@@ -178,7 +174,10 @@ import { dashboardSelections, moveSelection, reconcileSelection } from './dashbo
 import { LiveRegion, paintableRows } from './dashboard/live'
 import { createKeyboardProtocol, type KeyboardProtocol } from './keyboard'
 import { recordInfrastructureFailure as appendInfrastructureFailure } from '../processes/infrastructure-failure-budget'
-import { settlePendingPublication as settleWorkspacePublication } from './publication-settlement'
+import { sessionPublicationSettler } from './publication-settlement'
+import { meterDispatchHandles, meterExec, meterWorkspaces } from '../processes/janitor-meter'
+import { formatJanitorPass } from '../processes/janitor-visits'
+import type { JanitorPassRecord } from '../events/repository'
 import type { TerminalInput, TerminalInputEvent, TerminalOut } from './terminal'
 import { createForge, resolveForgeRegistration } from '../ports/forge/create'
 import {
@@ -1237,7 +1236,7 @@ class DispatchLoop {
           }),
     }
     this.wiring = wiring
-    this.exec = fenceExec(opts.exec, guard)
+    this.exec = meterExec(fenceExec(opts.exec, guard))
     const config = liveConfig.current().config
     this.startupRootBranch = config.baseBranch
     // Minted exactly once per invocation: `wiring.ids` is `randomIds()` and a
@@ -1303,12 +1302,28 @@ class DispatchLoop {
     )
     // The fence sits under the health guard, so the Dispatcher's own
     // `guardForge` call recognises this object and adds no second wrapper.
-    wiring.forge = guardForge(fenceForge(wiring.forge, guard), {
-      store: this.repoView,
-      repo: this.repoIdentity,
-      name: config.forge,
-      now: wiring.clock,
+    // The janitor meter (#1481) sits above the guard, and the Dispatcher
+    // unmeters before guarding; every session path below reads the same
+    // metered handles the Dispatcher holds.
+    const metered = meterDispatchHandles({
+      forge: guardForge(fenceForge(wiring.forge, guard), {
+        store: this.repoView,
+        repo: this.repoIdentity,
+        name: config.forge,
+        now: wiring.clock,
+      }),
+      workspaces: wiring.workspaces,
+      tickets: wiring.tickets,
+      exec: this.exec,
     })
+    wiring.forge = metered.forge
+    wiring.workspaces = metered.workspaces
+    wiring.tickets = metered.tickets
+    if (wiring.retiredWorkspaces !== undefined)
+      wiring.retiredWorkspaces = wiring.retiredWorkspaces.map((runtime) => ({
+        ...runtime,
+        provider: meterWorkspaces(runtime.provider),
+      }))
     this.dispatcher = new Dispatcher({
       store: this.repoView,
       tickets: wiring.tickets,
@@ -1669,6 +1684,7 @@ class DispatchLoop {
   private dispatcherTick(resumeCurrent: boolean): Promise<Awaited<ReturnType<Dispatcher['tick']>>> {
     return this.serialize(async () => {
       this.stagesPrinted = false
+      this.janitorPrinted = false
       // The yield observer may have accepted while this tick was queued.
       if (this.retirement !== undefined) return emptyTickReport()
       // Refresh before every watch decision. The owner publishes atomically;
@@ -3582,10 +3598,14 @@ class DispatchLoop {
       ...counters
     } = merged
     if (counters.stages !== undefined) counters.stages = boundStageRecords(counters.stages)
+    // The pass's janitor breakdown (#1481): display only, carried by the
+    // completion the pass writes anyway, so it costs no write of its own.
+    const janitor = settlementOnly ? undefined : this.dispatcher.janitorPassSummary()
+    const recorded = { ...counters, ...(janitor !== undefined ? { janitor } : {}) }
     const completed = {
       actor: DISPATCHER,
       type: 'dispatcher.tick-completed' as const,
-      payload: { run: this.runId, ...this.lastTickStatus, counters },
+      payload: { run: this.runId, ...this.lastTickStatus, counters: recorded },
     }
     if (settlementOnly) {
       await this.appendStatus(completed)
@@ -3609,9 +3629,9 @@ class DispatchLoop {
             completed,
           ]
         : []
-      let result = await this.finishTick({ outcome: 'completed', counters }, events)
+      let result = await this.finishTick({ outcome: 'completed', counters: recorded }, events)
       if (result === null && (await this.reconfirmRepoLease()))
-        result = await this.finishTick({ outcome: 'completed', counters }, events)
+        result = await this.finishTick({ outcome: 'completed', counters: recorded }, events)
       if (result === null) throw new Error('repository tick lease lost')
       this.tickStartedAt = undefined
     }
@@ -3798,31 +3818,18 @@ class DispatchLoop {
   private async settlePendingPublication(slug: string, reservation?: string): Promise<void> {
     // The guest appended through its own handle; settle against fresh state.
     await this.repoView.refreshBuild(slug)
-    await settleWorkspacePublication(
-      {
-        store: this.repoView,
-        storeRef: this.wiring.storeRef,
-        publication: this.wiring.workspaces.publication,
-        forge: this.wiring.forge,
-        workspacePath: this.opts.targetRepo,
-        checkoutless: this.opts.repository !== undefined,
-        exec: this.exec,
-        ids: this.wiring.ids,
-        runId: this.runId,
-        clock: this.wiring.clock,
-      },
-      slug,
-    )
-    await settleSummaryRequests({
+    await sessionPublicationSettler({
       store: this.repoView,
-      forge: this.wiring.forge,
-      slug,
-      workspacePath: this.opts.targetRepo,
       storeRef: this.wiring.storeRef,
+      workspaces: this.wiring.workspaces,
+      forge: this.wiring.forge,
+      workspacePath: this.opts.targetRepo,
+      checkoutless: this.opts.repository !== undefined,
+      exec: this.exec,
+      ids: this.wiring.ids,
+      runId: this.runId,
       clock: this.wiring.clock,
-      holder: `summary:${this.runId}`,
-      ...(reservation === undefined ? {} : { reservation }),
-    })
+    })(slug, reservation)
   }
 
   /** A parked publication is durable work for a later tick, not a failed guest. */
@@ -4545,13 +4552,27 @@ class DispatchLoop {
   /** Whether this pass's `stages:` line was printed, by its report or by
    * bounded teardown; a pass prints it once. */
   private stagesPrinted = false
+  /** Whether this pass's `janitor:` line was printed; once per pass. */
+  private janitorPrinted = false
 
   private printReport(report: Awaited<ReturnType<Dispatcher['tick']>>, printIdle = true): boolean {
     const printed = this.printReportLines(report, printIdle)
     // A bounded pass's per-stage time and items (#1409): display only, never
     // a counter.
     if (report.stages !== undefined && !this.stagesPrinted) this.printStages(report.stages)
+    // The janitor's per-operation breakdown (#1481): after the stages line
+    // of a bounded pass; an unbounded pass prints it only beside its `tick:`
+    // line, so a quiet watch loop stays quiet.
+    const janitor = this.dispatcher.janitorPassSummary()
+    if (janitor !== undefined && (report.stages !== undefined || printed))
+      this.printJanitor(janitor)
     return printed
+  }
+
+  private printJanitor(janitor: JanitorPassRecord): void {
+    if (this.janitorPrinted) return
+    this.janitorPrinted = true
+    this.say(`janitor: ${formatJanitorPass(janitor)}`)
   }
 
   /** A bounded pass's deadline line, when the work deadline stopped a stage,
@@ -5871,9 +5892,13 @@ class DispatchLoop {
     // A no-op when the pass already recorded its positions; the write itself
     // goes through teardownWrite.
     write('pass positions', () => this.dispatcher.persistPassPositions())
-    const stages = this.stagesPrinted ? undefined : this.dispatcher.passReport()?.stages
+    write('janitor visit samples', () => this.dispatcher.persistJanitorVisits())
+    const cut = this.stagesPrinted ? undefined : this.dispatcher.passReport()
+    const stages = cut?.stages
     if (stages !== undefined && stages.length > 0) {
       this.printStages(stages)
+      const janitor = this.dispatcher.janitorPassSummary()
+      if (janitor !== undefined) this.printJanitor(janitor)
       if (this.tickStartedAt !== undefined) {
         write('partial pass summary', async () => {
           // The closed tick counts the starts teardown carried.
@@ -5892,8 +5917,15 @@ class DispatchLoop {
             ...counters
           } = partial
           if (counters.stages !== undefined) counters.stages = boundStageRecords(counters.stages)
+          const janitor = this.dispatcher.janitorPassSummary()
           await this.teardownWrite(budget)(() =>
-            this.finishTick({ outcome: 'completed', counters }, []),
+            this.finishTick(
+              {
+                outcome: 'completed',
+                counters: { ...counters, ...(janitor !== undefined ? { janitor } : {}) },
+              },
+              [],
+            ),
           )
         })
       }

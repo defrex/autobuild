@@ -917,6 +917,18 @@ stopped by the deadline; bounded teardown in `cli/dispatch.ts` prints it and
 closes the open tick boundary with that partial summary under the cleanup
 scope. Those advisory writes race beside provisioning abandonment and
 execution teardown, so a stalled one never postpones them.
+The janitor's per-operation cost (#1481) lives in `processes/janitor-meter.ts`:
+`JanitorPassMeter.visit` runs each build's visit in an `AsyncLocalStorage`
+scope, `enterJanitorOperation` partitions its time, and counting proxies
+(`meterPort`, `meterExec`, `meterForge`) charge port calls to the current
+operation — the `RepoViewStore` backing store, the workspace provider, the
+ticket source, exec and the forge (wire requests through the dispatcher's
+request observer when the adapter reports them). `DispatchSession` meters its
+shared handles once with `meterDispatchHandles`, so its settlement callback and
+the Dispatcher count through the same proxies. The pass aggregate becomes the
+tick report's `janitor`; `persistJanitorVisits` deposits the per-build samples
+as one retention-managed `dispatcher-janitor-visits` repository artifact, and
+`processes/janitor-visits.ts` renders and reads them for `ab build status`.
 Fencing is revalidated after restart; a saved receipt alone never authorizes
 cleanup of a newer execution. Current recovery notes are linked by the session
 manifest's `workspaceRecovery` field. Recovery notes apply to the next session
