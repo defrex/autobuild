@@ -105,8 +105,8 @@ command, timeoutSeconds? }` entry runs from the checkout through `sh -c` with
 provider root authority after pinned Bun is verified and before dependency
 bootstrap, `[commands].setup`, or an agent. It runs once per fresh environment
 and repeats on every replacement. A step runs under `timeoutSeconds` (default
-600, at most 840); one that fails or overruns reports its name, redacted
-command, elapsed time and output tails. Commands are declarative TOML string data, not evaluated
+600, at most 840); one that fails reports its name, redacted command and
+output tails, and one that overruns also reports its elapsed time. Commands are declarative TOML string data, not evaluated
 configuration logic. Local git worktrees never run this list; ensure their host
 already has required system tooling.
 
