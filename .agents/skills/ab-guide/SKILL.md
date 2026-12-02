@@ -25,6 +25,7 @@ Idle nodes consume no runner capacity and empty nodes have no PR.
 - [Optimization nodes](references/optimization-nodes.md): when to use one, a run end to end, grooming the objective, the `autobuild-objective` marker, objective schema, refusals, paired harness-pinned measurement and the noise check, revisions, derived progress, the proposer phase, attempt priority, and the landing gate and attempt settlement, active hours, stopping and completion.
 - [Migration from 0.x](references/migration-1.0.md)
 - [Moving ticket sources](references/ticket-migration.md): recorded migrations preserve in-flight build continuity.
+- [Process ownership](references/process-ownership.md): on a shared host, stop only processes your session started, by recorded PID; never by name or pattern. Also how to read a signal-killed verify report.
 
 ## How to use this skill
 
@@ -1031,7 +1032,7 @@ subtables are part of this section — their fields are listed here.
 | `steps` | `[]` | strings or nonempty arrays of names; no duplicate names | Ordered stages. Members start together; every pass or skip is required before the next stage. Each name needs a matching table. |
 | `failFast` | `false` | optional boolean on either verify kind | A failure cancels unfinished members of its stage, then tears down and relaunches the whole execution before implement. |
 | `kind` | — | **required**, `"check"` \| `"agent"` | Discriminator. `check` is deterministic (command + pass/fail, never an agent); `agent` runs a skill that returns `pass`, `fail`, or `skip`. |
-| `command` | — | **required when `kind = "check"`**, nonempty string | Ref into `[commands]` — the key, not a shell string. Pass/fail is the command's exit status. Runs with `AB_VERIFY_BASE` set to the verify diff base when one exists. |
+| `command` | — | **required when `kind = "check"`**, nonempty string | Ref into `[commands]` — the key, not a shell string. Pass/fail is the command's exit status. A command killed by a signal names the signal in its report and whether the runner's own shutdown was in effect; a check the runner's shutdown stops leaves an uncounted report and reruns. Runs with `AB_VERIFY_BASE` set to the verify diff base when one exists. |
 | `skill` | — | **required when `kind = "agent"`**, nonempty string | Installed skill name to run (e.g. a repository-authored `"verify-acceptance"`). |
 | `paths` | — | optional nonempty array of positive repository-relative globs | Makes either step kind apply when any changed path matches any selector. Omitted means unconditional. |
 | `afterReconcile` | repository: `true`; step: inherited | boolean | Step override wins over `[verify].afterReconcile`; false skips this step after reconciliation only. |
@@ -1106,6 +1107,9 @@ Keep `TMPDIR` outside the worktree for test suites and commands that discover
 repositories or configuration through parent directories, including focused tests
 and Git probes. Do not relocate required installed tooling or retained evidence;
 manifest-directed artifact paths remain authoritative. Never commit scratch.
+
+Stop only processes the session started, by recorded PID or process group;
+see [process ownership](references/process-ownership.md).
 
 Keep concurrent verifiers in their distinct context directories.
 

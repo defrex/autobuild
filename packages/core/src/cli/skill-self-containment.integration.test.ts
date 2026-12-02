@@ -90,6 +90,7 @@ describe('shipped skill self-containment', () => {
       'merge-policy.md',
       'restacking.md',
       'migration-1.0.md',
+      'process-ownership.md',
     ]) {
       const installed = guide!.files.find((file) => file.path === `references/${name}`)
       expect(installed, `missing ab-guide/references/${name}`).toBeDefined()
