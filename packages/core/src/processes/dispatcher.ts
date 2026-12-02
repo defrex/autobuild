@@ -9725,43 +9725,52 @@ export class Dispatcher {
     candidates: { record: BuildRecord; digest: BuildDigest }[],
     paused: boolean,
   ): Promise<void> {
+    // Every candidate stays unreached until its classification completes, so
+    // a pass the work deadline abandons during a classification read still
+    // carries it and every candidate after it.
+    for (const { record } of candidates)
+      if (!this.continuationClassified.has(record.slug))
+        this.continuationUnreached.set(record.slug, record)
     const gate = this.continuationGate(false)
-    for (const [index, entry] of candidates.entries()) {
+    for (const entry of candidates) {
       const { record } = entry
       if (this.continuationClassified.has(record.slug)) continue
-      if (!gate()) {
-        for (const rest of candidates.slice(index))
-          if (!this.continuationClassified.has(rest.record.slug))
-            this.continuationUnreached.set(rest.record.slug, rest.record)
-        return
-      }
+      if (!gate()) return
       this.continuationClassified.add(record.slug)
+      const classified = await this.classifyContinuation(entry, paused)
       this.continuationUnreached.delete(record.slug)
-      if (this.boundedListings && (await this.checkCompatibility(entry))) continue
-      const facts = await this.store.buildFacts(record.slug)
-      const { state } = facts
-      if (
-        mixedVersionDeferred(state) ||
-        heldByRepositoryPause(state, paused) ||
-        dispatcherAcknowledgesAbort(state) ||
-        state.discardRequest !== undefined ||
-        state.pendingCommands.some(({ command }) => command === 'pause' || command === 'abort')
-      )
-        continue
-      const restackDue = landingRestackDue(state, facts.log)
-      if (state.kind !== 'node') {
-        if (!continuationDue({ state, restackDue })) continue
-        this.continuationQueue.set(record.slug, { record, facts })
-      } else {
-        const node = this.nodeContinuation(
-          { record, state, workspace: facts.workspace !== null, restackDue },
-          this.deps.clock(),
-        )
-        if (node === undefined) continue
-        this.continuationQueue.set(record.slug, { record, facts, node })
-      }
+      if (classified === undefined) continue
+      this.continuationQueue.set(record.slug, classified)
       this.pass.total('continuations', 1)
     }
+  }
+
+  /** One candidate's classification: its queue entry when it is a due
+   * continuation, otherwise undefined. */
+  private async classifyContinuation(
+    entry: { record: BuildRecord; digest: BuildDigest },
+    paused: boolean,
+  ): Promise<{ record: BuildRecord; facts: CurrentBuildFacts; node?: NodeSlotNeed } | undefined> {
+    const { record } = entry
+    if (this.boundedListings && (await this.checkCompatibility(entry))) return undefined
+    const facts = await this.store.buildFacts(record.slug)
+    const { state } = facts
+    if (
+      mixedVersionDeferred(state) ||
+      heldByRepositoryPause(state, paused) ||
+      dispatcherAcknowledgesAbort(state) ||
+      state.discardRequest !== undefined ||
+      state.pendingCommands.some(({ command }) => command === 'pause' || command === 'abort')
+    )
+      return undefined
+    const restackDue = landingRestackDue(state, facts.log)
+    if (state.kind !== 'node')
+      return continuationDue({ state, restackDue }) ? { record, facts } : undefined
+    const node = this.nodeContinuation(
+      { record, state, workspace: facts.workspace !== null, restackDue },
+      this.deps.clock(),
+    )
+    return node === undefined ? undefined : { record, facts, node }
   }
 
   /** The due continuations in launch order: priority, then `updatedAt`,

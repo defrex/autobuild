@@ -110,12 +110,15 @@ function harness(opts: { capacity: number }) {
   /** The first reduced read of these builds in a pass costs this long. */
   const readMs = new Map<string, number>()
   const charged = new Set<string>()
+  /** Holds a build's first reduced read of a pass pending, when set. */
+  let onRead: ((slug: string) => Promise<void> | undefined) | undefined
   const getReducerValue = store.getReducerValue.bind(store)
   store.getReducerValue = (async (...args: Parameters<typeof getReducerValue>) => {
     const [scope, { reducer }] = args
     if (scope.kind === 'build' && reducer === 'buildReadFacts' && !charged.has(scope.slug)) {
       charged.add(scope.slug)
       clock.advance(readMs.get(scope.slug) ?? 0)
+      await onRead?.(scope.slug)
     }
     return getReducerValue(...args)
   }) as typeof getReducerValue
@@ -200,9 +203,10 @@ readyState = "Ready"
       end()
     }
   }
-  /** A pass the work deadline abandons inside `slug`'s launch: the tick is
-   * never awaited, and bounded teardown persists what the pass carried. */
-  const invokeAbandoned = async (slug: string) => {
+  /** A pass the work deadline abandons inside `slug`'s launch, or with its
+   * first reduced read (its classification) pending: the tick is never
+   * awaited, and bounded teardown persists what the pass carried. */
+  const invokeAbandoned = async (slug: string, at: 'launch' | 'read' = 'launch') => {
     await begin()
     const work = new AbortController()
     let reached!: () => void
@@ -211,11 +215,18 @@ readyState = "Ready"
     const gate = new Promise<void>((resolve) => (release = resolve))
     const abandoned = dispatcher()
     const previous = onLaunch
-    onLaunch = (launched) => {
-      if (launched !== slug) return
-      reached()
-      return gate as never
-    }
+    if (at === 'launch')
+      onLaunch = (launched) => {
+        if (launched !== slug) return
+        reached()
+        return gate as never
+      }
+    else
+      onRead = (read) => {
+        if (read !== slug) return undefined
+        reached()
+        return gate
+      }
     const ticking = abandoned
       .tick({
         acceptNewWork: true,
@@ -226,6 +237,7 @@ readyState = "Ready"
       .catch(() => undefined)
     await inLaunch
     onLaunch = previous
+    onRead = undefined
     clock.advance(deadlineAt - clock().getTime() + 1)
     work.abort()
     const writes = (await hints()).length
@@ -622,6 +634,21 @@ describe('slow earlier stages delay a continuation by at most one pass (#1491)',
 
     await h.invoke()
     expect(h.pass(2).slice(0, 2)).toEqual(['launch:cont-1', 'launch:cont-2'])
+  })
+
+  test('an abandoned pass carries the continuation whose classification read is pending, and those after it', async () => {
+    const h = harness({ capacity: 20 })
+    for (const slug of ['cont-0', 'cont-1']) await seedLeaf(h, slug)
+
+    const { written } = await h.invokeAbandoned('cont-0', 'read')
+    expect(written).toBe(1)
+    expect((await h.hint())?.builds).toEqual([
+      { slug: 'cont-0', step: 'launch' },
+      { slug: 'cont-1', step: 'launch' },
+    ])
+
+    await h.invoke()
+    expect(h.pass(2).slice(0, 2)).toEqual(['launch:cont-0', 'launch:cont-1'])
   })
 })
 
