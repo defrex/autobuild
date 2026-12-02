@@ -4,6 +4,7 @@ import {
   dirtyWorktreeGuidance,
   dirtyWorktreeQuestion,
   formatPathList,
+  mergePatches,
   parsePorcelainZ,
 } from './tracked-dirt'
 
@@ -54,5 +55,13 @@ describe('tracked dirt', () => {
     })
     expect(aside).toContain('Operator answer: keep')
     expect(aside).toContain('git apply --3way .ab/dirty-worktree-e.patch')
+  })
+  test('a later capture replaces its files and keeps files only the earlier one held', () => {
+    const file = (path: string, line: string) =>
+      `diff --git a/${path} b/${path}\nindex 1..2 100644\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-0\n+${line}\n`
+    expect(mergePatches(file('a', 'first') + file('b', 'kept'), file('a', 'second'))).toBe(
+      file('a', 'second') + file('b', 'kept'),
+    )
+    expect(mergePatches('', file('a', 'x'))).toBe(file('a', 'x'))
   })
 })

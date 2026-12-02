@@ -373,7 +373,10 @@ bare retry returns the build to `implement`:
   undeclared changes are stored as artifact `dirty-worktree-<escalation>` (a
   binary patch) with observation `dirty-worktree:<escalation>:set-aside`,
   restored, and the frozen candidate publishes as recorded. The `implement`
-  feedback names the artifact and how to re-apply it.
+  feedback names the artifact and how to re-apply it. If the set-aside runs
+  again before the restore (after a stop, or when relaunch setup rewrote a
+  path), a changed tree is stored as a new artifact revision first; it keeps
+  every file an earlier revision held, so the latest revision is complete.
 
 Autobuild never commits or discards undeclared changes on its own, and the
 escalation never needs an abort.

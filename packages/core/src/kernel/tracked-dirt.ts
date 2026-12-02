@@ -124,6 +124,28 @@ export const dirtyWorktreeArtifact = (escalation: string) => `dirty-worktree-${e
 export const dirtyWorktreeSetAsideObservation = (escalation: string) =>
   `dirty-worktree:${escalation}:set-aside`
 
+/** Split a `git diff` patch into its per-file sections, keyed by header. */
+function patchSections(patch: string): Map<string, string> {
+  const sections = new Map<string, string>()
+  for (const section of patch.split(/^(?=diff --git )/m)) {
+    if (!section.startsWith('diff --git ')) continue
+    sections.set(section.slice(0, section.indexOf('\n') + 1 || section.length), section)
+  }
+  return sections
+}
+
+/**
+ * The set-aside patch after a later capture: every file the current capture
+ * shows takes its current section, and every file only the earlier capture
+ * held keeps its earlier section, so no captured change is dropped.
+ * Base85 binary hunks never start a line with `diff --git `.
+ */
+export function mergePatches(previous: string, current: string): string {
+  const merged = patchSections(previous)
+  for (const [header, section] of patchSections(current)) merged.set(header, section)
+  return [...merged.values()].join('')
+}
+
 /** The recovery implement round's feedback: question, answer and, when the
  * dirt was set aside, how to get it back. */
 export function dirtyWorktreeGuidance(input: {

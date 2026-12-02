@@ -3043,6 +3043,13 @@ itself:
   `dirty-worktree:<escalation>:set-aside`, restores the paths and publishes the
   frozen candidate as recorded. The `implement` feedback names the artifact.
 
+A set-aside that runs again for the same escalation (a stop before the
+restore, or a later preparation in the same recovery) resets only bytes the
+artifact's latest revision holds. When the tree differs, for example because
+setup rewrote a path on relaunch, the runner first stores a new revision with
+each currently dirty file's change plus every file only an earlier revision
+held.
+
 The recovery round is the first `implement` round started after the answer.
 Until it completes, every rerun is that round with the same feedback, rebuilt
 from durable facts, and the setup dirt check is skipped for it. A spec

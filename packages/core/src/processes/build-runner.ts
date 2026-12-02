@@ -65,6 +65,7 @@ import {
   dirtyWorktreeQuestion,
   dirtyWorktreeSetAsideObservation,
   listTrackedDirt,
+  mergePatches,
   restoreTrackedPaths,
   TrackedDirtRefusal,
   type DirtyWorktreeOrigin,
@@ -1063,6 +1064,13 @@ export class BuildRunner {
    * return to the build branch: a binary patch artifact and a
    * deterministic observation, written before anything is restored. A patch
    * too large to store throws before the tree is touched.
+   *
+   * A retry (a stop before the reset, or a later preparation of the same
+   * recovery) never trusts an earlier capture: the reset is authorized only
+   * for the exact bytes the artifact's latest revision holds. When the tree
+   * now differs, for example because setup rewrote a path on relaunch, a new
+   * revision is stored first, keeping every earlier-captured path the tree no
+   * longer shows.
    */
   private async setAsideDirt(
     escalation: string,
@@ -1072,26 +1080,29 @@ export class BuildRunner {
     const { store, slug, exec, workspacePath } = this.deps
     const observation = dirtyWorktreeSetAsideObservation(escalation)
     const kind = dirtyWorktreeArtifact(escalation)
+    const diff = await exec(
+      [
+        'git',
+        'diff',
+        '--binary',
+        '--no-ext-diff',
+        '--src-prefix=a/',
+        '--dst-prefix=b/',
+        'HEAD',
+        '--',
+        ...paths,
+      ],
+      {
+        cwd: workspacePath,
+      },
+    )
+    if (diff.exitCode !== 0) throw new Error(`git diff failed: ${diff.stderr || diff.stdout}`)
+    const captured = await store.getArtifact(slug, kind)
+    const previous = captured === null ? undefined : new TextDecoder().decode(captured.content)
+    const patch = previous === undefined ? diff.stdout : mergePatches(previous, diff.stdout)
+    if (patch !== previous) await store.putArtifact(slug, { kind, content: patch })
     const facts = (await readBuildFacts(store, slug)).value
-    if (!facts.state.observations.some((entry) => entry.id === observation)) {
-      const diff = await exec(
-        [
-          'git',
-          'diff',
-          '--binary',
-          '--no-ext-diff',
-          '--src-prefix=a/',
-          '--dst-prefix=b/',
-          'HEAD',
-          '--',
-          ...paths,
-        ],
-        {
-          cwd: workspacePath,
-        },
-      )
-      if (diff.exitCode !== 0) throw new Error(`git diff failed: ${diff.stderr || diff.stdout}`)
-      await store.putArtifact(slug, { kind, content: diff.stdout })
+    if (!facts.state.observations.some((entry) => entry.id === observation))
       await store.append(slug, {
         actor: KERNEL,
         type: 'observation.recorded',
@@ -1103,7 +1114,6 @@ export class BuildRunner {
           refs: [escalation, kind],
         },
       })
-    }
     await this.assertAutomaticRewriteOwnership(true)
     await restoreTrackedPaths(exec, workspacePath, paths)
   }

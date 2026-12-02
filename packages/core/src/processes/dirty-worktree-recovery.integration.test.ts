@@ -307,8 +307,8 @@ test('a frozen restack without intent is superseded, keeping the dirt for implem
 })
 
 /** Record a restack's publish intent, then stop before the forge replace. */
-async function intendedLeaf() {
-  const leaf = await dirtyLeaf()
+async function intendedLeaf(opts: Parameters<typeof dirtyLeaf>[0] = {}) {
+  const leaf = await dirtyLeaf(opts)
   const original = leaf.deps.forge.rewrite
   let interrupt = true
   Object.defineProperty(leaf.deps.forge, 'rewrite', {
@@ -360,6 +360,32 @@ for (const workspace of ['a replacement workspace', 'the same workspace'] as con
     expect(leaf.guidance[0]).toContain(`dirty-worktree-${raise!.payload.id}`)
     await recoveredOnBranch(leaf)
   })
+
+test('a set-aside interrupted before its reset preserves what setup rewrote on relaunch', async () => {
+  const { leaf } = await intendedLeaf({ setup: "printf 'second\\n' > src/a.ts" })
+  await leaf.dirty({ 'src/a.ts': 'first\n', 'src/b.ts': 'dirty b\n' })
+  await new BuildRunner(leaf.deps).step()
+  const [raise] = await leaf.dirtyRaises()
+  await leaf.answer()
+  const exec = leaf.deps.exec
+  leaf.deps.exec = (async (argv, options) => {
+    if (argv[1] === 'reset' && argv[2] === '-q') throw new Error('stopped before the reset')
+    return exec(argv, options)
+  }) as Exec
+  await expect(new BuildRunner(leaf.deps).step()).rejects.toThrow('stopped before the reset')
+  leaf.deps.exec = exec
+  const relaunched = new BuildRunner(leaf.deps)
+  await relaunched.attach()
+  expect(await readFile(join(leaf.cwd, 'src/a.ts'), 'utf8')).toBe('second\n')
+  await relaunched.step()
+  expect((await leaf.facts()).log.restack.completed).toBeDefined()
+  const kind = `dirty-worktree-${raise!.payload.id}`
+  const text = async (rev?: number) =>
+    new TextDecoder().decode((await leaf.store.getArtifact(BUILD, kind, rev))!.content)
+  expect(await text(0)).toContain('+first')
+  expect(await text()).toContain('+second')
+  expect(await text()).toContain('+dirty b')
+})
 
 test('generated dirt at an intended head is discarded and the candidate publishes', async () => {
   const { leaf, intent } = await intendedLeaf()
