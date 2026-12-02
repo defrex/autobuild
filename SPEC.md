@@ -3038,8 +3038,9 @@ itself:
   below (artifact plus observation, then restore) and the `implement`
   feedback names the artifact.
 - **A frozen preparation with a publish intent** settles first: the runner
-  stores the undeclared changes as a binary patch artifact
-  `dirty-worktree-<escalation>`, records observation
+  stores the undeclared changes as a byte-exact binary patch artifact
+  (`git diff --binary --no-textconv --no-ext-diff`, re-applied with
+  `git apply --binary`) `dirty-worktree-<escalation>`, records observation
   `dirty-worktree:<escalation>:set-aside`, restores the paths and publishes the
   frozen candidate as recorded. The `implement` feedback names the artifact.
 

@@ -371,7 +371,8 @@ bare retry returns the build to `implement`:
   abandoned restack is decided again from the new head.
 - **Frozen, publish intent recorded.** The candidate settles first: the
   undeclared changes are stored as artifact `dirty-worktree-<escalation>` (a
-  binary patch) with observation `dirty-worktree:<escalation>:set-aside`,
+  byte-exact binary patch, captured without textconv or external diff
+  drivers) with observation `dirty-worktree:<escalation>:set-aside`,
   restored, and the frozen candidate publishes as recorded. The `implement`
   feedback names the artifact and how to re-apply it. If the set-aside runs
   again before the restore (after a stop, or when relaunch setup rewrote a

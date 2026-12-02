@@ -1062,8 +1062,10 @@ export class BuildRunner {
    * Preserve operator-authorized dirt durably, then reset it so a frozen
    * publication can settle exactly as recorded, or a superseded replay can
    * return to the build branch: a binary patch artifact and a
-   * deterministic observation, written before anything is restored. A patch
-   * too large to store throws before the tree is touched.
+   * deterministic observation, written before anything is restored. The
+   * patch is Git's own byte-exact form (no textconv, external diff driver or
+   * color), so `git apply --binary` restores what was reset. A patch too
+   * large to store throws before the tree is touched.
    *
    * A retry (a stop before the reset, or a later preparation of the same
    * recovery) never trusts an earlier capture: the reset is authorized only
@@ -1085,7 +1087,9 @@ export class BuildRunner {
         'git',
         'diff',
         '--binary',
+        '--no-textconv',
         '--no-ext-diff',
+        '--no-color',
         '--src-prefix=a/',
         '--dst-prefix=b/',
         'HEAD',

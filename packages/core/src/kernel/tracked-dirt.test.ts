@@ -54,7 +54,7 @@ describe('tracked dirt', () => {
       setAside: 'dirty-worktree-e',
     })
     expect(aside).toContain('Operator answer: keep')
-    expect(aside).toContain('git apply --3way .ab/dirty-worktree-e.patch')
+    expect(aside).toContain('git apply --binary --3way .ab/dirty-worktree-e.patch')
   })
   test('a later capture replaces its files and keeps files only the earlier one held', () => {
     const file = (path: string, line: string) =>

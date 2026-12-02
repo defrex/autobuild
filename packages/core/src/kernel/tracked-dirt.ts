@@ -162,7 +162,7 @@ export function dirtyWorktreeGuidance(input: {
     parts.push(
       `The changes were set aside before the kernel moved the workspace. Restore them with ` +
         `\`ab artifact download "$AB_BUILD" ${input.setAside} --output .ab/${input.setAside}.patch\` and ` +
-        `\`git apply --3way .ab/${input.setAside}.patch\`, then decide what to keep.`,
+        `\`git apply --binary --3way .ab/${input.setAside}.patch\`, then decide what to keep.`,
     )
   else parts.push('The changes are still in the worktree.')
   parts.push(

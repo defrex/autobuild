@@ -54,6 +54,9 @@ async function dirtyLeaf(
     through?: 'approved' | 'implemented'
     /** The target's upstream commit; by default it touches no leaf path. */
     upstream?: Record<string, string>
+    /** Extra base-commit files and repository config. */
+    files?: Record<string, string | Uint8Array>
+    config?: [string, string][]
   } = {},
 ) {
   const cwd = await mkdtemp(join(tmpdir(), 'ab-dirty-leaf-'))
@@ -62,7 +65,7 @@ async function dirtyLeaf(
     if (result.exitCode !== 0) throw new Error(result.stderr)
     return result.stdout.trim()
   }
-  const commit = async (files: Record<string, string>, message: string) => {
+  const commit = async (files: Record<string, string | Uint8Array>, message: string) => {
     for (const [name, text] of Object.entries(files)) {
       await mkdir(dirname(join(cwd, name)), { recursive: true })
       await writeFile(join(cwd, name), text)
@@ -77,6 +80,7 @@ async function dirtyLeaf(
     ['user.name', 'Test'],
     ['user.email', 'test@example.invalid'],
     ['commit.gpgsign', 'false'],
+    ...(opts.config ?? []),
   ])
     await git(['config', key!, value!])
   const base = await commit(
@@ -86,6 +90,7 @@ async function dirtyLeaf(
       'gen.txt': 'base\n',
       'src/a.ts': 'a0\n',
       'src/b.ts': 'b0\n',
+      ...opts.files,
     },
     'base',
   )
@@ -161,7 +166,7 @@ async function dirtyLeaf(
                 if (setAside !== undefined && (await git(['status', '--porcelain'])) === '') {
                   const patch = `${cwd}-set-aside.patch`
                   await writeFile(patch, (await store.getArtifact(BUILD, setAside))!.content)
-                  await bunExec(['git', 'apply', '--3way', patch], { cwd })
+                  await bunExec(['git', 'apply', '--binary', '--3way', patch], { cwd })
                   await rm(patch)
                   expect(await readFile(join(cwd, 'src/a.ts'), 'utf8')).toContain('dirty')
                   await writeFile(join(cwd, 'src/a.ts'), 'dirty\n')
@@ -212,7 +217,7 @@ async function dirtyLeaf(
     events,
     facts,
     dirtyRaises,
-    dirty: (files: Record<string, string>) =>
+    dirty: (files: Record<string, string | Uint8Array>) =>
       Promise.all(Object.entries(files).map(([name, text]) => writeFile(join(cwd, name), text))),
     answer: async (resolution: 'guidance' | 'retry' = 'guidance') => {
       const open = (await facts()).state.openEscalations
@@ -353,7 +358,7 @@ for (const workspace of ['a replacement workspace', 'the same workspace'] as con
     const patchFile = join(leaf.cwd, '.ab', 'set-aside.patch')
     await mkdir(dirname(patchFile), { recursive: true })
     await writeFile(patchFile, patch!.content)
-    await leaf.git(['apply', '--3way', patchFile])
+    await leaf.git(['apply', '--binary', '--3way', patchFile])
     await rm(patchFile)
     expect(await readFile(join(leaf.cwd, 'src/a.ts'), 'utf8')).toBe('dirty\n')
     await leaf.runToRecovered()
@@ -385,6 +390,32 @@ test('a set-aside interrupted before its reset preserves what setup rewrote on r
   expect(await text(0)).toContain('+first')
   expect(await text()).toContain('+second')
   expect(await text()).toContain('+dirty b')
+})
+
+test('a set-aside patch round-trips textconv and binary files byte-exactly', async () => {
+  const bytes = (...values: number[]) => new Uint8Array(values)
+  const { leaf } = await intendedLeaf({
+    files: { '.gitattributes': 'src/a.ts diff=conv\n', 'logo.bin': bytes(0, 1, 2, 0xff) },
+    config: [['diff.conv.textconv', 'sed s/^/CONV:/']],
+  })
+  const dirt = { 'src/a.ts': 'dirty\n', 'logo.bin': bytes(0, 0xfe, 0x80, 9, 0) }
+  await leaf.dirty(dirt)
+  await new BuildRunner(leaf.deps).step()
+  const [raise] = await leaf.dirtyRaises()
+  await leaf.answer()
+  await new BuildRunner(leaf.deps).step()
+  expect((await leaf.facts()).log.restack.completed).toBeDefined()
+  expect(await leaf.git(['status', '--porcelain', '--untracked-files=no'])).toBe('')
+  const patch = await leaf.store.getArtifact(BUILD, `dirty-worktree-${raise!.payload.id}`)
+  expect(new TextDecoder().decode(patch!.content)).not.toContain('CONV:')
+  const patchFile = join(leaf.cwd, '.ab', 'set-aside.patch')
+  await mkdir(dirname(patchFile), { recursive: true })
+  await writeFile(patchFile, patch!.content)
+  await leaf.git(['apply', '--binary', '--3way', patchFile])
+  for (const [name, content] of Object.entries(dirt))
+    expect(new Uint8Array(await readFile(join(leaf.cwd, name)))).toEqual(
+      typeof content === 'string' ? new TextEncoder().encode(content) : content,
+    )
 })
 
 test('generated dirt at an intended head is discarded and the candidate publishes', async () => {
