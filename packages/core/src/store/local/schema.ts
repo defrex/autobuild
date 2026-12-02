@@ -326,6 +326,102 @@ export const buildListingFacts = sqliteTable(
   ],
 )
 
+/** The wake index (SPEC §7.2, `DISPATCH_FACTS_DDL` in `./wake-index`): one
+ * row per build with its wake position, duties, due components and forge
+ * mapping, kept by triggers in the writing transaction, plus derived `work`
+ * and `due_at` columns behind partial indexes over work builds. */
+export const buildDispatchFacts = sqliteTable(
+  'build_dispatch_facts',
+  {
+    slug: text('slug')
+      .primaryKey()
+      .references(() => builds.slug, { onDelete: 'cascade' }),
+    repo: text('repo').notNull(),
+    wakePosition: integer('wake_position').notNull().default(0),
+    node: integer('node').notNull().default(0),
+    isOpen: integer('is_open').notNull().default(1),
+    mergedSeen: integer('merged_seen').notNull().default(0),
+    workspaceOpen: integer('workspace_open').notNull().default(0),
+    terminalSeen: integer('terminal_seen').notNull().default(0),
+    reclaimPending: integer('reclaim_pending').notNull().default(0),
+    rejectionPending: integer('rejection_pending').notNull().default(0),
+    executionInstance: text('execution_instance'),
+    auditPending: integer('audit_pending').notNull().default(0),
+    janitorDue: text('janitor_due'),
+    nodeIdleDue: text('node_idle_due'),
+    nodeCommandAt: text('node_command_at'),
+    nodeDivergedAt: text('node_diverged_at'),
+    leaseDue: text('lease_due'),
+    optimizationState: text('optimization_state'),
+    optimizationVersion: integer('optimization_version'),
+    optimizationWrittenThrough: integer('optimization_written_through'),
+    optimizationFoldedThrough: integer('optimization_folded_through'),
+    optimizationDue: text('optimization_due'),
+    prNumber: integer('pr_number'),
+    headSha: text('head_sha'),
+    targetBranch: text('target_branch'),
+    work: integer('work').notNull().default(1),
+    dueAt: text('due_at'),
+  },
+  (t) => [
+    index('build_dispatch_wake').on(t.repo, t.wakePosition),
+    index('build_dispatch_work').on(t.repo, t.slug).where(sql`${t.work} = 1`),
+    index('build_dispatch_due')
+      .on(t.repo, t.dueAt, t.slug)
+      .where(sql`${t.work} = 1 AND ${t.dueAt} IS NOT NULL`),
+    index('build_dispatch_pr').on(t.repo, t.prNumber, t.slug).where(sql`${t.work} = 1`),
+    index('build_dispatch_sha').on(t.repo, t.headSha, t.slug).where(sql`${t.work} = 1`),
+    index('build_dispatch_branch').on(t.repo, t.targetBranch, t.slug).where(sql`${t.work} = 1`),
+  ],
+)
+
+/** Hosted PR attachments a build has not yet reclaimed, keyed by the hosting
+ * event's seq, so out-of-order reclaims settle exactly. */
+export const buildPendingAttachments = sqliteTable(
+  'build_pending_attachments',
+  {
+    slug: text('slug')
+      .notNull()
+      .references(() => builds.slug, { onDelete: 'cascade' }),
+    hostedSeq: integer('hosted_seq').notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.slug, t.hostedSeq] })],
+)
+
+/** Settled, unaccepted attempts whose ticket rejection is still owed. */
+export const buildPendingRejections = sqliteTable(
+  'build_pending_rejections',
+  {
+    slug: text('slug')
+      .notNull()
+      .references(() => builds.slug, { onDelete: 'cascade' }),
+    proposal: text('proposal').notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.slug, t.proposal] })],
+)
+
+/** A node's latest observation payload per type and its value at the latest
+ * checkpoint, behind the idle poll's divergence component. */
+export const nodePollObservations = sqliteTable(
+  'node_poll_observations',
+  {
+    slug: text('slug')
+      .notNull()
+      .references(() => builds.slug, { onDelete: 'cascade' }),
+    type: text('type').notNull(),
+    current: text('current').notNull(),
+    atCheckpoint: text('at_checkpoint'),
+    diverged: integer('diverged').notNull().default(1),
+  },
+  (t) => [primaryKey({ columns: [t.slug, t.type] })],
+)
+
+/** Each repository's wake head: the greatest wake position. */
+export const repoWakePositions = sqliteTable('repo_wake_positions', {
+  repo: text('repo').primaryKey(),
+  position: integer('position').notNull(),
+})
+
 export const operatorPresence = sqliteTable(
   'operator_presence',
   {

@@ -39,6 +39,11 @@ import {
   repoChangePositions,
   buildChangePositions,
   buildListingFacts,
+  buildDispatchFacts,
+  buildPendingAttachments,
+  buildPendingRejections,
+  nodePollObservations,
+  repoWakePositions,
   sessionArtifacts,
   sessionEvents,
   sessions,
@@ -52,14 +57,16 @@ import {
   BUILD_LISTING_DDL,
   BUILD_LISTING_MERGE_FACTS_DDL,
 } from './store'
+import { DISPATCH_FACTS_DDL } from './wake-index'
 
 /** Everything an opened store creates: the bootstrap DDL, then the build
- * change positions and listing facts the `ensure*` steps install. */
+ * change positions, listing facts and wake index the `ensure*` steps install. */
 const STORE_DDL = [
   ...BOOTSTRAP_DDL,
   BUILD_CHANGE_DDL,
   BUILD_LISTING_DDL,
   BUILD_LISTING_MERGE_FACTS_DDL,
+  DISPATCH_FACTS_DDL,
 ] as const
 
 const tables: Record<string, SQLiteTable> = {
@@ -73,6 +80,11 @@ const tables: Record<string, SQLiteTable> = {
   repo_change_positions: repoChangePositions,
   build_change_positions: buildChangePositions,
   build_listing_facts: buildListingFacts,
+  build_dispatch_facts: buildDispatchFacts,
+  build_pending_attachments: buildPendingAttachments,
+  build_pending_rejections: buildPendingRejections,
+  node_poll_observations: nodePollObservations,
+  repo_wake_positions: repoWakePositions,
   repo_events: repoEvents,
   repo_artifacts: repoArtifacts,
   ticket_assets: ticketAssets,

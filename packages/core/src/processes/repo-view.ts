@@ -71,8 +71,11 @@ import type {
   BuildPage,
   BuildPageOptions,
   ChangedBuilds,
+  ChangedBuildsOptions,
   MergedBuildPage,
   MergedBuildPageOptions,
+  WorkBuild,
+  WorkBuildQuery,
 } from '../store/types'
 
 /** The write committed; only the subsequent local projection refresh failed. */
@@ -309,8 +312,20 @@ export class RepoViewStore implements BuildStore {
     return this.backing.getRepoChangePosition(repo)
   }
 
-  listBuildsChangedSince(repo: string, position: string): Promise<ChangedBuilds> {
-    return this.backing.listBuildsChangedSince(repo, position)
+  listBuildsChangedSince(
+    repo: string,
+    position: string,
+    opts?: ChangedBuildsOptions,
+  ): Promise<ChangedBuilds> {
+    return this.backing.listBuildsChangedSince(repo, position, opts)
+  }
+
+  getRepoWakeHead(repo: string): Promise<string> {
+    return this.backing.getRepoWakeHead(repo)
+  }
+
+  listWorkBuilds(repo: string, query?: WorkBuildQuery): Promise<WorkBuild[]> {
+    return this.backing.listWorkBuilds(repo, query)
   }
 
   listBuildsPage(repo: string, opts?: BuildPageOptions): Promise<BuildPage> {

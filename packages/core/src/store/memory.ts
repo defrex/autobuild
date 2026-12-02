@@ -44,6 +44,7 @@ import {
   type BuildPageOptions,
   type ChangedBuild,
   type ChangedBuilds,
+  type ChangedBuildsOptions,
 } from './build-feed'
 import type { RepoTickCompletion, RepoTickFinish, RepoTickObservation } from './types'
 /**
@@ -106,6 +107,8 @@ import {
   type TicketAssetSummary,
 } from './ticket-assets'
 import { pollingSubscribe } from './subscribe'
+import { MemoryWakeIndex } from './memory-wake-index'
+import type { WorkBuild, WorkBuildQuery } from './wake-index'
 import { StreamLocks } from './streams/lock'
 import { assembleUIMessageDocument } from './streams/assemble'
 import { EVENT_WAIT_POLL_MS, readEventsWithWait, readStreamWithWait } from './streams/wait'
@@ -208,6 +211,12 @@ function trackOpenBuild(
   )
     openBuildSet(openByRepo, state.record.repo).add(state.record.slug)
 }
+
+/** What an `advanceRepo` call records in the wake index. */
+type WakeWrite =
+  | { kind: 'created'; event?: AbEvent }
+  | { kind: 'event'; event: AbEvent }
+  | { kind: 'repository'; type: string }
 
 interface BuildState {
   nodeWriter?: Lease
@@ -641,7 +650,7 @@ export class MemoryBuildStore implements BuildStore {
     openBuildSet(this.openByRepo, input.repo).add(input.slug)
     if (created !== undefined) trackOpenBuild(this.openByRepo, state, created.type)
     insertListing(repoFeed(this.feeds, input.repo), this.builds, state, ['createdAt', 'updatedAt'])
-    this.advanceRepo(input.repo, input.slug)
+    this.advanceRepo(input.repo, input.slug, { kind: 'created', event: state.events[0] })
     return this.snapshot(state)
   }
 
@@ -671,13 +680,21 @@ export class MemoryBuildStore implements BuildStore {
   /** Feed and page entries visited by reads; only the read-budget harness
    * reads it, to prove a read's cost is proportional to its answer. */
   private readonly feedReads = { examined: 0 }
+  /** The wake feed and work-build index; reads count in `feedReads`. */
+  private readonly wakeIndex = new MemoryWakeIndex(this.feedReads)
 
   /** Advance the repository position; a build write also moves that build's
    * latest position to the new head, in the same synchronous step. */
-  private advanceRepo(repo: string, slug?: string): void {
+  private advanceRepo(repo: string, slug?: string, write?: WakeWrite): void {
     const position = (this.repoPositions.get(repo) ?? 0n) + 1n
     this.repoPositions.set(repo, position)
+    if (write?.kind === 'repository') this.wakeIndex.repositoryEvent(repo, write.type, position)
     if (slug === undefined) return
+    const open = this.openByRepo.get(repo)?.has(slug) ?? false
+    if (write?.kind === 'created') {
+      this.wakeIndex.created(slug, repo, position, open)
+      if (write.event) this.wakeIndex.event(slug, write.event, position, open)
+    } else if (write?.kind === 'event') this.wakeIndex.event(slug, write.event, position, open)
     const feed = repoFeed(this.feeds, repo)
     const existing = feed.nodes.get(slug)
     if (existing) {
@@ -697,8 +714,17 @@ export class MemoryBuildStore implements BuildStore {
     return (this.repoPositions.get(repo) ?? 0n).toString()
   }
 
-  async listBuildsChangedSince(repo: string, position: string): Promise<ChangedBuilds> {
+  async listBuildsChangedSince(
+    repo: string,
+    position: string,
+    opts?: ChangedBuildsOptions,
+  ): Promise<ChangedBuilds> {
     const since = parseChangePosition(position)
+    if (opts?.wake)
+      return {
+        position: this.wakeIndex.head(repo).toString(),
+        builds: this.wakeIndex.wakeFeed(repo, since),
+      }
     const head = (this.repoPositions.get(repo) ?? 0n).toString()
     const builds: ChangedBuild[] = []
     for (let node = this.feeds.get(repo)?.tail ?? null; node; node = node.prev) {
@@ -707,6 +733,14 @@ export class MemoryBuildStore implements BuildStore {
       builds.push({ slug: node.slug, position: node.position.toString() })
     }
     return { position: head, builds: builds.reverse() }
+  }
+
+  async getRepoWakeHead(repo: string): Promise<string> {
+    return this.wakeIndex.head(repo).toString()
+  }
+
+  async listWorkBuilds(repo: string, query?: WorkBuildQuery): Promise<WorkBuild[]> {
+    return this.wakeIndex.workBuilds(repo, query)
   }
 
   async listBuildsPage(repo: string, opts: BuildPageOptions = {}): Promise<BuildPage> {
@@ -831,7 +865,7 @@ export class MemoryBuildStore implements BuildStore {
     } as EventEnvelope<T>
     trackOpenBuild(this.openByRepo, state, envelope.type)
     recordBuildEvent(this.feeds, this.builds, state, envelope as AbEvent)
-    this.advanceRepo(state.record.repo, slug)
+    this.advanceRepo(state.record.repo, slug, { kind: 'event', event: envelope as AbEvent })
     return envelope
   }
 
@@ -859,7 +893,7 @@ export class MemoryBuildStore implements BuildStore {
     } as EventEnvelope<T>
     trackOpenBuild(this.openByRepo, state, envelope.type)
     recordBuildEvent(this.feeds, this.builds, state, envelope as AbEvent)
-    this.advanceRepo(state.record.repo, slug)
+    this.advanceRepo(state.record.repo, slug, { kind: 'event', event: envelope as AbEvent })
     return envelope
   }
 
@@ -933,7 +967,7 @@ export class MemoryBuildStore implements BuildStore {
     } as EventEnvelope<T>
     trackOpenBuild(this.openByRepo, state, envelope.type)
     recordBuildEvent(this.feeds, this.builds, state, envelope as AbEvent)
-    this.advanceRepo(state.record.repo, slug)
+    this.advanceRepo(state.record.repo, slug, { kind: 'event', event: envelope as AbEvent })
     return { event: envelope, artifacts: structuredClone(deposited) }
   }
 
@@ -1010,7 +1044,7 @@ export class MemoryBuildStore implements BuildStore {
     } as EventEnvelope<T>
     trackOpenBuild(this.openByRepo, state, envelope.type)
     recordBuildEvent(this.feeds, this.builds, state, envelope as AbEvent)
-    this.advanceRepo(state.record.repo, slug)
+    this.advanceRepo(state.record.repo, slug, { kind: 'event', event: envelope as AbEvent })
     return { event: envelope, artifacts: structuredClone(deposited) }
   }
 
@@ -1120,6 +1154,7 @@ export class MemoryBuildStore implements BuildStore {
       return false
     }
     state.lease = { holder, expiresAt: now + ttlMs, ttlMs }
+    this.wakeIndex.lease(slug, state.lease.expiresAt)
     touchBuild(this.feeds, this.builds, state, new Date(now).toISOString())
     return true
   }
@@ -1132,6 +1167,7 @@ export class MemoryBuildStore implements BuildStore {
       return false
     }
     lease.expiresAt = now + lease.ttlMs
+    this.wakeIndex.lease(slug, lease.expiresAt)
     state.record.heartbeatAt = new Date(now).toISOString()
     touchBuild(this.feeds, this.builds, state, state.record.heartbeatAt)
     return true
@@ -1141,6 +1177,7 @@ export class MemoryBuildStore implements BuildStore {
     const state = this.state(slug)
     if (state.lease?.holder === holder) {
       state.lease = undefined
+      this.wakeIndex.lease(slug, undefined)
       touchBuild(this.feeds, this.builds, state, this.now())
     }
   }
@@ -1271,7 +1308,7 @@ export class MemoryBuildStore implements BuildStore {
       compatibility: validated.compatibility,
     } as RepositoryEventEnvelope<T>
     state.events.push(structuredClone(envelope) as RepositoryEvent)
-    this.advanceRepo(repo)
+    this.advanceRepo(repo, undefined, { kind: 'repository', type: envelope.type })
     state.record.updatedAt = envelope.ts
     return envelope
   }
@@ -1296,7 +1333,7 @@ export class MemoryBuildStore implements BuildStore {
       compatibility: validated.compatibility,
     } as RepositoryEventEnvelope<T>
     state.events.push(structuredClone(envelope) as RepositoryEvent)
-    this.advanceRepo(repo)
+    this.advanceRepo(repo, undefined, { kind: 'repository', type: envelope.type })
     state.record.updatedAt = envelope.ts
     return envelope
   }
@@ -1362,7 +1399,7 @@ export class MemoryBuildStore implements BuildStore {
       compatibility: validated.compatibility,
     } as RepositoryEventEnvelope<T>
     state.events.push(structuredClone(envelope) as RepositoryEvent)
-    this.advanceRepo(repo)
+    this.advanceRepo(repo, undefined, { kind: 'repository', type: envelope.type })
     state.record.updatedAt = ts
     return { event: envelope, artifacts: structuredClone(deposited) }
   }
@@ -1941,7 +1978,8 @@ export class MemoryBuildStore implements BuildStore {
       },
     }
     state.events.push(...structuredClone(envelopes))
-    for (const _event of envelopes) this.advanceRepo(repo)
+    for (const event of envelopes)
+      this.advanceRepo(repo, undefined, { kind: 'repository', type: event.type })
     state.record.updatedAt = completedAt
     return structuredClone({ observation: state.tick, events: envelopes })
   }

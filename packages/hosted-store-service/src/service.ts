@@ -246,6 +246,9 @@ const storeResourceRoutes = new Set([
   'GET changed-builds',
   'GET build-page',
   'GET merged-build-page',
+  // The wake head and work-build index (SPEC §7.2), beside the feed.
+  'GET wake-head',
+  'GET work-builds',
   'GET placement',
   'GET builds',
   // The bounded repository-journal read (AUT-489); unlike build-digests this

@@ -41,6 +41,8 @@ import {
   SqliteBuildStore,
 } from './store'
 import * as heads from './ticket-asset-heads'
+import { ensureDispatchFacts } from './wake-index'
+import { checkRawWakeWriters, seedWakeHistory } from '../contract-wake'
 
 const mkdtemp = temporaryDirectories(afterEach)
 
@@ -1151,9 +1153,12 @@ test('repository counter survives reopen, concurrent handles, SQL rollback and l
   const second = openLocalStore(root)
   try {
     await first.createBuild({ slug: 'counter', repo: 'repo' })
-    expect(await second.getRepoChangePosition('repo')).toBe('1')
+    // Creation is a wake, which advances the counter a second time; only the
+    // order is contracted, so compare positions rather than counting bumps.
+    const created = await second.getRepoChangePosition('repo')
+    expect(BigInt(created)).toBeGreaterThan(0n)
     await second.append('counter', sampleEventWrite())
-    expect(await first.getRepoChangePosition('repo')).toBe('2')
+    expect(BigInt(await first.getRepoChangePosition('repo'))).toBeGreaterThan(BigInt(created))
     // Exercise the existing database write paths directly: triggers own updates.
     const sqlite = (first as unknown as { sqlite: Database }).sqlite
     sqlite.exec("UPDATE repo_change_positions SET position = 9007199254740993 WHERE repo = 'repo'")
@@ -1222,9 +1227,136 @@ function sqliteOf(store: SqliteBuildStore): Database {
   return (store as unknown as { sqlite: Database }).sqlite
 }
 
+/** Remove the wake index, as a database from before it has none. */
+function dropDispatchFacts(sqlite: Database): void {
+  const triggers = sqlite
+    .query("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'ab_dispatch_%'")
+    .all() as { name: string }[]
+  for (const { name } of triggers) sqlite.exec(`DROP TRIGGER "${name}"`)
+  sqlite.exec(`DROP TABLE build_pending_attachments; DROP TABLE build_pending_rejections;
+    DROP TABLE node_poll_observations; DROP TABLE build_dispatch_facts; DROP TABLE repo_wake_positions;`)
+}
+
+/** The wake index's rows, wake positions aside, with JSON compared by value. */
+function wakeIndexRows(sqlite: Database) {
+  const parse = (value: unknown) => (value === null ? null : JSON.parse(String(value)))
+  return {
+    facts: (
+      sqlite.query('SELECT * FROM build_dispatch_facts ORDER BY slug').all() as Record<
+        string,
+        unknown
+      >[]
+    ).map(({ wake_position: _, optimization_state, ...rest }) => ({
+      ...rest,
+      optimization_state: parse(optimization_state),
+    })),
+    attachments: sqlite.query('SELECT * FROM build_pending_attachments ORDER BY slug').all(),
+    rejections: sqlite.query('SELECT * FROM build_pending_rejections ORDER BY slug').all(),
+    observations: (
+      sqlite.query('SELECT * FROM node_poll_observations ORDER BY slug, type').all() as Record<
+        string,
+        unknown
+      >[]
+    ).map((row) => ({
+      ...row,
+      current: parse(row.current),
+      at_checkpoint: parse(row.at_checkpoint),
+    })),
+  }
+}
+
+test('the wake index backfill matches its triggers and initializes wake positions once', async () => {
+  const clock = manualClock()
+  const store = openLocalStore(await freshRoot(), { clock })
+  try {
+    const { quietLast } = await seedWakeHistory(store, clock, 'repo')
+    const sqlite = sqliteOf(store)
+    const maintained = wakeIndexRows(sqlite)
+    const changeHead = await store.getRepoChangePosition('repo')
+    const changed = (
+      sqlite
+        .query('SELECT slug, CAST(position AS TEXT) AS position FROM build_change_positions')
+        .all() as { slug: string; position: string }[]
+    ).map(({ slug, position }) => [slug, quietLast.includes(slug) ? '0' : position])
+    dropDispatchFacts(sqlite)
+    ensureDispatchFacts(sqlite)
+    expect(wakeIndexRows(sqlite)).toEqual(maintained)
+    // A build last written by a quiet type starts at 0, every other at its
+    // change position; the head is their greatest and the counter never moves.
+    const wake = sqlite
+      .query('SELECT slug, CAST(wake_position AS TEXT) AS position FROM build_dispatch_facts')
+      .all() as { slug: string; position: string }[]
+    expect(Object.fromEntries(wake.map(({ slug, position }) => [slug, position]))).toEqual(
+      Object.fromEntries(changed),
+    )
+    const greatest = wake.reduce(
+      (max, { position }) => (BigInt(position) > max ? BigInt(position) : max),
+      0n,
+    )
+    expect(await store.getRepoWakeHead('repo')).toBe(String(greatest))
+    expect(await store.getRepoChangePosition('repo')).toBe(changeHead)
+  } finally {
+    await store.close()
+  }
+})
+
+test('raw writers keep the wake index exact; a current append folds their optimization gap', async () => {
+  const clock = manualClock()
+  const store = openLocalStore(await freshRoot(), { clock })
+  try {
+    await checkRawWakeWriters(store, clock, async (slug, seq, type, payload) =>
+      sqliteOf(store)
+        .query(
+          'INSERT INTO events (build, seq, ts, actor, type, payload) VALUES (?, ?, ?, ?, ?, ?)',
+        )
+        .run(
+          slug,
+          seq,
+          clock().toISOString(),
+          JSON.stringify(DISPATCHER),
+          type,
+          JSON.stringify(payload),
+        ),
+    )
+  } finally {
+    await store.close()
+  }
+})
+
+test('wake index triggers replace lower versions and leave higher ones alone', async () => {
+  const root = await freshRoot()
+  const names = (store: SqliteBuildStore) =>
+    (
+      sqliteOf(store)
+        .query(
+          "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'ab_dispatch_%' ORDER BY name",
+        )
+        .all() as { name: string }[]
+    ).map((row) => row.name)
+  const stub = (name: string) =>
+    `CREATE TRIGGER ${name} AFTER INSERT ON repo_wake_positions BEGIN SELECT 1; END`
+  const first = openLocalStore(root)
+  const installed = names(first)
+  for (const name of installed) sqliteOf(first).exec(`DROP TRIGGER "${name}"`)
+  sqliteOf(first).exec(stub('ab_dispatch_legacy_v0'))
+  await first.close()
+  const second = openLocalStore(root)
+  expect(names(second)).toEqual(installed)
+  sqliteOf(second).exec(`DROP TRIGGER ab_dispatch_lease_v1; ${stub('ab_dispatch_future_v2')}`)
+  await second.close()
+  const third = openLocalStore(root)
+  try {
+    expect(names(third)).toContain('ab_dispatch_future_v2')
+    expect(names(third)).not.toContain('ab_dispatch_lease_v1')
+  } finally {
+    await third.close()
+  }
+})
+
 test('opening a pre-feed database backfills build positions once at a bumped head', async () => {
   const root = await freshRoot()
   const old = openLocalStore(root)
+  dropDispatchFacts(sqliteOf(old))
   await old.createBuild({ slug: 'old-a', repo: 'repo' })
   await old.createBuild({ slug: 'old-b', repo: 'repo' })
   await old.append('old-a', sampleEventWrite())

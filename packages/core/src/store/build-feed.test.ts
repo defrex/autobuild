@@ -1,5 +1,10 @@
 import { describe, expect, test } from 'bun:test'
-import { buildFeedReadBudget, filteredBuildPageReadBudget } from '../testing/reduced-read-budget'
+import {
+  buildFeedReadBudget,
+  filteredBuildPageReadBudget,
+  wakeIndexReadBudget,
+  wakeIndexWriteBudget,
+} from '../testing/reduced-read-budget'
 import {
   BUILD_PAGE_DEFAULT_LIMIT,
   BUILD_PAGE_MAX_LIMIT,
@@ -106,4 +111,12 @@ test('feed and page reads cost the same at 100 and 10,000 builds or writes', asy
 
 test('every filtered page costs its page size at 100 and 100,000 builds', async () => {
   await filteredBuildPageReadBudget()
+}, 60_000)
+
+test('wake index reads cost the same at 100 and 10,000 builds', async () => {
+  await wakeIndexReadBudget()
+}, 60_000)
+
+test('wake index maintenance costs the same after 10 and 1,000 earlier writes', async () => {
+  await wakeIndexWriteBudget()
 }, 60_000)
