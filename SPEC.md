@@ -2107,8 +2107,12 @@ work-deadline stamp is the backstop when the hint is lost: preparation recovery
 resumes an attempt whose stamp has passed and that recorded no failure or
 bounce, instead of handing it back. A resumed preparation that fails for real
 takes the ordinary failure path, and one the deadline cuts again is carried
-again under the same attempt. Start requests get the same estimate gate but
-journal nothing; their pending request is already the carry.
+again under the same attempt. Start requests get the same estimate gate: an
+eligible request whose preparation won't fit has its admission journaled as a
+carried preparation like a claim's, which holds its slot, resumes first in the
+next pass and settles the pending request from the resumed result without
+another admission lookup. A request the pass never evaluates journals nothing;
+its sequence is carried in `dispatcher.work-deferred.starts` instead.
 No stage consumes a bounded pass. Its stages run in order (deferred work,
 settlement, ticket preparations, janitor, recovery, lease sweep, admission,
 intake). Admission and intake get a floor of every bounded pass that earlier
