@@ -349,7 +349,8 @@ describe('deadline-deferred work runs first in the next invocation', () => {
       return write()
     })
     expect(first.recoveryDeferred).toBe(1)
-    expect(teardownWrites).toBe(1)
+    // The deferral hint, and the pass's janitor visit samples (#1481).
+    expect(teardownWrites).toBe(2)
     expect(await h.hints()).toEqual([[{ slug: 'late-deferral', step: 'resume' }]])
 
     h.onLaunch.delete('late-deferral')

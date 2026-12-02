@@ -175,12 +175,9 @@ import { LiveRegion, paintableRows } from './dashboard/live'
 import { createKeyboardProtocol, type KeyboardProtocol } from './keyboard'
 import { recordInfrastructureFailure as appendInfrastructureFailure } from '../processes/infrastructure-failure-budget'
 import { sessionPublicationSettler } from './publication-settlement'
-import {
-  formatJanitorPass,
-  meterDispatchHandles,
-  meterExec,
-  meterWorkspaces,
-} from '../processes/janitor-meter'
+import { meterDispatchHandles, meterExec, meterWorkspaces } from '../processes/janitor-meter'
+import { formatJanitorPass } from '../processes/janitor-visits'
+import type { JanitorPassRecord } from '../events/repository'
 import type { TerminalInput, TerminalInputEvent, TerminalOut } from './terminal'
 import { createForge, resolveForgeRegistration } from '../ports/forge/create'
 import {
@@ -1687,6 +1684,7 @@ class DispatchLoop {
   private dispatcherTick(resumeCurrent: boolean): Promise<Awaited<ReturnType<Dispatcher['tick']>>> {
     return this.serialize(async () => {
       this.stagesPrinted = false
+      this.janitorPrinted = false
       // The yield observer may have accepted while this tick was queued.
       if (this.retirement !== undefined) return emptyTickReport()
       // Refresh before every watch decision. The owner publishes atomically;
@@ -4550,13 +4548,26 @@ class DispatchLoop {
   /** Whether this pass's `stages:` line was printed, by its report or by
    * bounded teardown; a pass prints it once. */
   private stagesPrinted = false
+  /** Whether this pass's `janitor:` line was printed; once per pass. */
+  private janitorPrinted = false
 
   private printReport(report: Awaited<ReturnType<Dispatcher['tick']>>, printIdle = true): boolean {
     const printed = this.printReportLines(report, printIdle)
     // A bounded pass's per-stage time and items (#1409): display only, never
     // a counter.
     if (report.stages !== undefined && !this.stagesPrinted) this.printStages(report.stages)
+    // The janitor's per-operation breakdown (#1481): after the stages line
+    // of a bounded pass; an unbounded pass prints it only beside its `tick:`
+    // line, so a quiet watch loop stays quiet.
+    if (report.janitor !== undefined && (report.stages !== undefined || printed))
+      this.printJanitor(report.janitor)
     return printed
+  }
+
+  private printJanitor(janitor: JanitorPassRecord): void {
+    if (this.janitorPrinted) return
+    this.janitorPrinted = true
+    this.say(`janitor: ${formatJanitorPass(janitor)}`)
   }
 
   /** A bounded pass's deadline line, when the work deadline stopped a stage,
@@ -4584,6 +4595,7 @@ class DispatchLoop {
       deferredDiagnostics,
       queued: _queued,
       stages: _stages,
+      janitor: _janitor,
       ...counts
     } = report
     for (const line of janitorDiagnostics) this.routineDiagnostic(line)
@@ -5876,9 +5888,12 @@ class DispatchLoop {
     // A no-op when the pass already recorded its positions; the write itself
     // goes through teardownWrite.
     write('pass positions', () => this.dispatcher.persistPassPositions())
-    const stages = this.stagesPrinted ? undefined : this.dispatcher.passReport()?.stages
+    write('janitor visit samples', () => this.dispatcher.persistJanitorVisits())
+    const cut = this.stagesPrinted ? undefined : this.dispatcher.passReport()
+    const stages = cut?.stages
     if (stages !== undefined && stages.length > 0) {
       this.printStages(stages)
+      if (cut?.janitor !== undefined) this.printJanitor(cut.janitor)
       if (this.tickStartedAt !== undefined) {
         write('partial pass summary', async () => {
           // The closed tick counts the starts teardown carried.
