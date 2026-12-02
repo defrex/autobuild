@@ -15,6 +15,7 @@ That cost scales with the number of builds, not with the number of changes. On d
 - A janitor visit costs about 25–35 s for a leaf and 100–120 s for an integration node. Store reads account for only a fraction of that; the rest is forge calls, kernel git and provider calls.
 - A bounded hosted pass has about 250 s of work time. With 8–10 builds, the janitor alone filled it. Intake, relaunches and admission never ran, and builds stalled for hours (#1404).
 - Releases 1.15.0–1.23.0 turned the stall into lag. The janitor has a capped share and rotates, and admission and intake have a reserved floor. But each build is now visited only every 4–5 passes, about every 20–25 minutes. A merged PR, a moved target, a finished CI run or a needed cleanup waits that long to be noticed.
+- On 1.23.1 the janitor still overruns: an in-flight visit isn't cut off, and recovery, the stage that launches a running build's next phase, comes after it with no reserved time. In passes where the janitor ran 78–200 s, recovery launched nothing; a finished implement waited over 20 minutes for code review while admission launched new tickets (#1488).
 - Even before the stall, the once-a-minute cron cadence was a noticeable lag between something happening on GitHub and the dispatcher acting on it.
 
 Most janitor visits find nothing new. The lag and the cost both come from asking instead of being told.
@@ -71,6 +72,7 @@ A signal is a small repository-journal fact: `dispatcher.signal` with a subject 
 - Each pass first reads the pending-signal set (one bounded reduced read) and visits only those subjects, in priority order, within its share.
 - Builds with no pending signal are not visited, except by the safety poll (§5.4).
 - A visit that can't finish leaves its signal pending, so work carries forward without a separate mechanism. This subsumes much of the deferred-work hint from #1406/#1415.
+- A completed phase is itself a store-event signal, so continuing a running build is queued work with its own priority, not something reached only after the janitor finishes (#1488).
 - Running stages keep their current semantics; only the selection of what to visit changes.
 
 ### 5.4 Safety poll
