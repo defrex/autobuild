@@ -231,8 +231,10 @@ describe('hosted store service', () => {
         failure,
         {
           backend: 'operator',
+          caller: null,
           method: 'GET',
           pathname: '/operator/v1/repos/acme%2Frepo/status',
+          principal: { kind: 'internal' },
         },
       ],
     ])
@@ -558,7 +560,12 @@ describe('hosted store service', () => {
       error: 'hosted store is unavailable',
       kind: 'internal',
     })
-    expect(reports).toEqual([[failure, { backend: 'store', method: 'GET', pathname: '/builds' }]])
+    expect(reports).toEqual([
+      [
+        failure,
+        { backend: 'store', caller: null, method: 'GET', pathname: '/builds', principal: null },
+      ],
+    ])
   })
 
   test('redacts backing-provider failures while retaining original diagnostics', async () => {
@@ -595,7 +602,18 @@ describe('hosted store service', () => {
     for (const sensitive of ['SELECT', 'credential', 'db.internal', 'S3 bucket']) {
       expect(text).not.toContain(sensitive)
     }
-    expect(reports).toEqual([[failure, { backend: 'store', method: 'GET', pathname: '/builds' }]])
+    expect(reports).toEqual([
+      [
+        failure,
+        {
+          backend: 'store',
+          caller: null,
+          method: 'GET',
+          pathname: '/builds',
+          principal: { kind: 'admin' },
+        },
+      ],
+    ])
     expect((reports[0]![0] as Error).cause).toBe(failure.cause)
   })
 
