@@ -42,7 +42,8 @@ import {
  * Release follows state; acquisition never does, so a leaf whose outside
  * wait ended asks for a slot (`slotRequest`) and holds none until it is
  * admitted again. Runner liveness plays no part in a leaf's hold (only launch
- * records and execution facts do), and its workspace never counts. A node
+ * records and execution facts do), and its workspace never counts. A build
+ * whose PR merged holds and requests no slot (`prMerged`). A node
  * holds a slot only once the dispatcher admitted it for a runner need it still has (`nodeHoldsSlot`); a workspace,
  * a lease or a provisioning marker never takes one. */
 export interface CapacityBuild {
@@ -296,6 +297,13 @@ function terminal(state: BuildState): boolean {
   return state.status === 'done' || state.status === 'aborted'
 }
 
+/** The build's PR merged: its work is on the target, and only completion and
+ * cleanup remain, which are the dispatcher's own and need no runner. A merged
+ * build holds and requests no slot, even before `build.completed`. */
+function prMerged(state: BuildState): boolean {
+  return state.prState === 'merged'
+}
+
 /** A nonterminal leaf that finished its pipeline (every verify step and
  * finalize post-step) for the current spec at least once, as recorded by
  * `pipeline.settled`. A spec revision after settlement makes it unfinished,
@@ -406,6 +414,7 @@ function blockedOnlyByEscalations(build: LeafSlotFacts): boolean {
 export function leafHoldsSlot(build: LeafSlotFacts): boolean {
   return (
     !terminal(build.state) &&
+    !prMerged(build.state) &&
     slotAdmitted(build.state) &&
     (!leafOutsideWait(build) ||
       (blockedOnlyByEscalations(build) && escalationCarried(escalationCarryInput(build.state))))
@@ -526,7 +535,8 @@ export function nodeOutsideWait(state: BuildState): boolean {
  * provisioning marker or live lease. */
 export function nodeHoldsSlot(build: CapacityBuild, now: Date): boolean {
   const { state } = build
-  if (state.kind !== 'node' || terminal(state) || nodeOutsideWait(state)) return false
+  if (state.kind !== 'node' || terminal(state) || prMerged(state) || nodeOutsideWait(state))
+    return false
   const needs = nodeRunnerNeeds(state)
   if (state.slotAdmittedSeq === undefined) return needs.length > 0 && runnerAllocated(build, now)
   const need = state.slotAdmittedNeed
@@ -580,7 +590,7 @@ export function legacyNodeRunnerNeed(build: CapacityBuild, now: Date): NodeSlotN
 
 export function occupiesCapacity(build: CapacityBuild, now: Date): boolean {
   const { state } = build
-  if (terminal(state)) return false
+  if (terminal(state) || prMerged(state)) return false
   if (state.kind !== 'node') return leafHoldsSlot(build)
   return nodeHoldsSlot(build, now) || legacyNodeRunner(build, now)
 }
@@ -591,6 +601,7 @@ export function leafSlotRequest(build: LeafSlotFacts): SlotRequest | undefined {
   const { state } = build
   if (
     terminal(state) ||
+    prMerged(state) ||
     leafHoldsSlot(build) ||
     leafOutsideWait(build) ||
     // Mixed-version deferral withholds every decision, admission included.
@@ -630,6 +641,7 @@ export function nodeSlotNeed(build: CapacityBuild, now: Date): NodeSlotNeed | un
     state.kind !== 'node' ||
     state.status === 'done' ||
     state.status === 'aborted' ||
+    prMerged(state) ||
     state.status === 'paused' ||
     state.status === 'blocked' ||
     // Mixed-version deferral withholds every decision, admission included.

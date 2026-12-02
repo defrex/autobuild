@@ -1250,6 +1250,49 @@ export function describeBuildStoreContract(name: string, factory: BuildStoreFact
         })
       })
 
+      test('releasePending marks a completed merged build whose workspace is still open', async () => {
+        await withStore(factory, undefined, async (store) => {
+          const repo = 'acme/dg-release'
+          const pending = async (slug: string) =>
+            (await store.getRepoBuildDigests(repo)).get(slug)!.releasePending
+          const seed = async (slug: string, closing: 'pr.merged' | 'pr.closed') => {
+            await store.createBuild(sampleBuildInput(slug, { repo }))
+            await store.append(slug, buildCreatedWrite())
+            await store.append(slug, {
+              actor: DISPATCHER,
+              type: 'workspace.provisioned',
+              payload: {
+                provider: 'p',
+                ref: 'w',
+                branch: `ab/${slug}`,
+                base: { source: 'remote', sha: 'a'.repeat(40) },
+              },
+            })
+            await store.append(
+              slug,
+              closing === 'pr.merged'
+                ? { actor: DISPATCHER, type: 'pr.merged', payload: { sha: 'm' } }
+                : { actor: DISPATCHER, type: 'pr.closed', payload: {} },
+            )
+            await store.append(slug, {
+              actor: DISPATCHER,
+              type: 'build.completed',
+              payload: { outcome: closing === 'pr.merged' ? 'merged' : 'closed-unmerged' },
+            })
+          }
+          await seed('dg-merged', 'pr.merged')
+          await seed('dg-closed', 'pr.closed')
+          expect(await pending('dg-merged')).toBe(true)
+          expect(await pending('dg-closed')).toBeUndefined()
+          await store.append('dg-merged', {
+            actor: DISPATCHER,
+            type: 'workspace.released',
+            payload: { ref: 'w', reason: 'completion' },
+          })
+          expect(await pending('dg-merged')).toBeUndefined()
+        })
+      })
+
       test('rejectionsPending follows non-accepted attempt settlements until their ticket moves', async () => {
         await withStore(factory, undefined, async (store) => {
           const repo = 'acme/dg-opt'
