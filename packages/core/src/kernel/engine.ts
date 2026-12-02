@@ -1000,9 +1000,11 @@ function decideNextInternal(state: BuildState, log: LogIndex, config: Config): D
 
 /** The §9 awaiting-landing restack condition: the target moved since the
  * build's last restack base, or a target post-step landed after it. Shared
- * with dispatch capacity, which admits a parked build that must restack. */
+ * with dispatch capacity, which admits a parked build that must restack. A
+ * merged PR has nothing to restack: its work is already on the target. */
 export function landingRestackDue(state: BuildState, log: Pick<LogIndex, 'restack'>): boolean {
   return (
+    state.prState !== 'merged' &&
     log.restack.target !== undefined &&
     (log.restack.target.sha !== leafRestackedBase(log.restack) ||
       (state.target !== undefined &&

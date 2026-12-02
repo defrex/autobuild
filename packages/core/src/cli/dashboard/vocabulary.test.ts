@@ -98,6 +98,17 @@ describe('status words', () => {
     ])
     expect(text('running', none, { settled: 'hold' })).toEqual(['WAITING', 'held', 'on hold'])
     expect(text('running', none, { settled: 'merging' })).toEqual(['MERGING', 'held', undefined])
+    // A merged PR whose completion is pending; an open escalation outranks it.
+    expect(text('running', none, { settled: 'decision', merged: true })).toEqual([
+      'MERGING',
+      'held',
+      'merged',
+    ])
+    expect(text('blocked', none, { resting: 'blocked', merged: true })).toEqual([
+      'BLOCKED',
+      'alert',
+      undefined,
+    ])
     expect(text('running', none, { reviseSpec: true })).toEqual([
       'WAITING',
       'held',
