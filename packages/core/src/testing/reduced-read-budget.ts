@@ -1989,6 +1989,8 @@ export async function sampledMeasurementReadBudget(opts: {
  * by its build and sequence, and rows read from any repository journal. */
 export interface StoreReadMetrics {
   calls: Record<string, number>
+  /** `calls` made by the caller, without the store's calls to itself. */
+  requests: Record<string, number>
   slugs: Record<string, number>
   bytes: number
   rows: number
@@ -2013,6 +2015,7 @@ export async function measureStoreReads(
 ): Promise<StoreReadMetrics> {
   const metrics: StoreReadMetrics = {
     calls: {},
+    requests: {},
     slugs: {},
     bytes: 0,
     rows: 0,
@@ -2082,6 +2085,7 @@ export async function measureStoreReads(
       if (slug !== undefined && builds.has(slug))
         metrics.slugs[slug] = (metrics.slugs[slug] ?? 0) + 1
       const internal = inside.getStore() === true
+      if (!internal) metrics.requests[name] = (metrics.requests[name] ?? 0) + 1
       const result = inside.run(true, () => original.apply(store, args))
       return result instanceof Promise ? result.then(measure(internal)) : measure(internal)(result)
     })
@@ -2785,7 +2789,251 @@ export async function deferredWorkReadBudget(): Promise<void> {
     ),
     queuedCallsPerTick: { withHint: queuedWithHint, withoutHint: queuedWithoutHint },
     carriedPreparationCalls: await carriedPreparationReadBudget(),
+    carriedAdmissionCalls: await carriedAdmissionReadBudget(),
   })
+}
+
+/** #1435: a parked admission an earlier bounded pass carried, with the
+ * occupancy it measured. The early stage rebuilds occupancy from that
+ * witness and the changed-builds feed, never by measuring the fleet: what a
+ * carry adds to a whole bounded pass is the same at 2 and 40 unrelated idle
+ * builds (a quarter of them idle collecting nodes) and at 100 and 100,000
+ * repository events, while the janitor, recovery and the sweep each stop at
+ * their first item and leave most builds unread. The stage reads only the
+ * witness holders and the carried waiter; the feed reads no event row; with
+ * nothing carried it makes no store request. */
+async function carriedAdmissionReadBudget(): Promise<Record<string, unknown>> {
+  const { MemoryBuildStore } = await import('../store/memory')
+  const repo = '/repos/carried-admission'
+  const sha = 'a'.repeat(40)
+  const config = parseConfig('capacity = 8\n[tickets]\nsource = "file"\nreadyState = "Ready"\n')
+  const holders = ['holder-1', 'holder-2', 'holder-3']
+  // Last in key order, so the sweep's first item is never the waiter.
+  const waiter = 'zz-waiter'
+  async function world(length: number, unrelated: number, carried: boolean) {
+    let now = Date.parse('2026-12-01T00:00:00.000Z')
+    const clock = () => new Date(now)
+    const store = new MemoryBuildStore({ clock })
+    await store.ensureRepo(repo)
+    const create = async (slug: string, kind?: 'node') => {
+      const ticket = { source: 'fake', id: `T-${slug}`, title: slug }
+      await store.createBuild({
+        slug,
+        repo,
+        ticket,
+        branch: slug,
+        created: {
+          actor: DISPATCHER,
+          type: 'build.created',
+          payload: { ticket, repo, baseBranch: 'main', ...(kind ? { kind } : {}) },
+        },
+      })
+      if (kind === 'node') {
+        await store.append(slug, { actor: DISPATCHER, type: 'node.opened', payload: { sha } })
+        return
+      }
+      await store.append(slug, {
+        actor: DISPATCHER,
+        type: 'workspace.provisioned',
+        payload: {
+          provider: 'remote-test',
+          ref: `${slug}-g0`,
+          path: '/remote/workspace',
+          branch: slug,
+          base: { source: 'existing', sha },
+        },
+      })
+      await store.append(slug, {
+        actor: DISPATCHER,
+        type: 'spec.imported',
+        payload: { artifact: { kind: 'spec', rev: 0 }, ticket },
+      })
+      await store.append(slug, {
+        actor: DISPATCHER,
+        type: 'target.moved',
+        payload: { branch: 'main', sha },
+      })
+      await store.append(slug, { actor: DISPATCHER, type: 'slot.admitted', payload: {} })
+      await store.append(slug, {
+        actor: DISPATCHER,
+        type: 'execution.started',
+        payload: { provider: 'remote-test', workspaceRef: `${slug}-g0`, instance: `${slug}-i` },
+      })
+    }
+    const ended = (slug: string) =>
+      store.append(slug, {
+        actor: DISPATCHER,
+        type: 'execution.ended',
+        payload: {
+          instance: `${slug}-i`,
+          workspaceRef: `${slug}-g0`,
+          outcome: 'completed',
+          exitCode: 0,
+        },
+      })
+    const raise = (slug: string) =>
+      store.append(slug, {
+        actor: KERNEL,
+        type: 'escalation.raised',
+        payload: { id: `esc_${slug}`, phase: 'plan', source: 'agent', question: 'which way?' },
+      })
+    // Holders: running under a live runner.
+    for (const slug of holders) {
+      await create(slug)
+      await store.append(slug, { actor: KERNEL, type: 'plan.started', payload: { round: 1 } })
+      await store.claimLease(slug, `${slug}-runner`, 86_400_000)
+    }
+    // Unrelated idle builds: leaves blocked on a question and collecting nodes.
+    for (let i = 1; i <= unrelated; i++) {
+      const slug = `idle-${String(i).padStart(2, '0')}`
+      if (i % 4 === 0) await create(slug, 'node')
+      else {
+        await create(slug)
+        await store.append(slug, { actor: KERNEL, type: 'plan.started', payload: { round: 1 } })
+        await ended(slug)
+        await raise(slug)
+      }
+    }
+    // The waiter: its escalation was answered, so it requests a slot to resume.
+    await create(waiter)
+    await store.append(waiter, { actor: KERNEL, type: 'plan.started', payload: { round: 1 } })
+    await ended(waiter)
+    await raise(waiter)
+    await store.append(waiter, {
+      actor: humanActor('operator'),
+      type: 'escalation.answered',
+      payload: { id: `esc_${waiter}`, answer: 'this way', resolution: 'guidance' },
+    })
+    await seedRepoFiller(store, repo, length)
+    const position = await store.getRepoChangePosition(repo)
+    if (carried)
+      await store.appendRepo(repo, {
+        actor: DISPATCHER,
+        type: 'dispatcher.work-deferred',
+        payload: {
+          builds: [],
+          parked: {
+            slugs: [waiter],
+            witness: {
+              position,
+              holders,
+              waiters: [{ slug: waiter, level: 'normal' }],
+              volatile: [],
+            },
+          },
+        },
+      })
+    now += 60_000
+    const launches: string[] = []
+    const dispatcher = () =>
+      new Dispatcher({
+        store,
+        tickets: new FakeTicketSource([]),
+        workspaces: {
+          name: 'remote-test',
+          preservation: async () => ({ outcome: 'preserved', heads: [] }),
+          recovery: {
+            fence: async () => ({ outcome: 'confirmed' }),
+            reap: async () => ({
+              outcome: 'confirmed',
+              snapshots: { outcome: 'confirmed', deleted: 0 },
+            }),
+          },
+          provision: async (input) => ({
+            provider: 'remote-test',
+            ref: `${input.branch}-g${input.generation ?? 0}`,
+            path: '/remote/workspace',
+            branch: input.branch,
+            base: { source: 'existing' as const, sha },
+          }),
+          release: async () => {},
+        },
+        forge: (() => {
+          const forge = new FakeForge()
+          forge.seedBranch('main', sha)
+          return forge
+        })(),
+        config,
+        repo,
+        exec: async () => ({ stdout: `${sha}\trefs/heads/main\n`, stderr: '', exitCode: 0 }),
+        launchRunner: async (launched: string) => {
+          launches.push(launched)
+          return 'scheduled' as const
+        },
+        ids: sequentialIds(),
+        clock,
+      })
+    // One canonical reduction per key happens before anything is measured.
+    await readRepositoryFacts(store, repo)
+    await readBuildDigests(store, repo)
+    for (const record of await store.listBuilds()) await readBuildFacts(store, record.slug)
+    /** One bounded pass on a fresh dispatcher whose janitor, recovery and
+     * sweep each stop at their first item: the clock passes the stage's cut
+     * once that item started. */
+    const pass = async () => {
+      const ticking = dispatcher()
+      const gate = Reflect.get(ticking, 'stageGate') as (
+        opts: { deadlineAt?: number },
+        part: string,
+      ) => boolean
+      const tracker = () => Reflect.get(ticking, 'pass') as { started: (part: string) => number }
+      Reflect.set(ticking, 'stageGate', (opts: { deadlineAt?: number }, part: string) => {
+        if (
+          ['janitor', 'handbacks', 'dispatches', 'resume', 'sweep'].includes(part) &&
+          tracker().started(part) > 0 &&
+          opts.deadlineAt !== undefined &&
+          now <= opts.deadlineAt
+        )
+          now = opts.deadlineAt + 1
+        return gate.call(ticking, opts, part)
+      })
+      const service = Reflect.get(ticking, 'serviceCarriedAdmissions') as (
+        ...args: unknown[]
+      ) => Promise<void>
+      let early: StoreReadMetrics | undefined
+      Reflect.set(ticking, 'serviceCarriedAdmissions', async (...args: unknown[]) => {
+        early = await measureStoreReads(store, () => service.apply(ticking, args))
+      })
+      const whole = await measureStoreReads(store, () =>
+        ticking
+          .tick({ acceptNewWork: false, deadlineAt: now + 250_000 })
+          .then(() => ticking.drainProvisioning()),
+      )
+      return { whole, early }
+    }
+    return { store, launches, position, pass }
+  }
+
+  /** Store requests the carry adds to the whole pass. */
+  const added: Record<string, number> = {}
+  let stage: Record<string, number> | undefined
+  for (const length of [100, 100_000])
+    for (const unrelated of [2, 40]) {
+      const plain = await world(length, unrelated, false)
+      const without = await plain.pass()
+      // Nothing carried: the stage makes no store request at all.
+      expect(without.early).toBeUndefined()
+      expect(plain.launches).toEqual([])
+      const carrying = await world(length, unrelated, true)
+      const feed = await measureStoreReads(carrying.store, async () => {
+        await carrying.store.listBuildsChangedSince(repo, carrying.position)
+      })
+      expect(feed.rows + feed.repoRows).toBe(0)
+      const withCarry = await carrying.pass()
+      expect(carrying.launches).toEqual([waiter])
+      // The stage reads the witness holders and the waiter, nothing else.
+      expect(Object.keys(withCarry.early!.slugs).sort()).toEqual([...holders, waiter].sort())
+      stage ??= withCarry.early!.calls
+      expect(withCarry.early!.calls).toEqual(stage)
+      const total = (metrics: StoreReadMetrics) =>
+        Object.values(metrics.requests).reduce((sum, calls) => sum + calls, 0)
+      added[`${length}:${unrelated}`] = total(withCarry.whole) - total(without.whole)
+      // The carry reads no build event row the same pass without it did not.
+      const seen = new Set(without.whole.read.map((row) => `${row.slug}:${row.seq}`))
+      expect(withCarry.whole.read.filter((row) => !seen.has(`${row.slug}:${row.seq}`))).toEqual([])
+    }
+  expect(new Set(Object.values(added)).size).toBe(1)
+  return { stageCalls: stage, requestsAddedPerPass: Object.values(added)[0] }
 }
 
 /** #1431: carried ticket-preparation attempts. The early stage resumes each
