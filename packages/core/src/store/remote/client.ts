@@ -221,6 +221,7 @@ import {
   REMOTE_STORE_PROTOCOL_VERSION,
   REMOTE_STORE_PROTOCOL_VERSION_HEADER,
 } from './version'
+import { type StoreCaller, storeCallerHeaders } from '../caller-attribution'
 
 /** A scoped-token rejection (D8): 401 (missing/expired) or 403 (wrong build). */
 export class AuthError extends Error {
@@ -252,6 +253,9 @@ export interface RemoteBuildStoreOptions {
   identity?: Partial<RemoteStoreIdentity>
   /** Transient-failure retries; `false` makes a single attempt. */
   retry?: RemoteRetryOptions
+  /** Fixed caller attribution for every request; overrides the ambient
+   * caller scope. Diagnostic only. */
+  caller?: StoreCaller
 }
 
 type Safety = RetrySafety | (() => Promise<RetrySafety>)
@@ -264,9 +268,11 @@ export class RemoteBuildStore implements BuildStore {
   private readonly fetchFn: typeof fetch
   private readonly identity: RemoteStoreIdentity
   private readonly retry: RemoteRetryPolicy | false
+  private readonly caller: StoreCaller | undefined
 
   constructor(opts: RemoteBuildStoreOptions) {
     this.base = opts.url.replace(/\/+$/, '')
+    this.caller = opts.caller
     this.retry = resolveRemoteRetry(opts.retry)
     this.token = opts.token
     this.fetchFn = opts.fetchFn ?? fetch
@@ -382,6 +388,7 @@ export class RemoteBuildStore implements BuildStore {
   ): Promise<Response> {
     const headers: Record<string, string> = {
       ...capabilities,
+      ...storeCallerHeaders(this.caller),
       [AUTOBUILD_VERSION_HEADER]: this.identity.autobuildVersion,
       [REMOTE_STORE_PROTOCOL_VERSION_HEADER]: this.identity.protocolVersion,
     }

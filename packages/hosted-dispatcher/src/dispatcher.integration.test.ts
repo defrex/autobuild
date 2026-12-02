@@ -5,6 +5,7 @@ import {
   InvocationBudgetExhaustedError,
   type DispatchOpts,
   type TimerScheduler,
+  currentStoreCaller,
 } from '@defrex/autobuild/cli'
 import { parseHostedStoreEnv } from '@defrex/autobuild-hosted-store-service'
 import {
@@ -216,15 +217,17 @@ describe('parseHostedDispatcherEnv', () => {
 describe('createHostedDispatcher', () => {
   function recordingDispatch(outcomes: Array<'ok' | 'throw'>) {
     const calls: DispatchOpts[] = []
+    const callers: unknown[] = []
     const dispatch = async (opts: DispatchOpts): Promise<void> => {
       calls.push(opts)
+      callers.push(currentStoreCaller())
       if (outcomes[calls.length - 1] === 'throw') throw new Error('AB_STORE is misconfigured')
     }
-    return { calls, dispatch }
+    return { calls, callers, dispatch }
   }
 
   function dispatcher(env: Record<string, string | undefined>, outcomes: Array<'ok' | 'throw'>) {
-    const { calls, dispatch } = recordingDispatch(outcomes)
+    const { calls, callers, dispatch } = recordingDispatch(outcomes)
     const options: HostedDispatcherOptions = {
       env,
       clock,
@@ -234,6 +237,7 @@ describe('createHostedDispatcher', () => {
     }
     return {
       calls,
+      callers,
       ...createHostedDispatcher({
         syncPlacement: async () => {},
         openProjectRegistry: async () =>
@@ -244,7 +248,7 @@ describe('createHostedDispatcher', () => {
   }
 
   test('ticks each repository sequentially with isolated kernel env, identity, and deadline', async () => {
-    const { calls, tick } = dispatcher(baseEnv, ['ok', 'ok'])
+    const { calls, callers, tick } = dispatcher(baseEnv, ['ok', 'ok'])
     const summary = await tick()
     expect(summary.deadlineAt).toBe(at.getTime() + 240 * 1000)
     expect(summary.repositories).toEqual([
@@ -273,6 +277,15 @@ describe('createHostedDispatcher', () => {
       })
     }
     expect(calls[0]!.kernelRunId).not.toBe(calls[1]!.kernelRunId)
+    // Store requests the kernel makes name this invocation and run.
+    expect(callers).toEqual(
+      calls.map((call) => ({
+        kind: 'dispatcher',
+        invocation: expect.stringMatching(/^inv_/),
+        run: call.kernelRunId,
+        stage: 'setup',
+      })),
+    )
   })
 
   test('one repository failing never stops another and carries a variable-naming error', async () => {

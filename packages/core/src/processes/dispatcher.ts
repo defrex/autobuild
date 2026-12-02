@@ -1,4 +1,5 @@
 import { proveTargetLineage } from '../kernel/target-lineage'
+import { withCallerStage } from '../store/caller-attribution'
 import {
   recordRetention,
   restoreRetainedHead,
@@ -1928,9 +1929,11 @@ export class Dispatcher {
     opts: TickOpts,
     run: (stageOpts: TickOpts) => Promise<void>,
   ): Promise<void> {
+    // Hosted requests made inside the stage, and work it starts, name it.
     // Unbounded: the helpers' own promise, scheduled exactly as before.
-    if (opts.deadlineAt === undefined) return run(opts)
-    return this.runBoundedStage(stage, opts, opts.deadlineAt, run)
+    const deadlineAt = opts.deadlineAt
+    if (deadlineAt === undefined) return withCallerStage(stage, () => run(opts))
+    return withCallerStage(stage, () => this.runBoundedStage(stage, opts, deadlineAt, run))
   }
 
   private async runBoundedStage(

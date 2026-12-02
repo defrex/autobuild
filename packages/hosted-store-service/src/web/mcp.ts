@@ -415,6 +415,7 @@ export function createMcpEndpoint(options: McpEndpointOptions): {
       url: config.baseURL,
       token,
       fetchFn: asFetch(options.delegate, request),
+      caller: { kind: 'operator', client: 'mcp' },
     })
     return client.callTool(repo, toolName, input)
   }

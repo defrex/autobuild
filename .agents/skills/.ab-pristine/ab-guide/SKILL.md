@@ -1295,7 +1295,10 @@ through the latest-only `dispatcher.pass-cursors` fact, so every build is
 visited within a bounded number of passes. Each pass logs `stages:` with time
 and items per stage; a pass the work deadline cuts short logs `tick: work
 deadline reached during <stage>` naming the part in flight, and `ab repository
-status` shows the latest as `last pass stages:`.
+status` shows the latest as `last pass stages:`. A hosted store service's
+request logs attribute each store request to its caller and pass stage
+through the
+[`X-Autobuild-Caller` header](references/remote-store-protocol.md#1-transport-and-conventions).
 Fencing is revalidated after restart; a saved receipt alone never authorizes
 cleanup of a newer execution. Current recovery notes are linked by the session
 manifest's `workspaceRecovery` field. Recovery notes apply to the next session

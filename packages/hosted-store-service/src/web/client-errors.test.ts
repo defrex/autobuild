@@ -52,6 +52,7 @@ describe('POST /client-errors through the hosted service', () => {
       }
     const lines: string[] = []
     const service = createHostedStoreService({
+      logRequest: () => {},
       env: { AB_STORE_SECRET: 'secret', VERCEL_DEPLOYMENT_ID: 'dpl_server' },
       openStore: counted('store', () => store),
       openProjectRegistry: counted('projects', () => {

@@ -72,6 +72,7 @@ if (!testUrl) {
     const projects = await openPostgresProjectRegistryFromEnv({ AB_POSTGRES_URL: database.url })
     const registrySql = new SQL(database.url)
     const service = createHostedStoreService({
+      logRequest: () => {},
       env: {
         AB_STORE_SECRET: secret,
         AB_POSTGRES_URL: database.url,
@@ -137,6 +138,7 @@ if (!testUrl) {
       })
       const secret = crypto.randomUUID()
       const service = createHostedStoreService({
+        logRequest: () => {},
         env: {
           AB_STORE_SECRET: secret,
           AB_POSTGRES_URL: database.url,
@@ -529,6 +531,7 @@ test.skipIf(!testUrl)(
       expect(await credentials.authenticate('abp_1_unknown', now)).toBeNull()
       // Exercise the real persisted reader through a warmed HTTP composition.
       const service = createHostedStoreService({
+        logRequest: () => {},
         env: {
           AB_STORE_SECRET: 'live-secret',
           AB_POSTGRES_URL: database.url,
@@ -619,6 +622,7 @@ test.skipIf(!testUrl)(
     const b = 'https://github.com/acme/delegated-b'
     const compose = () =>
       createHostedStoreService({
+        logRequest: () => {},
         env: {
           AB_STORE_SECRET: 'delegated-live',
           AB_POSTGRES_URL: database.url,
@@ -749,6 +753,7 @@ if (testUrl)
         })
       }
       const service = createHostedStoreService({
+        logRequest: () => {},
         env: {
           AB_STORE_SECRET: 'secret',
           AB_POSTGRES_URL: database.url,
@@ -974,6 +979,7 @@ if (testUrl)
         },
       })
       const service = createHostedStoreService({
+        logRequest: () => {},
         env: {
           AB_STORE_SECRET: 'cost-secret',
           AB_POSTGRES_URL: database.url,
@@ -1182,6 +1188,7 @@ if (testUrl)
     const costs = countStoreRows(backing)
     const secret = crypto.randomUUID()
     const service = createHostedStoreService({
+      logRequest: () => {},
       env: {
         AB_STORE_SECRET: secret,
         AB_POSTGRES_URL: database.url,
@@ -1559,6 +1566,7 @@ if (testUrl)
     const previousTicket = await tickets.create({ title: 'Before deletion', body: 'body' })
     await backing.createBuild(sampleBuildInput('deleted-build', { repo }))
     const service = createHostedStoreService({
+      logRequest: () => {},
       env: {
         AB_STORE_SECRET: 'secret',
         AB_POSTGRES_URL: database.url,
@@ -1697,6 +1705,7 @@ if (testUrl)
           },
         })
         const service = createHostedStoreService({
+          logRequest: () => {},
           env: {
             AB_STORE_SECRET: 'budget',
             AB_POSTGRES_URL: database.url,
