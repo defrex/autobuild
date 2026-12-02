@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v1.19.0 — 2026-12-02
+
+This release makes landing builds more reliable: verify sessions that have already finished are now settled first, so they no longer block a build from landing. It also cuts the temporary storage used by the hot-upgrade integration test fixtures, which makes the test suite lighter to run.
+
+- [#1462](https://github.com/defrex/autobuild/pull/1462) — Reduce hot-upgrade integration fixture temp usage
+- [#1461](https://github.com/defrex/autobuild/pull/1461) — Settle finished verify sessions before they block landing
+
 ## v1.18.0 — 2026-12-02
 
 This release makes completed tickets queryable and returns them in a more compact form in tickets.list. Hosted ticket preparations now carry over across invocation deadlines instead of being cut short. Relaunching an existing workspace now repairs any missing runtimes. Repository typechecks get more heap headroom, and successor observation tests get more generous timeouts, which makes them more reliable.
