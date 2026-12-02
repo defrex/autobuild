@@ -56,6 +56,7 @@ test('AB_STORE/AB_TOKEN drive dispatch and every phase through the hosted servic
     processCli: true,
     storeAdapter: async (backing) => {
       const service = createHostedStoreService({
+        logRequest: () => {},
         openTicketPolicy: async () => new MemoryTicketPolicyStore(),
         openProjectRegistry: async () => projects,
         openCredentials: async () => credentials,
@@ -372,6 +373,7 @@ test('local build history stays local while hosted tickets drive intake, blocker
   const credentials = testCredentials(projects).store
   const requests: string[] = []
   const service = createHostedStoreService({
+    logRequest: () => {},
     env: {
       AB_STORE_SECRET: 'secret',
       AB_POSTGRES_URL: 'postgres://unused/test',
@@ -463,6 +465,7 @@ test('hosted urgent ready work is claimed first', async () => {
   const projects = testProjects([])
   const credentials = testCredentials(projects).store
   const service = createHostedStoreService({
+    logRequest: () => {},
     env: {
       AB_STORE_SECRET: 'secret',
       AB_POSTGRES_URL: 'postgres://unused/test',

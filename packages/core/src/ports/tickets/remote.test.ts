@@ -14,6 +14,7 @@
  * message, non-protocol bodies → the status-line fallback).
  */
 import { describe, expect, test } from 'bun:test'
+import { STORE_CALLER_HEADER, withStoreCaller } from '../../store/caller-attribution'
 import { AuthError } from '../../store/remote/client'
 import { RemoteUnavailableError } from '../../store/remote/retry'
 import { errorBodySchema } from '../../store/remote/protocol'
@@ -228,6 +229,14 @@ describe('HostedTicketSource (client half)', () => {
       { id: 'ENG-42', blockerId: 'ENG-8' },
       { ids: ['ENG-42'] },
     ])
+  })
+
+  test('requests carry the ambient caller attribution', async () => {
+    const { source, calls } = makeSource([{ body: OK }])
+    await withStoreCaller({ kind: 'runner', runner: 'harvest', harvest: 'h1' }, () =>
+      source.transition('ENG-42', 'Done'),
+    )
+    expect(calls[0]?.headers[STORE_CALLER_HEADER]).toBe('kind=runner;runner=harvest;harvest=h1')
   })
 
   test('a trailing slash on the base URL is normalized away', async () => {

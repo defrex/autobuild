@@ -1,3 +1,4 @@
+import { storeCallerHeaders } from '../../store/caller-attribution'
 import { normalizeTicket } from './tree'
 import { hostedRequestedIds } from './requested-id'
 import { TicketRevisionConflict } from './revision'
@@ -306,6 +307,7 @@ export class HostedTicketSource implements TicketSource {
         [TICKET_TARGETING_HEADER]: TICKET_TARGETING_CAPABILITY,
         [TICKET_PAGING_HEADER]: TICKET_PAGING_CAPABILITY,
         [TICKET_SEARCH_HEADER]: TICKET_SEARCH_CAPABILITY,
+        ...storeCallerHeaders(),
         [AUTOBUILD_VERSION_HEADER]: AUTOBUILD_VERSION,
         [REMOTE_STORE_PROTOCOL_VERSION_HEADER]: REMOTE_STORE_PROTOCOL_VERSION,
       },

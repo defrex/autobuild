@@ -1,3 +1,4 @@
+import { storeCallerHeaders } from '../caller-attribution'
 import { delegateCredentialResponseSchema, type DelegateCredentialTarget } from './protocol'
 import {
   AUTOBUILD_VERSION,
@@ -21,6 +22,7 @@ export async function delegateCredential(
     headers: {
       authorization: `Bearer ${token}`,
       'content-type': 'application/json',
+      ...storeCallerHeaders(),
       [AUTOBUILD_VERSION_HEADER]: AUTOBUILD_VERSION,
       [REMOTE_STORE_PROTOCOL_VERSION_HEADER]: REMOTE_STORE_PROTOCOL_VERSION,
     },

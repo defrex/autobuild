@@ -5,6 +5,7 @@ import { ticketGrantRequest } from '../ports/tickets/grants'
  * durable boundary lives in the repository journal, so a replacement process
  * resumes the claimed snapshot rather than starting a duplicate run.
  */
+import { withStoreCaller } from '../store/caller-attribution'
 import { join } from 'node:path'
 import { loadConfig } from '../config/load'
 import type { HarvestExecutionEnvironment } from '../ports/workspace/harvest-execution'
@@ -50,12 +51,31 @@ export function guestTicketSourceArgs(
  * composition likewise matches a local harvest in this checkout: a relative
  * or defaulted `[tickets].dir` resolves against the guest checkout and the
  * selected local state root (see `guestTicketSourceArgs`). */
-export async function runHarvestChild(
+export function runHarvestChild(
   input: HarvestRunnerLaunch,
   env: Record<string, string | undefined> = process.env,
   openStore: StoreOpener = openProductionStore,
   /** Guest checkout root. The provider launches the runner with this as cwd. */
   workspacePath: string = process.cwd(),
+): Promise<void> {
+  // Every hosted request this runner makes, its ticket-grant renewals
+  // included, is attributed to its harvest execution.
+  return withStoreCaller(
+    {
+      kind: 'runner',
+      runner: 'harvest',
+      execution: input.instance,
+      ...(input.preparedRun ? { harvest: input.preparedRun.run } : {}),
+    },
+    () => runHarvestChildInScope(input, env, openStore, workspacePath),
+  )
+}
+
+async function runHarvestChildInScope(
+  input: HarvestRunnerLaunch,
+  env: Record<string, string | undefined>,
+  openStore: StoreOpener,
+  workspacePath: string,
 ): Promise<void> {
   const fullStore: BuildStore = openStore(input.storeRef, env.AB_TOKEN)
   const ticketAuthority =

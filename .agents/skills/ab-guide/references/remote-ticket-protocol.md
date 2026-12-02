@@ -35,7 +35,9 @@ Every request is `POST /tickets/<operation>`, has `Content-Type: application/jso
 and requires `Authorization: Bearer <project credential>`. Authentication and
 registration checks precede body parsing and source construction. Owner admin
 is the explicit cross-project exception; internal operator signatures have no
-ticket authority.
+ticket authority. Clients may also send the optional, diagnostic
+`X-Autobuild-Caller` attribution header described in the remote store
+protocol's transport conventions; the service never authorizes on it.
 
 Project credentials are opaque `abp_1_<id>_<secret>` bearer values bound to one
 registered normalized repository. The service stores only a SHA-256 digest of

@@ -4,7 +4,7 @@
   "title": "Troubleshooting",
   "group": "reference",
   "description": "Diagnose configuration, idle dispatch, authentication, stalled builds, sandbox recovery steps, and project selection.",
-  "textHash": "f074ac9c6a04e0436ebaed44a70c5cc4ba995494a546e0d9d20447c39b1e662d",
+  "textHash": "e3075837e44264b74c2c1286abafbdcddd3b60118ebc9820b33c7c500b0c8688",
   "headings": [
     "Invalid configuration",
     "tick: idle with expected work",
@@ -16,12 +16,14 @@
     "A provision is cut off at teardown on several invocations",
     "A sandbox provisioning command fails or times out",
     "A stage keeps stopping at the work deadline",
+    "Store traffic burst or database pressure",
     "Remote project access"
   ],
   "code": [
     "bun ab models --available\nbun ab init --validate",
     "bun ab repository status\nbun ab builds --queued\nbun ab harvest status",
     "bun ab build status my-build\nbun ab builds --queued",
-    "stages: settlement 3.1s 6/11 (executions 5/9, harvest 1/2, sandboxes 0/0) · janitor 131.4s 4/12 (share) · sweep 40.2s 9/9 · intake 12.0s 1/1"
+    "stages: settlement 3.1s 6/11 (executions 5/9, harvest 1/2, sandboxes 0/0) · janitor 131.4s 4/12 (share) · sweep 40.2s 9/9 · intake 12.0s 1/1",
+    "{\"type\":\"autobuild.store-request\",\"method\":\"GET\",\"path\":\"/repos/…/events\",\"backend\":\"store\",\"status\":200,\"ms\":41,\"caller\":{\"kind\":\"dispatcher\",\"run\":\"host-dispatch-a1\",\"stage\":\"janitor\"},\"principal\":{\"kind\":\"project\",\"purpose\":\"dispatcher\",\"credential\":\"…\"}}"
   ]
 }

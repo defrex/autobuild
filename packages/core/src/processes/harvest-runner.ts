@@ -1,4 +1,5 @@
 import { accountRedactor, redactAccountStore } from '../store/account-redaction'
+import { type StoreCaller, withStoreCaller } from '../store/caller-attribution'
 import { creationAssignees } from '../ports/tickets/assignees'
 import { creationLabels } from '../ports/tickets/labels'
 import {
@@ -338,7 +339,26 @@ export class HarvestRunner {
     )
   }
 
+  /** Hosted requests the runner makes are attributed to it. Preparation is
+   * the dispatcher's own work under its lease, so it keeps the ambient
+   * dispatcher attribution. */
   async run(preparationOnly = false): Promise<HarvestRunnerResult> {
+    if (preparationOnly) return this.runInScope(true)
+    return withStoreCaller(this.runnerCaller(this.deps.preparedRun?.run), () =>
+      this.runInScope(false),
+    )
+  }
+
+  private runnerCaller(harvest: string | undefined): StoreCaller {
+    return {
+      kind: 'runner',
+      runner: 'harvest',
+      execution: this.deps.instance,
+      ...(harvest !== undefined ? { harvest } : {}),
+    }
+  }
+
+  private async runInScope(preparationOnly: boolean): Promise<HarvestRunnerResult> {
     const { store, repo, instance } = this.deps
     // An owning authority already lost (e.g. the dispatcher released its
     // lease before this launch ran): exit without touching the store.
@@ -481,28 +501,33 @@ export class HarvestRunner {
       }
       if (!run) throw new Error('prepared harvest run unavailable')
       if (preparationOnly) return { outcome: 'prepared', run: run.run, launch: initial }
-      try {
-        await this.ensureScanStep(run)
-        await this.controlBoundary(run.run)
-        const outcome = await this.executeWorkflow(run)
-        return { outcome, launch: initial, run: run.run }
-      } catch (error) {
-        if (
-          error instanceof HarvestLeaseLostError ||
-          error instanceof HarvestParkedSignal ||
-          error instanceof HarvestSuspendedSignal ||
-          error instanceof HarvestPersistenceError
-        ) {
-          throw error
+      const claimed = run
+      const launch = initial
+      // Execution carries the run id: on the local path it is known only now.
+      return await withStoreCaller(this.runnerCaller(claimed.run), async () => {
+        try {
+          await this.ensureScanStep(claimed)
+          await this.controlBoundary(claimed.run)
+          const outcome = await this.executeWorkflow(claimed)
+          return { outcome, launch, run: claimed.run }
+        } catch (error) {
+          if (
+            error instanceof HarvestLeaseLostError ||
+            error instanceof HarvestParkedSignal ||
+            error instanceof HarvestSuspendedSignal ||
+            error instanceof HarvestPersistenceError
+          ) {
+            throw error
+          }
+          if (error instanceof SessionFailure) {
+            await this.settleRecoveryExhaustion(claimed.run)
+            return { outcome: 'failed' as const, launch, run: claimed.run }
+          }
+          await this.recordWorkflowFailure(claimed.run, error)
+          await this.settleRecoveryExhaustion(claimed.run)
+          return { outcome: 'failed' as const, launch, run: claimed.run }
         }
-        if (error instanceof SessionFailure) {
-          await this.settleRecoveryExhaustion(run.run)
-          return { outcome: 'failed', launch: initial, run: run.run }
-        }
-        await this.recordWorkflowFailure(run.run, error)
-        await this.settleRecoveryExhaustion(run.run)
-        return { outcome: 'failed', launch: initial, run: run.run }
-      }
+      })
     } catch (error) {
       if (error instanceof HarvestSuspendedSignal)
         return { outcome: 'suspended', ...(run ? { run: run.run } : {}) }

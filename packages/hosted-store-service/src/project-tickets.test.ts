@@ -50,6 +50,7 @@ async function setup(extra: Record<string, string | undefined> = {}, publishConf
   const diagnostics: string[] = []
   const contexts: unknown[] = []
   const service = createHostedStoreService({
+    logRequest: () => {},
     openTicketPolicy: async () => new MemoryTicketPolicyStore(),
     env: { ...env, ...extra },
     diagnostic: (message) => diagnostics.push(message),

@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import type { DashboardRendererResolver } from './dashboard/render'
 import { loadDotEnv } from './dotenv'
 import { parseDispatchArgs } from './dispatch-args'
+import { withStoreCaller } from '../store/caller-attribution'
 import { DISPATCH_GENERATION_ENV, DISPATCH_CONDITIONAL_ENV } from './dispatch-launch-contract'
 export {
   usesGenericSessionlessSigintHandler,
@@ -29,13 +30,15 @@ export async function runBinary(
       const args = parseDispatchArgs(argv.slice(1), process.env)
       if (!args.viewer && !args.once && !args.repository) {
         const { selectDispatchMode } = await import('./dispatch-mode')
-        const mode = await selectDispatchMode({
-          ...args,
-          targetRepo: process.cwd(),
-          env: process.env,
-          exec: spawnExec,
-          stderr: console.error,
-        })
+        const mode = await withStoreCaller({ kind: 'dispatcher' }, () =>
+          selectDispatchMode({
+            ...args,
+            targetRepo: process.cwd(),
+            env: process.env,
+            exec: spawnExec,
+            stderr: console.error,
+          }),
+        )
         if (!mode.viewer) {
           const { launchDispatcher } = await import('./dispatch-launcher')
           return await launchDispatcher(argv)

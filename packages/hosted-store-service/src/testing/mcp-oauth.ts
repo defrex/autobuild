@@ -125,6 +125,7 @@ export function buildApp(
   const config = parseWebAuthEnv(env)
   const projects = options.projects ?? [REPO]
   const service = createHostedStoreService({
+    logRequest: () => {},
     openTicketPolicy: async () => new MemoryTicketPolicyStore(),
     openProjectRegistry: async () => testProjects(projects),
     env: options.serviceEnv ?? env,
