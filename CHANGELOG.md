@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## v1.17.0 — 2026-12-02
+
+This release makes builds more reliable: they now recover when setup leaves tracked files dirty, and sandbox provisioning is time-bounded and keeps its failure diagnostics. A harvest launched by the dispatcher can no longer take ownership of the repository lease. Hosted store requests are now attributed to the callers that made them. A new merged-build listing returns a limited number of results, and the descriptions of MCP repository arguments are clearer.
+
+- [#1451](https://github.com/defrex/autobuild/pull/1451) — Recover builds from tracked files dirtied by setup
+- [#1445](https://github.com/defrex/autobuild/pull/1445) — Attribute hosted store requests to their callers
+- [#1438](https://github.com/defrex/autobuild/pull/1438) — Bound sandbox provisioning and preserve failure diagnostics
+- [#1437](https://github.com/defrex/autobuild/pull/1437) — Prevent dispatcher-launched harvest from owning the repository lease
+- [#1433](https://github.com/defrex/autobuild/pull/1433) — Add bounded merged-build listing and clarify MCP repo arguments
+
 ## v1.16.0 — 2026-12-02
 
 This release makes hosted operation more reliable in two places. Builds whose start was deferred now carry into the next hosted dispatcher pass, so they are no longer dropped. Vercel sandbox provisioning that was abandoned partway through now resumes from its cloned base instead of starting over.
