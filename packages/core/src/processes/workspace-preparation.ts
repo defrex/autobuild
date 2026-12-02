@@ -55,6 +55,7 @@ export function decisionUsesWorkspace(decision: Decision): boolean {
     case 'raise-escalation':
     case 'recover-target-rewrite':
     case 'accept-target-rewrite':
+    case 'supersede-dirty-preparation':
       return false
     default: {
       const unclassified: never = decision

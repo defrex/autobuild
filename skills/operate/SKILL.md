@@ -334,6 +334,10 @@ Read events with a cursor or a small `--events` count; logs are long.
   target was force-pushed while it had work of its own. It restacks the build's
   own commits onto the current target; abort is the alternative. A leaf with no
   work recovers from a rewritten target by itself and raises nothing.
+  A `dirty-worktree` escalation names tracked files changed outside
+  `[[generated]]`, usually by `[commands].setup`; answer with guidance or a bare
+  retry, never abort: the build returns to implement to commit, revert or
+  regenerate them.
   Idle collecting or verification-failed nodes need no escalation and recollect
   for verification on the same head; children and contributions remain intact.
   Active work, pause, pending controls and merge intent refuse revision. Leaves

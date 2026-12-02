@@ -1766,7 +1766,14 @@ exit status, attempt, and output. Retries are bounded by
 `policy.maxSetupAttempts`; exhaustion blocks on a setup-targeted policy
 escalation without creating a phase or verification result. A failure after a
 base move stops dependent work the same way. Only a later successful attachment
-clears the current error projection. Other names run only when
+clears the current error projection. Setup must not modify tracked files: paths
+it newly changes outside `[[generated]]` raise `policy/dirty-worktree` naming
+them before the next phase runs (see
+[Answering blocked builds](answering-blocked-builds.md#dirty-tracked-worktree)).
+The check is skipped when that phase is a `reconcile`, whose resolver works on
+its own in-progress replay, and while an answered dirty-worktree recovery is
+pending; restack and reconcile preparation still classify tracked dirt before
+replaying. Other names run only when
 referenced by a configured check. A check's `command` value is the key in this
 map, not an inline shell command. The kernel passes the mapped string to a shell
 as written.
@@ -1789,7 +1796,7 @@ declares nothing, and restacks behave exactly as they do without it.
 - **Reload:** Hot: next dispatcher action captures the accepted value. A running invocation keeps its captured values.
 - **Local override:** Committed only: set in autobuild.toml.
 
-**Description:** Generated files that a declared command rebuilds. Restack replays that conflict only in these files are regenerated instead of reconciled by an agent.
+**Description:** Generated files that a declared command rebuilds. Restack replays that conflict only in these files are regenerated instead of reconciled by an agent, and uncommitted changes to them are discarded before a replay.
 
 **Constraints:** A path selector string may be declared by only one entry.
 
@@ -1856,6 +1863,10 @@ automatic restack and to every item of a node restack. The rules:
   to the agent as well; its context lists the generated files and their
   commands, and the agent rebuilds them with the command instead of
   hand-merging them.
+- Uncommitted changes to declared files, such as outputs `[commands].setup`
+  rewrote, are restored to `HEAD` before any restack or reconcile replay. Any
+  undeclared tracked change refuses preparation instead; see
+  [Tracked dirt before preparation](restacking.md#tracked-dirt-before-preparation).
 
 See [Generated-file conflicts](restacking.md#generated-file-conflicts) for the
 recorded facts and how status reports them.
