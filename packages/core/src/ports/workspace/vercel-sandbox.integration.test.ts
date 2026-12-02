@@ -43,6 +43,7 @@ import {
   parseVercelOperatorProbe,
   VERCEL_PROVISIONED_MARKER,
   VERCEL_PROVISION_ESTIMATE_MS,
+  VERCEL_RUNTIME_BOOTSTRAP_TIMEOUT_MS,
   VERCEL_WORKSPACE_PATH,
   VercelSandboxProvider,
   harvestSandboxName,
@@ -558,6 +559,32 @@ function runtimeReferenceFixtures() {
       usesRuntimeDefaultModel: true,
     },
   ]
+}
+
+const RUNTIME_SCRIPTS = [
+  'install-pi@0.84.4',
+  'pi --version 0.84.4',
+  'install-plugin@abc123',
+  'plugin --version 1.2.3',
+]
+
+/** The `sh -c` script a fake guest command ran, or '' for any other command. */
+function script(command: Record<string, unknown>): string {
+  return command.cmd === 'sh' ? ((command.args as string[] | undefined)?.[1] ?? '') : ''
+}
+
+/** Fails `runtime`'s preflight until its install has run at or after `from`:
+ * a workspace provisioned without the runtime. */
+function failsUntilInstalled(
+  sandbox: { commands: Array<Record<string, unknown>> },
+  from: number,
+  runtime: 'pi' | 'plugin',
+): (command: Record<string, unknown>) => boolean {
+  const preflight = runtime === 'pi' ? 'pi --version 0.84.4' : 'plugin --version 1.2.3'
+  const install = runtime === 'pi' ? 'install-pi@0.84.4' : 'install-plugin@abc123'
+  return (command) =>
+    script(command) === preflight &&
+    !sandbox.commands.slice(from).some((earlier) => script(earlier) === install)
 }
 
 function harness(
@@ -2202,7 +2229,7 @@ describe('VercelSandboxProvider', () => {
     expect((commands[detached - 1]!.args as string[])[1]).toBe('plugin --version 1.2.3')
   })
 
-  test('runner preflight reads runtime references updated after provisioning', async () => {
+  test('a relaunch installs a runtime selected after provisioning, then preflights it', async () => {
     let references = runtimeReferenceFixtures().filter((group) => group.runtime === 'pi')
     const h = harness({
       provisionRuntimes: true,
@@ -2213,19 +2240,115 @@ describe('VercelSandboxProvider', () => {
       baseBranch: 'main',
       branch: 'ab/remote-build',
     })
+    // The role change selects `plugin`, which this workspace never installed.
     references = runtimeReferenceFixtures().filter((group) => group.runtime === 'plugin')
-    h.sandbox.failCommand = (command) =>
-      command.cmd === 'sh' && (command.args as string[])[1] === 'plugin --version 1.2.3'
+    const provisioned = h.sandbox.commands.length
+    h.sandbox.failCommand = failsUntilInstalled(h.sandbox, provisioned, 'plugin')
 
-    await expect(
-      h.provider.buildExecution.start({
-        slug: 'remote-build',
-        storeRef: 'https://store.example.test',
-        instance: 'i-hot-runtime-preflight',
-        workspaceRef: workspace.ref,
-      }),
-    ).rejects.toThrow(/runtime "plugin" preflight failed.*role "plan" alternate\[0\]/)
-    expect(h.sandbox.commands.some((command) => command.detached === true)).toBe(false)
+    await h.provider.buildExecution.start({
+      slug: 'remote-build',
+      storeRef: 'https://store.example.test',
+      instance: 'i-role-change',
+      workspaceRef: workspace.ref,
+    })
+    const since = h.sandbox.commands.slice(provisioned)
+    const runtime = since.filter((command) => RUNTIME_SCRIPTS.includes(script(command)))
+    expect(runtime.map(script)).toEqual([
+      'plugin --version 1.2.3',
+      'install-plugin@abc123',
+      'plugin --version 1.2.3',
+    ])
+    expect(runtime.every((command) => command.cwd === VERCEL_WORKSPACE_PATH)).toBe(true)
+    expect(
+      runtime.every(
+        (command) => (command.env as Record<string, string>).ANTHROPIC_API_KEY === 'runtime-secret',
+      ),
+    ).toBe(true)
+    // The healthy-path preflight keeps today's unbounded relaunch; the repair
+    // install and second preflight run under the provisioning runtime bound.
+    expect(runtime.map((command) => command.timeoutMs)).toEqual([
+      undefined,
+      VERCEL_RUNTIME_BOOTSTRAP_TIMEOUT_MS,
+      VERCEL_RUNTIME_BOOTSTRAP_TIMEOUT_MS,
+    ])
+    const detached = since.filter((command) => command.detached === true)
+    expect(detached).toHaveLength(1)
+    expect(since.indexOf(detached[0]!)).toBeGreaterThan(since.indexOf(runtime.at(-1)!))
+  })
+
+  test('a relaunch repairs only the runtime whose preflight fails', async () => {
+    const h = harness({ provisionRuntimes: true })
+    const workspace = await h.provider.provision({
+      repo: '/repo',
+      baseBranch: 'main',
+      branch: 'ab/remote-build',
+    })
+    const provisioned = h.sandbox.commands.length
+    h.sandbox.failCommand = failsUntilInstalled(h.sandbox, provisioned, 'plugin')
+
+    await h.provider.buildExecution.start({
+      slug: 'remote-build',
+      storeRef: 'https://store.example.test',
+      instance: 'i-partial-repair',
+      workspaceRef: workspace.ref,
+    })
+    const since = h.sandbox.commands.slice(provisioned)
+    expect(
+      since.filter((command) => RUNTIME_SCRIPTS.includes(script(command))).map(script),
+    ).toEqual([
+      'pi --version 0.84.4',
+      'plugin --version 1.2.3',
+      'install-plugin@abc123',
+      'plugin --version 1.2.3',
+    ])
+    expect(since.filter((command) => command.detached === true)).toHaveLength(1)
+  })
+
+  test('a failed repair names the runtime, its selecting role and the failed step', async () => {
+    for (const failing of ['install', 'preflight'] as const) {
+      let references = runtimeReferenceFixtures().filter((group) => group.runtime === 'pi')
+      const h = harness({ provisionRuntimes: true, runtimeReferences: () => references })
+      const workspace = await h.provider.provision({
+        repo: '/repo',
+        baseBranch: 'main',
+        branch: 'ab/remote-build',
+      })
+      references = runtimeReferenceFixtures().filter((group) => group.runtime === 'plugin')
+      const provisioned = h.sandbox.commands.length
+      h.sandbox.failCommand = (command) =>
+        script(command) === 'plugin --version 1.2.3' ||
+        (failing === 'install' && script(command) === 'install-plugin@abc123')
+      h.sandbox.failureStderr = 'registry denied credential runtime-secret; manifest unavailable'
+
+      let rejection: unknown
+      try {
+        await h.provider.buildExecution.start({
+          slug: 'remote-build',
+          storeRef: 'https://store.example.test',
+          instance: `i-repair-${failing}`,
+          workspaceRef: workspace.ref,
+        })
+      } catch (error) {
+        rejection = error
+      }
+      expect(rejection).toBeInstanceOf(Error)
+      const message = (rejection as Error).message
+      expect(message).toMatch(
+        failing === 'install'
+          ? /runtime "plugin" install failed after its preflight failed in an existing workspace \(selected by role "plan" alternate\[0\]\); fix workspace\.config\.runtimeProvisioning\.plugin\.install/
+          : /runtime "plugin" preflight failed after install \(selected by role "plan" alternate\[0\]\); fix workspace\.config\.runtimeProvisioning\.plugin\.preflight/,
+      )
+      expect(message).toContain('manifest unavailable')
+      expect(message).toContain('[REDACTED]')
+      expect(message).not.toContain('runtime-secret')
+      const since = h.sandbox.commands.slice(provisioned).map(script)
+      expect(since.filter((line) => RUNTIME_SCRIPTS.includes(line))).toEqual(
+        failing === 'install'
+          ? ['plugin --version 1.2.3', 'install-plugin@abc123']
+          : ['plugin --version 1.2.3', 'install-plugin@abc123', 'plugin --version 1.2.3'],
+      )
+      expect(h.sandbox.commands.some((command) => command.detached === true)).toBe(false)
+    }
   })
 
   test('missing provisioning remediation round-trips exotic runtime names as TOML keys', async () => {
@@ -3623,6 +3746,40 @@ describe('VercelSandboxProvider harvestExecution', () => {
     )
     expect(envelope.instance).toBe('host-harvest-i2')
     expect(envelope.supervision).toEqual({ kind: 'environment' })
+  })
+
+  test('a reused harvest environment installs a runtime selected after it was provisioned', async () => {
+    let references = runtimeReferenceFixtures().filter((group) => group.runtime === 'pi')
+    const h = harness({ provisionRuntimes: true, runtimeReferences: () => references })
+    const first = await h.provider.harvestExecution.start({
+      storeRef: 'https://store.example.test',
+      repo: ORIGIN,
+      instance: 'host-harvest-i1',
+      baseBranch: 'main',
+    })
+    expect(await first.completion).toEqual({ exitCode: 0 })
+    references = runtimeReferenceFixtures().filter((group) => group.runtime === 'plugin')
+    const commandsBefore = h.sandbox.commands.length
+    h.sandbox.failCommand = failsUntilInstalled(h.sandbox, commandsBefore, 'plugin')
+
+    const second = await h.provider.harvestExecution.start({
+      storeRef: 'https://store.example.test',
+      repo: ORIGIN,
+      instance: 'host-harvest-i2',
+      baseBranch: 'main',
+    })
+    expect(await second.completion).toEqual({ exitCode: 0 })
+    expect(h.creates).toBe(1)
+    const since = h.sandbox.commands.slice(commandsBefore)
+    const runtime = since.filter((command) => RUNTIME_SCRIPTS.includes(script(command)))
+    expect(runtime.map(script)).toEqual([
+      'plugin --version 1.2.3',
+      'install-plugin@abc123',
+      'plugin --version 1.2.3',
+    ])
+    const detached = since.filter((command) => command.detached === true)
+    expect(detached).toHaveLength(1)
+    expect(since.indexOf(detached[0]!)).toBeGreaterThan(since.indexOf(runtime.at(-1)!))
   })
 
   test('a reused harvest environment reporting Bun 1.4.0 is brought to the pin before launch', async () => {
