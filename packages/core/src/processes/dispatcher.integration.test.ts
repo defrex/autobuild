@@ -10992,7 +10992,7 @@ command = "run"
     expect({ reaps, launches }).toEqual({ reaps: 0, launches: 0 })
   }, 60_000)
 
-  test('the deferred-work stage reads only carried builds at 100 and 100,000 events', async () => {
+  test('the deferred-work stage reads only carried builds and attempts at 100 and 100,000 events', async () => {
     await deferredWorkReadBudget()
   }, 60_000)
 
