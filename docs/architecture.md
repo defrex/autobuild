@@ -1591,7 +1591,7 @@ listing every build.
 
 Positions are ordered. `packages/core/src/store/build-feed.ts` holds the shared
 changed-builds feed and paged-listing vocabulary (`listBuildsChangedSince`,
-`listBuildsPage`, cursor and position codecs). Each build's latest position
+`listBuildsPage`, `listMergedBuildsPage`, windows, cursor and position codecs). Each build's latest position
 lives in `build_change_positions`, written by the same trigger that advances
 the counter (memory: a one-node-per-build linked list); its first creation
 backfills existing builds once at a bumped head. The paged listing's filters
@@ -1610,6 +1610,16 @@ adapter keeps the same classes as sorted slug lists, moved in the step that
 writes the fact or `updatedAt`. Its first creation backfills existing builds
 once from their latest relevant events. The PostgreSQL DDL is additive, like
 the counter's, and must be migrated before the service rollout.
+The merged listing (`listMergedBuildsPage`, behind `builds.list` scope
+`merged`) reads four more `build_listing_facts` columns added by guarded
+`ALTER`s: `merged_at` (the merging `build.completed`'s `ts`), `pr_number`,
+`pr_url` and `target`, kept by their own separately named triggers so an older
+release's migrate never strips them. One partial index on `(repo, merged_at,
+slug)` makes a page one backward range scan in merge-time order; the memory
+adapter keeps a sorted merged-slug list. Adding the columns backfills every row
+once. `operator/merged-builds.ts` maps one page into the tool answer with no
+further read, and `operator/repo-argument.ts` holds the `repo` argument
+contract every operator binding reports.
 `detail.ts` projects chronological session history from the same retained log,
 including a distinct transcriptless `reclaimed` ending, and `transcript.ts`
 heuristically presents ordinary opaque transcript artifacts with a raw

@@ -269,6 +269,14 @@ describe('agent tool registry contract', () => {
     })
     const call = api(server)
     const runTool = toolFor(world)
+    for (const slug of ['shipped-a', 'shipped-b']) {
+      await world.store.createBuild({ slug, repo, ticket: { source: 'file', id: slug } })
+      await world.store.append(slug, {
+        actor: { kind: 'dispatcher' },
+        type: 'build.completed',
+        payload: { outcome: 'merged' },
+      })
+    }
     for (const scope of ['active', 'queued', 'all', undefined]) {
       const route = await call(
         'GET',
@@ -281,6 +289,31 @@ describe('agent tool registry contract', () => {
       expectEqual(tool, route.body)
       expectJsonClean(tool)
     }
+    const first = (await runTool('builds.list', { repo, scope: 'merged', limit: 1 })) as {
+      builds: unknown[]
+      next: string
+    }
+    expect(first.builds).toHaveLength(1)
+    for (const window of [
+      { limit: 1 },
+      { limit: 1, cursor: first.next },
+      { since: '2000-01-01T00:00:00Z', until: '2999-01-01T00:00:00Z' },
+    ]) {
+      const query = new URLSearchParams({ scope: 'merged' })
+      for (const [name, value] of Object.entries(window)) query.set(name, String(value))
+      const route = await call(
+        'GET',
+        `/operator/v1/repos/${encodeURIComponent(repo)}/builds?${query}`,
+      )
+      const tool = await runTool('builds.list', { repo, scope: 'merged', ...window })
+      expectEqual(tool, route.body)
+      expectJsonClean(tool)
+    }
+    const misplaced = await call(
+      'GET',
+      `/operator/v1/repos/${encodeURIComponent(repo)}/builds?scope=all&since=2000-01-01T00:00:00Z`,
+    )
+    expect(misplaced.status).toBe(400)
   })
 
   test('builds.get matches the build detail route', async () => {
@@ -1520,6 +1553,7 @@ describe('agent tool registry contract', () => {
     })
     const rejections: [string, unknown][] = [
       ['builds.list', { repo, scope: 'nope' }],
+      ['builds.list', { repo, scope: 'active', since: '2026-01-01T00:00:00Z' }],
       ['builds.list', { slug: 'demo' }],
       ['builds.events', { repo, slug: 'demo', cursor: -1 }],
       ['builds.events', { repo, slug: 'demo', cursor: 0, waitSeconds: 31 }],

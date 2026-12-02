@@ -46,7 +46,13 @@ import type {
   SubscribeOptions,
   Unsubscribe,
 } from './types'
-import type { BuildPage, BuildPageOptions, ChangedBuilds } from './types'
+import type {
+  BuildPage,
+  BuildPageOptions,
+  ChangedBuilds,
+  MergedBuildPage,
+  MergedBuildPageOptions,
+} from './types'
 import type {
   TicketAsset,
   TicketAssetInput,
@@ -272,6 +278,13 @@ export function scopeLocalStoreToPhaseSession(
     async listBuildsPage(repo: string, opts?: BuildPageOptions): Promise<BuildPage> {
       own('listBuildsPage', 'repo', repo)
       return store.listBuildsPage(repo, opts)
+    },
+    async listMergedBuildsPage(
+      repo: string,
+      opts?: MergedBuildPageOptions,
+    ): Promise<MergedBuildPage> {
+      own('listMergedBuildsPage', 'repo', repo)
+      return store.listMergedBuildsPage(repo, opts)
     },
     async listBuilds(): Promise<BuildRecord[]> {
       return admin('listBuilds')
@@ -664,7 +677,10 @@ export function scopeLocalStoreToPhaseSession(
       _id: string,
       _artifacts: ArtifactInput[],
       _makeEvent: (deposited: SessionArtifactMeta[]) => SessionEventWrite<T>,
-    ): Promise<{ event: SessionEventEnvelope<T>; artifacts: SessionArtifactMeta[] }> {
+    ): Promise<{
+      event: SessionEventEnvelope<T>
+      artifacts: SessionArtifactMeta[]
+    }> {
       return admin('appendSessionWithArtifacts')
     },
     putSessionArtifact(_id: string, _artifact: ArtifactInput): Promise<SessionArtifactMeta> {
@@ -713,6 +729,7 @@ const JUDGE_REFUSED: Record<
   getRepoChangePosition: 'read',
   listBuildsChangedSince: 'read',
   listBuildsPage: 'read',
+  listMergedBuildsPage: 'read',
   appendIfCurrent: 'write',
   appendWithArtifacts: 'write',
   appendWithArtifactsIfCurrent: 'write',
@@ -788,7 +805,10 @@ const JUDGE_REFUSED: Record<
 export const JUDGE_REFUSED_MEMBERS = Object.freeze(
   Object.entries(JUDGE_REFUSED)
     .filter(([, kind]) => kind !== 'property')
-    .map(([name, kind]) => ({ name: name as keyof BuildStore, kind: kind as 'read' | 'write' })),
+    .map(([name, kind]) => ({
+      name: name as keyof BuildStore,
+      kind: kind as 'read' | 'write',
+    })),
 )
 
 function judgeError(scope: JudgeScope, operation: string, message: string): PhaseSessionError {
