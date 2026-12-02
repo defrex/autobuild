@@ -1270,6 +1270,16 @@ build as `recoveryDeferred` (or `provisioningDeferred` for a provision that
 needs about 150 s), logs `build <slug>: <step> deferred by the invocation
 budget`, never reports idle, and records it in `dispatcher.work-deferred`, so
 the next invocation runs that build first, within half of its window.
+Every start a bounded invocation admits but does not finish is carried this
+way. That includes the first provision of a build intake just claimed, which
+the next invocation runs by completing the build's dispatch. It also includes a
+launch the work deadline cuts after its execution lease was claimed, logged as
+step `launch`. Teardown releases that lease, after fencing the sandbox when the
+provider start was already requested. When teardown cannot confirm the fence or
+the release, the entry keeps the cut execution's instance, and the next
+invocation fences or releases it before anything else. A carried build keeps
+its slot. Its entry retires without launching anything when the build is
+aborted, discarded, paused or no longer needs the start.
 No stage consumes a bounded invocation: each starts items only within its share
 of the time left when it begins (half for deferred work, the janitor and the
 lease sweep, a quarter for the others; intake runs to the work deadline), and

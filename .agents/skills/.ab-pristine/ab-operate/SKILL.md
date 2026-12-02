@@ -1131,10 +1131,13 @@ slow cold resume of a stopped sandbox: retry, or suggest raising
 `at step cleanup` points at sandbox or provider state worth checking before a
 retry; `at step preserve` at the checkout, forge credentials or branch.
 A dispatch log line `build X: resume deferred by the invocation budget` (or
-`provision deferred`), counted as `recoveryDeferred` or `provisioningDeferred`,
-is normal: nothing is charged and the next invocation runs that build first.
-The same build deferring across several invocations means the hosted budget
-cannot fit that work: report it, and do not retry it.
+`provision deferred`, or `launch deferred` for a launch the work deadline cut),
+counted as `recoveryDeferred` or `provisioningDeferred`, is normal: nothing is
+charged, the build keeps its slot, and the next invocation runs that build
+first. The same build deferring across several invocations means the hosted
+budget cannot fit that work: report it, and do not retry it. A `fence` line that
+repeats with an infrastructure failure at step `fence` means the provider
+cannot confirm the sandbox stopped: check the sandbox.
 Each hosted invocation logs `stages:` with time and items per stage, and `ab
 repository status` shows the latest as `last pass stages:`. `(share)` on a
 stage is normal under load. Settlement, janitor, hand-back, recovery, resume
