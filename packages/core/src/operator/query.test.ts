@@ -267,9 +267,9 @@ describe('operator query wiring', () => {
       scope: 'all',
       now,
     })
-    // The view's discovery read is the only digest read; no build log is read
-    // twice (a snapshot-less cold start reads each once).
-    expect(counting.counts.get('getRepoBuildDigests')).toBe(1)
+    // Explicit listing stays complete without an eager digest-map read.
+    // A snapshot-less cold start reads each build history once.
+    expect(counting.counts.get('getRepoBuildDigests')).toBeUndefined()
     expect(new Set(counting.eventSlugs).size).toBe(4)
     expect(summaries).toEqual(await legacyList(store, 'all'))
   })
