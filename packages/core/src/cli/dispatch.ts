@@ -1758,6 +1758,9 @@ class DispatchLoop {
           ? {
               workSignal: this.opts.invocationBudget.work,
               teardownWrite: this.teardownWrite(this.opts.invocationBudget),
+              // Bounded teardown writes the pass state once, after cut starts
+              // and provisioning abandonment settle (#1493).
+              ...(this.opts.once === true ? { passStateInTeardown: true } : {}),
             }
           : {}),
       })
@@ -5859,6 +5862,18 @@ class DispatchLoop {
       withInvocationSignal(budget.cleanup, () => this.dispatcher.stopProvisioning()),
       budget.cleanup,
     )
+    // The pass's one pass-state write (#1493), once every late carry is known.
+    const passState = untilAborted(
+      withInvocationSignal(budget.cleanup, async () => {
+        await Promise.allSettled([starts, provisioning])
+        await this.dispatcher.persistPassState()
+        const failure = this.dispatcher.passStateFailure()
+        if (failure !== undefined) this.warn(`pass state not recorded: ${failure}`)
+      }),
+      budget.cleanup,
+    ).catch((error: unknown) =>
+      this.warn(`pass state not recorded: ${formatDispatcherError(error)}`),
+    )
     const optional = untilAborted(
       withInvocationSignal(budget.cleanup, async () => {
         this.localHarvestShutdown.abort()
@@ -5870,7 +5885,7 @@ class DispatchLoop {
       }),
       budget.cleanup,
     )
-    const cleanup = await Promise.allSettled([provisioning, optional, summary, starts])
+    const cleanup = await Promise.allSettled([provisioning, optional, summary, starts, passState])
     await untilAborted(
       withInvocationSignal(budget.final, () => this.releaseRepoLease()),
       budget.final,
@@ -5894,13 +5909,7 @@ class DispatchLoop {
           (error: unknown) => this.warn(`${what} not recorded: ${formatDispatcherError(error)}`),
         ),
       )
-    // The next invocation continues after the visit the deadline cut short.
-    // A no-op when the pass already recorded its positions; the write itself
-    // goes through teardownWrite.
-    write('pass positions', () => this.dispatcher.persistPassPositions())
-    // The continuations the pass could not reach run first next pass (#1491);
-    // carried before the summary below, which counts them.
-    write('continuation carries', () => this.dispatcher.persistContinuationCarries())
+    // Positions and carries reach the pass state teardown writes beside this.
     write('janitor visit samples', () => this.dispatcher.persistJanitorVisits())
     const cut = this.stagesPrinted ? undefined : this.dispatcher.passReport()
     const stages = cut?.stages

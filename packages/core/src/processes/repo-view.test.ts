@@ -217,6 +217,51 @@ test('own writes re-read only the changed records, never the roster', async () =
   expect(calls).toEqual([])
 })
 
+test('a noted external change re-reads exactly that record and digest (#1493)', async () => {
+  const store = new MemoryBuildStore()
+  await store.ensureRepo('repo')
+  await store.createBuild({ slug: 'a', repo: 'repo' })
+  const records: string[] = []
+  const digests: string[] = []
+  const counted = new Proxy(store, {
+    get(target, key) {
+      if (key === 'getBuild')
+        return async (slug: string) => {
+          records.push(slug)
+          return target.getBuild(slug)
+        }
+      if (key === 'getReducerValue')
+        return async (...args: Parameters<BuildStore['getReducerValue']>) => {
+          if (args[1].reducer === 'buildDigest' && args[0].kind === 'build')
+            digests.push(args[0].slug)
+          return target.getReducerValue(...args)
+        }
+      const value = Reflect.get(target, key, target)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+  const view = new RepoViewStore(counted, { repo: 'repo' })
+  await view.refresh()
+  await view.getRepoBuildDigests('repo')
+  // Writes made directly on the backing store, after the view's snapshot.
+  await store.createBuild({ slug: 'late', repo: 'repo' })
+  await store.append('a', { actor: KERNEL, type: 'build.aborted', payload: {} })
+  records.length = digests.length = 0
+  // Without a note, the cached snapshot is served.
+  expect([...(await view.getRepoBuildDigests('repo')).keys()]).toEqual(['a'])
+  expect((await view.getRepoBuildDigests('repo')).get('a')?.terminal).toBeUndefined()
+  expect([records, digests]).toEqual([[], []])
+  view.noteChanged(['late', 'a'])
+  const served = await view.getRepoBuildDigests('repo')
+  expect([...served.keys()].toSorted()).toEqual(['a', 'late'])
+  expect(served.get('a')?.terminal).toBe('aborted')
+  expect(records.toSorted()).toEqual(['a', 'late'])
+  expect(digests.toSorted()).toEqual(['a', 'late'])
+  records.length = digests.length = 0
+  await view.getRepoBuildDigests('repo')
+  expect([records, digests]).toEqual([[], []])
+})
+
 test('journal refresh samples metadata once and publishes facts atomically', async () => {
   const { store, view } = await setup()
   const calls: string[] = []

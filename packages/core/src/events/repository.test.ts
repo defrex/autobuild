@@ -6,6 +6,7 @@ import { DISPATCHER, KERNEL, agentActor, humanActor } from './envelope'
 import {
   isHarvestEvent,
   JANITOR_OPERATION_NAMES,
+  MAX_PASS_STATE_PENDING,
   janitorVisitsArtifactSchema,
   validateRepositoryEventWrite,
   type RepositoryEvent,
@@ -925,6 +926,37 @@ test('an intended preparation may carry a work-deadline stamp and a deferred cla
     claimedState: z.string(),
   })
   expect(projectPayload(older, stamped)).toEqual(base)
+})
+
+test('pass state is a bounded dispatcher fact whose loop positions exclude the janitor (#1493)', () => {
+  const write =
+    (payload: unknown, actor = DISPATCHER) =>
+    () =>
+      validateRepositoryEventWrite({ actor, type: 'dispatcher.pass-state', payload })
+  const state = {
+    watermark: '42',
+    repositoryWakeSeq: 7,
+    backstopAt: '2026-12-02T12:00:00.000Z',
+    pending: ['a', 'b'],
+    sweep: { after: 'a' },
+    safetyPolls: [{ slug: 'pr', at: '2026-12-02T12:01:00.000Z' }],
+    deferred: { builds: [{ slug: 'x', step: 'launch' }], starts: [3] },
+    cursors: { sweep: 'parked' },
+  }
+  expect(write(state)().payload).toEqual(state)
+  expect(write({ pending: [], deferred: { builds: [] }, cursors: {} })().payload).toEqual({
+    pending: [],
+    deferred: { builds: [] },
+    cursors: {},
+  })
+  expect(write(state, KERNEL)).toThrow()
+  expect(write({ ...state, cursors: { janitor: 'a' } })).toThrow()
+  expect(write({ ...state, watermark: '-1' })).toThrow()
+  expect(write({ ...state, watermark: '01' })).toThrow()
+  expect(write({ ...state, pending: [''] })).toThrow()
+  const over = Array.from({ length: MAX_PASS_STATE_PENDING + 1 }, (_, i) => `b-${i}`)
+  expect(write({ ...state, pending: over })).toThrow()
+  expect(write({ ...state, pending: over.slice(1) })().payload).toBeDefined()
 })
 
 test('pass positions are a dispatcher fact over rotated loops; stage records are bounded', () => {

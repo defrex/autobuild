@@ -91,6 +91,18 @@ import {
   type PassStageRecord,
   type RotatedPassPart,
 } from './pass-stages'
+import {
+  FORGE_SAFETY_POLL_INTERVAL_MS,
+  canonicalPassState,
+  nextPassState,
+  passStateEqual,
+  planJanitorSelection,
+  loadedPassState,
+  waitsOnForge,
+  type JanitorSelection,
+  type JanitorWake,
+  type PassState,
+} from './pass-state'
 import { guardForge, ForgeCooldown } from '../kernel/guarded-forge'
 import {
   CI_FAILURE_PREVIEW,
@@ -1069,10 +1081,14 @@ export interface TickOpts {
   /** Bounded invocation's teardown write scope: runs one write under the
    * cleanup phase's signal. A budget deferral noted after `workSignal`
    * aborted (a recovery whose cleanup stop ran into the work deadline) still
-   * records its `dispatcher.work-deferred` hint through it, while the
+   * records its `dispatcher.pass-state` carry through it, while the
    * repository lease is held, so the next invocation serves it first. Absent
    * ⇒ such a late hint write is skipped. */
   teardownWrite?: <T>(write: () => Promise<T>) => Promise<T>
+  /** Bounded teardown writes this pass's `dispatcher.pass-state`
+   * (`Dispatcher.persistPassState`) after cut starts and provisioning
+   * abandonment settle, so `tick()` writes none itself (#1493). */
+  passStateInTeardown?: boolean
 }
 
 /** Deadline-gated work a bounded invocation can defer for budget: a
@@ -1458,6 +1474,14 @@ export class Dispatcher {
     return children
   }
 
+  /** A ticket this pass moved changes what node observations see: a node
+   * observed later in the pass, such as one a child's completion fanned out
+   * to (#1493), reads the tracker again rather than this pass's sample. */
+  private ticketsMoved(): void {
+    this.integrationInputs = undefined
+    this.integrationPublicationInputs = undefined
+  }
+
   private observeIntegration(slug: string, publication = false) {
     const rejectedState = this.rejectedState()
     return observeIntegration(
@@ -1655,8 +1679,6 @@ export class Dispatcher {
   /** Per bounded tick: continuations this pass carried to the next one. */
   private readonly tickContinuationCarries = new Set<string>()
   private continuationCarriesFinalized = false
-  /** This pass's one teardown write of its continuation carries. */
-  private continuationCarriesWritten: Promise<void> | undefined
   /** Per tick, in carried order: the durable `dispatcher.work-deferred` hint
    * entries not yet retired. An entry leaves only through `retireCarried`,
    * after its own early-stage pass showed it no longer needs priority. */
@@ -1685,16 +1707,38 @@ export class Dispatcher {
   private recordedPreparationCarries: CarriedPreparation[] = []
   /** The current tick's options, for writes made from deferral sites. */
   private tickOpts: TickOpts = {}
-  /** Serializes hint writes so concurrent deferral notes never race. */
-  private deferralWrites: Promise<void> = Promise.resolve()
   /** Per tick: time and items per stage of a bounded pass (#1409). */
   private pass = new PassStageTracker(() => this.deps.clock().getTime())
-  /** Per tick: the rotated loops' positions read from the durable
-   * `dispatcher.pass-cursors` hint, and those this pass leaves. */
+  /** Per tick: the rotated loops' positions read from the durable pass
+   * state, and those this pass leaves. */
   private passCursors: PassCursors = {}
   private nextPassCursors: PassCursors = {}
-  private passCursorsPersisted = false
-  private passCursorWriteFailure: string | undefined
+  /** Per tick (#1493): the `dispatcher.pass-state` the repository facts
+   * recorded, if any, and the state this pass starts from: that one, or one
+   * seeded once from the legacy `dispatcher.work-deferred` and
+   * `dispatcher.pass-cursors` facts. Undefined until `runTick` loads it. */
+  private recordedPassState: PassState | undefined
+  private passStateBase: PassState = loadedPassState({})
+  private passStateLoaded = false
+  /** Per tick: what the wake reads answered, the builds due by now and the
+   * latest repository wake seq; undefined wake when `runTick` made no read. */
+  private tickWake: JanitorWake | undefined
+  private tickDue: string[] = []
+  private tickRepositoryWakeSeq: number | undefined
+  /** Per tick: the instant the wake reads took as now, which the janitor's
+   * selection and the pass state reuse. */
+  private tickNow: Date | undefined
+  /** Per tick: why the wake reads failed, reported once by the janitor. */
+  private wakeDiagnostic: string | undefined
+  /** Per tick: the janitor's selection, whether its stage started, and the
+   * selected builds whose visit finished. */
+  private janitorPlan: JanitorSelection | undefined
+  private janitorStageStarted = false
+  private readonly janitorFinished = new Set<string>()
+  private readonly janitorStarted = new Set<string>()
+  /** This pass's one pass-state write, shared by every later caller. */
+  private passStateWritten: Promise<void> | undefined
+  private passStateWriteFailure: string | undefined
   /** True while a bounded pass runs: its listings are unfiltered and each
    * build acted on is checked for mixed-version deferral itself (#1409). */
   private boundedListings = false
@@ -2018,8 +2062,13 @@ export class Dispatcher {
     this.janitorVisitsBuffered = false
     this.janitorDeposit = undefined
     this.janitorVisitWriteFailure = undefined
-    this.passCursorsPersisted = false
-    this.passCursorWriteFailure = undefined
+    this.passStateWritten = undefined
+    this.passStateWriteFailure = undefined
+    this.passStateLoaded = false
+    this.janitorPlan = undefined
+    this.janitorStageStarted = false
+    this.janitorFinished.clear()
+    this.janitorStarted.clear()
     this.compatibilityVerdicts.clear()
     this.boundedListings = opts.deadlineAt !== undefined
     try {
@@ -2033,9 +2082,10 @@ export class Dispatcher {
         this.finalizeContinuationCarries()
         this.finalizeParkedCarries()
         this.startCarryFinal = true
-        await this.persistDeferrals()
-        await this.persistPassCursors()
       }
+      // One pass-state write (#1493); a bounded invocation's teardown makes
+      // it instead, after cut starts and provisioning abandonment settle.
+      if (opts.passStateInTeardown !== true) await this.persistPassState()
       await this.persistJanitorVisits()
       this.finishDeferrals(report)
       report.janitorDiagnostics.push(...this.tickAbandonments)
@@ -2049,7 +2099,7 @@ export class Dispatcher {
       return report
     } catch (error) {
       try {
-        if (opts.deadlineAt !== undefined) await this.persistPassCursors()
+        if (opts.passStateInTeardown !== true) await this.persistPassState()
       } catch {
         // The tick's own failure is the one reported.
       }
@@ -2136,13 +2186,16 @@ export class Dispatcher {
     this.tickSettled.clear()
     this.tickContinuationCarries.clear()
     this.continuationCarriesFinalized = false
-    this.continuationCarriesWritten = undefined
     this.carriedOutstanding.clear()
     this.tickPreparationCarries.clear()
     this.carriedPreparationsOutstanding.clear()
     this.tickResumedAttempts.clear()
-    this.deferralWriteFailure = undefined
     this.tickOpts = opts
+    this.tickWake = undefined
+    this.tickDue = []
+    this.tickRepositoryWakeSeq = undefined
+    this.tickNow = undefined
+    this.wakeDiagnostic = undefined
     this.admissionBoundary = false
     this.claimsEvaluated = false
     this.forcedDeferralKey = undefined
@@ -2150,9 +2203,18 @@ export class Dispatcher {
     // tick is observed by the next tick, never half-way through this one.
     this.deps.config = this.deps.getConfig?.() ?? this.deps.config
     if (opts.viewRefreshed !== true) await this.store.refresh()
-    // The durable deferral hint from the previous invocation: zero extra
-    // reads, it is part of the repository facts the refresh reduced.
-    const deferredWork = this.store.repositoryFacts().deferredWork
+    // The durable pass state from the previous invocation (#1493): zero
+    // extra reads, it is part of the repository facts the refresh reduced.
+    // Without one, the legacy carries and cursors seed it once.
+    const loadedFacts = this.store.repositoryFacts()
+    this.passStateBase = loadedPassState(loadedFacts)
+    // A newer legacy carry or cursor fact merged into the base supersedes the
+    // recorded state: the pass writes, so the legacy fact stops applying.
+    const recorded =
+      loadedFacts.passState === undefined ? undefined : canonicalPassState(loadedFacts.passState)
+    this.recordedPassState = passStateEqual(recorded, this.passStateBase) ? recorded : undefined
+    this.passStateLoaded = true
+    const deferredWork = this.passStateBase.deferred
     this.recordedDeferrals = (deferredWork?.builds ?? []).map(({ slug, step, instance }) => ({
       slug,
       step,
@@ -2177,11 +2239,8 @@ export class Dispatcher {
     // Carried start requests (#1460): only a bounded pass reads or rewrites them.
     this.recordedStarts = deferredWork?.starts === undefined ? undefined : [...deferredWork.starts]
     if (opts.deadlineAt !== undefined) this.carriedStarts = [...(this.recordedStarts ?? [])]
-    // The rotated loops' positions, from the same reduced facts: no read.
-    this.passCursors =
-      opts.deadlineAt === undefined
-        ? {}
-        : { ...(this.store.repositoryFacts().passCursors?.cursors ?? {}) }
+    // The rotated loops' positions, from the same state: no read.
+    this.passCursors = opts.deadlineAt === undefined ? {} : { ...this.passStateBase.cursors }
     this.nextPassCursors = { ...this.passCursors }
     for (const { slug, step, instance } of this.recordedDeferrals)
       if (!this.carriedOutstanding.has(slug))
@@ -2190,6 +2249,8 @@ export class Dispatcher {
           visited: false,
           ...(instance !== undefined ? { instance } : {}),
         })
+    // Which builds woke, which are due, before any stage lists the fleet.
+    if (!opts.observationOnly) await this.readWakes()
     // A pending start request measures capacity from the facts this tick's
     // fleet-wide stages read anyway; keep them only then.
     this.store.retainBuildFacts(
@@ -2276,8 +2337,6 @@ export class Dispatcher {
     await this.runStage('sweep', opts, (stageOpts) =>
       this.leaseSweep(report, launched, paused, stageOpts),
     )
-    // Every rotated loop has run: record where the next pass continues.
-    if (opts.deadlineAt !== undefined) await this.persistPassCursors()
     if (this.outOfBudget(opts)) return report
     await this.runStage('admission', opts, async (stageOpts) => {
       // Operator start requests are independent of intake: they claim only the
@@ -2420,6 +2479,69 @@ export class Dispatcher {
     return false
   }
 
+  /**
+   * The janitor's wake reads (#1493, RFC 0008 §5.2–§5.5), made once a pass
+   * after `refresh()` and before any stage lists the fleet: the wake head
+   * (one keyed read), the wake feed only when the head moved past the
+   * watermark, and the work builds due by now (indexed). Every slug they name
+   * is marked changed in the view and re-read at once, so every stage of this
+   * pass classifies it from a record and digest read after the feed position. A full pass also
+   * reads the work-build index and re-reads each index build the view did
+   * not hold as work. A failed read leaves `tickWake` unavailable: the janitor
+   * then selects every work entry and keeps the watermark. An authority
+   * lapse escapes.
+   */
+  private async readWakes(): Promise<void> {
+    const { repo } = this.deps
+    const previous = this.passStateBase
+    const repositoryWakeSeq = this.store.repositoryFacts().repositoryWakeSeq
+    this.tickRepositoryWakeSeq = repositoryWakeSeq
+    const now = this.deps.clock()
+    this.tickNow = now
+    try {
+      const head = await this.store.getRepoWakeHead(repo)
+      const watermark = previous.watermark
+      let builds: string[] = []
+      let position = head
+      if (watermark !== undefined && BigInt(head) > BigInt(watermark)) {
+        const feed = await this.store.listBuildsChangedSince(repo, watermark, { wake: true })
+        builds = feed.builds.map(({ slug }) => slug)
+        position = feed.position
+      }
+      const full =
+        watermark === undefined ||
+        BigInt(head) < BigInt(watermark) ||
+        (repositoryWakeSeq ?? -1) > (previous.repositoryWakeSeq ?? -1)
+      const changed = new Set(builds)
+      if (full) {
+        // The cached snapshot predates the head; the index reflects every
+        // write up to it, so a build that became work since joins this pass.
+        const cached = await this.store.getRepoBuildDigests(repo)
+        for (const { slug } of await this.store.listWorkBuilds(repo)) {
+          const digest = cached.get(slug)
+          if (
+            digest === undefined ||
+            !(isWorkDigest(digest) || digest.integrationAuditPending === true)
+          )
+            changed.add(slug)
+        }
+      }
+      const due = await this.store.listWorkBuilds(repo, { dueBy: now.toISOString() })
+      this.tickDue = due.map(({ slug }) => slug)
+      for (const slug of this.tickDue) changed.add(slug)
+      // Re-read each named build's record and digest now, after the feed
+      // position, so its cost and any failure belong to the wake reads.
+      this.store.noteChanged(changed)
+      if (changed.size > 0) await this.store.getRepoBuildDigests(repo)
+      this.tickWake = { head, builds, position }
+    } catch (error) {
+      rethrowAuthorityLapse(error)
+      this.tickWake = 'unavailable'
+      this.tickDue = []
+      this.wakeDiagnostic = `janitor wake reads unavailable; visiting every work build — ${errorText(error)}`
+    }
+  }
+
   /** `stageGate` for one item, counting it when it starts. */
   private passItem(stageOpts: TickOpts, part: PassStagePart): boolean {
     if (this.stageGate(stageOpts, part)) return false
@@ -2461,14 +2583,6 @@ export class Dispatcher {
         else this.nextPassCursors[part] = next
       },
     }
-  }
-
-  /** Bounded teardown's write of the live rotated positions (#1409): a pass
-   * the work deadline abandoned mid-visit records where its loops reached,
-   * through the tick's authorized teardown scope. Once a pass, best effort,
-   * and nothing when no position changed or the pass already recorded them. */
-  persistPassPositions(): Promise<void> {
-    return this.persistPassCursors()
   }
 
   /** This bounded pass's stage records, with a stage still in flight closed
@@ -3303,6 +3417,7 @@ export class Dispatcher {
       const state = role === 'ready' ? this.deps.config.tickets.readyState : this.triageState()
       const id = await this.currentTicketId(record)
       await this.deps.tickets.transition(id, state)
+      this.ticketsMoved()
       await this.deps.tickets.comment(id, comment(state))
       checkpoint = await this.store.append(record.slug, {
         actor: DISPATCHER,
@@ -4461,34 +4576,65 @@ export class Dispatcher {
         )
       }
     }
+    // Only the selected builds are visited (#1493): pending, woken, fanned
+    // out to nodes, an owed sweep, due, and safety-polled.
+    const plan = this.planJanitor(allBuilds, entries)
+    this.janitorPlan = plan
+    this.janitorStageStarted = true
+    if (this.wakeDiagnostic !== undefined) report.janitorDiagnostics.push(this.wakeDiagnostic)
+    const bySlug = new Map(entries.map((entry) => [entry.record.slug, entry]))
+    const selected = plan.order.map((slug) => bySlug.get(slug)!)
     // A bounded pass recovers each node's receipts at the start of its own
-    // visit, so the janitor's share bounds the work and its rotation covers
-    // every node (#1409). Otherwise every episode is recovered first, before
-    // the transport-budget and janitor-backoff gates.
+    // visit, so the janitor's share bounds the work (#1409); a node with
+    // receipts due is nonterminal, so it is always selected. Otherwise every
+    // episode is recovered first, before the transport-budget and
+    // janitor-backoff gates.
     const bounded = this.tickOpts.deadlineAt !== undefined
     // Each due recovery is a segment of its build's visit sample (#1481); the
     // build's own visit below resumes the same sample.
     if (!bounded)
-      for (const { record, digest } of entries)
+      for (const { record, digest } of selected)
         if (receiptsDue(digest))
           await this.janitorPass.visit(record.slug, () => {
             enterJanitorOperation('receipt recovery')
             return recoverReceipts(record, digest)
           })
-    const loop = this.rotated('janitor', entries, (entry) => entry.record.slug)
-    for (const entry of loop.items) {
+    this.pass.total('janitor', selected.length)
+    for (const entry of selected) {
       const { record } = entry
       // Budget gate: the janitor's per-build path issues forge/store transport
       // calls (PR probes, closePr, deleteBranch); once its share or the budget
-      // is spent, stop starting new ones. The remaining builds stay janitor
-      // due — the next invocation continues after the last one started
-      // (§3.3 idempotency).
-      if (!loop.start(opts, entry)) break
-      await this.janitorPass.visit(record.slug, () =>
+      // is spent, stop starting new ones. The builds not reached stay pending
+      // and are served first next pass (§3.3 idempotency).
+      if (!this.passItem(opts, 'janitor')) break
+      this.janitorStarted.add(record.slug)
+      const outcome = await this.janitorPass.visit(record.slug, () =>
         this.janitorVisit(entry, allBuilds, report, launched, bounded, recoverReceipts),
       )
+      if (outcome === 'finished') this.janitorFinished.add(record.slug)
     }
-    loop.finish()
+  }
+
+  /** This pass's janitor selection from the wake reads `runTick` made. A
+   * tick that made none (or whose reads failed) selects every work entry. */
+  private planJanitor(
+    allBuilds: { record: BuildRecord; digest: BuildDigest }[],
+    entries: { record: BuildRecord; digest: BuildDigest }[],
+  ): JanitorSelection {
+    const digests = new Map(allBuilds.map(({ record, digest }) => [record.slug, digest]))
+    return planJanitorSelection({
+      previous: this.passStateBase,
+      wake: this.tickWake ?? 'unavailable',
+      ...(this.tickRepositoryWakeSeq !== undefined
+        ? { repositoryWakeSeq: this.tickRepositoryWakeSeq }
+        : {}),
+      now: (this.tickNow ?? this.deps.clock()).getTime(),
+      backstopMs: this.deps.config.policy.dispatchBackstopSeconds * 1000,
+      safetyIntervalMs: FORGE_SAFETY_POLL_INTERVAL_MS,
+      entries: entries.map(({ record, digest }) => ({ slug: record.slug, digest })),
+      nodeTargets: (slug) => digests.get(slug)?.nodeTargets ?? [],
+      due: this.tickDue,
+    })
   }
 
   /** One build's janitor visit, metered per operation (#1481). */
@@ -4499,9 +4645,13 @@ export class Dispatcher {
     launched: Set<string>,
     bounded: boolean,
     recoverReceipts: (record: BuildRecord, digest: BuildDigest) => Promise<void>,
-  ): Promise<void> {
+  ): Promise<'finished' | 'retry'> {
     const { record, digest } = entry
-    if (this.boundedListings && (await this.checkCompatibility(entry))) return
+    if (this.boundedListings && (await this.checkCompatibility(entry))) return 'finished'
+    // `retry` keeps the build pending for the next pass (#1493): a transient
+    // deferral, or a live execution lease on a build the forge safety poll
+    // does not revisit anyway (a lease release writes no event).
+    let outcome: 'finished' | 'retry' = 'finished'
     await withForgeRequestContext({ build: record.slug }, async () => {
       if (bounded && receiptsDue(digest)) {
         enterJanitorOperation('receipt recovery')
@@ -4603,6 +4753,7 @@ export class Dispatcher {
         }
         const executionLeaseLive = this.hasLiveExecutionLease(record)
         attempted = !executionLeaseLive
+        if (executionLeaseLive && !waitsOnForge(digest)) outcome = 'retry'
         // Raw history, read at most once and only by a branch that acts on it:
         // the facts above answer every quiet-path question without it.
         let loaded: CurrentBuildFacts | undefined
@@ -5091,6 +5242,7 @@ export class Dispatcher {
         // this build's janitor episode.
         if (janitorDeferral(error)) {
           attempted = false
+          outcome = 'retry'
           if (isRecoveryDeferred(error))
             await this.noteDeferral(
               record.slug,
@@ -5130,6 +5282,7 @@ export class Dispatcher {
         }
       }
     })
+    return outcome
   }
 
   /** The intake preflight's dependency listing (#1409). In a bounded pass the
@@ -7422,6 +7575,7 @@ export class Dispatcher {
         const state = role === 'ready' ? this.deps.config.tickets.readyState : triageState
         // The one ticket move: straight to the destination, never via triage.
         await tickets.transition(id, state)
+        this.ticketsMoved()
         await tickets.comment(
           id,
           (missing.length > 0
@@ -8590,6 +8744,7 @@ export class Dispatcher {
         if (nodeTarget) await this.settleMergedAttempt(record, state, prState.sha)
         if (record.ticket) {
           await tickets.transition(await this.currentTicketId(record), this.doneState)
+          this.ticketsMoved()
           await tickets.comment(
             await this.currentTicketId(record),
             `build ${record.slug} merged: ${pr.url}`,
@@ -9908,18 +10063,6 @@ export class Dispatcher {
     this.continuationUnreached.clear()
   }
 
-  /** Bounded teardown's write of the continuations a pass the work deadline
-   * abandoned could not reach (#1491), through the tick's authorized
-   * teardown scope, beside `persistPassPositions`. One attempt per pass;
-   * nothing is written when the hint is unchanged. */
-  persistContinuationCarries(): Promise<void> {
-    if (this.continuationCarriesWritten === undefined) {
-      this.finalizeContinuationCarries()
-      this.continuationCarriesWritten = this.persistDeferrals()
-    }
-    return this.continuationCarriesWritten
-  }
-
   private async recoverDispatches(
     report: TickReport,
     launched: Set<string>,
@@ -10478,7 +10621,6 @@ export class Dispatcher {
       paused,
       () => this.passItem(opts, 'deferred'),
     )
-    await this.persistDeferrals()
   }
 
   /** In a bounded pass, the carried preparations that answer a pending start
@@ -10924,19 +11066,17 @@ export class Dispatcher {
   }
 
   /** Bounded teardown (#1415): wait for runner starts the work deadline cut
-   * mid-flight to settle (fence, lease release, hint) and for hint writes to
-   * finish, then name each deferral this tick has not yet reported, as the
-   * tick report would. No reads; never rejects. */
+   * mid-flight to settle (fence, lease release, carry), then name each
+   * deferral this tick has not yet reported, as the tick report would. The
+   * carries reach the pass state teardown writes next (`persistPassState`).
+   * No reads; never rejects. */
   async settleCutStarts(): Promise<string[]> {
     while (this.startsInFlight.size > 0) await Promise.allSettled([...this.startsInFlight])
-    // An abandoned pass carries the parked admissions it deferred (#1435);
-    // the write goes through the teardown scope.
+    // An abandoned pass carries the parked admissions it deferred (#1435).
     if (this.tickOpts.deadlineAt !== undefined && this.inFlightReport !== undefined) {
       this.finalizeContinuationCarries()
       this.finalizeParkedCarries()
-      await this.persistDeferrals().catch(() => {})
     }
-    await this.deferralWrites
     const lines: string[] = []
     for (const [slug, deferral] of this.tickDeferrals) {
       if (this.reportedDeferrals.has(slug)) continue
@@ -11042,8 +11182,8 @@ export class Dispatcher {
   }
 
   /** Record that this tick carried `attempt`'s ticket preparation to the
-   * next invocation (#1431), and keep the durable hint current. The first
-   * reason noted wins. */
+   * next invocation (#1431); the pass state carries it. The first reason
+   * noted wins. */
   private async notePreparationCarry(
     attempt: string,
     ticket: TicketRef,
@@ -11054,7 +11194,6 @@ export class Dispatcher {
         ticket,
         ...(detail !== undefined ? { detail } : {}),
       })
-    await this.persistDeferrals()
   }
 
   /** The hint's preparation entries this tick would write, ordered as
@@ -11084,8 +11223,8 @@ export class Dispatcher {
   }
 
   /** Record that this tick deferred `slug`'s deadline-gated `step` for
-   * budget, and keep the durable hint current. `instance` names a cut
-   * execution whose lease the next invocation settles first. */
+   * budget; the pass state carries it. `instance` names a cut execution
+   * whose lease the next invocation settles first. */
   private async noteDeferral(
     slug: string,
     step: DeferredWorkStep,
@@ -11100,7 +11239,6 @@ export class Dispatcher {
         ...(detail !== undefined ? { detail } : {}),
         ...(instance !== undefined ? { instance } : {}),
       })
-    await this.persistDeferrals()
   }
 
   /** The hint this tick would write: unvisited carried entries first, in
@@ -11126,60 +11264,74 @@ export class Dispatcher {
     return list.slice(0, MAX_DEFERRED_WORK)
   }
 
-  /** Append the merged hint when it differs from the one last read or
-   * written. Every write keeps every unretired carried entry, so a pass cut
-   * short at any point leaves a durable superset of what still needs
-   * priority. A deferral noted after the work signal aborted is written in
-   * the tick's teardown scope. Best effort: a failure costs only the hint. */
-  private persistDeferrals(): Promise<void> {
-    const write = this.deferralWrites.then(async () => {
-      const next = this.nextDeferralList()
-      const recorded = this.recordedDeferrals
-      const tickets = this.nextPreparationCarryList()
-      const recordedTickets = this.recordedPreparationCarries
-      const parked = this.nextParked()
-      const starts = this.nextStartCarry()
-      if (
-        JSON.stringify(parked ?? null) === JSON.stringify(this.recordedParked ?? null) &&
-        JSON.stringify(starts ?? null) === JSON.stringify(this.recordedStarts ?? null) &&
-        next.length === recorded.length &&
-        next.every(
-          (entry, i) =>
-            entry.slug === recorded[i]!.slug &&
-            entry.step === recorded[i]!.step &&
-            entry.instance === recorded[i]!.instance,
-        ) &&
-        tickets.length === recordedTickets.length &&
-        tickets.every(
-          (entry, i) =>
-            entry.attempt === recordedTickets[i]!.attempt &&
-            entry.ticket.source === recordedTickets[i]!.ticket.source &&
-            entry.ticket.id === recordedTickets[i]!.ticket.id,
-        )
-      )
-        return
-      const outcome = await this.writeHint(() =>
-        this.store.appendRepo(this.deps.repo, {
-          actor: DISPATCHER,
-          type: 'dispatcher.work-deferred',
-          // A hint without carried preparations keeps its earlier payload.
-          payload: {
-            builds: next,
-            ...(tickets.length > 0 ? { tickets } : {}),
-            ...(parked !== undefined ? { parked } : {}),
-            ...(starts !== undefined ? { starts } : {}),
-          },
-        }),
-      )
-      if (outcome === true) {
-        this.recordedDeferrals = next
-        this.recordedPreparationCarries = tickets
-        this.recordedParked = parked
-        this.recordedStarts = starts
-      } else if (outcome !== false) this.deferralWriteFailure = outcome
+  /** This pass's one `dispatcher.pass-state` write (#1493): the janitor's
+   * watermark, pending visits and sweep, every deferred-work carry and the
+   * rotated loops' positions, appended only when it differs from the state
+   * read. The tick's own call and bounded teardown share one attempt, so a
+   * pass never writes twice; teardown runs it after cut starts and
+   * provisioning abandonment settle, so every late carry lands in it. Best
+   * effort, through the scheduling-hint write discipline: a failure costs
+   * only this pass's changes, and the next pass starts from the state read. */
+  persistPassState(): Promise<void> {
+    this.passStateWritten ??= this.writePassState()
+    return this.passStateWritten
+  }
+
+  private async writePassState(): Promise<void> {
+    if (!this.passStateLoaded) return
+    this.finalizeContinuationCarries()
+    this.finalizeParkedCarries()
+    const builds = this.nextDeferralList()
+    const tickets = this.nextPreparationCarryList()
+    const parked = this.nextParked()
+    const starts = this.nextStartCarry()
+    const bounded = this.tickOpts.deadlineAt !== undefined
+    const next = nextPassState({
+      previous: this.passStateBase,
+      ...(this.janitorPlan !== undefined ? { plan: this.janitorPlan } : {}),
+      janitorStarted: this.janitorStageStarted,
+      finished: this.janitorFinished,
+      started: this.janitorStarted,
+      now: (this.tickNow ?? this.deps.clock()).getTime(),
+      safetyIntervalMs: FORGE_SAFETY_POLL_INTERVAL_MS,
+      forgeWaiting: new Set(
+        (this.janitorEntries ?? [])
+          .filter(({ digest }) => waitsOnForge(digest))
+          .map(({ record }) => record.slug),
+      ),
+      deferred: {
+        builds,
+        ...(tickets.length > 0 ? { tickets } : {}),
+        ...(parked !== undefined ? { parked } : {}),
+        ...(starts !== undefined ? { starts } : {}),
+      },
+      // An unbounded pass keeps the recorded positions; it saves none.
+      cursors: bounded ? { ...this.nextPassCursors } : this.passStateBase.cursors,
     })
-    this.deferralWrites = write.catch(() => {})
-    return write
+    if (passStateEqual(next, this.recordedPassState)) return
+    const outcome = await this.writeHint(async () => {
+      if (!this.store.journalRecorded()) await this.store.ensureRepo(this.deps.repo)
+      await this.store.appendRepo(this.deps.repo, {
+        actor: DISPATCHER,
+        type: 'dispatcher.pass-state',
+        payload: next,
+      })
+    })
+    if (outcome === true) {
+      this.recordedPassState = next
+      this.recordedDeferrals = builds
+      this.recordedPreparationCarries = tickets
+      this.recordedParked = parked
+      this.recordedStarts = starts
+    } else if (outcome !== false) this.passStateWriteFailure = outcome
+  }
+
+  /** The pass-state write failure this pass, named once: on the tick report,
+   * or by bounded teardown. */
+  passStateFailure(): string | undefined {
+    const failure = this.passStateWriteFailure
+    this.passStateWriteFailure = undefined
+    return failure
   }
 
   /** The write discipline every scheduling hint shares: nothing once
@@ -11199,33 +11351,6 @@ export class Dispatcher {
       rethrowAuthorityLapse(error)
       return errorText(error)
     }
-  }
-
-  /** Append the rotated loops' positions once per bounded pass, only when one
-   * changed (#1409). A pass that cut no loop leaves them clear and writes
-   * nothing, so the next refresh reads no new row. Best effort: a failure
-   * costs only the continuation, which then restarts from the first key. */
-  private persistPassCursors(): Promise<void> {
-    if (this.passCursorsPersisted || this.tickOpts.deadlineAt === undefined)
-      return Promise.resolve()
-    this.passCursorsPersisted = true
-    const next = { ...this.nextPassCursors }
-    const previous = this.passCursors
-    const keys = new Set([...Object.keys(next), ...Object.keys(previous)]) as Set<RotatedPassPart>
-    if ([...keys].every((key) => next[key] === previous[key])) return Promise.resolve()
-    const write = this.deferralWrites.then(async () => {
-      const outcome = await this.writeHint(async () => {
-        await this.store.ensureRepo(this.deps.repo)
-        await this.store.appendRepo(this.deps.repo, {
-          actor: DISPATCHER,
-          type: 'dispatcher.pass-cursors',
-          payload: { cursors: next },
-        })
-      })
-      if (typeof outcome === 'string') this.passCursorWriteFailure = outcome
-    })
-    this.deferralWrites = write.catch(() => {})
-    return write
   }
 
   /** This tick's janitor visits per operation (#1481). */
@@ -11248,7 +11373,7 @@ export class Dispatcher {
    * reader sees a new row. A bounded pass deposits whenever it visited; an
    * unbounded loop at most once per {@link JANITOR_VISITS_DEPOSIT_INTERVAL_MS}.
    * Best effort, through the scheduling-hint write discipline. Public for
-   * bounded teardown, like `persistPassPositions`.
+   * bounded teardown, like `persistPassState`.
    *
    * A pass makes at most one attempt: the tick's own call and bounded
    * teardown, which may run while that write is still in flight or after it
@@ -11295,9 +11420,6 @@ export class Dispatcher {
     } else if (outcome !== false) this.janitorVisitWriteFailure = outcome
   }
 
-  /** A hint write failure this tick, reported once in the tick's diagnostics. */
-  private deferralWriteFailure: string | undefined
-
   /** Count and name this tick's deferrals on its report. Runs in `tick()`,
    * so every early return of `runTick` is covered. */
   private finishDeferrals(report: TickReport): void {
@@ -11317,16 +11439,11 @@ export class Dispatcher {
     report.deferredDiagnostics.push(...this.unreportedParkedCarries())
     const startCarry = this.startCarryLine()
     if (startCarry !== undefined) report.deferredDiagnostics.push(startCarry)
-    if (this.deferralWriteFailure !== undefined)
+    const failure = this.passStateFailure()
+    if (failure !== undefined)
       report.deferredDiagnostics.push(
-        `deferred work not recorded for the next invocation — ${this.deferralWriteFailure}`,
+        `pass state not recorded for the next invocation — ${failure}`,
       )
-    this.deferralWriteFailure = undefined
-    if (this.passCursorWriteFailure !== undefined)
-      report.deferredDiagnostics.push(
-        `pass positions not recorded for the next invocation — ${this.passCursorWriteFailure}`,
-      )
-    this.passCursorWriteFailure = undefined
   }
 
   /**
@@ -12289,6 +12406,7 @@ export class Dispatcher {
           `Confirmed claim but ticket externally changed to state ${ticket.state}; ticket unchanged. Inspect ownership before manually retrying. Original failure: ${attempt.error ?? 'unknown'}`,
         )
       await this.deps.tickets.transition(ref.id, handback)
+      this.ticketsMoved()
       await reportHandback()
       await this.preparationResolved(
         attempt,
@@ -14854,6 +14972,7 @@ export class Dispatcher {
   private async bounce(ticket: Ticket, missing: string[], refused = false): Promise<void> {
     const triageState = this.triageState()
     await this.deps.tickets.transition(ticket.ref.id, triageState)
+    this.ticketsMoved()
     await this.deps.tickets.comment(
       ticket.ref.id,
       refused
