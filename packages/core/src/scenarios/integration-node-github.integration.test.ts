@@ -250,8 +250,10 @@ test('waiting landing retries are throttled and recheck reopened children before
     await h.dispatcher.tick()
     expect(attempts).toBe(1)
     expect(scans).toBe(2) // observation and fresh publication sample
+    // Twenty passes well inside the five-minute retry window: the stepping
+    // clock adds about six seconds of its own to each pass.
     for (let i = 0; i < 20; i++) {
-      h.clock.advance(10_000)
+      h.clock.advance(5_000)
       await h.dispatcher.tick()
     }
     expect(attempts).toBe(1)

@@ -508,7 +508,9 @@ describe('janitor failure backoff and leaf controls (AUT-1198)', () => {
   test('an inert resume waits out the backoff, then the leaf is decided', async () => {
     const h = harness()
     const { ticketReads, failures, restore } = await backedOffLeaf(h)
-    // A backed-off poll with no pending command is the baseline.
+    // A backed-off poll with no pending command is the baseline, once a pass
+    // has caught up the wakes of the failing one (#1493).
+    await h.tick()
     const requests = memoryStoreRequestCounter(h.store)
     await h.tick()
     const baseline = requests.vector()
@@ -522,6 +524,9 @@ describe('janitor failure backoff and leaf controls (AUT-1198)', () => {
     expect(actionableCommands(state)).toEqual([])
 
     const lastSeq = (await h.events()).at(-1)!.seq
+    // The commands wake the build: that visit, still inside the backoff,
+    // reads no ticket and writes nothing to the build (#1493).
+    await h.tick()
     for (let poll = 0; poll < 2; poll++) {
       requests.reset()
       await h.tick()

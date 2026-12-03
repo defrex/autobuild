@@ -3,7 +3,7 @@
  * same deadline-gated work on every pass. Stages before the lease sweep take
  * most of the work window on every invocation, so a stopped-sandbox recovery
  * or a reprovision the sweep reaches late defers. The deferral is recorded in
- * `dispatcher.work-deferred`, and the next invocation — a fresh Dispatcher
+ * `dispatcher.pass-state`, and the next invocation — a fresh Dispatcher
  * with no process memory — runs it first. In-memory: memory store, fakes, a
  * recovery-capable remote provider, manual clock.
  */
@@ -138,8 +138,12 @@ function harness() {
     store.append(slug, { actor: DISPATCHER, type, payload } as EventWrite)
   const hints = async () =>
     (await store.getRepoEvents(REPO))
-      .filter((event) => event.type === 'dispatcher.work-deferred')
-      .map((event) => (event.payload as { builds: { slug: string; step: string }[] }).builds)
+      .filter((event) => event.type === 'dispatcher.pass-state')
+      .map(
+        (event) =>
+          (event.payload as { deferred: { builds: { slug: string; step: string }[] } }).deferred
+            .builds,
+      )
   const types = async (slug: string) => (await store.getEvents(slug)).map((event) => event.type)
   return {
     clock,
@@ -436,7 +440,13 @@ describe('deadline-deferred work runs first in the next invocation', () => {
       })
 
       await h.invoke(work.signal)
-      const latest = (await h.hints()).at(-1)!.map(({ slug }) => slug)
+      // No late write without a teardown scope: the seeded carry stays the
+      // durable one the next pass loads.
+      const durable = (await h.store.getRepoEvents(REPO)).findLast(
+        (event) =>
+          event.type === 'dispatcher.pass-state' || event.type === 'dispatcher.work-deferred',
+      )!.payload as { builds?: { slug: string }[]; deferred?: { builds: { slug: string }[] } }
+      const latest = (durable.deferred ?? durable)!.builds!.map(({ slug }) => slug)
       expect(latest).toEqual(expect.arrayContaining(['b-leaf', 'c-leaf', 'd-leaf']))
     })
   })

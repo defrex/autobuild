@@ -1,6 +1,6 @@
 /**
  * GitHub #1415 (from #1404): every start a bounded hosted pass admits but
- * does not finish is carried in `dispatcher.work-deferred` and runs first in
+ * does not finish is carried in `dispatcher.pass-state` and runs first in
  * the next invocation — a first provision the budget gate defers right after
  * a claim, and a runner launch the work deadline cuts after its execution
  * lease was claimed. A cut launch's lease is released in teardown (after a
@@ -206,8 +206,8 @@ readyState = "Ready"
     store.append(slug, { actor: DISPATCHER, type, payload } as EventWrite)
   const hints = async () =>
     (await store.getRepoEvents(REPO))
-      .filter((event) => event.type === 'dispatcher.work-deferred')
-      .map((event) => (event.payload as { builds: unknown[] }).builds)
+      .filter((event) => event.type === 'dispatcher.pass-state')
+      .map((event) => (event.payload as { deferred: { builds: unknown[] } }).deferred.builds)
   const types = async (slug: string) => (await store.getEvents(slug)).map((event) => event.type)
   const holder = async (slug: string) => (await store.getBuild(slug))?.lease?.holder
   return {
