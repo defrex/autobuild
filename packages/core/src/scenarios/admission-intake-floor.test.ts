@@ -208,8 +208,10 @@ readyState = "Ready"
     return out
   }
   const hint = async () =>
-    (await store.getRepoEvents(REPO)).findLast((event) => event.type === 'dispatcher.work-deferred')
-      ?.payload as RepositoryEventPayload<'dispatcher.work-deferred'> | undefined
+    (
+      (await store.getRepoEvents(REPO)).findLast((event) => event.type === 'dispatcher.pass-state')
+        ?.payload as RepositoryEventPayload<'dispatcher.pass-state'> | undefined
+    )?.deferred
   const append = <T extends EventType>(slug: string, type: T, payload: EventPayload<T>) =>
     store.append(slug, { actor: DISPATCHER, type, payload } as EventWrite)
   return {
@@ -410,15 +412,10 @@ describe('a pending start request that cannot be evaluated never holds back wait
 
     await h.invoke()
     expect(h.launches.sort()).toEqual(['r-1', 'r-2'])
-    const hints = (await h.store.getRepoEvents(REPO)).filter(
-      (event) => event.type === 'dispatcher.work-deferred',
-    ).length
+    // The carry is unchanged by the next pass.
+    const carried = await h.hint()
     await h.invoke()
-    expect(
-      (await h.store.getRepoEvents(REPO)).filter(
-        (event) => event.type === 'dispatcher.work-deferred',
-      ),
-    ).toHaveLength(hints)
+    expect(await h.hint()).toEqual(carried)
   })
 
   test('waiting work deferred behind unread starts is admitted after intake; read starts keep priority', async () => {

@@ -173,9 +173,11 @@ readyState = "Ready"
   const preparation = async () =>
     (await repoEvents()).filter((event) => event.type.startsWith('ticket-preparation.'))
   const hint = async () =>
-    (await repoEvents()).findLast((event) => event.type === 'dispatcher.work-deferred')?.payload as
-      | RepositoryEventPayload<'dispatcher.work-deferred'>
-      | undefined
+    (
+      (await repoEvents()).findLast((event) => event.type === 'dispatcher.pass-state')?.payload as
+        | RepositoryEventPayload<'dispatcher.pass-state'>
+        | undefined
+    )?.deferred
   const builds = async () =>
     (await store.listBuilds()).map((record) => record.slug).filter((slug) => slug !== SIBLING)
   return {

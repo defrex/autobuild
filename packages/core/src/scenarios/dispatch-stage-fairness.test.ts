@@ -8,6 +8,7 @@
  * invocation is a fresh Dispatcher with no process memory.
  */
 import { describe, expect, test } from 'bun:test'
+import type { PassState } from '../processes/pass-state'
 import { parseConfig } from '../config/load'
 import type { EventWrite } from '../events/catalog'
 import { DISPATCHER, KERNEL, humanActor } from '../events/envelope'
@@ -168,12 +169,13 @@ function harness(
         deadlineAt,
         workSignal: work.signal,
         teardownWrite: (write) => write(),
+        passStateInTeardown: true,
       })
       .catch(() => undefined)
     await reached
     clock.advance(deadlineAt - clock().getTime() + 1)
     work.abort()
-    await abandoned.persistPassPositions()
+    await abandoned.persistPassState()
     // Let the abandoned call return so it never races the next invocation.
     release()
     await ticking
@@ -323,23 +325,27 @@ describe('every stage of a bounded pass gets a share of the window', () => {
     // Visits continue where the last pass stopped, never restarting.
     expect(h.visits[1]![0]).not.toBe(h.visits[0]![0])
 
-    // Once the janitor reaches every build in one pass, its position clears;
-    // a pass with nothing to carry then appends no position.
+    // Once the janitor reaches every build in one pass, nothing stays
+    // pending (#1493); a pass that changes nothing then writes no state.
     h.slow.clear()
     await h.invoke()
-    const positions = await h.repoEvents('dispatcher.pass-cursors')
-    expect(positions.at(-1)?.payload).toEqual({ cursors: {} })
+    const states = await h.repoEvents('dispatcher.pass-state')
+    expect((states.at(-1)!.payload as PassState).pending).toEqual([])
     await h.invoke()
-    expect(await h.repoEvents('dispatcher.pass-cursors')).toHaveLength(positions.length)
+    expect(await h.repoEvents('dispatcher.pass-state')).toHaveLength(states.length)
   })
 
   test('a visit the work deadline abandons in flight is not retried first next pass', async () => {
     const h = harness()
     await seedSaturated(h)
-    // With no saved position the janitor starts at the first key.
+    // A full first pass starts at the first key. The visit in flight stays
+    // owed as a retry (#1493), served after every build the pass never
+    // reached.
     await h.invokeAbandoned('busy-00')
-    const positions = await h.repoEvents('dispatcher.pass-cursors')
-    expect(positions.at(-1)?.payload).toMatchObject({ cursors: { janitor: 'busy-00' } })
+    const states = await h.repoEvents('dispatcher.pass-state')
+    const recorded = states.at(-1)!.payload as PassState
+    expect(recorded.retry).toEqual(['busy-00'])
+    expect(recorded.pending).not.toContain('busy-00')
     await h.invoke()
     expect(h.visits[1]![0]).toBe('busy-01')
     expect(h.visits[1]).not.toContain('busy-00')
@@ -603,7 +609,9 @@ describe('every stage of a bounded pass gets a share of the window', () => {
     // Every busy build, in listing order, after every receipt.
     expect(h.visits[0]).toEqual(listed)
     expect(visitedAtReceipt).toEqual([0, 0])
-    expect(await h.repoEvents('dispatcher.pass-cursors')).toEqual([])
+    // An unbounded pass saves no loop position.
+    for (const state of await h.repoEvents('dispatcher.pass-state'))
+      expect((state.payload as PassState).cursors).toEqual({})
   })
 
   test('an unbounded pass charges its receipt pre-loop to each node’s one visit sample (#1481)', async () => {
