@@ -111,6 +111,15 @@ describe('named reducer values', () => {
                   ...(event.type === 'node.contribution-recorded'
                     ? { nodeContribution: event.payload }
                     : {}),
+                  ...(event.type === 'build.created' || event.type === 'build.priority-set'
+                    ? {
+                        priority:
+                          event.payload.priority !== undefined &&
+                          event.payload.priority !== 'normal'
+                            ? event.payload.priority
+                            : undefined,
+                      }
+                    : {}),
                 }))
               : events
           const expected = json(resolved.reducer.reduce(expectedInput))
