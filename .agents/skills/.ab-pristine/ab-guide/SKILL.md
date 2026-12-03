@@ -1374,7 +1374,8 @@ and harvest settlement, hand-backs, dispatch recovery, resume, the lease sweep)
 continue next invocation after the last item they started, so every build is
 visited within a bounded number of passes.
 The janitor does not walk every build. A pass visits builds pending from an
-earlier pass, builds that woke since the recorded wake watermark (with the
+earlier pass (a visit it started and did not finish is retried after every
+other selected build), builds that woke since the recorded wake watermark (with the
 integration nodes their digests target), work builds due by now, and builds
 that wait on the forge (an open PR, or a target that can move), which it polls
 every pass. A visit's own bookkeeping writes never wake its build again. A full
@@ -1385,7 +1386,7 @@ configuration reload, a cleared repository condition). A backstop sweep visits
 every work build from digests at least once per
 `policy.dispatchBackstopSeconds` (3600 by default). When the wake reads fail,
 the pass visits every work build and keeps its watermark. An idle pass makes
-no janitor visit. The watermark, pending builds, safety-poll schedule, the
+no janitor visit. The watermark, pending and retried builds, safety-poll schedule, the
 deferred work above and the loop positions are one latest-only
 `dispatcher.pass-state` fact that a pass reads once and writes at most once,
 only when it changed; a bounded invocation writes it in teardown. Each pass logs `stages:` with time

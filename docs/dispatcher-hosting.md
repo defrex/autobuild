@@ -101,7 +101,8 @@ admission, start requests, ready tickets, ticket waits) keep their order.
 
 The janitor doesn't walk every build. Each pass visits:
 
-- builds still pending from an earlier pass;
+- builds still pending from an earlier pass, and last, builds whose visit an
+  earlier pass started and did not finish;
 - builds that woke since the recorded wake watermark, plus the integration
   nodes their digests target;
 - work builds due by now (a janitor backoff, an integration poll, a lease
@@ -116,7 +117,7 @@ the watermark (a reset store), and a repository wake such as pause, resume, a
 setting change or a configuration reload. A backstop sweep visits every work
 build at least once per `policy.dispatchBackstopSeconds` (3600 by default).
 If the wake reads fail, the pass visits every work build. The watermark,
-pending builds, deferred work and loop positions are one latest-only
+pending and retried builds, deferred work and loop positions are one latest-only
 `dispatcher.pass-state` fact, written at most once per invocation, in
 teardown, and only when it changed.
 

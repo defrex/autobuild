@@ -339,10 +339,13 @@ describe('every stage of a bounded pass gets a share of the window', () => {
     const h = harness()
     await seedSaturated(h)
     // A full first pass starts at the first key. The visit in flight stays
-    // owed (#1493), after every build the pass never reached.
+    // owed as a retry (#1493), served after every build the pass never
+    // reached.
     await h.invokeAbandoned('busy-00')
     const states = await h.repoEvents('dispatcher.pass-state')
-    expect((states.at(-1)!.payload as PassState).pending.at(-1)).toBe('busy-00')
+    const recorded = states.at(-1)!.payload as PassState
+    expect(recorded.retry).toEqual(['busy-00'])
+    expect(recorded.pending).not.toContain('busy-00')
     await h.invoke()
     expect(h.visits[1]![0]).toBe('busy-01')
     expect(h.visits[1]).not.toContain('busy-00')

@@ -2272,10 +2272,11 @@ due by now (a janitor backoff, an integration poll, an execution lease's
 expiry); and builds that wait on the forge (an open PR, or a target that can
 move), polled every pass as a safety net. A build's own quiet writes never
 queue it again. The watermark advances to the head read at pass start, and
-every selected build the pass does not finish is recorded as pending, in
-serving order, so no wake is dropped; a visit started but not finished (an
-in-flight execution, a deferral) goes to the back of pending so it is not
-retried first. A **full pass** queues every work build, reconciled against the
+every selected build the pass does not finish is recorded, so no wake is
+dropped: one it never started stays pending, in serving order, and one it
+started but did not finish (an in-flight execution, a deferral) is retried
+after every other build the next pass selects, the owed sweep included, so a
+visit that keeps running into the deadline never starves the rest. A **full pass** queues every work build, reconciled against the
 work index so a build that became work after the pass's snapshot joins it,
 and drains them over as many passes as it takes. It happens when the pass
 state is missing, when the wake head is below the watermark (a reset or
@@ -2285,7 +2286,7 @@ or a cleared repository condition. A **backstop** sweep visits every work
 build from digests at least once per `policy.dispatchBackstopSeconds` (3600 by
 default) and acts wherever a janitor visit would, so a missing wake costs at
 most that delay. A full pass or backstop that the work deadline cuts records
-the slug it reached, at most 10,000 pending builds and a sweep marker, so no
+the slug it reached, at most 10,000 pending and 10,000 retried builds and a sweep marker, so no
 build is lost. When the wake reads fail, the pass visits every work build and
 keeps its watermark. An idle pass, with nothing woken, due, pending or waiting
 on the forge, visits nothing, so the janitor meter shows no visits.
@@ -2293,7 +2294,7 @@ on the forge, visits nothing, so the janitor meter shows no visits.
 The **dispatcher pass state** is one latest-only, advisory repository fact,
 `dispatcher.pass-state`, that replaces `dispatcher.work-deferred` and
 `dispatcher.pass-cursors`. It carries the wake watermark, the last repository
-wake it handled, the backstop time, pending builds and an owed sweep, the
+wake it handled, the backstop time, pending and retried builds and an owed sweep, the
 forge safety-poll schedule, the deferred work above unchanged (build carries
 with step and execution instance, parked admissions with their occupancy
 witness, start requests, ticket carries), and the positions of the other rotated

@@ -115,4 +115,5 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'repositoryReadFacts/fold/ktq20w43nq': '#1460 deferredWork carries start requests',
   'repositoryReadFacts/shape/q04pjfzd5x': '#1493 dispatcher pass state and repository wake seq',
   'repositoryReadFacts/fold/bz07me01f9': '#1493 dispatcher pass state and repository wake seq',
+  'repositoryReadFacts/shape/yc494b6ah1': '#1493 dispatcher pass state retry list',
 }

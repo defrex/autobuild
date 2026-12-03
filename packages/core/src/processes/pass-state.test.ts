@@ -180,7 +180,7 @@ describe('janitor selection (#1493)', () => {
     expect(restarted.sweep).toEqual({})
   })
 
-  test('a started visit that did not finish goes to the back of pending, past the sweep', () => {
+  test('a started visit that did not finish is retried after every other selection', () => {
     const run = (wake: string[], started: string[], finished: string[]) => {
       const sel = input({
         previous: state({ sweep: {} }),
@@ -202,11 +202,94 @@ describe('janitor selection (#1493)', () => {
     }
     // `x` started and asked to be retried (a live lease); the cut came
     // before `y`: the unstarted build is served first next pass.
-    expect(run(['w', 'x', 'y'], ['w', 'x'], ['w']).pending).toEqual(['y', 'x'])
+    const cut = run(['w', 'x', 'y'], ['w', 'x'], ['w'])
+    expect(cut.pending).toEqual(['y'])
+    expect(cut.retry).toEqual(['x'])
+    expect(
+      planJanitorSelection(
+        input({ previous: cut, entries: terminal('a', 'b', 'c', 'w', 'x', 'y') }),
+      ).order,
+    ).toEqual(['y', 'a', 'b', 'c', 'w', 'x'])
     // A retried build inside the sweep does not pin it.
     const swept = run([], ['a', 'b'], ['b'])
-    expect(swept.pending).toEqual(['a'])
+    expect(swept.pending).toEqual([])
+    expect(swept.retry).toEqual(['a'])
     expect(swept.sweep).toEqual({ after: 'b' })
+  })
+
+  test('a visit that consumes every deadline never starves the owed sweep', () => {
+    // `a` starts first and runs into the deadline on every pass it is
+    // served; the sweep-only followers `b` and `c` must still be reached.
+    const entries = terminal('a', 'b', 'c')
+    let previous: PassState = state({ sweep: {} })
+    const visited: string[] = []
+    const orders: string[][] = []
+    for (let round = 0; round < 4; round++) {
+      const sel = input({ previous, entries })
+      const plan = planJanitorSelection(sel)
+      orders.push(plan.order)
+      // Each visit before `a` finishes; `a` starts and is cut by the deadline,
+      // so nothing after it is started this pass.
+      const cutAt = plan.order.indexOf('a')
+      const finished = new Set(plan.order.slice(0, cutAt === -1 ? plan.order.length : cutAt))
+      for (const slug of finished) visited.push(slug)
+      previous = nextPassState({
+        previous,
+        plan,
+        janitorStarted: true,
+        started: new Set([...finished, ...(cutAt === -1 ? [] : ['a'])]),
+        finished,
+        now: NOW,
+        safetyIntervalMs: 0,
+        forgeWaiting: new Set(),
+        deferred,
+        cursors: {},
+      })
+    }
+    expect(orders[0]).toEqual(['a', 'b', 'c'])
+    expect(orders[1]).toEqual(['b', 'c', 'a'])
+    expect(visited).toEqual(['b', 'c'])
+    // The sweep drained; only the hanging visit stays owed, and nothing is
+    // lost.
+    expect(previous.sweep).toBeUndefined()
+    expect(previous.pending).toEqual([])
+    expect(previous.retry).toEqual(['a'])
+    expect(orders[3]).toEqual(['a'])
+  })
+
+  test('a retried visit the pass never reaches is served first next pass', () => {
+    const entries = terminal('a', 'b')
+    const sel = input({ previous: state({ pending: ['b'], retry: ['a'] }), entries })
+    const plan = planJanitorSelection(sel)
+    expect(plan.order).toEqual(['b', 'a'])
+    // The deadline cut after `b`: `a` was not started this time.
+    const next = nextPassState({
+      previous: sel.previous,
+      plan,
+      janitorStarted: true,
+      started: new Set(['b']),
+      finished: new Set(['b']),
+      now: NOW,
+      safetyIntervalMs: 0,
+      forgeWaiting: new Set(),
+      deferred,
+      cursors: {},
+    })
+    expect(next.pending).toEqual(['a'])
+    expect(next.retry).toBeUndefined()
+    // Without a janitor stage the retry list is kept as recorded.
+    const kept = nextPassState({
+      previous: sel.previous,
+      plan,
+      janitorStarted: false,
+      finished: new Set(),
+      now: NOW,
+      safetyIntervalMs: 0,
+      forgeWaiting: new Set(),
+      deferred,
+      cursors: {},
+    })
+    expect(kept.retry).toEqual(['a'])
   })
 
   test('a cut over the pending cap owes a sweep and loses no build', () => {

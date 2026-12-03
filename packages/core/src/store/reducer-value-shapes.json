@@ -4009,6 +4009,10 @@
           "type": "4",
           "optional": true
         },
+        "retry": {
+          "type": "7",
+          "optional": true
+        },
         "sweep": {
           "type": "343",
           "optional": true
@@ -13723,6 +13727,10 @@
           "type": "4",
           "optional": true
         },
+        "retry": {
+          "type": "7",
+          "optional": true
+        },
         "sweep": {
           "type": "343",
           "optional": true
@@ -16069,11 +16077,11 @@
     },
     "1212": {
       "kind": "literal",
-      "value": "guidance"
+      "value": "retry"
     },
     "1213": {
       "kind": "literal",
-      "value": "retry"
+      "value": "guidance"
     },
     "1214": {
       "kind": "literal",

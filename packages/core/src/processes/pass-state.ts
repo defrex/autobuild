@@ -6,13 +6,14 @@
  * builds the janitor visits this pass and which state the next pass inherits.
  *
  * The janitor visits exactly the union of the visits an earlier pass owed
- * (`pending`), the builds woken past the watermark, the integration nodes a
- * woken child targets, an owed sweep over every work build, the builds due by
- * now, and the builds that wait on the forge whose safety poll is due, kept
- * only where the build is still a janitor work entry. Nothing a pass selected
- * and did not finish is ever dropped: it stays in `pending`, or in the owed
- * sweep's range when the sweep alone selected it, and a `pending` list past
- * its cap becomes an owed full sweep.
+ * (`pending`, and `retry`, served last), the builds woken past the watermark,
+ * the integration nodes a woken child targets, an owed sweep over every work
+ * build, the builds due by now, and the builds that wait on the forge whose
+ * safety poll is due, kept only where the build is still a janitor work
+ * entry. Nothing a pass selected and did not finish is ever dropped: it stays
+ * in `pending` (in `retry` when its visit started), or in the owed sweep's
+ * range when the sweep alone selected it, and a list past its cap becomes an
+ * owed full sweep.
  */
 import {
   MAX_PASS_STATE_PENDING,
@@ -94,8 +95,9 @@ export interface JanitorSelection {
 const bySlug = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
 
 /** Which builds the janitor visits this pass, and in which order: pending,
- * woken, fanned-out nodes, the sweep expansion, due, then safety polls;
- * deduplicated and kept only where the build is a work entry. */
+ * woken, fanned-out nodes, the sweep expansion, due, safety polls, then the
+ * visits an earlier pass started and did not finish; deduplicated and kept
+ * only where the build is a work entry. */
 export function planJanitorSelection(input: JanitorSelectionInput): JanitorSelection {
   const { previous, wake } = input
   const degraded = wake === 'unavailable'
@@ -149,8 +151,13 @@ export function planJanitorSelection(input: JanitorSelectionInput): JanitorSelec
   }
   owned(input.due)
   owned(safety)
+  owned(previous?.retry ?? [])
   add(input.due)
   add(safety)
+  // Last, so a visit that keeps running into the deadline is served after
+  // every build the pass would otherwise never reach, the owed sweep's range
+  // included.
+  add(previous?.retry ?? [])
   return {
     order,
     full,
@@ -183,8 +190,9 @@ export interface PassOutcome {
   finished: ReadonlySet<string>
   /** Selected builds whose visit started this pass, finished or not. An
    * unfinished one (deferred, or in flight when the pass was abandoned) is
-   * owed after the builds the pass never reached, so a visit that keeps
-   * running into the deadline never starves the others. */
+   * owed through `retry`, which the next pass serves after every other
+   * selected build, so a visit that keeps running into the deadline never
+   * starves the others. */
   started?: ReadonlySet<string>
   now: number
   safetyIntervalMs: number
@@ -195,11 +203,12 @@ export interface PassOutcome {
 }
 
 /** The state the next pass inherits. Without a janitor stage it keeps the
- * recorded watermark, backstop, sweep and pending and only rehomes carries.
- * Otherwise `pending` is the selection minus what finished, less what the
- * owed sweep's remaining range still covers, and the sweep advances only
- * over the finished prefix of its expansion. A `pending` list past its cap
- * becomes an owed full sweep, never a dropped visit. */
+ * recorded watermark, backstop, sweep, pending and retry lists and only
+ * rehomes carries. Otherwise `pending` is the selection the pass never
+ * started, less what the owed sweep's remaining range still covers; `retry`
+ * the selection it started and did not finish; and the sweep advances only
+ * over the reached prefix of its expansion. A list past its cap becomes an
+ * owed full sweep, never a dropped visit. */
 export function nextPassState(outcome: PassOutcome): PassState {
   const { previous, plan } = outcome
   if (!outcome.janitorStarted || plan === undefined)
@@ -210,14 +219,15 @@ export function nextPassState(outcome: PassOutcome): PassState {
         : {}),
       ...(previous?.backstopAt !== undefined ? { backstopAt: previous.backstopAt } : {}),
       pending: [...(previous?.pending ?? [])],
+      ...(previous?.retry !== undefined ? { retry: [...previous.retry] } : {}),
       ...(previous?.sweep !== undefined ? { sweep: { ...previous.sweep } } : {}),
       ...(previous?.safetyPolls !== undefined ? { safetyPolls: previous.safetyPolls } : {}),
       deferred: outcome.deferred,
       cursors: outcome.cursors,
     })
-  // A started visit that did not finish is owed through `pending`, so the
+  // A started visit that did not finish is owed through `retry`, so the
   // sweep's prefix passes over it and a visit that keeps running into the
-  // deadline never pins the sweep.
+  // deadline never pins the sweep, and the next pass serves it last.
   const started = outcome.started ?? new Set<string>()
   const retried = (slug: string) => started.has(slug) && !outcome.finished.has(slug)
   let sweep: OwedSweep | undefined = plan.sweep
@@ -241,11 +251,13 @@ export function nextPassState(outcome: PassOutcome): PassState {
       !outcome.finished.has(slug) &&
       (retried(slug) || !(plan.sweepOnly.has(slug) && covered(slug))),
   )
-  let pending = [...owed.filter((slug) => !retried(slug)), ...owed.filter(retried)]
-  if (pending.length > MAX_PASS_STATE_PENDING) {
+  let pending = owed.filter((slug) => !retried(slug))
+  let retry = owed.filter(retried)
+  if (pending.length > MAX_PASS_STATE_PENDING || retry.length > MAX_PASS_STATE_PENDING) {
     // Every dropped slug is a work build, so a full sweep still owes it.
     sweep = {}
     pending = pending.slice(0, MAX_PASS_STATE_PENDING)
+    retry = retry.slice(0, MAX_PASS_STATE_PENDING)
   }
   let safetyPolls: PassState['safetyPolls']
   if (outcome.safetyIntervalMs > 0) {
@@ -266,6 +278,7 @@ export function nextPassState(outcome: PassOutcome): PassState {
     ...(repositoryWakeSeq !== undefined ? { repositoryWakeSeq } : {}),
     ...(backstopAt !== undefined ? { backstopAt } : {}),
     pending,
+    ...(retry.length > 0 ? { retry } : {}),
     ...(sweep !== undefined ? { sweep } : {}),
     ...(safetyPolls !== undefined && safetyPolls.length > 0 ? { safetyPolls } : {}),
     deferred: outcome.deferred,
@@ -326,6 +339,7 @@ export function canonicalPassState(state: PassState & { seq?: number }): PassSta
       : {}),
     ...(state.backstopAt !== undefined ? { backstopAt: state.backstopAt } : {}),
     pending: [...state.pending],
+    ...(state.retry !== undefined && state.retry.length > 0 ? { retry: [...state.retry] } : {}),
     ...(state.sweep !== undefined
       ? { sweep: state.sweep.after !== undefined ? { after: state.sweep.after } : {} }
       : {}),

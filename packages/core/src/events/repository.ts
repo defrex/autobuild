@@ -763,8 +763,8 @@ export const passCursorsSchema = z.strictObject({
   resume: z.string().min(1).optional(),
   sweep: z.string().min(1).optional(),
 })
-/** Most janitor visits one `dispatcher.pass-state` names as pending; an
- * overflow becomes an owed sweep, never a dropped visit (#1493). */
+/** Most janitor visits one `dispatcher.pass-state` names as pending, and
+ * as retried; an overflow becomes an owed sweep, never a dropped visit (#1493). */
 export const MAX_PASS_STATE_PENDING = 10_000
 /** A canonical unsigned decimal change position (see `store/build-feed`). */
 const changePositionSchema = z.string().regex(/^(0|[1-9][0-9]*)$/)
@@ -786,8 +786,10 @@ export const dispatcherStatusEventPayloadSchemas = {
    * `watermark` is the wake head the last pass that reached the janitor
    * consumed; `repositoryWakeSeq` the latest repository wake fact it handled;
    * `backstopAt` when it last started a sweep over every work build.
-   * `pending` names janitor visits an earlier pass owed and did not finish,
-   * in serving order; `sweep` an owed sweep over every work build whose slug
+   * `pending` names janitor visits an earlier pass owed and did not start,
+   * in serving order, and `retry` the visits it started and did not finish,
+   * served after every other selected build so a visit that keeps running
+   * into the deadline never starves the rest; `sweep` an owed sweep over every work build whose slug
    * sorts after `after` (absent: all of them), which records a full pass or
    * backstop losslessly in constant size. `safetyPolls` holds the next forge
    * safety poll of builds polled on an interval. `deferred` carries the
@@ -798,6 +800,7 @@ export const dispatcherStatusEventPayloadSchemas = {
     repositoryWakeSeq: z.number().int().nonnegative().optional(),
     backstopAt: z.iso.datetime().optional(),
     pending: z.array(z.string().min(1)).max(MAX_PASS_STATE_PENDING),
+    retry: z.array(z.string().min(1)).min(1).max(MAX_PASS_STATE_PENDING).optional(),
     sweep: z.strictObject({ after: z.string().min(1).optional() }).optional(),
     safetyPolls: z
       .array(z.strictObject({ slug: z.string().min(1), at: z.iso.datetime() }))
