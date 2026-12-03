@@ -919,71 +919,85 @@ configured or engaged. `openNodeEntries` lists the `node` duty query for
 (`targetEntries`) so unrelated nodes add no reads. Ready-ticket dedup uses the shared
 per-ticket indexed lookup (`ActiveTicketLookup`, detailed under Contract suites),
 independently of the capacity list, which omits idle builds.
-Stage fairness lives in `processes/pass-stages.ts` (pure: shares, owed suffixes,
-the stage record and its rendering). `Dispatcher.runTick` wraps each stage in
-`runStage`, which hands its helpers a copy of the tick options whose
-`deadlineAt` is the stage's cut, and every per-item loop gates on `stageGate`,
-which stops at the invocation budget or, past the cut, after the part's first
-item. Harvest and sandbox settlement, hand-backs, dispatch recovery, startup
-resume, execution settlement and the lease sweep all go through
-`owedLoop()`: `owedFirst` serves the pass state's `owed` items
-for that loop first, then the rest in cyclic slug order after the last
-recorded owed key, wrapping around. This keeps candidates omitted by the
-capped carry ahead of already-served candidates. `persistPassState` records
-the unreached suffix (`owedSuffix`), so a persistent slow first item moves
-one position per pass.
-The janitor does not rotate. `processes/pass-state.ts` (pure) owns the
-`dispatcher.pass-state` fact: `planJanitorSelection` turns the previous state,
-the wake reads and the work entries into the pass's visit order (pending,
-woken, fan-out to `nodeTargets`, an owed sweep's expansion, due, forge safety
-polls, then retries of visits an earlier pass started and did not finish,
-which stay last even when another category also selects them) and decides full passes and the backstop; `nextPassState` folds what the
-pass finished, the deferred work and the owed loops' items into the next state;
-`loadedPassState` and `seedPassState` read it, or seed it from the legacy
-`dispatcher.work-deferred` and `dispatcher.pass-cursors` facts. Before any
-stage reads digests, `Dispatcher.readWakes` reads the wake head
-(`getRepoWakeHead`), the feed past the watermark when the head moved
-(`listBuildsChangedSince`) and the due index (`listWorkBuilds({ dueBy })`), and
-calls `RepoViewStore.noteChanged` for every slug they name so the view re-reads
-those records and digests after the head. Sweep discovery shares one work-index
-expansion across the pass. `janitorVisit` reports each build `finished` or
-`retry`, and `persistPassState` writes the next state once a pass, only when it
-changed, through `writeHint`; `ab dispatch --once` calls it in bounded
-teardown, after the starts settle. For a hosted source each started visit also
-runs the identity duty (`identityNeed`): it projects an open hosted build's
-canonical identity once in its life or releases a completed one, and a
-projection that cannot finish downgrades the visit to `retry`. The pass state's
-`identity` records the coverage key, and `covered` once a sweep drained under
-it; `planJanitorSelection` forces a sweep while it is missing. Each named
-entry acted on passes the memoized mixed-version check. Execution settlement
-and ticket waits use the `execution` and `ticketWait` duty filters.
-Continuations, dispatch recovery and the lease sweep discover named candidates from wakes, due builds, pending/retry visits,
-sweep obligations, deferred carries, freshly settled executions and changes
+Bounded pass scheduling lives in `processes/pass-stages.ts` (pure: the ten
+priority-ordered places, floor plan `boundedPassPlan`, `placeHardStop`,
+`placeCut`, `placeFirstItemAllowed`, `pendingFirst`/`pendingSuffix`,
+`PassPlaceTracker`, `boundPlaceRecords`, and `formatPassPlaces` /
+`formatPlaceDeadlineStop`, plus legacy `formatLegacyPassStages` replay
+rendering). `Dispatcher.runBoundedTick` divides the pass at `plan.floorAt` into
+six pre-floor places (`store-settlement`, `continuations`, `settlement`,
+`waits`, `woken`, `due`) and four floor places (`early-starts`,
+`floor-continuations`, `admission`, `intake`), wrapping each in `runBoundedPlace`
+with `withCallerStage(place, ...)` and gating every per-item loop on
+`placeGate`. Between work items (never on an idle pass with zero started items),
+`pollMidPassWakes()` performs one constant `getRepoWakeHead` read; when the head
+moved, it reads `listBuildsChangedSince(repo, pos, { wake: true })`, resolves
+named entries for newly woken builds and their `nodeTargets`, and checks
+`RepoViewStore.refreshJournalIfChanged()` (one constant `getRepoHighWater`
+check) independently of `feed.builds` so repository wakes arriving before a
+build wake in the same interval refresh live `paused`/`intake`/`config` settings
+and schedule a full-pass sweep in place. Self-wakes from a finished janitor
+visit are suppressed via `janitorFinishedSeq` while still fanning out
+`nodeTargets` and promoting continuations. Before `floorAt`, the pre-floor
+driver re-enters the highest-priority pre-floor place that received newly woken
+work and still has budget; `PassPlaceTracker` merges re-entries into one place
+record.
+The janitor does not rotate. `processes/pass-state.ts` (pure) owns the unified
+`dispatcher.pass-state` fact: `planJanitorSelection` splits the pass's visit
+order into `wokenOrder` (carried `placePending.woken` first, then newly woken
+builds and `nodeTargets` sorted by `BuildDigest.priority` while preserving wake
+arrival order within each priority tier, served in
+Place 5 `woken`) and `dueOrder` (pending, due, safety polls, owed sweep
+expansion, then retries last, served in Place 6 `due`) and decides full passes
+and the backstop; `nextPassState` emits canonical state with `placePending`,
+`waitsCheckedAt`, and top-level `tickets`/`parked`/`starts` (never emitting
+retired `deferred`, `cursors`, or `owed`); `loadedPassState` and `seedPassState`
+migrate legacy `dispatcher.work-deferred` and legacy `pass-state.{deferred, owed}`
+once and drop retired cursors. Before any place reads digests,
+`Dispatcher.readWakes` reads the wake head (`getRepoWakeHead`), the feed past
+the watermark when the head moved (`listBuildsChangedSince`), and the due index
+(`listWorkBuilds({ dueBy })`, caching lease-due slugs in `tickLeaseDue` for the
+pass's initial timestamp), and calls `RepoViewStore.noteChanged` for every slug
+they name. Sweep discovery shares one work-index expansion across the pass.
+`janitorVisit` reports each build `finished` or `retry`, and `persistPassState`
+writes the next state once a pass, only when it changed, through `writeHint`;
+`ab dispatch --once` calls it in bounded teardown, after the starts settle. For
+a hosted source each started visit also runs the identity duty (`identityNeed`):
+it projects an open hosted build's canonical identity once in its life or
+releases a completed one, and a projection that cannot finish downgrades the
+visit to `retry`. The pass state's `identity` records the coverage key, and
+`covered` once a sweep drained under it; `planJanitorSelection` forces a sweep
+while it is missing. Each named entry acted on passes the memoized
+mixed-version check. Place 3 (`settlement`) uses the `execution` duty filter,
+Place 4 (`waits`) uses the `ticketWait` filter gated by `waitsCheckedAt` on
+`ticketScanIntervalSeconds`, and Place 9 (`admission`) uses the `node` filter
+for open nodes. Continuations, store-settlement, and waiting-leaf admission
+discover named candidates from wakes, due builds, pending/retry visits, sweep
+obligations, `placePending` carries, freshly settled executions, and changes
 made earlier in the pass. Entries are read by name through the view and
-invalidated after writes; discovery never caches eligibility. Lease recovery
-also filters the indexed `dueBy` answer for the lease component. Hand-backs
-resolve only repository-fact `build:` identities, with zero reads when empty.
-Cold/reset/repository-wake passes, owed sweeps, backstops and unavailable wake
-reads expand the work index (respecting an owed sweep's suffix); explicit
-startup resume expands it regardless of the watermark. Janitor alone advances
-the sweep. Outstanding dispatch boundaries, pending wait requests and first-claim
-grace, configuration-repair retries and capacity waiters retain named pending
-work across fresh dispatcher invocations. Normal
-idle passes read no unrelated parked digest or facts. `RepoViewStore.refresh`
-refreshes repository facts and starts a lazy epoch, invalidating named entries
-and listing validity without build discovery. Janitor resolves named wake,
-due, pending/retry, locally changed and due safety identities, including a
-terminal child's node fan-out. Full discovery seeds the safety schedule for
-every nonterminal build; targeted passes preserve absent future entries and
-retire only confirmed ineligible entries. Overflow owes a sweep. Canonical
-pass state clears all historical cursors once and records owed suffixes.
-Whole-pass read budgets cover fresh processes, including refresh and
-persistence. Each stage checks builds it acts on with `versionDeferred`,
-sharing the same memo. `passSummary()` closes a stage still in flight as
-stopped by the deadline; bounded teardown in `cli/dispatch.ts` prints it and
-closes the open tick boundary with that partial summary under the cleanup
-scope. Those advisory writes race beside provisioning abandonment and
-execution teardown, so a stalled one never postpones them.
+invalidated after writes; discovery never caches eligibility. Hand-backs in
+Place 3 resolve only repository-fact `build:` identities, with zero reads when
+empty. Cold/reset/repository-wake passes, owed sweeps, backstops, and
+unavailable wake reads expand the work index (respecting an owed sweep's suffix);
+explicit startup resume expands it regardless of the watermark. Janitor alone
+advances the sweep. Outstanding dispatch boundaries, pending wait requests and
+first-claim grace, configuration-repair retries, and capacity waiters retain
+named pending work across fresh dispatcher invocations. Normal idle passes with
+zero started items read zero event rows, make zero mid-pass wake reads, and read
+no unrelated parked digest or facts. `RepoViewStore.refresh` refreshes
+repository facts and starts a lazy epoch, invalidating named entries and listing
+validity without build discovery. Janitor resolves named wake, due,
+pending/retry, locally changed, and due safety identities, including a terminal
+child's node fan-out. Full discovery seeds the safety schedule for every
+nonterminal build; targeted passes preserve absent future entries and retire
+only confirmed ineligible entries. Overflow owes a sweep. Whole-pass read
+budgets cover fresh processes, including refresh, idle passes, and mid-pass wake
+polling. Each place checks builds it acts on with `versionDeferred`, sharing the
+same memo. `pass.summary(true)` closes a place still in flight as stopped by the
+deadline; bounded teardown in `cli/dispatch.ts` prints it and closes the open
+tick boundary with `counters.places` under the cleanup scope. Those advisory
+writes race beside provisioning abandonment and execution teardown, so a stalled
+one never postpones them.
 The janitor's per-operation cost (#1481) lives in `processes/janitor-meter.ts`:
 `JanitorPassMeter.visit` runs each build's visit in an `AsyncLocalStorage`
 scope, `enterJanitorOperation` partitions its time, and counting proxies
@@ -1122,35 +1136,35 @@ repository change position read once before the first such measurement, the
 holders, the waiters with their levels, and the nodes `nodeSlotTimeDependent`
 names, the only node slot states that read a clock or a lease.
 `finalizeParkedCarries` runs once per pass, from `tick()` or from bounded
-teardown's `settleCutStarts`. It moves what remains into the hint's `parked`
-entry through `persistDeferrals`, names it on the intake stage record
-(`PassStageTracker.carriedAdmission`) and adds one deferred-diagnostics line
+teardown's `settleCutStarts`. It moves what remains into top-level `parked` on
+`dispatcher.pass-state`, names it on the intake place record
+(`PassPlaceTracker.carriedAdmission`) and adds one deferred-diagnostics line
 per leaf. The next bounded pass loads the entry, closes the admission boundary
-for those slugs in `slotAdmission`, and `serviceCarriedAdmissions` in the
-deferred stage rebuilds occupancy from the witness plus one
+for those slugs in `slotAdmission`, and `serviceCarriedAdmissions` in Place 9
+(`admission`) rebuilds occupancy from the witness plus one
 `listBuildsChangedSince` call, reading each witness, changed and carried
 slug's record, digest and facts (`buildEntry`, `capacityBuildOf`) by slug. It then sweeps each carried
 leaf, highest level first, with that occupancy passed to `leafAdmission` as
-`measured`; the lease sweep skips it through `tickPrioritized`. Without a
-usable witness the carried leaf keeps only its closed boundary for the sweep's
-ordinary visit. Every parked admission a stage decides is recorded through
-`PassStageTracker.admission` as `admitted` or `deferred`. The in-memory record
-is uncapped; `boundStageRecords` bounds the durable copy to 1000 per stage with
-`admissionsOmitted`.
+`measured`; `admitWaitingLeaves` skips it through `tickPrioritized`. Without a
+usable witness the carried leaf keeps only its closed boundary for
+`admitWaitingLeaves`'s ordinary visit. Every parked admission a place decides is
+recorded through `PassPlaceTracker.admission` as `admitted` or `deferred`. The
+in-memory record is uncapped; `boundPlaceRecords` bounds the durable copy to
+1000 per place with `admissionsOmitted`.
 Ticket waits (SPEC §11) span four seams. `cli/terminals.ts` (`waitOn`, routed
 as `ab wait-on`) appends the agent's terminal `wait.requested`; the build
-digest marks it pending. The dispatcher's lease-sweep pass validates a pending
-request against the ticket source, adds `blockedBy`, and appends `wait.entered`
-or `wait.refused`. `kernel/ticket-wait.ts` holds the reduced-state predicates
-the engine, capacity, `ab context` and `ab build status` share: a pending
-request decides `wait ticket-wait`, an entered wait parks the leaf without a
-slot, and an ended one requests a `resume` slot. The digest's `ticketWait`
-names each open wait, and the dispatcher's `releaseTicketWaits` stage, run once
-per tick before the lease sweep's per-build pass from `serviceTicketWaits`
-(which reads only the builds the `ticketWait` filter names), checks them all with one
-batched `dependencyStates` read: all completed appends `wait.ended {cause:
-automatic}`, and a rejected or deleted ticket raises `policy/wait-unresolvable`,
-which the reducer reads as the wait's end (`ticketWaitRelease` decides). An implement declaration
+digest marks it pending. Place 4 (`waits`, or `leaseSweep` in an unbounded pass)
+validates a pending request against the ticket source, adds `blockedBy`, and
+appends `wait.entered` or `wait.refused`. `kernel/ticket-wait.ts` holds the
+reduced-state predicates the engine, capacity, `ab context` and `ab build status`
+share: a pending request decides `wait ticket-wait`, an entered wait parks the
+leaf without a slot, and an ended one requests a `resume` slot. The digest's
+`ticketWait` names each open wait; Place 4 (`waits`) checks them on the
+`ticketScanIntervalSeconds` cadence (`waitsCheckedAt`, independent of
+`acceptNewWork`) from `listWorkBuilds({ ticketWait: true })` with one batched
+`dependencyStates` read: all completed appends `wait.ended {cause: automatic}`,
+and a rejected or deleted ticket raises `policy/wait-unresolvable`, which the
+reducer reads as the wait's end (`ticketWaitRelease` decides). An implement declaration
 publishes first: `waitOn` pushes locally before the fact, or deposits
 `publication.requested {operation: wait}` that `cli/publication-settlement.ts`
 completes with `wait.published`; `serviceWaitRequest` enters the wait only
@@ -2033,15 +2047,17 @@ allowance leaves unread is the tick's start barrier (`startBarrier` in
 for parked leaves, nodes and proposers, intake for ordinary claims, and the
 start passes for lower tiers. A bounded pass sets no barrier (#1460).
 `boundedPassPlan` in `processes/pass-stages.ts` computes its admission and
-intake floor, intake's reserve and the scan-completion cut that
-`boundedStageCut` gives each stage. `startReadOrder` and `honorableStarts` in
-`kernel/dispatch-capacity.ts` order pending requests (tier, then the carried
-deferred `starts` in the pass state, then sequence) and reserve only those the
-pass has evaluated or can still evaluate; `slotAdmission` defers waiting work
-that only those unevaluated reservations turn away, and `admitDeferredParked`
-decides it again after intake. Bounded admission looks up and claims each
-request in turn, journals a claim whose preparation won't fit as a carried
-preparation that the next pass's deferred stage resumes first, and carries the
+intake floor, intake's reserve and the scan-completion cut that `placeHardStop`
+and `placeCut` give each place. `startReadOrder` and `honorableStarts` in
+`kernel/dispatch-capacity.ts` order pending requests (tier, then top-level
+carried `starts` in `dispatcher.pass-state`, then sequence) and reserve only
+those the pass has evaluated or can still evaluate; `slotAdmission` defers
+waiting work that only those unevaluated reservations turn away, and
+`admitDeferredParked` in Place 10 (`intake`) decides it again after intake (along
+with any urgent waiting leaves skipped if a pre-floor overrun crossed `intakeAt`).
+Place 7 (`early-starts`) looks up and claims each urgent/manual request in turn,
+journals a claim whose preparation won't fit as a carried preparation (bounded by
+`intakeAt − floorAt`) that the next pass's Place 7 resumes first, and carries the
 requests it does not evaluate.
 `processes/active-tickets.ts` answers whether a ticket already has an active
 build without listing builds (#1520): `ActiveTicketLookup` queries
@@ -2053,21 +2069,22 @@ aliases expanded the same way), then checks each open hit forward with
 dispatcher's `identityGate` (and `observeIdentityGate` outside a tick) makes
 admission wait until coverage is earned and every owed open hosted build has
 an identity.
-Continuations (#1491) are classified by `continuationDue` (a held leaf) and
-`nodeContinuationNeed` (an admitted node's due janitor-owned work) in
-`kernel/dispatch-capacity.ts`. A bounded pass's `serviceContinuations` discovers
-named candidates from wakes, due work, pending/retry and carried work, settled
-executions, and builds changed in the current epoch. Owed full/backstop discovery
-expands candidates through the work-build index, as described in the dispatcher
-discovery boundary above. It checks each candidate's compatibility and facts
-once a pass, and launches them in priority order in three places: the
-deferred stage's `continuations` part after early start preparations and
-carried builds, the `continuations` stage after settlement, and admission's
-`continuations` part after early starts and before `admitWaitingNodes`.
-`finalizeContinuationCarries` carries what remains as `launch` entries in
-the pass state's deferred `builds`, and `carriedLaunchNeed` classifies each one
-again when the next pass serves it. The stage record counts them in its
-`continuations` field.
+Continuations (#1491, #1495) are classified by `continuationDue` (a held leaf),
+non-observable expired-lease relaunches, and `nodeContinuationNeed` (an admitted
+node's due janitor-owned work) in `kernel/dispatch-capacity.ts` and
+`Dispatcher.classifyContinuation`. A bounded pass's `serviceContinuations`
+discovers named candidates from wakes, due work (including cached lease-due
+slugs), pending/retry and carried work, settled executions, and builds changed
+in the current epoch. Owed full/backstop discovery expands candidates through
+the work-build index, as described in the dispatcher discovery boundary above.
+It checks each candidate's compatibility and facts once a pass, and launches
+them in priority order in two places: Place 2 (`continuations`, before the floor,
+with carried continuations/provisions/fences first and all time before `floorAt`)
+and Place 8 (`floor-continuations`, inside the floor after `early-starts` and
+before `admission`/`intake`, until `intakeAt`). `finalizeContinuationCarries`
+carries what remains in `placePending.continuations` on `dispatcher.pass-state`,
+and `carriedLaunchNeed` classifies each one again when the next pass serves it.
+The place record counts them in `started`, `finished`, and `carried`.
 `kernel/build-creation.ts` derives the keyed canonical slug that the dispatcher and
 the hosted server share. The optional `BuildStore.buildCreationIdentity` port says
 whether a store creates at the exact slug (method absent), at that derived slug for

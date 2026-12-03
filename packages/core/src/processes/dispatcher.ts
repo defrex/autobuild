@@ -77,19 +77,17 @@ import {
   MixedVersionDeferral,
 } from '../kernel/mixed-version'
 import {
-  PassStageTracker,
+  PassPlaceTracker,
   boundedPassPlan,
-  boundedStageCut,
-  isPreFloorStage,
-  owedFirst,
-  owedSuffix,
+  isPreFloorPlace,
+  pendingFirst,
+  placeCut,
+  placeFirstItemAllowed,
+  placeHardStop,
   startFit,
   type BoundedPassPlan,
-  type OwedPassPart,
-  type PassOwed,
-  type PassStage,
-  type PassStagePart,
-  type PassStageRecord,
+  type PassPlace,
+  type PassPlaceRecord,
 } from './pass-stages'
 import {
   canonicalPassState,
@@ -101,10 +99,14 @@ import {
   waitsOnForge,
   webhookPingDue,
   identityCovered,
+  type ContinuationPending,
   type IdentityKey,
   type JanitorSelection,
   type JanitorWake,
   type PassState,
+  type PlacePending,
+  type SettlementPending,
+  type StoreSettlementPending,
 } from './pass-state'
 import { guardForge, ForgeCooldown } from '../kernel/guarded-forge'
 import { findHostedWebhook } from '../forge-signals/github'
@@ -832,9 +834,9 @@ export interface TickReport {
   /** Agent-context stage (`processes/agent-context.ts`): typed problems this
    * tick found capturing the base branch's skills and agent instructions. */
   agentContextDiagnostics: AgentContextDiagnostic[]
-  /** A bounded pass's time and items per stage (#1409); absent for an
-   * unbounded pass. Display only: never a reason to publish. */
-  stages?: PassStageRecord[]
+  /** A bounded pass's time and started/finished/carried counts per place (#1495);
+   * absent for an unbounded pass. Display only: never a reason to publish. */
+  places?: PassPlaceRecord[]
 }
 
 /** Whether the janitor's receipt recovery has work for a build: an opened,
@@ -1197,8 +1199,6 @@ interface PreparationInput {
   report: TickReport
   launched: Set<string>
   settle: (outcome: TargetedOutcome) => void
-  /** The pass part a carry is recorded on. */
-  part: PassStagePart
   resume?: true
   autoMergeUser?: string
   autoMergeSeedFact?: AutoMergeDefaultFact
@@ -1742,14 +1742,49 @@ export class Dispatcher {
   private recordedPreparationCarries: CarriedPreparation[] = []
   /** The current tick's options, for writes made from deferral sites. */
   private tickOpts: TickOpts = {}
-  /** Per tick: time and items per stage of a bounded pass (#1409). */
-  private pass = new PassStageTracker(() => this.deps.clock().getTime())
+  /** Per tick: time and started/finished/carried counts per place of a bounded pass (#1495). */
+  private pass = new PassPlaceTracker(() => this.deps.clock().getTime())
 
-  /** Per tick (#1510): the items the owed loops' previous bounded pass did
-   * not reach, read from the durable pass state, and per loop this bounded
-   * pass ran, its serving order and how many items it reached. */
-  private passOwed: PassOwed = {}
-  private readonly owedProgress = new Map<OwedPassPart, { keys: string[]; reached: number }>()
+  /** Per bounded tick (#1495): active place, its hard stop and soft limit,
+   * places that hit their soft limit, and places that drained their queue. */
+  private activePlace: PassPlace | undefined
+  private placeHardStopAt: number | undefined
+  private placeSoftCutAt: number | undefined
+  private readonly placeCutHit = new Set<PassPlace>()
+  private readonly placeDone = new Set<PassPlace>()
+  /** Latest wake position consumed by this pass (start + mid-pass polls). */
+  private midPassWakePos = '0'
+  /** Per tick: each build's `lastSeq` when its janitor visit finished, to
+   * prevent self-wake janitor loops while allowing genuine external re-wakes. */
+  private readonly janitorFinishedSeq = new Map<string, number>()
+  /** Per tick: builds already checked for store-only settlement in Place 1. */
+  private readonly storeSettledChecked = new Set<string>()
+  /** Per tick: carried release-only cut-launch leases (Place 1). */
+  private readonly carriedStoreSettlement = new Map<
+    string,
+    { instance?: string; visited: boolean }
+  >()
+  private readonly tickStoreSettlementCarries = new Map<string, StoreSettlementPending>()
+  /** Per tick: carried Place 3 settlement items and new deferrals/suffix. */
+  private carriedSettlement: SettlementPending[] = []
+  private settlementRan = false
+  private settlementPendingOut: SettlementPending[] | undefined
+  private readonly tickSettlementDeferred = new Map<string, SettlementPending>()
+  /** Per tick: carried Place 4 wait slugs, cadence timestamp, and suffix. */
+  private carriedWaits: string[] = []
+  private waitsRan = false
+  private waitsPendingOut: string[] | undefined
+  private nextWaitsCheckedAt: string | undefined
+  /** Per tick: repository-scoped wake work (webhook health) pending for Place 5. */
+  private repoWakeWorkPending = false
+  private webhookHealthChecked = false
+  private floorContinuationsRan = false
+  private waitingLeavesReached = false
+  private intakeExplicitlyForced = false
+  private janitorBySlug = new Map<string, { record: BuildRecord; digest: BuildDigest }>()
+  private wakeDiagnosticReported = false
+  private readonly midPassWokenPending = new Set<string>()
+  private placeCarriesFinalized = false
   /** Per tick (#1493): the `dispatcher.pass-state` the repository facts
    * recorded, if any, and the state this pass starts from: that one, or one
    * seeded once from the legacy `dispatcher.work-deferred` and
@@ -1761,6 +1796,8 @@ export class Dispatcher {
    * latest repository wake seq; undefined wake when `runTick` made no read. */
   private tickWake: JanitorWake | undefined
   private tickDue: string[] = []
+  private tickLeaseDue = new Set<string>()
+  private tickLeaseDueAt: number | undefined
   private tickDiscoveryExpansion: string[] | undefined
   private readonly discoveryOutstanding = new Set<string>()
   private readonly discoveryUnreached = new Set<string>()
@@ -1886,14 +1923,10 @@ export class Dispatcher {
    * from the work window when the tick starts. Undefined in an unbounded
    * tick, which has no floor, no live start reservations and no carry. */
   private passPlan: BoundedPassPlan | undefined
-  /** Per bounded stage: the instant past which the stage starts nothing, not
-   * even a part's first item (`floorAt` before the floor, `intakeAt` in
-   * admission). */
-  private stageHardStopAt: number | undefined
-  /** Per bounded tick: whether admission and intake began and ended, which
-   * opens and closes each window's start fit. */
-  private admissionBegan = false
-  private admissionEnded = false
+  /** Per bounded tick: whether early-starts, admission and intake began and
+   * ended, which opens and closes each window's start fit. */
+  private earlyStartsBegan = false
+  private earlyStartsEnded = false
   private intakeBegan = false
   private intakeEnded = false
   /** Per bounded tick: a start window stopped reading on the journal budget. */
@@ -2115,7 +2148,34 @@ export class Dispatcher {
       }
     }
     this.lastForgeRequests = undefined
-    this.pass = new PassStageTracker(() => this.deps.clock().getTime())
+    this.pass = new PassPlaceTracker(() => this.deps.clock().getTime())
+    this.activePlace = undefined
+    this.placeHardStopAt = undefined
+    this.placeSoftCutAt = undefined
+    this.placeCutHit.clear()
+    this.placeDone.clear()
+    this.midPassWakePos = '0'
+    this.janitorFinishedSeq.clear()
+    this.storeSettledChecked.clear()
+    this.carriedStoreSettlement.clear()
+    this.tickStoreSettlementCarries.clear()
+    this.carriedSettlement = []
+    this.settlementRan = false
+    this.settlementPendingOut = undefined
+    this.tickSettlementDeferred.clear()
+    this.carriedWaits = []
+    this.waitsRan = false
+    this.waitsPendingOut = undefined
+    this.nextWaitsCheckedAt = undefined
+    this.repoWakeWorkPending = false
+    this.webhookHealthChecked = false
+    this.floorContinuationsRan = false
+    this.waitingLeavesReached = false
+    this.intakeExplicitlyForced = false
+    this.janitorBySlug.clear()
+    this.wakeDiagnosticReported = false
+    this.midPassWokenPending.clear()
+    this.placeCarriesFinalized = false
     this.janitorPass = new JanitorPassMeter(() => this.janitorClock())
     this.janitorVisitsBuffered = false
     this.janitorDeposit = undefined
@@ -2148,6 +2208,7 @@ export class Dispatcher {
       if (opts.deadlineAt !== undefined) {
         this.finalizeContinuationCarries()
         this.finalizeParkedCarries()
+        this.finalizePlaceCarries()
         this.startCarryFinal = true
       }
       // One pass-state write (#1493); a bounded invocation's teardown makes
@@ -2161,8 +2222,8 @@ export class Dispatcher {
           `janitor visit samples not recorded — ${this.janitorVisitWriteFailure}`,
         )
       this.janitorVisitWriteFailure = undefined
-      const stages = opts.deadlineAt === undefined ? [] : this.pass.summary()
-      if (stages.length > 0) report.stages = stages
+      const places = opts.deadlineAt === undefined ? [] : this.pass.summary()
+      if (places.length > 0) report.places = places
       return report
     } catch (error) {
       try {
@@ -2222,8 +2283,7 @@ export class Dispatcher {
             opts.deadlineAt,
             this.preparationEstimateMs,
           )
-    this.stageHardStopAt = undefined
-    this.admissionBegan = this.admissionEnded = false
+    this.earlyStartsBegan = this.earlyStartsEnded = false
     this.intakeBegan = this.intakeEnded = false
     this.earlyReadsClosed = this.lateReadsClosed = false
     this.startsEvaluated.clear()
@@ -2260,6 +2320,8 @@ export class Dispatcher {
     this.tickOpts = opts
     this.tickWake = undefined
     this.tickDue = []
+    this.tickLeaseDue.clear()
+    this.tickLeaseDueAt = undefined
     this.tickDiscoveryExpansion = undefined
     this.discoveryOutstanding.clear()
     this.discoveryUnreached.clear()
@@ -2269,52 +2331,33 @@ export class Dispatcher {
     this.admissionBoundary = false
     this.claimsEvaluated = false
     this.forcedDeferralKey = undefined
-    // One immutable config for this complete decision pass. A reload racing the
-    // tick is observed by the next tick, never half-way through this one.
+    // One immutable config for this complete decision pass (refreshed on
+    // mid-pass `dispatcher.config-reloaded` repository wakes in bounded mode).
     this.deps.config = this.deps.getConfig?.() ?? this.deps.config
     if (opts.viewRefreshed !== true) await this.store.refresh()
-    // The durable pass state from the previous invocation (#1493): zero
+    // The durable pass state from the previous invocation (#1493, #1495): zero
     // extra reads, it is part of the repository facts the refresh reduced.
-    // Without one, the legacy carries and cursors seed it once.
+    // Without one, legacy carries seed it once.
     const loadedFacts = this.store.repositoryFacts()
     this.passStateBase = loadedPassState(loadedFacts)
-    // A newer legacy carry or cursor fact merged into the base supersedes the
-    // recorded state: the pass writes, so the legacy fact stops applying.
-    // A recorded state that still names a retired cursor differs from the
-    // base, so the pass writes once and clears it (#1510).
     const recorded =
       loadedFacts.passState === undefined ? undefined : canonicalPassState(loadedFacts.passState)
     this.recordedPassState = passStateEqual(loadedFacts.passState, this.passStateBase)
       ? recorded
       : undefined
     this.passStateLoaded = true
-    const deferredWork = this.passStateBase.deferred
-    this.recordedDeferrals = (deferredWork?.builds ?? []).map(({ slug, step, instance }) => ({
+    const pp = this.passStateBase.placePending
+    for (const { slug, instance } of pp?.storeSettlement ?? [])
+      if (!this.carriedStoreSettlement.has(slug))
+        this.carriedStoreSettlement.set(slug, {
+          visited: false,
+          ...(instance !== undefined ? { instance } : {}),
+        })
+    this.recordedDeferrals = (pp?.continuations ?? []).map(({ slug, step, instance }) => ({
       slug,
-      step,
+      step: step ?? 'launch',
       ...(instance !== undefined ? { instance } : {}),
     }))
-    this.recordedPreparationCarries = (deferredWork?.tickets ?? []).map(({ ticket, attempt }) => ({
-      ticket,
-      attempt,
-    }))
-    for (const { ticket, attempt } of this.recordedPreparationCarries)
-      if (!this.carriedPreparationsOutstanding.has(attempt))
-        this.carriedPreparationsOutstanding.set(attempt, { ticket, visited: false })
-    // Carried parked admissions (#1435): only a bounded pass decides them;
-    // an unbounded one keeps the entry as it is.
-    this.recordedParked =
-      deferredWork?.parked === undefined ? undefined : structuredClone(deferredWork.parked)
-    if (opts.deadlineAt !== undefined && this.recordedParked !== undefined) {
-      for (const slug of this.recordedParked.slugs)
-        if (!this.carriedParked.has(slug)) this.carriedParked.set(slug, { decided: false })
-      this.carriedWitness = this.recordedParked.witness
-    }
-    // Carried start requests (#1460): only a bounded pass reads or rewrites them.
-    this.recordedStarts = deferredWork?.starts === undefined ? undefined : [...deferredWork.starts]
-    if (opts.deadlineAt !== undefined) this.carriedStarts = [...(this.recordedStarts ?? [])]
-    this.passOwed = opts.deadlineAt === undefined ? {} : { ...this.passStateBase.owed }
-    this.owedProgress.clear()
     for (const { slug, step, instance } of this.recordedDeferrals)
       if (!this.carriedOutstanding.has(slug))
         this.carriedOutstanding.set(slug, {
@@ -2322,248 +2365,1405 @@ export class Dispatcher {
           visited: false,
           ...(instance !== undefined ? { instance } : {}),
         })
-    // Which builds woke, which are due, before any stage lists the fleet.
+    this.carriedSettlement = (pp?.settlement ?? []).map((item) => ({ ...item }))
+    this.carriedWaits = [...(pp?.waits ?? [])]
+    this.nextWaitsCheckedAt = this.passStateBase.waitsCheckedAt
+    this.recordedPreparationCarries = (this.passStateBase.tickets ?? []).map(
+      ({ ticket, attempt }) => ({ ticket, attempt }),
+    )
+    for (const { ticket, attempt } of this.recordedPreparationCarries)
+      if (!this.carriedPreparationsOutstanding.has(attempt))
+        this.carriedPreparationsOutstanding.set(attempt, { ticket, visited: false })
+    // Carried parked admissions (#1435): only a bounded pass decides them;
+    // an unbounded one keeps the entry as it is.
+    this.recordedParked =
+      this.passStateBase.parked === undefined
+        ? undefined
+        : structuredClone(this.passStateBase.parked)
+    if (opts.deadlineAt !== undefined && this.recordedParked !== undefined) {
+      for (const slug of this.recordedParked.slugs)
+        if (!this.carriedParked.has(slug)) this.carriedParked.set(slug, { decided: false })
+      this.carriedWitness = this.recordedParked.witness
+    }
+    // Carried start requests (#1460): only a bounded pass reads or rewrites them.
+    this.recordedStarts =
+      this.passStateBase.starts === undefined ? undefined : [...this.passStateBase.starts]
+    if (opts.deadlineAt !== undefined) this.carriedStarts = [...(this.recordedStarts ?? [])]
+    // Which builds woke, which are due, before any place lists the fleet.
     if (!opts.observationOnly) await this.readWakes()
+    const wake = this.tickWake as JanitorWake | undefined
+    this.midPassWakePos = typeof wake === 'object' ? wake.position : '0'
     // A pending start request measures capacity from the facts this tick's
-    // fleet-wide stages read anyway; keep them only then.
+    // fleet-wide reads load anyway; keep them only then.
     this.store.retainBuildFacts(
       Object.keys(this.store.repositoryFacts().ticketStarts.pending).length > 0,
     )
-    const autoMergeUser = undefined
     const report = emptyTickReport()
     this.inFlightReport = report
     this.restoreScan(report)
-    /** Builds already launched this tick — a janitor/startup re-attach must
-     * not be doubled by the sweep, nor a fresh dispatch by anything. */
     const launched = new Set<string>()
     this.tickLaunched = launched
-    // One journal read for both repository-wide controls: a pause that lands
-    // mid-tick takes effect on the next tick, matching intake (which the CLI
-    // likewise samples before calling `tick`); the auto-merge default fact is
-    // the durable driver of this tick's fan-out below. Neither control
-    // pretends to a serialization the store does not offer.
     const repoFacts = this.store.repositoryFacts()
     if (this.deps.missingAccounts) await this.reconcileAccountPresence(this.deps.missingAccounts())
-    const paused = repoFacts.settings.paused
+    this.tickPaused = repoFacts.settings.paused
     this.tickAcceptsNewWork = opts.acceptNewWork !== false
-    this.tickPaused = paused
-    // Lower-level parked work never takes a free slot before this tick's
-    // dispatch has evaluated higher-level claims, while claims can run at all.
-    this.admissionBoundary = !opts.observationOnly && this.claimsCanRun(opts, paused)
-    // Start requests this tick cannot read hold back lower-level admission,
-    // whichever stage admits it; they reserve only while they can be
-    // honored (`startClaims`). A bounded pass sets no barrier: its requests
-    // reserve only while the pass can still evaluate them (#1460).
+    this.intakeExplicitlyForced =
+      opts.acceptNewWork !== undefined && opts.acceptNewWork !== repoFacts.settings.intake
+    this.admissionBoundary =
+      !opts.observationOnly &&
+      this.claimsCanRun({ acceptNewWork: this.tickAcceptsNewWork }, this.tickPaused)
     this.startBarrier =
       opts.deadlineAt === undefined && Object.keys(this.startClaims()).length > 0
         ? startBarrier(Object.values(repoFacts.ticketStarts.pending))
         : undefined
-    const autoMergeSeedFact = undefined
-    // Stage 0 — SETTLEMENT: observe foreign executions from durable facts plus
-    // provider liveness and settle their completion, lease, and publication.
-    // Runs before the janitor so its executionLeaseLive checks see freshly
-    // released or renewed leases.
-    // Stage entries are budget-gated so an already-spent budget does not even
-    // open the first record listing of the next stage; each stage's own
-    // per-iteration gate (below) covers a deadline that passes mid-stage.
     if (this.outOfBudget(opts)) return report
-    // Stage −1 — DEFERRED WORK: builds whose provision, cut launch or
-    // stopped-sandbox recovery an earlier invocation deferred for budget are
-    // served first, within half of the window that remains.
-    if (!opts.observationOnly)
-      await this.runStage('deferred', opts, (stageOpts) =>
-        this.serviceDeferredWork(report, launched, paused, stageOpts),
-      )
-    if (this.outOfBudget(opts)) return report
-    await this.runStage('settlement', opts, async (stageOpts) => {
-      await this.settleForeignExecutions(report, stageOpts)
-      if (this.outOfBudget(opts)) return
-      await this.settleHarvestExecutions(stageOpts)
-      if (this.outOfBudget(opts)) return
-      await this.settleOrchestratorSandboxes(report, stageOpts)
-    })
-    if (opts.observationOnly) return report
-    // Continuations (#1491): a bounded pass launches every running build's
-    // next run it can reach, settlement's freshly ended executions included,
-    // before preparations, the janitor and the sweep admit or claim anything.
-    if (this.passPlan !== undefined) {
-      if (this.outOfBudget(opts)) return report
-      await this.runStage('continuations', opts, () =>
-        this.serviceContinuations(report, launched, paused),
-      )
+    if (opts.deadlineAt === undefined) {
+      await this.runUnboundedTick(opts, report, launched)
+      return report
     }
-    if (this.outOfBudget(opts)) return report
-    await this.runStage('preparations', opts, (stageOpts) =>
-      this.recoverTicketPreparations(report, launched, paused, stageOpts),
-    )
-    if (this.outOfBudget(opts)) return report
-    await this.runStage('janitor', opts, (stageOpts) => this.janitor(report, launched, stageOpts))
-    if (this.outOfBudget(opts)) return report
-    await this.runStage('recovery', opts, async (stageOpts) => {
-      await this.settleHandbacks(stageOpts)
-      if (this.outOfBudget(opts)) return
-      await this.recoverDispatches(report, launched, paused, stageOpts)
-      if (this.outOfBudget(opts)) return
-      if (opts.resumeCurrent === true) await this.resumeCurrent(report, launched, paused, stageOpts)
-      if (this.outOfBudget(opts)) return
-      await this.pingWebhookIfDue(report, stageOpts)
-    })
-    if (this.outOfBudget(opts)) return report
-    await this.runStage('sweep', opts, (stageOpts) =>
-      this.leaseSweep(report, launched, paused, stageOpts),
-    )
-    if (this.outOfBudget(opts)) return report
-    await this.runStage('admission', opts, async (stageOpts) => {
-      // Operator start requests are independent of intake: they claim only the
-      // named tickets, and read nothing when none is pending. Manual and urgent
-      // requests run here, ahead of ordinary claims; high, normal and low
-      // requests run inside intake, after higher-level claims and before their
-      // own level's ready tickets, or after intake when it reaches no ticket of
-      // their level (SPEC §12 "Slot admission order").
-      const earlyStarts = () =>
-        this.honorStartRequests(
-          report,
-          launched,
-          autoMergeUser,
-          paused,
-          stageOpts,
-          EARLY_START_TIERS,
-        )
-      // Nodes with a durable verification or propose request take freed slots
-      // before intake, whether or not idle node polling visited them this tick.
-      // The same pass advances optimization nodes' proposers first.
-      if (this.passPlan === undefined) {
-        await this.admitWaitingNodes(report, launched, stageOpts)
-        if (this.outOfBudget(opts)) return
-        await earlyStarts()
-        return
-      }
-      // A bounded pass's floor (#1491): urgent and manual starts, then the
-      // continuations nothing reached yet, then node admission.
-      await earlyStarts()
-      if (this.outOfBudget(opts)) return
-      await this.serviceContinuations(report, launched, paused)
-      if (this.outOfBudget(opts)) return
-      await this.admitWaitingNodes(report, launched, stageOpts)
-    })
-    if (this.outOfBudget(opts)) return report
-    await this.runStage('intake', opts, async (stageOpts) => {
-      if (opts.acceptNewWork !== false) {
-        await this.dispatch(report, launched, autoMergeUser, paused, stageOpts, autoMergeSeedFact)
-      }
-      await this.admitDeferredParked(report, launched, paused, stageOpts)
-      // Late tiers intake did not reach: ordinary claims left their reserved
-      // slots free.
-      const lateTiers = LATE_START_TIERS.filter((tier) => !this.lateStartTiersHonored.has(tier))
-      if (!this.outOfBudget(opts) && lateTiers.length > 0)
-        await this.honorStartRequests(report, launched, autoMergeUser, paused, stageOpts, lateTiers)
-      // Fire-and-forget by contract: long synthesize/review sessions must not
-      // stop janitor, lease sweep, ticket dispatch, or signal handling on later
-      // watch ticks. Durable pause and infrastructure-error stops suppress
-      // launch. Pending control commands still launch the runner so the kernel
-      // can settle them under the repository lease.
-      if (!this.budgetSpent(opts)) {
-        this.pass.item('harvest-trigger')
-        this.pass.total('harvest-trigger', 1)
-        await this.triggerHarvest()
-      }
-      await this.captureAgentContext(report, stageOpts)
-    })
+    await this.runBoundedTick(opts, report, launched)
     return report
   }
 
-  /** Run one stage of the pass (#1409). A bounded pass gives the stage's
-   * helpers a stage-scoped copy of `opts` whose `deadlineAt` is the stage's
-   * cut, and records the stage's time and items; an unbounded pass passes
-   * `opts` itself and records nothing. A throw leaves the stage running, so
-   * `passSummary` reports it as in flight. */
-  private runStage(
-    stage: PassStage,
+  /** Unbounded pass (`opts.deadlineAt === undefined`): keeps the existing
+   * non-floor, non-limit execution and omits place records. */
+  private async runUnboundedTick(
     opts: TickOpts,
-    run: (stageOpts: TickOpts) => Promise<void>,
+    report: TickReport,
+    launched: Set<string>,
   ): Promise<void> {
-    // Hosted requests made inside the stage, and work it starts, name it.
-    // Unbounded: the helpers' own promise, scheduled exactly as before.
-    const deadlineAt = opts.deadlineAt
-    if (deadlineAt === undefined) return withCallerStage(stage, () => run(opts))
-    return withCallerStage(stage, () => this.runBoundedStage(stage, opts, deadlineAt, run))
-  }
-
-  private async runBoundedStage(
-    stage: PassStage,
-    opts: TickOpts,
-    deadlineAt: number,
-    run: (stageOpts: TickOpts) => Promise<void>,
-  ): Promise<void> {
-    const plan =
-      this.passPlan ??
-      boundedPassPlan(
-        deadlineAt - this.deps.clock().getTime(),
-        deadlineAt,
-        this.preparationEstimateMs,
+    const paused = this.tickPaused
+    const autoMergeUser = undefined
+    const autoMergeSeedFact = undefined
+    if (!opts.observationOnly)
+      await withCallerStage('continuations', () =>
+        this.serviceDeferredWork(report, launched, paused, opts),
       )
-    this.pass.begin(stage)
-    // The floor (#1460): a pre-floor stage starts nothing once the floor
-    // begins, and admission nothing once intake's reserve begins.
-    this.stageHardStopAt = isPreFloorStage(stage)
-      ? plan.floorAt
-      : stage === 'admission'
-        ? plan.intakeAt
-        : undefined
-    if (stage === 'admission') this.admissionBegan = true
-    if (stage === 'intake') this.intakeBegan = true
+    await withCallerStage('settlement', async () => {
+      await this.settleForeignExecutions(report, opts)
+      await this.settleHarvestExecutions(opts)
+      await this.settleOrchestratorSandboxes(report, opts)
+    })
+    if (opts.observationOnly) return
+    await withCallerStage('admission', () =>
+      this.recoverTicketPreparations(report, launched, paused, opts),
+    )
+    await withCallerStage('woken', () => this.janitor(report, launched, opts))
+    await withCallerStage('settlement', async () => {
+      await this.settleHandbacks(opts)
+      await this.recoverDispatches(report, launched, paused, opts)
+      if (opts.resumeCurrent === true) await this.resumeCurrent(report, launched, paused, opts)
+      await this.pingWebhookIfDue(report, opts)
+    })
+    await withCallerStage('admission', () => this.leaseSweep(report, launched, paused, opts))
+    await withCallerStage('admission', async () => {
+      await this.admitWaitingNodes(report, launched, opts)
+      await this.honorStartRequests(
+        report,
+        launched,
+        autoMergeUser,
+        paused,
+        opts,
+        EARLY_START_TIERS,
+      )
+    })
+    await withCallerStage('intake', async () => {
+      if (opts.acceptNewWork !== false)
+        await this.dispatch(report, launched, autoMergeUser, paused, opts, autoMergeSeedFact)
+      await this.admitDeferredParked(report, launched, paused, opts)
+      const lateTiers = LATE_START_TIERS.filter((tier) => !this.lateStartTiersHonored.has(tier))
+      if (lateTiers.length > 0)
+        await this.honorStartRequests(report, launched, autoMergeUser, paused, opts, lateTiers)
+      await this.triggerHarvest()
+      await this.captureAgentContext(report, opts)
+    })
+  }
+
+  /** Priority-ordered bounded pass (#1495, RFC 0008 §8):
+   * Before the floor (`floorAt = deadlineAt − F`):
+   *   1. `store-settlement` (all time before floor)
+   *   2. `continuations` (all time before floor)
+   *   3. `settlement` (half time left before floor)
+   *   4. `waits` (first item while < floorAt, then half time left)
+   *   5. `woken` (half time left before floor)
+   *   6. `due` (half time left before floor)
+   * Inside the floor:
+   *   7. `early-starts` (until `intakeAt`)
+   *   8. `floor-continuations` (until `intakeAt`)
+   *   9. `admission` (until `intakeAt`)
+   *  10. `intake` (claims/retries until `intakeCut`, scan/harvest/context until `deadlineAt`)
+   */
+  private async runBoundedTick(
+    opts: TickOpts,
+    report: TickReport,
+    launched: Set<string>,
+  ): Promise<void> {
+    const plan = this.passPlan!
+    const deadlineAt = opts.deadlineAt!
+    const autoMergeUser = undefined
+    const autoMergeSeedFact = undefined
+    if (opts.observationOnly) {
+      await this.runBoundedPlace('store-settlement', () =>
+        this.runStoreSettlementPlace(report, launched),
+      )
+      if (!this.outOfBudget(opts))
+        await this.runBoundedPlace('settlement', (placeOpts) =>
+          this.runSettlementPlace(report, placeOpts),
+        )
+      return
+    }
+    const preFloorOrder: readonly PassPlace[] = [
+      'store-settlement',
+      'continuations',
+      'settlement',
+      'waits',
+      'woken',
+      'due',
+    ]
+    const settlementDone = new Set<string>()
+    const waitsDone = new Set<string>()
+    let openWaitsDone = false
+    while (!this.outOfBudget(opts) && this.deps.clock().getTime() < plan.floorAt) {
+      const next = preFloorOrder.find(
+        (place) => !this.placeDone.has(place) && !this.placeCutHit.has(place),
+      )
+      if (next === undefined) break
+      switch (next) {
+        case 'store-settlement':
+          await this.runBoundedPlace('store-settlement', () =>
+            this.runStoreSettlementPlace(report, launched),
+          )
+          break
+        case 'continuations':
+          await this.runBoundedPlace('continuations', () =>
+            this.runContinuationsPlace(report, launched),
+          )
+          break
+        case 'settlement':
+          await this.runBoundedPlace('settlement', (placeOpts) =>
+            this.runSettlementPlace(report, placeOpts, settlementDone),
+          )
+          break
+        case 'waits':
+          await this.runBoundedPlace('waits', () =>
+            this.runWaitsPlace(report, waitsDone, {
+              get done() {
+                return openWaitsDone
+              },
+              set done(v: boolean) {
+                openWaitsDone = v
+              },
+            }),
+          )
+          break
+        case 'woken':
+          await this.runBoundedPlace('woken', () => this.runWokenPlace(report, launched))
+          break
+        case 'due':
+          await this.runBoundedPlace('due', () => this.runDuePlace(report, launched))
+          break
+      }
+    }
+    if (this.outOfBudget(opts)) return
+
+    // ── Floor Places (7 → 10) ────────────────────────────────────────────────
+    // Place 7: early-starts (until intakeAt)
     try {
-      await run({
-        ...opts,
-        deadlineAt: boundedStageCut(stage, this.deps.clock().getTime(), plan),
-      })
+      if (this.deps.clock().getTime() < plan.intakeAt && !this.outOfBudget(opts)) {
+        this.earlyStartsBegan = true
+        await this.runBoundedPlace('early-starts', (placeOpts) =>
+          this.runEarlyStartsPlace(report, launched, autoMergeUser, placeOpts),
+        )
+      }
     } finally {
-      this.stageHardStopAt = undefined
-      if (stage === 'admission') this.admissionEnded = true
-      if (stage === 'intake') this.intakeEnded = true
+      this.earlyStartsEnded = true
     }
-    // A final item that crossed the work deadline met no later gate.
-    this.pass.end(this.outOfBudget(this.tickOpts))
+    if (this.outOfBudget(opts)) return
+
+    // Place 8: floor-continuations (until intakeAt)
+    if (this.deps.clock().getTime() < plan.intakeAt && !this.outOfBudget(opts)) {
+      this.floorContinuationsRan = true
+      await this.runBoundedPlace('floor-continuations', () =>
+        this.runFloorContinuationsPlace(report, launched),
+      )
+    }
+    if (this.outOfBudget(opts)) return
+
+    // Place 9: admission (until intakeAt)
+    if (this.deps.clock().getTime() < plan.intakeAt && !this.outOfBudget(opts)) {
+      await this.runBoundedPlace('admission', (placeOpts) =>
+        this.runAdmissionPlace(report, launched, autoMergeUser, placeOpts),
+      )
+    }
+    if (this.outOfBudget(opts)) return
+
+    // Place 10: intake (claims/retries until intakeCut, scan/harvest/context to deadlineAt)
+    try {
+      if (!this.outOfBudget(opts)) {
+        this.intakeBegan = true
+        await this.runBoundedPlace('intake', (placeOpts) =>
+          this.runIntakePlace(report, launched, autoMergeUser, autoMergeSeedFact, placeOpts),
+        )
+      }
+    } finally {
+      this.intakeEnded = true
+    }
+    void deadlineAt
   }
 
-  /** Whether the running bounded stage's hard stop has passed (#1460): the
-   * floor for a pre-floor stage, `intakeAt` for admission. Never in an
-   * unbounded pass or in intake. */
-  private hardStopReached(): boolean {
-    return this.stageHardStopAt !== undefined && this.deps.clock().getTime() >= this.stageHardStopAt
-  }
-
-  /** The per-item gate of every stage loop (#1409): stop once the invocation
-   * budget is spent, or once the stage's cut has passed and `part` has
-   * already started an item this pass, so each helper always gets its first
-   * item. Without a deadline this is `outOfBudget(opts)`. */
-  private stageGate(stageOpts: TickOpts, part: PassStagePart): boolean {
-    if (this.outOfBudget(this.tickOpts)) {
-      this.pass.stop(part, 'deadline')
-      return true
-    }
-    // Past a hard stop there is no first-item exemption (#1460).
-    if (this.hardStopReached()) {
-      this.pass.stop(part, 'share')
-      return true
-    }
-    if (stageOpts !== this.tickOpts && this.outOfBudget(stageOpts) && this.pass.started(part) > 0) {
-      this.pass.stop(part, 'share')
-      return true
+  private hasHigherPreFloorWork(current: PassPlace): boolean {
+    const order: readonly PassPlace[] = [
+      'store-settlement',
+      'continuations',
+      'settlement',
+      'waits',
+      'woken',
+      'due',
+    ]
+    const idx = order.indexOf(current)
+    if (idx <= 0) return false
+    for (let i = 0; i < idx; i++) {
+      const place = order[i]!
+      if (!this.placeDone.has(place) && !this.placeCutHit.has(place)) return true
     }
     return false
   }
 
+  /** Run one bounded place with caller attribution, hard stop, soft limit, and
+   * place re-entry accumulation. */
+  private async runBoundedPlace(
+    place: PassPlace,
+    run: (placeOpts: TickOpts) => Promise<void>,
+  ): Promise<void> {
+    const plan = this.passPlan!
+    const deadlineAt = this.tickOpts.deadlineAt!
+    const startedAt = this.deps.clock().getTime()
+    const hardStopAt = placeHardStop(place, plan, deadlineAt)
+    const softCutAt = placeCut(place, startedAt, plan, deadlineAt)
+    this.pass.begin(place)
+    this.activePlace = place
+    this.placeHardStopAt = hardStopAt
+    this.placeSoftCutAt = softCutAt
+    const placeOpts: TickOpts = {
+      ...this.tickOpts,
+      deadlineAt: Math.min(deadlineAt, softCutAt),
+    }
+    try {
+      await withCallerStage(place, () => run(placeOpts))
+    } finally {
+      this.activePlace = undefined
+      this.placeHardStopAt = undefined
+      this.placeSoftCutAt = undefined
+      this.pass.end(this.outOfBudget(this.tickOpts))
+    }
+  }
+
+  /** Whether the running bounded place's hard stop has passed (`floorAt`
+   * before the floor, `intakeAt` in `early-starts`/`floor-continuations`/`admission`). */
+  private hardStopReached(): boolean {
+    return this.placeHardStopAt !== undefined && this.deps.clock().getTime() >= this.placeHardStopAt
+  }
+
+  /** Per-item gate for every bounded place loop (#1495). In an unbounded pass,
+   * delegates directly to `!outOfBudget`. */
+  private placeGate(opts?: TickOpts): boolean {
+    const active = this.activePlace
+    if (active === undefined) return !this.outOfBudget(opts ?? this.tickOpts)
+    if (this.outOfBudget(this.tickOpts)) {
+      this.pass.stop('deadline')
+      return false
+    }
+    const now = this.deps.clock().getTime()
+    if (this.placeHardStopAt !== undefined && now >= this.placeHardStopAt) {
+      this.pass.stop(isPreFloorPlace(active) ? 'floor' : 'limit')
+      return false
+    }
+    const softCut = opts?.deadlineAt ?? this.placeSoftCutAt
+    if (softCut !== undefined && now >= softCut) {
+      if (
+        !placeFirstItemAllowed(
+          active,
+          this.pass.startedCount(active),
+          now,
+          this.placeHardStopAt ?? Infinity,
+        )
+      ) {
+        this.pass.stop('limit')
+        if (isPreFloorPlace(active)) this.placeCutHit.add(active)
+        return false
+      }
+    }
+    return true
+  }
+
+  /** Gate and record start of one item in the active place (used by shared
+   * loops that also run in unbounded passes). */
+  private passItem(opts: TickOpts): boolean {
+    if (!this.placeGate(opts)) return false
+    this.pass.start()
+    return true
+  }
+
+  /**
+   * Mid-pass wake polling (#1495, RFC 0008 §8): called between work items in a
+   * busy bounded pass (never on an idle pass with 0 started items). Performs
+   * one constant `getRepoWakeHead` read; returns immediately with zero further
+   * reads when unchanged. When the head moved:
+   * - reads `listBuildsChangedSince(repo, pos, { wake: true })` and resolves
+   *   named entries for newly woken builds + fanned-out `nodeTargets`;
+   * - prevents self-wake janitor loops via `janitorFinishedSeq` while still
+   *   promoting continuations and nodeTargets;
+   * - unconditionally calls `store.refreshJournalIfChanged()` (independent of
+   *   `feed.builds`) and refreshes live repository settings, config, owed
+   *   sweep, and repo-scoped wake work when `repositoryWakeSeq` advanced.
+   */
+  private async pollMidPassWakes(): Promise<boolean> {
+    if (
+      this.passPlan === undefined ||
+      this.pass.totalStarted() === 0 ||
+      this.outOfBudget(this.tickOpts) ||
+      this.tickWake === 'unavailable'
+    )
+      return false
+    const { repo } = this.deps
+    let head: string
+    try {
+      head = await this.store.getRepoWakeHead(repo)
+    } catch (error) {
+      rethrowAuthorityLapse(error)
+      return false
+    }
+    const factsBefore = this.store.repositoryFacts()
+    const repoWakeAlreadyFolded =
+      factsBefore.repositoryWakeSeq !== undefined &&
+      factsBefore.repositoryWakeSeq > (this.tickRepositoryWakeSeq ?? -1)
+    if (BigInt(head) <= BigInt(this.midPassWakePos) && !repoWakeAlreadyFolded) return false
+
+    let feed: ChangedBuilds
+    try {
+      feed = await this.store.listBuildsChangedSince(repo, this.midPassWakePos, { wake: true })
+    } catch (error) {
+      rethrowAuthorityLapse(error)
+      return false
+    }
+    this.midPassWakePos = feed.position
+    const wokenSlugs = feed.builds.map(({ slug }) => slug)
+    const currentWake = this.tickWake as JanitorWake | undefined
+    if (typeof currentWake === 'object') {
+      this.tickWake = {
+        head: feed.position,
+        builds: [...new Set([...currentWake.builds, ...wokenSlugs])],
+        position: feed.position,
+      }
+    }
+    if (this.janitorPlan !== undefined && !this.janitorPlan.degraded) {
+      this.janitorPlan.nextWatermark = feed.position
+    }
+
+    let wokeAny = false
+    if (wokenSlugs.length > 0) {
+      this.store.noteChanged(wokenSlugs)
+      const wokenEntries = await this.store.buildEntries(wokenSlugs)
+      const fanOutSlugs: string[] = []
+      for (const entry of wokenEntries) {
+        this.tickEntries.set(entry.record.slug, entry)
+        for (const node of entry.digest.nodeTargets ?? [])
+          if (!wokenSlugs.includes(node) && !fanOutSlugs.includes(node)) fanOutSlugs.push(node)
+      }
+      let fanOutEntries: { record: BuildRecord; digest: BuildDigest }[] = []
+      if (fanOutSlugs.length > 0) {
+        this.store.noteChanged(fanOutSlugs)
+        fanOutEntries = await this.store.buildEntries(fanOutSlugs)
+        for (const entry of fanOutEntries) this.tickEntries.set(entry.record.slug, entry)
+      }
+
+      const janitorCandidates: { record: BuildRecord; digest: BuildDigest }[] = []
+      for (const entry of wokenEntries) {
+        const slug = entry.record.slug
+        const selfSeq = this.store.lastAppendedSeq(slug)
+        const finishedSeq = this.janitorFinishedSeq.get(slug)
+        let selfWake = false
+        let selfOnlyWrite = false
+        if (selfSeq !== undefined || finishedSeq !== undefined) {
+          try {
+            const facts = await this.store.buildFacts(slug)
+            if (selfSeq !== undefined && facts.state.lastSeq <= selfSeq) selfOnlyWrite = true
+            if (finishedSeq !== undefined && facts.state.lastSeq <= finishedSeq) selfWake = true
+          } catch (error) {
+            rethrowAuthorityLapse(error)
+          }
+        }
+        if (!selfOnlyWrite) {
+          this.storeSettledChecked.delete(slug)
+          if (!this.runnerStarting(slug, this.tickLaunched)) {
+            this.continuationClassified.delete(slug)
+            this.tickPrioritized.delete(slug)
+            this.tickSwept.delete(slug)
+          }
+          this.placeDone.delete('store-settlement')
+          this.placeDone.delete('continuations')
+          if (entry.digest.waitPending === true) this.placeDone.delete('waits')
+        }
+        if (!selfWake && !selfOnlyWrite) {
+          this.janitorStarted.delete(slug)
+          this.janitorFinished.delete(slug)
+          this.janitorFinishedSeq.delete(slug)
+          if (isWorkDigest(entry.digest) || entry.digest.integrationAuditPending === true)
+            janitorCandidates.push(entry)
+        }
+        if (!selfOnlyWrite) wokeAny = true
+      }
+      for (const entry of fanOutEntries) {
+        const slug = entry.record.slug
+        this.storeSettledChecked.delete(slug)
+        if (!this.runnerStarting(slug, this.tickLaunched)) {
+          this.continuationClassified.delete(slug)
+          this.tickPrioritized.delete(slug)
+          this.tickSwept.delete(slug)
+        }
+        this.janitorStarted.delete(slug)
+        this.janitorFinished.delete(slug)
+        this.janitorFinishedSeq.delete(slug)
+        if (isWorkDigest(entry.digest) || entry.digest.integrationAuditPending === true)
+          janitorCandidates.push(entry)
+        this.placeDone.delete('store-settlement')
+        this.placeDone.delete('continuations')
+        wokeAny = true
+      }
+
+      if (janitorCandidates.length > 0) {
+        this.insertMidPassWoken(janitorCandidates)
+        this.placeDone.delete('woken')
+      }
+    }
+
+    // Repository wakes: check independently of whether `feed.builds` is empty
+    // or non-empty (so a repo wake preceding a build wake in the same interval
+    // is never missed).
+    try {
+      await this.store.refreshJournalIfChanged()
+      const facts = this.store.repositoryFacts()
+      if (
+        facts.repositoryWakeSeq !== undefined &&
+        facts.repositoryWakeSeq > (this.tickRepositoryWakeSeq ?? -1)
+      ) {
+        this.tickRepositoryWakeSeq = facts.repositoryWakeSeq
+        this.tickPaused = facts.settings.paused
+        if (!this.intakeExplicitlyForced) this.tickAcceptsNewWork = facts.settings.intake
+        this.admissionBoundary =
+          !this.tickOpts.observationOnly &&
+          !this.claimsEvaluated &&
+          this.claimsCanRun({ acceptNewWork: this.tickAcceptsNewWork }, this.tickPaused)
+        this.deps.config = this.deps.getConfig?.() ?? this.deps.config
+        this.repoWakeWorkPending = true
+        this.tickDiscoveryExpansion = undefined
+        for (const slug of [...this.continuationClassified])
+          if (!this.runnerStarting(slug, this.tickLaunched))
+            this.continuationClassified.delete(slug)
+        await this.applyMidPassRepositoryWake(facts.repositoryWakeSeq)
+        this.placeDone.delete('store-settlement')
+        this.placeDone.delete('continuations')
+        this.placeDone.delete('woken')
+        this.placeDone.delete('due')
+        wokeAny = true
+      }
+    } catch (error) {
+      rethrowAuthorityLapse(error)
+    }
+
+    return wokeAny
+  }
+
+  /** Insert newly woken work builds into `janitorPlan.wokenOrder` in priority
+   * order (or `midPassWokenPending` if janitor has not planned yet). */
+  private insertMidPassWoken(
+    entries: readonly { record: BuildRecord; digest: BuildDigest }[],
+  ): void {
+    const sorted = [...entries].sort(
+      (a, b) =>
+        priorityRank(a.digest.priority ?? 'normal') - priorityRank(b.digest.priority ?? 'normal'),
+    )
+    if (this.janitorPlan === undefined) {
+      for (const entry of sorted) this.midPassWokenPending.add(entry.record.slug)
+      return
+    }
+    const plan = this.janitorPlan
+    for (const entry of sorted) {
+      const slug = entry.record.slug
+      this.janitorBySlug.set(slug, entry)
+      if (this.janitorEntries !== undefined) {
+        const idx = this.janitorEntries.findIndex((e) => e.record.slug === slug)
+        if (idx >= 0) this.janitorEntries[idx] = entry
+        else this.janitorEntries.push(entry)
+      }
+      if (!plan.wokenOrder.includes(slug)) {
+        // Insert in priority order among remaining unvisited woken builds.
+        const rank = priorityRank(entry.digest.priority ?? 'normal')
+        let insertAt = plan.wokenOrder.length
+        for (let i = 0; i < plan.wokenOrder.length; i++) {
+          const other = plan.wokenOrder[i]!
+          if (this.janitorStarted.has(other) || this.janitorFinished.has(other)) continue
+          const otherRank = priorityRank(this.janitorBySlug.get(other)?.digest.priority ?? 'normal')
+          if (rank < otherRank) {
+            insertAt = i
+            break
+          }
+        }
+        plan.wokenOrder.splice(insertAt, 0, slug)
+      }
+      const dueIdx = plan.dueOrder.indexOf(slug)
+      if (dueIdx >= 0) plan.dueOrder.splice(dueIdx, 1)
+      if (!plan.order.includes(slug)) plan.order.push(slug)
+    }
+  }
+
+  /** When a mid-pass repository wake arrives after `janitorPlan` already ran,
+   * schedule a full-pass work-index sweep in place so Place 6 drains it and
+   * `dispatcher.pass-state` commits the advanced `repositoryWakeSeq`. */
+  private async applyMidPassRepositoryWake(repositoryWakeSeq: number): Promise<void> {
+    if (this.janitorPlan === undefined) return
+    const plan = this.janitorPlan
+    plan.nextRepositoryWakeSeq = repositoryWakeSeq
+    plan.full = true
+    plan.sweep = {}
+    const allWork = await this.store.listWorkBuilds(this.deps.repo)
+    const slugs = allWork.map(({ slug }) => slug).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    const missing = slugs.filter((slug) => !this.janitorBySlug.has(slug))
+    if (missing.length > 0) {
+      const loaded = await this.namedEntries(missing)
+      for (const entry of loaded) {
+        if (isWorkDigest(entry.digest) || entry.digest.integrationAuditPending === true) {
+          this.janitorBySlug.set(entry.record.slug, entry)
+          this.janitorEntries?.push(entry)
+        }
+      }
+    }
+    plan.expansion = slugs.filter((slug) => this.janitorBySlug.has(slug))
+    const sweepOnly = new Set(plan.sweepOnly)
+    for (const slug of plan.expansion) {
+      if (!plan.wokenOrder.includes(slug) && !plan.dueOrder.includes(slug)) {
+        plan.dueOrder.push(slug)
+        sweepOnly.add(slug)
+      }
+      if (!plan.order.includes(slug)) plan.order.push(slug)
+    }
+    plan.sweepOnly = sweepOnly
+  }
+
+  /** Place 1 (`store-settlement`): store-only settlement of ended executions
+   * (zero provider or forge calls): release-only cut-launch leases, open
+   * sessions left by already-ended executions (`settlePublication: false`), and
+   * `pipeline.settled` / `sampledMeasurement` on awaiting-PR leaves. */
+  private async runStoreSettlementPlace(report: TickReport, launched: Set<string>): Promise<void> {
+    let preemptedOrStopped = false
+    // 1. Carried release-only cut-launch leases (`step: 'launch'` with exact `instance`).
+    for (const [slug, entry] of [...this.carriedStoreSettlement]) {
+      if (entry.visited) continue
+      if (!this.placeGate()) {
+        preemptedOrStopped = true
+        break
+      }
+      this.pass.start()
+      entry.visited = true
+      const found = await this.buildEntry(slug)
+      if (found === undefined || found.digest.terminal !== undefined) {
+        this.carriedStoreSettlement.delete(slug)
+        this.pass.finish()
+        continue
+      }
+      if (entry.instance !== undefined && found.record.lease?.holder === entry.instance) {
+        const outcome = await this.settleCutHolder(slug, entry.instance, 'launch')
+        if (outcome === 'released') {
+          this.carriedStoreSettlement.delete(slug)
+          this.tickStoreSettlementCarries.delete(slug)
+          // Queue the released build for Place 2 (`continuations`).
+          if (!this.carriedOutstanding.has(slug))
+            this.carriedOutstanding.set(slug, { step: 'launch', visited: false })
+          this.placeDone.delete('continuations')
+        }
+      } else {
+        this.carriedStoreSettlement.delete(slug)
+        if (!this.carriedOutstanding.has(slug))
+          this.carriedOutstanding.set(slug, { step: 'launch', visited: false })
+        this.placeDone.delete('continuations')
+      }
+      if (!this.budgetSpent(this.tickOpts)) this.pass.finish()
+      await this.pollMidPassWakes()
+    }
+    if (preemptedOrStopped) return
+
+    // 2. Store-only settlement of ended executions (open sessions & awaiting-PR settlement).
+    const candidates = (await this.discoveryEntries()).filter(
+      ({ record, digest }) =>
+        !digest.executionOpen &&
+        !this.hasLiveExecutionLease(record) &&
+        !this.storeSettledChecked.has(record.slug) &&
+        !launched.has(record.slug),
+    )
+    // Seed unreached continuation candidates before awaiting per-build reads so
+    // an overrun or abandoned Place 1 read still carries unreached continuations
+    // into Place 2 next pass (Place 2 deletes each slug once classified).
+    if (!this.tickPaused)
+      for (const { record } of candidates)
+        if (
+          !this.continuationClassified.has(record.slug) &&
+          !this.carriedOutstanding.has(record.slug) &&
+          !this.tickPrioritized.has(record.slug)
+        )
+          this.continuationUnreached.set(record.slug, record)
+    for (const entry of candidates) {
+      if (!this.placeGate()) {
+        preemptedOrStopped = true
+        break
+      }
+      const { record } = entry
+      this.storeSettledChecked.add(record.slug)
+      if (await this.versionDeferred(entry)) continue
+      const facts = await this.store.buildFacts(record.slug)
+      const { state } = facts
+      if (facts.open !== null || mixedVersionDeferred(state)) continue
+      if (state.status === 'done' || state.status === 'aborted') continue
+      const hasOpenSessions = state.sessions.open.length > 0
+      const maySettlePipeline = state.kind !== 'node'
+      if (!hasOpenSessions && !maySettlePipeline) continue
+      const decision = decideNextFromFacts(state, facts.log, this.deps.config)
+      const needsPipelineSettlement =
+        maySettlePipeline &&
+        decision.kind === 'wait' &&
+        decision.reason === 'awaiting-pr' &&
+        (sampledMeasurement(state) !== undefined || settlementDue(state))
+      if (!hasOpenSessions && !needsPipelineSettlement) continue
+
+      this.pass.start()
+      let settledSomething = false
+      try {
+        if (hasOpenSessions) {
+          const wrote = await this.settleEndedExecutionSessions(record.slug, facts, decision, {
+            settlePublication: false,
+          })
+          if (wrote) {
+            settledSomething = true
+            this.tickSettled.add(record.slug)
+            this.continuationClassified.delete(record.slug)
+            this.placeDone.delete('continuations')
+          }
+        }
+        if (needsPipelineSettlement) {
+          const current = settledSomething
+            ? (await this.store.buildFacts(record.slug)).state
+            : state
+          this.parkedSettled.add(record.slug)
+          if (sampledMeasurement(current) !== undefined)
+            await this.recordSampledMeasurement(record.slug, current)
+          else if (settlementDue(current))
+            await this.store.appendIfCurrent(record.slug, current.lastSeq, {
+              actor: DISPATCHER,
+              type: 'pipeline.settled',
+              payload: { cycle: settlementKey(current) },
+            })
+        }
+      } catch (error) {
+        await this.containBuildFailure(record.slug, report, error, 'store settlement')
+      }
+      if (!this.budgetSpent(this.tickOpts)) this.pass.finish()
+      await this.pollMidPassWakes()
+    }
+    if (!preemptedOrStopped) this.placeDone.add('store-settlement')
+  }
+
+  /** Place 2 (`continuations`): running builds holding a slot that owe their
+   * next phase or relaunch, including after a non-observable expired lease.
+   * May use all time before `floorAt`. */
+  private async runContinuationsPlace(report: TickReport, launched: Set<string>): Promise<void> {
+    let stopped = false
+    // 1. Carried continuations / provisions / cut-launch fences first.
+    for (const slug of [...this.carriedOutstanding.keys()]) {
+      if (this.runnerStarting(slug, launched)) {
+        this.retireCarried(slug)
+        continue
+      }
+      if (!this.placeGate()) {
+        stopped = true
+        break
+      }
+      const entry = this.carriedOutstanding.get(slug)!
+      if (entry.visited) continue
+      const found = await this.buildEntry(slug)
+      if (found === undefined || found.digest.terminal !== undefined) {
+        this.retireCarried(slug)
+        continue
+      }
+      this.pass.start()
+      entry.visited = true
+      this.tickPrioritized.add(slug)
+      const outcome = await this.serviceCarriedStart(
+        found.record,
+        entry,
+        report,
+        launched,
+        this.tickPaused,
+      )
+      const interrupted = this.budgetSpent(this.tickOpts)
+      if (outcome !== 'waiting' && !interrupted && !this.tickDeferrals.has(slug)) {
+        this.retireCarried(slug)
+        this.pass.finish()
+      }
+      await this.pollMidPassWakes()
+      if (this.hasHigherPreFloorWork('continuations')) {
+        stopped = true
+        break
+      }
+    }
+    if (stopped) return
+
+    // 2. Due continuations from discovery entries (including expired non-observable leases).
+    const done = await this.serviceContinuations(report, launched, this.tickPaused)
+    if (done && !this.hasHigherPreFloorWork('continuations')) this.placeDone.add('continuations')
+  }
+
+  /** Place 3 (`settlement`): provider and forge settlement and cleanup, and
+   * liveness of open executions, in a unified pending-first queue until half
+   * the time left before `floorAt`, plus daily webhook ping when due. */
+  private async runSettlementPlace(
+    report: TickReport,
+    placeOpts: TickOpts,
+    doneIds: Set<string> = new Set(),
+  ): Promise<void> {
+    this.settlementRan = true
+    const activeBuilds = this.deps.activeExecutions?.() ?? new Set<string>()
+    const activeHarvest = this.deps.activeHarvestExecutions?.() ?? new Set<string>()
+    const facts = this.store.repositoryFacts()
+    type Item =
+      | { kind: 'execution'; id: string }
+      | { kind: 'harvest'; id: string; execution: OpenHarvestExecution }
+      | {
+          kind: 'sandbox'
+          id: string
+          environment: (typeof facts.sandboxes)[number]
+        }
+      | { kind: 'handback'; id: string }
+    const rawItems: Item[] = []
+    const executions = await this.store.listWorkBuilds(this.deps.repo, { execution: true })
+    for (const { slug } of executions) {
+      if (activeBuilds.has(slug) || this.tickPrioritized.has(slug)) continue
+      rawItems.push({ kind: 'execution', id: slug })
+    }
+    for (const execution of facts.openHarvest) {
+      if (activeHarvest.has(execution.execution)) continue
+      rawItems.push({ kind: 'harvest', id: JSON.stringify(execution.execution), execution })
+    }
+    const config = this.deps.config
+    const sandboxCap =
+      config.orchestrator !== undefined &&
+      orchestratorEnabled(config, this.deps.orchestratorHost ?? 'local')
+        ? this.deps.workspaces.orchestratorSandbox
+        : undefined
+    const idleMs = (config.orchestrator?.sandbox.idleMinutes ?? 0) * 60_000
+    if (sandboxCap !== undefined) {
+      for (const environment of facts.sandboxes) {
+        if (environment.state !== 'live') continue
+        const lastEvidence = Date.parse(environment.lastEvidenceTs)
+        if (Number.isFinite(lastEvidence) && this.deps.clock().getTime() - lastEvidence < idleMs)
+          continue
+        rawItems.push({
+          kind: 'sandbox',
+          id: `${environment.operator}\u0000${environment.environmentId}`,
+          environment,
+        })
+      }
+    }
+    for (const identity of Object.keys(facts.handbacks))
+      if (identity.startsWith('build:')) rawItems.push({ kind: 'handback', id: identity })
+
+    const itemKey = (item: { kind: string; id: string }) => `${item.kind}\u0000${item.id}`
+    const pendingKeys = this.carriedSettlement.map(itemKey)
+    const ordered = pendingFirst<Item>(
+      rawItems.filter((item) => !doneIds.has(itemKey(item))),
+      itemKey,
+      pendingKeys,
+    )
+    let reached = 0
+    let stopped = false
+    let preempted = false
+    for (const item of ordered) {
+      const key = itemKey(item)
+      if (item.kind === 'handback') {
+        const slug = item.id.slice('build:'.length)
+        const entry = (await this.store.buildEntries([slug]))[0]
+        if (entry !== undefined && entry.digest.terminal !== 'done') {
+          doneIds.add(key)
+          reached++
+          continue
+        }
+      }
+      if (!this.placeGate(placeOpts)) {
+        stopped = true
+        break
+      }
+      this.pass.start()
+      doneIds.add(key)
+      reached++
+      let deferred = false
+      if (item.kind === 'execution') {
+        deferred = await this.settleOneForeignExecution(item.id, report)
+      } else if (item.kind === 'harvest') {
+        await this.settleOneHarvestExecution(item.execution)
+      } else if (item.kind === 'sandbox') {
+        await this.settleOneOrchestratorSandbox(item.environment, idleMs, report)
+      } else {
+        await this.settleBuildHandback(item.id.slice('build:'.length))
+      }
+      if (!deferred && !this.budgetSpent(this.tickOpts)) this.pass.finish()
+      await this.pollMidPassWakes()
+      if (this.hasHigherPreFloorWork('settlement')) {
+        preempted = true
+        break
+      }
+    }
+
+    const remaining: SettlementPending[] = ordered
+      .slice(reached)
+      .map(({ kind, id }) => ({ kind, id }))
+    const carryList = [
+      ...this.tickSettlementDeferred.values(),
+      ...remaining.filter((item) => !this.tickSettlementDeferred.has(itemKey(item))),
+    ].slice(0, MAX_PASS_STATE_PENDING)
+    this.settlementPendingOut = carryList.length > 0 ? carryList : undefined
+
+    if (!stopped && !preempted) {
+      if (this.placeGate(placeOpts)) await this.pingWebhookIfDue(report, placeOpts)
+      this.placeDone.add('settlement')
+    }
+  }
+
+  /** Place 4 (`waits`): pending wait requests (`waitPending`) and open ticket
+   * waits (`ticketWait`) on the `ticketScanIntervalSeconds` cadence,
+   * independent of `acceptNewWork`. Starts its first item while `< floorAt`,
+   * then runs until half the time left before `floorAt`. */
+  private async runWaitsPlace(
+    report: TickReport,
+    doneRequests: Set<string>,
+    openState: { done: boolean },
+  ): Promise<void> {
+    if (!this.waitsRan) this.nextWaitsCheckedAt = this.passStateBase.waitsCheckedAt
+    this.waitsRan = true
+    const waiting = await this.store.listWorkBuilds(this.deps.repo, { ticketWait: true })
+    if (waiting.length === 0) {
+      this.nextWaitsCheckedAt = undefined
+      this.waitsPendingOut = undefined
+      this.placeDone.add('waits')
+      return
+    }
+    const intervalMs = this.deps.config.ticketScanIntervalSeconds * 1000
+    const prevChecked = this.passStateBase.waitsCheckedAt
+    const nowMs = this.deps.clock().getTime()
+    const cadenceDue =
+      !openState.done &&
+      (this.carriedWaits.length > 0 ||
+        intervalMs <= 0 ||
+        prevChecked === undefined ||
+        Number.isNaN(Date.parse(prevChecked)) ||
+        nowMs - Date.parse(prevChecked) >= intervalMs)
+
+    // Between open-wait cadence scans, unchanged parked waiters need no
+    // per-build reads: only waiters that could carry an unserviced
+    // `wait.requested` (woken past the committed watermark, carried, pending,
+    // or when wake reads are unavailable) are hydrated.
+    const watermark = this.passStateBase.watermark
+    const wake = this.tickWake
+    const fullHydrate =
+      cadenceDue || watermark === undefined || wake === undefined || wake === 'unavailable'
+    let toHydrate = waiting
+    if (!fullHydrate) {
+      const watermarkBig = BigInt(watermark)
+      const active = new Set<string>([
+        ...this.carriedWaits,
+        ...this.passStateBase.pending,
+        ...this.discoveryOutstanding,
+        ...this.midPassWokenPending,
+        ...wake.builds,
+      ])
+      toHydrate = waiting.filter(
+        (item) =>
+          !doneRequests.has(item.slug) &&
+          (active.has(item.slug) || BigInt(item.wakePosition) > watermarkBig),
+      )
+    }
+    if (toHydrate.length === 0) {
+      if (!cadenceDue) openState.done = true
+      this.waitsPendingOut = undefined
+      this.placeDone.add('waits')
+      return
+    }
+
+    const priorityWaits = [
+      ...this.carriedWaits,
+      ...(wake !== undefined && wake !== 'unavailable' ? wake.builds : []),
+      ...this.midPassWokenPending,
+    ]
+    const orderedHydrate = pendingFirst(toHydrate, ({ slug }) => slug, priorityWaits)
+    const WAITS_HYDRATE_BATCH = 16
+    const checked = {
+      nodes: new Map<string, DependencyNode>(),
+      queried: new Set<string>(),
+    }
+    let stopped = false
+    let preempted = false
+    let dependencyCheckFailed = false
+    let servicedWaitRequest = false
+    let anyOpenWait = false
+    let anyWaitChecked = false
+    const unreached: string[] = []
+    let cursor = 0
+
+    // Hydrate and service waits in bounded chunks so slow per-build reads
+    // never consume the whole pre-floor window before releasing or servicing
+    // the first items (preserving AC 1 first-item progress and AC 5
+    // pending-first progress across passes).
+    const softCutAt = this.placeSoftCutAt ?? Number.POSITIVE_INFINITY
+    while (cursor < orderedHydrate.length) {
+      if (!this.placeGate() || (anyWaitChecked && this.deps.clock().getTime() >= softCutAt)) {
+        stopped = true
+        for (let j = cursor; j < orderedHydrate.length; j++) unreached.push(orderedHydrate[j]!.slug)
+        break
+      }
+      const entries: { record: BuildRecord; digest: BuildDigest }[] = []
+      const batchEnd = Math.min(cursor + WAITS_HYDRATE_BATCH, orderedHydrate.length)
+      const chunkStart = this.deps.clock().getTime()
+      const hydrateDeadline = Number.isFinite(softCutAt)
+        ? chunkStart + Math.floor(Math.max(0, softCutAt - chunkStart) / 2)
+        : Number.POSITIVE_INFINITY
+      while (cursor < batchEnd) {
+        if (entries.length > 0) {
+          const now = this.deps.clock().getTime()
+          if (!this.placeGate() || now >= softCutAt || now >= hydrateDeadline) break
+        } else if (!this.placeGate()) {
+          stopped = true
+          break
+        }
+        const { slug } = orderedHydrate[cursor++]!
+        const record = await this.store.getBuild(slug)
+        if (record === null) continue
+        const digest = { slug, ...(await readPersistedBuildDigest(this.store, slug)).value }
+        if (digest.terminal !== undefined || digest.kind === 'node') continue
+        if (await this.versionDeferred({ record, digest })) continue
+        entries.push({ record, digest })
+      }
+      if (stopped) {
+        for (let j = cursor; j < orderedHydrate.length; j++) unreached.push(orderedHydrate[j]!.slug)
+        break
+      }
+
+      const waitRequests = entries.filter(
+        ({ record, digest }) => digest.waitPending === true && !doneRequests.has(record.slug),
+      )
+      const openWaits = entries.filter(({ digest }) => digest.ticketWait !== undefined)
+
+      for (let i = 0; i < waitRequests.length; i++) {
+        const { record } = waitRequests[i]!
+        if (!this.placeGate()) {
+          stopped = true
+          for (let j = i; j < waitRequests.length; j++) unreached.push(waitRequests[j]!.record.slug)
+          break
+        }
+        this.pass.start()
+        doneRequests.add(record.slug)
+        servicedWaitRequest = true
+        await this.serviceWaitRequests(record, report)
+        const fresh = (await this.store.buildEntries([record.slug]))[0]
+        if (fresh?.digest.waitPending) this.discoveryOutstanding.add(record.slug)
+        if (!this.budgetSpent(this.tickOpts)) this.pass.finish()
+        await this.pollMidPassWakes()
+        if (this.hasHigherPreFloorWork('waits')) {
+          preempted = true
+          for (let j = i + 1; j < waitRequests.length; j++)
+            unreached.push(waitRequests[j]!.record.slug)
+          break
+        }
+      }
+
+      if (cadenceDue && openWaits.length > 0) {
+        anyOpenWait = true
+        if (!stopped && !preempted && !openState.done) {
+          const result = await this.releaseTicketWaitsBounded(openWaits, report, checked)
+          anyWaitChecked = true
+          if (!result.allChecked) {
+            if (result.stopped) stopped = true
+            if (result.preempted) preempted = true
+            if (!result.stopped && !result.preempted) dependencyCheckFailed = true
+            unreached.push(...result.unreached)
+          }
+        } else if (!openState.done) {
+          for (const { record } of openWaits) unreached.push(record.slug)
+        }
+      }
+
+      if (stopped || preempted) {
+        for (let j = cursor; j < orderedHydrate.length; j++) unreached.push(orderedHydrate[j]!.slug)
+        break
+      }
+      if (dependencyCheckFailed) break
+    }
+
+    if (!cadenceDue) {
+      openState.done = true
+    } else if (!stopped && !preempted && !dependencyCheckFailed && !openState.done) {
+      openState.done = true
+      if (!anyOpenWait) {
+        if (!servicedWaitRequest) this.nextWaitsCheckedAt = undefined
+      } else {
+        this.nextWaitsCheckedAt = new Date(this.deps.clock().getTime()).toISOString()
+      }
+    }
+
+    const deduped = [...new Set(unreached)].slice(0, MAX_PASS_STATE_PENDING)
+    this.waitsPendingOut = deduped.length > 0 ? deduped : undefined
+    if (!stopped && !preempted) this.placeDone.add('waits')
+  }
+
+  /** Place 5 (`woken`): repository-scoped wake work (`webhookPassHealth`) and
+   * woken builds + fanned-out `nodeTargets` ordered by build priority, until
+   * half the time left before `floorAt`. */
+  private async runWokenPlace(report: TickReport, launched: Set<string>): Promise<void> {
+    if (!this.webhookHealthChecked || this.repoWakeWorkPending) {
+      this.webhookHealthChecked = true
+      this.repoWakeWorkPending = false
+      await this.webhookPassHealth(report)
+    }
+    const plan = await this.ensureJanitorPlanned(report)
+    let stopped = false
+    let preempted = false
+    while (true) {
+      const slug = plan.wokenOrder.find(
+        (candidate) => !this.janitorStarted.has(candidate) && !this.janitorFinished.has(candidate),
+      )
+      if (slug === undefined) break
+      const entry = this.janitorBySlug.get(slug)
+      if (entry === undefined) {
+        this.janitorFinished.add(slug)
+        continue
+      }
+      if (!this.placeGate()) {
+        stopped = true
+        break
+      }
+      this.pass.start()
+      const outcome = await this.runOneJanitorVisit(entry, report, launched, true)
+      if (outcome === 'finished' && !this.budgetSpent(this.tickOpts)) this.pass.finish()
+      await this.pollMidPassWakes()
+      if (this.hasHigherPreFloorWork('woken')) {
+        preempted = true
+        break
+      }
+    }
+    if (this.janitorEntries !== undefined) this.releaseIdentities(this.janitorEntries)
+    await this.flushIdentities(true)
+    if (!stopped && !preempted) this.placeDone.add('woken')
+  }
+
+  /** Place 6 (`due`): due builds, forge safety polls, pending/full-pass/backstop
+   * sweep expansion, and unfinished retries last, until half the time left
+   * before `floorAt`. */
+  private async runDuePlace(report: TickReport, launched: Set<string>): Promise<void> {
+    if (!this.webhookHealthChecked) {
+      this.webhookHealthChecked = true
+      await this.webhookPassHealth(report)
+    }
+    const plan = await this.ensureJanitorPlanned(report)
+    let stopped = false
+    let preempted = false
+    while (true) {
+      const slug = plan.dueOrder.find(
+        (candidate) => !this.janitorStarted.has(candidate) && !this.janitorFinished.has(candidate),
+      )
+      if (slug === undefined) break
+      const entry = this.janitorBySlug.get(slug)
+      if (entry === undefined) {
+        this.janitorFinished.add(slug)
+        continue
+      }
+      if (!this.placeGate()) {
+        stopped = true
+        break
+      }
+      this.pass.start()
+      const outcome = await this.runOneJanitorVisit(entry, report, launched, true)
+      if (outcome === 'finished' && !this.budgetSpent(this.tickOpts)) this.pass.finish()
+      await this.pollMidPassWakes()
+      if (this.hasHigherPreFloorWork('due')) {
+        preempted = true
+        break
+      }
+    }
+    if (this.janitorEntries !== undefined) this.releaseIdentities(this.janitorEntries)
+    await this.flushIdentities(true)
+    if (!stopped && !preempted) this.placeDone.add('due')
+  }
+
+  /** Place 7 (`early-starts`): carried urgent/manual start-answering
+   * preparations, then pending `EARLY_START_TIERS` start requests, until
+   * `intakeAt`. */
+  private async runEarlyStartsPlace(
+    report: TickReport,
+    launched: Set<string>,
+    autoMergeUser: string | undefined,
+    placeOpts: TickOpts,
+  ): Promise<void> {
+    const answering = this.startAnsweringPreparations()
+    const early = answering.filter(({ early }) => early).map(({ attempt }) => attempt)
+    if (early.length > 0)
+      await this.resumeCarriedPreparations(early, report, launched, this.tickPaused, () =>
+        this.passItem(placeOpts),
+      )
+    if (this.outOfBudget(this.tickOpts) || this.hardStopReached()) return
+    await this.honorStartRequests(
+      report,
+      launched,
+      autoMergeUser,
+      this.tickPaused,
+      placeOpts,
+      EARLY_START_TIERS,
+    )
+  }
+
+  /** Place 8 (`floor-continuations`): continuations not yet served before the
+   * floor (including those revealed by settlement, waits, or mid-pass signals),
+   * until `intakeAt`. */
+  private async runFloorContinuationsPlace(
+    report: TickReport,
+    launched: Set<string>,
+  ): Promise<void> {
+    await this.pollMidPassWakes()
+    // First finish any carried continuations not yet served before the floor.
+    for (const slug of [...this.carriedOutstanding.keys()]) {
+      if (this.runnerStarting(slug, launched)) {
+        this.retireCarried(slug)
+        continue
+      }
+      if (!this.placeGate()) return
+      const entry = this.carriedOutstanding.get(slug)!
+      if (entry.visited) continue
+      const found = await this.buildEntry(slug)
+      if (found === undefined || found.digest.terminal !== undefined) {
+        this.retireCarried(slug)
+        continue
+      }
+      this.pass.start()
+      entry.visited = true
+      this.tickPrioritized.add(slug)
+      const outcome = await this.serviceCarriedStart(
+        found.record,
+        entry,
+        report,
+        launched,
+        this.tickPaused,
+      )
+      const interrupted = this.budgetSpent(this.tickOpts)
+      if (outcome !== 'waiting' && !interrupted && !this.tickDeferrals.has(slug)) {
+        this.retireCarried(slug)
+        this.pass.finish()
+      }
+      await this.pollMidPassWakes()
+    }
+    await this.serviceContinuations(report, launched, this.tickPaused)
+  }
+
+  /** Place 9 (`admission`): carried late start preparations, carried parked
+   * admissions, other carried ticket preparations, due ticket preparation
+   * recovery, node admission, waiting/parked leaves (priority-ordered), and
+   * `LATE_START_TIERS` when `acceptNewWork === false`, until `intakeAt`. */
+  private async runAdmissionPlace(
+    report: TickReport,
+    launched: Set<string>,
+    autoMergeUser: string | undefined,
+    placeOpts: TickOpts,
+  ): Promise<void> {
+    const gate = () => this.passItem(placeOpts)
+    // 1. Carried late start-answering preparations.
+    const late = this.startAnsweringPreparations()
+      .filter(({ early }) => !early)
+      .map(({ attempt }) => attempt)
+    if (late.length > 0)
+      await this.resumeCarriedPreparations(late, report, launched, this.tickPaused, gate)
+    if (this.outOfBudget(this.tickOpts) || this.hardStopReached()) return
+    // 2. Carried parked admissions (rebuilt from occupancy witness without re-deferring).
+    if (this.carriedParked.size > 0)
+      await this.serviceCarriedAdmissions(report, launched, this.tickPaused, placeOpts)
+    if (this.outOfBudget(this.tickOpts) || this.hardStopReached()) return
+    // 3. Other carried ticket preparations.
+    await this.resumeCarriedPreparations(
+      [...this.carriedPreparationsOutstanding.keys()],
+      report,
+      launched,
+      this.tickPaused,
+      gate,
+    )
+    if (this.outOfBudget(this.tickOpts) || this.hardStopReached()) return
+    // 4. Due ticket preparation recovery.
+    await this.recoverTicketPreparations(report, launched, this.tickPaused, placeOpts)
+    if (this.outOfBudget(this.tickOpts) || this.hardStopReached()) return
+    // 5. Node admission (optimization advancement, stranded workspace release,
+    // legacy runner adoption, waiting verification nodes, proposers).
+    await this.admitWaitingNodes(report, launched, placeOpts)
+    if (this.outOfBudget(this.tickOpts) || this.hardStopReached()) return
+    // 6. Non-continuation waiting/parked leaves (priority-ordered, deferring
+    // below-urgent waiters to intake when higher claims can exist).
+    await this.admitWaitingLeaves(report, launched, placeOpts)
+    if (this.outOfBudget(this.tickOpts) || this.hardStopReached()) return
+    // 7. Late start tiers when intake is off.
+    if (!this.tickAcceptsNewWork) {
+      const lateTiers = LATE_START_TIERS.filter((tier) => !this.lateStartTiersHonored.has(tier))
+      if (lateTiers.length > 0)
+        await this.honorStartRequests(
+          report,
+          launched,
+          autoMergeUser,
+          this.tickPaused,
+          placeOpts,
+          lateTiers,
+        )
+    }
+  }
+
+  /** Place 10 (`intake`): ordinary ready-ticket scan and priority-ordered
+   * claims interleaved with `LATE_START_TIERS` until `intakeCut`, followed by
+   * `admitDeferredParked` (including urgent waiting leaves skipped if a
+   * pre-floor overrun crossed `intakeAt`), unreached `LATE_START_TIERS`,
+   * fire-and-forget `triggerHarvest`, and `captureAgentContext`. */
+  private async runIntakePlace(
+    report: TickReport,
+    launched: Set<string>,
+    autoMergeUser: string | undefined,
+    autoMergeSeedFact: AutoMergeDefaultFact | undefined,
+    placeOpts: TickOpts,
+  ): Promise<void> {
+    if (this.tickAcceptsNewWork)
+      await this.dispatch(
+        report,
+        launched,
+        autoMergeUser,
+        this.tickPaused,
+        placeOpts,
+        autoMergeSeedFact,
+      )
+    await this.admitDeferredParked(report, launched, this.tickPaused, placeOpts)
+    const lateTiers = LATE_START_TIERS.filter((tier) => !this.lateStartTiersHonored.has(tier))
+    if (!this.outOfBudget(placeOpts) && lateTiers.length > 0)
+      await this.honorStartRequests(
+        report,
+        launched,
+        autoMergeUser,
+        this.tickPaused,
+        placeOpts,
+        lateTiers,
+      )
+    if (!this.budgetSpent(this.tickOpts)) {
+      await this.triggerHarvest()
+    }
+    await this.captureAgentContext(report, this.tickOpts)
+  }
+
+  /** Non-continuation waiting/parked leaves and stale-workspace/command sweeps
+   * in Place 9 (`admission`), ordered by build priority then slug. */
+  private async admitWaitingLeaves(
+    report: TickReport,
+    launched: Set<string>,
+    opts: TickOpts,
+  ): Promise<void> {
+    const now = this.deps.clock().getTime()
+    const due = await this.leaseDueSlugs(now)
+    const startup = this.tickOpts.resumeCurrent === true
+    const entries = await this.discoveryEntries(startup, due)
+    const sortedCandidates = entries
+      .filter(
+        ({ record }) =>
+          !this.runnerStarting(record.slug, launched) &&
+          !this.tickPrioritized.has(record.slug) &&
+          !this.tickSwept.has(record.slug) &&
+          (startup || record.lease === undefined || due.has(record.slug)),
+      )
+      .sort(
+        (a, b) =>
+          priorityRank(a.digest.priority ?? 'normal') -
+            priorityRank(b.digest.priority ?? 'normal') ||
+          (a.record.slug < b.record.slug ? -1 : a.record.slug > b.record.slug ? 1 : 0),
+      )
+    const candidates = pendingFirst(
+      sortedCandidates,
+      ({ record }) => record.slug,
+      this.passStateBase.pending,
+    )
+    let reachedAll = true
+    for (let i = 0; i < candidates.length; i++) {
+      const entry = candidates[i]!
+      const { record } = entry
+      if (!this.placeGate(opts)) {
+        reachedAll = false
+        for (let j = i; j < candidates.length; j++)
+          this.discoveryUnreached.add(candidates[j]!.record.slug)
+        break
+      }
+      this.pass.start()
+      this.tickSwept.add(record.slug)
+      this.discoveryUnreached.delete(record.slug)
+      if (!(await this.versionDeferred(entry))) {
+        const facts = await this.store.buildFacts(record.slug)
+        const { state } = facts
+        if (
+          state.kind !== 'node' &&
+          state.status === 'queued' &&
+          record.ticket !== undefined &&
+          state.discardRequest === undefined &&
+          !dispatcherAcknowledgesAbort(state) &&
+          !heldByRepositoryPause(state, this.tickPaused)
+        ) {
+          const outcome = await this.attemptDispatchCompletion(record, launched, report)
+          if (outcome === 'completed') report.recovered += 1
+          if (outcome === 'failed') {
+            launched.add(record.slug)
+            this.discoveryOutstanding.add(record.slug)
+          }
+        } else if (
+          startup &&
+          this.deps.workspaces.recovery === undefined &&
+          this.hasLiveExecutionLease(record)
+        ) {
+          // Local startup resume for a build whose lease has not expired yet.
+          if (
+            state.status !== 'done' &&
+            state.status !== 'aborted' &&
+            !(state.status === 'queued' && state.discardRequest !== undefined) &&
+            !dispatcherAcknowledgesAbort(state) &&
+            !heldByRepositoryPause(state, this.tickPaused)
+          ) {
+            const decision = await this.decideBuild(record.slug, state, facts.log, report)
+            if (decision !== undefined && decision.kind !== 'wait') {
+              const result = await this.launch(record.slug, launched, report)
+              if (result === 'scheduled') report.resumed += 1
+            }
+          }
+        } else if (record.lease === undefined || due.has(record.slug)) {
+          const observableOpen =
+            facts.open !== null &&
+            facts.open.commandId !== undefined &&
+            this.executionOwner(facts.open.provider)?.buildExecution?.observe !== undefined
+          if (!observableOpen)
+            await this.sweepContained(record, report, launched, this.tickPaused, now, { facts })
+        }
+      }
+      if (!this.budgetSpent(this.tickOpts)) this.pass.finish()
+      await this.pollMidPassWakes()
+    }
+    if (reachedAll) this.waitingLeavesReached = true
+  }
+
   /**
    * The janitor's wake reads (#1493, RFC 0008 §5.2–§5.5), made once a pass
-   * after `refresh()` and before any stage lists the fleet: the wake head
+   * after `refresh()` and before any place lists the fleet: the wake head
    * (one keyed read), the wake feed only when the head moved past the
    * watermark, and the work builds due by now (indexed). Every slug they name
-   * is marked changed in the view and re-read at once, so every stage of this
+   * is marked changed in the view and re-read at once, so every place of this
    * pass classifies it from a record and digest read after the feed position.
-   * Sweep discovery separately shares one work-index expansion. A failed read leaves `tickWake` unavailable: the janitor
-   * then selects every work entry and keeps the watermark. An authority
-   * lapse escapes.
    */
   private async readWakes(): Promise<void> {
     const { repo } = this.deps
@@ -2585,9 +3785,13 @@ export class Dispatcher {
       const changed = new Set(builds)
       const due = await this.store.listWorkBuilds(repo, { dueBy: now.toISOString() })
       this.tickDue = due.map(({ slug }) => slug)
+      this.tickLeaseDue = new Set(
+        due
+          .filter(({ due: d }) => d?.lease !== undefined && Date.parse(d.lease) <= now.getTime())
+          .map(({ slug }) => slug),
+      )
+      this.tickLeaseDueAt = now.getTime()
       for (const slug of this.tickDue) changed.add(slug)
-      // Re-read each named build's record and digest now, after the feed
-      // position, so its cost and any failure belong to the wake reads.
       this.store.noteChanged(changed)
       if (changed.size > 0) await this.store.buildEntries(changed)
       this.tickWake = { head, builds, position }
@@ -2599,76 +3803,58 @@ export class Dispatcher {
     }
   }
 
-  /** `stageGate` for one item, counting it when it starts. */
-  private passItem(stageOpts: TickOpts, part: PassStagePart): boolean {
-    if (this.stageGate(stageOpts, part)) return false
-    this.pass.item(part)
-    return true
-  }
-
-  /** An owed loop's items and immediate suffix progress (#1510).
-   * A bounded pass serves the items the previous bounded
-   * pass owed first, in recorded order, then the rest in slug order. Every
-   * item started or skipped counts as reached at once, so a pass abandoned
-   * mid-visit still owes exactly the suffix it did not reach, which
-   * `persistPassState` records. A persistent slow first item moves one
-   * position per pass, so every item is reached within as many passes as
-   * there are items. An unbounded pass keeps the listing order and leaves the
-   * recorded owed items as they are. */
-  private owedLoop<T>(part: OwedPassPart, list: readonly T[], key: (item: T) => string) {
-    const bounded = this.tickOpts.deadlineAt !== undefined
-    const items = bounded ? owedFirst(list, key, this.passOwed[part]) : [...list]
-    const progress = { keys: bounded ? items.map(key) : [], reached: 0 }
-    if (bounded) this.owedProgress.set(part, progress)
-    this.pass.total(part, items.length)
-    return {
-      items,
-      /** Gate the next item; false stops the loop and owes it. */
-      start: (stageOpts: TickOpts): boolean => {
-        if (!this.passItem(stageOpts, part)) return false
-        progress.reached += 1
-        return true
-      },
-      /** The next item, reached and passed over without starting work. */
-      skip: () => {
-        this.pass.item(part, false)
-        progress.reached += 1
-      },
+  /** Record per-place carried counts for places whose unreached items are
+   * known at pass end (store-settlement, settlement, waits, woken, due,
+   * early-starts, intake). Once per pass. */
+  private finalizePlaceCarries(): void {
+    if (this.passPlan === undefined || this.placeCarriesFinalized) return
+    this.placeCarriesFinalized = true
+    const storeSettleCarried = this.nextStoreSettlementList().length
+    if (storeSettleCarried > 0) this.pass.carryOn('store-settlement', storeSettleCarried)
+    if (this.settlementRan && (this.settlementPendingOut?.length ?? 0) > 0)
+      this.pass.carryOn('settlement', this.settlementPendingOut!.length)
+    if (this.waitsRan && (this.waitsPendingOut?.length ?? 0) > 0)
+      this.pass.carryOn('waits', this.waitsPendingOut!.length)
+    if (this.janitorPlan !== undefined) {
+      const wokenCarried = this.janitorPlan.wokenOrder.filter(
+        (slug) => !this.janitorFinished.has(slug),
+      ).length
+      if (wokenCarried > 0) this.pass.carryOn('woken', wokenCarried)
+      const dueCarried = this.janitorPlan.dueOrder.filter(
+        (slug) => !this.janitorFinished.has(slug),
+      ).length
+      if (dueCarried > 0) this.pass.carryOn('due', dueCarried)
+    }
+    const startCarry = this.nextStartCarry() ?? []
+    if (startCarry.length > 0) {
+      const pending = Object.values(this.store.repositoryFacts().ticketStarts.pending)
+      let earlyCarried = 0
+      let lateCarried = 0
+      for (const seq of startCarry) {
+        const req = pending.find((p) => p.seq === seq)
+        if (req !== undefined && EARLY_START_TIERS.includes(startTierOf(req))) earlyCarried++
+        else lateCarried++
+      }
+      if (earlyCarried > 0) this.pass.carryOn('early-starts', earlyCarried)
+      if (lateCarried > 0) this.pass.carryOn('intake', lateCarried)
     }
   }
 
-  /** The owed items the next pass inherits: a bounded pass's unreached
-   * suffix per loop it ran, the recorded items of a loop it never reached;
-   * an unbounded pass keeps the recorded ones. */
-  private nextPassOwed(): PassOwed {
-    if (this.tickOpts.deadlineAt === undefined) return { ...this.passStateBase.owed }
-    const owed: PassOwed = { ...this.passOwed }
-    for (const [part, { keys, reached }] of this.owedProgress) {
-      const suffix = owedSuffix(keys, reached)
-      if (suffix === undefined) delete owed[part]
-      else owed[part] = suffix
-    }
-    return owed
-  }
-
-  /** This bounded pass's stage records, with a stage still in flight closed
+  /** This bounded pass's place records, with a place still in flight closed
    * as stopped by the deadline. Never mutates the pass. */
-  passSummary(): PassStageRecord[] {
+  passSummary(): PassPlaceRecord[] {
     return this.pass.summary()
   }
 
-  /** The current tick's report so far, with `passSummary` as its stages: what
+  /** The current tick's report so far, with `passSummary` as its places: what
    * bounded teardown records for a pass the work deadline abandoned.
    * Undefined before a bounded tick starts. */
   passReport(): TickReport | undefined {
     if (this.inFlightReport === undefined || this.tickOpts.deadlineAt === undefined)
       return undefined
     const report = structuredClone(this.inFlightReport)
-    // The deferrals so far, counted as the finished tick would count them;
-    // a finished tick already counted them on its report.
     if (!this.deferralsFinished) {
       for (const [slug, deferral] of this.tickDeferrals) {
-        // A carried continuation is counted on its stage record (#1491).
         if (deferral.step !== 'provision' && !this.tickContinuationCarries.has(slug))
           report.recoveryDeferred += 1
         report.deferredDiagnostics.push(deferralLine(slug, deferral))
@@ -2680,7 +3866,7 @@ export class Dispatcher {
       for (const [slug, level] of this.tickParkedCarries)
         report.deferredDiagnostics.push(parkedCarryLine(slug, level))
     }
-    return { ...report, stages: this.pass.summary() }
+    return { ...report, places: this.pass.summary() }
   }
 
   /** The current or latest pass's janitor visits per operation (#1481),
@@ -2819,8 +4005,7 @@ export class Dispatcher {
   private async captureAgentContext(report: TickReport, opts: TickOpts): Promise<void> {
     const stage = this.deps.agentContext
     if (stage === undefined || this.outOfBudget(opts)) return
-    this.pass.total('context', 1)
-    this.pass.item('context')
+    this.pass.start()
     try {
       report.agentContextDiagnostics.push(
         ...(await stage.run({
@@ -2829,6 +4014,7 @@ export class Dispatcher {
           holdsAuthority: () => this.deps.holdsRepoAuthority?.() !== false,
         })),
       )
+      if (!this.budgetSpent(this.tickOpts)) this.pass.finish()
     } catch (error) {
       rethrowAuthorityLapse(error)
       report.agentContextDiagnostics.push({
@@ -2951,9 +4137,12 @@ export class Dispatcher {
       ...this.tickDue,
       ...base.pending,
       ...(base.retry ?? []),
-      ...(this.passOwed.sweep ?? []),
-      ...base.deferred.builds.map(({ slug }) => slug),
+      ...(base.placePending?.storeSettlement ?? []).map(({ slug }) => slug),
+      ...(base.placePending?.continuations ?? []).map(({ slug }) => slug),
+      ...(base.placePending?.woken ?? []),
+      ...this.carriedStoreSettlement.keys(),
       ...this.carriedOutstanding.keys(),
+      ...this.midPassWokenPending,
       ...this.tickDeferrals.keys(),
       ...this.tickSettled,
       ...this.discoveryUnreached,
@@ -3099,14 +4288,10 @@ export class Dispatcher {
       const entry = (await this.store.buildEntries([slug]))[0]
       return entry === undefined || entry.digest.terminal === 'done'
     }
-    const loop = this.owedLoop('handbacks', open, (identity) => identity)
-    for (const identity of loop.items) {
+    for (const identity of open) {
       const slug = identity.slice('build:'.length)
-      if (!(await settles(slug))) {
-        loop.skip()
-        continue
-      }
-      if (!loop.start(opts)) break
+      if (!(await settles(slug))) continue
+      if (this.outOfBudget(opts)) break
       await this.settleBuildHandback(slug)
     }
   }
@@ -3128,7 +4313,6 @@ export class Dispatcher {
     tiers: readonly StartTier[],
   ): Promise<StartPassResult> {
     const result: StartPassResult = { settled: [], journaled: [] }
-    this.pass.total('starts', 0)
     for (const tier of tiers)
       if (LATE_START_TIERS.includes(tier)) this.lateStartTiersHonored.add(tier)
     await this.honorStartRequestTiers(report, launched, autoMergeUser, paused, opts, tiers, result)
@@ -3159,7 +4343,7 @@ export class Dispatcher {
         ? unordered.sort((a, b) => rank(a) - rank(b) || a.seq - b.seq)
         : startReadOrder(unordered, this.carriedStarts)
     const pending = matching.slice(0, late ? this.lateStartRequests : START_REQUESTS_PER_TICK)
-    if (paused) return
+    if (plan !== undefined ? this.tickPaused : paused) return
     // A request filed since the tick started can push one it sampled out of
     // the allowance: the barrier rises to the highest unread tier. A bounded
     // pass has no barrier: an unread request is carried instead.
@@ -3191,7 +4375,6 @@ export class Dispatcher {
       lifecycle: ticketLifecycle(config.tickets),
       migrations,
     }
-    this.pass.total('starts', pending.length)
     const claim = (
       candidates: StartCandidate[],
       gateOpts: TickOpts,
@@ -3199,17 +4382,21 @@ export class Dispatcher {
     ) =>
       this.claimStartCandidates(
         candidates,
-        { report, launched, autoMergeUser, paused, lookup: ctx.lookup, result },
+        {
+          report,
+          launched,
+          autoMergeUser,
+          paused: plan !== undefined ? this.tickPaused : paused,
+          lookup: ctx.lookup,
+          result,
+        },
         gateOpts,
         preparationDeadlineAt,
       )
     if (plan === undefined) {
-      // The stage's share stops further lookups only: every request already
-      // looked up goes on to its claim, so each pass settles or claims its
-      // prefix and the next pass never repeats work this one lost (#1409).
       const candidates: StartCandidate[] = []
       for (const request of pending) {
-        if (!this.passItem(opts, 'starts')) break
+        if (this.outOfBudget(opts)) break
         const looked = await this.lookupStartRequest(request, ctx)
         if (looked === 'rate-limited') return
         if (typeof looked === 'object') candidates.push(looked)
@@ -3218,7 +4405,7 @@ export class Dispatcher {
       return
     }
     // A bounded pass decides each request as it reads it (#1460): a claim
-    // never waits behind later lookups. Every lookup admission starts before
+    // never waits behind later lookups. Every lookup early-starts starts before
     // `intakeAt` is decided in this pass: its claim's gates run to
     // `intakeCut`, and a preparation that cannot finish before `intakeAt`
     // has its admission journaled instead. Inside intake, late tiers run in
@@ -3226,28 +4413,41 @@ export class Dispatcher {
     const gateOpts = late ? opts : { ...this.tickOpts, deadlineAt: plan.intakeCut }
     const preparationDeadlineAt = late ? plan.intakeCut : plan.intakeAt
     this.seedStartJournalCost()
+    const journalBudgetMs = plan.intakeAt - plan.floorAt
     for (const request of pending) {
-      // A journaled request is resumed by the next pass's deferred stage and
-      // settles there: never looked up again.
+      if (this.tickPaused) break
+      // A journaled request is resumed in the next pass's floor and settles
+      // there: never looked up again.
       if (this.requestPreparing(request)) {
         this.startsEvaluated.add(request.seq)
-        this.pass.item('starts', false)
         continue
       }
-      // The journal budget: stop reading once the resumes this pass owes the
-      // next one would no longer all start before that pass's floor. The
-      // unread requests are carried and read first next pass.
-      if ((this.startJournalCostMs ?? 0) >= plan.floorAt - plan.windowStartAt) {
+      // The journal budget (#1460, #1495): stop reading once the resumes this
+      // pass owes the next one would no longer all start in the next pass's
+      // floor admission window (`intakeAt − floorAt`), or when the current
+      // window cannot prepare a start and the next pass's floor admission
+      // window cannot even fit one preparation. The unread requests are
+      // carried and read first next pass.
+      const windowCannotPrepare =
+        this.preparationEstimateMs > 0 &&
+        preparationDeadlineAt - this.deps.clock().getTime() < this.preparationEstimateMs &&
+        journalBudgetMs < this.preparationEstimateMs
+      if ((this.startJournalCostMs ?? 0) >= journalBudgetMs || windowCannotPrepare) {
         if (late) this.lateReadsClosed = true
         else this.earlyReadsClosed = true
-        this.pass.stop('starts', 'share')
+        this.pass.stop('limit')
         break
       }
-      if (!this.passItem(opts, 'starts')) break
+      if (!this.passItem(opts)) break
       const looked = await this.lookupStartRequest(request, ctx)
-      if (looked === 'rate-limited') return
+      if (looked === 'rate-limited') {
+        if (!this.budgetSpent(this.tickOpts)) this.pass.finish()
+        return
+      }
       if (looked === 'waiting') this.startsEvaluated.add(request.seq)
       if (typeof looked === 'object') await claim([looked], gateOpts, preparationDeadlineAt)
+      if (!this.budgetSpent(this.tickOpts)) this.pass.finish()
+      await this.pollMidPassWakes()
     }
   }
 
@@ -3501,7 +4701,12 @@ export class Dispatcher {
         return { identified: false, identities: this.currentIdentities() }
       covered = identityCovered(base, key) && BigInt(wake.head) >= BigInt(base.watermark)
       owed = covered
-        ? await this.owedEntries([...base.pending, ...(base.retry ?? []), ...wake.builds])
+        ? await this.owedEntries([
+            ...(base.placePending?.woken ?? []),
+            ...base.pending,
+            ...(base.retry ?? []),
+            ...wake.builds,
+          ])
         : []
     }
     if (!covered) return { identified: false, identities: this.currentIdentities() }
@@ -3581,7 +4786,12 @@ export class Dispatcher {
             await this.store.listBuildsChangedSince(this.deps.repo, watermark, { wake: true })
           ).builds.map(({ slug }) => slug)
         : []
-    const owed = await this.owedEntries([...state.pending, ...(state.retry ?? []), ...woken])
+    const owed = await this.owedEntries([
+      ...(state.placePending?.woken ?? []),
+      ...state.pending,
+      ...(state.retry ?? []),
+      ...woken,
+    ])
     const identities = { ...durable() }
     const migrations = this.store.repositoryFacts().ticketMigrations
     try {
@@ -4103,51 +5313,58 @@ export class Dispatcher {
   private async settleForeignExecutions(report: TickReport, opts: TickOpts = {}): Promise<void> {
     const active = this.deps.activeExecutions?.() ?? new Set<string>()
     const executions = await this.store.listWorkBuilds(this.deps.repo, { execution: true })
-    const loop = this.owedLoop('executions', executions, (build) => build.slug)
-    for (const { slug } of loop.items) {
-      // The early stage already observed and settled it this tick.
-      if (active.has(slug) || this.tickPrioritized.has(slug)) {
-        loop.skip()
-        continue
-      }
-      // Budget gate: once the stage's share or the budget is spent, stop
-      // settling further foreign executions.
-      if (!loop.start(opts)) break
-      const record = { slug }
-      try {
-        const facts = await this.store.buildFacts(slug)
-        if (await this.versionDeferred({ record }, facts.state)) continue
-        const { open } = facts
-        if (open === null) continue
-        const owner = this.executionOwner(open.provider)
-        const execution = owner?.buildExecution
-        if (execution?.observe === undefined || open.commandId === undefined) continue
-        const settlement = await settleOpenExecution(
-          {
-            store: this.store,
-            execution,
-            ids: this.deps.ids,
-            ...(this.settlePublication !== undefined
-              ? { settlePublication: this.settlePublication }
-              : {}),
-            onDeferred: (slug, step, detail) => this.noteDeferral(slug, step, detail),
+    for (const { slug } of executions) {
+      if (active.has(slug) || this.tickPrioritized.has(slug)) continue
+      if (this.outOfBudget(opts)) break
+      await this.settleOneForeignExecution(slug, report)
+    }
+  }
+
+  /** Settle one provider-observable open build execution. Returns true when
+   * deferred by budget (so the caller records it as carried rather than finished). */
+  private async settleOneForeignExecution(slug: string, report: TickReport): Promise<boolean> {
+    const record = { slug }
+    let deferred = false
+    try {
+      const facts = await this.store.buildFacts(slug)
+      if (await this.versionDeferred({ record }, facts.state)) return false
+      const { open } = facts
+      if (open === null) return false
+      const owner = this.executionOwner(open.provider)
+      const execution = owner?.buildExecution
+      if (execution?.observe === undefined || open.commandId === undefined) return false
+      const settlement = await settleOpenExecution(
+        {
+          store: this.store,
+          execution,
+          ids: this.deps.ids,
+          ...(this.settlePublication !== undefined
+            ? { settlePublication: this.settlePublication }
+            : {}),
+          onDeferred: async (s, step, detail) => {
+            deferred = true
+            await this.noteDeferral(s, step, detail)
           },
-          record.slug,
-          open,
-        )
-        if (settlement === 'settled') {
-          report.settled += 1
-          // Its ended execution may leave a continuation (#1491).
-          this.tickSettled.add(record.slug)
-        }
-      } catch (error) {
-        // An unobservable build must not stall settlement of the rest; the
-        // next tick retries it. A budget deferral is recorded so the next
-        // invocation observes it first.
-        if (isRecoveryDeferred(error))
-          await this.noteDeferral(record.slug, recoveryStepOf(error) ?? 'resume', errorText(error))
+        },
+        record.slug,
+        open,
+      )
+      if (settlement === 'settled') {
+        report.settled += 1
+        // Its ended execution may leave open sessions or a continuation (#1491, #1495).
+        this.tickSettled.add(record.slug)
+        this.storeSettledChecked.delete(record.slug)
+        this.continuationClassified.delete(record.slug)
+        this.placeDone.delete('store-settlement')
+        this.placeDone.delete('continuations')
+      }
+    } catch (error) {
+      if (isRecoveryDeferred(error)) {
+        deferred = true
+        await this.noteDeferral(record.slug, recoveryStepOf(error) ?? 'resume', errorText(error))
       }
     }
+    return deferred
   }
 
   /** Durable settlement for hosted-harvest executions (AUT-305), next to the
@@ -4168,96 +5385,83 @@ export class Dispatcher {
   private async settleHarvestExecutions(opts: TickOpts = {}): Promise<void> {
     const active = this.deps.activeHarvestExecutions?.() ?? new Set<string>()
     const facts = this.store.repositoryFacts()
-    const loop = this.owedLoop('harvest', facts.openHarvest, (execution) =>
-      JSON.stringify(execution.execution),
-    )
-    for (const execution of loop.items) {
-      if (active.has(execution.execution)) {
-        loop.skip()
-        continue
+    for (const execution of facts.openHarvest) {
+      if (active.has(execution.execution)) continue
+      if (this.outOfBudget(opts)) break
+      await this.settleOneHarvestExecution(execution)
+    }
+  }
+
+  private async settleOneHarvestExecution(execution: OpenHarvestExecution): Promise<void> {
+    try {
+      const owner = this.executionOwner(execution.provider)
+      const capability = owner?.harvestExecution
+      if (owner === null || capability?.observe === undefined || execution.commandId === undefined)
+        return
+      const observation = await capability.observe({
+        provider: execution.provider,
+        workspaceRef: execution.environmentId,
+        environmentId: execution.environmentId,
+        ...(execution.sessionId !== undefined ? { sessionId: execution.sessionId } : {}),
+        commandId: execution.commandId,
+      })
+      if (observation.attention) {
+        const current = this.store.repositoryFacts()
+        const authorization = current.harvestAuthorizations[JSON.stringify(execution.execution)]
+        const run = current.harvest.runs.find((run) => run.run === authorization?.payload.run)
+        if (run?.status === 'running')
+          await this.store.appendRepo(this.deps.repo, {
+            actor: KERNEL,
+            type: 'harvest.escalated',
+            payload: {
+              run: run.run,
+              source: 'policy',
+              reason: observation.attention,
+              observations: run.observations,
+            },
+          })
       }
-      // Budget gate: once spent, stop settling further harvest executions;
-      // the next tick retries what remains.
-      if (!loop.start(opts)) break
-      try {
-        const owner = this.executionOwner(execution.provider)
-        const capability = owner?.harvestExecution
-        if (
-          owner === null ||
-          capability?.observe === undefined ||
-          execution.commandId === undefined
-        )
-          continue
-        const observation = await capability.observe({
-          provider: execution.provider,
-          workspaceRef: execution.environmentId,
+      if (observation.state === 'running') return
+      let snapshots: {
+        outcome: 'confirmed' | 'unknown'
+        deleted?: number
+        error?: string
+      } = {
+        outcome: 'unknown',
+        error: 'provider did not report the snapshot purge',
+      }
+      if (owner.recovery !== undefined) {
+        const reap = await owner.recovery.reap({
+          provider: owner.name,
+          ref: execution.environmentId,
+          path: execution.environmentId,
+          branch: '',
+        })
+        snapshots = {
+          outcome: reap.snapshots.outcome === 'unknown' ? 'unknown' : 'confirmed',
+          ...(reap.snapshots.deleted !== undefined ? { deleted: reap.snapshots.deleted } : {}),
+          ...(reap.snapshots.error !== undefined ? { error: reap.snapshots.error } : {}),
+        }
+      } else {
+        await owner.release({
+          provider: owner.name,
+          ref: execution.environmentId,
+          path: execution.environmentId,
+          branch: '',
+        })
+      }
+      await this.store.appendRepo(this.deps.repo, {
+        actor: DISPATCHER,
+        type: 'harvest.execution.released',
+        payload: {
+          execution: execution.execution,
           environmentId: execution.environmentId,
-          ...(execution.sessionId !== undefined ? { sessionId: execution.sessionId } : {}),
-          commandId: execution.commandId,
-        })
-        if (observation.attention) {
-          const current = this.store.repositoryFacts()
-          const authorization = current.harvestAuthorizations[JSON.stringify(execution.execution)]
-          const run = current.harvest.runs.find((run) => run.run === authorization?.payload.run)
-          // A model session has a durable run authorization. Escalation is
-          // terminal and deduplicates across ticks and dispatcher restarts;
-          // the execution itself remains observable until its command exits.
-          if (run?.status === 'running')
-            await this.store.appendRepo(this.deps.repo, {
-              actor: KERNEL,
-              type: 'harvest.escalated',
-              payload: {
-                run: run.run,
-                source: 'policy',
-                reason: observation.attention,
-                observations: run.observations,
-              },
-            })
-        }
-        // Conservatism: an unresolvable observation (provider error) throws
-        // and is contained below — it never reaps.
-        if (observation.state === 'running') continue
-        let snapshots: {
-          outcome: 'confirmed' | 'unknown'
-          deleted?: number
-          error?: string
-        } = {
-          outcome: 'unknown',
-          error: 'provider did not report the snapshot purge',
-        }
-        if (owner.recovery !== undefined) {
-          const reap = await owner.recovery.reap({
-            provider: owner.name,
-            ref: execution.environmentId,
-            path: execution.environmentId,
-            branch: '',
-          })
-          snapshots = {
-            outcome: reap.snapshots.outcome === 'unknown' ? 'unknown' : 'confirmed',
-            ...(reap.snapshots.deleted !== undefined ? { deleted: reap.snapshots.deleted } : {}),
-            ...(reap.snapshots.error !== undefined ? { error: reap.snapshots.error } : {}),
-          }
-        } else {
-          await owner.release({
-            provider: owner.name,
-            ref: execution.environmentId,
-            path: execution.environmentId,
-            branch: '',
-          })
-        }
-        await this.store.appendRepo(this.deps.repo, {
-          actor: DISPATCHER,
-          type: 'harvest.execution.released',
-          payload: {
-            execution: execution.execution,
-            environmentId: execution.environmentId,
-            snapshots,
-          },
-        })
-      } catch {
-        // An unobservable harvest execution must not stall the rest of the
-        // settlement stage; the next tick retries it.
-      }
+          snapshots,
+        },
+      })
+    } catch {
+      // An unobservable harvest execution must not stall the rest of settlement;
+      // the next tick retries it.
     }
   }
 
@@ -4299,115 +5503,99 @@ export class Dispatcher {
     opts: TickOpts = {},
   ): Promise<void> {
     const config = this.deps.config
-    // Test configs may omit the table entirely; production configs always
-    // carry it after parsing.
     if (config.orchestrator === undefined) return
     if (!orchestratorEnabled(config, this.deps.orchestratorHost ?? 'local')) return
+    if (this.deps.workspaces.orchestratorSandbox === undefined) return
+    const facts = this.store.repositoryFacts()
+    const idleMs = config.orchestrator.sandbox.idleMinutes * 60_000
+    for (const environment of facts.sandboxes.filter((env) => env.state === 'live')) {
+      const lastEvidence = Date.parse(environment.lastEvidenceTs)
+      if (Number.isFinite(lastEvidence) && this.deps.clock().getTime() - lastEvidence < idleMs)
+        continue
+      if (this.outOfBudget(opts)) break
+      await this.settleOneOrchestratorSandbox(environment, idleMs, report)
+    }
+  }
+
+  private async settleOneOrchestratorSandbox(
+    environment: ReturnType<RepoViewStore['repositoryFacts']>['sandboxes'][number],
+    idleMs: number,
+    report: TickReport,
+  ): Promise<void> {
     const capability = this.deps.workspaces.orchestratorSandbox
     if (capability === undefined) return
     const providerName = this.deps.workspaces.name
-    const facts = this.store.repositoryFacts()
-    const idleMs = config.orchestrator.sandbox.idleMinutes * 60_000
-    const loop = this.owedLoop(
-      'sandboxes',
-      facts.sandboxes.filter((environment) => environment.state === 'live'),
-      (environment) => `${environment.operator}\u0000${environment.environmentId}`,
-    )
-    for (let environment of loop.items) {
-      const lastEvidence = Date.parse(environment.lastEvidenceTs)
-      if (Number.isFinite(lastEvidence) && this.deps.clock().getTime() - lastEvidence < idleMs) {
-        loop.skip()
-        continue
-      }
-      // Budget gate: once spent, stop settling further environments; the
-      // next tick retries what remains.
-      if (!loop.start(opts)) break
-      try {
-        // Other processes may have recorded activity while earlier tick work
-        // awaited an outside read. Revalidate only an impending disposition.
-        await this.store.refreshJournal()
-        const current = this.store
-          .repositoryFacts()
-          .sandboxes.find(
-            (candidate) =>
-              candidate.operator === environment.operator &&
-              candidate.environmentId === environment.environmentId,
-          )
-        if (current === undefined || current.state !== 'live') continue
-        const currentEvidence = Date.parse(current.lastEvidenceTs)
-        if (
-          Number.isFinite(currentEvidence) &&
-          this.deps.clock().getTime() - currentEvidence < idleMs
-        ) {
-          continue
-        }
-        environment = current
-        if (environment.provider !== providerName) {
-          // Provider-mismatch disposition (AUT-377): the journaled provider no
-          // longer matches the wired provider, so environmentIds are out of this
-          // dispatcher's reach and idle settlement would otherwise skip it on
-          // every tick forever. Close the trail with an unconfirmed release —
-          // never a stop: nothing was stopped through a provider this
-          // dispatcher no longer owns. If the provider returns, the next
-          // sandbox.open re-provisions and re-brackets the environment.
-          await this.store.appendRepo(this.deps.repo, {
-            actor: DISPATCHER,
-            type: 'orchestrator.sandbox.released',
-            payload: {
-              operator: environment.operator,
-              environmentId: environment.environmentId,
-              snapshots: {
-                outcome: 'unknown',
-                error: `environment owned by provider "${environment.provider}", not the wired provider "${providerName}" — unreachable at idle settlement`,
-              },
-            },
-          })
-          report.sandboxIdleStops += 1
-          continue
-        }
-        const outcome = await capability.stop({
-          operator: environment.operator,
-          environmentId: environment.environmentId,
-        })
-        if (outcome.outcome === 'unsupported') continue
-        if (outcome.outcome === 'stopped') {
-          await this.store.appendRepo(this.deps.repo, {
-            actor: DISPATCHER,
-            type: 'orchestrator.sandbox.stopped',
-            payload: {
-              operator: environment.operator,
-              environmentId: environment.environmentId,
-              reason: 'idle',
-            },
-          })
-          report.sandboxIdleStops += 1
-        } else {
-          // The environment vanished without a stop (expired, reaped, or a
-          // dead host): close the orphan's trail with an unconfirmed-purge
-          // release fact, dispatcher-authored exactly as
-          // `harvest.execution.released` is.
-          await this.store.appendRepo(this.deps.repo, {
-            actor: DISPATCHER,
-            type: 'orchestrator.sandbox.released',
-            payload: {
-              operator: environment.operator,
-              environmentId: environment.environmentId,
-              snapshots: {
-                outcome: 'unknown',
-                error: 'environment absent at idle settlement',
-              },
-            },
-          })
-          report.sandboxIdleStops += 1
-        }
-      } catch (error) {
-        rethrowAuthorityLapse(error)
-        // Contained: the next tick retries this environment.
-        report.sandboxSettleFailures += 1
-        report.janitorDiagnostics.push(
-          `operator sandbox ${environment.environmentId}: idle settlement failed — ${error instanceof Error || isForgeFailure(error) ? error.message : String(error)}`,
+    try {
+      await this.store.refreshJournal()
+      const current = this.store
+        .repositoryFacts()
+        .sandboxes.find(
+          (candidate) =>
+            candidate.operator === environment.operator &&
+            candidate.environmentId === environment.environmentId,
         )
+      if (current === undefined || current.state !== 'live') return
+      const currentEvidence = Date.parse(current.lastEvidenceTs)
+      if (
+        Number.isFinite(currentEvidence) &&
+        this.deps.clock().getTime() - currentEvidence < idleMs
+      ) {
+        return
       }
+      environment = current
+      if (environment.provider !== providerName) {
+        await this.store.appendRepo(this.deps.repo, {
+          actor: DISPATCHER,
+          type: 'orchestrator.sandbox.released',
+          payload: {
+            operator: environment.operator,
+            environmentId: environment.environmentId,
+            snapshots: {
+              outcome: 'unknown',
+              error: `environment owned by provider "${environment.provider}", not the wired provider "${providerName}" — unreachable at idle settlement`,
+            },
+          },
+        })
+        report.sandboxIdleStops += 1
+        return
+      }
+      const outcome = await capability.stop({
+        operator: environment.operator,
+        environmentId: environment.environmentId,
+      })
+      if (outcome.outcome === 'unsupported') return
+      if (outcome.outcome === 'stopped') {
+        await this.store.appendRepo(this.deps.repo, {
+          actor: DISPATCHER,
+          type: 'orchestrator.sandbox.stopped',
+          payload: {
+            operator: environment.operator,
+            environmentId: environment.environmentId,
+            reason: 'idle',
+          },
+        })
+        report.sandboxIdleStops += 1
+      } else {
+        await this.store.appendRepo(this.deps.repo, {
+          actor: DISPATCHER,
+          type: 'orchestrator.sandbox.released',
+          payload: {
+            operator: environment.operator,
+            environmentId: environment.environmentId,
+            snapshots: {
+              outcome: 'unknown',
+              error: 'environment absent at idle settlement',
+            },
+          },
+        })
+        report.sandboxIdleStops += 1
+      }
+    } catch (error) {
+      rethrowAuthorityLapse(error)
+      report.sandboxSettleFailures += 1
+      report.janitorDiagnostics.push(
+        `operator sandbox ${environment.environmentId}: idle settlement failed — ${error instanceof Error || isForgeFailure(error) ? error.message : String(error)}`,
+      )
     }
   }
 
@@ -4796,12 +5984,10 @@ export class Dispatcher {
 
   // ── a. Janitor (SPEC §15.7, D1) ────────────────────────────────────────────
 
-  private async janitor(
-    report: TickReport,
-    launched: Set<string>,
-    opts: TickOpts = {},
-  ): Promise<void> {
-    await this.webhookPassHealth(report)
+  /** Plan the janitor selection once per pass (shared by Place 5 `woken`,
+   * Place 6 `due`, and the unbounded `janitor`). */
+  private async ensureJanitorPlanned(report: TickReport): Promise<JanitorSelection> {
+    if (this.janitorPlan !== undefined) return this.janitorPlan
     await this.expandDiscovery()
     const base = this.passStateBase
     const wake = this.tickWake
@@ -4812,6 +5998,8 @@ export class Dispatcher {
       .map(({ slug }) => slug)
     const slugs = new Set([
       ...this.tickDiscoveryExpansion!,
+      ...(base.placePending?.woken ?? []),
+      ...this.midPassWokenPending,
       ...base.pending,
       ...(base.retry ?? []),
       ...woken,
@@ -4819,7 +6007,7 @@ export class Dispatcher {
       ...safety,
       ...this.store.changedBuilds(),
     ])
-    const wokenEntries = await this.store.buildEntries(woken)
+    const wokenEntries = await this.store.buildEntries([...woken, ...this.midPassWokenPending])
     for (const { digest } of wokenEntries)
       for (const node of digest.nodeTargets ?? []) slugs.add(node)
     const allBuilds = await this.namedEntries(slugs)
@@ -4827,8 +6015,71 @@ export class Dispatcher {
       ({ digest }) => isWorkDigest(digest) || digest.integrationAuditPending === true,
     )
     this.janitorEntries = allBuilds
+    this.janitorBySlug = new Map(entries.map((entry) => [entry.record.slug, entry]))
     this.nodeChildren = undefined
-    // Receipt reporting requires no forge call, capacity or workspace.
+    const plan = this.planJanitor([...wokenEntries, ...allBuilds], entries)
+    this.janitorPlan = plan
+    this.janitorStageStarted = true
+    this.midPassWokenPending.clear()
+    if (this.wakeDiagnostic !== undefined && !this.wakeDiagnosticReported) {
+      this.wakeDiagnosticReported = true
+      report.janitorDiagnostics.push(this.wakeDiagnostic)
+    }
+    return plan
+  }
+
+  /** Run one janitor visit (shared by Place 5, Place 6, and unbounded janitor). */
+  private async runOneJanitorVisit(
+    entry: { record: BuildRecord; digest: BuildDigest },
+    report: TickReport,
+    launched: Set<string>,
+    bounded: boolean,
+  ): Promise<'finished' | 'retry'> {
+    const { record } = entry
+    const recoverReceipts = async (rec: BuildRecord, digest: BuildDigest) => {
+      if (!receiptsDue(digest)) return
+      try {
+        await reportIntegrationFailures(this.store, rec.slug)
+      } catch (error) {
+        rethrowAuthorityLapse(error)
+        report.janitorDiagnostics.push(
+          `build ${rec.slug}: integration attention recovery failed — ${String(error)}`,
+        )
+      }
+    }
+    this.janitorStarted.add(record.slug)
+    const visit: { cursor?: number; changes: ForgeChange[] } = { changes: [] }
+    this.visitForgeChanges = visit
+    let outcome: 'finished' | 'retry'
+    try {
+      outcome = await this.janitorPass.visit(record.slug, () =>
+        this.janitorVisit(entry, report, launched, bounded, recoverReceipts),
+      )
+    } finally {
+      this.visitForgeChanges = undefined
+    }
+    if (visit.cursor !== undefined) this.janitorVisitCursors.set(record.slug, visit.cursor)
+    if (!(await this.identityDuty(entry)) && outcome === 'finished') outcome = 'retry'
+    if (outcome === 'finished') {
+      this.janitorFinished.add(record.slug)
+      const finishedSeq = Math.max(visit.cursor ?? 0, this.store.lastAppendedSeq(record.slug) ?? 0)
+      if (finishedSeq > 0) this.janitorFinishedSeq.set(record.slug, finishedSeq)
+      if (this.janitorPlan !== undefined)
+        await this.checkUnannounced(record.slug, this.janitorPlan, visit.changes, report)
+    }
+    return outcome
+  }
+
+  private async janitor(
+    report: TickReport,
+    launched: Set<string>,
+    opts: TickOpts = {},
+  ): Promise<void> {
+    await this.webhookPassHealth(report)
+    const plan = await this.ensureJanitorPlanned(report)
+    const selected = plan.order
+      .map((slug) => this.janitorBySlug.get(slug))
+      .filter((entry): entry is NonNullable<typeof entry> => entry !== undefined)
     const recoverReceipts = async (record: BuildRecord, digest: BuildDigest) => {
       if (!receiptsDue(digest)) return
       try {
@@ -4840,58 +6091,17 @@ export class Dispatcher {
         )
       }
     }
-    // Only the selected builds are visited (#1493): pending, woken, fanned
-    // out to nodes, an owed sweep, due, and safety-polled.
-    const plan = this.planJanitor([...wokenEntries, ...allBuilds], entries)
-    this.janitorPlan = plan
-    this.janitorStageStarted = true
-    if (this.wakeDiagnostic !== undefined) report.janitorDiagnostics.push(this.wakeDiagnostic)
-    const bySlug = new Map(entries.map((entry) => [entry.record.slug, entry]))
-    const selected = plan.order.map((slug) => bySlug.get(slug)!)
-    // A bounded pass recovers each node's receipts at the start of its own
-    // visit, so the janitor's share bounds the work (#1409); a node with
-    // receipts due is nonterminal, so it is always selected. Otherwise every
-    // episode is recovered first, before the transport-budget and
-    // janitor-backoff gates.
-    const bounded = this.tickOpts.deadlineAt !== undefined
-    // Each due recovery is a segment of its build's visit sample (#1481); the
-    // build's own visit below resumes the same sample.
-    if (!bounded)
-      for (const { record, digest } of selected)
-        if (receiptsDue(digest))
-          await this.janitorPass.visit(record.slug, () => {
-            enterJanitorOperation('receipt recovery')
-            return recoverReceipts(record, digest)
-          })
-    this.pass.total('janitor', selected.length)
+    for (const { record, digest } of selected)
+      if (receiptsDue(digest))
+        await this.janitorPass.visit(record.slug, () => {
+          enterJanitorOperation('receipt recovery')
+          return recoverReceipts(record, digest)
+        })
     for (const entry of selected) {
-      const { record } = entry
-      // Budget gate: the janitor's per-build path issues forge/store transport
-      // calls (PR probes, closePr, deleteBranch); once its share or the budget
-      // is spent, stop starting new ones. The builds not reached stay pending
-      // and are served first next pass (§3.3 idempotency).
-      if (!this.passItem(opts, 'janitor')) break
-      this.janitorStarted.add(record.slug)
-      const visit: { cursor?: number; changes: ForgeChange[] } = { changes: [] }
-      this.visitForgeChanges = visit
-      let outcome: 'finished' | 'retry'
-      try {
-        outcome = await this.janitorPass.visit(record.slug, () =>
-          this.janitorVisit(entry, report, launched, bounded, recoverReceipts),
-        )
-      } finally {
-        this.visitForgeChanges = undefined
-      }
-      if (visit.cursor !== undefined) this.janitorVisitCursors.set(record.slug, visit.cursor)
-      // The identity duty (#1520): a projection that cannot finish leaves
-      // the visit unfinished, so the build is carried in `retry`.
-      if (!(await this.identityDuty(entry)) && outcome === 'finished') outcome = 'retry'
-      if (outcome === 'finished') {
-        this.janitorFinished.add(record.slug)
-        await this.checkUnannounced(record.slug, plan, visit.changes, report)
-      }
+      if (this.outOfBudget(opts)) break
+      await this.runOneJanitorVisit(entry, report, launched, false)
     }
-    this.releaseIdentities(allBuilds)
+    if (this.janitorEntries !== undefined) this.releaseIdentities(this.janitorEntries)
     await this.flushIdentities(true)
   }
 
@@ -6394,11 +7604,11 @@ export class Dispatcher {
     const now = this.deps.clock().getTime()
     const p = this.preparationEstimateMs
     const earlyFit =
-      this.admissionEnded || this.earlyReadsClosed
+      this.earlyStartsEnded || this.earlyReadsClosed
         ? 0
         : startFit(
             plan.intakeAt,
-            this.admissionBegan ? now : Math.max(now, plan.floorAt),
+            this.earlyStartsBegan ? now : Math.max(now, plan.floorAt),
             p,
             START_REQUESTS_PER_TICK,
           )
@@ -6441,11 +7651,11 @@ export class Dispatcher {
     if (this.admissionBarred('waiting', priority)) return 'wait'
     const ahead = reservedAhead(projection, { slug, priority })
     if (occupied + ahead >= this.deps.config.capacity) {
-      // A bounded pass's early start requests that admission has not yet
+      // A bounded pass's early start requests that `early-starts` has not yet
       // evaluated reserve only by prediction (#1460): waiting work they alone
-      // turn away is decided again after intake's scan, once admission has
+      // turn away is decided again after intake's scan, once `early-starts` has
       // ended and the prediction is settled.
-      if (this.passPlan !== undefined && !this.admissionEnded) {
+      if (this.passPlan !== undefined && !this.earlyStartsEnded) {
         const unevaluated = startDemandOf(
           this.honorableStarts().filter(
             (request) =>
@@ -6619,10 +7829,9 @@ export class Dispatcher {
     paused: boolean,
     opts: TickOpts,
   ): Promise<void> {
-    this.pass.total('parked', 0)
     // Start-deferred waiters first (#1460): once intake's scan is done, so
-    // they never spend its listing, preflight or claim. Admission has ended,
-    // so a start request time stopped no longer reserves. Urgent first.
+    // they never spend its listing, preflight or claim. `early-starts` has
+    // ended, so a start request time stopped no longer reserves. Urgent first.
     const startDeferred = [...this.deferredAdmissions]
       .filter(([slug]) => this.startDeferred.has(slug))
       .sort(([a], [b]) => this.waiterRank(a) - this.waiterRank(b))
@@ -6631,12 +7840,51 @@ export class Dispatcher {
       this.startDeferred.delete(slug)
     }
     if (startDeferred.length > 0 && !this.budgetSpent(opts)) {
-      // Claims already evaluated: a retry never defers on them again.
       if (this.claimsEvaluated) this.admissionBoundary = false
-      this.pass.total('parked', startDeferred.length)
       for (const [slug, kind] of startDeferred) {
-        if (!this.passItem(opts, 'parked')) break
-        await this.retryDeferredAdmission(slug, kind, report, launched, paused, opts)
+        if (!this.passItem(opts)) break
+        await this.retryDeferredAdmission(
+          slug,
+          kind,
+          report,
+          launched,
+          this.passPlan !== undefined ? this.tickPaused : paused,
+          opts,
+        )
+        if (!this.budgetSpent(this.tickOpts)) this.pass.finish()
+        await this.pollMidPassWakes()
+      }
+    }
+    // Pre-floor overrun recovery (#1495): if a single unpreemptable pre-floor
+    // launch or visit overran past `intakeAt` and skipped Place 9 (`admission`),
+    // admit any undecided carried parked admissions and urgent waiting leaves
+    // here (up to `intakeCut`) after intake's scan, carrying any remainder to
+    // `parked`.
+    if (this.passPlan !== undefined && !this.waitingLeavesReached && !this.budgetSpent(opts)) {
+      if (this.claimsEvaluated) this.admissionBoundary = false
+      if ([...this.carriedParked.values()].some((entry) => !entry.decided))
+        await this.serviceCarriedAdmissions(report, launched, this.tickPaused, opts)
+      const now = this.deps.clock().getTime()
+      const urgentCandidates = (await this.discoveryEntries()).filter(
+        ({ record, digest }) =>
+          digest.kind !== 'node' &&
+          digest.priority === 'urgent' &&
+          !this.hasLiveExecutionLease(record) &&
+          !this.runnerStarting(record.slug, launched) &&
+          !this.tickPrioritized.has(record.slug) &&
+          !this.tickSwept.has(record.slug),
+      )
+      for (const entry of urgentCandidates) {
+        if (!this.passItem(opts)) {
+          this.pendingParkedRetries.set(entry.record.slug, 'urgent')
+          break
+        }
+        this.tickSwept.add(entry.record.slug)
+        if (!(await this.versionDeferred(entry))) {
+          await this.sweepContained(entry.record, report, launched, this.tickPaused, now)
+        }
+        if (!this.budgetSpent(this.tickOpts)) this.pass.finish()
+        await this.pollMidPassWakes()
       }
     }
     // A retry that deferred again on the claims boundary is decided below.
@@ -6647,14 +7895,20 @@ export class Dispatcher {
       return
     }
     if (!this.claimsEvaluated) return
-    // Tail stage: a spent invocation budget admits nothing and reads nothing;
-    // the parked builds stay durable work for the next invocation.
     if (this.budgetSpent(opts)) return
     this.admissionBoundary = false
-    this.pass.total('parked', deferred.length)
     for (const [slug, kind] of deferred) {
-      if (!this.passItem(opts, 'parked')) return
-      await this.retryDeferredAdmission(slug, kind, report, launched, paused, opts)
+      if (!this.passItem(opts)) return
+      await this.retryDeferredAdmission(
+        slug,
+        kind,
+        report,
+        launched,
+        this.passPlan !== undefined ? this.tickPaused : paused,
+        opts,
+      )
+      if (!this.budgetSpent(this.tickOpts)) this.pass.finish()
+      await this.pollMidPassWakes()
     }
     if (this.forcedDeferralKey !== undefined) this.lastForcedDeferralKey = this.forcedDeferralKey
   }
@@ -6730,20 +7984,12 @@ export class Dispatcher {
     launched: Set<string>,
     opts: TickOpts,
   ): Promise<void> {
-    this.pass.total('nodes', 0)
     // The open nodes alone (`openNodeEntries`): a leaf is never read here.
     // A deferred node counts as open: it only makes the stage look further.
     const entries = await this.openNodeEntries()
     if (!entries.some(({ digest }) => digest.terminal === undefined)) return
-    // An optimization node's proposer: exhausted stops, filings and new
-    // requests, chosen from this pass's digests alone. Proposing is the
-    // node's own work, never intake, so it runs whether or not new work is
-    // accepted. One clock reading serves every stage of the pass.
     const now = this.deps.clock()
     await this.advanceOptimizationNodes(report, opts, entries, now)
-    // Between steps only the invocation budget and intake's reserve stop
-    // admission: each step's own loop gets its first item past the stage's
-    // cut (#1409), never past `intakeAt` (#1460).
     if (this.outOfBudget(this.tickOpts) || this.hardStopReached()) return
     const builds = (await this.capacityBuilds()).sort((a, b) =>
       a.record.slug < b.record.slug ? -1 : a.record.slug > b.record.slug ? 1 : 0,
@@ -6751,20 +7997,17 @@ export class Dispatcher {
     await this.releaseStrandedNodeWorkspaces(builds, now, launched, report, opts)
     if (this.outOfBudget(this.tickOpts) || this.hardStopReached()) return
     await this.adoptLegacyNodeRunners(builds, now, report)
-    // A node asking for a verification slot, and one admitted for
-    // verification whose runner never started or was lost: nothing else
-    // relaunches it.
     const waiting = builds.filter((build) => nodeRunnerWork(build, now)?.request === 'verification')
     const admitted = new Set<string>()
     this.passNodeAdmissions = admitted
-    this.pass.total('nodes', waiting.length)
     try {
       for (const build of waiting) {
-        // Served as a continuation this pass (#1491).
         if (this.tickPrioritized.has(build.record.slug)) continue
-        if (!this.passItem(opts, 'nodes')) return
-        if (this.boundedListings && (await this.checkCompatibility(build, build.state))) continue
-        await this.admitNode(build, now, report, launched)
+        if (!this.passItem(opts)) return
+        if (!(this.boundedListings && (await this.checkCompatibility(build, build.state))))
+          await this.admitNode(build, now, report, launched)
+        if (!this.budgetSpent(this.tickOpts)) this.pass.finish()
+        await this.pollMidPassWakes()
       }
     } finally {
       this.passNodeAdmissions = undefined
@@ -6855,8 +8098,7 @@ export class Dispatcher {
   ): Promise<void> {
     for (const build of builds) {
       if (launched.has(build.record.slug) || !strandedNodeWorkspace(build, now)) continue
-      this.pass.total('nodes', 1)
-      if (!this.passItem(opts, 'nodes')) return
+      if (!this.passItem(opts)) return
       const { record } = build
       await withForgeRequestContext({ build: record.slug }, async () => {
         try {
@@ -6872,6 +8114,8 @@ export class Dispatcher {
           )
         }
       })
+      if (!this.budgetSpent(this.tickOpts)) this.pass.finish()
+      await this.pollMidPassWakes()
     }
   }
 
@@ -6906,12 +8150,12 @@ export class Dispatcher {
       startRequests: this.startClaims(),
     })
     const admission = { projection, occupied: projection.occupied, builds }
-    this.pass.total('nodes', proposers.length)
     for (const build of proposers) {
-      // Served as a continuation this pass (#1491).
       if (this.tickPrioritized.has(build.record.slug)) continue
-      if (!this.passItem(opts, 'nodes')) return
+      if (!this.passItem(opts)) return
       await this.serveProposer(build, now, report, launched, admission)
+      if (!this.budgetSpent(this.tickOpts)) this.pass.finish()
+      await this.pollMidPassWakes()
     }
   }
 
@@ -7118,9 +8362,8 @@ export class Dispatcher {
       report.janitorDiagnostics.push(`optimization proposing skipped — ${error.message}`)
       return
     }
-    this.pass.total('nodes', due.length)
     for (const { entry, record, kind } of due) {
-      if (!this.passItem(opts, 'nodes')) return
+      if (!this.passItem(opts)) return
       await withForgeRequestContext({ build: record.slug }, async () => {
         try {
           if (this.boundedListings && (await this.checkCompatibility(entry))) return
@@ -7134,6 +8377,8 @@ export class Dispatcher {
           )
         }
       })
+      if (!this.budgetSpent(this.tickOpts)) this.pass.finish()
+      await this.pollMidPassWakes()
     }
   }
 
@@ -10465,10 +11710,25 @@ export class Dispatcher {
    * Settlement's freshly settled builds bypass their stale digest's open
    * execution. Ordered by `updatedAt`, then slug, so the longest-waiting
    * come first and the next pass continues down the same list. */
+  private async leaseDueSlugs(now: number): Promise<Set<string>> {
+    if (this.tickLeaseDueAt !== undefined && now <= this.tickLeaseDueAt) return this.tickLeaseDue
+    const due = await this.store.listWorkBuilds(this.deps.repo, {
+      dueBy: new Date(now).toISOString(),
+    })
+    this.tickLeaseDue = new Set(
+      due
+        .filter(({ due: d }) => d?.lease !== undefined && Date.parse(d.lease) <= now)
+        .map(({ slug }) => slug),
+    )
+    this.tickLeaseDueAt = now
+    return this.tickLeaseDue
+  }
+
   private async continuationCandidates(): Promise<{ record: BuildRecord; digest: BuildDigest }[]> {
-    const entries = (await this.discoveryEntries()).filter(
-      ({ record, digest }) =>
-        (!digest.executionOpen || this.tickSettled.has(record.slug)) &&
+    const now = this.deps.clock().getTime()
+    const dueLeases = await this.leaseDueSlugs(now)
+    const entries = (await this.discoveryEntries(false, dueLeases)).filter(
+      ({ record }) =>
         !this.hasLiveExecutionLease(record) &&
         !this.runnerStarting(record.slug, this.tickLaunched) &&
         !this.tickPrioritized.has(record.slug) &&
@@ -10484,70 +11744,64 @@ export class Dispatcher {
     )
   }
 
-  /** The continuations gate: the work deadline and the running stage's hard
-   * stop (the floor, or `intakeAt` in admission), never a share. A counting
-   * gate counts each item it lets start. */
-  private continuationGate(count: boolean): () => boolean {
-    return () => {
-      const spent = this.outOfBudget(this.tickOpts)
-      if (spent || this.hardStopReached()) {
-        this.pass.stop('continuations', spent ? 'deadline' : 'share')
-        return false
-      }
-      if (count) this.pass.item('continuations')
-      return true
-    }
-  }
-
   /** Classify every candidate not yet visited this pass, then launch the due
-   * ones in priority order, while the work deadline and the running stage's
-   * hard stop allow. Bounded passes only. Cost: one reduced `buildFacts` read
-   * per candidate, at most once per build per pass; dispatch recovery and
-   * the lease sweep skip what this served. */
+   * ones in priority order, while the work deadline and the running place's
+   * hard stop allow. Returns true when all current candidates and queued
+   * continuations were drained without hitting a stop or preemption. */
   private async serviceContinuations(
     report: TickReport,
     launched: Set<string>,
     paused: boolean,
-  ): Promise<void> {
-    if (this.passPlan === undefined) return
-    await this.classifyContinuations(await this.continuationCandidates(), paused)
-    await this.serveContinuations(report, launched, paused)
+  ): Promise<boolean> {
+    if (this.passPlan === undefined) return true
+    const classifiedAll = await this.classifyContinuations(await this.continuationCandidates())
+    const servedAll = await this.serveContinuations(report, launched, paused)
+    return classifiedAll && servedAll
   }
 
   private async classifyContinuations(
     candidates: { record: BuildRecord; digest: BuildDigest }[],
-    paused: boolean,
-  ): Promise<void> {
-    // Every candidate stays unreached until its classification completes, so
-    // a pass the work deadline abandons during a classification read still
-    // carries it and every candidate after it.
+  ): Promise<boolean> {
     for (const { record } of candidates)
       if (!this.continuationClassified.has(record.slug))
         this.continuationUnreached.set(record.slug, record)
-    const gate = this.continuationGate(false)
     for (const entry of candidates) {
       const { record } = entry
       if (this.continuationClassified.has(record.slug)) continue
-      if (!gate()) return
-      this.continuationClassified.add(record.slug)
-      const classified = await this.classifyContinuation(entry, paused)
+      if (!this.placeGate()) return false
+      const classified = await this.classifyContinuation(entry, this.tickPaused)
       this.continuationUnreached.delete(record.slug)
+      if (classified === 'observable-open') continue
+      this.continuationClassified.add(record.slug)
       if (classified === undefined) continue
       this.continuationQueue.set(record.slug, classified)
-      this.pass.total('continuations', 1)
     }
+    return true
   }
 
   /** One candidate's classification: its queue entry when it is a due
-   * continuation, otherwise undefined. */
+   * continuation (including an expired-lease running build whose open
+   * execution is NOT provider-observable), `'observable-open'` when an open
+   * execution must first be observed by Place 3 (`settlement`), or undefined. */
   private async classifyContinuation(
     entry: { record: BuildRecord; digest: BuildDigest },
     paused: boolean,
-  ): Promise<{ record: BuildRecord; facts: CurrentBuildFacts; node?: NodeSlotNeed } | undefined> {
+  ): Promise<
+    | { record: BuildRecord; facts: CurrentBuildFacts; node?: NodeSlotNeed }
+    | 'observable-open'
+    | undefined
+  > {
     const { record } = entry
     if (await this.versionDeferred(entry)) return undefined
     const facts = await this.store.buildFacts(record.slug)
     const { state } = facts
+    // Provider-observable open executions must pass through Place 3
+    // (`settlement`) so the liveness gate never relaunches a still-running guest.
+    if (facts.open !== null) {
+      const owner = this.executionOwner(facts.open.provider)
+      if (facts.open.commandId !== undefined && owner?.buildExecution?.observe !== undefined)
+        return 'observable-open'
+    }
     if (
       mixedVersionDeferred(state) ||
       heldByRepositoryPause(state, paused) ||
@@ -10557,12 +11811,34 @@ export class Dispatcher {
     )
       return undefined
     const restackDue = landingRestackDue(state, facts.log)
-    if (state.kind !== 'node')
-      return continuationDue({ state, restackDue }) ? { record, facts } : undefined
-    const node = this.nodeContinuation(
-      { record, state, workspace: facts.workspace !== null, restackDue },
-      this.deps.clock(),
-    )
+    if (state.kind !== 'node') {
+      const due =
+        continuationDue({ state, restackDue }) ||
+        // Non-observable open execution whose lease expired: relaunch in Place 2 (#1495).
+        (state.openExecution !== undefined &&
+          (state.status === 'queued' || state.status === 'running') &&
+          leafHoldsSlot({ state, restackDue }))
+      return due ? { record, facts } : undefined
+    }
+    const now = this.deps.clock()
+    const build: CapacityBuild = {
+      record,
+      state,
+      workspace: facts.workspace !== null,
+      restackDue,
+    }
+    let node = this.nodeContinuation(build, now)
+    if (
+      node === undefined &&
+      state.openExecution !== undefined &&
+      state.slotAdmittedSeq !== undefined &&
+      state.status !== 'paused' &&
+      nodeHoldsSlot(build, now) &&
+      janitorDue(state.janitor, now)
+    ) {
+      const need = nodeRunnerWork(build, now)
+      if (need !== undefined && (need.request === 'reconcile' || state.nodeOpened)) node = need
+    }
     return node === undefined ? undefined : { record, facts, node }
   }
 
@@ -10585,8 +11861,7 @@ export class Dispatcher {
     report: TickReport,
     launched: Set<string>,
     paused: boolean,
-  ): Promise<void> {
-    const gate = this.continuationGate(true)
+  ): Promise<boolean> {
     for (const { record, facts, node } of this.continuationOrder()) {
       const slug = record.slug
       if (!this.continuationQueue.has(slug)) continue
@@ -10594,15 +11869,27 @@ export class Dispatcher {
         this.continuationQueue.delete(slug)
         continue
       }
-      if (!gate()) break
+      if (!this.placeGate()) return false
+      this.pass.start()
       this.continuationQueue.delete(slug)
       this.tickPrioritized.add(slug)
       this.continuationServing = slug
-      const outcome = await this.serveContinuation(record, facts, node, report, launched, paused)
+      const outcome = await this.serveContinuation(
+        record,
+        facts,
+        node,
+        report,
+        launched,
+        this.tickPaused,
+      )
       this.continuationServing = undefined
-      if (outcome !== 'failed' && this.runnerStarting(slug, launched))
-        this.pass.continuation('launched')
+      if (outcome !== 'waiting' && !this.budgetSpent(this.tickOpts)) this.pass.finish()
+      await this.pollMidPassWakes()
+      if (this.activePlace === 'continuations' && this.hasHigherPreFloorWork('continuations'))
+        return false
     }
+    void paused
+    return true
   }
 
   /** One continuation's launch, by the path that owns its kind of start: a
@@ -10620,6 +11907,7 @@ export class Dispatcher {
     paused: boolean,
   ): Promise<'done' | 'waiting' | 'failed'> {
     const { state } = facts
+    if (heldByRepositoryPause(state, paused)) return 'done'
     const now = this.deps.clock()
     // A queued leaf completes its dispatch; one whose record names no ticket
     // has no dispatch to complete and gets the lease sweep's pass, as
@@ -10687,7 +11975,12 @@ export class Dispatcher {
     for (const { record } of this.continuationOrder())
       carry(record.slug, 'its next run did not fit this pass')
     for (const slug of this.continuationUnreached.keys()) carry(slug, 'the pass did not reach it')
-    this.pass.carriedContinuations(this.tickContinuationCarries.size)
+    const carriedCount = this.nextContinuationCarryList().length
+    if (carriedCount > 0)
+      this.pass.carryOn(
+        this.floorContinuationsRan ? 'floor-continuations' : 'continuations',
+        carriedCount,
+      )
     this.continuationQueue.clear()
     this.continuationUnreached.clear()
   }
@@ -10698,27 +11991,21 @@ export class Dispatcher {
     paused: boolean,
     opts: TickOpts = {},
   ): Promise<void> {
-    const candidates = await this.discoveryEntries(false, this.passOwed.dispatches)
+    const candidates = await this.discoveryEntries(false)
     for (const { record } of candidates) this.discoveryUnreached.add(record.slug)
-    const loop = this.owedLoop('dispatches', candidates, (entry) => entry.record.slug)
-    for (const entry of loop.items) {
+    for (const entry of candidates) {
       const { record } = entry
       if (
         record.ticket === undefined ||
         launched.has(record.slug) ||
         this.continuations.has(record.slug) ||
-        // The early stage already served it this tick.
         this.tickPrioritized.has(record.slug) ||
-        // Classified as a continuation or not this tick (#1491): its status
-        // is known, and a queued one is the continuations' to serve.
         this.continuationClassified.has(record.slug)
       ) {
         this.discoveryUnreached.delete(record.slug)
-        loop.skip()
         continue
       }
-      // Budget gate: recovery issues store transport calls per build.
-      if (!loop.start(opts)) break
+      if (this.outOfBudget(opts)) break
       this.discoveryUnreached.delete(record.slug)
       if (await this.versionDeferred(entry)) continue
       const { state } = await this.store.buildFacts(record.slug)
@@ -10726,20 +12013,13 @@ export class Dispatcher {
       if (
         state.status !== 'queued' ||
         state.discardRequest !== undefined ||
-        // A janitor that failed or ran out of budget before acknowledging
-        // retries next tick; dispatch never provisions to acknowledge abort.
         dispatcherAcknowledgesAbort(state) ||
         heldByRepositoryPause(state, paused)
       ) {
         continue
       }
-      // Queued itself means runner attachment is still missing. Always enter
-      // the fact-driven helper: it skips every completed boundary and retries
-      // only the final launch when setup is already durable.
       const outcome = await this.attemptDispatchCompletion(record, launched, report)
       if (outcome === 'completed') report.recovered += 1
-      // A failed boundary owns this tick's attempt; startup and lease recovery
-      // must not bypass the unfinished dispatch boundary later in the tick.
       if (outcome === 'failed') {
         launched.add(record.slug)
         this.discoveryOutstanding.add(record.slug)
@@ -10749,17 +12029,6 @@ export class Dispatcher {
 
   // ── c. Dispatch-command startup resume (SPEC §2.2, §15.6-C) ────────────────
 
-  /**
-   * A fresh `ab dispatch` invocation attempts every current build for this
-   * repo, even when its old lease has not expired yet. Lease claiming remains
-   * the exclusivity gate: a genuinely live runner wins and the attempted
-   * replacement harmlessly skips.
-   *
-   * `decideNext` keeps every human judgment gate intact while still selecting
-   * pending operator-command acknowledgements before it returns a blocked
-   * wait. Open escalations are reported for plain-mode observability but never
-   * answered by process startup.
-   */
   private async resumeCurrent(
     report: TickReport,
     launched: Set<string>,
@@ -10767,18 +12036,15 @@ export class Dispatcher {
     opts: TickOpts = {},
   ): Promise<void> {
     const store = this.store
-    const candidates = await this.discoveryEntries(true, this.passOwed.resume)
+    const candidates = await this.discoveryEntries(true)
     for (const { record } of candidates) this.discoveryUnreached.add(record.slug)
-    const loop = this.owedLoop('resume', candidates, (entry) => entry.record.slug)
-    for (const entry of loop.items) {
+    for (const entry of candidates) {
       const { record } = entry
       if (launched.has(record.slug)) {
         this.discoveryUnreached.delete(record.slug)
-        loop.skip()
         continue
       }
-      // Budget gate: resume launches runners (transport-backed work).
-      if (!loop.start(opts)) break
+      if (this.outOfBudget(opts)) break
       this.discoveryUnreached.delete(record.slug)
       if (await this.versionDeferred(entry)) continue
 
@@ -10788,7 +12054,6 @@ export class Dispatcher {
         state.status === 'done' ||
         state.status === 'aborted' ||
         (state.status === 'queued' && state.discardRequest !== undefined) ||
-        // The janitor acknowledges this abort; startup never launches for it.
         dispatcherAcknowledgesAbort(state) ||
         heldByRepositoryPause(state, paused)
       ) {
@@ -10813,8 +12078,6 @@ export class Dispatcher {
         }
         continue
       }
-      // Disposable remote environments must pass through the stale-lease
-      // fencing sweep below; startup must never attach directly to an old VM.
       if (this.deps.workspaces.recovery !== undefined) continue
       const result = await this.launch(record.slug, launched, report)
       if (result === 'scheduled') report.resumed += 1
@@ -11006,7 +12269,6 @@ export class Dispatcher {
         )
       }
     }
-    this.pass.total('waits', waiting.length)
     if (waiting.length === 0 || this.outOfBudget(opts)) return
     const nodes = new Map<string, DependencyNode>()
     try {
@@ -11023,17 +12285,13 @@ export class Dispatcher {
     }
     for (const { entry, record, wait, ids } of waiting) {
       const release = ticketWaitRelease(ids, nodes)
-      if (release === undefined) {
-        this.pass.item('waits', false)
-        continue
-      }
-      if (!this.passItem(opts, 'waits')) return
+      if (release === undefined) continue
+      if (this.outOfBudget(opts)) return
       try {
         if (await this.versionDeferred(entry)) continue
         const { state } = await this.store.buildFacts(record.slug)
         const open = openTicketWait(state)
         if (open?.id !== wait.id) continue
-        // A stale append is skipped; the next tick decides again.
         if (release.kind === 'complete')
           await this.store.appendIfCurrent(record.slug, state.lastSeq, {
             actor: DISPATCHER,
@@ -11064,6 +12322,135 @@ export class Dispatcher {
         )
       }
     }
+  }
+
+  /** Bounded Place 4 (`waits`) ticket-wait release pass: pending-first,
+   * allows its first release item while `< floorAt`, then runs until half the
+   * time left before `floorAt`. */
+  private async releaseTicketWaitsBounded(
+    entries: readonly { record: BuildRecord; digest: BuildDigest }[],
+    report: TickReport,
+    checked?: { nodes: Map<string, DependencyNode>; queried: Set<string> },
+  ): Promise<{ allChecked: boolean; stopped: boolean; preempted: boolean; unreached: string[] }> {
+    const tickets = this.deps.tickets
+    const migrations = this.store.repositoryFacts().ticketMigrations
+    const waiting: {
+      entry: { record: BuildRecord; digest: BuildDigest }
+      record: BuildRecord
+      wait: BuildDigestTicketWait
+      ids: string[]
+    }[] = []
+    for (const entry of entries) {
+      const { record, digest } = entry
+      const wait = digest.ticketWait
+      if (digest.terminal !== undefined || digest.kind === 'node' || wait === undefined) continue
+      try {
+        const ids = wait.tickets.map(
+          (ref) => resolveTicketRef(migrations, ref, tickets.name, record.slug).id,
+        )
+        waiting.push({ entry, record, wait, ids })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        report.janitorFailed += 1
+        report.janitorDiagnostics.push(
+          `build ${record.slug}: ticket wait ${wait.id} not checked — ${message}`,
+        )
+      }
+    }
+    if (waiting.length === 0)
+      return { allChecked: true, stopped: false, preempted: false, unreached: [] }
+    const ordered = pendingFirst(waiting, ({ record }) => record.slug, this.carriedWaits)
+    if (this.outOfBudget(this.tickOpts) || this.hardStopReached()) {
+      return {
+        allChecked: false,
+        stopped: true,
+        preempted: false,
+        unreached: ordered.map(({ record }) => record.slug),
+      }
+    }
+    const nodes = checked?.nodes ?? new Map<string, DependencyNode>()
+    const queried = checked?.queried ?? new Set<string>()
+    const missingIds = [...new Set(ordered.flatMap(({ ids }) => ids))].filter(
+      (id) => !queried.has(id),
+    )
+    if (missingIds.length > 0) {
+      try {
+        const rejectedState = this.rejectedState()
+        const states = await tickets.dependencyStates(missingIds)
+        for (const state of states) nodes.set(state.id, markRejected(state, rejectedState))
+        for (const id of missingIds) queried.add(id)
+      } catch (error) {
+        rethrowAuthorityLapse(error)
+        const message =
+          error instanceof Error || isForgeFailure(error) ? error.message : String(error)
+        report.janitorFailed += 1
+        report.janitorDiagnostics.push(`ticket waits not checked — ${message}`)
+        return { allChecked: false, stopped: false, preempted: false, unreached: [] }
+      }
+    }
+    for (let i = 0; i < ordered.length; i++) {
+      const { entry, record, wait, ids } = ordered[i]!
+      const release = ticketWaitRelease(ids, nodes)
+      if (release === undefined) continue
+      if (!this.placeGate()) {
+        return {
+          allChecked: false,
+          stopped: true,
+          preempted: false,
+          unreached: ordered.slice(i).map(({ record }) => record.slug),
+        }
+      }
+      this.pass.start()
+      try {
+        if (!(await this.versionDeferred(entry))) {
+          const { state } = await this.store.buildFacts(record.slug)
+          const open = openTicketWait(state)
+          if (open?.id === wait.id) {
+            if (release.kind === 'complete') {
+              await this.store.appendIfCurrent(record.slug, state.lastSeq, {
+                actor: DISPATCHER,
+                type: 'wait.ended',
+                payload: { id: open.id, cause: 'automatic', message: waitReleasedText(ids) },
+              })
+              this.continuationClassified.delete(record.slug)
+            } else {
+              await this.store.appendIfCurrent(record.slug, state.lastSeq, {
+                actor: DISPATCHER,
+                type: 'escalation.raised',
+                payload: {
+                  id: this.deps.ids('esc'),
+                  phase: open.phase,
+                  round: open.round,
+                  source: 'policy',
+                  policyCause: 'wait-unresolvable',
+                  question: waitUnresolvableQuestion(ids, release.tickets, tickets.name),
+                  refs: release.tickets.map((ticket) => ticket.id),
+                },
+              })
+            }
+          }
+        }
+      } catch (error) {
+        rethrowAuthorityLapse(error)
+        const message =
+          error instanceof Error || isForgeFailure(error) ? error.message : String(error)
+        report.janitorFailed += 1
+        report.janitorDiagnostics.push(
+          `build ${record.slug}: ticket wait ${wait.id} not released — ${message}`,
+        )
+      }
+      if (!this.budgetSpent(this.tickOpts)) this.pass.finish()
+      await this.pollMidPassWakes()
+      if (this.hasHigherPreFloorWork('waits')) {
+        return {
+          allChecked: false,
+          stopped: false,
+          preempted: true,
+          unreached: ordered.slice(i + 1).map(({ record }) => record.slug),
+        }
+      }
+    }
+    return { allChecked: true, stopped: false, preempted: false, unreached: [] }
   }
 
   // ── d. Lease sweep (SPEC §15.6-C) ──────────────────────────────────────────
@@ -11126,11 +12513,9 @@ export class Dispatcher {
     const candidates = (await this.discoveryEntries(false, due)).filter(
       (entry) => sweepable(entry) || requested(entry),
     )
-    const loop = this.owedLoop('sweep', candidates, (entry) => entry.record.slug)
-    for (const entry of loop.items) {
+    for (const entry of candidates) {
       const { record } = entry
-      // Budget gate: the sweep re-attaches runners per expired build.
-      if (!loop.start(opts)) break
+      if (this.outOfBudget(opts)) break
       this.tickSwept.add(record.slug)
       if (await this.versionDeferred(entry)) continue
       if (requested(entry)) {
@@ -11139,26 +12524,15 @@ export class Dispatcher {
         if (fresh?.digest.waitPending) this.discoveryOutstanding.add(record.slug)
       }
       if (!sweepable(entry)) continue
-      // Launched this tick, or its provisioning continuation is still in
-      // flight in this process: its runner is already starting.
       if (this.runnerStarting(record.slug, launched)) continue
-      // The early stage already swept it this tick.
       if (this.tickPrioritized.has(record.slug)) continue
       await this.sweepContained(record, report, launched, paused, now)
     }
   }
 
-  /** The lease sweep's wait part (#1510): end settled ticket waits of the
-   * builds the work-build index's `ticketWait` filter names. Pending wait
-   * requests are served in the sweep loop, each at its build's place in the
-   * visit order. One indexed read; with no waiting build,
-   * nothing else. Otherwise one record and one persisted digest read per
-   * waiting build, plus `releaseTicketWaits`' one batched `dependencyStates`
-   * while a wait is open. Once per pass, whether or not the repository is
-   * paused or accepting new work. */
   private async serviceTicketWaits(report: TickReport, opts: TickOpts): Promise<void> {
     const waiting = await this.store.listWorkBuilds(this.deps.repo, { ticketWait: true })
-    if (waiting.length === 0) return this.pass.total('waits', 0)
+    if (waiting.length === 0) return
     const entries: { record: BuildRecord; digest: BuildDigest }[] = []
     for (const { slug } of waiting) {
       const record = await this.store.getBuild(slug)
@@ -11254,58 +12628,43 @@ export class Dispatcher {
    * most `MAX_DEFERRED_WORK` entries. Writes: at most one hint append when
    * the list changes.
    */
+  /** Unbounded-pass servicing of carried builds and preparations from an
+   * earlier bounded pass. */
   private async serviceDeferredWork(
     report: TickReport,
     launched: Set<string>,
     paused: boolean,
     opts: TickOpts,
   ): Promise<void> {
-    const carriedPreparations = this.carriedPreparationsOutstanding.size
-    const carriedAdmissions = this.carriedParked.size
-    const bounded = this.passPlan !== undefined
-    const carried = this.carriedOutstanding.size + carriedPreparations + carriedAdmissions
-    this.pass.total('deferred', carried)
-    if (carried === 0 && !bounded) return
-    // Only the work deadline and the floor stop these, never the share.
-    const floorGate = () => {
-      if (this.outOfBudget(this.tickOpts) || this.hardStopReached()) {
-        this.pass.stop('deferred', this.outOfBudget(this.tickOpts) ? 'deadline' : 'share')
-        return false
+    for (const [slug, entry] of [...this.carriedStoreSettlement]) {
+      if (this.outOfBudget(opts)) break
+      entry.visited = true
+      const found = await this.buildEntry(slug)
+      if (found === undefined || found.digest.terminal !== undefined) {
+        this.carriedStoreSettlement.delete(slug)
+        continue
       }
-      this.pass.item('deferred')
-      return true
+      if (entry.instance !== undefined && found.record.lease?.holder === entry.instance) {
+        const outcome = await this.settleCutHolder(slug, entry.instance, 'launch')
+        if (outcome === 'released') {
+          this.carriedStoreSettlement.delete(slug)
+          if (!this.carriedOutstanding.has(slug))
+            this.carriedOutstanding.set(slug, { step: 'launch', visited: false })
+        }
+      } else {
+        this.carriedStoreSettlement.delete(slug)
+        if (!this.carriedOutstanding.has(slug))
+          this.carriedOutstanding.set(slug, { step: 'launch', visited: false })
+      }
     }
-    // Journaled start admissions first (#1460), in start read order and
-    // ahead of parked work, as operator starts outrank it (SPEC §12): each
-    // one's slot was decided when it was journaled. Only the work deadline
-    // and the floor stop them, never the stage's share, so every request a
-    // pass journaled is honored by the end of the next pass. Urgent and
-    // manual ones precede continuations; the rest follow them (#1491).
-    const answering = this.startAnsweringPreparations()
-    const early = answering.filter(({ early }) => early).map(({ attempt }) => attempt)
-    const late = answering.filter(({ early }) => !early).map(({ attempt }) => attempt)
-    if (early.length > 0)
-      await this.resumeCarriedPreparations(early, report, launched, paused, floorGate)
     if (this.carriedOutstanding.size > 0)
-      await this.serviceDeferredBuilds(
-        report,
-        launched,
-        paused,
-        bounded ? floorGate : () => this.passItem(opts, 'deferred'),
-      )
-    if (bounded) await this.serviceContinuations(report, launched, paused)
-    if (late.length > 0)
-      await this.resumeCarriedPreparations(late, report, launched, paused, floorGate)
-    // Carried parked admissions (#1435), decided before any stage can be cut.
-    if (carriedAdmissions > 0) await this.serviceCarriedAdmissions(report, launched, paused, opts)
-    // Carried ticket preparations (#1431), after the carried builds: each
-    // attempt resumes from its durable boundaries, with no fleet read.
+      await this.serviceDeferredBuilds(report, launched, paused, () => !this.outOfBudget(opts))
     await this.resumeCarriedPreparations(
       [...this.carriedPreparationsOutstanding.keys()],
       report,
       launched,
       paused,
-      () => this.passItem(opts, 'deferred'),
+      () => !this.outOfBudget(opts),
     )
   }
 
@@ -11356,19 +12715,21 @@ export class Dispatcher {
       this.tickResumedAttempts.add(attempt)
       let outcome: 'done' | 'waiting' | 'failed'
       try {
-        outcome = await this.resumeCarriedPreparation(held, report, launched, paused, 'deferred')
+        outcome = await this.resumeCarriedPreparation(held, report, launched, this.tickPaused)
       } catch (error) {
         rethrowAuthorityLapse(error)
-        // Contained like a recovery failure; the attempt's stamp resumes it
-        // in a later pass.
         report.janitorFailed += 1
         report.janitorDiagnostics.push(String(error))
         outcome = 'failed'
       }
       const interrupted = this.budgetSpent(this.tickOpts)
-      if (outcome !== 'waiting' && !interrupted && !this.tickPreparationCarries.has(attempt))
+      if (outcome !== 'waiting' && !interrupted && !this.tickPreparationCarries.has(attempt)) {
         this.carriedPreparationsOutstanding.delete(attempt)
+        this.pass.finish()
+      }
+      await this.pollMidPassWakes()
     }
+    void paused
   }
 
   /**
@@ -11438,36 +12799,38 @@ export class Dispatcher {
       const slug = build.record.slug
       const entry = this.carriedParked.get(slug)
       if (entry === undefined || entry.decided) continue
-      if (!this.passItem(opts, 'deferred')) break
+      if (!this.passItem(opts)) break
       entry.decided = true
-      if (launched.has(slug)) continue
+      if (launched.has(slug)) {
+        this.pass.finish()
+        continue
+      }
       this.tickPrioritized.add(slug)
       await this.sweepContained(
         build.record,
         report,
         launched,
-        paused,
+        this.tickPaused,
         this.deps.clock().getTime(),
         { facts: facts.get(slug)!, measured },
       )
+      if (!this.budgetSpent(this.tickOpts)) this.pass.finish()
+      await this.pollMidPassWakes()
     }
+    void paused
   }
 
-  /** The carried builds of `serviceDeferredWork`, while `gate` allows. Every
-   * carried build holds its slot, so a launch counts as a continuation's
-   * (#1491). */
+  /** Unbounded servicing of carried builds. */
   private async serviceDeferredBuilds(
     report: TickReport,
     launched: Set<string>,
     paused: boolean,
     gate: () => boolean,
   ): Promise<void> {
-    // Each carried build is read by slug: one record and one digest, never
-    // the roster. No mixed-version check here: `sweepBuild` checks each
-    // carried build.
     for (const slug of [...this.carriedOutstanding.keys()]) {
       if (!gate()) break
       const entry = this.carriedOutstanding.get(slug)!
+      if (entry.visited) continue
       const found = await this.buildEntry(slug)
       if (found === undefined || found.digest.terminal !== undefined) {
         this.retireCarried(slug)
@@ -11479,12 +12842,7 @@ export class Dispatcher {
         this.retireCarried(slug)
         continue
       }
-      const before = this.runnerStarting(slug, launched)
       const outcome = await this.serviceCarriedStart(found.record, entry, report, launched, paused)
-      if (!before && outcome !== 'failed' && this.runnerStarting(slug, launched))
-        this.pass.continuation('launched')
-      // The invocation's deadline, not the stage's cut: in-flight work is
-      // never cancelled at a cut.
       const interrupted = this.budgetSpent(this.tickOpts)
       if (outcome !== 'waiting' && !interrupted && !this.tickDeferrals.has(slug))
         this.retireCarried(slug)
@@ -11759,6 +13117,7 @@ export class Dispatcher {
     if (this.tickOpts.deadlineAt !== undefined && this.inFlightReport !== undefined) {
       this.finalizeContinuationCarries()
       this.finalizeParkedCarries()
+      this.finalizePlaceCarries()
     }
     const lines: string[] = []
     for (const [slug, deferral] of this.tickDeferrals) {
@@ -11790,10 +13149,13 @@ export class Dispatcher {
   private finalizeParkedCarries(): void {
     if (this.tickOpts.deadlineAt === undefined || this.parkedCarriesFinalized) return
     this.parkedCarriesFinalized = true
+    let count = 0
     for (const [slug, level] of this.pendingParkedRetries) {
       this.tickParkedCarries.set(slug, level)
       this.pass.carriedAdmission(slug, level)
+      count++
     }
+    if (count > 0) this.pass.carryOn('intake', count)
     this.pendingParkedRetries.clear()
   }
 
@@ -11914,6 +13276,21 @@ export class Dispatcher {
     detail?: string,
     instance?: string,
   ): Promise<void> {
+    // Route release-only cut-launch leases to Place 1 (`store-settlement`) and
+    // provider-settlement deferrals to Place 3 (`settlement`); all other
+    // build carries belong to Place 2 (`continuations`).
+    if (step === 'launch' && instance !== undefined) {
+      this.tickStoreSettlementCarries.set(slug, { slug, instance })
+    } else if (
+      this.activePlace === 'settlement' &&
+      (step === 'resume' || step === 'fence' || step === 'preserve' || step === 'cleanup')
+    ) {
+      this.tickSettlementDeferred.set(`execution\u0000${slug}`, {
+        kind: 'execution',
+        id: slug,
+        step,
+      })
+    }
     // The first step noted wins, except that a kept cut-execution lease
     // always reaches the hint: the next invocation must settle it first.
     if (!this.tickDeferrals.has(slug) || instance !== undefined)
@@ -11924,15 +13301,39 @@ export class Dispatcher {
       })
   }
 
-  /** The hint this tick would write: unvisited carried entries first, in
-   * carried order; then visited carried entries that are still outstanding
-   * (re-deferred or interrupted); then this tick's new deferrals. Capped
-   * from the tail, so new entries are dropped first. */
-  private nextDeferralList(): DeferredWorkEntry[] {
-    const list: DeferredWorkEntry[] = []
+  /** Place 1 (`store-settlement`) pending release-only cut-launch leases. */
+  private nextStoreSettlementList(): StoreSettlementPending[] {
+    const list: StoreSettlementPending[] = []
     const seen = new Set<string>()
+    const push = (slug: string, instance?: string) => {
+      if (seen.has(slug)) return
+      seen.add(slug)
+      list.push({ slug, ...(instance !== undefined ? { instance } : {}) })
+    }
+    for (const [slug, entry] of this.carriedStoreSettlement)
+      if (!entry.visited) push(slug, entry.instance)
+    for (const [slug, entry] of this.carriedStoreSettlement)
+      if (entry.visited && this.tickStoreSettlementCarries.has(slug))
+        push(slug, this.tickStoreSettlementCarries.get(slug)!.instance)
+    for (const [slug, entry] of this.tickStoreSettlementCarries) push(slug, entry.instance)
+    return list.slice(0, MAX_DEFERRED_WORK)
+  }
+
+  /** Place 2 (`continuations`) pending builds: unvisited carried entries first,
+   * then visited carried entries still outstanding, then new deferrals
+   * (excluding items routed to Place 1 `storeSettlement` or Place 3 `settlement`). */
+  private nextContinuationCarryList(): ContinuationPending[] {
+    const list: ContinuationPending[] = []
+    const seen = new Set<string>()
+    const settlementIds = new Set(
+      [...this.tickSettlementDeferred.values()]
+        .filter((item) => item.kind === 'execution')
+        .map((item) => item.id),
+    )
     const push = (slug: string, entry: { step: DeferredWorkStep; instance?: string }) => {
       if (seen.has(slug)) return
+      if (entry.step === 'launch' && entry.instance !== undefined) return
+      if (settlementIds.has(slug) && !this.carriedOutstanding.has(slug)) return
       seen.add(slug)
       list.push({
         slug,
@@ -11947,14 +13348,6 @@ export class Dispatcher {
     return list.slice(0, MAX_DEFERRED_WORK)
   }
 
-  /** This pass's one `dispatcher.pass-state` write (#1493): the janitor's
-   * watermark, pending visits and sweep, every deferred-work carry and the
-   * loops' owed suffixes, appended only when it differs from the state
-   * read. The tick's own call and bounded teardown share one attempt, so a
-   * pass never writes twice; teardown runs it after cut starts and
-   * provisioning abandonment settle, so every late carry lands in it. Best
-   * effort, through the scheduling-hint write discipline: a failure costs
-   * only this pass's changes, and the next pass starts from the state read. */
   persistPassState(): Promise<void> {
     this.passStateWritten ??= this.writePassState()
     return this.passStateWritten
@@ -11962,16 +13355,45 @@ export class Dispatcher {
 
   private async writePassState(): Promise<void> {
     if (!this.passStateLoaded) return
-    // Claim-time and gate-resolved identities (#1520) not yet appended.
-    // Best effort: a build whose identity is lost is projected by its visit.
     if (this.identityBuffered.size > 0 || this.identityReleased.size > 0)
       await this.writeHint(() => this.flushIdentities())
     this.finalizeContinuationCarries()
     this.finalizeParkedCarries()
-    const builds = this.nextDeferralList()
+    this.finalizePlaceCarries()
+    const storeSettlement = this.nextStoreSettlementList()
+    const continuations = this.nextContinuationCarryList()
+    const settlement =
+      this.tickOpts.deadlineAt === undefined
+        ? this.passStateBase.placePending?.settlement
+        : this.settlementRan
+          ? this.settlementPendingOut
+          : this.carriedSettlement.length > 0
+            ? this.carriedSettlement
+            : undefined
+    const waits =
+      this.tickOpts.deadlineAt === undefined
+        ? this.passStateBase.placePending?.waits
+        : this.waitsRan
+          ? this.waitsPendingOut
+          : this.carriedWaits.length > 0
+            ? this.carriedWaits
+            : undefined
+    const waitsCheckedAt =
+      this.tickOpts.deadlineAt === undefined
+        ? this.passStateBase.waitsCheckedAt
+        : this.waitsRan
+          ? this.nextWaitsCheckedAt
+          : this.passStateBase.waitsCheckedAt
     const tickets = this.nextPreparationCarryList()
     const parked = this.nextParked()
     const starts = this.nextStartCarry()
+    const placePending: PlacePending = {
+      ...(storeSettlement.length > 0 ? { storeSettlement } : {}),
+      ...(continuations.length > 0 ? { continuations } : {}),
+      ...(settlement !== undefined && settlement.length > 0 ? { settlement } : {}),
+      ...(waits !== undefined && waits.length > 0 ? { waits } : {}),
+      ...(this.midPassWokenPending.size > 0 ? { woken: [...this.midPassWokenPending] } : {}),
+    }
     const next = nextPassState({
       previous: this.passStateBase,
       ...(this.janitorPlan !== undefined ? { plan: this.janitorPlan } : {}),
@@ -11987,14 +13409,11 @@ export class Dispatcher {
           .filter(({ digest }) => waitsOnForge(digest))
           .map(({ record }) => record.slug),
       ),
-      deferred: {
-        builds,
-        ...(tickets.length > 0 ? { tickets } : {}),
-        ...(parked !== undefined ? { parked } : {}),
-        ...(starts !== undefined ? { starts } : {}),
-      },
-      cursors: {},
-      owed: this.nextPassOwed(),
+      ...(Object.keys(placePending).length > 0 ? { placePending } : {}),
+      ...(waitsCheckedAt !== undefined ? { waitsCheckedAt } : {}),
+      ...(tickets.length > 0 ? { tickets } : {}),
+      ...(parked !== undefined ? { parked } : {}),
+      ...(starts !== undefined ? { starts } : {}),
       ...(this.identityKey() !== undefined ? { identity: this.identityKey()! } : {}),
     })
     const outstanding = [
@@ -12013,7 +13432,11 @@ export class Dispatcher {
     })
     if (outcome === true) {
       this.recordedPassState = next
-      this.recordedDeferrals = builds
+      this.recordedDeferrals = continuations.map(({ slug, step, instance }) => ({
+        slug,
+        step: step ?? 'launch',
+        ...(instance !== undefined ? { instance } : {}),
+      }))
       this.recordedPreparationCarries = tickets
       this.recordedParked = parked
       this.recordedStarts = starts
@@ -12255,6 +13678,7 @@ export class Dispatcher {
     slug: string,
     facts: CurrentBuildFacts,
     decision: ReturnType<typeof decideNextFromFacts> | undefined,
+    opts?: { settlePublication?: boolean },
   ): Promise<boolean> {
     const { state } = facts
     if (facts.open !== null) return false
@@ -12345,7 +13769,7 @@ export class Dispatcher {
     // Settling the last open session can complete a summary boundary the
     // ended guest never requested. The host's publication settlement repairs
     // that, as it does before any launch; it is best effort here.
-    if (wrote)
+    if (wrote && opts?.settlePublication !== false)
       try {
         await this.settlePublication?.(slug)
       } catch (error) {
@@ -12723,21 +14147,20 @@ export class Dispatcher {
       )
       .slice(0, 8)
     const failures: unknown[] = []
-    this.pass.total('preparations', pending.length)
     for (const attempt of pending) {
-      if (!this.passItem(opts, 'preparations')) break
+      if (!this.passItem(opts)) break
       try {
-        // A preparation its invocation's work deadline interrupted resumes,
-        // even when its carry hint was lost (#1431); everything else
-        // recovers as before.
         if (this.interruptedByDeadline(attempt))
-          await this.resumeCarriedPreparation(attempt, report, launched, paused, 'preparations')
+          await this.resumeCarriedPreparation(attempt, report, launched, this.tickPaused)
         else await this.recoverTicketPreparation(attempt)
       } catch (error) {
         rethrowAuthorityLapse(error)
         failures.push(error)
       }
+      if (!this.budgetSpent(this.tickOpts)) this.pass.finish()
+      await this.pollMidPassWakes()
     }
+    void paused
     for (const error of failures) {
       report.janitorFailed += 1
       report.janitorDiagnostics.push(String(error))
@@ -12917,7 +14340,6 @@ export class Dispatcher {
     report: TickReport,
     launched: Set<string>,
     paused: boolean,
-    part: PassStagePart,
   ): Promise<'done' | 'waiting' | 'failed'> {
     // Nothing claims while the repository is paused; the entry waits.
     if (paused) return 'waiting'
@@ -13036,7 +14458,8 @@ export class Dispatcher {
           attempt.ticket,
           'the work deadline cut its preparation (claim)',
         ).catch(() => {})
-        this.pass.carry(part, attempt.ticket.id)
+        this.pass.carryTicket(attempt.ticket.id)
+        this.pass.carry(1)
         return 'waiting'
       }
     }
@@ -13059,7 +14482,6 @@ export class Dispatcher {
       settle: (reported) => {
         decided = reported
       },
-      part,
       resume: true,
     })
     // A journaled start admission's request settles with its preparation's
@@ -13199,10 +14621,7 @@ export class Dispatcher {
      * each ticket's outcome. The standing report fields are not published. */
     targeted?: TargetedDispatch,
   ): Promise<void> {
-    // Only ordinary intake counts as the intake stage's `tickets`; a start
-    // pass's targeted dispatch is part of its `starts`.
-    const part = targeted ? undefined : ('tickets' as const)
-    if (part) this.pass.total(part, 0)
+    const ordinaryIntake = targeted === undefined
     if (!this.claimGateOpen()) return
     const store = this.store
     const { tickets, config } = this.deps
@@ -13693,9 +15112,13 @@ export class Dispatcher {
       }
     }
     let claimLoopCompleted = true
-    if (part) this.pass.total(part, ready.length)
     for (const ticket of ready) {
-      if (part ? !this.passItem(opts, part) : this.outOfBudget(opts)) {
+      if (
+        ordinaryIntake
+          ? !this.placeGate(opts) ||
+            !this.claimsCanRun({ acceptNewWork: this.tickAcceptsNewWork }, this.tickPaused)
+          : this.outOfBudget(opts)
+      ) {
         claimLoopCompleted = false
         break
       }
@@ -13716,7 +15139,7 @@ export class Dispatcher {
           report,
           launched,
           autoMergeUser,
-          paused,
+          this.passPlan !== undefined ? this.tickPaused : paused,
           opts,
           startTiers,
         )
@@ -13739,7 +15162,11 @@ export class Dispatcher {
         for (const decision of pass.journaled)
           if (!reservedStarts.has(decision.seq))
             for (const entry of TICKET_PRIORITIES) budgets[entry] -= 1
-        if (this.outOfBudget(opts)) {
+        if (
+          this.outOfBudget(opts) ||
+          (ordinaryIntake &&
+            !this.claimsCanRun({ acceptNewWork: this.tickAcceptsNewWork }, this.tickPaused))
+        ) {
           claimLoopCompleted = false
           break
         }
@@ -13818,7 +15245,7 @@ export class Dispatcher {
         claimLoopCompleted = false
         attempt.level = this.claimedLevel(ticket, startTier(ticket), tierOf)
         if (targeted) {
-          if (await this.deferPreparation(attempt, 'starts')) {
+          if (await this.deferPreparation(attempt)) {
             if (ticket.kind !== 'node') {
               targeted.budgets[startTier(ticket)] -= 1
               targeted.journaled?.add(ticket.ref.id)
@@ -13832,12 +15259,13 @@ export class Dispatcher {
           targeted.reached?.delete(ticket.ref.id)
           break
         }
-        if (await this.deferPreparation(attempt, part ?? 'tickets')) {
+        if (await this.deferPreparation(attempt)) {
           report.queued -= 1
           if (ticket.kind !== 'node') for (const entry of TICKET_PRIORITIES) budgets[entry] -= 1
         }
         break
       }
+      if (ordinaryIntake) this.pass.start()
       const outcome = await this.prepareTicket({
         ticket,
         attempt,
@@ -13846,10 +15274,13 @@ export class Dispatcher {
         report,
         launched,
         settle: (outcome) => settle(ticket, outcome),
-        part: part ?? 'starts',
         ...(autoMergeUser !== undefined ? { autoMergeUser } : {}),
         ...(autoMergeSeedFact !== undefined ? { autoMergeSeedFact } : {}),
       })
+      if (ordinaryIntake && outcome !== 'carried' && outcome !== 'stop') {
+        if (!this.budgetSpent(this.tickOpts)) this.pass.finish()
+        await this.pollMidPassWakes()
+      }
       if (outcome === 'blocked') continue
       if (outcome === 'stop') {
         targeted?.reached?.delete(ticket.ref.id)
@@ -14125,7 +15556,8 @@ export class Dispatcher {
           ticket.ref,
           `the work deadline cut its preparation (${stage})`,
         ).catch(() => {})
-        this.pass.carry(input.part, ticket.ref.id)
+        this.pass.carryTicket(ticket.ref.id)
+        this.pass.carry(1)
         return 'carried'
       }
       return this.failPreparation(attempt, stage, error)
@@ -14226,7 +15658,7 @@ export class Dispatcher {
    * unresolved attempt withholds the ticket from later scans, and the next
    * invocation claims and prepares it first. True when the admission was
    * journaled. */
-  private deferPreparation(attempt: TicketPreparation, part: PassStagePart): Promise<boolean> {
+  private deferPreparation(attempt: TicketPreparation): Promise<boolean> {
     return this.trackStart(
       (async () => {
         const remaining = Math.max(0, (this.tickOpts.deadlineAt ?? 0) - this.deps.clock().getTime())
@@ -14242,7 +15674,8 @@ export class Dispatcher {
           attempt.ticket,
           `${remaining} ms remain but a ticket preparation needs about ${this.preparationEstimateMs} ms`,
         )
-        this.pass.carry(part, attempt.ticket.id)
+        this.pass.carryTicket(attempt.ticket.id)
+        this.pass.carry(1)
         return true
       })(),
     )

@@ -53,6 +53,35 @@ test('human repository status shows the latest bounded pass by stage, and where 
   )
 })
 
+test('human repository status renders per-place started/finished/carried and deadline stop (#1495)', () => {
+  const status = projectRepositoryStatus(REPO, [])
+  const places = [
+    { place: 'continuations', ms: 12_400, started: 2, finished: 2, carried: 0 },
+    {
+      place: 'settlement',
+      ms: 18_000,
+      started: 4,
+      finished: 3,
+      carried: 2,
+      stopped: 'limit',
+    },
+    {
+      place: 'woken',
+      ms: 9_600,
+      started: 1,
+      finished: 0,
+      carried: 3,
+      stopped: 'deadline',
+    },
+  ] as const
+  status.dispatcher.latestRun = {
+    lastTick: { outcome: 'completed', counters: { places } },
+  } as unknown as RepositoryStatus['dispatcher']['latestRun']
+  expect(renderRepositoryStatus(status)).toContain(
+    'last pass stages: continuations 12.4s 2/2/0 · settlement 18.0s 4/3/2 (limit) · woken 9.6s 1/0/3 (deadline); stopped by the work deadline during woken (started 1, finished 0, carried 3)',
+  )
+})
+
 test('human repository status shows the latest pass’s janitor breakdown after its stages (#1481)', () => {
   const status = projectRepositoryStatus(REPO, [])
   const stages = [{ stage: 'janitor', ms: 125_400, items: 4, total: 12 }] as const
