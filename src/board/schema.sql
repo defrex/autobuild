@@ -1,0 +1,148 @@
+-- Autobuild 2.0 Durable Local Board Schema
+
+CREATE TABLE IF NOT EXISTS channels (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('repo', 'build')),
+    build_id TEXT REFERENCES builds(id) ON DELETE CASCADE,
+    pinned_summary TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tickets (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK (status IN ('triage', 'ready', 'in_progress', 'done', 'closed')),
+    target_branch TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS builds (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    ticket_id TEXT REFERENCES tickets(id),
+    target_branch TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    worktree_path TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('active', 'waiting', 'blocked', 'ready_to_merge', 'merged', 'aborted')),
+    stage TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    head_sha TEXT,
+    verify_receipt_id TEXT,
+    verify_sha TEXT,
+    verify_status TEXT NOT NULL DEFAULT 'none' CHECK (verify_status IN ('none', 'passed', 'failed', 'dirty')),
+    blocked_reason TEXT,
+    turns_used INTEGER NOT NULL DEFAULT 0,
+    turns_budget INTEGER NOT NULL,
+    merge_approved_by TEXT,
+    merge_approved_sha TEXT,
+    merge_approved_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    thread_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,
+    author TEXT NOT NULL,
+    body TEXT NOT NULL,
+    mentions_json TEXT NOT NULL DEFAULT '[]',
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_channel_id ON messages(channel_id, id);
+CREATE INDEX IF NOT EXISTS idx_messages_thread_id ON messages(thread_id, id);
+
+CREATE TABLE IF NOT EXISTS verify_receipts (
+    id TEXT PRIMARY KEY,
+    build_id TEXT NOT NULL REFERENCES builds(id) ON DELETE CASCADE,
+    commit_sha TEXT NOT NULL,
+    tree_sha TEXT NOT NULL,
+    clean INTEGER NOT NULL,
+    passed INTEGER NOT NULL,
+    commands_json TEXT NOT NULL,
+    log_path TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_verify_receipts_build ON verify_receipts(build_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS leases (
+    resource TEXT PRIMARY KEY,
+    holder TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    acquired_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS wakes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    channel_id TEXT REFERENCES channels(id) ON DELETE CASCADE,
+    message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'done')),
+    created_at TEXT NOT NULL,
+    processed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_wakes_status_target ON wakes(status, target, id);
+
+CREATE TABLE IF NOT EXISTS timers (
+    id TEXT PRIMARY KEY,
+    target TEXT NOT NULL,
+    channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    note TEXT NOT NULL,
+    fire_at TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'fired', 'cancelled')),
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_timers_pending ON timers(status, fire_at);
+
+CREATE TABLE IF NOT EXISTS specialist_jobs (
+    id TEXT PRIMARY KEY,
+    build_id TEXT NOT NULL REFERENCES builds(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    thread_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+    prompt TEXT NOT NULL,
+    write_access INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled')),
+    exit_code INTEGER,
+    transcript_path TEXT,
+    result_summary TEXT,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    ended_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_specialist_jobs_status ON specialist_jobs(status, created_at);
+
+CREATE TABLE IF NOT EXISTS turn_runs (
+    id TEXT PRIMARY KEY,
+    actor TEXT NOT NULL,
+    build_id TEXT REFERENCES builds(id) ON DELETE CASCADE,
+    runner TEXT NOT NULL,
+    model TEXT,
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    exit_code INTEGER,
+    duration_ms INTEGER,
+    transcript_path TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_turn_runs_build ON turn_runs(build_id, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS actor_cursors (
+    actor TEXT NOT NULL,
+    channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    last_read_message_id INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (actor, channel_id)
+);
+
+CREATE TABLE IF NOT EXISTS counters (
+    name TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+);

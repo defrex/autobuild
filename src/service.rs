@@ -1,0 +1,773 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+
+use crate::board::{
+    Attachment, Board, Build, Channel, Message, SpecialistJob, Ticket, Timer, TurnRun,
+    VerifyReceipt, Wake, build_channel_id, normalize_channel_id,
+};
+use crate::config::{CONFIG_FILE, Config, artifacts_dir, board_db_path, worktrees_dir};
+use crate::git;
+use crate::skills;
+use crate::verify;
+
+/// Structured, transport-neutral service layer.
+/// Both the `ab` CLI and any future MCP server facade delegate to `Service`.
+pub struct Service {
+    pub repo_root: PathBuf,
+    pub config: Config,
+    pub actor: String,
+    pub build_context: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InitResponse {
+    pub repo_root: String,
+    pub db_path: String,
+    pub config_created: bool,
+    pub skills_installed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusResponse {
+    pub repo_root: String,
+    pub base_branch: String,
+    pub director_mode: String,
+    pub builds: Vec<Build>,
+    pub running_turns: Vec<TurnRun>,
+    pub pending_wakes: Vec<Wake>,
+    pub open_tickets: Vec<Ticket>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InboxChannel {
+    pub channel_id: String,
+    pub messages: Vec<Message>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InboxResponse {
+    pub actor: String,
+    pub unread: Vec<InboxChannel>,
+    pub pending_wakes: Vec<Wake>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WaitResponse {
+    pub actor: String,
+    pub timed_out: bool,
+    pub wakes: Vec<Wake>,
+    pub unread: Vec<InboxChannel>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BuildDetailResponse {
+    pub build: Build,
+    pub channel: Option<Channel>,
+    pub latest_receipt: Option<VerifyReceipt>,
+    pub specialist_jobs: Vec<SpecialistJob>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MergeApproveResponse {
+    pub build: Build,
+    pub merged_sha: String,
+    pub target_branch: String,
+    pub receipt_id: Option<String>,
+    pub waived_reason: Option<String>,
+}
+
+impl Service {
+    pub fn from_env(cwd: &Path) -> Result<Self> {
+        let repo_root = git::resolve_main_repo_root(cwd)?;
+        let config = Config::load(&repo_root)?;
+        let actor = std::env::var("AB_ACTOR").unwrap_or_else(|_| "user".to_string());
+        let build_context = std::env::var("AB_BUILD").ok().filter(|s| !s.is_empty());
+        Ok(Self {
+            repo_root,
+            config,
+            actor,
+            build_context,
+        })
+    }
+
+    pub fn for_repo(
+        repo_root: PathBuf,
+        actor: String,
+        build_context: Option<String>,
+    ) -> Result<Self> {
+        let config = Config::load(&repo_root)?;
+        Ok(Self {
+            repo_root,
+            config,
+            actor,
+            build_context,
+        })
+    }
+
+    pub fn open_board(&self) -> Result<Board> {
+        Board::open_and_init(&board_db_path(&self.repo_root))
+    }
+
+    fn require_director_or_user(&self, action: &str) -> Result<()> {
+        if self.actor == "director" || self.actor == "user" {
+            Ok(())
+        } else {
+            bail!(
+                "permission denied: `{}` is not authorized to {action} (requires `director` or `user`)",
+                self.actor
+            );
+        }
+    }
+
+    fn require_lead_or_director_or_user(&self, action: &str) -> Result<()> {
+        if self.actor == "director" || self.actor == "user" || self.actor.starts_with("lead:") {
+            Ok(())
+        } else {
+            bail!(
+                "permission denied: `{}` is not authorized to {action}",
+                self.actor
+            );
+        }
+    }
+
+    fn resolve_build_slug(&self, explicit: Option<&str>) -> Result<String> {
+        if let Some(s) = explicit {
+            return Ok(s.to_string());
+        }
+        if let Some(ctx) = &self.build_context {
+            return Ok(ctx.clone());
+        }
+        if let Some(slug) = self.actor.strip_prefix("lead:") {
+            return Ok(slug.to_string());
+        }
+        if let Some((_, slug)) = self.actor.split_once(':') {
+            return Ok(slug.to_string());
+        }
+        bail!("build slug is required (pass explicitly or set AB_BUILD)");
+    }
+
+    // --- Init ---
+
+    pub fn init(&self, overwrite_skills: bool) -> Result<InitResponse> {
+        let db_path = board_db_path(&self.repo_root);
+        fs::create_dir_all(artifacts_dir(&self.repo_root))?;
+        fs::create_dir_all(worktrees_dir(&self.repo_root))?;
+        let _board = Board::open_and_init(&db_path)?;
+
+        let cfg_path = self.repo_root.join(CONFIG_FILE);
+        let config_created = if !cfg_path.exists() {
+            let branch =
+                git::current_branch(&self.repo_root).unwrap_or_else(|_| "main".to_string());
+            let verify_cmds: Vec<&str> = if self.repo_root.join("Cargo.toml").exists() {
+                vec![
+                    "cargo fmt --check",
+                    "cargo clippy --all-targets -- -D warnings",
+                    "cargo test",
+                ]
+            } else {
+                vec![]
+            };
+            fs::write(&cfg_path, Config::default_toml(&branch, &verify_cmds))?;
+            true
+        } else {
+            false
+        };
+
+        let skills_installed = skills::install_default_skills(&self.repo_root, overwrite_skills)?;
+
+        Ok(InitResponse {
+            repo_root: self.repo_root.display().to_string(),
+            db_path: db_path.display().to_string(),
+            config_created,
+            skills_installed,
+        })
+    }
+
+    // --- Status / Inbox / Wait ---
+
+    pub fn status(&self, include_finished: bool) -> Result<StatusResponse> {
+        let board = self.open_board()?;
+        let builds = board.list_builds(include_finished)?;
+        let running_turns = board.list_running_turns()?;
+        let pending_wakes = board.list_pending_wakes(None)?;
+        let open_tickets = board
+            .list_tickets(None)?
+            .into_iter()
+            .filter(|t| !matches!(t.status.as_str(), "done" | "closed"))
+            .collect();
+        let director_mode = match self.config.director.mode {
+            crate::config::DirectorMode::Interactive => "interactive",
+            crate::config::DirectorMode::Reactive => "reactive",
+        }
+        .to_string();
+
+        Ok(StatusResponse {
+            repo_root: self.repo_root.display().to_string(),
+            base_branch: self.config.base_branch.clone(),
+            director_mode,
+            builds,
+            running_turns,
+            pending_wakes,
+            open_tickets,
+        })
+    }
+
+    pub fn inbox(&self, actor: Option<&str>, ack: bool) -> Result<InboxResponse> {
+        let target = actor.unwrap_or(&self.actor);
+        let mut board = self.open_board()?;
+        let channels = ["general", "intake", "merges", "escalations"];
+        let mut unread = Vec::new();
+        for ch in channels {
+            let cursor = board.get_cursor(target, ch)?;
+            let msgs = board.read_messages(Some(ch), None, Some(cursor), 100)?;
+            if !msgs.is_empty() {
+                if ack && let Some(last) = msgs.last() {
+                    board.set_cursor(target, ch, last.id)?;
+                }
+                unread.push(InboxChannel {
+                    channel_id: ch.to_string(),
+                    messages: msgs,
+                });
+            }
+        }
+        let pending_wakes = board.list_pending_wakes(Some(target))?;
+        if ack && !pending_wakes.is_empty() {
+            let ids: Vec<i64> = pending_wakes.iter().map(|w| w.id).collect();
+            board.complete_wakes(&ids)?;
+        }
+        Ok(InboxResponse {
+            actor: target.to_string(),
+            unread,
+            pending_wakes,
+        })
+    }
+
+    pub fn wait_for(&self, target: &str, timeout_secs: u64) -> Result<WaitResponse> {
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        loop {
+            let inbox = self.inbox(Some(target), false)?;
+            if !inbox.pending_wakes.is_empty() || !inbox.unread.is_empty() {
+                return Ok(WaitResponse {
+                    actor: target.to_string(),
+                    timed_out: false,
+                    wakes: inbox.pending_wakes,
+                    unread: inbox.unread,
+                });
+            }
+            if Instant::now() >= deadline {
+                return Ok(WaitResponse {
+                    actor: target.to_string(),
+                    timed_out: true,
+                    wakes: Vec::new(),
+                    unread: Vec::new(),
+                });
+            }
+            thread::sleep(Duration::from_millis(300));
+        }
+    }
+
+    // --- Tickets ---
+
+    pub fn ticket_create(
+        &self,
+        title: &str,
+        body: &str,
+        status: &str,
+        target_branch: Option<&str>,
+    ) -> Result<Ticket> {
+        let mut board = self.open_board()?;
+        let target = target_branch.unwrap_or(&self.config.base_branch);
+        let ticket = board.create_ticket(title, body, status, target)?;
+        if status == "ready" {
+            let msg = format!(
+                "Ticket {} is ready: {} (target: `{}`)",
+                ticket.id, ticket.title, ticket.target_branch
+            );
+            let _ = board.post_message(
+                "intake",
+                None,
+                &self.actor,
+                &msg,
+                &[Attachment {
+                    kind: "ticket".to_string(),
+                    reference: ticket.id.clone(),
+                }],
+            );
+        }
+        Ok(ticket)
+    }
+
+    pub fn ticket_list(&self, status: Option<&str>) -> Result<Vec<Ticket>> {
+        let board = self.open_board()?;
+        board.list_tickets(status)
+    }
+
+    pub fn ticket_show(&self, id: &str) -> Result<Ticket> {
+        let board = self.open_board()?;
+        board
+            .get_ticket(id)?
+            .with_context(|| format!("ticket not found: {id}"))
+    }
+
+    pub fn ticket_update(
+        &self,
+        id: &str,
+        title: Option<&str>,
+        body: Option<&str>,
+        status: Option<&str>,
+        target_branch: Option<&str>,
+    ) -> Result<Ticket> {
+        let mut board = self.open_board()?;
+        board.update_ticket(id, title, body, status, target_branch)
+    }
+
+    // --- Builds ---
+
+    pub fn build_start(
+        &self,
+        ticket_id: &str,
+        slug: Option<&str>,
+        target_branch: Option<&str>,
+    ) -> Result<Build> {
+        self.require_director_or_user("start a build")?;
+        let mut board = self.open_board()?;
+        let ticket = board
+            .get_ticket(ticket_id)?
+            .with_context(|| format!("ticket not found: {ticket_id}"))?;
+
+        let derived_slug = slug
+            .map(sanitize_slug)
+            .unwrap_or_else(|| sanitize_slug(&format!("{}-{}", ticket.id, ticket.title)));
+        if derived_slug.is_empty() {
+            bail!("could not derive a valid build slug");
+        }
+        if board.get_build_by_slug(&derived_slug)?.is_some() {
+            bail!("a build with slug `{derived_slug}` already exists");
+        }
+
+        let lease_key = format!("ticket:{}", ticket.id);
+        let acquired = board.acquire_lease(
+            &lease_key,
+            &format!("build:{derived_slug}"),
+            self.config.runtime.lease_ttl_seconds.max(86400),
+        )?;
+        if !acquired {
+            bail!(
+                "ticket `{}` is already claimed by another active build",
+                ticket.id
+            );
+        }
+
+        let target = target_branch.unwrap_or(&ticket.target_branch);
+        let branch = format!("ab/{derived_slug}");
+        let wt_path = worktrees_dir(&self.repo_root).join(&derived_slug);
+
+        let head_sha = match git::create_worktree(&self.repo_root, target, &branch, &wt_path) {
+            Ok(sha) => sha,
+            Err(err) => {
+                let _ = board.release_lease(&lease_key, None);
+                return Err(err);
+            }
+        };
+
+        if let Some(setup_cmd) = &self.config.commands.setup {
+            let trimmed = setup_cmd.trim();
+            if !trimmed.is_empty() {
+                let out = Command::new("sh")
+                    .arg("-lc")
+                    .arg(trimmed)
+                    .current_dir(&wt_path)
+                    .output()
+                    .with_context(|| format!("failed to run setup command `{trimmed}`"))?;
+                if !out.status.success() {
+                    let _ = git::remove_worktree(&self.repo_root, &wt_path);
+                    let _ = git::delete_branch(&self.repo_root, &branch);
+                    let _ = board.release_lease(&lease_key, None);
+                    bail!(
+                        "setup command `{trimmed}` failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+            }
+        }
+
+        let build = board.create_build(
+            &derived_slug,
+            Some(&ticket.id),
+            target,
+            &branch,
+            &wt_path.display().to_string(),
+            Some(&head_sha),
+            self.config.runtime.default_turns_budget,
+        )?;
+
+        let ch = build_channel_id(&build.slug);
+        let kickoff = format!(
+            "@lead Build started for ticket **{} — {}**.\n\nTarget branch: `{}`\nBuild branch: `{}`\n\n### Ticket Spec\n{}",
+            ticket.id, ticket.title, target, branch, ticket.body
+        );
+        board.post_message(
+            &ch,
+            None,
+            &self.actor,
+            &kickoff,
+            &[Attachment {
+                kind: "ticket".to_string(),
+                reference: ticket.id.clone(),
+            }],
+        )?;
+
+        Ok(build)
+    }
+
+    pub fn build_list(&self, include_finished: bool) -> Result<Vec<Build>> {
+        let board = self.open_board()?;
+        board.list_builds(include_finished)
+    }
+
+    pub fn build_show(&self, slug: Option<&str>) -> Result<BuildDetailResponse> {
+        let resolved = self.resolve_build_slug(slug)?;
+        let board = self.open_board()?;
+        let build = board
+            .get_build_by_slug(&resolved)?
+            .with_context(|| format!("build not found: {resolved}"))?;
+        let channel = board.get_channel(&build_channel_id(&build.slug))?;
+        let latest_receipt = match &build.verify_receipt_id {
+            Some(id) => board.get_receipt(id)?,
+            None => None,
+        };
+        let specialist_jobs = board.list_specialist_jobs(Some(&build.id), None)?;
+        Ok(BuildDetailResponse {
+            build,
+            channel,
+            latest_receipt,
+            specialist_jobs,
+        })
+    }
+
+    pub fn build_update(
+        &self,
+        slug: Option<&str>,
+        status: Option<&str>,
+        stage: Option<&str>,
+        summary: Option<&str>,
+        blocked_reason: Option<Option<&str>>,
+    ) -> Result<Build> {
+        self.require_lead_or_director_or_user("update build status")?;
+        let resolved = self.resolve_build_slug(slug)?;
+        let mut board = self.open_board()?;
+        let existing = board
+            .get_build_by_slug(&resolved)?
+            .with_context(|| format!("build not found: {resolved}"))?;
+        let head = git::head_sha(Path::new(&existing.worktree_path)).ok();
+        board.update_build_fields(
+            &existing.slug,
+            status,
+            stage,
+            summary,
+            blocked_reason,
+            head.as_deref(),
+        )
+    }
+
+    pub fn build_budget(&self, slug: &str, add_turns: i64) -> Result<Build> {
+        self.require_director_or_user("increase build budget")?;
+        let mut board = self.open_board()?;
+        let updated = board.add_build_budget(slug, add_turns)?;
+        let ch = build_channel_id(&updated.slug);
+        board.post_message(
+            &ch,
+            None,
+            &self.actor,
+            &format!(
+                "@lead Budget increased by +{add_turns} turns (now {}/{}).",
+                updated.turns_used, updated.turns_budget
+            ),
+            &[],
+        )?;
+        Ok(updated)
+    }
+
+    // --- Messages ---
+
+    pub fn msg_post(
+        &self,
+        channel: &str,
+        body: &str,
+        thread_id: Option<i64>,
+        attachments: &[Attachment],
+    ) -> Result<Message> {
+        let mut board = self.open_board()?;
+        board.post_message(channel, thread_id, &self.actor, body, attachments)
+    }
+
+    pub fn msg_read(
+        &self,
+        channel: &str,
+        thread_id: Option<i64>,
+        since_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<Message>> {
+        let board = self.open_board()?;
+        board.read_messages(Some(channel), thread_id, since_id, limit)
+    }
+
+    pub fn msg_pin_summary(&self, channel: &str, summary: &str) -> Result<()> {
+        self.require_lead_or_director_or_user("pin a channel summary")?;
+        let mut board = self.open_board()?;
+        board.set_pinned_summary(channel, summary)
+    }
+
+    // --- Specialists & Timers ---
+
+    pub fn spawn_specialist(
+        &self,
+        role: &str,
+        prompt: &str,
+        thread_id: Option<i64>,
+        slug: Option<&str>,
+    ) -> Result<SpecialistJob> {
+        self.require_lead_or_director_or_user("spawn a specialist")?;
+        if !skills::is_valid_specialist(role) {
+            bail!(
+                "invalid specialist role `{role}`; expected one of: {}",
+                skills::SPECIALIST_ROLES.join(", ")
+            );
+        }
+        let resolved = self.resolve_build_slug(slug)?;
+        let mut board = self.open_board()?;
+        let build = board
+            .get_build_by_slug(&resolved)?
+            .with_context(|| format!("build not found: {resolved}"))?;
+        let write_access = skills::specialist_requires_write_access(role);
+        let job = board.enqueue_specialist_job(&build.id, role, thread_id, prompt, write_access)?;
+        let ch = build_channel_id(&build.slug);
+        let _ = board.post_message(
+            &ch,
+            thread_id,
+            &self.actor,
+            &format!("Queued specialist `{role}` ({}).", job.id),
+            &[],
+        );
+        Ok(job)
+    }
+
+    pub fn timer_set(
+        &self,
+        delay_seconds: i64,
+        note: &str,
+        channel: Option<&str>,
+        target: Option<&str>,
+    ) -> Result<Timer> {
+        if delay_seconds <= 0 {
+            bail!("timer duration must be positive");
+        }
+        let target_actor = target.unwrap_or(&self.actor).to_string();
+        let ch = match channel {
+            Some(c) => normalize_channel_id(c),
+            None => {
+                if let Some(slug) = target_actor.strip_prefix("lead:") {
+                    build_channel_id(slug)
+                } else if let Some(ctx) = &self.build_context {
+                    build_channel_id(ctx)
+                } else {
+                    "general".to_string()
+                }
+            }
+        };
+        let mut board = self.open_board()?;
+        board.set_timer(&target_actor, &ch, note, delay_seconds)
+    }
+
+    pub fn timer_cancel(&self, id: &str) -> Result<bool> {
+        let mut board = self.open_board()?;
+        board.cancel_timer(id)
+    }
+
+    // --- Verify ---
+
+    pub fn verify_build(&self, slug: Option<&str>) -> Result<VerifyReceipt> {
+        let resolved = self.resolve_build_slug(slug)?;
+        let mut board = self.open_board()?;
+        let build = board
+            .get_build_by_slug(&resolved)?
+            .with_context(|| format!("build not found: {resolved}"))?;
+        let wt = PathBuf::from(&build.worktree_path);
+        if !wt.exists() {
+            bail!("build worktree does not exist: {}", wt.display());
+        }
+        let receipt =
+            verify::run_verify(&self.repo_root, &self.config, &mut board, &build.id, &wt)?;
+        let ch = build_channel_id(&build.slug);
+        let status_label = if !receipt.clean {
+            "DIRTY"
+        } else if receipt.passed {
+            "PASSED"
+        } else {
+            "FAILED"
+        };
+        let _ = board.post_message(
+            &ch,
+            None,
+            "system",
+            &format!(
+                "`ab verify` {status_label} on `{}` (receipt `{}`). Log: `.autobuild/artifacts/{}`",
+                &receipt.commit_sha[..receipt.commit_sha.len().min(10)],
+                receipt.id,
+                receipt.log_path
+            ),
+            &[Attachment {
+                kind: "receipt".to_string(),
+                reference: receipt.id.clone(),
+            }],
+        );
+        Ok(receipt)
+    }
+
+    // --- Merge ---
+
+    pub fn merge_approve(
+        &self,
+        slug: &str,
+        waive_verify: Option<&str>,
+    ) -> Result<MergeApproveResponse> {
+        self.require_director_or_user("approve and execute a merge")?;
+        let mut board = self.open_board()?;
+        let build = board
+            .get_build_by_slug(slug)?
+            .with_context(|| format!("build not found: {slug}"))?;
+        if build.status == "merged" {
+            bail!("build `{}` is already merged", build.slug);
+        }
+
+        let wt = PathBuf::from(&build.worktree_path);
+        if !wt.exists() {
+            bail!("build worktree is missing: {}", wt.display());
+        }
+        if !git::is_clean(&wt)? {
+            bail!(
+                "refusing to merge `{}`: build worktree has uncommitted changes",
+                build.slug
+            );
+        }
+        let head_sha = git::head_sha(&wt)?;
+        let tree_sha = git::head_tree_sha(&wt)?;
+
+        let receipt = board.latest_clean_passing_receipt(&build.id, &head_sha, &tree_sha)?;
+        if receipt.is_none() && waive_verify.is_none() {
+            bail!(
+                "refusing to merge `{}`: no clean passing Verify Receipt matches HEAD {} (tree {}). Run `ab verify` on a clean worktree or pass `--waive-verify \"<reason>\"`.",
+                build.slug,
+                head_sha,
+                tree_sha
+            );
+        }
+
+        let merge_lease = format!("merge:{}", build.target_branch);
+        if !board.acquire_lease(&merge_lease, &self.actor, 300)? {
+            bail!("merge lock `{merge_lease}` is currently held by another merge in progress");
+        }
+
+        let commit_msg = format!(
+            "Merge build {} ({})",
+            build.slug,
+            build.ticket_id.as_deref().unwrap_or("untracked")
+        );
+
+        let merge_result = git::merge_branch_locally(
+            &self.repo_root,
+            &build.target_branch,
+            &build.branch,
+            &commit_msg,
+        );
+
+        let merged_sha = match merge_result {
+            Ok(sha) => sha,
+            Err(err) => {
+                let _ = board.release_lease(&merge_lease, Some(&self.actor));
+                let _ = board.post_message(
+                    "merges",
+                    None,
+                    "system",
+                    &format!(
+                        "Merge of `{}` into `{}` failed: {}. @lead:{} please rebase and re-verify.",
+                        build.slug, build.target_branch, err, build.slug
+                    ),
+                    &[],
+                );
+                return Err(err);
+            }
+        };
+
+        let updated = board.mark_build_merged(&build.id, &self.actor, &merged_sha)?;
+        let _ = git::remove_worktree(&self.repo_root, &wt);
+        let _ = git::delete_branch(&self.repo_root, &build.branch);
+        let _ = board.release_lease(&merge_lease, Some(&self.actor));
+
+        let waiver_note = waive_verify
+            .map(|w| format!(" (verify waived by `{}`: {w})", self.actor))
+            .unwrap_or_default();
+        let receipt_id = receipt.as_ref().map(|r| r.id.clone());
+        let notice = format!(
+            "Merged `{}` into `{}` at `{}`.{waiver_note}",
+            updated.slug,
+            updated.target_branch,
+            &merged_sha[..merged_sha.len().min(10)]
+        );
+        let _ = board.post_message("merges", None, &self.actor, &notice, &[]);
+        let _ = board.post_message(
+            &build_channel_id(&updated.slug),
+            None,
+            &self.actor,
+            &notice,
+            &[],
+        );
+
+        Ok(MergeApproveResponse {
+            build: updated,
+            merged_sha,
+            target_branch: build.target_branch,
+            receipt_id,
+            waived_reason: waive_verify.map(ToString::to_string),
+        })
+    }
+}
+
+pub fn sanitize_slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+pub fn parse_duration_seconds(input: &str) -> Result<i64> {
+    let s = input.trim().to_ascii_lowercase();
+    if let Some(v) = s.strip_suffix('s') {
+        return Ok(v.parse::<i64>()?);
+    }
+    if let Some(v) = s.strip_suffix('m') {
+        return Ok(v.parse::<i64>()? * 60);
+    }
+    if let Some(v) = s.strip_suffix('h') {
+        return Ok(v.parse::<i64>()? * 3600);
+    }
+    s.parse::<i64>()
+        .with_context(|| format!("invalid duration `{input}` (use e.g. `30s`, `5m`, `1h`)"))
+}

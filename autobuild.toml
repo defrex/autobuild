@@ -1,0 +1,28 @@
+# Autobuild 2.0 configuration
+
+base_branch = "main-v2"
+
+[director]
+mode = "interactive" # "interactive" | "reactive"
+runner = "claude"
+
+[runtime]
+max_concurrent_turns = 4
+default_turns_budget = 25
+turn_timeout_seconds = 1800
+
+[verify]
+commands = [
+  "cargo fmt --check",
+  "cargo clippy --all-targets -- -D warnings",
+  "cargo test",
+]
+
+[roles.default]
+runner = "claude"
+
+[roles.plan-reviewer]
+runner = "codex"
+
+[roles.code-reviewer]
+runner = "codex"

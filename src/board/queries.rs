@@ -1,0 +1,1159 @@
+use anyhow::{Context, Result, bail};
+use chrono::{Duration as ChronoDuration, Utc};
+use rusqlite::{OptionalExtension, Row, params};
+use uuid::Uuid;
+
+use super::{
+    Attachment, Board, Build, Channel, CommandResultRecord, Lease, Message, SpecialistJob, Ticket,
+    Timer, TurnRun, VerifyReceipt, Wake, build_channel_id, normalize_channel_id, now_rfc3339,
+};
+
+pub fn parse_mentions(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in body.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')' | '[' | ']' | ',' | '.' | ':' | ';' | '!' | '?' | '"' | '\'' | '`'
+            )
+        });
+        if let Some(handle) = trimmed.strip_prefix('@')
+            && !handle.is_empty()
+            && handle
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+            && !out.iter().any(|h| h == handle)
+        {
+            out.push(handle.to_string());
+        }
+    }
+    out
+}
+
+fn row_to_channel(row: &Row<'_>) -> rusqlite::Result<Channel> {
+    Ok(Channel {
+        id: row.get("id")?,
+        kind: row.get("kind")?,
+        build_id: row.get("build_id")?,
+        pinned_summary: row.get("pinned_summary")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+fn row_to_ticket(row: &Row<'_>) -> rusqlite::Result<Ticket> {
+    Ok(Ticket {
+        id: row.get("id")?,
+        title: row.get("title")?,
+        body: row.get("body")?,
+        status: row.get("status")?,
+        target_branch: row.get("target_branch")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+fn row_to_build(row: &Row<'_>) -> rusqlite::Result<Build> {
+    Ok(Build {
+        id: row.get("id")?,
+        slug: row.get("slug")?,
+        ticket_id: row.get("ticket_id")?,
+        target_branch: row.get("target_branch")?,
+        branch: row.get("branch")?,
+        worktree_path: row.get("worktree_path")?,
+        status: row.get("status")?,
+        stage: row.get("stage")?,
+        summary: row.get("summary")?,
+        head_sha: row.get("head_sha")?,
+        verify_receipt_id: row.get("verify_receipt_id")?,
+        verify_sha: row.get("verify_sha")?,
+        verify_status: row.get("verify_status")?,
+        blocked_reason: row.get("blocked_reason")?,
+        turns_used: row.get("turns_used")?,
+        turns_budget: row.get("turns_budget")?,
+        merge_approved_by: row.get("merge_approved_by")?,
+        merge_approved_sha: row.get("merge_approved_sha")?,
+        merge_approved_at: row.get("merge_approved_at")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+fn row_to_message(row: &Row<'_>) -> rusqlite::Result<Message> {
+    let mentions_json: String = row.get("mentions_json")?;
+    let attachments_json: String = row.get("attachments_json")?;
+    let mentions = serde_json::from_str(&mentions_json).unwrap_or_default();
+    let attachments = serde_json::from_str(&attachments_json).unwrap_or_default();
+    Ok(Message {
+        id: row.get("id")?,
+        channel_id: row.get("channel_id")?,
+        thread_id: row.get("thread_id")?,
+        author: row.get("author")?,
+        body: row.get("body")?,
+        mentions,
+        attachments,
+        created_at: row.get("created_at")?,
+    })
+}
+
+fn row_to_receipt(row: &Row<'_>) -> rusqlite::Result<VerifyReceipt> {
+    let commands_json: String = row.get("commands_json")?;
+    let commands: Vec<CommandResultRecord> =
+        serde_json::from_str(&commands_json).unwrap_or_default();
+    let clean: i64 = row.get("clean")?;
+    let passed: i64 = row.get("passed")?;
+    Ok(VerifyReceipt {
+        id: row.get("id")?,
+        build_id: row.get("build_id")?,
+        commit_sha: row.get("commit_sha")?,
+        tree_sha: row.get("tree_sha")?,
+        clean: clean != 0,
+        passed: passed != 0,
+        commands,
+        log_path: row.get("log_path")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+fn row_to_wake(row: &Row<'_>) -> rusqlite::Result<Wake> {
+    Ok(Wake {
+        id: row.get("id")?,
+        target: row.get("target")?,
+        reason: row.get("reason")?,
+        channel_id: row.get("channel_id")?,
+        message_id: row.get("message_id")?,
+        status: row.get("status")?,
+        created_at: row.get("created_at")?,
+        processed_at: row.get("processed_at")?,
+    })
+}
+
+fn row_to_timer(row: &Row<'_>) -> rusqlite::Result<Timer> {
+    Ok(Timer {
+        id: row.get("id")?,
+        target: row.get("target")?,
+        channel_id: row.get("channel_id")?,
+        note: row.get("note")?,
+        fire_at: row.get("fire_at")?,
+        status: row.get("status")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+fn row_to_specialist_job(row: &Row<'_>) -> rusqlite::Result<SpecialistJob> {
+    let write_access: i64 = row.get("write_access")?;
+    Ok(SpecialistJob {
+        id: row.get("id")?,
+        build_id: row.get("build_id")?,
+        role: row.get("role")?,
+        thread_id: row.get("thread_id")?,
+        prompt: row.get("prompt")?,
+        write_access: write_access != 0,
+        status: row.get("status")?,
+        exit_code: row.get("exit_code")?,
+        transcript_path: row.get("transcript_path")?,
+        result_summary: row.get("result_summary")?,
+        created_at: row.get("created_at")?,
+        started_at: row.get("started_at")?,
+        ended_at: row.get("ended_at")?,
+    })
+}
+
+fn row_to_turn_run(row: &Row<'_>) -> rusqlite::Result<TurnRun> {
+    Ok(TurnRun {
+        id: row.get("id")?,
+        actor: row.get("actor")?,
+        build_id: row.get("build_id")?,
+        runner: row.get("runner")?,
+        model: row.get("model")?,
+        started_at: row.get("started_at")?,
+        ended_at: row.get("ended_at")?,
+        exit_code: row.get("exit_code")?,
+        duration_ms: row.get("duration_ms")?,
+        transcript_path: row.get("transcript_path")?,
+    })
+}
+
+impl Board {
+    // --- Tickets ---
+
+    pub fn create_ticket(
+        &mut self,
+        title: &str,
+        body: &str,
+        status: &str,
+        target_branch: &str,
+    ) -> Result<Ticket> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        tx.execute(
+            "INSERT INTO counters (name, value) VALUES ('ticket', 1)
+             ON CONFLICT(name) DO UPDATE SET value = value + 1",
+            [],
+        )?;
+        let seq: i64 = tx.query_row(
+            "SELECT value FROM counters WHERE name = 'ticket'",
+            [],
+            |r| r.get(0),
+        )?;
+        let id = format!("T-{seq}");
+        tx.execute(
+            "INSERT INTO tickets (id, title, body, status, target_branch, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![id, title, body, status, target_branch, now],
+        )?;
+        tx.commit()?;
+        self.get_ticket(&id)?
+            .context("ticket missing immediately after insert")
+    }
+
+    pub fn get_ticket(&self, id: &str) -> Result<Option<Ticket>> {
+        self.conn()
+            .query_row(
+                "SELECT * FROM tickets WHERE id = ?1",
+                params![id],
+                row_to_ticket,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_tickets(&self, status_filter: Option<&str>) -> Result<Vec<Ticket>> {
+        let mut out = Vec::new();
+        if let Some(status) = status_filter {
+            let mut stmt = self
+                .conn()
+                .prepare("SELECT * FROM tickets WHERE status = ?1 ORDER BY created_at ASC")?;
+            let rows = stmt.query_map(params![status], row_to_ticket)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = self
+                .conn()
+                .prepare("SELECT * FROM tickets ORDER BY created_at ASC")?;
+            let rows = stmt.query_map([], row_to_ticket)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn update_ticket(
+        &mut self,
+        id: &str,
+        title: Option<&str>,
+        body: Option<&str>,
+        status: Option<&str>,
+        target_branch: Option<&str>,
+    ) -> Result<Ticket> {
+        let existing = self
+            .get_ticket(id)?
+            .with_context(|| format!("ticket not found: {id}"))?;
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        tx.execute(
+            "UPDATE tickets SET title = ?2, body = ?3, status = ?4, target_branch = ?5, updated_at = ?6 WHERE id = ?1",
+            params![
+                id,
+                title.unwrap_or(&existing.title),
+                body.unwrap_or(&existing.body),
+                status.unwrap_or(&existing.status),
+                target_branch.unwrap_or(&existing.target_branch),
+                now
+            ],
+        )?;
+        tx.commit()?;
+        self.get_ticket(id)?.context("ticket missing after update")
+    }
+
+    // --- Leases ---
+
+    pub fn acquire_lease(
+        &mut self,
+        resource: &str,
+        holder: &str,
+        ttl_seconds: i64,
+    ) -> Result<bool> {
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let exp_str = (now + ChronoDuration::seconds(ttl_seconds)).to_rfc3339();
+        let tx = self.write_tx()?;
+        tx.execute(
+            "DELETE FROM leases WHERE resource = ?1 AND expires_at <= ?2",
+            params![resource, now_str],
+        )?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT holder FROM leases WHERE resource = ?1",
+                params![resource],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match existing {
+            None => {
+                tx.execute(
+                    "INSERT INTO leases (resource, holder, expires_at, acquired_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![resource, holder, exp_str, now_str],
+                )?;
+                tx.commit()?;
+                Ok(true)
+            }
+            Some(current) if current == holder => {
+                tx.execute(
+                    "UPDATE leases SET expires_at = ?2 WHERE resource = ?1",
+                    params![resource, exp_str],
+                )?;
+                tx.commit()?;
+                Ok(true)
+            }
+            Some(_) => {
+                tx.commit()?;
+                Ok(false)
+            }
+        }
+    }
+
+    pub fn release_lease(&mut self, resource: &str, holder: Option<&str>) -> Result<()> {
+        let tx = self.write_tx()?;
+        if let Some(h) = holder {
+            tx.execute(
+                "DELETE FROM leases WHERE resource = ?1 AND holder = ?2",
+                params![resource, h],
+            )?;
+        } else {
+            tx.execute("DELETE FROM leases WHERE resource = ?1", params![resource])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_active_lease(&self, resource: &str) -> Result<Option<Lease>> {
+        let now = now_rfc3339();
+        self.conn()
+            .query_row(
+                "SELECT resource, holder, expires_at, acquired_at FROM leases WHERE resource = ?1 AND expires_at > ?2",
+                params![resource, now],
+                |row| {
+                    Ok(Lease {
+                        resource: row.get(0)?,
+                        holder: row.get(1)?,
+                        expires_at: row.get(2)?,
+                        acquired_at: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    // --- Builds ---
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_build(
+        &mut self,
+        slug: &str,
+        ticket_id: Option<&str>,
+        target_branch: &str,
+        branch: &str,
+        worktree_path: &str,
+        head_sha: Option<&str>,
+        turns_budget: i64,
+    ) -> Result<Build> {
+        let id = format!("bld_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let ch_id = build_channel_id(slug);
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        tx.execute(
+            "INSERT INTO builds (
+                id, slug, ticket_id, target_branch, branch, worktree_path,
+                status, stage, summary, head_sha, verify_status, turns_used,
+                turns_budget, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', 'init', 'Build created', ?7, 'none', 0, ?8, ?9, ?9)",
+            params![id, slug, ticket_id, target_branch, branch, worktree_path, head_sha, turns_budget, now],
+        )?;
+        tx.execute(
+            "INSERT INTO channels (id, kind, build_id, created_at) VALUES (?1, 'build', ?2, ?3)",
+            params![ch_id, id, now],
+        )?;
+        if let Some(tid) = ticket_id {
+            tx.execute(
+                "UPDATE tickets SET status = 'in_progress', updated_at = ?2 WHERE id = ?1",
+                params![tid, now],
+            )?;
+        }
+        tx.commit()?;
+        self.get_build_by_slug(slug)?
+            .context("build missing immediately after insert")
+    }
+
+    pub fn get_build_by_slug(&self, slug: &str) -> Result<Option<Build>> {
+        self.conn()
+            .query_row(
+                "SELECT * FROM builds WHERE slug = ?1 OR id = ?1",
+                params![slug],
+                row_to_build,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_builds(&self, include_finished: bool) -> Result<Vec<Build>> {
+        let sql = if include_finished {
+            "SELECT * FROM builds ORDER BY updated_at DESC"
+        } else {
+            "SELECT * FROM builds WHERE status NOT IN ('merged', 'aborted') ORDER BY updated_at DESC"
+        };
+        let mut stmt = self.conn().prepare(sql)?;
+        let rows = stmt.query_map([], row_to_build)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_build_fields(
+        &mut self,
+        slug: &str,
+        status: Option<&str>,
+        stage: Option<&str>,
+        summary: Option<&str>,
+        blocked_reason: Option<Option<&str>>,
+        head_sha: Option<&str>,
+    ) -> Result<Build> {
+        let existing = self
+            .get_build_by_slug(slug)?
+            .with_context(|| format!("build not found: {slug}"))?;
+        let now = now_rfc3339();
+        let next_blocked: Option<String> = match blocked_reason {
+            Some(opt) => opt.map(|s| s.to_string()),
+            None => existing.blocked_reason.clone(),
+        };
+        let tx = self.write_tx()?;
+        tx.execute(
+            "UPDATE builds
+             SET status = ?2, stage = ?3, summary = ?4, blocked_reason = ?5,
+                 head_sha = COALESCE(?6, head_sha), updated_at = ?7
+             WHERE id = ?1",
+            params![
+                existing.id,
+                status.unwrap_or(&existing.status),
+                stage.unwrap_or(&existing.stage),
+                summary.unwrap_or(&existing.summary),
+                next_blocked,
+                head_sha,
+                now
+            ],
+        )?;
+        tx.commit()?;
+        self.get_build_by_slug(&existing.slug)?
+            .context("build missing after update")
+    }
+
+    pub fn add_build_budget(&mut self, slug: &str, add_turns: i64) -> Result<Build> {
+        if add_turns <= 0 {
+            bail!("--add must be a positive integer");
+        }
+        let existing = self
+            .get_build_by_slug(slug)?
+            .with_context(|| format!("build not found: {slug}"))?;
+        let now = now_rfc3339();
+        let next_status = if existing.status == "blocked"
+            && existing
+                .blocked_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("budget")
+        {
+            "active"
+        } else {
+            &existing.status
+        };
+        let next_blocked = if next_status == "active" && existing.status == "blocked" {
+            None
+        } else {
+            existing.blocked_reason.clone()
+        };
+        let tx = self.write_tx()?;
+        tx.execute(
+            "UPDATE builds SET turns_budget = turns_budget + ?2, status = ?3, blocked_reason = ?4, updated_at = ?5 WHERE id = ?1",
+            params![existing.id, add_turns, next_status, next_blocked, now],
+        )?;
+        tx.commit()?;
+        self.get_build_by_slug(&existing.slug)?
+            .context("build missing after budget update")
+    }
+
+    pub fn increment_build_turns(&mut self, build_id: &str) -> Result<(i64, i64)> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        tx.execute(
+            "UPDATE builds SET turns_used = turns_used + 1, updated_at = ?2 WHERE id = ?1",
+            params![build_id, now],
+        )?;
+        let (used, budget): (i64, i64) = tx.query_row(
+            "SELECT turns_used, turns_budget FROM builds WHERE id = ?1",
+            params![build_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        tx.commit()?;
+        Ok((used, budget))
+    }
+
+    pub fn mark_build_merged(
+        &mut self,
+        build_id: &str,
+        approved_by: &str,
+        merged_sha: &str,
+    ) -> Result<Build> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        tx.execute(
+            "UPDATE builds
+             SET status = 'merged', stage = 'merged', summary = 'Merged into target branch',
+                 head_sha = ?2, merge_approved_by = ?3, merge_approved_sha = ?2,
+                 merge_approved_at = ?4, blocked_reason = NULL, updated_at = ?4
+             WHERE id = ?1",
+            params![build_id, merged_sha, approved_by, now],
+        )?;
+        let ticket_id: Option<String> = tx.query_row(
+            "SELECT ticket_id FROM builds WHERE id = ?1",
+            params![build_id],
+            |r| r.get(0),
+        )?;
+        if let Some(tid) = ticket_id {
+            tx.execute(
+                "UPDATE tickets SET status = 'done', updated_at = ?2 WHERE id = ?1",
+                params![tid, now],
+            )?;
+            tx.execute(
+                "DELETE FROM leases WHERE resource = ?1",
+                params![format!("ticket:{tid}")],
+            )?;
+        }
+        tx.commit()?;
+        self.get_build_by_slug(build_id)?
+            .context("build missing after merge")
+    }
+
+    // --- Channels & Messages ---
+
+    pub fn get_channel(&self, channel_id: &str) -> Result<Option<Channel>> {
+        let cid = normalize_channel_id(channel_id);
+        self.conn()
+            .query_row(
+                "SELECT * FROM channels WHERE id = ?1",
+                params![cid],
+                row_to_channel,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_channels(&self) -> Result<Vec<Channel>> {
+        let mut stmt = self
+            .conn()
+            .prepare("SELECT * FROM channels ORDER BY kind DESC, id ASC")?;
+        let rows = stmt.query_map([], row_to_channel)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_pinned_summary(&mut self, channel_id: &str, summary: &str) -> Result<()> {
+        let cid = normalize_channel_id(channel_id);
+        let tx = self.write_tx()?;
+        let changed = tx.execute(
+            "UPDATE channels SET pinned_summary = ?2 WHERE id = ?1",
+            params![cid, summary],
+        )?;
+        if changed == 0 {
+            bail!("channel not found: #{cid}");
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn post_message(
+        &mut self,
+        channel_id: &str,
+        thread_id: Option<i64>,
+        author: &str,
+        body: &str,
+        attachments: &[Attachment],
+    ) -> Result<Message> {
+        let cid = normalize_channel_id(channel_id);
+        let channel = self
+            .get_channel(&cid)?
+            .with_context(|| format!("channel not found: #{cid}"))?;
+        let mentions = parse_mentions(body);
+        let mentions_json = serde_json::to_string(&mentions)?;
+        let attachments_json = serde_json::to_string(attachments)?;
+        let now = now_rfc3339();
+
+        let tx = self.write_tx()?;
+        tx.execute(
+            "INSERT INTO messages (channel_id, thread_id, author, body, mentions_json, attachments_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![cid, thread_id, author, body, mentions_json, attachments_json, now],
+        )?;
+        let msg_id = tx.last_insert_rowid();
+
+        // Determine wake targets triggered by this message.
+        let mut wake_targets: Vec<(String, String)> = Vec::new();
+
+        for m in &mentions {
+            if m == "director" && author != "director" {
+                wake_targets.push(("director".to_string(), "mention".to_string()));
+            } else if m == "lead" {
+                if let Some(slug) = cid.strip_prefix("build-") {
+                    let target = format!("lead:{slug}");
+                    if target != author {
+                        wake_targets.push((target, "mention".to_string()));
+                    }
+                }
+            } else if m.starts_with("lead:") && m != author {
+                wake_targets.push((m.clone(), "mention".to_string()));
+            }
+        }
+
+        // Default channel routing when not explicitly @mentioned:
+        // - Human messages in #general or messages in #merges / #escalations / #intake wake director.
+        // - Non-lead messages in #build-<slug> wake lead:<slug>.
+        if channel.kind == "repo"
+            && matches!(
+                cid.as_str(),
+                "general" | "intake" | "merges" | "escalations"
+            )
+            && author != "director"
+            && !wake_targets.iter().any(|(t, _)| t == "director")
+        {
+            let reason = if author == "user" {
+                "user_message"
+            } else {
+                "channel_activity"
+            };
+            wake_targets.push(("director".to_string(), reason.to_string()));
+        }
+
+        if let Some(slug) = cid.strip_prefix("build-") {
+            let lead_actor = format!("lead:{slug}");
+            if author != lead_actor && !wake_targets.iter().any(|(t, _)| t == &lead_actor) {
+                let reason = if author == "user" {
+                    "user_message"
+                } else {
+                    "channel_activity"
+                };
+                wake_targets.push((lead_actor, reason.to_string()));
+            }
+        }
+
+        for (target, reason) in wake_targets {
+            tx.execute(
+                "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
+                params![target, reason, cid, msg_id, now],
+            )?;
+        }
+
+        tx.commit()?;
+        self.get_message(msg_id)?
+            .context("message missing immediately after insert")
+    }
+
+    pub fn get_message(&self, id: i64) -> Result<Option<Message>> {
+        self.conn()
+            .query_row(
+                "SELECT * FROM messages WHERE id = ?1",
+                params![id],
+                row_to_message,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn read_messages(
+        &self,
+        channel_id: Option<&str>,
+        thread_id: Option<i64>,
+        since_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<Message>> {
+        let mut out = Vec::new();
+        let since = since_id.unwrap_or(0);
+        match (channel_id.map(normalize_channel_id), thread_id) {
+            (Some(cid), Some(tid)) => {
+                let mut stmt = self.conn().prepare(
+                    "SELECT * FROM messages
+                     WHERE channel_id = ?1 AND (id = ?2 OR thread_id = ?2) AND id > ?3
+                     ORDER BY id ASC LIMIT ?4",
+                )?;
+                let rows = stmt.query_map(params![cid, tid, since, limit], row_to_message)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+            (Some(cid), None) => {
+                let mut stmt = self.conn().prepare(
+                    "SELECT * FROM messages
+                     WHERE channel_id = ?1 AND id > ?2
+                     ORDER BY id ASC LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![cid, since, limit], row_to_message)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+            (None, _) => {
+                let mut stmt = self
+                    .conn()
+                    .prepare("SELECT * FROM messages WHERE id > ?1 ORDER BY id ASC LIMIT ?2")?;
+                let rows = stmt.query_map(params![since, limit], row_to_message)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_cursor(&self, actor: &str, channel_id: &str) -> Result<i64> {
+        let cid = normalize_channel_id(channel_id);
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT last_read_message_id FROM actor_cursors WHERE actor = ?1 AND channel_id = ?2",
+                params![actor, cid],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    pub fn set_cursor(&mut self, actor: &str, channel_id: &str, last_id: i64) -> Result<()> {
+        let cid = normalize_channel_id(channel_id);
+        let tx = self.write_tx()?;
+        tx.execute(
+            "INSERT INTO actor_cursors (actor, channel_id, last_read_message_id)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(actor, channel_id) DO UPDATE SET last_read_message_id = MAX(last_read_message_id, excluded.last_read_message_id)",
+            params![actor, cid, last_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // --- Verify Receipts ---
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_verify_receipt(
+        &mut self,
+        build_id: &str,
+        commit_sha: &str,
+        tree_sha: &str,
+        clean: bool,
+        passed: bool,
+        commands: &[CommandResultRecord],
+        log_path: &str,
+    ) -> Result<VerifyReceipt> {
+        let id = format!("vfy_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let commands_json = serde_json::to_string(commands)?;
+        let now = now_rfc3339();
+        let verify_status = if !clean {
+            "dirty"
+        } else if passed {
+            "passed"
+        } else {
+            "failed"
+        };
+
+        let tx = self.write_tx()?;
+        tx.execute(
+            "INSERT INTO verify_receipts (id, build_id, commit_sha, tree_sha, clean, passed, commands_json, log_path, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                build_id,
+                commit_sha,
+                tree_sha,
+                if clean { 1 } else { 0 },
+                if passed { 1 } else { 0 },
+                commands_json,
+                log_path,
+                now
+            ],
+        )?;
+        tx.execute(
+            "UPDATE builds
+             SET head_sha = ?2, verify_receipt_id = ?3, verify_sha = ?2, verify_status = ?4, updated_at = ?5
+             WHERE id = ?1",
+            params![build_id, commit_sha, id, verify_status, now],
+        )?;
+        tx.commit()?;
+        self.get_receipt(&id)?
+            .context("verify receipt missing after insert")
+    }
+
+    pub fn get_receipt(&self, id: &str) -> Result<Option<VerifyReceipt>> {
+        self.conn()
+            .query_row(
+                "SELECT * FROM verify_receipts WHERE id = ?1",
+                params![id],
+                row_to_receipt,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn latest_clean_passing_receipt(
+        &self,
+        build_id: &str,
+        commit_sha: &str,
+        tree_sha: &str,
+    ) -> Result<Option<VerifyReceipt>> {
+        self.conn()
+            .query_row(
+                "SELECT * FROM verify_receipts
+                 WHERE build_id = ?1 AND commit_sha = ?2 AND tree_sha = ?3 AND clean = 1 AND passed = 1
+                 ORDER BY created_at DESC LIMIT 1",
+                params![build_id, commit_sha, tree_sha],
+                row_to_receipt,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    // --- Wakes & Timers ---
+
+    pub fn enqueue_wake(
+        &mut self,
+        target: &str,
+        reason: &str,
+        channel_id: Option<&str>,
+        message_id: Option<i64>,
+    ) -> Result<Wake> {
+        let cid = channel_id.map(normalize_channel_id);
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        tx.execute(
+            "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
+            params![target, reason, cid, message_id, now],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        self.conn()
+            .query_row(
+                "SELECT * FROM wakes WHERE id = ?1",
+                params![id],
+                row_to_wake,
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn list_pending_wakes(&self, target: Option<&str>) -> Result<Vec<Wake>> {
+        let mut out = Vec::new();
+        if let Some(t) = target {
+            let mut stmt = self.conn().prepare(
+                "SELECT * FROM wakes WHERE status = 'pending' AND target = ?1 ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map(params![t], row_to_wake)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = self
+                .conn()
+                .prepare("SELECT * FROM wakes WHERE status = 'pending' ORDER BY id ASC")?;
+            let rows = stmt.query_map([], row_to_wake)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn claim_wakes_for_target(&mut self, target: &str) -> Result<Vec<Wake>> {
+        let tx = self.write_tx()?;
+        let mut stmt = tx.prepare(
+            "SELECT * FROM wakes WHERE status = 'pending' AND target = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![target], row_to_wake)?;
+        let mut claimed = Vec::new();
+        for r in rows {
+            claimed.push(r?);
+        }
+        drop(stmt);
+        if !claimed.is_empty() {
+            tx.execute(
+                "UPDATE wakes SET status = 'running' WHERE status = 'pending' AND target = ?1",
+                params![target],
+            )?;
+        }
+        tx.commit()?;
+        Ok(claimed)
+    }
+
+    pub fn complete_wakes(&mut self, wake_ids: &[i64]) -> Result<()> {
+        if wake_ids.is_empty() {
+            return Ok(());
+        }
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        for id in wake_ids {
+            tx.execute(
+                "UPDATE wakes SET status = 'done', processed_at = ?2 WHERE id = ?1",
+                params![id, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_timer(
+        &mut self,
+        target: &str,
+        channel_id: &str,
+        note: &str,
+        delay_seconds: i64,
+    ) -> Result<Timer> {
+        let cid = normalize_channel_id(channel_id);
+        let id = format!("tmr_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let now = Utc::now();
+        let fire_at = (now + ChronoDuration::seconds(delay_seconds)).to_rfc3339();
+        let created_at = now.to_rfc3339();
+        let tx = self.write_tx()?;
+        tx.execute(
+            "INSERT INTO timers (id, target, channel_id, note, fire_at, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
+            params![id, target, cid, note, fire_at, created_at],
+        )?;
+        tx.commit()?;
+        self.conn()
+            .query_row(
+                "SELECT * FROM timers WHERE id = ?1",
+                params![id],
+                row_to_timer,
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn cancel_timer(&mut self, id: &str) -> Result<bool> {
+        let tx = self.write_tx()?;
+        let changed = tx.execute(
+            "UPDATE timers SET status = 'cancelled' WHERE id = ?1 AND status = 'pending'",
+            params![id],
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    pub fn fire_due_timers(&mut self) -> Result<Vec<Timer>> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        let mut stmt = tx.prepare(
+            "SELECT * FROM timers WHERE status = 'pending' AND fire_at <= ?1 ORDER BY fire_at ASC",
+        )?;
+        let rows = stmt.query_map(params![now], row_to_timer)?;
+        let mut due = Vec::new();
+        for r in rows {
+            due.push(r?);
+        }
+        drop(stmt);
+
+        for t in &due {
+            tx.execute(
+                "UPDATE timers SET status = 'fired' WHERE id = ?1",
+                params![t.id],
+            )?;
+            let body = format!("Timer fired ({}): {}", t.id, t.note);
+            tx.execute(
+                "INSERT INTO messages (channel_id, thread_id, author, body, mentions_json, attachments_json, created_at)
+                 VALUES (?1, NULL, 'system', ?2, '[]', '[]', ?3)",
+                params![t.channel_id, body, now],
+            )?;
+            let msg_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at)
+                 VALUES (?1, 'timer', ?2, ?3, 'pending', ?4)",
+                params![t.target, t.channel_id, msg_id, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(due)
+    }
+
+    // --- Specialist Jobs & Turn Runs ---
+
+    pub fn enqueue_specialist_job(
+        &mut self,
+        build_id: &str,
+        role: &str,
+        thread_id: Option<i64>,
+        prompt: &str,
+        write_access: bool,
+    ) -> Result<SpecialistJob> {
+        let id = format!("job_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        tx.execute(
+            "INSERT INTO specialist_jobs (id, build_id, role, thread_id, prompt, write_access, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7)",
+            params![
+                id,
+                build_id,
+                role,
+                thread_id,
+                prompt,
+                if write_access { 1 } else { 0 },
+                now
+            ],
+        )?;
+        tx.commit()?;
+        self.get_specialist_job(&id)?
+            .context("specialist job missing after insert")
+    }
+
+    pub fn get_specialist_job(&self, id: &str) -> Result<Option<SpecialistJob>> {
+        self.conn()
+            .query_row(
+                "SELECT * FROM specialist_jobs WHERE id = ?1",
+                params![id],
+                row_to_specialist_job,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_specialist_jobs(
+        &self,
+        build_id: Option<&str>,
+        status: Option<&str>,
+    ) -> Result<Vec<SpecialistJob>> {
+        let mut out = Vec::new();
+        match (build_id, status) {
+            (Some(bid), Some(st)) => {
+                let mut stmt = self.conn().prepare(
+                    "SELECT * FROM specialist_jobs WHERE build_id = ?1 AND status = ?2 ORDER BY created_at ASC",
+                )?;
+                for r in stmt.query_map(params![bid, st], row_to_specialist_job)? {
+                    out.push(r?);
+                }
+            }
+            (Some(bid), None) => {
+                let mut stmt = self.conn().prepare(
+                    "SELECT * FROM specialist_jobs WHERE build_id = ?1 ORDER BY created_at ASC",
+                )?;
+                for r in stmt.query_map(params![bid], row_to_specialist_job)? {
+                    out.push(r?);
+                }
+            }
+            (None, Some(st)) => {
+                let mut stmt = self.conn().prepare(
+                    "SELECT * FROM specialist_jobs WHERE status = ?1 ORDER BY created_at ASC",
+                )?;
+                for r in stmt.query_map(params![st], row_to_specialist_job)? {
+                    out.push(r?);
+                }
+            }
+            (None, None) => {
+                let mut stmt = self
+                    .conn()
+                    .prepare("SELECT * FROM specialist_jobs ORDER BY created_at ASC")?;
+                for r in stmt.query_map([], row_to_specialist_job)? {
+                    out.push(r?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn mark_specialist_running(&mut self, job_id: &str) -> Result<bool> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        let changed = tx.execute(
+            "UPDATE specialist_jobs SET status = 'running', started_at = ?2 WHERE id = ?1 AND status = 'queued'",
+            params![job_id, now],
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    pub fn finish_specialist_job(
+        &mut self,
+        job_id: &str,
+        succeeded: bool,
+        exit_code: Option<i32>,
+        transcript_path: Option<&str>,
+        result_summary: Option<&str>,
+    ) -> Result<()> {
+        let now = now_rfc3339();
+        let status = if succeeded { "completed" } else { "failed" };
+        let tx = self.write_tx()?;
+        tx.execute(
+            "UPDATE specialist_jobs
+             SET status = ?2, exit_code = ?3, transcript_path = ?4, result_summary = ?5, ended_at = ?6
+             WHERE id = ?1",
+            params![job_id, status, exit_code, transcript_path, result_summary, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn start_turn_run(
+        &mut self,
+        actor: &str,
+        build_id: Option<&str>,
+        runner: &str,
+        model: Option<&str>,
+    ) -> Result<TurnRun> {
+        let id = format!("trn_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        tx.execute(
+            "INSERT INTO turn_runs (id, actor, build_id, runner, model, started_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, actor, build_id, runner, model, now],
+        )?;
+        tx.commit()?;
+        self.conn()
+            .query_row(
+                "SELECT * FROM turn_runs WHERE id = ?1",
+                params![id],
+                row_to_turn_run,
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn finish_turn_run(
+        &mut self,
+        run_id: &str,
+        exit_code: Option<i32>,
+        duration_ms: i64,
+        transcript_path: Option<&str>,
+    ) -> Result<()> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        tx.execute(
+            "UPDATE turn_runs SET ended_at = ?2, exit_code = ?3, duration_ms = ?4, transcript_path = ?5 WHERE id = ?1",
+            params![run_id, now, exit_code, duration_ms, transcript_path],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_running_turns(&self) -> Result<Vec<TurnRun>> {
+        let mut stmt = self
+            .conn()
+            .prepare("SELECT * FROM turn_runs WHERE ended_at IS NULL ORDER BY started_at ASC")?;
+        let rows = stmt.query_map([], row_to_turn_run)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+}
