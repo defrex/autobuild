@@ -203,7 +203,12 @@ export function nextPosition(input: {
 }
 
 /** An owed loop's serving order (#1510): the owed keys still present in
- * `items`, in recorded order, then every other item in canonical key order. */
+ * `items`, in recorded order, then every other item in canonical key order,
+ * continuing cyclically after the last recorded owed key. A capped carry
+ * ends where a cyclic window ends, so the items the cap left out are served
+ * next, ahead of the items the earlier pass already reached: with a stable
+ * listing, the order is a rotating cursor and every item is reached within
+ * as many passes as there are items, at any listing size. */
 export function owedFirst<T>(
   items: readonly T[],
   key: (item: T) => string,
@@ -217,17 +222,19 @@ export function owedFirst<T>(
     byKey.delete(slug)
     first.push(item)
   }
-  const rest = [...byKey.entries()]
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    .map(([, item]) => item)
-  return [...first, ...rest]
+  return [...first, ...rotateFrom([...byKey.values()], key, owed?.at(-1))]
 }
 
 /** The keys an owed loop did not reach, in serving order and capped at the
- * pass state's list limit; undefined once every item was reached. */
-export function owedSuffix(ordered: readonly string[], reached: number): string[] | undefined {
+ * pass state's list limit (`cap`, overridable for tests); undefined once
+ * every item was reached. */
+export function owedSuffix(
+  ordered: readonly string[],
+  reached: number,
+  cap = MAX_PASS_STATE_PENDING,
+): string[] | undefined {
   if (reached >= ordered.length) return undefined
-  return ordered.slice(reached, reached + MAX_PASS_STATE_PENDING)
+  return ordered.slice(reached, reached + cap)
 }
 
 export interface PassStagePartRecord {

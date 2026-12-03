@@ -149,6 +149,19 @@ test('owed loops (#1510) serve owed items first, then slug order, and owe the un
     owed = owedSuffix(order, 1)
   }
   expect([...reached].sort()).toEqual(items)
+  // Above the carry cap (finding f_946dc5c0): the items the cap leaves out
+  // are served before the ones already reached, so none starves.
+  for (const reach of [1, 2]) {
+    const listed = Array.from({ length: 7 }, (_, i) => `s${i}`)
+    const seen = new Set<string>()
+    let carry: string[] | undefined
+    for (let pass = 0; pass < Math.ceil(listed.length / reach); pass++) {
+      const order = owedFirst(listed, key, carry)
+      for (const item of order.slice(0, reach)) seen.add(item)
+      carry = owedSuffix(order, reach, 2)
+    }
+    expect([...seen].sort()).toEqual(listed)
+  }
 })
 
 test('stage records add their parts, and an unreported total stays unknown', () => {
