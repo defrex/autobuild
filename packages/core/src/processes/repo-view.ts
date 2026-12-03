@@ -530,6 +530,18 @@ export class RepoViewStore implements BuildStore {
     )
     this.records.splice(after < 0 ? this.records.length : after, 0, record)
   }
+  /** Builds another writer changed since this view's last listing (#1493):
+   * the next `listBuilds` re-reads each record (inserting a new build,
+   * removing a vanished one) and the next `getRepoBuildDigests` each digest,
+   * one read each, never the roster. Not a local append, so served build
+   * facts need not postdate anything. */
+  noteChanged(slugs: Iterable<string>): void {
+    for (const slug of slugs) {
+      this.openDirty = true
+      this.dirtyRecords.add(slug)
+      this.dirtyDigests.add(slug)
+    }
+  }
   /** A write through this view changed `slug`'s record and, unless
    * `recordOnly` (a lease change), its log. */
   private invalidate(slug: string, recordOnly = false): void {

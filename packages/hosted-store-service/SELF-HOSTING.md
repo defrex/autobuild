@@ -193,10 +193,12 @@ first, within half of the window, and provisioning cut off at the budget
 resumes there.
 
 - Each stage of an invocation gets a share of the window, so the janitor
-  cannot starve the lease sweep or ticket intake. Settlement, the janitor,
-  hand-backs, dispatch recovery, resume and the lease sweep continue on the
-  next invocation after the last item they started; priority-ordered
-  admission and intake loops keep their order. Each invocation logs a
+  cannot starve the lease sweep or ticket intake. Settlement, hand-backs,
+  dispatch recovery, resume and the lease sweep continue on the next
+  invocation after the last item they started; priority-ordered admission and
+  intake loops keep their order. The janitor visits only builds that woke,
+  came due, wait on the forge or are still pending, plus a backstop sweep of
+  every work build once per `policy.dispatchBackstopSeconds`. Each invocation logs a
   `stages:` line with the time and items per stage, and a `janitor:` line with
   the janitor's cost per operation.
 

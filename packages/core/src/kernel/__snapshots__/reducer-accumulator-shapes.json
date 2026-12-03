@@ -1763,6 +1763,7 @@
     "$.recentRuns[][].tick: object",
     "$.recentRuns[][]: object",
     "$.recentRuns[][]: string",
+    "$.repositoryWakeSeq: number",
     "$.sandboxes: array",
     "$.sandboxes[].baseSha: string",
     "$.sandboxes[].environmentId: string",

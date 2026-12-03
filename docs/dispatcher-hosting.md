@@ -94,11 +94,34 @@ inside it. The default 210 s window and 30 s estimate give F = 105 s and I = 45 
 Before the floor, the janitor, the lease sweep and deferred work may each start
 items for half of the time left when they begin, the continuations stage for
 all of it, and the other stages for a quarter. Admission stops when intake's reserve begins, and intake stops
-claiming 5 s before the work deadline so its ticket scan completes. Loops whose items stay listed (settlement, the janitor,
+claiming 5 s before the work deadline so its ticket scan completes. Loops whose items stay listed (settlement,
 hand-backs, dispatch recovery, resume and the lease sweep) continue on the next
 invocation after the last item they started; priority-ordered loops (node
-admission, start requests, ready tickets, ticket waits) keep their order. Each
-pass logs a `stages:` line, plus a per-operation `janitor:` line when it visited builds; see
+admission, start requests, ready tickets, ticket waits) keep their order.
+
+The janitor doesn't walk every build. Each pass visits:
+
+- builds still pending from an earlier pass, and last, builds whose visit an
+  earlier pass started and did not finish;
+- builds that woke since the recorded wake watermark, plus the integration
+  nodes their digests target;
+- work builds due by now (a janitor backoff, an integration poll, a lease
+  expiry);
+- builds that wait on the forge (an open PR, or a target that can move), every
+  pass.
+
+A visit's own bookkeeping writes never wake its build again, so an idle pass
+visits nothing. A full pass queues every work build and drains them over as
+many invocations as it takes; it follows missing pass state, a wake head below
+the watermark (a reset store), and a repository wake such as pause, resume, a
+setting change or a configuration reload. A backstop sweep visits every work
+build at least once per `policy.dispatchBackstopSeconds` (3600 by default).
+If the wake reads fail, the pass visits every work build. The watermark,
+pending and retried builds, deferred work and loop positions are one latest-only
+`dispatcher.pass-state` fact, written at most once per invocation, in
+teardown, and only when it changed.
+
+Each pass logs a `stages:` line, plus a per-operation `janitor:` line when it visited builds; see
 [a stage keeps stopping at the work deadline](troubleshooting.md#a-stage-keeps-stopping-at-the-work-deadline).
 Deferred work is every start a pass admitted but didn't finish (a ticket
 preparation, a provision, a launch the work deadline cut, or a stopped-sandbox

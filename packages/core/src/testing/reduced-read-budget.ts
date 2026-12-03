@@ -280,10 +280,13 @@ export async function reducedReadBudget(opts: {
     const {
       scan,
       scanSeq: _scanSeq,
+      passState,
       ...stableFacts
     } = (await readRepositoryFacts(store, repo)).value
-    // The first iteration introduces a scan; its fixed payload is budgeted independently.
+    // The first iteration introduces a scan and the dispatcher's pass state
+    // (#1493); their fixed payloads are budgeted independently.
     expect(Buffer.byteLength(JSON.stringify(scan ?? null))).toBeLessThan(1_000_000)
+    expect(Buffer.byteLength(JSON.stringify(passState ?? null))).toBeLessThan(1_000)
     const factsBytes = Buffer.byteLength(JSON.stringify(stableFacts))
     if (repositoryBytes !== undefined) expect(factsBytes).toBeLessThan(repositoryBytes + 512)
     repositoryBytes = factsBytes
@@ -455,6 +458,9 @@ export async function reducedReadBudget(opts: {
         exec,
         launchRunner: async () => 'scheduled',
       })
+    // Both lengths carry the dispatcher's bounded pass state (#1493) before
+    // the deferred-scan probe, so the probe compares history alone.
+    await dispatcher().tick({ acceptNewWork: false })
     await dispatcher().observeReady()
     // A fresh journal anchor per length keeps the cadence counts identical.
     const latest = (await readRepositoryFacts(cold, repo)).value.scan
@@ -641,7 +647,9 @@ export async function reducedReadBudget(opts: {
       },
     })
     expect(discoveryOut).toHaveLength(1)
-    expect(costs.events).toBeLessThanOrEqual(6)
+    // A fresh process's repository tail past the saved snapshot includes the
+    // one pass state the dispatcher recorded (#1493).
+    expect(costs.events).toBeLessThanOrEqual(7)
     expect(costs.metadata).toBeLessThan(180)
 
     // Wait applies its current gate-attention policy instead of watch suppression.
@@ -1144,7 +1152,7 @@ steps = []
       : undefined
     const stop = new AbortController()
     let ticks = 0
-    let ticketScanWrites = 0
+    let factsRefreshingWrites = 0
     let deferredAttempts = 0
     let tickAcquisitions = { facts: 0, digests: 0 }
     // The display-only triage sample is read only by a dispatcher that feeds
@@ -1173,7 +1181,7 @@ steps = []
             // Startup is outside the tick call budget, but must obey the same
             // no-history-replay rule after the prepared boundary.
             expect(costs.historicalEvents).toBe(0)
-            acquisitions.facts = acquisitions.digests = ticketScanWrites = 0
+            acquisitions.facts = acquisitions.digests = factsRefreshingWrites = 0
             costs.events = costs.historicalEvents = 0
             tickOpen = true
             return target.beginRepoTick(...args)
@@ -1181,7 +1189,10 @@ steps = []
         if (interactive && key === 'finishRepoTick')
           return async (...args: Parameters<BuildStore['finishRepoTick']>) => {
             // Close the kernel window before the independent dashboard poll.
-            tickAcquisitions = { ...acquisitions, facts: acquisitions.facts - ticketScanWrites }
+            tickAcquisitions = {
+              ...acquisitions,
+              facts: acquisitions.facts - factsRefreshingWrites,
+            }
             try {
               if (outage && ticks === 0) throw new Error('budget tick write refused')
               return await target.finishRepoTick(...args)
@@ -1191,9 +1202,14 @@ steps = []
           }
         if (interactive && key === 'appendRepo')
           return (...args: Parameters<BuildStore['appendRepo']>) => {
-            // Cold readiness publishes a scan and refreshes its committed facts;
-            // this is separate from acquiring the shared tick inputs.
-            if (args[1].type === 'dispatcher.ticket-scan-completed') ticketScanWrites++
+            // Cold readiness publishes a scan, and the pass records its state
+            // (#1493); each refreshes its committed facts, separately from
+            // acquiring the shared tick inputs.
+            if (
+              args[1].type === 'dispatcher.ticket-scan-completed' ||
+              args[1].type === 'dispatcher.pass-state'
+            )
+              factsRefreshingWrites++
             if (outage && args[1].type === 'dispatcher.tick-failed') {
               deferredAttempts++
               if (ticks === 1) throw new Error('budget report write refused')
@@ -1397,6 +1413,7 @@ export async function parkedSweepReadBudget(opts: {
   repairBoundary?: () => Promise<void>
 }) {
   const { store, slugs } = opts
+  const dispatcherRepo = (await store.getBuild(slugs[0]!))!.repo
   const kind = 'build-runner-effective-config'
   const metrics = { meta: 0, bodies: 0, bytes: 0, historicalRows: 0 }
   const meta = store.getLatestArtifactMeta.bind(store)
@@ -1659,8 +1676,12 @@ export async function parkedSweepReadBudget(opts: {
         unretained: [],
       },
     })
-    opts.advance()
-    await idle.tick({ acceptNewWork: true })
+    // Passes visit the woken build until one records no new pass state: the
+    // wake watermark has caught up with the visit's own writes (#1493).
+    await settlePassState(store, dispatcherRepo, async () => {
+      opts.advance()
+      await idle.tick({ acceptNewWork: true })
+    })
     for (const _ of [0, 1]) {
       opts.advance()
       reset()
@@ -1720,8 +1741,11 @@ export async function parkedSweepReadBudget(opts: {
         ],
       },
     })
-    opts.advance()
-    await idle.tick({ acceptNewWork: true })
+    // As above, settle the woken build and its watermark (#1493).
+    await settlePassState(store, dispatcherRepo, async () => {
+      opts.advance()
+      await idle.tick({ acceptNewWork: true })
+    })
     for (const _ of [0, 1]) {
       opts.advance()
       reset()
@@ -2526,6 +2550,50 @@ export async function flaggedWorkspaceSweepReadBudget(opts: {
   })
 }
 
+/** The deferred-work carries each journal fact names, in journal order:
+ * `dispatcher.pass-state`'s `deferred` (#1493), or a legacy
+ * `dispatcher.work-deferred` payload a test seeded. */
+function journalCarries(
+  events: readonly { type: string; payload: unknown }[],
+): { builds: unknown[]; tickets?: unknown[]; parked?: unknown; starts?: number[] }[] {
+  return events.flatMap((event) =>
+    event.type === 'dispatcher.pass-state'
+      ? [(event.payload as { deferred: { builds: unknown[] } }).deferred]
+      : event.type === 'dispatcher.work-deferred'
+        ? [event.payload as { builds: unknown[] }]
+        : [],
+  )
+}
+/** Carries that name anything: a pass that writes none of these wrote no hint. */
+function namedCarries(events: readonly { type: string; payload: unknown }[]) {
+  return journalCarries(events).filter(
+    (carry) =>
+      carry.builds.length > 0 ||
+      carry.tickets !== undefined ||
+      carry.parked !== undefined ||
+      carry.starts !== undefined,
+  )
+}
+
+/** Run passes until one records no new `dispatcher.pass-state` (#1493): a
+ * pass that woke builds moves the wake watermark, which the next pass
+ * records, so steady-state reads are measured only after it settles. */
+async function settlePassState(
+  store: Pick<import('../store/types').BuildStore, 'getRepoEvents'>,
+  repo: string,
+  pass: () => Promise<unknown>,
+): Promise<void> {
+  const states = async () =>
+    (await store.getRepoEvents(repo)).filter((event) => event.type === 'dispatcher.pass-state')
+      .length
+  for (let i = 0; i < 6; i++) {
+    const before = await states()
+    await pass()
+    if ((await states()) === before) return
+  }
+  throw new Error('the pass state never settled')
+}
+
 /** #1406: the early stage that serves `dispatcher.work-deferred` first. It
  * runs on every tick, so with no carried entry it makes no store request at
  * all, and with one it reads only the carried builds: the same reads at 100
@@ -2740,10 +2808,8 @@ export async function deferredWorkReadBudget(): Promise<void> {
       expect(Object.keys(early.slugs).sort()).toEqual([w.slug, 'deferred-1'].sort())
       // Only the tail the previous tick appended, never the seeded history.
       expect(early.read.every((row) => row.slug !== w.slug || row.seq > length)).toBe(true)
-      const latest = (await w.store.getRepoEvents(repo)).findLast(
-        (event) => event.type === 'dispatcher.work-deferred',
-      )
-      expect(latest?.payload).toEqual({ builds: [{ slug: 'deferred-1', step: 'resume' }] })
+      const latest = journalCarries(await w.store.getRepoEvents(repo)).at(-1)
+      expect(latest).toEqual({ builds: [{ slug: 'deferred-1', step: 'resume' }] })
       stages[`${length}:${unrelated}`] = {
         calls: early.calls,
         slugs: early.slugs,
@@ -2800,10 +2866,8 @@ export async function deferredWorkReadBudget(): Promise<void> {
         kind,
         history: early.read.filter((row) => row.slug === w.slug && row.seq <= length).length,
       }).toEqual({ kind, history: 0 })
-      const latest = (await w.store.getRepoEvents(repo)).findLast(
-        (event) => event.type === 'dispatcher.work-deferred',
-      )
-      expect(latest?.payload).toEqual({ builds: [] })
+      const latest = journalCarries(await w.store.getRepoEvents(repo)).at(-1)
+      expect(latest).toEqual({ builds: [] })
       const runs = starts[kind] ?? []
       runs.push({ calls: early.calls, slugs: early.slugs, carriedCalls })
       starts[kind] = runs
@@ -2851,20 +2915,12 @@ export async function deferredWorkReadBudget(): Promise<void> {
         expect(early.slugs[`deferred-${i}`] ?? 0).toBe(unrelatedCalls.early)
         expect(whole.slugs[`deferred-${i}`] ?? 0).toBe(unrelatedCalls.whole)
       }
-      expect(
-        (await w.store.getRepoEvents(repo))
-          .slice(hints)
-          .filter((event) => event.type === 'dispatcher.work-deferred'),
-      ).toEqual([])
+      expect(namedCarries((await w.store.getRepoEvents(repo)).slice(hints))).toEqual([])
       expect(await w.store.claimLease(w.slug, 'runner', 86_400_000)).toBe(true)
       const after = (await w.store.getRepoEvents(repo)).length
       const followUp = await w.tick(true)
       expect(followUp.early.rows).toBe(0)
-      expect(
-        (await w.store.getRepoEvents(repo))
-          .slice(after)
-          .filter((event) => event.type === 'dispatcher.work-deferred'),
-      ).toEqual([])
+      expect(namedCarries((await w.store.getRepoEvents(repo)).slice(after))).toEqual([])
       const runs = continuations[shape] ?? []
       runs.push({
         unrelatedCalls,
@@ -3047,16 +3103,19 @@ async function boundedStartReadBudget(): Promise<Record<string, unknown>> {
         type: 'dispatcher.work-deferred',
         payload: { builds: [], starts: [...seqs].reverse() },
       })
+    /** The carries recorded so far, as JSON, consecutive duplicates merged:
+     * a pass that leaves its carry unchanged adds none. */
     const hints = async () =>
-      (await store.getRepoEvents(repo)).filter((event) => event.type === 'dispatcher.work-deferred')
-        .length
+      journalCarries(await store.getRepoEvents(repo))
+        .map((carry) => JSON.stringify(carry))
+        .filter((carry, i, all) => i === 0 || carry !== all[i - 1]).length
     const started = async () =>
       (await store.getRepoEvents(repo)).filter(
         (event) =>
           event.type === 'ticket.start-settled' &&
           (event.payload as { outcome: string }).outcome === 'started',
       ).length
-    return { pass, carry, hints, started }
+    return { store, pass, carry, hints, started }
   }
   const total = (metrics: StoreReadMetrics) =>
     Object.values(metrics.requests).reduce((sum, calls) => sum + calls, 0)
@@ -3076,8 +3135,9 @@ async function boundedStartReadBudget(): Promise<Record<string, unknown>> {
     // An unchanged repeat reads no repository row and no fleet row. (Each
     // bounded pass re-reads the newest row of a build created since its
     // last snapshot, as it did before #1460; that row count is the same at
-    // every size.)
-    await interleaving.pass(true)
+    // every size.) Settling ends with a pass that records no new pass state:
+    // the wake watermark has caught up with the claimed builds' writes (#1493).
+    await settlePassState(interleaving.store, repo, () => interleaving.pass(true))
     const repeat = await interleaving.pass(true)
     expect(repeat.repoRows).toBe(0)
     expect(repeat.read.filter((row) => row.slug.startsWith('fleet-'))).toEqual([])
@@ -3575,7 +3635,7 @@ async function carriedPreparationReadBudget(): Promise<Record<string, unknown>> 
  * clear. No listing reads a build's facts for compatibility: settled builds
  * a newer writer's decisive fact defers are never read, however many there
  * are. Fresh dispatchers per tick: no per-process cache. */
-export async function passCursorsReadBudget(): Promise<void> {
+export async function passStateReadBudget(): Promise<void> {
   const { newerFact, seedNewerMemoryFact } = await import('./newer-writer')
   const { MemoryBuildStore } = await import('../store/memory')
   const repo = '/repos/pass-cursors'
@@ -3679,7 +3739,7 @@ export async function passCursorsReadBudget(): Promise<void> {
         return read(...args)
       }
       const positions = async () =>
-        (await store.getRepoEvents(repo)).filter((e) => e.type === 'dispatcher.pass-cursors').length
+        (await store.getRepoEvents(repo)).filter((e) => e.type === 'dispatcher.pass-state').length
       const before = await positions()
       try {
         let janitor: import('../events/repository').JanitorPassRecord | undefined
@@ -3699,6 +3759,10 @@ export async function passCursorsReadBudget(): Promise<void> {
               'getEvents',
               'getRepoEvents',
               'getBuild',
+              // The janitor's wake reads (#1493).
+              'getRepoWakeHead',
+              'listBuildsChangedSince',
+              'listWorkBuilds',
             ].includes(name),
           ),
         )
@@ -3724,20 +3788,33 @@ export async function passCursorsReadBudget(): Promise<void> {
         type: 'dispatcher.pass-cursors',
         payload: { cursors },
       })
-    return { tick, carry, deferred }
+    const wake = (slug: string) =>
+      store.append(slug, {
+        actor: DISPATCHER,
+        type: 'target.moved',
+        payload: { branch: 'main', sha },
+      })
+    return { tick, carry, wake, deferred }
   }
 
   const measured: Record<string, unknown> = {}
   for (const length of [100, 100_000]) {
     for (const settled of [20, 200]) {
       const w = await world(length, settled)
-      // Settle the first tick's own writes (deferral, observations).
+      // Settle the first tick's own writes (deferral, observations), and the
+      // pass state that moves the wake watermark past them (#1493).
+      await w.tick()
       await w.tick()
       await w.tick()
       const plain = await w.tick()
       // Nothing cut and no position held: nothing written, no new row read.
       expect(plain.wrote).toBe(0)
       expect(plain.repoRows).toBe(0)
+      // The janitor's wake reads (#1493): one head read and one due read,
+      // and no feed read while the head has not moved.
+      expect(plain.calls.getRepoWakeHead).toBe(1)
+      expect(plain.calls.listWorkBuilds).toBe(1)
+      expect(plain.calls.listBuildsChangedSince).toBeUndefined()
       // Settled deferred builds are never read; the live one at most once.
       for (const slug of w.deferred) expect(plain.facts[slug]).toBeUndefined()
       expect(plain.facts['live-mixed']).toBe(1)
@@ -3747,13 +3824,24 @@ export async function passCursorsReadBudget(): Promise<void> {
       expect(ops).toContain('build read')
       expect(ops).toContain('target observation')
       expect(plain).toMatchObject({ deposits: 1, artifactReads: 0 })
+      // One woken build costs one feed read, and one record and one digest
+      // re-read of that build, never a roster listing.
+      await w.wake('busy-a')
+      const woken = await w.tick()
+      expect(woken.calls).toMatchObject({
+        listBuildsChangedSince: 1,
+        getBuild: (plain.calls.getBuild ?? 0) + 1,
+        listBuilds: plain.calls.listBuilds,
+        getRepoBuildDigests: plain.calls.getRepoBuildDigests,
+      })
+      await w.tick()
       // A carried position reads what a pass after any other new repository
       // row reads, the refresh's tail, plus the later refresh of the one
       // append that clears it once every build was reached.
       await w.carry({})
       const baseline = await w.tick()
       expect(baseline.wrote).toBe(0)
-      await w.carry({ janitor: 'busy-a', sweep: 'busy-a' })
+      await w.carry({ sweep: 'busy-a' })
       const carried = await w.tick()
       expect(carried.wrote).toBe(1)
       expect(carried.calls).toEqual({
@@ -3776,7 +3864,7 @@ export async function passCursorsReadBudget(): Promise<void> {
   expect(measured['100:200']).toEqual(measured['100000:200'])
   const facts = Object.values(measured).map((entry) => (entry as { facts: unknown }).facts)
   for (const other of facts) expect(other).toEqual(facts[0])
-  console.log('pass cursors read budget', {
+  console.log('pass state read budget', {
     histories: [100, 100_000],
     settledDeferred: [20, 200],
     tick: measured['100:20'],
@@ -3803,6 +3891,10 @@ export async function provisionContinuationGuardReadBudget(opts: {
   const configKind = 'build-runner-effective-config'
   type Counts = { reduced: Record<string, number>; configReads: number; tailRows: number }
   const results: Record<string, { tick: Counts; launchWindow: Counts }> = {}
+  // Record dispatcher pass state first, so every measured build reaches the
+  // janitor through the wake feed, not the repository's first full pass
+  // (#1493).
+  await opts.dispatcher().tick({ acceptNewWork: false })
   for (const tail of ['launch', 'dispatch'] as const) {
     for (const length of [100, 100_000]) {
       const slug = await opts.seed(tail, length)
@@ -3934,6 +4026,8 @@ export async function teardownAdoptionReadBudget(opts: {
   const { store } = opts
   type Measured = { reduced: Record<string, number>; appended: number }
   const results: Record<number, { deferred: Measured[]; adopted: Measured }> = {}
+  // As in the provision continuation budget, record pass state first (#1493).
+  await opts.dispatcher().tick({ acceptNewWork: false })
   for (const length of [100, 100_000]) {
     const slug = await opts.seed(length)
     await seedBuildFiller(store, slug, length)
@@ -3957,6 +4051,9 @@ export async function teardownAdoptionReadBudget(opts: {
     // An unmeasured deferring tick writes no provisioning fact, only its own
     // observations; then materialize every build-scoped value once, without a
     // kicking tick, which would itself start the continuation being measured.
+    // A second deferring tick visits the build the first one's writes woke, so
+    // the measured ticks start from a settled wake watermark (#1493).
+    await opts.dispatcher().tick({ acceptNewWork: false, deadlineAt: short() })
     await opts.dispatcher().tick({ acceptNewWork: false, deadlineAt: short() })
     expect((await readBuildFacts(store, slug)).value.provisionMarker).toMatchObject({
       abandoned: 'teardown',
@@ -4281,7 +4378,8 @@ export async function nodePollingReadBudget(opts: {
       type: 'build.hold-requested',
       payload: { reason: 'budget' },
     })
-    await opts.tick()
+    // Settle until the wake watermark covers the warm-up's own writes (#1493).
+    await settlePassState(store, (await store.getBuild(slug))!.repo, opts.tick)
     const events = Reflect.get(store, 'builds').get(slug)
       .events as import('../events/catalog').AbEvent[]
     const boundary = events.at(-1)!.seq
@@ -4616,8 +4714,9 @@ export async function kernelGitOutageReadBudget(opts: {
     await padRepoAndBuild(store, repo, slug, seeded, length)
     seeded = length
     // Warm up: the outage tick, then one fresh read that catches up its own
-    // append. Nothing changes after that.
-    for (let n = 0; n < 2; n++) {
+    // append and records the wake watermark past it, then one that catches up
+    // that record (#1493). Nothing changes after that.
+    for (let n = 0; n < 3; n++) {
       opts.advance(120_000)
       await opts.tick()
     }
@@ -6162,7 +6261,9 @@ export async function nativeMaintenanceReadBudget(opts: {
       const skipped = await measure()
       expect(maintenance.identityReads).toBe(1)
       expect(skipped.identityReads).toBe(0)
-      expect(maintenance.calls).toBe(skipped.calls)
+      // The identity read is a forge call: its guard's constant cooldown
+      // check before and after it is two served repository reads.
+      expect(maintenance.calls).toBe(skipped.calls + 2)
       expect(maintenance.rows).toBe(skipped.rows)
       expect(events.at(-1)!.seq).toBe(boundary)
       const costs = [maintenance.rows, maintenance.calls]
@@ -6242,10 +6343,12 @@ export async function gatedPollingReadBudget(opts: {
   await opts.settle()
   const settled = await measure()
   expect(settled.landingCalls).toBe(0)
-  // No consent read or other store work on a quiet polling tick.
+  // No consent read or other store work on a quiet polling tick. The settled
+  // tick skips the landing fast path's forge call and its guard's constant
+  // cooldown check before and after it (two served repository reads).
   expect({ rows: settled.rows, calls: settled.calls }).toEqual({
     rows: polling!.rows,
-    calls: polling!.calls,
+    calls: polling!.calls - 2,
   })
 }
 
@@ -6408,7 +6511,10 @@ export async function janitorEscalationRequestBudget(opts: {
     await padRepoAndBuild(store, repo, slug, seeded, length)
     seeded = length
     // Warm up: a fresh dispatcher folds the padding once while nothing fails.
+    // The second pass visits the build the first one's writes woke, so both
+    // lengths start from a settled wake watermark (#1493).
     opts.failing(false)
+    await opts.tick()
     await opts.tick()
     opts.failing(true)
     const before = await escalations()
@@ -6652,26 +6758,31 @@ export async function headPathsLandingReadBudget(opts: {
     return getArtifact(s, kind, rev)
   }
   await store.ensureRepo(repo)
+  // Two ticks fold new rows; the last pass then records nothing new, so the
+  // wake watermark covers the warm-up's own writes (#1493).
+  const tick = async () => {
+    opts.advance(120_000)
+    await opts.tick()
+  }
+  const warm = async () => {
+    await tick()
+    await tick()
+    await settlePassState(store, repo, tick)
+  }
   let seeded = 0
   const vectors: Record<string, number>[] = []
   try {
     for (const length of [100, 100_000]) {
       await padRepoAndBuild(store, repo, slug, seeded, length)
       seeded = length
-      for (let n = 0; n < 2; n++) {
-        opts.advance(120_000)
-        await opts.tick()
-      }
+      await warm()
       if (opts.failingChecks && length === 100) {
         opts.failingChecks.set({
           kind: 'known',
           pending: false,
           failing: [{ name: 'unit', source: 'check-run', conclusion: 'failure' }],
         })
-        for (let n = 0; n < 2; n++) {
-          opts.advance(120_000)
-          await opts.tick()
-        }
+        await warm()
         expect(await ciFailures()).toBe(1)
       }
       if (opts.endedExecution) {
@@ -6712,10 +6823,7 @@ export async function headPathsLandingReadBudget(opts: {
           },
         })
         expect((await readBuildFacts(store, slug)).value.state.landing?.command).toBeUndefined()
-        for (let n = 0; n < 2; n++) {
-          opts.advance(120_000)
-          await opts.tick()
-        }
+        await warm()
       }
       const rows = memoryRepositoryReadCounter(store, repo)
       const requests = memoryStoreRequestCounter(store)
@@ -9235,7 +9343,11 @@ export async function ticketStartReadBudget(): Promise<{
         const metrics = await measureStoreReads(store, async () => {
           await current.tick({ acceptNewWork })
         })
-        const appended = (await store.getRepoEvents(repo)).slice(before)
+        // The dispatcher's own pass state (#1493) is not a start or
+        // projection write.
+        const appended = (await store.getRepoEvents(repo))
+          .slice(before)
+          .filter((event) => event.type !== 'dispatcher.pass-state')
         return {
           gets: [...gets],
           listReady: listings.count,
