@@ -116,4 +116,6 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'repositoryReadFacts/shape/q04pjfzd5x': '#1493 dispatcher pass state and repository wake seq',
   'repositoryReadFacts/fold/bz07me01f9': '#1493 dispatcher pass state and repository wake seq',
   'repositoryReadFacts/shape/yc494b6ah1': '#1493 dispatcher pass state retry list',
+  'repositoryReadFacts/shape/gxzhsoo0q2': '#1508 daily webhook ping reservation',
+  'repositoryReadFacts/fold/8uw8nm6y4x': '#1508 daily webhook ping reservation',
 }
