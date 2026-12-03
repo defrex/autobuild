@@ -1371,8 +1371,10 @@ its floor. Requests a pass doesn't evaluate (at most eight) are carried in
 the pass state and read first next pass. So a request is
 decided in the first pass that reads it and honored by the end of the next. Loops whose items stay listed (execution
 and harvest settlement, hand-backs, dispatch recovery, resume, the lease sweep)
-continue next invocation after the last item they started, so every build is
-visited within a bounded number of passes.
+carry on next invocation: execution settlement and the lease sweep serve the
+items they didn't reach first, and the other loops continue after the last item
+they started. Either way, every build is visited within a bounded number of
+passes.
 The janitor does not walk every build. A pass visits builds pending from an
 earlier pass (a visit it started and did not finish is retried after every
 other selected build), builds that woke since the recorded wake watermark (with the

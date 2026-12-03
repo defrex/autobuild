@@ -1376,6 +1376,8 @@ index whose cost is the builds it answers:
 
 `openPr` is a superset of the root PRs open-PR backpressure counts (an aborted
 build or a held PR stays listed); callers confirm from build facts.
+Execution settlement reads `execution`, ticket waits read `ticketWait`, and
+the lease sweep reads `dueBy` for lease due times.
 
 **Idle slot verdicts.** Whether a build holds or requests a capacity slot is a
 function of its whole reduced state, so no trigger keeps it. Instead
@@ -2344,12 +2346,18 @@ the next pass classifies it again in its first stage and launches it if it is
 still a continuation. An unbounded pass has no continuations stage: the lease
 sweep and recovery launch next runs, ahead of admission and intake.
 
-Loops whose items stay listed after handling (execution, harvest and operator-sandbox settlement,
-hand-back settlement, dispatch recovery, startup resume and the lease
-sweep) visit their items in key order from the last item they started, so
+Loops whose items stay listed after handling (harvest and operator-sandbox settlement,
+hand-back settlement, dispatch recovery and startup resume) visit their items
+in key order from the last item they started, so
 every item is reached within a bounded number of passes whatever order the
 listing returns; their positions are part of the pass state, so a pass the
 work deadline abandons mid-visit does not retry the visit cut short first.
+Execution settlement (the `execution` filter's open executions, bounded by the
+slot limit) and the lease sweep (open builds with no lease holder, plus builds
+whose lease due time passed) carry no position. Instead, a bounded pass
+records in the pass state's `owed` the items it listed and did not reach; the
+next bounded pass serves those first, then the rest in slug order, so every
+item is still reached within a bounded number of passes.
 Priority-ordered loops (node admission, start requests, ready
 tickets, parked admission, ticket waits) keep their order. In a bounded pass a
 node's integration receipts are recovered at the start of its own janitor
@@ -2416,8 +2424,8 @@ wake it handled, the backstop time, pending and retried builds and an owed sweep
 forge safety-poll schedule with each polled build's position at the start of its
 latest finished visit, the deferred work above unchanged (build carries
 with step and execution instance, parked admissions with their occupancy
-witness, start requests, ticket carries), and the positions of the other rotated
-loops. A pass reads it once with the repository facts and writes it at most
+witness, start requests, ticket carries), the positions of the other rotated
+loops, and the items the execution settlement and lease sweep loops owe. A pass reads it once with the repository facts and writes it at most
 once, only when it changed; a bounded invocation writes it in teardown, after
 its starts settle. A repository without one is seeded from the legacy facts'
 carries and takes a full pass; a legacy fact newer than the pass state (from a
@@ -3578,10 +3586,12 @@ budget.
 The dispatcher ends waits itself. The build digest carries `ticketWait {id,
 escalation, tickets}` exactly while an entered wait is open: set by
 `wait.entered`, cleared by a matching `wait.ended`, by an answer to its
-escalation, or by a `wait-unresolvable` raise. Once per tick, before the lease
-sweep's per-build pass and whether or not the repository is paused, the
-dispatcher collects the open waits of nonterminal work builds from the digests
-the tick already read, resolves each ref through the repository's ticket
+escalation, or by a `wait-unresolvable` raise. Once per tick, in the sweep
+stage before the lease sweep's per-build pass, whether or not intake is on or
+the repository is paused, the dispatcher lists the builds the work-build
+index's `ticketWait` filter names, reads only those builds' records and
+digests, collects the open waits of the nonterminal work builds among them,
+resolves each ref through the repository's ticket
 migrations, and reads the union of their ids in one batched
 `dependencyStates` call with the rejected-role overlay (§12). No open wait
 means no call, and the stage reads no event rows. Per wait:
