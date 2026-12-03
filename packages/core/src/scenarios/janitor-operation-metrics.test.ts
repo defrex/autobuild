@@ -197,7 +197,7 @@ describe('every janitor visit records its cost per operation', () => {
       (await h.store.listRepoArtifacts(REPO, JANITOR_VISITS_ARTIFACT)).length
 
     const first = await h.tick()
-    expect(first.stages).toBeUndefined()
+    expect(first.places).toBeUndefined()
     const pass = h.dispatcher.janitorPassSummary()
     expect(pass?.visits).toBe(1)
     expect(op(pass, 'target observation')).toBeDefined()

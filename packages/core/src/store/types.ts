@@ -179,6 +179,8 @@ export interface BuildDigest {
   mergedSha?: string
   nodeContribution?: EventPayload<'node.contribution-recorded'>
   kind?: 'work' | 'node'
+  /** Build slot-admission priority when non-normal; omitted for normal. */
+  priority?: import('../kernel/dispatch-capacity').MarkedPriority
   /** Sorted node build slugs the build's target or parent moves have ever
    * named; a monotone superset of its node relationships. Current adapters
    * always present it, possibly empty; it is absent only in an older peer's

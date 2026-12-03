@@ -12,12 +12,12 @@ import { parseConfig } from '../config/load'
 import type { EventWrite } from '../events/catalog'
 import { DISPATCHER, KERNEL, humanActor } from '../events/envelope'
 import type { EventPayload, EventType } from '../events/payloads'
-import type { RepositoryEventPayload } from '../events/repository'
 import { sequentialIds } from '../ids'
 import { FakeForge } from '../ports/forge/fake'
 import { FakeTicketSource } from '../ports/tickets/fake'
 import type { Ticket, WorkspaceProvider } from '../ports/types'
 import { Dispatcher, type TickReport } from '../processes/dispatcher'
+import type { PassState } from '../processes/pass-state'
 import { MemoryBuildStore } from '../store/memory'
 import { manualClock } from '../testing/fixed'
 
@@ -178,11 +178,9 @@ readyState = "Ready"
   const preparation = async () =>
     (await repoEvents()).filter((event) => event.type.startsWith('ticket-preparation.'))
   const hint = async () =>
-    (
-      (await repoEvents()).findLast((event) => event.type === 'dispatcher.pass-state')?.payload as
-        | RepositoryEventPayload<'dispatcher.pass-state'>
-        | undefined
-    )?.deferred
+    (await repoEvents()).findLast((event) => event.type === 'dispatcher.pass-state')?.payload as
+      | PassState
+      | undefined
   const builds = async () =>
     (await store.listBuilds()).map((record) => record.slug).filter((slug) => slug !== SIBLING)
   return {
@@ -267,18 +265,14 @@ async function expectNeverHandedBack(h: Harness): Promise<void> {
   expect(h.tickets.transitions).toEqual([])
 }
 
-/** The next invocation claims and creates the ticket's build before
- * settlement observes the sibling, and provisions and launches it, under the
- * one attempt. Provisioning is a continuation the tick never awaits, so its
- * provider call may follow settlement's first observation (#1510). */
+/** The next invocation resumes the carried preparation in Place 9 (`admission`,
+ * inside the floor) under the same attempt, then provisions and launches it. */
 async function expectPreparedFirst(h: Harness, attempt: string): Promise<void> {
   h.calls.length = 0
   await h.invoke()
-  const sibling = h.calls.indexOf(`observe:${SIBLING}-g0`)
   const [slug] = await h.builds()
   expect(slug).toBeDefined()
   expect(h.calls.indexOf(`create:${slug}`)).toBeGreaterThanOrEqual(0)
-  expect(h.calls.indexOf(`create:${slug}`)).toBeLessThan(sibling)
   expect(h.calls).toContain(`provision:ab/${slug}`)
   expect(h.calls).toContain(`launch:${slug}`)
   expect(await h.builds()).toHaveLength(1)
@@ -309,8 +303,7 @@ describe('a ticket preparation the work deadline would cut', () => {
     await expectNeverHandedBack(h)
 
     await expectPreparedFirst(h, attempt)
-    // The resumed claim ran before settlement too.
-    expect(h.calls.indexOf(`claim:${ID}`)).toBeLessThan(h.calls.indexOf(`observe:${SIBLING}-g0`))
+    expect(h.calls).toContain(`claim:${ID}`)
     await expectNeverHandedBack(h)
   })
 
@@ -328,11 +321,14 @@ describe('a ticket preparation the work deadline would cut', () => {
     )
     expect([...first.deferredDiagnostics, ...first.teardown]).toEqual([line])
     expect(first.preparationsCarried).toBe(1)
-    const intake = first.stages?.find((stage) => stage.stage === 'intake')
-    expect(intake?.parts?.find((part) => part.part === 'tickets')?.carried).toEqual([ID])
+    const intake = first.places?.find((place) => place.place === 'intake')
+    expect(intake?.carried).toBeGreaterThanOrEqual(1)
 
+    // In the next pass, pre-floor settlement finishes before the floor so
+    // Place 9 (`admission`) resumes the carried preparation ahead of intake.
+    h.leave(LEAVES_ENOUGH)
     await expectPreparedFirst(h, await attemptOf(h))
-    expect(h.calls.indexOf(`claim:${ID}`)).toBeLessThan(h.calls.indexOf(`observe:${SIBLING}-g0`))
+    expect(h.calls).toContain(`claim:${ID}`)
     await expectNeverHandedBack(h)
   })
 
@@ -371,6 +367,7 @@ describe('a ticket preparation the work deadline would cut', () => {
     await h.invoke()
     await h.tickets.transition(ID, 'Backlog')
     h.tickets.transitions.length = 0
+    h.leave(LEAVES_ENOUGH)
 
     const next = await h.invoke()
     expect(h.tickets.claims).toEqual([])
