@@ -1,3 +1,0 @@
-#!/usr/bin/env bun
-/** Agent-session launcher: delegate to the distribution's canonical CLI entry. */
-import '../ab.ts'

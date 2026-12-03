@@ -1,31 +1,19 @@
-node_modules/
-.next/
-*.tsbuildinfo
-# per-phase agent scratch — disposable by construction (SPEC §7)
+# Autobuild local state and ephemeral scratch
 .ab/
-# repository-local autobuild state (store, worktrees, and file tickets)
 .autobuild/
 *.local.db
-# distribution archive packed for a deployment (bin.ts pack-distribution)
-.autobuild-dist/
-.autobuild-git/
+*.db-shm
+*.db-wal
 
-# local secrets
+# Secrets and local environment
 .env
-
-# macOS Finder metadata
-.DS_Store
-.vercel
 .env*
 
-# impeccable design skill: downloaded platform binary and transient round state
-# (surface briefs are committed; the rest is per-machine state, wherever the
-# skill's project root resolves for the file being worked on)
-.agents/skills/impeccable/scripts/bin/
-.claude/skills/impeccable/scripts/bin/
-**/.impeccable/questions/
-**/.impeccable/review/
-**/.impeccable/build/
-**/.impeccable/mocks/
-**/.impeccable/hook.cache.json
-packages/website/dist/
+# Build artifacts (Rust / TypeScript)
+target/
+dist/
+node_modules/
+*.tsbuildinfo
+
+# OS metadata
+.DS_Store
