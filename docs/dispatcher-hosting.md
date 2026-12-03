@@ -95,9 +95,11 @@ Before the floor, the janitor, the lease sweep and deferred work may each start
 items for half of the time left when they begin, the continuations stage for
 all of it, and the other stages for a quarter. Admission stops when intake's reserve begins, and intake stops
 claiming 5 s before the work deadline so its ticket scan completes. Loops whose items stay listed (settlement,
-hand-backs, dispatch recovery, resume and the lease sweep) continue on the next
-invocation after the last item they started; priority-ordered loops (node
-admission, start requests, ready tickets, ticket waits) keep their order.
+hand-backs, dispatch recovery, resume and the lease sweep) carry on next
+invocation: execution settlement and the lease sweep serve the items they
+didn't reach first, and the others continue after the last item they started.
+Priority-ordered loops (node admission, start requests, ready tickets, ticket
+waits) keep their order.
 
 The janitor doesn't walk every build. Each pass visits:
 

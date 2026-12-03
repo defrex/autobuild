@@ -145,12 +145,14 @@ describe('janitor selection (#1493)', () => {
       safetyIntervalMs: 0,
       forgeWaiting: new Set(),
       deferred: { builds: [{ slug: 'x', step: 'launch' }] },
-      cursors: { sweep: 'k' },
+      cursors: { dispatches: 'k' },
+      owed: { sweep: ['s'] },
     })
     expect(kept).toEqual({
       ...state({ pending: ['p'] }),
       deferred: kept.deferred,
-      cursors: kept.cursors,
+      cursors: { dispatches: 'k' },
+      owed: { sweep: ['s'] },
     })
     expect(kept.deferred.builds).toEqual([{ slug: 'x', step: 'launch' }])
   })
@@ -450,28 +452,55 @@ describe('janitor selection (#1493)', () => {
 })
 
 describe('pass-state loading', () => {
-  test('legacy facts seed carries without a watermark or janitor cursor', () => {
+  test('legacy facts seed carries without a watermark or retired cursor', () => {
     const seeded = seedPassState({
       deferredWork: { seq: 3, builds: [{ slug: 'a', step: 'launch' }], starts: [4] },
-      passCursors: { cursors: { janitor: 'x', sweep: 'y' } },
+      passCursors: { cursors: { janitor: 'x', sweep: 'y', executions: 'z', dispatches: 'd' } },
     })
     expect(seeded).toEqual({
       pending: [],
       deferred: { builds: [{ slug: 'a', step: 'launch' }], starts: [4] },
-      cursors: { sweep: 'y' },
+      cursors: { dispatches: 'd' },
     })
   })
 
   test('a legacy fact newer than the recorded state replaces its part', () => {
-    const recorded = { seq: 10, ...state({ cursors: { sweep: 'old' } }) }
+    const recorded = {
+      seq: 10,
+      ...state({ cursors: { dispatches: 'old' }, owed: { sweep: ['s'] } }),
+    }
     const loaded = loadedPassState({
       passState: recorded,
       deferredWork: { seq: 11, builds: [{ slug: 'b', step: 'provision' }] },
-      passCursors: { seq: 9, cursors: { sweep: 'older' } },
+      passCursors: { seq: 9, cursors: { dispatches: 'older' } },
     })
     expect(loaded.deferred.builds).toEqual([{ slug: 'b', step: 'provision' }])
-    expect(loaded.cursors).toEqual({ sweep: 'old' })
+    expect(loaded.cursors).toEqual({ dispatches: 'old' })
+    expect(loaded.owed).toEqual({ sweep: ['s'] })
     expect(loaded.watermark).toBe('10')
+  })
+
+  test('owed items (#1510) are kept per loop in order, and empty lists dropped', () => {
+    const recorded = state({
+      owed: { sweep: ['b', 'a'], executions: [] as unknown as string[] },
+    })
+    const loaded = loadedPassState({ passState: { seq: 1, ...recorded } })
+    expect(loaded.owed).toEqual({ sweep: ['b', 'a'] })
+    expect(Object.keys(loaded).at(-1)).toBe('owed')
+    expect(loadedPassState({ passState: { seq: 1, ...state({ owed: {} }) } })).not.toHaveProperty(
+      'owed',
+    )
+    expect(
+      passStateEqual(state({ owed: { sweep: ['a'] } }), state({ owed: { sweep: ['b'] } })),
+    ).toBe(false)
+  })
+
+  test('a recorded retired cursor differs from its canonical form once', () => {
+    const recorded = state({ cursors: { sweep: 'y', executions: 'z', dispatches: 'd' } })
+    const loaded = loadedPassState({ passState: { seq: 1, ...recorded } })
+    expect(loaded.cursors).toEqual({ dispatches: 'd' })
+    expect(passStateEqual(recorded, loaded)).toBe(false)
+    expect(passStateEqual(loaded, loadedPassState({ passState: { seq: 2, ...loaded } }))).toBe(true)
   })
 
   test('equality ignores key order', () => {
