@@ -2052,9 +2052,12 @@ admission wait until coverage is earned and every owed open hosted build has
 an identity.
 Continuations (#1491) are classified by `continuationDue` (a held leaf) and
 `nodeContinuationNeed` (an admitted node's due janitor-owned work) in
-`kernel/dispatch-capacity.ts`. A bounded pass's `serviceContinuations` reads
-candidates from the epoch-cached listing, checks each one's compatibility and
-facts once a pass, and launches them in priority order in three places: the
+`kernel/dispatch-capacity.ts`. A bounded pass's `serviceContinuations` discovers
+named candidates from wakes, due work, pending/retry and carried work, settled
+executions, and builds changed in the current epoch. Owed full/backstop discovery
+expands candidates through the work-build index, as described in the dispatcher
+discovery boundary above. It checks each candidate's compatibility and facts
+once a pass, and launches them in priority order in three places: the
 deferred stage's `continuations` part after early start preparations and
 carried builds, the `continuations` stage after settlement, and admission's
 `continuations` part after early starts and before `admitWaitingNodes`.
