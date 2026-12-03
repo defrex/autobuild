@@ -122,4 +122,8 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'repositoryReadFacts/shape/l4v30c7qs3': '#1510 pass-state owed carry',
   'repositoryReadFacts/shape/fe0yyptm3m': '#1520 pass-state identity coverage',
   'repositoryReadFacts/shape/x0yczzaynp': 'replace dispatcher rotated cursors with owed items',
+  'buildDigest/shape/51u2djjnhz': '#1495 bounded pass places, pass-state, digest priority',
+  'repositoryReadFacts/shape/owg7g6qbsd': '#1495 bounded pass places, pass-state, digest priority',
+  'dispatchStatus/shape/9keb5ztmbq': '#1495 bounded pass places, pass-state, digest priority',
+  'dispatcherRunFacts/shape/69dbr04lc5': '#1495 bounded pass places, pass-state, digest priority',
 }

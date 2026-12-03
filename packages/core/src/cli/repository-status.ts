@@ -1,4 +1,9 @@
-import { deadlineStopDetail, formatPassStages } from '../processes/pass-stages'
+import {
+  formatLegacyPassStages,
+  formatPassPlaces,
+  legacyDeadlineStopDetail,
+  placeDeadlineStopDetail,
+} from '../processes/pass-stages'
 import { formatJanitorPass } from '../processes/janitor-visits'
 import { startTierOf, type StartTier } from '../ports/tickets/priority'
 import { repositoryReadFactsReducer } from '../kernel/read-facts'
@@ -567,16 +572,24 @@ function renderUpgradeStatus({ handoff, current, previous }: RepositoryUpgradeSt
   ]
 }
 
-/** The latest bounded pass's per-stage time and items (#1409), and where the
- * work deadline stopped it. */
+/** The latest bounded pass's per-place time and started/finished/carried
+ * counts (#1495), falling back to legacy `counters.stages` for historical ticks. */
 function passStagesStatus(
   tick: NonNullable<RepositoryStatus['dispatcher']['latestRun']>['lastTick'] | undefined,
 ): string[] {
-  const stages = tick?.outcome === 'completed' ? tick.counters.stages : undefined
+  if (tick?.outcome !== 'completed') return []
+  const places = tick.counters.places
+  if (places !== undefined && places.length > 0) {
+    const stop = placeDeadlineStopDetail(places)
+    return [
+      `last pass stages: ${formatPassPlaces(places)}${stop === undefined ? '' : `; stopped by the work deadline during ${stop}`}`,
+    ]
+  }
+  const stages = tick.counters.stages
   if (stages === undefined || stages.length === 0) return []
-  const stop = deadlineStopDetail(stages)
+  const stop = legacyDeadlineStopDetail(stages)
   return [
-    `last pass stages: ${formatPassStages(stages)}${stop === undefined ? '' : `; stopped by the work deadline during ${stop}`}`,
+    `last pass stages: ${formatLegacyPassStages(stages)}${stop === undefined ? '' : `; stopped by the work deadline during ${stop}`}`,
   ]
 }
 
