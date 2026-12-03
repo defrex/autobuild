@@ -2527,6 +2527,123 @@ describe('abDispatch long-running view (AUT-647)', () => {
   }, 60_000)
 })
 
+describe('abDispatch local wake (SPEC §7.2)', () => {
+  /** Runs a watch loop over an empty ticket source with a 10 s interval and
+   * 1 s wake checks; `onSleep` sees each sleep request and the ticks so far. */
+  async function watch(
+    fx: Fixture,
+    stop: AbortController,
+    onSleep: (ms: number, ticks: number, call: number) => Promise<void>,
+    wire: () => DispatchWiring = fx.wire,
+  ) {
+    let call = 0
+    // Idle ticks publish no tick events, so count the tick boundary itself.
+    let ticks = 0
+    const begin = fx.store.beginRepoTick.bind(fx.store)
+    fx.store.beginRepoTick = (...args) => {
+      ticks++
+      return begin(...args)
+    }
+    await abDispatch({
+      targetRepo: fx.checkout,
+      env: {},
+      exec: spawnExec,
+      stdout: () => {},
+      stderr: () => {},
+      signal: stop.signal,
+      intervalMs: 10_000,
+      wakeCheckMs: 1000,
+      sleep: (ms) => onSleep(ms, ticks, ++call),
+      wire,
+    })
+  }
+  const intakeOn = (fx: Fixture) =>
+    fx.store.appendRepo(fx.origin, {
+      actor: { kind: 'human', user: 'op' },
+      type: 'dispatcher.intake-set',
+      payload: { enabled: true },
+    })
+
+  test('a wake ends the sleep at the next check; quiet writes and idle ticks do not', async () => {
+    const fx = await makeFixture([], happyHandlers())
+    const stop = new AbortController()
+    try {
+      const sleeps: [number, number][] = []
+      await watch(fx, stop, async (ms, ticks, call) => {
+        sleeps.push([ms, ticks])
+        // Quiet writes during the first gap: the full interval elapses.
+        if (ticks === 1)
+          await fx.store.appendRepo(fx.origin, {
+            actor: DISPATCHER,
+            type: 'dispatcher.tick-failed',
+            payload: { run: 'other', error: 'noise' },
+          })
+        // A wake during the second gap's second step ends it there.
+        if (ticks === 2 && call === 12) await intakeOn(fx)
+        if (ticks === 3) stop.abort()
+      })
+      expect(sleeps).toEqual([
+        ...Array.from({ length: 10 }, (): [number, number] => [1000, 1]),
+        [1000, 2],
+        [1000, 2],
+        [1000, 3],
+      ])
+    } finally {
+      stop.abort()
+      await fx.cleanup()
+    }
+  }, 30_000)
+
+  test('a remote store keeps one plain sleep per gap and reads no wake head', async () => {
+    const fx = await makeFixture([], happyHandlers())
+    const stop = new AbortController()
+    try {
+      let heads = 0
+      const read = fx.store.getRepoWakeHead.bind(fx.store)
+      fx.store.getRepoWakeHead = (repo) => {
+        heads++
+        return read(repo)
+      }
+      const sleeps: number[] = []
+      await watch(
+        fx,
+        stop,
+        async (ms, ticks) => {
+          sleeps.push(ms)
+          await intakeOn(fx)
+          if (ticks === 2) stop.abort()
+        },
+        () => ({ ...fx.wire(), storeRef: 'https://store.example.test' }),
+      )
+      expect(sleeps).toEqual([10_000, 10_000])
+      expect(heads).toBe(0)
+    } finally {
+      stop.abort()
+      await fx.cleanup()
+    }
+  }, 30_000)
+
+  test('the gap after a failed tick stays one plain sleep', async () => {
+    const fx = await makeFixture([], happyHandlers())
+    const stop = new AbortController()
+    try {
+      fx.store.beginRepoTick = async () => {
+        throw new Error('injected tick failure')
+      }
+      const sleeps: number[] = []
+      await watch(fx, stop, async (ms) => {
+        sleeps.push(ms)
+        await intakeOn(fx)
+        if (sleeps.length === 2) stop.abort()
+      })
+      expect(sleeps).toEqual([10_000, 10_000])
+    } finally {
+      stop.abort()
+      await fx.cleanup()
+    }
+  }, 30_000)
+})
+
 describe('abDispatch --once', () => {
   test('dispatches a Ready ticket and runs the build in-process to PR-open', async () => {
     const fx = await makeFixture(readyTicket('T-1'), happyHandlers())
@@ -8806,6 +8923,9 @@ describe('abDispatch interactive keyboard controls', () => {
         stdout: () => {},
         stderr: (line) => fx.err.push(line),
         intervalMs: 60_000,
+        // The fixture writes session events by hand, and those wake the
+        // repository: one plain sleep keeps them from starting a tick.
+        wakeCheckMs: 60_000,
         wire: fx.wire,
         terminal: term,
         input,
