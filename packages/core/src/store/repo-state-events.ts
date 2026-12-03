@@ -14,6 +14,7 @@ import {
   dispatcherSettingEventPayloadSchemas,
   dispatcherStatusEventPayloadSchemas,
   hookEventPayloadSchemas,
+  forgeWebhookEventPayloadSchemas,
   harvestEventPayloadSchemas,
   orchestratorSandboxEventPayloadSchemas,
 } from '../events/repository'
@@ -84,6 +85,8 @@ export const REPOSITORY_RUN_SCOPED_EVENT_TYPES: readonly RepositoryEventType[] =
   'dispatcher.config-reloaded',
   // Hook delivery health is attention only: no state reducer consumes it.
   ...Object.keys(hookEventPayloadSchemas),
+  // Webhook delivery facts are diagnostic only: no state reducer consumes them.
+  ...Object.keys(forgeWebhookEventPayloadSchemas),
 ] as RepositoryEventType[]
 
 const STATE_TYPES = new Set<string>(REPOSITORY_STATE_EVENT_TYPES)

@@ -209,6 +209,47 @@ pipeline. When the shipped Git cannot run, the dispatcher records one durable
 `dispatcher.kernel-git-unavailable` repository condition, node janitors defer
 instead of failing per node, and `dispatcher.kernel-git-recovered` ends it.
 
+## Webhook endpoint
+
+A hosted service accepts GitHub webhook deliveries so builds wake when the
+forge changes, instead of waiting for a poll.
+
+| | |
+|---|---|
+| URL | `https://SERVICE/webhooks/v1/github/ENDPOINT`, one random endpoint per project |
+| Content type | `application/json` |
+| Events | `pull_request`, `pull_request_review`, `check_suite`, `status`, `merge_group`, `push`, `issues` |
+| Signature | `X-Hub-Signature-256` under the project's signing key |
+
+**Signing key.** The service generates it and keeps it encrypted with
+`AB_PROJECT_SECRETS_KEY`, apart from project secrets, so it never reaches a
+dispatcher, kernel or guest environment. `POST /webhooks/v1/key` with an
+owner credential and `{"version": 1, "repo": REPO}` answers the URL, content
+type and events. The key appears in the first answer only. Send
+`"rotate": true` to get a new key, shown once. The old key keeps verifying
+for 24 hours while you update the hook. If you lose a key, rotate.
+
+**What a delivery records.**
+
+- One `forge.signaled` wake on each affected work build: the PR's build, the
+  builds at a commit, every PR build on a merge group's base branch, the
+  builds targeting a pushed branch or owning it, and the build that claimed
+  an edited or labeled issue.
+- Nothing for a push or `synchronize` of a SHA the kernel published for that
+  build.
+- One quiet `forge.webhook-received` repository event per verified delivery,
+  pings included.
+
+**Limits.**
+
+- The handler does no forge, git or provider work. Each visit re-reads
+  forge state.
+- Unsigned or mismatched deliveries get `401` and are only counted on the key
+  record; they write no event.
+- Very large `push` payloads can exceed the platform's request limit before
+  GitHub's 25 MB cap. The dispatcher's regular forge poll still catches those
+  changes.
+
 ## Writing your own
 
 There's no hosting plugin port. Invoke the local or origin dispatcher entrypoints with supported Store, workspace and forge adapters, and keep coordination in durable state, never private channels between processes.

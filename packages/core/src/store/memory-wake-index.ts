@@ -17,6 +17,7 @@ import {
   earliestDue,
   foldDispatchEvent,
   initialDispatchFacts,
+  publishedShaOf,
   toWorkBuild,
   workDuties,
   type DispatchFacts,
@@ -37,7 +38,14 @@ interface Indexed {
   prNumber?: number
   headSha?: string
   targetBranch?: string
+  ownBranch?: string
+  /** `source\0id`. */
+  ticket?: string
+  /** Whether the build is indexed under its published SHAs. */
+  published?: boolean
 }
+
+const ticketKey = (source: string, id: string) => `${source}\0${id}`
 
 interface BuildWake {
   slug: string
@@ -60,6 +68,9 @@ interface RepoWake {
   byPr: Map<number, Set<string>>
   bySha: Map<string, Set<string>>
   byBranch: Map<string, Set<string>>
+  byOwnBranch: Map<string, Set<string>>
+  byTicket: Map<string, Set<string>>
+  byPublished: Map<string, Set<string>>
 }
 
 function dueIndex(order: RepoWake['due'], dueAt: string, slug: string): number {
@@ -112,16 +123,29 @@ export class MemoryWakeIndex {
         byPr: new Map(),
         bySha: new Map(),
         byBranch: new Map(),
+        byOwnBranch: new Map(),
+        byTicket: new Map(),
+        byPublished: new Map(),
       }
       this.repos.set(repo, state)
     }
     return state
   }
 
-  /** A build was created at change `position`: creation wakes. */
-  created(slug: string, repo: string, position: bigint, open: boolean): void {
+  /** A build was created at change `position`: creation wakes. `record`
+   * carries the build's own branch and claimed ticket. */
+  created(
+    slug: string,
+    repo: string,
+    position: bigint,
+    open: boolean,
+    record: { branch?: string; ticket?: { source: string; id: string } } = {},
+  ): void {
     const facts = initialDispatchFacts()
     facts.open = open
+    facts.ownBranch = record.branch || null
+    facts.ticketSource = record.ticket?.source ?? null
+    facts.ticketId = record.ticket?.id ?? null
     const build: BuildWake = { slug, repo, facts, wakePosition: 0n }
     this.builds.set(slug, build)
     this.wake(build, position)
@@ -135,6 +159,10 @@ export class MemoryWakeIndex {
     const { facts } = build
     this.maintenance.examined += foldDispatchEvent(facts, envelope)
     facts.open = open
+    // A work build's publication joins the index at once: one entry.
+    const sha = publishedShaOf(envelope)
+    if (sha !== null && build.indexed?.published)
+      this.maintenance.examined += addTo(this.repo(build.repo).byPublished, sha, slug)
     if (facts.node && isOptimizationFoldType(envelope.type)) {
       const folded = foldOptimizationFacts(build.optimization, [structuredClone(envelope)])
       build.optimization = folded.state
@@ -194,6 +222,11 @@ export class MemoryWakeIndex {
             ...(facts.prNumber !== null ? { prNumber: facts.prNumber } : {}),
             ...(facts.headSha !== null ? { headSha: facts.headSha } : {}),
             ...(facts.targetBranch !== null ? { targetBranch: facts.targetBranch } : {}),
+            ...(facts.ownBranch !== null ? { ownBranch: facts.ownBranch } : {}),
+            ...(facts.ticketSource !== null && facts.ticketId !== null
+              ? { ticket: ticketKey(facts.ticketSource, facts.ticketId) }
+              : {}),
+            published: true,
           }
     const previous = build.indexed
     let touched = 0
@@ -225,6 +258,21 @@ export class MemoryWakeIndex {
       touched +=
         removeFrom(state.byBranch, previous?.targetBranch, slug) +
         addTo(state.byBranch, next?.targetBranch, slug)
+    if (previous?.ownBranch !== next?.ownBranch)
+      touched +=
+        removeFrom(state.byOwnBranch, previous?.ownBranch, slug) +
+        addTo(state.byOwnBranch, next?.ownBranch, slug)
+    if (previous?.ticket !== next?.ticket)
+      touched +=
+        removeFrom(state.byTicket, previous?.ticket, slug) +
+        addTo(state.byTicket, next?.ticket, slug)
+    // Membership transitions move every published SHA of this one build,
+    // as the SQL adapters' work flag does.
+    if (!!previous?.published !== !!next?.published)
+      for (const sha of facts.publishedShas)
+        touched += next?.published
+          ? addTo(state.byPublished, sha, slug)
+          : removeFrom(state.byPublished, sha, slug)
     build.indexed = next
     this.maintenance.examined += touched
   }
@@ -257,14 +305,24 @@ export class MemoryWakeIndex {
       }
       return answer
     }
-    const slugs =
-      resolved.kind === 'all'
-        ? state.work
-        : resolved.kind === 'prNumber'
-          ? state.byPr.get(resolved.value)
-          : resolved.kind === 'headSha'
-            ? state.bySha.get(resolved.value)
-            : state.byBranch.get(resolved.value)
+    const slugs = (() => {
+      switch (resolved.kind) {
+        case 'all':
+          return state.work
+        case 'prNumber':
+          return state.byPr.get(resolved.value)
+        case 'headSha':
+          return state.bySha.get(resolved.value)
+        case 'targetBranch':
+          return state.byBranch.get(resolved.value)
+        case 'branch':
+          return state.byOwnBranch.get(resolved.value)
+        case 'ticket':
+          return state.byTicket.get(ticketKey(resolved.value.source, resolved.value.id))
+        case 'publishedSha':
+          return state.byPublished.get(resolved.value)
+      }
+    })()
     const answer: WorkBuild[] = []
     for (const slug of slugs ?? []) {
       this.reads.examined++

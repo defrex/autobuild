@@ -285,3 +285,31 @@ test('every request logs one structured line naming its caller and principal', a
   await service.fetch(request('/builds', token, { [STORE_CALLER_HEADER]: 'kind=dispatcher' }))
   expect(control.calls).toBe(unattributed)
 })
+
+test('GitHub deliveries reach the webhook handler without Autobuild identity headers', async () => {
+  const endpoint = 'w'.repeat(32)
+  const resolved: string[] = []
+  const { service } = await fixture({
+    openWebhookKeys: async () => ({
+      fetch: async () => {
+        throw new Error('unused')
+      },
+      resolve: async (id) => {
+        resolved.push(id)
+        return { repo: A, keys: ['signing'] }
+      },
+      refuse: async () => {},
+      close: async () => {},
+    }),
+  })
+  const response = await service.fetch(
+    new Request(`http://store/webhooks/v1/github/${endpoint}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-github-event': 'ping' },
+      body: '{}',
+    }),
+  )
+  // Refused for its missing signature by the webhook handler, not 409.
+  expect(response.status).toBe(401)
+  expect(resolved).toEqual([endpoint])
+})

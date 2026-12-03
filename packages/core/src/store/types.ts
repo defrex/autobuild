@@ -447,7 +447,13 @@ export interface BuildStore extends BoundedEventReads {
    *   poll, execution lease expiry, optimization hours budget) is at or
    *   before the instant, ascending by due time, then slug;
    * - `prNumber`, `headSha`, `targetBranch`: work builds carrying that latest
-   *   forge mapping value.
+   *   forge mapping value;
+   * - `branch`: work builds whose own branch (the record's, set at creation)
+   *   is that branch;
+   * - `ticket`: work builds that claimed that `{source, id}` ticket;
+   * - `publishedSha`: work builds the kernel ever published that SHA for
+   *   (`publication.requested` and `node.opened` SHAs, `node.rewritten`
+   *   heads), lower-cased.
    *
    * Every fact is kept in the writing transaction of the event or lease write
    * that changes it, never from reduced values. Each form reads zero event

@@ -197,6 +197,8 @@ export const buildEventWake = {
   'reconcile.progress-checked': W,
   // A visit's measurement of the target's distance: bookkeeping.
   'target.distance': Q,
+  // A verified webhook delivery: exactly the change that should wake the build.
+  'forge.signaled': W,
   'pipeline.settled': W,
   'slot.admitted': W,
   'target.rewritten': W,
@@ -267,6 +269,8 @@ export const repositoryEventWake = {
   'dispatcher.forge-degraded': Q,
   'dispatcher.forge-recovered': W,
   'forge.credential-limited': Q,
+  // Delivery bookkeeping; the signals it caused wake their builds.
+  'forge.webhook-received': Q,
   'dispatcher.kernel-git-unavailable': Q,
   'dispatcher.kernel-git-recovered': W,
   'dispatcher.open-pr-backpressure-engaged': Q,

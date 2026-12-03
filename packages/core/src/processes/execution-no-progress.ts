@@ -33,6 +33,7 @@ export const executionProgress = {
   'landing.forge-merged': 'progress',
   'landing.native-applied': 'bookkeeping',
   'target.distance': 'bookkeeping',
+  'forge.signaled': 'bookkeeping',
   'pipeline.settled': 'bookkeeping',
   'slot.admitted': 'bookkeeping',
   'target.rewritten': 'bookkeeping',

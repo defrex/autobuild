@@ -23,4 +23,10 @@ describe('machine route mounts', () => {
       )
     }
   })
+
+  test('the webhook routes forward POST to the hosted service', async () => {
+    const source = await Bun.file(join(import.meta.dir, 'webhooks/v1/[...path]/route.ts')).text()
+    expect(source).toContain("from '../../../machine'")
+    expect(source).toContain('export { GET, POST }')
+  })
 })

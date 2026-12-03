@@ -63,6 +63,7 @@ export const allowedActorKinds: Record<EventType, readonly ActorKind[]> = {
   'landing.forge-merged': ['kernel'],
   'landing.native-applied': ['dispatcher', 'kernel'],
   'target.distance': ['dispatcher'],
+  'forge.signaled': ['ingester'],
   'pipeline.settled': ['dispatcher'],
   'slot.admitted': ['dispatcher'],
   'target.rewritten': ['dispatcher', 'kernel'],
