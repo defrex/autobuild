@@ -15,6 +15,7 @@ test('CLI inventory covers the help catalog exactly once in the specified groups
     'connect',
     'disconnect',
     'dispatch',
+    'forge',
     'init',
     'secrets',
     'upgrade',

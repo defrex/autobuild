@@ -2557,6 +2557,24 @@ List exposes only status, owner, timestamps and a keyed fingerprint. See the
 Sandbox forwarding rules remain separate; saving a secret does not grant
 credential forwarding into an operator sandbox.
 
+Register the forge webhook with `ab forge webhook` once the project is
+connected. It uses the saved owner credential to fetch the project's webhook
+URL and, once per key generation, its signing key. When the forge token can
+manage repository webhooks, it creates, verifies or repairs the hook (exact
+URL, `application/json`, SSL verification, active, the required events) and
+requests a ping. Every hook write sets a known signing key, rotating when none
+is in hand. On GitHub, classic `admin:repo_hook`, `write:repo_hook` or `repo`
+qualify, as do `public_repo` on a public repository and fine-grained Webhooks
+read and write; repository admin is required in every case. Otherwise, or
+when a write is refused, it prints the payload URL, content type, events and
+the signing key, shown once, for manual setup; later runs name
+`ab forge webhook --rotate`, which issues a new key while the previous one
+keeps verifying deliveries for 24 hours. A dispatcher on a hosted store then
+pings the hook at most once a day: it records
+`dispatcher.webhook-ping-reserved` before any forge call, so a fresh process
+never pings twice in a day. See the
+[webhook protocol](references/remote-store-protocol.md#webhooks-v1).
+
 All worktrees share the main checkout's configuration and the user's saved
 credential. A service manager running as that user uses the same HOME and
 XDG_CONFIG_HOME, with no AB_STORE or AB_TOKEN exports. A fresh clone with
