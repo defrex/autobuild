@@ -112,6 +112,8 @@ const HUMAN_EVENT_NOTES = {
   'dispatcher.runtime-rolled-back': 'the dispatcher rolled back to its previous runtime',
   'dispatcher.upgrade-failed': 'a dispatcher upgrade failed',
   'dispatcher.kernel-git-unavailable': 'the dispatcher cannot run kernel git operations',
+  'forge.webhook-degraded':
+    'GitHub webhook delivery is degraded; check the repository webhook’s recent deliveries and its event subscriptions',
   'dispatcher.forge-readiness-failed': 'the dispatcher’s forge readiness check failed',
   'dispatcher.config-reloaded': 'a configuration change needs a dispatcher restart',
   'dispatcher.run-stopped': 'a dispatcher run stopped abnormally',
@@ -182,6 +184,7 @@ export function repositoryEventResolution(event: RepositoryEvent, repo: string):
     case 'dispatcher.runtime-rolled-back':
     case 'dispatcher.upgrade-failed':
     case 'dispatcher.kernel-git-unavailable':
+    case 'forge.webhook-degraded':
     case 'dispatcher.forge-readiness-failed':
     case 'dispatcher.config-reloaded':
     case 'dispatcher.run-stopped':

@@ -145,6 +145,24 @@ describe('repository line summaries', () => {
         null,
       ),
     ).toBe('Kernel Git recovered (git)')
+    expect(
+      summarizeEvent(
+        {
+          ...base,
+          type: 'forge.webhook-degraded',
+          payload: {
+            forge: 'github',
+            unannounced: [
+              { slug: 'a', changes: ['merge'], at: base.ts },
+              { slug: 'b', changes: ['pr-check', 'target'], at: base.ts },
+            ],
+          },
+        },
+        null,
+      ),
+    ).toBe(
+      `Forge webhook delivery degraded: 2 unannounced changes within 24h (a: merge; b: pr-check, target); forge safety poll every pass until a delivery after ${new Date(Date.parse(base.ts) + 24 * 3_600_000).toISOString()}`,
+    )
   })
 
   test('open-PR backpressure transitions render as repository lines', () => {

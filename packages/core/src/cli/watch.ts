@@ -25,6 +25,7 @@ import { isWorkDigest } from '../processes/repo-view'
 import { creationBuildSlug } from '../kernel/build-creation'
 import { landingFallbackReason } from '../kernel/landing-state'
 import { startTierOf } from '../ports/tickets/priority'
+import { WEBHOOK_UNANNOUNCED_WINDOW_MS } from '../kernel/webhook-delivery'
 /**
  * `ab watch` — the sessionless streaming half of the status family
  * (§8.2, §7.2). It follows the event logs of one, several, or all active
@@ -680,6 +681,16 @@ export function summarizeEvent(event: AbEvent | RepositoryEvent, state: BuildSta
       return `Kernel Git unavailable (${event.payload.executable}): ${singleLine(event.payload.detail)}`
     case 'dispatcher.kernel-git-recovered':
       return `Kernel Git recovered (${event.payload.executable})`
+    case 'forge.webhook-unannounced':
+      return `Forge webhook missed a change to build ${event.payload.slug}: ${event.payload.changes.join(', ')}`
+    case 'forge.webhook-degraded': {
+      const until = new Date(Date.parse(event.ts) + WEBHOOK_UNANNOUNCED_WINDOW_MS).toISOString()
+      return singleLine(
+        `Forge webhook delivery degraded: ${event.payload.unannounced.length} unannounced changes within 24h (${event.payload.unannounced.map((change) => `${change.slug}: ${change.changes.join(', ')}`).join('; ')}); forge safety poll every pass until a delivery after ${until}`,
+      )
+    }
+    case 'forge.webhook-recovered':
+      return `Forge webhook delivery verified again (delivery ${event.payload.deliveryId})`
     case 'dispatcher.open-pr-backpressure-engaged':
       return `Open-PR backpressure engaged: ${event.payload.openPrs} open root PRs ≥ ${event.payload.maxOpenPrs}; high, normal and low claims paused until ≤ ${event.payload.resumeOpenPrs}${event.payload.excludeHeld ? ' (held PRs excluded)' : ''}`
     case 'dispatcher.open-pr-backpressure-cleared':
