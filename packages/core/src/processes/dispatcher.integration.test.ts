@@ -8739,11 +8739,11 @@ describe('dispatcher — operator sandbox idle settlement (AUT-340)', () => {
       let hook: (() => Promise<void>) | undefined
       let rejectRead = false
       class HookStore extends MemoryBuildStore {
-        override async getRepoBuildDigests(repo: string) {
+        override async getRepoWakeHead(repo: string) {
           const pending = hook
           hook = undefined
           await pending?.()
-          return super.getRepoBuildDigests(repo)
+          return super.getRepoWakeHead(repo)
         }
         override async getRepo(repo: string) {
           if (rejectRead) throw new Error('decision read failed')
@@ -17260,16 +17260,13 @@ test('a failing janitor costs fresh dispatchers the pinned requests at 100 and 1
     getLatestArtifactMeta: 1,
     getReducerValue: 15,
     getRepo: 4,
-    getRepoBuildDigests: 1,
     getRepoWakeHead: 1,
-    listBuilds: 1,
     listWorkBuilds: 5,
     putRepoArtifact: 1,
   }
-  const firstTick = { ...failingTick, getBuild: 1 }
   expect(result.vectors).toEqual({
     // The first failure is visited by the forge safety poll, not as due.
-    start: { ...firstTick, getReducerValue: 14 },
+    start: failingTick,
     preAttention: failingTick,
     attention: { ...failingTick, append: 2 },
     preLimit: failingTick,

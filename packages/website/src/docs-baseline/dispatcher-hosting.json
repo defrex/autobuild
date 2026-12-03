@@ -4,7 +4,7 @@
   "title": "Dispatcher hosting",
   "group": "reference",
   "description": "Run a local dispatcher with local or remote workspaces over durable state.",
-  "textHash": "e74ad016c3ca4334dc827a4fdc2e4fee1f75a6b5d523807a0ac768ff7a0e72ca",
+  "textHash": "cf15cd4a8904cd833e9ec366f1c742304c0ce4f43187542c11a4445f4f325196",
   "headings": [
     "Responsibility",
     "Viewing from a local checkout",
