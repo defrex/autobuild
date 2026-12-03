@@ -485,6 +485,58 @@ export const repoWakePositions = sqliteTable('repo_wake_positions', {
   position: integer('position').notNull(),
 })
 
+/** Each build's landing facts and the confirmed landing it is indexed under
+ * (`landed_sha` set only while confirmed), behind `listLandings` (SPEC §7.2). */
+export const buildLandingFacts = sqliteTable(
+  'build_landing_facts',
+  {
+    slug: text('slug')
+      .primaryKey()
+      .references(() => builds.slug, { onDelete: 'cascade' }),
+    repo: text('repo').notNull(),
+    node: integer('node').notNull().default(0),
+    mergedSha: text('merged_sha'),
+    aborted: integer('aborted').notNull().default(0),
+    prClosed: integer('pr_closed').notNull().default(0),
+    contributionLanding: text('contribution_landing'),
+    contribution: text('contribution'),
+    landedSha: text('landed_sha'),
+    landedContribution: text('landed_contribution'),
+  },
+  (t) => [
+    index('build_landing_sha')
+      .on(t.repo, t.landedSha, t.slug)
+      .where(sql`${t.landedSha} IS NOT NULL`),
+    index('build_landing_unrecorded')
+      .on(t.repo, t.slug)
+      .where(
+        sql`${t.node} = 1 AND ${t.mergedSha} IS NOT NULL AND ${t.contributionLanding} IS NOT ${t.mergedSha}`,
+      ),
+  ],
+)
+
+/** The identities each confirmed landing transports. */
+export const buildLandingTransports = sqliteTable(
+  'build_landing_transports',
+  {
+    slug: text('slug')
+      .notNull()
+      .references(() => builds.slug, { onDelete: 'cascade' }),
+    repo: text('repo').notNull(),
+    identity: text('identity').notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.slug, t.identity] }),
+    index('build_landing_transport').on(t.repo, t.identity, t.slug),
+  ],
+)
+
+/** Each repository's landing revision. */
+export const repoLandingRevisions = sqliteTable('repo_landing_revisions', {
+  repo: text('repo').primaryKey(),
+  revision: integer('revision').notNull(),
+})
+
 export const operatorPresence = sqliteTable(
   'operator_presence',
   {

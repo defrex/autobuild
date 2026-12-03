@@ -225,6 +225,22 @@ export {
   resolveSlotIdle,
   resolveWorkBuildQuery,
 } from './wake-index'
+export {
+  confirmedLanding,
+  foldLandingEvent,
+  initialLandingFacts,
+  LANDING_FACT_EVENT_TYPES,
+  landingChanged,
+  transportedBy,
+  unrecordedNode,
+} from './landing-facts'
+export type { LandingFacts } from './landing-facts'
+export {
+  LANDING_QUERY_MAX_KEYS,
+  orderLandings,
+  resolveLandingQuery,
+} from './landing-index'
+export type { LandingEntry, LandingQuery, ResolvedLandingQuery } from './landing-index'
 export type {
   RelatedBuild,
   RelatedBuildQuery,

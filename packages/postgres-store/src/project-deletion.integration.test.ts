@@ -522,11 +522,13 @@ test.skipIf(!url)(
     await f.sql`UPDATE ab_schema_migrations SET version=18,checksum=${SCHEMA_V18_CHECKSUM}`
     await migratePostgres(f.address)
     await f.sql`INSERT INTO repo_wake_positions (repo, position) VALUES (${repo}, 5)`
+    await f.sql`INSERT INTO repo_landing_revisions (repo, revision) VALUES (${repo}, 3)`
     const deletion = new PostgresProjectDeletion(f.sql, f.maintenance)
     await deletion.delete(f.actor, repo, (await deletion.preview(f.actor, repo)).token)
     expect(f.objects.size).toBe(0)
     expect((await f.sql`SELECT * FROM repo_streams WHERE repo=${repo}`).length).toBe(0)
     expect(await f.sql`SELECT 1 FROM repo_wake_positions WHERE repo=${repo}`).toHaveLength(0)
+    expect(await f.sql`SELECT 1 FROM repo_landing_revisions WHERE repo=${repo}`).toHaveLength(0)
   },
 )
 

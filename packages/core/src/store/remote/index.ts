@@ -68,6 +68,8 @@ export type {
   SlotIdleVerdict,
   WorkBuildQuery,
 } from '../wake-index'
+export { landingEntry, landingQueryBody, resolveLandingQuery } from '../landing-index'
+export type { LandingEntry, LandingQuery } from '../landing-index'
 
 export {
   creationBuildSlug,

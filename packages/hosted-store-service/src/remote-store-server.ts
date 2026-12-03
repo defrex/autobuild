@@ -9,6 +9,8 @@ import {
 import { scanCadenceWriteSchema } from '@defrex/autobuild/remote-store'
 import {
   BuildFeedValidationError,
+  landingQueryBody,
+  resolveLandingQuery,
   parseBuildPageFilterParams,
   parseBuildPageLimitParam,
   parseChangePosition,
@@ -605,7 +607,9 @@ export function createStoreServer(opts: StoreServerOptions): StoreServer {
       ((new URL(req.url).pathname.endsWith('/reducer-values') &&
         (kind === 'build' || kind === 'repo')) ||
         // A rollup read is a read, not a delegated write.
-        (new URL(req.url).pathname.endsWith('/rollup-values') && kind === 'repo'))
+        (new URL(req.url).pathname.endsWith('/rollup-values') && kind === 'repo') ||
+        // So is a landing-index query, whose key lists travel as a body.
+        (new URL(req.url).pathname.endsWith('/landings') && kind === 'repo'))
     if (value.kind === 'delegated' && req.method !== 'GET' && !valueRead) {
       const grant = value.delegation
       if (kind === 'build') {
@@ -1873,7 +1877,30 @@ export function createStoreServer(opts: StoreServerOptions): StoreServer {
           })),
         )
       }
+      // The landing index (SPEC §7.2): a keyed read whose key lists travel as
+      // a body, answered like the work-build index for journal-less
+      // repositories. The echo tells a client this server applied the query.
+      if (segments.length === 3 && segments[2] === 'landings' && req.method === 'POST') {
+        const body = await readBody(req, z.unknown())
+        return json(
+          200,
+          await buildFeedRead(async () => {
+            const query = resolveLandingQuery(body)
+            return {
+              query: query.kind,
+              landings: await store.listLandings(repo, landingQueryBody(query)),
+            }
+          }),
+        )
+      }
       if (segments.length === 3 && req.method === 'GET') {
+        if (segments[2] === 'landing-revision')
+          return json(
+            200,
+            await buildFeedRead(async () => ({
+              revision: await store.getRepoLandingRevision(repo),
+            })),
+          )
         if (segments[2] === 'change-position')
           return json(200, {
             position: await store.getRepoChangePosition(repo),

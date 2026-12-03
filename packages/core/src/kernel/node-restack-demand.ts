@@ -32,15 +32,17 @@ export function presenceRestackPath(
 }
 
 /** Canonical semantic evidence only: polling facts and journal positions do not
- * invalidate an assessment, but unchanged-head landing proofs do. */
+ * invalidate an assessment, but unchanged-head landing proofs do. `landingKey`
+ * is the repository landing revision (`landingRevisionKey`), which moves
+ * whenever a confirmed landing changes. */
 export function restackAvailabilityFingerprint(
   state: BuildState,
   branch: string,
   parentBranch: string,
   head: string,
   parent: string,
-  evidence: PresenceInputs,
-  landingKey = restackLandingKey(evidence.landings),
+  evidence: Pick<PresenceInputs, 'states'>,
+  landingKey: string,
 ): string {
   const requests = Object.values(state.nodeRestack?.requests ?? {})
     .map((r) => [
@@ -93,12 +95,4 @@ export function actionableRestackDemand(state: BuildState, fingerprint: string):
       ),
     },
   })
-}
-
-/** Hash shared landing evidence once, not once per considered node. */
-export function restackLandingKey(landings: PresenceInputs['landings']): string {
-  const canonical = landings
-    .map((l) => [l.slug, l.sha, [...new Set(l.contribution ?? [])].sort()])
-    .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))
-  return createHash('sha256').update(JSON.stringify(canonical)).digest('hex')
 }

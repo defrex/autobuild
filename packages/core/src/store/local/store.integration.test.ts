@@ -41,7 +41,12 @@ import {
   SqliteBuildStore,
 } from './store'
 import * as heads from './ticket-asset-heads'
-import { ensureDispatchFacts, workBuildsQuery, SLOT_CANDIDATES_SQL } from './wake-index'
+import {
+  DISPATCH_FACTS_TRIGGER_VERSION,
+  ensureDispatchFacts,
+  workBuildsQuery,
+  SLOT_CANDIDATES_SQL,
+} from './wake-index'
 import { checkRawWakeWriters, seedWakeHistory } from '../contract-wake'
 
 const mkdtemp = temporaryDirectories(afterEach)
@@ -1236,14 +1241,29 @@ function dropDispatchFacts(sqlite: Database): void {
   sqlite.exec(`DROP TABLE build_pending_attachments; DROP TABLE build_pending_rejections;
     DROP TABLE node_poll_observations; DROP TABLE build_node_targets; DROP TABLE build_published_shas;
     DROP TABLE build_dispatch_facts; DROP TABLE repo_wake_positions;`)
+  dropLandingFacts(sqlite)
 }
 
-/** Restore the schema preceding the duty indexes, retaining upstream v2 facts. */
-function downgradeDispatchFacts(sqlite: Database, version: 1 | 2): void {
+/** Remove the landing index, as a database from before version 4 has none. */
+function dropLandingFacts(sqlite: Database): void {
+  sqlite.exec(`DROP TABLE build_landing_transports; DROP TABLE build_landing_facts;
+    DROP TABLE repo_landing_revisions;`)
+}
+
+/** Restore an older version's schema: version 3 lacks the landing index;
+ * versions 1 and 2 also the duty indexes, retaining upstream v2 facts. */
+function downgradeDispatchFacts(sqlite: Database, version: 1 | 2 | 3): void {
   for (const { name } of sqlite
     .query("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'ab_dispatch_%'")
     .all() as { name: string }[])
     sqlite.exec(`DROP TRIGGER "${name}"`)
+  dropLandingFacts(sqlite)
+  if (version === 3) {
+    sqlite.exec(
+      'CREATE TRIGGER ab_dispatch_legacy_v3 AFTER INSERT ON repo_wake_positions BEGIN SELECT 1; END',
+    )
+    return
+  }
   for (const index of ['execution', 'ticket_wait', 'node', 'open_pr', 'slot', 'related_ticket'])
     sqlite.exec(`DROP INDEX build_dispatch_${index}`)
   sqlite.exec('DROP TABLE build_node_targets')
@@ -1279,6 +1299,11 @@ function wakeIndexRows(sqlite: Database) {
     ).map(({ wake_position: _, optimization_state, ...rest }) => ({
       ...rest,
       optimization_state: parse(optimization_state),
+      // A node that never wrote an optimization fact has no state either
+      // way; only a current append stamps its fold version.
+      ...(optimization_state === null && rest.optimization_written_through === null
+        ? { optimization_version: null, optimization_folded_through: null }
+        : {}),
     })),
     targets: sqlite.query('SELECT * FROM build_node_targets ORDER BY slug, node').all(),
     attachments: sqlite.query('SELECT * FROM build_pending_attachments ORDER BY slug').all(),
@@ -1294,6 +1319,29 @@ function wakeIndexRows(sqlite: Database) {
       current: parse(row.current),
       at_checkpoint: parse(row.at_checkpoint),
     })),
+    landings: (
+      sqlite.query('SELECT * FROM build_landing_facts ORDER BY slug').all() as Record<
+        string,
+        unknown
+      >[]
+    ).map((row) => ({
+      ...row,
+      contribution: parse(row.contribution),
+      landed_contribution: parse(row.landed_contribution),
+    })),
+    transports: sqlite
+      .query('SELECT * FROM build_landing_transports ORDER BY slug, identity')
+      .all(),
+  }
+}
+
+/** Every landing answer for the seeded history, and the revision's sign. */
+async function landingAnswers(store: SqliteBuildStore) {
+  const slugs = (await store.listBuildsForRepo('repo')).map((record) => record.slug)
+  return {
+    confirmed: await store.listLandings('repo', { slugs }),
+    unrecorded: await store.listLandings('repo', { unrecordedNodes: true }),
+    landed: (await store.getRepoLandingRevision('repo')) !== '0',
   }
 }
 
@@ -1332,14 +1380,25 @@ test('the wake index backfill matches its triggers and initializes wake position
   }
 })
 
-for (const version of [1, 2] as const)
-  test(`a version-${version} wake index upgrades once to version-3 facts`, async () => {
+for (const version of [1, 2, 3] as const)
+  test(`a version-${version} wake index upgrades once to current facts`, async () => {
     const clock = manualClock()
     const store = openLocalStore(await freshRoot(), { clock })
     try {
       await seedWakeHistory(store, clock, 'repo')
       const sqlite = sqliteOf(store)
+      // A version-3 file keeps its idle slot verdicts: its v3 facts are not
+      // backfilled again.
+      if (version === 3) {
+        const { builds } = await store.listBuildsChangedSince('repo', '0')
+        const open = builds.find((build) => build.slug === 'h-open')!
+        expect(await store.recordSlotIdle('repo', 'h-open', { ...open, rules: 'r' })).toBe(true)
+      }
       const maintained = wakeIndexRows(sqlite)
+      const answers = await landingAnswers(store)
+      expect(answers.confirmed.map((landing) => landing.slug)).toEqual(['h-landed', 'h-merged'])
+      expect(answers.unrecorded.map((landing) => landing.slug)).toEqual(['h-unrecorded'])
+      expect(answers.landed).toBe(true)
       const wake = () =>
         sqlite
           .query('SELECT slug, wake_position, work, due_at FROM build_dispatch_facts ORDER BY slug')
@@ -1349,6 +1408,7 @@ for (const version of [1, 2] as const)
       downgradeDispatchFacts(sqlite, version)
       ensureDispatchFacts(sqlite)
       expect(wakeIndexRows(sqlite)).toEqual(maintained)
+      expect(await landingAnswers(store)).toEqual(answers)
       expect(wake()).toEqual(before)
       expect([
         await store.getRepoWakeHead('repo'),
@@ -1477,12 +1537,15 @@ test('wake index triggers replace lower versions and leave higher ones alone', a
   await first.close()
   const second = openLocalStore(root)
   expect(names(second)).toEqual(installed)
-  sqliteOf(second).exec(`DROP TRIGGER ab_dispatch_lease_v3; ${stub('ab_dispatch_future_v4')}`)
+  const current = DISPATCH_FACTS_TRIGGER_VERSION
+  sqliteOf(second).exec(
+    `DROP TRIGGER ab_dispatch_lease_v${current}; ${stub(`ab_dispatch_future_v${current + 1}`)}`,
+  )
   await second.close()
   const third = openLocalStore(root)
   try {
-    expect(names(third)).toContain('ab_dispatch_future_v4')
-    expect(names(third)).not.toContain('ab_dispatch_lease_v3')
+    expect(names(third)).toContain(`ab_dispatch_future_v${current + 1}`)
+    expect(names(third)).not.toContain(`ab_dispatch_lease_v${current}`)
   } finally {
     await third.close()
   }

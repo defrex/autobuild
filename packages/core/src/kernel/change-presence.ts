@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { TicketRef } from '../ontology'
-import type { BuildRecord, BuildDigest } from '../store/types'
+import type { BuildRecord, BuildDigest, BuildStore } from '../store/types'
+import { LANDING_QUERY_MAX_KEYS } from '../store/landing-index'
 import type { CurrentBuildFacts } from '../store/reduced-reads'
 import type { BuildState } from './reducer'
 import type { NodeGit } from './node-restack'
@@ -95,15 +96,172 @@ function expandLandings(
 }
 
 /** Exact Git ancestry plus confirmed landing facts handles trailerless squash
- * commits. No optimistic writer intent or source lifecycle is consulted. */
+ * commits. No optimistic writer intent or source lifecycle is consulted. A
+ * landing source answers with only the landings this head's history can
+ * consult (`landingsFor`), which gives the same answer as every landing. */
 export async function observePresence(
   git: NodeGit,
   head: string,
-  landings: LandingEvidence[],
+  landings: LandingEvidence[] | LandingSource,
   aliases = new Map<string, string>(),
   includeForeign = false,
 ): Promise<ChangeIdentity[]> {
-  return projectPresence(await presenceWitness(git, head), landings, aliases, includeForeign)
+  const witness = await presenceWitness(git, head)
+  return projectPresence(
+    witness,
+    Array.isArray(landings)
+      ? landings
+      : await landingsFor(landings, witness, aliases, includeForeign),
+    aliases,
+    includeForeign,
+  )
+}
+
+/** Confirmed landing evidence read by key, never listed whole. */
+export interface LandingSource {
+  /** The confirmed landings whose slug is in `slugs`, whose merged SHA is in
+   * `shas`, or that transport an identity in `transports`. */
+  lookup(query: {
+    slugs?: string[]
+    shas?: string[]
+    transports?: string[]
+  }): Promise<LandingEvidence[]>
+}
+
+export interface StoreLandingSource extends LandingSource {
+  /** A landing the caller has just established and the store does not yet
+   * confirm (a node's contribution recorded before its merge is). It wins
+   * over the store's entry for the same slug for the rest of the operation. */
+  add(landing: LandingEvidence): void
+}
+
+type LandingKeys = { slugs?: string[]; shas?: string[]; transports?: string[] }
+
+const matchesKeys = (landing: LandingEvidence, keys: LandingKeys): boolean =>
+  !!keys.slugs?.includes(landing.slug) ||
+  !!keys.shas?.includes(landing.sha) ||
+  (keys.transports !== undefined &&
+    transportedBy(landing).some((id) => keys.transports!.includes(id)))
+
+/**
+ * The store's landing index for one operation: one transaction, or one
+ * recovery call. Each key is read once and remembered for the operation's
+ * life only, never per process or across passes; lookups are chunked at
+ * `LANDING_QUERY_MAX_KEYS` and cost what their keys and matches cost.
+ */
+export function storeLandingSource(
+  store: Pick<BuildStore, 'listLandings'>,
+  repo: string,
+): StoreLandingSource {
+  const memo = {
+    slugs: new Map<string, LandingEvidence[]>(),
+    shas: new Map<string, LandingEvidence[]>(),
+    transports: new Map<string, LandingEvidence[]>(),
+  }
+  const overlay = new Map<string, LandingEvidence>()
+  const kinds = ['slugs', 'shas', 'transports'] as const
+  return {
+    add(landing) {
+      overlay.set(landing.slug, landing)
+    },
+    async lookup(keys) {
+      const missing = kinds.flatMap((kind) =>
+        [...new Set(keys[kind] ?? [])]
+          .filter((key) => !memo[kind].has(key))
+          .map((key) => [kind, key] as const),
+      )
+      for (let start = 0; start < missing.length; start += LANDING_QUERY_MAX_KEYS) {
+        const chunk = missing.slice(start, start + LANDING_QUERY_MAX_KEYS)
+        const query: Record<(typeof kinds)[number], string[]> = {
+          slugs: [],
+          shas: [],
+          transports: [],
+        }
+        for (const [kind, key] of chunk) query[kind].push(key)
+        const found = (await store.listLandings(repo, query)).map(
+          (entry): LandingEvidence => ({
+            slug: entry.slug,
+            sha: entry.sha,
+            ...(entry.contribution !== undefined
+              ? { contribution: entry.contribution as ChangeIdentity[] }
+              : {}),
+          }),
+        )
+        for (const [kind, key] of chunk)
+          memo[kind].set(
+            key,
+            found.filter((landing) => matchesKeys(landing, { [kind]: [key] })),
+          )
+      }
+      const answer = new Map<string, LandingEvidence>()
+      for (const kind of kinds)
+        for (const key of keys[kind] ?? [])
+          for (const landing of memo[kind].get(key)!)
+            if (!overlay.has(landing.slug)) answer.set(landing.slug, landing)
+      for (const landing of overlay.values())
+        if (matchesKeys(landing, keys)) answer.set(landing.slug, landing)
+      return [...answer.values()]
+    },
+  }
+}
+
+/** Every confirmed landing `expandLandings` can consult from `seeds`: those
+ * keyed (`build:<slug>`, `foreign:<sha>`) by a seed, then by each identity
+ * they transport, to a fixpoint. One lookup per round. */
+export async function forwardClosure(
+  source: LandingSource,
+  seeds: Iterable<ChangeIdentity>,
+): Promise<LandingEvidence[]> {
+  const visited = new Set<ChangeIdentity>()
+  const found = new Map<string, LandingEvidence>()
+  let frontier = [...seeds]
+  while (frontier.length > 0) {
+    const fresh = [...new Set(frontier)].filter((id) => !visited.has(id))
+    if (fresh.length === 0) break
+    for (const id of fresh) visited.add(id)
+    const slugs = fresh.flatMap((id) => (id.startsWith('build:') ? [id.slice(6)] : []))
+    const shas = fresh.flatMap((id) => (id.startsWith('foreign:') ? [id.slice(8)] : []))
+    frontier = []
+    for (const landing of await source.lookup({ slugs, shas })) {
+      if (found.has(landing.slug)) continue
+      found.set(landing.slug, landing)
+      frontier.push(...transportedBy(landing))
+    }
+  }
+  return [...found.values()]
+}
+
+/**
+ * The confirmed landings `projectPresence(witness, …)` can consult, so that
+ * projecting over them answers exactly as projecting over every confirmed
+ * landing. `expandLandings` only reads landings keyed by an identity it
+ * visits, and its visits start from the witness's trailers and every
+ * commit's two foreign proofs: the forward closure of those seeds holds every
+ * such landing. Without `includeForeign`, `relevantForeign` is only tested
+ * for each commit's original foreign identity, so the landings transporting
+ * those identities are added too. Every member is a real confirmed landing,
+ * so the extra ones change nothing.
+ */
+export async function landingsFor(
+  source: LandingSource,
+  witness: PresenceWitness,
+  aliases: Map<string, string>,
+  includeForeign: boolean,
+): Promise<LandingEvidence[]> {
+  const seeds: ChangeIdentity[] = [...witness.identities]
+  const tested = new Set<ChangeIdentity>()
+  for (const sha of witness.commits) {
+    const foreign: ChangeIdentity = `foreign:${originalForeign(sha, aliases)}`
+    seeds.push(foreign, `foreign:${sha}`)
+    if (!aliases.has(sha)) tested.add(foreign)
+  }
+  const landings = new Map(
+    (await forwardClosure(source, seeds)).map((landing) => [landing.slug, landing]),
+  )
+  if (!includeForeign && tested.size > 0)
+    for (const landing of await source.lookup({ transports: [...tested] }))
+      if (!landings.has(landing.slug)) landings.set(landing.slug, landing)
+  return [...landings.values()]
 }
 
 /** Full reachable history of a sampled head. In-memory only: it is the
@@ -152,8 +310,9 @@ export interface PresenceNeeds {
   builds: `build:${string}`[]
 }
 
-const transportedBy = (landing: LandingEvidence): ChangeIdentity[] =>
-  landing.contribution ?? [`build:${landing.slug}`]
+function transportedBy(landing: LandingEvidence): ChangeIdentity[] {
+  return landing.contribution ?? [`build:${landing.slug}`]
+}
 
 /** The reverse proof closure of `query`: every SHA and direct trailer whose
  * reachability could derive a queried identity. A landing enters only when it
@@ -319,7 +478,7 @@ export async function ownedContribution(
   git: NodeGit,
   base: string,
   head: string,
-  landings: LandingEvidence[],
+  landings: LandingEvidence[] | LandingSource,
   aliases: Map<string, string>,
 ): Promise<ChangeIdentity[]> {
   const check = await git.exec(['git', 'merge-base', '--is-ancestor', base, head], {
@@ -336,7 +495,11 @@ export async function ownedContribution(
     else result.push(`foreign:${originalForeign(commit.sha, aliases)}`)
     proofs.push(`foreign:${commit.sha}`, `foreign:${originalForeign(commit.sha, aliases)}`)
   }
-  return expandLandings(result, proofs, landings)
+  return expandLandings(
+    result,
+    proofs,
+    Array.isArray(landings) ? landings : await forwardClosure(landings, [...result, ...proofs]),
+  )
 }
 
 export interface PresenceInputs {
@@ -353,6 +516,15 @@ export async function presenceInputs(
   destinations: Iterable<string> = [],
   landings = confirmedLandings(entries),
 ): Promise<PresenceInputs> {
+  return { entries, ...(await presenceAncestry(store, destinations)), landings }
+}
+
+/** The destinations' states and their target ancestry, and the foreign
+ * aliases those carry: one facts read per build on the ancestry. */
+export async function presenceAncestry(
+  store: { buildFacts(slug: string): Promise<CurrentBuildFacts> },
+  destinations: Iterable<string>,
+): Promise<Pick<PresenceInputs, 'states' | 'aliases'>> {
   const states = new Map<string, BuildState>()
   const aliases = new Map<string, string>()
   const pending = [...destinations]
@@ -365,7 +537,17 @@ export async function presenceInputs(
       aliases.set(sha, original)
     if (state.target) pending.push(state.target.build)
   }
-  return { entries, states, aliases, landings }
+  return { states, aliases }
+}
+
+/** The availability fingerprint's landing component: the repository landing
+ * revision, one keyed read that moves exactly when a confirmed landing
+ * changes. Shared by the dispatcher's shortcut and the node transaction. */
+export async function landingRevisionKey(
+  store: Pick<BuildStore, 'getRepoLandingRevision'>,
+  repo: string,
+): Promise<string> {
+  return `landings:${await store.getRepoLandingRevision(repo)}`
 }
 
 /** Shared once per dispatcher tick from the existing batched digest read. */

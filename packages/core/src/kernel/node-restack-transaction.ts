@@ -2,8 +2,13 @@ import { nodeRestackDemand, restackAvailabilityFingerprint } from './node-restac
 import { observeTarget } from './target-observation'
 import { deferMixedVersion, MixedVersionDeferral } from './mixed-version'
 import { suspendNativeLanding } from './landing-publication'
-import { observePresence, presenceInputs } from './change-presence'
-import { readBuildDigests, readBuildFacts } from '../store/reduced-reads'
+import {
+  landingRevisionKey,
+  observePresence,
+  presenceAncestry,
+  storeLandingSource,
+} from './change-presence'
+import { readBuildFacts } from '../store/reduced-reads'
 import type { BuildStore } from '../store/types'
 import type { EventWrite } from '../events/catalog'
 import { KERNEL } from '../events/envelope'
@@ -87,19 +92,19 @@ export async function runNodeTransaction(
   }
   const record = await deps.store.getBuild(deps.slug)
   if (!record) throw new Error('missing node build')
-  // Every repository build, mixed-version deferred ones included: the
-  // dispatcher's availability batch mirrors this set so both fingerprints agree.
-  const records = await deps.store.listBuildsForRepo(record.repo)
-  const digests = await readBuildDigests(deps.store, record.repo)
-  const entries = records.flatMap((record) => {
-    const digest = digests.get(record.slug)
-    return digest ? [{ record, digest }] : []
-  })
-  const evidence = await presenceInputs(
-    { buildFacts: async (slug) => (await readBuildFacts(deps.store, slug)).value },
-    entries,
-    [deps.slug],
-  )
+  // Landing evidence comes from the store's landing index, which covers every
+  // repository build, mixed-version deferred ones included. The revision is
+  // read before any landing, so a landing recorded meanwhile can only make
+  // the recorded fingerprint stale, never falsely current; the dispatcher's
+  // availability shortcut reads the same key.
+  const landingKey = await landingRevisionKey(deps.store, record.repo)
+  const evidence = {
+    ...(await presenceAncestry(
+      { buildFacts: async (slug) => (await readBuildFacts(deps.store, slug)).value },
+      [deps.slug],
+    )),
+    landings: storeLandingSource(deps.store, record.repo),
+  }
   let node = state.nodeRestack
   if (!node?.active) {
     if (!node?.contributionBase && !state.nodeOpened?.sha)
@@ -217,6 +222,7 @@ export async function runNodeTransaction(
       expected,
       parent,
       evidence,
+      landingKey,
     )
     if (node?.availability?.fingerprint !== fingerprint)
       await append({

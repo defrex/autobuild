@@ -1,6 +1,5 @@
 import { expect, test } from 'bun:test'
-import { nodeRestackDemand, presenceRestackPath, restackLandingKey } from './node-restack-demand'
-import { confirmedLandings, type PresenceBuild } from './change-presence'
+import { nodeRestackDemand, presenceRestackPath } from './node-restack-demand'
 import { reduceBuild, type BuildState } from './reducer'
 import { advanceNodeRestack, type NodeRestackState } from './node-restack-state'
 import type { AbEvent } from '../events/catalog'
@@ -123,14 +122,10 @@ test('durable negative availability uses canonical evidence and invalidates on s
       },
     },
   }
-  const evidence = {
-    entries: [],
-    states: new Map([['node', state]]),
-    aliases: new Map(),
-    landings: [],
-  }
+  const evidence = { states: new Map([['node', state]]) }
+  const LANDINGS = 'landings:4'
   const key = () =>
-    restackAvailabilityFingerprint(state, 'node', 'main', 'head', 'parent', evidence)
+    restackAvailabilityFingerprint(state, 'node', 'main', 'head', 'parent', evidence, LANDINGS)
   const fingerprint = key()
   expect(actionableRestackDemand(state, fingerprint)).toBe(true)
   advanceNodeRestack(state.nodeRestack, [
@@ -155,26 +150,38 @@ test('durable negative availability uses canonical evidence and invalidates on s
   expect(actionableRestackDemand(structuredClone(state), key())).toBe(false)
   state.lastSeq++
   expect(key()).toBe(fingerprint)
-  for (const changed of [
-    { ...evidence, landings: [{ slug: 'missing', sha: 'parent' }] },
-    {
-      ...evidence,
-      states: new Map([
-        [
-          'node',
-          { ...state, target: { build: 'new-parent', ticket: { source: 'fake', id: 'P' } } },
-        ],
-      ]),
-    },
-  ]) {
-    const next = restackAvailabilityFingerprint(state, 'node', 'main', 'head', 'parent', changed)
+  // A confirmed landing moves the repository landing revision, which is
+  // the fingerprint's landing component.
+  for (const [changed, landings] of [
+    [evidence, 'landings:5'],
+    [
+      {
+        states: new Map([
+          [
+            'node',
+            { ...state, target: { build: 'new-parent', ticket: { source: 'fake', id: 'P' } } },
+          ],
+        ]),
+      },
+      LANDINGS,
+    ],
+  ] as const) {
+    const next = restackAvailabilityFingerprint(
+      state,
+      'node',
+      'main',
+      'head',
+      'parent',
+      changed,
+      landings,
+    )
     expect(next).not.toBe(fingerprint)
     expect(actionableRestackDemand(state, next)).toBe(true)
   }
   expect(
     actionableRestackDemand(
       state,
-      restackAvailabilityFingerprint(state, 'node', 'main', 'push', 'parent', evidence),
+      restackAvailabilityFingerprint(state, 'node', 'main', 'push', 'parent', evidence, LANDINGS),
     ),
   ).toBe(true)
   const mixed = structuredClone(state)
@@ -197,13 +204,29 @@ test('durable negative availability uses canonical evidence and invalidates on s
     },
   ])
     expect(
-      restackAvailabilityFingerprint(next, 'node', 'main', 'head', 'parent', evidence),
+      restackAvailabilityFingerprint(next, 'node', 'main', 'head', 'parent', evidence, LANDINGS),
     ).not.toBe(fingerprint)
   expect(
-    restackAvailabilityFingerprint(state, 'node', 'main', 'head', 'changed-parent', evidence),
+    restackAvailabilityFingerprint(
+      state,
+      'node',
+      'main',
+      'head',
+      'changed-parent',
+      evidence,
+      LANDINGS,
+    ),
   ).not.toBe(fingerprint)
   expect(
-    restackAvailabilityFingerprint(state, 'node', 'new-branch', 'head', 'parent', evidence),
+    restackAvailabilityFingerprint(
+      state,
+      'node',
+      'new-branch',
+      'head',
+      'parent',
+      evidence,
+      LANDINGS,
+    ),
   ).not.toBe(fingerprint)
   expect(
     actionableRestackDemand(
@@ -264,9 +287,9 @@ test('durable negative availability uses canonical evidence and invalidates on s
     nodeRestack: { ...state.nodeRestack, foreignAliases: { z: 'a', y: 'b' } },
   }
   const a = { ...evidence, states: new Map([['node', aliases]]) }
-  expect(restackAvailabilityFingerprint(state, 'node', 'main', 'head', 'parent', a)).not.toBe(
-    fingerprint,
-  )
+  expect(
+    restackAvailabilityFingerprint(state, 'node', 'main', 'head', 'parent', a, LANDINGS),
+  ).not.toBe(fingerprint)
   const b = {
     ...evidence,
     states: new Map([
@@ -276,27 +299,7 @@ test('durable negative availability uses canonical evidence and invalidates on s
       ],
     ]),
   }
-  expect(restackAvailabilityFingerprint(state, 'node', 'main', 'head', 'parent', a)).toBe(
-    restackAvailabilityFingerprint(state, 'node', 'main', 'head', 'parent', b),
+  expect(restackAvailabilityFingerprint(state, 'node', 'main', 'head', 'parent', a, LANDINGS)).toBe(
+    restackAvailabilityFingerprint(state, 'node', 'main', 'head', 'parent', b, LANDINGS),
   )
-})
-
-test('only a confirmed landing changes the landing key; an unlanded deferred build adds none', () => {
-  const entry = (slug: string, mergedSha?: string) =>
-    ({
-      record: { slug },
-      digest: {
-        slug,
-        observations: [],
-        compatibility: { decisiveFacts: 1 },
-        ...(mergedSha ? { mergedSha } : {}),
-      },
-    }) as unknown as PresenceBuild
-  const base = [entry('proof', 'a'.repeat(40))]
-  const key = restackLandingKey(confirmedLandings(base))
-  const unlanded = [...base, entry('deferred-unlanded')]
-  expect(confirmedLandings(unlanded)).toEqual(confirmedLandings(base))
-  expect(restackLandingKey(confirmedLandings(unlanded))).toBe(key)
-  const landed = [...base, entry('deferred-landed', 'b'.repeat(40))]
-  expect(restackLandingKey(confirmedLandings(landed))).not.toBe(key)
 })
