@@ -1300,6 +1300,12 @@ the change counter does not move. `listBuildsChangedSince(repo, position,
 { wake: true })` answers the same shape from wake positions and the wake head,
 and `getRepoWakeHead(repo)` reads the head alone.
 
+**Local wake.** A watch-mode dispatcher on a local store reads the wake head
+before each tick. While it sleeps after a successful tick, it rereads the head
+once a second and starts the next tick early when the head differs. The sleep
+never exceeds the tick interval, a failed tick keeps the plain interval, and a
+dispatcher on a remote store makes no read while it sleeps.
+
 `listWorkBuilds(repo, query?)` lists the **work builds**: every open build,
 plus each completed build that still owes a duty, which is
 `workspace-release` (merged with a workspace never released),
