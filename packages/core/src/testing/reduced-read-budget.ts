@@ -458,6 +458,9 @@ export async function reducedReadBudget(opts: {
         exec,
         launchRunner: async () => 'scheduled',
       })
+    // Both lengths carry the dispatcher's bounded pass state (#1493) before
+    // the deferred-scan probe, so the probe compares history alone.
+    await dispatcher().tick({ acceptNewWork: false })
     await dispatcher().observeReady()
     // A fresh journal anchor per length keeps the cadence counts identical.
     const latest = (await readRepositoryFacts(cold, repo)).value.scan

@@ -2628,7 +2628,8 @@ describe('abDispatch local wake (SPEC §7.2)', () => {
         () => ({ ...fx.wire(), storeRef: 'https://store.example.test' }),
       )
       expect(sleeps).toEqual([10_000, 10_000])
-      expect(heads).toBe(0)
+      // Only each pass's own janitor wake read (#1493); the gaps add none.
+      expect(heads).toBe(2)
     } finally {
       stop.abort()
       await fx.cleanup()
@@ -8746,7 +8747,13 @@ describe('abDispatch interactive keyboard controls', () => {
       input.paste('pasted')
       await new Promise((resolve) => setTimeout(resolve, 700))
       expect(controlHistory(await fx.store.getEvents('watch-work'))).toEqual(controlHistory(before))
-      expect(await fx.store.getRepoEvents(fx.origin)).toEqual(repoBefore)
+      // The dispatcher's own passes keep writing in the background (a pass
+      // that woke work settles with a further pass, #1493); the keys add nothing.
+      const operatorEvents = (events: typeof repoBefore) =>
+        events.filter((event) => event.actor.kind !== 'dispatcher')
+      expect(operatorEvents(await fx.store.getRepoEvents(fx.origin))).toEqual(
+        operatorEvents(repoBefore),
+      )
       expect(latestPaintedFrame(term)).toContain('Session  watch-work')
       expect(latestPaintedFrame(term)).not.toContain('Abort watch-work')
 
