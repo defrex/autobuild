@@ -648,7 +648,11 @@ standing diagnostics repeat the last completed measurement, including across
 process restarts. Tickets groomed directly in the tracker are picked up within
 one scan interval plus one tick when capacity permits. Observation while intake
 is off shares the cadence; an observation measurement cannot suppress a fresh
-admission scan when intake is enabled.
+admission scan when intake is enabled. In bounded (hosted) passes,
+`ticketScanIntervalSeconds` also governs how often open ticket waits are checked
+in Place 4 (`waits`, tracked via `waitsCheckedAt` in `dispatcher.pass-state`,
+independent of whether intake is enabled); newly requested waits (`waitPending`)
+on woken builds are still validated without waiting for the cadence.
 
 Only changed scan outcomes append `dispatcher.ticket-scan-completed`; comparison
 includes counts, ordered diagnostics, readiness and criteria fingerprints, and
@@ -1643,14 +1647,19 @@ treated as running:
   restore policy and stop the sandbox before it ends. A resume the deadline
   cuts short is stopped, or left uncertain until a later fence, and charges
   no infrastructure attempt.
-- **Deferred work runs first next time.** Work that cannot fit is deferred:
+- **Deferred work runs first in its place next time.** Work that cannot fit is deferred:
   the tick counts it as `recoveryDeferred`, logs
   `build <slug>: <step> deferred by the invocation budget`, and records the
-  build in the dispatcher's latest-only `dispatcher.pass-state` fact. The next
-  invocation runs those builds first, within half of the window. A launch the
-  work deadline cuts after claiming the build's execution lease is carried
-  the same way, as step `launch`: teardown fences the sandbox if the start was
-  requested, then releases the lease, or the next invocation does both first.
+  build in the dispatcher's latest-only `dispatcher.pass-state` fact
+  (`placePending.continuations`, `placePending.settlement`, or
+  `placePending.storeSettlement`). The next invocation serves carried
+  continuations and recovery work first in `continuations` using all time before
+  the admission and intake floor, and carried open-execution observations first
+  in `settlement`. A launch the work deadline cuts after claiming the build's
+  execution lease is carried the same way, as step `launch`: teardown fences the
+  sandbox if the start was requested, then releases the lease, or the next
+  invocation finishes the release in `store-settlement` or fence/launch in
+  `continuations` first.
 - **No redundant stops.** Fence and cleanup skip `stop()` for a sandbox the
   provider already reports stopped.
 - **Failures name their step.** `infrastructure.failed` and the exhaustion
@@ -1679,14 +1688,16 @@ generation, resuming after its last completed stage at the commit it cloned. If 
 consuming `maxInfrastructureAttempts`. A bounded dispatcher invocation does not
 start provisioning with less than about 150 s of budget left; it records
 `provisioningDeferred` in the tick report, logs the build, and records it in
-`dispatcher.pass-state`, so the next invocation provisions it first. That
-includes the first provision of a build intake just claimed: the build keeps
-its slot, and the next invocation completes its dispatch first. Intake starts a
-ticket preparation (claim, spec import, build creation) only with about 30 s
-left. Otherwise it holds the admitted ticket, logs
-`ticket <id>: preparation carried by the invocation budget`, and the next
-invocation prepares it first. A preparation the work deadline cuts is carried
-the same way. Neither is handed back to Ready.
+`dispatcher.pass-state`, so the next invocation provisions it first in
+`continuations`. That includes the first provision of a build intake just
+claimed: the build keeps its slot, and the next invocation completes its
+dispatch first in `continuations`. Intake starts a ticket preparation (claim,
+spec import, build creation) only with about 30 s left. Otherwise it holds the
+admitted ticket, logs `ticket <id>: preparation carried by the invocation budget`,
+and the next invocation resumes carried urgent/manual start preparations in
+`early-starts` and other carried preparations in `admission` inside the floor.
+A preparation the work deadline cuts is carried the same way. Neither is
+handed back to Ready.
 
 The representative actual-provider check is opt-in and must point at an
 independent consuming repository whose `autobuild.toml` selects the universal

@@ -243,10 +243,10 @@ import {
   type TickReport,
 } from '../processes/dispatcher'
 import {
-  boundStageRecords,
-  formatDeadlineStop,
-  formatPassStages,
-  type PassStageRecord,
+  boundPlaceRecords,
+  formatPassPlaces,
+  formatPlaceDeadlineStop,
+  type PassPlaceRecord,
 } from '../processes/pass-stages'
 import { RepoViewStore } from '../processes/repo-view'
 import { endTerminalBuildSessions } from '../processes/execution-settlement'
@@ -3623,7 +3623,7 @@ class DispatchLoop {
       deferredDiagnostics: _deferredDiagnostics,
       ...counters
     } = merged
-    if (counters.stages !== undefined) counters.stages = boundStageRecords(counters.stages)
+    if (counters.places !== undefined) counters.places = boundPlaceRecords(counters.places)
     // The pass's janitor breakdown (#1481): display only, carried by the
     // completion the pass writes anyway, so it costs no write of its own.
     const janitor = settlementOnly ? undefined : this.dispatcher.janitorPassSummary()
@@ -4583,14 +4583,14 @@ class DispatchLoop {
 
   private printReport(report: Awaited<ReturnType<Dispatcher['tick']>>, printIdle = true): boolean {
     const printed = this.printReportLines(report, printIdle)
-    // A bounded pass's per-stage time and items (#1409): display only, never
-    // a counter.
-    if (report.stages !== undefined && !this.stagesPrinted) this.printStages(report.stages)
+    // A bounded pass's per-place time and started/finished/carried counts (#1495):
+    // display only, never a counter.
+    if (report.places !== undefined && !this.stagesPrinted) this.printStages(report.places)
     // The janitor's per-operation breakdown (#1481): after the stages line
     // of a bounded pass; an unbounded pass prints it only beside its `tick:`
     // line, so a quiet watch loop stays quiet.
     const janitor = this.dispatcher.janitorPassSummary()
-    if (janitor !== undefined && (report.stages !== undefined || printed))
+    if (janitor !== undefined && (report.places !== undefined || printed))
       this.printJanitor(janitor)
     return printed
   }
@@ -4601,13 +4601,13 @@ class DispatchLoop {
     this.say(`janitor: ${formatJanitorPass(janitor)}`)
   }
 
-  /** A bounded pass's deadline line, when the work deadline stopped a stage,
+  /** A bounded pass's deadline line, when the work deadline stopped a place,
    * then its `stages:` line; once per pass. */
-  private printStages(stages: readonly PassStageRecord[]): void {
+  private printStages(places: readonly PassPlaceRecord[]): void {
     this.stagesPrinted = true
-    const stop = formatDeadlineStop(stages)
+    const stop = formatPlaceDeadlineStop(places)
     if (stop !== undefined) this.say(`tick: ${stop}`)
-    this.say(`stages: ${formatPassStages(stages)}`)
+    this.say(`stages: ${formatPassPlaces(places)}`)
   }
 
   private printReportLines(
@@ -4625,7 +4625,7 @@ class DispatchLoop {
       agentContextDiagnostics,
       deferredDiagnostics,
       queued: _queued,
-      stages: _stages,
+      places: _places,
       ...counts
     } = report
     for (const line of janitorDiagnostics) this.routineDiagnostic(line)
@@ -5929,9 +5929,9 @@ class DispatchLoop {
     // Positions and carries reach the pass state teardown writes beside this.
     write('janitor visit samples', () => this.dispatcher.persistJanitorVisits())
     const cut = this.stagesPrinted ? undefined : this.dispatcher.passReport()
-    const stages = cut?.stages
-    if (stages !== undefined && stages.length > 0) {
-      this.printStages(stages)
+    const places = cut?.places
+    if (places !== undefined && places.length > 0) {
+      this.printStages(places)
       const janitor = this.dispatcher.janitorPassSummary()
       if (janitor !== undefined) this.printJanitor(janitor)
       if (this.tickStartedAt !== undefined) {
@@ -5951,7 +5951,7 @@ class DispatchLoop {
             deferredDiagnostics: _deferredDiagnostics,
             ...counters
           } = partial
-          if (counters.stages !== undefined) counters.stages = boundStageRecords(counters.stages)
+          if (counters.places !== undefined) counters.places = boundPlaceRecords(counters.places)
           const janitor = this.dispatcher.janitorPassSummary()
           await this.teardownWrite(budget)(() =>
             this.finishTick(

@@ -1,39 +1,40 @@
 /**
  * Janitor visit selection and the dispatcher's one pass-state fact (#1493,
- * RFC 0008 §5.4–§5.5). Pure: no IO, no clock. The dispatcher reads the
- * recorded `dispatcher.pass-state` from reduced repository facts, the wake
+ * #1495, RFC 0008 §5.4–§5.5, §8). Pure: no IO, no clock. The dispatcher reads
+ * the recorded `dispatcher.pass-state` from reduced repository facts, the wake
  * head, wake feed and due builds from the store, and asks this module which
- * builds the janitor visits this pass and which state the next pass inherits.
+ * builds Place 5 (`woken`) and Place 6 (`due`) visit this pass and which
+ * unified pending state the next pass inherits.
  *
- * The janitor visits exactly the union of the visits an earlier pass owed
- * (`pending`, and `retry`, served last), the builds woken past the watermark,
- * the integration nodes a woken child targets, an owed sweep over every work
- * build, the builds due by now, and the builds that wait on the forge whose
- * safety poll is due, kept only where the build is still a janitor work
- * entry. Nothing a pass selected and did not finish is ever dropped: it stays
- * in `pending` (in `retry` when its visit started), or in the owed sweep's
- * range when the sweep alone selected it, and a list past its cap becomes an
- * owed full sweep.
+ * Place 5 (`woken`) visits previously carried `placePending.woken` builds
+ * first, then newly woken builds and fanned-out `nodeTargets` ordered by build
+ * priority (`urgent → high → normal → low`, preserving wake order within each
+ * priority tier). Place 6
+ * (`due`) visits previously carried `pending` builds, due builds, forge safety
+ * polls, an owed full-pass or backstop sweep, and unfinished `retry` visits
+ * last. Nothing a pass selected and did not finish is ever dropped.
  */
 import {
+  MAX_DEFERRED_WORK,
   MAX_PASS_STATE_PENDING,
-  OWED_PASS_PARTS,
   type RepositoryEventPayload,
   type deferredWorkSchema,
 } from '../events/repository'
 import type { z } from 'zod'
+import { priorityRank } from '../ports/tickets/priority'
 import type { BuildDigest } from '../store/types'
 
 /** The `dispatcher.pass-state` payload. */
 export type PassState = RepositoryEventPayload<'dispatcher.pass-state'>
-/** The rehomed deferred-work carries. */
+/** Legacy deferred-work payload (replay/migration only). */
 export type DeferredWork = z.infer<typeof deferredWorkSchema>
-/** The remaining rotated loops' positions. */
-export type PassStateCursors = PassState['cursors']
+/** Per-place pending work cut by a place limit or work deadline (#1495). */
+export type PlacePending = NonNullable<PassState['placePending']>
+export type StoreSettlementPending = NonNullable<PlacePending['storeSettlement']>[number]
+export type ContinuationPending = NonNullable<PlacePending['continuations']>[number]
+export type SettlementPending = NonNullable<PlacePending['settlement']>[number]
 /** An owed sweep: every work build whose slug sorts after `after`. */
 export type OwedSweep = NonNullable<PassState['sweep']>
-/** The items the owed loops listed and did not reach (#1510). */
-export type PassStateOwed = NonNullable<PassState['owed']>
 /** The hosted identity-coverage key (#1520): the configured ticket source
  * and the recorded migration count. Undefined for a non-hosted source. */
 export type IdentityKey = { source: string; migrations: number }
@@ -91,7 +92,7 @@ export interface JanitorSelectionInput {
   backstopMs: number
   safetyIntervalMs: number
   /** The janitor's work entries, in listing order. */
-  entries: readonly { slug: string; digest: Pick<BuildDigest, 'terminal'> }[]
+  entries: readonly { slug: string; digest: Pick<BuildDigest, 'terminal' | 'priority'> }[]
   /** Node targets of every listed build, for fan-out from woken children. */
   nodeTargets: (slug: string) => readonly string[]
   /** Builds due by now, in the due answer's order. */
@@ -101,7 +102,18 @@ export interface JanitorSelectionInput {
 }
 
 export interface JanitorSelection {
-  /** The builds the janitor visits, in serving order. */
+  /** Builds Place 5 (`woken`) visits: previously carried `placePending.woken`
+   * first, then newly woken + fanned-out `nodeTargets` by priority (preserving
+   * wake order within each priority tier). */
+  wokenOrder: string[]
+  /** Slugs in `wokenOrder` that came from the previous pass's carried
+   * `placePending.woken` prefix (always served before fresh wakes). */
+  carriedWoken: ReadonlySet<string>
+  /** Builds Place 6 (`due`) visits: previously carried `pending`, due, safety,
+   * sweep/degraded expansion, then `retry` last; deduplicated against `wokenOrder`. */
+  dueOrder: string[]
+  /** Combined serving order (`[...wokenOrder, ...dueOrder]`), used by unbounded
+   * passes and identity checks. */
   order: string[]
   /** A full pass: a sweep over every work build is newly owed. */
   full: boolean
@@ -134,10 +146,14 @@ export interface JanitorSelection {
 
 const bySlug = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
 
-/** Which builds the janitor visits this pass, and in which order: pending,
- * woken, fanned-out nodes, the sweep expansion, due, safety polls, then the
- * visits an earlier pass started and did not finish; deduplicated and kept
- * only where the build is a work entry. */
+/** Which builds Place 5 (`woken`) and Place 6 (`due`) visit this pass, and in
+ * which order:
+ * - `wokenOrder`: carried `placePending.woken` first, then newly woken and
+ *   fanned-out `nodeTargets` sorted by priority (`urgent → high → normal → low`,
+ *   preserving wake order within each priority tier), excluding builds in
+ *   `retry`.
+ * - `dueOrder`: carried `pending`, due, safety polls, sweep/degraded expansion,
+ *   then `retry` last, deduplicated against `wokenOrder`. */
 export function planJanitorSelection(input: JanitorSelectionInput): JanitorSelection {
   const { previous, wake } = input
   const degraded = wake === 'unavailable'
@@ -179,36 +195,55 @@ export function planJanitorSelection(input: JanitorSelectionInput): JanitorSelec
     const at = safetyDue.get(slug)
     return at === undefined || Date.parse(at) <= input.now
   })
-  const order: string[] = []
-  const seen = new Set<string>()
-  // A visit that keeps running into the deadline is served after every other
-  // selected build, the owed sweep's range included, even when it is also
-  // woken, due or safety-polled this pass.
   const retry = previous?.retry ?? []
   const tail = new Set(retry)
-  const add = (slugs: readonly string[], last = false) => {
+  const seen = new Set<string>()
+  const wokenOrder: string[] = []
+  const dueOrder: string[] = []
+
+  // Place 5 (`woken`): previously carried woken builds first, then newly woken
+  // + fanned-out nodes sorted by build priority (preserving wake arrival order
+  // within each priority tier).
+  const addWoken = (slugs: readonly string[]) => {
+    for (const slug of slugs) {
+      if (seen.has(slug) || !work.has(slug) || tail.has(slug)) continue
+      seen.add(slug)
+      wokenOrder.push(slug)
+    }
+  }
+  const carriedWoken = previous?.placePending?.woken ?? []
+  addWoken(carriedWoken)
+  const carriedWokenSet = new Set(wokenOrder)
+  const freshWoken = [...new Set([...woken, ...fanOut])]
+    .filter((slug) => !seen.has(slug) && work.has(slug) && !tail.has(slug))
+    .sort(
+      (a, b) =>
+        priorityRank(work.get(a)?.priority ?? 'normal') -
+        priorityRank(work.get(b)?.priority ?? 'normal'),
+    )
+  addWoken(freshWoken)
+
+  // Place 6 (`due`): previously carried pending, due, safety polls, sweep/degraded
+  // expansion, then unfinished retries last.
+  const addDue = (slugs: readonly string[], last = false) => {
     for (const slug of slugs) {
       if (seen.has(slug) || !work.has(slug) || (tail.has(slug) && !last)) continue
       seen.add(slug)
-      order.push(slug)
+      dueOrder.push(slug)
     }
   }
-  add(previous?.pending ?? [])
-  add(woken)
-  add(fanOut)
+  addDue(previous?.pending ?? [])
+  addDue(input.due)
+  addDue(safety)
   const beforeSweep = new Set(seen)
-  add(expansion)
-  if (degraded) add(sorted)
-  const sweepOnly = new Set(order.filter((slug) => !beforeSweep.has(slug)))
-  const owned = (slugs: readonly string[]) => {
-    for (const slug of slugs) sweepOnly.delete(slug)
-  }
-  owned(input.due)
-  owned(safety)
-  add(input.due)
-  add(safety)
-  add(retry, true)
+  addDue(expansion)
+  if (degraded) addDue(sorted)
+  const sweepOnly = new Set(dueOrder.filter((slug) => !beforeSweep.has(slug)))
+  addDue(retry, true)
+
+  const order = [...wokenOrder, ...dueOrder]
   const otherwise = new Set([
+    ...carriedWoken,
     ...(previous?.pending ?? []),
     ...retry,
     ...woken,
@@ -217,6 +252,9 @@ export function planJanitorSelection(input: JanitorSelectionInput): JanitorSelec
   ])
   const safetyOnly = new Set(safety.filter((slug) => seen.has(slug) && !otherwise.has(slug)))
   return {
+    wokenOrder,
+    carriedWoken: carriedWokenSet,
+    dueOrder,
     order,
     full,
     backstop,
@@ -241,68 +279,81 @@ export function planJanitorSelection(input: JanitorSelectionInput): JanitorSelec
 
 export interface PassOutcome {
   previous?: PassState
-  /** This pass's selection; undefined when the janitor never planned. */
+  /** This pass's selection; undefined when neither woken nor due planned. */
   plan?: JanitorSelection
-  /** Whether the janitor stage started: only then does the pass commit its
-   * watermark, sweep, backstop and pending. */
+  /** Whether the janitor selection ran (Place 5/6 or unbounded janitor): only
+   * then does the pass commit its watermark, sweep, backstop, woken and due pending. */
   janitorStarted: boolean
   /** Selected builds whose visit finished this pass. */
   finished: ReadonlySet<string>
   /** Selected builds whose visit started this pass, finished or not. An
-   * unfinished one (deferred, or in flight when the pass was abandoned) is
-   * owed through `retry`, which the next pass serves after every other
-   * selected build, so a visit that keeps running into the deadline never
-   * starves the others. */
+   * unfinished one is owed through `retry`, served last in Place 6 next pass. */
   started?: ReadonlySet<string>
   now: number
   safetyIntervalMs: number
   /** Work entries that wait on the forge this pass. */
   forgeWaiting: ReadonlySet<string>
-  /** Entries actually resolved this pass; absent identities remain unknown.
-   * Omission preserves the legacy complete-set caller contract. */
+  /** Entries actually resolved this pass; absent identities remain unknown. */
   observed?: ReadonlySet<string>
   /** Each visit's start position this pass: the build's `lastSeq` when its
    * visit first read its facts, keyed by slug (#1509). */
   visitCursors?: ReadonlyMap<string, number>
-  deferred: DeferredWork
-  cursors: PassStateCursors
-  /** The items the owed loops did not reach (#1510); none when absent. */
-  owed?: PassStateOwed
+  /** Per-place pending items for places 1–5 (`woken` is merged with unstarted `plan.wokenOrder`). */
+  placePending?: PlacePending
+  /** Ticket-wait scan timestamp, when open ticket waits exist. */
+  waitsCheckedAt?: string
+  /** Carried ticket-preparation attempts. */
+  tickets?: PassState['tickets']
+  /** Carried parked admissions. */
+  parked?: PassState['parked']
+  /** Carried start requests. */
+  starts?: PassState['starts']
   /** The hosted identity-coverage key this pass ran under; undefined for a
    * non-hosted source, which records no coverage. */
   identity?: IdentityKey
 }
 
-/** The state the next pass inherits. Without a janitor stage it keeps the
- * recorded watermark, backstop, sweep, pending and retry lists and only
- * rehomes carries. Otherwise `pending` is the selection the pass never
- * started, less what the owed sweep's remaining range still covers; `retry`
- * the selection it started and did not finish; and the sweep advances only
- * over the reached prefix of its expansion. A list past its cap becomes an
- * owed full sweep, never a dropped visit. */
+/** The state the next pass inherits. Without a janitor plan it keeps the
+ * recorded watermark, backstop, sweep, pending, retry and `placePending.woken`
+ * and updates the other per-place pending lists and carries. Otherwise
+ * unstarted `wokenOrder` stays in `placePending.woken`, unstarted `dueOrder`
+ * (less what the remaining sweep covers) stays in `pending`, started-unfinished
+ * visits stay in `retry`, and the sweep advances over its reached prefix. */
 export function nextPassState(outcome: PassOutcome): PassState {
   const { previous, plan } = outcome
-  if (!outcome.janitorStarted || plan === undefined)
+  if (!outcome.janitorStarted || plan === undefined) {
+    const prevWoken = previous?.placePending?.woken
+    const extraWoken = outcome.placePending?.woken
+    const woken =
+      prevWoken !== undefined || extraWoken !== undefined
+        ? [...new Set([...(prevWoken ?? []), ...(extraWoken ?? [])])].slice(
+            0,
+            MAX_PASS_STATE_PENDING,
+          )
+        : undefined
     return canonicalPassState({
       ...(previous?.watermark !== undefined ? { watermark: previous.watermark } : {}),
       ...(previous?.repositoryWakeSeq !== undefined
         ? { repositoryWakeSeq: previous.repositoryWakeSeq }
         : {}),
       ...(previous?.backstopAt !== undefined ? { backstopAt: previous.backstopAt } : {}),
+      ...(outcome.waitsCheckedAt !== undefined ? { waitsCheckedAt: outcome.waitsCheckedAt } : {}),
       pending: [...(previous?.pending ?? [])],
       ...(previous?.retry !== undefined ? { retry: [...previous.retry] } : {}),
       ...(previous?.sweep !== undefined ? { sweep: { ...previous.sweep } } : {}),
       ...(previous?.safetyPolls !== undefined ? { safetyPolls: previous.safetyPolls } : {}),
-      deferred: outcome.deferred,
-      cursors: outcome.cursors,
-      ...(outcome.owed !== undefined ? { owed: outcome.owed } : {}),
+      placePending: {
+        ...outcome.placePending,
+        ...(woken !== undefined && woken.length > 0 ? { woken } : {}),
+      },
+      ...(outcome.tickets !== undefined ? { tickets: outcome.tickets } : {}),
+      ...(outcome.parked !== undefined ? { parked: outcome.parked } : {}),
+      ...(outcome.starts !== undefined ? { starts: outcome.starts } : {}),
       ...(outcome.identity !== undefined && previous?.identity !== undefined
         ? { identity: previous.identity }
         : {}),
     })
-  // A started visit that did not finish is owed through `retry`, so the
-  // sweep's prefix passes over it and a visit that keeps running into the
-  // deadline never pins the sweep, and the next pass serves it last.
+  }
   const started = outcome.started ?? new Set<string>()
   const retried = (slug: string) => started.has(slug) && !outcome.finished.has(slug)
   let sweep: OwedSweep | undefined = plan.sweep
@@ -324,21 +375,37 @@ export function nextPassState(outcome: PassOutcome): PassState {
   }
   const covered = (slug: string) =>
     sweep !== undefined && (sweep.after === undefined || slug > sweep.after)
-  const owed = plan.order.filter(
+
+  let wokenPending = [
+    ...new Set([
+      ...plan.wokenOrder.filter((slug) => !outcome.finished.has(slug) && !retried(slug)),
+      ...(outcome.placePending?.woken ?? []).filter(
+        (slug) => !outcome.finished.has(slug) && !retried(slug),
+      ),
+    ]),
+  ]
+  const wokenSet = new Set(wokenPending)
+  let pending = plan.dueOrder.filter(
     (slug) =>
       !outcome.finished.has(slug) &&
-      (retried(slug) || !(plan.sweepOnly.has(slug) && covered(slug))),
+      !retried(slug) &&
+      !wokenSet.has(slug) &&
+      !(plan.sweepOnly.has(slug) && covered(slug)),
   )
-  let pending = owed.filter((slug) => !retried(slug))
-  let retry = owed.filter(retried)
+  let retry = [...new Set(plan.order.filter(retried))]
   let overflow = false
-  if (pending.length > MAX_PASS_STATE_PENDING || retry.length > MAX_PASS_STATE_PENDING) {
-    // Every dropped slug is a work build, so a full sweep still owes it.
+  if (
+    wokenPending.length > MAX_PASS_STATE_PENDING ||
+    pending.length > MAX_PASS_STATE_PENDING ||
+    retry.length > MAX_PASS_STATE_PENDING
+  ) {
     overflow = true
     sweep = {}
+    wokenPending = wokenPending.slice(0, MAX_PASS_STATE_PENDING)
     pending = pending.slice(0, MAX_PASS_STATE_PENDING)
     retry = retry.slice(0, MAX_PASS_STATE_PENDING)
   }
+
   let safetyPolls: PassState['safetyPolls']
   {
     type Poll = NonNullable<PassState['safetyPolls']>[number]
@@ -347,10 +414,6 @@ export function nextPassState(outcome: PassOutcome): PassState {
     for (const slug of plan.safety)
       if (outcome.finished.has(slug) && outcome.safetyIntervalMs > 0)
         polls.set(slug, { ...polls.get(slug), slug, at: next })
-    // Interval polling records each finished visit's start for signal
-    // checks. Per-pass polling retains identities without witnesses, as
-    // before: the first interval poll after verification starts a witness.
-    // An unseen open entry joins the schedule an interval from now.
     for (const [slug, seq] of outcome.visitCursors ?? []) {
       if (!outcome.finished.has(slug) || !outcome.forgeWaiting.has(slug)) continue
       const poll: Poll = polls.get(slug) ?? { slug, at: next }
@@ -374,55 +437,114 @@ export function nextPassState(outcome: PassOutcome): PassState {
   const watermark = plan.nextWatermark ?? previous?.watermark
   const repositoryWakeSeq = plan.nextRepositoryWakeSeq ?? previous?.repositoryWakeSeq
   const backstopAt = plan.nextBackstopAt ?? previous?.backstopAt
-  // Coverage (#1520) holds while wake continuity, the source and the
-  // migrations hold, or is earned by draining a sweep planned under this key;
-  // a dropped visit (pending overflow) loses it until a sweep drains again.
   const key = outcome.identity
   const identityHeld =
     key !== undefined &&
     !overflow &&
     ((identityCovered(previous, key) && plan.continuity) || drained)
+  const placePending: PlacePending = {
+    ...(outcome.placePending?.storeSettlement !== undefined
+      ? { storeSettlement: outcome.placePending.storeSettlement }
+      : {}),
+    ...(outcome.placePending?.continuations !== undefined
+      ? { continuations: outcome.placePending.continuations }
+      : {}),
+    ...(outcome.placePending?.settlement !== undefined
+      ? { settlement: outcome.placePending.settlement }
+      : {}),
+    ...(outcome.placePending?.waits !== undefined ? { waits: outcome.placePending.waits } : {}),
+    ...(wokenPending.length > 0 ? { woken: wokenPending } : {}),
+  }
   return canonicalPassState({
     ...(watermark !== undefined ? { watermark } : {}),
     ...(repositoryWakeSeq !== undefined ? { repositoryWakeSeq } : {}),
     ...(backstopAt !== undefined ? { backstopAt } : {}),
+    ...(outcome.waitsCheckedAt !== undefined ? { waitsCheckedAt: outcome.waitsCheckedAt } : {}),
     pending,
     ...(retry.length > 0 ? { retry } : {}),
     ...(sweep !== undefined ? { sweep } : {}),
     ...(safetyPolls !== undefined && safetyPolls.length > 0 ? { safetyPolls } : {}),
-    deferred: outcome.deferred,
-    cursors: outcome.cursors,
-    ...(outcome.owed !== undefined ? { owed: outcome.owed } : {}),
+    ...(Object.keys(placePending).length > 0 ? { placePending } : {}),
+    ...(outcome.tickets !== undefined ? { tickets: outcome.tickets } : {}),
+    ...(outcome.parked !== undefined ? { parked: outcome.parked } : {}),
+    ...(outcome.starts !== undefined ? { starts: outcome.starts } : {}),
     ...(key !== undefined
       ? { identity: { ...key, ...(identityHeld ? { covered: true as const } : {}) } }
       : {}),
   })
 }
 
-/** The carries and cursors an upgrade inherits from the legacy facts, once,
- * with no watermark: the first pass that records a pass state is a full pass.
- * Retired cursors are dropped by `canonicalPassState`. */
+function migrateLegacyDeferred(legacy?: Partial<DeferredWork>): {
+  storeSettlement: StoreSettlementPending[]
+  continuations: ContinuationPending[]
+  tickets?: PassState['tickets']
+  parked?: PassState['parked']
+  starts?: PassState['starts']
+} {
+  const storeSettlement: StoreSettlementPending[] = []
+  const continuations: ContinuationPending[] = []
+  for (const entry of legacy?.builds ?? []) {
+    if (entry.step === 'launch' && entry.instance !== undefined) {
+      storeSettlement.push({ slug: entry.slug, instance: entry.instance })
+    } else {
+      continuations.push({
+        slug: entry.slug,
+        step: entry.step,
+        ...(entry.instance !== undefined ? { instance: entry.instance } : {}),
+      })
+    }
+  }
+  return {
+    storeSettlement,
+    continuations,
+    ...(legacy?.tickets !== undefined && legacy.tickets.length > 0
+      ? { tickets: legacy.tickets }
+      : {}),
+    ...(legacy?.parked !== undefined ? { parked: legacy.parked } : {}),
+    ...(legacy?.starts !== undefined && legacy.starts.length > 0 ? { starts: legacy.starts } : {}),
+  }
+}
+
+function migrateLegacyOwed(owed?: PassState['owed']): {
+  settlement: SettlementPending[]
+  pending: string[]
+} {
+  if (owed === undefined) return { settlement: [], pending: [] }
+  const settlement: SettlementPending[] = [
+    ...(owed.executions ?? []).map((id) => ({ kind: 'execution' as const, id })),
+    ...(owed.harvest ?? []).map((id) => ({ kind: 'harvest' as const, id })),
+    ...(owed.sandboxes ?? []).map((id) => ({ kind: 'sandbox' as const, id })),
+    ...(owed.handbacks ?? []).map((id) => ({ kind: 'handback' as const, id })),
+  ]
+  const pending = [...(owed.dispatches ?? []), ...(owed.resume ?? []), ...(owed.sweep ?? [])]
+  return { settlement, pending }
+}
+
+/** The carries an upgrade inherits from legacy facts, once, with no watermark:
+ * the first pass that records a pass state is a full pass. Retired cursors are
+ * dropped. */
 export function seedPassState(facts: {
   deferredWork?: Partial<DeferredWork> & { seq?: number }
   passCursors?: { cursors: Partial<Record<string, string>> }
 }): PassState {
-  const legacy = facts.deferredWork
-  const cursors = facts.passCursors?.cursors ?? {}
+  const migrated = migrateLegacyDeferred(facts.deferredWork)
   return canonicalPassState({
     pending: [],
-    deferred: {
-      builds: legacy?.builds ?? [],
-      ...(legacy?.tickets !== undefined ? { tickets: legacy.tickets } : {}),
-      ...(legacy?.parked !== undefined ? { parked: legacy.parked } : {}),
-      ...(legacy?.starts !== undefined ? { starts: legacy.starts } : {}),
+    placePending: {
+      ...(migrated.storeSettlement.length > 0 ? { storeSettlement: migrated.storeSettlement } : {}),
+      ...(migrated.continuations.length > 0 ? { continuations: migrated.continuations } : {}),
     },
-    cursors: cursors as PassStateCursors,
+    ...(migrated.tickets !== undefined ? { tickets: migrated.tickets } : {}),
+    ...(migrated.parked !== undefined ? { parked: migrated.parked } : {}),
+    ...(migrated.starts !== undefined ? { starts: migrated.starts } : {}),
   })
 }
 
-/** The state a pass starts from: the recorded one, or one seeded from the
- * legacy facts. A legacy carry or cursor fact newer than the recorded state
- * (an older generation ran after it, as on a rollback) replaces that part. */
+/** The state a pass starts from: the recorded one (migrating any legacy
+ * `deferred`/`owed` fields into unified `placePending`/top-level carries and
+ * dropping retired `cursors`), or one seeded from legacy `dispatcher.work-deferred`.
+ * A legacy carry fact newer than the recorded state (an older generation ran
+ * after it, as on a rollback) replaces the migrated carries. */
 export function loadedPassState(facts: {
   passState?: PassState & { seq: number }
   deferredWork?: Partial<DeferredWork> & { seq: number }
@@ -430,31 +552,104 @@ export function loadedPassState(facts: {
 }): PassState {
   const recorded = facts.passState
   if (recorded === undefined) return seedPassState(facts)
-  const legacy = seedPassState(facts)
+  const newerLegacy = (facts.deferredWork?.seq ?? -1) > recorded.seq
+  const deferredSource = newerLegacy ? facts.deferredWork : recorded.deferred
+  const migratedDeferred =
+    deferredSource !== undefined ? migrateLegacyDeferred(deferredSource) : undefined
+  const migratedOwed = migrateLegacyOwed(recorded.owed)
+
+  const storeSettlement = dedupeBy(
+    [
+      ...(recorded.placePending?.storeSettlement ?? []),
+      ...(migratedDeferred?.storeSettlement ?? []),
+    ],
+    (item) => `${item.slug}\u0000${item.instance ?? ''}`,
+  ).slice(0, MAX_DEFERRED_WORK)
+  const continuations = dedupeBy(
+    [...(recorded.placePending?.continuations ?? []), ...(migratedDeferred?.continuations ?? [])],
+    (item) => item.slug,
+  ).slice(0, MAX_DEFERRED_WORK)
+  const settlement = dedupeBy(
+    [...(recorded.placePending?.settlement ?? []), ...migratedOwed.settlement],
+    (item) => `${item.kind}\u0000${item.id}`,
+  ).slice(0, MAX_PASS_STATE_PENDING)
+  const pending = [...new Set([...recorded.pending, ...migratedOwed.pending])].slice(
+    0,
+    MAX_PASS_STATE_PENDING,
+  )
+  const tickets = newerLegacy
+    ? migratedDeferred?.tickets
+    : (recorded.tickets ?? migratedDeferred?.tickets)
+  const parked = newerLegacy
+    ? migratedDeferred?.parked
+    : (recorded.parked ?? migratedDeferred?.parked)
+  const starts = newerLegacy
+    ? migratedDeferred?.starts
+    : (recorded.starts ?? migratedDeferred?.starts)
+
   return canonicalPassState({
     ...recorded,
-    ...((facts.deferredWork?.seq ?? -1) > recorded.seq ? { deferred: legacy.deferred } : {}),
-    ...((facts.passCursors?.seq ?? -1) > recorded.seq ? { cursors: legacy.cursors } : {}),
+    pending,
+    placePending: {
+      ...(storeSettlement.length > 0 ? { storeSettlement } : {}),
+      ...(continuations.length > 0 ? { continuations } : {}),
+      ...(settlement.length > 0 ? { settlement } : {}),
+      ...(recorded.placePending?.waits !== undefined ? { waits: recorded.placePending.waits } : {}),
+      ...(recorded.placePending?.woken !== undefined ? { woken: recorded.placePending.woken } : {}),
+    },
+    ...(tickets !== undefined ? { tickets } : {}),
+    ...(parked !== undefined ? { parked } : {}),
+    ...(starts !== undefined ? { starts } : {}),
   })
 }
 
-/** The payload with a fixed key order and no undefined members, so two equal
- * states serialize identically. A reduced fact's `seq` is dropped, and so are
- * all historical cursors and empty owed lists. */
-export function canonicalPassState(state: PassState & { seq?: number }): PassState {
-  const { deferred } = state
-  const cursors: Record<string, string> = {}
-  const owed: PassStateOwed = {}
-  for (const part of OWED_PASS_PARTS) {
-    const slugs = state.owed?.[part]
-    if (slugs !== undefined && slugs.length > 0) owed[part] = [...slugs]
+function dedupeBy<T>(items: readonly T[], key: (item: T) => string): T[] {
+  const seen = new Set<string>()
+  const out: T[] = []
+  for (const item of items) {
+    const id = key(item)
+    if (seen.has(id)) continue
+    seen.add(id)
+    out.push(item)
   }
+  return out
+}
+
+/** The canonical payload with a fixed key order and no undefined members, so
+ * two equal states serialize identically. A reduced fact's `seq` is dropped,
+ * and retired `deferred`, `cursors` and `owed` are never emitted. */
+export function canonicalPassState(state: PassState & { seq?: number }): PassState {
+  const rawPlace = state.placePending
+  const placePending: PlacePending = {}
+  if (rawPlace?.storeSettlement !== undefined && rawPlace.storeSettlement.length > 0)
+    placePending.storeSettlement = rawPlace.storeSettlement.map(({ slug, instance }) => ({
+      slug,
+      ...(instance !== undefined ? { instance } : {}),
+    }))
+  if (rawPlace?.continuations !== undefined && rawPlace.continuations.length > 0)
+    placePending.continuations = rawPlace.continuations.map(({ slug, step, instance }) => ({
+      slug,
+      ...(step !== undefined ? { step } : {}),
+      ...(instance !== undefined ? { instance } : {}),
+    }))
+  if (rawPlace?.settlement !== undefined && rawPlace.settlement.length > 0)
+    placePending.settlement = rawPlace.settlement.map(({ kind, id, step }) => ({
+      kind,
+      id,
+      ...(step !== undefined ? { step } : {}),
+    }))
+  if (rawPlace?.waits !== undefined && rawPlace.waits.length > 0)
+    placePending.waits = [...rawPlace.waits]
+  if (rawPlace?.woken !== undefined && rawPlace.woken.length > 0)
+    placePending.woken = [...rawPlace.woken]
+
   return {
     ...(state.watermark !== undefined ? { watermark: state.watermark } : {}),
     ...(state.repositoryWakeSeq !== undefined
       ? { repositoryWakeSeq: state.repositoryWakeSeq }
       : {}),
     ...(state.backstopAt !== undefined ? { backstopAt: state.backstopAt } : {}),
+    ...(state.waitsCheckedAt !== undefined ? { waitsCheckedAt: state.waitsCheckedAt } : {}),
     pending: [...state.pending],
     ...(state.retry !== undefined && state.retry.length > 0 ? { retry: [...state.retry] } : {}),
     ...(state.sweep !== undefined
@@ -469,20 +664,12 @@ export function canonicalPassState(state: PassState & { seq?: number }): PassSta
           })),
         }
       : {}),
-    deferred: {
-      builds: deferred.builds.map(({ slug, step, instance }) => ({
-        slug,
-        step,
-        ...(instance !== undefined ? { instance } : {}),
-      })),
-      ...(deferred.tickets !== undefined && deferred.tickets.length > 0
-        ? { tickets: deferred.tickets.map(({ ticket, attempt }) => ({ ticket, attempt })) }
-        : {}),
-      ...(deferred.parked !== undefined ? { parked: structuredClone(deferred.parked) } : {}),
-      ...(deferred.starts !== undefined ? { starts: [...deferred.starts] } : {}),
-    },
-    cursors: cursors as PassStateCursors,
-    ...(Object.keys(owed).length > 0 ? { owed } : {}),
+    ...(Object.keys(placePending).length > 0 ? { placePending } : {}),
+    ...(state.tickets !== undefined && state.tickets.length > 0
+      ? { tickets: state.tickets.map(({ ticket, attempt }) => ({ ticket, attempt })) }
+      : {}),
+    ...(state.parked !== undefined ? { parked: structuredClone(state.parked) } : {}),
+    ...(state.starts !== undefined && state.starts.length > 0 ? { starts: [...state.starts] } : {}),
     ...(state.identity !== undefined
       ? {
           identity: {
@@ -502,22 +689,23 @@ export function previousVisitSeq(state: PassState, slug: string): number | undef
 }
 
 /** Whether two states record the same thing, whatever their key order (a
- * JSON store may reorder object keys). A retired cursor still recorded
- * counts as a difference, so the next write clears it once. */
+ * JSON store may reorder object keys). Any retired `deferred`, `cursors`, or
+ * `owed` key still recorded counts as a difference, so the next write clears
+ * it once. */
 export function passStateEqual(a: PassState | undefined, b: PassState | undefined): boolean {
   if (a === undefined || b === undefined) return a === b
   return (
     stableJson(canonicalPassState(a)) === stableJson(canonicalPassState(b)) &&
-    stableJson(retiredCursors(a)) === stableJson(retiredCursors(b))
+    stableJson(legacyFields(a)) === stableJson(legacyFields(b))
   )
 }
 
-function retiredCursors(state: PassState): Record<string, string> {
-  return Object.fromEntries(
-    Object.entries(state.cursors as Record<string, string | undefined>).filter(
-      (entry): entry is [string, string] => entry[1] !== undefined,
-    ),
-  )
+function legacyFields(state: PassState): Record<string, unknown> {
+  return {
+    ...(state.deferred !== undefined ? { deferred: state.deferred } : {}),
+    ...(state.cursors !== undefined ? { cursors: state.cursors } : {}),
+    ...(state.owed !== undefined ? { owed: state.owed } : {}),
+  }
 }
 
 function stableJson(value: unknown): string {

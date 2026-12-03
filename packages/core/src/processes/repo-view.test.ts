@@ -102,6 +102,51 @@ test('journal facts follow own writes, foreign writes on refresh, and absent rep
   expect(view.repositoryFacts().settings.intake).toBe(true)
 })
 
+test('refreshJournalIfChanged reads only getRepoHighWater when unchanged and refreshes on new repo events', async () => {
+  const { store, view } = await setup()
+  await view.refreshJournal()
+  let highWaterReads = 0
+  let getRepoReads = 0
+  let reducerReads = 0
+  const origHighWater = store.getRepoHighWater.bind(store)
+  const origGetRepo = store.getRepo.bind(store)
+  const origGetReducerValue = store.getReducerValue.bind(store)
+  store.getRepoHighWater = async (repo) => {
+    highWaterReads++
+    return origHighWater(repo)
+  }
+  store.getRepo = async (repo) => {
+    getRepoReads++
+    return origGetRepo(repo)
+  }
+  store.getReducerValue = async (...args) => {
+    reducerReads++
+    return origGetReducerValue(...args)
+  }
+
+  expect(await view.refreshJournalIfChanged()).toBe(false)
+  expect(highWaterReads).toBe(1)
+  expect(getRepoReads).toBe(0)
+  expect(reducerReads).toBe(0)
+
+  await store.appendRepo('repo', {
+    actor: humanActor('ops'),
+    type: 'dispatcher.pause-set',
+    payload: { enabled: true },
+  })
+  expect(await view.refreshJournalIfChanged()).toBe(true)
+  expect(highWaterReads).toBe(2)
+  expect(getRepoReads).toBe(1)
+  expect(reducerReads).toBe(1)
+  expect(view.repositoryFacts().settings.paused).toBe(true)
+
+  // Calling again without further repo events does only getRepoHighWater.
+  expect(await view.refreshJournalIfChanged()).toBe(false)
+  expect(highWaterReads).toBe(3)
+  expect(getRepoReads).toBe(1)
+  expect(reducerReads).toBe(1)
+})
+
 test('metadata invalidates on writes and refresh detects foreign completion', async () => {
   const { store, view } = await setup()
   await view.refresh()

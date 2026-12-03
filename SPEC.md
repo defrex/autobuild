@@ -558,7 +558,11 @@ standing diagnostics repeat the last completed measurement, including across
 process restarts. Tickets groomed directly in the tracker are picked up within
 one scan interval plus one tick when capacity permits. Observation while intake
 is off shares the cadence; an observation measurement cannot suppress a fresh
-admission scan when intake is enabled.
+admission scan when intake is enabled. In bounded passes,
+`ticketScanIntervalSeconds` also governs how often open ticket waits are checked
+in Place 4 (`waits`, tracked via `waitsCheckedAt` in `dispatcher.pass-state`,
+independent of intake); newly requested waits (`waitPending`) on woken builds
+are still validated without waiting for the cadence.
 
 The readiness fingerprint is the version-tagged repository readiness head,
 read once by key, including deferred builds. Checkpoints do not enumerate build
@@ -629,13 +633,15 @@ only by an unevaluated request's reservation is deferred and decided again
 after intake. Admission reads each request and claims it before reading the
 next. An eligible request whose preparation won't fit before intake's reserve
 has its admission journaled as a carried preparation, which the next pass
-resumes first, before its floor, and the resume settles the request without
+resumes first inside its floor (`early-starts` for urgent or manual starts,
+`admission` for late starts), and the resume settles the request without
 reading it again. A pass journals no more start admissions than the next pass
-can begin resuming before its floor; it stops reading there. Requests a
-bounded pass doesn't evaluate are carried, at most eight, in the dispatcher
-pass state's deferred `starts` and read first by the next pass, so a
-request is decided in the first pass that reads it and honored by the end of
-the next. Bounded intake leaves every start-requested ticket to admission.
+can begin resuming inside its floor admission window (`intakeAt − floorAt`);
+it stops reading there. Requests a bounded pass doesn't evaluate are carried,
+at most eight, in top-level `starts` on `dispatcher.pass-state` and read first
+by the next pass, so a request is decided in the first pass that reads it and
+honored by the end of the next. Bounded intake leaves every start-requested
+ticket to admission.
 Ordinary intake leaves a ticket with a pending non-`manual` request to the
 start pass. A request settled without starting frees the slot that intake had
 reserved for it. Each request belongs to one pass. With none pending a pass
@@ -1572,7 +1578,10 @@ decisions evaluate from digests and the repository journal alone, so
 gate-evaluation cost is flat in accumulated build history, with the full
 per-build scan paid only when a gate actually trips and a scan packet is built.
 The digest also carries the build's node targets, every node its target or
-parent moves ever named; the children index follows the same rule. The
+parent moves ever named, and its optional non-normal `priority` (`urgent`,
+`high`, or `low`, projected from `build.created` and `build.priority-set` and
+omitted for `normal`) so bounded passes sort woken builds by priority with zero
+extra store reads; the children index follows the same node-target rule. The
 dispatcher finds a node's children and an optimization node's attempts
 through `listRelatedBuilds({ childrenOf })`, a target node's generations
 through `listRelatedBuilds({ ticketId })` over the target and every
@@ -2289,18 +2298,21 @@ recovery needs a realistic resume (about 45 s) plus the cleanup reserve, with
 sandbox, or leaves it uncertain for a later fence, and consumes no infrastructure
 attempt. A tick that defers such work counts it as `provisioningDeferred` or
 `recoveryDeferred`, logs one line per build naming the step, and is never
-reported idle. It records those builds in the deferred work of the
+reported idle. It records those builds in the unified per-place pending work of the
 latest-only, advisory `dispatcher.pass-state` fact (below; a bounded
 invocation writes it in teardown, under the cleanup deadline, while the
-repository lease is still held), and the next invocation serves them before its
-other stages, re-deriving every decision from build state. The fact is a
+repository lease is still held), and the next invocation serves each build first
+in its place, re-deriving every decision from build state. The fact is a
 scheduling hint, never authority; an entry leaves it only after its own pass
-finishes without deferring again. Carried recoveries start within half of the
-window that remains.
+finishes without deferring again. Carried continuations and recovery work before
+the floor run in Place 2 (`continuations`) with all time before `floorAt`
+(replacing #1406's half-window rule: continuations outrank pre-floor polling
+while the floor protects admission and intake).
 Every start a bounded pass admits but does not finish is carried this way, so a
 held slot always has its start in progress or first in the next pass. That
 includes a conflicted integration node's reconcile start (#1471). A first
-provision the budget defers right after a claim is carried as `provision`, and
+provision the budget defers right after a claim is carried in
+`placePending.continuations` as `provision`, and
 the next invocation serves a carried build that is still queued by completing
 its dispatch. A launch the work deadline cuts after claiming the build's
 execution lease is carried as `launch`. Bounded teardown awaits it before the
@@ -2308,8 +2320,10 @@ repository lease is released. A start never requested releases the exact-holder
 lease. A requested start is fenced first and released only after the fence is
 confirmed, because a released but running guest could re-claim the lease beside
 a replacement. When teardown cannot confirm the fence or the release, the entry
-keeps the cut execution's `instance` and the step still owed (`fence` or
-`launch`). The next invocation finishes that exact work first, and only while
+keeps the cut execution's `instance` and the step still owed (`fence` in
+`placePending.continuations`, or release-only `launch` in
+`placePending.storeSettlement`). The next invocation finishes that exact work
+first in Place 1 (`store-settlement`) or Place 2 (`continuations`), and only while
 that instance still holds the lease; the lease never waits on its TTL. A
 carried entry retires without launching when its build is aborted, discarded,
 paused or no longer needs the start.
@@ -2321,10 +2335,12 @@ the admission as a preparation intent with `claimDeferred`, makes no tracker
 call, carries the attempt and stops claiming. A preparation the work deadline
 cuts before `build.created` is carried too, with no failure recorded, no
 recovery and no tracker write. Carried attempts are listed, by ticket and
-attempt, in the pass state's deferred work and counted as `preparationsCarried`; the
-dispatch log names each ticket and the pass's stage record lists it as
-`carried`. The next invocation resumes each attempt first, after the carried
-builds, from its last durable boundary. An attempt never claimed is claimed
+attempt, in top-level `tickets` on `dispatcher.pass-state` and counted as
+`preparationsCarried`; the dispatch log names each ticket and the pass's place
+record counts it under `carried`. The next invocation resumes carried urgent and
+manual start-answering attempts in Place 7 (`early-starts`) and all other
+carried attempts in Place 9 (`admission`), inside the floor, from each attempt's
+last durable boundary. An attempt never claimed is claimed
 now: a second intent for the same attempt, without `claimDeferred`, is
 journaled before the claim call, and from then on recovery treats the claim as
 possibly applied. A claim that applied but was never confirmed is confirmed
@@ -2343,77 +2359,104 @@ admission spends it. A slot request or start request that appears in between
 waits, as it would behind an in-flight claim. The unresolved attempt withholds
 its ticket from other claims meanwhile. The
 work-deadline stamp is the backstop when the hint is lost: preparation recovery
-resumes an attempt whose stamp has passed and that recorded no failure or
-bounce, instead of handing it back. A resumed preparation that fails for real
-takes the ordinary failure path, and one the deadline cuts again is carried
-again under the same attempt. Start requests get the same estimate gate: an
-eligible request whose preparation won't fit has its admission journaled as a
-carried preparation like a claim's, which holds its slot, resumes first in the
-next pass and settles the pending request from the resumed result without
-another admission lookup. A request the pass never evaluates journals nothing;
-its sequence is carried in the pass state's deferred `starts` instead.
-No stage consumes a bounded pass. Its stages run in order (deferred work,
-settlement, continuations, ticket preparations, janitor, recovery, lease
-sweep, admission, intake). Admission and intake get a floor of every bounded
-pass that earlier stages never spend. With work window W and preparation
-estimate p (30 s by default), the floor is F = min(max(4p, W/3), W/2) and
-intake's reserve within it is I = min(F/2, p + 15 s); the default 210 s window
-gives F = 105 s and I = 45 s. The seven earlier stages each may start new
-items only until their share of the time left before the floor when they start
-(all of it for continuations, a half for deferred work, the janitor and the
-lease sweep, a quarter for the others), and start nothing once the floor
-begins, first items included. Admission starts nothing, its claims included,
-once intake's reserve begins. Intake stops claiming 5 s
-before the work deadline (or at its reserve, if later), so its due ticket scan
-completes. Each helper in a stage before the floor still starts its first item
-while its stage's hard stop has not passed, and in-flight work is never
-cancelled at a share. An unbounded pass has no floor, shares or hard stops.
+in Place 9 (`admission`) resumes an attempt whose stamp has passed and that
+recorded no failure or bounce, instead of handing it back. A resumed preparation
+that fails for real takes the ordinary failure path, and one the deadline cuts
+again is carried again under the same attempt. Start requests get the same
+estimate gate: an eligible request whose preparation won't fit has its admission
+journaled as a carried preparation like a claim's, which holds its slot, resumes
+first in the next pass's Place 7 (`early-starts`, bounded by the
+`intakeAt − floorAt` journal budget) or Place 9 (`admission`), and settles the
+pending request from the resumed result without another admission lookup. A
+request the pass never evaluates journals nothing; its sequence is carried in
+top-level `starts` on `dispatcher.pass-state` instead.
 
-A continuation is a queued or running build that holds its slot, has no
-execution open and owes its next run: a leaf between phases, or an admitted
-node whose janitor-owned work (a verification, a proposer run or a reconcile)
-is due and is not paused. A bounded pass launches continuations ahead of every
-admission and ticket claim except urgent and manual start requests, in three
-places: in the deferred-work stage after urgent and manual journaled starts
-and the builds an earlier pass carried; in their own stage after settlement,
-which reads the epoch-cached build listing and checks each candidate's
-compatibility and facts once; and in the floor, after urgent and manual starts
-and before admitting waiting builds. None of these is share-limited: before the
-floor, only the floor and the work deadline stop them, carried builds
-included; in the floor, intake's reserve does. A
-continuation a pass cannot reach, or classifies but cannot launch before its
-cut, is carried in the pass state's deferred `builds` with step `launch`,
-written when the pass ends or in teardown when the work deadline abandons it;
-the next pass classifies it again in its first stage and launches it if it is
-still a continuation. An unbounded pass has no continuations stage: the lease
-sweep and recovery launch next runs, ahead of admission and intake.
+A bounded pass serves work in ten priority-ordered **places** divided at the
+#1460 admission and intake floor — retiring fixed stage shares, pass cursors,
+and the separate pre-settlement deferred-work stage. With work window W and
+preparation estimate p (30 s by default), the floor is
+F = min(max(4p, W/3), W/2) and intake's reserve within it is
+I = min(F/2, p + 15 s); the default 210 s window gives F = 105 s (`floorAt` at
+105 s) and I = 45 s (`intakeAt` at 165 s, `intakeCut` at 205 s). Six pre-floor
+places run before `floorAt`:
 
-Harvest and operator-sandbox settlement, hand-back settlement, dispatch recovery,
-startup resume, execution settlement and the lease sweep carry no live loop
-position. A bounded pass records in the pass state's `owed` the stable
-identities it discovered and did not reach. The next bounded pass resolves
-those obligations against current authoritative facts, serves them first,
-then serves the rest in cyclic key order after the last recorded owed key,
-wrapping around. Completed or disappeared identities drain; a gate before an
-item retains that item and its suffix. Candidates omitted by the capped carry
-stay ahead of already-served candidates. Historical cursor schemas remain
-readable, but canonical state emits empty `cursors`, clearing old positions once.
-Priority-ordered loops (node admission, start requests, ready
-tickets, parked admission, ticket waits) keep their order. In a bounded pass a
-node's integration receipts are recovered at the start of its own janitor
-visit, and listings are not filtered for mixed-version deferral: the build a
-decision reads, writes or acts on is checked itself, at most once a pass. Each
-bounded pass logs `stages:` with each stage's time and items, appends
-`continuations launched N, carried M` to the stage that launched or carried
-continuations, and names every
-parked admission a stage decided with its level and outcome (`admitted`,
-`deferred` or `carried`, the last on intake, where the retry would have run);
-the deferred stage also decides parked admissions an earlier pass carried
-(§12 "Slot admission order"). The durable stage record keeps at most 1000
-admissions per stage and counts the rest as `admissionsOmitted`. A pass the work
-deadline cuts short logs `tick: work deadline reached during <stage>` with the
-part in flight and how far it got, records that partial summary in teardown,
-and `ab repository status` shows the latest pass as `last pass stages:`.
+1. `store-settlement` — store-only settlement of ended executions (zero provider
+   or forge calls): release-only cut-launch leases, open sessions left by
+   already-ended executions (without provider/forge publication settlement), and
+   `pipeline.settled` / `sampledMeasurement` on awaiting-PR leaves. Uses all
+   time before `floorAt`.
+2. `continuations` — running or queued builds holding a slot that owe their
+   next phase, provision, fence, or relaunch (including held builds with an
+   expired non-observable execution lease and admitted conflicted/verification/
+   proposer nodes). Uses all time before `floorAt`.
+3. `settlement` — provider and forge settlement and cleanup (provider-observable
+   open executions, open harvest executions, idle orchestrator sandboxes,
+   pending build hand-backs, and daily webhook ping) in a unified pending-first
+   queue, until half the time left before `floorAt`.
+4. `waits` — pending wait requests and open ticket waits on the
+   `ticketScanIntervalSeconds` cadence (`waitsCheckedAt`, independent of
+   `acceptNewWork`), starting its first item while before `floorAt` even if the
+   listing exceeds half the time left, then continuing until half the time left
+   before `floorAt`.
+5. `woken` — repository-scoped wake work (`webhookPassHealth`) and builds woken
+   since the watermark plus fanned-out `nodeTargets`, ordered by
+   `BuildDigest.priority` (preserving wake arrival order within each priority
+   tier), until half the time left before `floorAt`.
+6. `due` — due/safety/sweep/retry janitor visits (pending, due, safety polls,
+   owed sweep expansion, then retries last), until half the time left before
+   `floorAt`.
+
+Four floor places run inside the floor:
+
+7. `early-starts` — carried urgent/manual start-answering ticket preparations
+   and pending urgent/manual `ticket.start-requested` entries, until `intakeAt`.
+8. `floor-continuations` — continuations revealed late or mid-pass (replacing
+   #1460's admission/intake-only floor rule so continuations discovered after
+   Place 2 are not delayed a full pass while urgent/manual starts stay first),
+   until `intakeAt`.
+9. `admission` — carried late start-answering preparations, carried parked leaf
+   admissions (rebuilt from their occupancy witness without re-deferring), other
+   carried ticket preparations, due preparation recovery, waiting nodes and
+   proposers, priority-ordered waiting/parked leaves, and late start tiers when
+   intake is off, until `intakeAt`.
+10. `intake` — ready-ticket scan and priority-ordered claims interleaved with
+    late start tiers until `intakeCut` (5 s before the work deadline), followed
+    by `admitDeferredParked` (retrying claim-deferred waiters plus any urgent
+    waiting leaves skipped if a pre-floor overrun crossed `intakeAt`), unreached
+    late start tiers, fire-and-forget harvest triggers, and agent-context
+    capture.
+
+Between work items in a bounded pass (never on an idle pass with zero started
+items), the dispatcher checks `getRepoWakeHead(repo)` (one constant scalar read).
+When the head moved, it reads `listBuildsChangedSince(repo, position, { wake: true })`,
+resolves named entries for newly woken builds and their `nodeTargets`, and —
+independently of whether `feed.builds` is empty — checks
+`refreshJournalIfChanged()` (one constant `getRepoHighWater` read, refreshing
+`repositoryFacts()` only when the journal advanced). If `repositoryWakeSeq`
+advanced, it immediately refreshes live settings (`paused`, `intake` when not
+explicitly forced, `config`), marks repository wake work pending for Place 5,
+and schedules a full-pass work-index sweep into Place 6. Self-wakes from a
+finished janitor visit in the same pass do not re-queue that build for janitor
+while still fanning out `nodeTargets` and promoting continuations. Before
+`floorAt`, the driver re-enters the highest-priority pre-floor place that
+received newly woken work and still has remaining budget. An unbounded pass has
+no floor, place limits, or mid-pass re-entry.
+
+Every item cut by a place limit, the floor, or the work deadline is recorded as
+pending for its place in `dispatcher.pass-state` and served first in that place
+next pass, with no cursor rotation; completed or disappeared entries drain
+automatically. In a bounded pass a node's integration receipts are recovered at
+the start of its own janitor visit, and listings are not filtered for
+mixed-version deferral: each build acted on is checked once via `versionDeferred`.
+Each bounded pass logs `stages:` with each place's duration,
+`started/finished/carried` counts (plus any carried ticket IDs), stop reason
+(`limit`, `floor`, or `deadline`), and any parked admissions decided (`admitted`,
+`deferred`, or `carried`; capped at 1000 per place with `admissionsOmitted`). Place re-entries from mid-pass
+signals accumulate into the same place record. A pass cut short by the work
+deadline logs `tick: work deadline reached during <place> (started S, finished F, carried C)`
+and persists its partial summary in teardown; `ab repository status` shows the
+latest pass as `last pass stages:` (falling back to historical `counters.stages`
+only for older ticks).
 Every pass, bounded or unbounded, also meters each janitor visit per named
 operation: its time, its forge, store, git, provider and tracker calls, and
 whether it found a change and wrote. The pass aggregate rides the tick's
@@ -2429,20 +2472,21 @@ act on) or is **quiet** (a visit's own bookkeeping, such as a janitor failure
 or a target-distance sample); the store keeps a per-repository wake feed of
 woken builds by change position and an index of work builds with their next
 due time. Each pass reads the wake head, the feed past the recorded watermark
-only when the head moved, and the builds due by now from the index, then
-visits exactly, in this order: builds pending from an earlier pass; builds in
-the feed; the integration nodes a woken child's digest targets (a child's
-merge, completion or restack outcome is the node's business); work builds
-due by now (a janitor backoff, an integration poll, an execution lease's
-expiry); and builds that wait on the forge (an open PR, or a target that can
-move), safety-polled every pass, or once per `policy.forgeSafetyPollSeconds`
-(600 by default) while GitHub webhook delivery is verified (§12). A build's own quiet writes never
-queue it again. The watermark advances to the head read at pass start, and
-every selected build the pass does not finish is recorded, so no wake is
-dropped: one it never started stays pending, in serving order, and one it
-started but did not finish (an in-flight execution, a deferral) is retried
-after every other build the next pass selects, the owed sweep included, so a
-visit that keeps running into the deadline never starves the rest. A **full
+only when the head moved, and the builds due by now from the index. In a bounded
+pass, newly woken builds (plus carried `placePending.woken` and fanned-out
+`nodeTargets`, sorted by `BuildDigest.priority` while preserving wake arrival
+order within each priority tier) run in Place 5
+(`woken`), while pending due visits, due builds (janitor backoff, integration
+poll, lease expiry), forge safety polls (every pass, or once per
+`policy.forgeSafetyPollSeconds`, 600 by default, while GitHub webhook delivery
+is verified, §12), owed sweep expansion, and retries of visits started but not
+finished run in Place 6 (`due`). A build's own quiet writes never
+queue it again. The watermark advances to the latest wake position consumed by
+the pass, and every selected build the pass does not finish is recorded, so no
+wake is dropped: unreached woken builds stay in `placePending.woken`, unreached
+due builds stay in `pending`, and a visit started but not finished is retried
+last (`retry`), after every other build the next pass selects, the owed sweep
+included, so a visit that keeps running into the deadline never starves the rest. A **full
 pass** expands every work build directly from the work-build index and drains
 them over as many passes as it takes. It happens when the pass
 state is missing, when the wake head is below the watermark (a reset or
@@ -2458,22 +2502,24 @@ keeps its watermark. An idle pass, with nothing woken, due, pending or due a
 forge safety poll, visits nothing, so the janitor meter shows no visits.
 
 The **dispatcher pass state** is one latest-only, advisory repository fact,
-`dispatcher.pass-state`, that replaces `dispatcher.work-deferred` and
-`dispatcher.pass-cursors`. It carries the wake watermark, the last repository
-wake it handled, the backstop time, pending and retried builds and an owed sweep, the
+`dispatcher.pass-state`, that unifies all per-place carry state (retiring
+`dispatcher.work-deferred`, `dispatcher.pass-cursors`, and legacy `deferred`,
+`cursors`, and `owed` fields to replay-only). It carries the wake watermark, the
+last repository wake it handled, the backstop time, the ticket-waits cadence
+timestamp (`waitsCheckedAt`), Place 6 `pending`, `retry`, and owed `sweep`, the
 forge safety-poll schedule with each polled build's position at the start of its
-latest finished visit, the deferred work above unchanged (build carries
-with step and execution instance, parked admissions with their occupancy
-witness, start requests, ticket carries), the items each owed loop has yet to
-reach, and, for a hosted ticket source, the identity coverage the source and recorded migration
-count were earned under. Coverage is lost, forcing a fresh sweep, when the
-watermark is missing or regressed, pending or the safety-poll schedule overflows
-into a sweep, or the source or migrations change. A pass reads it once with the
-repository facts and writes it at most
-once, only when it changed; a bounded invocation writes it in teardown, after
-its starts settle. A repository without one is seeded from the legacy facts'
-carries and takes a full pass; a legacy fact newer than the pass state (from a
-dispatcher on an older release) replaces its part.
+latest finished visit, unified `placePending` (`storeSettlement`,
+`continuations`, `settlement`, `waits`, `woken`), top-level floor carries
+(`tickets` for carried ticket preparations, `parked` for carried parked leaf
+admissions with their occupancy witness, `starts` for unread start requests),
+and, for a hosted ticket source, the identity coverage the source and recorded
+migration count were earned under. Coverage is lost, forcing a fresh sweep, when
+the watermark is missing or regressed, pending or the safety-poll schedule
+overflows into a sweep, or the source or migrations change. A pass reads it once
+with the repository facts and writes it at most once, only when it changed; a
+bounded invocation writes it in teardown, after its starts settle. A repository
+with only legacy facts (or a legacy pass state from an older release) migrates
+its carries into unified fields once and drops retired cursors.
 A budget stop is a normal run stop. Credential deletion then gets the remaining
 budget and at least 5 seconds; issuance or deletion unsettled by then is
 reported and left to the capped expiry. Each served tick
@@ -3664,19 +3710,23 @@ budget.
 The dispatcher ends waits itself. The build digest carries `ticketWait {id,
 escalation, tickets}` exactly while an entered wait is open: set by
 `wait.entered`, cleared by a matching `wait.ended`, by an answer to its
-escalation, or by a `wait-unresolvable` raise. Once per tick, in the sweep
-stage before the lease sweep's per-build pass, whether or not intake is on or
-the repository is paused, the dispatcher lists the builds the work-build
-index's `ticketWait` filter names, reads only those builds' records and
-digests, collects the open waits of the nonterminal work builds among them,
-resolves each ref through the repository's ticket
+escalation, or by a `wait-unresolvable` raise. On unbounded passes once per
+tick (in the lease sweep before per-build visits), and on bounded passes in
+Place 4 (`waits`) on the `ticketScanIntervalSeconds` cadence (tracked via
+`waitsCheckedAt` in `dispatcher.pass-state`, or immediately for carried waits),
+whether or not intake is on or the repository is paused, the dispatcher lists
+the builds the work-build index's `ticketWait` filter names, reads only those
+builds' records and digests, collects the open waits of the nonterminal work
+builds among them, resolves each ref through the repository's ticket
 migrations, and reads the union of their ids in one batched
 `dependencyStates` call with the rejected-role overlay (§12). No open wait
 means no call, and the stage reads no event rows. Per wait:
 
 - every ticket exists, is resolved and is not rejected: `wait.ended {id,
   cause: automatic, message}`, appended conditionally on the build's reduced
-  `lastSeq`, ends the wait on the tick after the last ticket completes;
+  `lastSeq`, ends the wait on the next check after the last ticket completes
+  (the next tick on an unbounded dispatcher, or the first cadence-due invocation
+  on a bounded dispatcher);
 - any ticket is rejected or no longer exists: one `escalation.raised {source:
   policy, policyCause: wait-unresolvable, phase, round, question, refs}` with
   the wait's phase and round, the offending ids as `refs`, and a question
@@ -3880,32 +3930,34 @@ after the tick's dispatch only when that scan decided claims at every level
 demand). Otherwise an unbounded tick decides them again on a later tick. A
 bounded pass, which is a fresh process with no memory of the last one, carries
 instead every deferral whose retry did not run (its intake did not decide
-claims, the budget was spent, or the pass never reached intake): the
-`dispatcher.pass-state` fact's deferred `parked` entry names each deferred leaf, at
+claims, the budget was spent, or the pass never reached intake): top-level
+`parked` on `dispatcher.pass-state` names each deferred leaf, at
 most 64, with the occupancy its deferring measurement saw. That occupancy is
 the repository change position read before the measurement, the builds holding
 a slot, those requesting one with their level, and the open nodes whose slot
 state can change without an event on the node because it reads a clock or a
 lease (a value with no recorded admission, a never-admitted node whose legacy
 runner a live lease can evidence, and a due proposal whose eligibility reads
-the clock). The next bounded pass decides those leaves first, in its deferred
-stage, and never defers them again. It rebuilds occupancy without measuring
-the fleet: one changed-builds feed call since that position, then one reduced
-read for each recorded holder, waiter and clock-dependent node, each build
-changed since and each carried leaf. Every other open build has not changed
-and its slot state reads no clock, so it still holds and requests nothing. It
-decides against the latest durable claim demand, pending start requests,
-unresolved carried preparations and higher-level waiters, so a carried leaf
-yields to recorded higher-level demand exactly as the order says. A parked
-leaf therefore waits at most one extra pass for an intake that never
-completes. The trade is stale demand: a higher-level ticket that became ready
-after the latest admission scan can lose one slot to a carried leaf once.
+the clock). The next bounded pass decides those leaves in Place 9 (`admission`),
+inside the floor, and never defers them again. It rebuilds occupancy without
+measuring the fleet: one changed-builds feed call since that position, then one
+reduced read for each recorded holder, waiter and clock-dependent node, each
+build changed since and each carried leaf. Every other open build has not
+changed and its slot state reads no clock, so it still holds and requests
+nothing. It decides against the latest durable claim demand, pending start
+requests, unresolved carried preparations and higher-level waiters, so a carried
+leaf yields to recorded higher-level demand exactly as the order says. A parked
+leaf therefore waits at most one extra pass for an intake that never completes.
+The trade is stale demand: a higher-level ticket that became ready after the
+latest admission scan can lose one slot to a carried leaf once.
 Without a usable occupancy (none recorded because it exceeded 256 holders, 64
 waiters or 64 clock-dependent nodes, or the feed reports a reset), the carried
-leaf only stays undeferred for that pass and the lease sweep decides it on its
-ordinary visit. A decided entry, admitted or not, leaves the fact; the fact is
-written at most once per pass and only when the entry changes, and an
-unbounded tick leaves it unchanged. A forced scan is
+leaf only stays undeferred for that pass and Place 9 (`admission`) decides it on
+its ordinary visit. If a pre-floor overrun crosses `intakeAt`, Place 10
+(`intake`) runs `admitDeferredParked` after its scan to admit skipped urgent
+waiting leaves and carry any remainder. A decided entry, admitted or not, leaves
+the fact; the fact is written at most once per pass and only when the entry
+changes, and an unbounded tick leaves it unchanged. A forced scan is
 bounded per deferral state: an unchanged set of deferred builds and occupancy
 lists again only when a scan is due on its own. Only gate-passing tickets
 count, so a ticket blocked on a dependency reserves nothing at any level. Free
@@ -4257,8 +4309,10 @@ while an interrupted dispatch still lacks its imported spec. After import, the
 build never reads the tracker again. The one mid-build consultation is the
 dispatcher's, not the build's: validating a declared ticket wait resolves its
 ids and records them in the build ticket's `blockedBy`, and while waits are
-open one batched dependency read per tick checks whether their tickets
-completed (§11 "Ticket waits").
+open one batched dependency read — once per tick on unbounded passes, and on
+the `ticketScanIntervalSeconds` cadence (or immediately when carried) on
+bounded (hosted) passes — checks whether their tickets completed (§11 "Ticket
+waits").
 Human-legibility projections (spec
 posted as a comment, final summary, status transitions) flow outward only.
 This keeps the abstraction honest: a file-based TicketSource with nowhere to
