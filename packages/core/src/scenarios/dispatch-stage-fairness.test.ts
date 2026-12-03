@@ -26,6 +26,7 @@ import { readJanitorVisitSamples } from '../processes/janitor-visits'
 import { MemoryBuildStore } from '../store/memory'
 import { manualClock } from '../testing/fixed'
 import { newerFact, seedNewerMemoryFact } from '../testing/newer-writer'
+import { currentStoreCaller, withDispatcherRun } from '../store/caller-attribution'
 
 const REPO = '/repos/origin'
 const BASE = 'a'.repeat(40)
@@ -436,6 +437,126 @@ describe('every stage of a bounded pass gets a share of the window', () => {
     )
   })
 
+  test('settlement reaches every open execution behind a persistent slow first observation (#1510)', async () => {
+    let ends = false
+    const observed: string[] = []
+    const h = harness({
+      workspaces: (base) =>
+        Object.assign(Object.create(base) as WorkspaceProvider, {
+          buildExecution: {
+            observe: async ({ commandId }: { commandId: string }) => {
+              const slug = commandId.slice('cmd-'.length)
+              observed.push(slug)
+              // Past settlement's share of the time before the floor.
+              if (slug === 'exec-a') h.clock.advance(SLOW)
+              return slug === 'exec-c' && ends
+                ? { state: 'ended' as const, exitCode: 0 }
+                : { state: 'running' as const }
+            },
+          },
+        }),
+    })
+    for (const slug of ['exec-a', 'exec-b', 'exec-c']) {
+      await seedLeaf(h, slug, true)
+      await h.append(slug, 'execution.started', {
+        provider: 'fake',
+        workspaceRef: `/ws/ab/${slug}`,
+        instance: `${slug}-runner`,
+        commandId: `cmd-${slug}`,
+      })
+    }
+    const owed = async () =>
+      ((await h.repoEvents('dispatcher.pass-state')).at(-1)?.payload as PassState | undefined)?.owed
+    const first = await h.invoke({ acceptNewWork: false })
+    const executions = stage(first, 'settlement')!.parts!.find((p) => p.part === 'executions')!
+    expect(executions).toMatchObject({ items: 1, total: 3, stopped: 'share' })
+    expect(await owed()).toEqual({ executions: ['exec-b', 'exec-c'] })
+    // An unbounded pass reaches every execution and keeps what is owed.
+    await h.invoke({ acceptNewWork: false, deadlineAt: undefined })
+    expect(await owed()).toEqual({ executions: ['exec-b', 'exec-c'] })
+    // The owed executions come first: the slow one no longer starves them.
+    ends = true
+    observed.length = 0
+    await h.invoke({ acceptNewWork: false })
+    expect(observed.slice(0, 2)).toEqual(['exec-b', 'exec-c'])
+    const types = (slug: string) =>
+      h.store.getEvents(slug).then((events) => events.map((event) => event.type))
+    expect(await types('exec-c')).toContain('execution.ended')
+    expect(await types('exec-a')).not.toContain('execution.ended')
+    // A pass that reached every execution owes none.
+    expect((await owed())?.executions).toBeUndefined()
+  })
+
+  test('the lease sweep reaches every holder-less build behind a persistent slow first visit (#1510)', async () => {
+    const h = harness()
+    const blocked = async (slug: string) => {
+      await seedLeaf(h, slug, false)
+      await h.store.append(slug, {
+        actor: KERNEL,
+        type: 'escalation.raised',
+        payload: { id: `esc_${slug}`, phase: 'plan', source: 'agent', question: 'which way?' },
+      })
+    }
+    for (const slug of ['sweep-a', 'sweep-b', 'sweep-c']) await blocked(slug)
+    // Its runner ended and its answered escalation released its slot: only
+    // the sweep admits it to resume, since it is no continuation.
+    await blocked('sweep-d')
+    await h.append('sweep-d', 'execution.started', {
+      provider: 'fake',
+      workspaceRef: '/ws/ab/sweep-d',
+      instance: 'sweep-d-runner',
+    })
+    await h.append('sweep-d', 'execution.ended', {
+      instance: 'sweep-d-runner',
+      workspaceRef: '/ws/ab/sweep-d',
+      outcome: 'completed',
+      exitCode: 0,
+    })
+    await h.store.append('sweep-d', {
+      actor: humanActor('operator'),
+      type: 'escalation.answered',
+      payload: { id: 'esc_sweep-d', answer: 'this way', resolution: 'guidance' },
+    })
+    // Reading sweep-a's facts in the sweep outlasts the sweep's share of the
+    // 130 s before the floor.
+    let slow = true
+    const sweeping = () => {
+      const caller = currentStoreCaller()
+      return caller?.kind === 'dispatcher' && caller.stage === 'sweep'
+    }
+    const read = h.store.getReducerValue.bind(h.store)
+    h.store.getReducerValue = async (...args: Parameters<typeof read>) => {
+      const [scope, request] = args
+      if (
+        scope.kind === 'build' &&
+        scope.slug === 'sweep-a' &&
+        request.reducer === 'buildReadFacts' &&
+        sweeping() &&
+        slow
+      )
+        h.clock.advance(2 * SLOW)
+      return read(...args)
+    }
+    const invoke = () => withDispatcherRun('fairness', () => h.invoke({ acceptNewWork: false }))
+    const owed = async () =>
+      ((await h.repoEvents('dispatcher.pass-state')).at(-1)!.payload as PassState).owed
+    const settled = async () => h.launches.includes('sweep-d')
+    const first = await invoke()
+    const sweep = stage(first, 'sweep')!.parts!.find((part) => part.part === 'sweep')!
+    expect(sweep).toMatchObject({ items: 1, total: 4, stopped: 'share' })
+    expect(await owed()).toEqual({ sweep: ['sweep-b', 'sweep-c', 'sweep-d'] })
+    expect(await settled()).toBe(false)
+    // Served first next pass, sweep-d is admitted; the capacity reads of its
+    // admission are slow too, so sweep-a, now last, is owed in turn.
+    await invoke()
+    expect(await settled()).toBe(true)
+    expect(await owed()).toEqual({ sweep: ['sweep-a'] })
+    // A pass that reaches every candidate owes none.
+    slow = false
+    await invoke()
+    expect((await owed())?.sweep).toBeUndefined()
+  })
+
   test('a final item that crosses the work deadline still names its stage and part', async () => {
     // The janitor's only visit crosses the deadline: no later gate marks it.
     const single = harness()
@@ -505,8 +626,10 @@ describe('every stage of a bounded pass gets a share of the window', () => {
       })
 
     const report = await h.invoke({ acceptNewWork: false })
+    // The worker has no open execution, so execution settlement lists none
+    // (#1510): only the harvest executions count.
     expect(formatDeadlineStop(report.stages!)).toBe(
-      'work deadline reached during settlement: harvest 1 of 2 (2 of 3 overall)',
+      'work deadline reached during settlement: harvest 1 of 2 (1 of 2 overall)',
     )
   })
 

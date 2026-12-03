@@ -17,6 +17,8 @@
  */
 import {
   MAX_PASS_STATE_PENDING,
+  OWED_PASS_PARTS,
+  ROTATED_PASS_PARTS,
   type RepositoryEventPayload,
   type deferredWorkSchema,
 } from '../events/repository'
@@ -31,6 +33,8 @@ export type DeferredWork = z.infer<typeof deferredWorkSchema>
 export type PassStateCursors = PassState['cursors']
 /** An owed sweep: every work build whose slug sorts after `after`. */
 export type OwedSweep = NonNullable<PassState['sweep']>
+/** The items the owed loops listed and did not reach (#1510). */
+export type PassStateOwed = NonNullable<PassState['owed']>
 
 /** A build that waits on the forge: an open PR, or a target that can move.
  * Every open build's janitor visit observes its target, distance and PR, and
@@ -212,6 +216,8 @@ export interface PassOutcome {
   visitCursors?: ReadonlyMap<string, number>
   deferred: DeferredWork
   cursors: PassStateCursors
+  /** The items the owed loops did not reach (#1510); none when absent. */
+  owed?: PassStateOwed
 }
 
 /** The state the next pass inherits. Without a janitor stage it keeps the
@@ -236,6 +242,7 @@ export function nextPassState(outcome: PassOutcome): PassState {
       ...(previous?.safetyPolls !== undefined ? { safetyPolls: previous.safetyPolls } : {}),
       deferred: outcome.deferred,
       cursors: outcome.cursors,
+      ...(outcome.owed !== undefined ? { owed: outcome.owed } : {}),
     })
   // A started visit that did not finish is owed through `retry`, so the
   // sweep's prefix passes over it and a visit that keeps running into the
@@ -304,17 +311,19 @@ export function nextPassState(outcome: PassOutcome): PassState {
     ...(safetyPolls !== undefined && safetyPolls.length > 0 ? { safetyPolls } : {}),
     deferred: outcome.deferred,
     cursors: outcome.cursors,
+    ...(outcome.owed !== undefined ? { owed: outcome.owed } : {}),
   })
 }
 
 /** The carries and cursors an upgrade inherits from the legacy facts, once,
- * with no watermark: the first pass that records a pass state is a full pass. */
+ * with no watermark: the first pass that records a pass state is a full pass.
+ * Retired cursors are dropped by `canonicalPassState`. */
 export function seedPassState(facts: {
   deferredWork?: Partial<DeferredWork> & { seq?: number }
   passCursors?: { cursors: Partial<Record<string, string>> }
 }): PassState {
   const legacy = facts.deferredWork
-  const { janitor: _janitor, ...cursors } = facts.passCursors?.cursors ?? {}
+  const cursors = facts.passCursors?.cursors ?? {}
   return canonicalPassState({
     pending: [],
     deferred: {
@@ -346,13 +355,20 @@ export function loadedPassState(facts: {
 }
 
 /** The payload with a fixed key order and no undefined members, so two equal
- * states serialize identically. A reduced fact's `seq` is dropped. */
+ * states serialize identically. A reduced fact's `seq` is dropped, and so are
+ * the retired cursors (`executions`, `sweep`, `janitor`) and empty owed
+ * lists. */
 export function canonicalPassState(state: PassState & { seq?: number }): PassState {
   const { deferred } = state
   const cursors: Record<string, string> = {}
-  for (const key of Object.keys(state.cursors).sort())
-    if (state.cursors[key as keyof PassStateCursors] !== undefined)
-      cursors[key] = state.cursors[key as keyof PassStateCursors]!
+  const recordedCursors = state.cursors as Partial<Record<string, string>>
+  for (const key of [...ROTATED_PASS_PARTS].sort())
+    if (recordedCursors[key] !== undefined) cursors[key] = recordedCursors[key]
+  const owed: PassStateOwed = {}
+  for (const part of OWED_PASS_PARTS) {
+    const slugs = state.owed?.[part]
+    if (slugs !== undefined && slugs.length > 0) owed[part] = [...slugs]
+  }
   return {
     ...(state.watermark !== undefined ? { watermark: state.watermark } : {}),
     ...(state.repositoryWakeSeq !== undefined
@@ -386,6 +402,7 @@ export function canonicalPassState(state: PassState & { seq?: number }): PassSta
       ...(deferred.starts !== undefined ? { starts: [...deferred.starts] } : {}),
     },
     cursors: cursors as PassStateCursors,
+    ...(Object.keys(owed).length > 0 ? { owed } : {}),
   }
 }
 
@@ -396,10 +413,23 @@ export function previousVisitSeq(state: PassState, slug: string): number | undef
 }
 
 /** Whether two states record the same thing, whatever their key order (a
- * JSON store may reorder object keys). */
+ * JSON store may reorder object keys). A retired cursor still recorded
+ * counts as a difference, so the next write clears it once. */
 export function passStateEqual(a: PassState | undefined, b: PassState | undefined): boolean {
   if (a === undefined || b === undefined) return a === b
-  return stableJson(canonicalPassState(a)) === stableJson(canonicalPassState(b))
+  return (
+    stableJson(canonicalPassState(a)) === stableJson(canonicalPassState(b)) &&
+    stableJson(retiredCursors(a)) === stableJson(retiredCursors(b))
+  )
+}
+
+function retiredCursors(state: PassState): Record<string, string> {
+  const live = new Set<string>(ROTATED_PASS_PARTS)
+  return Object.fromEntries(
+    Object.entries(state.cursors as Record<string, string | undefined>).filter(
+      (entry): entry is [string, string] => !live.has(entry[0]) && entry[1] !== undefined,
+    ),
+  )
 }
 
 function stableJson(value: unknown): string {

@@ -82,10 +82,14 @@ import {
   boundedStageCut,
   isPreFloorStage,
   nextPosition,
+  owedFirst,
+  owedSuffix,
   rotateFrom,
   startFit,
   type BoundedPassPlan,
+  type OwedPassPart,
   type PassCursors,
+  type PassOwed,
   type PassStage,
   type PassStagePart,
   type PassStageRecord,
@@ -302,7 +306,7 @@ import { join } from 'node:path'
 import { runNodeTransaction } from '../kernel/node-restack-transaction'
 import { hasBuildTrailer } from '../kernel/build-identity'
 import { BuildDigestCapabilityError, digestNodeTargets, digestOptimization } from '../store/digest'
-import { readBuildDigests, readForgeHealth } from '../store/reduced-reads'
+import { readBuildDigests, readForgeHealth, readPersistedBuildDigest } from '../store/reduced-reads'
 import { enforceOptimizationStop } from './optimization-stop'
 import { recordOptimizationActivity } from './optimization-activity'
 import { reconcileMergedAttempts } from './optimization-merges'
@@ -1723,6 +1727,11 @@ export class Dispatcher {
    * state, and those this pass leaves. */
   private passCursors: PassCursors = {}
   private nextPassCursors: PassCursors = {}
+  /** Per tick (#1510): the items the owed loops' previous bounded pass did
+   * not reach, read from the durable pass state, and per loop this bounded
+   * pass ran, its serving order and how many items it reached. */
+  private passOwed: PassOwed = {}
+  private readonly owedProgress = new Map<OwedPassPart, { keys: string[]; reached: number }>()
   /** Per tick (#1493): the `dispatcher.pass-state` the repository facts
    * recorded, if any, and the state this pass starts from: that one, or one
    * seeded once from the legacy `dispatcher.work-deferred` and
@@ -2234,9 +2243,13 @@ export class Dispatcher {
     this.passStateBase = loadedPassState(loadedFacts)
     // A newer legacy carry or cursor fact merged into the base supersedes the
     // recorded state: the pass writes, so the legacy fact stops applying.
+    // A recorded state that still names a retired cursor differs from the
+    // base, so the pass writes once and clears it (#1510).
     const recorded =
       loadedFacts.passState === undefined ? undefined : canonicalPassState(loadedFacts.passState)
-    this.recordedPassState = passStateEqual(recorded, this.passStateBase) ? recorded : undefined
+    this.recordedPassState = passStateEqual(loadedFacts.passState, this.passStateBase)
+      ? recorded
+      : undefined
     this.passStateLoaded = true
     const deferredWork = this.passStateBase.deferred
     this.recordedDeferrals = (deferredWork?.builds ?? []).map(({ slug, step, instance }) => ({
@@ -2266,6 +2279,8 @@ export class Dispatcher {
     // The rotated loops' positions, from the same state: no read.
     this.passCursors = opts.deadlineAt === undefined ? {} : { ...this.passStateBase.cursors }
     this.nextPassCursors = { ...this.passCursors }
+    this.passOwed = opts.deadlineAt === undefined ? {} : { ...this.passStateBase.owed }
+    this.owedProgress.clear()
     for (const { slug, step, instance } of this.recordedDeferrals)
       if (!this.carriedOutstanding.has(slug))
         this.carriedOutstanding.set(slug, {
@@ -2609,6 +2624,51 @@ export class Dispatcher {
     }
   }
 
+  /** An owed loop's items and progress (#1510), with `rotated()`'s surface
+   * minus `finish`. A bounded pass serves the items the previous bounded
+   * pass owed first, in recorded order, then the rest in slug order. Every
+   * item started or skipped counts as reached at once, so a pass abandoned
+   * mid-visit still owes exactly the suffix it did not reach, which
+   * `persistPassState` records. A persistent slow first item moves one
+   * position per pass, so every item is reached within as many passes as
+   * there are items. An unbounded pass keeps the listing order and leaves the
+   * recorded owed items as they are. */
+  private owedLoop<T>(part: OwedPassPart, list: readonly T[], key: (item: T) => string) {
+    const bounded = this.tickOpts.deadlineAt !== undefined
+    const items = bounded ? owedFirst(list, key, this.passOwed[part]) : [...list]
+    const progress = { keys: bounded ? items.map(key) : [], reached: 0 }
+    if (bounded) this.owedProgress.set(part, progress)
+    this.pass.total(part, items.length)
+    return {
+      items,
+      /** Gate the next item; false stops the loop and owes it. */
+      start: (stageOpts: TickOpts): boolean => {
+        if (!this.passItem(stageOpts, part)) return false
+        progress.reached += 1
+        return true
+      },
+      /** The next item, reached and passed over without starting work. */
+      skip: () => {
+        this.pass.item(part, false)
+        progress.reached += 1
+      },
+    }
+  }
+
+  /** The owed items the next pass inherits: a bounded pass's unreached
+   * suffix per loop it ran, the recorded items of a loop it never reached;
+   * an unbounded pass keeps the recorded ones. */
+  private nextPassOwed(): PassOwed {
+    if (this.tickOpts.deadlineAt === undefined) return { ...this.passStateBase.owed }
+    const owed: PassOwed = { ...this.passOwed }
+    for (const [part, { keys, reached }] of this.owedProgress) {
+      const suffix = owedSuffix(keys, reached)
+      if (suffix === undefined) delete owed[part]
+      else owed[part] = suffix
+    }
+    return owed
+  }
+
   /** This bounded pass's stage records, with a stage still in flight closed
    * as stopped by the deadline. Never mutates the pass. */
   passSummary(): PassStageRecord[] {
@@ -2660,17 +2720,27 @@ export class Dispatcher {
     return this.repoBuildDigests(this.boundedListings)
   }
 
-  /** A bounded pass's targeted mixed-version check (#1409): true when this
-   * runtime must make no decision on the build, recording the deferral once
-   * per boundary. With `state` already read it decides from that state;
-   * otherwise a digest without decisive facts answers false with no read.
-   * At most one facts read per build per pass. Always false in an unbounded
-   * pass, whose listings already excluded deferred builds. */
+  /** A bounded pass's targeted mixed-version check (#1409): `versionDeferred`
+   * in a bounded pass; always false in an unbounded pass, whose listings
+   * already excluded deferred builds. */
   private checkCompatibility(
     entry: { record: { slug: string }; digest?: BuildDigest },
     state?: Pick<BuildState, 'compatibility'>,
   ): Promise<boolean> {
     if (!this.boundedListings) return Promise.resolve(false)
+    return this.versionDeferred(entry, state)
+  }
+
+  /** The targeted mixed-version check of a stage that reads no filtered
+   * listing (#1510), in every pass: true when this runtime must make no
+   * decision on the build, recording the deferral once per boundary. With
+   * `state` already read it decides from that state; otherwise a digest
+   * without decisive facts answers false with no read. At most one facts
+   * read per build per pass, shared with `checkCompatibility`. */
+  private versionDeferred(
+    entry: { record: { slug: string }; digest?: BuildDigest },
+    state?: Pick<BuildState, 'compatibility'>,
+  ): Promise<boolean> {
     if (
       state !== undefined
         ? !mixedVersionDeferred(state)
@@ -2766,21 +2836,18 @@ export class Dispatcher {
       })
   }
 
-  /** Builds with no terminal fact: the only ones whose tick duties change
-   * their state (decide, resume, lease sweep, capacity). */
-  private async nonterminalEntries(): Promise<{ record: BuildRecord; digest: BuildDigest }[]> {
-    return (await this.tickDigests()).filter(({ digest }) => digest.terminal === undefined)
+  /** The repository's open builds with their digests (#1510): one read of
+   * the open-build listing per pass, whose cost follows open builds and never
+   * settled history; the view re-reads only builds written since. Unfiltered:
+   * each stage checks the builds it acts on with `versionDeferred`. */
+  private openBuildEntries(): Promise<{ record: BuildRecord; digest: BuildDigest }[]> {
+    return this.store.listOpenBuilds(this.deps.repo)
   }
 
-  /** Builds that still have work: nonterminal ones, plus terminal builds whose
-   * post-terminal duty is outstanding — an `aborted` build awaiting its
-   * cleanup's `build.completed`, a `done` build with an unreclaimed release
-   * asset, or any build with an execution the provider has not been seen to
-   * end. A terminal, settled build costs no event reads. */
-  private async workEntries(): Promise<{ record: BuildRecord; digest: BuildDigest }[]> {
-    return (await this.tickDigests()).filter(
-      ({ digest }) => isWorkDigest(digest) || digest.integrationAuditPending === true,
-    )
+  /** Open builds with no terminal fact: the only ones whose recovery, resume,
+   * continuation and lease-sweep duties change their state. */
+  private async nonterminalOpenEntries(): Promise<{ record: BuildRecord; digest: BuildDigest }[]> {
+    return (await this.openBuildEntries()).filter(({ digest }) => digest.terminal === undefined)
   }
 
   private async sourceCondition(
@@ -2908,18 +2975,27 @@ export class Dispatcher {
   }
 
   /** Settle reported build hand-backs whose build is complete (or gone).
-   * Zero reads and appends while no hand-back is open. */
+   * Zero reads and appends while no hand-back is open. Otherwise the pass's
+   * open-build listing (#1510), plus one record and one persisted digest read
+   * for a handed-back build that has left it, which then settles. */
   private async settleHandbacks(opts: TickOpts = {}): Promise<void> {
     const open = Object.keys(this.store.repositoryFacts().handbacks)
     if (open.length === 0) return this.pass.total('handbacks', 0)
-    const digests = new Map(
-      (await this.repoBuildDigests(true)).map(({ record, digest }) => [record.slug, digest]),
+    // Deferred builds included: a hand-back settles on the build's terminal
+    // fact, never on a decision this runtime makes.
+    const listed = new Map(
+      (await this.openBuildEntries()).map(({ record, digest }) => [record.slug, digest]),
     )
+    const settles = async (slug: string): Promise<boolean> => {
+      if (listed.has(slug)) return listed.get(slug)!.terminal === 'done'
+      // Not open: completed or gone.
+      if ((await this.store.getBuild(slug)) === null) return true
+      return (await readPersistedBuildDigest(this.store, slug)).value.terminal === 'done'
+    }
     const loop = this.rotated('handbacks', open, (identity) => identity)
     for (const identity of loop.items) {
       const slug = identity.slice('build:'.length)
-      const digest = digests.get(slug)
-      if (digest !== undefined && digest.terminal !== 'done') {
+      if (!(await settles(slug))) {
         loop.skip()
         continue
       }
@@ -3871,25 +3947,29 @@ export class Dispatcher {
 
   /** Observe and settle every foreign open execution of this repo. A build
    * this process supervises in memory is skipped — its completion chain owns
-   * the durable facts. One listBuilds plus at most two bounded provider round
-   * trips per unsettled build; a failing build is contained so the rest of
-   * the stage still settles. */
+   * the durable facts. One indexed read of the open executions (#1510),
+   * bounded by the slot limit and never a listing, then one reduced facts
+   * read and at most two bounded provider round trips per unsettled build; a
+   * failing build is contained so the rest of the stage still settles. A
+   * bounded pass serves the executions the previous one did not reach first. */
   private async settleForeignExecutions(report: TickReport, opts: TickOpts = {}): Promise<void> {
     const active = this.deps.activeExecutions?.() ?? new Set<string>()
-    const loop = this.rotated('executions', await this.workEntries(), (entry) => entry.record.slug)
-    for (const entry of loop.items) {
-      const { record } = entry
+    const executions = await this.store.listWorkBuilds(this.deps.repo, { execution: true })
+    const loop = this.owedLoop('executions', executions, (build) => build.slug)
+    for (const { slug } of loop.items) {
       // The early stage already observed and settled it this tick.
-      if (active.has(record.slug) || this.tickPrioritized.has(record.slug)) {
+      if (active.has(slug) || this.tickPrioritized.has(slug)) {
         loop.skip()
         continue
       }
       // Budget gate: once the stage's share or the budget is spent, stop
       // settling further foreign executions.
-      if (!loop.start(opts, entry)) break
+      if (!loop.start(opts)) break
+      const record = { slug }
       try {
-        if (this.boundedListings && (await this.checkCompatibility(entry))) continue
-        const { open } = await this.store.buildFacts(record.slug)
+        const facts = await this.store.buildFacts(slug)
+        if (await this.versionDeferred({ record }, facts.state)) continue
+        const { open } = facts
         if (open === null) continue
         const owner = this.executionOwner(open.provider)
         const execution = owner?.buildExecution
@@ -3920,7 +4000,6 @@ export class Dispatcher {
           await this.noteDeferral(record.slug, recoveryStepOf(error) ?? 'resume', errorText(error))
       }
     }
-    loop.finish()
   }
 
   /** Durable settlement for hosted-harvest executions (AUT-305), next to the
@@ -9991,16 +10070,15 @@ export class Dispatcher {
   }
 
   /** The builds that may be continuations and that nothing this pass has
-   * visited, from the listing every stage shares: no read of their own.
+   * visited, from the pass's open-build listing (#1510): no read of their own.
    * Nonterminal, with no open execution and no live lease, not launched or
    * provisioning, and not served, swept, classified or carried this pass.
    * Settlement's freshly settled builds bypass their stale digest's open
    * execution. Ordered by `updatedAt`, then slug, so the longest-waiting
    * come first and the next pass continues down the same list. */
   private async continuationCandidates(): Promise<{ record: BuildRecord; digest: BuildDigest }[]> {
-    const entries = (await this.tickDigests()).filter(
+    const entries = (await this.nonterminalOpenEntries()).filter(
       ({ record, digest }) =>
-        digest.terminal === undefined &&
         (!digest.executionOpen || this.tickSettled.has(record.slug)) &&
         !this.hasLiveExecutionLease(record) &&
         !this.runnerStarting(record.slug, this.tickLaunched) &&
@@ -10078,7 +10156,7 @@ export class Dispatcher {
     paused: boolean,
   ): Promise<{ record: BuildRecord; facts: CurrentBuildFacts; node?: NodeSlotNeed } | undefined> {
     const { record } = entry
-    if (this.boundedListings && (await this.checkCompatibility(entry))) return undefined
+    if (await this.versionDeferred(entry)) return undefined
     const facts = await this.store.buildFacts(record.slug)
     const { state } = facts
     if (
@@ -10233,7 +10311,7 @@ export class Dispatcher {
   ): Promise<void> {
     const loop = this.rotated(
       'dispatches',
-      await this.nonterminalEntries(),
+      await this.nonterminalOpenEntries(),
       (entry) => entry.record.slug,
     )
     for (const entry of loop.items) {
@@ -10253,7 +10331,7 @@ export class Dispatcher {
       }
       // Budget gate: recovery issues store transport calls per build.
       if (!loop.start(opts, entry)) break
-      if (this.boundedListings && (await this.checkCompatibility(entry))) continue
+      if (await this.versionDeferred(entry)) continue
       const { state } = await this.store.buildFacts(record.slug)
       if (state.status === 'queued') this.tickSwept.add(record.slug)
       if (
@@ -10300,7 +10378,7 @@ export class Dispatcher {
     const store = this.store
     const loop = this.rotated(
       'resume',
-      await this.nonterminalEntries(),
+      await this.nonterminalOpenEntries(),
       (entry) => entry.record.slug,
     )
     for (const entry of loop.items) {
@@ -10311,7 +10389,7 @@ export class Dispatcher {
       }
       // Budget gate: resume launches runners (transport-backed work).
       if (!loop.start(opts, entry)) break
-      if (this.boundedListings && (await this.checkCompatibility(entry))) continue
+      if (await this.versionDeferred(entry)) continue
 
       const facts = await store.buildFacts(record.slug)
       const state = facts.state
@@ -10363,12 +10441,12 @@ export class Dispatcher {
    * the build; refused, `wait.refused` writes nothing to the ticket and the
    * declaring phase re-runs with the reason as guidance.
    *
-   * Runs from the lease sweep's per-build pass, before that build's sweep,
-   * whether or not the repository is paused or accepting new work: waits are
-   * bookkeeping for existing work.
+   * Runs from the lease sweep's wait part (`serviceTicketWaits`), before the
+   * per-build sweep, whether or not the repository is paused or accepting new
+   * work: waits are bookkeeping for existing work.
    *
-   * Per-tick cost: none beyond the digest listing the sweep already makes.
-   * Only a build whose digest marks a pending request (`waitPending`) is read
+   * Per-tick cost: none beyond the waiting builds' digests the wait part
+   * reads. Only a build whose digest marks a pending request (`waitPending`) is read
    * further — one reduced `buildFacts` read plus its ticket-source calls. A
    * request is pending for one tick per declaration, plus retries after a
    * source failure, plus the ticks its remote commit publication takes to
@@ -10497,11 +10575,12 @@ export class Dispatcher {
    * escalation naming it, which the reducer reads as the wait's end. A wait
    * with tickets still pending stays in place.
    *
-   * Runs once per tick from the lease sweep, before its per-build pass,
-   * whether or not the repository is paused or accepting new work.
+   * Runs once per tick from the lease sweep's wait part
+   * (`serviceTicketWaits`), before its per-build pass, whether or not the
+   * repository is paused or accepting new work.
    *
-   * Per-tick cost: the open waits come from the digests the sweep already
-   * read (`ticketWait`), so no store read is added. With no open wait it
+   * Per-tick cost: the waiting builds' digests `serviceTicketWaits` already
+   * read, so no store read is added. With no open wait it
    * makes no call; otherwise one batched `dependencyStates` over the unique
    * waited ids. A build's reduced `buildFacts` is read only when the stage
    * is about to write for it — once per wait end. A source failure writes
@@ -10560,7 +10639,7 @@ export class Dispatcher {
       }
       if (!this.passItem(opts, 'waits')) return
       try {
-        if (this.boundedListings && (await this.checkCompatibility(entry))) continue
+        if (await this.versionDeferred(entry)) continue
         const { state } = await this.store.buildFacts(record.slug)
         const open = openTicketWait(state)
         if (open?.id !== wait.id) continue
@@ -10621,6 +10700,12 @@ export class Dispatcher {
    * PR (janitor duty), done/aborted (janitor duty). The supervising launcher
    * reserves the execution lease and the child renews it; the reduced log tells it where to resume
    * (started-without-terminal work re-runs from the phase start).
+   *
+   * Reads (#1510): the open-build listing the pass shares, for the builds
+   * with no lease holder, and one indexed `dueBy` read for builds whose lease
+   * due time has passed; a build with a live lease is never swept, though
+   * its pending wait request is still served in visit order. A bounded pass
+   * serves the builds the previous one did not reach first.
    */
   private async leaseSweep(
     report: TickReport,
@@ -10629,29 +10714,70 @@ export class Dispatcher {
     opts: TickOpts = {},
   ): Promise<void> {
     const now = this.deps.clock().getTime()
-    const entries = await this.tickDigests()
-    await this.releaseTicketWaits(entries, report, opts)
-    // Terminal builds are filtered on the digest before the lease and TTL
-    // checks, so a zero TTL cannot fall through to a log read.
-    const loop = this.rotated(
-      'sweep',
-      entries.filter(({ digest }) => digest.terminal === undefined),
-      (entry) => entry.record.slug,
+    await this.serviceTicketWaits(report, opts)
+    // The sweep's candidates (#1510): open builds with no lease holder, plus
+    // builds whose lease due time has passed, from the work-build index. A
+    // build with a live lease is healthy and never visited. Terminal builds
+    // are filtered on the digest before the lease and TTL checks, so a zero
+    // TTL cannot fall through to a log read.
+    const due = new Set(
+      (await this.store.listWorkBuilds(this.deps.repo, { dueBy: new Date(now).toISOString() }))
+        .filter(({ due }) => due?.lease !== undefined && Date.parse(due.lease) <= now)
+        .map(({ slug }) => slug),
     )
+    const sweepable = ({ record }: { record: BuildRecord }) =>
+      record.lease === undefined || due.has(record.slug)
+    const requested = ({ digest }: { digest: BuildDigest }) =>
+      digest.waitPending === true && digest.kind !== 'node'
+    // A build with a pending wait request joins the loop whatever its lease:
+    // its request is served at its own place in the visit order, so a slot
+    // one build's accepted wait frees is seen only by the builds after it,
+    // as before #1510.
+    const candidates = (await this.nonterminalOpenEntries()).filter(
+      (entry) => sweepable(entry) || requested(entry),
+    )
+    const loop = this.owedLoop('sweep', candidates, (entry) => entry.record.slug)
     for (const entry of loop.items) {
-      const { record, digest } = entry
+      const { record } = entry
       // Budget gate: the sweep re-attaches runners per expired build.
-      if (!loop.start(opts, entry)) break
+      if (!loop.start(opts)) break
       this.tickSwept.add(record.slug)
-      if (this.boundedListings && (await this.checkCompatibility(entry))) continue
-      if (digest.waitPending && digest.kind !== 'node')
-        await this.serviceWaitRequests(record, report)
-      if (launched.has(record.slug)) continue
+      if (await this.versionDeferred(entry)) continue
+      if (requested(entry)) await this.serviceWaitRequests(record, report)
+      if (!sweepable(entry)) continue
+      // Launched this tick, or its provisioning continuation is still in
+      // flight in this process: its runner is already starting.
+      if (this.runnerStarting(record.slug, launched)) continue
       // The early stage already swept it this tick.
       if (this.tickPrioritized.has(record.slug)) continue
       await this.sweepContained(record, report, launched, paused, now)
     }
-    loop.finish()
+  }
+
+  /** The lease sweep's wait part (#1510): end settled ticket waits of the
+   * builds the work-build index's `ticketWait` filter names. Pending wait
+   * requests are served in the sweep loop, each at its build's place in the
+   * visit order. One indexed read; with no waiting build,
+   * nothing else. Otherwise one record and one persisted digest read per
+   * waiting build, plus `releaseTicketWaits`' one batched `dependencyStates`
+   * while a wait is open. Once per pass, whether or not the repository is
+   * paused or accepting new work. */
+  private async serviceTicketWaits(report: TickReport, opts: TickOpts): Promise<void> {
+    const waiting = await this.store.listWorkBuilds(this.deps.repo, { ticketWait: true })
+    if (waiting.length === 0) return this.pass.total('waits', 0)
+    const entries: { record: BuildRecord; digest: BuildDigest }[] = []
+    for (const { slug } of waiting) {
+      const record = await this.store.getBuild(slug)
+      if (record === null) continue
+      const digest = { slug, ...(await readPersistedBuildDigest(this.store, slug)).value }
+      // The index may still list a completed build.
+      if (digest.terminal !== undefined || digest.kind === 'node') continue
+      // A deferred build's waits stay undecided, as the filtered listing
+      // kept them out; the check reads nothing without decisive facts.
+      if (await this.versionDeferred({ record, digest })) continue
+      entries.push({ record, digest })
+    }
+    await this.releaseTicketWaits(entries, report, opts)
   }
 
   /** One build's lease-sweep pass under the sweep's per-build containment:
@@ -11470,6 +11596,7 @@ export class Dispatcher {
       },
       // An unbounded pass keeps the recorded positions; it saves none.
       cursors: bounded ? { ...this.nextPassCursors } : this.passStateBase.cursors,
+      owed: this.nextPassOwed(),
     })
     if (passStateEqual(next, this.recordedPassState)) return
     const outcome = await this.writeHint(async () => {
