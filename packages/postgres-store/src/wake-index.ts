@@ -11,7 +11,8 @@
  * `ab_dispatch_event`, which fires before every other events trigger) and
  * only then moves `build_change_positions`; `recordSlotIdle` locks the facts
  * row and only reads the position, so the two never wait on each other in
- * opposite orders.
+ * opposite orders. The event function locks repo_readiness last, after
+ * repo_landing_revisions.
  *
  * Additive and outside the core lockstep marker, like `OPEN_BUILDS_DDL`.
  * Event types are tested inside the functions, never in `WHEN` or
@@ -20,6 +21,7 @@
  * ones to the newer binary that installed them.
  */
 import {
+  READINESS_FACT_EVENT_TYPES,
   confirmedLanding,
   foldLandingEvent,
   initialLandingFacts,
@@ -51,7 +53,7 @@ import {
 } from '@defrex/autobuild/store-adapter'
 import type { SQL } from 'bun'
 
-export const DISPATCH_FACTS_TRIGGER_VERSION = 4
+export const DISPATCH_FACTS_TRIGGER_VERSION = 5
 
 /** The v3 columns, added to an older table before the DDL's indexes name them. */
 export const DISPATCH_FACTS_V3_COLUMNS: readonly [string, string][] = [
@@ -206,6 +208,7 @@ CREATE TABLE IF NOT EXISTS build_landing_transports (
   PRIMARY KEY (slug, identity)
 );
 CREATE INDEX IF NOT EXISTS build_landing_transport ON build_landing_transports(repo, identity, slug);
+CREATE TABLE IF NOT EXISTS repo_readiness (repo text PRIMARY KEY, head bigint NOT NULL DEFAULT 0, ever_node boolean NOT NULL DEFAULT false);
 CREATE TABLE IF NOT EXISTS repo_landing_revisions (repo text PRIMARY KEY, revision bigint NOT NULL);
 CREATE OR REPLACE FUNCTION ab_dispatch_landing_sync${V}(s text) RETURNS void LANGUAGE plpgsql AS $$
 DECLARE rec record; v_sha text; v_contribution jsonb;
@@ -447,6 +450,15 @@ BEGIN
   END IF;
   PERFORM ab_dispatch_landing_sync${V}(NEW.build);
  END IF;
+ -- repo_readiness is always locked last, after landing revisions.
+ IF t IN (${sqlTextList(READINESS_FACT_EVENT_TYPES)}) THEN
+  INSERT INTO repo_readiness(repo, head) VALUES (r, 1)
+  ON CONFLICT(repo) DO UPDATE SET head = repo_readiness.head + 1;
+ END IF;
+ IF t = 'build.created' AND pl->>'kind' = 'node' THEN
+  INSERT INTO repo_readiness(repo, ever_node) VALUES (r, true)
+  ON CONFLICT(repo) DO UPDATE SET ever_node = true;
+ END IF;
  RETURN NULL;
 END $$;
 ${trigger('derive', 'build_dispatch_facts', 'BEFORE INSERT OR UPDATE', 'derive')}
@@ -648,9 +660,11 @@ export async function ensureDispatchFacts(tx: SQL): Promise<void> {
     await tx.unsafe(`DROP TRIGGER IF EXISTS "${name}" ON "${table}"`)
   const [row] = (await tx`SELECT to_regclass('build_dispatch_facts') IS NULL AS fresh,
     to_regclass('build_published_shas') IS NULL AS "beforeV2",
+    to_regclass('repo_readiness') IS NULL AS "readinessAbsent",
     to_regclass('build_landing_facts') IS NULL AS "landingsAbsent"`) as {
     fresh: boolean
     beforeV2: boolean
+    readinessAbsent: boolean
     landingsAbsent: boolean
   }[]
   // Add the v3 columns to an existing table before the DDL's indexes name them.
@@ -666,6 +680,7 @@ export async function ensureDispatchFacts(tx: SQL): Promise<void> {
     if (Math.max(0, ...versions) < 3) await backfillDispatchFactsV3(tx)
   }
   if (row?.landingsAbsent) await backfillLandingFacts(tx)
+  if (row?.readinessAbsent) await backfillReadiness(tx)
 }
 
 /**
@@ -1074,4 +1089,15 @@ const BATCH = 1000
 async function insertBatches(tx: SQL, text: string, rows: readonly unknown[]): Promise<void> {
   for (let start = 0; start < rows.length; start += BATCH)
     await tx.unsafe(text, [JSON.stringify(rows.slice(start, start + BATCH))])
+}
+
+export const READINESS_SQL =
+  'SELECT head::text AS head, ever_node FROM repo_readiness WHERE repo = $1'
+/** SPEC §7.2: aggregate only when the readiness table is absent. */
+async function backfillReadiness(tx: SQL): Promise<void> {
+  const facts = sqlTextList(READINESS_FACT_EVENT_TYPES)
+  await tx.unsafe(`INSERT INTO repo_readiness(repo, head, ever_node)
+ SELECT b.repo, count(*) FILTER (WHERE e.type IN (${facts})), bool_or(e.type = 'build.created' AND COALESCE(e.payload->>'kind' = 'node', false))
+ FROM events e JOIN builds b ON b.slug = e.build WHERE e.type IN (${facts}, 'build.created') GROUP BY b.repo
+ HAVING count(*) FILTER (WHERE e.type IN (${facts})) > 0 OR bool_or(e.type = 'build.created' AND e.payload->>'kind' = 'node')`)
 }

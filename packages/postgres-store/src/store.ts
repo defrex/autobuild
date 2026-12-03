@@ -97,6 +97,7 @@ import {
   type WorkBuildRow,
 } from '@defrex/autobuild/store-adapter'
 import {
+  READINESS_SQL,
   LANDING_REVISION_SQL,
   landingFromRow,
   landingsQuery,
@@ -554,6 +555,13 @@ export class PostgresBuildStore implements BuildStore {
         (await q.unsafe(text, params)) as { slug: string; sha: string; contribution: unknown }[]
       ).map(landingFromRow),
     )
+  }
+
+  async getRepoReadiness(repo: string) {
+    return this.run(async (q) => {
+      const rows = (await q.unsafe(READINESS_SQL, [repo])) as { head: string; ever_node: boolean }[]
+      return { head: rows[0]?.head ?? '0', everNode: rows[0]?.ever_node ?? false }
+    })
   }
 
   async getRepoLandingRevision(repo: string): Promise<string> {
