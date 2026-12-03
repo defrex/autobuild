@@ -2442,10 +2442,10 @@ next pass, with no cursor rotation; completed or disappeared entries drain
 automatically. In a bounded pass a node's integration receipts are recovered at
 the start of its own janitor visit, and listings are not filtered for
 mixed-version deferral: each build acted on is checked once via `versionDeferred`.
-Each bounded pass logs `stages:` with each place's duration, `started`,
-`finished`, and `carried` counts, stop reason (`limit`, `floor`, or `deadline`),
-and any parked admissions decided (`admitted`, `deferred`, or `carried`; capped
-at 1000 per place with `admissionsOmitted`). Place re-entries from mid-pass
+Each bounded pass logs `stages:` with each place's duration,
+`started/finished/carried` counts (plus any carried ticket IDs), stop reason
+(`limit`, `floor`, or `deadline`), and any parked admissions decided (`admitted`,
+`deferred`, or `carried`; capped at 1000 per place with `admissionsOmitted`). Place re-entries from mid-pass
 signals accumulate into the same place record. A pass cut short by the work
 deadline logs `tick: work deadline reached during <place> (started S, finished F, carried C)`
 and persists its partial summary in teardown; `ab repository status` shows the

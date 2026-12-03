@@ -106,6 +106,7 @@ describe('janitor selection split into woken and due (#1493, #1495)', () => {
       'w-normal-a',
       'w-low',
     ])
+    expect([...plan.carriedWoken]).toEqual(['carried-w'])
     // Place 6 (`due`): previously carried pending, then due, then safety.
     expect(plan.dueOrder).toEqual(['p', 'd', 'leaf'])
     expect(plan.order).toEqual([...plan.wokenOrder, ...plan.dueOrder])

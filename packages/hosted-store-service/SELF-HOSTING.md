@@ -203,7 +203,7 @@ cut off at the budget resumes there.
   builds that woke (in `woken`, priority-ordered), came due, wait on the forge,
   or are still pending (in `due`), plus a backstop sweep of every work build
   once per `policy.dispatchBackstopSeconds`. Each invocation logs a `stages:`
-  line with each place's time and `finished/started` (and carried) counts, and a
+  line with each place's time and `started/finished/carried` counts, and a
   `janitor:` line with the janitor's cost per operation.
 
 ### Check the endpoint

@@ -141,8 +141,8 @@ See [Vercel sandbox recovery](configuration.md#vercel-sandbox).
 A ticket preparation the invocation deadline carries is not a failure either:
 
 - The dispatch log names the ticket: `ticket <id>: preparation carried by the invocation budget`.
-- The tick counts it as `preparationsCarried`, and the `stages:` line shows it, for example `tickets 0/22 carried FLINT-1490`.
-- The ticket isn't handed back to Ready and no other pass claims it. The next invocation prepares it first, before settlement.
+- The tick counts it as `preparationsCarried`, and the `stages:` line shows it, for example `intake 2.4s 0/0/1 carried FLINT-1490`.
+- The ticket isn't handed back to Ready and no other pass claims it. The next invocation resumes it first in its floor place (`early-starts` for urgent or manual starts, `admission` for other preparations).
 - Don't retry, move or re-file the ticket.
 
 ## A ticket is carried on several invocations in a row
@@ -197,14 +197,14 @@ A repeating `fence deferred by the invocation budget` line with an infrastructur
 **Reading the lines.** Every bounded pass prints one `stages:` line summarizing each priority-ordered place it ran, for example:
 
 ```text
-stages: continuations 2.4s 3/3 · settlement 3.1s 5/5 (+2 carried) (limit) · woken 14.2s 2/2 · due 52.0s 2/2 (+8 carried) (limit) · admission 4.0s 1/1 · intake 12.0s 1/1
+stages: continuations 2.4s 3/3/0 · settlement 3.1s 5/5/2 (limit) · woken 14.2s 2/2/0 · due 52.0s 2/2/8 (limit) · admission 4.0s 1/1/0 · intake 12.0s 1/1/0
 ```
 
-- **Time and counts (`finished/started` and `(+N carried)`):** each place's seconds, how many items finished out of those started, and how many unreached or deferred items were carried to the next invocation (`placePending` or top-level floor carries in `dispatcher.pass-state`). Mid-pass re-entries into a place accumulate into the same entry.
+- **Time and counts (`started/finished/carried`):** each place's seconds, how many items started, how many finished, and how many unreached or deferred items were carried to the next invocation (`placePending` or top-level floor carries in `dispatcher.pass-state`), followed by `carried <ticket IDs>` when tickets were carried. Mid-pass re-entries into a place accumulate into the same entry.
 - **`(limit)`:** the place reached its own start limit (`half the time left before floorAt` for `settlement`, `waits`, `woken`, and `due`; `intakeAt` for `early-starts`, `floor-continuations`, and `admission`; `intakeCut` for `intake`) and stopped starting new items. Unreached items stay pending for that place and are served first next invocation.
 - **`(floor)`:** a pre-floor place (`store-settlement`, `continuations`, `settlement`, `waits`, `woken`, `due`) reached the admission and intake floor (`floorAt`) and yielded to the floor places (`early-starts`, `floor-continuations`, `admission`, `intake`).
 - **`(deadline)`:** the work deadline stopped the pass inside that place. The `tick: work deadline reached during …` line names the place and counts, such as `continuations (started 1, finished 0, carried 2)`.
-- **Parked admissions:** `admission` or `intake` names any parked builds it decided after its counts, grouped by outcome, each with its level, for example `admission 4.0s 3/3 admitted a-fix high; deferred b-docs normal`.
+- **Parked admissions:** `admission` or `intake` names any parked builds it decided after its counts (and stop reason, if any), grouped by outcome, each with its level, for example `admission 4.0s 3/3/0 admitted a-fix high; deferred b-docs normal`.
   - `deferred`: the build waited for this pass's intake to rank ticket claims, or waited behind unevaluated start requests; `intake` retries it after the scan.
   - `carried`: intake didn't finish ranking claims, so the next pass decides the build in `admission` without waiting for intake. A `build <slug> (<level>): parked admission carried to the next pass` line names it too.
   - `admitted`: the build took a slot (never into a slot owed to recorded higher-level ticket demand, start requests, or higher-level waiters).

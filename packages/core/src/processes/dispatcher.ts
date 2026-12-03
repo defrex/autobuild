@@ -1811,6 +1811,7 @@ export class Dispatcher {
   /** Per tick: the janitor's selection, whether its stage started, and the
    * selected builds whose visit finished. */
   private janitorPlan: JanitorSelection | undefined
+  private carriedWoken = new Set<string>()
   private janitorStageStarted = false
   private readonly janitorFinished = new Set<string>()
   private readonly janitorStarted = new Set<string>()
@@ -2185,6 +2186,7 @@ export class Dispatcher {
     this.passStateWriteFailure = undefined
     this.passStateLoaded = false
     this.janitorPlan = undefined
+    this.carriedWoken.clear()
     this.janitorStageStarted = false
     this.janitorFinished.clear()
     this.janitorStarted.clear()
@@ -2770,7 +2772,10 @@ export class Dispatcher {
         for (const entry of fanOutEntries) this.tickEntries.set(entry.record.slug, entry)
       }
 
-      const janitorCandidates: { record: BuildRecord; digest: BuildDigest }[] = []
+      const janitorCandidates: {
+        entry: { record: BuildRecord; digest: BuildDigest }
+        wasVisited: boolean
+      }[] = []
       for (const entry of wokenEntries) {
         const slug = entry.record.slug
         const selfSeq = this.store.lastAppendedSeq(slug)
@@ -2798,11 +2803,12 @@ export class Dispatcher {
           if (entry.digest.waitPending === true) this.placeDone.delete('waits')
         }
         if (!selfWake && !selfOnlyWrite) {
+          const wasVisited = this.janitorStarted.has(slug) || this.janitorFinished.has(slug)
           this.janitorStarted.delete(slug)
           this.janitorFinished.delete(slug)
           this.janitorFinishedSeq.delete(slug)
           if (isWorkDigest(entry.digest) || entry.digest.integrationAuditPending === true)
-            janitorCandidates.push(entry)
+            janitorCandidates.push({ entry, wasVisited })
         }
         if (!selfOnlyWrite) wokeAny = true
       }
@@ -2814,11 +2820,12 @@ export class Dispatcher {
           this.tickPrioritized.delete(slug)
           this.tickSwept.delete(slug)
         }
+        const wasVisited = this.janitorStarted.has(slug) || this.janitorFinished.has(slug)
         this.janitorStarted.delete(slug)
         this.janitorFinished.delete(slug)
         this.janitorFinishedSeq.delete(slug)
         if (isWorkDigest(entry.digest) || entry.digest.integrationAuditPending === true)
-          janitorCandidates.push(entry)
+          janitorCandidates.push({ entry, wasVisited })
         this.placeDone.delete('store-settlement')
         this.placeDone.delete('continuations')
         wokeAny = true
@@ -2867,35 +2874,65 @@ export class Dispatcher {
     return wokeAny
   }
 
-  /** Insert newly woken work builds into `janitorPlan.wokenOrder` in priority
-   * order (or `midPassWokenPending` if janitor has not planned yet). */
+  /** Insert or reposition mid-pass woken work builds in `janitorPlan.wokenOrder`
+   * (or `midPassWokenPending` if janitor has not planned yet):
+   * - preserves the unvisited carried prefix (`carriedWoken`) ahead of fresh wakes;
+   * - repositions an already-queued unvisited fresh wake when its priority changed
+   *   (promotion or demotion), keeping its position when priority is unchanged so
+   *   arrival order within equal-priority tiers is preserved;
+   * - re-inserts a previously visited build into the unvisited fresh region (dropping
+   *   spent carried status) in priority + arrival order. */
   private insertMidPassWoken(
-    entries: readonly { record: BuildRecord; digest: BuildDigest }[],
+    candidates: readonly {
+      entry: { record: BuildRecord; digest: BuildDigest }
+      wasVisited: boolean
+    }[],
   ): void {
-    const sorted = [...entries].sort(
+    const sorted = [...candidates].sort(
       (a, b) =>
-        priorityRank(a.digest.priority ?? 'normal') - priorityRank(b.digest.priority ?? 'normal'),
+        priorityRank(a.entry.digest.priority ?? 'normal') -
+        priorityRank(b.entry.digest.priority ?? 'normal'),
     )
     if (this.janitorPlan === undefined) {
-      for (const entry of sorted) this.midPassWokenPending.add(entry.record.slug)
+      for (const { entry } of sorted) this.midPassWokenPending.add(entry.record.slug)
       return
     }
     const plan = this.janitorPlan
-    for (const entry of sorted) {
+    for (const { entry, wasVisited } of sorted) {
       const slug = entry.record.slug
+      const previousEntry = this.janitorBySlug.get(slug)
+      const previousRank =
+        previousEntry === undefined
+          ? undefined
+          : priorityRank(previousEntry.digest.priority ?? 'normal')
+      const rank = priorityRank(entry.digest.priority ?? 'normal')
       this.janitorBySlug.set(slug, entry)
       if (this.janitorEntries !== undefined) {
         const idx = this.janitorEntries.findIndex((e) => e.record.slug === slug)
         if (idx >= 0) this.janitorEntries[idx] = entry
         else this.janitorEntries.push(entry)
       }
-      if (!plan.wokenOrder.includes(slug)) {
-        // Insert in priority order among remaining unvisited woken builds.
-        const rank = priorityRank(entry.digest.priority ?? 'normal')
+      if (wasVisited) this.carriedWoken.delete(slug)
+      const existingIdx = plan.wokenOrder.indexOf(slug)
+      const isUnvisitedCarried = existingIdx >= 0 && !wasVisited && this.carriedWoken.has(slug)
+      const needsInsert =
+        existingIdx < 0 ||
+        wasVisited ||
+        (!isUnvisitedCarried && previousRank !== undefined && rank !== previousRank)
+      if (needsInsert) {
+        if (existingIdx >= 0) plan.wokenOrder.splice(existingIdx, 1)
+        // Insert in priority order among remaining unvisited fresh woken builds,
+        // strictly after any unvisited carried prefix and after earlier arrivals
+        // of the same priority tier.
         let insertAt = plan.wokenOrder.length
         for (let i = 0; i < plan.wokenOrder.length; i++) {
           const other = plan.wokenOrder[i]!
-          if (this.janitorStarted.has(other) || this.janitorFinished.has(other)) continue
+          if (
+            this.janitorStarted.has(other) ||
+            this.janitorFinished.has(other) ||
+            this.carriedWoken.has(other)
+          )
+            continue
           const otherRank = priorityRank(this.janitorBySlug.get(other)?.digest.priority ?? 'normal')
           if (rank < otherRank) {
             insertAt = i
@@ -3440,6 +3477,7 @@ export class Dispatcher {
         break
       }
       this.pass.start()
+      this.carriedWoken.delete(slug)
       const outcome = await this.runOneJanitorVisit(entry, report, launched, true)
       if (outcome === 'finished' && !this.budgetSpent(this.tickOpts)) this.pass.finish()
       if (await this.pollMidPassWakes()) index = 0
@@ -6010,6 +6048,7 @@ export class Dispatcher {
     this.nodeChildren = undefined
     const plan = this.planJanitor([...wokenEntries, ...allBuilds], entries)
     this.janitorPlan = plan
+    this.carriedWoken = new Set(plan.carriedWoken)
     this.janitorStageStarted = true
     this.midPassWokenPending.clear()
     if (this.wakeDiagnostic !== undefined && !this.wakeDiagnosticReported) {

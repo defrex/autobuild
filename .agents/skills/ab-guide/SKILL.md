@@ -1446,10 +1446,10 @@ watermark. An idle pass makes no janitor visit. The watermark,
 `placePending`, and floor carries (`tickets`, `parked`, `starts`) are one
 latest-only `dispatcher.pass-state` fact that a pass reads once and writes at
 most once, only when it changed; a bounded invocation writes it in teardown.
-Each pass logs `stages:` with per-place duration, `finished/started` (and
-`+N carried`) counts, stop reason (`limit`, `floor`, or `deadline`), and any
-parked admissions decided (`admitted`, `deferred`, or `carried`); a pass the
-work deadline cuts short logs
+Each pass logs `stages:` with per-place duration, `started/finished/carried`
+counts (plus any carried ticket IDs), stop reason (`limit`, `floor`, or
+`deadline`), and any parked admissions decided (`admitted`, `deferred`, or
+`carried`); a pass the work deadline cuts short logs
 `tick: work deadline reached during <place> (started S, finished F, carried C)`,
 and `ab repository status` shows the latest as `last pass stages:`. Every pass,
 bounded or not, also measures each janitor visit per named operation (`PR check`,

@@ -1196,9 +1196,9 @@ Each hosted invocation serves ten priority-ordered places divided at the
 admission and intake floor (`store-settlement`, `continuations`, `settlement`,
 `waits`, `woken`, `due` before the floor; `early-starts`, `floor-continuations`,
 `admission`, `intake` inside the floor), polling mid-pass wakes between items,
-and logs `stages:` with each place's duration, `finished/started` (and
-`+N carried`) counts, and stop reason; `ab repository status` shows the latest
-as `last pass stages:`. A `janitor:` line (`last pass janitor:` in status)
+and logs `stages:` with each place's duration, `started/finished/carried`
+counts (plus any carried ticket IDs), and stop reason; `ab repository status`
+shows the latest as `last pass stages:`. A `janitor:` line (`last pass janitor:` in status)
 splits the janitor's time and forge, store, git, provider and tracker calls by
 operation, with how many visits found a change; to attribute a slow build, read
 its recent visits in `ab build status <slug>`. `(limit)` or `(floor)` on a

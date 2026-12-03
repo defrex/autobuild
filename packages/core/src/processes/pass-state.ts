@@ -106,6 +106,9 @@ export interface JanitorSelection {
    * first, then newly woken + fanned-out `nodeTargets` by priority (preserving
    * wake order within each priority tier). */
   wokenOrder: string[]
+  /** Slugs in `wokenOrder` that came from the previous pass's carried
+   * `placePending.woken` prefix (always served before fresh wakes). */
+  carriedWoken: ReadonlySet<string>
   /** Builds Place 6 (`due`) visits: previously carried `pending`, due, safety,
    * sweep/degraded expansion, then `retry` last; deduplicated against `wokenOrder`. */
   dueOrder: string[]
@@ -210,6 +213,7 @@ export function planJanitorSelection(input: JanitorSelectionInput): JanitorSelec
   }
   const carriedWoken = previous?.placePending?.woken ?? []
   addWoken(carriedWoken)
+  const carriedWokenSet = new Set(wokenOrder)
   const freshWoken = [...new Set([...woken, ...fanOut])]
     .filter((slug) => !seen.has(slug) && work.has(slug) && !tail.has(slug))
     .sort(
@@ -249,6 +253,7 @@ export function planJanitorSelection(input: JanitorSelectionInput): JanitorSelec
   const safetyOnly = new Set(safety.filter((slug) => seen.has(slug) && !otherwise.has(slug)))
   return {
     wokenOrder,
+    carriedWoken: carriedWokenSet,
     dueOrder,
     order,
     full,

@@ -938,4 +938,72 @@ describe('bounded pass priority queue (#1495)', () => {
       false,
     )
   })
+
+  test('AC 4 mid-pass priority change repositions unvisited fresh wakes while preserving carried-first and tier arrival order', async () => {
+    const h = harness({ capacity: 10 })
+    // Seed builds and settle pass 1 so pass 2 starts with a warm watermark.
+    await seedLeaf(h, 'p1-slow', { lease: true, openExec: 'none', priority: 'urgent' })
+    await seedLeaf(h, 'carried-1', { lease: true, openExec: 'none', priority: 'low' })
+    await seedLeaf(h, 'carried-2', { lease: true, openExec: 'none', priority: 'low' })
+    await seedLeaf(h, 'u-existing', { lease: true, openExec: 'none', priority: 'urgent' })
+    await seedLeaf(h, 'h-demote', { lease: true, openExec: 'none', priority: 'high' })
+    await seedLeaf(h, 'n-first', { lease: true, openExec: 'none' })
+    await seedLeaf(h, 'n-second', { lease: true, openExec: 'none' })
+    await seedLeaf(h, 'n-promote', { lease: true, openExec: 'none' })
+    await h.invoke({ acceptNewWork: false })
+    h.actions.length = 0
+
+    // Pass 2: `p1-slow` consumes past half-time-left in Place 5 (`woken`), carrying
+    // `carried-1` and `carried-2` into `placePending.woken`.
+    await h.append('p1-slow', 'target.moved', { branch: 'main', sha: BASE })
+    await h.append('carried-1', 'target.moved', { branch: 'main', sha: BASE })
+    await h.append('carried-2', 'target.moved', { branch: 'main', sha: BASE })
+    h.forgeMs.set('p1-slow', 60_000)
+    await h.invoke({ acceptNewWork: false })
+    expect((await h.latestPassState())?.placePending?.woken).toEqual(['carried-1', 'carried-2'])
+    h.forgeMs.clear()
+    h.actions.length = 0
+
+    // Before pass 3, wake fresh builds across priority tiers.
+    await h.append('u-existing', 'target.moved', { branch: 'main', sha: BASE })
+    await h.append('h-demote', 'target.moved', { branch: 'main', sha: BASE })
+    await h.append('n-first', 'target.moved', { branch: 'main', sha: BASE })
+    await h.append('n-second', 'target.moved', { branch: 'main', sha: BASE })
+    await h.append('n-promote', 'target.moved', { branch: 'main', sha: BASE })
+
+    // While Place 5 visits `carried-1`, change priorities of already-queued
+    // unvisited fresh wakes and re-wake `n-first` at its existing normal tier:
+    // - `n-promote` promoted normal -> urgent (must jump ahead of `n-first`/`n-second`,
+    //   stay behind unvisited carried `carried-2` and earlier urgent `u-existing`);
+    // - `h-demote` demoted high -> low (must move behind `n-first`/`n-second`);
+    // - `n-first` gets a same-priority wake (must stay ahead of `n-second`).
+    h.onForge.set('carried-1', async () => {
+      await h.append(
+        'n-promote',
+        'build.priority-set',
+        prioritySetPayload('urgent'),
+        humanActor('operator'),
+      )
+      await h.append(
+        'h-demote',
+        'build.priority-set',
+        prioritySetPayload('low'),
+        humanActor('operator'),
+      )
+      await h.append('n-first', 'target.moved', { branch: 'main', sha: BASE })
+    })
+
+    const report = await h.invoke({ acceptNewWork: false })
+    expect(h.place(report, 'woken')).toMatchObject({ started: 7, finished: 7, carried: 0 })
+    const visits = h.actions.filter((a) => a.startsWith('janitor:'))
+    expect(visits.slice(0, 7)).toEqual([
+      'janitor:carried-1',
+      'janitor:carried-2',
+      'janitor:u-existing',
+      'janitor:n-promote',
+      'janitor:n-first',
+      'janitor:n-second',
+      'janitor:h-demote',
+    ])
+  })
 })
