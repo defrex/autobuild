@@ -2442,9 +2442,9 @@ every selected build the pass does not finish is recorded, so no wake is
 dropped: one it never started stays pending, in serving order, and one it
 started but did not finish (an in-flight execution, a deferral) is retried
 after every other build the next pass selects, the owed sweep included, so a
-visit that keeps running into the deadline never starves the rest. A **full pass** queues every work build, reconciled against the
-work index so a build that became work after the pass's snapshot joins it,
-and drains them over as many passes as it takes. It happens when the pass
+visit that keeps running into the deadline never starves the rest. A **full
+pass** expands every work build directly from the work-build index and drains
+them over as many passes as it takes. It happens when the pass
 state is missing, when the wake head is below the watermark (a reset or
 reconnected store), and on a repository wake: pause, resume and the other
 operator settings, a configuration reload, a runtime change from an upgrade,
@@ -2467,8 +2467,9 @@ with step and execution instance, parked admissions with their occupancy
 witness, start requests, ticket carries), the items each owed loop has yet to
 reach, and, for a hosted ticket source, the identity coverage the source and recorded migration
 count were earned under. Coverage is lost, forcing a fresh sweep, when the
-watermark is missing or regressed, pending overflows into a sweep, or the source
-or migrations change. A pass reads it once with the repository facts and writes it at most
+watermark is missing or regressed, pending or the safety-poll schedule overflows
+into a sweep, or the source or migrations change. A pass reads it once with the
+repository facts and writes it at most
 once, only when it changed; a bounded invocation writes it in teardown, after
 its starts settle. A repository without one is seeded from the legacy facts'
 carries and takes a full pass; a legacy fact newer than the pass state (from a
