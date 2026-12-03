@@ -16,6 +16,13 @@ bun ab dispatch
 
 It watches your ticket source, claims eligible tickets, pins their specs, and starts isolated build-runners up to capacity.
 
+**Tick cadence:**
+
+- The watch loop ticks every 10 s; `--interval <s>` changes it.
+- On a local store, a sleeping dispatcher rereads the repository wake head once a second. When a build wakes (a phase ends, an answer or resume arrives, an operator control is recorded), the next tick starts within about a second.
+- Observations, the dispatcher's own bookkeeping and lease renewals don't wake it.
+- On a remote store, it keeps the fixed interval: a per-second read from every local dispatcher is the recurring read the store rules forbid.
+
 
 ## Watch a dispatcher running elsewhere
 

@@ -10689,6 +10689,87 @@ export async function wakeIndexReadBudget(): Promise<
 }
 
 /**
+ * A sleeping local dispatcher's wake check (SPEC §7.2) is one constant
+ * `getRepoWakeHead` read per step: at 100 and 10,000 finished builds, beside
+ * one build carrying 1,000 quiet events, an idle 10 s sleep makes exactly 9
+ * head reads and a woken one stops after 1, and neither reads an event or a
+ * repository row.
+ */
+export async function localWakeReadBudget(): Promise<
+  Record<number, Record<string, WakeIndexReadCost>>
+> {
+  const { MemoryBuildStore } = await import('../store/memory')
+  const { sleepUntilWake } = await import('../cli/dispatch-wake')
+  const repo = 'wake-budget/local'
+  const costs: Record<number, Record<string, WakeIndexReadCost>> = {}
+  for (const n of [100, 10_000]) {
+    const store = new MemoryBuildStore({ clock: () => new Date('2026-11-23T00:00:00.000Z') })
+    for (let i = 0; i < n; i++) {
+      const slug = `done-${String(i).padStart(5, '0')}`
+      await store.createBuild({ slug, repo, created: wakeCreated('work') as never })
+      await store.append(slug, wakeWrite('build.completed', { outcome: 'abandoned' }))
+    }
+    await store.createBuild({ slug: 'open', repo, created: wakeCreated('work') as never })
+    for (let i = 0; i < 1_000; i++)
+      await store.append(
+        'open',
+        wakeWrite('target.distance', {
+          branch: 'main',
+          sha: WAKE_SHA('a'),
+          head: WAKE_SHA('b'),
+          count: i,
+        }),
+      )
+    // `wake` writes after the baseline and before the measured sleep, so
+    // only the sleep's own reads are counted.
+    const sleep = async (wake?: () => Promise<unknown>) => {
+      const baseline = await store.getRepoWakeHead(repo)
+      await wake?.()
+      let clock = 0
+      let outcome: string | undefined
+      const metrics = await measureStoreReads(store, async () => {
+        outcome = await sleepUntilWake({
+          ms: 10_000,
+          checkMs: 1_000,
+          baseline,
+          readHead: () => store.getRepoWakeHead(repo),
+          delay: async (ms) => {
+            clock += ms
+          },
+          now: () => clock,
+          stopped: () => false,
+        })
+      })
+      const cost: WakeIndexReadCost = {
+        calls: metrics.calls,
+        rows: metrics.rows,
+        repoRows: metrics.repoRows,
+        examined: 0,
+      }
+      return { outcome, cost }
+    }
+    const idle = await sleep()
+    expect(idle.outcome).toBe('elapsed')
+    expect(idle.cost.calls).toEqual({ getRepoWakeHead: 9 })
+    const woken = await sleep(() =>
+      store.append(
+        'open',
+        wakeWrite('build.priority-set', { priority: 'urgent' }, humanActor('ops')),
+      ),
+    )
+    expect(woken.outcome).toBe('woke')
+    expect(woken.cost.calls).toEqual({ getRepoWakeHead: 1 })
+    for (const cost of [idle.cost, woken.cost]) {
+      expect(cost.rows).toBe(0)
+      expect(cost.repoRows).toBe(0)
+    }
+    costs[n] = { idle: idle.cost, woken: woken.cost }
+  }
+  expect(costs[10_000]).toEqual(costs[100]!)
+  return costs
+}
+
+/**
  * The wake index's write maintenance is O(1) in a build's history: on one
  * optimization node, one more rejection pair, one more attachment pair and
  * one more activity batch, and an abort after a completed history, touch the
