@@ -875,7 +875,16 @@ pub fn extract_usage_from_transcript(path: &Path, runner: &str) -> Result<TurnUs
             break;
         }
         if !has_nl {
-            // Do not parse an incomplete trailing record.
+            // Completed legacy v1 and raw JSONL transcripts may legitimately end
+            // without a trailing newline; parse that final logical record at EOF.
+            // Incomplete v2 framed records, headers, footers, and stderr are skipped.
+            if state.accepts_eof_record() {
+                events.clear();
+                state.feed_record(&rec_buf, truncated, runner, Some(&mut events));
+                for ev in &events {
+                    acc.ingest_event(ev);
+                }
+            }
             break;
         }
         events.clear();
@@ -920,6 +929,22 @@ struct TranscriptState {
 }
 
 impl TranscriptState {
+    /// Whether an EOF-terminated record (without a trailing `\n`) can be a
+    /// complete logical stdout record during an offline whole-file scan.
+    ///
+    /// Legacy v1 (`=== STDOUT ===`) and headerless raw JSONL transcripts can
+    /// legitimately end without a trailing newline, whereas v2 framed streams
+    /// always terminate every record with `\n` (so a missing newline indicates
+    /// incomplete v2 framing).
+    fn accepts_eof_record(&self) -> bool {
+        matches!(
+            self.section,
+            TranscriptSection::Start
+                | TranscriptSection::LegacyStdout
+                | TranscriptSection::RawStdout
+        )
+    }
+
     fn append_bounded(buf: &mut Vec<u8>, overflowed: &mut bool, bytes: &[u8]) {
         if *overflowed {
             return;
@@ -1704,6 +1729,211 @@ mod tests {
                 text: "hi".to_string(),
                 delta: false
             }]
+        );
+    }
+
+    #[test]
+    fn extract_usage_handles_legacy_v1_eof_record_without_trailing_newline() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("legacy_eof_codex.log");
+
+        let content = concat!(
+            "# Autobuild Turn Transcript\n",
+            "turn_id: trn_leg_eof\n",
+            "actor: coder:demo\n",
+            "runner: codex\n",
+            "exit_code: 0 timed_out=false duration_ms=15\n",
+            "\n",
+            "=== STDOUT ===\n",
+            r#"{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":20}}"#,
+        );
+        fs::write(&path, content).unwrap();
+
+        let usage = extract_usage_from_transcript(&path, "codex").unwrap();
+        assert_eq!(
+            usage,
+            TurnUsage {
+                input_tokens: Some(100),
+                output_tokens: Some(20),
+                cached_tokens: None,
+                total_tokens: Some(120),
+            }
+        );
+
+        // Live offset API must still defer the non-newline-terminated trailing record.
+        let (live_events, next_off) =
+            read_transcript_events_from_offset(&path, "codex", 0).unwrap();
+        assert!(live_events.is_empty());
+        let expected_before_last = content.rfind('\n').unwrap() as u64 + 1;
+        assert_eq!(next_off, expected_before_last);
+
+        // Once the trailing newline arrives, the live offset API emits it.
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(b"\n").unwrap();
+            f.flush().unwrap();
+        }
+        let (completed_events, final_off) =
+            read_transcript_events_from_offset(&path, "codex", next_off).unwrap();
+        assert_eq!(final_off, (content.len() + 1) as u64);
+        assert!(completed_events.iter().any(|e| matches!(
+            e,
+            TurnStreamEvent::Usage { usage, final_total: false }
+                if usage.input_tokens == Some(100) && usage.output_tokens == Some(20)
+        )));
+    }
+
+    #[test]
+    fn extract_usage_prefers_authoritative_eof_result_in_legacy_v1_and_raw_jsonl() {
+        let dir = TempDir::new().unwrap();
+
+        // Legacy v1 transcript: intermediate step usage + authoritative final result at EOF without newline.
+        let legacy_path = dir.path().join("legacy_eof_result.log");
+        let legacy_content = concat!(
+            "# Autobuild Turn Transcript\n",
+            "turn_id: trn_leg_res\n",
+            "actor: coder:demo\n",
+            "runner: agy\n",
+            "exit_code: 0 timed_out=false duration_ms=42\n",
+            "\n",
+            "=== STDOUT ===\n",
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":100,"output_tokens":20,"cache_read_tokens":10,"total_tokens":120}}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":250,"output_tokens":60,"cache_read_tokens":80,"total_tokens":310}}}"#,
+        );
+        fs::write(&legacy_path, legacy_content).unwrap();
+
+        assert_eq!(
+            extract_usage_from_transcript(&legacy_path, "agy").unwrap(),
+            TurnUsage {
+                input_tokens: Some(250),
+                output_tokens: Some(60),
+                cached_tokens: Some(80),
+                total_tokens: Some(310),
+            }
+        );
+
+        // Multi-line raw JSONL: intermediate assistant usage + final result at EOF without newline.
+        let raw_multi_path = dir.path().join("raw_multi_eof.jsonl");
+        let raw_multi_content = concat!(
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"step"}],"usage":{"input_tokens":100,"output_tokens":25}}}"#,
+            "\n",
+            r#"{"type":"result","subtype":"success","usage":{"input_tokens":300,"output_tokens":75,"cache_read_input_tokens":50,"total_tokens":375}}"#,
+        );
+        fs::write(&raw_multi_path, raw_multi_content).unwrap();
+
+        assert_eq!(
+            extract_usage_from_transcript(&raw_multi_path, "claude").unwrap(),
+            TurnUsage {
+                input_tokens: Some(300),
+                output_tokens: Some(75),
+                cached_tokens: Some(50),
+                total_tokens: Some(375),
+            }
+        );
+
+        // Single-line headerless raw JSONL with no trailing newline.
+        let raw_single_path = dir.path().join("raw_single_eof.jsonl");
+        let raw_single_content =
+            r#"{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":20}}"#;
+        fs::write(&raw_single_path, raw_single_content).unwrap();
+
+        assert_eq!(
+            extract_usage_from_transcript(&raw_single_path, "codex").unwrap(),
+            TurnUsage {
+                input_tokens: Some(100),
+                output_tokens: Some(20),
+                cached_tokens: None,
+                total_tokens: Some(120),
+            }
+        );
+
+        // Live offset API still defers the single unterminated raw JSONL line.
+        let (raw_live, raw_off) =
+            read_transcript_events_from_offset(&raw_single_path, "codex", 0).unwrap();
+        assert!(raw_live.is_empty());
+        assert_eq!(raw_off, 0);
+    }
+
+    #[test]
+    fn extract_usage_ignores_malformed_eof_json_and_incomplete_v2_framing() {
+        let dir = TempDir::new().unwrap();
+
+        // 1. Malformed/partial JSON at EOF with no prior valid usage -> all None, no panic.
+        let malformed_only = dir.path().join("legacy_malformed_only.log");
+        fs::write(
+            &malformed_only,
+            concat!(
+                "# Autobuild Turn Transcript\n",
+                "turn_id: trn_bad1\n",
+                "runner: codex\n",
+                "=== STDOUT ===\n",
+                r#"{"type":"turn.completed","usage":{"input_tokens":100"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            extract_usage_from_transcript(&malformed_only, "codex").unwrap(),
+            TurnUsage::default()
+        );
+
+        // 2. Malformed/partial JSON at EOF after valid prior usage -> prior usage preserved intact.
+        let malformed_after_valid = dir.path().join("legacy_malformed_tail.log");
+        fs::write(
+            &malformed_after_valid,
+            concat!(
+                "# Autobuild Turn Transcript\n",
+                "turn_id: trn_bad2\n",
+                "runner: agy\n",
+                "=== STDOUT ===\n",
+                r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120}}}"#,
+                "\n",
+                r#"{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":999"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            extract_usage_from_transcript(&malformed_after_valid, "agy").unwrap(),
+            TurnUsage {
+                input_tokens: Some(100),
+                output_tokens: Some(20),
+                cached_tokens: None,
+                total_tokens: Some(120),
+            }
+        );
+
+        // 3. Incomplete v2 framed record (missing trailing newline) is NOT parsed.
+        let v2_no_nl = dir.path().join("v2_truncated_record.log");
+        fs::write(
+            &v2_no_nl,
+            concat!(
+                "# Autobuild Turn Transcript\n",
+                "format: v2\n",
+                "=== STREAM ===\n",
+                r#"out| {"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":20}}"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            extract_usage_from_transcript(&v2_no_nl, "codex").unwrap(),
+            TurnUsage::default()
+        );
+
+        // 4. Incomplete v2 open partial chunk (`out+ ` without closing `out| `) is NOT flushed.
+        let v2_open_chunk = dir.path().join("v2_open_chunk.log");
+        fs::write(
+            &v2_open_chunk,
+            concat!(
+                "# Autobuild Turn Transcript\n",
+                "format: v2\n",
+                "=== STREAM ===\n",
+                "out+ {\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":100,\"output_tokens\":20}}\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            extract_usage_from_transcript(&v2_open_chunk, "codex").unwrap(),
+            TurnUsage::default()
         );
     }
 }
