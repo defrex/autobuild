@@ -4,7 +4,7 @@
  * whichever visit recorded the restack conflict. The janitor visit that
  * replayed the conflict is not the only start path: the lease sweep starts a
  * held conflicted node with no runner, and a start a bounded pass cannot fit
- * is carried in `dispatcher.work-deferred` and runs first next pass. A
+ * is carried in `dispatcher.pass-state` and runs first next pass. A
  * bounded pass starts a held node with no runner as a continuation (#1491),
  * before slow settlement can spend its window.
  *
@@ -122,8 +122,8 @@ readyState = "Ready"
     store.append(slug, { actor: DISPATCHER, type, payload } as EventWrite)
   const hints = async () =>
     (await store.getRepoEvents(REPO))
-      .filter((event) => event.type === 'dispatcher.work-deferred')
-      .map((event) => (event.payload as { builds: unknown[] }).builds)
+      .filter((event) => event.type === 'dispatcher.pass-state')
+      .map((event) => (event.payload as { deferred: { builds: unknown[] } }).deferred.builds)
   const types = async (slug: string) => (await store.getEvents(slug)).map((event) => event.type)
   return {
     clock,

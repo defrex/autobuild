@@ -847,9 +847,10 @@ Work a bounded invocation defers for budget (a provision, or a stopped-sandbox
 recovery the Vercel provider admits on a realistic resume estimate rather than
 the `recoveryTimeoutMs` ceiling) is noted per tick by `Dispatcher.noteDeferral`,
 counted as `provisioningDeferred` or `recoveryDeferred` with one diagnostic line
-per build, and carried in the latest-only `dispatcher.work-deferred` fact; one
-noted after the work signal aborts is written through the tick's
-`teardownWrite` scope under the cleanup signal. The
+per build, and carried in the deferred work of the latest-only
+`dispatcher.pass-state` fact, which the tick writes once at its end (a bounded
+invocation in teardown, through the tick's `teardownWrite` scope under the
+cleanup signal). The
 next tick's first stage, `serviceDeferredWork`, serves those builds before
 settlement and the janitor through `serviceCarriedStart`: a carried cut
 holder first, then `attemptDispatchCompletion` for a build still queued (a
@@ -906,11 +907,27 @@ the stage record and its rendering). `Dispatcher.runTick` wraps each stage in
 `deadlineAt` is the stage's cut, and every per-item loop gates on `stageGate`,
 which stops at the invocation budget or, past the cut, after the part's first
 item. Rotated loops go through `rotated()`, which orders items after the
-position read from the reduced `dispatcher.pass-cursors` fact;
-`persistPassCursors` appends changed positions once a pass, through the same
-hint-write discipline as the deferral hint. Each started item's key becomes the
-live position at once, and bounded teardown calls `persistPassPositions`, so a
-pass abandoned mid-visit still records where its loops reached. In a bounded pass `tickDigests()`
+position read from the pass state's `cursors`. Each started item's key becomes
+the live position at once, so a pass abandoned mid-visit still records where
+its loops reached.
+The janitor does not rotate. `processes/pass-state.ts` (pure) owns the
+`dispatcher.pass-state` fact: `planJanitorSelection` turns the previous state,
+the wake reads and the work entries into the pass's visit order (pending,
+woken, fan-out to `nodeTargets`, an owed sweep's expansion, due, forge safety
+polls, then retries of visits an earlier pass started and did not finish,
+which stay last even when another category also selects them) and decides full passes and the backstop; `nextPassState` folds what the
+pass finished, the deferred work and the loop positions into the next state;
+`loadedPassState` and `seedPassState` read it, or seed it from the legacy
+`dispatcher.work-deferred` and `dispatcher.pass-cursors` facts. Before any
+stage reads digests, `Dispatcher.readWakes` reads the wake head
+(`getRepoWakeHead`), the feed past the watermark when the head moved
+(`listBuildsChangedSince`) and the due index (`listWorkBuilds({ dueBy })`), and
+calls `RepoViewStore.noteChanged` for every slug they name so the view re-reads
+those records and digests after the head; a full pass also reconciles the work
+index with its cached snapshot. `janitorVisit` reports each build `finished` or
+`retry`, and `persistPassState` writes the next state once a pass, only when it
+changed, through `writeHint`; `ab dispatch --once` calls it in bounded
+teardown, after the starts settle. In a bounded pass `tickDigests()`
 lists unfiltered and `checkCompatibility` checks the build each decision acts
 on, memoized per pass. `passSummary()` closes a stage still in flight as
 stopped by the deadline; bounded teardown in `cli/dispatch.ts` prints it and
@@ -1902,7 +1919,7 @@ start passes for lower tiers. A bounded pass sets no barrier (#1460).
 intake floor, intake's reserve and the scan-completion cut that
 `boundedStageCut` gives each stage. `startReadOrder` and `honorableStarts` in
 `kernel/dispatch-capacity.ts` order pending requests (tier, then the carried
-`dispatcher.work-deferred.starts`, then sequence) and reserve only those the
+deferred `starts` in the pass state, then sequence) and reserve only those the
 pass has evaluated or can still evaluate; `slotAdmission` defers waiting work
 that only those unevaluated reservations turn away, and `admitDeferredParked`
 decides it again after intake. Bounded admission looks up and claims each
@@ -1918,7 +1935,7 @@ deferred stage's `continuations` part after early start preparations and
 carried builds, the `continuations` stage after settlement, and admission's
 `continuations` part after early starts and before `admitWaitingNodes`.
 `finalizeContinuationCarries` carries what remains as `launch` entries in
-`dispatcher.work-deferred.builds`, and `carriedLaunchNeed` classifies each one
+the pass state's deferred `builds`, and `carriedLaunchNeed` classifies each one
 again when the next pass serves it. The stage record counts them in its
 `continuations` field.
 `kernel/build-creation.ts` derives the keyed canonical slug that the dispatcher and

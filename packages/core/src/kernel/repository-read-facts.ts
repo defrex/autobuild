@@ -13,6 +13,7 @@ import {
 import { defineReducer } from './incremental'
 
 import type { RepositoryEvent } from '../events/repository'
+import { isWakeRepositoryEventType } from '../events/wake'
 import { repositoryAttentionReducer } from './repository-attention'
 import { dispatchSettingsReducer } from './dispatch-settings'
 import { harvestReducer } from './harvest'
@@ -109,6 +110,15 @@ export interface RepositoryReadAcc {
     seq: number
     cursors: Extract<RepositoryEvent, { type: 'dispatcher.pass-cursors' }>['payload']['cursors']
   }
+  /** The latest `dispatcher.pass-state` fact (#1493): the dispatcher's
+   * wake watermark, janitor pending visits and sweep, and every carry. */
+  passState?: { seq: number } & Extract<
+    RepositoryEvent,
+    { type: 'dispatcher.pass-state' }
+  >['payload']
+  /** The seq of the latest repository event that wakes the repository
+   * (`isWakeRepositoryEventType`): a full dispatcher pass follows it. */
+  repositoryWakeSeq?: number
   recentRuns: [string, DispatcherRunFacts][]
   latestRun?: string
   latestStoppedRun?: string
@@ -277,6 +287,10 @@ export const repositoryReadFactsReducer = defineReducer({
         }
       if (event.type === 'dispatcher.pass-cursors')
         acc.passCursors = { seq: event.seq, cursors: event.payload.cursors }
+      if (event.type === 'dispatcher.pass-state')
+        acc.passState = { seq: event.seq, ...structuredClone(event.payload) }
+      if (isWakeRepositoryEventType(event.type))
+        acc.repositoryWakeSeq = Math.max(acc.repositoryWakeSeq ?? 0, event.seq)
       if (event.type === 'dispatcher.run-started') acc.latestRun = event.payload.run
       if (event.type === 'dispatcher.run-stopped') acc.latestStoppedRun = event.payload.run
       if (
@@ -346,6 +360,8 @@ export const repositoryReadFactsReducer = defineReducer({
     scanSeq: acc.scanSeq,
     deferredWork: acc.deferredWork === undefined ? undefined : structuredClone(acc.deferredWork),
     passCursors: acc.passCursors === undefined ? undefined : structuredClone(acc.passCursors),
+    passState: acc.passState === undefined ? undefined : structuredClone(acc.passState),
+    repositoryWakeSeq: acc.repositoryWakeSeq,
     recentRuns: structuredClone(acc.recentRuns),
     latestRun: acc.latestRun,
     latestStoppedRun: acc.latestStoppedRun,
