@@ -409,12 +409,13 @@ and never authorizes on it.
 | `runner` | `runner` (`build` or `harvest`), `build`, `harvest`, `execution`, `session`, `phase`, `command` | Build and harvest runners, and `ab` commands inside their sessions |
 | `operator` | `client` (`cli`, `mcp` or `web`), `command` | `ab` commands, MCP tool calls and the operator app |
 
-`stage` is a pass stage (`deferred`, `settlement`, `preparations`,
-`janitor`, `recovery`, `sweep`, `admission`, `intake`), `setup` for hosted
-setup before a run starts, or `teardown`. A dispatcher line without `stage` is
-pass bookkeeping outside a stage: the lease, the tick boundary, hooks.
-Provisioning, landing and harvest triggers carry the stage that started them;
-the harvest runner's own traffic is `kind: runner`.
+`stage` is the active pass place (`store-settlement`, `continuations`,
+`settlement`, `waits`, `woken`, `due`, `early-starts`, `floor-continuations`,
+`admission`, `intake`), `setup` for hosted setup before a run starts, or
+`teardown`. A dispatcher line without `stage` is pass bookkeeping outside a
+place: the lease, the tick boundary, hooks. Provisioning, landing and harvest
+triggers carry the place that started them; the harvest runner's own traffic is
+`kind: runner`.
 
 `principal` carries a `kind` and opaque identifiers only: `purpose` and
 `credential` (id) for a project credential, `delegation.kind` and

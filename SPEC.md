@@ -633,13 +633,15 @@ only by an unevaluated request's reservation is deferred and decided again
 after intake. Admission reads each request and claims it before reading the
 next. An eligible request whose preparation won't fit before intake's reserve
 has its admission journaled as a carried preparation, which the next pass
-resumes first, before its floor, and the resume settles the request without
+resumes first inside its floor (`early-starts` for urgent or manual starts,
+`admission` for late starts), and the resume settles the request without
 reading it again. A pass journals no more start admissions than the next pass
-can begin resuming before its floor; it stops reading there. Requests a
-bounded pass doesn't evaluate are carried, at most eight, in the dispatcher
-pass state's deferred `starts` and read first by the next pass, so a
-request is decided in the first pass that reads it and honored by the end of
-the next. Bounded intake leaves every start-requested ticket to admission.
+can begin resuming inside its floor admission window (`intakeAt − floorAt`);
+it stops reading there. Requests a bounded pass doesn't evaluate are carried,
+at most eight, in top-level `starts` on `dispatcher.pass-state` and read first
+by the next pass, so a request is decided in the first pass that reads it and
+honored by the end of the next. Bounded intake leaves every start-requested
+ticket to admission.
 Ordinary intake leaves a ticket with a pending non-`manual` request to the
 start pass. A request settled without starting frees the slot that intake had
 reserved for it. Each request belongs to one pass. With none pending a pass
@@ -4307,8 +4309,10 @@ while an interrupted dispatch still lacks its imported spec. After import, the
 build never reads the tracker again. The one mid-build consultation is the
 dispatcher's, not the build's: validating a declared ticket wait resolves its
 ids and records them in the build ticket's `blockedBy`, and while waits are
-open one batched dependency read per tick checks whether their tickets
-completed (§11 "Ticket waits").
+open one batched dependency read — once per tick on unbounded passes, and on
+the `ticketScanIntervalSeconds` cadence (or immediately when carried) on
+bounded (hosted) passes — checks whether their tickets completed (§11 "Ticket
+waits").
 Human-legibility projections (spec
 posted as a comment, final summary, status transitions) flow outward only.
 This keeps the abstraction honest: a file-based TicketSource with nowhere to
