@@ -2306,7 +2306,7 @@ test('readiness answers strip extras and reject malformed scalar facts', async (
   ]) {
     const store = new RemoteBuildStore({
       url: 'http://store.test',
-      fetchFn: (async () => Response.json(body)) as typeof fetch,
+      fetchFn: (async () => Response.json(body)) as unknown as typeof fetch,
     })
     if ('extra' in body)
       expect(await store.getRepoReadiness('org/repo')).toEqual({ head: '7', everNode: true })
