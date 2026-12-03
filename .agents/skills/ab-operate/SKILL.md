@@ -1028,9 +1028,13 @@ a red blocker; its escalation question begins `Waiting on`. Its agent declared w
 the named tickets complete, and the dispatcher recorded them in the build
 ticket's `blockedBy`. It holds no capacity slot and keeps its branch and
 workspace; `ab build status` shows a `waiting on:` line naming the tickets.
-Drive the named tickets to completion: the dispatcher ends the wait on its
-first tick after every named ticket completes, with no answer needed, and a
-wait with some tickets still open stays in place. Answer sooner only when the
+Drive the named tickets to completion: an unbounded dispatcher checks open waits
+on every tick and ends the wait on its first tick after every named ticket
+completes, while a bounded (hosted) dispatcher checks open waits in Place 4
+(`waits`) on the `ticketScanIntervalSeconds` cadence (independent of intake) and
+ends the wait on the first cadence-due invocation after every named ticket
+completes, with no answer needed; a wait with some tickets still open stays in
+place. Answer sooner only when the
 needed work landed another way or the wait is mistaken; any answer ends the
 wait early. Either way the build then waits as a `resume` request and takes a
 slot ahead of ticket claims at its level (higher levels first). If its target moved, it first restacks onto the
@@ -1174,60 +1178,71 @@ next launch installs the newly selected runtime.
 A dispatch log line `build X: resume deferred by the invocation budget` (or
 `provision deferred`, or `launch deferred` for a launch the work deadline cut),
 counted as `recoveryDeferred` or `provisioningDeferred`, is normal: nothing is
-charged, the build keeps its slot, and the next invocation runs that build
-first. The same build deferring across several invocations means the hosted
+charged, the build keeps its slot, and the next invocation serves that build
+first in its place (`continuations` for carried provisions, launches, fences,
+and recoveries; `store-settlement` for a release-only cut-launch lease;
+`settlement` for open-execution observation). The same build deferring across
+several invocations means the hosted
 budget cannot fit that work: report it, and do not retry it. A `fence` line that
 repeats with an infrastructure failure at step `fence` means the provider
 cannot confirm the sandbox stopped: check the sandbox.
 A line `ticket X: preparation carried by the invocation budget`, counted as
 `preparationsCarried`, is normal too: the hosted invocation had no time to
 finish preparing that ticket, so it holds the ticket and the next invocation
-prepares it first. Do not retry, move or re-file the ticket. The same ticket
+resumes it first in its floor place (`early-starts` for urgent or manual starts,
+`admission` for other preparations). Do not retry, move or re-file the ticket. The same ticket
 carried across several invocations means its preparation outlasts the hosted
 budget: report it with the stage the line names.
 A line `build X (<level>): parked admission carried to the next pass` is normal
 too: that invocation's intake did not finish ranking ticket claims, so a later
-invocation decides the parked build without waiting for intake (early when it
-can rebuild slot occupancy, otherwise on its lease-sweep visit) and admits it
-into a free slot that higher-level ticket demand, start requests and waiters do
-not take. Do not raise it with `ab priority … urgent`
-for that; priority is for expediting, not for a build carried this way.
-Each hosted invocation logs `stages:` with time and items per stage, and `ab
-repository status` shows the latest as `last pass stages:`. A `janitor:` line
-(`last pass janitor:` in status) splits the janitor's time and forge, store,
-git, provider and tracker calls by operation, with how many visits found a
-change; to attribute a slow build, read its recent visits in `ab build status
-<slug>`. `(share)` on a
-stage is normal under load; on a stage before admission it includes reaching
-the admission and intake floor, and on admission reaching intake's reserve.
+invocation decides the parked build in `admission` (inside the floor) without
+waiting for intake again and admits it into a free slot that higher-level
+ticket demand, start requests and waiters do not take. Do not raise it with
+`ab priority … urgent` for that; priority is for expediting, not for a build
+carried this way.
+Each hosted invocation serves ten priority-ordered places divided at the
+admission and intake floor (`store-settlement`, `continuations`, `settlement`,
+`waits`, `woken`, `due` before the floor; `early-starts`, `floor-continuations`,
+`admission`, `intake` inside the floor), polling mid-pass wakes between items,
+and logs `stages:` with each place's duration, `started/finished/carried`
+counts (plus any carried ticket IDs), and stop reason; `ab repository status`
+shows the latest as `last pass stages:`. A `janitor:` line (`last pass janitor:` in status)
+splits the janitor's time and forge, store, git, provider and tracker calls by
+operation, with how many visits found a change; to attribute a slow build, read
+its recent visits in `ab build status <slug>`. `(limit)` or `(floor)` on a
+place is normal under load: `(limit)` means a pre-floor polling place reached
+half the time left before the floor (or a floor place reached `intakeAt` or
+`intakeCut`), and `(floor)` means a pre-floor place yielded to the admission
+and intake floor. Any item cut by a limit, the floor, or the deadline is
+recorded as pending for its place in unified `dispatcher.pass-state` and served
+first in that place next invocation.
 A pending `ab start` request may be carried to the next invocation and read
-first, or show a journaled preparation that the next invocation resumes; do
+first in `early-starts`, or show a journaled preparation that the next
+invocation resumes in `early-starts` (urgent/manual) or `admission` (late); do
 not cancel or re-file it, and report one still pending two invocations after
-it was first read. Parked work recorded `deferred` and then `admitted` in
-intake is normal. A stage's `continuations launched N, carried M` counts
-builds owed their next run; carried ones are launched first next invocation,
-so a carry is normal under load. Report a build named in a `launch deferred`
-line that still has not launched after the next invocation. All seven
-bounded-pass settlement and recovery loops (execution, harvest and sandbox
-settlement, hand-back, dispatch recovery, resume and lease sweep) carry
-unreached items as owed suffixes and serve them first on the next invocation.
-Priority-ordered admission and intake loops keep their order. The
-janitor visits only builds that woke, came due, wait on the forge or are still
-pending from an earlier pass, plus a backstop sweep of every work build once
-per `policy.dispatchBackstopSeconds`, so an idle pass has no `janitor:` line
-and a quiet build may go that long between visits; that is normal. While
-GitHub webhook delivery is verified, a build that waits on the forge is
-safety-polled only once per `policy.forgeSafetyPollSeconds` unless a webhook
-signal wakes it; that is normal too.
-`tick: work deadline reached during <stage>` names the stage and part the
-deadline stopped. The same stage or part stopping at the deadline on
-invocation after invocation means one visit there outlasts the window, and in
-`admission` or `intake` that one visit outlasts the floor: report it with
-those lines.
+it was first read. Parked work recorded `deferred` in `admission` and then
+`admitted` in `intake` is normal. `continuations` (before the floor) and
+`floor-continuations` (inside the floor after `early-starts`) count builds owed
+their next run; carried continuations are served first in `continuations` next
+invocation, so a carry is normal under load. Report a build named in a
+`launch deferred` line that still has not launched after the next invocation.
+The janitor visits only builds that woke (in `woken`, ordered by build
+priority), came due, wait on the forge, or are still pending from an earlier
+pass (in `due`), plus a backstop sweep of every work build once per
+`policy.dispatchBackstopSeconds`, so an idle pass has no `janitor:` line and a
+quiet build may go that long between visits; that is normal. While GitHub
+webhook delivery is verified, a build that waits on the forge is safety-polled
+only once per `policy.forgeSafetyPollSeconds` unless a webhook signal wakes it;
+that is normal too.
+`tick: work deadline reached during <place> (started S, finished F, carried C)`
+names the place the deadline stopped. The same place stopping at the deadline
+on invocation after invocation means one visit there outlasts the window, and in
+`early-starts`, `floor-continuations`, `admission`, or `intake` that one visit
+outlasts the floor: report it with those lines.
 The hosted store service logs one `autobuild.store-request` line per request
-naming its caller: dispatcher invocation, run and stage, build or harvest
+naming its caller: dispatcher invocation, run and place, build or harvest
 runner, or operator client (`cli`, `mcp`, `web`). For a store traffic burst or
-database pressure, report the callers and stages that dominate those lines;
+database pressure, report the callers and places that dominate those lines;
 `caller: null` is an older client.
 
 Leaf restack and reconcile publication retry classified transient forge or transport
