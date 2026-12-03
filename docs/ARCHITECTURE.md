@@ -59,25 +59,28 @@ Two complementary views backed by the exact same Board data:
 
 ## 2. How Reactive Execution Works
 
-Neither the Director nor a Build Lead stays running as a permanent, idle LLM process. Instead, every coordinating agent operates **reactively**:
+Build Leads never stay running as permanent, idle LLM processes — they operate **reactively** via fresh CLI turns reconstructed from the Board. The **Director** uses the exact same Board and CLI contract in either **interactive mode** (bootstrap default: a live user session in a native CLI like `claude`, `codex`, or `agy` loaded with the `director` skill) or **reactive mode** (once a UI or unattended operation is desired).
+
+For reactive agents (`lead`, and `director` in reactive mode):
 
 1. An event occurs and writes to the Board:
    - A User posts in `#general` or `#build-42`.
-   - A ticket watcher posts a ready ticket to `#intake`.
+   - A ticket event arrives in `#intake`.
    - A Specialist finishes its turn and posts its output in `#build-42`.
    - A self-scheduled **Timer** fires (e.g., "re-check merge queue in 5 minutes").
    - A budget threshold or verification failure posts an alert.
-2. The Board enqueues a **Wake** targeting the responsible agent (`director` or `lead:build-42`), coalescing duplicate wakes if that agent already has a pending wake or active turn.
-3. The Runtime launches a fresh (or resumed `[OPEN]`) CLI turn for that agent with:
+2. The Board enqueues a **Wake** targeting the responsible agent (`lead:build-42`, or `director` when in reactive mode), coalescing duplicate wakes if that agent already has a pending wake or active turn.
+3. The Runtime launches a fresh CLI turn for that agent with:
    - Its role skill
    - The current Build record (or portfolio summary for `director`)
-   - Unread messages / relevant thread context
+   - Rolling summary + unread messages / relevant thread context
 4. During its turn, the agent reads, reasons, updates Build state, spawns Specialists, sets Timers, or posts messages — then exits cleanly.
 
 **Why this matters:**
-- **Zero idle token/process cost** while waiting on slow tests, reviews, or sibling builds.
+- **Fluent day-one UX:** Interactive Director works immediately inside native agent CLIs before any custom UI exists.
+- **Zero idle token/process cost** for active builds waiting on slow tests, reviews, or sibling builds.
 - **Natural crash recovery:** A crashed or context-exhausted Build Lead loses nothing; the next Wake reconstructs context from the durable Board + Build record + Git worktree.
-- **Future portability:** Even though 2.0 is local-first, reactive turns do not assume persistent in-process agents, keeping the door open for networked/remote runners later.
+- **Future portability:** Reactive turns do not assume persistent in-process coordinators, keeping the door open for networked/remote runners later.
 
 ---
 
@@ -109,8 +112,9 @@ Moving coordination into agents trades deterministic rigidity for adaptability. 
 
 ---
 
-## 5. Open Architectural Questions
+## 5. Post-Bootstrap Roadmap (`[OPEN]`)
 
-Key unresolved decisions tracked before implementation begins:
-- **Agent session continuity (`[OPEN]`):** Should reactive turns for `director` and `lead` prefer native CLI session resume when available, or always start fresh from Board context + rolling summaries? See [`design/runtime.md`](design/runtime.md).
-- **Ticket source integration (`[OPEN]`):** Minimal first-class ticket intake (local file tracker vs. GitHub Issues vs. pluggable stdio/HTTP/MCP adapters). See [`design/workflow.md`](design/workflow.md).
+Bootstrap Milestone 1 focuses on local SQLite Board + interactive Director + reactive Build Leads + local Git merges + CLI. Deferred until Autobuild 2.0 is self-hosting:
+- **External forge & ticket adapters:** GitHub PR creation/merge and GitHub Issues / Linear via out-of-process stdio/HTTP/MCP boundaries.
+- **MCP server facade:** Exposing the Board's internal Rust service layer over MCP for non-shell agent environments.
+- **Dedicated UI & reactive Director mode:** Split Ticket-Board + Channel inspector web/TUI client and autonomous reactive Director turns. See [`design/interface.md`](design/interface.md).

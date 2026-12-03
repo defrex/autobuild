@@ -1,73 +1,125 @@
 # Design: Local Runtime & Guardrails
 
-The **Runtime** is the deterministic local supervisor that bridges the durable Board, local Git worktrees, native coding-agent CLIs, verification scripts, and hard safety guardrails.
+The **Runtime** is the deterministic local Rust binary (`ab`) that bridges the durable SQLite Board, local Git worktrees, native coding-agent CLIs, verification scripts, and hard safety guardrails.
 
 ---
 
-## 1. Supervision & Reactive Dispatch
+## 1. Supervision & Reactive Dispatch (`ab up`)
 
-A lightweight local daemon (`ab up` / `ab serve` `[OPEN]` exact command name) runs for a repository and executes four small loops:
+Running `ab up` in a repository starts the local supervisor daemon over `.autobuild/board.db` with three small, zero-LLM loops:
 
-1. **Wake dispatcher:** Watches the Board's Wake queue and spawns one agent turn per runnable target (respecting global concurrency limits and per-agent turn leases).
-2. **Timer wheel:** Promotes due Timers into Wakes.
-3. **Specialist tracker:** Monitors spawned Specialist subprocesses; when a Specialist exits, records its transcript/metrics, posts a completion summary or failure notice to the build thread if the Specialist did not post cleanly, and enqueues a Wake for the Build Lead.
-4. **Optional intake watcher (`[OPEN]`):** Polls or receives webhooks from the configured ticket source and posts newly ready tickets to `#intake` (waking `director`).
+1. **Timer wheel:** Promotes any `timers` row with `fire_at <= now()` into a pending `wakes` row and marks the timer `fired`.
+2. **Wake dispatcher:** Picks runnable pending `wakes` (coalescing multiple pending wakes for the same `target`), respects global concurrency limits and per-target `turn:<actor>` leases, checks per-build turn budgets, and spawns a fresh CLI turn.
+   - **Director mode gating:** When `[director].mode = "interactive"` (bootstrap default) or an active `director:interactive` lease exists, the daemon **does not** spawn background headless `director` turns. Wakes targeting `director` remain visible in `ab inbox` / `ab wait --for director` for the interactive Director session.
+3. **Specialist executor:** Picks queued `specialist_jobs` respecting global concurrency and per-build `worktree-write:<slug>` leases (ensuring at most one mutating specialist — `coder` or `reconciler` — edits a build worktree at a time while allowing read-only specialists safely). When a Specialist exits, the daemon records its `turn_runs` row and transcript, posts a fallback completion/failure notice if the Specialist did not post to `#build-<slug>`, and enqueues a `specialist_done` Wake for `lead:<slug>`.
 
-No LLM runs inside these loops. When no builds are active and no messages arrive, the daemon consumes near-zero CPU and zero model tokens.
+When no builds are active and no wakes are pending, `ab up` consumes negligible CPU and zero model tokens.
 
 ---
 
 ## 2. Local CLI Runner Adapters
 
-Autobuild 2.0 invokes native local CLIs on the host machine so users leverage their existing subscriptions, toolchains, and logins (`claude`, `codex`, `agy`, etc.).
+Autobuild 2.0 invokes native local CLIs on the host machine so users leverage their existing subscriptions, toolchains, and logins.
 
-Every runner implements one minimal adapter contract:
-- **Inputs:** Working directory (worktree), role prompt/skill + turn context, scoped `AB_*` environment variables, optional model/effort override, optional session ID (if resuming `[OPEN]`), and timeout.
-- **Outputs:** Exit status, captured structured/raw transcript saved to the Board's artifact store, token/duration telemetry (when exposed by the CLI), and final assistant text fallback.
+### Initial Built-in Adapters (Bootstrap)
+- **`claude`** — Claude Code CLI (non-interactive headless turns via `claude -p ...` with stream/JSON output capture; interactive Director via `claude` with initial prompt/skill).
+- **`codex`** — OpenAI Codex CLI (headless turns via `codex exec --json ...`; interactive Director via `codex`).
+- **`agy`** — Antigravity CLI (headless turns via `agy -p --output-format stream-json ...`; interactive Director via `agy`).
+- **Fake / script runner (for tests)** — Deterministic local command adapter so unit/integration tests exercise the full Board + daemon + worktree loop with zero live LLM calls.
 
-Roles map to runners/models in repository config (e.g., Claude for producing roles, Codex for reviewing roles, with fallback alternates on quota/rate-limit errors).
+### Adapter Contract
+Every headless turn receives:
+- Working directory: the Build's worktree path (or repo root for `director`)
+- Environment: `AB_ACTOR`, `AB_BUILD` (when build-scoped), `AB_REPO_ROOT`, and `PATH` ensuring the running `ab` binary is first
+- Prompt payload: role skill + Build state + pinned summary + unread messages / specialist assignment
+- Timeout: configured `turn_timeout_seconds`
+
+Every turn produces:
+- Exit status and wall-clock duration
+- Full captured stdout/stderr transcript saved under `.autobuild/artifacts/runs/<turn_id>.log`
+- Recorded `turn_runs` row on the Board
+
+### Fresh Turns by Default
+Reactive turns (`lead`, and `director` in reactive mode) start as **fresh CLI invocations** reconstructed from the Board (`builds` row + `pinned_summary` + unread messages). This guarantees zero hidden session drift and makes crash recovery identical to normal operation. Native CLI session resume may be added later purely as an opt-in prompt-cache optimization.
 
 ---
 
-## 3. Git Worktrees & Branch Isolation
+## 3. Git Worktrees & Local Merge Execution
 
-- Each Build gets an isolated Git worktree checked out on a dedicated branch (e.g., `ab/<slug>`) rooted at the ticket's target branch (`main`, `main-v2`, etc.).
-- Specialists spawned within a Build run inside that Build's worktree.
-  - **Concurrency within a build:** Read-only specialists (e.g., `plan-reviewer`, `code-reviewer`) can run safely against a commit; mutating specialists (`coder`, `reconciler`) must not mutate the same worktree concurrently (enforced by a worktree write lease or Lead discipline).
-- **Merge execution:** When `director` authorizes a merge (via `ab merge approve <build>`), deterministic runtime code:
-  1. Acquires the target-branch merge lease.
-  2. Verifies a passing **Verify Receipt** exists for the exact commit SHA being merged (unless an explicit human/director waiver is recorded).
-  3. Performs the merge into the target branch. **Bootstrap uses local Git merges** (merging/fast-forwarding into the local target branch, e.g., `main-v2`); **GitHub pull requests** are layered on once Autobuild 2.0 is self-hosting.
-  4. Releases the lease, updates the Build record to `merged`, cleans up the worktree, and posts confirmation to `#merges` and `#build-<slug>`.
+- **Provisioning (`ab build start`):**
+  1. Acquires `ticket:<id>` lease.
+  2. Creates branch `ab/<slug>` from `<target_branch>` and provisions a Git worktree at `.autobuild/worktrees/<slug>`.
+  3. Runs optional `[commands].setup` inside the worktree if configured.
+  4. Inserts `builds` + `channels` rows and enqueues the initial `build_created` Wake for `lead:<slug>`.
+- **Local Merge Execution (`ab merge approve <slug>` — Bootstrap):**
+  1. Enforces caller identity (`director` or `user` only).
+  2. Acquires `merge:<target_branch>` lease.
+  3. Inspects `HEAD` of the build worktree and verifies an immutable, **clean, passing** `verify_receipts` row exists matching that exact `commit_sha` and `tree_sha` (unless an explicit `--waive-verify "<reason>"` override is supplied by `user`/`director`, which is logged publicly to `#merges`).
+  4. Checks that merging `ab/<slug>` into `<target_branch>` succeeds cleanly without conflicts (fast-forward if possible, or clean merge commit; if conflicted, refuses and instructs `lead:<slug>` to rebase and re-verify).
+  5. Updates `<target_branch>` locally (safely handling the case where `<target_branch>` is checked out in the root worktree — refusing if the root working tree is dirty!), marks the Build `merged`, removes the build worktree and temporary branch, releases the merge lease, and posts confirmation to `#merges` and `#build-<slug>`.
+- **Post-Bootstrap Forge:** GitHub pull request creation and merge will layer onto this exact seam once Autobuild 2.0 is self-hosting.
 
 ---
 
 ## 4. Tamper-Evident Verification (`ab verify`)
 
-Rather than making verification a rigid kernel phase, the repository defines a deterministic verification script (or named commands in config), and **any agent** (typically the `coder`) can invoke `ab verify` inside the build worktree.
+The repository declares deterministic verification command(s) in `autobuild.toml`. Any agent (normally `coder`) or human runs `ab verify` inside a build worktree:
 
-What `ab verify` guarantees deterministically:
-1. Checks working-tree cleanliness (or explicitly marks receipts from a dirty tree as `dirty` so they cannot satisfy a merge gate).
-2. Captures the exact `HEAD` commit SHA and Git tree hash before and after execution.
-3. Executes the configured check commands outside the agent's control, streaming/saving full logs to the Board's artifact directory.
-4. Writes an immutable **Verify Receipt** to the Board (`receipt_id`, `build_id`, `commit_sha`, `tree_sha`, `clean`, `commands[]`, `passed`, `duration_ms`, `log_ref`) and automatically updates `verify_sha` / `verify_status` on the Build record.
+1. Checks `git status --porcelain` before running (`clean_before`).
+2. Records `HEAD` `commit_sha` and `tree_sha` (`git rev-parse HEAD` and `git rev-parse HEAD^{tree}`).
+3. Executes each configured command in order inside the worktree, streaming combined output to `.autobuild/artifacts/verify/<receipt_id>.log`.
+4. Checks `git status --porcelain` and `HEAD` again after running (`clean_after`, ensuring verification neither started dirty nor mutated tracked files).
+5. Writes an immutable `verify_receipts` row (`clean = clean_before && clean_after && head_unchanged`, `passed = all exit codes 0`) and atomically updates `builds.head_sha`, `builds.verify_receipt_id`, `builds.verify_sha`, and `builds.verify_status`.
 
-The `code-reviewer`, `tester`, `lead`, `director`, and deterministic merge gate never take an agent's word that tests passed — they check the Receipt for `HEAD`.
+`code-reviewer`, `tester`, `lead`, `director`, and `ab merge approve` check the Receipt for `HEAD` rather than trusting prose claims.
 
 ---
 
 ## 5. Budgets & Circuit Breakers
 
-Because coordination is agent-led, deterministic budgets prevent runaway loops:
-- **Per-build turn budget:** Maximum total agent turns (Lead + Specialists combined) before the Runtime pauses wakes for that build and posts an alert to `#escalations`.
-- **Per-turn wall-clock timeout:** Prevents hung CLIs or stuck test processes from holding a slot forever.
-- **Global concurrency cap:** Maximum simultaneous CLI subprocesses across all active builds.
-- **Explicit top-up:** The `director` (within configured policy bounds) or `user` can grant additional turns to a paused build, immediately resuming wakes.
+Hard deterministic caps configured in `autobuild.toml`:
+- `max_concurrent_turns` — Global cap on simultaneous CLI subprocesses across all active builds.
+- `default_turns_budget` — Maximum turns (`lead` + Specialists) per Build before the daemon pauses wakes for that Build and posts to `#escalations`.
+- `turn_timeout_seconds` — Hard wall-clock timeout per CLI invocation (terminates the process group cleanly on expiry).
+- `director` or `user` can unblock a budget-paused Build with `ab build budget <slug> --add <n>`.
 
 ---
 
-## 6. `[OPEN]` Design Questions
+## 6. Minimal `autobuild.toml` Schema (Bootstrap)
 
-- **Fresh turns vs. native CLI session resume:** Should `director` and `lead` turns always run as fresh CLI invocations reconstructed from the Board (maximum predictability, zero hidden state), or optionally resume a native CLI session ID for prompt-cache efficiency with automatic fallback to fresh reconstruction?
-- **Verification scope for large repos:** Should `ab verify` run a single repo-owned script (e.g., `./scripts/verify.sh`), or support lightweight named checks/path filters declared in config?
-- **Out-of-process extension protocol:** Define the minimal stdio JSON / HTTP contract for external ticket sources, custom runners, and bridges once the bootstrap loop is running.
+```toml
+base_branch = "main-v2"
+
+[director]
+mode = "interactive"      # "interactive" (bootstrap default) | "reactive"
+runner = "claude"         # default CLI launched by `ab director`
+model = "claude-opus-4-5" # optional model override
+
+[runtime]
+max_concurrent_turns = 4
+default_turns_budget = 25
+turn_timeout_seconds = 1800
+
+[verify]
+commands = [
+  "cargo fmt --check",
+  "cargo clippy --all-targets -- -D warnings",
+  "cargo test",
+]
+
+[roles.default]
+runner = "claude"
+
+[roles.plan-reviewer]
+runner = "codex"
+
+[roles.code-reviewer]
+runner = "codex"
+```
+
+---
+
+## 7. `[OPEN]` Post-Bootstrap Extensions
+
+- **Out-of-process extension protocol:** Define the stdio JSON / HTTP contract for external ticket sources (GitHub Issues, Linear), custom runners, and forge adapters once the local bootstrap is self-hosting.
+- **Native CLI session resume:** Evaluate opt-in session resumption for prompt-cache savings once fresh-turn baselines are measured.

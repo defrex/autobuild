@@ -1,70 +1,176 @@
 # Design: Durable Local Board
 
-The **Board** is the durable storage and coordination bus for a repository. Every message, build record, lock, verification receipt, reactive wake, and transcript link flows through it.
+The **Board** is the durable storage and coordination bus for a repository. Every message, build record, ticket, lock, verification receipt, reactive wake, timer, and transcript link flows through it.
 
 ---
 
-## 1. Storage Model
+## 1. Storage Layout & Transport
 
-- **Local-first, single-file database (SQLite in WAL mode)** stored under ignored `.autobuild/` (exact path `[OPEN]`), alongside an artifact/transcript blob directory on local disk.
-- **Bounded reads by design:** Because each Build carries its current structured state directly in its `builds` row, dashboard queries and wake polls never replay message history. Full channel/thread reads happen only when rendering a conversation or assembling an agent's context window.
+All local Autobuild state lives inside the gitignored `.autobuild/` directory at the repository root:
+
+```text
+.autobuild/
+├── board.db            # SQLite database (WAL mode, busy_timeout = 5000ms, foreign_keys = ON)
+├── artifacts/          # Saved verify logs, transcripts, plans, acceptance evidence
+└── worktrees/          # Per-build isolated Git worktrees (<slug>/)
+```
+
+- **Direct SQLite access:** Every `ab` CLI command opens `.autobuild/board.db` directly in WAL mode with immediate write transactions (`BEGIN IMMEDIATE`). Agents and humans can read and write reliably even if the supervisor daemon restarts, with no IPC socket fragility.
+- **Daemon polling / reactivity:** The local supervisor daemon (`ab up`) watches `.autobuild/board.db` on a short poll interval (e.g., 250–500ms, near-zero idle CPU on local SQLite) for due Wakes, due Timers, and queued Specialist spawns.
+- **Bounded reads by design:** Because each Build carries its current structured state directly in `builds`, dashboard queries and `ab status` never replay message history. Channel reads occur only when rendering a conversation or assembling an agent turn's context.
 
 ---
 
-## 2. Core Primitives
+## 2. Core Data Model (SQLite Schema)
 
-### Channels & Threads
-- **Repo-wide channels** (created automatically on init):
-  - `#general` — Direct conversation between `user` and `director`.
-  - `#intake` — Ticket readiness events posted by ticket watchers or the `user`.
-  - `#merges` — Merge requests from Build Leads and merge sequencing decisions from `director`.
-  - `#escalations` — Budget limits, blocked builds, and policy questions needing attention.
-- **Per-build channels:** `#build-<slug>` created when a build starts.
-- **Messages:** Append-only records with:
-  - `id`, `channel_id`, optional `thread_id` (root message ID)
-  - `author` (verified role/instance identity, e.g., `user`, `director`, `lead:build-42`, `code-reviewer:build-42`, `system`)
-  - `body` (markdown prose)
-  - `mentions` (parsed `@handle` targets for wake routing)
-  - `attachments` (optional structured references: Verify Receipt ID, plan/report artifact path, PR URL, diff SHA)
-  - `created_at`
+### `channels`
+Named append-only message streams. Repo-wide channels (`general`, `intake`, `merges`, `escalations`) are seeded on `ab init`; each build creates `build-<slug>`.
+- `id TEXT PRIMARY KEY` (e.g., `general`, `merges`, `build-sqlite-board`)
+- `kind TEXT NOT NULL` (`repo` | `build`)
+- `build_id TEXT REFERENCES builds(id)`
+- `pinned_summary TEXT` (rolling concise summary maintained by `lead` or `director` to bound fresh-turn context)
+- `created_at TEXT NOT NULL`
 
-### Build Records
-Each Build owns one compact, mutable row updated via CLI (`ab build update ...`) or automatically by deterministic tools (`ab verify`, merge execution):
+### `messages`
+Append-only prose + structured attachments.
+- `id INTEGER PRIMARY KEY AUTOINCREMENT`
+- `channel_id TEXT NOT NULL REFERENCES channels(id)`
+- `thread_id INTEGER REFERENCES messages(id)` (NULL for top-level messages)
+- `author TEXT NOT NULL` (verified actor identity: `user`, `director`, `lead:<slug>`, `planner:<slug>`, `coder:<slug>`, `code-reviewer:<slug>`, `tester:<slug>`, `system`)
+- `body TEXT NOT NULL` (markdown prose)
+- `mentions_json TEXT NOT NULL DEFAULT '[]'` (parsed `@handle` targets)
+- `attachments_json TEXT NOT NULL DEFAULT '[]'` (typed links: `{kind: "receipt"|"artifact"|"commit"|"ticket", ref: "..."}`)
+- `created_at TEXT NOT NULL`
 
-| Field | Owner | Purpose |
+### `tickets`
+Minimal local-first ticket store for bootstrap (external adapters like GitHub Issues mirror or plug in behind the same `ticket_ref` later).
+- `id TEXT PRIMARY KEY` (e.g., `T-1`, `T-2` or external ref `gh#42`)
+- `title TEXT NOT NULL`
+- `body TEXT NOT NULL` (spec, acceptance criteria, out-of-scope)
+- `status TEXT NOT NULL` (`triage` | `ready` | `in_progress` | `done` | `closed`)
+- `target_branch TEXT NOT NULL` (defaults to repo config `base_branch`, e.g., `main-v2`)
+- `created_at TEXT NOT NULL`, `updated_at TEXT NOT NULL`
+
+### `builds`
+One compact, mutable structured record per active or historical Build.
+- `id TEXT PRIMARY KEY` (UUID or slug-stamped ID)
+- `slug TEXT NOT NULL UNIQUE` (branch/channel friendly name, e.g., `sqlite-board`)
+- `ticket_id TEXT REFERENCES tickets(id)`
+- `target_branch TEXT NOT NULL`
+- `branch TEXT NOT NULL` (e.g., `ab/sqlite-board`)
+- `worktree_path TEXT NOT NULL`
+- `status TEXT NOT NULL` (`active` | `waiting` | `blocked` | `ready_to_merge` | `merged` | `aborted`)
+- `stage TEXT NOT NULL` (`init` | `planning` | `plan_review` | `coding` | `code_review` | `acceptance` | `reconciling` | `merging`)
+- `summary TEXT NOT NULL DEFAULT ''` (short one-line status maintained by `lead`)
+- `head_sha TEXT`
+- `verify_receipt_id TEXT REFERENCES verify_receipts(id)`
+- `verify_sha TEXT`
+- `verify_status TEXT` (`none` | `passed` | `failed` | `dirty`)
+- `blocked_reason TEXT`
+- `turns_used INTEGER NOT NULL DEFAULT 0`
+- `turns_budget INTEGER NOT NULL`
+- `merge_approved_by TEXT`, `merge_approved_sha TEXT`, `merge_approved_at TEXT`
+- `created_at TEXT NOT NULL`, `updated_at TEXT NOT NULL`
+
+### `verify_receipts`
+Immutable, tamper-evident records written strictly by `ab verify`.
+- `id TEXT PRIMARY KEY`
+- `build_id TEXT NOT NULL REFERENCES builds(id)`
+- `commit_sha TEXT NOT NULL`
+- `tree_sha TEXT NOT NULL`
+- `clean INTEGER NOT NULL` (`1` if working tree had no uncommitted changes before and after run, else `0`)
+- `passed INTEGER NOT NULL` (`1` if all commands exited 0, else `0`)
+- `commands_json TEXT NOT NULL` (`[{cmd, exit_code, duration_ms}]`)
+- `log_path TEXT NOT NULL` (relative path under `.autobuild/artifacts/`)
+- `created_at TEXT NOT NULL`
+
+### `leases`
+Atomic TTL-backed locks enforced in SQLite transactions.
+- `resource TEXT PRIMARY KEY` (e.g., `ticket:T-1`, `merge:main-v2`, `turn:lead:sqlite-board`, `worktree-write:sqlite-board`, `director:interactive`)
+- `holder TEXT NOT NULL`
+- `expires_at TEXT NOT NULL`
+- `acquired_at TEXT NOT NULL`
+
+### `wakes` & `timers`
+Reactive trigger queue and self-scheduled future wakes.
+- `wakes`:
+  - `id INTEGER PRIMARY KEY AUTOINCREMENT`
+  - `target TEXT NOT NULL` (e.g., `lead:sqlite-board` or `director`)
+  - `reason TEXT NOT NULL` (`mention` | `specialist_done` | `timer` | `budget_alert` | `user_message` | `build_created`)
+  - `channel_id TEXT REFERENCES channels(id)`
+  - `message_id INTEGER REFERENCES messages(id)`
+  - `status TEXT NOT NULL` (`pending` | `running` | `done`)
+  - `created_at TEXT NOT NULL`, `processed_at TEXT`
+- `timers`:
+  - `id TEXT PRIMARY KEY`
+  - `target TEXT NOT NULL`
+  - `channel_id TEXT NOT NULL REFERENCES channels(id)`
+  - `note TEXT NOT NULL`
+  - `fire_at TEXT NOT NULL`
+  - `status TEXT NOT NULL` (`pending` | `fired` | `cancelled`)
+  - `created_at TEXT NOT NULL`
+
+### `specialist_jobs` & `turn_runs`
+Execution queue for Specialists spawned by a Build Lead, plus full telemetry for every CLI turn.
+- `specialist_jobs`:
+  - `id TEXT PRIMARY KEY`
+  - `build_id TEXT NOT NULL REFERENCES builds(id)`
+  - `role TEXT NOT NULL` (`planner` | `plan-reviewer` | `coder` | `code-reviewer` | `tester` | `reconciler`)
+  - `thread_id INTEGER REFERENCES messages(id)`
+  - `prompt TEXT NOT NULL`
+  - `write_access INTEGER NOT NULL` (`1` for `coder`/`reconciler`, `0` for read-only roles)
+  - `status TEXT NOT NULL` (`queued` | `running` | `completed` | `failed` | `cancelled`)
+  - `exit_code INTEGER`, `transcript_path TEXT`, `result_summary TEXT`
+  - `created_at TEXT NOT NULL`, `started_at TEXT`, `ended_at TEXT`
+- `turn_runs`:
+  - `id TEXT PRIMARY KEY`
+  - `actor TEXT NOT NULL`
+  - `build_id TEXT REFERENCES builds(id)`
+  - `runner TEXT NOT NULL`, `model TEXT`
+  - `started_at TEXT NOT NULL`, `ended_at TEXT`
+  - `exit_code INTEGER`, `duration_ms INTEGER`, `transcript_path TEXT`
+- `actor_cursors`:
+  - `actor TEXT NOT NULL`, `channel_id TEXT NOT NULL`, `last_read_message_id INTEGER NOT NULL DEFAULT 0` (`PRIMARY KEY (actor, channel_id)`)
+
+---
+
+## 3. Channel Context Compaction
+
+To keep fresh reactive turns fast and bounded on long builds:
+1. Each `lead` turn receives: its `lead` skill, the current `builds` row, `channels.pinned_summary` (if set), any active/recently-finished `specialist_jobs`, and all unread messages since `actor_cursors.last_read_message_id` (capped with a tail window if huge).
+2. The `lead` SOP instructs the Lead to update `channels.pinned_summary` (`ab msg pin-summary ...`) whenever a major phase settles (e.g., plan approved, code review round complete), and agents can inspect older history on demand via `ab msg read`.
+
+---
+
+## 4. Internal Service Layer & `ab` CLI Contract
+
+Every command below is implemented over a clean internal Rust service layer (`autobuild_core::service`) taking typed request structs and returning typed `Serialize` responses. Every `ab` subcommand supports `--json` for machine-readable output. This makes exposing an **MCP server facade** over the exact same operations straightforward later without duplicating Board logic.
+
+### Actor Identity & Scoping
+- Spawned agents receive `AB_ACTOR` (e.g., `lead:sqlite-board`, `coder:sqlite-board`) and `AB_BUILD` in their environment.
+- Human invocations default to `user`; an interactive Director session runs with `AB_ACTOR=director` (e.g., via `ab director` or shell env).
+- Commands enforce role authority deterministically (e.g., only `director` or `user` may call `ab merge approve` or `ab build budget`).
+
+### CLI Surface (Bootstrap)
+
+| Command | Who Calls It | Behavior |
 |---|---|---|
-| `build_id`, `slug`, `ticket_ref` | Runtime (immutable) | Identity and link to external ticket |
-| `target_branch`, `branch`, `worktree_path` | Runtime | Git coordinates |
-| `status` | Build Lead / Runtime | High-level state (`active`, `waiting`, `blocked`, `ready_to_merge`, `merged`, `aborted`) |
-| `stage` | Build Lead | Free-form or conventional stage label (`planning`, `coding`, `review`, `acceptance`, `reconciling`) |
-| `summary` | Build Lead | Short one-line current status for dashboards and restart recovery |
-| `head_sha`, `verify_sha`, `verify_status` | `ab verify` (automatic) | Tamper-evident verification status |
-| `pr_url` | Runtime / Build Lead | Associated pull request, if opened |
-| `blocked_reason` | Build Lead / Runtime | Why the build is paused or escalated |
-| `turns_used`, `turns_budget` | Runtime (automatic) | Hard budget accounting |
-
-### Leases
-Atomic, TTL-backed locks preventing concurrent races:
-- **Ticket claim lease:** Ensures at most one active build owns a given `ticket_ref`.
-- **Target-branch merge lease:** Ensures merges into a target branch (`main`, `main-v2`, etc.) serialize cleanly once authorized by `director`.
-- **Agent turn lease:** Ensures at most one active turn runs per stateful role instance (`director`, `lead:<build>`), preventing overlapping context mutations.
-
-### Wakes & Timers
-- **Wake queue:** Durable pending triggers targeting an agent identity (`director` or `lead:<build>`), carrying the trigger reason (`mention`, `specialist_done`, `ticket_ready`, `timer`, `budget_alert`, `user_message`) and cursor pointer to unread messages.
-- **Coalescing:** Multiple messages arriving while an agent is already running or queued coalesce into a single next turn so agents process batches coherently instead of thrashing.
-- **Timers:** An agent can schedule a future Wake (`ab timer set --in 10m --note "check if #build-39 merged"`), and cancel or replace pending timers when conditions resolve earlier.
-
----
-
-## 3. Agent Access & Identity
-
-- Every spawned agent receives a scoped environment (`AB_ACTOR`, `AB_BUILD`, scoped token/handle) so the Board records verified authorship — a Specialist cannot forge messages as `director` or `user`, and cannot invoke Director-only commands like merge authorization.
-- Agents interact with the Board through the `ab` CLI for initial bootstrap. Internally, every CLI operation sits over a structured Rust service layer so an **MCP server facade** can be exposed later (especially useful if a `director` or `lead` runs in an environment without direct shell/CLI access).
-
----
-
-## 4. `[OPEN]` Design Questions
-
-- **Channel context compaction:** When a `#build-<slug>` channel grows long over many review rounds, how do we bound the context injected on a fresh Lead wake? (Candidate: Build Lead maintains a pinned rolling summary message + runtime injects unread messages since last turn, with `ab msg read` available on demand.)
-- **Board transport:** Direct SQLite access by CLI subprocesses (WAL mode with busy timeout) + local daemon HTTP/WebSocket stream for live UIs, or all CLI writes routed through a single local daemon process?
-- **Exact SQLite schema & CLI flags:** Finalize the table definitions and exact `ab` subcommand grammar before scaffolding the bootstrap build.
+| `ab init` | `user` | Initializes `.autobuild/board.db`, default channels, and starter `autobuild.toml` + vendored skills. |
+| `ab up` | `user` | Starts the local supervisor daemon (runs reactive `lead` wakes, `specialist_jobs`, `timers`; respects `director` mode). |
+| `ab director` | `user` | Launches the configured native interactive CLI (`claude`, `codex`, `agy`) with `AB_ACTOR=director` and the `director` skill loaded. |
+| `ab status` | `user`, `director` | Renders concise overview of all active/recent Builds, running turns, pending merges, and escalations. |
+| `ab inbox` | `director`, `user` | Shows unread messages across `#merges`, `#escalations`, `#intake`, and `#general` (updates read cursor when acknowledged). |
+| `ab wait --for <actor> [--timeout <s>]` | `director`, `user` | Blocks until a new Wake or unread message arrives for `<actor>` (or timeout expires), printing the trigger so an interactive Director can monitor live builds without polling loops. |
+| `ab ticket create\|list\|show\|update` | `user`, `director` | Manages local bootstrap tickets in the Board. |
+| `ab build start <ticket_id> [--slug <slug>] [--target <branch>]` | `director`, `user` | Acquires ticket lease, creates Git worktree + `ab/<slug>` branch + `#build-<slug>` channel + `builds` row, and enqueues initial Wake for `lead:<slug>`. |
+| `ab build list\|show [slug]` | Any | Inspects Build record(s), latest Verify Receipt, and active Specialists. |
+| `ab build update --stage <s> --status <s> --summary <text> [--blocked <reason>]` | `lead`, `director` | Updates Build status/stage/summary. |
+| `ab build budget <slug> --add <n>` | `director`, `user` | Grants additional turns to a paused/budget-capped Build and re-wakes its `lead`. |
+| `ab msg post <channel> <body...> [--thread <id>] [--attach <kind:ref>]` | Any | Appends a message to a channel/thread, parses `@mentions`, and enqueues appropriate Wakes. |
+| `ab msg read <channel> [--thread <id>] [--since <id>] [--limit <n>]` | Any | Reads messages from a channel or thread. |
+| `ab msg pin-summary <channel> <text>` | `lead`, `director` | Updates the channel's rolling summary used to seed fresh reactive turns. |
+| `ab spawn <role> --prompt <text> [--thread <id>]` | `lead` | Queues a Specialist job (`planner`, `plan-reviewer`, `coder`, `code-reviewer`, `tester`, `reconciler`) in the current Build's worktree. |
+| `ab timer set --in <duration> --note <text>` / `ab timer cancel <id>` | `lead`, `director` | Schedules or cancels a future self-Wake. |
+| `ab verify` | `coder`, `lead`, `user` | Runs configured verification command(s) in the current Build worktree and writes an immutable `verify_receipts` row bound to `HEAD` SHA. |
+| `ab merge approve <slug>` | `director`, `user` | Checks passing clean Verify Receipt for `HEAD`, acquires `merge:<target_branch>` lease, merges locally into target branch, updates Build to `merged`, cleans up worktree, and posts confirmation. |
+| `ab tail [channel]` | `user` | Streams new Board messages live in the terminal (simple polling tail for bootstrap observability). |
