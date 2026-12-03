@@ -1738,7 +1738,9 @@ them, and backfills only when it creates the tables. The append transaction
 (`appendInTx` in SQLite, `appendLocked` in PostgreSQL) reads the node's facts
 row by key and folds only an older writer's gap into the persisted state.
 Like the other additive DDL, the PostgreSQL index must be migrated before a
-hosted rollout serves `wake-head` or `work-builds`.
+hosted rollout serves `wake-head` or `work-builds`. `cli/dispatch-wake.ts`
+is the local watch loop's sleep: on a local store it rereads the wake head
+once a second and ends the sleep early when the head moves.
 `detail.ts` projects chronological session history from the same retained log,
 including a distinct transcriptless `reclaimed` ending, and `transcript.ts`
 heuristically presents ordinary opaque transcript artifacts with a raw
