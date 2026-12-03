@@ -77,6 +77,7 @@ export function ChannelView({
     connectionStatus,
     openSeq,
     subscribeMessages,
+    subscribeBoardUpdates,
     onAcked,
   });
 
@@ -142,11 +143,11 @@ export function ChannelView({
   }, [topLevel, initialLastReadId]);
 
   const handlePost = async (body: string) => {
-    await sendMessage(body);
+    await sendMessage(body, undefined, channelId);
   };
 
   const handleReply = async (threadId: number, body: string) => {
-    await sendMessage(body, threadId);
+    await sendMessage(body, threadId, channelId);
   };
 
   return (
@@ -250,7 +251,7 @@ export function ChannelView({
             </div>
           ) : (
             topLevel.map((msg) => (
-              <div key={msg.id}>
+              <div key={`${channelId}:${msg.id}`}>
                 {firstUnreadRootId === msg.id && (
                   <div className="unread-divider" role="separator">
                     <span>New messages</span>
@@ -269,6 +270,7 @@ export function ChannelView({
 
         <div className="channel-composer-wrap">
           <Composer
+            scopeKey={channelId}
             placeholder={`Message #${channelId}... (mention @director or @lead to wake agents)`}
             onSubmit={handlePost}
           />

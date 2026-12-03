@@ -166,7 +166,7 @@ export async function fetchAllChannelMessages(
       ? Math.floor(opts.since)
       : 0;
 
-  let firstMeta: {
+  let latestMeta: {
     channel: Channel;
     pinned_summary: string | null;
     last_read_message_id: number;
@@ -188,18 +188,19 @@ export async function fetchAllChannelMessages(
       throw createAbortError();
     }
 
-    if (!firstMeta) {
-      firstMeta = {
-        channel: res.channel,
-        pinned_summary: res.pinned_summary,
-        last_read_message_id: res.last_read_message_id,
-      };
-    }
+    latestMeta = {
+      channel: res.channel,
+      pinned_summary: res.pinned_summary,
+      last_read_message_id:
+        latestMeta !== null
+          ? latestMeta.last_read_message_id
+          : res.last_read_message_id,
+    };
 
     const page = res.messages;
     if (page.length === 0) {
       opts?.onPage?.(page, {
-        ...firstMeta,
+        ...latestMeta,
         coveredUpToId: cursor,
       });
       break;
@@ -213,7 +214,7 @@ export async function fetchAllChannelMessages(
     if (lastId <= cursor) {
       // Defensive guard against malformed non-monotonic server responses.
       opts?.onPage?.(page, {
-        ...firstMeta,
+        ...latestMeta,
         coveredUpToId: cursor,
       });
       break;
@@ -221,7 +222,7 @@ export async function fetchAllChannelMessages(
 
     cursor = lastId;
     opts?.onPage?.(page, {
-      ...firstMeta,
+      ...latestMeta,
       coveredUpToId: cursor,
     });
 
@@ -231,9 +232,9 @@ export async function fetchAllChannelMessages(
   }
 
   return {
-    channel: firstMeta!.channel,
-    pinned_summary: firstMeta!.pinned_summary,
-    last_read_message_id: firstMeta!.last_read_message_id,
+    channel: latestMeta!.channel,
+    pinned_summary: latestMeta!.pinned_summary,
+    last_read_message_id: latestMeta!.last_read_message_id,
     messages: allMessages,
     coveredUpToId: cursor,
   };

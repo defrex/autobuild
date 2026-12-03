@@ -1,7 +1,12 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Channel, ConnectionStatus, Message } from "../api/types";
-import type { MessageListener } from "../hooks/useBoardSync";
+import type {
+  BoardUpdateEvent,
+  Channel,
+  ConnectionStatus,
+  Message,
+} from "../api/types";
+import type { BoardUpdateListener, MessageListener } from "../hooks/useBoardSync";
 import { useChannelHistory } from "../hooks/useChannelHistory";
 
 function makeChannel(id: string): Channel {
@@ -48,6 +53,21 @@ function createMessageBus() {
     emit: (msg: Message) => {
       for (const fn of listeners) {
         fn(msg);
+      }
+    },
+  };
+}
+
+function createBoardBus() {
+  const listeners = new Set<BoardUpdateListener>();
+  return {
+    subscribe: (fn: BoardUpdateListener) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    emit: (ev: BoardUpdateEvent) => {
+      for (const fn of listeners) {
+        fn(ev);
       }
     },
   };
@@ -639,5 +659,86 @@ describe("useChannelHistory (gap-safe watermark, catch-up & ack gating)", () => 
 
     expect(ackPayloads).toEqual([10, 11]);
     expect(maxConcurrentAcks).toBe(1);
+  });
+
+  it("refreshes channel metadata and pinned_summary on coalesced board_update channels events without re-acking unchanged watermark", async () => {
+    const msgBus = createMessageBus();
+    const boardBus = createBoardBus();
+    let pinned: string | null = "Pin v1";
+    const getSinceCalls: number[] = [];
+    const ackPayloads: number[] = [];
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (method === "GET" && url.includes("/messages")) {
+          const parsed = new URL(url, "http://localhost");
+          const since = Number(parsed.searchParams.get("since") ?? "0");
+          getSinceCalls.push(since);
+          return jsonResponse({
+            channel: { ...makeChannel("general"), pinned_summary: pinned },
+            pinned_summary: pinned,
+            last_read_message_id: 0,
+            messages: since === 0 ? [makeMsg(10)] : [],
+          });
+        }
+        if (method === "POST" && url.includes("/ack")) {
+          const body = JSON.parse(String(init?.body)) as {
+            last_message_id: number;
+          };
+          ackPayloads.push(body.last_message_id);
+          return jsonResponse({
+            channel_id: "general",
+            actor: "user",
+            last_read_message_id: body.last_message_id,
+            unread_count: 0,
+          });
+        }
+        throw new Error(`Unexpected fetch: ${method} ${url}`);
+      },
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { result } = renderHook(() =>
+      useChannelHistory({
+        channelId: "general",
+        connectionStatus: "live",
+        openSeq: 1,
+        subscribeMessages: msgBus.subscribe,
+        subscribeBoardUpdates: boardBus.subscribe,
+      }),
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+      vi.advanceTimersByTime(250);
+      await flushMicrotasks();
+    });
+    expect(result.current.pinnedSummary).toBe("Pin v1");
+    expect(getSinceCalls).toEqual([0]);
+    expect(ackPayloads).toEqual([10]);
+
+    // Rapid duplicate channels updates coalesce into a single gap-safe GET from since=10.
+    pinned = "Pin v2";
+    await act(async () => {
+      boardBus.emit({ ts: "2026-01-01T00:00:01Z", reasons: ["channels"] });
+      boardBus.emit({ ts: "2026-01-01T00:00:01Z", reasons: ["channels"] });
+      vi.advanceTimersByTime(350);
+      await flushMicrotasks();
+    });
+    expect(result.current.pinnedSummary).toBe("Pin v2");
+    expect(getSinceCalls).toEqual([0, 10]);
+    expect(ackPayloads).toEqual([10]);
+
+    // Clearing pinned_summary to null updates state to null cleanly.
+    pinned = null;
+    await act(async () => {
+      boardBus.emit({ ts: "2026-01-01T00:00:02Z", reasons: ["channels"] });
+      vi.advanceTimersByTime(150);
+      await flushMicrotasks();
+    });
+    expect(result.current.pinnedSummary).toBeNull();
+    expect(getSinceCalls).toEqual([0, 10, 10]);
   });
 });

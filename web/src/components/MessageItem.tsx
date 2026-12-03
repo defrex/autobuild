@@ -179,6 +179,8 @@ export function MessageItem({
               {onReplySubmit && (
                 <div className="msg-thread__composer">
                   <Composer
+                    key={`${message.channel_id}:thread:${message.id}`}
+                    scopeKey={`${message.channel_id}:thread:${message.id}`}
                     compact
                     autoFocus={composerOpen}
                     placeholder={`Reply in thread #${message.id}...`}

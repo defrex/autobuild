@@ -7,17 +7,27 @@ import {
 } from "../api/client";
 import type { Channel, ConnectionStatus, Message } from "../api/types";
 import { mergeMessagesById } from "../utils/messages";
-import type { MessageListener } from "./useBoardSync";
+import type { BoardUpdateListener, MessageListener } from "./useBoardSync";
 
 const CATCHUP_COALESCE_MS = 100;
 const ACK_DEBOUNCE_MS = 200;
 const RETRY_BACKOFF_MS = [1000, 2000, 5000, 10000];
+
+function normalizePinnedSummary(
+  summary: string | null | undefined,
+): string | null {
+  if (typeof summary !== "string") {
+    return null;
+  }
+  return summary.trim().length > 0 ? summary : null;
+}
 
 export interface UseChannelHistoryOptions {
   channelId: string;
   connectionStatus: ConnectionStatus;
   openSeq: number;
   subscribeMessages: (listener: MessageListener) => () => void;
+  subscribeBoardUpdates?: (listener: BoardUpdateListener) => () => void;
   onAcked?: (
     channelId: string,
     lastReadMessageId: number,
@@ -36,7 +46,11 @@ export interface UseChannelHistoryResult {
   hydrated: boolean;
   resyncPending: boolean;
   error: string | null;
-  sendMessage: (body: string, threadId?: number) => Promise<Message>;
+  sendMessage: (
+    body: string,
+    threadId?: number,
+    explicitChannelId?: string,
+  ) => Promise<Message>;
   retrySync: () => void;
 }
 
@@ -64,6 +78,7 @@ export function useChannelHistory({
   connectionStatus,
   openSeq,
   subscribeMessages,
+  subscribeBoardUpdates,
   onAcked,
   pageSize,
 }: UseChannelHistoryOptions): UseChannelHistoryResult {
@@ -266,7 +281,7 @@ export function useChannelHistory({
           return;
         }
         setChannel(meta.channel);
-        setPinnedSummary(meta.pinned_summary);
+        setPinnedSummary(normalizePinnedSummary(meta.pinned_summary));
 
         if (!initialCursorCapturedRef.current) {
           initialCursorCapturedRef.current = true;
@@ -473,6 +488,19 @@ export function useChannelHistory({
     });
   }, [subscribeMessages, markDirtyAndSchedule]);
 
+  // 4b. Subscribe to `board_update` channel metadata events (e.g. `pinned_summary`
+  // updates/clears) and trigger coalesced gap-safe catch-up for the open channel.
+  useEffect(() => {
+    if (!subscribeBoardUpdates) {
+      return;
+    }
+    return subscribeBoardUpdates((event) => {
+      if (event.reasons.includes("channels")) {
+        markDirtyAndSchedule(false);
+      }
+    });
+  }, [subscribeBoardUpdates, markDirtyAndSchedule]);
+
   // 5. Re-evaluate / cancel ack timer on tab visibility changes.
   useEffect(() => {
     const onVisibilityChange = () => {
@@ -490,12 +518,19 @@ export function useChannelHistory({
 
   // 6. Post as `user` without advancing `historyCoveredUpToId` directly.
   const sendMessage = useCallback(
-    async (body: string, threadId?: number): Promise<Message> => {
-      const targetChannel = channelIdRef.current;
+    async (
+      body: string,
+      threadId?: number,
+      explicitChannelId?: string,
+    ): Promise<Message> => {
+      const targetChannel = explicitChannelId ?? channelIdRef.current;
       const postEpoch = epochRef.current;
       const created = await postChannelMessage(targetChannel, body, threadId);
 
-      if (postEpoch === epochRef.current) {
+      if (
+        postEpoch === epochRef.current &&
+        targetChannel === channelIdRef.current
+      ) {
         setMessages((prev) => mergeMessagesById(prev, [created]));
         // Do NOT advance `historyCoveredUpToId`; mark dirty so REST catch-up
         // fills any lower-ID gap before acking.
