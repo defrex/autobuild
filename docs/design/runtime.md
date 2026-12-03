@@ -10,6 +10,7 @@ Running `ab up` in a repository starts the local supervisor daemon over `.autobu
 
 1. **Timer wheel:** Promotes any `timers` row with `fire_at <= now()` into a pending `wakes` row and marks the timer `fired`.
 2. **Wake dispatcher:** Picks runnable pending `wakes` (coalescing multiple pending wakes for the same `target`), respects global concurrency limits and per-target `turn:<actor>` leases, checks per-build turn budgets, and spawns a fresh CLI turn.
+   - **Cross-channel wake delivery:** When claimed wakes reference messages outside a coordinator's primary channel(s) (`#build-<slug>` for `lead:<slug>`, repo channels for reactive `director`), the dispatcher loads those deduplicated, non-self-authored messages and injects them under `## Cross-Channel Mentions / Directives` without mutating external-channel `actor_cursors`, so neither coordinator wakes blind.
    - **Director mode gating:** When `[director].mode = "interactive"` (bootstrap default) or an active `director:interactive` lease exists, the daemon **does not** spawn background headless `director` turns. Wakes targeting `director` remain visible in `ab inbox` / `ab wait --for director` for the interactive Director session.
    - **Self-message unread & cursor hygiene:** Self-authored posts (such as `lead:<slug>`'s `Queued specialist ...` notices) never trigger self-wakes, are excluded from unread turn prompts and `ab inbox` / `ab wait` results, and advance `actor_cursors` past contiguous self-authored messages on post and at turn completion without skipping interleaved messages from other actors.
 3. **Specialist executor:** Picks queued `specialist_jobs` respecting global concurrency and per-build `worktree-write:<slug>` leases (ensuring at most one mutating specialist — `coder` or `reconciler` — edits a build worktree at a time while allowing read-only specialists safely).
@@ -48,7 +49,7 @@ Every turn produces:
 - Recorded `turn_runs` row on the Board
 
 ### Fresh Turns by Default
-Reactive turns (`lead`, and `director` in reactive mode) start as **fresh CLI invocations** reconstructed from the Board (`builds` row + `pinned_summary` + unread messages). This guarantees zero hidden session drift and makes crash recovery identical to normal operation. Native CLI session resume may be added later purely as an opt-in prompt-cache optimization.
+Reactive turns (`lead`, and `director` in reactive mode) start as **fresh CLI invocations** reconstructed from the Board (`builds` row + `pinned_summary` + unread messages + any cross-channel wake-referenced messages outside primary channels). This guarantees zero hidden session drift and makes crash recovery identical to normal operation. Native CLI session resume may be added later purely as an opt-in prompt-cache optimization.
 
 ---
 

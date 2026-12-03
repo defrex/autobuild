@@ -254,6 +254,23 @@ impl Service {
             }
         }
         let pending_wakes = board.list_pending_wakes(Some(target))?;
+        let extra_wake_msgs =
+            board.cross_channel_wake_messages(&pending_wakes, target, REPO_CHANNELS)?;
+        let mut extra_channels: Vec<InboxChannel> = Vec::new();
+        for msg in extra_wake_msgs {
+            if let Some(group) = extra_channels
+                .iter_mut()
+                .find(|c| c.channel_id == msg.channel_id)
+            {
+                group.messages.push(msg);
+            } else {
+                extra_channels.push(InboxChannel {
+                    channel_id: msg.channel_id.clone(),
+                    messages: vec![msg],
+                });
+            }
+        }
+        unread.extend(extra_channels);
         if ack && !pending_wakes.is_empty() {
             let ids: Vec<i64> = pending_wakes.iter().map(|w| w.id).collect();
             board.complete_wakes(&ids)?;
