@@ -904,6 +904,16 @@ Every capacity measurement goes through `measureCapacity`, which adds
 `reservedPreparations()` (unresolved, deadline-stamped attempts with no failure
 or bounce) to the occupied slots, so a carried admission keeps its slot until
 it resolves.
+`capacityBuilds` reads the measured builds from the `slotCandidates` duty
+query under the dispatcher's slot-rules token (`slotIdleRules` in
+`kernel/dispatch-capacity.ts`), then each candidate's record, persisted digest
+and facts. An unserved measurement records an idle verdict (`recordSlotIdle`)
+for each candidate `slotIdle` finds idle. `withOpenPrBuilds` merges the
+`openPr` duty query into `dispatch()`'s measurement while backpressure is
+configured or engaged. `openNodeEntries` lists the `node` duty query for
+`admitWaitingNodes`; `attemptClaimTiers` keeps its indexed target-ticket lookup
+(`targetEntries`) so unrelated nodes add no reads. Ready-ticket dedup reads its own
+listing (`activeTicketRefs`), because the capacity list omits idle builds.
 Stage fairness lives in `processes/pass-stages.ts` (pure: shares, rotation,
 the stage record and its rendering). `Dispatcher.runTick` wraps each stage in
 `runStage`, which hands its helpers a copy of the tick options whose
@@ -1081,8 +1091,8 @@ entry through `persistDeferrals`, names it on the intake stage record
 per leaf. The next bounded pass loads the entry, closes the admission boundary
 for those slugs in `slotAdmission`, and `serviceCarriedAdmissions` in the
 deferred stage rebuilds occupancy from the witness plus one
-`listBuildsChangedSince` call, reading facts (`capacityBuildOf`) only for the
-witness and changed builds and the carried slugs. It then sweeps each carried
+`listBuildsChangedSince` call, reading each witness, changed and carried
+slug's record, digest and facts (`buildEntry`, `capacityBuildOf`) by slug. It then sweeps each carried
 leaf, highest level first, with that occupancy passed to `leafAdmission` as
 `measured`; the lease sweep skips it through `tickPrioritized`. Without a
 usable witness the carried leaf keeps only its closed boundary for the sweep's
