@@ -560,6 +560,10 @@ one scan interval plus one tick when capacity permits. Observation while intake
 is off shares the cadence; an observation measurement cannot suppress a fresh
 admission scan when intake is enabled.
 
+The readiness fingerprint is the version-tagged repository readiness head,
+read once by key, including deferred builds. Checkpoints do not enumerate build
+digests or read event rows. A legacy fingerprint permits one safe extra scan.
+
 Only changed scan outcomes append `dispatcher.ticket-scan-completed`; comparison
 includes counts, ordered diagnostics, readiness and criteria fingerprints, and
 mode. Its `startedAt` is the measurement time of the last recorded outcome,
