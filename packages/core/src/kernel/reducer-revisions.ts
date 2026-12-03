@@ -117,4 +117,5 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'repositoryReadFacts/fold/bz07me01f9': '#1493 dispatcher pass state and repository wake seq',
   'repositoryReadFacts/shape/yc494b6ah1': '#1493 dispatcher pass state retry list',
   'repositoryReadFacts/shape/xsl0n6sfjg': '#1509 webhook delivery health',
+  'repositoryReadFacts/shape/fe0yyptm3m': '#1520 pass-state identity coverage',
 }
