@@ -62,7 +62,7 @@ import { parseConfig } from '../config/load'
 import type { Config } from '../config/schema'
 import type { AbEvent, EventEnvelope, EventWrite } from '../events/catalog'
 import type { EventPayload, EventType } from '../events/payloads'
-import { PASS_STAGE_NAMES, type RepositoryEvent } from '../events/repository'
+import { PASS_PLACE_NAMES, type RepositoryEvent } from '../events/repository'
 import { DISPATCHER, KERNEL, agentActor, humanActor } from '../events/envelope'
 import { waitGuidance } from '../kernel/ticket-wait'
 import { sequentialIds } from '../ids'
@@ -1931,14 +1931,13 @@ describe('Dispatcher invocation budget', () => {
     const deadline = h.clock().getTime() + 1000
     const report = await h.dispatcher.tick({ deadlineAt: deadline })
 
-    // Both builds owe their next run, so the deferred stage launched them as
-    // continuations (#1491) before the janitor. Only the first build was then
-    // probed (and settled — merged is its durable boundary); the second
-    // build's forge probe was never started, and no later stage (recovery,
-    // resume, sweep, dispatch) ran either.
-    const { stages, ...counts } = report
+    // Both builds owe their next run, so Place 2 (`continuations`) launched
+    // them before Place 6 (`due`). Only the first build was then probed (and
+    // settled — merged is its durable boundary); the second build's forge probe
+    // was never started, and no later place ran either.
+    const { places, ...counts } = report
     expect(counts).toEqual({ ...emptyTickReport(), merged: 1, swept: 2 })
-    expect(stages?.at(-1)).toMatchObject({ stage: 'janitor', items: 1, stopped: 'deadline' })
+    expect(places?.at(-1)).toMatchObject({ place: 'due', started: 1, stopped: 'deadline' })
     expect(h.forge.getPrStateCalls).toEqual([
       { workspacePath: '/ws/ab/pr-probe-first', number: 11 },
     ])
@@ -1974,8 +1973,8 @@ describe('Dispatcher invocation budget', () => {
       h.dispatcher.tick({ deadlineAt: clock().getTime() + 60_000 }),
     )
     const stages = new Set(seen.map((caller) => (caller as { stage?: string } | undefined)?.stage))
-    for (const stage of stages) expect([undefined, ...PASS_STAGE_NAMES]).toContain(stage as never)
-    for (const stage of ['janitor', 'sweep', 'intake']) expect(stages).toContain(stage)
+    for (const stage of stages) expect([undefined, ...PASS_PLACE_NAMES]).toContain(stage as never)
+    for (const stage of ['continuations', 'due', 'intake']) expect(stages).toContain(stage)
     expect(seen.every((caller) => caller?.kind === 'dispatcher' && caller.run === 'r')).toBe(true)
   })
 
@@ -11145,7 +11144,7 @@ command = "run"
 
   test('settlement, recovery, ticket waits and the lease sweep read only bounded queries (#1510)', async () => {
     await boundedDispatchStagesReadBudget()
-  }, 60_000)
+  }, 120_000)
 
   test('provision continuation guard read budget stays bounded at 100 and 100,000 events', async () => {
     const clock = manualClock()

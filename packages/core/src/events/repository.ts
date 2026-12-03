@@ -53,7 +53,7 @@ const dispatcherSetting = z.strictObject({ enabled: z.boolean(), run: dispatchRu
 const boundedDiagnostics = z.array(z.string().min(1)).max(1_000)
 export { forgeRequestCountsSchema } from '../ports/forge-telemetry'
 import { forgeRequestCountsSchema } from '../ports/forge-telemetry'
-/** The stages of one bounded dispatcher pass, in run order (#1409). */
+/** The stages of one legacy bounded dispatcher pass (replay only; retired by #1495). */
 export const PASS_STAGE_NAMES = [
   'deferred',
   'settlement',
@@ -65,7 +65,7 @@ export const PASS_STAGE_NAMES = [
   'admission',
   'intake',
 ] as const
-/** The per-item loops and single-call helpers a pass stage groups. */
+/** The per-item loops and single-call helpers a legacy pass stage grouped (replay only). */
 export const PASS_STAGE_PART_NAMES = [
   'deferred',
   'executions',
@@ -86,7 +86,7 @@ export const PASS_STAGE_PART_NAMES = [
   'context',
   'continuations',
 ] as const
-/** A bounded pass owes each loop's unreached identities to the next pass. */
+/** Legacy owed-loop keys (replay only; retired by #1495). */
 export const OWED_PASS_PARTS = [
   'executions',
   'sweep',
@@ -96,12 +96,54 @@ export const OWED_PASS_PARTS = [
   'dispatches',
   'resume',
 ] as const
+/** The priority-ordered places of one bounded dispatcher pass (#1495). */
+export const PASS_PLACE_NAMES = [
+  'store-settlement',
+  'continuations',
+  'settlement',
+  'waits',
+  'woken',
+  'due',
+  'early-starts',
+  'floor-continuations',
+  'admission',
+  'intake',
+] as const
+/** Why a place in a bounded dispatcher pass stopped starting new items (#1495). */
+export const PASS_PLACE_STOPS = ['limit', 'floor', 'deadline'] as const
 const passCount = z.number().int().nonnegative()
 const passStopSchema = z.enum(['share', 'deadline'])
+const passPlaceStopSchema = z.enum(PASS_PLACE_STOPS)
 const passCarriedSchema = z.array(z.string().min(1)).max(8)
 const buildLevelSchema = z.enum(['urgent', 'high', 'normal', 'low'])
-/** Most parked admissions one durable stage record names (#1435). */
+/** Most parked admissions one durable stage/place record names (#1435). */
 export const MAX_STAGE_ADMISSIONS = 1000
+/** Most deferred build entries one place-pending list carries. */
+export const MAX_DEFERRED_WORK = 64
+const passPlaceRecordSchema = z.strictObject({
+  place: z.enum(PASS_PLACE_NAMES),
+  ms: passCount,
+  started: passCount,
+  finished: passCount,
+  carried: passCount,
+  stopped: passPlaceStopSchema.optional(),
+  /** Tickets whose preparation this place carried to the next pass (#1431). */
+  carriedTickets: passCarriedSchema.optional(),
+  /** Parked admissions this place decided (#1435): each build once, with its
+   * level and latest outcome. */
+  admissions: z
+    .array(
+      z.strictObject({
+        slug: z.string().min(1),
+        level: buildLevelSchema,
+        outcome: z.enum(['admitted', 'deferred', 'carried']),
+      }),
+    )
+    .max(MAX_STAGE_ADMISSIONS)
+    .optional(),
+  /** Admissions beyond the ones stored; the dispatch log named them all. */
+  admissionsOmitted: passCount.optional(),
+})
 const passStageRecordSchema = z.strictObject({
   stage: z.enum(PASS_STAGE_NAMES),
   ms: passCount,
@@ -227,9 +269,11 @@ export const janitorVisitsArtifactSchema = z.strictObject({
 export type JanitorVisitsArtifact = z.infer<typeof janitorVisitsArtifactSchema>
 const tickCountersSchema = z.strictObject({
   forgeRequests: forgeRequestCountsSchema.optional(),
-  /** Per-stage time and items of a bounded pass (#1409); display only.
-   * Optional so historical tick facts replay. */
+  /** Legacy per-stage time and items of a bounded pass (#1409); replay only. */
   stages: z.array(passStageRecordSchema).max(16).optional(),
+  /** Per-place time and started/finished/carried counts of a bounded pass
+   * (#1495); display only. Optional so historical tick facts replay. */
+  places: z.array(passPlaceRecordSchema).max(16).optional(),
   /** Per-operation janitor breakdown (#1481); display only. Optional so
    * historical tick facts replay. */
   janitor: janitorPassSchema.optional(),
@@ -803,6 +847,9 @@ export const dispatcherStatusEventPayloadSchemas = {
     watermark: changePositionSchema.optional(),
     repositoryWakeSeq: z.number().int().nonnegative().optional(),
     backstopAt: z.iso.datetime().optional(),
+    /** When open ticket waits were last checked against the ticket source on
+     * the ticket-scan cadence (#1495). Absent when no build has an open wait. */
+    waitsCheckedAt: z.iso.datetime().optional(),
     pending: z.array(z.string().min(1)).max(MAX_PASS_STATE_PENDING),
     retry: z.array(z.string().min(1)).min(1).max(MAX_PASS_STATE_PENDING).optional(),
     sweep: z.strictObject({ after: z.string().min(1).optional() }).optional(),
@@ -816,8 +863,63 @@ export const dispatcherStatusEventPayloadSchemas = {
       )
       .max(MAX_PASS_STATE_PENDING)
       .optional(),
-    deferred: deferredWorkSchema,
-    cursors: passCursorsSchema.omit({ janitor: true }),
+    /** Per-place pending work cut by a place limit or the work deadline (#1495),
+     * served first in its place on the next bounded pass. */
+    placePending: z
+      .strictObject({
+        storeSettlement: z
+          .array(
+            z.strictObject({
+              slug: z.string().min(1),
+              instance: z.string().min(1).optional(),
+            }),
+          )
+          .min(1)
+          .max(MAX_DEFERRED_WORK)
+          .optional(),
+        continuations: z
+          .array(
+            z.strictObject({
+              slug: z.string().min(1),
+              step: z
+                .enum(['provision', 'launch', 'resume', 'fence', 'preserve', 'cleanup'])
+                .optional(),
+              instance: z.string().min(1).optional(),
+            }),
+          )
+          .min(1)
+          .max(MAX_DEFERRED_WORK)
+          .optional(),
+        settlement: z
+          .array(
+            z.strictObject({
+              kind: z.enum(['execution', 'harvest', 'sandbox', 'handback']),
+              id: z.string().min(1),
+              step: z.enum(['resume', 'fence', 'preserve', 'cleanup']).optional(),
+            }),
+          )
+          .min(1)
+          .max(MAX_PASS_STATE_PENDING)
+          .optional(),
+        waits: z.array(z.string().min(1)).min(1).max(MAX_PASS_STATE_PENDING).optional(),
+        woken: z.array(z.string().min(1)).min(1).max(MAX_PASS_STATE_PENDING).optional(),
+      })
+      .optional(),
+    /** Carried ticket-preparation attempts (#1431), resumed in the floor. */
+    tickets: z
+      .array(z.strictObject({ ticket: ticketRefSchema, attempt: z.string().min(1) }))
+      .min(1)
+      .max(8)
+      .optional(),
+    /** Carried parked admissions (#1435), decided in the floor. */
+    parked: deferredWorkSchema.shape.parked,
+    /** Carried start requests (#1460), read first within their tier. */
+    starts: deferredWorkSchema.shape.starts,
+    /** Legacy deferred-work container (replay only; retired by #1495). */
+    deferred: deferredWorkSchema.optional(),
+    /** Legacy pass cursors (replay only; retired by #1495). */
+    cursors: passCursorsSchema.omit({ janitor: true }).optional(),
+    /** Legacy per-loop owed suffixes (replay only; retired by #1495). */
     owed: z
       .strictObject({
         executions: owedSlugsSchema.optional(),

@@ -21,7 +21,7 @@ import { FakeTicketSource } from '../ports/tickets/fake'
 import type { Ticket, WorkspaceProvider } from '../ports/types'
 import { FakeWorkspaceProvider } from '../ports/workspace/fake'
 import { Dispatcher, type TickOpts, type TickReport } from '../processes/dispatcher'
-import { formatDeadlineStop } from '../processes/pass-stages'
+import { formatPlaceDeadlineStop } from '../processes/pass-stages'
 import { readJanitorVisitSamples } from '../processes/janitor-visits'
 import { MemoryBuildStore } from '../store/memory'
 import { manualClock } from '../testing/fixed'
@@ -284,8 +284,8 @@ async function seedFailedNode(h: Harness, slug: string): Promise<void> {
   })
 }
 
-const stage = (report: TickReport, name: string) =>
-  report.stages?.find((record) => record.stage === name)
+const place = (report: TickReport, name: string) =>
+  report.places?.find((record) => record.place === name)
 
 async function claimed(h: Harness, id: string): Promise<boolean> {
   return (await h.store.listBuilds()).some((record) => record.ticket?.id === id)
@@ -299,21 +299,21 @@ describe('every stage of a bounded pass gets a share of the window', () => {
 
     const first = await h.invoke()
     // Within the pass the ticket became claimable in, and the parked leaf
-    // relaunched by the sweep.
+    // relaunched in continuations.
     expect(await claimed(h, 'READY-1')).toBe(true)
     expect(h.launches).toContain('parked')
-    const janitor = stage(first, 'janitor')!
-    expect(janitor.stopped).toBe('share')
-    expect(janitor.items).toBeLessThan(janitor.total!)
-    expect(stage(first, 'sweep')).toBeDefined()
-    expect(stage(first, 'intake')).toBeDefined()
+    const due = place(first, 'due')!
+    expect(due.stopped).toBe('limit')
+    expect(due.carried).toBeGreaterThan(0)
+    expect(place(first, 'continuations')).toBeDefined()
+    expect(place(first, 'intake')).toBeDefined()
 
     // A ticket that becomes ready later is claimed in the next pass.
     h.tickets.add(ticket('READY-2'))
     const second = await h.invoke()
     expect(await claimed(h, 'READY-2')).toBe(true)
-    expect(stage(second, 'janitor')!.stopped).toBe('share')
-    expect(stage(second, 'intake')).toBeDefined()
+    expect(place(second, 'due')!.stopped).toBe('limit')
+    expect(place(second, 'intake')).toBeDefined()
   })
 
   test('a janitor cut short continues next pass, so every build is visited within ⌈12/2⌉ passes', async () => {
@@ -390,8 +390,8 @@ describe('every stage of a bounded pass gets a share of the window', () => {
 
     const first = await h.invoke()
     expect(await claimed(h, 'READY-1')).toBe(true)
-    expect(stage(first, 'sweep')).toBeDefined()
-    expect(stage(first, 'janitor')!.stopped).toBe('share')
+    expect(place(first, 'intake')).toBeDefined()
+    expect(place(first, 'due')!.stopped).toBe('limit')
     // Each pass records at least ⌈65 s / 40 s⌉ = 2 receipts: the janitor's
     // share of the 130 s before the floor (#1460).
     const BOUND = Math.ceil(NODES.length / 2)
@@ -427,8 +427,9 @@ describe('every stage of a bounded pass gets a share of the window', () => {
 
     const first = await h.invoke()
     expect(await claimed(h, 'READY-1')).toBe(true)
-    const recovery = stage(first, 'recovery')!
-    expect(recovery.parts?.find((part) => part.part === 'handbacks')?.stopped).toBe('share')
+    const settlement = place(first, 'settlement')!
+    expect(settlement.stopped).toBe('limit')
+    expect(settlement.carried).toBeGreaterThan(0)
     // Each pass settles at least one hand-back: the recovery share of the
     // 130 s before the floor is 32.5 s (#1460).
     const BOUND = GONE.length
@@ -448,8 +449,8 @@ describe('every stage of a bounded pass gets a share of the window', () => {
             observe: async ({ commandId }: { commandId: string }) => {
               const slug = commandId.slice('cmd-'.length)
               observed.push(slug)
-              // Past settlement's share of the time before the floor.
-              if (slug === 'exec-a') h.clock.advance(SLOW)
+              // Past settlement's half-time-left limit before the floor (65 s).
+              if (slug === 'exec-a') h.clock.advance(2 * SLOW)
               return slug === 'exec-c' && ends
                 ? { state: 'ended' as const, exitCode: 0 }
                 : { state: 'running' as const }
@@ -466,16 +467,27 @@ describe('every stage of a bounded pass gets a share of the window', () => {
         commandId: `cmd-${slug}`,
       })
     }
-    const owed = async () =>
-      ((await h.repoEvents('dispatcher.pass-state')).at(-1)?.payload as PassState | undefined)?.owed
+    const pendingSettlement = async () =>
+      ((await h.repoEvents('dispatcher.pass-state')).at(-1)?.payload as PassState | undefined)
+        ?.placePending?.settlement
     const first = await h.invoke({ acceptNewWork: false })
-    const executions = stage(first, 'settlement')!.parts!.find((p) => p.part === 'executions')!
-    expect(executions).toMatchObject({ items: 1, total: 3, stopped: 'share' })
-    expect(await owed()).toEqual({ executions: ['exec-b', 'exec-c'] })
-    // An unbounded pass reaches every execution and keeps what is owed.
+    expect(place(first, 'settlement')).toMatchObject({
+      started: 1,
+      finished: 1,
+      carried: 2,
+      stopped: 'limit',
+    })
+    expect(await pendingSettlement()).toEqual([
+      { kind: 'execution', id: 'exec-b' },
+      { kind: 'execution', id: 'exec-c' },
+    ])
+    // An unbounded pass reaches every execution and keeps what is pending.
     await h.invoke({ acceptNewWork: false, deadlineAt: undefined })
-    expect(await owed()).toEqual({ executions: ['exec-b', 'exec-c'] })
-    // The owed executions come first: the slow one no longer starves them.
+    expect(await pendingSettlement()).toEqual([
+      { kind: 'execution', id: 'exec-b' },
+      { kind: 'execution', id: 'exec-c' },
+    ])
+    // The pending executions come first: the slow one no longer starves them.
     ends = true
     observed.length = 0
     await h.invoke({ acceptNewWork: false })
@@ -484,8 +496,8 @@ describe('every stage of a bounded pass gets a share of the window', () => {
       h.store.getEvents(slug).then((events) => events.map((event) => event.type))
     expect(await types('exec-c')).toContain('execution.ended')
     expect(await types('exec-a')).not.toContain('execution.ended')
-    // A pass that reached every execution owes none.
-    expect((await owed())?.executions).toBeUndefined()
+    // A pass that reached every execution carries none.
+    expect(await pendingSettlement()).toBeUndefined()
   })
 
   test('the lease sweep reaches every holder-less build behind a persistent slow first visit (#1510)', async () => {
@@ -518,12 +530,11 @@ describe('every stage of a bounded pass gets a share of the window', () => {
       type: 'escalation.answered',
       payload: { id: 'esc_sweep-d', answer: 'this way', resolution: 'guidance' },
     })
-    // Reading sweep-a's facts in the sweep outlasts the sweep's share of the
-    // 130 s before the floor.
+    // Reading sweep-a's facts in admission outlasts the admission window before intakeAt.
     let slow = true
-    const sweeping = () => {
+    const admitting = () => {
       const caller = currentStoreCaller()
-      return caller?.kind === 'dispatcher' && caller.stage === 'sweep'
+      return caller?.kind === 'dispatcher' && caller.stage === 'admission'
     }
     const read = h.store.getReducerValue.bind(h.store)
     h.store.getReducerValue = async (...args: Parameters<typeof read>) => {
@@ -532,33 +543,36 @@ describe('every stage of a bounded pass gets a share of the window', () => {
         scope.kind === 'build' &&
         scope.slug === 'sweep-a' &&
         request.reducer === 'buildReadFacts' &&
-        sweeping() &&
+        admitting() &&
         slow
       )
-        h.clock.advance(2 * SLOW)
+        h.clock.advance(210_000)
       return read(...args)
     }
     const invoke = () => withDispatcherRun('fairness', () => h.invoke({ acceptNewWork: false }))
-    const owed = async () =>
-      ((await h.repoEvents('dispatcher.pass-state')).at(-1)!.payload as PassState).owed
+    const pending = async () =>
+      ((await h.repoEvents('dispatcher.pass-state')).at(-1)!.payload as PassState).pending
     const settled = async () => h.launches.includes('sweep-d')
     const first = await invoke()
-    const sweep = stage(first, 'sweep')!.parts!.find((part) => part.part === 'sweep')!
-    expect(sweep).toMatchObject({ items: 1, total: 4, stopped: 'share' })
-    expect(await owed()).toEqual({ sweep: ['sweep-b', 'sweep-c', 'sweep-d'] })
+    expect(place(first, 'admission')).toMatchObject({
+      started: 1,
+      finished: 1,
+      stopped: 'limit',
+    })
+    expect(await pending()).toEqual(['sweep-b', 'sweep-c', 'sweep-d'])
     expect(await settled()).toBe(false)
     // Unreached candidates are served next pass. The parked sweep-a was
     // reached already and has no new wake or obligation, so it is not reread.
     await invoke()
     expect(await settled()).toBe(true)
-    expect((await owed())?.sweep).toBeUndefined()
-    // A pass that reaches every candidate owes none.
+    expect(await pending()).toEqual([])
+    // A pass that reaches every candidate carries none.
     slow = false
     await invoke()
-    expect((await owed())?.sweep).toBeUndefined()
+    expect(await pending()).toEqual([])
   })
 
-  test('a final item that crosses the work deadline still names its stage and part', async () => {
+  test('a final item that crosses the work deadline still names its place', async () => {
     // The janitor's only visit crosses the deadline: no later gate marks it.
     const single = harness()
     await seedLeaf(single, 'only', true)
@@ -568,22 +582,21 @@ describe('every stage of a bounded pass gets a share of the window', () => {
       return remote(branch)
     }
     const janitor = await single.invoke({ acceptNewWork: false })
-    expect(formatDeadlineStop(janitor.stages!)).toBe(
-      'work deadline reached during janitor (1 of 1)',
+    expect(formatPlaceDeadlineStop(janitor.places!)).toBe(
+      'work deadline reached during due (started 1, finished 0, carried 0)',
     )
 
-    // In a grouped stage, the part whose last item crossed it: a held leaf
-    // with no runner is a continuation, launched in the first stage (#1491).
+    // A held leaf with no runner is a continuation, launched in Place 2 (#1495).
     const grouped = harness()
     await seedLeaf(grouped, 'r-only', false)
     grouped.onLaunch(() => grouped.pastDeadline())
     const deferred = await grouped.invoke({ acceptNewWork: false })
-    expect(formatDeadlineStop(deferred.stages!)).toBe(
-      'work deadline reached during deferred: continuations 1 of 1 (1 of 1 overall)',
+    expect(formatPlaceDeadlineStop(deferred.places!)).toBe(
+      'work deadline reached during continuations (started 1, finished 0, carried 0)',
     )
   })
 
-  test('a grouped stage reports the part the work deadline stopped in flight', async () => {
+  test('a place reports started, finished and carried when the work deadline stops it in flight', async () => {
     const h = harness()
     for (const slug of ['r-1', 'r-2', 'r-3']) await seedLeaf(h, slug, false)
     let launches = 0
@@ -591,21 +604,21 @@ describe('every stage of a bounded pass gets a share of the window', () => {
       if (launches++ === 0) h.pastDeadline()
     })
 
-    // The work happens only in the first stage's continuations (#1491).
     const report = await h.invoke({ acceptNewWork: false })
-    const deferred = stage(report, 'deferred')!
-    expect(deferred.parts).toEqual([
-      { part: 'deferred', items: 0, total: 0 },
-      { part: 'continuations', items: 1, total: 3, stopped: 'deadline' },
-    ])
-    expect(deferred).toMatchObject({ items: 1, total: 3, stopped: 'deadline' })
-    expect(formatDeadlineStop(report.stages!)).toBe(
-      'work deadline reached during deferred: continuations 1 of 3 (1 of 3 overall)',
+    expect(place(report, 'continuations')).toMatchObject({
+      place: 'continuations',
+      started: 1,
+      finished: 0,
+      carried: 2,
+      stopped: 'deadline',
+    })
+    expect(formatPlaceDeadlineStop(report.places!)).toBe(
+      'work deadline reached during continuations (started 1, finished 0, carried 2)',
     )
-    expect(stage(report, 'settlement')).toBeUndefined()
+    expect(place(report, 'settlement')).toBeUndefined()
   })
 
-  test('harvest settlement names the stopped part and serves its owed suffix next pass', async () => {
+  test('harvest settlement names the stopped place and serves its pending suffix next pass', async () => {
     const observed: string[] = []
     const h = harness({
       workspaces: (base) =>
@@ -629,17 +642,18 @@ describe('every stage of a bounded pass gets a share of the window', () => {
       })
 
     const report = await h.invoke({ acceptNewWork: false })
-    // The worker has no open execution, so execution settlement lists none
-    // (#1510): only the harvest executions count.
-    expect(formatDeadlineStop(report.stages!)).toBe(
-      'work deadline reached during settlement: harvest 1 of 3 (1 of 3 overall)',
+    expect(formatPlaceDeadlineStop(report.places!)).toBe(
+      'work deadline reached during settlement (started 1, finished 0, carried 2)',
     )
     await h.invoke({ acceptNewWork: false })
     await h.invoke({ acceptNewWork: false })
     expect(observed).toEqual(['env-h-1', 'env-h-2', 'env-h-3'])
     const latest = (await h.repoEvents('dispatcher.pass-state')).at(-1)!.payload as PassState
-    expect(latest.owed?.harvest).toEqual(['"h-1"', '"h-2"'])
-    expect(latest.cursors).toEqual({})
+    expect(latest.placePending?.settlement).toEqual([
+      { kind: 'harvest', id: '"h-1"' },
+      { kind: 'harvest', id: '"h-2"' },
+    ])
+    expect(latest.cursors).toBeUndefined()
     for (const execution of ['h-1', 'h-2', 'h-3'])
       await h.store.appendRepo(REPO, {
         actor: DISPATCHER,
@@ -652,7 +666,8 @@ describe('every stage of a bounded pass gets a share of the window', () => {
       })
     await h.invoke({ acceptNewWork: false })
     expect(
-      ((await h.repoEvents('dispatcher.pass-state')).at(-1)!.payload as PassState).owed?.harvest,
+      ((await h.repoEvents('dispatcher.pass-state')).at(-1)!.payload as PassState).placePending
+        ?.settlement,
     ).toBeUndefined()
   })
 
@@ -741,8 +756,8 @@ describe('every stage of a bounded pass gets a share of the window', () => {
     const first = await h.invoke()
     expect(await claimed(h, 'READY-1')).toBe(true)
     expect(h.launches).toContain('parked')
-    expect(stage(first, 'sweep')).toBeDefined()
-    expect(stage(first, 'intake')).toBeDefined()
+    expect(place(first, 'admission')).toBeDefined()
+    expect(place(first, 'intake')).toBeDefined()
     // The targeted ticket waits on its deferred node, and nothing is
     // created under it.
     expect(first.dependencyDiagnostics).toContainEqual(
@@ -778,13 +793,13 @@ describe('every stage of a bounded pass gets a share of the window', () => {
       .filter((slug) => h.slow.has(slug))
 
     const report = await h.invoke({ deadlineAt: undefined })
-    expect(report.stages).toBeUndefined()
+    expect(report.places).toBeUndefined()
     // Every busy build, in listing order, after every receipt.
     expect(h.visits[0]).toEqual(listed)
     expect(visitedAtReceipt).toEqual([0, 0])
     // An unbounded pass saves no loop position.
     for (const state of await h.repoEvents('dispatcher.pass-state'))
-      expect((state.payload as PassState).cursors).toEqual({})
+      expect((state.payload as PassState).cursors).toBeUndefined()
   })
 
   test('an unbounded pass charges its receipt pre-loop to each node’s one visit sample (#1481)', async () => {
