@@ -2948,7 +2948,7 @@ export class Dispatcher {
   /** Admit pending operator start requests of the given tiers through
    * `dispatch()`'s gates and settle each one that reaches a decision. Zero
    * reads while none of those tiers is pending; otherwise one targeted `get`
-   * per request over the view-cached build digests: at most
+   * and one per-ticket active-build lookup per request (#1520): at most
    * START_REQUESTS_PER_TICK a tick for the early tiers, and as many shared by
    * every late pass of the tick. Waiting conditions (pause, no slot in the request's tier,
    * creation holds, an in-flight preparation, a failed dependency read, a

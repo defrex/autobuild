@@ -996,7 +996,7 @@ test('pass state is a bounded dispatcher fact whose loop positions exclude the j
   expect(write({ ...state, pending: over.slice(1) })().payload).toBeDefined()
   // Hosted identity coverage (#1520): additive, strict, and stripped for an
   // older reader's schema.
-  const identity = { source: 'hosted', migrations: 2, covered: true }
+  const identity = { source: 'hosted', migrations: 2, covered: true as const }
   expect(write({ ...state, identity })().payload).toEqual({ ...state, identity })
   expect(write({ ...state, identity: { ...identity, extra: 1 } })).toThrow()
   expect(write({ ...state, identity: { ...identity, covered: false } })).toThrow()
