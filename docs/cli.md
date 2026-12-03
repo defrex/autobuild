@@ -18,6 +18,7 @@ Run `bun ab <command>`; `bun ab help <command>` lists flags and subcommands. See
 - `upgrade` — Update Autobuild and merge default skills.
 - `connect` — Connect to a hosted service with browser approval.
 - `disconnect` — Revoke and remove the saved credential.
+- `forge` — Register or verify the repository's GitHub webhook on a hosted service. See [Webhook endpoint](dispatcher-hosting.md#webhook-endpoint).
 - `secrets` — List metadata, set or remove write-only project secrets. Project members and super users can also use the web Settings tab; renewing refreshing ChatGPT credentials stays in `ab accounts login <account> --project`.
 - `web` — Serve a read-only web UI of this repository's builds on loopback; `web status` prints the hosted and live local web UI URLs from local metadata. See [Operator surfaces](operator-surfaces.md).
 

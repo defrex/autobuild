@@ -119,6 +119,9 @@ export interface RepositoryReadAcc {
   /** The seq of the latest repository event that wakes the repository
    * (`isWakeRepositoryEventType`): a full dispatcher pass follows it. */
   repositoryWakeSeq?: number
+  /** When the latest `dispatcher.webhook-ping-reserved` claimed a daily
+   * webhook ping (its envelope `ts`, SPEC §8.10). */
+  webhookPingReservedAt?: string
   recentRuns: [string, DispatcherRunFacts][]
   latestRun?: string
   latestStoppedRun?: string
@@ -289,6 +292,7 @@ export const repositoryReadFactsReducer = defineReducer({
         acc.passCursors = { seq: event.seq, cursors: event.payload.cursors }
       if (event.type === 'dispatcher.pass-state')
         acc.passState = { seq: event.seq, ...structuredClone(event.payload) }
+      if (event.type === 'dispatcher.webhook-ping-reserved') acc.webhookPingReservedAt = event.ts
       if (isWakeRepositoryEventType(event.type))
         acc.repositoryWakeSeq = Math.max(acc.repositoryWakeSeq ?? 0, event.seq)
       if (event.type === 'dispatcher.run-started') acc.latestRun = event.payload.run
@@ -362,6 +366,7 @@ export const repositoryReadFactsReducer = defineReducer({
     passCursors: acc.passCursors === undefined ? undefined : structuredClone(acc.passCursors),
     passState: acc.passState === undefined ? undefined : structuredClone(acc.passState),
     repositoryWakeSeq: acc.repositoryWakeSeq,
+    webhookPingReservedAt: acc.webhookPingReservedAt,
     recentRuns: structuredClone(acc.recentRuns),
     latestRun: acc.latestRun,
     latestStoppedRun: acc.latestStoppedRun,

@@ -181,3 +181,45 @@ export function classifyGitNetworkFailure(error: unknown): unknown {
     return new ForgeFailure(message, { kind: 'transient', retry: 'retryable' })
   return error
 }
+
+/** The forge refused a webhook read or write: the credential may not manage
+ * repository webhooks. `detail` says which permission would. */
+export class ForgeWebhookDenied extends Error {
+  readonly webhookDenied = 'autobuild.webhook-denied.v1' as const
+  readonly detail: string
+  constructor(detail: string) {
+    super(`forge refused webhook management: ${detail}`)
+    this.name = 'ForgeWebhookDenied'
+    this.detail = detail
+  }
+}
+
+/** Brand check, so an adapter built against another copy of the plugin SDK is
+ * still recognized. */
+export function isForgeWebhookDenied(error: unknown): error is ForgeWebhookDenied {
+  return (
+    !!error &&
+    typeof error === 'object' &&
+    (error as ForgeWebhookDenied).webhookDenied === 'autobuild.webhook-denied.v1' &&
+    typeof (error as ForgeWebhookDenied).detail === 'string'
+  )
+}
+
+/** `ensureWebhook` needed to write a hook but was given no signing key. Every
+ * hook write sets a known key, so the caller fetches or rotates one first. */
+export class ForgeWebhookSecretRequired extends Error {
+  readonly webhookSecretRequired = 'autobuild.webhook-secret-required.v1' as const
+  constructor(url: string) {
+    super(`writing the webhook for ${url} requires a signing key`)
+    this.name = 'ForgeWebhookSecretRequired'
+  }
+}
+
+export function isForgeWebhookSecretRequired(error: unknown): error is ForgeWebhookSecretRequired {
+  return (
+    !!error &&
+    typeof error === 'object' &&
+    (error as ForgeWebhookSecretRequired).webhookSecretRequired ===
+      'autobuild.webhook-secret-required.v1'
+  )
+}

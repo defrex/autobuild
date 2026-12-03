@@ -970,6 +970,15 @@ test('pass state is a bounded dispatcher fact whose loop positions exclude the j
   expect(write({ ...state, pending: over.slice(1) })().payload).toBeDefined()
 })
 
+test('a webhook ping reservation is a dispatcher-only fact naming its forge (#1508)', () => {
+  const write = (payload: unknown, actor = DISPATCHER) =>
+    validateRepositoryEventWrite({ actor, type: 'dispatcher.webhook-ping-reserved', payload })
+  expect(write({ forge: 'github' }).payload).toEqual({ forge: 'github' })
+  expect(() => write({ forge: '' })).toThrow()
+  expect(() => write({ forge: 'github', at: 'now' })).toThrow()
+  expect(() => write({ forge: 'github' }, KERNEL)).toThrow()
+})
+
 test('pass positions are a dispatcher fact over rotated loops; stage records are bounded', () => {
   const write =
     (payload: unknown, actor = DISPATCHER) =>

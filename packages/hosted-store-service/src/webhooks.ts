@@ -10,6 +10,7 @@ import type { WebhookKeys } from '@defrex/autobuild-postgres-store/webhook-keys'
 import {
   GITHUB_WEBHOOK_CONTENT_TYPE,
   GITHUB_WEBHOOK_EVENTS,
+  GITHUB_WEBHOOK_PATH,
   signalGitHubDelivery,
   verifyGitHubSignature,
   webhookKeyRequestSchema,
@@ -26,7 +27,7 @@ import { MachineAuthError, requireProjectOwner, type MachineAuth } from './machi
 import { isPostgresSaturationError, saturatedResponse } from './saturation'
 
 export const WEBHOOK_KEY_PATH = '/webhooks/v1/key'
-export const GITHUB_WEBHOOK_PATH = '/webhooks/v1/github/'
+export { GITHUB_WEBHOOK_PATH }
 /** GitHub caps a delivery at 25 MB. */
 export const GITHUB_WEBHOOK_MAX_BYTES = 25 * 1024 * 1024
 const KEY_REQUEST_MAX_BYTES = 4096
