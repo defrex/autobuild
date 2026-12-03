@@ -62,11 +62,7 @@ pub fn run_headless_turn(req: &TurnRequest) -> Result<TurnOutput> {
         .env("AB_REPO_ROOT", &req.repo_root)
         .env("AB_TURN_ID", &req.turn_id)
         .env("PATH", prepend_self_to_path())
-        .stdin(if req.runner.runner == "agy" {
-            Stdio::null()
-        } else {
-            Stdio::piped()
-        })
+        .stdin(headless_stdin(&req.runner.runner))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -162,6 +158,14 @@ pub fn run_headless_turn(req: &TurnRequest) -> Result<TurnOutput> {
         transcript_rel_path: rel_log,
         tail_excerpt,
     })
+}
+
+fn headless_stdin(adapter: &str) -> Stdio {
+    if adapter == "agy" {
+        Stdio::null()
+    } else {
+        Stdio::piped()
+    }
 }
 
 fn build_headless_command(runner: &ResolvedRoleRunner, prompt: &str) -> Result<Command> {
@@ -629,6 +633,36 @@ mod tests {
                     assert_command(&runner, prompt, adapter, &expected);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn only_exact_agy_receives_eof_instead_of_piped_prompt() {
+        let prompt = "--prompt\n\"quoted\" λ=✓";
+        for adapter in [
+            "agy",
+            "claude",
+            "codex",
+            "sh:cat",
+            "cmd:/bin/cat",
+            "agy-extra",
+        ] {
+            // A per-command transport probe avoids changing global PATH or environment.
+            let mut child = Command::new("sh")
+                .args(["-c", "cat"])
+                .stdin(headless_stdin(adapter))
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            assert_eq!(child.stdin.is_none(), adapter == "agy", "{adapter}");
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(prompt.as_bytes()).unwrap();
+                stdin.flush().unwrap();
+            }
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{adapter}");
+            let expected = if adapter == "agy" { "" } else { prompt };
+            assert_eq!(output.stdout, expected.as_bytes(), "{adapter}");
         }
     }
 
