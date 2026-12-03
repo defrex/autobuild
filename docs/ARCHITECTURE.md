@@ -34,12 +34,13 @@ The single durable source of truth for a repository's active and historical work
 - **Telemetry & Artifacts:** Links every agent turn to its raw transcript, token/duration metrics, and Verify Receipts.
 
 ### Layer 2: Local Runtime & Guardrails (`design/runtime.md`)
-The deterministic local supervisor/CLI that executes work on behalf of the Board:
+The deterministic local Rust binary (`ab`) that executes work on behalf of the Board:
 - **Reactive Wake Loop:** Watches the Board's wake queue and runs the addressed agent for one turn, passing its role skill, relevant channel/thread context, and scoped identity token.
 - **CLI Runner Adapters:** Thin wrappers over native local CLIs (`claude`, `codex`, `agy`, etc.) so agents run on the user's subscriptions with minimal vendor coupling.
 - **Git Worktrees:** Isolated per-build working copies rooted off the configured target branch (e.g., `main` or `main-v2`).
 - **Deterministic Verification (`ab verify`):** Runs the repository's verify script and writes a tamper-evident **Verify Receipt** bound to the exact Git commit/tree SHA.
 - **Hard Guardrails:** Enforces concurrency limits, per-build and per-turn budgets, lease ownership, and merge prerequisites (e.g., matching passing receipt + Director authorization) before executing irreversible Git/forge operations.
+- **Language-Independent Extensions:** External integrations (ticket sources, custom runners, chat bridges) attach across out-of-process boundaries (stdio, HTTP, or MCP) rather than in-process plugins. See [`decisions/004-implementation-stack.md`](decisions/004-implementation-stack.md).
 
 ### Layer 3: Roles & Skills (`design/workflow.md`)
 Markdown SOPs that define how the engineering team operates:
@@ -111,6 +112,5 @@ Moving coordination into agents trades deterministic rigidity for adaptability. 
 ## 5. Open Architectural Questions
 
 Key unresolved decisions tracked before implementation begins:
-- **Implementation stack (`[OPEN]`):** Rust core daemon/CLI vs. TypeScript/Bun, or hybrid (Rust core + TS web UI). See [`decisions/004-implementation-stack.md`](decisions/004-implementation-stack.md).
 - **Agent session continuity (`[OPEN]`):** Should reactive turns for `director` and `lead` prefer native CLI session resume when available, or always start fresh from Board context + rolling summaries? See [`design/runtime.md`](design/runtime.md).
-- **Ticket source integration (`[OPEN]`):** Minimal first-class ticket intake (GitHub Issues vs. local file tracker vs. pluggable CLI/MCP adapters). See [`design/workflow.md`](design/workflow.md).
+- **Ticket source integration (`[OPEN]`):** Minimal first-class ticket intake (local file tracker vs. GitHub Issues vs. pluggable stdio/HTTP/MCP adapters). See [`design/workflow.md`](design/workflow.md).

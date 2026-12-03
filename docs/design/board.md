@@ -59,12 +59,12 @@ Atomic, TTL-backed locks preventing concurrent races:
 ## 3. Agent Access & Identity
 
 - Every spawned agent receives a scoped environment (`AB_ACTOR`, `AB_BUILD`, scoped token/handle) so the Board records verified authorship — a Specialist cannot forge messages as `director` or `user`, and cannot invoke Director-only commands like merge authorization.
-- Agents interact with the Board through a minimal `ab` CLI (and optionally a thin local MCP server wrapping the same commands `[OPEN]`).
+- Agents interact with the Board through the `ab` CLI for initial bootstrap. Internally, every CLI operation sits over a structured Rust service layer so an **MCP server facade** can be exposed later (especially useful if a `director` or `lead` runs in an environment without direct shell/CLI access).
 
 ---
 
 ## 4. `[OPEN]` Design Questions
 
 - **Channel context compaction:** When a `#build-<slug>` channel grows long over many review rounds, how do we bound the context injected on a fresh Lead wake? (Candidate: Build Lead maintains a pinned rolling summary message + runtime injects unread messages since last turn, with `ab msg read` available on demand.)
-- **CLI vs. MCP for agent-to-board calls:** Start with `ab` CLI only (works identically across every local coding CLI with zero MCP config friction), or expose both CLI and local MCP from day one?
-- **Board transport:** Direct SQLite access by CLI subprocesses + local daemon HTTP/WebSocket stream for live UIs, or all CLI writes routed through a single local daemon process?
+- **Board transport:** Direct SQLite access by CLI subprocesses (WAL mode with busy timeout) + local daemon HTTP/WebSocket stream for live UIs, or all CLI writes routed through a single local daemon process?
+- **Exact SQLite schema & CLI flags:** Finalize the table definitions and exact `ab` subcommand grammar before scaffolding the bootstrap build.

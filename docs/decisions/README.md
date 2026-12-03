@@ -7,4 +7,4 @@ Short records capturing *why* key architectural decisions were made (or outlinin
 | [`001-local-first.md`](001-local-first.md) | Decided | Local-first execution with Git worktrees; defer cloud-native agent runners |
 | [`002-reactive-builds.md`](002-reactive-builds.md) | Decided | Reactive wake-on-event coordinators with self-scheduled timers |
 | [`003-director-merge-authority.md`](003-director-merge-authority.md) | Decided | Director owns merge authority to prevent parallel merge thrash |
-| [`004-implementation-stack.md`](004-implementation-stack.md) | `[OPEN]` | Rust core vs. TypeScript/Bun vs. hybrid split |
+| [`004-implementation-stack.md`](004-implementation-stack.md) | Decided | Rust core (`ab` binary), language-independent extensions, CLI-first / MCP-ready |

@@ -37,7 +37,7 @@ Roles map to runners/models in repository config (e.g., Claude for producing rol
 - **Merge execution:** When `director` authorizes a merge (via `ab merge approve <build>`), deterministic runtime code:
   1. Acquires the target-branch merge lease.
   2. Verifies a passing **Verify Receipt** exists for the exact commit SHA being merged (unless an explicit human/director waiver is recorded).
-  3. Performs the configured forge/Git merge (GitHub PR merge or local fast-forward/merge push `[OPEN]`).
+  3. Performs the merge into the target branch. **Bootstrap uses local Git merges** (merging/fast-forwarding into the local target branch, e.g., `main-v2`); **GitHub pull requests** are layered on once Autobuild 2.0 is self-hosting.
   4. Releases the lease, updates the Build record to `merged`, cleans up the worktree, and posts confirmation to `#merges` and `#build-<slug>`.
 
 ---
@@ -70,4 +70,4 @@ Because coordination is agent-led, deterministic budgets prevent runaway loops:
 
 - **Fresh turns vs. native CLI session resume:** Should `director` and `lead` turns always run as fresh CLI invocations reconstructed from the Board (maximum predictability, zero hidden state), or optionally resume a native CLI session ID for prompt-cache efficiency with automatic fallback to fresh reconstruction?
 - **Verification scope for large repos:** Should `ab verify` run a single repo-owned script (e.g., `./scripts/verify.sh`), or support lightweight named checks/path filters declared in config?
-- **Forge integration:** Local Git only for v2 Milestone 1, or GitHub PR creation/merge via `gh` / GitHub API from day one?
+- **Out-of-process extension protocol:** Define the minimal stdio JSON / HTTP contract for external ticket sources, custom runners, and bridges once the bootstrap loop is running.
