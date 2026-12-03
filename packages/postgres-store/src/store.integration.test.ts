@@ -2023,6 +2023,92 @@ if (testUrl)
   })
 
 if (testUrl)
+  test('an idle verdict and a concurrent append wait in one lock order and never deadlock', async () => {
+    const { DISPATCHER } = await import('@defrex/autobuild/testing')
+    const database = await isolatedDatabase()
+    const sql = new SQL(database.url)
+    const store = await openPostgresBuildStore(database.url, new MemoryBlobStore())
+    const repo = 'repo'
+    const position = async () =>
+      (await store.listBuildsChangedSince(repo, '0')).builds.find((b) => b.slug === 'b')!.position
+    const candidates = async (rules: string) =>
+      (await store.listWorkBuilds(repo, { slotCandidates: rules })).map((build) => build.slug)
+    // Resolves once some backend of this database waits on a row lock.
+    const blocked = async () => {
+      for (let i = 0; i < 500; i++) {
+        const [row] = (await sql`SELECT count(*)::int AS n FROM pg_stat_activity
+          WHERE datname = current_database() AND wait_event_type = 'Lock'`) as { n: number }[]
+        if (row!.n > 0) return
+        await Bun.sleep(20)
+      }
+      throw new Error('no backend ever waited on a lock')
+    }
+    const holding = <T>(body: (tx: SQL) => Promise<T>) => {
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      let held!: () => void
+      const ready = new Promise<void>((resolve) => {
+        held = resolve
+      })
+      const done = sql.begin(async (tx) => {
+        const result = await body(tx as unknown as SQL)
+        held()
+        await gate
+        return result
+      })
+      return { ready, release, done }
+    }
+    try {
+      await store.createBuild({ slug: 'b', repo })
+      const first = await position()
+      expect(await store.recordSlotIdle(repo, 'b', { position: first, rules: 'r1' })).toBe(true)
+
+      // An uncommitted append (any writer, here a raw insert) holds the facts
+      // and position rows; the verdict waits for it and then sees the move.
+      const append = holding(
+        (tx) => tx`INSERT INTO events (build, seq, ts, actor, type, payload)
+          VALUES ('b', 1, now(), ${DISPATCHER}, 'build.priority-set', ${{ priority: 'urgent' }})`,
+      )
+      await append.ready
+      const verdict = store.recordSlotIdle(repo, 'b', { position: first, rules: 'r2' })
+      await blocked()
+      append.release()
+      await append.done
+      expect(await verdict).toBe(false)
+      expect(await candidates('r1')).toEqual(['b'])
+      expect(await candidates('r2')).toEqual(['b'])
+
+      // A verdict holding the facts row: a quiet append waits for it, then
+      // moves the position and erases the verdict.
+      const second = await position()
+      expect(await store.recordSlotIdle(repo, 'b', { position: second, rules: 'r1' })).toBe(true)
+      expect(await candidates('r1')).toEqual([])
+      const lock = holding(
+        (tx) => tx`SELECT 1 FROM build_dispatch_facts WHERE slug = 'b' FOR UPDATE`,
+      )
+      await lock.ready
+      const quiet = store.append('b', {
+        actor: DISPATCHER,
+        type: 'target.distance',
+        payload: { branch: 'main', sha: 'a'.repeat(40), head: 'b'.repeat(40), count: 1 },
+      } as never)
+      await blocked()
+      lock.release()
+      await lock.done
+      await quiet
+      expect(await position()).not.toBe(second)
+      expect(await store.recordSlotIdle(repo, 'b', { position: second, rules: 'r1' })).toBe(false)
+      expect(await candidates('r1')).toEqual(['b'])
+    } finally {
+      await store.close()
+      await sql.close()
+      await database.cleanup()
+    }
+  })
+
+if (testUrl)
   test('slot candidates read three ranges of the slot index, never the idle population', async () => {
     const { SLOT_CANDIDATES_SQL } = await import('./wake-index')
     const database = await isolatedDatabase()

@@ -7,6 +7,12 @@
  * (`appendLocked`); every writer moves `optimization_written_through`, so a
  * gap is folded once later.
  *
+ * Lock order: an event write locks its build's facts row first (in
+ * `ab_dispatch_event`, which fires before every other events trigger) and
+ * only then moves `build_change_positions`; `recordSlotIdle` locks the facts
+ * row and only reads the position, so the two never wait on each other in
+ * opposite orders.
+ *
  * Additive and outside the core lockstep marker, like `OPEN_BUILDS_DDL`.
  * Event types are tested inside the functions, never in `WHEN` or
  * `UPDATE OF` clauses (see `BUILD_LISTING_DDL`). Functions and triggers carry
@@ -217,7 +223,11 @@ END $$;
 CREATE OR REPLACE FUNCTION ab_dispatch_event${V}() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE r text; p bigint; t text := NEW.type; pl jsonb := NEW.payload;
 BEGIN
- SELECT repo INTO r FROM build_dispatch_facts ${ROW};
+ -- Lock the facts row before anything else this write touches: this trigger
+ -- sorts before every other events trigger, so each event write, from any
+ -- binary, locks facts before it moves build_change_positions, the same
+ -- order an idle slot verdict (recordSlotIdle) takes.
+ SELECT repo INTO r FROM build_dispatch_facts ${ROW} FOR UPDATE;
  IF r IS NULL THEN RETURN NULL; END IF;
  IF t NOT IN (${sqlTextList(QUIET_BUILD_EVENT_TYPES)}) THEN
   ${WAKE}

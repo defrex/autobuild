@@ -544,15 +544,19 @@ export class PostgresBuildStore implements BuildStore {
   async recordSlotIdle(repo: string, slug: string, verdict: SlotIdleVerdict): Promise<boolean> {
     const { position, rules } = resolveSlotIdle(verdict)
     return this.tx(async (tx) => {
-      // Lock the row every append updates first: a plain UPDATE ... FROM under
-      // READ COMMITTED rechecks only its target row after a concurrent append
-      // and could record a verdict at an outdated position.
+      // Every event write, from any binary, locks this facts row in its first
+      // trigger before it moves the build's change position (see
+      // `wake-index.ts`). Holding it, no write can move the position, and an
+      // in-flight one has committed, so the position read below is current.
+      // This takes only that one lock, in the writers' order: no deadlock.
+      const [facts] = (await tx`SELECT is_open FROM build_dispatch_facts
+        WHERE slug = ${slug} AND repo = ${repo} FOR UPDATE`) as { is_open: boolean }[]
+      if (!facts?.is_open) return false
       const [current] = (await tx`SELECT position::text AS position FROM build_change_positions
-        WHERE slug = ${slug} AND repo = ${repo} FOR UPDATE`) as { position: string }[]
+        WHERE slug = ${slug}`) as { position: string }[]
       if (current?.position !== position) return false
-      const updated = await tx`UPDATE build_dispatch_facts SET slot_idle_rules = ${rules}
-        WHERE slug = ${slug} AND repo = ${repo} AND is_open RETURNING slug`
-      return updated.length > 0
+      await tx`UPDATE build_dispatch_facts SET slot_idle_rules = ${rules} WHERE slug = ${slug}`
+      return true
     })
   }
 
