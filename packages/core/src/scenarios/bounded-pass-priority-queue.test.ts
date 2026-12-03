@@ -201,8 +201,15 @@ async function seedLeaf(
     ticket: ref,
     repo: REPO,
     baseBranch: 'main',
-    ...(opts.priority && opts.priority !== 'normal' ? { priority: opts.priority } : {}),
   })
+  if (opts.priority && opts.priority !== 'normal') {
+    await h.append(
+      slug,
+      'build.priority-set',
+      prioritySetPayload(opts.priority),
+      humanActor('operator'),
+    )
+  }
   await h.append(slug, 'workspace.provisioned', {
     provider: 'remote-test',
     ref: `${slug}-g0`,

@@ -236,14 +236,6 @@ const resumeGate: Launch = async (_slug, remainingMs) => {
     throw new WorkspaceRecoveryDeferred('resume', { remainingMs, requiredMs: RESUME_NEEDS })
 }
 
-/** Stages before the sweep take most of the window on every invocation: a
- * sibling with a live execution the settlement stage observes slowly. */
-async function seedSlowSibling(h: Harness): Promise<void> {
-  await seedLeaf(h, SIBLING)
-  await openExecution(h, SIBLING, `${SIBLING}-1`)
-  expect(await h.store.claimLease(SIBLING, `${SIBLING}-1`, 24 * 60 * 60_000)).toBe(true)
-}
-
 /** A sibling continuation (#1491) that waited longest, so the first stage
  * launches it first, and whose launch spends as much as the slow stage. */
 async function seedSlowContinuation(h: Harness): Promise<void> {

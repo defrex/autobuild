@@ -4630,7 +4630,7 @@ export async function idleAndMidPassWakeReadBudget(): Promise<void> {
     const tix = new FakeTicketSource([])
     const fg = new FakeForge()
     fg.seedBranch('main', sha)
-    const ws: WorkspaceProvider = {
+    const ws: import('../ports/types').WorkspaceProvider = {
       name: 'remote-test',
       recovery: {
         fence: async () => ({ outcome: 'confirmed' }),

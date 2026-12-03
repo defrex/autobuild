@@ -1375,7 +1375,7 @@ describe('abDispatch guards', () => {
       expect(positions?.payload).toMatchObject({
         pending: ['slow-resume'],
       })
-      expect((positions?.payload as { cursors?: unknown }).cursors).toBeUndefined()
+      expect((positions?.payload as { cursors?: unknown } | undefined)?.cursors).toBeUndefined()
       await expectCleanBudgetStop(fx)
       budget.dispose()
     } finally {

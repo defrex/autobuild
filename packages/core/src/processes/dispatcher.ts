@@ -81,7 +81,6 @@ import {
   boundedPassPlan,
   isPreFloorPlace,
   pendingFirst,
-  pendingSuffix,
   placeCut,
   placeFirstItemAllowed,
   placeHardStop,
@@ -1928,8 +1927,6 @@ export class Dispatcher {
    * ended, which opens and closes each window's start fit. */
   private earlyStartsBegan = false
   private earlyStartsEnded = false
-  private admissionBegan = false
-  private admissionEnded = false
   private intakeBegan = false
   private intakeEnded = false
   /** Per bounded tick: a start window stopped reading on the journal budget. */
@@ -2287,7 +2284,6 @@ export class Dispatcher {
             this.preparationEstimateMs,
           )
     this.earlyStartsBegan = this.earlyStartsEnded = false
-    this.admissionBegan = this.admissionEnded = false
     this.intakeBegan = this.intakeEnded = false
     this.earlyReadsClosed = this.lateReadsClosed = false
     this.startsEvaluated.clear()
@@ -2396,7 +2392,7 @@ export class Dispatcher {
     // Which builds woke, which are due, before any place lists the fleet.
     if (!opts.observationOnly) await this.readWakes()
     const wake = this.tickWake as JanitorWake | undefined
-    this.midPassWakePos = wake !== undefined ? wake.position : '0'
+    this.midPassWakePos = typeof wake === 'object' ? wake.position : '0'
     // A pending start request measures capacity from the facts this tick's
     // fleet-wide reads load anyway; keep them only then.
     this.store.retainBuildFacts(
@@ -2594,15 +2590,10 @@ export class Dispatcher {
     if (this.outOfBudget(opts)) return
 
     // Place 9: admission (until intakeAt)
-    try {
-      if (this.deps.clock().getTime() < plan.intakeAt && !this.outOfBudget(opts)) {
-        this.admissionBegan = true
-        await this.runBoundedPlace('admission', (placeOpts) =>
-          this.runAdmissionPlace(report, launched, autoMergeUser, placeOpts),
-        )
-      }
-    } finally {
-      this.admissionEnded = true
+    if (this.deps.clock().getTime() < plan.intakeAt && !this.outOfBudget(opts)) {
+      await this.runBoundedPlace('admission', (placeOpts) =>
+        this.runAdmissionPlace(report, launched, autoMergeUser, placeOpts),
+      )
     }
     if (this.outOfBudget(opts)) return
 
@@ -2754,7 +2745,7 @@ export class Dispatcher {
     this.midPassWakePos = feed.position
     const wokenSlugs = feed.builds.map(({ slug }) => slug)
     const currentWake = this.tickWake as JanitorWake | undefined
-    if (currentWake !== undefined) {
+    if (typeof currentWake === 'object') {
       this.tickWake = {
         head: feed.position,
         builds: [...new Set([...currentWake.builds, ...wokenSlugs])],
@@ -11649,17 +11640,13 @@ export class Dispatcher {
     paused: boolean,
   ): Promise<boolean> {
     if (this.passPlan === undefined) return true
-    const classifiedAll = await this.classifyContinuations(
-      await this.continuationCandidates(),
-      paused,
-    )
+    const classifiedAll = await this.classifyContinuations(await this.continuationCandidates())
     const servedAll = await this.serveContinuations(report, launched, paused)
     return classifiedAll && servedAll
   }
 
   private async classifyContinuations(
     candidates: { record: BuildRecord; digest: BuildDigest }[],
-    paused: boolean,
   ): Promise<boolean> {
     for (const { record } of candidates)
       if (!this.continuationClassified.has(record.slug))
