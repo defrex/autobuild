@@ -2666,6 +2666,10 @@ commands = ["true"]
         "- ```rust\n  // @director @lead:other\n  ```\nDone.",
         "1. ~~~text\n   @director @lead:other\n   ~~~\nDone.",
         "1) ```bash\n   echo @director @lead:other\n   ```\nDone.",
+        "   ~~~text\n    ~~~\n@director @lead:other\n~~~\nDone.",
+        "   ```rust\n    ```\n@director @lead:other\n```\nDone.",
+        ">    ~~~text\n>     ~~~\n> @director @lead:other\n> ~~~\nDone.",
+        "- intro\n     ~~~text\n      ~~~\n  @director @lead:other\n     ~~~\nDone.",
         r"Even-parity backslash code spans: \\` @director ` and \\\\`` @lead:other ``.",
     ];
     for body in quoted_posts {
@@ -2678,26 +2682,31 @@ commands = ["true"]
     }
     assert!(
         board.list_pending_wakes(None).unwrap().is_empty(),
-        "code-quoted, fenced, list-item-fenced, and even-parity backslash code spans must create zero wakes"
+        "code-quoted, fenced, list-item-fenced, indented-opener pseudo-closer, and even-parity backslash code spans must create zero wakes"
     );
 
-    // List-item-opened fences mentioning coordinators followed by a non-coordinator prose mention
-    // must ignore the code-block mentions, preserve the following prose mention, and create zero
-    // coordinator wakes.
+    // List-item-opened fences, indented openers with 4-space pseudo-closers, and list-continuation
+    // fences mentioning coordinators followed by a non-coordinator prose mention must ignore the
+    // code-block mentions, preserve the following prose mention, and create zero coordinator wakes.
     for body in [
         "- ~~~text\n  @director\n  ~~~\n@user",
         "1. ```text\n   @director\n   ```\n@user",
+        "   ~~~text\n    ~~~\n@director\n~~~\n@user",
+        "  ```rust\n    ```\n@director\n  ```\n@user",
+        "- intro\n  ~~~text\n  @director\n@user",
+        "1. intro\n\n   ```rust\n   @director\n2. @user",
+        "> - intro\n>   ~~~text\n>   @director\n> @user",
     ] {
         let msg = lead.msg_post(&build_ch, body, None, &[]).unwrap();
         assert_eq!(
             msg.mentions,
             vec!["user".to_string()],
-            "list-item-opened fence should hide inner @director and keep trailing @user for `{body}`"
+            "fenced block should hide inner @director and keep trailing @user for `{body}`"
         );
     }
     assert!(
         board.list_pending_wakes(None).unwrap().is_empty(),
-        "list-item-opened fences must create zero spurious coordinator wakes"
+        "fenced block regressions must create zero spurious coordinator wakes"
     );
 
     // Odd-parity contrast check (1 and 3 preceding backslashes): backtick opener IS escaped,
