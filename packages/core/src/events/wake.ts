@@ -271,6 +271,11 @@ export const repositoryEventWake = {
   'forge.credential-limited': Q,
   // Delivery bookkeeping; the signals it caused wake their builds.
   'forge.webhook-received': Q,
+  // Degrading already makes the next pass poll every build; recovering only
+  // widens the poll. Neither needs a full pass.
+  'forge.webhook-unannounced': Q,
+  'forge.webhook-degraded': Q,
+  'forge.webhook-recovered': Q,
   'dispatcher.kernel-git-unavailable': Q,
   'dispatcher.kernel-git-recovered': W,
   'dispatcher.open-pr-backpressure-engaged': Q,

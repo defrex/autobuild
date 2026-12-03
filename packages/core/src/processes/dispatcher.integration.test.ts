@@ -10,6 +10,7 @@ import {
   provisionContinuationGuardReadBudget,
   deferredWorkReadBudget,
   passStateReadBudget,
+  webhookSafetyPollReadBudget,
   teardownAdoptionReadBudget,
   sampledMeasurementReadBudget,
 } from '../testing/reduced-read-budget'
@@ -11003,6 +11004,10 @@ command = "run"
 
   test('pass state and targeted compatibility checks add no recurring reads', async () => {
     await passStateReadBudget()
+  }, 60_000)
+
+  test('a verified repository safety-polls on its interval with bounded reads (#1509)', async () => {
+    await webhookSafetyPollReadBudget()
   }, 60_000)
 
   test('provision continuation guard read budget stays bounded at 100 and 100,000 events', async () => {

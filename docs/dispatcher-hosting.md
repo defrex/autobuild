@@ -107,8 +107,9 @@ The janitor doesn't walk every build. Each pass visits:
   nodes their digests target;
 - work builds due by now (a janitor backoff, an integration poll, a lease
   expiry);
-- builds that wait on the forge (an open PR, or a target that can move), every
-  pass.
+- builds that wait on the forge (an open PR, or a target that can move): every
+  pass, or once per `policy.forgeSafetyPollSeconds` (600 by default) while
+  GitHub webhook delivery is verified (see [delivery health](#webhook-endpoint)).
 
 A visit's own bookkeeping writes never wake its build again, so an idle pass
 visits nothing. A full pass queues every work build and drains them over as
@@ -247,8 +248,30 @@ for 24 hours while you update the hook. If you lose a key, rotate.
 - Unsigned or mismatched deliveries get `401` and are only counted on the key
   record; they write no event.
 - Very large `push` payloads can exceed the platform's request limit before
-  GitHub's 25 MB cap. The dispatcher's regular forge poll still catches those
+  GitHub's 25 MB cap. The dispatcher's forge safety poll still catches those
   changes.
+
+### Delivery health
+
+The dispatcher widens its forge safety poll only while deliveries prove the
+hook works, and narrows it again when they stop.
+
+| State | Means | Safety poll |
+|---|---|---|
+| Unverified | No verified delivery or ping yet, or the forge isn't GitHub | Every pass |
+| Verified | A delivery or ping arrived; a quiet repository stays verified | Once per `policy.forgeSafetyPollSeconds` |
+| Degraded | 3 unannounced changes within 24 hours | Every pass, for at least 24 hours |
+
+- **Unannounced change.** A safety poll observes a merge, closed PR, CI
+  result, target move or GitHub ticket-target edit with no matching
+  `forge.signaled` since the build's previous visit. It records a quiet
+  `forge.webhook-unannounced`. Mergeability changes and other ticket sources
+  never count.
+- **Degraded.** The third within 24 hours records `forge.webhook-degraded`.
+  It is attention in `ab repository status` and `ab watch --operator`: check
+  the hook's recent deliveries and its subscribed events.
+- **Recovery.** The first delivery or ping after the 24-hour hold records
+  `forge.webhook-recovered` and widens the poll again.
 
 ## Writing your own
 

@@ -1377,8 +1377,10 @@ The janitor does not walk every build. A pass visits builds pending from an
 earlier pass (a visit it started and did not finish is retried after every
 other selected build), builds that woke since the recorded wake watermark (with the
 integration nodes their digests target), work builds due by now, and builds
-that wait on the forge (an open PR, or a target that can move), which it polls
-every pass. A visit's own bookkeeping writes never wake its build again. A full
+that wait on the forge (an open PR, or a target that can move), which it
+safety-polls every pass, or once per `policy.forgeSafetyPollSeconds` (600 by
+default) while GitHub webhook delivery is verified (see "Webhook delivery
+health" below). A visit's own bookkeeping writes never wake its build again. A full
 pass queues every work build and drains them over as many passes as it takes;
 it follows missing pass state, a wake head below the watermark (a reset or
 reconnected store) and a repository wake (pause, resume, settings,
@@ -1760,6 +1762,7 @@ backpressure keys `maxOpenPrs` (no default; unset disables backpressure),
 | `nodeIdlePollSeconds` | `120` | positive integer | Interval between idle node checks; durable activity wakes the next tick. |
 | `janitorBackoffMaxSeconds` | `300` | positive integer | Cap on exponential janitor retry delay, starting at 30 seconds. |
 | `dispatchBackstopSeconds` | `3600` | positive integer | Longest a work build goes without a janitor visit when nothing wakes it or makes it due; the dispatcher sweeps every work build from digests once per interval. |
+| `forgeSafetyPollSeconds` | `600` | positive integer | Interval between forge safety polls of a build that waits on the forge, while the repository's GitHub webhook delivery is verified. Unverified, degraded or non-GitHub delivery polls every pass. |
 | `harvestMaxDrift` | `3` | nonnegative integer | Other builds merged after the oldest unclaimed observation required to start a run; `0` disables drift. |
 | `maxOpenPrs` | unset | positive integer | Open unmerged root PRs (leaves and integration nodes, not children of a node) at which the dispatcher stops claiming `high`, `normal` and `low` tickets. Urgent claims, in-flight builds, reconciles and landings continue. Unset disables open-PR backpressure. |
 | `resumeOpenPrs` | `maxOpenPrs - 1` | nonnegative integer, at most `maxOpenPrs` | Once engaged, high, normal and low claims stay paused until the open root PR count is at or below this. Reaching `maxOpenPrs` takes precedence, so when this equals `maxOpenPrs` claims resume once the count falls below it. Inert without `maxOpenPrs`. |
@@ -3704,7 +3707,9 @@ The default watch reports actionable conditions only:
 - Repository `harvest.escalated`, `harvest.recovery-exhausted`,
   `dispatcher.config-rejected`, `dispatcher.config-reloaded` with nonempty
   `restartRequired`, `dispatcher.upgrade-failed`, `dispatcher.runtime-rolled-back`,
-  `dispatcher.kernel-git-unavailable`, `forge.credential-limited`, abnormal
+  `dispatcher.kernel-git-unavailable`, `forge.webhook-degraded` (GitHub
+  webhook deliveries are missing changes; the forge safety poll runs every
+  pass until delivery is verified again), `forge.credential-limited`, abnormal
   `dispatcher.run-stopped`, and `dispatcher.lost`. A one-tick run whose tick
   failed and was reported stops normally, with exit code 1 and the error, so a
   single blip is not attention. A `forge.credential-limited`
@@ -4269,6 +4274,20 @@ unloadable `git` for the bare clone) records no janitor failures. It records
 one durable `dispatcher.kernel-git-unavailable` repository condition, node work
 waits, and `dispatcher.kernel-git-recovered` closes the condition once a clone
 succeeds.
+
+**Webhook delivery health.** GitHub webhook delivery is verified once a
+verified delivery or ping (`forge.webhook-received`) exists and no degradation
+holds; a quiet repository stays verified. While verified, the forge safety
+poll runs once per `policy.forgeSafetyPollSeconds` and `forge.signaled` wakes
+a build at once; otherwise, and on any non-GitHub forge, it runs every pass. A
+visit only its safety poll selected that records a merge, a closed PR, a CI
+transition, a target move or, on the GitHub ticket source, a ticket-target
+change with no matching `forge.signaled` since the build's previous visit
+records a quiet `forge.webhook-unannounced`. Mergeability changes never count.
+The third within 24 hours records one `forge.webhook-degraded` repository
+condition, shown in `ab repository status` and `ab watch --operator`, and the
+poll returns to every pass. It holds 24 hours; the first delivery or ping
+after that records `forge.webhook-recovered` and widens the poll again.
 
 A rate limit the dispatcher classifies on its own authenticated request
 records repository degradation with `resetAt`.

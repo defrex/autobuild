@@ -409,7 +409,9 @@ The default watch reports actionable conditions only:
 - Repository `harvest.escalated`, `harvest.recovery-exhausted`,
   `dispatcher.config-rejected`, `dispatcher.config-reloaded` with nonempty
   `restartRequired`, `dispatcher.upgrade-failed`, `dispatcher.runtime-rolled-back`,
-  `dispatcher.kernel-git-unavailable`, `forge.credential-limited`, abnormal
+  `dispatcher.kernel-git-unavailable`, `forge.webhook-degraded` (GitHub
+  webhook deliveries are missing changes; the forge safety poll runs every
+  pass until delivery is verified again), `forge.credential-limited`, abnormal
   `dispatcher.run-stopped`, and `dispatcher.lost`. A one-tick run whose tick
   failed and was reported stops normally, with exit code 1 and the error, so a
   single blip is not attention. A `forge.credential-limited`
