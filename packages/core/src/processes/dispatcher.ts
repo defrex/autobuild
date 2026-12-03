@@ -10703,8 +10703,9 @@ export class Dispatcher {
    *
    * Reads (#1510): the open-build listing the pass shares, for the builds
    * with no lease holder, and one indexed `dueBy` read for builds whose lease
-   * due time has passed; a build with a live lease is never visited. A
-   * bounded pass serves the builds the previous one did not reach first.
+   * due time has passed; a build with a live lease is never swept, though
+   * its pending wait request is still served in visit order. A bounded pass
+   * serves the builds the previous one did not reach first.
    */
   private async leaseSweep(
     report: TickReport,
@@ -10724,8 +10725,16 @@ export class Dispatcher {
         .filter(({ due }) => due?.lease !== undefined && Date.parse(due.lease) <= now)
         .map(({ slug }) => slug),
     )
+    const sweepable = ({ record }: { record: BuildRecord }) =>
+      record.lease === undefined || due.has(record.slug)
+    const requested = ({ digest }: { digest: BuildDigest }) =>
+      digest.waitPending === true && digest.kind !== 'node'
+    // A build with a pending wait request joins the loop whatever its lease:
+    // its request is served at its own place in the visit order, so a slot
+    // one build's accepted wait frees is seen only by the builds after it,
+    // as before #1510.
     const candidates = (await this.nonterminalOpenEntries()).filter(
-      ({ record }) => record.lease === undefined || due.has(record.slug),
+      (entry) => sweepable(entry) || requested(entry),
     )
     const loop = this.owedLoop('sweep', candidates, (entry) => entry.record.slug)
     for (const entry of loop.items) {
@@ -10734,6 +10743,8 @@ export class Dispatcher {
       if (!loop.start(opts)) break
       this.tickSwept.add(record.slug)
       if (await this.versionDeferred(entry)) continue
+      if (requested(entry)) await this.serviceWaitRequests(record, report)
+      if (!sweepable(entry)) continue
       // Launched this tick, or its provisioning continuation is still in
       // flight in this process: its runner is already starting.
       if (this.runnerStarting(record.slug, launched)) continue
@@ -10743,9 +10754,10 @@ export class Dispatcher {
     }
   }
 
-  /** The lease sweep's wait part (#1510): end settled ticket waits, then
-   * serve pending wait requests, of the builds the work-build index's
-   * `ticketWait` filter names. One indexed read; with no waiting build,
+  /** The lease sweep's wait part (#1510): end settled ticket waits of the
+   * builds the work-build index's `ticketWait` filter names. Pending wait
+   * requests are served in the sweep loop, each at its build's place in the
+   * visit order. One indexed read; with no waiting build,
    * nothing else. Otherwise one record and one persisted digest read per
    * waiting build, plus `releaseTicketWaits`' one batched `dependencyStates`
    * while a wait is open. Once per pass, whether or not the repository is
@@ -10766,11 +10778,6 @@ export class Dispatcher {
       entries.push({ record, digest })
     }
     await this.releaseTicketWaits(entries, report, opts)
-    for (const entry of entries) {
-      if (!entry.digest.waitPending) continue
-      if (!this.passItem(opts, 'waits')) return
-      await this.serviceWaitRequests(entry.record, report)
-    }
   }
 
   /** One build's lease-sweep pass under the sweep's per-build containment:
