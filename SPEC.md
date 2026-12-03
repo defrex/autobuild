@@ -678,14 +678,25 @@ admission pass runs when that measurement shows a free slot in a request's
 tier, or for a node or a blocked target not yet checked. A claim spends only
 its own tier's slot: lower tiers already reserved it while it was pending.
 
-Hosted active builds may record a legacy ticket alias. While a request is
-pending, the dispatcher resolves the canonical identity of each active hosted
-build without one, at most 16 per tick, and saves it durably in an advisory
-`ticket.identity-recorded`, which also releases builds that are no longer
-active. Each build is resolved once in its life. Matching is then a
+Whether a ticket already has an active build is a per-ticket lookup, never a
+build listing: one indexed work-build `{ticket}` query per candidate ref, the
+ticket's own ref, its recorded migration pre-images (with a same-id probe in
+each migrated-from source) and its projected hosted aliases, each hit checked
+forward through the recorded migrations. Start requests and the ready scans of
+intake and observation, which dedupe claimed-but-still-ready tickets, share it.
+
+Hosted active builds may record a legacy ticket alias. Each janitor visit of an
+open hosted build projects its canonical identity once in its life, with one
+source read, at most 16 per tick; a build the dispatcher created records it at
+claim time without a read. Identities are saved durably in an advisory
+`ticket.identity-recorded`, which also releases builds that completed. A
+projection that fails leaves the visit owed. Coverage is earned when one
+janitor sweep drains under the current source and recorded migrations, and the
+pass state keeps it while wake continuity holds. Matching is a
 case-insensitive comparison over recorded and projected identities with no
-source read, and a hosted request is neither admitted nor settled as building
-until every active hosted build has an identity.
+source read. A hosted request is neither admitted nor settled as building, and
+a hosted ready scan makes no claim and does not complete, while coverage is
+missing or an owed build is unprojected.
 
 
 ### 3.4 The event log spine
@@ -2458,7 +2469,11 @@ forge safety-poll schedule with each polled build's position at the start of its
 latest finished visit, the deferred work above unchanged (build carries
 with step and execution instance, parked admissions with their occupancy
 witness, start requests, ticket carries), the positions of the other rotated
-loops, and the items the execution settlement and lease sweep loops owe. A pass reads it once with the repository facts and writes it at most
+loops, the items the execution settlement and lease sweep loops owe, and, for a
+hosted ticket source, the identity coverage the source and recorded migration
+count were earned under. Coverage is lost, forcing a fresh sweep, when the
+watermark is missing or regressed, pending overflows into a sweep, or the source
+or migrations change. A pass reads it once with the repository facts and writes it at most
 once, only when it changed; a bounded invocation writes it in teardown, after
 its starts settle. A repository without one is seeded from the legacy facts'
 carries and takes a full pass; a legacy fact newer than the pass state (from a
@@ -8352,8 +8367,10 @@ enter that mapping.
 Current operations resolve historical ticket references forward through recorded
 mappings. Completeness, targeting, admission, ancestry and lifecycle writes
 retain their gates. Missing routes, uncovered IDs and inconsistent evidence fail
-closed at current-ticket and frozen-membership operation boundaries; unrelated
-uncovered history does not block intake or alias current-source tickets. History
+closed at current-ticket and frozen-membership operation boundaries: an
+uncovered live claim fails closed when a candidate ticket's lookup reaches it.
+Unrelated uncovered claims and history do not block intake or alias
+current-source tickets. History
 is never rewritten. Preserve the BuildStore and repository,
 quiesce ticket writers during cutover, and resume in-flight builds after recording
 and destination validation. See [the migration procedure](docs/ticket-migration.md).

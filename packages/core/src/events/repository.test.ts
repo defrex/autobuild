@@ -1003,6 +1003,16 @@ test('pass state is a bounded dispatcher fact whose loop positions exclude the j
   // An older reader projects the field away and keeps the rest.
   const older = dispatcherStatusEventPayloadSchemas['dispatcher.pass-state'].omit({ owed: true })
   expect(projectPayload(older, owed)).toEqual(state)
+  // Hosted identity coverage (#1520): additive, strict, and stripped for an
+  // older reader's schema.
+  const identity = { source: 'hosted', migrations: 2, covered: true as const }
+  expect(write({ ...state, identity })().payload).toEqual({ ...state, identity })
+  expect(write({ ...state, identity: { ...identity, extra: 1 } })).toThrow()
+  expect(write({ ...state, identity: { ...identity, covered: false } })).toThrow()
+  const olderIdentity = dispatcherStatusEventPayloadSchemas['dispatcher.pass-state'].omit({
+    identity: true,
+  })
+  expect(projectPayload(olderIdentity, { ...state, identity })).toEqual(state)
 })
 
 test('a webhook ping reservation is a dispatcher-only fact naming its forge (#1508)', () => {

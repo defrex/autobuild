@@ -572,6 +572,60 @@ test('a hosted legacy-alias build moved back to ready settles already-building w
   })
 })
 
+for (const stored of ['alias', 'migrated'] as const)
+  test(`a legacy ${stored} build entering work after coverage is matched by its projection (#1520)`, async () => {
+    // The source resolves the legacy alias `ticket-1111` to the readable AB-1.
+    let source: FakeTicketSource | undefined
+    const w = await world([hostedTicket('AB-1', 'ready')], {
+      config: HOSTED_CONFIG,
+      name: 'hosted',
+      get: (id) => (id === 'ticket-1111' && source ? source.get('AB-1') : undefined),
+    })
+    source = w.source
+    if (stored === 'migrated')
+      await w.store.appendRepo(REPO, {
+        actor: humanActor('operator'),
+        type: 'tickets.migration-recorded',
+        payload: {
+          identity: 'file-to-hosted',
+          from: 'file',
+          to: 'hosted',
+          mapping: { 'F-1': 'ticket-1111' },
+        },
+      })
+    // Coverage is earned and recorded before the build exists.
+    await w.tick()
+    const passState = async () =>
+      (await w.events()).findLast((event) => event.type === 'dispatcher.pass-state')
+    expect((await passState())?.payload).toMatchObject({ identity: { covered: true } })
+    // A build entering active work wakes the next pass, whose visit projects
+    // it before any lookup trusts the projection.
+    await seedBuild(
+      w.store,
+      'legacy',
+      stored === 'alias' ? { source: 'hosted', id: 'ticket-1111' } : { source: 'file', id: 'F-1' },
+    )
+    await w.start('AB-1')
+    await w.tick()
+    expect((await w.settled()).map((event) => event.payload)).toMatchObject([
+      { outcome: 'already-building', slug: 'legacy' },
+    ])
+    // With intake on, the ready ticket is not claimed either.
+    await w.tick(true)
+    expect(w.calls.claim).toEqual([])
+    expect(await w.store.listBuilds()).toHaveLength(1)
+    // Completion releases the projection.
+    await w.store.append('legacy', {
+      actor: DISPATCHER,
+      type: 'build.completed',
+      payload: { outcome: 'merged' },
+    })
+    await w.tick()
+    expect(
+      (await w.events()).findLast((event) => event.type === 'ticket.identity-recorded')?.payload,
+    ).toMatchObject({ released: ['legacy'] })
+  })
+
 test('start requests cost one targeted read per pending request and none while idle', async () => {
   const { ticketStartReadBudget } = await import('../testing/reduced-read-budget')
   const steady = await ticketStartReadBudget()
