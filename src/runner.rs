@@ -62,7 +62,11 @@ pub fn run_headless_turn(req: &TurnRequest) -> Result<TurnOutput> {
         .env("AB_REPO_ROOT", &req.repo_root)
         .env("AB_TURN_ID", &req.turn_id)
         .env("PATH", prepend_self_to_path())
-        .stdin(Stdio::piped())
+        .stdin(if req.runner.runner == "agy" {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -195,14 +199,13 @@ fn build_headless_command(runner: &ResolvedRoleRunner, prompt: &str) -> Result<C
         }
         "agy" => {
             let mut c = Command::new("agy");
-            c.arg("-p")
-                .arg("--dangerously-skip-permissions")
+            c.arg("--dangerously-skip-permissions")
                 .arg("--output-format")
                 .arg("stream-json");
             if let Some(model) = &runner.model {
                 c.arg("--model").arg(model);
             }
-            c.args(&runner.args).arg(prompt);
+            c.args(&runner.args).arg(format!("-p={prompt}"));
             Ok(c)
         }
         other => bail!(
@@ -492,4 +495,157 @@ fn truncate_tail(s: &str, max_chars: usize) -> String {
     let skip = count - max_chars;
     let tail: String = s.chars().skip(skip).collect();
     format!("...{tail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_command(runner: &ResolvedRoleRunner, prompt: &str, program: &str, args: &[&str]) {
+        let command = build_headless_command(runner, prompt).unwrap();
+        assert_eq!(command.get_program(), program);
+        assert_eq!(command.get_args().collect::<Vec<_>>(), args);
+    }
+
+    #[test]
+    fn headless_argv_matrix() {
+        let cases = [
+            (
+                None,
+                vec![],
+                vec!["-p", "--dangerously-skip-permissions"],
+                vec![
+                    "exec",
+                    "--dangerously-bypass-approvals-and-sandbox",
+                    "--json",
+                    "-",
+                ],
+                vec![
+                    "--dangerously-skip-permissions",
+                    "--output-format",
+                    "stream-json",
+                ],
+            ),
+            (
+                Some("test-model"),
+                vec![],
+                vec![
+                    "-p",
+                    "--dangerously-skip-permissions",
+                    "--model",
+                    "test-model",
+                ],
+                vec![
+                    "exec",
+                    "--dangerously-bypass-approvals-and-sandbox",
+                    "--json",
+                    "-m",
+                    "test-model",
+                    "-",
+                ],
+                vec![
+                    "--dangerously-skip-permissions",
+                    "--output-format",
+                    "stream-json",
+                    "--model",
+                    "test-model",
+                ],
+            ),
+            (
+                None,
+                vec!["--extra", "two words"],
+                vec![
+                    "-p",
+                    "--dangerously-skip-permissions",
+                    "--extra",
+                    "two words",
+                ],
+                vec![
+                    "exec",
+                    "--dangerously-bypass-approvals-and-sandbox",
+                    "--json",
+                    "--extra",
+                    "two words",
+                    "-",
+                ],
+                vec![
+                    "--dangerously-skip-permissions",
+                    "--output-format",
+                    "stream-json",
+                    "--extra",
+                    "two words",
+                ],
+            ),
+            (
+                Some("test-model"),
+                vec!["--extra", "two words"],
+                vec![
+                    "-p",
+                    "--dangerously-skip-permissions",
+                    "--model",
+                    "test-model",
+                    "--extra",
+                    "two words",
+                ],
+                vec![
+                    "exec",
+                    "--dangerously-bypass-approvals-and-sandbox",
+                    "--json",
+                    "-m",
+                    "test-model",
+                    "--extra",
+                    "two words",
+                    "-",
+                ],
+                vec![
+                    "--dangerously-skip-permissions",
+                    "--output-format",
+                    "stream-json",
+                    "--model",
+                    "test-model",
+                    "--extra",
+                    "two words",
+                ],
+            ),
+        ];
+        for (model, args, claude, codex, agy) in cases {
+            for prompt in [
+                "hello world",
+                "--apparent-option",
+                "",
+                "line one\n\"quoted\" 'text' λ=✓",
+            ] {
+                for (adapter, expected) in [("claude", &claude), ("codex", &codex), ("agy", &agy)] {
+                    let runner = ResolvedRoleRunner {
+                        runner: adapter.into(),
+                        model: model.map(str::to_owned),
+                        args: args.iter().map(|s| (*s).to_owned()).collect(),
+                    };
+                    let bound = format!("-p={prompt}");
+                    let mut expected = expected.clone();
+                    if adapter == "agy" {
+                        expected.push(&bound);
+                    }
+                    assert_command(&runner, prompt, adapter, &expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn script_adapter_dispatch() {
+        let mut runner = ResolvedRoleRunner {
+            runner: "sh:cat -- -".into(),
+            model: Some("ignored".into()),
+            args: vec!["--configured".into(), "two words".into()],
+        };
+        assert_command(&runner, "prompt", "sh", &["-lc", "cat -- -"]);
+        runner.runner = "cmd:/some/program".into();
+        assert_command(
+            &runner,
+            "prompt",
+            "/some/program",
+            &["--configured", "two words"],
+        );
+    }
 }

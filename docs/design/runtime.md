@@ -24,14 +24,14 @@ Autobuild 2.0 invokes native local CLIs on the host machine so users leverage th
 ### Initial Built-in Adapters (Bootstrap)
 - **`claude`** — Claude Code CLI (non-interactive headless turns via `claude -p ...` with stream/JSON output capture; interactive Director via `claude` with initial prompt/skill).
 - **`codex`** — OpenAI Codex CLI (headless turns via `codex exec --json ...`; interactive Director via `codex`).
-- **`agy`** — Antigravity CLI (headless turns via `agy -p --output-format stream-json ...`; interactive Director via `agy`).
+- **`agy`** — Antigravity CLI (headless turns via `agy --dangerously-skip-permissions --output-format stream-json [--model <model>] <args...> -p=<prompt>`; interactive Director via `agy`).
 - **Fake / script runner (for tests)** — Deterministic local command adapter so unit/integration tests exercise the full Board + daemon + worktree loop with zero live LLM calls.
 
 ### Adapter Contract
 Every headless turn receives:
 - Working directory: the Build's worktree path (or repo root for `director`)
 - Environment: `AB_ACTOR`, `AB_BUILD` (when build-scoped), `AB_REPO_ROOT`, and `PATH` ensuring the running `ab` binary is first
-- Prompt payload: role skill + Build state + pinned summary + unread messages / specialist assignment
+- Prompt payload: role skill + Build state + pinned summary + unread messages / specialist assignment. `agy` receives it as a single final bound `-p=<prompt>` argument and reads EOF from null stdin; `claude`, `codex`, `sh:`, and `cmd:` receive the prompt through piped stdin.
 - Timeout: configured `turn_timeout_seconds`
 
 Every turn produces:
