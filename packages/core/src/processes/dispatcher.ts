@@ -1748,8 +1748,9 @@ export class Dispatcher {
   /** Per bounded pass: each build's mixed-version verdict, checked at most
    * once and only when something acts on that build. */
   private readonly compatibilityVerdicts = new Map<string, Promise<boolean>>()
-  /** Per tick: each build's record and digest as `buildEntry` last read
-   * them, which a served capacity measurement serves as it serves facts. */
+  /** Per tick: each build's record and digest as this tick last read them
+   * (`buildEntry`, or the tick's build listing), which a served capacity
+   * measurement serves as it serves facts. */
   private readonly tickEntries = new Map<string, { record: BuildRecord; digest: BuildDigest }>()
   /** Per tick: finished leaves the admission gate turned away or deferred,
    * with their priority. Intake reserves their slots. */
@@ -2730,6 +2731,8 @@ export class Dispatcher {
       }
       return { record, digest }
     })
+    // A served capacity measurement serves these as this tick's view.
+    for (const entry of entries) this.tickEntries.set(entry.record.slug, entry)
     // Including deferred builds needs no deferral check: the tick's stages
     // that exclude them already checked and recorded it.
     return includeDeferred ? entries : this.withoutDeferred(entries)
@@ -2777,7 +2780,7 @@ export class Dispatcher {
 
   /** `buildEntry`, served from this tick's earlier read when there is one: a
    * served measurement takes the tick's view of the fleet, as its facts do,
-   * so repeated start-pass measurements read each candidate once a tick. */
+   * so a start-pass measurement reads no candidate the tick already read. */
   private async servedBuildEntry(
     slug: string,
   ): Promise<{ record: BuildRecord; digest: BuildDigest } | undefined> {

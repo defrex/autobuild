@@ -9455,13 +9455,14 @@ export async function ticketStartReadBudget(): Promise<{
         const measured = await pending.tick()
         expect(measured.rows - base.rows).toBe(0)
         // Only journal snapshot maintenance may differ while the journals'
-        // lengths differ; no served value or event read is extra.
+        // lengths differ; no served value or event read is extra. The
+        // measurement lists its slot candidates once (#1511).
         const {
           putSnapshot: _put,
           snapshotTail: _tail,
           ...reads
         } = difference(measured.calls, base.calls)
-        expect(reads).toEqual({})
+        expect(reads).toEqual({ listWorkBuilds: 1 })
       }
       // Each tick advances the clock past the default scan interval, so
       // nothing the stage serves expires with time.
@@ -9484,7 +9485,7 @@ export async function ticketStartReadBudget(): Promise<{
         calls = difference(measured.calls, base.calls)
         for (const replay of ['getEvents', 'getRepoEvents', 'getBuildEventPage'])
           expect(calls[replay]).toBeUndefined()
-        expect(calls).toEqual({})
+        expect(calls).toEqual({ listWorkBuilds: 1 })
       }
       const key = `${builds}:${fresh}`
       const run = { gets: extra.length, calls, rows, repoRows }
@@ -9667,7 +9668,8 @@ export async function ticketStartReadBudget(): Promise<{
     await world.store.close()
   }
   expect(tiers.get(5_000)).toEqual(tiers.get(100))
-  for (const calls of tiers.get(100)!) expect(calls).toEqual({})
+  // Each tier's capacity measurement lists its slot candidates once (#1511).
+  for (const calls of tiers.get(100)!) expect(calls).toEqual({ listWorkBuilds: 1 })
 
   // More start requests than one tick evaluates, beside ready tickets at
   // every level, with free slots for all of them. Intake runs a late pass
