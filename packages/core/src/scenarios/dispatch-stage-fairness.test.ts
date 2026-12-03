@@ -520,6 +520,10 @@ describe('every stage of a bounded pass gets a share of the window', () => {
     // Reading sweep-a's facts in the sweep outlasts the sweep's share of the
     // 130 s before the floor.
     let slow = true
+    const sweeping = () => {
+      const caller = currentStoreCaller()
+      return caller?.kind === 'dispatcher' && caller.stage === 'sweep'
+    }
     const read = h.store.getReducerValue.bind(h.store)
     h.store.getReducerValue = async (...args: Parameters<typeof read>) => {
       const [scope, request] = args
@@ -527,7 +531,7 @@ describe('every stage of a bounded pass gets a share of the window', () => {
         scope.kind === 'build' &&
         scope.slug === 'sweep-a' &&
         request.reducer === 'buildReadFacts' &&
-        currentStoreCaller()?.stage === 'sweep' &&
+        sweeping() &&
         slow
       )
         h.clock.advance(2 * SLOW)

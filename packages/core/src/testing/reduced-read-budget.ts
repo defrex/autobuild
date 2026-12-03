@@ -52,6 +52,7 @@ import {
   readDispatcherRunFacts,
   readOpenTick,
   readHostedHarvestAuthority,
+  readPersistedBuildDigest,
 } from '../store/reduced-reads'
 import { decideHostedHarvestAuthority } from '../processes/harvest-execution-state'
 import { RepoViewStore } from '../processes/repo-view'
@@ -2902,7 +2903,16 @@ export async function deferredWorkReadBudget(): Promise<void> {
       const { early, whole } = await w.tick(true)
       expect(w.launches).toEqual([w.slug])
       expect(carriedWorld.launches).toEqual([w.slug])
-      expect(whole.slugs[w.slug] ?? 0).toBeLessThanOrEqual(carriedCalls)
+      // At most one re-read of its record and digest more (#1510): its
+      // background provisioning releases the lease after the pass's last
+      // open listing, so the roster re-reads it rather than the listing.
+      const reread = await measureStoreReads(w.store, async () => {
+        await w.store.getBuild(w.slug)
+        await readPersistedBuildDigest(w.store, w.slug)
+      })
+      expect(whole.slugs[w.slug] ?? 0).toBeLessThanOrEqual(
+        carriedCalls + (reread.slugs[w.slug] ?? 0),
+      )
       expect(early.read.filter((row) => row.slug === w.slug && row.seq <= length)).toEqual([])
       // An unrelated mixed-version build costs its compatibility verdict, the
       // same for every such build and at every size (compared below): the
@@ -3891,6 +3901,317 @@ export async function passStateReadBudget(): Promise<void> {
     histories: [100, 100_000],
     settledDeferred: [20, 200],
     tick: measured['100:20'],
+  })
+}
+
+/** #1510: execution settlement, continuations, recovery (hand-backs,
+ * dispatch recovery, startup resume), ticket waits and the lease sweep read
+ * only bounded store queries: the work-build index's `execution`,
+ * `ticketWait` and `dueBy` answers, and one open-build listing a pass. None
+ * of them issues a pass-wide listing or reads an event row, a settled build
+ * is never read, and the reads are the same at 100 and 100,000 events and at
+ * 20 and 200 settled builds, in bounded and unbounded passes alike. Fresh
+ * dispatcher and repository view per tick: no per-process cache. */
+export async function boundedDispatchStagesReadBudget(): Promise<void> {
+  const { newerFact, seedNewerMemoryFact } = await import('./newer-writer')
+  const { MemoryBuildStore } = await import('../store/memory')
+  const { RepoViewStore } = await import('../processes/repo-view')
+  const { currentStoreCaller, withDispatcherRun } = await import('../store/caller-attribution')
+  const { agentActor } = await import('../events/envelope')
+  const repo = '/repos/bounded-stages'
+  const sha = 'a'.repeat(40)
+  const config = parseConfig('[tickets]\nsource = "file"\nreadyState = "Ready"\n')
+  const STAGES = ['settlement', 'continuations', 'recovery', 'sweep']
+  const ticketOf = (id: string, state: string): Ticket => ({
+    revision: 'fixture',
+    ref: { source: 'fake', id, title: id },
+    title: id,
+    body: 'body',
+    state,
+    resolved: false,
+    labels: ['autobuild'],
+  })
+  async function world(length: number, settled: number) {
+    let now = Date.parse('2026-12-01T00:00:00.000Z')
+    const clock = () => new Date(now)
+    const store = new MemoryBuildStore({ clock })
+    await store.ensureRepo(repo)
+    const tickets = new FakeTicketSource([ticketOf('B', 'In Progress')])
+    const create = async (slug: string) => {
+      const ticket = { source: 'fake', id: `T-${slug}`, title: slug }
+      tickets.add(ticketOf(ticket.id, 'In Progress'))
+      await store.createBuild({
+        slug,
+        repo,
+        ticket,
+        branch: `ab/${slug}`,
+        created: {
+          actor: DISPATCHER,
+          type: 'build.created',
+          payload: { ticket, repo, baseBranch: 'main' },
+        },
+      })
+      return ticket
+    }
+    const running = async (slug: string) => {
+      const ticket = await create(slug)
+      for (const event of [
+        {
+          type: 'workspace.provisioned',
+          payload: {
+            provider: 'fake',
+            ref: `/ws/ab/${slug}`,
+            branch: `ab/${slug}`,
+            base: { source: 'remote', sha },
+          },
+        },
+        { type: 'spec.imported', payload: { artifact: { kind: 'spec', rev: 0 }, ticket } },
+        { type: 'target.moved', payload: { branch: 'main', sha } },
+        { type: 'slot.admitted', payload: {} },
+      ])
+        await store.append(slug, { actor: DISPATCHER, ...event } as never)
+      await store.append(slug, { actor: KERNEL, type: 'plan.started', payload: { round: 1 } })
+      await seedBuildFiller(store, slug, length, INERT_BUILD_FILLER)
+    }
+    const escalate = (slug: string) =>
+      store.append(slug, {
+        actor: KERNEL,
+        type: 'escalation.raised',
+        payload: { id: `esc_${slug}`, phase: 'plan', source: 'agent', question: 'which way?' },
+      })
+    const YEAR = 365 * 24 * 3_600_000
+    // Live runners: settlement, recovery and the sweep never read them.
+    for (const slug of ['busy-a', 'busy-b']) {
+      await running(slug)
+      await store.claimLease(slug, `${slug}-runner`, YEAR)
+    }
+    // A foreign open execution its provider still observes running.
+    await running('exec-open')
+    await store.append('exec-open', {
+      actor: DISPATCHER,
+      type: 'execution.started',
+      payload: {
+        provider: 'fake',
+        workspaceRef: '/ws/ab/exec-open',
+        instance: 'exec-open-runner',
+        commandId: 'cmd-exec-open',
+      },
+    })
+    await store.claimLease('exec-open', 'exec-open-runner', YEAR)
+    // Holder-less and expired-lease builds the sweep visits.
+    await running('blocked')
+    await escalate('blocked')
+    await running('expired')
+    await escalate('expired')
+    await store.claimLease('expired', 'expired-runner', 60_000)
+    // An entered ticket wait on a ticket that stays in progress.
+    await running('waiting')
+    await store.append('waiting', {
+      actor: agentActor('plan', 's_waiting'),
+      type: 'wait.requested',
+      payload: { id: 'wait_waiting', phase: 'plan', round: 1, tickets: ['B'], reason: 'r' },
+    })
+    await store.append('waiting', {
+      actor: DISPATCHER,
+      type: 'wait.entered',
+      payload: {
+        id: 'wait_waiting',
+        escalation: 'esc_wait_waiting',
+        tickets: [{ source: 'fake', id: 'B' }],
+        reason: 'r',
+        question: 'Waiting on B to complete.',
+      },
+    })
+    // An open hand-back of a running build.
+    await store.appendRepo(repo, {
+      actor: DISPATCHER,
+      type: 'ticket.handed-back',
+      payload: {
+        ticket: { source: 'fake', id: 'T-busy-a' },
+        build: 'busy-a',
+        cause: 'abort',
+        state: 'Ready',
+        role: 'ready',
+      },
+    })
+    // Settled builds, half of them deferred by a newer writer's decisive fact.
+    const settledSlugs: string[] = []
+    for (let i = 1; i <= settled; i++) {
+      const slug = `settled-${i}`
+      await create(slug)
+      await store.append(slug, {
+        actor: DISPATCHER,
+        type: 'build.completed',
+        payload: { outcome: 'merged' },
+      })
+      if (i % 2 === 0) seedNewerMemoryFact(store, newerFact(3, 'decisive', slug))
+      settledSlugs.push(slug)
+    }
+    // A live build this runtime defers.
+    await running('live-mixed')
+    seedNewerMemoryFact(
+      store,
+      newerFact((await store.getEvents('live-mixed')).length + 1, 'decisive', 'live-mixed'),
+    )
+    now += 3_600_000
+    await readRepositoryFacts(store, repo)
+    await readBuildDigests(store, repo)
+    const base = new FakeWorkspaceProvider({
+      root: '/ws',
+      mode: 'logical',
+      base: { source: 'remote', sha },
+    })
+    const workspaces = Object.assign(Object.create(base) as typeof base, {
+      buildExecution: {
+        start: () => Promise.reject(new Error('no execution starts in this budget')),
+        observe: async () => ({ state: 'running' as const }),
+      },
+    })
+    let batches = 0
+    const dependencyStates = tickets.dependencyStates.bind(tickets)
+    tickets.dependencyStates = async (ids) => {
+      batches++
+      return dependencyStates(ids)
+    }
+    const forge = new FakeForge()
+    forge.seedBranch('main', sha)
+    const tick = async (bounded: boolean) => {
+      const stage = () => {
+        const caller = currentStoreCaller()
+        const name = caller?.kind === 'dispatcher' ? caller.stage : undefined
+        return name !== undefined && STAGES.includes(name) ? name : undefined
+      }
+      /** Pass-wide listings and the stages' bounded queries, by stage. */
+      const calls: Record<string, number> = {}
+      const facts: Record<string, number> = {}
+      const note = (key: string) => {
+        calls[key] = (calls[key] ?? 0) + 1
+      }
+      const view = new RepoViewStore(store, { repo })
+      for (const name of ['listBuilds', 'getRepoBuildDigests', 'listBuildsForRepo'] as const) {
+        const original = (view[name] as (...args: unknown[]) => Promise<unknown>).bind(view)
+        Reflect.set(view, name, (...args: unknown[]) => {
+          const at = stage()
+          if (at !== undefined) note(`${at}:${name}`)
+          return original(...args)
+        })
+      }
+      const listWorkBuilds = store.listWorkBuilds.bind(store)
+      store.listWorkBuilds = async (...args) => {
+        const at = stage()
+        if (at !== undefined) note(`${at}:listWorkBuilds:${Object.keys(args[1] ?? {}).join()}`)
+        return listWorkBuilds(...args)
+      }
+      const listOpenBuilds = store.listOpenBuilds.bind(store)
+      store.listOpenBuilds = async (...args) => {
+        note('listOpenBuilds')
+        return listOpenBuilds(...args)
+      }
+      const read = store.getReducerValue.bind(store)
+      store.getReducerValue = async (...args: Parameters<typeof read>) => {
+        const [scope, request] = args
+        const at = stage()
+        if (at !== undefined && scope.kind === 'build' && request.reducer === 'buildReadFacts')
+          facts[`${at}:${scope.slug}`] = (facts[`${at}:${scope.slug}`] ?? 0) + 1
+        return read(...args)
+      }
+      const dispatcher = new Dispatcher({
+        store: view,
+        tickets,
+        workspaces,
+        forge,
+        config,
+        repo,
+        exec: async () => ({ stdout: `${sha}\trefs/heads/main\n`, stderr: '', exitCode: 0 }),
+        launchRunner: async () => 'scheduled' as const,
+        ids: sequentialIds(),
+        clock,
+      })
+      const before = batches
+      try {
+        let report: Awaited<ReturnType<Dispatcher['tick']>> | undefined
+        const metrics = await measureStoreReads(store, () =>
+          withDispatcherRun('budget', async () => {
+            report = await dispatcher.tick({
+              acceptNewWork: false,
+              ...(bounded ? { deadlineAt: now + 250_000 } : {}),
+            })
+          }),
+        )
+        const appends = [...STORE_WRITES].reduce((sum, name) => sum + (metrics.calls[name] ?? 0), 0)
+        const sweep = report!.stages
+          ?.find((record) => record.stage === 'sweep')
+          ?.parts?.find((part) => part.part === 'sweep')
+        return {
+          calls,
+          facts,
+          rows: metrics.rows,
+          repoRows: metrics.repoRows,
+          appends,
+          batches: batches - before,
+          sweep: sweep && { items: sweep.items, total: sweep.total },
+        }
+      } finally {
+        store.listWorkBuilds = listWorkBuilds
+        store.listOpenBuilds = listOpenBuilds
+        store.getReducerValue = read
+        now += 60_000
+      }
+    }
+    return { tick, settled: settledSlugs }
+  }
+
+  const measured: Record<string, unknown> = {}
+  for (const bounded of [true, false]) {
+    for (const [length, settled] of [
+      [100, 20],
+      [100_000, 200],
+    ] as const) {
+      const w = await world(length, settled)
+      // Settle the first ticks' own writes (deferral, observations, the
+      // pass state and the hand-back's settlement attempt).
+      await w.tick(bounded)
+      await w.tick(bounded)
+      await w.tick(bounded)
+      const idle = await w.tick(bounded)
+      // No pass-wide listing in these stages, and one bounded query each.
+      for (const key of Object.keys(idle.calls))
+        expect(key).not.toMatch(/:(listBuilds|getRepoBuildDigests|listBuildsForRepo)$/)
+      expect(idle.calls).toEqual({
+        'settlement:listWorkBuilds:execution': 1,
+        'sweep:listWorkBuilds:ticketWait': 1,
+        'sweep:listWorkBuilds:dueBy': 1,
+        listOpenBuilds: 1,
+      })
+      // No event row, no write.
+      expect({ rows: idle.rows, repoRows: idle.repoRows, appends: idle.appends }).toEqual({
+        rows: 0,
+        repoRows: 0,
+        appends: 0,
+      })
+      // A settled build is never read; the open execution once, in settlement.
+      for (const slug of w.settled)
+        for (const key of Object.keys(idle.facts)) expect(key).not.toEndWith(`:${slug}`)
+      expect(idle.facts['settlement:exec-open']).toBe(1)
+      // The sweep visits the holder-less and expired builds, never a live lease.
+      for (const slug of ['busy-a', 'busy-b', 'exec-open'])
+        expect(idle.facts[`sweep:${slug}`]).toBeUndefined()
+      expect(idle.facts['sweep:blocked']).toBe(1)
+      expect(idle.facts['sweep:expired']).toBe(1)
+      if (bounded) expect(idle.sweep).toEqual({ items: 4, total: 4 })
+      // One batched dependency read for the open wait.
+      expect(idle.batches).toBe(1)
+      measured[`${bounded}:${length}:${settled}`] = { calls: idle.calls, facts: idle.facts }
+    }
+    // The same reads whatever the history length and the settled fleet.
+    const runs = Object.entries(measured)
+      .filter(([key]) => key.startsWith(`${bounded}:`))
+      .map(([, value]) => value)
+    for (const run of runs) expect(run).toEqual(runs[0])
+  }
+  console.log('bounded dispatch stages read budget', {
+    worlds: ['100 events, 20 settled', '100,000 events, 200 settled'],
+    tick: measured['true:100:20'],
   })
 }
 
