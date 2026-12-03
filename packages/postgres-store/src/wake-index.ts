@@ -356,7 +356,7 @@ WHERE f.repo = $1 AND f.work${where} ORDER BY ${order}`
       return {
         sql: `SELECT ${WORK_BUILD_COLUMNS} FROM build_published_shas p
 JOIN build_dispatch_facts f ON f.slug = p.slug
-WHERE p.repo = $1 AND p.sha = $2 AND p.work AND f.work ORDER BY f.slug`,
+WHERE p.repo = $1 AND p.sha = $2 AND p.work AND f.work ORDER BY p.slug`,
         params: [repo, query.value],
       }
   }

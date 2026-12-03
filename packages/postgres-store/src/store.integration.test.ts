@@ -2038,6 +2038,58 @@ if (testUrl)
   })
 
 if (testUrl)
+  test('webhook lookups range-scan only matching work builds among 10,000 finished ones', async () => {
+    const { workBuildsQuery } = await import('./wake-index')
+    const database = await isolatedDatabase()
+    const sql = new SQL(database.url)
+    try {
+      await migratePostgres(database.url)
+      // Every build shares the branch, ticket and a published SHA; all but
+      // one leave the work set, which moves their published rows' flag too.
+      const sha = 'd'.repeat(40)
+      await sql.unsafe(`INSERT INTO builds(slug, repo, ticket, branch, created_at, updated_at)
+        SELECT 's' || lpad(g::text, 6, '0'), 'repo', '{"source":"github","id":"42"}'::jsonb,
+          'ab/shared', now(), now() FROM generate_series(0, 10000) g`)
+      await sql.unsafe(`INSERT INTO build_published_shas(slug, repo, sha, work)
+        SELECT slug, repo, '${sha}', work FROM build_dispatch_facts`)
+      await sql.unsafe("UPDATE build_dispatch_facts SET is_open = false WHERE slug <> 's000000'")
+      expect((await sql`SELECT count(*)::int AS n FROM build_published_shas WHERE work`)[0].n).toBe(
+        1,
+      )
+      await sql.unsafe('ANALYZE')
+      type PlanNode = Record<string, unknown> & { Plans?: PlanNode[] }
+      const scans = (node: PlanNode): PlanNode[] => [
+        ...(node['Index Name'] !== undefined || node['Relation Name'] !== undefined ? [node] : []),
+        ...(node.Plans ?? []).flatMap(scans),
+      ]
+      for (const [index, query] of [
+        ['build_dispatch_own_branch', { kind: 'branch', value: 'ab/shared' }],
+        ['build_dispatch_ticket', { kind: 'ticket', value: { source: 'github', id: '42' } }],
+        ['build_published_sha_work', { kind: 'publishedSha', value: sha }],
+      ] as const) {
+        const { sql: text, params } = workBuildsQuery('repo', query)
+        const [explained] = await sql.unsafe(`EXPLAIN (ANALYZE, FORMAT JSON) ${text}`, params)
+        const visited = scans(explained['QUERY PLAN'][0].Plan).map((scan) => ({
+          index: scan['Index Name'],
+          rows: scan['Actual Rows'],
+          removed: scan['Rows Removed by Filter'] ?? 0,
+        }))
+        expect({ index, first: visited[0] }).toEqual({
+          index,
+          first: { index, rows: 1, removed: 0 },
+        })
+        expect(visited.every((scan) => scan.rows === 1 && scan.removed === 0)).toBe(true)
+        expect((await sql.unsafe(text, params)).map((row: { slug: string }) => row.slug)).toEqual([
+          's000000',
+        ])
+      }
+    } finally {
+      await sql.close()
+      await database.cleanup()
+    }
+  }, 30_000)
+
+if (testUrl)
   test('wake reads use the wake and partial work indexes', async () => {
     const { WAKE_FEED_SQL, workBuildsQuery } = await import('./wake-index')
     const database = await isolatedDatabase()

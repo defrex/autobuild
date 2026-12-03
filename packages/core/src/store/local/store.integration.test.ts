@@ -41,7 +41,7 @@ import {
   SqliteBuildStore,
 } from './store'
 import * as heads from './ticket-asset-heads'
-import { ensureDispatchFacts } from './wake-index'
+import { ensureDispatchFacts, workBuildsQuery } from './wake-index'
 import { checkRawWakeWriters, seedWakeHistory } from '../contract-wake'
 
 const mkdtemp = temporaryDirectories(afterEach)
@@ -1326,6 +1326,53 @@ test('a version-1 wake index upgrades once to the trigger-maintained version-2 f
     downgradeDispatchFactsToV1(sqlite)
     ensureDispatchFacts(sqlite)
     expect(wakeIndexRows(sqlite)).toEqual(maintained)
+  } finally {
+    await store.close()
+  }
+})
+
+test('webhook lookups use their partial indexes and skip 10,000 finished builds', async () => {
+  const store = openLocalStore(await freshRoot())
+  try {
+    const sqlite = sqliteOf(store)
+    // Every build shares the branch, ticket and a published SHA; all but one
+    // leave the work set, which moves their published rows' flag too.
+    const sha = 'd'.repeat(40)
+    sqlite.exec(`WITH RECURSIVE g(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM g WHERE n < 10000)
+      INSERT INTO builds(slug, repo, ticket, branch, created_at, updated_at)
+      SELECT printf('s%06d', n), 'repo', '{"source":"github","id":"42"}', 'ab/shared',
+        '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z' FROM g`)
+    sqlite.exec(`INSERT INTO build_published_shas(slug, repo, sha, work)
+      SELECT slug, repo, '${sha}', work FROM build_dispatch_facts`)
+    sqlite.exec("UPDATE build_dispatch_facts SET is_open = 0 WHERE slug <> 's000000'")
+    expect(
+      sqlite.query('SELECT count(*) AS n FROM build_published_shas WHERE work = 1').get(),
+    ).toEqual({ n: 1 })
+    for (const [index, query, resolved] of [
+      [
+        'build_dispatch_own_branch',
+        { branch: 'ab/shared' },
+        { kind: 'branch', value: 'ab/shared' },
+      ],
+      [
+        'build_dispatch_ticket',
+        { ticket: { source: 'github', id: '42' } },
+        { kind: 'ticket', value: { source: 'github', id: '42' } },
+      ],
+      ['build_published_sha_work', { publishedSha: sha }, { kind: 'publishedSha', value: sha }],
+    ] as const) {
+      const { sql, params } = workBuildsQuery('repo', resolved)
+      const details = (
+        sqlite.query(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as { detail: string }[]
+      ).map((row) => row.detail)
+      expect(details).toContainEqual(
+        expect.stringMatching(new RegExp(`^SEARCH \\w+ USING (COVERING )?INDEX ${index} \\(`)),
+      )
+      expect(details.some((detail) => /^SCAN |TEMP B-TREE/.test(detail))).toBe(false)
+      expect((await store.listWorkBuilds('repo', query)).map((build) => build.slug)).toEqual([
+        's000000',
+      ])
+    }
   } finally {
     await store.close()
   }

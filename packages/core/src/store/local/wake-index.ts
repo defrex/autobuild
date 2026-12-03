@@ -428,7 +428,7 @@ WHERE f.repo = ? AND f.work = 1${where} ORDER BY ${order}`
       return {
         sql: `SELECT ${WORK_BUILD_COLUMNS} FROM build_published_shas p INDEXED BY build_published_sha_work
 JOIN build_dispatch_facts f ON f.slug = p.slug
-WHERE p.repo = ? AND p.sha = ? AND p.work = 1 AND f.work = 1 ORDER BY f.slug`,
+WHERE p.repo = ? AND p.sha = ? AND p.work = 1 AND f.work = 1 ORDER BY p.slug`,
         params: [repo, query.value],
       }
   }
