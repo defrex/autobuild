@@ -4137,6 +4137,12 @@ export async function passStateReadBudget(): Promise<void> {
   expect(measured['100:200']).toEqual(measured['100000:200'])
   const facts = Object.values(measured).map((entry) => (entry as { facts: unknown }).facts)
   for (const other of facts) expect(other).toEqual(facts[0])
+  // Prove constant idle bounded-pass reads (0 event rows, 0 writes, 0 mid-pass
+  // wake/high-water reads when 0 items run) and bounded mid-pass wake polling
+  // (1 constant `getRepoWakeHead` per item when unchanged; 1 constant
+  // `getRepoHighWater` with 0 `refreshJournal` when only a build wakes;
+  // incremental `repositoryReadFacts` refresh when a repo wake also lands).
+  await idleAndMidPassWakeReadBudget()
   console.log('pass state read budget', {
     histories: [100, 100_000],
     settledDeferred: [20, 200],
@@ -4570,12 +4576,6 @@ export async function boundedDispatchStagesReadBudget(): Promise<void> {
       .map(([, value]) => value)
     for (const run of runs) expect(run).toEqual(runs[0])
   }
-  // Prove constant idle bounded-pass reads (0 event rows, 0 writes, 0 mid-pass
-  // wake/high-water reads when 0 items run) and bounded mid-pass wake polling
-  // (1 constant `getRepoWakeHead` per item when unchanged; 1 constant
-  // `getRepoHighWater` with 0 `refreshJournal` when only a build wakes;
-  // incremental `repositoryReadFacts` refresh when a repo wake also lands).
-  await idleAndMidPassWakeReadBudget()
 
   console.log('bounded dispatch stages read budget', {
     worlds: ['100 events, 20 settled, 10 parked', '100,000 events, 200 settled, 1000 parked'],

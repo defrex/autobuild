@@ -77,6 +77,7 @@ import {
   MixedVersionDeferral,
 } from '../kernel/mixed-version'
 import {
+  PRE_FLOOR_PLACES,
   PassPlaceTracker,
   boundedPassPlan,
   isPreFloorPlace,
@@ -2612,18 +2613,10 @@ export class Dispatcher {
   }
 
   private hasHigherPreFloorWork(current: PassPlace): boolean {
-    const order: readonly PassPlace[] = [
-      'store-settlement',
-      'continuations',
-      'settlement',
-      'waits',
-      'woken',
-      'due',
-    ]
-    const idx = order.indexOf(current)
+    const idx = PRE_FLOOR_PLACES.indexOf(current)
     if (idx <= 0) return false
     for (let i = 0; i < idx; i++) {
-      const place = order[i]!
+      const place = PRE_FLOOR_PLACES[i]!
       if (!this.placeDone.has(place) && !this.placeCutHit.has(place)) return true
     }
     return false
@@ -3433,11 +3426,10 @@ export class Dispatcher {
     const plan = await this.ensureJanitorPlanned(report)
     let stopped = false
     let preempted = false
-    while (true) {
-      const slug = plan.wokenOrder.find(
-        (candidate) => !this.janitorStarted.has(candidate) && !this.janitorFinished.has(candidate),
-      )
-      if (slug === undefined) break
+    let index = 0
+    while (index < plan.wokenOrder.length) {
+      const slug = plan.wokenOrder[index++]!
+      if (this.janitorStarted.has(slug) || this.janitorFinished.has(slug)) continue
       const entry = this.janitorBySlug.get(slug)
       if (entry === undefined) {
         this.janitorFinished.add(slug)
@@ -3450,7 +3442,7 @@ export class Dispatcher {
       this.pass.start()
       const outcome = await this.runOneJanitorVisit(entry, report, launched, true)
       if (outcome === 'finished' && !this.budgetSpent(this.tickOpts)) this.pass.finish()
-      await this.pollMidPassWakes()
+      if (await this.pollMidPassWakes()) index = 0
       if (this.hasHigherPreFloorWork('woken')) {
         preempted = true
         break
@@ -3472,11 +3464,10 @@ export class Dispatcher {
     const plan = await this.ensureJanitorPlanned(report)
     let stopped = false
     let preempted = false
-    while (true) {
-      const slug = plan.dueOrder.find(
-        (candidate) => !this.janitorStarted.has(candidate) && !this.janitorFinished.has(candidate),
-      )
-      if (slug === undefined) break
+    let index = 0
+    while (index < plan.dueOrder.length) {
+      const slug = plan.dueOrder[index++]!
+      if (this.janitorStarted.has(slug) || this.janitorFinished.has(slug)) continue
       const entry = this.janitorBySlug.get(slug)
       if (entry === undefined) {
         this.janitorFinished.add(slug)
@@ -3489,7 +3480,7 @@ export class Dispatcher {
       this.pass.start()
       const outcome = await this.runOneJanitorVisit(entry, report, launched, true)
       if (outcome === 'finished' && !this.budgetSpent(this.tickOpts)) this.pass.finish()
-      await this.pollMidPassWakes()
+      if (await this.pollMidPassWakes()) index = 0
       if (this.hasHigherPreFloorWork('due')) {
         preempted = true
         break

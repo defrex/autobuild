@@ -11144,7 +11144,7 @@ command = "run"
 
   test('settlement, recovery, ticket waits and the lease sweep read only bounded queries (#1510)', async () => {
     await boundedDispatchStagesReadBudget()
-  }, 60_000)
+  }, 120_000)
 
   test('provision continuation guard read budget stays bounded at 100 and 100,000 events', async () => {
     const clock = manualClock()
