@@ -4121,6 +4121,26 @@
         "sweep": {
           "type": "7",
           "optional": true
+        },
+        "harvest": {
+          "type": "7",
+          "optional": true
+        },
+        "sandboxes": {
+          "type": "7",
+          "optional": true
+        },
+        "handbacks": {
+          "type": "7",
+          "optional": true
+        },
+        "dispatches": {
+          "type": "7",
+          "optional": true
+        },
+        "resume": {
+          "type": "7",
+          "optional": true
         }
       }
     },
