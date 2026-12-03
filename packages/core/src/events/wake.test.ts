@@ -20,6 +20,7 @@ describe('wake classification', () => {
     ])
     expect(isWakeBuildEventType('session.ended')).toBe(true)
     expect(isWakeBuildEventType('session.suspended')).toBe(true)
+    expect(isWakeBuildEventType('forge.signaled')).toBe(true)
     expect(isWakeBuildEventType('future.fixture.control')).toBe(true)
   })
 
@@ -40,6 +41,7 @@ describe('wake classification', () => {
     ])
     expect(isWakeRepositoryEventType('dispatcher.tick-completed')).toBe(false)
     expect(isWakeRepositoryEventType('future.fixture.control')).toBe(false)
+    expect(isWakeRepositoryEventType('forge.webhook-received')).toBe(false)
   })
 
   test('the generated SQLite trigger text is pinned to its trigger version', () => {
