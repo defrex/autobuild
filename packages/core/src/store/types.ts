@@ -27,6 +27,8 @@ export type {
   WorkBuildQuery,
   WorkDuty,
 } from './wake-index'
+import type { LandingEntry, LandingQuery } from './landing-index'
+export type { LandingEntry, LandingQuery } from './landing-index'
 export type {
   BuildPage,
   BuildPageFilters,
@@ -521,6 +523,43 @@ export interface BuildStore extends BoundedEventReads {
    * handles reject.
    */
   recordSlotIdle(repo: string, slug: string, verdict: SlotIdleVerdict): Promise<boolean>
+
+  /**
+   * The landing index (SPEC §7.2). A confirmed landing is a build with a
+   * merged SHA (its latest `pr.merged`), whose latest terminal fact is not
+   * `build.aborted` and that never recorded `pr.closed`; a node build is one
+   * only once its latest `node.contribution-recorded` landing equals that
+   * merged SHA, and then carries the recorded identities as `contribution`.
+   * A node landing transports its contribution, a leaf landing its own
+   * `build:<slug>`. The query takes one form:
+   *
+   * - keys: the confirmed landings whose slug is in `slugs`, whose merged SHA
+   *   is in `shas`, or that transport an identity in `transports` (any key
+   *   matches). At least one key and at most `LANDING_QUERY_MAX_KEYS` in
+   *   total, each a nonblank string;
+   * - `unrecordedNodes: true`: every merged node build whose contribution is
+   *   not recorded at its merged SHA, whatever its terminal or PR facts, each
+   *   with its merged SHA and no `contribution`.
+   *
+   * Ordered by slug, each build once. Kept in the writing transaction of the
+   * event that changes it, never from reduced values; every build counts,
+   * mixed-version deferred ones included. Reads zero event rows and costs
+   * what its matches cost. An unknown repository answers [] and creates no
+   * state. An empty, oversized, blank-keyed or mixed query rejects with
+   * `BuildFeedValidationError`. Scoped handles reject.
+   */
+  listLandings(repo: string, query: LandingQuery): Promise<LandingEntry[]>
+
+  /**
+   * The repository landing revision (SPEC §7.2): a canonical unsigned
+   * decimal that advances in the writing transaction whenever a build's
+   * confirmed landing changes — it becomes confirmed, stops being confirmed,
+   * or changes its merged SHA or contribution while confirmed — and never
+   * otherwise. Two equal revisions mean the same confirmed landings. One
+   * keyed read; an unknown repository, or one without any confirmed landing
+   * yet, answers "0" and creates no state. Scoped handles reject.
+   */
+  getRepoLandingRevision(repo: string): Promise<string>
 
   /**
    * One page of `repo`'s builds, newest first by creation with slug

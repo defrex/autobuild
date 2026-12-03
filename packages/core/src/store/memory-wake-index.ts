@@ -27,6 +27,22 @@ import {
 } from './dispatch-facts'
 import { foldOptimizationFacts, isOptimizationFoldType } from './dispatch-optimization'
 import {
+  confirmedLanding,
+  foldLandingEvent,
+  initialLandingFacts,
+  landingChanged,
+  transportedBy,
+  unrecordedNode,
+  type LandingFacts,
+} from './landing-facts'
+import {
+  landingEntry,
+  orderLandings,
+  resolveLandingQuery,
+  type LandingEntry,
+  type LandingQuery,
+} from './landing-index'
+import {
   resolveRelatedBuildQuery,
   resolveSlotIdle,
   resolveWorkBuildQuery,
@@ -74,6 +90,11 @@ interface BuildWake {
   slotIdle?: string
   /** Whether it is in the slot population (open). */
   slotListed: boolean
+  landing: LandingFacts
+  /** The confirmed landing it is indexed under, when one. */
+  landed?: LandingEntry
+  /** Whether it is indexed as an unrecorded merged node. */
+  unrecorded: boolean
 }
 
 interface RepoWake {
@@ -97,6 +118,13 @@ interface RepoWake {
   slotIdle: Map<string, Set<string>>
   children: Map<string, Set<string>>
   relatedByTicket: Map<string, Set<string>>
+  /** Confirmed landings by slug, merged SHA and transported identity. */
+  landings: Map<string, LandingEntry>
+  landingsBySha: Map<string, Set<string>>
+  landingsByTransport: Map<string, Set<string>>
+  /** Merged nodes whose contribution is not recorded at their merged SHA. */
+  unrecordedNodes: Set<string>
+  landingRevision: bigint
 }
 
 const NO_FLAGS: Record<WorkBuildFlag, boolean> = {
@@ -176,6 +204,11 @@ export class MemoryWakeIndex {
         slotIdle: new Map(),
         children: new Map(),
         relatedByTicket: new Map(),
+        landings: new Map(),
+        landingsBySha: new Map(),
+        landingsByTransport: new Map(),
+        unrecordedNodes: new Set(),
+        landingRevision: 0n,
       }
       this.repos.set(repo, state)
     }
@@ -203,6 +236,8 @@ export class MemoryWakeIndex {
       wakePosition: 0n,
       changePosition: position,
       slotListed: false,
+      landing: initialLandingFacts(),
+      unrecorded: false,
     }
     this.builds.set(slug, build)
     if (facts.ticketId !== null)
@@ -263,6 +298,42 @@ export class MemoryWakeIndex {
     }
     if (isWakeBuildEventType(envelope.type)) this.wake(build, position)
     this.reindex(build)
+    if (foldLandingEvent(build.landing, envelope)) this.reindexLanding(build)
+  }
+
+  /** Move the build in or out of the landing index to match its landing
+   * facts; the revision advances only when its confirmed landing changed. */
+  private reindexLanding(build: BuildWake): void {
+    const state = this.repo(build.repo)
+    const { slug } = build
+    let touched = 0
+    const unrecorded = unrecordedNode(build.landing)
+    if (unrecorded !== build.unrecorded) {
+      if (unrecorded) state.unrecordedNodes.add(slug)
+      else state.unrecordedNodes.delete(slug)
+      build.unrecorded = unrecorded
+      touched++
+    }
+    const previous = build.landed
+    const next = confirmedLanding(slug, build.landing)
+    if (landingChanged(previous, next)) {
+      if (previous !== undefined) {
+        state.landings.delete(slug)
+        touched += removeFrom(state.landingsBySha, previous.sha, slug) + 1
+        for (const identity of transportedBy(previous))
+          touched += removeFrom(state.landingsByTransport, identity, slug)
+      }
+      if (next !== undefined) {
+        state.landings.set(slug, next)
+        touched += addTo(state.landingsBySha, next.sha, slug) + 1
+        for (const identity of transportedBy(next))
+          touched += addTo(state.landingsByTransport, identity, slug)
+      }
+      build.landed = next
+      state.landingRevision++
+      touched++
+    }
+    this.maintenance.examined += touched
   }
 
   /** The build's execution lease changed (claim, renewal or release). */
@@ -458,6 +529,36 @@ export class MemoryWakeIndex {
       answer.push(entry(slug))
     }
     return answer.sort(bySlug)
+  }
+
+  landings(repo: string, query: LandingQuery): LandingEntry[] {
+    const resolved = resolveLandingQuery(query)
+    const state = this.repos.get(repo)
+    if (!state) return []
+    const answer: LandingEntry[] = []
+    if (resolved.kind === 'unrecordedNodes') {
+      for (const slug of state.unrecordedNodes) {
+        this.reads.examined++
+        answer.push({ slug, sha: this.builds.get(slug)!.landing.mergedSha! })
+      }
+      return orderLandings(answer)
+    }
+    const visit = (slug: string) => {
+      this.reads.examined++
+      const entry = state.landings.get(slug)
+      if (entry !== undefined) answer.push(landingEntry(entry))
+    }
+    for (const slug of resolved.slugs) visit(slug)
+    for (const sha of resolved.shas)
+      for (const slug of state.landingsBySha.get(sha) ?? []) visit(slug)
+    for (const identity of resolved.transports)
+      for (const slug of state.landingsByTransport.get(identity) ?? []) visit(slug)
+    return orderLandings(answer)
+  }
+
+  landingRevision(repo: string): string {
+    this.reads.examined++
+    return (this.repos.get(repo)?.landingRevision ?? 0n).toString()
   }
 
   relatedBuilds(repo: string, query: RelatedBuildQuery): RelatedBuild[] {

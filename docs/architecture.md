@@ -1761,12 +1761,20 @@ dispatcher's idle slot verdict (`recordSlotIdle`); a trigger on
 `build_change_positions` erases it whenever the build's change position
 moves. On PostgreSQL every event write locks the build's facts row in its
 first trigger before it moves the change position, and `recordSlotIdle` takes
-only that lock before comparing positions, so the two never deadlock. The
-triggers carry a version suffix (`ab_dispatch_*_v3`): an open or migration
+only that lock before comparing positions, so the two never deadlock. The landing index answers
+`listLandings` and `getRepoLandingRevision`: `store/landing-facts.ts` is the
+pure per-build landing fold and confirmed-landing rule, `store/landing-index.ts`
+the browser-safe query codec, and the SQL adapters keep `build_landing_facts`,
+`build_landing_transports` and `repo_landing_revisions` by trigger. The kernel
+reads them through `LandingSource` (`kernel/change-presence.ts`), a
+per-operation keyed source that node availability, node transactions and
+contribution recovery share. The
+triggers carry a version suffix (`ab_dispatch_*_v4`): an open or migration
 replaces lower versions and leaves higher ones to the newer binary that
 installed them. Fresh tables backfill everything; upgrades from v1 fill the
-upstream v2 facts and new v3 facts, while upgrades from v2 preserve its facts
-and backfill only v3 facts. These are one-time migrations. The append transaction
+upstream v2 facts and new v3 facts, upgrades from v2 preserve its facts and
+backfill only v3 facts, and any store without the landing tables backfills
+them once. These are one-time migrations. The append transaction
 (`appendInTx` in SQLite, `appendLocked` in PostgreSQL) reads the node's facts
 row by key and folds only an older writer's gap into the persisted state.
 Like the other additive DDL, the PostgreSQL index must be migrated before a

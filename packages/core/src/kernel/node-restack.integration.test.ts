@@ -42,6 +42,15 @@ async function protectedConsent(
   })
 }
 
+/** Landing evidence comes from the landing index: a node transaction never
+ * lists builds or reads the repository's digests. */
+function forbidListings(store: object) {
+  for (const method of ['listBuilds', 'listBuildsForRepo', 'getRepoBuildDigests'])
+    Reflect.set(store, method, async () => {
+      throw new Error(`node transaction called ${method}`)
+    })
+}
+
 async function fixture() {
   const workspacePath = await mkdtemp(join(tmpdir(), 'node-replay-'))
   roots.push(workspacePath)
@@ -338,6 +347,7 @@ test('durable node transaction publishes ordered changes and promotes its bounda
   const parent = await commit('parent')
   const store = new MemoryBuildStore()
   await store.createBuild(sampleBuildInput('a'))
+  forbidListings(store)
   await store.append('a', { actor: DISPATCHER, type: 'node.opened', payload: { sha: base } })
   await store.append('a', {
     actor: DISPATCHER,
@@ -828,6 +838,7 @@ test('unavailable nested presence waits durably, survives re-parenting, and prog
   await git('checkout', '-b', 'parent', base)
   let parent = await commit('parent-change')
   const store = new MemoryBuildStore()
+  forbidListings(store)
   await store.createBuild(sampleBuildInput('waiting'))
   await store.append('waiting', { actor: DISPATCHER, type: 'node.opened', payload: { sha: base } })
   await store.append('waiting', {

@@ -1,4 +1,9 @@
-import { observePresence, originalForeign, type LandingEvidence } from './change-presence'
+import {
+  observePresence,
+  originalForeign,
+  type LandingEvidence,
+  type LandingSource,
+} from './change-presence'
 import type { Exec } from '../ports/workspace/git-worktree'
 import { buildTrailers, validateBuildSlug } from './build-identity'
 
@@ -114,7 +119,7 @@ export async function prepareNodeReplay(
   input: { oldBase: string; oldHead: string; parent: string },
   evidence: {
     aliases: Map<string, string>
-    landings: LandingEvidence[]
+    landings: LandingEvidence[] | LandingSource
     upstream?: Set<string>
   } = { aliases: new Map(), landings: [] },
 ): Promise<NodeReplayInputs> {
@@ -126,7 +131,9 @@ export async function prepareNodeReplay(
       `node head ${input.oldHead} no longer descends from contribution base ${input.oldBase}`,
     )
   const upstream = await reachableBuilds(deps, [input.parent])
-  for (const id of evidence.landings.length
+  // With no confirmed landing at all, presence adds nothing beyond the
+  // trailers already read. A landing source answers only the relevant ones.
+  for (const id of !Array.isArray(evidence.landings) || evidence.landings.length
     ? await observePresence(deps, input.parent, evidence.landings, evidence.aliases)
     : [])
     if (id.startsWith('build:')) upstream.add(id.slice('build:'.length))
@@ -204,7 +211,7 @@ export async function replayNodeChange(
   base: string,
   evidence: {
     aliases: Map<string, string>
-    landings: LandingEvidence[]
+    landings: LandingEvidence[] | LandingSource
     upstream?: Set<string>
   } = { aliases: new Map(), landings: [] },
 ): Promise<

@@ -14925,6 +14925,44 @@ async function unavailablePresenceFixture(padding: number) {
   return { forge, dispatchForge, exec, h, parent, head, counts }
 }
 
+test('node contribution recovery reads only the unrecorded-node index, at any landing count', async () => {
+  const { measureStoreReads } = await import('../testing/reduced-read-budget')
+  const costs: unknown[] = []
+  for (const landed of [10, 1000]) {
+    const h = harness()
+    const merge = async (slug: string, sha: string, kind: 'work' | 'node' = 'work') => {
+      await h.store.createBuild({ slug, repo: REPO })
+      await h.store.append(slug, {
+        actor: DISPATCHER,
+        type: 'build.created',
+        payload: { repo: REPO, baseBranch: 'main', ticket: { source: 'fake', id: slug }, kind },
+      })
+      await h.store.append(slug, { actor: DISPATCHER, type: 'pr.merged', payload: { sha } })
+    }
+    for (let i = 0; i < landed; i++)
+      await merge(`leaf-${i}`, (i + 1).toString(16).padStart(40, '0'))
+    await merge('node', 'e'.repeat(40), 'node')
+    await h.store.append('node', {
+      actor: DISPATCHER,
+      type: 'node.contribution-recorded',
+      payload: {
+        landing: 'e'.repeat(40),
+        head: 'c'.repeat(40),
+        base: 'b'.repeat(40),
+        identities: ['build:leaf-0'],
+      },
+    })
+    const recover = Reflect.get(h.dispatcher, 'recoverNodeContributions') as () => Promise<void>
+    const metrics = await measureStoreReads(h.store as MemoryBuildStore, () =>
+      recover.call(h.dispatcher),
+    )
+    expect(metrics.calls).toEqual({ listLandings: 1 })
+    expect(metrics.rows).toBe(0)
+    costs.push(metrics.calls)
+  }
+  expect(costs[1]).toEqual(costs[0])
+})
+
 const idleTickCosts = new Map<number, { reduced: number; listings: number }>()
 test.each([10, 1000])(
   'unavailable presence assessments stay idle across restart, with a mixed-version deferred landing (%i events)',
@@ -14951,41 +14989,39 @@ test.each([10, 1000])(
     expect(counts.snapshots).toBe(2)
     expect(counts.claims).toBe(1)
 
-    // The trigger: the deferred build is decisive-deferred and carries a
-    // confirmed landing, so dropping it changes the fingerprint.
+    // The deferred build is decisive-deferred and carries a confirmed
+    // landing; the fingerprint's landing component is the repository landing
+    // revision, which counts it like any other landing.
     const { readBuildDigests } = await import('../store/reduced-reads')
-    const { confirmedLandings, presenceInputs } = await import('../kernel/change-presence')
+    const { landingRevisionKey, presenceAncestry } = await import('../kernel/change-presence')
     const { restackAvailabilityFingerprint } = await import('../kernel/node-restack-demand')
-    const digests = await readBuildDigests(h.store, REPO)
-    const deferred = digests.get('deferred-landed')!
+    const deferred = (await readBuildDigests(h.store, REPO)).get('deferred-landed')!
     expect(deferred.mergedSha).toBe('e'.repeat(40))
     expect(deferred.compatibility?.decisiveFacts ?? 0).toBeGreaterThan(0)
-    const all = (await h.store.listBuildsForRepo(REPO)).map((record) => ({
-      record,
-      digest: digests.get(record.slug)!,
-    }))
-    const live = all.filter(({ record }) => record.slug !== 'deferred-landed')
-    expect(confirmedLandings(all).map((l) => l.slug)).toContain('deferred-landed')
-    expect(confirmedLandings(live).map((l) => l.slug)).not.toContain('deferred-landed')
+    expect(await h.store.listLandings(REPO, { slugs: ['deferred-landed'] })).toEqual([
+      { slug: 'deferred-landed', sha: 'e'.repeat(40) },
+    ])
     const state = reduceBuild(await h.store.getEvents('waiting'))
     const facts = {
       buildFacts: async (slug: string) => (await readBuildFacts(h.store, slug)).value,
     }
-    const fingerprint = async (entries: typeof all, parentSha = parent) =>
+    const landingKey = await landingRevisionKey(h.store, REPO)
+    const fingerprint = async (key = landingKey, parentSha = parent) =>
       restackAvailabilityFingerprint(
         state,
         'ab-node/waiting',
         'main',
         head,
         parentSha,
-        await presenceInputs(facts, entries, ['waiting']),
+        await presenceAncestry(facts, ['waiting']),
+        key,
       )
     const recorded = state.nodeRestack?.availability?.fingerprint
     expect(recorded).toBeDefined()
-    expect(await fingerprint(all)).toBe(recorded!)
-    expect(await fingerprint(live)).not.toBe(recorded!)
-    // A moved parent is relevant evidence too.
-    expect(await fingerprint(all, 'f'.repeat(40))).not.toBe(recorded!)
+    expect(await fingerprint()).toBe(recorded!)
+    // A moved landing revision or parent is relevant evidence.
+    expect(await fingerprint(`${landingKey}0`)).not.toBe(recorded!)
+    expect(await fingerprint(landingKey, 'f'.repeat(40))).not.toBe(recorded!)
 
     // Let ordinary polling reduce the assessment checkpoint and the deferral.
     await h.dispatcher.tick({ acceptNewWork: false })
@@ -15005,13 +15041,50 @@ test.each([10, 1000])(
       repoScans++
       return listBuildsForRepo(...args)
     }
-    const perTick: { reduced: number; listings: number }[] = []
+    // The availability check reads landing evidence by revision only: no
+    // listing and no repository digest read inside the node cascade.
+    let cascading = 0
+    const inCascade: Record<string, number> = {}
+    for (const method of [
+      'listBuilds',
+      'listBuildsForRepo',
+      'getRepoBuildDigests',
+      'getRepoLandingRevision',
+      'listLandings',
+    ] as const) {
+      const original = (h.store[method] as (...args: unknown[]) => Promise<unknown>).bind(h.store)
+      Reflect.set(h.store, method, async (...args: unknown[]) => {
+        if (cascading > 0) inCascade[method] = (inCascade[method] ?? 0) + 1
+        return original(...args)
+      })
+    }
+    const traceCascade = (dispatcher: typeof h.dispatcher) => {
+      const cascade = Reflect.get(dispatcher, 'cascadeNode') as (
+        ...args: unknown[]
+      ) => Promise<void>
+      Reflect.set(dispatcher, 'cascadeNode', async (...args: unknown[]) => {
+        cascading++
+        try {
+          return await cascade.apply(dispatcher, args)
+        } finally {
+          cascading--
+        }
+      })
+    }
+    const perTick: { reduced: number; listings: number; cascade: string }[] = []
     const idle = async (dispatcher: typeof h.dispatcher) => {
       const reduced = counter.reducedCalls
       const listed = listings
+      for (const key of Object.keys(inCascade)) delete inCascade[key]
       await dispatcher.tick({ acceptNewWork: false })
-      perTick.push({ reduced: counter.reducedCalls - reduced, listings: listings - listed })
+      perTick.push({
+        reduced: counter.reducedCalls - reduced,
+        listings: listings - listed,
+        cascade: JSON.stringify(inCascade),
+      })
+      expect(inCascade).toEqual({ getRepoLandingRevision: 1 })
     }
+    traceCascade(h.dispatcher)
     const commands = h.execCalls.length
     for (let n = 0; n < 3; n++) await idle(h.dispatcher)
     const restarted = harness({
@@ -15020,6 +15093,7 @@ test.each([10, 1000])(
       exec,
       repoOrigin: 'https://github.com/acme/repo',
     })
+    traceCascade(restarted.dispatcher)
     // A fresh process pays its own one-time warmup; measure from its second tick.
     await restarted.dispatcher.tick({ acceptNewWork: false })
     const warm = perTick.length

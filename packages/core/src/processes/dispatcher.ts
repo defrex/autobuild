@@ -67,7 +67,6 @@ import { suspendNativeLanding } from '../kernel/landing-publication'
 import {
   actionableRestackDemand,
   restackAvailabilityFingerprint,
-  restackLandingKey,
   presenceRestackPath,
 } from '../kernel/node-restack-demand'
 import {
@@ -257,7 +256,9 @@ import {
   blockerBuild,
   missingChanges,
   presenceInputs,
-  confirmedLandings,
+  presenceAncestry,
+  landingRevisionKey,
+  storeLandingSource,
   presenceWitness,
   answers,
   compactProbe,
@@ -1819,13 +1820,11 @@ export class Dispatcher {
    * `blocked`. Later full-capacity ticks wait for a slot without one. */
   private startBlockersChecked = new Set<number>()
 
-  // Batched confirmed landing evidence is shared across nodes for this tick.
+  // The repository landing revision is shared across nodes for this tick.
   // Only durable availability facts authorize the shortcut after restart. The
-  // batch includes mixed-version deferred builds' durable landing facts so its
-  // fingerprint matches the one the node transaction records.
-  private availabilityLandings?: ReturnType<typeof confirmedLandings>
+  // landing index covers mixed-version deferred builds, so the key matches
+  // the one the node transaction records.
   private availabilityLandingKey?: string
-  private availabilityEntries?: ReturnType<Dispatcher['repoBuildDigests']>
   /** While the start pass's targeted dispatch runs: its deferral checks
    * serve this tick's retained facts (`servedBuildFacts`). */
   private startPass = false
@@ -2031,10 +2030,8 @@ export class Dispatcher {
     this.kernelGitUnavailable = undefined
     this.tickAbandonments = []
     this.tickDeadlineAt = opts.deadlineAt
-    this.availabilityEntries = undefined
     this.janitorEntries = undefined
     this.nodeChildren = undefined
-    this.availabilityLandings = undefined
     this.availabilityLandingKey = undefined
     const builds = new Map<string, number>()
     let total = 0
@@ -7864,11 +7861,7 @@ export class Dispatcher {
     sha: string,
     kind?: 'work' | 'node',
   ): Promise<{ sha: string; buildTrailerPresent?: boolean }> {
-    if (kind === 'node')
-      await this.recoverNodeContributions(await this.tickDigests(), {
-        slug: record.slug,
-        sha,
-      })
+    if (kind === 'node') await this.recoverNodeContributions({ slug: record.slug, sha })
     const read = this.deps.forge.readCommitMessage
     if (read === undefined) return { sha }
     try {
@@ -12985,7 +12978,7 @@ export class Dispatcher {
         if (!(await this.loadDependencyGraph(ticket, nodes, opts, builtTickets))) return
         if (hasNodes) {
           if (!presence && needsPresence(ticket)) {
-            await this.recoverNodeContributions(treeEntries)
+            await this.recoverNodeContributions()
             const listing = await this.tickDigests()
             const entries = this.boundedListings
               ? (await dependencyListing(listing)).entries
@@ -14025,18 +14018,10 @@ export class Dispatcher {
         forge.remoteBranchSha(state.baseBranch),
         forge.remoteBranchSha(record.branch),
       ])
-      // Landing evidence must match runNodeTransaction, which reads every
-      // repository build; reading a deferred digest decides nothing for it.
-      this.availabilityEntries ??= this.repoBuildDigests(true)
-      const entries = await this.availabilityEntries
-      this.availabilityLandings ??= confirmedLandings(entries)
-      this.availabilityLandingKey ??= restackLandingKey(this.availabilityLandings)
-      const evidence = await presenceInputs(
-        this.store,
-        entries,
-        [record.slug],
-        this.availabilityLandings,
-      )
+      // The landing key is the one runNodeTransaction records: the store's
+      // repository landing revision, one keyed read per tick.
+      this.availabilityLandingKey ??= await landingRevisionKey(this.store, this.deps.repo)
+      const evidence = await presenceAncestry(this.store, [record.slug])
       const fingerprint =
         parent && head
           ? restackAvailabilityFingerprint(
@@ -14691,31 +14676,43 @@ export class Dispatcher {
   }
 
   /** Recover manifests after merge-observation crashes as well as before
-   * recording a new merge. Never synthesize an empty historical manifest. */
-  private async recoverNodeContributions(
-    entries: Awaited<ReturnType<Dispatcher['repoBuildDigests']>>,
-    merging?: { slug: string; sha: string },
-  ): Promise<void> {
-    const candidates = entries.filter(
-      ({ record, digest }) =>
-        digest.kind === 'node' && (digest.merged || record.slug === merging?.slug),
-    )
-    if (candidates.length === 0) return
-    const unrecorded = candidates.filter(
-      ({ record, digest }) =>
-        digest.nodeContribution?.landing !==
-        (record.slug === merging?.slug ? merging.sha : digest.mergedSha),
-    )
-    // Each node written to is checked first in a bounded pass (#1409).
-    const pending: typeof unrecorded = []
-    for (const entry of unrecorded)
-      if (!(this.boundedListings && (await this.checkCompatibility(entry)))) pending.push(entry)
+   * recording a new merge. Never synthesize an empty historical manifest.
+   * Candidates are the landing index's merged nodes whose contribution is not
+   * recorded at their merge, plus `merging`; landing evidence is read by key
+   * from the same index, never by listing the repository. */
+  private async recoverNodeContributions(merging?: { slug: string; sha: string }): Promise<void> {
+    const store = this.store
+    const { repo } = this.deps
+    const landings = new Map<string, string>()
+    for (const node of await store.listLandings(repo, { unrecordedNodes: true }))
+      landings.set(node.slug, node.sha)
+    if (merging !== undefined) landings.set(merging.slug, merging.sha)
+    if (landings.size === 0) return
+    const readFacts = (slug: string) =>
+      this.startPass ? store.servedBuildFacts(slug) : store.buildFacts(slug)
+    // Each node written to is checked for mixed-version deferral first, in a
+    // bounded pass (#1409) or not.
+    const read = new Map<string, CurrentBuildFacts>()
+    const pending: string[] = []
+    for (const [slug, landing] of landings) {
+      const facts = await store.buildFacts(slug)
+      read.set(slug, facts)
+      if (facts.state.nodeRestack?.contribution?.landing === landing) continue
+      if (
+        mixedVersionDeferred(facts.state) &&
+        (this.boundedListings
+          ? await this.checkCompatibility({ record: { slug } }, facts.state)
+          : await deferMixedVersion(store, slug, undefined, readFacts))
+      )
+        continue
+      pending.push(slug)
+    }
     if (pending.length === 0) return
-    const inputs = await presenceInputs(
-      this.store,
-      entries,
-      pending.map(({ record }) => record.slug),
+    const inputs = await presenceAncestry(
+      { buildFacts: async (slug) => read.get(slug) ?? (await store.buildFacts(slug)) },
+      pending,
     )
+    const source = storeLandingSource(store, repo)
     try {
       await this.withKernelRepository(async (path) => {
         const forge = this.kernelForge()
@@ -14726,10 +14723,9 @@ export class Dispatcher {
         const visiting = new Set<string>()
         const recover = async (slug: string): Promise<void> => {
           if (visiting.has(slug)) throw new Error('cyclic node contribution evidence')
-          const entry = entries.find(({ record }) => record.slug === slug)!
-          const landing = slug === merging?.slug ? merging.sha : entry.digest.mergedSha
-          if (!landing || entry.digest.nodeContribution?.landing === landing) return
+          const landing = landings.get(slug)!
           const state = inputs.states.get(slug)!
+          if (state.nodeRestack?.contribution?.landing === landing) return
           if (!state.pr || !forge.inspectLandingPr)
             throw new Error('cannot establish merged node source head')
           visiting.add(slug)
@@ -14761,30 +14757,23 @@ export class Dispatcher {
           }
           // Nested completed nodes must be expanded before their parent is
           // frozen; a squash can erase every original child SHA.
-          for (const child of candidates) {
-            if (child.record.slug === slug) continue
-            const childState = inputs.states.get(child.record.slug)
-            if (
-              childState?.target?.build === slug &&
-              childState.mergedSha &&
-              !(this.boundedListings && (await this.checkCompatibility(child, childState)))
-            )
-              await recover(child.record.slug)
+          for (const child of pending) {
+            if (child === slug) continue
+            const childState = inputs.states.get(child)
+            if (childState?.target?.build === slug && childState.mergedSha) await recover(child)
           }
-          const currentIdentities = await ownedContribution(
-            git,
-            base,
-            head,
-            inputs.landings,
-            inputs.aliases,
-          )
+          const currentIdentities = await ownedContribution(git, base, head, source, inputs.aliases)
           const dropped = state.nodeRestack?.droppedIdentities ?? []
-          const transported = inputs.landings
-            .filter(
-              (proof) =>
-                dropped.includes(`build:${proof.slug}`) || dropped.includes(`foreign:${proof.sha}`),
-            )
-            .flatMap((proof) => proof.contribution ?? [])
+          const transported = (
+            await source.lookup({
+              slugs: dropped.flatMap((id) =>
+                id.startsWith('build:') ? [id.slice('build:'.length)] : [],
+              ),
+              shas: dropped.flatMap((id) =>
+                id.startsWith('foreign:') ? [id.slice('foreign:'.length)] : [],
+              ),
+            })
+          ).flatMap((proof) => proof.contribution ?? [])
           const identities = normalizeIdentities([
             ...currentIdentities,
             ...(dropped as ChangeIdentity[]),
@@ -14798,17 +14787,14 @@ export class Dispatcher {
           })
           state.nodeRestack ??= { items: [] }
           state.nodeRestack.contribution = payload
-          entry.digest.nodeContribution = payload
-          inputs.landings.push({
-            slug,
-            sha: landing,
-            contribution: identities,
-          })
+          // Not yet confirmed in the index when the node is still merging:
+          // later recoveries in this call must see it anyway.
+          source.add({ slug, sha: landing, contribution: identities })
           visiting.delete(slug)
         }
-        for (const entry of pending) {
+        for (const slug of pending) {
           try {
-            await recover(entry.record.slug)
+            await recover(slug)
           } catch {
             visiting.clear()
           }

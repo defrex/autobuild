@@ -20,6 +20,14 @@
  * ones to the newer binary that installed them.
  */
 import {
+  confirmedLanding,
+  foldLandingEvent,
+  initialLandingFacts,
+  LANDING_FACT_EVENT_TYPES,
+  transportedBy,
+  type LandingEntry,
+  type LandingFacts,
+  type ResolvedLandingQuery,
   DISPATCH_FACT_EVENT_TYPES,
   DISPATCH_FACT_V3_EVENT_TYPES,
   foldDispatchEvent,
@@ -43,7 +51,7 @@ import {
 } from '@defrex/autobuild/store-adapter'
 import type { SQL } from 'bun'
 
-export const DISPATCH_FACTS_TRIGGER_VERSION = 3
+export const DISPATCH_FACTS_TRIGGER_VERSION = 4
 
 /** The v3 columns, added to an older table before the DDL's indexes name them. */
 export const DISPATCH_FACTS_V3_COLUMNS: readonly [string, string][] = [
@@ -58,6 +66,7 @@ export const DISPATCH_FACTS_V3_COLUMNS: readonly [string, string][] = [
 
 const V = `_v${DISPATCH_FACTS_TRIGGER_VERSION}`
 const FACTS = 'UPDATE build_dispatch_facts SET'
+const LANDING = 'UPDATE build_landing_facts SET'
 const ROW = 'WHERE slug = NEW.build'
 /** A payload string at a JSON path, or NULL when absent or not a string. */
 const STR = (path: string) =>
@@ -176,6 +185,51 @@ CREATE TABLE IF NOT EXISTS node_poll_observations (
   PRIMARY KEY (slug, type)
 );
 CREATE TABLE IF NOT EXISTS repo_wake_positions (repo text PRIMARY KEY, position bigint NOT NULL);
+CREATE TABLE IF NOT EXISTS build_landing_facts (
+  slug text PRIMARY KEY REFERENCES builds(slug) ON DELETE CASCADE,
+  repo text NOT NULL,
+  node boolean NOT NULL DEFAULT false,
+  merged_sha text,
+  aborted boolean NOT NULL DEFAULT false,
+  pr_closed boolean NOT NULL DEFAULT false,
+  contribution_landing text,
+  contribution jsonb,
+  landed_sha text,
+  landed_contribution jsonb
+);
+CREATE INDEX IF NOT EXISTS build_landing_sha ON build_landing_facts(repo, landed_sha, slug) WHERE landed_sha IS NOT NULL;
+CREATE INDEX IF NOT EXISTS build_landing_unrecorded ON build_landing_facts(repo, slug) WHERE node AND merged_sha IS NOT NULL AND contribution_landing IS DISTINCT FROM merged_sha;
+CREATE TABLE IF NOT EXISTS build_landing_transports (
+  slug text NOT NULL REFERENCES builds(slug) ON DELETE CASCADE,
+  repo text NOT NULL,
+  identity text NOT NULL,
+  PRIMARY KEY (slug, identity)
+);
+CREATE INDEX IF NOT EXISTS build_landing_transport ON build_landing_transports(repo, identity, slug);
+CREATE TABLE IF NOT EXISTS repo_landing_revisions (repo text PRIMARY KEY, revision bigint NOT NULL);
+CREATE OR REPLACE FUNCTION ab_dispatch_landing_sync${V}(s text) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE rec record; v_sha text; v_contribution jsonb;
+BEGIN
+ -- Called by the event trigger after it locked the build's facts row, so
+ -- landing rows are always locked after facts (the documented order).
+ SELECT * INTO rec FROM build_landing_facts WHERE slug = s FOR UPDATE;
+ IF NOT FOUND THEN RETURN; END IF;
+ v_sha := CASE WHEN rec.merged_sha IS NOT NULL AND NOT rec.aborted AND NOT rec.pr_closed
+  AND (NOT rec.node OR rec.contribution_landing = rec.merged_sha) THEN rec.merged_sha END;
+ v_contribution := CASE WHEN rec.node AND v_sha IS NOT NULL THEN COALESCE(rec.contribution, '[]'::jsonb) END;
+ IF v_sha IS NOT DISTINCT FROM rec.landed_sha
+  AND v_contribution IS NOT DISTINCT FROM rec.landed_contribution THEN RETURN; END IF;
+ DELETE FROM build_landing_transports WHERE slug = s;
+ IF v_sha IS NOT NULL THEN
+  INSERT INTO build_landing_transports(slug, repo, identity)
+  SELECT s, rec.repo, e FROM jsonb_array_elements_text(COALESCE(v_contribution, '[]'::jsonb)) e
+  UNION ALL SELECT s, rec.repo, 'build:' || s WHERE NOT rec.node
+  ON CONFLICT DO NOTHING;
+ END IF;
+ UPDATE build_landing_facts SET landed_sha = v_sha, landed_contribution = v_contribution WHERE slug = s;
+ INSERT INTO repo_landing_revisions(repo, revision) VALUES (rec.repo, 1)
+ ON CONFLICT(repo) DO UPDATE SET revision = repo_landing_revisions.revision + 1;
+END $$;
 CREATE OR REPLACE FUNCTION ab_dispatch_derive${V}() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  NEW.work := NEW.is_open OR (NEW.merged_seen AND NEW.workspace_open) OR NEW.reclaim_pending
@@ -199,6 +253,7 @@ BEGIN
  UPDATE build_change_positions SET position = GREATEST(position, p) WHERE slug = NEW.slug;
  INSERT INTO repo_wake_positions(repo, position) VALUES (NEW.repo, p)
  ON CONFLICT(repo) DO UPDATE SET position = GREATEST(repo_wake_positions.position, EXCLUDED.position);
+ INSERT INTO build_landing_facts(slug, repo) VALUES (NEW.slug, NEW.repo) ON CONFLICT(slug) DO NOTHING;
  RETURN NULL;
 END $$;
 CREATE OR REPLACE FUNCTION ab_dispatch_lease${V}() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -374,6 +429,24 @@ BEGIN
   AND ${POLLING_IGNORED_PREFIXES.map((prefix) => `left(t, ${prefix.length}) <> '${prefix}'`).join(' AND ')} THEN
   ${FACTS} node_command_at = NEW.ts ${ROW} AND node AND node_command_at IS NULL;
  END IF;
+ IF t IN (${sqlTextList(LANDING_FACT_EVENT_TYPES)}) THEN
+  IF t = 'build.created' THEN
+   ${LANDING} node = COALESCE(pl->>'kind' = 'node', false) ${ROW};
+  ELSIF t = 'pr.merged' THEN
+   ${LANDING} merged_sha = NULLIF(${STR('sha')}, '') ${ROW};
+  ELSIF t = 'pr.closed' THEN
+   ${LANDING} pr_closed = true ${ROW};
+  ELSIF t = 'build.completed' THEN
+   ${LANDING} aborted = false ${ROW};
+  ELSIF t = 'build.aborted' THEN
+   ${LANDING} aborted = true ${ROW};
+  ELSE
+   ${LANDING} contribution_landing = NULLIF(${STR('landing')}, ''),
+    contribution = CASE WHEN jsonb_typeof(pl->'identities') = 'array' THEN pl->'identities'
+     ELSE '[]'::jsonb END ${ROW};
+  END IF;
+  PERFORM ab_dispatch_landing_sync${V}(NEW.build);
+ END IF;
  RETURN NULL;
 END $$;
 ${trigger('derive', 'build_dispatch_facts', 'BEFORE INSERT OR UPDATE', 'derive')}
@@ -496,6 +569,60 @@ WHERE p.repo = $1 AND p.sha = $2 AND p.work AND f.work ORDER BY p.slug`,
   }
 }
 
+const LANDING_COLUMNS = 'f.slug, f.landed_sha AS sha, f.landed_contribution AS contribution'
+
+/** `listLandings`: up to three indexed probes — by slug (the primary key),
+ * by merged SHA and by transported identity — over confirmed landings, each
+ * driven from its key array; or the unrecorded-node partial index. */
+export function landingsQuery(
+  repo: string,
+  query: ResolvedLandingQuery,
+): { sql: string; params: string[] } {
+  if (query.kind === 'unrecordedNodes')
+    return {
+      sql: `SELECT f.slug, f.merged_sha AS sha, NULL::jsonb AS contribution FROM build_landing_facts f
+WHERE f.repo = $1 AND f.node AND f.merged_sha IS NOT NULL
+AND f.contribution_landing IS DISTINCT FROM f.merged_sha ORDER BY f.slug`,
+      params: [repo],
+    }
+  const branches: string[] = []
+  const params = [repo]
+  const probe = (keys: string[], join: (key: string) => string) => {
+    if (keys.length === 0) return
+    params.push(JSON.stringify(keys))
+    branches.push(`(SELECT ${LANDING_COLUMNS} FROM jsonb_array_elements_text($${params.length}::text::jsonb) k(key)
+JOIN ${join('k.key')} AND f.landed_sha IS NOT NULL)`)
+  }
+  probe(query.slugs, (key) => `build_landing_facts f ON f.slug = ${key} AND f.repo = $1`)
+  probe(query.shas, (key) => `build_landing_facts f ON f.repo = $1 AND f.landed_sha = ${key}`)
+  probe(
+    query.transports,
+    (key) => `build_landing_transports t ON t.repo = $1 AND t.identity = ${key}
+JOIN build_landing_facts f ON f.slug = t.slug`,
+  )
+  return { sql: `${branches.join('\nUNION\n')}\nORDER BY slug`, params }
+}
+
+export const LANDING_REVISION_SQL =
+  'SELECT revision::text AS revision FROM repo_landing_revisions WHERE repo = $1'
+
+/** One landing row as the queries select it. */
+export function landingFromRow(row: {
+  slug: string
+  sha: string
+  contribution: unknown
+}): LandingEntry {
+  const contribution =
+    typeof row.contribution === 'string' ? JSON.parse(row.contribution) : row.contribution
+  return {
+    slug: String(row.slug),
+    sha: String(row.sha),
+    ...(contribution !== null && contribution !== undefined
+      ? { contribution: (contribution as unknown[]).map(String) }
+      : {}),
+  }
+}
+
 const VERSIONED = /^ab_dispatch_.*_v(\d+)$/
 
 /**
@@ -520,9 +647,11 @@ export async function ensureDispatchFacts(tx: SQL): Promise<void> {
   for (const { name, table } of installed)
     await tx.unsafe(`DROP TRIGGER IF EXISTS "${name}" ON "${table}"`)
   const [row] = (await tx`SELECT to_regclass('build_dispatch_facts') IS NULL AS fresh,
-    to_regclass('build_published_shas') IS NULL AS "beforeV2"`) as {
+    to_regclass('build_published_shas') IS NULL AS "beforeV2",
+    to_regclass('build_landing_facts') IS NULL AS "landingsAbsent"`) as {
     fresh: boolean
     beforeV2: boolean
+    landingsAbsent: boolean
   }[]
   // Add the v3 columns to an existing table before the DDL's indexes name them.
   if (!row?.fresh)
@@ -532,8 +661,11 @@ export async function ensureDispatchFacts(tx: SQL): Promise<void> {
   if (row?.fresh) await backfillDispatchFacts(tx)
   else {
     if (row?.beforeV2) await fillV2Facts(tx)
-    await backfillDispatchFactsV3(tx)
+    // The v3 facts already exist from v3 on; re-running would wipe
+    // recorded idle slot verdicts.
+    if (Math.max(0, ...versions) < 3) await backfillDispatchFactsV3(tx)
   }
+  if (row?.landingsAbsent) await backfillLandingFacts(tx)
 }
 
 /**
@@ -865,6 +997,76 @@ async function backfillDispatchFactsV3(tx: SQL): Promise<void> {
     rows,
   )
   await insertNodeTargets(tx, targets)
+}
+
+/**
+ * The one-time landing backfill (SPEC §7.2 migration rule), whenever the
+ * landing tables are new: each build's landing facts folded from its
+ * type-filtered events, its confirmed landing and transported identities,
+ * and a landing revision of 1 for every repository with a confirmed landing.
+ * Touches nothing else.
+ */
+async function backfillLandingFacts(tx: SQL): Promise<void> {
+  const builds = (await tx`SELECT slug, repo FROM builds`) as { slug: string; repo: string }[]
+  if (builds.length === 0) return
+  const facts = new Map<string, LandingFacts>(
+    builds.map((build) => [build.slug, initialLandingFacts()]),
+  )
+  for await (const row of eventPages(
+    tx,
+    `type IN (${sqlTextList(LANDING_FACT_EVENT_TYPES)})`,
+    [],
+  )) {
+    const target = facts.get(row.build)
+    if (target) foldLandingEvent(target, asEvent(row))
+  }
+  const rows: Record<string, unknown>[] = []
+  const transports: { slug: string; repo: string; identity: string }[] = []
+  const landed = new Set<string>()
+  for (const build of builds) {
+    const state = facts.get(build.slug)!
+    const landing = confirmedLanding(build.slug, state)
+    rows.push({
+      slug: build.slug,
+      repo: build.repo,
+      node: state.node,
+      merged_sha: state.mergedSha,
+      aborted: state.aborted,
+      pr_closed: state.prClosed,
+      contribution_landing: state.contributionLanding,
+      contribution: state.contribution,
+      landed_sha: landing?.sha ?? null,
+      landed_contribution: landing?.contribution ?? null,
+    })
+    if (landing === undefined) continue
+    landed.add(build.repo)
+    for (const identity of transportedBy(landing))
+      transports.push({ slug: build.slug, repo: build.repo, identity })
+  }
+  await insertBatches(
+    tx,
+    `INSERT INTO build_landing_facts (slug, repo, node, merged_sha, aborted, pr_closed,
+      contribution_landing, contribution, landed_sha, landed_contribution)
+     SELECT * FROM jsonb_to_recordset($1::text::jsonb) AS x(slug text, repo text, node boolean,
+      merged_sha text, aborted boolean, pr_closed boolean, contribution_landing text,
+      contribution jsonb, landed_sha text, landed_contribution jsonb)
+     ON CONFLICT (slug) DO NOTHING`,
+    rows,
+  )
+  await insertBatches(
+    tx,
+    `INSERT INTO build_landing_transports (slug, repo, identity)
+     SELECT * FROM jsonb_to_recordset($1::text::jsonb) AS x(slug text, repo text, identity text)
+     ON CONFLICT DO NOTHING`,
+    transports,
+  )
+  await insertBatches(
+    tx,
+    `INSERT INTO repo_landing_revisions (repo, revision)
+     SELECT repo, 1 FROM jsonb_to_recordset($1::text::jsonb) AS x(repo text)
+     ON CONFLICT (repo) DO NOTHING`,
+    [...landed].map((repo) => ({ repo })),
+  )
 }
 
 const BATCH = 1000

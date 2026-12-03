@@ -1417,6 +1417,50 @@ duties and due times are untouched and verdicts start empty. Version-1 and
 version-2 binaries leave version-3 triggers in place, so their writes keep the
 new facts exact.
 
+**Landing index.** Confirmed landing evidence is indexed too, so node
+availability, node transactions and node contribution recovery never list
+builds or fold repository digests. A build is a *confirmed landing* when its
+latest `pr.merged` carries a SHA, its latest terminal fact is not
+`build.aborted`, no `pr.closed` was recorded, and, for a node, its latest
+`node.contribution-recorded` names that merged SHA. A leaf landing transports
+its own `build:<slug>`; a node landing transports its recorded contribution.
+Deferred and mixed-version builds count like any other: the index reads
+landing facts, never a build's compatibility.
+
+`listLandings(repo, query)` answers `{ slug, sha, contribution? }[]` by slug
+and reads no event rows. `query` is either `{ slugs?, shas?, transports? }`,
+answering every confirmed landing whose slug, merged SHA or transported
+identity is a key (at least one and at most 1,000 nonblank keys in all), or
+`{ unrecordedNodes: true }`, answering every merged node whose contribution is
+not recorded at its merged SHA, with that SHA and no contribution, whatever
+its terminal or PR facts. Malformed, empty, oversized and mixed queries are
+rejected. A lookup costs its keys and its matches, never the repository's
+build or landing count. `getRepoLandingRevision(repo)` is a decimal counter,
+`"0"` for a repository with none, that moves exactly when some build's
+confirmed landing (its SHA or its contribution) changes; it is one row. A
+node's durable restack-availability fingerprint uses `landings:<revision>` as
+its landing component, so an unchanged revision reuses the assessment and any
+landing change invalidates it once. Stores written before the index assess
+each node once more after the upgrade.
+
+The SQL adapters keep `build_landing_facts` (the folded facts plus the
+answered `landed_sha` / `landed_contribution`), `build_landing_transports`
+and `repo_landing_revisions`, all by trigger at dispatch trigger version 4,
+with partial indexes on landed SHA and on unrecorded nodes. One sync step
+rewrites a build's transports and bumps the revision only when the answered
+landing differs from the stored one; Postgres runs it inside the event
+function after the facts row lock, keeping the facts-first lock order. A
+store without the tables gains them once, under the migration lock,
+backfilled from the type-filtered landing events, with revision 1 for each
+repository that has a landing; the version-3 backfill runs only when the
+installed version is below 3. Older binaries leave version-4 triggers in
+place. Each kernel operation reads landing evidence through a per-operation
+source that remembers each key once and chunks at the key limit: availability
+reads the revision only, a node transaction reads the forward closure of its
+witness's trailers and foreign proofs (plus the landings transporting each
+commit's original foreign identity), and recovery reads the unrecorded nodes
+and then the same closure.
+
 Two implementations of one contract (`packages/core/src/store/contract.ts` is the shared
 conformance suite):
 
@@ -5647,7 +5691,9 @@ feed and echoes `wake: true`, `/repos/:repo/wake-head` the wake head and
 the work-build index, echoing the applied `query` kind (a client requires the
 echo for the duty filters and slot candidates, which an older server would
 answer as every work build), `/repos/:repo/related-builds?childrenOf=|ticketId=`
-the related builds, and POST `/repos/:repo/slot-idle` records an idle slot
+the related builds, POST `/repos/:repo/landings` the landing index (echoing
+the applied `query` kind, which a client requires), `/repos/:repo/landing-revision`
+the landing revision, and POST `/repos/:repo/slot-idle` records an idle slot
 verdict. All of these routes authorize the repository before reading and
 support repositories with builds but no journal; a server without a route
 answers 404, which a client reports as a typed capability error and never
