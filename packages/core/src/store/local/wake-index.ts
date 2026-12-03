@@ -28,6 +28,7 @@ import {
 } from '../../kernel/node-polling'
 import {
   DISPATCH_FACT_EVENT_TYPES,
+  DISPATCH_FACT_V2_EVENT_TYPES,
   foldDispatchEvent,
   initialDispatchFacts,
   OPTIMIZATION_FOLD_EVENT_TYPES,
@@ -35,14 +36,17 @@ import {
   workDuties,
   type DispatchFacts,
 } from '../dispatch-facts'
-import type { ResolvedWorkBuildQuery } from '../wake-index'
+import type { ResolvedRelatedBuildQuery, ResolvedWorkBuildQuery } from '../wake-index'
 
-export const DISPATCH_FACTS_TRIGGER_VERSION = 1
+export const DISPATCH_FACTS_TRIGGER_VERSION = 2
 
 const V = `_v${DISPATCH_FACTS_TRIGGER_VERSION}`
 const ISO = (value: string) => `strftime('%Y-%m-%dT%H:%M:%fZ', ${value})`
 const J = (path: string) => `json_extract(NEW.payload, '${path}')`
 const TEXT = (path: string) => `NULLIF(${J(path)}, '')`
+/** A payload string at `path`, or NULL when it is absent or not a string. */
+const STR = (path: string) =>
+  `CASE WHEN json_type(NEW.payload, '${path}') = 'text' THEN ${J(path)} END`
 const FACTS = `UPDATE build_dispatch_facts SET`
 const ROW = `WHERE slug = NEW.build`
 
@@ -81,6 +85,26 @@ const onEvent = (name: string, when: string, body: string) =>
 const typeIs = (...types: string[]) =>
   types.length === 1 ? `NEW.type = '${types[0]}'` : `NEW.type IN (${sqlTextList(types)})`
 
+/** Record the nodes `paths` name as the build's node targets (insert-only). */
+const NODE_TARGETS = (...paths: string[]) =>
+  `INSERT OR IGNORE INTO build_node_targets(slug, repo, node)
+ SELECT b.slug, b.repo, t.node FROM builds b JOIN (${paths.map((path) => `SELECT ${STR(path)} AS node`).join(' UNION ALL ')}) t
+ WHERE b.slug = NEW.build AND t.node IS NOT NULL;`
+
+/** Clear the entered ticket wait. */
+const WAIT_CLEARED = `wait_id = NULL, wait_escalation = NULL`
+
+/** The v2 columns, added to a v1 table before the DDL's indexes name them. */
+export const DISPATCH_FACTS_V2_COLUMNS: readonly [string, string][] = [
+  ['wait_pending', 'INTEGER NOT NULL DEFAULT 0'],
+  ['wait_id', 'TEXT'],
+  ['wait_escalation', 'TEXT'],
+  ['pr_live', 'INTEGER NOT NULL DEFAULT 0'],
+  ['node_target', 'TEXT'],
+  ['ticket_id', 'TEXT'],
+  ['slot_idle_rules', 'TEXT'],
+]
+
 const ADVANCE_FOR_BUILD = `INSERT INTO repo_change_positions(repo, position) SELECT repo, 1 FROM builds WHERE slug = NEW.build
  ON CONFLICT(repo) DO UPDATE SET position = position + 1;`
 
@@ -117,7 +141,8 @@ CREATE TABLE IF NOT EXISTS build_dispatch_facts (
   head_sha TEXT,
   target_branch TEXT,
   work INTEGER NOT NULL DEFAULT 1,
-  due_at TEXT
+  due_at TEXT,
+  ${DISPATCH_FACTS_V2_COLUMNS.map(([name, type]) => `${name} ${type}`).join(',\n  ')}
 );
 CREATE INDEX IF NOT EXISTS build_dispatch_wake ON build_dispatch_facts(repo, wake_position);
 CREATE INDEX IF NOT EXISTS build_dispatch_work ON build_dispatch_facts(repo, slug) WHERE work = 1;
@@ -125,6 +150,19 @@ CREATE INDEX IF NOT EXISTS build_dispatch_due ON build_dispatch_facts(repo, due_
 CREATE INDEX IF NOT EXISTS build_dispatch_pr ON build_dispatch_facts(repo, pr_number, slug) WHERE work = 1;
 CREATE INDEX IF NOT EXISTS build_dispatch_sha ON build_dispatch_facts(repo, head_sha, slug) WHERE work = 1;
 CREATE INDEX IF NOT EXISTS build_dispatch_branch ON build_dispatch_facts(repo, target_branch, slug) WHERE work = 1;
+CREATE INDEX IF NOT EXISTS build_dispatch_execution ON build_dispatch_facts(repo, slug) WHERE execution_instance IS NOT NULL;
+CREATE INDEX IF NOT EXISTS build_dispatch_ticket_wait ON build_dispatch_facts(repo, slug) WHERE work = 1 AND (wait_pending = 1 OR wait_id IS NOT NULL);
+CREATE INDEX IF NOT EXISTS build_dispatch_node ON build_dispatch_facts(repo, slug) WHERE is_open = 1 AND node = 1;
+CREATE INDEX IF NOT EXISTS build_dispatch_open_pr ON build_dispatch_facts(repo, slug) WHERE is_open = 1 AND pr_live = 1 AND node_target IS NULL;
+CREATE INDEX IF NOT EXISTS build_dispatch_slot ON build_dispatch_facts(repo, slot_idle_rules, slug) WHERE is_open = 1;
+CREATE INDEX IF NOT EXISTS build_dispatch_ticket ON build_dispatch_facts(repo, ticket_id, slug) WHERE ticket_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS build_node_targets (
+  slug TEXT NOT NULL REFERENCES builds(slug) ON DELETE CASCADE,
+  repo TEXT NOT NULL,
+  node TEXT NOT NULL,
+  PRIMARY KEY (slug, node)
+);
+CREATE INDEX IF NOT EXISTS build_node_targets_node ON build_node_targets(repo, node, slug);
 CREATE TABLE IF NOT EXISTS build_pending_attachments (
   slug TEXT NOT NULL REFERENCES builds(slug) ON DELETE CASCADE,
   hosted_seq INTEGER NOT NULL,
@@ -147,9 +185,10 @@ CREATE TABLE IF NOT EXISTS repo_wake_positions (repo TEXT PRIMARY KEY, position 
 CREATE TRIGGER IF NOT EXISTS ab_dispatch_builds_created${V} AFTER INSERT ON builds BEGIN
  INSERT INTO repo_change_positions(repo, position) VALUES (NEW.repo, 1)
  ON CONFLICT(repo) DO UPDATE SET position = position + 1;
- INSERT INTO build_dispatch_facts(slug, repo, wake_position)
- SELECT NEW.slug, NEW.repo, position FROM repo_change_positions WHERE repo = NEW.repo
- ON CONFLICT(slug) DO UPDATE SET wake_position = excluded.wake_position;
+ INSERT INTO build_dispatch_facts(slug, repo, wake_position, ticket_id)
+ SELECT NEW.slug, NEW.repo, position, CASE WHEN json_valid(NEW.ticket) THEN json_extract(NEW.ticket, '$.id') END
+ FROM repo_change_positions WHERE repo = NEW.repo
+ ON CONFLICT(slug) DO UPDATE SET wake_position = excluded.wake_position, ticket_id = excluded.ticket_id;
  UPDATE build_change_positions SET position = MAX(position,
   (SELECT p.position FROM repo_change_positions p WHERE p.repo = NEW.repo)) WHERE slug = NEW.slug;
  INSERT INTO repo_wake_positions(repo, position)
@@ -173,15 +212,48 @@ ${onEvent(
   typeIs('build.created'),
   `${FACTS} node = COALESCE(${J('$.kind')} = 'node', 0),
  target_branch = COALESCE(${TEXT('$.baseBranch')}, target_branch),
- node_command_at = CASE WHEN ${J('$.kind')} = 'node' THEN COALESCE(node_command_at, ${ISO('NEW.ts')}) ELSE node_command_at END ${ROW};`,
+ node_target = ${STR('$.target.build')},
+ node_command_at = CASE WHEN ${J('$.kind')} = 'node' THEN COALESCE(node_command_at, ${ISO('NEW.ts')}) ELSE node_command_at END ${ROW};
+ ${NODE_TARGETS('$.target.build')}`,
 )}
+${onEvent(
+  'parent_targets',
+  typeIs('node.parent-requested', 'node.parent-accepted'),
+  NODE_TARGETS('$.old.target.build', '$.next.target.build'),
+)}
+${onEvent('wait_requested', typeIs('wait.requested'), `${FACTS} wait_pending = 1 ${ROW};`)}
+${onEvent('wait_refused', typeIs('wait.refused'), `${FACTS} wait_pending = 0 ${ROW};`)}
+${onEvent(
+  'wait_entered',
+  typeIs('wait.entered'),
+  `${FACTS} wait_pending = 0 ${ROW};
+ ${FACTS} wait_id = ${J('$.id')}, wait_escalation = ${J('$.escalation')}
+ ${ROW} AND ${STR('$.id')} IS NOT NULL AND ${STR('$.escalation')} IS NOT NULL;`,
+)}
+${onEvent(
+  'wait_ended',
+  typeIs('wait.ended'),
+  `${FACTS} ${WAIT_CLEARED} ${ROW} AND wait_id = ${STR('$.id')};`,
+)}
+${onEvent(
+  'wait_answered',
+  typeIs('escalation.answered'),
+  `${FACTS} ${WAIT_CLEARED} ${ROW} AND wait_escalation = ${STR('$.id')};`,
+)}
+${onEvent(
+  'wait_unresolvable',
+  `${typeIs('escalation.raised')} AND ${J('$.policyCause')} = 'wait-unresolvable'`,
+  `${FACTS} ${WAIT_CLEARED} ${ROW};`,
+)}
+${onEvent('pr_conflicted', typeIs('pr.conflicted'), `${FACTS} pr_live = 1 ${ROW};`)}
+${onEvent('pr_closed', typeIs('pr.closed'), `${FACTS} pr_live = 0 ${ROW};`)}
 ${onEvent('completed', typeIs('build.completed'), `${FACTS} terminal_seen = 1 ${ROW};`)}
 ${onEvent(
   'aborted',
   typeIs('build.aborted'),
   `${FACTS} janitor_due = CASE WHEN terminal_seen = 0 THEN NULL ELSE janitor_due END, terminal_seen = 1 ${ROW};`,
 )}
-${onEvent('merged', typeIs('pr.merged'), `${FACTS} merged_seen = 1 ${ROW};`)}
+${onEvent('merged', typeIs('pr.merged'), `${FACTS} merged_seen = 1, pr_live = 0 ${ROW};`)}
 ${onEvent(
   'workspace_open',
   typeIs('workspace.provisioned', 'workspace.cleanup-required'),
@@ -213,7 +285,7 @@ ${onEvent('janitor_recovered', typeIs('build.janitor-recovered'), `${FACTS} jani
 ${onEvent(
   'pr',
   typeIs('pr.opened', 'finalize.completed'),
-  `${FACTS} pr_number = COALESCE(${J('$.pr.number')}, pr_number),
+  `${FACTS} pr_live = 1, pr_number = COALESCE(${J('$.pr.number')}, pr_number),
  head_sha = COALESCE(${TEXT('$.pr.headSha')}, head_sha) ${ROW};`,
 )}
 ${onEvent(
@@ -244,7 +316,8 @@ ${onEvent(
 ${onEvent(
   'reparented',
   typeIs('node.parent-accepted'),
-  `${FACTS} target_branch = COALESCE(${TEXT('$.next.branch')}, target_branch) ${ROW} AND node = 1;`,
+  `${FACTS} target_branch = COALESCE(${TEXT('$.next.branch')}, target_branch),
+ node_target = ${STR('$.next.target.build')} ${ROW} AND node = 1;`,
 )}
 ${onEvent(
   'branch',
@@ -326,6 +399,9 @@ CREATE TRIGGER IF NOT EXISTS ab_dispatch_repo_wake${V} AFTER INSERT ON repo_even
  INSERT INTO repo_wake_positions(repo, position)
  SELECT repo, position FROM repo_change_positions WHERE repo = NEW.repo
  ON CONFLICT(repo) DO UPDATE SET position = MAX(position, excluded.position); END;
+CREATE TRIGGER IF NOT EXISTS ab_dispatch_slot_changed${V} AFTER UPDATE OF position ON build_change_positions
+ WHEN NEW.position <> OLD.position BEGIN
+ UPDATE build_dispatch_facts SET slot_idle_rules = NULL WHERE slug = NEW.slug AND slot_idle_rules IS NOT NULL; END;
 CREATE TRIGGER IF NOT EXISTS ab_dispatch_derive_inserted${V} AFTER INSERT ON build_dispatch_facts BEGIN
  UPDATE build_dispatch_facts SET work = ${WORK_EXPR}, due_at = ${DUE_EXPR} WHERE slug = NEW.slug; END;
 CREATE TRIGGER IF NOT EXISTS ab_dispatch_derive_updated${V}
@@ -356,7 +432,35 @@ export function workBuildsQuery(
   const select = (index: string, where: string, order: string) =>
     `SELECT ${WORK_BUILD_COLUMNS} FROM build_dispatch_facts f INDEXED BY ${index}
 WHERE f.repo = ? AND f.work = 1${where} ORDER BY ${order}`
+  const flag = (index: string, where: string) =>
+    `SELECT ${WORK_BUILD_COLUMNS} FROM build_dispatch_facts f INDEXED BY ${index}
+WHERE f.repo = ? AND ${where} ORDER BY f.slug`
   switch (query.kind) {
+    case 'execution':
+      return {
+        sql: flag('build_dispatch_execution', 'f.execution_instance IS NOT NULL'),
+        params: [repo],
+      }
+    case 'ticketWait':
+      return {
+        sql: flag(
+          'build_dispatch_ticket_wait',
+          'f.work = 1 AND (f.wait_pending = 1 OR f.wait_id IS NOT NULL)',
+        ),
+        params: [repo],
+      }
+    case 'node':
+      return { sql: flag('build_dispatch_node', 'f.is_open = 1 AND f.node = 1'), params: [repo] }
+    case 'openPr':
+      return {
+        sql: flag(
+          'build_dispatch_open_pr',
+          'f.is_open = 1 AND f.pr_live = 1 AND f.node_target IS NULL',
+        ),
+        params: [repo],
+      }
+    case 'slotCandidates':
+      return { sql: SLOT_CANDIDATES_SQL, params: [repo, query.value] }
     case 'all':
       return { sql: select('build_dispatch_work', '', 'f.slug'), params: [repo] }
     case 'dueBy':
@@ -384,6 +488,51 @@ WHERE f.repo = ? AND f.work = 1${where} ORDER BY ${order}`
         params: [repo, query.value],
       }
   }
+}
+
+/**
+ * Open builds without an idle verdict under the rules `?2`: three disjoint
+ * ranges of the slot index (no verdict, and verdicts under rules sorting
+ * before and after `?2`), never a `<>` that would scan every build recorded
+ * idle under `?2`. Each joins its change position.
+ */
+export const SLOT_CANDIDATES_SQL = [
+  'f.slot_idle_rules IS NULL',
+  'f.slot_idle_rules < ?2',
+  'f.slot_idle_rules > ?2',
+]
+  .map(
+    (range) => `SELECT ${WORK_BUILD_COLUMNS}, CAST(c.position AS TEXT) AS "changePosition"
+FROM build_dispatch_facts f INDEXED BY build_dispatch_slot
+LEFT JOIN build_change_positions c ON c.slug = f.slug
+WHERE f.repo = ?1 AND f.is_open = 1 AND ${range}`,
+  )
+  .join('\nUNION ALL\n')
+  .concat('\nORDER BY slug')
+
+/** Record an idle verdict: only while the build is open and its change
+ * position is exactly `?4`. One statement, so no write lands between the
+ * check and the update. */
+export const SLOT_IDLE_SQL = `UPDATE build_dispatch_facts SET slot_idle_rules = ?3
+WHERE slug = ?1 AND repo = ?2 AND is_open = 1
+AND (SELECT position FROM build_change_positions WHERE slug = ?1) = ?4`
+
+/** `listRelatedBuilds`: a range of the node-target or ticket index. */
+export function relatedBuildsQuery(
+  repo: string,
+  query: ResolvedRelatedBuildQuery,
+): { sql: string; params: string[] } {
+  return query.kind === 'childrenOf'
+    ? {
+        sql: `SELECT slug FROM build_node_targets INDEXED BY build_node_targets_node
+WHERE repo = ? AND node = ? ORDER BY slug`,
+        params: [repo, query.value],
+      }
+    : {
+        sql: `SELECT slug FROM build_dispatch_facts INDEXED BY build_dispatch_ticket
+WHERE repo = ? AND ticket_id = ? ORDER BY slug`,
+        params: [repo, query.value],
+      }
 }
 
 const VERSIONED = /^ab_dispatch_.*_v(\d+)$/
@@ -425,8 +574,22 @@ export function ensureDispatchFacts(sqlite: Database): void {
             "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'build_dispatch_facts'",
           )
           .get() === null
+      if (!fresh) {
+        // A v1 table: add the v2 columns before the DDL's indexes name them.
+        const columns = new Set(
+          (
+            sqlite.query("SELECT name FROM pragma_table_info('build_dispatch_facts')").all() as {
+              name: string
+            }[]
+          ).map((row) => row.name),
+        )
+        for (const [name, type] of DISPATCH_FACTS_V2_COLUMNS)
+          if (!columns.has(name))
+            sqlite.exec(`ALTER TABLE build_dispatch_facts ADD COLUMN ${name} ${type}`)
+      }
       sqlite.exec(DISPATCH_FACTS_DDL)
       if (fresh) backfillDispatchFacts(sqlite)
+      else backfillDispatchFactsV2(sqlite)
     })
     .immediate()
 }
@@ -448,7 +611,7 @@ export function backfillDispatchFacts(sqlite: Database): void {
   const builds = sqlite
     .query(
       `SELECT b.slug AS slug, b.repo AS repo, b.lease_holder AS leaseHolder, b.lease_expires_at AS leaseExpiresAt,
-       CAST(COALESCE(c.position, 0) AS TEXT) AS position, o.slug IS NOT NULL AS open
+       CAST(COALESCE(c.position, 0) AS TEXT) AS position, o.slug IS NOT NULL AS open, ${TICKET_ID} AS ticketId
        FROM builds b LEFT JOIN build_change_positions c ON c.slug = b.slug LEFT JOIN open_builds o ON o.slug = b.slug`,
     )
     .all() as {
@@ -458,6 +621,7 @@ export function backfillDispatchFacts(sqlite: Database): void {
     leaseExpiresAt: string | null
     position: string
     open: number
+    ticketId: string | null
   }[]
   if (builds.length === 0) return
   const latest = new Map(
@@ -547,10 +711,12 @@ export function backfillDispatchFacts(sqlite: Database): void {
     `INSERT INTO build_dispatch_facts (slug, repo, wake_position, node, is_open, merged_seen, workspace_open,
      terminal_seen, reclaim_pending, rejection_pending, execution_instance, audit_pending, janitor_due,
      node_idle_due, node_command_at, node_diverged_at, lease_due, optimization_state, optimization_version,
-     optimization_written_through, optimization_folded_through, optimization_due, pr_number, head_sha, target_branch)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     optimization_written_through, optimization_folded_through, optimization_due, pr_number, head_sha, target_branch,
+     ${V2_FACT_COLUMNS.join(', ')})
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(slug) DO NOTHING`,
   )
+  const target = sqlite.query(NODE_TARGET_INSERT)
   const attachment = sqlite.query(
     'INSERT OR IGNORE INTO build_pending_attachments(slug, hosted_seq) VALUES (?, ?)',
   )
@@ -594,7 +760,9 @@ export function backfillDispatchFacts(sqlite: Database): void {
       state.prNumber,
       state.headSha,
       state.targetBranch,
+      ...v2Values(state, build.ticketId),
     )
+    for (const node of state.nodeTargets) target.run(build.slug, build.repo, node)
     for (const seq of state.pendingAttachments) attachment.run(build.slug, seq)
     for (const proposal of state.pendingRejections) rejection.run(build.slug, proposal)
     if (node)
@@ -611,4 +779,60 @@ export function backfillDispatchFacts(sqlite: Database): void {
     'INSERT INTO repo_wake_positions(repo, position) VALUES (?, ?) ON CONFLICT(repo) DO UPDATE SET position = MAX(position, excluded.position)',
   )
   for (const [repo, position] of heads) head.run(repo, position)
+}
+
+const TICKET_ID = `CASE WHEN json_valid(b.ticket) THEN json_extract(b.ticket, '$.id') END`
+
+/** The v2 fact columns the backfills write, in `v2Values` order. */
+const V2_FACT_COLUMNS = [
+  'wait_pending',
+  'wait_id',
+  'wait_escalation',
+  'pr_live',
+  'node_target',
+  'ticket_id',
+]
+
+const v2Values = (state: DispatchFacts, ticketId: string | null) => [
+  state.waitPending ? 1 : 0,
+  state.waitId,
+  state.waitEscalation,
+  state.prLive ? 1 : 0,
+  state.nodeTarget,
+  ticketId,
+]
+
+const NODE_TARGET_INSERT =
+  'INSERT OR IGNORE INTO build_node_targets(slug, repo, node) VALUES (?, ?, ?)'
+
+/**
+ * The one-time v1 → v2 upgrade backfill (SPEC §7.2 migration rule): the
+ * ticket-wait, live-PR and node-target facts folded from the type-filtered
+ * events, and the ticket id from `builds.ticket`. Writes only the v2 columns
+ * and `build_node_targets`; wake positions, duties and due times are never
+ * touched, and idle slot verdicts start empty.
+ */
+export function backfillDispatchFactsV2(sqlite: Database): void {
+  const builds = sqlite
+    .query(`SELECT b.slug AS slug, b.repo AS repo, ${TICKET_ID} AS ticketId FROM builds b`)
+    .all() as { slug: string; repo: string; ticketId: string | null }[]
+  const facts = new Map(builds.map((build) => [build.slug, initialDispatchFacts()]))
+  const select = sqlite.query(
+    `SELECT build, seq, ts, type, payload FROM events INDEXED BY events_type_build_seq
+     WHERE type IN (${sqlTextList(DISPATCH_FACT_V2_EVENT_TYPES)}) ORDER BY build, seq`,
+  )
+  for (const row of select.iterate() as Iterable<EventRow>) {
+    const target = facts.get(row.build)
+    if (target) foldDispatchEvent(target, parseRow(row), { nodePoll: false })
+  }
+  const update = sqlite.query(
+    `UPDATE build_dispatch_facts SET ${V2_FACT_COLUMNS.map((column) => `${column} = ?`).join(', ')},
+     slot_idle_rules = NULL WHERE slug = ?`,
+  )
+  const target = sqlite.query(NODE_TARGET_INSERT)
+  for (const build of builds) {
+    const state = facts.get(build.slug)!
+    update.run(...v2Values(state, build.ticketId), build.slug)
+    for (const node of state.nodeTargets) target.run(build.slug, build.repo, node)
+  }
 }

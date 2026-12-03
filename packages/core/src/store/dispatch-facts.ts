@@ -48,7 +48,35 @@ export const DISPATCH_FACT_EVENT_TYPES = [
   'target.moved',
   'target.rewritten',
   'target.rewrite-cleared',
+  'wait.requested',
+  'wait.refused',
+  'wait.entered',
+  'wait.ended',
+  'escalation.raised',
+  'escalation.answered',
+  'pr.conflicted',
+  'pr.closed',
+  'node.parent-requested',
 ] as const
+
+/** The event types the v2 facts (ticket waits, live PRs, node targets) read:
+ * the upgrade backfill from v1 selects exactly these. */
+export const DISPATCH_FACT_V2_EVENT_TYPES = [
+  'build.created',
+  'wait.requested',
+  'wait.refused',
+  'wait.entered',
+  'wait.ended',
+  'escalation.raised',
+  'escalation.answered',
+  'pr.opened',
+  'finalize.completed',
+  'pr.conflicted',
+  'pr.merged',
+  'pr.closed',
+  'node.parent-requested',
+  'node.parent-accepted',
+] as const satisfies readonly (typeof DISPATCH_FACT_EVENT_TYPES)[number][]
 
 /** Every type `foldsIntoOptimization` accepts, listed so the SQL triggers and
  * the gap read can name them without loading the catalog; a unit test holds
@@ -109,6 +137,22 @@ export interface DispatchFacts {
   prNumber: number | null
   headSha: string | null
   targetBranch: string | null
+  /** A ticket wait was requested and has neither been entered nor refused
+   * (the digest's `waitPending`). */
+  waitPending: boolean
+  /** The entered ticket wait that has not ended (the digest's `ticketWait`). */
+  waitId: string | null
+  waitEscalation: string | null
+  /** The latest PR fact leaves a PR open or conflicted. */
+  prLive: boolean
+  /** The node this build targets now: `build.created`'s `target.build`, moved
+   * by a node's accepted reparent; null for a root build. */
+  nodeTarget: string | null
+  /** Every node any target or parent move has named, insert-only (the
+   * digest's `nodeTargets`). */
+  nodeTargets: Set<string>
+  /** The ticket id recorded at creation; set by the adapter, not the fold. */
+  ticketId: string | null
 }
 
 export function initialDispatchFacts(): DispatchFacts {
@@ -132,6 +176,13 @@ export function initialDispatchFacts(): DispatchFacts {
     prNumber: null,
     headSha: null,
     targetBranch: null,
+    waitPending: false,
+    waitId: null,
+    waitEscalation: null,
+    prLive: false,
+    nodeTarget: null,
+    nodeTargets: new Set(),
+    ticketId: null,
   }
 }
 
@@ -164,6 +215,25 @@ const text = (value: unknown): string | null =>
 
 const REJECTION_EXEMPT = new Set(['accepted', 'merged-unmeasured'])
 
+const targetBuild = (value: unknown): string | null => {
+  const build = field(value, 'target', 'build')
+  return typeof build === 'string' ? build : null
+}
+
+/** The node slugs one event names, as the digest's `nodeTargets` reads them:
+ * a `build.created` target, or either side of a node parent move. */
+export function nodeTargetsOf(event: { type: string; payload: unknown }): string[] {
+  if (event.type === 'build.created') {
+    const build = targetBuild(event.payload)
+    return build === null ? [] : [build]
+  }
+  if (event.type !== 'node.parent-requested' && event.type !== 'node.parent-accepted') return []
+  return [
+    targetBuild(field(event.payload, 'old')),
+    targetBuild(field(event.payload, 'next')),
+  ].filter((build): build is string => build !== null)
+}
+
 /**
  * Fold one build event into `facts`, in place, in log order. Each event does
  * O(1) work, side sets and the (at most eight) observation entries included.
@@ -181,6 +251,7 @@ export function foldDispatchEvent(
     case 'build.created':
       facts.node = field(payload, 'kind') === 'node'
       facts.targetBranch = text(field(payload, 'baseBranch')) ?? facts.targetBranch
+      facts.nodeTarget = targetBuild(payload)
       break
     case 'build.completed':
       facts.terminalSeen = true
@@ -192,6 +263,48 @@ export function foldDispatchEvent(
       break
     case 'pr.merged':
       facts.mergedSeen = true
+      facts.prLive = false
+      break
+    case 'pr.closed':
+      facts.prLive = false
+      break
+    case 'pr.conflicted':
+      facts.prLive = true
+      break
+    // The digest's ticket-wait fold, exactly.
+    case 'wait.requested':
+      facts.waitPending = true
+      break
+    case 'wait.refused':
+      facts.waitPending = false
+      break
+    case 'wait.entered': {
+      facts.waitPending = false
+      const id = field(payload, 'id')
+      const escalation = field(payload, 'escalation')
+      if (typeof id === 'string' && typeof escalation === 'string') {
+        facts.waitId = id
+        facts.waitEscalation = escalation
+      }
+      break
+    }
+    case 'wait.ended':
+      if (facts.waitId !== null && field(payload, 'id') === facts.waitId) {
+        facts.waitId = null
+        facts.waitEscalation = null
+      }
+      break
+    case 'escalation.answered':
+      if (facts.waitEscalation !== null && field(payload, 'id') === facts.waitEscalation) {
+        facts.waitId = null
+        facts.waitEscalation = null
+      }
+      break
+    case 'escalation.raised':
+      if (field(payload, 'policyCause') === 'wait-unresolvable') {
+        facts.waitId = null
+        facts.waitEscalation = null
+      }
       break
     case 'workspace.provisioned':
     case 'workspace.cleanup-required':
@@ -253,6 +366,7 @@ export function foldDispatchEvent(
       break
     case 'pr.opened':
     case 'finalize.completed': {
+      facts.prLive = true
       const number = field(payload, 'pr', 'number')
       if (typeof number === 'number') facts.prNumber = number
       facts.headSha = text(field(payload, 'pr', 'headSha')) ?? facts.headSha
@@ -279,8 +393,10 @@ export function foldDispatchEvent(
       break
     // A node's accepted reparent moves its destination at once.
     case 'node.parent-accepted':
-      if (facts.node)
+      if (facts.node) {
         facts.targetBranch = text(field(payload, 'next', 'branch')) ?? facts.targetBranch
+        facts.nodeTarget = targetBuild(field(payload, 'next'))
+      }
       break
     case 'target.moved':
     case 'target.rewritten':
@@ -288,6 +404,11 @@ export function foldDispatchEvent(
       facts.targetBranch = text(field(payload, 'branch')) ?? facts.targetBranch
       break
   }
+  for (const node of nodeTargetsOf(event))
+    if (!facts.nodeTargets.has(node)) {
+      facts.nodeTargets.add(node)
+      touched++
+    }
   if (facts.node && opts.nodePoll !== false) touched += foldNodePoll(facts, event)
   return touched
 }
@@ -420,6 +541,8 @@ export interface WorkBuildRow {
   prNumber: number | string | null
   headSha: string | null
   targetBranch: string | null
+  /** Selected only by `slotCandidates`. */
+  changePosition?: string | number | bigint | null
 }
 
 /** The SQL select list that yields a `WorkBuildRow` from `build_dispatch_facts`
@@ -459,5 +582,20 @@ export function workBuildFromRow(row: WorkBuildRow): WorkBuild | undefined {
   facts.prNumber = row.prNumber === null ? null : Number(row.prNumber)
   facts.headSha = row.headSha
   facts.targetBranch = row.targetBranch
-  return toWorkBuild(row.slug, facts, String(row.wakePosition))
+  const build = toWorkBuild(row.slug, facts, String(row.wakePosition))
+  if (build && row.changePosition !== undefined && row.changePosition !== null)
+    build.changePosition = String(row.changePosition)
+  return build
+}
+
+/** Whether a build's facts put it on a ticket wait (`ticketWait` filter). */
+export function onTicketWait(facts: Pick<DispatchFacts, 'waitPending' | 'waitId'>): boolean {
+  return facts.waitPending || facts.waitId !== null
+}
+
+/** Whether a build's facts make it an open root PR candidate (`openPr`). */
+export function openRootPrCandidate(
+  facts: Pick<DispatchFacts, 'open' | 'prLive' | 'nodeTarget'>,
+): boolean {
+  return facts.open && facts.prLive && facts.nodeTarget === null
 }

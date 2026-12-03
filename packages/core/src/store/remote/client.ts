@@ -1,7 +1,14 @@
 import { StoreWriteTooLargeError } from './errors'
 import {
+  relatedBuildQueryParams,
+  resolveRelatedBuildQuery,
+  resolveSlotIdle,
   resolveWorkBuildQuery,
+  workBuildQueryNeedsEcho,
   workBuildQueryParams,
+  type RelatedBuild,
+  type RelatedBuildQuery,
+  type SlotIdleVerdict,
   type WorkBuild,
   type WorkBuildQuery,
 } from '../wake-index'
@@ -183,6 +190,8 @@ import {
   repoWakeHeadSchema,
   wakeFeedSchema,
   workBuildsSchema,
+  relatedBuildsSchema,
+  slotIdleSchema,
   conditionalEventResponseSchema,
   conditionalRepoEventResponseSchema,
   conditionalSessionEventResponseSchema,
@@ -1415,13 +1424,18 @@ export class RemoteBuildStore implements BuildStore {
   }
 
   async listWorkBuilds(repo: string, query?: WorkBuildQuery): Promise<WorkBuild[]> {
+    const resolved = resolveWorkBuildQuery(query)
     const body = await this.buildFeedRequest(
       'workBuilds',
       repo,
       'work-builds',
-      workBuildQueryParams(resolveWorkBuildQuery(query)),
+      workBuildQueryParams(resolved),
       workBuildsSchema,
     )
+    // An older server ignores the filter it does not know and answers every
+    // work build: a typed capability error, never that answer as the filter's.
+    if (workBuildQueryNeedsEcho(resolved) && body.query !== resolved.kind)
+      throw new BuildFeedUnsupportedError('workBuildFilters')
     // Rebuilt field by field, like `listMergedBuildsPage`.
     return body.builds.map((build) => ({
       slug: build.slug,
@@ -1443,7 +1457,32 @@ export class RemoteBuildStore implements BuildStore {
       ...(build.prNumber !== undefined ? { prNumber: build.prNumber } : {}),
       ...(build.headSha !== undefined ? { headSha: build.headSha } : {}),
       ...(build.targetBranch !== undefined ? { targetBranch: build.targetBranch } : {}),
+      ...(build.changePosition !== undefined ? { changePosition: build.changePosition } : {}),
     }))
+  }
+
+  async listRelatedBuilds(repo: string, query: RelatedBuildQuery): Promise<RelatedBuild[]> {
+    const body = await this.buildFeedRequest(
+      'relatedBuilds',
+      repo,
+      'related-builds',
+      relatedBuildQueryParams(resolveRelatedBuildQuery(query)),
+      relatedBuildsSchema,
+    )
+    return body.builds.map((build) => ({ slug: build.slug }))
+  }
+
+  async recordSlotIdle(repo: string, slug: string, verdict: SlotIdleVerdict): Promise<boolean> {
+    const { position, rules } = resolveSlotIdle(verdict)
+    const body = await this.buildFeedRequest(
+      'slotIdle',
+      repo,
+      'slot-idle',
+      new URLSearchParams(),
+      slotIdleSchema,
+      { slug, position, rules },
+    )
+    return body.recorded
   }
 
   async listBuildsPage(repo: string, opts: BuildPageOptions = {}): Promise<BuildPage> {
@@ -1527,14 +1566,33 @@ export class RemoteBuildStore implements BuildStore {
       | 'mergedBuildPage'
       | 'wakeFeed'
       | 'wakeHead'
-      | 'workBuilds',
+      | 'workBuilds'
+      | 'relatedBuilds'
+      | 'slotIdle',
     repo: string,
-    route: 'changed-builds' | 'build-page' | 'merged-build-page' | 'wake-head' | 'work-builds',
+    route:
+      | 'changed-builds'
+      | 'build-page'
+      | 'merged-build-page'
+      | 'wake-head'
+      | 'work-builds'
+      | 'related-builds'
+      | 'slot-idle',
     query: URLSearchParams,
     schema: { parse: (data: unknown) => T },
+    /** A body makes it a POST: a cache write, safe to retry. */
+    payload?: unknown,
   ): Promise<T> {
     const search = query.size === 0 ? '' : `?${query}`
-    const response = await this.raw('GET', `${this.repoPath(repo)}/${route}${search}`)
+    const method = payload === undefined ? 'GET' : 'POST'
+    const response = await this.raw(
+      method,
+      `${this.repoPath(repo)}/${route}${search}`,
+      payload,
+      undefined,
+      undefined,
+      'idempotent',
+    )
     if (response.ok) return schema.parse(await response.json())
     const body = errorBodySchema.safeParse(
       await response
@@ -1547,9 +1605,9 @@ export class RemoteBuildStore implements BuildStore {
       ((response.status === 501 && body.data.kind === 'unsupported-operation') ||
         (response.status === 404 &&
           body.data.kind === 'not-found' &&
-          (body.data.error === `no route: GET /repos/:repo/${route}` ||
+          (body.data.error === `no route: ${method} /repos/:repo/${route}` ||
             body.data.error ===
-              `no route: GET ${new URL(`${this.base}${this.repoPath(repo)}/${route}`).pathname}` ||
+              `no route: ${method} ${new URL(`${this.base}${this.repoPath(repo)}/${route}`).pathname}` ||
             body.data.error === `unknown repo "${repo}"`)))
     )
       throw new BuildFeedUnsupportedError(capability)
