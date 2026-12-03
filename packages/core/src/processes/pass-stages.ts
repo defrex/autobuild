@@ -1,98 +1,56 @@
 /**
- * Stage fairness for a bounded dispatcher pass (#1409). Pure: shares, the
- * rotation rule, the per-pass stage record and its rendering. The Dispatcher
- * owns the clock reads and the store writes.
+ * Priority-ordered place queue for a bounded dispatcher pass (#1495). Pure:
+ * floor sizing, per-place time limits, pending-first ordering, the per-pass
+ * place record and its rendering. The Dispatcher owns the clock reads and
+ * store writes.
  *
- * A stage that starts at `t` with `R = deadlineAt − t` left may start new
- * items until `t + share × R`; intake runs to the work deadline. Each part (a
- * loop or single-call helper) inside a stage always gets its first item while
- * the work deadline has not passed, so one helper cannot starve its siblings
- * and no stage can consume a whole pass.
+ * A bounded pass reserves a floor at the end of its window for admission and
+ * intake (#1460, `boundedPassPlan`):
  *
- * A bounded pass also reserves a floor at the end of its window for
- * admission and intake (#1460, `boundedPassPlan`): the seven earlier stages
- * take their shares of the time before the floor and start nothing once it
- * begins, not even a part's first item; admission starts nothing after
- * `intakeAt`; intake stops claiming `SCAN_COMPLETION_RESERVE_MS` before the
- * work deadline so its due scan completes.
+ *   F = min( max(4p, W/3), W/2 )        admission + intake floor
+ *   I = min( F/2, p + 10 s + 5 s )      intake's reserve inside the floor
  *
- * Continuations (#1491), running builds Autobuild owes their next run, are
- * launched ahead of every non-exempt admission or claim in a bounded pass:
- * in the first stage after urgent and manual journaled starts and carried
- * builds, in their own stage after settlement (share 1, so to the floor),
- * and in the floor after urgent and manual starts. None is ever
- * share-limited; the floor and `intakeAt` stop them, and whatever a pass
- * cannot reach is carried to the next pass's first stage.
+ * Before the floor (`floorAt = deadlineAt − F`), the pass serves places in
+ * priority order:
+ *   1. `store-settlement` — store-only settlement of ended executions (all time before floor)
+ *   2. `continuations` — running builds' next phases or relaunches (all time before floor)
+ *   3. `settlement` — provider/forge settlement and liveness (until half time left before floor)
+ *   4. `waits` — ticket waits on cadence (first item while before floor, then half time left)
+ *   5. `woken` — woken builds by priority and repo-scoped wake work (half time left)
+ *   6. `due` — due builds, safety polls, pending/sweep, backstop, retries (half time left)
+ *
+ * Inside the floor:
+ *   7. `early-starts` — urgent and manual start requests (until `intakeAt`)
+ *   8. `floor-continuations` — continuations not yet served (until `intakeAt`)
+ *   9. `admission` — remaining admission, carried preparations/parked, nodes (until `intakeAt`)
+ *  10. `intake` — ready-ticket scan, claims, late starts, retries, harvest, context (claims until `intakeCut`)
  */
 import {
   MAX_PASS_STATE_PENDING,
   MAX_STAGE_ADMISSIONS,
-  OWED_PASS_PARTS,
-  PASS_STAGE_NAMES,
-  PASS_STAGE_PART_NAMES,
+  PASS_PLACE_NAMES,
+  PASS_PLACE_STOPS,
+  type RepositoryEventPayload,
 } from '../events/repository'
 import type { BuildPriority } from '../ports/types'
 
-export { OWED_PASS_PARTS, PASS_STAGE_NAMES, PASS_STAGE_PART_NAMES }
+export { PASS_PLACE_NAMES, PASS_PLACE_STOPS }
 
-export type PassStage = (typeof PASS_STAGE_NAMES)[number]
-export type PassStagePart = (typeof PASS_STAGE_PART_NAMES)[number]
-export type OwedPassPart = (typeof OWED_PASS_PARTS)[number]
-export type PassStop = 'share' | 'deadline'
-/** Per owed loop, the items a bounded pass listed and did not reach (#1510). */
-export type PassOwed = Partial<Record<OwedPassPart, string[]>>
+export type PassPlace = (typeof PASS_PLACE_NAMES)[number]
+export type PassPlaceStop = (typeof PASS_PLACE_STOPS)[number]
 
-/** Each stage's parts, in the order its helpers run. */
-export const PASS_STAGE_PARTS: Record<PassStage, readonly PassStagePart[]> = {
-  deferred: ['deferred', 'continuations'],
-  settlement: ['executions', 'harvest', 'sandboxes'],
-  continuations: ['continuations'],
-  preparations: ['preparations'],
-  janitor: ['janitor'],
-  recovery: ['handbacks', 'dispatches', 'resume'],
-  sweep: ['waits', 'sweep'],
-  admission: ['starts', 'continuations', 'nodes'],
-  intake: ['tickets', 'parked', 'starts', 'harvest-trigger', 'context'],
-}
-
-/** The share of the time left when a stage starts that it may spend starting
- * new items. Intake's 1 runs it to the work deadline, and continuations' 1 to
- * the floor. A bounded pass applies the seven pre-floor shares to the time
- * before its floor; admission's share is read only by `stageCut`'s
- * unbounded-era callers, since a bounded pass runs admission to `intakeAt`
- * (#1460). */
-export const PASS_STAGE_SHARES: Record<PassStage, number> = {
-  deferred: 1 / 2,
-  settlement: 1 / 4,
-  continuations: 1,
-  preparations: 1 / 4,
-  janitor: 1 / 2,
-  recovery: 1 / 4,
-  sweep: 1 / 2,
-  admission: 1 / 4,
-  intake: 1,
-}
-
-/** The instant after which `stage` starts no further item, beyond the first
- * one of each of its parts. */
-export function stageCut(stage: PassStage, startedAt: number, deadlineAt: number): number {
-  if (stage === 'intake') return deadlineAt
-  return startedAt + PASS_STAGE_SHARES[stage] * Math.max(0, deadlineAt - startedAt)
-}
-
-/** The stages that run before a bounded pass's admission and intake floor. */
-export const PRE_FLOOR_STAGES: readonly PassStage[] = [
-  'deferred',
-  'settlement',
+/** The places that run before a bounded pass's admission and intake floor. */
+export const PRE_FLOOR_PLACES: readonly PassPlace[] = [
+  'store-settlement',
   'continuations',
-  'preparations',
-  'janitor',
-  'recovery',
-  'sweep',
+  'settlement',
+  'waits',
+  'woken',
+  'due',
 ]
 
-export function isPreFloorStage(stage: PassStage): boolean {
-  return PRE_FLOOR_STAGES.includes(stage)
+export function isPreFloorPlace(place: PassPlace): boolean {
+  return PRE_FLOOR_PLACES.includes(place)
 }
 
 /** What intake keeps after its last claim so its due scan completes. */
@@ -110,10 +68,11 @@ export const INTAKE_LISTING_SLACK_MS = 10_000
  * ```
  *
  * At the hosted default (W = 210 s, p = 30 s): F = 105 s and I = 45 s, so the
- * earlier stages share the first 105 s, admission may start work until 165 s
- * and intake claims until 205 s. `floorAt = deadlineAt − F`,
- * `intakeAt = deadlineAt − I`, `intakeCut = deadlineAt − 5 s` (never before
- * `intakeAt`). Every duration is clamped at zero.
+ * pre-floor places share the first 105 s, floor admission places (`early-starts`,
+ * `floor-continuations`, `admission`) may start work until 165 s, and `intake`
+ * claims until 205 s. `floorAt = deadlineAt − F`, `intakeAt = deadlineAt − I`,
+ * `intakeCut = deadlineAt − 5 s` (never before `intakeAt`). Every duration is
+ * clamped at zero.
  */
 export interface BoundedPassPlan {
   windowStartAt: number
@@ -160,60 +119,91 @@ export function startFit(
   return Math.min(max, Math.max(0, Math.floor((windowEndAt - from) / preparationEstimateMs)))
 }
 
-/** A bounded stage's cut (#1460): a pre-floor stage's share of the time
- * before the floor, admission's `intakeAt`, intake's `intakeCut`. */
-export function boundedStageCut(
-  stage: PassStage,
-  startedAt: number,
-  plan: BoundedPassPlan,
-): number {
-  if (stage === 'admission') return plan.intakeAt
-  if (stage === 'intake') return Math.max(startedAt, plan.intakeCut)
-  return stageCut(stage, startedAt, plan.floorAt)
+/** Half the time left between `startedAt` and `limitAt`. */
+export function halfTimeLeftCut(startedAt: number, limitAt: number): number {
+  return startedAt + 0.5 * Math.max(0, limitAt - startedAt)
 }
 
-/** `items` in canonical key order (plain code-unit comparison), starting at
- * the first key strictly greater than `after` and wrapping around. The
- * listing's own order never matters. */
-export function rotateFrom<T>(items: readonly T[], key: (item: T) => string, after?: string): T[] {
-  const sorted = [...items].sort((a, b) => {
+/** A bounded place's hard stop: `floorAt` before the floor, `intakeAt` for
+ * `early-starts`/`floor-continuations`/`admission`, and `deadlineAt` for
+ * `intake`. */
+export function placeHardStop(place: PassPlace, plan: BoundedPassPlan, deadlineAt: number): number {
+  if (isPreFloorPlace(place)) return plan.floorAt
+  if (place === 'intake') return deadlineAt
+  return plan.intakeAt
+}
+
+/** A bounded place's soft start limit:
+ * - `store-settlement`, `continuations`: all time before `floorAt`
+ * - `settlement`, `waits`, `woken`, `due`: half the time left before `floorAt`
+ * - `early-starts`, `floor-continuations`, `admission`: `intakeAt`
+ * - `intake`: `intakeCut` (for claims/retries)
+ */
+export function placeCut(
+  place: PassPlace,
+  startedAt: number,
+  plan: BoundedPassPlan,
+  _deadlineAt: number,
+): number {
+  switch (place) {
+    case 'store-settlement':
+    case 'continuations':
+      return plan.floorAt
+    case 'settlement':
+    case 'waits':
+    case 'woken':
+    case 'due':
+      return halfTimeLeftCut(startedAt, plan.floorAt)
+    case 'early-starts':
+    case 'floor-continuations':
+    case 'admission':
+      return plan.intakeAt
+    case 'intake':
+      return plan.intakeCut
+  }
+}
+
+/** Whether `place` may start its first item even if its half-time-left cut has
+ * already passed while before its hard stop: only `waits` (whose batched
+ * tracker lookup precedes its per-item loop) carries this rule (#1495). */
+export function placeFirstItemAllowed(
+  place: PassPlace,
+  startedInPlace: number,
+  now: number,
+  hardStopAt: number,
+): boolean {
+  return place === 'waits' && startedInPlace === 0 && now < hardStopAt
+}
+
+/** Pending-first serving order (#1495): items whose key was recorded pending
+ * from an earlier cut pass first, in recorded order, then all remaining items
+ * in canonical key order (plain code-unit comparison), with no cursor
+ * rotation. */
+export function pendingFirst<T>(
+  items: readonly T[],
+  key: (item: T) => string,
+  pending?: readonly string[],
+): T[] {
+  const byKey = new Map<string, T>()
+  for (const item of items) byKey.set(key(item), item)
+  const first: T[] = []
+  for (const id of pending ?? []) {
+    const item = byKey.get(id)
+    if (item === undefined) continue
+    byKey.delete(id)
+    first.push(item)
+  }
+  const rest = [...byKey.values()].sort((a, b) => {
     const left = key(a)
     const right = key(b)
     return left < right ? -1 : left > right ? 1 : 0
   })
-  if (after === undefined) return sorted
-  const start = sorted.findIndex((item) => key(item) > after)
-  if (start <= 0) return sorted
-  return [...sorted.slice(start), ...sorted.slice(0, start)]
+  return [...first, ...rest]
 }
 
-/** An owed loop's serving order (#1510): the owed keys still present in
- * `items`, in recorded order, then every other item in canonical key order,
- * continuing cyclically after the last recorded owed key. A capped carry
- * ends where a cyclic window ends, so the items the cap left out are served
- * next, ahead of the items the earlier pass already reached: with a stable
- * listing, the order is a rotating cursor and every item is reached within
- * as many passes as there are items, at any listing size. */
-export function owedFirst<T>(
-  items: readonly T[],
-  key: (item: T) => string,
-  owed?: readonly string[],
-): T[] {
-  const byKey = new Map(items.map((item) => [key(item), item]))
-  const first: T[] = []
-  for (const slug of owed ?? []) {
-    const item = byKey.get(slug)
-    if (item === undefined) continue
-    byKey.delete(slug)
-    first.push(item)
-  }
-  return [...first, ...rotateFrom([...byKey.values()], key, owed?.at(-1))]
-}
-
-/** The keys an owed loop did not reach, in serving order and capped at the
- * pass state's list limit (`cap`, overridable for tests); undefined once
- * every item was reached. */
-export function owedSuffix(
+/** The keys a place loop did not reach, in serving order and capped at `cap`;
+ * undefined once every item was reached. */
+export function pendingSuffix(
   ordered: readonly string[],
   reached: number,
   cap = MAX_PASS_STATE_PENDING,
@@ -222,97 +212,48 @@ export function owedSuffix(
   return ordered.slice(reached, reached + cap)
 }
 
-export interface PassStagePartRecord {
-  part: PassStagePart
-  items: number
-  total?: number
-  stopped?: PassStop
-  /** Tickets whose preparation this part carried to the next pass. */
-  carried?: string[]
-}
-
-/** One parked admission a stage decided (#1435): `admitted` took a slot,
+/** One parked admission a place decided (#1435): `admitted` took a slot,
  * `deferred` waited for this pass's intake to evaluate claims, `carried`
  * left the deferral to the next pass. */
 export interface PassAdmission {
   slug: string
   level: BuildPriority
   outcome: 'admitted' | 'deferred' | 'carried'
-  part?: PassStagePart
 }
 
-export interface PassStageRecord {
-  stage: PassStage
+export interface PassPlaceRecord {
+  place: PassPlace
   ms: number
-  items: number
-  total?: number
-  stopped?: PassStop
-  /** Tickets whose preparation the stage carried to the next pass (#1431). */
-  carried?: string[]
-  /** Every parked admission the stage decided, each build once with its
-   * latest outcome. Uncapped in memory; `boundStageRecords` bounds the
+  started: number
+  finished: number
+  carried: number
+  stopped?: PassPlaceStop
+  /** Tickets whose preparation this place carried to the next pass (#1431). */
+  carriedTickets?: string[]
+  /** Every parked admission the place decided, each build once with its
+   * latest outcome. Uncapped in memory; `boundPlaceRecords` bounds the
    * durable copy. */
   admissions?: PassAdmission[]
   /** Admissions the durable record omitted beyond its bound. */
   admissionsOmitted?: number
-  /** Continuations the stage launched and the pass carried (#1491). */
-  continuations?: PassContinuations
-  parts?: PassStagePartRecord[]
 }
 
-export interface PassContinuations {
-  launched: number
-  carried: number
-}
-
-/** Most ticket ids one stage or part record carries. */
+/** Most ticket ids one place record carries. */
 const MAX_CARRIED = 8
 
-function strongest(a: PassStop | undefined, b: PassStop | undefined): PassStop | undefined {
+function strongestPlaceStop(
+  a: PassPlaceStop | undefined,
+  b: PassPlaceStop | undefined,
+): PassPlaceStop | undefined {
   if (a === 'deadline' || b === 'deadline') return 'deadline'
+  if (a === 'floor' || b === 'floor') return 'floor'
   return a ?? b
-}
-
-/** One stage's record from its parts: items and totals add, a part with no
- * reported total leaves the stage total unknown, the strongest stop marker
- * wins and carried tickets are unioned (capped). `parts` is kept only for a
- * stage with more than one part. */
-export function aggregateStage(
-  stage: PassStage,
-  ms: number,
-  parts: readonly PassStagePartRecord[],
-  admissions: readonly PassAdmission[] = [],
-  continuations?: PassContinuations,
-): PassStageRecord {
-  let items = 0
-  let total: number | undefined = 0
-  let stopped: PassStop | undefined
-  const carried = new Set<string>()
-  for (const part of parts) {
-    items += part.items
-    total = total === undefined || part.total === undefined ? undefined : total + part.total
-    stopped = strongest(stopped, part.stopped)
-    for (const id of part.carried ?? []) carried.add(id)
-  }
-  return {
-    stage,
-    ms: Math.max(0, Math.round(ms)),
-    items,
-    ...(total !== undefined ? { total } : {}),
-    ...(stopped !== undefined ? { stopped } : {}),
-    ...(carried.size > 0 ? { carried: [...carried].slice(0, MAX_CARRIED) } : {}),
-    ...(admissions.length > 0 ? { admissions: admissions.map((entry) => ({ ...entry })) } : {}),
-    ...(continuations !== undefined && continuations.launched + continuations.carried > 0
-      ? { continuations: { ...continuations } }
-      : {}),
-    ...(parts.length > 1 ? { parts: parts.map((part) => ({ ...part })) } : {}),
-  }
 }
 
 /** The records as they become durable: each keeps its first
  * `MAX_STAGE_ADMISSIONS` admissions and counts the rest in
  * `admissionsOmitted`. The in-memory records keep every admission. */
-export function boundStageRecords(records: readonly PassStageRecord[]): PassStageRecord[] {
+export function boundPlaceRecords(records: readonly PassPlaceRecord[]): PassPlaceRecord[] {
   return records.map((record) => {
     const admissions = record.admissions
     if (admissions === undefined || admissions.length <= MAX_STAGE_ADMISSIONS) return record
@@ -324,17 +265,15 @@ export function boundStageRecords(records: readonly PassStageRecord[]): PassStag
   })
 }
 
-const progress = (items: number, total: number | undefined) =>
-  total === undefined ? `${items}` : `${items}/${total}`
-
 const carriedText = (carried: readonly string[] | undefined) =>
   carried !== undefined && carried.length > 0 ? ` carried ${carried.join(', ')}` : ''
 
 const ADMISSION_OUTCOMES = ['admitted', 'deferred', 'carried'] as const
 
-/** A stage's parked admissions grouped by outcome, each `slug level`, for
- * example ` admitted a high, b normal; deferred c normal`. */
-function admissionsText(record: PassStageRecord): string {
+function admissionsText(record: {
+  admissions?: readonly PassAdmission[]
+  admissionsOmitted?: number
+}): string {
   const groups = ADMISSION_OUTCOMES.flatMap((outcome) => {
     const named = (record.admissions ?? []).filter((entry) => entry.outcome === outcome)
     return named.length === 0
@@ -346,21 +285,224 @@ function admissionsText(record: PassStageRecord): string {
   return groups.length === 0 ? '' : ` ${groups.join('; ')}`
 }
 
-/** The dispatch log's `stages:` summary, for example
- * `settlement 3.1s 6/11 (executions 5/9, harvest 1/2, sandboxes 0/0) · janitor 131.4s 4/12 (share)`.
- * A carried preparation reads `intake 2.4s 0/22 (tickets 0/22 carried FLINT-1490, …)`.
- * Continuations launched and carried follow the stop marker (#1491):
- * `continuations 40.2s 2/3 (share) continuations launched 2, carried 1`.
- * Parked admissions follow the stage, grouped by outcome:
- * `sweep 41.0s 12/30 (waits 0/0, sweep 12/30) (share) admitted a high; deferred b normal`. */
-export function formatPassStages(records: readonly PassStageRecord[]): string {
+/** The dispatch log's `stages:` summary for priority-ordered places (#1495),
+ * reporting `started/finished/carried` per place, for example:
+ * `continuations 12.4s 3/3/0 · settlement 18.0s 4/3/2 (limit) · early-starts 1.0s 1/1/0 · intake 2.4s 0/0/1 carried FLINT-1490 (deadline)`. */
+export function formatPassPlaces(records: readonly PassPlaceRecord[]): string {
+  return records
+    .map((record) => {
+      const tickets = carriedText(record.carriedTickets)
+      const stopped = record.stopped ? ` (${record.stopped})` : ''
+      return `${record.place} ${(record.ms / 1000).toFixed(1)}s ${record.started}/${record.finished}/${record.carried}${tickets}${stopped}${admissionsText(record)}`
+    })
+    .join(' · ')
+}
+
+/** Where the work deadline stopped a bounded pass: the place in flight with
+ * its started/finished/carried counts, for example
+ * `settlement (started 4, finished 3, carried 2)`. Undefined when no place
+ * stopped at the deadline. */
+export function placeDeadlineStopDetail(records: readonly PassPlaceRecord[]): string | undefined {
+  const record = records.findLast((candidate) => candidate.stopped === 'deadline')
+  if (record === undefined) return undefined
+  return `${record.place} (started ${record.started}, finished ${record.finished}, carried ${record.carried})`
+}
+
+/** The dispatch log's deadline line for a pass the work deadline cut short,
+ * for example `work deadline reached during settlement (started 4, finished 3, carried 2)`. */
+export function formatPlaceDeadlineStop(records: readonly PassPlaceRecord[]): string | undefined {
+  const detail = placeDeadlineStopDetail(records)
+  return detail === undefined ? undefined : `work deadline reached during ${detail}`
+}
+
+interface PlaceState {
+  place: PassPlace
+  ms: number
+  started: number
+  finished: number
+  carried: number
+  stopped?: PassPlaceStop
+  carriedTickets: string[]
+  admissions: Map<string, PassAdmission>
+}
+
+interface RunningPlace {
+  state: PlaceState
+  enteredAt: number
+}
+
+/**
+ * The per-pass place tracker (#1495). Places open with `begin(place)` and
+ * merge re-entries (for example when a mid-pass signal re-enters
+ * `continuations`) into the same place record in first-entry order. Calls made
+ * while no place is open (an unbounded pass) are no-ops.
+ */
+export class PassPlaceTracker {
+  private readonly places: PlaceState[] = []
+  private running: RunningPlace | undefined
+  private _totalStarted = 0
+
+  constructor(private readonly clock: () => number) {}
+
+  begin(place: PassPlace): void {
+    let state = this.places.find((candidate) => candidate.place === place)
+    if (state === undefined) {
+      state = {
+        place,
+        ms: 0,
+        started: 0,
+        finished: 0,
+        carried: 0,
+        carriedTickets: [],
+        admissions: new Map(),
+      }
+      this.places.push(state)
+    }
+    this.running = { state, enteredAt: this.clock() }
+  }
+
+  /** Record one work item starting in the active place. */
+  start(): void {
+    if (this.running === undefined) return
+    this.running.state.started += 1
+    this._totalStarted += 1
+  }
+
+  /** Record one work item finishing in the active place. */
+  finish(): void {
+    if (this.running === undefined) return
+    this.running.state.finished += 1
+  }
+
+  /** Record `n` items carried to the next pass from the active place. */
+  carry(n = 1): void {
+    if (this.running === undefined || n <= 0) return
+    this.running.state.carried += n
+  }
+
+  /** Record `n` carried items on `place` (running or already recorded, falling
+   * back to the active or last recorded place if `place` never ran). */
+  carryOn(place: PassPlace, n: number): void {
+    if (n <= 0) return
+    const target =
+      (this.running?.state.place === place ? this.running.state : undefined) ??
+      this.places.find((candidate) => candidate.place === place) ??
+      this.running?.state ??
+      this.places.at(-1)
+    if (target !== undefined) {
+      target.carried += n
+      return
+    }
+    this.places.push({
+      place,
+      ms: 0,
+      started: 0,
+      finished: 0,
+      carried: n,
+      carriedTickets: [],
+      admissions: new Map(),
+    })
+  }
+
+  /** Record a ticket id whose preparation the active place carried. */
+  carryTicket(ticket: string): void {
+    const state = this.running?.state
+    if (state === undefined) return
+    if (!state.carriedTickets.includes(ticket) && state.carriedTickets.length < MAX_CARRIED)
+      state.carriedTickets.push(ticket)
+  }
+
+  /** Items started in `place` (or the active place when omitted). */
+  startedCount(place?: PassPlace): number {
+    if (place === undefined) return this.running?.state.started ?? 0
+    return this.places.find((candidate) => candidate.place === place)?.started ?? 0
+  }
+
+  /** Total items started across all places in this pass. */
+  totalStarted(): number {
+    return this._totalStarted
+  }
+
+  /** Record why the active place stopped starting new items. */
+  stop(stopped: PassPlaceStop): void {
+    if (this.running === undefined) return
+    this.running.state.stopped = strongestPlaceStop(this.running.state.stopped, stopped)
+  }
+
+  /** Record a parked admission decided in the active place. */
+  admission(outcome: PassAdmission['outcome'], slug: string, level: BuildPriority): void {
+    if (this.running === undefined) return
+    this.running.state.admissions.set(slug, { slug, level, outcome })
+  }
+
+  /** Record that the pass carried `slug`'s parked admission to the next pass:
+   * on `intake` if open/recorded, else `admission` if open/recorded, else the
+   * active or last recorded place. */
+  carriedAdmission(slug: string, level: BuildPriority): void {
+    const entry: PassAdmission = { slug, level, outcome: 'carried' }
+    const target =
+      (this.running?.state.place === 'intake' ? this.running.state : undefined) ??
+      this.places.find((candidate) => candidate.place === 'intake') ??
+      (this.running?.state.place === 'admission' ? this.running.state : undefined) ??
+      this.places.find((candidate) => candidate.place === 'admission') ??
+      this.running?.state ??
+      this.places.at(-1)
+    if (target !== undefined) target.admissions.set(slug, entry)
+  }
+
+  /** Close the active place entry, accumulating elapsed ms. */
+  end(deadline = false): void {
+    const running = this.running
+    if (running === undefined) return
+    running.state.ms += Math.max(0, Math.round(this.clock() - running.enteredAt))
+    if (deadline) running.state.stopped = strongestPlaceStop(running.state.stopped, 'deadline')
+    this.running = undefined
+  }
+
+  /** Every recorded place, with any active place closed as stopped by the
+   * deadline without mutating the tracker. */
+  summary(): PassPlaceRecord[] {
+    const running = this.running
+    return this.places.map((state) => {
+      const active = running !== undefined && running.state === state
+      const ms = state.ms + (active ? Math.max(0, Math.round(this.clock() - running.enteredAt)) : 0)
+      const stopped = active ? strongestPlaceStop(state.stopped, 'deadline') : state.stopped
+      const admissions = [...state.admissions.values()].map((entry) => ({ ...entry }))
+      return {
+        place: state.place,
+        ms,
+        started: state.started,
+        finished: state.finished,
+        carried: state.carried,
+        ...(stopped !== undefined ? { stopped } : {}),
+        ...(state.carriedTickets.length > 0 ? { carriedTickets: [...state.carriedTickets] } : {}),
+        ...(admissions.length > 0 ? { admissions } : {}),
+      }
+    })
+  }
+}
+
+// ── Legacy pre-1.25 stage rendering (historical tick replay only) ──────────
+
+export type LegacyPassStageRecord = NonNullable<
+  RepositoryEventPayload<'dispatcher.tick-completed'>['counters']['stages']
+>[number]
+
+const legacyProgress = (items: number, total: number | undefined) =>
+  total === undefined ? `${items}` : `${items}/${total}`
+
+const legacyOfTotal = (items: number, total: number | undefined) =>
+  total === undefined ? `${items} started` : `${items} of ${total}`
+
+/** Render historical pre-1.25 `counters.stages` records in `ab repository status`. */
+export function formatLegacyPassStages(records: readonly LegacyPassStageRecord[]): string {
   return records
     .map((record) => {
       const parts = record.parts
         ? ` (${record.parts
             .map(
               (part) =>
-                `${part.part} ${progress(part.items, part.total)}${carriedText(part.carried)}${part.stopped ? ` ${part.stopped}` : ''}`,
+                `${part.part} ${legacyProgress(part.items, part.total)}${carriedText(part.carried)}${part.stopped ? ` ${part.stopped}` : ''}`,
             )
             .join(', ')})`
         : carriedText(record.carried)
@@ -368,231 +510,21 @@ export function formatPassStages(records: readonly PassStageRecord[]): string {
       const continuations = record.continuations
         ? ` continuations launched ${record.continuations.launched}, carried ${record.continuations.carried}`
         : ''
-      return `${record.stage} ${(record.ms / 1000).toFixed(1)}s ${progress(record.items, record.total)}${parts}${stopped}${continuations}${admissionsText(record)}`
+      return `${record.stage} ${(record.ms / 1000).toFixed(1)}s ${legacyProgress(record.items, record.total)}${parts}${stopped}${continuations}${admissionsText(record)}`
     })
     .join(' · ')
 }
 
-const ofTotal = (items: number, total: number | undefined) =>
-  total === undefined ? `${items} started` : `${items} of ${total}`
-
-/** Where the work deadline stopped a pass: the stage and the part in
- * flight, for example `settlement: harvest 1 of 2 (6 of 11 overall)`.
- * Undefined when no stage stopped at the deadline. */
-export function deadlineStopDetail(records: readonly PassStageRecord[]): string | undefined {
+/** Historical pre-1.25 deadline stop detail for `ab repository status`. */
+export function legacyDeadlineStopDetail(
+  records: readonly LegacyPassStageRecord[],
+): string | undefined {
   const record = records.findLast((candidate) => candidate.stopped === 'deadline')
   if (record === undefined) return undefined
   const part = record.parts?.findLast((candidate) => candidate.stopped === 'deadline')
-  if (part === undefined) return `${record.stage} (${ofTotal(record.items, record.total)})`
+  if (part === undefined) return `${record.stage} (${legacyOfTotal(record.items, record.total)})`
   return (
-    `${record.stage}: ${part.part} ${ofTotal(part.items, part.total)} ` +
-    `(${ofTotal(record.items, record.total)} overall)`
+    `${record.stage}: ${part.part} ${legacyOfTotal(part.items, part.total)} ` +
+    `(${legacyOfTotal(record.items, record.total)} overall)`
   )
-}
-
-/** The dispatch log's deadline line for a pass the work deadline cut short,
- * for example `work deadline reached during janitor (1 of 1)`. */
-export function formatDeadlineStop(records: readonly PassStageRecord[]): string | undefined {
-  const detail = deadlineStopDetail(records)
-  return detail === undefined ? undefined : `work deadline reached during ${detail}`
-}
-
-interface PartState {
-  part: PassStagePart
-  items: number
-  /** Items the part's gate let start: the first-item rule counts these. */
-  started: number
-  total?: number
-  stopped?: PassStop
-  carried?: string[]
-}
-
-interface RunningStage {
-  stage: PassStage
-  startedAt: number
-  parts: PartState[]
-  current?: PartState
-  /** The part whose item started last: the one in flight when a helper
-   * returns after the work deadline. */
-  lastStarted?: PartState
-  /** Parked admissions decided in this stage, latest outcome per slug. */
-  admissions: Map<string, PassAdmission>
-  continuations: PassContinuations
-}
-
-/**
- * The per-pass stage tracker. A stage opens with `begin`; its loops report
- * `total`, `item` and `stop` against a named part, which also becomes the
- * part in flight. Calls made while no stage is open (an unbounded pass) are
- * no-ops.
- */
-export class PassStageTracker {
-  readonly records: PassStageRecord[] = []
-  private running: RunningStage | undefined
-
-  constructor(private readonly clock: () => number) {}
-
-  begin(stage: PassStage): void {
-    this.running = {
-      stage,
-      startedAt: this.clock(),
-      parts: [],
-      admissions: new Map(),
-      continuations: { launched: 0, carried: 0 },
-    }
-  }
-
-  /** `part` of the running stage, opened if new, and made the part in flight. */
-  private enter(part: PassStagePart): PartState | undefined {
-    const running = this.running
-    if (running === undefined) return undefined
-    let state = running.parts.find((candidate) => candidate.part === part)
-    if (state === undefined) {
-      state = { part, items: 0, started: 0 }
-      running.parts.push(state)
-    }
-    running.current = state
-    return state
-  }
-
-  /** Add `n` to `part`'s total. */
-  total(part: PassStagePart, n: number): void {
-    const state = this.enter(part)
-    if (state !== undefined) state.total = (state.total ?? 0) + n
-  }
-
-  /** Count one item `part` reached; `started` when its gate let it start (a
-   * cheap skip is reached, not started). */
-  item(part: PassStagePart, started = true): void {
-    const state = this.enter(part)
-    if (state === undefined) return
-    state.items++
-    if (started) {
-      state.started++
-      this.running!.lastStarted = state
-    }
-  }
-
-  /** Items `part` of the running stage has started this pass. */
-  started(part: PassStagePart): number {
-    return this.running?.parts.find((candidate) => candidate.part === part)?.started ?? 0
-  }
-
-  /** Record that `part` carried `ticket`'s preparation to the next pass. */
-  carry(part: PassStagePart, ticket: string): void {
-    const state = this.enter(part)
-    if (state === undefined) return
-    state.carried ??= []
-    if (!state.carried.includes(ticket) && state.carried.length < MAX_CARRIED)
-      state.carried.push(ticket)
-  }
-
-  /** Record a parked admission the running stage decided, against the part
-   * in flight. Each slug keeps its latest outcome. */
-  admission(outcome: PassAdmission['outcome'], slug: string, level: BuildPriority): void {
-    const running = this.running
-    if (running === undefined) return
-    const part = running.current?.part
-    running.admissions.set(slug, { slug, level, outcome, ...(part !== undefined ? { part } : {}) })
-  }
-
-  /** Record that the pass carried `slug`'s parked admission to the next
-   * pass: on the intake stage, running or closed, where the retry would have
-   * run; otherwise on the stage still running, or the last one closed. */
-  carriedAdmission(slug: string, level: BuildPriority): void {
-    const entry: PassAdmission = { slug, level, outcome: 'carried' }
-    const running = this.running
-    if (running?.stage === 'intake') {
-      running.admissions.set(slug, entry)
-      return
-    }
-    const record =
-      this.records.find((candidate) => candidate.stage === 'intake') ??
-      (running === undefined ? this.records.at(-1) : undefined)
-    if (record === undefined) {
-      running?.admissions.set(slug, entry)
-      return
-    }
-    const admissions = (record.admissions ?? []).filter((candidate) => candidate.slug !== slug)
-    record.admissions = [...admissions, entry]
-  }
-
-  /** Count one continuation the running stage launched or carried (#1491). */
-  continuation(outcome: keyof PassContinuations): void {
-    if (this.running !== undefined) this.running.continuations[outcome]++
-  }
-
-  /** Record that the pass carried `n` continuations to the next pass once its
-   * stages ran (#1491): on the admission record when there is one, otherwise
-   * on the stage still running, or the last one closed. */
-  carriedContinuations(n: number): void {
-    if (n <= 0) return
-    const running = this.running
-    if (running?.stage === 'admission') {
-      running.continuations.carried += n
-      return
-    }
-    const record =
-      this.records.find((candidate) => candidate.stage === 'admission') ??
-      (running === undefined ? this.records.at(-1) : undefined)
-    if (record === undefined) {
-      if (running !== undefined) running.continuations.carried += n
-      return
-    }
-    const counts = record.continuations ?? { launched: 0, carried: 0 }
-    record.continuations = { ...counts, carried: counts.carried + n }
-  }
-
-  stop(part: PassStagePart, stopped: PassStop): void {
-    const state = this.enter(part)
-    if (state !== undefined) state.stopped = strongest(state.stopped, stopped)
-  }
-
-  /** Close the running stage into `records`. */
-  /** `deadline` when the stage's helpers returned after the work deadline:
-   * the item that crossed it, the last one started, had no later gate to
-   * mark it, so it is marked here and the stage closes stopped by the
-   * deadline. */
-  end(deadline = false): void {
-    const running = this.running
-    if (running === undefined) return
-    if (deadline && !running.parts.some((part) => part.stopped === 'deadline')) {
-      const crossed = running.lastStarted ?? running.current
-      if (crossed !== undefined) crossed.stopped = 'deadline'
-    }
-    const record = this.close(running)
-    this.records.push(deadline ? { ...record, stopped: 'deadline' } : record)
-    this.running = undefined
-  }
-
-  /** Every record, with a stage still running closed as stopped by the
-   * deadline (its in-flight part too). Never mutates the tracker. */
-  summary(): PassStageRecord[] {
-    const running = this.running
-    if (running === undefined) return this.records.map((record) => structuredClone(record))
-    const parts = running.parts.map((part) =>
-      part === running.current ? { ...part, stopped: 'deadline' as const } : { ...part },
-    )
-    const closed = this.close({ ...running, parts })
-    return [
-      ...this.records.map((record) => structuredClone(record)),
-      { ...closed, stopped: 'deadline' },
-    ]
-  }
-
-  private close(running: RunningStage): PassStageRecord {
-    return aggregateStage(
-      running.stage,
-      this.clock() - running.startedAt,
-      running.parts.map(({ part, items, total, stopped, carried }) => ({
-        part,
-        items,
-        ...(total !== undefined ? { total } : {}),
-        ...(stopped !== undefined ? { stopped } : {}),
-        ...(carried !== undefined ? { carried: [...carried] } : {}),
-      })),
-      [...running.admissions.values()],
-      running.continuations,
-    )
-  }
 }

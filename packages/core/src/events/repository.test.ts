@@ -1013,6 +1013,65 @@ test('pass state is a bounded dispatcher fact whose loop positions exclude the j
     identity: true,
   })
   expect(projectPayload(olderIdentity, { ...state, identity })).toEqual(state)
+  // Unified place-pending pass-state (#1495): canonical state omits deferred/cursors/owed.
+  const unified = {
+    watermark: '42',
+    repositoryWakeSeq: 7,
+    waitsCheckedAt: '2026-12-03T12:00:00.000Z',
+    pending: ['b-due'],
+    placePending: {
+      storeSettlement: [{ slug: 'b-cut', instance: 'inst-1' }],
+      continuations: [{ slug: 'b-cont', step: 'provision' as const }],
+      settlement: [{ kind: 'execution' as const, id: 'b-open', step: 'resume' as const }],
+      waits: ['b-wait'],
+      woken: ['b-woken'],
+    },
+    tickets: [{ ticket: { source: 'file', id: 'T-1' }, attempt: 'prep-1' }],
+    starts: [7],
+  }
+  expect(write(unified)().payload).toEqual(unified)
+  const validated = validateRepositoryEventWrite({
+    actor: DISPATCHER,
+    type: 'dispatcher.tick-completed',
+    payload: {
+      run: 'r',
+      queued: 0,
+      janitorDiagnostics: [],
+      ticketDiagnostics: [],
+      dependencyDiagnostics: [],
+      counters: {
+        merged: 0,
+        closed: 0,
+        conflicted: 0,
+        abandoned: 0,
+        discarded: 0,
+        janitorFailed: 0,
+        recovered: 0,
+        dispatchFailed: 0,
+        resumed: 0,
+        swept: 0,
+        dispatched: 0,
+        authored: 0,
+        bounced: 0,
+        claimRaces: 0,
+        invalidTickets: 0,
+        dependencyBlocked: 0,
+        harvestStarted: 0,
+        harvestResumed: 0,
+        harvestCompleted: 0,
+        harvestEscalated: 0,
+        harvestFailed: 0,
+        places: [
+          { place: 'continuations', ms: 100, started: 2, finished: 2, carried: 0 },
+          { place: 'settlement', ms: 500, started: 1, finished: 0, carried: 1, stopped: 'limit' },
+        ],
+      },
+    },
+  })
+  expect((validated.payload as { counters: { places?: unknown } }).counters.places).toEqual([
+    { place: 'continuations', ms: 100, started: 2, finished: 2, carried: 0 },
+    { place: 'settlement', ms: 500, started: 1, finished: 0, carried: 1, stopped: 'limit' },
+  ])
 })
 
 test('a webhook ping reservation is a dispatcher-only fact naming its forge (#1508)', () => {
@@ -1069,10 +1128,10 @@ test('pass positions are a dispatcher fact over rotated loops; stage records are
       payload: {
         run: 'r',
         queued: 0,
-        counters: { ...zero, stages },
         janitorDiagnostics: [],
         ticketDiagnostics: [],
         dependencyDiagnostics: [],
+        counters: { ...zero, stages },
       },
     })
   const recovery = {
@@ -1124,10 +1183,10 @@ test('pass positions are a dispatcher fact over rotated loops; stage records are
       payload: {
         run: 'r',
         queued: 0,
-        counters: { ...zero, janitor },
         janitorDiagnostics: [],
         ticketDiagnostics: [],
         dependencyDiagnostics: [],
+        counters: { ...zero, janitor },
       },
     })
   const op = { op: 'PR check', ms: 62_000, visits: 4, changed: 1, calls: { forge: 18, store: 22 } }

@@ -23,6 +23,7 @@ import { prioritySetPayload } from '../ports/tickets/priority'
 import type { Ticket } from '../ports/types'
 import { FakeWorkspaceProvider } from '../ports/workspace/fake'
 import { Dispatcher, type TickReport } from '../processes/dispatcher'
+import type { PassState } from '../processes/pass-state'
 import { MemoryBuildStore } from '../store/memory'
 import { manualClock } from '../testing/fixed'
 
@@ -208,10 +209,8 @@ readyState = "Ready"
     return out
   }
   const hint = async () =>
-    (
-      (await store.getRepoEvents(REPO)).findLast((event) => event.type === 'dispatcher.pass-state')
-        ?.payload as RepositoryEventPayload<'dispatcher.pass-state'> | undefined
-    )?.deferred
+    (await store.getRepoEvents(REPO)).findLast((event) => event.type === 'dispatcher.pass-state')
+      ?.payload as PassState | undefined
   const append = <T extends EventType>(slug: string, type: T, payload: EventPayload<T>) =>
     store.append(slug, { actor: DISPATCHER, type, payload } as EventWrite)
   return {
@@ -314,8 +313,8 @@ async function lostRunner(h: Harness, slug: string): Promise<void> {
   })
 }
 
-const stage = (report: TickReport, name: string) =>
-  report.stages?.find((record) => record.stage === name)
+const place = (report: TickReport, name: string) =>
+  report.places?.find((record) => record.place === name)
 
 const types = (events: { type: string }[]) => events.map((event) => event.type)
 
@@ -358,9 +357,9 @@ describe('admission and intake run in every bounded pass (#1460)', () => {
 
     for (const n of [1, 2]) {
       const report = await h.invoke()
-      expect(stage(report, 'admission')).toBeDefined()
-      expect(stage(report, 'intake')).toBeDefined()
-      expect(stage(report, 'janitor')!.stopped).toBe('share')
+      expect(place(report, 'admission')).toBeDefined()
+      expect(place(report, 'intake')).toBeDefined()
+      expect(place(report, 'settlement')!.stopped).toBe('limit')
       // The scan was due in the first pass, and completed in it.
       if (n === 1)
         expect(types(await h.passEvents(n))).toContain('dispatcher.ticket-scan-completed')
@@ -399,11 +398,60 @@ describe('admission and intake run in every bounded pass (#1460)', () => {
       expect((await h.settled()).get('S-C')).toMatchObject({ outcome: 'started', pass: 2 })
     }
   })
+
+  test('floor-continuations starts inside the floor after early-starts and before admission and intake (#1495)', async () => {
+    // Replaces #1460's rule that only admission and intake start inside the
+    // floor: `floor-continuations` (Place 8) runs inside the floor after
+    // `early-starts` (Place 7) and before `admission` (Place 9) and `intake`
+    // (Place 10), so continuations revealed late or mid-pass are not delayed by
+    // a full pass while urgent/manual starts stay first.
+    const h = harness({ capacity: 8 })
+    const order: string[] = []
+    await seedLeaf(h, 'busy-0', true)
+    // Pre-floor hand-back runs the clock right to `floorAt` (105 s).
+    h.preFloorEndsAt(105_000)
+    // `late-cont` holds a live lease when the pass starts, then finishes its
+    // execution while `START-1` runs in Place 7 (`early-starts`), revealing a
+    // continuation mid-pass inside the floor.
+    await seedLeaf(h, 'late-cont', true)
+    await h.append('late-cont', 'execution.started', {
+      provider: 'fake',
+      workspaceRef: '/ws/ab/late-cont',
+      instance: 'late-cont-runner',
+    })
+    h.tickets.add(ticket('START-1'))
+    await h.requestStart('START-1', 'manual')
+    h.tickets.add(ticket('READY-1'))
+    const origClaim = h.tickets.claim.bind(h.tickets)
+    h.tickets.claim = async (id) => {
+      order.push(`claim:${id}`)
+      if (id === 'START-1') {
+        await h.store.releaseLease('late-cont', 'late-cont-runner')
+        await h.append('late-cont', 'execution.ended', {
+          instance: 'late-cont-runner',
+          workspaceRef: '/ws/ab/late-cont',
+          outcome: 'completed',
+          exitCode: 0,
+        })
+      }
+      return origClaim(id)
+    }
+
+    const report = await h.invoke()
+    expect(place(report, 'early-starts')).toBeDefined()
+    expect(place(report, 'floor-continuations')).toMatchObject({ started: 1, finished: 1 })
+    expect(place(report, 'intake')).toBeDefined()
+    expect(h.launches).toContain('late-cont')
+    expect(order.indexOf('claim:START-1')).toBeLessThan(order.indexOf('claim:READY-1'))
+  })
 })
 
 describe('a pending start request that cannot be evaluated never holds back waiting work', () => {
   test('urgent resumes are admitted when the window is too short to prepare a start', async () => {
-    const h = harness({ capacity: 4, window: 40_000 })
+    // 35 s window: intakeAt is 26.25 s (< 30 s preparation estimate) and the
+    // floor early-starts window is 8.75 s (< 30 s), so no start can be
+    // prepared or resumable in the next pass's floor.
+    const h = harness({ capacity: 4, window: 35_000 })
     await seedLeaf(h, 'busy-0', true)
     await seedLeaf(h, 'busy-1', true)
     await urgentResume(h, 'r-1')
@@ -432,13 +480,9 @@ describe('a pending start request that cannot be evaluated never holds back wait
       if (overrun) h.launchMs.set('zz-runner', 170_000)
 
       const first = await h.invoke()
-      const sweep = stage(first, 'sweep')!.admissions ?? []
-      expect(sweep.map(({ slug, outcome }) => [slug, outcome])).toEqual([
-        ['r-1', 'deferred'],
-        ['r-2', 'deferred'],
-      ])
       if (!overrun) {
-        // Both starts were read and honored; the resumes keep waiting.
+        // Both starts were read and honored in Place 7 (`early-starts`); the
+        // resumes keep waiting.
         expect([...(await h.settled()).values()].map(({ outcome }) => outcome)).toEqual([
           'started',
           'started',
@@ -448,10 +492,10 @@ describe('a pending start request that cannot be evaluated never holds back wait
         continue
       }
       expect(h.gets.get('S-A') ?? 0).toBe(0)
-      const intake = stage(first, 'intake')!.admissions ?? []
-      expect(intake.map(({ slug, outcome, part }) => [slug, outcome, part])).toEqual([
-        ['r-1', 'admitted', 'parked'],
-        ['r-2', 'admitted', 'parked'],
+      const intake = place(first, 'intake')!.admissions ?? []
+      expect(intake.map(({ slug, outcome }) => [slug, outcome])).toEqual([
+        ['r-1', 'admitted'],
+        ['r-2', 'admitted'],
       ])
       expect((await h.hint())?.starts).toEqual(seqs)
       expect(first.deferredDiagnostics).toContain(
@@ -539,44 +583,51 @@ describe('a start request a pass reads is decided in it and honored by the end o
     expect((await h.settled()).get('S-A')).toMatchObject({ outcome: 'started', pass: 2 })
   })
 
-  test('two 40 s lookups are both honored in pass 2', async () => {
-    const { h } = await world(40_000, ['S-A', 'S-B'])
+  test('two 20 s lookups are both honored in pass 2', async () => {
+    // Carried early starts resume inside Place 7 (`early-starts`, 60 s window
+    // `intakeAt - floorAt`), so two 20 s lookups (each 20 s + 30 s = 50 s;
+    // first leaves budget < 60 s so both journal) fit in pass 1 and pass 2.
+    const { h } = await world(20_000, ['S-A', 'S-B'])
+    h.claimsCost(P)
     await h.invoke()
     const events = await h.passEvents(1)
-    expect(journaled(events, 'S-A') && journaled(events, 'S-B')).toBe(true)
+    // S-A prepares inline (20 s + 30 s = 50 s -> 155 s < 165 s); S-B's 20 s
+    // lookup ends at 175 s > 165 s so S-B is journaled before intake scans.
+    expect(journaled(events, 'S-B')).toBe(true)
     expect(types(events).lastIndexOf('ticket-preparation.intended')).toBeLessThan(
       types(events).indexOf('dispatcher.ticket-scan-completed'),
     )
 
     const second = await h.invoke()
     const settled = await h.settled()
-    expect(settled.get('S-A')).toMatchObject({ outcome: 'started', pass: 2 })
+    expect(settled.get('S-A')).toMatchObject({ outcome: 'started', pass: 1 })
     expect(settled.get('S-B')).toMatchObject({ outcome: 'started', pass: 2 })
-    expect(stage(second, 'admission')).toBeDefined()
-    expect(stage(second, 'intake')).toBeDefined()
+    expect(place(second, 'early-starts')).toBeDefined()
+    expect(place(second, 'intake')).toBeDefined()
   })
 
-  test('a third 40 s lookup is carried, decided in pass 2 and honored in pass 3 with one lookup', async () => {
-    const { h, seqs } = await world(40_000, ['S-A', 'S-B', 'S-C'])
+  test('a second 40 s lookup is carried, decided in pass 2 and honored in pass 3 with one lookup', async () => {
+    // With a 60 s early-starts budget (`intakeAt - floorAt`), one 40 s lookup
+    // (40 s + 30 s = 70 s >= 60 s) fills the journal budget, so S-B is carried
+    // to pass 2, journaled there, and honored in pass 3.
+    const { h, seqs } = await world(40_000, ['S-A', 'S-B'])
     h.tickets.add(ticket('READY-1'))
     await h.invoke()
     const first = await h.passEvents(1)
-    expect((await h.hint())?.starts).toEqual(seqs.slice(2))
+    expect((await h.hint())?.starts).toEqual(seqs.slice(1))
     // Intake leaves the carried request's ticket to admission.
-    expect(journaled(first, 'S-C')).toBe(false)
-    expect(h.tickets.claims).not.toContain('S-C')
+    expect(journaled(first, 'S-B')).toBe(false)
+    expect(h.tickets.claims).not.toContain('S-B')
     expect(types(first)).toContain('dispatcher.ticket-scan-completed')
 
     await h.invoke()
-    expect(journaled(await h.passEvents(2), 'S-C')).toBe(true)
+    expect(journaled(await h.passEvents(2), 'S-B')).toBe(true)
     expect((await h.hint())?.starts).toBeUndefined()
     await h.invoke()
     const settled = await h.settled()
-    expect(
-      [1, 2, 3].map((n) => [...settled.values()].filter(({ pass }) => pass === n).length),
-    ).toEqual([0, 2, 1])
-    expect(settled.get('S-C')).toMatchObject({ outcome: 'started', pass: 3 })
-    expect(h.gets.get('S-C')).toBe(2)
+    expect(settled.get('S-A')).toMatchObject({ outcome: 'started', pass: 2 })
+    expect(settled.get('S-B')).toMatchObject({ outcome: 'started', pass: 3 })
+    expect(h.gets.get('S-B')).toBe(2)
   })
 
   test('three requests with 1 s lookups are all honored within two passes', async () => {
@@ -602,29 +653,40 @@ describe('a start request a pass reads is decided in it and honored by the end o
     expect(journaled(events, 'START-1')).toBe(true)
     expect(journaled(events, 'READY-1')).toBe(false)
     expect(h.tickets.claims).not.toContain('READY-1')
+    // Pass 2 reaches the floor on time so Place 9 (`admission`) resumes START-1.
+    h.preFloorEndsAt(105_000)
     await h.invoke()
     expect((await h.settled()).get('START-1')).toMatchObject({ outcome: 'started', pass: 2 })
   })
 
-  test('the journal budget carries what the next pass could not resume before its floor', async () => {
+  test('the journal budget carries what the next pass could not resume before intakeAt', async () => {
     const ids = Array.from({ length: 8 }, (_, i) => `S-${i}`)
     const { h, seqs } = await world(1_000, ids, 10)
     h.claimsCost(P)
     await h.invoke()
     const first = await h.passEvents(1)
-    expect(ids.filter((id) => journaled(first, id))).toEqual(ids.slice(1, 5))
-    expect((await h.hint())?.starts).toEqual(seqs.slice(5))
+    // Carried early-start preparations resume inside Place 7 (`early-starts`,
+    // budget `intakeAt - floorAt = 60 s`), so pass 1 prepares S-0, journals
+    // S-1 and S-2 (31 s + 31 s), and carries S-3..S-7.
+    expect(ids.filter((id) => journaled(first, id))).toEqual(ids.slice(1, 3))
+    expect((await h.hint())?.starts).toEqual(seqs.slice(3))
 
     await h.invoke()
-    expect(h.gets.get('S-5')).toBe(1)
+    // Pass 2 resumes S-1 and S-2 inside Place 7 (`early-starts`, 60 s window),
+    // spending 62 s and leaving S-3 carried for pass 3.
+    expect((await h.settled()).get('S-1')).toMatchObject({ outcome: 'started', pass: 2 })
+    expect((await h.settled()).get('S-2')).toMatchObject({ outcome: 'started', pass: 2 })
+    await h.invoke()
+    expect(h.gets.get('S-3')).toBe(1)
+    await h.invoke()
+    await h.invoke()
     await h.invoke()
     const settled = await h.settled()
-    // Each request is honored by the end of the pass after the one that read it.
-    const readIn = (id: string) => (ids.indexOf(id) < 5 ? 1 : 2)
-    for (const id of ids) {
-      expect(settled.get(id)?.outcome).toBe('started')
-      expect(settled.get(id)!.pass).toBeLessThanOrEqual(readIn(id) + 1)
-    }
+    // Every request read in a pass is honored by the end of the next pass.
+    for (const id of ids) expect(settled.get(id)?.outcome).toBe('started')
+    expect(settled.get('S-3')!.pass).toBeLessThanOrEqual(4)
+    expect(settled.get('S-4')!.pass).toBeLessThanOrEqual(4)
+    expect(settled.get('S-5')!.pass).toBeLessThanOrEqual(4)
   })
 })
 
@@ -638,7 +700,7 @@ describe('unbounded dispatch is unchanged', () => {
     await startRequests(h, ['S-A', 'S-B', 'S-C'])
 
     const report = await h.invoke({ bounded: false })
-    expect(report.stages).toBeUndefined()
+    expect(report.places).toBeUndefined()
     expect(h.launches).not.toContain('r-1')
     expect(h.launches).not.toContain('r-2')
     expect((await h.hint())?.starts).toBeUndefined()

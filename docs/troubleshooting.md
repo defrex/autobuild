@@ -192,30 +192,29 @@ A repeating `fence deferred by the invocation budget` line with an infrastructur
 
 ## A stage keeps stopping at the work deadline
 
-**Symptom.** Hosted invocations log `tick: work deadline reached during <stage>`, or `ab repository status` shows `last pass stages: … stopped by the work deadline during …` on pass after pass.
+**Symptom.** Hosted invocations log `tick: work deadline reached during <place>`, or `ab repository status` shows `last pass stages: … stopped by the work deadline during …` on pass after pass.
 
-**Reading the lines.** Every bounded pass prints one `stages:` line, for example:
+**Reading the lines.** Every bounded pass prints one `stages:` line summarizing each priority-ordered place it ran, for example:
 
 ```text
-stages: settlement 3.1s 6/11 (executions 5/9, harvest 1/2, sandboxes 0/0) · janitor 131.4s 4/12 (share) · sweep 40.2s 9/9 · intake 12.0s 1/1
+stages: continuations 2.4s 3/3 · settlement 3.1s 5/5 (+2 carried) (limit) · woken 14.2s 2/2 · due 52.0s 2/2 (+8 carried) (limit) · admission 4.0s 1/1 · intake 12.0s 1/1
 ```
 
-- **Time and items:** each stage's seconds and the items it reached out of those it listed.
-- **`(share)`:** the stage used its share of the window and stopped starting items. A stage before admission also stops at the admission and intake floor, and admission stops at intake's reserve. Execution, harvest and sandbox settlement, hand-backs, dispatch recovery, resume and the lease sweep serve recorded unreached identities first on the next invocation, resolving them against current facts. A gate before an item starts retains that item and the remaining suffix; completed or disappeared items drain from the obligation. The janitor keeps the builds it didn't reach pending and visits them first next invocation. Priority-ordered loops (node admission, start requests, ready tickets, ticket waits) start from the top again.
-- **`(deadline)`:** the work deadline stopped the pass inside that stage. The `tick: work deadline reached during …` line names the part in flight, such as `settlement: harvest 1 of 2 (6 of 11 overall)`.
-- **Parked admissions:** a stage that decided parked builds names them after its items, grouped by outcome, each with its level, for example `sweep 41.0s 12/30 (waits 0/0, sweep 12/30) (share) admitted a-fix high; deferred b-docs normal`.
-  - `deferred`: the build waited for one of two things:
-    - This pass's intake to rank ticket claims.
-    - At any level, start requests that admission hadn't evaluated yet, when their reservations alone left no free slot. After intake's scan the pass decides the build again. By then admission has ended, and only the requests it could evaluate still reserve a slot.
-  - `carried`: that intake didn't finish, so a later pass decides the build without waiting for intake. A `build <slug> (<level>): parked admission carried to the next pass` line names it too.
-  - `admitted`: the build took a slot. A carried build is decided on the next pass's `deferred` stage when that pass can rebuild slot occupancy, otherwise on its ordinary `sweep` visit. Either way it's admitted only into a free slot that higher-level ticket demand, start requests or waiters don't take.
+- **Time and counts (`finished/started` and `(+N carried)`):** each place's seconds, how many items finished out of those started, and how many unreached or deferred items were carried to the next invocation (`placePending` or top-level floor carries in `dispatcher.pass-state`). Mid-pass re-entries into a place accumulate into the same entry.
+- **`(limit)`:** the place reached its own start limit (`half the time left before floorAt` for `settlement`, `waits`, `woken`, and `due`; `intakeAt` for `early-starts`, `floor-continuations`, and `admission`; `intakeCut` for `intake`) and stopped starting new items. Unreached items stay pending for that place and are served first next invocation.
+- **`(floor)`:** a pre-floor place (`store-settlement`, `continuations`, `settlement`, `waits`, `woken`, `due`) reached the admission and intake floor (`floorAt`) and yielded to the floor places (`early-starts`, `floor-continuations`, `admission`, `intake`).
+- **`(deadline)`:** the work deadline stopped the pass inside that place. The `tick: work deadline reached during …` line names the place and counts, such as `continuations (started 1, finished 0, carried 2)`.
+- **Parked admissions:** `admission` or `intake` names any parked builds it decided after its counts, grouped by outcome, each with its level, for example `admission 4.0s 3/3 admitted a-fix high; deferred b-docs normal`.
+  - `deferred`: the build waited for this pass's intake to rank ticket claims, or waited behind unevaluated start requests; `intake` retries it after the scan.
+  - `carried`: intake didn't finish ranking claims, so the next pass decides the build in `admission` without waiting for intake. A `build <slug> (<level>): parked admission carried to the next pass` line names it too.
+  - `admitted`: the build took a slot (never into a slot owed to recorded higher-level ticket demand, start requests, or higher-level waiters).
 
   `ab priority <slug> urgent` isn't needed to unstick such a build.
-- **Continuations:** a stage that launched or carried builds owed their next run appends their counts, for example `continuations 9.4s 3/5 continuations launched 3, carried 2`. Continuations launch before waiting builds are admitted or tickets are claimed. A carried continuation is normal under load: the next invocation launches it first, in its `deferred` stage, and a `build <slug>: launch deferred by the invocation budget; …` line names it.
+- **Continuations:** `continuations` (before the floor) and `floor-continuations` (inside the floor after `early-starts`) launch builds that hold a slot and owe their next run, ahead of waiting builds and ordinary ticket claims. A carried continuation is normal under load: the next invocation serves it first in `continuations`, and a `build <slug>: launch deferred by the invocation budget; …` line names it.
 
-**Cause.** One visit in the named stage takes most of the window: usually a slow forge or provider call for one build. In `admission` or `intake`, it means one visit outlasted the floor those stages are guaranteed, such as a ticket-source lookup slower than the intake reserve.
+**Cause.** One visit in the named place takes most of the window: usually a slow forge or provider call for one build. In `early-starts`, `floor-continuations`, `admission`, or `intake`, it means one visit outlasted the floor those places are guaranteed, such as a ticket-source lookup slower than the intake reserve.
 
-**Action.** Report the stage and part to the instance operator with the `stages:` lines from several invocations. A stage stopped by `share` alone is normal under load.
+**Action.** Report the place to the instance operator with the `stages:` lines from several invocations. A place stopped by `(limit)` or `(floor)` alone is normal under load.
 
 **Reading the janitor breakdown.** A pass that visited builds also prints a `janitor:` line: a bounded pass after its `stages:` line, a watch or foreground pass only beside a printed `tick:` line. Quiet watch passes and passes with no visits print none. `ab repository status` shows the latest as `last pass janitor:`. For example:
 
