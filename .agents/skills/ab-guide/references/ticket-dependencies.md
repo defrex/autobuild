@@ -101,6 +101,16 @@ parent history. An empty completed contribution is satisfied; missing evidence,
 an open or aborted node, or ambiguous newest build generations remain queued.
 Older successful generations are never substituted for the newest build.
 
+Claim preflight reads the repository's ever-node fact by key and looks up
+only blocker, target and visited dependency ticket ids, including their migration
+pre-images. Hosted readable ids pass unchanged to the store. Matching historical
+generations retain the same identity and compatibility gates. Landing evidence
+comes from indexed reverse transport closure for current and retained probe
+questions, with forward expansion for positive proofs and named destination
+ancestry for aliases. These reads cost only the visited dependency set and its
+proof closure, independent of unrelated repository history; they read no event
+rows and require no repository build listing.
+
 Destination observations record a head-bound, query-scoped probe rather than
 the destination's history: only the commit SHAs and direct build trailers in the
 proof closure of the identities being decided (blocker identities, plus the

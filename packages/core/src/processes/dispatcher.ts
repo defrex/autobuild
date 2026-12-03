@@ -264,10 +264,10 @@ import {
   normalizeIdentities,
   blockerBuild,
   missingChanges,
-  presenceInputs,
   presenceAncestry,
   landingRevisionKey,
   storeLandingSource,
+  probeLandings,
   presenceWitness,
   answers,
   compactProbe,
@@ -2827,6 +2827,34 @@ export class Dispatcher {
     return this.targetBuilds(target, source, await this.namedEntries(slugs))
   }
 
+  /** Scan-local ticket index. Keep all matching generations until blocker
+   * selection applies source/migration identity and compatibility rules. */
+  private claimRelatedEntries() {
+    const queried = new Set<string>()
+    const slugs = new Set<string>()
+    const entries = new Map<string, { record: BuildRecord; digest: BuildDigest }>()
+    return async (ids: Iterable<string>, refresh = false) => {
+      const added = new Set<string>()
+      for (const id of ids)
+        for (const ticketId of ticketIdsResolvingTo(
+          this.store.repositoryFacts().ticketMigrations,
+          id,
+        )) {
+          if (queried.has(ticketId)) continue
+          queried.add(ticketId)
+          for (const build of await this.store.listRelatedBuilds(this.deps.repo, { ticketId }))
+            if (!slugs.has(build.slug)) {
+              slugs.add(build.slug)
+              added.add(build.slug)
+            }
+        }
+      if (refresh) entries.clear()
+      for (const entry of await this.namedEntries(refresh ? slugs : added))
+        entries.set(entry.record.slug, entry)
+      return [...entries.values()]
+    }
+  }
+
   /** Agent-context stage: contained, so a capture failure never fails the
    * tick; only an authority lapse escapes. */
   private async captureAgentContext(report: TickReport, opts: TickOpts): Promise<void> {
@@ -3804,14 +3832,10 @@ export class Dispatcher {
   /** `force` makes the scan due now, skipping the interval and the journal
    * deferral: a deferred admission waits on this tick's higher-level claims. */
   private async scanCheckpoint(mode: 'admission' | 'observation', { force = false } = {}) {
-    // A fingerprint of readiness digests: no decision reads a build's state.
-    const digest = (await this.tickDigests())
-      .filter(({ digest }) => digest.readinessChangeSeq !== undefined)
-      .map(({ record, digest }) => [record.slug, digest.readinessChangeSeq] as const)
-      .sort(([a], [b]) => a.localeCompare(b))
+    const { head } = await this.store.getRepoReadiness(this.deps.repo)
     const hash = (value: unknown) =>
       createHash('sha256').update(JSON.stringify(value)).digest('hex')
-    const readinessFingerprint = hash(digest)
+    const readinessFingerprint = `readiness-head:v1:${head}`
     const criteriaFingerprint = hash(readyCriteria(this.deps.config))
     const startedAt = this.deps.clock().toISOString()
     const input = {
@@ -13297,10 +13321,9 @@ export class Dispatcher {
     // failure must leave the entire ready set unclaimed. Publish dependency
     // diagnostics only after the complete preflight succeeds.
     let scanSuccessful = true
-    const listed = await this.tickDigests()
-    // Identity: a deferred node still means nodes exist.
+    // Identity: a deferred or settled node still means nodes exist.
     const hasNodes =
-      listed.some(({ digest }) => digest.kind === 'node') ||
+      (await this.store.getRepoReadiness(this.deps.repo)).everNode ||
       ready.some((ticket) => ticket.kind === 'node')
     let presence: PresenceInputs | undefined
     const migrations = this.store.repositoryFacts().ticketMigrations
@@ -13309,19 +13332,28 @@ export class Dispatcher {
     // absent, as the filtered listing left it.
     const dependencyListing = (entries: { record: BuildRecord; digest: BuildDigest }[]) =>
       this.compatibleBlockers(entries, ready, normalizeTicket)
-    const tree = this.boundedListings
-      ? await dependencyListing(listed)
-      : { entries: listed, decidable: () => true }
-    const treeEntries = tree.entries
-    const builtTickets = hasNodes
-      ? new Set(
-          treeEntries.flatMap(({ record, digest }) =>
-            record.ticket && tree.decidable(record.slug, digest)
-              ? [normalizeTicket(record.ticket, record.slug)]
-              : [],
-          ),
-        )
-      : undefined
+    const related = this.claimRelatedEntries()
+    let treeEntries: { record: BuildRecord; digest: BuildDigest }[] = []
+    const builtTickets = hasNodes ? new Set<string>() : undefined
+    const loadRelated = async (ids: Iterable<string>, refresh = false) => {
+      const listed = await related(ids, refresh)
+      const tree = this.boundedListings
+        ? await dependencyListing(listed)
+        : { entries: listed, decidable: () => true }
+      treeEntries = tree.entries
+      builtTickets?.clear()
+      for (const { record, digest } of treeEntries)
+        if (record.ticket && tree.decidable(record.slug, digest))
+          builtTickets?.add(normalizeTicket(record.ticket, record.slug))
+      if (presence) presence.entries = treeEntries
+    }
+    if (hasNodes)
+      await loadRelated(
+        ready.flatMap((ticket) => [
+          ...(ticket.blockedBy ?? []),
+          ...(ticket.target ? [ticket.target] : []),
+        ]),
+      )
     const needsPresence = (candidate: Ticket) =>
       (candidate.blockedBy ?? []).some((id) => {
         const build = blockerBuild(treeEntries, candidate.ref.source, id, normalizeTicket)
@@ -13380,14 +13412,21 @@ export class Dispatcher {
         continue
       let verdict: DependencyVerdict
       try {
-        if (!(await this.loadDependencyGraph(ticket, nodes, opts, builtTickets))) return
+        if (
+          !(await this.loadDependencyGraph(
+            ticket,
+            nodes,
+            opts,
+            builtTickets,
+            hasNodes ? loadRelated : undefined,
+          ))
+        )
+          return
         if (hasNodes) {
           if (!presence && needsPresence(ticket)) {
             await this.recoverNodeContributions()
-            const listing = await this.tickDigests()
-            const entries = this.boundedListings
-              ? (await dependencyListing(listing)).entries
-              : listing
+            await loadRelated([], true)
+            const entries = treeEntries
             const destinations: string[] = []
             for (const candidate of ready) {
               if (
@@ -13411,7 +13450,12 @@ export class Dispatcher {
               )
                 destinations.push(node.record.slug)
             }
-            presence = await presenceInputs(this.store, entries, destinations)
+            presence = {
+              entries,
+              ...(await presenceAncestry(this.store, destinations)),
+              landings: [],
+              landingSource: storeLandingSource(this.store, this.deps.repo),
+            }
           }
           const inputs = presence ?? {
             entries: treeEntries,
@@ -15256,6 +15300,16 @@ export class Dispatcher {
     const aliases = destinationAliases(inputs, target?.target.build)
     const entry = observations.get(destination)
     const asked = normalizeIdentities([...(entry?.asked ?? []), ...query])
+    const cached = this.store.repositoryFacts().presence[destination]
+    if (inputs.landingSource)
+      inputs.landings = await probeLandings(
+        inputs.landingSource,
+        asked,
+        [entry?.probe, cached?.probe as PresenceProbe | undefined].filter(
+          (probe): probe is PresenceProbe => probe !== undefined,
+        ),
+        aliases,
+      )
     if (entry && answers(entry.probe, query, inputs.landings, aliases)) {
       entry.asked = asked
       return entry
@@ -15266,7 +15320,6 @@ export class Dispatcher {
       if (!forge.remoteBranchSha) throw new Error('forge cannot read destination head')
       head = await forge.remoteBranchSha(branch)
     }
-    const cached = this.store.repositoryFacts().presence[destination]
     let probe: PresenceProbe
     if (
       cached?.head === head &&
@@ -15284,6 +15337,8 @@ export class Dispatcher {
       this.presenceWitnesses.set(destination, { branch, head, witness })
       probe = compactProbe(witness, asked, inputs.landings, aliases)
     }
+    if (inputs.landingSource)
+      inputs.landings = await probeLandings(inputs.landingSource, asked, [probe], aliases)
     const identities = projectProbe(probe, inputs.landings, aliases)
     const observed = { branch, destination, head, identities, probe, asked }
     observations.set(destination, observed)
@@ -15523,6 +15578,7 @@ export class Dispatcher {
     nodes: Map<string, DependencyNode>,
     opts: TickOpts = {},
     builtTickets?: ReadonlySet<string>,
+    loadRelated?: (ids: Iterable<string>) => Promise<void>,
   ): Promise<boolean> {
     const visited = new Set<string>()
     let frontier = [...new Set(ticket.blockedBy ?? [])]
@@ -15534,6 +15590,7 @@ export class Dispatcher {
         const rejectedState = this.rejectedState()
         for (const state of states) nodes.set(state.id, markRejected(state, rejectedState))
       }
+      await loadRelated?.(frontier)
       const next: string[] = []
       for (const id of frontier) {
         visited.add(id)

@@ -10248,7 +10248,7 @@ describe('durable ticket scan cadence', () => {
     expect(cold.scans()).toBe(0)
   })
 
-  for (const type of ['pr.merged', 'build.completed', 'build.aborted'] as const) {
+  for (const type of ['pr.merged', 'pr.closed', 'build.completed', 'build.aborted'] as const) {
     test(`${type} forces a scan once, even with equal timestamps`, async () => {
       const h = counted()
       await seedBuild(h, { slug: 'signal' })
@@ -10278,6 +10278,29 @@ describe('durable ticket scan cadence', () => {
       }
     })
   }
+
+  test('a legacy fingerprint refreshes once and quiet writes keep the readiness head unchanged', async () => {
+    const h = counted()
+    await seedBuild(h, { slug: 'quiet' })
+    await h.dispatcher.observeReady()
+    const latest = (await scanEvents(h)).at(-1)!
+    if (latest.type !== 'dispatcher.ticket-scan-completed') throw new Error('missing scan')
+    await h.store.appendRepo(REPO, {
+      actor: DISPATCHER,
+      type: latest.type,
+      payload: { ...latest.payload, readinessFingerprint: 'legacy-digest-hash' },
+    })
+    const cold = counted({ store: h.store, clock: h.clock })
+    await cold.dispatcher.observeReady()
+    expect(cold.scans()).toBe(1)
+    await h.store.append('quiet', {
+      actor: humanActor('operator'),
+      type: 'build.priority-set',
+      payload: { priority: 'urgent' },
+    } as EventWrite)
+    await cold.dispatcher.observeReady()
+    expect(cold.scans()).toBe(1)
+  })
 
   test('observation shares cadence but never suppresses admission; cold reads retain nonzero depth', async () => {
     const h = counted({ tickets: [readyTicket('one')] })
