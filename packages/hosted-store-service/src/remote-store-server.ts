@@ -13,7 +13,10 @@ import {
   parseBuildPageLimitParam,
   parseChangePosition,
   parseMergedBuildWindowParams,
+  parseRelatedBuildQueryParams,
   parseWorkBuildQueryParams,
+  slotIdleBodySchema,
+  type RelatedBuildQuery,
   type WorkBuildQuery,
 } from '@defrex/autobuild/remote-store'
 import {
@@ -1856,6 +1859,20 @@ export function createStoreServer(opts: StoreServerOptions): StoreServer {
       if (segments.length === 3 && segments[2] === 'sessions') {
         return sessionCollectionRoute(req, repo)
       }
+      // An idle slot verdict is a cache write beside the work-build index,
+      // answered like it for repositories without a journal.
+      if (segments.length === 3 && segments[2] === 'slot-idle' && req.method === 'POST') {
+        const body = await readBody(req, slotIdleBodySchema)
+        return json(
+          200,
+          await buildFeedRead(async () => ({
+            recorded: await store.recordSlotIdle(repo, body.slug, {
+              position: body.position,
+              rules: body.rules,
+            }),
+          })),
+        )
+      }
       if (segments.length === 3 && req.method === 'GET') {
         if (segments[2] === 'change-position')
           return json(200, {
@@ -1887,11 +1904,25 @@ export function createStoreServer(opts: StoreServerOptions): StoreServer {
             200,
             await buildFeedRead(async () => {
               const query = parseWorkBuildQueryParams(url.searchParams)
+              // The echo tells a client this server applied the query.
               return {
+                query: query.kind,
                 builds: await store.listWorkBuilds(
                   repo,
                   query.kind === 'all' ? {} : ({ [query.kind]: query.value } as WorkBuildQuery),
                 ),
+              }
+            }),
+          )
+        if (segments[2] === 'related-builds')
+          return json(
+            200,
+            await buildFeedRead(async () => {
+              const query = parseRelatedBuildQueryParams(url.searchParams)
+              return {
+                builds: await store.listRelatedBuilds(repo, {
+                  [query.kind]: query.value,
+                } as RelatedBuildQuery),
               }
             }),
           )

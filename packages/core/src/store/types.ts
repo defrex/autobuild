@@ -10,10 +10,20 @@ import type {
   MergedBuildPage,
   MergedBuildPageOptions,
 } from './build-feed'
-import type { WorkBuild, WorkBuildQuery } from './wake-index'
+import type {
+  RelatedBuild,
+  RelatedBuildQuery,
+  SlotIdleVerdict,
+  WorkBuild,
+  WorkBuildQuery,
+} from './wake-index'
 export type {
+  RelatedBuild,
+  RelatedBuildQuery,
+  SlotIdleVerdict,
   WorkBuild,
   WorkBuildDue,
+  WorkBuildFlag,
   WorkBuildQuery,
   WorkDuty,
 } from './wake-index'
@@ -447,7 +457,19 @@ export interface BuildStore extends BoundedEventReads {
    *   poll, execution lease expiry, optimization hours budget) is at or
    *   before the instant, ascending by due time, then slug;
    * - `prNumber`, `headSha`, `targetBranch`: work builds carrying that latest
-   *   forge mapping value.
+   *   forge mapping value;
+   * - `execution: true`: builds with an open execution (an `execution.started`
+   *   without its instance-matched `execution.ended`);
+   * - `ticketWait: true`: work builds with a requested ticket wait not yet
+   *   entered or refused, or an entered one not yet ended, answered or made
+   *   unresolvable (the build digest's `waitPending` / `ticketWait` fold);
+   * - `node: true`: open node builds;
+   * - `openPr: true`: open builds whose latest PR fact leaves a PR open or
+   *   conflicted and that target no node (a superset of the open root PRs
+   *   backpressure counts);
+   * - `slotCandidates: rules`: every open build without an idle verdict
+   *   recorded under `rules` (`recordSlotIdle`), each with its current
+   *   `changePosition`. It always contains every slot holder and waiter.
    *
    * Every fact is kept in the writing transaction of the event or lease write
    * that changes it, never from reduced values. Each form reads zero event
@@ -457,6 +479,42 @@ export interface BuildStore extends BoundedEventReads {
    * `BuildFeedValidationError`. Scoped handles reject.
    */
   listWorkBuilds(repo: string, query?: WorkBuildQuery): Promise<WorkBuild[]>
+
+  /**
+   * Builds related to a node or a ticket (SPEC §7.2), settled builds
+   * included, ordered by slug:
+   *
+   * - `childrenOf: node`: every build whose `build.created` target, or either
+   *   side of a `node.parent-requested` / `node.parent-accepted`, named the
+   *   node (the build digest's `nodeTargets` rule, insert-only). An
+   *   optimization node's attempts are its children.
+   * - `ticketId: id`: every build created for the ticket id, as recorded at
+   *   creation, before any read projection or migration.
+   *
+   * Kept in the writing transaction; reads zero event rows and costs what its
+   * answer costs. An unknown repository answers [] and creates no state. An
+   * invalid query rejects with `BuildFeedValidationError`. Scoped handles
+   * reject.
+   */
+  listRelatedBuilds(repo: string, query: RelatedBuildQuery): Promise<RelatedBuild[]>
+
+  /**
+   * Record an idle slot verdict for `slotCandidates`: as of change position
+   * `verdict.position`, under slot rules `verdict.rules`, the build holds no
+   * capacity slot, requests none and is not time-dependent. Recorded only
+   * while the build is open and its change position is exactly
+   * `verdict.position`; answers false otherwise (an unknown build or
+   * repository included, creating no state). A cache, not an event: it moves
+   * no change position, wake head or `updatedAt`, and any later move of the
+   * build's change position erases it.
+   *
+   * The caller must decide from facts covering every event at or before
+   * `verdict.position`, and must never record a build that holds or requests
+   * a slot or whose slot state reads a clock or a lease. A non-canonical
+   * position or invalid rules reject with `BuildFeedValidationError`. Scoped
+   * handles reject.
+   */
+  recordSlotIdle(repo: string, slug: string, verdict: SlotIdleVerdict): Promise<boolean>
 
   /**
    * One page of `repo`'s builds, newest first by creation with slug
