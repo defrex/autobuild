@@ -3425,7 +3425,7 @@ export class Dispatcher {
         const ticket = await this.deps.tickets.get(want.ref.id)
         identities[record.slug] = {
           recorded: want.ref.id,
-          canonical: ticket?.ref.source === 'hosted' ? ticket.ref.id : want.ref.id,
+          canonical: ticket?.ref.source === this.deps.tickets.name ? ticket.ref.id : want.ref.id,
         }
       }
     } catch (error) {
@@ -4716,7 +4716,8 @@ export class Dispatcher {
 
   /** The hosted identity-coverage key (#1520); undefined for another source. */
   private identityKey(): IdentityKey | undefined {
-    if (this.deps.tickets.name !== 'hosted') return undefined
+    if (this.deps.tickets.name !== 'hosted' && this.deps.tickets.name !== 'database')
+      return undefined
     return {
       source: this.deps.tickets.name,
       migrations: this.store.repositoryFacts().ticketMigrations.migrations.length,
@@ -4774,7 +4775,7 @@ export class Dispatcher {
         const ticket = await this.deps.tickets.get(ref.id)
         this.identityOverlay.set(slug, {
           recorded: ref.id,
-          canonical: ticket?.ref.source === 'hosted' ? ticket.ref.id : ref.id,
+          canonical: ticket?.ref.source === this.deps.tickets.name ? ticket.ref.id : ref.id,
         })
         this.identityBuffered.add(slug)
         this.identityReleased.delete(slug)
@@ -13692,7 +13693,7 @@ export class Dispatcher {
       )
       // A dispatcher-created hosted build records the canonical ref: its
       // identity is known without a `get` (#1520), appended at tick end.
-      if (tickets.name === 'hosted') {
+      if (this.identityKey() !== undefined) {
         this.identityOverlay.set(record.slug, { recorded: ticket.ref.id, canonical: ticket.ref.id })
         this.identityBuffered.add(record.slug)
       }

@@ -12581,6 +12581,7 @@ export async function activeTicketIdentityReadBudget(): Promise<
       [10, 0],
       [200, 0],
       [10, 500],
+      [200, 500],
     ] as const) {
       const store = new MemoryBuildStore({ clock: () => new Date('2026-12-03T00:00:00.000Z') })
       for (let i = 0; i < open; i++)
@@ -12661,6 +12662,7 @@ export async function identityCoverageReadBudget(): Promise<Record<string, unkno
   ]
   async function world(n: number, hosted: boolean) {
     let now = Date.parse('2026-12-03T00:00:00.000Z')
+    let slow = false
     const clock = () => new Date(now)
     const store = new MemoryBuildStore({ clock })
     const repo = `/repos/identity-${hosted ? 'hosted' : 'control'}-${n}`
@@ -12745,6 +12747,14 @@ export async function identityCoverageReadBudget(): Promise<Record<string, unkno
         launchRunner: async () => 'scheduled' as const,
         ids: sequentialIds(),
         clock,
+        // Advance a manual clock during each visit in both worlds. Identity
+        // projection runs outside this meter, so both get the same share cut.
+        opts: {
+          janitorClock: () => {
+            if (slow) now += 12_000
+            return now
+          },
+        },
       })
     const identityEvents = async () =>
       (await store.getRepoEvents(repo)).filter((e) => e.type === 'ticket.identity-recorded')
@@ -12766,6 +12776,7 @@ export async function identityCoverageReadBudget(): Promise<Record<string, unkno
           e.type === 'ticket.identity-recorded' ? e.payload.identities : [],
         ).length,
         covered: state?.identity?.covered === true,
+        sweep: state?.sweep,
       }
     }
     return {
@@ -12773,6 +12784,9 @@ export async function identityCoverageReadBudget(): Promise<Record<string, unkno
       tick: () => measure((d) => d.tick({ acceptNewWork: false, deadlineAt: now + 250_000 })),
       observe: () => measure((d) => d.observeReady({ deadlineAt: now + 250_000 })),
       enter: () => create('build-new', ref('new')),
+      slow: (value: boolean) => {
+        slow = value
+      },
       fail: (value: boolean) => {
         failing = value
       },
@@ -12791,7 +12805,7 @@ export async function identityCoverageReadBudget(): Promise<Record<string, unkno
     return out
   }
   const results: Record<number, Record<string, unknown>> = {}
-  for (const n of [10, 60]) {
+  for (const n of [10, 200]) {
     const hosted = await world(n, true)
     const control = await world(n, false)
     const lockstep = async (step: 'tick' | 'observe') => {
@@ -12856,10 +12870,33 @@ export async function identityCoverageReadBudget(): Promise<Record<string, unkno
     const settled = await lockstep('tick')
     expect([settled.gets, settled.identities]).toEqual([0, 0])
     expect(settled.extra).toEqual({})
+    // A deadline-cut upgrade sweep advances durably over several passes.
+    // It adds no listing relative to the same janitor work without identities.
+    const partialHosted = await world(n, true)
+    const partialControl = await world(n, false)
+    partialHosted.slow(true)
+    partialControl.slow(true)
+    const partialBase = await partialControl.tick()
+    const partial = await partialHosted.tick()
+    expect(partial.covered).toBe(false)
+    expect(partial.sweep?.after).toBeDefined()
+    expect(partial.gets).toBeLessThanOrEqual(16)
+    const partialExtra = beyond(partial.calls, partialBase.calls)
+    for (const listing of LISTINGS) expect(partialExtra[listing] ?? 0).toBe(0)
+    partialHosted.slow(false)
+    partialControl.slow(false)
+    const drainedControl = await partialControl.tick()
+    const drained = await partialHosted.tick()
+    expect(drained.covered).toBe(true)
+    expect(drained.sweep).toBeUndefined()
+    const extra = beyond(drained.calls, drainedControl.calls)
+    for (const listing of LISTINGS) expect(extra[listing] ?? 0).toBe(0)
+    await partialHosted.store.close()
+    await partialControl.store.close()
     results[n] = run
     await hosted.store.close()
     await control.store.close()
   }
-  expect(results[60]).toEqual(results[10]!)
+  expect(results[200]).toEqual(results[10]!)
   return results[10]!
 }

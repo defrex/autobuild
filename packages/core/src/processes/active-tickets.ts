@@ -111,7 +111,7 @@ export function candidateRefs(
   aliases: Map<string, Set<string>> = aliasIndex(identities),
 ): TicketRef[] {
   const ids = new Set([ticket.id])
-  if (ticket.source === 'hosted')
+  if (isHosted(ticket.source))
     for (const alias of aliases.get(ticket.id.toLowerCase()) ?? []) ids.add(alias)
   const out = new Map<string, TicketRef>()
   for (const id of ids)
@@ -129,7 +129,7 @@ export function matchesTicket(
   identities: TicketIdentities,
 ): boolean {
   if (ref.source !== requested.source) return false
-  const hosted = requested.source === 'hosted'
+  const hosted = isHosted(requested.source)
   const same = (a: string, b: string) => (hosted ? a.toLowerCase() === b.toLowerCase() : a === b)
   if (same(ref.id, requested.id)) return true
   const identity = identities[slug]
@@ -175,7 +175,7 @@ export function identityNeed(
   } catch {
     return { need: 'none' }
   }
-  if (ref.source !== 'hosted') return { need: 'none' }
+  if (!isHosted(ref.source)) return { need: 'none' }
   return entry?.recorded === ref.id ? { need: 'none' } : { need: 'project', ref }
 }
 

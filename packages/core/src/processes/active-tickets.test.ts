@@ -191,6 +191,28 @@ describe('active-ticket identity lookups (#1520)', () => {
     expect(await lookup(store, {}).find({ source: 'hosted', id: 'ENG-3' })).toEqual([])
   })
 
+  test('the database destination uses the same hosted aliases and projection duty', async () => {
+    const store = await seed([{ slug: 'legacy', ticket: { source: 'hosted', id: 'ticket-1' } }])
+    const identities = { legacy: { recorded: 'ticket-1', canonical: 'ENG-1' } }
+    expect(
+      identityNeed(
+        { slug: 'legacy', ticket: { source: 'hosted', id: 'ticket-1' } },
+        {},
+        {},
+        { migrations: [] },
+        'database',
+      ),
+    ).toEqual({ need: 'project', ref: { source: 'database', id: 'ticket-1' } })
+    expect(
+      (
+        await lookup(store, identities, { migrations: [] }, 'database').find({
+          source: 'database',
+          id: 'eng-1',
+        })
+      ).map(({ slug }) => slug),
+    ).toEqual(['legacy'])
+  })
+
   test('an uncovered same-id claim fails closed; an unrelated uncovered claim blocks nothing', async () => {
     const store = await seed([
       { slug: 'canon', ticket: { source: 'hosted', id: 'ENG-1' } },
