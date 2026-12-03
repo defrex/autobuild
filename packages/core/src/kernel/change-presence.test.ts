@@ -10,6 +10,7 @@ import {
   answers,
   compactProbe,
   reverseClosure,
+  probeLandings,
   forwardClosure,
   landingsFor,
   storeLandingSource,
@@ -593,4 +594,39 @@ test('reverse transport closure preserves presenceNeeds for nested landings and 
     'n1',
     'n2',
   ])
+})
+
+test('scoped probe evidence matches full landings as questions and alias proofs change', async () => {
+  const sha = (c: string) => c.repeat(40)
+  const all: LandingEvidence[] = [
+    { slug: 'leaf', sha: sha('1') },
+    { slug: 'nested', sha: sha('2'), contribution: ['build:leaf', `foreign:${sha('9')}`] },
+    { slug: 'outer', sha: sha('3'), contribution: ['build:nested'] },
+    { slug: 'cycle-a', sha: sha('4'), contribution: ['build:cycle-b'] },
+    { slug: 'cycle-b', sha: sha('5'), contribution: ['build:cycle-a'] },
+    { slug: 'unrelated', sha: sha('6') },
+  ]
+  const aliases = new Map([
+    [sha('7'), sha('8')],
+    [sha('8'), sha('9')],
+  ])
+  const witness: PresenceWitness = {
+    version: 1,
+    commits: [sha('3'), sha('7')],
+    identities: ['build:outer'],
+  }
+  const old = compactProbe(witness, ['build:leaf'], all, aliases)
+  for (const questions of [
+    ['build:leaf'],
+    [`foreign:${sha('9')}`],
+    ['build:cycle-a'],
+  ] as ChangeIdentity[][]) {
+    const evidence = await probeLandings(arraySource(all), questions, [old], aliases)
+    expect(answers(old, questions, evidence, aliases)).toBe(answers(old, questions, all, aliases))
+    const scoped = compactProbe(witness, questions, evidence, aliases)
+    expect(scoped).toEqual(compactProbe(witness, questions, all, aliases))
+    const projected = await probeLandings(arraySource(all), questions, [scoped], aliases)
+    expect(projectProbe(scoped, projected, aliases)).toEqual(projectProbe(scoped, all, aliases))
+    expect(projected.some((l) => l.slug === 'unrelated')).toBe(false)
+  }
 })
