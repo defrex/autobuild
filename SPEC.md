@@ -1340,15 +1340,28 @@ published head as the build reducer moves the PR head: `node.rewritten`,
 `restack.completed`, `restack.rewritten` and `reconcile.rewritten` (their
 observed head when recorded) and a leaf's `reconcile.completed`. The target
 branch comes from `build.created`'s base branch, a node's
-`node.parent-accepted` (its next branch), and the target moves. `query` takes at most one of `dueBy` (an instant: the work
+`node.parent-accepted` (its next branch), and the target moves. Three more
+keys serve webhook mapping (§8.10) and are not answer fields: the build's own
+branch and its claimed ticket `{source, id}`, both copied from the build
+record at creation, and its **published SHAs**, every SHA the kernel
+published for it (`publication.requested` and `node.opened` SHAs and
+`node.rewritten` heads, lower-cased). Published SHAs are kept for the build's
+life, one row per distinct SHA, and deleted with the build; each row carries a
+work flag that follows the build's work membership, so the lookup index holds
+only work builds. `query` takes at most one of `dueBy` (an instant: the work
 builds due at or before it, ascending by due time then slug), `prNumber`,
-`headSha` or `targetBranch` (forge lookups); with none it lists every work
-build by slug. Each read is one index range over work builds only: it reads
+`headSha` or `targetBranch` (forge lookups), `branch`, `ticket` or
+`publishedSha` (webhook lookups); with none it lists every work build by
+slug. Each read is one index range over work builds only: it reads
 no event rows, and its cost follows the entries it answers, never the number
 of finished builds or a log's length. Malformed queries reject, unknown
 repositories answer empty, and scoped handles reject both methods. The shared
 contract (`packages/core/src/store/contract-wake.ts`) runs every case on
 every adapter, and the in-memory read and write budgets prove the bounds.
+The SQL adapters keep these facts in versioned triggers. Trigger version 2
+added the webhook keys; upgrading from version 1 fills them once inside the
+migration, from the build records and the three publication types, and never
+on a read path.
 
 Two implementations of one contract (`packages/core/src/store/contract.ts` is the shared
 conformance suite):
@@ -2883,6 +2896,55 @@ choice is visibly selected; multiple choices require selection; no choices block
 approval. Assignment, registration, credential and approval commit atomically
 after current access checks. Retained unassigned history remains super-user-only
 until assignment. Denial requires no organization and changes no assignment.
+
+**Webhook endpoint and signing key.** The hosted service accepts GitHub
+deliveries for each registered project at `POST /webhooks/v1/github/<endpoint>`,
+where `<endpoint>` is a random id the service assigns the project. Content type
+is `application/json`; the events are `pull_request`, `pull_request_review`,
+`check_suite`, `status`, `merge_group`, `push` and `issues`.
+
+- **Signing key.** The service generates one random key per project and stores
+  it encrypted with the deployment's project-secrets key, in its own record,
+  never as a project secret. Secret resolution never sees it, so it never
+  reaches a kernel or guest environment.
+- **Key fetch.** `POST /webhooks/v1/key {version: 1, repo, rotate?}` takes a
+  project-owner credential and answers the URL, content type, events, key
+  generation, `revealedAt` and refusal count. The key itself appears in
+  exactly one response per generation: the first fetch claims the reveal
+  atomically, and every later fetch omits it. `rotate: true` makes a new key
+  and reveals it once. The endpoint is unchanged, and the previous key still
+  verifies deliveries for 24 hours so the hook can be updated without losing
+  any. A caller that needs the key and receives none rotates.
+- **Verification.** A delivery is accepted only when `X-Hub-Signature-256` is
+  an HMAC-SHA256 of the raw body under the current key, or under the previous
+  key inside its window. Unsigned and mismatched deliveries are refused and
+  counted on the key record; they never write a journal event. Unknown
+  endpoints, oversize bodies, missing delivery headers and non-JSON bodies are
+  refused without counting.
+- **No forge work.** The handler does no forge, git or provider call. It maps
+  the delivery through the work-build index (§7.2) and appends facts. Mapping
+  reads zero event rows and costs what the matching work builds cost.
+- **Mapping.** Each lookup finds work builds only:
+
+  | Delivery | Builds signaled |
+  |---|---|
+  | `pull_request` (`closed`, `reopened`, `edited`, `synchronize`, `ready_for_review`, `converted_to_draft`, `auto_merge_enabled`, `auto_merge_disabled`), `pull_request_review` (`submitted`, `dismissed`) | The build with that PR number |
+  | `check_suite` (`completed`), `status` | Builds whose head SHA matches |
+  | `merge_group` | Every build with a PR targeting the group's `base_ref`; the payload names no members, and every member targets that branch |
+  | `push` to a branch | Builds targeting the branch, and the build whose own branch it is |
+  | `issues` (`edited`, `labeled`, `unlabeled`) | Builds that claimed the ticket `{source: github, id: <number>}` |
+
+  Other events and actions, pings and tag pushes signal nothing.
+- **Own publications.** A `push`, or a `synchronize` on a PR, signals no build
+  for which the kernel itself published that SHA, however late it arrives.
+  Only publication provenance counts, because a build's head SHA also follows
+  observed heads.
+- **Facts.** Each signaled build gets one `forge.signaled {forge, deliveryId,
+  event, action?, subject}`, a wake. Every verified delivery, pings included,
+  then records one quiet `forge.webhook-received {forge, event, deliveryId}` on
+  the repository journal, whose timestamp is the receipt time.
+
+Registering the hook on a repository belongs to deployment configuration.
 
 
 ## 9. AgentRunner
@@ -5490,8 +5552,8 @@ build records; `/repos/:repo/changed-builds?since=` and
 feed and the paged listing, and `/repos/:repo/merged-build-page?limit=&cursor=&since=&until=`
 the merged listing. `/repos/:repo/changed-builds?since=&wake=1` serves the wake
 feed and echoes `wake: true`, `/repos/:repo/wake-head` the wake head and
-`/repos/:repo/work-builds?dueBy=|prNumber=|headSha=|targetBranch=` the
-work-build index. All of these routes authorize the repository
+`/repos/:repo/work-builds?dueBy=|prNumber=|headSha=|targetBranch=|branch=|ticketSource=&ticketId=|publishedSha=`
+the work-build index (`ticketSource` and `ticketId` are one key). All of these routes authorize the repository
 before reading and support repositories with builds but no journal.
 
 Durable operator settings (intake, repository pause, harvest gate) and pending
@@ -5822,11 +5884,12 @@ with illustrative members:
 | Head path facts | advisory `head.paths-recorded {source, head, destination, mergeBase, total, preview, resolution?, artifact}` |
 | Propose (§5, §13.1.1) | Kernel `propose.started {round, request}`; agent `propose.completed {round, request, proposals, artifact}` (the deposited proposal ids and the `attempts` artifact) |
 | Post-PR [D1] | `pr.merged`, `pr.conflicted`, advisory dispatcher `pr.checks-failed {pr, head, buildHead, checks, total, digest}` and `pr.checks-cleared {pr, head, cause}` (forge CI on finished leaves, §15.7), `reconcile.progress-checked`, `reconcile.started`, `reconcile.prepared`, `reconcile.replayed`, `reconcile.publish-intended`, `reconcile.rewritten`, `reconcile.contended`, `reconcile.completed`, kernel `reconcile.superseded {attempt, cycle, cause: wait-resume \| dirty-worktree, restackId?}` (§11 "Ticket waits", "Dirty tracked worktree") |
+| Forge signals (§8.10) | Advisory ingester `forge.signaled {forge, deliveryId, event, action?, subject}`: a verified webhook delivery named this build; `subject` is a `pull-request`, `commit`, `branch`, `merge-group` or `ticket` |
 | Cross-cutting | `observation.recorded`, `escalation.raised`, `phase.failed`, `session.build-read-failed`, `session.build-read-recovered`, `phase.deferred`, `phase.deferral-escalated` |
 | Ticket waits (§11) | Agent `wait.requested {id, phase, round, tickets, reason, publication?: {branch, base, sha, settlement: published \| requested}}`; dispatcher `wait.published {id, sha}`, `wait.refused {id, cause: unknown-ticket \| own-ticket \| completed \| no-source-ticket \| publication-lost, tickets, message}` and `wait.entered {id, escalation, tickets, reason, question}`; dispatcher, kernel or human `wait.ended {id, cause: operator \| automatic, message}`; dispatcher policy `escalation.raised {policyCause: wait-unresolvable}` ends an open wait whose ticket was rejected or deleted |
 | Optimization (§13.1.1) | Dispatcher `optimization.objective-accepted {objective, revision, harnessPin, specRev}`; human `optimization.objective-revised {changes, revision}` (revision ≥ 2; `changes` a nonempty subset of threshold, epsilon, maxAttempts, maxHours, plateau, stopMode, concurrency); `optimization.baseline-measured {revision, head, harnessPin, samples, median, spread, report?}` (a panel records its self-comparison win rate and that rate's distance from 0.5); advisory `optimization.noise-exceeded {revision, head, harnessPin, median, spread, epsilon, effectiveEpsilon}`; dispatcher `optimization.proposal-requested {id, head, room, budgetUsed: {attempts, hours}}` (`hours` is active hours); dispatcher `optimization.proposal-deferred {reason: paused \| blocked \| command \| restack \| integration \| landing \| compatibility}`; dispatcher `optimization.proposal-withdrawn {request, reason: stopped \| budget \| concurrency}`, which clears an undeposited request and never counts as an empty proposal; dispatcher `optimization.attempts-proposed {request, proposals: [{id, ticket, title, strategy}], reason?}`, written after ticket creation, with `reason` required when `proposals` is empty; `attempt.measurement-requested {id, node, candidate, baseline, harnessPin, revision, metric?, purpose?}` (`metric` the node's command or panel metric; `purpose` the objective purpose, required with a panel metric); kernel `attempt.sampled {request, candidate, baseline, harnessPin, revision, samples, medians?: {candidate, baseline}, winRate?, report}` with exactly one of `medians` and `winRate` (`samples` is a panel's judge count); `attempt.measured {request, candidate, baseline, harnessPin, revision, samples, medians?: {candidate, baseline}, winRate?, delta, decision: improved \| no-improvement \| non-regressing \| regressed, spread?, report?}` with exactly one of `medians` and `winRate`; `optimization.progress-measured {revision, head, start, winRate, judges}`; `attempt.settled {attempt: {proposal, ticket, build?, branch?}, outcome: accepted \| no-improvement \| declined \| stopped \| aborted \| merged-unmeasured, measurement?: {revision, baseline, candidate, delta}, policy?: release-unmeasured, mergedSha?, note?, head?}`, with `measurement` required for `accepted` and `no-improvement`, `policy` required and `measurement` forbidden for `merged-unmeasured` (human actor), `policy` and `mergedSha` allowed only with it, `head` (the landed node head) only for `accepted`, and `attempt.branch` only for `declined` and `no-improvement`; `attempt.merged-unmeasured {proposal, ticket, build, sha?, reason: absent \| stale-head \| unrelated \| unresolvable, measuredCandidate?}`, with `sha` absent exactly for `unresolvable`; dispatcher `attempt.ticket-rejected {proposal, ticket, state}`, recording a settled attempt ticket move to rejected; dispatcher `attempt.branch-deleted {proposal, build, branch}` and `attempt.branch-cleanup-failed {proposal, build?, branch, error}` for a settled attempt's branch cleanup obligation; `optimization.stopped {cause: threshold \| plateau \| budget \| exhausted \| operator, mode: abort \| drain}`; dispatcher `optimization.activity-recorded {facts: [{build, n, instance, kind: started \| ended, at}], accounted, released?, watermark, starts?, settles?}`, at most 200 facts sorted by `at`, with `watermark` the bound through which the clock compacts, which records attempt execution facts into the active-hours clock; dispatcher `execution.accounted {count}`, advisory, acknowledging that a node accounted a build's first `count` execution facts. `execution.accounted`, `attempt.measurement-requested`, `attempt.sampled` and `attempt.measured` are on the attempt's log; every other member, including `attempt.settled`, is on the node's log. The dispatcher records `exhausted` after two consecutive empty proposals. All are decisive except advisory `optimization.noise-exceeded` and `execution.accounted`. A measurement failure is a kernel or dispatcher `escalation.raised {phase: measurement, source: policy, policyCause: measurement-failed}`. |
 | Judge panels (§13.1.1) | Kernel `panel.started {panel, candidate, baseline, harnessPin, purpose, rubric, harness, judges}` (judges 1–20); kernel `panel.judge-started {panel, judge, session, order: candidate-first \| baseline-first, runner, model?, account?, stream?, substitution?}`; agent (judge) `panel.preferred {panel, judge, session, preference: A \| B \| tie, reason}` (nonblank reason, no order); kernel `panel.judged {panel, judge, session, order, preference, reason}`; kernel `panel.judge-ended {panel, judge, session, outcome: completed \| no-terminal \| failed \| expired \| interrupted \| reclaimed, error?, transcript?}`. All live on the log of the build that runs the panel, and all are decisive. |
-| Repository journal | dispatcher setting facts; run lifecycle, effective config, tick/queue diagnostics, reload and runner outcomes; the `harvest.*` workflow, recovery, and ledger facts; `ticket-preparation.*` claim boundaries; `ticket.handed-back` and `ticket.handback-settled`; `ticket.start-requested`, `ticket.start-cancelled`, `ticket.start-settled` and the advisory `ticket.identity-recorded`; configured hook health `hook.failing`, `hook.recovered` and `hook.skipped` (advisory attention, §16.1) |
+| Repository journal | dispatcher setting facts; run lifecycle, effective config, tick/queue diagnostics, reload and runner outcomes; the `harvest.*` workflow, recovery, and ledger facts; `ticket-preparation.*` claim boundaries; `ticket.handed-back` and `ticket.handback-settled`; `ticket.start-requested`, `ticket.start-cancelled`, `ticket.start-settled` and the advisory `ticket.identity-recorded`; configured hook health `hook.failing`, `hook.recovered` and `hook.skipped` (advisory attention, §16.1); quiet advisory ingester `forge.webhook-received {forge, event, deliveryId}` per verified webhook delivery or ping (§8.10) |
 
 Abort cleanup is a dispatcher-owned ordered saga. A runner acknowledges abort
 for a running leaf; for a queued, paused or blocked leaf with no live execution

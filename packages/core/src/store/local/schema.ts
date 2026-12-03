@@ -362,6 +362,9 @@ export const buildDispatchFacts = sqliteTable(
     targetBranch: text('target_branch'),
     work: integer('work').notNull().default(1),
     dueAt: text('due_at'),
+    ownBranch: text('own_branch'),
+    ticketSource: text('ticket_source'),
+    ticketId: text('ticket_id'),
   },
   (t) => [
     index('build_dispatch_wake').on(t.repo, t.wakePosition),
@@ -372,6 +375,29 @@ export const buildDispatchFacts = sqliteTable(
     index('build_dispatch_pr').on(t.repo, t.prNumber, t.slug).where(sql`${t.work} = 1`),
     index('build_dispatch_sha').on(t.repo, t.headSha, t.slug).where(sql`${t.work} = 1`),
     index('build_dispatch_branch').on(t.repo, t.targetBranch, t.slug).where(sql`${t.work} = 1`),
+    index('build_dispatch_own_branch').on(t.repo, t.ownBranch, t.slug).where(sql`${t.work} = 1`),
+    index('build_dispatch_ticket')
+      .on(t.repo, t.ticketSource, t.ticketId, t.slug)
+      .where(sql`${t.work} = 1`),
+  ],
+)
+
+/** Every SHA the kernel published for a build, kept for the build's life;
+ * `work` mirrors the build's work membership, so the lookup index holds only
+ * work builds (SPEC §7.2). */
+export const buildPublishedShas = sqliteTable(
+  'build_published_shas',
+  {
+    slug: text('slug')
+      .notNull()
+      .references(() => builds.slug, { onDelete: 'cascade' }),
+    repo: text('repo').notNull(),
+    sha: text('sha').notNull(),
+    work: integer('work').notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.slug, t.sha] }),
+    index('build_published_sha_work').on(t.repo, t.sha, t.slug).where(sql`${t.work} = 1`),
   ],
 )
 

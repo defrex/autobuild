@@ -41,7 +41,7 @@ import {
   SqliteBuildStore,
 } from './store'
 import * as heads from './ticket-asset-heads'
-import { ensureDispatchFacts } from './wake-index'
+import { ensureDispatchFacts, workBuildsQuery } from './wake-index'
 import { checkRawWakeWriters, seedWakeHistory } from '../contract-wake'
 
 const mkdtemp = temporaryDirectories(afterEach)
@@ -1234,7 +1234,21 @@ function dropDispatchFacts(sqlite: Database): void {
     .all() as { name: string }[]
   for (const { name } of triggers) sqlite.exec(`DROP TRIGGER "${name}"`)
   sqlite.exec(`DROP TABLE build_pending_attachments; DROP TABLE build_pending_rejections;
-    DROP TABLE node_poll_observations; DROP TABLE build_dispatch_facts; DROP TABLE repo_wake_positions;`)
+    DROP TABLE node_poll_observations; DROP TABLE build_published_shas;
+    DROP TABLE build_dispatch_facts; DROP TABLE repo_wake_positions;`)
+}
+
+/** Reduce the wake index to version 1: no published SHAs, no version-2
+ * columns and no triggers. */
+function downgradeDispatchFactsToV1(sqlite: Database): void {
+  const triggers = sqlite
+    .query("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'ab_dispatch_%'")
+    .all() as { name: string }[]
+  for (const { name } of triggers) sqlite.exec(`DROP TRIGGER "${name}"`)
+  sqlite.exec(`DROP TABLE build_published_shas; DROP INDEX build_dispatch_own_branch;
+    DROP INDEX build_dispatch_ticket; ALTER TABLE build_dispatch_facts DROP COLUMN own_branch;
+    ALTER TABLE build_dispatch_facts DROP COLUMN ticket_source;
+    ALTER TABLE build_dispatch_facts DROP COLUMN ticket_id;`)
 }
 
 /** The wake index's rows, wake positions aside, with JSON compared by value. */
@@ -1252,6 +1266,7 @@ function wakeIndexRows(sqlite: Database) {
     })),
     attachments: sqlite.query('SELECT * FROM build_pending_attachments ORDER BY slug').all(),
     rejections: sqlite.query('SELECT * FROM build_pending_rejections ORDER BY slug').all(),
+    published: sqlite.query('SELECT * FROM build_published_shas ORDER BY slug, sha').all(),
     observations: (
       sqlite.query('SELECT * FROM node_poll_observations ORDER BY slug, type').all() as Record<
         string,
@@ -1300,6 +1315,69 @@ test('the wake index backfill matches its triggers and initializes wake position
   }
 })
 
+test('a version-1 wake index upgrades once to the trigger-maintained version-2 facts', async () => {
+  const clock = manualClock()
+  const store = openLocalStore(await freshRoot(), { clock })
+  try {
+    await seedWakeHistory(store, clock, 'repo')
+    const sqlite = sqliteOf(store)
+    const maintained = wakeIndexRows(sqlite)
+    expect(maintained.published.length).toBeGreaterThan(0)
+    downgradeDispatchFactsToV1(sqlite)
+    ensureDispatchFacts(sqlite)
+    expect(wakeIndexRows(sqlite)).toEqual(maintained)
+  } finally {
+    await store.close()
+  }
+})
+
+test('webhook lookups use their partial indexes and skip 10,000 finished builds', async () => {
+  const store = openLocalStore(await freshRoot())
+  try {
+    const sqlite = sqliteOf(store)
+    // Every build shares the branch, ticket and a published SHA; all but one
+    // leave the work set, which moves their published rows' flag too.
+    const sha = 'd'.repeat(40)
+    sqlite.exec(`WITH RECURSIVE g(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM g WHERE n < 10000)
+      INSERT INTO builds(slug, repo, ticket, branch, created_at, updated_at)
+      SELECT printf('s%06d', n), 'repo', '{"source":"github","id":"42"}', 'ab/shared',
+        '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z' FROM g`)
+    sqlite.exec(`INSERT INTO build_published_shas(slug, repo, sha, work)
+      SELECT slug, repo, '${sha}', work FROM build_dispatch_facts`)
+    sqlite.exec("UPDATE build_dispatch_facts SET is_open = 0 WHERE slug <> 's000000'")
+    expect(
+      sqlite.query('SELECT count(*) AS n FROM build_published_shas WHERE work = 1').get(),
+    ).toEqual({ n: 1 })
+    for (const [index, query, resolved] of [
+      [
+        'build_dispatch_own_branch',
+        { branch: 'ab/shared' },
+        { kind: 'branch', value: 'ab/shared' },
+      ],
+      [
+        'build_dispatch_ticket',
+        { ticket: { source: 'github', id: '42' } },
+        { kind: 'ticket', value: { source: 'github', id: '42' } },
+      ],
+      ['build_published_sha_work', { publishedSha: sha }, { kind: 'publishedSha', value: sha }],
+    ] as const) {
+      const { sql, params } = workBuildsQuery('repo', resolved)
+      const details = (
+        sqlite.query(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as { detail: string }[]
+      ).map((row) => row.detail)
+      expect(details).toContainEqual(
+        expect.stringMatching(new RegExp(`^SEARCH \\w+ USING (COVERING )?INDEX ${index} \\(`)),
+      )
+      expect(details.some((detail) => /^SCAN |TEMP B-TREE/.test(detail))).toBe(false)
+      expect((await store.listWorkBuilds('repo', query)).map((build) => build.slug)).toEqual([
+        's000000',
+      ])
+    }
+  } finally {
+    await store.close()
+  }
+})
+
 test('raw writers keep the wake index exact; a current append folds their optimization gap', async () => {
   const clock = manualClock()
   const store = openLocalStore(await freshRoot(), { clock })
@@ -1342,12 +1420,12 @@ test('wake index triggers replace lower versions and leave higher ones alone', a
   await first.close()
   const second = openLocalStore(root)
   expect(names(second)).toEqual(installed)
-  sqliteOf(second).exec(`DROP TRIGGER ab_dispatch_lease_v1; ${stub('ab_dispatch_future_v2')}`)
+  sqliteOf(second).exec(`DROP TRIGGER ab_dispatch_lease_v2; ${stub('ab_dispatch_future_v3')}`)
   await second.close()
   const third = openLocalStore(root)
   try {
-    expect(names(third)).toContain('ab_dispatch_future_v2')
-    expect(names(third)).not.toContain('ab_dispatch_lease_v1')
+    expect(names(third)).toContain('ab_dispatch_future_v3')
+    expect(names(third)).not.toContain('ab_dispatch_lease_v2')
   } finally {
     await third.close()
   }

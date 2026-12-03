@@ -1152,6 +1152,20 @@ export const forgeHealthEventPayloadSchemas = {
   }),
 } as const
 
+/** The hosted webhook endpoint verified a forge delivery or ping for this
+ * repository (SPEC §8.10). Its envelope `ts` is the delivery's receipt time;
+ * delivery health and hook registration read the latest one. Quiet: a ping
+ * must never force a dispatch pass. */
+export const forgeWebhookEventPayloadSchemas = {
+  'forge.webhook-received': z.strictObject({
+    forge: z.enum(['github']),
+    /** The forge's event name (`X-GitHub-Event`), `ping` included. */
+    event: z.string().min(1).max(100),
+    /** The forge's delivery id (`X-GitHub-Delivery`). */
+    deliveryId: z.string().min(1).max(200),
+  }),
+} as const
+
 /** The dispatcher could not execute Git for kernel-side node work. One event
  * opens the repository condition and one closes it; node janitors defer while
  * it is active instead of each recording failed attempts. */
@@ -1433,6 +1447,7 @@ export const repositoryEventPayloadSchemas = {
   ...ticketStartEventPayloadSchemas,
   ...ticketMigrationEventPayloadSchemas,
   ...forgeHealthEventPayloadSchemas,
+  ...forgeWebhookEventPayloadSchemas,
   ...kernelGitHealthEventPayloadSchemas,
   ...openPrBackpressureEventPayloadSchemas,
   ...hookEventPayloadSchemas,
@@ -1580,6 +1595,7 @@ const allowedActorKinds: Record<RepositoryEventType, readonly ActorKind[]> = {
   'dispatcher.forge-degraded': ['dispatcher', 'kernel'],
   'dispatcher.forge-recovered': ['dispatcher', 'kernel', 'human'],
   'forge.credential-limited': ['dispatcher', 'kernel'],
+  'forge.webhook-received': ['ingester'],
   'dispatcher.kernel-git-unavailable': ['dispatcher'],
   'dispatcher.kernel-git-recovered': ['dispatcher'],
   'dispatcher.open-pr-backpressure-engaged': ['dispatcher'],

@@ -2144,6 +2144,37 @@ export const eventPayloadSchemas = {
       count: z.number().int().nonnegative().nullable(),
     })
     .refine((sample) => sample.count === null || sample.head !== null),
+  /** A verified forge webhook delivery named this build (SPEC §8.10): its
+   * PR, head commit, merge group, branch or ticket changed on the forge. A
+   * wake-up only; the visit it causes re-reads forge state, and nothing
+   * reads the payload as forge truth. */
+  'forge.signaled': z.strictObject({
+    forge: z.enum(['github']),
+    /** The forge's delivery id (`X-GitHub-Delivery`). */
+    deliveryId: z.string().min(1).max(200),
+    /** The forge's event name (`X-GitHub-Event`). */
+    event: z.string().min(1).max(100),
+    action: z.string().min(1).max(100).optional(),
+    subject: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('pull-request'), number: z.number().int().positive() }),
+      z.strictObject({ kind: z.literal('commit'), sha: gitOid }),
+      z.strictObject({
+        kind: z.literal('branch'),
+        branch: z.string().min(1),
+        sha: gitOid.optional(),
+      }),
+      z.strictObject({
+        kind: z.literal('merge-group'),
+        baseBranch: z.string().min(1),
+        headSha: gitOid,
+      }),
+      z.strictObject({
+        kind: z.literal('ticket'),
+        source: z.string().min(1),
+        id: z.string().min(1),
+      }),
+    ]),
+  }),
   /** The dispatcher observed the engine's leaf `wait awaiting-pr` decision:
    * every verify step and finalize post-step is done for this settlement key
    * (max of the verify cycle start and finalize completion seqs). Capacity

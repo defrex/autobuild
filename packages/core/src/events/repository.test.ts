@@ -532,6 +532,17 @@ describe('repository event catalog', () => {
     ).toThrow(/invalid payload/)
   })
 
+  test('webhook delivery facts are strict and ingester-authored', () => {
+    const write = (actor: unknown, payload: unknown) =>
+      validateRepositoryEventWrite({ actor, type: 'forge.webhook-received', payload } as never)
+    const payload = { forge: 'github', event: 'ping', deliveryId: 'd-1' }
+    expect(() => write({ kind: 'ingester', source: 'github-webhook' }, payload)).not.toThrow()
+    expect(() => write(DISPATCHER, payload)).toThrow()
+    expect(() =>
+      write({ kind: 'ingester', source: 'github-webhook' }, { ...payload, extra: true }),
+    ).toThrow()
+  })
+
   test('rejects unknown repository facts and identifies the harvest subset', () => {
     expect(() =>
       validateRepositoryEventWrite({

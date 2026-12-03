@@ -12,7 +12,7 @@ import {
   validateSecretValue,
   type ProjectSecretMetadata,
 } from '@defrex/autobuild/project-secrets'
-import { SecretCipher } from './project-secrets-crypto'
+import { deploymentCipher, type SecretCipher } from './project-secrets-crypto'
 import {
   normalizeProjectRepository,
   PostgresProjectRegistry,
@@ -103,14 +103,8 @@ export class PostgresProjectSecrets implements ProjectSecretsManagement, Project
   private async lock(tx: SQL, repo: string) {
     await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`project-secrets:${repo}`},0))`
   }
-  private async cipher(tx: SQL, initialize = false): Promise<SecretCipher> {
-    const cipher = new SecretCipher(this.key())
-    if (initialize)
-      await tx`INSERT INTO project_secret_keys (id,verifier) VALUES ('deployment',${cipher.encrypt('deployment-key-v1', 'verified')}) ON CONFLICT DO NOTHING`
-    const [row] = await tx`SELECT verifier FROM project_secret_keys WHERE id = 'deployment'`
-    if (row && cipher.decrypt('deployment-key-v1', row.verifier) !== 'verified')
-      throw new ProjectSecretError('key-unavailable')
-    return cipher
+  private cipher(tx: SQL, initialize = false): Promise<SecretCipher> {
+    return deploymentCipher(tx, this.key(), initialize)
   }
   async list(raw: string): Promise<ProjectSecretMetadata[]> {
     const repo = await this.registered(raw)

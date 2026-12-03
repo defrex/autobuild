@@ -10679,7 +10679,10 @@ const wakeCreated = (kind: 'work' | 'node') =>
  * quiet events: the wake head, an idle wake feed, the feed after one wake and
  * after one quiet write, `dueBy`, each forge mapping lookup and the full work
  * listing read 0 event and 0 repository rows, and visit only the entries
- * they answer (plus the one that ends a walk).
+ * they answer (plus the one that ends a walk). Every finished build shares
+ * the open webhook build's branch, ticket and an earlier published SHA, so
+ * the webhook lookups and a GitHub delivery of each kind (SPEC §8.10) prove
+ * they never visit finished builds.
  */
 export async function wakeIndexReadBudget(): Promise<
   Record<number, Record<string, WakeIndexReadCost>>
@@ -10705,11 +10708,37 @@ export async function wakeIndexReadBudget(): Promise<
   const costs: Record<number, Record<string, WakeIndexReadCost>> = {}
   for (const n of [100, 10_000]) {
     const store = new MemoryBuildStore({ clock: () => new Date('2026-11-23T00:00:00.000Z') })
+    const shared = { ticket: { source: 'github', id: '42' }, branch: 'ab/shared' }
+    const publish = (slug: string, sha: string) =>
+      store.append(
+        slug,
+        wakeWrite(
+          'publication.requested',
+          {
+            operation: 'implement',
+            branch: shared.branch,
+            sha,
+            base: WAKE_SHA('0'),
+            round: 1,
+            artifact: { kind: 'implement-notes', rev: 0 },
+          },
+          KERNEL,
+        ),
+      )
     for (let i = 0; i < n; i++) {
       const slug = `done-${String(i).padStart(5, '0')}`
-      await store.createBuild({ slug, repo, created: wakeCreated('work') as never })
+      await store.createBuild({ slug, repo, ...shared, created: wakeCreated('work') as never })
+      await publish(slug, WAKE_SHA('d'))
       await store.append(slug, wakeWrite('build.completed', { outcome: 'abandoned' }))
     }
+    await store.createBuild({
+      slug: 'work-hook',
+      repo,
+      ...shared,
+      created: wakeCreated('work') as never,
+    })
+    await publish('work-hook', WAKE_SHA('d'))
+    await publish('work-hook', WAKE_SHA('e'))
     await store.createBuild({ slug: 'work-pr', repo, created: wakeCreated('work') as never })
     await store.append(
       'work-pr',
@@ -10773,14 +10802,22 @@ export async function wakeIndexReadBudget(): Promise<
       prNumber: { prNumber: 7 },
       headSha: { headSha: WAKE_SHA('c') },
       targetBranch: { targetBranch: 'main' },
+      branch: { branch: shared.branch },
+      ticket: { ticket: shared.ticket },
+      publishedEarlier: { publishedSha: WAKE_SHA('d') },
+      publishedLatest: { publishedSha: WAKE_SHA('e') },
       all: {},
     } as const
     const answers = {
       dueBy: ['work-due'],
       prNumber: ['work-pr'],
       headSha: ['work-pr'],
-      targetBranch: ['work-due', 'work-pr'],
-      all: ['work-due', 'work-pr'],
+      targetBranch: ['work-due', 'work-hook', 'work-pr'],
+      branch: ['work-hook'],
+      ticket: ['work-hook'],
+      publishedEarlier: ['work-hook'],
+      publishedLatest: ['work-hook'],
+      all: ['work-due', 'work-hook', 'work-pr'],
     }
     for (const [name, query] of Object.entries(lookups)) {
       const listed = await measure(store, () => store.listWorkBuilds(repo, query))
@@ -10792,7 +10829,83 @@ export async function wakeIndexReadBudget(): Promise<
     for (const cost of Object.values(run)) {
       expect(cost.rows).toBe(0)
       expect(cost.repoRows).toBe(0)
-      expect(cost.examined).toBeLessThanOrEqual(2)
+      expect(cost.examined).toBeLessThanOrEqual(3)
+    }
+    // One delivery of each kind: its lookups plus, for a push or synchronize,
+    // the published-SHA check, visiting only matching work builds.
+    const { signalGitHubDelivery } = await import('../forge-signals/github')
+    const deliveries = {
+      synchronize: {
+        event: 'pull_request',
+        payload: {
+          action: 'synchronize',
+          pull_request: { number: 7, head: { sha: WAKE_SHA('f') } },
+        },
+        lookups: 2,
+        signaled: ['work-pr'],
+      },
+      review: {
+        event: 'pull_request_review',
+        payload: { action: 'submitted', pull_request: { number: 7 } },
+        lookups: 1,
+        signaled: ['work-pr'],
+      },
+      checkSuite: {
+        event: 'check_suite',
+        payload: { action: 'completed', check_suite: { head_sha: WAKE_SHA('c') } },
+        lookups: 1,
+        signaled: ['work-pr'],
+      },
+      status: {
+        event: 'status',
+        payload: { sha: WAKE_SHA('c') },
+        lookups: 1,
+        signaled: ['work-pr'],
+      },
+      mergeGroup: {
+        event: 'merge_group',
+        payload: {
+          action: 'checks_requested',
+          merge_group: { head_sha: WAKE_SHA('9'), base_ref: 'refs/heads/main' },
+        },
+        lookups: 1,
+        signaled: ['work-pr'],
+      },
+      // The delivery for the open build's earlier publication arrives late.
+      delayedOwnPush: {
+        event: 'push',
+        payload: { ref: 'refs/heads/main', after: WAKE_SHA('d'), deleted: false },
+        lookups: 3,
+        signaled: ['work-due', 'work-pr'],
+      },
+      issues: {
+        event: 'issues',
+        payload: { action: 'labeled', issue: { number: 42 } },
+        lookups: 1,
+        signaled: ['work-hook'],
+      },
+      ping: { event: 'ping', payload: { zen: 'z' }, lookups: 0, signaled: [] },
+    }
+    for (const [name, delivery] of Object.entries(deliveries)) {
+      const signaled = await measure(store, () =>
+        signalGitHubDelivery(store, repo, {
+          event: delivery.event,
+          deliveryId: name,
+          payload: delivery.payload,
+        }),
+      )
+      expect(signaled.result.signaled).toEqual(delivery.signaled)
+      const { listWorkBuilds = 0, ...others } = signaled.cost.calls
+      expect(listWorkBuilds).toBe(delivery.lookups)
+      // No other store read: only the delivery's writes and their internals.
+      expect(Object.keys(others).filter((call) => /^(get|list|read|subscribe)/.test(call))).toEqual(
+        [],
+      )
+      expect(signaled.cost.rows).toBe(0)
+      expect(signaled.cost.repoRows).toBe(0)
+      // Each lookup visits only its matching work builds: at most all three.
+      expect(signaled.cost.examined).toBeLessThanOrEqual(3 * delivery.lookups)
+      run[`deliver.${name}`] = signaled.cost
     }
     costs[n] = run
   }
@@ -10973,10 +11086,20 @@ export async function wakeIndexWriteBudget(): Promise<Record<number, Record<stri
         }),
       )
     }
+    const publication = (i: number) =>
+      store.append(
+        'node',
+        wakeWrite(
+          'node.rewritten',
+          { id: `tx${i}`, previous: WAKE_SHA('a'), head: i.toString(16).padStart(40, '0') },
+          KERNEL,
+        ),
+      )
     for (let i = 0; i < m; i++) {
       await rejection(i)
       await attachment()
       await activity()
+      await publication(i)
     }
     await store.createBuild({ slug: 'done', repo, created: wakeCreated('work') as never })
     for (let i = 0; i < m; i++)
@@ -10995,6 +11118,9 @@ export async function wakeIndexWriteBudget(): Promise<Record<number, Record<stri
     await measure('rejection', () => rejection(m))
     await measure('attachment', attachment)
     await measure('activity', activity)
+    await measure('publication', async () => {
+      await publication(m)
+    })
     await measure('abort', async () => {
       await store.append('done', wakeWrite('build.aborted', {}, KERNEL))
     })
