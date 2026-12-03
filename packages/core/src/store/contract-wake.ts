@@ -38,11 +38,17 @@ async function withClockedStore(
 const write = (type: string, payload: unknown, actor = DISPATCHER) =>
   ({ actor, type, payload }) as unknown as EventWrite
 
-const created = (kind: 'work' | 'node' = 'work', baseBranch = 'main') =>
+const created = (kind: 'work' | 'node' = 'work', baseBranch = 'main', node?: string) =>
   ({
     actor: DISPATCHER,
     type: 'build.created',
-    payload: { ticket: TICKET, repo: 'acme/app', baseBranch, kind },
+    payload: {
+      ticket: TICKET,
+      repo: 'acme/app',
+      baseBranch,
+      kind,
+      ...(node !== undefined ? { target: { ticket: TICKET, build: node } } : {}),
+    },
   }) as EventWrite<'build.created'>
 
 const quiet = (branch = 'main') =>
@@ -80,6 +86,33 @@ const started = (instance: string) =>
   write('execution.started', { provider: 'local', workspaceRef: '/ws', instance })
 const ended = (instance: string) =>
   write('execution.ended', { instance, workspaceRef: '/ws', outcome: 'completed' })
+const parent = (node: string | null) => ({
+  target: node === null ? null : { ticket: TICKET, build: node },
+  branch: node === null ? 'main' : `ab/${node}`,
+})
+const parentMove = (
+  type: 'node.parent-requested' | 'node.parent-accepted',
+  from: string | null,
+  to: string | null,
+) => write(type, { id: `pc-${type}`, old: parent(from), next: parent(to), revision: 'r1' })
+const prOpened = (number: number) =>
+  write('pr.opened', {
+    pr: { number, url: `https://example.invalid/${number}`, headSha: SHA('a') },
+  })
+const waitRequested = (id: string) =>
+  write(
+    'wait.requested',
+    { id, phase: 'implement', round: 1, tickets: ['T-2'], reason: 'needs T-2' },
+    { kind: 'agent', role: 'implementer', session: 's' } as never,
+  )
+const waitEntered = (id: string, escalation: string) =>
+  write('wait.entered', {
+    id,
+    escalation,
+    tickets: [{ source: 'file', id: 'T-2' }],
+    reason: 'needs T-2',
+    question: 'end the wait?',
+  })
 const pollChecked = (unchangedSince: string, after = 600, poll = 120) =>
   write('node.poll-checked', {
     activityKey: 'k',
@@ -196,6 +229,23 @@ export async function seedWakeHistory(
     }),
   )
   await append('h-node', started('n1'))
+  // Ticket waits, live PRs, children and reparents, and a ticket's builds.
+  step()
+  await store.createBuild({
+    slug: 'h-wait',
+    repo,
+    ticket: { source: 'file', id: 'T-7' },
+    created: created('work', 'main', 'h-node'),
+  })
+  await append('h-wait', waitRequested('w1'))
+  await append('h-wait', waitEntered('w1', 'e1'))
+  await append('h-wait', write('pr.conflicted', { baseSha: SHA('b') }))
+  step()
+  await store.createBuild({ slug: 'h-child', repo, ticket: { source: 'file', id: 'T-7' } })
+  await append('h-child', parentMove('node.parent-requested', null, 'h-node'))
+  await append('h-child', completed('abandoned'))
+  await append('h-open', write('pr.closed', {}))
+  await append('h-open', prOpened(8))
   await create('h-quiet')
   await append('h-quiet', quiet())
   step()
@@ -725,10 +775,240 @@ export function describeWakeIndexContract(factory: BuildStoreFactory): void {
           { headSha: '' },
           { targetBranch: '' },
           { prNumber: 1, headSha: 'a' },
+          { execution: false },
+          { execution: true, node: true },
+          { slotCandidates: '' },
+          { slotCandidates: 'rules with spaces' },
         ])
           await expect(store.listWorkBuilds('work/repo', query as never)).rejects.toThrow(
             BuildFeedValidationError,
           )
+        for (const query of [
+          {},
+          { childrenOf: '' },
+          { childrenOf: 'n', ticketId: 't' },
+          { x: 'y' },
+        ])
+          await expect(store.listRelatedBuilds('work/repo', query as never)).rejects.toThrow(
+            BuildFeedValidationError,
+          )
+        for (const verdict of [
+          { position: '01', rules: 'r1' },
+          { position: '1', rules: '' },
+        ])
+          await expect(store.recordSlotIdle('work/repo', 'x', verdict)).rejects.toThrow(
+            BuildFeedValidationError,
+          )
+      })
+    })
+
+    test('duty filters list open executions, ticket waits, open nodes and open root PRs', async () => {
+      await withClockedStore(factory, async (store) => {
+        const repo = 'work/filters'
+        const flag = async (query: Record<string, true>) =>
+          slugs(await store.listWorkBuilds(repo, query as never))
+        for (const slug of ['f-exec', 'f-wait', 'f-pr', 'f-leaf'])
+          await store.createBuild({ slug, repo, created: created() })
+        await store.createBuild({ slug: 'f-node', repo, created: created('node') })
+        await store.createBuild({
+          slug: 'f-child',
+          repo,
+          created: created('work', 'main', 'f-node'),
+        })
+        expect(await flag({ execution: true })).toEqual([])
+        expect(await flag({ ticketWait: true })).toEqual([])
+        expect(await flag({ node: true })).toEqual(['f-node'])
+        expect(await flag({ openPr: true })).toEqual([])
+
+        // An open execution, even on a completed build, until its own end.
+        await store.append('f-exec', started('i1'))
+        await store.append('f-exec', completed())
+        expect(await flag({ execution: true })).toEqual(['f-exec'])
+        await store.append('f-exec', ended('other'))
+        expect(await flag({ execution: true })).toEqual(['f-exec'])
+        await store.append('f-exec', ended('i1'))
+        expect(await flag({ execution: true })).toEqual([])
+
+        // A requested wait until refused; an entered one until it ends.
+        await store.append('f-wait', waitRequested('w1'))
+        expect(await flag({ ticketWait: true })).toEqual(['f-wait'])
+        await store.append(
+          'f-wait',
+          write('wait.refused', {
+            id: 'w1',
+            cause: 'unknown-ticket',
+            tickets: ['T-2'],
+            message: 'no such ticket',
+          }),
+        )
+        expect(await flag({ ticketWait: true })).toEqual([])
+        await store.append('f-wait', waitRequested('w2'))
+        await store.append('f-wait', waitEntered('w2', 'e2'))
+        expect(await flag({ ticketWait: true })).toEqual(['f-wait'])
+        const waitEnded = (id: string) =>
+          write('wait.ended', { id, cause: 'automatic', message: 'done' })
+        await store.append('f-wait', waitEnded('other'))
+        expect(await flag({ ticketWait: true })).toEqual(['f-wait'])
+        await store.append('f-wait', waitEnded('w2'))
+        expect(await flag({ ticketWait: true })).toEqual([])
+        await store.append('f-wait', waitEntered('w3', 'e3'))
+        await store.append(
+          'f-wait',
+          write(
+            'escalation.answered',
+            { id: 'e3', answer: 'go on', resolution: 'guidance' },
+            humanActor('operator'),
+          ),
+        )
+        expect(await flag({ ticketWait: true })).toEqual([])
+        await store.append('f-wait', waitEntered('w4', 'e4'))
+        expect(await flag({ ticketWait: true })).toEqual(['f-wait'])
+        await store.append(
+          'f-wait',
+          write('escalation.raised', {
+            id: 'e5',
+            phase: 'implement',
+            source: 'policy',
+            policyCause: 'wait-unresolvable',
+            question: 'T-2 was rejected',
+          }),
+        )
+        expect(await flag({ ticketWait: true })).toEqual([])
+
+        // Open root PRs: open or conflicted, never merged, closed or a child's.
+        await store.append('f-pr', prOpened(1))
+        await store.append('f-child', prOpened(2))
+        await store.append('f-leaf', prOpened(3))
+        expect(await flag({ openPr: true })).toEqual(['f-leaf', 'f-pr'])
+        await store.append('f-pr', write('pr.conflicted', { baseSha: SHA('b') }))
+        await store.append('f-leaf', write('pr.closed', {}))
+        expect(await flag({ openPr: true })).toEqual(['f-pr'])
+        await store.append('f-pr', write('pr.merged', { sha: SHA('c') }))
+        expect(await flag({ openPr: true })).toEqual([])
+        // A node reparented to the root with a live PR counts; completed, it leaves.
+        await store.createBuild({ slug: 'f-sub', repo, created: created('node', 'main', 'f-node') })
+        await store.append('f-sub', prOpened(4))
+        expect(await flag({ openPr: true })).toEqual([])
+        await store.append('f-sub', parentMove('node.parent-accepted', 'f-node', null))
+        expect(await flag({ openPr: true })).toEqual(['f-sub'])
+        expect(await flag({ node: true })).toEqual(['f-node', 'f-sub'])
+        await store.append('f-sub', completed())
+        expect(await flag({ openPr: true })).toEqual([])
+        expect(await flag({ node: true })).toEqual(['f-node'])
+        const nodeEntry = await entry(store, repo, 'f-node')
+        expect(await store.listWorkBuilds(repo, { node: true })).toEqual(
+          nodeEntry ? [nodeEntry] : [],
+        )
+        expect(await store.listWorkBuilds('work/unknown', { node: true })).toEqual([])
+      })
+    })
+
+    test('slot candidates are open builds without an idle verdict under the rules', async () => {
+      await withClockedStore(factory, async (store) => {
+        const repo = 'work/slots'
+        const candidates = (rules = 'r1') => store.listWorkBuilds(repo, { slotCandidates: rules })
+        for (const slug of ['s-a', 's-b', 's-done'])
+          await store.createBuild({ slug, repo, created: created() })
+        await store.append('s-done', completed())
+        const listed = await candidates()
+        expect(slugs(listed)).toEqual(['s-a', 's-b'])
+        const changed = await store.listBuildsChangedSince(repo, '0')
+        const position = (slug: string) => changed.builds.find((b) => b.slug === slug)!.position
+        expect(listed.map((build) => build.changePosition)).toEqual([
+          position('s-a'),
+          position('s-b'),
+        ])
+
+        // A verdict at the current position hides the build under its rules only,
+        // and moves no position, wake head or update time.
+        const head = await store.getRepoChangePosition(repo)
+        const wakeHead = await store.getRepoWakeHead(repo)
+        const updatedAt = (await store.getBuild('s-a'))!.updatedAt
+        const verdict = { position: position('s-a'), rules: 'r1' }
+        expect(await store.recordSlotIdle(repo, 's-a', verdict)).toBe(true)
+        expect(slugs(await candidates())).toEqual(['s-b'])
+        expect(slugs(await candidates('r2'))).toEqual(['s-a', 's-b'])
+        expect(slugs(await candidates('r0'))).toEqual(['s-a', 's-b'])
+        expect(await store.getRepoChangePosition(repo)).toBe(head)
+        expect(await store.getRepoWakeHead(repo)).toBe(wakeHead)
+        expect((await store.getBuild('s-a'))!.updatedAt).toBe(updatedAt)
+
+        // Any write erases it, quiet ones included; a stale position records nothing.
+        await store.append('s-a', quiet())
+        const relisted = await candidates()
+        expect(slugs(relisted)).toEqual(['s-a', 's-b'])
+        expect(await store.recordSlotIdle(repo, 's-a', verdict)).toBe(false)
+        expect(slugs(await candidates())).toEqual(['s-a', 's-b'])
+        const current = relisted.find((build) => build.slug === 's-a')!.changePosition!
+        expect(current).toBe(await store.getRepoChangePosition(repo))
+        expect(await store.recordSlotIdle(repo, 's-a', { position: current, rules: 'r1' })).toBe(
+          true,
+        )
+        expect(slugs(await candidates())).toEqual(['s-b'])
+
+        // Completed, unknown or foreign builds record nothing and are never listed.
+        const done = { position: position('s-done'), rules: 'r1' }
+        expect(await store.recordSlotIdle(repo, 's-done', done)).toBe(false)
+        expect(await store.recordSlotIdle(repo, 'missing', verdict)).toBe(false)
+        expect(await store.recordSlotIdle('work/other', 's-b', verdict)).toBe(false)
+        expect(await store.listWorkBuilds('work/other', { slotCandidates: 'r1' })).toEqual([])
+        expect(await store.getRepo('work/other')).toBeNull()
+
+        const scoped = store.scopeBuild('s-a')
+        await expect(scoped.recordSlotIdle(repo, 's-a', verdict)).rejects.toThrow()
+        await expect(scoped.listRelatedBuilds(repo, { childrenOf: 's-a' })).rejects.toThrow()
+      })
+    })
+
+    test('related builds list a node children, settled ones included, and a ticket builds', async () => {
+      await withClockedStore(factory, async (store) => {
+        const repo = 'work/related'
+        const children = async (node: string) =>
+          slugs(await store.listRelatedBuilds(repo, { childrenOf: node }))
+        await store.createBuild({ slug: 'r-node', repo, created: created('node') })
+        await store.createBuild({ slug: 'r-other', repo, created: created('node') })
+        await store.createBuild({
+          slug: 'r-settled',
+          repo,
+          created: created('work', 'main', 'r-node'),
+        })
+        await store.append('r-settled', completed())
+        await store.createBuild({
+          slug: 'r-open',
+          repo,
+          created: created('work', 'main', 'r-node'),
+        })
+        // An optimization node's attempts are builds created targeting it.
+        await store.createBuild({
+          slug: 'r-attempt',
+          repo,
+          created: created('work', 'main', 'r-other'),
+        })
+        // Parent moves name both sides, requested or accepted.
+        await store.createBuild({ slug: 'r-moved', repo, created: created('node') })
+        await store.append('r-moved', parentMove('node.parent-requested', null, 'r-other'))
+        await store.createBuild({
+          slug: 'r-left',
+          repo,
+          created: created('node', 'main', 'r-node'),
+        })
+        await store.append('r-left', parentMove('node.parent-accepted', 'r-node', null))
+        expect(await children('r-node')).toEqual(['r-left', 'r-open', 'r-settled'])
+        expect(await children('r-other')).toEqual(['r-attempt', 'r-moved'])
+        expect(await children('r-open')).toEqual([])
+        expect(await store.listRelatedBuilds('work/unknown', { childrenOf: 'r-node' })).toEqual([])
+        expect(await store.getRepo('work/unknown')).toBeNull()
+
+        // Every generation of a ticket, by the id recorded at creation.
+        const ticket = { source: 'file', id: 'T-9' }
+        await store.createBuild({ slug: 'r-gen-1', repo, ticket })
+        await store.append('r-gen-1', aborted())
+        await store.createBuild({ slug: 'r-gen-2', repo, ticket })
+        expect(await store.listRelatedBuilds(repo, { ticketId: 'T-9' })).toEqual([
+          { slug: 'r-gen-1' },
+          { slug: 'r-gen-2' },
+        ])
+        expect(await store.listRelatedBuilds(repo, { ticketId: 'T-404' })).toEqual([])
       })
     })
   })

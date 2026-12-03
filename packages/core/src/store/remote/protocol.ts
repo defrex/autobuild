@@ -203,6 +203,10 @@ export const repoWakeHeadSchema = z.object({ position: positionText })
  * the work-build index (SPEC §7.2). An older server has no route and answers
  * 404. */
 export const workBuildsSchema = z.object({
+  /** The query kind the server applied; a current server echoes it on every
+   * answer, and a client requires it for the duty filters and slot
+   * candidates, which an older server would silently answer as `all`. */
+  query: z.string().optional(),
   builds: z.array(
     z.object({
       slug: z.string(),
@@ -220,9 +224,26 @@ export const workBuildsSchema = z.object({
       prNumber: z.number().int().optional(),
       headSha: z.string().optional(),
       targetBranch: z.string().optional(),
+      changePosition: positionText.optional(),
     }),
   ),
 })
+
+/** `GET repos/:repo/related-builds?childrenOf=N|ticketId=T`: a node's
+ * children or a ticket's builds (SPEC §7.2). An older server answers 404. */
+export const relatedBuildsSchema = z.object({
+  builds: z.array(z.object({ slug: z.string() })),
+})
+
+/** `POST repos/:repo/slot-idle` body: one idle slot verdict. */
+export const slotIdleBodySchema = z.object({
+  slug: z.string().min(1),
+  position: positionText,
+  rules: z.string(),
+})
+
+/** `POST repos/:repo/slot-idle` answer. An older server answers 404. */
+export const slotIdleSchema = z.object({ recorded: z.boolean() })
 
 /** The normalized filters a server applied to a build page. */
 export const buildPageFiltersSchema = z.object({
