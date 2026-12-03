@@ -98,11 +98,13 @@ import {
   previousVisitSeq,
   loadedPassState,
   waitsOnForge,
+  webhookPingDue,
   type JanitorSelection,
   type JanitorWake,
   type PassState,
 } from './pass-state'
 import { guardForge, ForgeCooldown } from '../kernel/guarded-forge'
+import { findHostedWebhook } from '../forge-signals/github'
 import {
   CI_FAILURE_PREVIEW,
   ciChecksObservable,
@@ -1200,6 +1202,9 @@ export interface DispatcherDeps {
    * tick starts no further unit of work, and its durable new-work writes are
    * refused with `RepositoryAuthorityLapsed`. */
   holdsRepoAuthority?: () => boolean
+  /** Hosted service origin whose `/webhooks/v1/github/` hook the daily
+   * webhook ping targets (SPEC §8.10); absent → no ping. */
+  webhookOrigin?: string
   /** Current selected-account presence; no store reads. */
   missingAccounts?: () => MissingAccountCredential[]
   accountCredentialSource?: MissingAccountCredential['source']
@@ -2353,6 +2358,8 @@ export class Dispatcher {
       await this.recoverDispatches(report, launched, paused, stageOpts)
       if (this.outOfBudget(opts)) return
       if (opts.resumeCurrent === true) await this.resumeCurrent(report, launched, paused, stageOpts)
+      if (this.outOfBudget(opts)) return
+      await this.pingWebhookIfDue(report, stageOpts)
     })
     if (this.outOfBudget(opts)) return report
     await this.runStage('sweep', opts, (stageOpts) =>
@@ -11480,6 +11487,46 @@ export class Dispatcher {
       this.recordedParked = parked
       this.recordedStarts = starts
     } else if (outcome !== false) this.passStateWriteFailure = outcome
+  }
+
+  /** The daily webhook ping (SPEC §8.10). Once a day has passed since the
+   * latest `dispatcher.webhook-ping-reserved` (read from the reduced facts
+   * this pass already loaded, so an idle pass costs nothing), append a new
+   * reservation under repository authority; only after it is durable list
+   * the hooks and ping the active one under `webhookOrigin`. Every outcome
+   * after a reservation is the day's attempt; a skipped or failed
+   * reservation makes no forge call and leaves the ping to a later pass. */
+  private async pingWebhookIfDue(report: TickReport, opts: TickOpts): Promise<void> {
+    const origin = this.deps.webhookOrigin
+    const forge = this.deps.forge
+    if (origin === undefined || !forge.inspectWebhooks || !forge.pingWebhook) return
+    const now = (this.tickNow ?? this.deps.clock()).getTime()
+    if (!webhookPingDue(this.store.repositoryFacts().webhookPingReservedAt, now)) return
+    // Never through the late teardown path: nothing may follow a teardown write.
+    if (this.outOfBudget(opts) || this.tickOpts.workSignal?.aborted === true) return
+    const reserved = await this.writeHint(async () => {
+      if (!this.store.journalRecorded()) await this.store.ensureRepo(this.deps.repo)
+      await this.store.appendRepo(this.deps.repo, {
+        actor: DISPATCHER,
+        type: 'dispatcher.webhook-ping-reserved',
+        payload: { forge: forge.name },
+      })
+    })
+    if (reserved !== true) {
+      if (reserved !== false)
+        report.deferredDiagnostics.push(`webhook ping reservation failed: ${reserved}`)
+      return
+    }
+    try {
+      const inspection = await forge.inspectWebhooks()
+      if (inspection.access === 'denied') return
+      const hook = findHostedWebhook(inspection.webhooks, origin)
+      if (hook === undefined || !hook.active) return
+      await forge.pingWebhook(hook.id)
+    } catch (error) {
+      rethrowAuthorityLapse(error)
+      // Best effort: the reservation stands; the next attempt is a day later.
+    }
   }
 
   /** The pass-state write failure this pass, named once: on the tick report,

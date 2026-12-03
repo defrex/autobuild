@@ -6,7 +6,14 @@ import {
   withIssueKeywords,
 } from '../../kernel/issue-keywords'
 import { ForgeMergeQueueRejection, type BuildLandingOptions } from '../types'
-import { ArchiveConflictError, ForgeRejection, ForgeTreeUnlistable } from '../forge-failure'
+import {
+  ArchiveConflictError,
+  ForgeRejection,
+  ForgeTreeUnlistable,
+  ForgeWebhookDenied,
+  ForgeWebhookSecretRequired,
+} from '../forge-failure'
+import { findWebhookByUrl, webhookDrift } from '../../forge-signals/github'
 import { createHash } from 'node:crypto'
 import { gitBlobOid } from './git-blob'
 import { findSummaryMarker } from './summary-marker'
@@ -740,6 +747,71 @@ export class FakeForge implements Forge {
     this.trees.set(commit, entries)
     for (const [oid, bytes] of blobs) this.blobs.set(oid, bytes)
     return entries
+  }
+
+  /** Repository hooks by id, with the secret last written to each. */
+  readonly webhooks = new Map<string, import('../types').ForgeWebhook & { secret: string }>()
+  /** What `inspectWebhooks` reports this credential may do. */
+  webhookAccess: 'manage' | 'unknown' | 'denied' = 'manage'
+  /** A credential that reads hooks but whose writes and pings are refused. */
+  denyWebhookWrites = false
+  webhookInspections = 0
+  readonly webhookPings: string[] = []
+  readonly webhookWrites: { kind: 'create' | 'update'; id: string; secret: string }[] = []
+  private readonly webhookPingErrors: string[] = []
+  private nextWebhookId = 1
+
+  failNextWebhookPing(message: string): void {
+    this.webhookPingErrors.push(message)
+  }
+
+  private webhookList(): import('../types').ForgeWebhook[] {
+    return [...this.webhooks.values()].map(({ secret: _secret, ...hook }) =>
+      structuredClone({ ...hook, events: [...hook.events] }),
+    )
+  }
+
+  async inspectWebhooks(): Promise<import('../types').ForgeWebhookInspection> {
+    this.webhookInspections++
+    if (this.webhookAccess === 'denied')
+      return { access: 'denied', detail: 'fake token cannot manage webhooks', webhooks: [] }
+    return { access: this.webhookAccess, webhooks: this.webhookList() }
+  }
+
+  async ensureWebhook(spec: import('../types').ForgeWebhookSpec): Promise<{
+    outcome: 'created' | 'updated' | 'verified'
+    webhook: import('../types').ForgeWebhook
+  }> {
+    if (this.webhookAccess === 'denied') throw new ForgeWebhookDenied('fake token refused')
+    const existing = findWebhookByUrl(this.webhookList(), spec.url)
+    if (existing !== undefined && webhookDrift(existing, spec).length === 0 && !spec.secret)
+      return { outcome: 'verified', webhook: existing }
+    if (!spec.secret) throw new ForgeWebhookSecretRequired(spec.url)
+    if (this.denyWebhookWrites) throw new ForgeWebhookDenied('fake token refused the write')
+    const id = existing?.id ?? String(this.nextWebhookId++)
+    this.webhooks.set(id, {
+      id,
+      url: spec.url,
+      contentType: spec.contentType,
+      events: [...spec.events],
+      active: true,
+      sslVerification: true,
+      secret: spec.secret,
+    })
+    this.webhookWrites.push({ kind: existing ? 'update' : 'create', id, secret: spec.secret })
+    return {
+      outcome: existing ? 'updated' : 'created',
+      webhook: findWebhookByUrl(this.webhookList(), spec.url)!,
+    }
+  }
+
+  async pingWebhook(id: string): Promise<void> {
+    if (this.webhookAccess === 'denied' || this.denyWebhookWrites)
+      throw new ForgeWebhookDenied('fake token refused the ping')
+    const error = this.webhookPingErrors.shift()
+    if (error !== undefined) throw new Error(error)
+    if (!this.webhooks.has(id)) throw new ForgeWebhookDenied(`no hook ${id}`)
+    this.webhookPings.push(id)
   }
 
   async readTree(commit: string): Promise<ForgeTreeEntry[]> {

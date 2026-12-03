@@ -334,6 +334,8 @@ export const repositoryEventPolicy = {
   'dispatcher.work-deferred': 'advisory',
   'dispatcher.pass-cursors': 'advisory',
   'dispatcher.pass-state': 'advisory',
+  // A reader that ignores it pings at most once more.
+  'dispatcher.webhook-ping-reserved': 'advisory',
   'dispatcher.ticket-source-dependency-limited': 'decisive',
   'dispatcher.forge-degraded': 'decisive',
   'dispatcher.forge-recovered': 'decisive',

@@ -145,6 +145,11 @@ export const CLI_WITHOUT_TOOL: readonly {
   { command: 'ab upgrade', availability: 'host' },
   { command: 'ab connect', availability: 'host' },
   { command: 'ab disconnect', availability: 'host' },
+  {
+    command: 'ab forge webhook',
+    availability: 'host',
+    note: 'the owner credential and a webhook-managing forge token',
+  },
   { command: 'ab accounts', availability: 'host' },
   { command: 'ab secrets', availability: 'host' },
   { command: 'ab web', availability: 'host' },

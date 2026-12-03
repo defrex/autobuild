@@ -4,9 +4,19 @@ import {
   classifyGitNetworkFailure,
   ForgeFailure,
   ForgeTreeUnlistable,
+  ForgeWebhookDenied,
+  ForgeWebhookSecretRequired,
   isForgeFailure,
   type ForgeRequestObserver,
 } from '../forge-failure'
+import {
+  classifyWebhookAccess,
+  githubContentType,
+  githubWebhookSchema,
+  GITHUB_WEBHOOK_PERMISSION,
+  toForgeWebhook,
+} from './github-webhooks'
+import { findWebhookByUrl, webhookDrift } from '../../forge-signals/github'
 import { matchesGitBlobOid } from './git-blob'
 import {
   forgeRequestContext,
@@ -29,6 +39,9 @@ import {
   NoCommitsBetweenBranchesError,
   type BuildLandingOptions,
   type ForgeTreeEntry,
+  type ForgeWebhook,
+  type ForgeWebhookInspection,
+  type ForgeWebhookSpec,
 } from '../types'
 import { findSummaryMarker } from './summary-marker'
 import {
@@ -1394,6 +1407,89 @@ export class GitHubForge implements Forge {
       })),
       runs.total_count > runs.check_runs.length || statuses.total_count > statuses.statuses.length,
     )
+  }
+
+  private async hooksPath(): Promise<string> {
+    const { owner, name } = await this.requireCoordinates()
+    return `repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/hooks`
+  }
+
+  /** Every repository hook (GitHub caps them at 20, so one page) and the
+   * first page's `X-OAuth-Scopes`. Throws the transport's error. */
+  private async listWebhooks(): Promise<{ hooks: ForgeWebhook[]; scopes?: string }> {
+    const path = await this.hooksPath()
+    const hooks: ForgeWebhook[] = []
+    let scopes: string | undefined
+    for (let page = 1; page <= 10; page++) {
+      const response = await this.request('GET', path, {
+        query: { per_page: '100', page: String(page) },
+      })
+      if (page === 1) scopes = response.headers['x-oauth-scopes']
+      const listed = this.parse(z.array(githubWebhookSchema), response, 'repository webhooks')
+      hooks.push(...listed.map(toForgeWebhook))
+      if (listed.length < 100) break
+    }
+    return { hooks, ...(scopes !== undefined ? { scopes } : {}) }
+  }
+
+  async inspectWebhooks(): Promise<ForgeWebhookInspection> {
+    try {
+      const { hooks, scopes } = await this.listWebhooks()
+      return { ...classifyWebhookAccess(scopes), webhooks: hooks }
+    } catch (error) {
+      const denied = webhookRefusal(error)
+      if (denied) return { access: 'denied', detail: denied.detail, webhooks: [] }
+      throw error
+    }
+  }
+
+  async ensureWebhook(spec: ForgeWebhookSpec): Promise<{
+    outcome: 'created' | 'updated' | 'verified'
+    webhook: ForgeWebhook
+  }> {
+    const contentType = githubContentType(spec.contentType)
+    if (spec.contentType !== 'application/json' || contentType === undefined)
+      throw new Error(`unsupported webhook content type ${spec.contentType}`)
+    try {
+      const path = await this.hooksPath()
+      const existing = findWebhookByUrl((await this.listWebhooks()).hooks, spec.url)
+      if (existing !== undefined && webhookDrift(existing, spec).length === 0 && !spec.secret)
+        return { outcome: 'verified', webhook: existing }
+      if (!spec.secret) throw new ForgeWebhookSecretRequired(spec.url)
+      // Every write sets the secret: GitHub removes a previously set secret
+      // from a hook updated without one.
+      const body = {
+        active: true,
+        events: [...spec.events],
+        config: {
+          url: spec.url,
+          content_type: contentType,
+          insecure_ssl: '0',
+          secret: spec.secret,
+        },
+      }
+      const response =
+        existing === undefined
+          ? await this.request('POST', path, { body: { name: 'web', ...body } })
+          : await this.request('PATCH', `${path}/${encodeURIComponent(existing.id)}`, { body })
+      const operation = existing === undefined ? 'webhook create' : 'webhook update'
+      const parsed = githubWebhookSchema.safeParse(response.json)
+      if (!parsed.success) throw new Error(`unexpected GitHub response for ${operation}`)
+      return {
+        outcome: existing === undefined ? 'created' : 'updated',
+        webhook: toForgeWebhook(parsed.data),
+      }
+    } catch (error) {
+      throw webhookRefusal(error) ?? error
+    }
+  }
+
+  async pingWebhook(id: string): Promise<void> {
+    try {
+      await this.request('POST', `${await this.hooksPath()}/${encodeURIComponent(id)}/pings`)
+    } catch (error) {
+      throw webhookRefusal(error) ?? error
+    }
   }
 
   private prView(number: number, path: string) {
@@ -2848,4 +2944,13 @@ export function refusedArchiveFallback(
 ): ((ref: string, sha: string) => Promise<void>) | undefined {
   if (!(forge instanceof GitHubForge)) return undefined
   return (ref, sha) => forge.createArchiveAfterRefusal(ref, sha)
+}
+
+/** A 401/403/404 on a hook route: this credential may not manage hooks.
+ * Other failures, rate limits included, propagate unchanged. */
+function webhookRefusal(error: unknown): ForgeWebhookDenied | undefined {
+  if (!(error instanceof GitHubApiError) || ![401, 403, 404].includes(error.status)) return
+  return new ForgeWebhookDenied(
+    `GitHub answered ${error.status} (${error.message}); needs ${GITHUB_WEBHOOK_PERMISSION}`,
+  )
 }

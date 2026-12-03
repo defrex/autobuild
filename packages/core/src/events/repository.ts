@@ -817,6 +817,10 @@ export const dispatcherStatusEventPayloadSchemas = {
     deferred: deferredWorkSchema,
     cursors: passCursorsSchema.omit({ janitor: true }),
   }),
+  /** The dispatcher claimed today's webhook ping (SPEC §8.10). Appended
+   * before any forge call, so a ping follows only a durable reservation; the
+   * envelope `ts` is the reservation time. Latest-only and advisory. */
+  'dispatcher.webhook-ping-reserved': z.strictObject({ forge: z.string().min(1) }),
   /** Completed ticket-source measurement, independent of dispatcher runs. */
   'dispatcher.ticket-scan-completed': z.strictObject({
     startedAt: z.iso.datetime(),
@@ -1638,6 +1642,7 @@ const allowedActorKinds: Record<RepositoryEventType, readonly ActorKind[]> = {
   'dispatcher.work-deferred': ['dispatcher'],
   'dispatcher.pass-cursors': ['dispatcher'],
   'dispatcher.pass-state': ['dispatcher'],
+  'dispatcher.webhook-ping-reserved': ['dispatcher'],
   'dispatcher.ticket-source-dependency-limited': ['dispatcher'],
   'dispatcher.forge-degraded': ['dispatcher', 'kernel'],
   'dispatcher.forge-recovered': ['dispatcher', 'kernel', 'human'],

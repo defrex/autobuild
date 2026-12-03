@@ -1804,6 +1804,12 @@ once per pass before planning and records a recovery. The observation sites
 target rejections and accepted source edits) report each change to
 `noteForgeChange`, and `checkUnannounced` reads one tail from the build's
 previous-visit `seq` in `safetyPolls` after a safety-only visit that found one.
+`packages/core/src/cli/forge-webhook.ts` is `ab forge webhook`, the key
+route's client: `registerWebhook` holds its decisions over the forge's
+`inspectWebhooks`/`ensureWebhook`/`pingWebhook` capabilities
+(`ports/forge/github-webhooks.ts` for GitHub). The dispatcher's
+`pingWebhookIfDue` appends `dispatcher.webhook-ping-reserved` before the
+daily ping, and the reduced repository facts carry its time.
 `detail.ts` projects chronological session history from the same retained log,
 including a distinct transcriptless `reclaimed` ending, and `transcript.ts`
 heuristically presents ordinary opaque transcript artifacts with a raw
