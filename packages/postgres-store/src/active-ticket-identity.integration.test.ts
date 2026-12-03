@@ -125,7 +125,9 @@ else
         if (end === 'aborted')
           await store.append(slug, { actor: KERNEL, type: 'build.aborted', payload: {} })
       }
-      // The janitor's identity duty, with the real source's `get`.
+      // The janitor's identity duty, with the real source's `get`. The
+      // Postgres source returns `database` refs; hosted transport presents
+      // those same readable ids as `hosted` refs to the dispatcher.
       const digests = await store.getRepoBuildDigests(REPO)
       const projected: { build: string; recorded: string; canonical: string }[] = []
       for (const [slug, ticket] of builds) {
@@ -135,7 +137,7 @@ else
         projected.push({
           build: slug,
           recorded: want.ref.id,
-          canonical: resolved?.ref.source === 'hosted' ? resolved.ref.id : want.ref.id,
+          canonical: resolved?.ref.source === source.name ? resolved.ref.id : want.ref.id,
         })
       }
       await store.appendRepo(REPO, {
