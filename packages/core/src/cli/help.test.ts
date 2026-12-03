@@ -10,6 +10,7 @@ const COMMANDS = [
   'secrets',
   'connect',
   'disconnect',
+  'forge',
   'upgrade',
   'dispatch',
   'ticket',
@@ -170,6 +171,7 @@ describe('layered CLI help catalog', () => {
       secrets: ['secrets set NAME', 'stdin', 'owner credential'],
       connect: ['ab connect [--tickets] [url]', 'approval', 'credential'],
       disconnect: ['ab disconnect', 'Revokes', 'locally'],
+      forge: ['ab forge webhook [--rotate]', 'shown once', 'at most once a day'],
       help: ['ab help <command>', 'requires no', 'AB_*'],
       init: [
         'ab init [target] [--force]',

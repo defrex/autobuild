@@ -222,9 +222,37 @@ forge changes, instead of waiting for a poll.
 | Events | `pull_request`, `pull_request_review`, `check_suite`, `status`, `merge_group`, `push`, `issues` |
 | Signature | `X-Hub-Signature-256` under the project's signing key |
 
+### Register the hook
+
+Run `ab forge webhook` from the repository root after `ab connect`. It uses
+the saved owner credential and the dispatcher's forge token.
+
+- **The token can manage webhooks:** it creates, verifies or repairs the hook
+  and requests a ping. Every hook write sets a known signing key, rotating
+  when none is in hand.
+- **It cannot:** it prints the payload URL, content type, events and the
+  signing key, shown once, to enter in the repository's webhook settings.
+  Later runs print a `--rotate` hint instead of the key.
+- **Qualifying GitHub tokens:** classic `admin:repo_hook`, `write:repo_hook`
+  or `repo`, or `public_repo` on a public repository; or fine-grained
+  Webhooks read and write. Repository admin is required in every case.
+  Fine-grained and `public_repo` tokens are tried; a refused write falls back
+  to manual setup.
+- **`ab forge webhook --rotate`** replaces the signing key. When the token
+  can manage webhooks, it writes the new key to the hook. Otherwise it prints
+  the new key once; replace the secret in the repository's webhook settings
+  within 24 hours, while the previous key still verifies. Run it when a key
+  is lost, or when the command reports refused deliveries.
+
+**Daily ping.** A dispatcher on a hosted store pings the hook at most once a
+day, so a quiet repository still shows recent deliveries. It records
+`dispatcher.webhook-ping-reserved` before any forge call; a fresh process
+never pings twice in a day.
+
 **Signing key.** The service generates it and keeps it encrypted with
 `AB_PROJECT_SECRETS_KEY`, apart from project secrets, so it never reaches a
-dispatcher, kernel or guest environment. `POST /webhooks/v1/key` with an
+dispatcher, kernel or guest environment. `ab forge webhook` is its client.
+For reference, `POST /webhooks/v1/key` with an
 owner credential and `{"version": 1, "repo": REPO}` answers the URL, content
 type and events. The key appears in the first answer only. Send
 `"rotate": true` to get a new key, shown once. The old key keeps verifying

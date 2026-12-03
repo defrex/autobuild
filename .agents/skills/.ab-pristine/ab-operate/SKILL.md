@@ -934,6 +934,12 @@ waits, end the message with one line saying so, such as
   process group you recorded; never by name or pattern (`pkill`, `pkill -f`,
   `killall`, `kill $(pgrep …)`). See
   [process ownership](../ab-guide/references/process-ownership.md).
+- `ab forge webhook` needs the maintainer's project-owner credential and a forge
+  token that can manage repository webhooks (classic `admin:repo_hook`,
+  `write:repo_hook` or `repo`, `public_repo` on a public repository, or
+  fine-grained Webhooks read and write). Run it only when asked. On the manual
+  fallback, relay the instructions to the human and never paste the signing key
+  into tickets, comments or observations.
 - `ab web` is always permitted, including while a dispatcher is running; it is a
   read-only surface and does not acquire a dispatcher lease. `ab web status` is a
   read-only discovery command that reads no store.
