@@ -167,6 +167,8 @@ import {
   nodeSlotTimeDependent,
   occupiesCapacity,
   reservedAhead,
+  slotIdle,
+  slotIdleRules,
   slotRequest,
   settlementDue,
   settlementKey,
@@ -292,7 +294,8 @@ import { join } from 'node:path'
 import { runNodeTransaction } from '../kernel/node-restack-transaction'
 import { hasBuildTrailer } from '../kernel/build-identity'
 import { BuildDigestCapabilityError, digestNodeTargets, digestOptimization } from '../store/digest'
-import { readBuildDigests, readForgeHealth } from '../store/reduced-reads'
+import { readBuildDigests, readForgeHealth, readPersistedBuildDigest } from '../store/reduced-reads'
+import { buildReadFactsReducer } from '../kernel/read-facts'
 import { enforceOptimizationStop } from './optimization-stop'
 import { recordOptimizationActivity } from './optimization-activity'
 import { reconcileMergedAttempts } from './optimization-merges'
@@ -1745,6 +1748,9 @@ export class Dispatcher {
   /** Per bounded pass: each build's mixed-version verdict, checked at most
    * once and only when something acts on that build. */
   private readonly compatibilityVerdicts = new Map<string, Promise<boolean>>()
+  /** Per tick: each build's record and digest as `buildEntry` last read
+   * them, which a served capacity measurement serves as it serves facts. */
+  private readonly tickEntries = new Map<string, { record: BuildRecord; digest: BuildDigest }>()
   /** Per tick: finished leaves the admission gate turned away or deferred,
    * with their priority. Intake reserves their slots. */
   private readonly slotWaiters = new Map<string, BuildPriority>()
@@ -2070,6 +2076,7 @@ export class Dispatcher {
     this.janitorFinished.clear()
     this.janitorStarted.clear()
     this.compatibilityVerdicts.clear()
+    this.tickEntries.clear()
     this.boundedListings = opts.deadlineAt !== undefined
     try {
       const report = await (this.deps.forge.withReadScope
@@ -2714,32 +2721,97 @@ export class Dispatcher {
     const { repo } = this.deps
     const records = (await store.listBuilds()).filter((record) => record.repo === repo)
     const digests = await readBuildDigests(store, repo)
+    const entries = records.map((record) => {
+      const digest = digests.get(record.slug)
+      if (digest === undefined) {
+        throw new Error(
+          `build digest missing for ${record.slug}: the digest read broke completeness`,
+        )
+      }
+      return { record, digest }
+    })
     // Including deferred builds needs no deferral check: the tick's stages
-    // that exclude them already checked and recorded it. The check reads
-    // through the view, so a retaining tick keeps the read for capacity, and
-    // the start pass serves it instead of reading the deferred builds again.
-    const blocked = new Set<string>()
+    // that exclude them already checked and recorded it.
+    return includeDeferred ? entries : this.withoutDeferred(entries)
+  }
+
+  /** `entries` without the mixed-version deferred builds, recording each
+   * deferral once. The check reads through the view, so a retaining tick
+   * keeps the read for capacity, and the start pass serves it instead of
+   * reading the deferred builds again. */
+  private async withoutDeferred<T extends { record: BuildRecord; digest: BuildDigest }>(
+    entries: T[],
+  ): Promise<T[]> {
+    const store = this.store
     const readFacts = (slug: string) =>
       this.startPass ? store.servedBuildFacts(slug) : store.buildFacts(slug)
-    if (!includeDeferred)
-      for (const record of records) {
-        if (
-          (digests.get(record.slug)?.compatibility?.decisiveFacts ?? 0) > 0 &&
-          (await deferMixedVersion(store, record.slug, undefined, readFacts))
-        )
-          blocked.add(record.slug)
-      }
-    return records
-      .filter((record) => includeDeferred || !blocked.has(record.slug))
-      .map((record) => {
-        const digest = digests.get(record.slug)
-        if (digest === undefined) {
-          throw new Error(
-            `build digest missing for ${record.slug}: the digest read broke completeness`,
-          )
-        }
-        return { record, digest }
-      })
+    const kept: T[] = []
+    for (const entry of entries) {
+      if (
+        (entry.digest.compatibility?.decisiveFacts ?? 0) > 0 &&
+        (await deferMixedVersion(store, entry.record.slug, undefined, readFacts))
+      )
+        continue
+      kept.push(entry)
+    }
+    return kept
+  }
+
+  /** One build's record and persisted digest, read by slug: one `getBuild`
+   * and one digest value, whatever the fleet's size. Undefined for a build
+   * that no longer exists. The digest's `kind` tells a node from a leaf: a
+   * record carries none. */
+  private async buildEntry(
+    slug: string,
+  ): Promise<{ record: BuildRecord; digest: BuildDigest } | undefined> {
+    const record = await this.store.getBuild(slug)
+    if (record === null) {
+      this.tickEntries.delete(slug)
+      return undefined
+    }
+    const { value } = await readPersistedBuildDigest(this.store, slug)
+    const entry = { record, digest: { slug, ...value } }
+    this.tickEntries.set(slug, entry)
+    return entry
+  }
+
+  /** `buildEntry`, served from this tick's earlier read when there is one: a
+   * served measurement takes the tick's view of the fleet, as its facts do,
+   * so repeated start-pass measurements read each candidate once a tick. */
+  private async servedBuildEntry(
+    slug: string,
+  ): Promise<{ record: BuildRecord; digest: BuildDigest } | undefined> {
+    return this.tickEntries.get(slug) ?? (await this.buildEntry(slug))
+  }
+
+  /** The repository's open nodes with their digests, in slug order, from the
+   * `node` duty query (SPEC §7.2) and one record and digest read per node:
+   * never the roster, never a leaf. An unbounded pass excludes mixed-version
+   * deferred nodes as `tickDigests` does; a bounded pass checks each node it
+   * acts on. A store without the duty filters fails with its typed
+   * unsupported-capability error: nothing falls back to listing builds. */
+  private async openNodeEntries(): Promise<{ record: BuildRecord; digest: BuildDigest }[]> {
+    const entries: { record: BuildRecord; digest: BuildDigest }[] = []
+    for (const { slug } of await this.store.listWorkBuilds(this.deps.repo, { node: true })) {
+      const entry = await this.buildEntry(slug)
+      if (entry !== undefined) entries.push(entry)
+    }
+    entries.sort((a, b) =>
+      a.record.slug < b.record.slug ? -1 : a.record.slug > b.record.slug ? 1 : 0,
+    )
+    return this.boundedListings ? entries : this.withoutDeferred(entries)
+  }
+
+  /** The tickets of this repository's nonterminal builds, for ready-ticket
+   * dedup in `dispatch`: from the tick's build listing, never the capacity
+   * list, which omits idle builds. A build another writer aborted since the
+   * view refreshed counts as active until the next tick, which only defers a
+   * claim. Owned by the active-ticket identity follow-up blocking #1513,
+   * which replaces the listing. */
+  private async activeTicketRefs(): Promise<TicketRef[]> {
+    return (await this.repoBuildDigests(true))
+      .filter(({ digest }) => digest.terminal === undefined)
+      .flatMap(({ record }) => (record.ticket ? [record.ticket] : []))
   }
 
   /** Builds with no terminal fact: the only ones whose tick duties change
@@ -5653,17 +5725,57 @@ export class Dispatcher {
     return open?.localPath ?? open?.path ?? open?.ref ?? this.deps.checkout ?? this.deps.repo
   }
 
-  /** Deferral withholds decisions, but cannot free an existing capacity reservation.
-   * A leaf's runner reservation is this process's continuation or a launch
-   * this tick; another process's continuation holds a heartbeat lease. */
+  /** Slot rules the dispatcher lists `slotCandidates` and records idle
+   * verdicts under (`slotIdleRules`). */
+  private readonly slotRules = slotIdleRules(buildReadFactsReducer.version)
+
+  /**
+   * The builds a capacity measurement reads: the repository's slot
+   * candidates (SPEC §7.2 `slotCandidates`), each from its record, persisted
+   * digest and facts. Every open build without an idle verdict under this
+   * dispatcher's slot rules is a candidate: every holder and waiter, every
+   * optimization or time-dependent node, and every build changed since its
+   * verdict. An omitted build holds and requests no slot and reads no clock,
+   * so it adds nothing to occupancy, waiters, the carry witness, proposers,
+   * stranded workspaces or `higherClaimsPossible`; open-PR counting reads its
+   * own query (`withOpenPrBuilds`). No roster listing and no event rows.
+   *
+   * Deferral withholds decisions, but cannot free an existing capacity
+   * reservation, so deferred builds are measured. A leaf's runner
+   * reservation is this process's continuation or a launch this tick;
+   * another process's continuation holds a heartbeat lease.
+   *
+   * An unserved measurement records an idle verdict (`slotIdle`) for each
+   * candidate it finds idle: its digest and facts were read after the
+   * listing, so they cover every event at or before the candidate's change
+   * position, and the store records nothing once the build moved. A served
+   * measurement never records: served facts can predate the listing.
+   * Recording is a best-effort cache write. A store without the duty filters
+   * fails with its typed unsupported-capability error: nothing falls back to
+   * listing builds.
+   */
   private async capacityBuilds(
     launched?: ReadonlySet<string>,
     /** Serve the facts this tick already read (`servedBuildFacts`). */
     served = false,
   ): Promise<CapacityBuild[]> {
+    const now = this.deps.clock()
     const builds: CapacityBuild[] = []
-    for (const { record, digest } of await this.repoBuildDigests(true)) {
-      if (digest.terminal) continue
+    for (const candidate of await this.store.listWorkBuilds(this.deps.repo, {
+      slotCandidates: this.slotRules,
+    })) {
+      const entry = served
+        ? await this.servedBuildEntry(candidate.slug)
+        : await this.buildEntry(candidate.slug)
+      if (entry === undefined) continue
+      const { record, digest } = entry
+      const position = served ? undefined : candidate.changePosition
+      if (digest.terminal !== undefined) {
+        // An aborted build in cleanup is open, but holds and requests
+        // nothing: its digest, read after the listing, decides it.
+        if (position !== undefined) await this.recordSlotIdle(record.slug, position)
+        continue
+      }
       // A leaf with a runner provisioning or launched this tick has an
       // admission or launch record its served facts already include, so any
       // read this tick serves it, launch or not.
@@ -5674,9 +5786,56 @@ export class Dispatcher {
         ? ((allocatedLeaf ? this.store.retainedBuildFacts(record.slug) : undefined) ??
           (await this.store.servedBuildFacts(record.slug)))
         : await this.store.buildFacts(record.slug)
-      builds.push(await this.capacityBuildOf(record, digest, facts, launched, served))
+      const build = await this.capacityBuildOf(record, digest, facts, launched, served)
+      builds.push(build)
+      if (position !== undefined && slotIdle(build, now))
+        await this.recordSlotIdle(record.slug, position)
     }
     return builds
+  }
+
+  /** Record one idle slot verdict: a best-effort cache write. A lost race
+   * (the build moved) or a server without the route only keeps the build a
+   * candidate; only an authority lapse escapes. */
+  private async recordSlotIdle(slug: string, position: string): Promise<void> {
+    try {
+      await this.store.recordSlotIdle(this.deps.repo, slug, { position, rules: this.slotRules })
+    } catch (error) {
+      rethrowAuthorityLapse(error)
+    }
+  }
+
+  /**
+   * `builds` plus every open root-PR build they omit, while open-PR
+   * backpressure is configured or engaged (engaged but disabled still needs
+   * the count its `cleared` fact records): the `openPr` duty query, a
+   * superset `openPrBackpressure` confirms from facts, then one record,
+   * digest and facts read per build not already measured. An idle build
+   * with an open PR still counts toward the policy. Records nothing, and
+   * returns a new array whenever it reads.
+   */
+  private async withOpenPrBuilds(
+    builds: CapacityBuild[],
+    launched: ReadonlySet<string> | undefined,
+    served: boolean,
+  ): Promise<CapacityBuild[]> {
+    if (
+      openPrBackpressurePolicy(this.deps.config.policy) === undefined &&
+      this.store.repositoryFacts().openPrBackpressure === undefined
+    )
+      return builds
+    const measured = new Set(builds.map((build) => build.record.slug))
+    const merged = [...builds]
+    for (const { slug } of await this.store.listWorkBuilds(this.deps.repo, { openPr: true })) {
+      if (measured.has(slug)) continue
+      const entry = served ? await this.servedBuildEntry(slug) : await this.buildEntry(slug)
+      if (entry === undefined || entry.digest.terminal !== undefined) continue
+      const facts = served
+        ? await this.store.servedBuildFacts(slug)
+        : await this.store.buildFacts(slug)
+      merged.push(await this.capacityBuildOf(entry.record, entry.digest, facts, launched, served))
+    }
+    return merged
   }
 
   /** One nonterminal build's `CapacityBuild` from facts already read. */
@@ -6124,10 +6283,10 @@ export class Dispatcher {
     opts: TickOpts,
   ): Promise<void> {
     this.pass.total('nodes', 0)
+    // The open nodes alone (`openNodeEntries`): a leaf is never read here.
     // A deferred node counts as open: it only makes the stage look further.
-    const entries = await this.tickDigests()
-    if (!entries.some(({ digest }) => digest.kind === 'node' && digest.terminal === undefined))
-      return
+    const entries = await this.openNodeEntries()
+    if (!entries.some(({ digest }) => digest.terminal === undefined)) return
     // An optimization node's proposer: exhausted stops, filings and new
     // requests, chosen from this pass's digests alone. Proposing is the
     // node's own work, never intake, so it runs whether or not new work is
@@ -10691,8 +10850,9 @@ export class Dispatcher {
    * durable claim demand, start requests and higher-level waiters. Occupancy
    * is rebuilt from that pass's witness, never by measuring the fleet: one
    * changed-builds feed call since the witness position (no event rows),
-   * then one reduced read for each witness holder, waiter and time-dependent
-   * node, each build changed since, and each carried waiter. Every other
+   * then one record, digest and facts read for each witness holder, waiter
+   * and time-dependent node, each build changed since, and each carried
+   * waiter. Every other
    * open build is unchanged since the measurement and its slot state takes
    * no clock (`nodeSlotTimeDependent`), so it still holds and requests
    * nothing. An admitted waiter launches through the ordinary sweep pass and
@@ -10718,9 +10878,6 @@ export class Dispatcher {
       return
     }
     if (compareChangePositions(changed.position, witness.position) < 0) return
-    const entries = new Map(
-      (await this.repoBuildDigests(true)).map((entry) => [entry.record.slug, entry]),
-    )
     const read = new Set([
       ...witness.holders,
       ...witness.waiters.map((waiter) => waiter.slug),
@@ -10731,7 +10888,7 @@ export class Dispatcher {
     const measured: CapacityBuild[] = []
     const facts = new Map<string, CurrentBuildFacts>()
     for (const slug of read) {
-      const entry = entries.get(slug)
+      const entry = await this.buildEntry(slug)
       if (entry === undefined || entry.digest.terminal !== undefined) continue
       const current = await this.store.buildFacts(slug)
       facts.set(slug, current)
@@ -10778,15 +10935,13 @@ export class Dispatcher {
     paused: boolean,
     gate: () => boolean,
   ): Promise<void> {
-    // Never the default form: it would run the mixed-version check for every
-    // compatibility-bearing build. `sweepBuild` checks each carried build.
-    const entries = new Map(
-      (await this.repoBuildDigests(true)).map((entry) => [entry.record.slug, entry]),
-    )
+    // Each carried build is read by slug: one record and one digest, never
+    // the roster. No mixed-version check here: `sweepBuild` checks each
+    // carried build.
     for (const slug of [...this.carriedOutstanding.keys()]) {
       if (!gate()) break
       const entry = this.carriedOutstanding.get(slug)!
-      const found = entries.get(slug)
+      const found = await this.buildEntry(slug)
       if (found === undefined || found.digest.terminal !== undefined) {
         this.retireCarried(slug)
         continue
@@ -12494,8 +12649,13 @@ export class Dispatcher {
     // decision holds none. Capacity is per repo (§16.1) — another repo's
     // builds never consume this repo's slots.
     // The checkpoint writes nothing, so a deferral capacity read is current.
-    const capacityBuilds =
-      targeted?.measured ?? deferralBuilds ?? (await this.capacityBuilds(launched))
+    // Open-PR builds a measurement omitted as idle still count toward
+    // backpressure; the merged list is new, so a measurement is never mutated.
+    const capacityBuilds = await this.withOpenPrBuilds(
+      targeted?.measured ?? deferralBuilds ?? (await this.capacityBuilds(launched)),
+      launched,
+      targeted !== undefined,
+    )
     // A node awaiting verification, or a parked build that must run again,
     // reserves its slot ahead of claims of its own or a lower level until it
     // is admitted; this only ever lowers the claim budgets. A claim waits
@@ -12530,9 +12690,7 @@ export class Dispatcher {
       await store.appendRepo(this.deps.repo, { actor: DISPATCHER, ...transition })
     }
     const nonUrgentPaused = backpressure?.active === true
-    const activeRefs: TicketRef[] = capacityBuilds
-      .filter(({ state }) => state.status !== 'done' && state.status !== 'aborted')
-      .flatMap(({ record }) => (record.ticket ? [record.ticket] : []))
+    const activeRefs = targeted ? [] : await this.activeTicketRefs()
     const adjust = { settled: this.parkedSettled, denied: this.slotWaiters }
     // Each level's claim budget; a claim spends every level's slot, and ready
     // tickets are visited highest level first.
@@ -13522,7 +13680,11 @@ export class Dispatcher {
       (ticket) => ticket.target !== undefined && ticket.kind !== 'node',
     )
     if (candidates.length === 0) return tiers
-    const all = await this.tickDigests()
+    // Open nodes only: a tier is lent only when the target's latest build is
+    // an open optimization node, and while one is open no newer build for
+    // the same ticket can be claimed (reopen applies to leaves only), so an
+    // omitted build could never have been the latest.
+    const all = await this.openNodeEntries()
     const nodes = new Map<string, BuildState>()
     const key = this.attemptIdentity()
     for (const ticket of candidates) {

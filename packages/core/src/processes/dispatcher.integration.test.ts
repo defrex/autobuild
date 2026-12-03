@@ -291,7 +291,14 @@ async function reportedSlot(h: Pick<Harness, 'store' | 'clock'>, slug: string) {
     now: h.clock(),
   })
   const reported = listed.find((summary) => summary.slug === slug)?.slot
-  expect({ slug, reported }).toEqual({ slug, reported: capacity.slots?.[slug] })
+  // A build the measurement omitted carries an idle verdict (#1511): it
+  // holds and requests nothing, so it reports none (or nothing once done).
+  const measured = builds.some((build) => build.record.slug === slug)
+  const idle = reported === undefined ? undefined : { state: 'none' }
+  expect({ slug, reported }).toEqual({
+    slug,
+    reported: measured ? capacity.slots?.[slug] : idle,
+  })
   return reported
 }
 
@@ -17024,7 +17031,8 @@ test('a failing janitor costs fresh dispatchers the pinned requests at 100 and 1
   // the whole roster again (#1435). Each fresh dispatcher's pass deposits its
   // janitor visit samples once, a write and never a read (#1481). Each pass
   // reads the wake head and the due index once; a build that came due has
-  // its record and digest re-read once, after the head (#1493).
+  // its record and digest re-read once, after the head (#1493). Node
+  // admission lists the open nodes through their duty query (#1511).
   const failingTick = {
     append: 1,
     getBuild: 2,
@@ -17034,7 +17042,7 @@ test('a failing janitor costs fresh dispatchers the pinned requests at 100 and 1
     getRepoBuildDigests: 1,
     getRepoWakeHead: 1,
     listBuilds: 1,
-    listWorkBuilds: 1,
+    listWorkBuilds: 2,
     putRepoArtifact: 1,
   }
   expect(result.vectors).toEqual({
@@ -18327,6 +18335,11 @@ describe('capacity counts builds running work, not builds parked for a merge dec
       await h.dispatcher.tick()
       expect(h.launches).toEqual([parked])
     })
+
+    test('capacity, backpressure, node admission and carries read slot candidates, never the fleet (#1511)', async () => {
+      const { slotCandidateReadBudget } = await import('../testing/reduced-read-budget')
+      await slotCandidateReadBudget()
+    }, 120_000)
 
     test('waiting parked builds and a refused deferred launch keep idle ticks bounded', async () => {
       const { slotAdmissionReadBudget } = await import('../testing/reduced-read-budget')

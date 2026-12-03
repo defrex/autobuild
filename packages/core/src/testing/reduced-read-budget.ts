@@ -49,6 +49,7 @@ import {
   readDoneEscalations,
   readRepositoryAttention,
   readBuildDigests,
+  readPersistedBuildDigest,
   readDispatcherRunFacts,
   readOpenTick,
   readHostedHarvestAuthority,
@@ -2602,6 +2603,20 @@ async function settlePassState(
  * swept once per tick, so carrying it adds no reads to the tick. A carried
  * build its own mixed-version check defers stays carried. Fresh dispatchers
  * per tick: no per-process cache. */
+/** The store calls naming `slug` that one by-slug lookup (its record and
+ * persisted digest, as the dispatcher reads a named build) costs on a warm
+ * store. */
+async function slugLookupCalls(
+  store: import('../store/memory').MemoryBuildStore,
+  slug: string,
+): Promise<number> {
+  const lookup = await measureStoreReads(store, async () => {
+    await store.getBuild(slug)
+    await readPersistedBuildDigest(store, slug)
+  })
+  return lookup.slugs[slug] ?? 0
+}
+
 export async function deferredWorkReadBudget(): Promise<void> {
   const { newerFact, seedNewerMemoryFact } = await import('./newer-writer')
   const { MemoryBuildStore } = await import('../store/memory')
@@ -2820,15 +2835,17 @@ export async function deferredWorkReadBudget(): Promise<void> {
   const [first, ...rest] = Object.values(stages)
   for (const other of rest) expect(other).toEqual(first!)
 
-  // Carrying a build adds no reads of it to the tick: the early stage's
-  // sweep replaces the lease sweep's (and the settlement stage skips it).
+  // Carrying a build adds no reads of it to the tick beyond looking it up by
+  // slug (one record and one digest read, #1511): the early stage's sweep
+  // replaces the lease sweep's (and the settlement stage skips it).
   const carried = await world(100, 0)
   await carried.carry([{ slug: carried.slug, step: 'resume' }])
   const swept = await world(100, 0)
   const withHint = (await carried.tick()).carriedCalls
   const withoutHint = (await swept.tick()).carriedCalls
   expect(carried.launches).toEqual(swept.launches)
-  expect(withHint).toBeLessThanOrEqual(withoutHint)
+  const lookup = await slugLookupCalls(carried.store, carried.slug)
+  expect(withHint).toBeLessThanOrEqual(withoutHint + lookup)
 
   // #1415: carried starts. A first provision on a claimed, never-provisioned
   // build; a launch the work deadline cut; and a cut launch whose fence is
@@ -2936,14 +2953,18 @@ export async function deferredWorkReadBudget(): Promise<void> {
     for (const other of runs.slice(1)) expect(other).toEqual(runs[0])
 
   // The carried first provision replaces the recovery stage's dispatch
-  // completion, which then skips the build: no extra reads of it.
+  // completion, which then skips the build: no extra reads of it beyond the
+  // by-slug lookup. The recovery path writes the build mid-tick; its later
+  // stages no longer re-read that dirty record and digest through the
+  // roster (#1511), which takes about one more lookup off its count.
   const queuedCarried = await world(100, 0, 'queued')
   await queuedCarried.carry([{ slug: queuedCarried.slug, step: 'provision' }])
   const queuedRecovered = await world(100, 0, 'queued')
   const queuedWithHint = (await queuedCarried.tick()).carriedCalls
   const queuedWithoutHint = (await queuedRecovered.tick()).carriedCalls
   expect(queuedCarried.launches).toEqual(queuedRecovered.launches)
-  expect(queuedWithHint).toBeLessThanOrEqual(queuedWithoutHint)
+  const queuedLookup = await slugLookupCalls(queuedCarried.store, queuedCarried.slug)
+  expect(queuedWithHint).toBeLessThanOrEqual(queuedWithoutHint + 2 * queuedLookup)
   console.log('deferred work read budget', {
     histories: [100, 100_000],
     unrelated: [20, 200],
@@ -3811,9 +3832,10 @@ export async function passStateReadBudget(): Promise<void> {
       expect(plain.wrote).toBe(0)
       expect(plain.repoRows).toBe(0)
       // The janitor's wake reads (#1493): one head read and one due read,
-      // and no feed read while the head has not moved.
+      // and no feed read while the head has not moved. Node admission reads
+      // the open nodes through their duty query, never the roster (#1511).
       expect(plain.calls.getRepoWakeHead).toBe(1)
-      expect(plain.calls.listWorkBuilds).toBe(1)
+      expect(plain.calls.listWorkBuilds).toBe(2)
       expect(plain.calls.listBuildsChangedSince).toBeUndefined()
       // Settled deferred builds are never read; the live one at most once.
       for (const slug of w.deferred) expect(plain.facts[slug]).toBeUndefined()
@@ -12300,4 +12322,375 @@ export async function mergedReleaseReadBudget(): Promise<void> {
     Reflect.deleteProperty(store, 'getReducerValue')
   }
   expect(perPass[100]).toEqual(perPass[100_000])
+}
+
+/**
+ * Capacity, slot admission, open-PR backpressure, node admission, attempt
+ * tiers and the carried admissions read slot candidates, never the fleet
+ * (#1511, SPEC §12). A world holds one slot holder, one waiter, two idle
+ * open-PR leaves, one idle integration node, one optimization node and K
+ * idle leaves (blocked, paused, merged and aborted in cleanup). After a
+ * warm-up that records idle verdicts, each in-scope method makes the same
+ * store requests and examines the same index entries at K = 10 and K = 200,
+ * with no roster listing (`listBuilds`, `listOpenBuilds`,
+ * `getRepoBuildDigests`) through the view or the store and no event row.
+ * Facts are read only for the holder, the waiter, the open-PR leaves and the
+ * optimization node. One quiet event on an idle leaf costs one facts read
+ * and one re-recorded verdict, then nothing. Node-duty reads (`node: true`)
+ * grow by one record and one digest per added open node, and every other
+ * path stays unchanged.
+ */
+export async function slotCandidateReadBudget(): Promise<void> {
+  const { MemoryBuildStore } = await import('../store/memory')
+  const { commandObjective } = await import('../kernel/generators/optimization-log')
+  const repo = '/repos/slot-candidates'
+  const sha = 'a'.repeat(40)
+  const config = parseConfig(
+    'capacity = 1\n[tickets]\nsource = "file"\nreadyState = "Ready"\n[policy]\nmaxOpenPrs = 5\n',
+  )
+  const agent = { kind: 'agent', role: 'implementer', session: 's-1' } as const
+  type Write = { actor: unknown; type: string; payload: unknown }
+  const IDLE_KINDS = ['blocked', 'paused', 'merged', 'aborted'] as const
+  const raised = (id: string): Write => ({
+    actor: agent,
+    type: 'escalation.raised',
+    payload: { id, phase: 'implement', round: 1, source: 'agent', question: 'which API?' },
+  })
+  const firstRun: Write[] = [
+    {
+      actor: DISPATCHER,
+      type: 'execution.started',
+      payload: { provider: 'local', workspaceRef: 'ws', instance: 'i0' },
+    },
+    {
+      actor: DISPATCHER,
+      type: 'execution.ended',
+      payload: { instance: 'i0', workspaceRef: 'ws', outcome: 'completed' },
+    },
+  ]
+  const pr = (n: number): Write => ({
+    actor: KERNEL,
+    type: 'finalize.completed',
+    payload: { pr: { number: n, url: `https://github.com/budget/pr/${n}`, headSha: sha } },
+  })
+
+  async function world(idleLeaves: number, idleNodes: number) {
+    let now = Date.parse('2026-12-03T00:00:00.000Z')
+    const clock = () => new Date(now)
+    const store = new MemoryBuildStore({ clock })
+    await store.ensureRepo(repo)
+    const build = async (slug: string, writes: Write[], node = false) => {
+      const ticket = { source: 'fake', id: `T-${slug}` }
+      await store.createBuild({
+        slug,
+        repo,
+        ticket,
+        branch: node ? `ab-node/${slug}` : slug,
+        created: {
+          actor: DISPATCHER,
+          type: 'build.created',
+          payload: { ticket, repo, baseBranch: 'main', ...(node ? { kind: 'node' as const } : {}) },
+        },
+      })
+      for (const write of writes) await store.append(slug, write as never)
+    }
+    // The slot holder: admitted, running under a live runner lease.
+    await build('holder', [
+      { actor: DISPATCHER, type: 'slot.admitted', payload: {} },
+      { actor: KERNEL, type: 'runner.attached', payload: { instance: 'r-1', host: 'remote' } },
+      { actor: KERNEL, type: 'plan.started', payload: { round: 1 } },
+    ])
+    await store.claimLease('holder', 'r-1', 86_400_000)
+    // The waiter: its question was answered, so it asks to resume.
+    await build('waiter', [
+      ...firstRun,
+      raised('esc-w'),
+      {
+        actor: humanActor('op'),
+        type: 'escalation.answered',
+        payload: { id: 'esc-w', answer: 'the new one', resolution: 'guidance' },
+      },
+    ])
+    // Two leaves parked for their merge decision with open root PRs.
+    for (const n of [1, 2])
+      await build(`pr-${n}`, [{ actor: KERNEL, type: 'build.paused', payload: {} }, pr(n)])
+    // An open integration node with no runner need, and an optimization node.
+    await build('integration', [{ actor: DISPATCHER, type: 'node.opened', payload: { sha } }], true)
+    await build(
+      'optimization',
+      [
+        { actor: DISPATCHER, type: 'node.opened', payload: { sha } },
+        {
+          actor: DISPATCHER,
+          type: 'optimization.objective-accepted',
+          payload: {
+            objective: commandObjective({ budget: { maxAttempts: 20_000 } }),
+            revision: 1,
+            harnessPin: sha,
+            specRev: 0,
+          },
+        },
+        {
+          actor: KERNEL,
+          type: 'optimization.baseline-measured',
+          payload: { revision: 1, head: sha, harnessPin: sha, samples: 5, median: 50, spread: 1 },
+        },
+        { actor: KERNEL, type: 'build.paused', payload: {} },
+      ],
+      true,
+    )
+    for (let i = 0; i < idleNodes; i++)
+      await build(
+        `node-idle-${i}`,
+        [{ actor: DISPATCHER, type: 'node.opened', payload: { sha } }, raised(`esc-n${i}`)],
+        true,
+      )
+    for (let i = 0; i < idleLeaves; i++) {
+      const kind = IDLE_KINDS[i % IDLE_KINDS.length]!
+      await build(
+        `idle-${i}`,
+        kind === 'blocked'
+          ? [...firstRun, raised(`esc-${i}`)]
+          : kind === 'paused'
+            ? [{ actor: KERNEL, type: 'build.paused', payload: {} }]
+            : kind === 'merged'
+              ? [
+                  { actor: KERNEL, type: 'build.paused', payload: {} },
+                  pr(100 + i),
+                  { actor: DISPATCHER, type: 'pr.merged', payload: { sha } },
+                ]
+              : [
+                  { actor: humanActor('op'), type: 'build.abort-requested', payload: {} },
+                  { actor: DISPATCHER, type: 'build.aborted', payload: {} },
+                ],
+      )
+    }
+    const dispatcher = () =>
+      new Dispatcher({
+        store,
+        tickets: new FakeTicketSource([]),
+        workspaces: new FakeWorkspaceProvider({
+          root: '/slot-candidate-budget',
+          mode: 'logical',
+          base: { source: 'remote', sha },
+        }),
+        forge: (() => {
+          const forge = new FakeForge()
+          forge.seedBranch('main', sha)
+          return forge
+        })(),
+        config,
+        repo,
+        exec: async () => ({ stdout: `${sha}\trefs/heads/main\n`, stderr: '', exitCode: 0 }),
+        launchRunner: async () => {
+          throw new Error('no launches in the slot-candidate budget')
+        },
+        ids: sequentialIds(),
+        clock,
+      })
+    return { store, dispatcher, advance: (ms: number) => (now += ms) }
+  }
+
+  type Entry = { record: { slug: string } }
+  type Methods = {
+    store: RepoViewStore
+    capacityBuilds(launched?: Set<string>, served?: boolean): Promise<Entry[]>
+    withOpenPrBuilds(builds: Entry[], launched: Set<string>, served: boolean): Promise<Entry[]>
+    admitWaitingNodes(report: unknown, launched: Set<string>, opts: object): Promise<void>
+    attemptClaimTiers(tickets: readonly Ticket[]): Promise<Map<string, unknown>>
+    serviceDeferredBuilds(
+      report: unknown,
+      launched: Set<string>,
+      paused: boolean,
+      gate: () => boolean,
+    ): Promise<void>
+    serviceCarriedAdmissions(
+      report: unknown,
+      launched: Set<string>,
+      paused: boolean,
+      opts: object,
+    ): Promise<void>
+  }
+  const attempt = {
+    revision: 'fixture',
+    ref: { source: 'fake', id: 'T-attempt', title: 'attempt' },
+    title: 'attempt',
+    body: '',
+    state: 'Ready',
+    resolved: false,
+    labels: [],
+    target: 'T-optimization',
+  } as Ticket
+  const ROSTER = ['listBuilds', 'listOpenBuilds', 'getRepoBuildDigests']
+  const PATHS = ['capacity', 'served', 'openPr', 'nodes', 'tiers', 'deferred', 'carried'] as const
+  type Path = (typeof PATHS)[number]
+
+  /** A warmed world, then each in-scope method on a fresh dispatcher over a
+   * refreshed view, measured alone. */
+  async function measure(idleLeaves: number, idleNodes: number) {
+    const w = await world(idleLeaves, idleNodes)
+    const recorded: [string, boolean][] = []
+    const record = w.store.recordSlotIdle.bind(w.store)
+    w.store.recordSlotIdle = async (...args: Parameters<typeof record>) => {
+      const result = await record(...args)
+      recorded.push([args[1], result])
+      return result
+    }
+    // Warm-up: the once-per-key reductions, then one unserved measurement
+    // that records every idle build's verdict, then a settling pass of every
+    // path so one-time writes are made before anything is measured.
+    await readRepositoryFacts(w.store, repo)
+    await readBuildDigests(w.store, repo)
+    const warm = w.dispatcher() as unknown as Methods
+    await warm.store.refresh()
+    await warm.capacityBuilds()
+    const idle = [
+      ...Array.from({ length: idleLeaves }, (_, i) => `idle-${i}`),
+      ...Array.from({ length: idleNodes }, (_, i) => `node-idle-${i}`),
+      'integration',
+      'pr-1',
+      'pr-2',
+    ].sort()
+    expect(recorded.map(([slug]) => slug).sort()).toEqual(idle)
+    expect(recorded.every(([, result]) => result)).toBe(true)
+    recorded.length = 0
+
+    const run = async (dispatcher: Methods, path: Path) => {
+      const report = emptyTickReport()
+      const launched = new Set<string>()
+      switch (path) {
+        case 'capacity':
+          return void (await dispatcher.capacityBuilds())
+        case 'served':
+          return void (await dispatcher.capacityBuilds(launched, true))
+        case 'openPr':
+          return void (await dispatcher.withOpenPrBuilds(
+            await dispatcher.capacityBuilds(),
+            launched,
+            false,
+          ))
+        case 'nodes':
+          return dispatcher.admitWaitingNodes(report, launched, {})
+        case 'tiers':
+          return void (await dispatcher.attemptClaimTiers([attempt]))
+        case 'deferred':
+          Reflect.get(dispatcher, 'carriedOutstanding').set('holder', {
+            step: 'resume',
+            visited: false,
+          })
+          return dispatcher.serviceDeferredBuilds(report, launched, false, () => true)
+        case 'carried':
+          Reflect.set(dispatcher, 'carriedWitness', {
+            position: await w.store.getRepoChangePosition(repo),
+            holders: ['holder'],
+            waiters: [],
+            volatile: [],
+          })
+          Reflect.get(dispatcher, 'carriedParked').set('waiter', { decided: false })
+          return dispatcher.serviceCarriedAdmissions(report, launched, false, {})
+      }
+    }
+    const fresh = async () => {
+      const dispatcher = w.dispatcher() as unknown as Methods
+      await dispatcher.store.refresh()
+      return dispatcher
+    }
+    for (const path of PATHS) await run(await fresh(), path)
+
+    const feedReads = Reflect.get(w.store, 'feedReads') as { examined: number }
+    const results = {} as Record<
+      Path,
+      { requests: Record<string, number>; examined: number; facts: string[]; slugs: string[] }
+    >
+    for (const path of PATHS) {
+      const dispatcher = await fresh()
+      const view = memoryStoreRequestCounter(dispatcher.store)
+      const facts: string[] = []
+      const getReducerValue = w.store.getReducerValue.bind(w.store)
+      w.store.getReducerValue = (async (...args: Parameters<typeof getReducerValue>) => {
+        const [scope, query] = args
+        if (scope.kind === 'build' && query.reducer === 'buildReadFacts') facts.push(scope.slug)
+        return getReducerValue(...args)
+      }) as typeof getReducerValue
+      const examined = feedReads.examined
+      const appended = (await w.store.getRepoEvents(repo)).length
+      let metrics: StoreReadMetrics
+      try {
+        metrics = await measureStoreReads(w.store, () => run(dispatcher, path))
+      } finally {
+        Reflect.deleteProperty(w.store, 'getReducerValue')
+        view.restore()
+      }
+      for (const name of ROSTER) {
+        expect([path, name, view.vector()[name] ?? 0]).toEqual([path, name, 0])
+        expect([path, name, metrics.requests[name] ?? 0]).toEqual([path, name, 0])
+      }
+      expect([path, metrics.rows, metrics.repoRows]).toEqual([path, 0, 0])
+      expect((await w.store.getRepoEvents(repo)).length).toBe(appended)
+      results[path] = {
+        requests: metrics.requests,
+        examined: feedReads.examined - examined,
+        facts: [...new Set(facts)].sort(),
+        slugs: Object.keys(metrics.slugs).sort(),
+      }
+    }
+    // A measured pass records nothing: every idle verdict still stands.
+    expect(recorded).toEqual([])
+    return { w, results, recorded, fresh }
+  }
+
+  const small = await measure(10, 1)
+  const large = await measure(200, 1)
+  for (const path of PATHS) {
+    expect([path, large.results[path]]).toEqual([path, small.results[path]])
+    // No idle leaf is ever touched.
+    expect(small.results[path].slugs.filter((slug) => slug.startsWith('idle-'))).toEqual([])
+    for (const slug of small.results[path].facts)
+      expect(['holder', 'waiter', 'pr-1', 'pr-2', 'optimization']).toContain(slug)
+  }
+  // The open-PR leaves are read only to count open PRs.
+  expect(small.results.capacity.facts).toEqual(['holder', 'optimization', 'waiter'])
+  expect(small.results.openPr.facts).toEqual(['holder', 'optimization', 'pr-1', 'pr-2', 'waiter'])
+
+  // One quiet event on an idle leaf: one facts read and one re-recorded
+  // verdict, then nothing.
+  await small.w.store.append('idle-0', {
+    actor: humanActor('budget'),
+    type: 'build.auto-merge-cancelled',
+    payload: {},
+  })
+  const touched = async () => {
+    const dispatcher = await small.fresh()
+    const metrics = await measureStoreReads(small.w.store, async () => {
+      await dispatcher.capacityBuilds()
+    })
+    return metrics.slugs['idle-0'] ?? 0
+  }
+  expect(await touched()).toBeGreaterThan(0)
+  expect(small.recorded).toEqual([['idle-0', true]])
+  expect(await touched()).toBe(0)
+  expect(small.recorded).toEqual([['idle-0', true]])
+
+  // Node-duty reads follow open nodes, never leaves: twenty idle nodes cost
+  // node admission and attempt tiers one record and one digest each more
+  // than one does, and change nothing else.
+  const nodes = await measure(10, 20)
+  for (const path of PATHS) {
+    const base = small.results[path]
+    const grown = nodes.results[path]
+    expect(grown.facts).toEqual(base.facts)
+    if (path !== 'nodes' && path !== 'tiers') {
+      expect([path, grown]).toEqual([path, base])
+      continue
+    }
+    expect([path, grown.requests]).toEqual([
+      path,
+      {
+        ...base.requests,
+        getBuild: (base.requests.getBuild ?? 0) + 19,
+        getReducerValue: (base.requests.getReducerValue ?? 0) + 19,
+      },
+    ])
+    expect(grown.requests.listWorkBuilds).toBe(base.requests.listWorkBuilds)
+  }
 }
