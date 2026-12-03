@@ -94,4 +94,41 @@ describe('tick stages read state only through the repository view', () => {
     }
     expect(offenders).toEqual([])
   })
+
+  test('capacity, slot admission and backpressure read duty queries, never the fleet (#1511)', () => {
+    const source = lines('dispatcher.ts')
+    const forbidden =
+      /\b(?:tickDigests|repoBuildDigests|nonterminalEntries|workEntries|listBuilds|listOpenBuilds|getRepoBuildDigests)\(/
+    const offenders: string[] = []
+    for (const method of [
+      'capacityBuilds',
+      'capacityBuildOf',
+      'withOpenPrBuilds',
+      'buildEntry',
+      'servedBuildEntry',
+      'openNodeEntries',
+      'leafAdmission',
+      'nodeAdmission',
+      'retryDeferredAdmission',
+      'admitWaitingNodes',
+      'advanceOptimizationNodes',
+      'claimStartCandidates',
+      'attemptClaimTiers',
+      'serviceCarriedAdmissions',
+      'serviceDeferredBuilds',
+    ]) {
+      for (const { line, text } of methodBody(
+        source,
+        new RegExp(`^  private async ${method}\\(`),
+      )) {
+        if (forbidden.test(text) && !/^\s*(\/\/|\*)/.test(text)) {
+          offenders.push(`dispatcher.ts:${line}: ${text.trim()}`)
+        }
+      }
+    }
+    expect(offenders).toEqual([])
+    // Active-ticket dedup reads its own listing: the capacity list omits idle builds.
+    const dispatch = methodBody(source, /^ {2}private async dispatch\(/).map(({ text }) => text)
+    expect(dispatch.some((text) => text.includes('this.activeTicketRefs()'))).toBe(true)
+  })
 })

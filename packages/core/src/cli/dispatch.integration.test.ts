@@ -12314,7 +12314,7 @@ test('unfocused frontend leaves the supervised kernel ticking and running a read
 for (const intake of [true, false]) {
   for (const hosted of [true, false]) {
     for (const interactive of [false, true]) {
-      test(`warmed idle tick makes exactly eight backing calls (intake=${intake}, hosted=${hosted}, interactive=${interactive})`, async () => {
+      test(`warmed idle tick makes exactly nine backing calls (intake=${intake}, hosted=${hosted}, interactive=${interactive})`, async () => {
         const clock = manualClock()
         const fx = await makeFixture([], happyHandlers(), DISPATCH_CONFIG_TOML, clock)
         await fx.store.ensureRepo(fx.origin)
@@ -12399,6 +12399,8 @@ for (const intake of [true, false]) {
                 // The janitor's wake head and due builds (#1493); no feed
                 // read while the head has not moved.
                 'getRepoWakeHead',
+                'listWorkBuilds',
+                // Node admission's open nodes, by their duty query (#1511).
                 'listWorkBuilds',
                 'finishRepoTick',
               ])
