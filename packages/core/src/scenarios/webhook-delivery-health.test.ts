@@ -15,6 +15,7 @@ import { parseConfig } from '../config/load'
 import type { EventWrite } from '../events/catalog'
 import { DISPATCHER, KERNEL } from '../events/envelope'
 import type { EventPayload, EventType } from '../events/payloads'
+import type { RepositoryEvent } from '../events/repository'
 import { WEBHOOK_ACTOR } from '../forge-signals/github'
 import { sequentialIds } from '../ids'
 import { FakeForge } from '../ports/forge/fake'
@@ -165,8 +166,10 @@ function harness() {
   }
   const merge = (pr: number) => forge.setPrState(pr, { state: 'merged', sha: SQUASH })
   const types = async (slug: string) => (await store.getEvents(slug)).map((event) => event.type)
-  const repoEvents = async <T extends string>(type: T) =>
-    (await store.getRepoEvents(REPO)).filter((event) => event.type === type)
+  const repoEvents = async <T extends RepositoryEvent['type']>(type: T) =>
+    (await store.getRepoEvents(REPO)).filter(
+      (event): event is Extract<RepositoryEvent, { type: T }> => event.type === type,
+    )
   return {
     clock,
     store,
