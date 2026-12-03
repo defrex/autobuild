@@ -3298,38 +3298,69 @@ export class Dispatcher {
       return
     }
 
-    const orderedHydrate = pendingFirst(toHydrate, ({ slug }) => slug, this.carriedWaits)
-    const entries: { record: BuildRecord; digest: BuildDigest }[] = []
+    const priorityWaits = [
+      ...this.carriedWaits,
+      ...(wake !== undefined && wake !== 'unavailable' ? wake.builds : []),
+      ...this.midPassWokenPending,
+    ]
+    const orderedHydrate = pendingFirst(toHydrate, ({ slug }) => slug, priorityWaits)
+    const WAITS_HYDRATE_BATCH = 16
+    const checked = {
+      nodes: new Map<string, DependencyNode>(),
+      queried: new Set<string>(),
+    }
     let stopped = false
     let preempted = false
+    let dependencyCheckFailed = false
+    let servicedWaitRequest = false
+    let anyOpenWait = false
+    let anyWaitChecked = false
     const unreached: string[] = []
-    for (let i = 0; i < orderedHydrate.length; i++) {
-      if (!this.placeGate()) {
+    let cursor = 0
+
+    // Hydrate and service waits in bounded chunks so slow per-build reads
+    // never consume the whole pre-floor window before releasing or servicing
+    // the first items (preserving AC 1 first-item progress and AC 5
+    // pending-first progress across passes).
+    const softCutAt = this.placeSoftCutAt ?? Number.POSITIVE_INFINITY
+    while (cursor < orderedHydrate.length) {
+      if (!this.placeGate() || (anyWaitChecked && this.deps.clock().getTime() >= softCutAt)) {
         stopped = true
-        for (let j = i; j < orderedHydrate.length; j++) unreached.push(orderedHydrate[j]!.slug)
+        for (let j = cursor; j < orderedHydrate.length; j++) unreached.push(orderedHydrate[j]!.slug)
         break
       }
-      const { slug } = orderedHydrate[i]!
-      const record = await this.store.getBuild(slug)
-      if (record === null) continue
-      const digest = { slug, ...(await readPersistedBuildDigest(this.store, slug)).value }
-      if (digest.terminal !== undefined || digest.kind === 'node') continue
-      if (await this.versionDeferred({ record, digest })) continue
-      entries.push({ record, digest })
-    }
-    const waitRequests = pendingFirst(
-      entries.filter(
-        ({ record, digest }) => digest.waitPending === true && !doneRequests.has(record.slug),
-      ),
-      ({ record }) => record.slug,
-      this.carriedWaits,
-    )
-    const openWaits = entries.filter(({ digest }) => digest.ticketWait !== undefined)
-    let servicedWaitRequest = false
+      const entries: { record: BuildRecord; digest: BuildDigest }[] = []
+      const batchEnd = Math.min(cursor + WAITS_HYDRATE_BATCH, orderedHydrate.length)
+      const chunkStart = this.deps.clock().getTime()
+      const hydrateDeadline = Number.isFinite(softCutAt)
+        ? chunkStart + Math.floor(Math.max(0, softCutAt - chunkStart) / 2)
+        : Number.POSITIVE_INFINITY
+      while (cursor < batchEnd) {
+        if (entries.length > 0) {
+          const now = this.deps.clock().getTime()
+          if (!this.placeGate() || now >= softCutAt || now >= hydrateDeadline) break
+        } else if (!this.placeGate()) {
+          stopped = true
+          break
+        }
+        const { slug } = orderedHydrate[cursor++]!
+        const record = await this.store.getBuild(slug)
+        if (record === null) continue
+        const digest = { slug, ...(await readPersistedBuildDigest(this.store, slug)).value }
+        if (digest.terminal !== undefined || digest.kind === 'node') continue
+        if (await this.versionDeferred({ record, digest })) continue
+        entries.push({ record, digest })
+      }
+      if (stopped) {
+        for (let j = cursor; j < orderedHydrate.length; j++) unreached.push(orderedHydrate[j]!.slug)
+        break
+      }
 
-    if (stopped) {
-      for (const { record } of waitRequests) unreached.push(record.slug)
-    } else {
+      const waitRequests = entries.filter(
+        ({ record, digest }) => digest.waitPending === true && !doneRequests.has(record.slug),
+      )
+      const openWaits = entries.filter(({ digest }) => digest.ticketWait !== undefined)
+
       for (let i = 0; i < waitRequests.length; i++) {
         const { record } = waitRequests[i]!
         if (!this.placeGate()) {
@@ -3352,27 +3383,39 @@ export class Dispatcher {
           break
         }
       }
+
+      if (cadenceDue && openWaits.length > 0) {
+        anyOpenWait = true
+        if (!stopped && !preempted && !openState.done) {
+          const result = await this.releaseTicketWaitsBounded(openWaits, report, checked)
+          anyWaitChecked = true
+          if (!result.allChecked) {
+            if (result.stopped) stopped = true
+            if (result.preempted) preempted = true
+            if (!result.stopped && !result.preempted) dependencyCheckFailed = true
+            unreached.push(...result.unreached)
+          }
+        } else if (!openState.done) {
+          for (const { record } of openWaits) unreached.push(record.slug)
+        }
+      }
+
+      if (stopped || preempted) {
+        for (let j = cursor; j < orderedHydrate.length; j++) unreached.push(orderedHydrate[j]!.slug)
+        break
+      }
+      if (dependencyCheckFailed) break
     }
 
     if (!cadenceDue) {
       openState.done = true
-    } else if (!stopped && !preempted && !openState.done) {
-      if (openWaits.length === 0) {
+    } else if (!stopped && !preempted && !dependencyCheckFailed && !openState.done) {
+      openState.done = true
+      if (!anyOpenWait) {
         if (!servicedWaitRequest) this.nextWaitsCheckedAt = undefined
-        openState.done = true
       } else {
-        const result = await this.releaseTicketWaitsBounded(openWaits, report)
-        if (result.allChecked) {
-          openState.done = true
-          this.nextWaitsCheckedAt = new Date(this.deps.clock().getTime()).toISOString()
-        } else {
-          if (result.stopped) stopped = true
-          if (result.preempted) preempted = true
-          unreached.push(...result.unreached)
-        }
+        this.nextWaitsCheckedAt = new Date(this.deps.clock().getTime()).toISOString()
       }
-    } else if (openWaits.length > 0 && !openState.done) {
-      for (const { record } of openWaits) unreached.push(record.slug)
     }
 
     const deduped = [...new Set(unreached)].slice(0, MAX_PASS_STATE_PENDING)
@@ -12289,6 +12332,7 @@ export class Dispatcher {
   private async releaseTicketWaitsBounded(
     entries: readonly { record: BuildRecord; digest: BuildDigest }[],
     report: TickReport,
+    checked?: { nodes: Map<string, DependencyNode>; queried: Set<string> },
   ): Promise<{ allChecked: boolean; stopped: boolean; preempted: boolean; unreached: string[] }> {
     const tickets = this.deps.tickets
     const migrations = this.store.repositoryFacts().ticketMigrations
@@ -12326,18 +12370,25 @@ export class Dispatcher {
         unreached: ordered.map(({ record }) => record.slug),
       }
     }
-    const nodes = new Map<string, DependencyNode>()
-    try {
-      const rejectedState = this.rejectedState()
-      const states = await tickets.dependencyStates([...new Set(ordered.flatMap(({ ids }) => ids))])
-      for (const state of states) nodes.set(state.id, markRejected(state, rejectedState))
-    } catch (error) {
-      rethrowAuthorityLapse(error)
-      const message =
-        error instanceof Error || isForgeFailure(error) ? error.message : String(error)
-      report.janitorFailed += 1
-      report.janitorDiagnostics.push(`ticket waits not checked — ${message}`)
-      return { allChecked: false, stopped: false, preempted: false, unreached: [] }
+    const nodes = checked?.nodes ?? new Map<string, DependencyNode>()
+    const queried = checked?.queried ?? new Set<string>()
+    const missingIds = [...new Set(ordered.flatMap(({ ids }) => ids))].filter(
+      (id) => !queried.has(id),
+    )
+    if (missingIds.length > 0) {
+      try {
+        const rejectedState = this.rejectedState()
+        const states = await tickets.dependencyStates(missingIds)
+        for (const state of states) nodes.set(state.id, markRejected(state, rejectedState))
+        for (const id of missingIds) queried.add(id)
+      } catch (error) {
+        rethrowAuthorityLapse(error)
+        const message =
+          error instanceof Error || isForgeFailure(error) ? error.message : String(error)
+        report.janitorFailed += 1
+        report.janitorDiagnostics.push(`ticket waits not checked — ${message}`)
+        return { allChecked: false, stopped: false, preempted: false, unreached: [] }
+      }
     }
     for (let i = 0; i < ordered.length; i++) {
       const { entry, record, wait, ids } = ordered[i]!

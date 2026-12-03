@@ -20,6 +20,7 @@ import { prioritySetPayload } from '../ports/tickets/priority'
 import type { BuildPriority, Ticket, WorkspaceProvider } from '../ports/types'
 import { Dispatcher, type TickOpts, type TickReport } from '../processes/dispatcher'
 import type { PassState } from '../processes/pass-state'
+import { currentStoreCaller, withDispatcherRun } from '../store/caller-attribution'
 import { MemoryBuildStore } from '../store/memory'
 import { manualClock } from '../testing/fixed'
 
@@ -775,5 +776,166 @@ describe('bounded pass priority queue (#1495)', () => {
     const newEvents = (await h.store.getEvents('waiter-new')).map((e) => e.type)
     expect(newEvents).toContain('wait.entered')
     expect((await h.latestPassState())?.waitsCheckedAt).toBe(checkedAt)
+  })
+
+  test('slow per-build hydration in Place 4 services bounded chunks and releases all completed waits across fresh passes without starvation', async () => {
+    const h = harness({ capacity: 10, ticketScanIntervalSeconds: 60 })
+    await h.store.ensureRepo(REPO)
+    await h.store.appendRepo(REPO, {
+      actor: { kind: 'ingester', source: 'github-webhook' },
+      type: 'forge.webhook-received',
+      payload: { forge: 'github', event: 'push', deliveryId: 'verified' },
+    })
+    h.tickets.add(ticket('T-DONE-BLOCKER', 'In Progress'))
+    // 20 waits at 6 s per backing getBuild = 120 s > floorAt (105 s), so
+    // unchunked batch hydration would starve at started=0, carried=20 forever.
+    const total = 20
+    for (let i = 0; i < total; i++) {
+      const slug = `waiter-${String(i).padStart(3, '0')}`
+      await seedLeaf(h, slug, { lease: false, openExec: 'ended' })
+      await h.append(
+        slug,
+        'wait.requested',
+        {
+          id: `wait-${i}`,
+          phase: 'plan',
+          round: 1,
+          tickets: ['T-DONE-BLOCKER'],
+          reason: 'blocked on T-DONE-BLOCKER',
+        },
+        agentActor('planner', `sess-${i}`),
+      )
+      await h.append(
+        slug,
+        'escalation.raised',
+        {
+          id: `esc-wait-${i}`,
+          phase: 'plan',
+          source: 'agent',
+          question: 'Waiting on T-DONE-BLOCKER',
+        },
+        KERNEL,
+      )
+      await h.append(slug, 'wait.entered', {
+        id: `wait-${i}`,
+        escalation: `esc-wait-${i}`,
+        tickets: [{ source: 'fake', id: 'T-DONE-BLOCKER' }],
+        reason: 'blocked on T-DONE-BLOCKER',
+        question: 'Waiting on T-DONE-BLOCKER',
+      })
+    }
+
+    // Settle initial pass-state so Places 1-3 are idle and Place 4 runs on the
+    // cadence scan, then resolve T-DONE-BLOCKER and advance to the cadence boundary.
+    await h.invoke({ acceptNewWork: false })
+    h.tickets.add({ ...ticket('T-DONE-BLOCKER', 'Done'), resolved: true })
+    h.clock.advance(60_000)
+
+    // Simulate 6 s per backing getBuild in the `waits` place (20 * 6 s = 120 s > floorAt 105 s).
+    const inWaitsPlace = () => {
+      const caller = currentStoreCaller()
+      return caller?.kind === 'dispatcher' && caller.stage === 'waits'
+    }
+    let getBuildMs = 6_000
+    const origGetBuild = h.store.getBuild.bind(h.store)
+    h.store.getBuild = async (slug) => {
+      if (getBuildMs > 0 && inWaitsPlace()) h.clock.advance(getBuildMs)
+      return origGetBuild(slug)
+    }
+    let depCalls = 0
+    const origDepStates = h.tickets.dependencyStates.bind(h.tickets)
+    h.tickets.dependencyStates = async (ids) => {
+      depCalls++
+      return origDepStates(ids)
+    }
+    const runWaitsPass = () =>
+      withDispatcherRun('waits-progress', () => h.invoke({ acceptNewWork: false }))
+
+    const releasedCount = async () => {
+      let count = 0
+      for (let i = 0; i < total; i++) {
+        const slug = `waiter-${String(i).padStart(3, '0')}`
+        const events = await h.store.getEvents(slug)
+        if (events.some((e) => e.type === 'wait.ended')) count++
+      }
+      return count
+    }
+
+    // Pass 1 must make immediate release progress (not stall at started=0, carried=120)
+    // and query the shared blocker only once across chunks.
+    const pass1 = await runWaitsPass()
+    const waits1 = h.place(pass1, 'waits')
+    expect(waits1).toBeDefined()
+    expect(waits1!.started).toBeGreaterThan(0)
+    expect(waits1!.finished).toBe(waits1!.started)
+    expect(waits1!.carried).toBeLessThan(total)
+    expect(depCalls).toBe(1)
+    const afterPass1 = await releasedCount()
+    expect(afterPass1).toBe(waits1!.finished)
+
+    // Subsequent fresh passes drain all remaining waiters to completion without starvation.
+    let prev = afterPass1
+    for (let p = 2; p <= 6 && prev < total; p++) {
+      depCalls = 0
+      const pass = await runWaitsPass()
+      const waits = h.place(pass, 'waits')
+      expect(waits?.finished).toBeGreaterThan(0)
+      expect(depCalls).toBe(1)
+      const nowReleased = await releasedCount()
+      expect(nowReleased).toBeGreaterThan(prev)
+      prev = nowReleased
+    }
+    expect(prev).toBe(total)
+
+    // Extreme single-read latency (60 s > half-time-left 52.5 s, still < floorAt 105 s):
+    // first waiter still hydrates, releases via first-item exemption, and carries the rest.
+    getBuildMs = 0
+    h.tickets.add(ticket('T-SLOW-BLOCKER', 'In Progress'))
+    for (let i = 0; i < 3; i++) {
+      const slug = `slow-waiter-${i}`
+      await seedLeaf(h, slug, { lease: false, openExec: 'ended' })
+      await h.append(
+        slug,
+        'wait.requested',
+        {
+          id: `slow-wait-${i}`,
+          phase: 'plan',
+          round: 1,
+          tickets: ['T-SLOW-BLOCKER'],
+          reason: 'blocked on T-SLOW-BLOCKER',
+        },
+        agentActor('planner', `slow-sess-${i}`),
+      )
+      await h.append(
+        slug,
+        'escalation.raised',
+        {
+          id: `esc-slow-${i}`,
+          phase: 'plan',
+          source: 'agent',
+          question: 'Waiting on T-SLOW-BLOCKER',
+        },
+        KERNEL,
+      )
+      await h.append(slug, 'wait.entered', {
+        id: `slow-wait-${i}`,
+        escalation: `esc-slow-${i}`,
+        tickets: [{ source: 'fake', id: 'T-SLOW-BLOCKER' }],
+        reason: 'blocked on T-SLOW-BLOCKER',
+        question: 'Waiting on T-SLOW-BLOCKER',
+      })
+    }
+    await runWaitsPass()
+    h.tickets.add({ ...ticket('T-SLOW-BLOCKER', 'Done'), resolved: true })
+    getBuildMs = 60_000
+    h.clock.advance(60_000)
+    const slowPass = await runWaitsPass()
+    expect(h.place(slowPass, 'waits')).toMatchObject({ started: 1, finished: 1, carried: 2 })
+    expect((await h.store.getEvents('slow-waiter-0')).some((e) => e.type === 'wait.ended')).toBe(
+      true,
+    )
+    expect((await h.store.getEvents('slow-waiter-1')).some((e) => e.type === 'wait.ended')).toBe(
+      false,
+    )
   })
 })
