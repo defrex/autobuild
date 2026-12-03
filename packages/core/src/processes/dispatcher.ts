@@ -1474,6 +1474,14 @@ export class Dispatcher {
     return children
   }
 
+  /** A ticket this pass moved changes what node observations see: a node
+   * observed later in the pass, such as one a child's completion fanned out
+   * to (#1493), reads the tracker again rather than this pass's sample. */
+  private ticketsMoved(): void {
+    this.integrationInputs = undefined
+    this.integrationPublicationInputs = undefined
+  }
+
   private observeIntegration(slug: string, publication = false) {
     const rejectedState = this.rejectedState()
     return observeIntegration(
@@ -2199,9 +2207,12 @@ export class Dispatcher {
     // extra reads, it is part of the repository facts the refresh reduced.
     // Without one, the legacy carries and cursors seed it once.
     const loadedFacts = this.store.repositoryFacts()
-    this.recordedPassState =
-      loadedFacts.passState === undefined ? undefined : canonicalPassState(loadedFacts.passState)
     this.passStateBase = loadedPassState(loadedFacts)
+    // A newer legacy carry or cursor fact merged into the base supersedes the
+    // recorded state: the pass writes, so the legacy fact stops applying.
+    const recorded =
+      loadedFacts.passState === undefined ? undefined : canonicalPassState(loadedFacts.passState)
+    this.recordedPassState = passStateEqual(recorded, this.passStateBase) ? recorded : undefined
     this.passStateLoaded = true
     const deferredWork = this.passStateBase.deferred
     this.recordedDeferrals = (deferredWork?.builds ?? []).map(({ slug, step, instance }) => ({
@@ -2473,8 +2484,8 @@ export class Dispatcher {
    * after `refresh()` and before any stage lists the fleet: the wake head
    * (one keyed read), the wake feed only when the head moved past the
    * watermark, and the work builds due by now (indexed). Every slug they name
-   * is marked changed in the view, so every stage of this pass classifies it
-   * from a record and digest read after the feed position. A full pass also
+   * is marked changed in the view and re-read at once, so every stage of this
+   * pass classifies it from a record and digest read after the feed position. A full pass also
    * reads the work-build index and re-reads each index build the view did
    * not hold as work. A failed read leaves `tickWake` unavailable: the janitor
    * then selects every work entry and keeps the watermark. An authority
@@ -2518,7 +2529,10 @@ export class Dispatcher {
       const due = await this.store.listWorkBuilds(repo, { dueBy: now.toISOString() })
       this.tickDue = due.map(({ slug }) => slug)
       for (const slug of this.tickDue) changed.add(slug)
+      // Re-read each named build's record and digest now, after the feed
+      // position, so its cost and any failure belong to the wake reads.
       this.store.noteChanged(changed)
+      if (changed.size > 0) await this.store.getRepoBuildDigests(repo)
       this.tickWake = { head, builds, position }
     } catch (error) {
       rethrowAuthorityLapse(error)
@@ -3403,6 +3417,7 @@ export class Dispatcher {
       const state = role === 'ready' ? this.deps.config.tickets.readyState : this.triageState()
       const id = await this.currentTicketId(record)
       await this.deps.tickets.transition(id, state)
+      this.ticketsMoved()
       await this.deps.tickets.comment(id, comment(state))
       checkpoint = await this.store.append(record.slug, {
         actor: DISPATCHER,
@@ -7560,6 +7575,7 @@ export class Dispatcher {
         const state = role === 'ready' ? this.deps.config.tickets.readyState : triageState
         // The one ticket move: straight to the destination, never via triage.
         await tickets.transition(id, state)
+        this.ticketsMoved()
         await tickets.comment(
           id,
           (missing.length > 0
@@ -8728,6 +8744,7 @@ export class Dispatcher {
         if (nodeTarget) await this.settleMergedAttempt(record, state, prState.sha)
         if (record.ticket) {
           await tickets.transition(await this.currentTicketId(record), this.doneState)
+          this.ticketsMoved()
           await tickets.comment(
             await this.currentTicketId(record),
             `build ${record.slug} merged: ${pr.url}`,
@@ -12389,6 +12406,7 @@ export class Dispatcher {
           `Confirmed claim but ticket externally changed to state ${ticket.state}; ticket unchanged. Inspect ownership before manually retrying. Original failure: ${attempt.error ?? 'unknown'}`,
         )
       await this.deps.tickets.transition(ref.id, handback)
+      this.ticketsMoved()
       await reportHandback()
       await this.preparationResolved(
         attempt,
@@ -14954,6 +14972,7 @@ export class Dispatcher {
   private async bounce(ticket: Ticket, missing: string[], refused = false): Promise<void> {
     const triageState = this.triageState()
     await this.deps.tickets.transition(ticket.ref.id, triageState)
+    this.ticketsMoved()
     await this.deps.tickets.comment(
       ticket.ref.id,
       refused

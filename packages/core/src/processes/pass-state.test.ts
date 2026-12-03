@@ -180,6 +180,35 @@ describe('janitor selection (#1493)', () => {
     expect(restarted.sweep).toEqual({})
   })
 
+  test('a started visit that did not finish goes to the back of pending, past the sweep', () => {
+    const run = (wake: string[], started: string[], finished: string[]) => {
+      const sel = input({
+        previous: state({ sweep: {} }),
+        wake: { head: '12', builds: wake, position: '12' },
+        entries: terminal('a', 'b', 'c', 'w', 'x', 'y'),
+      })
+      return nextPassState({
+        previous: sel.previous,
+        plan: planJanitorSelection(sel),
+        janitorStarted: true,
+        started: new Set(started),
+        finished: new Set(finished),
+        now: NOW,
+        safetyIntervalMs: 0,
+        forgeWaiting: new Set(),
+        deferred,
+        cursors: {},
+      })
+    }
+    // `x` started and asked to be retried (a live lease); the cut came
+    // before `y`: the unstarted build is served first next pass.
+    expect(run(['w', 'x', 'y'], ['w', 'x'], ['w']).pending).toEqual(['y', 'x'])
+    // A retried build inside the sweep does not pin it.
+    const swept = run([], ['a', 'b'], ['b'])
+    expect(swept.pending).toEqual(['a'])
+    expect(swept.sweep).toEqual({ after: 'b' })
+  })
+
   test('a cut over the pending cap owes a sweep and loses no build', () => {
     const slugs = Array.from(
       { length: MAX_PASS_STATE_PENDING + 50 },

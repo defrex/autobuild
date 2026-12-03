@@ -1646,7 +1646,7 @@ treated as running:
 - **Deferred work runs first next time.** Work that cannot fit is deferred:
   the tick counts it as `recoveryDeferred`, logs
   `build <slug>: <step> deferred by the invocation budget`, and records the
-  build in the latest-only `dispatcher.work-deferred` fact. The next
+  build in the dispatcher's latest-only `dispatcher.pass-state` fact. The next
   invocation runs those builds first, within half of the window. A launch the
   work deadline cuts after claiming the build's execution lease is carried
   the same way, as step `launch`: teardown fences the sandbox if the start was
@@ -1679,7 +1679,7 @@ generation, resuming after its last completed stage at the commit it cloned. If 
 consuming `maxInfrastructureAttempts`. A bounded dispatcher invocation does not
 start provisioning with less than about 150 s of budget left; it records
 `provisioningDeferred` in the tick report, logs the build, and records it in
-`dispatcher.work-deferred`, so the next invocation provisions it first. That
+`dispatcher.pass-state`, so the next invocation provisions it first. That
 includes the first provision of a build intake just claimed: the build keeps
 its slot, and the next invocation completes its dispatch first. Intake starts a
 ticket preparation (claim, spec import, build creation) only with about 30 s

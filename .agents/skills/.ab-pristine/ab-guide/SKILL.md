@@ -1308,7 +1308,7 @@ deadline cuts short or cannot fit charges no infrastructure attempt: a resume it
 cut short is stopped or left uncertain for a later fence. The tick counts the
 build as `recoveryDeferred` (or `provisioningDeferred` for a provision that
 needs about 150 s), logs `build <slug>: <step> deferred by the invocation
-budget`, never reports idle, and records it in `dispatcher.work-deferred`, so
+budget`, never reports idle, and records it in the dispatcher's pass state, so
 the next invocation runs that build first, within half of its window.
 Every start a bounded invocation admits but does not finish is carried this
 way. That includes the first provision of a build intake just claimed, which
@@ -1357,7 +1357,7 @@ reconcile is due. A bounded pass launches continuations ahead of every
 admission and ticket claim except manual and urgent start requests: in its
 deferred stage after those starts and carried builds, in a `continuations`
 stage after settlement, and in the floor before admitting waiting builds. One
-the pass can't reach is carried in `dispatcher.work-deferred` with step
+the pass can't reach is carried in the pass state with step
 `launch` and launched first next pass if it is still a continuation. Admission starts nothing once intake's reserve
 begins, and intake stops claiming 5 s before the work deadline so its ticket
 scan completes. In a bounded pass a pending start request reserves a slot
@@ -1368,12 +1368,27 @@ claims each request in turn; a claim whose preparation won't fit is journaled
 and resumed first next pass, which settles the request without reading it
 again, and a pass journals no more than the next can begin resuming before
 its floor. Requests a pass doesn't evaluate (at most eight) are carried in
-`dispatcher.work-deferred.starts` and read first next pass. So a request is
+the pass state and read first next pass. So a request is
 decided in the first pass that reads it and honored by the end of the next. Loops whose items stay listed (execution
-and harvest settlement, the janitor, hand-backs, dispatch recovery, resume, the
-lease sweep) continue next invocation after the last item they started,
-through the latest-only `dispatcher.pass-cursors` fact, so every build is
-visited within a bounded number of passes. Each pass logs `stages:` with time
+and harvest settlement, hand-backs, dispatch recovery, resume, the lease sweep)
+continue next invocation after the last item they started, so every build is
+visited within a bounded number of passes.
+The janitor does not walk every build. A pass visits builds pending from an
+earlier pass, builds that woke since the recorded wake watermark (with the
+integration nodes their digests target), work builds due by now, and builds
+that wait on the forge (an open PR, or a target that can move), which it polls
+every pass. A visit's own bookkeeping writes never wake its build again. A full
+pass queues every work build and drains them over as many passes as it takes;
+it follows missing pass state, a wake head below the watermark (a reset or
+reconnected store) and a repository wake (pause, resume, settings,
+configuration reload, a cleared repository condition). A backstop sweep visits
+every work build from digests at least once per
+`policy.dispatchBackstopSeconds` (3600 by default). When the wake reads fail,
+the pass visits every work build and keeps its watermark. An idle pass makes
+no janitor visit. The watermark, pending builds, safety-poll schedule, the
+deferred work above and the loop positions are one latest-only
+`dispatcher.pass-state` fact that a pass reads once and writes at most once,
+only when it changed; a bounded invocation writes it in teardown. Each pass logs `stages:` with time
 and items per stage, `continuations launched N, carried M` on a stage that
 launched or carried continuations, and each stage names the parked builds it decided, with
 their level, grouped as `admitted`, `deferred` or `carried`; a pass the work
@@ -1743,6 +1758,7 @@ backpressure keys `maxOpenPrs` (no default; unset disables backpressure),
 | `nodeIdleAfterSeconds` | `600` | positive integer | Quiet period before opened integration nodes enter idle polling. |
 | `nodeIdlePollSeconds` | `120` | positive integer | Interval between idle node checks; durable activity wakes the next tick. |
 | `janitorBackoffMaxSeconds` | `300` | positive integer | Cap on exponential janitor retry delay, starting at 30 seconds. |
+| `dispatchBackstopSeconds` | `3600` | positive integer | Longest a work build goes without a janitor visit when nothing wakes it or makes it due; the dispatcher sweeps every work build from digests once per interval. |
 | `harvestMaxDrift` | `3` | nonnegative integer | Other builds merged after the oldest unclaimed observation required to start a run; `0` disables drift. |
 | `maxOpenPrs` | unset | positive integer | Open unmerged root PRs (leaves and integration nodes, not children of a node) at which the dispatcher stops claiming `high`, `normal` and `low` tickets. Urgent claims, in-flight builds, reconciles and landings continue. Unset disables open-PR backpressure. |
 | `resumeOpenPrs` | `maxOpenPrs - 1` | nonnegative integer, at most `maxOpenPrs` | Once engaged, high, normal and low claims stay paused until the open root PR count is at or below this. Reaching `maxOpenPrs` takes precedence, so when this equals `maxOpenPrs` claims resume once the count falls below it. Inert without `maxOpenPrs`. |

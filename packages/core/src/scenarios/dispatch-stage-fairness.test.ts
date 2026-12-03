@@ -330,7 +330,7 @@ describe('every stage of a bounded pass gets a share of the window', () => {
     h.slow.clear()
     await h.invoke()
     const states = await h.repoEvents('dispatcher.pass-state')
-    expect((states.at(-1)?.payload as PassState).pending).toEqual([])
+    expect((states.at(-1)!.payload as PassState).pending).toEqual([])
     await h.invoke()
     expect(await h.repoEvents('dispatcher.pass-state')).toHaveLength(states.length)
   })
@@ -342,7 +342,7 @@ describe('every stage of a bounded pass gets a share of the window', () => {
     // owed (#1493), after every build the pass never reached.
     await h.invokeAbandoned('busy-00')
     const states = await h.repoEvents('dispatcher.pass-state')
-    expect((states.at(-1)?.payload as PassState).pending.at(-1)).toBe('busy-00')
+    expect((states.at(-1)!.payload as PassState).pending.at(-1)).toBe('busy-00')
     await h.invoke()
     expect(h.visits[1]![0]).toBe('busy-01')
     expect(h.visits[1]).not.toContain('busy-00')
