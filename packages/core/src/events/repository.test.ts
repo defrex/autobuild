@@ -543,6 +543,31 @@ describe('repository event catalog', () => {
     ).toThrow()
   })
 
+  test('webhook delivery health facts are strict and dispatcher-authored (#1509)', () => {
+    const write = (type: string, payload: unknown, actor: unknown = DISPATCHER) =>
+      validateRepositoryEventWrite({ actor, type, payload } as never)
+    const change = { slug: 'leaf', changes: ['merge', 'target'], at: '2026-12-01T00:00:00.000Z' }
+    const valid = [
+      ['forge.webhook-unannounced', { forge: 'github', slug: 'leaf', changes: ['merge'] }],
+      ['forge.webhook-degraded', { forge: 'github', unannounced: [change, change, change] }],
+      ['forge.webhook-recovered', { forge: 'github', deliveryId: 'd-1', event: 'ping' }],
+    ] as const
+    for (const [type, payload] of valid) {
+      expect(() => write(type, payload)).not.toThrow()
+      expect(() => write(type, { ...payload, extra: true })).toThrow()
+      expect(() => write(type, payload, { kind: 'ingester', source: 'github-webhook' })).toThrow()
+    }
+    expect(() =>
+      write('forge.webhook-unannounced', { forge: 'github', slug: 'leaf', changes: ['mergeable'] }),
+    ).toThrow()
+    expect(() =>
+      write('forge.webhook-degraded', {
+        forge: 'github',
+        unannounced: [change, change, change, change],
+      }),
+    ).toThrow()
+  })
+
   test('rejects unknown repository facts and identifies the harvest subset', () => {
     expect(() =>
       validateRepositoryEventWrite({

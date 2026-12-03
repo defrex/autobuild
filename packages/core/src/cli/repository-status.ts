@@ -35,6 +35,12 @@ import {
   type ForgeDegradation,
 } from '../kernel/forge-health'
 import {
+  webhookDeliveryHealth,
+  webhookDeliveryReducer,
+  type UnannouncedChange,
+  type WebhookDeliveryValue,
+} from '../kernel/webhook-delivery'
+import {
   forgeHotspot,
   type ForgeRateLimitSnapshot,
   type ForgeRequestCounts,
@@ -236,6 +242,9 @@ export interface RepositoryStatus extends DispatchSettings {
     pausedUntil?: string
   }
   forgeDegradation?: ForgeDegradation
+  /** GitHub webhook delivery health (#1509); absent until the repository has
+   * a verified delivery or a degradation. */
+  webhookDelivery?: WebhookDeliveryStatus
   /** Active rate limits outside the dispatcher's credential (unauthenticated
    * requests, build runners, phase sessions). They never pause dispatcher
    * forge work; each names the limited process. */
@@ -344,6 +353,35 @@ export function forgeRateLimitView(
   return { limits, paused, ...(paused ? { pausedUntil: degradation.resetAt } : {}) }
 }
 
+export interface WebhookDeliveryStatus {
+  status: 'verified' | 'degraded'
+  lastDeliveryAt?: string
+  degraded?: { since: string; until: string; unannounced: UnannouncedChange[] }
+}
+
+function webhookDeliveryStatus(
+  value: WebhookDeliveryValue,
+  now: Date,
+): { webhookDelivery: WebhookDeliveryStatus } | Record<string, never> {
+  const health = webhookDeliveryHealth(value, { now: now.getTime(), forge: 'github' })
+  if (health.status !== 'verified' && health.status !== 'degraded') return {}
+  return {
+    webhookDelivery: {
+      status: health.status,
+      ...(health.latest !== undefined ? { lastDeliveryAt: health.latest.at } : {}),
+      ...(health.degraded !== undefined
+        ? {
+            degraded: {
+              since: health.degraded.since,
+              until: health.degraded.until,
+              unannounced: health.degraded.unannounced,
+            },
+          }
+        : {}),
+    },
+  }
+}
+
 export function projectRepositoryStatus(
   repo: string,
   events: RepositoryEvent[],
@@ -397,6 +435,7 @@ export function projectRepositoryStatus(
       ? { forgeDegradation: forgeHealthReducer.reduce(events) }
       : {}),
     ...(credentialLimits.length ? { forgeCredentialLimits: credentialLimits } : {}),
+    ...webhookDeliveryStatus(webhookDeliveryReducer.reduce(events), now),
     ...(active === undefined ? {} : { ticketSourceDegradation: active }),
     ...(Object.keys(repositoryReadFactsReducer.reduce(events).missingAccounts).length
       ? { missingAccounts: repositoryReadFactsReducer.reduce(events).missingAccounts }
@@ -460,6 +499,7 @@ export function repositoryStatusFromFacts(
     ...facts.settings,
     ...(facts.forgeHealth ? { forgeDegradation: facts.forgeHealth } : {}),
     ...(credentialLimits.length ? { forgeCredentialLimits: credentialLimits } : {}),
+    ...webhookDeliveryStatus(facts.webhookDelivery, now),
     ...(facts.health === undefined ? {} : { ticketSourceDegradation: facts.health }),
     sandboxes: facts.sandboxes
       .filter((state) => state.state !== 'released')
@@ -548,6 +588,18 @@ function passJanitorStatus(
   return janitor === undefined ? [] : [`last pass janitor: ${formatJanitorPass(janitor)}`]
 }
 
+function renderWebhookDelivery(delivery: WebhookDeliveryStatus | undefined): string[] {
+  if (delivery === undefined) return []
+  if (delivery.degraded === undefined)
+    return [
+      `webhook delivery: verified${delivery.lastDeliveryAt ? ` (last delivery ${delivery.lastDeliveryAt})` : ''}; forge safety poll on its interval`,
+    ]
+  const { since, until, unannounced } = delivery.degraded
+  return [
+    `webhook delivery: degraded since ${since} — ${unannounced.length} unannounced changes within 24h (${unannounced.map((change) => `${change.slug}: ${change.changes.join(', ')}`).join('; ')}); forge safety poll every pass until a delivery after ${until}`,
+  ]
+}
+
 export function renderRepositoryStatus(status: RepositoryStatus): string[] {
   const tick = (
     status.dispatcher.holder ??
@@ -595,6 +647,7 @@ export function renderRepositoryStatus(status: RepositoryStatus): string[] {
           `forge ${status.forgeDegradation.forge}: degraded — ${status.forgeDegradation.message}; reset ${status.forgeDegradation.resetAt}`,
         ]
       : []),
+    ...renderWebhookDelivery(status.webhookDelivery),
     ...(status.forgeCredentialLimits ?? []).map(
       (limit) =>
         `forge ${limit.forge}: ${limit.process} rate-limited (${limit.credential}${limit.missingCredential ? `: ${limit.missingCredential}` : ''}) until ${limit.resetAt}; dispatcher forge work is not paused`,

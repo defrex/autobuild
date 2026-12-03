@@ -32,11 +32,6 @@ export type PassStateCursors = PassState['cursors']
 /** An owed sweep: every work build whose slug sorts after `after`. */
 export type OwedSweep = NonNullable<PassState['sweep']>
 
-/** How often a build that waits on the forge is safety-polled when nothing
- * wakes it. Zero means every pass, which keeps forge-dependent behavior as it
- * was; a later ticket makes it configurable (#1496). */
-export const FORGE_SAFETY_POLL_INTERVAL_MS = 0
-
 /** A build that waits on the forge: an open PR, or a target that can move.
  * Every open build's janitor visit observes its target, distance and PR, and
  * the digest cannot tell a queued build from a running one, so every
@@ -87,6 +82,10 @@ export interface JanitorSelection {
   sweepOnly: ReadonlySet<string>
   /** Builds selected for their forge safety poll. */
   safety: string[]
+  /** Selected builds the safety poll alone selected (an owed sweep may also
+   * cover them): not pending, retried, woken, fanned out or due. Only their
+   * visits are checked for unannounced forge changes (#1509). */
+  safetyOnly: ReadonlySet<string>
   nextWatermark?: string
   nextBackstopAt?: string
   nextRepositoryWakeSeq?: number
@@ -159,6 +158,14 @@ export function planJanitorSelection(input: JanitorSelectionInput): JanitorSelec
   add(input.due)
   add(safety)
   add(retry, true)
+  const otherwise = new Set([
+    ...(previous?.pending ?? []),
+    ...retry,
+    ...woken,
+    ...fanOut,
+    ...input.due,
+  ])
+  const safetyOnly = new Set(safety.filter((slug) => seen.has(slug) && !otherwise.has(slug)))
   return {
     order,
     full,
@@ -168,6 +175,7 @@ export function planJanitorSelection(input: JanitorSelectionInput): JanitorSelec
     expansion,
     sweepOnly,
     safety,
+    safetyOnly,
     ...(degraded
       ? {}
       : {
@@ -199,6 +207,9 @@ export interface PassOutcome {
   safetyIntervalMs: number
   /** Work entries that wait on the forge this pass. */
   forgeWaiting: ReadonlySet<string>
+  /** Each visit's start position this pass: the build's `lastSeq` when its
+   * visit first read its facts, keyed by slug (#1509). */
+  visitCursors?: ReadonlyMap<string, number>
   deferred: DeferredWork
   cursors: PassStateCursors
 }
@@ -262,14 +273,23 @@ export function nextPassState(outcome: PassOutcome): PassState {
   }
   let safetyPolls: PassState['safetyPolls']
   if (outcome.safetyIntervalMs > 0) {
-    const polls = new Map((previous?.safetyPolls ?? []).map(({ slug, at }) => [slug, at]))
+    type Poll = NonNullable<PassState['safetyPolls']>[number]
+    const polls = new Map((previous?.safetyPolls ?? []).map((poll) => [poll.slug, { ...poll }]))
     const next = new Date(outcome.now + outcome.safetyIntervalMs).toISOString()
-    for (const slug of plan.safety) if (outcome.finished.has(slug)) polls.set(slug, next)
-    safetyPolls = [...polls]
-      .filter(([slug]) => outcome.forgeWaiting.has(slug))
-      .sort(([a], [b]) => bySlug(a, b))
+    for (const slug of plan.safety)
+      if (outcome.finished.has(slug)) polls.set(slug, { ...polls.get(slug), slug, at: next })
+    // Every finished visit of a build that waits on the forge records where
+    // it started, so the next safety poll checks signals since then. A build
+    // with no entry yet was just visited: its poll comes due an interval on.
+    for (const [slug, seq] of outcome.visitCursors ?? []) {
+      if (!outcome.finished.has(slug) || !outcome.forgeWaiting.has(slug)) continue
+      const poll: Poll = polls.get(slug) ?? { slug, at: next }
+      polls.set(slug, { ...poll, seq })
+    }
+    safetyPolls = [...polls.values()]
+      .filter(({ slug }) => outcome.forgeWaiting.has(slug))
+      .sort((a, b) => bySlug(a.slug, b.slug))
       .slice(0, MAX_PASS_STATE_PENDING)
-      .map(([slug, at]) => ({ slug, at }))
   }
   const watermark = plan.nextWatermark ?? previous?.watermark
   const repositoryWakeSeq = plan.nextRepositoryWakeSeq ?? previous?.repositoryWakeSeq
@@ -345,7 +365,13 @@ export function canonicalPassState(state: PassState & { seq?: number }): PassSta
       ? { sweep: state.sweep.after !== undefined ? { after: state.sweep.after } : {} }
       : {}),
     ...(state.safetyPolls !== undefined && state.safetyPolls.length > 0
-      ? { safetyPolls: state.safetyPolls.map(({ slug, at }) => ({ slug, at })) }
+      ? {
+          safetyPolls: state.safetyPolls.map(({ slug, at, seq }) => ({
+            slug,
+            at,
+            ...(seq !== undefined ? { seq } : {}),
+          })),
+        }
       : {}),
     deferred: {
       builds: deferred.builds.map(({ slug, step, instance }) => ({
@@ -361,6 +387,12 @@ export function canonicalPassState(state: PassState & { seq?: number }): PassSta
     },
     cursors: cursors as PassStateCursors,
   }
+}
+
+/** Where `slug`'s latest finished janitor visit started, as the recorded
+ * state names it; undefined when unknown (#1509). */
+export function previousVisitSeq(state: PassState, slug: string): number | undefined {
+  return state.safetyPolls?.find((poll) => poll.slug === slug)?.seq
 }
 
 /** Whether two states record the same thing, whatever their key order (a

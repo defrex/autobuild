@@ -170,6 +170,7 @@ describe('parseConfig — complete flattened surface', () => {
         janitorFailureEscalationSeconds: 3600,
         janitorBackoffMaxSeconds: 300,
         dispatchBackstopSeconds: 3600,
+        forgeSafetyPollSeconds: 600,
         nodeIdleAfterSeconds: 600,
         nodeIdlePollSeconds: 120,
         excludeHeldOpenPrs: false,
@@ -228,6 +229,7 @@ describe('parseConfig — defaults', () => {
         janitorFailureEscalationSeconds: 3600,
         janitorBackoffMaxSeconds: 300,
         dispatchBackstopSeconds: 3600,
+        forgeSafetyPollSeconds: 600,
         nodeIdleAfterSeconds: 600,
         nodeIdlePollSeconds: 120,
         excludeHeldOpenPrs: false,
@@ -801,10 +803,20 @@ skill = "ab-verify-e2e"
       janitorFailureEscalationSeconds: 3600,
       janitorBackoffMaxSeconds: 300,
       dispatchBackstopSeconds: 3600,
+      forgeSafetyPollSeconds: 600,
       nodeIdleAfterSeconds: 600,
       nodeIdlePollSeconds: 120,
       excludeHeldOpenPrs: false,
     })
+  })
+
+  test('forgeSafetyPollSeconds is a positive integer', () => {
+    expect(
+      parseConfig(`[policy]\nforgeSafetyPollSeconds = 30\n${READY}`).policy.forgeSafetyPollSeconds,
+    ).toBe(30)
+    expect(() => parseConfig(`[policy]\nforgeSafetyPollSeconds = 0\n${READY}`)).toThrow(
+      /forgeSafetyPollSeconds/,
+    )
   })
 })
 

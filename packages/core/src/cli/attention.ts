@@ -67,6 +67,7 @@ export function repositoryNeedsAttention(event: RepositoryEvent): boolean {
     case 'dispatcher.runtime-rolled-back':
     case 'dispatcher.upgrade-failed':
     case 'dispatcher.kernel-git-unavailable':
+    case 'forge.webhook-degraded':
     case 'hook.failing':
     case 'hook.recovered':
     case 'hook.skipped':

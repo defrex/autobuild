@@ -1784,6 +1784,18 @@ holds the encrypted per-project signing keys (`project_webhook_keys`, created by
 contract. `packages/hosted-store-service/src/webhooks.ts` serves the
 owner-authenticated key route and the signature-authenticated delivery route,
 both routed ahead of the client-identity gate in `service.ts`.
+Delivery health (SPEC §12) lives in `packages/core/src/kernel/webhook-delivery.ts`
+(pure): `webhookDeliveryReducer`, a part of `repositoryReadFacts`, folds the
+latest `forge.webhook-received`, the unannounced changes and the degraded
+condition; `webhookDeliveryHealth` answers verified, unverified, degraded
+(with its recovering delivery) or unavailable; `forgeSafetyIntervalMs` turns
+that into the janitor's safety-poll interval; and `signalAnnounces` is the one
+change-to-signal matching table. `Dispatcher.webhookPassHealth` computes it
+once per pass before planning and records a recovery. The observation sites
+(PR settlement, CI transitions, `observeTarget`'s `onObservedChange`, ticket
+target rejections and accepted source edits) report each change to
+`noteForgeChange`, and `checkUnannounced` reads one tail from the build's
+previous-visit `seq` in `safetyPolls` after a safety-only visit that found one.
 `detail.ts` projects chronological session history from the same retained log,
 including a distinct transcriptless `reclaimed` ending, and `transcript.ts`
 heuristically presents ordinary opaque transcript artifacts with a raw

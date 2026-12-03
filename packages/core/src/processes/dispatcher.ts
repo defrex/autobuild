@@ -92,11 +92,11 @@ import {
   type RotatedPassPart,
 } from './pass-stages'
 import {
-  FORGE_SAFETY_POLL_INTERVAL_MS,
   canonicalPassState,
   nextPassState,
   passStateEqual,
   planJanitorSelection,
+  previousVisitSeq,
   loadedPassState,
   waitsOnForge,
   type JanitorSelection,
@@ -123,6 +123,16 @@ import {
   type JanitorOperation,
 } from '../kernel/janitor-failure'
 import { KernelGitUnavailable, kernelGitUnavailableDetail } from '../kernel/kernel-git'
+import {
+  WEBHOOK_UNANNOUNCED_THRESHOLD,
+  changeKinds,
+  forgeSafetyIntervalMs,
+  recentUnannounced,
+  unmatchedChanges,
+  webhookDeliveryHealth,
+  type ForgeChange,
+  type WebhookDeliveryHealth,
+} from '../kernel/webhook-delivery'
 import {
   backpressureExplanation,
   backpressureTransition,
@@ -1736,6 +1746,16 @@ export class Dispatcher {
   private janitorStageStarted = false
   private readonly janitorFinished = new Set<string>()
   private readonly janitorStarted = new Set<string>()
+  /** Per tick (#1509): webhook delivery health, and the forge safety-poll
+   * interval the janitor both plans and records with. */
+  private tickWebhook: WebhookDeliveryHealth = { status: 'unavailable' }
+  private tickSafetyIntervalMs = 0
+  /** Per tick: where each janitor visit started, its build's `lastSeq` at
+   * its first facts read. */
+  private readonly janitorVisitCursors = new Map<string, number>()
+  /** The forge changes the running janitor visit observed; undefined
+   * outside a janitor visit. Visits run one at a time. */
+  private visitForgeChanges: { cursor?: number; changes: ForgeChange[] } | undefined
   /** This pass's one pass-state write, shared by every later caller. */
   private passStateWritten: Promise<void> | undefined
   private passStateWriteFailure: string | undefined
@@ -2069,6 +2089,10 @@ export class Dispatcher {
     this.janitorStageStarted = false
     this.janitorFinished.clear()
     this.janitorStarted.clear()
+    this.tickWebhook = { status: 'unavailable' }
+    this.tickSafetyIntervalMs = 0
+    this.janitorVisitCursors.clear()
+    this.visitForgeChanges = undefined
     this.compatibilityVerdicts.clear()
     this.boundedListings = opts.deadlineAt !== undefined
     try {
@@ -4578,6 +4602,7 @@ export class Dispatcher {
     }
     // Only the selected builds are visited (#1493): pending, woken, fanned
     // out to nodes, an owed sweep, due, and safety-polled.
+    await this.webhookPassHealth(report)
     const plan = this.planJanitor(allBuilds, entries)
     this.janitorPlan = plan
     this.janitorStageStarted = true
@@ -4608,10 +4633,115 @@ export class Dispatcher {
       // and are served first next pass (§3.3 idempotency).
       if (!this.passItem(opts, 'janitor')) break
       this.janitorStarted.add(record.slug)
-      const outcome = await this.janitorPass.visit(record.slug, () =>
-        this.janitorVisit(entry, allBuilds, report, launched, bounded, recoverReceipts),
+      const visit: { cursor?: number; changes: ForgeChange[] } = { changes: [] }
+      this.visitForgeChanges = visit
+      let outcome: 'finished' | 'retry'
+      try {
+        outcome = await this.janitorPass.visit(record.slug, () =>
+          this.janitorVisit(entry, allBuilds, report, launched, bounded, recoverReceipts),
+        )
+      } finally {
+        this.visitForgeChanges = undefined
+      }
+      if (visit.cursor !== undefined) this.janitorVisitCursors.set(record.slug, visit.cursor)
+      if (outcome === 'finished') {
+        this.janitorFinished.add(record.slug)
+        await this.checkUnannounced(record.slug, plan, visit.changes, report)
+      }
+    }
+  }
+
+  /** This pass's webhook delivery health and forge safety-poll interval,
+   * from the repository facts the pass already refreshed (#1509). A
+   * degradation whose hold ended and that a later delivery proved records
+   * its recovery once, and the poll widens again this pass. */
+  private async webhookPassHealth(report: TickReport): Promise<void> {
+    const now = (this.tickNow ?? this.deps.clock()).getTime()
+    let health = webhookDeliveryHealth(this.store.repositoryFacts().webhookDelivery, {
+      now,
+      forge: this.deps.config.forge,
+    })
+    if (health.status === 'degraded' && health.recoverable !== undefined) {
+      try {
+        await this.store.appendRepo(this.deps.repo, {
+          actor: DISPATCHER,
+          type: 'forge.webhook-recovered',
+          payload: { forge: 'github', ...health.recoverable },
+        })
+        health = { status: 'verified', ...(health.latest ? { latest: health.latest } : {}) }
+      } catch (error) {
+        rethrowAuthorityLapse(error)
+        report.janitorDiagnostics.push(
+          `forge webhook delivery recovery not recorded — ${String(error)}`,
+        )
+      }
+    }
+    this.tickWebhook = health
+    this.tickSafetyIntervalMs = forgeSafetyIntervalMs(
+      health.status,
+      this.deps.config.policy.forgeSafetyPollSeconds,
+    )
+  }
+
+  /** Inside a janitor visit, record a forge change it observed and wrote. */
+  private noteForgeChange(change: ForgeChange): void {
+    this.visitForgeChanges?.changes.push(change)
+  }
+
+  /** After a visit only its safety poll selected, while delivery is
+   * verified: a change it observed that no matching `forge.signaled` since
+   * the build's previous visit announced is an unannounced change, and the
+   * threshold's worth within the window degrades delivery (#1509). One tail
+   * read from the previous visit's start, only when the visit found a
+   * change; an unknown previous visit counts nothing. Best effort: a failed
+   * health write never fails the visit or the pass. */
+  private async checkUnannounced(
+    slug: string,
+    plan: JanitorSelection,
+    changes: readonly ForgeChange[],
+    report: TickReport,
+  ): Promise<void> {
+    if (this.tickWebhook.status !== 'verified' || changes.length === 0) return
+    if (!plan.safetyOnly.has(slug)) return
+    const since = previousVisitSeq(this.passStateBase, slug)
+    if (since === undefined) return
+    try {
+      // Uncached: a signal another process appended during this pass counts.
+      const signals = (await this.store.getEvents(slug, since, { waitSeconds: 0 })).flatMap(
+        (event) => (event.type === 'forge.signaled' ? [event.payload] : []),
       )
-      if (outcome === 'finished') this.janitorFinished.add(record.slug)
+      const unmatched = unmatchedChanges(changes, signals)
+      if (unmatched.length === 0) return
+      const written = await this.store.appendRepo(this.deps.repo, {
+        actor: DISPATCHER,
+        type: 'forge.webhook-unannounced',
+        payload: { forge: 'github', slug, changes: changeKinds(unmatched) },
+      })
+      // The view folds its own appends, and any another process made.
+      const facts = this.store.repositoryFacts().webhookDelivery
+      if (facts.degraded !== undefined) return
+      const recent = recentUnannounced(facts.unannounced, Date.parse(written.ts))
+      if (recent.length < WEBHOOK_UNANNOUNCED_THRESHOLD) return
+      const unannounced = recent.slice(-WEBHOOK_UNANNOUNCED_THRESHOLD)
+      const degraded = await this.store.appendRepo(this.deps.repo, {
+        actor: DISPATCHER,
+        type: 'forge.webhook-degraded',
+        payload: { forge: 'github', unannounced },
+      })
+      this.tickWebhook = webhookDeliveryHealth(
+        { degraded: { since: degraded.ts, unannounced }, unannounced: [] },
+        { now: Date.parse(degraded.ts), forge: this.deps.config.forge },
+      )
+      report.janitorDiagnostics.push(
+        `forge webhook delivery degraded: ${unannounced.length} unannounced changes within 24h (${unannounced
+          .map((change) => `${change.slug}: ${change.changes.join(', ')}`)
+          .join('; ')}); forge safety poll every pass until delivery is verified again`,
+      )
+    } catch (error) {
+      rethrowAuthorityLapse(error)
+      report.janitorDiagnostics.push(
+        `build ${slug}: webhook delivery check failed — ${String(error)}`,
+      )
     }
   }
 
@@ -4630,7 +4760,7 @@ export class Dispatcher {
         : {}),
       now: (this.tickNow ?? this.deps.clock()).getTime(),
       backstopMs: this.deps.config.policy.dispatchBackstopSeconds * 1000,
-      safetyIntervalMs: FORGE_SAFETY_POLL_INTERVAL_MS,
+      safetyIntervalMs: this.tickSafetyIntervalMs,
       entries: entries.map(({ record, digest }) => ({ slug: record.slug, digest })),
       nodeTargets: (slug) => digests.get(slug)?.nodeTargets ?? [],
       due: this.tickDue,
@@ -4669,6 +4799,8 @@ export class Dispatcher {
         // Existing partial facts leave the same work due on the next tick.
         const initialFacts = await this.store.buildFacts(record.slug)
         let { state, workspace, log } = initialFacts
+        if (this.visitForgeChanges !== undefined)
+          this.visitForgeChanges.cursor ??= initialFacts.state.lastSeq
         previous = state.janitor
         // A node's janitor acknowledges every pending control itself, a
         // cancelling resume included; a leaf's resume that only cancelled a
@@ -5414,13 +5546,22 @@ export class Dispatcher {
       reason,
     }
     const state = (await this.store.buildFacts(record.slug)).state
-    if (!sameParentRejection(state.nodeRestack?.parentRejection, rejection))
+    if (!sameParentRejection(state.nodeRestack?.parentRejection, rejection)) {
       await this.store.append(record.slug, {
         actor: DISPATCHER,
         type: 'node.parent-rejected',
         payload: rejection,
       })
+      this.noteTicketTargetChange(ticket)
+    }
     report.janitorDiagnostics.push(`build ${record.slug}: ${reason}`)
+  }
+
+  /** A ticket's observed target change counts only on the GitHub ticket
+   * source, whose issue edits a webhook announces (#1509). */
+  private noteTicketTargetChange(ticket: Ticket): void {
+    if (this.deps.config.tickets.source !== 'github') return
+    this.noteForgeChange({ kind: 'ticket-target', source: 'github', id: ticket.ref.id })
   }
 
   private async observeWorkTarget(record: BuildRecord, state: BuildState, report: TickReport) {
@@ -5593,11 +5734,13 @@ export class Dispatcher {
         next,
         revision: ticket.revision,
       }
-      await this.store.appendIfCurrent(record.slug, state.lastSeq, {
+      const accepted = await this.store.appendIfCurrent(record.slug, state.lastSeq, {
         actor: DISPATCHER,
         type: 'node.parent-accepted',
         payload: move,
       })
+      // A source edit the tracker made, not a requested move.
+      if (accepted !== null && request === undefined) this.noteTicketTargetChange(ticket)
       this.integrationInputs = undefined
       this.integrationPublicationInputs = undefined
     } finally {
@@ -5621,6 +5764,7 @@ export class Dispatcher {
           branch,
           sha,
           actor: DISPATCHER,
+          onObservedChange: () => this.noteForgeChange({ kind: 'target', branch }),
           proveRewrite: (node, from) =>
             proveTargetLineage({
               store: this.store,
@@ -7769,13 +7913,23 @@ export class Dispatcher {
     const append = async (
       transition: (current: BuildState) => boolean,
       event: EventWrite<'pr.checks-failed'> | EventWrite<'pr.checks-cleared'>,
-    ): Promise<void> => {
+    ): Promise<boolean> => {
       const current = (await this.store.buildFacts(record.slug)).state
-      if (!ciChecksObservable(current) || current.pr?.headSha !== pr.headSha) return
-      if (!transition(current)) return
+      if (!ciChecksObservable(current) || current.pr?.headSha !== pr.headSha) return false
+      if (!transition(current)) return false
       // A lost race is observed again on the next poll.
-      await this.store.appendIfCurrent(record.slug, current.lastSeq, event)
+      return (await this.store.appendIfCurrent(record.slug, current.lastSeq, event)) !== null
     }
+    // An observed CI transition on the live head; a cleared failure for a
+    // head the PR no longer has may follow the kernel's own push (#1509).
+    const observed = () =>
+      this.noteForgeChange({
+        kind: 'pr-check',
+        check: 'ci',
+        pr: pr.number,
+        head: liveHead,
+        ...(state.baseBranch !== undefined ? { targetBranch: state.baseBranch } : {}),
+      })
     if (prior && (prior.head !== liveHead || prior.buildHead !== pr.headSha)) {
       const stale = prior
       await append(
@@ -7811,28 +7965,34 @@ export class Dispatcher {
       }
       const key = ciFailureKey(payload)
       if (prior && ciFailureKey(prior) === key) return
-      await append(
-        (current) => current.ciFailure === undefined || ciFailureKey(current.ciFailure) !== key,
-        { actor: DISPATCHER, type: 'pr.checks-failed', payload },
+      if (
+        await append(
+          (current) => current.ciFailure === undefined || ciFailureKey(current.ciFailure) !== key,
+          { actor: DISPATCHER, type: 'pr.checks-failed', payload },
+        )
       )
+        observed()
       return
     }
     if (!prior) return
     const cleared = prior
-    await append(
-      (current) =>
-        current.ciFailure !== undefined &&
-        ciFailureKey(current.ciFailure) === ciFailureKey(cleared),
-      {
-        actor: DISPATCHER,
-        type: 'pr.checks-cleared',
-        payload: {
-          pr: pr.number,
-          head: cleared.head,
-          cause: checks.pending ? 'pending' : 'passing',
+    if (
+      await append(
+        (current) =>
+          current.ciFailure !== undefined &&
+          ciFailureKey(current.ciFailure) === ciFailureKey(cleared),
+        {
+          actor: DISPATCHER,
+          type: 'pr.checks-cleared',
+          payload: {
+            pr: pr.number,
+            head: cleared.head,
+            cause: checks.pending ? 'pending' : 'passing',
+          },
         },
-      },
+      )
     )
+      observed()
   }
 
   /** Post-PR epilogue (§15.7): poll the forge, emit `pr.*` facts (deduped
@@ -8735,6 +8895,7 @@ export class Dispatcher {
             type: 'pr.merged',
             payload: await this.mergeEvidence(record, workspacePath, prState.sha, state.kind),
           } satisfies EventWrite<'pr.merged'>)
+          this.noteForgeChange({ kind: 'merge', pr: pr.number })
         }
         // Before the child can become terminal, so a complete node already
         // folds every landed child's links; the node log dedupes a retry.
@@ -8774,6 +8935,7 @@ export class Dispatcher {
             type: 'pr.closed',
             payload: {},
           } satisfies EventWrite<'pr.closed'>)
+          this.noteForgeChange({ kind: 'pr-check', check: 'closed', pr: pr.number })
         }
         await this.releaseWorkspace(record.slug, events)
         // A closed attempt goes to the rejected role through its node's
@@ -11293,7 +11455,8 @@ export class Dispatcher {
       finished: this.janitorFinished,
       started: this.janitorStarted,
       now: (this.tickNow ?? this.deps.clock()).getTime(),
-      safetyIntervalMs: FORGE_SAFETY_POLL_INTERVAL_MS,
+      safetyIntervalMs: this.tickSafetyIntervalMs,
+      visitCursors: this.janitorVisitCursors,
       forgeWaiting: new Set(
         (this.janitorEntries ?? [])
           .filter(({ digest }) => waitsOnForge(digest))

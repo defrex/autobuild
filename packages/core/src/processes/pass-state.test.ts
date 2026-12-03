@@ -5,6 +5,7 @@ import {
   nextPassState,
   passStateEqual,
   planJanitorSelection,
+  previousVisitSeq,
   seedPassState,
   type JanitorSelectionInput,
   type PassState,
@@ -384,6 +385,65 @@ describe('janitor selection (#1493)', () => {
       cursors: {},
     })
     expect(dropped.safetyPolls).toBeUndefined()
+  })
+
+  test('safety-only visits exclude every other reason a build was selected (#1509)', () => {
+    const slugs = ['pending', 'retried', 'woken', 'node', 'due', 'swept', 'safety']
+    const entries = slugs.map((slug) => ({ slug, digest: open }))
+    const plan = planJanitorSelection(
+      input({
+        entries,
+        previous: state({ pending: ['pending'], retry: ['retried'], sweep: { after: 'safety' } }),
+        wake: { head: '11', builds: ['woken'], position: '11' },
+        nodeTargets: (slug) => (slug === 'woken' ? ['node'] : []),
+        due: ['due'],
+      }),
+    )
+    expect(plan.safety.toSorted()).toEqual(slugs.toSorted())
+    // A sweep is an unsignaled poll too.
+    expect([...plan.safetyOnly].toSorted()).toEqual(['safety', 'swept'])
+  })
+
+  test('every finished visit records where it started; an unknown one keeps its seq (#1509)', () => {
+    const entries = ['woken', 'polled', 'cut'].map((slug) => ({ slug, digest: open }))
+    const at = new Date(NOW + 30_000).toISOString()
+    const sel = input({
+      entries,
+      safetyIntervalMs: 60_000,
+      previous: state({
+        safetyPolls: [
+          { slug: 'cut', at: new Date(NOW).toISOString(), seq: 3 },
+          { slug: 'woken', at, seq: 4 },
+        ],
+      }),
+      wake: { head: '11', builds: ['woken'], position: '11' },
+    })
+    const plan = planJanitorSelection(sel)
+    const next = nextPassState({
+      previous: sel.previous,
+      plan,
+      janitorStarted: true,
+      finished: new Set(['woken', 'polled', 'cut']),
+      now: NOW,
+      safetyIntervalMs: 60_000,
+      forgeWaiting: new Set(['woken', 'polled', 'cut']),
+      visitCursors: new Map([
+        ['woken', 9],
+        ['polled', 7],
+      ]),
+      deferred,
+      cursors: {},
+    })
+    const due = new Date(NOW + 60_000).toISOString()
+    expect(next.safetyPolls).toEqual([
+      // A visit that never read its facts keeps the earlier position.
+      { slug: 'cut', at: due, seq: 3 },
+      { slug: 'polled', at: due, seq: 7 },
+      // A woken visit keeps its scheduled poll.
+      { slug: 'woken', at, seq: 9 },
+    ])
+    expect(previousVisitSeq(next, 'polled')).toBe(7)
+    expect(previousVisitSeq(next, 'absent')).toBeUndefined()
   })
 })
 
