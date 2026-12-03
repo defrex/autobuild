@@ -10665,12 +10665,15 @@ export interface WakeIndexReadCost {
 const WAKE_SHA = (char: string) => char.repeat(40)
 const wakeWrite = (type: string, payload: unknown, actor = DISPATCHER) =>
   ({ actor, type, payload }) as unknown as import('../events/catalog').EventWrite
-const wakeCreated = (kind: 'work' | 'node') =>
+const wakeCreated = (kind: 'work' | 'node', node?: string) =>
   wakeWrite('build.created', {
     ticket: { source: 'file', id: 'T-1' },
     repo: 'acme/app',
     baseBranch: 'main',
     kind,
+    ...(node !== undefined
+      ? { target: { ticket: { source: 'file', id: 'T-1' }, build: node } }
+      : {}),
   })
 
 /**
@@ -10683,6 +10686,9 @@ const wakeCreated = (kind: 'work' | 'node') =>
  * the open webhook build's branch, ticket and an earlier published SHA, so
  * the webhook lookups and a GitHub delivery of each kind (SPEC §8.10) prove
  * they never visit finished builds.
+ * The same bounds cover the duty filters, slot
+ * candidates beside builds recorded idle, a node's children (one settled)
+ * and a ticket's two builds.
  */
 export async function wakeIndexReadBudget(): Promise<
   Record<number, Record<string, WakeIndexReadCost>>
@@ -10907,6 +10913,66 @@ export async function wakeIndexReadBudget(): Promise<
       expect(signaled.cost.examined).toBeLessThanOrEqual(3 * delivery.lookups)
       run[`deliver.${name}`] = signaled.cost
     }
+    // Duty, child and ticket builds, and every open build but one recorded
+    // idle: each lookup visits only its answer.
+    const create = (slug: string, kind: 'work' | 'node' = 'work', node?: string) =>
+      store.createBuild({
+        slug,
+        repo,
+        ...(slug.startsWith('gen-') ? { ticket: { source: 'file', id: 'T-9' } } : {}),
+        created: wakeCreated(kind, node) as never,
+      })
+    await create('work-exec')
+    await store.append(
+      'work-exec',
+      wakeWrite('execution.started', { provider: 'local', workspaceRef: '/ws', instance: 'i1' }),
+    )
+    await create('work-wait')
+    await store.append(
+      'work-wait',
+      wakeWrite(
+        'wait.requested',
+        { id: 'w1', phase: 'implement', round: 1, tickets: ['T-2'], reason: 'needs T-2' },
+        { kind: 'agent', role: 'implementer', session: 's' } as never,
+      ),
+    )
+    await create('work-node', 'node')
+    await create('child-done', 'work', 'work-node')
+    await store.append('child-done', wakeWrite('build.completed', { outcome: 'abandoned' }))
+    await create('child-open', 'work', 'work-node')
+    await create('gen-1')
+    await create('gen-2')
+    for (const build of await store.listWorkBuilds(repo, { slotCandidates: 'r1' }))
+      if (build.slug !== 'work-due')
+        expect(
+          await store.recordSlotIdle(repo, build.slug, {
+            position: build.changePosition!,
+            rules: 'r1',
+          }),
+        ).toBe(true)
+    const duties = {
+      execution: [{ execution: true }, ['work-exec']],
+      ticketWait: [{ ticketWait: true }, ['work-wait']],
+      node: [{ node: true }, ['work-node']],
+      openPr: [{ openPr: true }, ['work-pr']],
+      slotCandidates: [{ slotCandidates: 'r1' }, ['work-due']],
+    } as const
+    for (const [name, [query, answer]] of Object.entries(duties)) {
+      const listed = await measure(store, () => store.listWorkBuilds(repo, query))
+      expect(listed.result.map((build) => build.slug)).toEqual([...answer])
+      expect(listed.cost.examined).toBeLessThanOrEqual(answer.length)
+      run[name] = listed.cost
+    }
+    const related = {
+      children: [{ childrenOf: 'work-node' }, ['child-done', 'child-open']],
+      ticket: [{ ticketId: 'T-9' }, ['gen-1', 'gen-2']],
+    } as const
+    for (const [name, [query, answer]] of Object.entries(related)) {
+      const listed = await measure(store, () => store.listRelatedBuilds(repo, query))
+      expect(listed.result.map((build) => build.slug)).toEqual([...answer])
+      expect(listed.cost.examined).toBe(answer.length)
+      run[name] = listed.cost
+    }
     costs[n] = run
   }
   expect(costs[10_000]).toEqual(costs[100]!)
@@ -11123,6 +11189,50 @@ export async function wakeIndexWriteBudget(): Promise<Record<number, Record<stri
     })
     await measure('abort', async () => {
       await store.append('done', wakeWrite('build.aborted', {}, KERNEL))
+    })
+    // The v2 facts and an idle verdict: a wait, a live PR, a parent move.
+    await measure('wait', async () => {
+      await store.append(
+        'node',
+        wakeWrite('wait.entered', {
+          id: `w${m}`,
+          escalation: `e${m}`,
+          tickets: [ticket],
+          reason: 'needs T-2',
+          question: 'end the wait?',
+        }),
+      )
+    })
+    await measure('pr', async () => {
+      await store.append(
+        'node',
+        wakeWrite('pr.opened', {
+          pr: { number: 7, url: 'https://example.invalid/7', headSha: WAKE_SHA('c') },
+        }),
+      )
+    })
+    await measure('reparent', async () => {
+      await store.append(
+        'node',
+        wakeWrite('node.parent-requested', {
+          id: 'pc',
+          old: { target: null, branch: 'main' },
+          next: { target: { ticket, build: 'parent' }, branch: 'ab/parent' },
+          revision: 'r1',
+        }),
+      )
+    })
+    const { position } = (await store.listBuildsChangedSince(repo, '0')).builds.find(
+      (build) => build.slug === 'node',
+    )!
+    await measure('slotIdle', async () => {
+      expect(await store.recordSlotIdle(repo, 'node', { position, rules: 'r1' })).toBe(true)
+    })
+    await measure('slotErased', async () => {
+      await store.append(
+        'node',
+        wakeWrite('build.priority-set', { priority: 'urgent' }, humanActor('ops')),
+      )
     })
     costs[m] = run
   }

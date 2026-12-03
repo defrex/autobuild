@@ -53,6 +53,9 @@ import type {
   ChangedBuildsOptions,
   MergedBuildPage,
   MergedBuildPageOptions,
+  RelatedBuild,
+  RelatedBuildQuery,
+  SlotIdleVerdict,
   WorkBuild,
   WorkBuildQuery,
 } from './types'
@@ -289,6 +292,14 @@ export function scopeLocalStoreToPhaseSession(
     async listWorkBuilds(repo: string, query?: WorkBuildQuery): Promise<WorkBuild[]> {
       own('listWorkBuilds', 'repo', repo)
       return store.listWorkBuilds(repo, query)
+    },
+    async listRelatedBuilds(repo: string, query: RelatedBuildQuery): Promise<RelatedBuild[]> {
+      own('listRelatedBuilds', 'repo', repo)
+      return store.listRelatedBuilds(repo, query)
+    },
+    async recordSlotIdle(repo: string, slug: string, verdict: SlotIdleVerdict): Promise<boolean> {
+      own('recordSlotIdle', 'repo', repo)
+      return store.recordSlotIdle(repo, slug, verdict)
     },
     async listBuildsPage(repo: string, opts?: BuildPageOptions): Promise<BuildPage> {
       own('listBuildsPage', 'repo', repo)
@@ -747,6 +758,8 @@ const JUDGE_REFUSED: Record<
   listMergedBuildsPage: 'read',
   getRepoWakeHead: 'read',
   listWorkBuilds: 'read',
+  listRelatedBuilds: 'read',
+  recordSlotIdle: 'write',
   appendIfCurrent: 'write',
   appendWithArtifacts: 'write',
   appendWithArtifactsIfCurrent: 'write',

@@ -205,6 +205,7 @@ export {
 } from '../kernel/node-polling'
 export {
   DISPATCH_FACT_EVENT_TYPES,
+  DISPATCH_FACT_V3_EVENT_TYPES,
   foldDispatchEvent,
   initialDispatchFacts,
   OPTIMIZATION_FOLD_EVENT_TYPES,
@@ -219,9 +220,17 @@ export {
   OPTIMIZATION_STATE_VERSION,
   planOptimizationMaintenance,
 } from './dispatch-optimization'
-export { resolveWorkBuildQuery } from './wake-index'
+export {
+  resolveRelatedBuildQuery,
+  resolveSlotIdle,
+  resolveWorkBuildQuery,
+} from './wake-index'
 export type {
+  RelatedBuild,
+  RelatedBuildQuery,
+  ResolvedRelatedBuildQuery,
   ResolvedWorkBuildQuery,
+  SlotIdleVerdict,
   WorkBuild,
   WorkBuildDue,
   WorkBuildQuery,

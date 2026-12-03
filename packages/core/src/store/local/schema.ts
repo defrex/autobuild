@@ -364,7 +364,13 @@ export const buildDispatchFacts = sqliteTable(
     dueAt: text('due_at'),
     ownBranch: text('own_branch'),
     ticketSource: text('ticket_source'),
+    waitPending: integer('wait_pending').notNull().default(0),
+    waitId: text('wait_id'),
+    waitEscalation: text('wait_escalation'),
+    prLive: integer('pr_live').notNull().default(0),
+    nodeTarget: text('node_target'),
     ticketId: text('ticket_id'),
+    slotIdleRules: text('slot_idle_rules'),
   },
   (t) => [
     index('build_dispatch_wake').on(t.repo, t.wakePosition),
@@ -375,10 +381,41 @@ export const buildDispatchFacts = sqliteTable(
     index('build_dispatch_pr').on(t.repo, t.prNumber, t.slug).where(sql`${t.work} = 1`),
     index('build_dispatch_sha').on(t.repo, t.headSha, t.slug).where(sql`${t.work} = 1`),
     index('build_dispatch_branch').on(t.repo, t.targetBranch, t.slug).where(sql`${t.work} = 1`),
+    index('build_dispatch_execution')
+      .on(t.repo, t.slug)
+      .where(sql`${t.executionInstance} IS NOT NULL`),
+    index('build_dispatch_ticket_wait')
+      .on(t.repo, t.slug)
+      .where(sql`${t.work} = 1 AND (${t.waitPending} = 1 OR ${t.waitId} IS NOT NULL)`),
+    index('build_dispatch_node').on(t.repo, t.slug).where(sql`${t.isOpen} = 1 AND ${t.node} = 1`),
+    index('build_dispatch_open_pr')
+      .on(t.repo, t.slug)
+      .where(sql`${t.isOpen} = 1 AND ${t.prLive} = 1 AND ${t.nodeTarget} IS NULL`),
+    index('build_dispatch_slot').on(t.repo, t.slotIdleRules, t.slug).where(sql`${t.isOpen} = 1`),
+    index('build_dispatch_related_ticket')
+      .on(t.repo, t.ticketId, t.slug)
+      .where(sql`${t.ticketId} IS NOT NULL`),
     index('build_dispatch_own_branch').on(t.repo, t.ownBranch, t.slug).where(sql`${t.work} = 1`),
     index('build_dispatch_ticket')
       .on(t.repo, t.ticketSource, t.ticketId, t.slug)
       .where(sql`${t.work} = 1`),
+  ],
+)
+
+/** Every node a build has targeted or moved to or from (the digest's
+ * `nodeTargets` rule), insert-only, behind `listRelatedBuilds`'s children. */
+export const buildNodeTargets = sqliteTable(
+  'build_node_targets',
+  {
+    slug: text('slug')
+      .notNull()
+      .references(() => builds.slug, { onDelete: 'cascade' }),
+    repo: text('repo').notNull(),
+    node: text('node').notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.slug, t.node] }),
+    index('build_node_targets_node').on(t.repo, t.node, t.slug),
   ],
 )
 

@@ -82,13 +82,23 @@ import {
 import {
   applyOptimizationMaintenance,
   planOptimizationMaintenance,
+  resolveRelatedBuildQuery,
+  resolveSlotIdle,
   resolveWorkBuildQuery,
   workBuildFromRow,
+  type RelatedBuild,
+  type RelatedBuildQuery,
+  type SlotIdleVerdict,
   type WorkBuild,
   type WorkBuildQuery,
   type WorkBuildRow,
 } from '@defrex/autobuild/store-adapter'
-import { OPTIMIZATION_GAP_SQL, WAKE_FEED_SQL, workBuildsQuery } from './wake-index'
+import {
+  OPTIMIZATION_GAP_SQL,
+  relatedBuildsQuery,
+  WAKE_FEED_SQL,
+  workBuildsQuery,
+} from './wake-index'
 import {
   contentHash,
   humanActor,
@@ -521,6 +531,32 @@ export class PostgresBuildStore implements BuildStore {
     return this.run(async (q) => {
       const rows = (await q.unsafe(text, params)) as unknown as WorkBuildRow[]
       return rows.flatMap((row) => workBuildFromRow(row) ?? [])
+    })
+  }
+
+  async listRelatedBuilds(repo: string, query: RelatedBuildQuery): Promise<RelatedBuild[]> {
+    const { sql: text, params } = relatedBuildsQuery(repo, resolveRelatedBuildQuery(query))
+    return this.run(async (q) =>
+      ((await q.unsafe(text, params)) as { slug: string }[]).map((row) => ({ slug: row.slug })),
+    )
+  }
+
+  async recordSlotIdle(repo: string, slug: string, verdict: SlotIdleVerdict): Promise<boolean> {
+    const { position, rules } = resolveSlotIdle(verdict)
+    return this.tx(async (tx) => {
+      // Every event write, from any binary, locks this facts row in its first
+      // trigger before it moves the build's change position (see
+      // `wake-index.ts`). Holding it, no write can move the position, and an
+      // in-flight one has committed, so the position read below is current.
+      // This takes only that one lock, in the writers' order: no deadlock.
+      const [facts] = (await tx`SELECT is_open FROM build_dispatch_facts
+        WHERE slug = ${slug} AND repo = ${repo} FOR UPDATE`) as { is_open: boolean }[]
+      if (!facts?.is_open) return false
+      const [current] = (await tx`SELECT position::text AS position FROM build_change_positions
+        WHERE slug = ${slug}`) as { position: string }[]
+      if (current?.position !== position) return false
+      await tx`UPDATE build_dispatch_facts SET slot_idle_rules = ${rules} WHERE slug = ${slug}`
+      return true
     })
   }
 

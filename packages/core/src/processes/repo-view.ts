@@ -74,6 +74,9 @@ import type {
   ChangedBuildsOptions,
   MergedBuildPage,
   MergedBuildPageOptions,
+  RelatedBuild,
+  RelatedBuildQuery,
+  SlotIdleVerdict,
   WorkBuild,
   WorkBuildQuery,
 } from '../store/types'
@@ -326,6 +329,14 @@ export class RepoViewStore implements BuildStore {
 
   listWorkBuilds(repo: string, query?: WorkBuildQuery): Promise<WorkBuild[]> {
     return this.backing.listWorkBuilds(repo, query)
+  }
+
+  listRelatedBuilds(repo: string, query: RelatedBuildQuery): Promise<RelatedBuild[]> {
+    return this.backing.listRelatedBuilds(repo, query)
+  }
+
+  recordSlotIdle(repo: string, slug: string, verdict: SlotIdleVerdict): Promise<boolean> {
+    return this.backing.recordSlotIdle(repo, slug, verdict)
   }
 
   listBuildsPage(repo: string, opts?: BuildPageOptions): Promise<BuildPage> {

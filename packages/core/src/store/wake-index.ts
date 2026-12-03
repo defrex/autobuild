@@ -11,7 +11,7 @@
  * Browser-safe: no `Buffer` and no Bun APIs, because the operator web app
  * bundles the store contract and the remote protocol.
  */
-import { BuildFeedValidationError, resolveInstant } from './build-feed'
+import { BuildFeedValidationError, parseChangePosition, resolveInstant } from './build-feed'
 
 /** Why a build is in the work-build index, in reporting order. */
 export const WORK_DUTIES = [
@@ -52,10 +52,20 @@ export interface WorkBuild {
   prNumber?: number
   headSha?: string
   targetBranch?: string
+  /** The build's current change position, a canonical unsigned decimal;
+   * present exactly on `slotCandidates` answers. */
+  changePosition?: string
 }
 
+/** The duty filters: each lists the work builds one dispatcher duty reads. */
+export const WORK_BUILD_FLAGS = ['execution', 'ticketWait', 'node', 'openPr'] as const
+
+export type WorkBuildFlag = (typeof WORK_BUILD_FLAGS)[number]
+
 /** At most one key: none lists every work build; `dueBy` the ones due at or
- * before an instant; the others look a build up by forge identity. */
+ * before an instant; `prNumber`, `headSha` and `targetBranch` look a build up
+ * by forge identity; a duty flag lists the builds one dispatcher duty reads;
+ * `slotCandidates` the open builds without an idle verdict under the rules. */
 export type WorkBuildQuery =
   | Record<string, never>
   | { dueBy: string }
@@ -65,6 +75,11 @@ export type WorkBuildQuery =
   | { branch: string }
   | { ticket: { source: string; id: string } }
   | { publishedSha: string }
+  | { execution: true }
+  | { ticketWait: true }
+  | { node: true }
+  | { openPr: true }
+  | { slotCandidates: string }
 
 /** A validated query: its kind and normalized value. */
 export type ResolvedWorkBuildQuery =
@@ -76,6 +91,8 @@ export type ResolvedWorkBuildQuery =
   | { kind: 'branch'; value: string }
   | { kind: 'ticket'; value: { source: string; id: string } }
   | { kind: 'publishedSha'; value: string }
+  | { kind: WorkBuildFlag; value: true }
+  | { kind: 'slotCandidates'; value: string }
 
 const QUERY_KEYS = [
   'dueBy',
@@ -85,7 +102,21 @@ const QUERY_KEYS = [
   'branch',
   'ticket',
   'publishedSha',
+  ...WORK_BUILD_FLAGS,
+  'slotCandidates',
 ] as const
+
+/** A slot-rules version token: what a dispatcher's idle verdict was decided
+ * under. */
+export const SLOT_RULES_PATTERN = /^[A-Za-z0-9._:-]{1,64}$/
+
+function resolveSlotRules(value: unknown): string {
+  if (typeof value !== 'string' || !SLOT_RULES_PATTERN.test(value))
+    throw new BuildFeedValidationError(
+      `slot rules must match ${SLOT_RULES_PATTERN}, got ${JSON.stringify(value)}`,
+    )
+  return value
+}
 
 const GIT_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 
@@ -142,17 +173,37 @@ export function resolveWorkBuildQuery(query: unknown = {}): ResolvedWorkBuildQue
         value: { source: nonempty('ticket source', source), id: nonempty('ticket id', id) },
       }
     }
+    case 'execution':
+    case 'ticketWait':
+    case 'node':
+    case 'openPr':
+      if (value !== true)
+        throw new BuildFeedValidationError(
+          `work build ${key} must be true, got ${JSON.stringify(value)}`,
+        )
+      return { kind: key, value }
+    case 'slotCandidates':
+      return { kind: key, value: resolveSlotRules(value) }
     default:
       throw new BuildFeedValidationError(`unknown work build query key ${JSON.stringify(key)}`)
   }
 }
 
-/** The query parameters for a resolved query. */
+const isFlag = (kind: string): kind is WorkBuildFlag =>
+  (WORK_BUILD_FLAGS as readonly string[]).includes(kind)
+
+/** The query parameters for a resolved query; a duty flag travels as `=1`. */
 export function workBuildQueryParams(query: ResolvedWorkBuildQuery): URLSearchParams {
   if (query.kind === 'all') return new URLSearchParams()
   if (query.kind === 'ticket')
     return new URLSearchParams({ ticketSource: query.value.source, ticketId: query.value.id })
-  return new URLSearchParams({ [query.kind]: String(query.value) })
+  return new URLSearchParams({ [query.kind]: isFlag(query.kind) ? '1' : String(query.value) })
+}
+
+/** Whether a resolved query is one an older server would silently answer as
+ * `all`; its answer must echo the query kind (SPEC §7.2). */
+export function workBuildQueryNeedsEcho(query: ResolvedWorkBuildQuery): boolean {
+  return isFlag(query.kind) || query.kind === 'slotCandidates'
 }
 
 /** Parse query parameters; an absent parameter is no key, and more than one,
@@ -175,7 +226,78 @@ export function parseWorkBuildQueryParams(params: URLSearchParams): ResolvedWork
           `work build prNumber must be a positive integer, got ${JSON.stringify(value)}`,
         )
       raw[name] = Number(value)
+    } else if (isFlag(name)) {
+      if (value !== '1')
+        throw new BuildFeedValidationError(
+          `work build ${name} must be 1, got ${JSON.stringify(value)}`,
+        )
+      raw[name] = true
     } else raw[name] = value
   }
   return resolveWorkBuildQuery(raw)
+}
+
+/** One entry of `listRelatedBuilds`. */
+export interface RelatedBuild {
+  slug: string
+}
+
+/** Exactly one key: `childrenOf` lists every build that has targeted the
+ * node or moved to or from it; `ticketId` every build created for the
+ * ticket id. */
+export type RelatedBuildQuery = { childrenOf: string } | { ticketId: string }
+
+export type ResolvedRelatedBuildQuery =
+  | { kind: 'childrenOf'; value: string }
+  | { kind: 'ticketId'; value: string }
+
+const RELATED_KEYS = ['childrenOf', 'ticketId'] as const
+
+/** Validate a related-build query: exactly one key with a nonempty string. */
+export function resolveRelatedBuildQuery(query: unknown): ResolvedRelatedBuildQuery {
+  if (query === null || typeof query !== 'object' || Array.isArray(query))
+    throw new BuildFeedValidationError('related build query must be an object')
+  const entries = Object.entries(query).filter(([, value]) => value !== undefined)
+  if (entries.length !== 1)
+    throw new BuildFeedValidationError(
+      `related build query takes exactly one of ${RELATED_KEYS.join(', ')}`,
+    )
+  const [key, value] = entries[0]!
+  if (key !== 'childrenOf' && key !== 'ticketId')
+    throw new BuildFeedValidationError(`unknown related build query key ${JSON.stringify(key)}`)
+  if (typeof value !== 'string' || value === '')
+    throw new BuildFeedValidationError(
+      `related build ${key} must be a nonempty string, got ${JSON.stringify(value)}`,
+    )
+  return { kind: key, value }
+}
+
+export function relatedBuildQueryParams(query: ResolvedRelatedBuildQuery): URLSearchParams {
+  return new URLSearchParams({ [query.kind]: query.value })
+}
+
+export function parseRelatedBuildQueryParams(params: URLSearchParams): ResolvedRelatedBuildQuery {
+  const raw: Record<string, unknown> = {}
+  for (const name of RELATED_KEYS) {
+    const value = params.get(name)
+    if (value !== null) raw[name] = value
+  }
+  return resolveRelatedBuildQuery(raw)
+}
+
+/** An idle slot verdict: as of change `position`, under slot `rules`, a
+ * dispatcher decided the build holds no slot, requests none and is not
+ * time-dependent. */
+export interface SlotIdleVerdict {
+  position: string
+  rules: string
+}
+
+/** Validate a verdict: a canonical change position and a rules token. */
+export function resolveSlotIdle(verdict: unknown): SlotIdleVerdict {
+  if (verdict === null || typeof verdict !== 'object' || Array.isArray(verdict))
+    throw new BuildFeedValidationError('slot idle verdict must be an object')
+  const { position, rules } = verdict as Record<string, unknown>
+  parseChangePosition(position)
+  return { position: position as string, rules: resolveSlotRules(rules) }
 }

@@ -2,7 +2,15 @@ import { describe, expect, test } from 'bun:test'
 import { EVENT_TYPES } from '../events/payloads'
 import { commandObjective, OptimizationLogBuilder } from '../kernel/generators/optimization-log'
 import { foldsIntoOptimization } from '../kernel/optimization'
-import { OPTIMIZATION_FOLD_EVENT_TYPES } from './dispatch-facts'
+import {
+  DISPATCH_FACT_EVENT_TYPES,
+  DISPATCH_FACT_V3_EVENT_TYPES,
+  foldDispatchEvent,
+  initialDispatchFacts,
+  onTicketWait,
+  openRootPrCandidate,
+  OPTIMIZATION_FOLD_EVENT_TYPES,
+} from './dispatch-facts'
 import {
   applyOptimizationMaintenance,
   foldOptimizationFacts,
@@ -15,6 +23,60 @@ test('the listed fold types are exactly the types the optimization fold reads', 
   expect<string[]>([...OPTIMIZATION_FOLD_EVENT_TYPES].toSorted()).toEqual(
     EVENT_TYPES.filter((type) => foldsIntoOptimization({ type })).toSorted(),
   )
+})
+
+test('the v3 facts fold the digest ticket-wait, live-PR and node-target rules', () => {
+  expect(
+    DISPATCH_FACT_V3_EVENT_TYPES.filter(
+      (type) => !(DISPATCH_FACT_EVENT_TYPES as readonly string[]).includes(type),
+    ),
+  ).toEqual([])
+  const facts = initialDispatchFacts()
+  let seq = 0
+  const fold = (type: string, payload: unknown) =>
+    foldDispatchEvent(facts, { type, seq: ++seq, ts: '2026-07-15T12:00:00.000Z', payload })
+  const target = (build: string | null) => ({
+    target: build === null ? null : { ticket: { source: 'file', id: 'T' }, build },
+    branch: 'main',
+  })
+  fold('build.created', {
+    kind: 'node',
+    target: { ticket: { source: 'file', id: 'T' }, build: 'a' },
+  })
+  expect([facts.nodeTarget, [...facts.nodeTargets]]).toEqual(['a', ['a']])
+  fold('node.parent-requested', { old: target('a'), next: target('b') })
+  expect([facts.nodeTarget, [...facts.nodeTargets]]).toEqual(['a', ['a', 'b']])
+  fold('node.parent-accepted', { old: target('a'), next: target(null) })
+  expect([facts.nodeTarget, [...facts.nodeTargets]]).toEqual([null, ['a', 'b']])
+
+  // Ticket waits: an entry without both ids keeps the earlier wait; only the
+  // matching end, the matching answer or an unresolvable raise clears it.
+  fold('wait.requested', { id: 'w1' })
+  expect(onTicketWait(facts)).toBe(true)
+  fold('wait.entered', { id: 'w1', escalation: 'e1' })
+  expect([facts.waitPending, facts.waitId, facts.waitEscalation]).toEqual([false, 'w1', 'e1'])
+  fold('wait.entered', { id: 'w2' })
+  fold('wait.ended', { id: 'w2' })
+  fold('escalation.answered', { id: 'e2' })
+  fold('escalation.raised', { policyCause: 'review-round-limit' })
+  expect(facts.waitId).toBe('w1')
+  fold('escalation.answered', { id: 'e1' })
+  expect(onTicketWait(facts)).toBe(false)
+  fold('wait.entered', { id: 'w3', escalation: 'e3' })
+  fold('escalation.raised', { policyCause: 'wait-unresolvable' })
+  expect(onTicketWait(facts)).toBe(false)
+
+  // Live PRs follow the latest PR fact.
+  for (const [type, live] of [
+    ['pr.opened', true],
+    ['pr.closed', false],
+    ['pr.conflicted', true],
+    ['pr.merged', false],
+    ['finalize.completed', true],
+  ] as const) {
+    fold(type, { pr: { number: 1 } })
+    expect(openRootPrCandidate(facts)).toBe(live)
+  }
 })
 
 describe('persisted optimization state maintenance', () => {

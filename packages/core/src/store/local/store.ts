@@ -33,11 +33,22 @@ import {
   type MergedBuildWindow,
 } from '../build-feed'
 import { workBuildFromRow, type WorkBuildRow } from '../dispatch-facts'
-import { resolveWorkBuildQuery, type WorkBuild, type WorkBuildQuery } from '../wake-index'
+import {
+  resolveRelatedBuildQuery,
+  resolveSlotIdle,
+  resolveWorkBuildQuery,
+  type RelatedBuild,
+  type RelatedBuildQuery,
+  type SlotIdleVerdict,
+  type WorkBuild,
+  type WorkBuildQuery,
+} from '../wake-index'
 import {
   ensureDispatchFacts,
   OPTIMIZATION_GAP_SQL,
   WAKE_FEED_SQL,
+  relatedBuildsQuery,
+  SLOT_IDLE_SQL,
   WAKE_HEAD_SQL,
   workBuildsQuery,
 } from './wake-index'
@@ -1161,6 +1172,18 @@ export class SqliteBuildStore implements BuildStore {
     return (this.sqlite.query(text).all(...params) as WorkBuildRow[]).flatMap(
       (row) => workBuildFromRow(row) ?? [],
     )
+  }
+
+  async listRelatedBuilds(repo: string, query: RelatedBuildQuery): Promise<RelatedBuild[]> {
+    const { sql: text, params } = relatedBuildsQuery(repo, resolveRelatedBuildQuery(query))
+    return (this.sqlite.query(text).all(...params) as { slug: string }[]).map((row) => ({
+      slug: row.slug,
+    }))
+  }
+
+  async recordSlotIdle(repo: string, slug: string, verdict: SlotIdleVerdict): Promise<boolean> {
+    const { position, rules } = resolveSlotIdle(verdict)
+    return this.sqlite.query(SLOT_IDLE_SQL).run(slug, repo, rules, BigInt(position)).changes > 0
   }
 
   async listBuildsPage(repo: string, opts: BuildPageOptions = {}): Promise<BuildPage> {

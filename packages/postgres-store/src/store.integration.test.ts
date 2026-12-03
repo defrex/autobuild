@@ -1917,6 +1917,7 @@ async function wakeIndexRows(sql: SQL) {
     await sql`SELECT * FROM build_dispatch_facts ORDER BY slug`
   return {
     facts: facts.map(({ wake_position: _, ...row }) => plain(row)),
+    targets: (await sql`SELECT * FROM build_node_targets ORDER BY slug, node`).map(plain),
     attachments: (await sql`SELECT * FROM build_pending_attachments ORDER BY slug`).map(plain),
     rejections: (await sql`SELECT * FROM build_pending_rejections ORDER BY slug`).map(plain),
     observations: (await sql`SELECT * FROM node_poll_observations ORDER BY slug, type`).map(plain),
@@ -1944,7 +1945,7 @@ if (testUrl)
       for (const { name, table } of triggers)
         await sql.unsafe(`DROP TRIGGER "${name}" ON "${table}"`)
       await sql.unsafe(`DROP TABLE build_pending_attachments, build_pending_rejections,
-        node_poll_observations, build_published_shas, build_dispatch_facts, repo_wake_positions`)
+        node_poll_observations, build_node_targets, build_published_shas, build_dispatch_facts, repo_wake_positions`)
       await migratePostgres(database.url)
       expect(await wakeIndexRows(sql)).toEqual(maintained)
       // A build last written by a quiet type starts at 0, every other at its
@@ -1979,29 +1980,179 @@ if (testUrl)
     }
   })
 
-if (testUrl)
-  test('a version-1 wake index upgrades once to the trigger-maintained version-2 facts', async () => {
-    const { manualClock, seedWakeHistory } = await import('@defrex/autobuild/testing')
-    const database = await isolatedDatabase()
-    const sql = new SQL(database.url)
-    const clock = manualClock()
-    const store = await openPostgresBuildStore(database.url, new MemoryBlobStore(), { clock })
-    try {
-      await seedWakeHistory(store, clock, 'repo')
-      const maintained = await wakeIndexRows(sql)
-      expect(maintained.published.length).toBeGreaterThan(0)
-      const triggers: { name: string; table: string }[] = await sql`SELECT t.tgname AS name,
+for (const version of [1, 2] as const)
+  if (testUrl)
+    test(`a version-${version} wake index upgrades once to version-3 facts`, async () => {
+      const { manualClock, seedWakeHistory } = await import('@defrex/autobuild/testing')
+      const database = await isolatedDatabase()
+      const sql = new SQL(database.url)
+      const clock = manualClock()
+      const store = await openPostgresBuildStore(database.url, new MemoryBlobStore(), { clock })
+      try {
+        await seedWakeHistory(store, clock, 'repo')
+        const maintained = await wakeIndexRows(sql)
+        expect(maintained.published.length).toBeGreaterThan(0)
+        const wake = async () =>
+          (await sql`SELECT slug, wake_position::text AS wake, work, due_at
+          FROM build_dispatch_facts ORDER BY slug`) as unknown[]
+        const before = await wake()
+        const heads = [
+          await store.getRepoWakeHead('repo'),
+          await store.getRepoChangePosition('repo'),
+        ]
+        const triggers: { name: string; table: string }[] = await sql`SELECT t.tgname AS name,
           c.relname AS "table" FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
         WHERE NOT t.tgisinternal AND c.relnamespace = current_schema()::regnamespace
           AND t.tgname LIKE 'ab\\_dispatch\\_%'`
-      for (const { name, table } of triggers)
-        await sql.unsafe(`DROP TRIGGER "${name}" ON "${table}"`)
-      // Version 1 had no published SHAs and none of the version-2 columns.
-      await sql.unsafe(`DROP TABLE build_published_shas;
-        ALTER TABLE build_dispatch_facts DROP COLUMN own_branch, DROP COLUMN ticket_source,
-          DROP COLUMN ticket_id`)
-      await migratePostgres(database.url)
-      expect(await wakeIndexRows(sql)).toEqual(maintained)
+        for (const { name, table } of triggers)
+          await sql.unsafe(`DROP TRIGGER "${name}" ON "${table}"`)
+        await sql.unsafe(`DROP TABLE build_node_targets;
+        ALTER TABLE build_dispatch_facts DROP COLUMN wait_pending, DROP COLUMN wait_id,
+          DROP COLUMN wait_escalation, DROP COLUMN pr_live, DROP COLUMN node_target,
+          DROP COLUMN slot_idle_rules`)
+        if (version === 1)
+          await sql.unsafe(`DROP TABLE build_published_shas;
+          ALTER TABLE build_dispatch_facts DROP COLUMN own_branch, DROP COLUMN ticket_source,
+            DROP COLUMN ticket_id`)
+        await sql.unsafe(`CREATE TRIGGER ab_dispatch_legacy_v${version} AFTER INSERT ON builds
+        FOR EACH ROW EXECUTE FUNCTION ab_dispatch_lease_v3()`)
+        await migratePostgres(database.url)
+        expect(await wakeIndexRows(sql)).toEqual(maintained)
+        expect(await wake()).toEqual(before)
+        expect([
+          await store.getRepoWakeHead('repo'),
+          await store.getRepoChangePosition('repo'),
+        ]).toEqual(heads)
+      } finally {
+        await store.close()
+        await sql.close()
+        await database.cleanup()
+      }
+    })
+
+if (testUrl)
+  test('an idle verdict and a concurrent append wait in one lock order and never deadlock', async () => {
+    const { DISPATCHER } = await import('@defrex/autobuild/testing')
+    const database = await isolatedDatabase()
+    const sql = new SQL(database.url)
+    const store = await openPostgresBuildStore(database.url, new MemoryBlobStore())
+    const repo = 'repo'
+    const position = async () =>
+      (await store.listBuildsChangedSince(repo, '0')).builds.find((b) => b.slug === 'b')!.position
+    const candidates = async (rules: string) =>
+      (await store.listWorkBuilds(repo, { slotCandidates: rules })).map((build) => build.slug)
+    // Resolves once some backend of this database waits on a row lock.
+    const blocked = async () => {
+      for (let i = 0; i < 500; i++) {
+        const [row] = (await sql`SELECT count(*)::int AS n FROM pg_stat_activity
+          WHERE datname = current_database() AND wait_event_type = 'Lock'`) as { n: number }[]
+        if (row!.n > 0) return
+        await Bun.sleep(20)
+      }
+      throw new Error('no backend ever waited on a lock')
+    }
+    const holding = <T>(body: (tx: SQL) => Promise<T>) => {
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      let held!: () => void
+      const ready = new Promise<void>((resolve) => {
+        held = resolve
+      })
+      const done = sql.begin(async (tx) => {
+        const result = await body(tx as unknown as SQL)
+        held()
+        await gate
+        return result
+      })
+      return { ready, release, done }
+    }
+    try {
+      await store.createBuild({ slug: 'b', repo })
+      const first = await position()
+      expect(await store.recordSlotIdle(repo, 'b', { position: first, rules: 'r1' })).toBe(true)
+
+      // An uncommitted append (any writer, here a raw insert) holds the facts
+      // and position rows; the verdict waits for it and then sees the move.
+      const append = holding(
+        (tx) => tx`INSERT INTO events (build, seq, ts, actor, type, payload)
+          VALUES ('b', 1, now(), ${DISPATCHER}, 'build.priority-set', ${{ priority: 'urgent' }})`,
+      )
+      await append.ready
+      const verdict = store.recordSlotIdle(repo, 'b', { position: first, rules: 'r2' })
+      await blocked()
+      append.release()
+      await append.done
+      expect(await verdict).toBe(false)
+      expect(await candidates('r1')).toEqual(['b'])
+      expect(await candidates('r2')).toEqual(['b'])
+
+      // A verdict holding the facts row: a quiet append waits for it, then
+      // moves the position and erases the verdict.
+      const second = await position()
+      expect(await store.recordSlotIdle(repo, 'b', { position: second, rules: 'r1' })).toBe(true)
+      expect(await candidates('r1')).toEqual([])
+      const lock = holding(
+        (tx) => tx`SELECT 1 FROM build_dispatch_facts WHERE slug = 'b' FOR UPDATE`,
+      )
+      await lock.ready
+      const quiet = store.append('b', {
+        actor: DISPATCHER,
+        type: 'target.distance',
+        payload: { branch: 'main', sha: 'a'.repeat(40), head: 'b'.repeat(40), count: 1 },
+      } as never)
+      await blocked()
+      lock.release()
+      await lock.done
+      await quiet
+      expect(await position()).not.toBe(second)
+      expect(await store.recordSlotIdle(repo, 'b', { position: second, rules: 'r1' })).toBe(false)
+      expect(await candidates('r1')).toEqual(['b'])
+    } finally {
+      await store.close()
+      await sql.close()
+      await database.cleanup()
+    }
+  })
+
+if (testUrl)
+  test('slot candidates read three ranges of the slot index, never the idle population', async () => {
+    const { SLOT_CANDIDATES_SQL } = await import('./wake-index')
+    const database = await isolatedDatabase()
+    const sql = new SQL(database.url)
+    const store = await openPostgresBuildStore(database.url, new MemoryBlobStore())
+    try {
+      const idle = 2000
+      await sql`INSERT INTO builds (slug, repo, created_at, updated_at)
+        SELECT 'idle-' || lpad(i::text, 4, '0'), 'repo', now(), now() FROM generate_series(1, ${idle}) i`
+      await store.createBuild({ slug: 'candidate', repo: 'repo' })
+      await sql`UPDATE build_dispatch_facts SET slot_idle_rules = 'r' WHERE slug LIKE 'idle-%'`
+      await sql`ANALYZE build_dispatch_facts`
+      expect(
+        (await store.listWorkBuilds('repo', { slotCandidates: 'r' })).map((build) => build.slug),
+      ).toEqual(['candidate'])
+      const [row] = (await sql.begin(async (tx) => {
+        await tx`SET LOCAL enable_seqscan = off`
+        return tx.unsafe(`EXPLAIN (ANALYZE, FORMAT JSON) ${SLOT_CANDIDATES_SQL}`, ['repo', 'r'])
+      })) as { 'QUERY PLAN': unknown }[]
+      const scans: Record<string, unknown>[] = []
+      const visit = (node: Record<string, unknown>) => {
+        if (node['Relation Name'] === 'build_dispatch_facts') scans.push(node)
+        for (const child of (node.Plans as Record<string, unknown>[] | undefined) ?? [])
+          visit(child)
+      }
+      const plan = row!['QUERY PLAN']
+      visit((typeof plan === 'string' ? JSON.parse(plan) : plan)[0].Plan)
+      expect(scans).toHaveLength(3)
+      for (const scan of scans) {
+        expect(scan['Index Name']).toBe('build_dispatch_slot')
+        expect(String(scan['Index Cond'])).toContain('slot_idle_rules')
+        expect(String(scan.Filter ?? '')).not.toContain('slot_idle_rules')
+        expect(scan['Rows Removed by Filter'] ?? 0).toBe(0)
+      }
+      // Only the candidate's index entry is fetched, never the idle ones.
+      expect(scans.reduce((sum, scan) => sum + Number(scan['Actual Rows']), 0)).toBe(1)
     } finally {
       await store.close()
       await sql.close()
@@ -2091,7 +2242,7 @@ if (testUrl)
 
 if (testUrl)
   test('wake reads use the wake and partial work indexes', async () => {
-    const { WAKE_FEED_SQL, workBuildsQuery } = await import('./wake-index')
+    const { WAKE_FEED_SQL, relatedBuildsQuery, workBuildsQuery } = await import('./wake-index')
     const database = await isolatedDatabase()
     const sql = new SQL(database.url)
     try {
@@ -2104,9 +2255,22 @@ if (testUrl)
             ['build_dispatch_pr', { kind: 'prNumber', value: 7 }],
             ['build_dispatch_sha', { kind: 'headSha', value: 'a' }],
             ['build_dispatch_branch', { kind: 'targetBranch', value: 'main' }],
+            ['build_dispatch_execution', { kind: 'execution', value: true }],
+            ['build_dispatch_ticket_wait', { kind: 'ticketWait', value: true }],
+            ['build_dispatch_node', { kind: 'node', value: true }],
+            ['build_dispatch_open_pr', { kind: 'openPr', value: true }],
           ] as const
         ).map(([index, query]): [string, string, unknown[]] => {
           const { sql: text, params } = workBuildsQuery('repo', query)
+          return [index, text, params]
+        }),
+        ...(
+          [
+            ['build_node_targets_node', { kind: 'childrenOf', value: 'n' }],
+            ['build_dispatch_related_ticket', { kind: 'ticketId', value: 't' }],
+          ] as const
+        ).map(([index, query]): [string, string, unknown[]] => {
+          const { sql: text, params } = relatedBuildsQuery('repo', query)
           return [index, text, params]
         }),
       ]
