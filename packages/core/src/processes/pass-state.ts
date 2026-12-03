@@ -35,6 +35,24 @@ export type PassStateCursors = PassState['cursors']
 export type OwedSweep = NonNullable<PassState['sweep']>
 /** The items the owed loops listed and did not reach (#1510). */
 export type PassStateOwed = NonNullable<PassState['owed']>
+/** The hosted identity-coverage key (#1520): the configured ticket source
+ * and the recorded migration count. Undefined for a non-hosted source. */
+export type IdentityKey = { source: string; migrations: number }
+
+/** Whether the recorded state holds hosted identity coverage for `key`: one
+ * drained janitor sweep projected every open hosted build's identity under
+ * this source and these migrations, and wake continuity held since. */
+export function identityCovered(state: PassState | undefined, key: IdentityKey): boolean {
+  const identity = state?.identity
+  return (
+    identity?.covered === true &&
+    identity.source === key.source &&
+    identity.migrations === key.migrations
+  )
+}
+
+const sameIdentityKey = (state: PassState | undefined, key: IdentityKey) =>
+  state?.identity?.source === key.source && state.identity.migrations === key.migrations
 
 /** How often the dispatcher pings the hosted webhook (SPEC §8.10). */
 export const WEBHOOK_PING_INTERVAL_MS = 24 * 60 * 60 * 1000
@@ -79,6 +97,8 @@ export interface JanitorSelectionInput {
   nodeTargets: (slug: string) => readonly string[]
   /** Builds due by now, in the due answer's order. */
   due: readonly string[]
+  /** The hosted identity-coverage key; undefined for a non-hosted source. */
+  identity?: IdentityKey
 }
 
 export interface JanitorSelection {
@@ -106,6 +126,11 @@ export interface JanitorSelection {
   nextWatermark?: string
   nextBackstopAt?: string
   nextRepositoryWakeSeq?: number
+  /** No wake can have been missed since the recorded state: the watermark
+   * was present and the head had not regressed below it (a degraded read
+   * keeps the watermark, so it keeps continuity too). Repository wakes and
+   * backstops keep it. */
+  continuity: boolean
 }
 
 const bySlug = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
@@ -130,7 +155,16 @@ export function planJanitorSelection(input: JanitorSelectionInput): JanitorSelec
     backstopAt === undefined ||
     Number.isNaN(backstopAt) ||
     input.now - backstopAt >= input.backstopMs
-  const sweep: OwedSweep | undefined = full || backstop ? {} : previous?.sweep
+  // Hosted identity coverage (#1520) is earned only by a sweep drained under
+  // the current key: without it, a fresh sweep is owed. A sweep owed under
+  // another key (or by a writer that recorded none) restarts.
+  const uncovered = input.identity !== undefined && !identityCovered(previous, input.identity)
+  const restart =
+    uncovered && (previous?.sweep === undefined || !sameIdentityKey(previous, input.identity!))
+  const sweep: OwedSweep | undefined = full || backstop || restart ? {} : previous?.sweep
+  const continuity =
+    degraded ||
+    (previous?.watermark !== undefined && BigInt(wake.head) >= BigInt(previous.watermark))
   const work = new Map(input.entries.map((entry) => [entry.slug, entry.digest]))
   const sorted = [...work.keys()].sort(bySlug)
   const after = sweep?.after
@@ -193,6 +227,7 @@ export function planJanitorSelection(input: JanitorSelectionInput): JanitorSelec
     sweepOnly,
     safety,
     safetyOnly,
+    continuity,
     ...(degraded
       ? {}
       : {
@@ -231,6 +266,9 @@ export interface PassOutcome {
   cursors: PassStateCursors
   /** The items the owed loops did not reach (#1510); none when absent. */
   owed?: PassStateOwed
+  /** The hosted identity-coverage key this pass ran under; undefined for a
+   * non-hosted source, which records no coverage. */
+  identity?: IdentityKey
 }
 
 /** The state the next pass inherits. Without a janitor stage it keeps the
@@ -256,6 +294,9 @@ export function nextPassState(outcome: PassOutcome): PassState {
       deferred: outcome.deferred,
       cursors: outcome.cursors,
       ...(outcome.owed !== undefined ? { owed: outcome.owed } : {}),
+      ...(outcome.identity !== undefined && previous?.identity !== undefined
+        ? { identity: previous.identity }
+        : {}),
     })
   // A started visit that did not finish is owed through `retry`, so the
   // sweep's prefix passes over it and a visit that keeps running into the
@@ -263,6 +304,7 @@ export function nextPassState(outcome: PassOutcome): PassState {
   const started = outcome.started ?? new Set<string>()
   const retried = (slug: string) => started.has(slug) && !outcome.finished.has(slug)
   let sweep: OwedSweep | undefined = plan.sweep
+  let drained = false
   if (sweep !== undefined) {
     let last: string | undefined
     let reachedAll = true
@@ -273,8 +315,10 @@ export function nextPassState(outcome: PassOutcome): PassState {
       }
       last = slug
     }
-    if (reachedAll) sweep = undefined
-    else if (last !== undefined) sweep = { after: last }
+    if (reachedAll) {
+      sweep = undefined
+      drained = true
+    } else if (last !== undefined) sweep = { after: last }
   }
   const covered = (slug: string) =>
     sweep !== undefined && (sweep.after === undefined || slug > sweep.after)
@@ -285,8 +329,10 @@ export function nextPassState(outcome: PassOutcome): PassState {
   )
   let pending = owed.filter((slug) => !retried(slug))
   let retry = owed.filter(retried)
+  let overflow = false
   if (pending.length > MAX_PASS_STATE_PENDING || retry.length > MAX_PASS_STATE_PENDING) {
     // Every dropped slug is a work build, so a full sweep still owes it.
+    overflow = true
     sweep = {}
     pending = pending.slice(0, MAX_PASS_STATE_PENDING)
     retry = retry.slice(0, MAX_PASS_STATE_PENDING)
@@ -314,6 +360,14 @@ export function nextPassState(outcome: PassOutcome): PassState {
   const watermark = plan.nextWatermark ?? previous?.watermark
   const repositoryWakeSeq = plan.nextRepositoryWakeSeq ?? previous?.repositoryWakeSeq
   const backstopAt = plan.nextBackstopAt ?? previous?.backstopAt
+  // Coverage (#1520) holds while wake continuity, the source and the
+  // migrations hold, or is earned by draining a sweep planned under this key;
+  // a dropped visit (pending overflow) loses it until a sweep drains again.
+  const key = outcome.identity
+  const identityHeld =
+    key !== undefined &&
+    !overflow &&
+    ((identityCovered(previous, key) && plan.continuity) || drained)
   return canonicalPassState({
     ...(watermark !== undefined ? { watermark } : {}),
     ...(repositoryWakeSeq !== undefined ? { repositoryWakeSeq } : {}),
@@ -325,6 +379,9 @@ export function nextPassState(outcome: PassOutcome): PassState {
     deferred: outcome.deferred,
     cursors: outcome.cursors,
     ...(outcome.owed !== undefined ? { owed: outcome.owed } : {}),
+    ...(key !== undefined
+      ? { identity: { ...key, ...(identityHeld ? { covered: true as const } : {}) } }
+      : {}),
   })
 }
 
@@ -416,6 +473,15 @@ export function canonicalPassState(state: PassState & { seq?: number }): PassSta
     },
     cursors: cursors as PassStateCursors,
     ...(Object.keys(owed).length > 0 ? { owed } : {}),
+    ...(state.identity !== undefined
+      ? {
+          identity: {
+            source: state.identity.source,
+            migrations: state.identity.migrations,
+            ...(state.identity.covered === true ? { covered: true as const } : {}),
+          },
+        }
+      : {}),
   }
 }
 
