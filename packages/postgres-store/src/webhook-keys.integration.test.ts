@@ -91,3 +91,32 @@ live('rotation keeps the endpoint and verifies the previous key only within its 
     expect((await sql`SELECT * FROM project_webhook_keys`) as unknown[]).toEqual([])
   }),
 )
+
+live('a delivery held across project deletion recreates nothing, even after re-registration', () =>
+  fixture(async (sql, projects) => {
+    const { PostgresBuildStore } = await import('./store')
+    const { withHostedProjectContext } = await import('./request-context')
+    const { signalGitHubDelivery } = await import('@defrex/autobuild/forge-signals')
+    const keys = new PostgresWebhookKeys(sql, projects, () => key)
+    const { endpoint } = await keys.fetch(repo)
+    const store = new PostgresBuildStore(sql, {
+      blobs: { put: async () => {}, get: async () => null },
+    })
+    const deletion = new PostgresProjectDeletion(sql, { delete: async () => {} })
+    const actor = { email: 'operator@example.com', isSuperUser: () => true }
+    await withHostedProjectContext(async () => {
+      expect(await keys.resolve(endpoint)).not.toBeNull()
+      // The body is still arriving when the project is deleted and re-added.
+      await deletion.delete(actor, repo, (await deletion.preview(actor, repo)).token)
+      await projects.add(repo, 'owner')
+      await expect(keys.refuse(endpoint)).rejects.toThrow('project not registered')
+      await expect(
+        signalGitHubDelivery(store, repo, { event: 'ping', deliveryId: 'd-1', payload: {} }),
+      ).rejects.toThrow('project not registered')
+    })
+    expect(await sql`SELECT * FROM repo_events WHERE repo = ${repo}`).toHaveLength(0)
+    expect(await sql`SELECT * FROM repo_streams WHERE repo = ${repo}`).toHaveLength(0)
+    // The deleted generation's endpoint is gone; the new registration has none yet.
+    expect(await withHostedProjectContext(() => keys.resolve(endpoint))).toBeNull()
+  }),
+)

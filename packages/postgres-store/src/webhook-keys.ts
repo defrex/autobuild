@@ -13,7 +13,7 @@ import { WEBHOOK_PREVIOUS_KEY_GRACE_MS } from '@defrex/autobuild/forge-signals'
 import { ProjectSecretError } from '@defrex/autobuild/project-secrets'
 import { resolvePostgresUrl, type PostgresEnv } from './env'
 import { sharedPostgresPool } from './pool'
-import { admitHostedRequest } from './project-lifecycle'
+import { admitHostedRequest, findProject } from './project-lifecycle'
 import { deploymentCipher, type SecretCipher } from './project-secrets-crypto'
 import {
   normalizeProjectRepository,
@@ -136,6 +136,11 @@ export class PostgresWebhookKeys implements WebhookKeys {
     const [row]: Row[] = await this.sql`SELECT * FROM project_webhook_keys
       WHERE endpoint = ${endpoint}`
     if (!row) return null
+    // Capture the registered generation before the caller reads the body: a
+    // hosted request's later mutations are fenced to it, so a delivery held
+    // across project deletion can never recreate state or write into a fresh
+    // registration. A project being deleted has no endpoint.
+    if ((await findProject(this.sql, row.repo)) === null) return null
     const cipher = await deploymentCipher(this.sql, this.key())
     const keys = [cipher.decrypt(context(row.repo, row.generation), row.key) as string]
     if (
@@ -148,8 +153,11 @@ export class PostgresWebhookKeys implements WebhookKeys {
   }
 
   async refuse(endpoint: string): Promise<void> {
-    await this.sql`UPDATE project_webhook_keys SET refused = refused + 1,
-      refused_at = ${new Date(this.now()).toISOString()} WHERE endpoint = ${endpoint}`
+    await projectTransaction(this.sql, async (tx) => {
+      await admitHostedRequest(tx as SQL)
+      await tx`UPDATE project_webhook_keys SET refused = refused + 1,
+        refused_at = ${new Date(this.now()).toISOString()} WHERE endpoint = ${endpoint}`
+    })
   }
 
   async close(): Promise<void> {

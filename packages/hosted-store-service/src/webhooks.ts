@@ -171,6 +171,8 @@ export function githubWebhookHandler(options: {
     } catch (error) {
       if (error instanceof ProjectSecretError)
         return json({ error: 'webhook keys unavailable', kind: error.code }, 503)
+      // The project was deleted while this delivery was in flight.
+      if (error instanceof AccessError) return json({ error: 'unknown webhook endpoint' }, 404)
       try {
         await options.onInternalError?.(error, request)
       } catch {
