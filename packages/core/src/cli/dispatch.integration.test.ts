@@ -8923,6 +8923,9 @@ describe('abDispatch interactive keyboard controls', () => {
         stdout: () => {},
         stderr: (line) => fx.err.push(line),
         intervalMs: 60_000,
+        // The fixture writes session events by hand, and those wake the
+        // repository: one plain sleep keeps them from starting a tick.
+        wakeCheckMs: 60_000,
         wire: fx.wire,
         terminal: term,
         input,
