@@ -4158,7 +4158,11 @@ export class Dispatcher {
       return 'already-active'
     }
     try {
-      return await this.deps.launchRunner(slug)
+      const result = await this.deps.launchRunner(slug)
+      // A refused attachment is still owed. A scheduled runner owns its
+      // progress; its lease/due signal will discover later recovery.
+      if (result === 'already-active') this.discoveryOutstanding.add(slug)
+      return result
     } catch (error) {
       // A launch the work deadline cut after claiming its execution lease:
       // settle that lease in teardown and carry the launch to the next
@@ -6237,6 +6241,7 @@ export class Dispatcher {
       rethrowAuthorityLapse(error)
       const message =
         error instanceof Error || isForgeFailure(error) ? error.message : String(error)
+      this.discoveryOutstanding.add(slug)
       report.janitorDiagnostics.push(`build ${slug}: target observation failed — ${message}`)
       return false
     }

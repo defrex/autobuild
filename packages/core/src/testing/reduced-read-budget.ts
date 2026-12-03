@@ -2967,19 +2967,24 @@ export async function deferredWorkReadBudget(): Promise<void> {
   for (const runs of Object.values(continuations))
     for (const other of runs.slice(1)) expect(other).toEqual(runs[0])
 
-  // The carried first provision replaces the recovery stage's dispatch
-  // completion, which then skips the build: no extra reads of it beyond the
-  // by-slug lookup. The recovery path writes the build mid-tick; its later
-  // stages no longer re-read that dirty record and digest through the
-  // roster (#1511), which takes about one more lookup off its count.
+  // Carried provisioning writes before named discovery, so discovery must
+  // refresh that named record/digest after setup. Recovery discovers before
+  // setup and reuses that entry. Bound the extra warm lookups explicitly;
+  // neither path may replay history or read any other build.
   const queuedCarried = await world(100, 0, 'queued')
   await queuedCarried.carry([{ slug: queuedCarried.slug, step: 'provision' }])
   const queuedRecovered = await world(100, 0, 'queued')
-  const queuedWithHint = (await queuedCarried.tick()).carriedCalls
-  const queuedWithoutHint = (await queuedRecovered.tick()).carriedCalls
+  const carriedRun = await queuedCarried.tick()
+  const recoveredRun = await queuedRecovered.tick()
+  const queuedWithHint = carriedRun.carriedCalls
+  const queuedWithoutHint = recoveredRun.carriedCalls
   expect(queuedCarried.launches).toEqual(queuedRecovered.launches)
+  for (const run of [carriedRun, recoveredRun]) {
+    expect(run.whole.rows).toBe(0)
+    expect(Object.keys(run.whole.slugs)).toEqual([queuedCarried.slug])
+  }
   const queuedLookup = await slugLookupCalls(queuedCarried.store, queuedCarried.slug)
-  expect(queuedWithHint).toBeLessThanOrEqual(queuedWithoutHint + 2 * queuedLookup)
+  expect(queuedWithHint).toBeLessThanOrEqual(queuedWithoutHint + 3 * queuedLookup)
   console.log('deferred work read budget', {
     histories: [100, 100_000],
     unrelated: [20, 200],
@@ -3862,11 +3867,11 @@ export async function passStateReadBudget(): Promise<void> {
       expect(plain.repoRows).toBe(0)
       // The janitor's wake reads (#1493): one head read and one due read,
       // and no feed read while the head has not moved. Node admission, settlement, ticket
-      // waits and the lease sweep add one indexed read each, and recovery
-      // and the sweep share one open-build listing (#1510).
+      // waits and the lease sweep add one indexed read each. Recovery
+      // and the sweep use named discovery without an open-build listing.
       expect(plain.calls.getRepoWakeHead).toBe(1)
       expect(plain.calls.listWorkBuilds).toBe(5)
-      expect(plain.calls.listOpenBuilds).toBe(1)
+      expect(plain.calls.listOpenBuilds).toBeUndefined()
       expect(plain.calls.listBuildsChangedSince).toBeUndefined()
       // Settled deferred builds are never read; the live one at most once.
       for (const slug of w.deferred) expect(plain.facts[slug]).toBeUndefined()
