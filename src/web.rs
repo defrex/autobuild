@@ -188,6 +188,27 @@ pub fn spawn_web_server_with_options(
     asset_source: UiAssetSource,
     shutdown_grace: Duration,
 ) -> Result<RunningWebServer> {
+    spawn_web_server_internal(
+        cfg,
+        asset_source,
+        shutdown_grace,
+        #[cfg(test)]
+        None,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[cfg(test)]
+type BaselineHook = Arc<dyn Fn() + Send + Sync>;
+
+fn spawn_web_server_internal(
+    cfg: WebServerConfig,
+    asset_source: UiAssetSource,
+    shutdown_grace: Duration,
+    #[cfg(test)] events_baseline_before_hook: Option<BaselineHook>,
+    #[cfg(test)] events_baseline_after_hook: Option<BaselineHook>,
+) -> Result<RunningWebServer> {
     let db_path = board_db_path(&cfg.repo_root);
     // Initialize schema and default repo channels once at server startup.
     let _ = Board::open_and_init(&db_path)?;
@@ -204,6 +225,10 @@ pub fn spawn_web_server_with_options(
         startup_config,
         asset_source,
         shutdown_rx: shutdown_rx.clone(),
+        #[cfg(test)]
+        events_baseline_before_hook,
+        #[cfg(test)]
+        events_baseline_after_hook,
     });
 
     let thread_shutdown_rx = shutdown_rx;
@@ -310,6 +335,10 @@ struct AppState {
     startup_config: Config,
     asset_source: UiAssetSource,
     shutdown_rx: watch::Receiver<bool>,
+    #[cfg(test)]
+    events_baseline_before_hook: Option<BaselineHook>,
+    #[cfg(test)]
+    events_baseline_after_hook: Option<BaselineHook>,
 }
 
 fn build_router(state: Arc<AppState>) -> Router {
@@ -1635,314 +1664,325 @@ struct EventsPollBatch {
     resolved_missing_active: HashMap<String, TurnRun>,
 }
 
-async fn stream_board_events(State(state): State<Arc<AppState>>) -> Response {
-    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(SSE_CHANNEL_CAPACITY);
+fn load_events_baseline(
+    db_path: &Path,
+    repo_root: &Path,
+    startup_cfg: &Config,
+) -> Result<EventsBaseline> {
+    let board = Board::open(db_path)?;
+    let (snapshot, active_runs, recent_runs) = board.events_baseline_snapshot("user")?;
+    let config_token = config_overview_token(repo_root, startup_cfg);
+    let tracked_active = active_runs.into_iter().map(|r| (r.id.clone(), r)).collect();
+    let seen_recent = recent_runs.into_iter().map(|r| (r.id.clone(), r)).collect();
+    Ok(EventsBaseline {
+        snapshot,
+        config_token,
+        tracked_active,
+        seen_recent,
+    })
+}
+
+async fn stream_board_events(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {
     let mut shutdown_rx = state.shutdown_rx.clone();
     let repo_root = state.repo_root.clone();
     let db_path = state.db_path.clone();
     let startup_cfg = state.startup_config.clone();
 
-    tokio::spawn(async move {
-        if !send_sse_event(&tx, &mut shutdown_rx, Event::default().comment("connected")).await {
-            return;
-        }
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(SSE_CHANNEL_CAPACITY);
 
+    if !*shutdown_rx.borrow() {
+        // Establish the initial Board baseline BEFORE returning the HTTP SSE response
+        // headers or emitting `: connected`, so mutations arriving immediately after
+        // the client observes the stream are never silently absorbed into the baseline.
         let init_db = db_path.clone();
         let init_repo = repo_root.clone();
         let init_cfg = startup_cfg.clone();
-        let baseline_res = tokio::task::spawn_blocking(move || -> Result<EventsBaseline> {
-            let board = Board::open(&init_db)?;
-            let snapshot = board.change_snapshot("user")?;
-            let config_token = config_overview_token(&init_repo, &init_cfg);
-            let tracked_active = board
-                .list_active_turn_runs()?
-                .into_iter()
-                .map(|r| (r.id.clone(), r))
-                .collect();
-            let seen_recent = board
-                .list_turn_runs(None, 50)?
-                .into_iter()
-                .map(|r| (r.id.clone(), r))
-                .collect();
-            Ok(EventsBaseline {
-                snapshot,
-                config_token,
-                tracked_active,
-                seen_recent,
-            })
-        })
-        .await;
+        #[cfg(test)]
+        let before_hook = state.events_baseline_before_hook.clone();
+        #[cfg(test)]
+        let after_hook = state.events_baseline_after_hook.clone();
 
-        let baseline = match baseline_res {
-            Ok(Ok(b)) => b,
-            Ok(Err(err)) => {
-                let payload = serde_json::json!({ "error": format!("{err:#}") });
-                let _ = send_sse_event(
-                    &tx,
-                    &mut shutdown_rx,
-                    Event::default()
-                        .event("stream_error")
-                        .data(payload.to_string()),
-                )
-                .await;
-                return;
+        let baseline_handle = tokio::task::spawn_blocking(move || -> Result<EventsBaseline> {
+            #[cfg(test)]
+            if let Some(hook) = before_hook {
+                hook();
             }
-            Err(join_err) => {
-                let payload = serde_json::json!({
-                    "error": format!("events baseline task failed: {join_err}")
-                });
-                let _ = send_sse_event(
-                    &tx,
-                    &mut shutdown_rx,
-                    Event::default()
-                        .event("stream_error")
-                        .data(payload.to_string()),
-                )
-                .await;
-                return;
+            let baseline = load_events_baseline(&init_db, &init_repo, &init_cfg)?;
+            #[cfg(test)]
+            if let Some(hook) = after_hook {
+                hook();
+            }
+            Ok(baseline)
+        });
+
+        let mut init_shutdown = shutdown_rx.clone();
+        let baseline_opt = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut init_shutdown) => None,
+            res = baseline_handle => {
+                let baseline = res
+                    .map_err(|e| ApiError::Internal(format!("events baseline task failed: {e}")))?
+                    .map_err(ApiError::from_anyhow)?;
+                Some(baseline)
             }
         };
 
-        let mut last_snapshot = baseline.snapshot;
-        let mut last_config_token = baseline.config_token;
-        let mut last_message_id = last_snapshot.latest_message_id;
-        let mut tracked_active = baseline.tracked_active;
-        let mut seen_recent = baseline.seen_recent;
-        let mut consecutive_transient = 0u32;
+        if let Some(baseline) = baseline_opt
+            && !*shutdown_rx.borrow()
+        {
+            // Queue the initial `: connected` comment synchronously now that the
+            // baseline is established; the freshly created channel has capacity 64.
+            let _ = tx.try_send(Ok(Event::default().comment("connected")));
 
-        loop {
-            if !sleep_or_shutdown(EVENTS_POLL_INTERVAL, &mut shutdown_rx).await {
-                break;
-            }
-            if *shutdown_rx.borrow() || tx.is_closed() {
-                break;
-            }
+            tokio::spawn(async move {
+                let mut last_snapshot = baseline.snapshot;
+                let mut last_config_token = baseline.config_token;
+                let mut last_message_id = last_snapshot.latest_message_id;
+                let mut tracked_active = baseline.tracked_active;
+                let mut seen_recent = baseline.seen_recent;
+                let mut consecutive_transient = 0u32;
 
-            let poll_db = db_path.clone();
-            let poll_repo = repo_root.clone();
-            let poll_cfg = startup_cfg.clone();
-            let since_msg_id = last_message_id;
-            let active_ids: Vec<String> = tracked_active.keys().cloned().collect();
-
-            let poll_res = tokio::task::spawn_blocking(move || -> Result<EventsPollBatch> {
-                let board = Board::open(&poll_db)?;
-                let snapshot = board.change_snapshot("user")?;
-                let config_token = config_overview_token(&poll_repo, &poll_cfg);
-
-                let mut new_messages = Vec::new();
-                if snapshot.latest_message_id > since_msg_id {
-                    let mut cursor = since_msg_id;
-                    loop {
-                        let page = board.read_messages(None, None, Some(cursor), 500)?;
-                        let page_len = page.len();
-                        if let Some(last) = page.last() {
-                            cursor = last.id;
-                        }
-                        new_messages.extend(page);
-                        if page_len < 500 {
-                            break;
-                        }
+                loop {
+                    if !sleep_or_shutdown(EVENTS_POLL_INTERVAL, &mut shutdown_rx).await {
+                        break;
                     }
-                }
-
-                let current_active = board.list_active_turn_runs()?;
-                let current_recent = board.list_turn_runs(None, 50)?;
-
-                let active_set: HashSet<&str> =
-                    current_active.iter().map(|r| r.id.as_str()).collect();
-                let recent_map: HashMap<&str, &TurnRun> =
-                    current_recent.iter().map(|r| (r.id.as_str(), r)).collect();
-
-                let mut resolved_missing_active = HashMap::new();
-                let mut need_db_lookup = Vec::new();
-                for id in active_ids {
-                    if !active_set.contains(id.as_str()) {
-                        if let Some(&run) = recent_map.get(id.as_str()) {
-                            resolved_missing_active.insert(id, run.clone());
-                        } else {
-                            need_db_lookup.push(id);
-                        }
+                    if *shutdown_rx.borrow() || tx.is_closed() {
+                        break;
                     }
-                }
-                if !need_db_lookup.is_empty() {
-                    for run in board.get_turn_runs_by_ids(&need_db_lookup)? {
-                        resolved_missing_active.insert(run.id.clone(), run);
-                    }
-                }
 
-                Ok(EventsPollBatch {
-                    snapshot,
-                    config_token,
-                    new_messages,
-                    current_active,
-                    current_recent,
-                    resolved_missing_active,
-                })
-            })
-            .await;
+                    let poll_db = db_path.clone();
+                    let poll_repo = repo_root.clone();
+                    let poll_cfg = startup_cfg.clone();
+                    let since_msg_id = last_message_id;
+                    let active_ids: Vec<String> = tracked_active.keys().cloned().collect();
 
-            match poll_res {
-                Ok(Ok(batch)) => {
-                    consecutive_transient = 0;
+                    let poll_res =
+                        tokio::task::spawn_blocking(move || -> Result<EventsPollBatch> {
+                            let board = Board::open(&poll_db)?;
+                            let snapshot = board.change_snapshot("user")?;
+                            let config_token = config_overview_token(&poll_repo, &poll_cfg);
 
-                    // 1. Emit `event: message` for new messages.
-                    for msg in batch.new_messages {
-                        let data = match serde_json::to_string(&msg) {
-                            Ok(s) => s,
-                            Err(e) => {
+                            let mut new_messages = Vec::new();
+                            if snapshot.latest_message_id > since_msg_id {
+                                let mut cursor = since_msg_id;
+                                loop {
+                                    let page =
+                                        board.read_messages(None, None, Some(cursor), 500)?;
+                                    let page_len = page.len();
+                                    if let Some(last) = page.last() {
+                                        cursor = last.id;
+                                    }
+                                    new_messages.extend(page);
+                                    if page_len < 500 {
+                                        break;
+                                    }
+                                }
+                            }
+
+                            let current_active = board.list_active_turn_runs()?;
+                            let current_recent = board.list_turn_runs(None, 50)?;
+
+                            let active_set: HashSet<&str> =
+                                current_active.iter().map(|r| r.id.as_str()).collect();
+                            let recent_map: HashMap<&str, &TurnRun> =
+                                current_recent.iter().map(|r| (r.id.as_str(), r)).collect();
+
+                            let mut resolved_missing_active = HashMap::new();
+                            let mut need_db_lookup = Vec::new();
+                            for id in active_ids {
+                                if !active_set.contains(id.as_str()) {
+                                    if let Some(&run) = recent_map.get(id.as_str()) {
+                                        resolved_missing_active.insert(id, run.clone());
+                                    } else {
+                                        need_db_lookup.push(id);
+                                    }
+                                }
+                            }
+                            if !need_db_lookup.is_empty() {
+                                for run in board.get_turn_runs_by_ids(&need_db_lookup)? {
+                                    resolved_missing_active.insert(run.id.clone(), run);
+                                }
+                            }
+
+                            Ok(EventsPollBatch {
+                                snapshot,
+                                config_token,
+                                new_messages,
+                                current_active,
+                                current_recent,
+                                resolved_missing_active,
+                            })
+                        })
+                        .await;
+
+                    match poll_res {
+                        Ok(Ok(batch)) => {
+                            consecutive_transient = 0;
+
+                            // 1. Emit `event: message` for new messages.
+                            for msg in batch.new_messages {
+                                let data = match serde_json::to_string(&msg) {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        let payload = serde_json::json!({
+                                            "error": format!("failed to serialize message: {e}")
+                                        });
+                                        let _ = send_sse_event(
+                                            &tx,
+                                            &mut shutdown_rx,
+                                            Event::default()
+                                                .event("stream_error")
+                                                .data(payload.to_string()),
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                };
+                                let ev = Event::default()
+                                    .id(msg.id.to_string())
+                                    .event("message")
+                                    .data(data);
+                                if !send_sse_event(&tx, &mut shutdown_rx, ev).await {
+                                    return;
+                                }
+                                last_message_id = last_message_id.max(msg.id);
+                            }
+
+                            // 2. Emit `event: turn_update` for active turns, completed tracked active
+                            //    turns (even past the recent-50 window), and fast recent turns.
+                            let mut emitted_ids: HashSet<String> = HashSet::new();
+                            let current_active_ids: HashSet<String> =
+                                batch.current_active.iter().map(|r| r.id.clone()).collect();
+
+                            for run in batch.current_active {
+                                if tracked_active.get(&run.id) != Some(&run) {
+                                    let data = serde_json::to_string(&run).unwrap_or_default();
+                                    if !send_sse_event(
+                                        &tx,
+                                        &mut shutdown_rx,
+                                        Event::default().event("turn_update").data(data),
+                                    )
+                                    .await
+                                    {
+                                        return;
+                                    }
+                                    emitted_ids.insert(run.id.clone());
+                                    tracked_active.insert(run.id.clone(), run);
+                                }
+                            }
+
+                            let mut missing_active_ids: Vec<String> = tracked_active
+                                .keys()
+                                .filter(|id| !current_active_ids.contains(*id))
+                                .cloned()
+                                .collect();
+                            missing_active_ids.sort();
+
+                            for id in missing_active_ids {
+                                if let Some(completed_run) = batch.resolved_missing_active.get(&id)
+                                {
+                                    let data =
+                                        serde_json::to_string(completed_run).unwrap_or_default();
+                                    if !send_sse_event(
+                                        &tx,
+                                        &mut shutdown_rx,
+                                        Event::default().event("turn_update").data(data),
+                                    )
+                                    .await
+                                    {
+                                        return;
+                                    }
+                                    emitted_ids.insert(id.clone());
+                                }
+                                tracked_active.remove(&id);
+                            }
+
+                            let mut next_seen_recent =
+                                HashMap::with_capacity(batch.current_recent.len());
+                            for run in batch.current_recent {
+                                if !emitted_ids.contains(&run.id)
+                                    && seen_recent.get(&run.id) != Some(&run)
+                                {
+                                    let data = serde_json::to_string(&run).unwrap_or_default();
+                                    if !send_sse_event(
+                                        &tx,
+                                        &mut shutdown_rx,
+                                        Event::default().event("turn_update").data(data),
+                                    )
+                                    .await
+                                    {
+                                        return;
+                                    }
+                                    emitted_ids.insert(run.id.clone());
+                                }
+                                next_seen_recent.insert(run.id.clone(), run);
+                            }
+                            seen_recent = next_seen_recent;
+
+                            // 3. Emit `event: board_update` when any tracked snapshot slice or config changed.
+                            let reasons = diff_snapshot_reasons(
+                                &last_snapshot,
+                                &batch.snapshot,
+                                &last_config_token,
+                                &batch.config_token,
+                            );
+                            if !reasons.is_empty() {
                                 let payload = serde_json::json!({
-                                    "error": format!("failed to serialize message: {e}")
+                                    "ts": now_rfc3339(),
+                                    "reasons": reasons,
                                 });
-                                let _ = send_sse_event(
+                                if !send_sse_event(
                                     &tx,
                                     &mut shutdown_rx,
                                     Event::default()
-                                        .event("stream_error")
+                                        .event("board_update")
                                         .data(payload.to_string()),
                                 )
-                                .await;
-                                return;
+                                .await
+                                {
+                                    return;
+                                }
+                                last_snapshot = batch.snapshot;
+                                last_config_token = batch.config_token;
                             }
-                        };
-                        let ev = Event::default()
-                            .id(msg.id.to_string())
-                            .event("message")
-                            .data(data);
-                        if !send_sse_event(&tx, &mut shutdown_rx, ev).await {
+                        }
+                        Ok(Err(err)) => {
+                            if is_transient_sqlite_error(&err) {
+                                consecutive_transient += 1;
+                                if consecutive_transient <= MAX_TRANSIENT_POLL_ERRORS {
+                                    continue;
+                                }
+                            }
+                            let payload = serde_json::json!({ "error": format!("{err:#}") });
+                            let _ = send_sse_event(
+                                &tx,
+                                &mut shutdown_rx,
+                                Event::default()
+                                    .event("stream_error")
+                                    .data(payload.to_string()),
+                            )
+                            .await;
                             return;
                         }
-                        last_message_id = last_message_id.max(msg.id);
-                    }
-
-                    // 2. Emit `event: turn_update` for active turns, completed tracked active
-                    //    turns (even past the recent-50 window), and fast recent turns.
-                    let mut emitted_ids: HashSet<String> = HashSet::new();
-                    let current_active_ids: HashSet<String> =
-                        batch.current_active.iter().map(|r| r.id.clone()).collect();
-
-                    for run in batch.current_active {
-                        if tracked_active.get(&run.id) != Some(&run) {
-                            let data = serde_json::to_string(&run).unwrap_or_default();
-                            if !send_sse_event(
+                        Err(join_err) => {
+                            let payload = serde_json::json!({
+                                "error": format!("events poller failed: {join_err}")
+                            });
+                            let _ = send_sse_event(
                                 &tx,
                                 &mut shutdown_rx,
-                                Event::default().event("turn_update").data(data),
+                                Event::default()
+                                    .event("stream_error")
+                                    .data(payload.to_string()),
                             )
-                            .await
-                            {
-                                return;
-                            }
-                            emitted_ids.insert(run.id.clone());
-                            tracked_active.insert(run.id.clone(), run);
-                        }
-                    }
-
-                    let mut missing_active_ids: Vec<String> = tracked_active
-                        .keys()
-                        .filter(|id| !current_active_ids.contains(*id))
-                        .cloned()
-                        .collect();
-                    missing_active_ids.sort();
-
-                    for id in missing_active_ids {
-                        if let Some(completed_run) = batch.resolved_missing_active.get(&id) {
-                            let data = serde_json::to_string(completed_run).unwrap_or_default();
-                            if !send_sse_event(
-                                &tx,
-                                &mut shutdown_rx,
-                                Event::default().event("turn_update").data(data),
-                            )
-                            .await
-                            {
-                                return;
-                            }
-                            emitted_ids.insert(id.clone());
-                        }
-                        tracked_active.remove(&id);
-                    }
-
-                    let mut next_seen_recent = HashMap::with_capacity(batch.current_recent.len());
-                    for run in batch.current_recent {
-                        if !emitted_ids.contains(&run.id) && seen_recent.get(&run.id) != Some(&run)
-                        {
-                            let data = serde_json::to_string(&run).unwrap_or_default();
-                            if !send_sse_event(
-                                &tx,
-                                &mut shutdown_rx,
-                                Event::default().event("turn_update").data(data),
-                            )
-                            .await
-                            {
-                                return;
-                            }
-                            emitted_ids.insert(run.id.clone());
-                        }
-                        next_seen_recent.insert(run.id.clone(), run);
-                    }
-                    seen_recent = next_seen_recent;
-
-                    // 3. Emit `event: board_update` when any tracked snapshot slice or config changed.
-                    let reasons = diff_snapshot_reasons(
-                        &last_snapshot,
-                        &batch.snapshot,
-                        &last_config_token,
-                        &batch.config_token,
-                    );
-                    if !reasons.is_empty() {
-                        let payload = serde_json::json!({
-                            "ts": now_rfc3339(),
-                            "reasons": reasons,
-                        });
-                        if !send_sse_event(
-                            &tx,
-                            &mut shutdown_rx,
-                            Event::default()
-                                .event("board_update")
-                                .data(payload.to_string()),
-                        )
-                        .await
-                        {
+                            .await;
                             return;
                         }
-                        last_snapshot = batch.snapshot;
-                        last_config_token = batch.config_token;
                     }
                 }
-                Ok(Err(err)) => {
-                    if is_transient_sqlite_error(&err) {
-                        consecutive_transient += 1;
-                        if consecutive_transient <= MAX_TRANSIENT_POLL_ERRORS {
-                            continue;
-                        }
-                    }
-                    let payload = serde_json::json!({ "error": format!("{err:#}") });
-                    let _ = send_sse_event(
-                        &tx,
-                        &mut shutdown_rx,
-                        Event::default()
-                            .event("stream_error")
-                            .data(payload.to_string()),
-                    )
-                    .await;
-                    return;
-                }
-                Err(join_err) => {
-                    let payload = serde_json::json!({
-                        "error": format!("events poller failed: {join_err}")
-                    });
-                    let _ = send_sse_event(
-                        &tx,
-                        &mut shutdown_rx,
-                        Event::default()
-                            .event("stream_error")
-                            .data(payload.to_string()),
-                    )
-                    .await;
-                    return;
-                }
-            }
+            });
         }
-    });
+    }
 
     let mut resp = Sse::new(ReceiverStream::new(rx))
         .keep_alive(
@@ -1952,7 +1992,7 @@ async fn stream_board_events(State(state): State<Arc<AppState>>) -> Response {
         )
         .into_response();
     resp.headers_mut().insert(X_CONTENT_TYPE_OPTIONS, NOSNIFF);
-    resp
+    Ok(resp)
 }
 
 fn diff_snapshot_reasons(
@@ -2794,5 +2834,320 @@ mod tests {
             channel_attention_reasons("escalations", 0, 0),
             Vec::<&str>::new()
         );
+    }
+
+    async fn connect_raw_sse(
+        addr: SocketAddr,
+        path: &str,
+    ) -> (u16, tokio::io::BufReader<tokio::net::TcpStream>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect to test server");
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let mut reader = tokio::io::BufReader::new(stream);
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).await.unwrap();
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .expect("HTTP status code")
+            .parse()
+            .expect("numeric HTTP status");
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            if line == "\r\n" || line == "\n" || line.is_empty() {
+                break;
+            }
+        }
+        (status, reader)
+    }
+
+    async fn read_sse_until(
+        reader: &mut tokio::io::BufReader<tokio::net::TcpStream>,
+        timeout: Duration,
+        mut done: impl FnMut(&str) -> bool,
+    ) -> String {
+        use tokio::io::AsyncReadExt;
+
+        let mut collected = String::new();
+        let mut buf = [0u8; 4096];
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if done(&collected) {
+                return collected;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for expected SSE output; collected so far:\n{collected}"
+            );
+            let n = tokio::time::timeout(remaining, reader.read(&mut buf))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("timed out reading SSE stream; collected so far:\n{collected}")
+                })
+                .expect("read SSE stream");
+            if n == 0 {
+                return collected;
+            }
+            collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    }
+
+    #[tokio::test]
+    async fn events_sse_establishes_baseline_before_headers_and_never_drops_init_mutations() {
+        use std::sync::Mutex;
+
+        // Scenario A: HTTP headers are NOT sent while baseline setup is still running.
+        // A message committed before baseline is absorbed; one committed immediately after
+        // headers arrive is reliably emitted.
+        {
+            let tmp = TempDir::new().unwrap();
+            let db_path = board_db_path(tmp.path());
+            let mut board = Board::open_and_init(&db_path).unwrap();
+
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+            let entered_tx = Mutex::new(Some(entered_tx));
+            let (release_tx, release_rx) = std_mpsc::sync_channel::<()>(1);
+            let release_rx = Mutex::new(release_rx);
+            let before_hook: BaselineHook = Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+            });
+
+            let server = spawn_web_server_internal(
+                WebServerConfig {
+                    repo_root: tmp.path().to_path_buf(),
+                    host: "127.0.0.1".to_string(),
+                    port: 0,
+                    ui_dir: None,
+                },
+                UiAssetSource::FallbackSetupPage,
+                Duration::from_secs(2),
+                Some(before_hook),
+                None,
+            )
+            .unwrap();
+
+            let addr = server.addr;
+            let mut connect_task =
+                tokio::spawn(async move { connect_raw_sse(addr, "/api/events").await });
+
+            tokio::time::timeout(Duration::from_secs(5), entered_rx)
+                .await
+                .expect("timed out waiting for baseline setup")
+                .expect("handler entered baseline setup");
+
+            // While baseline is blocked, HTTP 200 headers must NOT have been returned yet.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(120), &mut connect_task)
+                    .await
+                    .is_err(),
+                "/api/events must not send HTTP headers before baseline completes"
+            );
+
+            // Commit a message strictly BEFORE baseline executes -> absorbed into baseline.
+            let pre_msg = board
+                .post_message("general", None, "user", "committed before baseline", &[])
+                .unwrap();
+
+            // Release baseline and await HTTP 200 headers.
+            release_tx.send(()).unwrap();
+            let (status, mut reader) = tokio::time::timeout(Duration::from_secs(5), connect_task)
+                .await
+                .expect("headers after baseline released")
+                .expect("connect task join");
+            assert_eq!(status, 200);
+
+            // Immediately commit a message after receiving headers (zero sleep).
+            let post_msg = board
+                .post_message(
+                    "general",
+                    None,
+                    "user",
+                    "committed right after headers",
+                    &[],
+                )
+                .unwrap();
+
+            let stream_text = read_sse_until(&mut reader, Duration::from_secs(5), |s| {
+                s.contains("event: message")
+                    && s.contains("committed right after headers")
+                    && s.contains("event: board_update")
+                    && s.contains("\"messages\"")
+            })
+            .await;
+
+            assert!(
+                stream_text.contains(": connected"),
+                "expected : connected comment: {stream_text}"
+            );
+            assert!(
+                !stream_text.contains("committed before baseline")
+                    && !stream_text.contains(&format!("\"id\":{}", pre_msg.id)),
+                "pre-baseline message must not be replayed: {stream_text}"
+            );
+            assert!(
+                stream_text.contains(&format!("\"id\":{}", post_msg.id)),
+                "post-headers message must be emitted: {stream_text}"
+            );
+
+            server.shutdown_and_join().unwrap();
+        }
+
+        // Scenario B: A mutation committed strictly AFTER baseline completes and BEFORE
+        // HTTP headers / `: connected` are returned is NEVER lost and IS emitted.
+        {
+            let tmp = TempDir::new().unwrap();
+            let db_path = board_db_path(tmp.path());
+            let mut board = Board::open_and_init(&db_path).unwrap();
+
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+            let entered_tx = Mutex::new(Some(entered_tx));
+            let (release_tx, release_rx) = std_mpsc::sync_channel::<()>(1);
+            let release_rx = Mutex::new(release_rx);
+            let after_hook: BaselineHook = Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+            });
+
+            let server = spawn_web_server_internal(
+                WebServerConfig {
+                    repo_root: tmp.path().to_path_buf(),
+                    host: "127.0.0.1".to_string(),
+                    port: 0,
+                    ui_dir: None,
+                },
+                UiAssetSource::FallbackSetupPage,
+                Duration::from_secs(2),
+                None,
+                Some(after_hook),
+            )
+            .unwrap();
+
+            let addr = server.addr;
+            let mut connect_task =
+                tokio::spawn(async move { connect_raw_sse(addr, "/api/events").await });
+
+            tokio::time::timeout(Duration::from_secs(5), entered_rx)
+                .await
+                .expect("timed out waiting for after_hook")
+                .expect("handler finished baseline and entered after_hook");
+
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), &mut connect_task)
+                    .await
+                    .is_err(),
+                "headers must still be pending while after_hook holds"
+            );
+
+            // Mutate Board during the exact initialization window (after baseline, before response).
+            let init_window_msg = board
+                .post_message("general", None, "user", "committed during init window", &[])
+                .unwrap();
+
+            release_tx.send(()).unwrap();
+            let (status, mut reader) = tokio::time::timeout(Duration::from_secs(5), connect_task)
+                .await
+                .expect("headers after after_hook released")
+                .expect("connect task join");
+            assert_eq!(status, 200);
+
+            let stream_text = read_sse_until(&mut reader, Duration::from_secs(5), |s| {
+                s.contains("event: message")
+                    && s.contains("committed during init window")
+                    && s.contains("event: board_update")
+                    && s.contains("\"messages\"")
+            })
+            .await;
+
+            assert!(
+                stream_text.contains(&format!("\"id\":{}", init_window_msg.id)),
+                "mutation during init window must be emitted: {stream_text}"
+            );
+
+            server.shutdown_and_join().unwrap();
+        }
+
+        // Scenario C: Shutdown triggered while baseline initialization is in flight
+        // unblocks the handler and shuts down cleanly within a bounded deadline.
+        {
+            let tmp = TempDir::new().unwrap();
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+            let entered_tx = Mutex::new(Some(entered_tx));
+            let (release_tx, release_rx) = std_mpsc::sync_channel::<()>(1);
+            let release_rx = Mutex::new(release_rx);
+            let before_hook: BaselineHook = Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+            });
+
+            let server = spawn_web_server_internal(
+                WebServerConfig {
+                    repo_root: tmp.path().to_path_buf(),
+                    host: "127.0.0.1".to_string(),
+                    port: 0,
+                    ui_dir: None,
+                },
+                UiAssetSource::FallbackSetupPage,
+                Duration::from_secs(1),
+                Some(before_hook),
+                None,
+            )
+            .unwrap();
+
+            let addr = server.addr;
+            let connect_task =
+                tokio::spawn(async move { connect_raw_sse(addr, "/api/events").await });
+
+            tokio::time::timeout(Duration::from_secs(5), entered_rx)
+                .await
+                .expect("timed out waiting for baseline setup")
+                .expect("handler entered baseline setup");
+
+            // Trigger shutdown while baseline is blocked.
+            let _ = server.shutdown_trigger().send(true);
+            let (status, mut reader) = tokio::time::timeout(Duration::from_secs(3), connect_task)
+                .await
+                .expect("connect task unblocks promptly on shutdown")
+                .expect("connect task join");
+            assert_eq!(status, 200);
+            let tail = read_sse_until(&mut reader, Duration::from_secs(2), |_| false).await;
+            assert!(
+                !tail.contains("event: message"),
+                "shutdown stream should close cleanly without polling: {tail}"
+            );
+
+            let _ = release_tx.send(());
+            let join_res = tokio::task::spawn_blocking(move || server.shutdown_and_join());
+            tokio::time::timeout(Duration::from_secs(3), join_res)
+                .await
+                .expect("server shutdown completes within deadline")
+                .expect("join thread")
+                .expect("clean server exit");
+        }
     }
 }

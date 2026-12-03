@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
@@ -1389,6 +1390,56 @@ async fn board_events_sse_deltas_config_edits_and_active_turn_older_than_50_runs
     server.shutdown_and_join().unwrap();
 }
 
+#[tokio::test]
+async fn board_events_sse_baseline_never_misses_immediate_post() {
+    let repo = init_temp_git_repo();
+    let db_path = board_db_path(repo.path());
+    let mut board = Board::open_and_init(&db_path).unwrap();
+    let server = start_test_server(repo.path());
+
+    // Across multiple back-to-back subscriptions, write directly to SQLite immediately
+    // upon receiving HTTP 200 headers (zero delay) so any post-headers baseline query
+    // would race and swallow the write. Every immediate mutation must be emitted.
+    for iter in 0..8 {
+        let (status, _, mut sse) = SseClient::connect(server.addr, "/api/events").await;
+        assert_eq!(status, 200);
+
+        let body = format!("Immediate post after headers #{iter}");
+        let msg = board
+            .post_message("general", None, "user", &body, &[])
+            .unwrap();
+
+        let mut saw_message = false;
+        let mut saw_board_messages = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (!saw_message || !saw_board_messages) && Instant::now() < deadline {
+            let ev = sse
+                .next_event(Duration::from_secs(3))
+                .await
+                .expect("expected SSE event for immediate post");
+            let val: Value = serde_json::from_str(&ev.data).unwrap();
+            if ev.event == "message" && val["id"] == msg.id && val["body"] == body {
+                saw_message = true;
+            }
+            if ev.event == "board_update"
+                && val["reasons"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r == "messages")
+            {
+                saw_board_messages = true;
+            }
+        }
+        assert!(
+            saw_message && saw_board_messages,
+            "iteration {iter}: missed immediate post (msg={saw_message}, board_update={saw_board_messages})"
+        );
+    }
+
+    server.shutdown_and_join().unwrap();
+}
+
 // --- 5. Clean Shutdown Under SSE Backpressure (Stalled / Non-Reading Client) ---
 
 #[tokio::test]
@@ -1678,6 +1729,8 @@ async fn static_ui_dir_embedded_fallback_and_traversal_protection() {
 
 // --- 7. Binary Smoke (`ab ui --port 0`, `AB_UI_DIR` precedence, `ab up --ui-port 0` / `--no-ui`) ---
 
+const SUBPROCESS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn ab_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ab"))
 }
@@ -1688,6 +1741,113 @@ fn send_sigint(pid: u32) {
         .status()
         .expect("send SIGINT via kill");
     assert!(status.success(), "kill -INT {pid} failed");
+}
+
+/// RAII wrapper around a spawned `ab` child process so failed assertions, panics, or
+/// banner timeouts never leak a running background server/supervisor.
+struct ChildGuard {
+    child: Option<std::process::Child>,
+}
+
+impl ChildGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn take_stderr(&mut self) -> std::process::ChildStderr {
+        self.child
+            .as_mut()
+            .expect("child already reaped")
+            .stderr
+            .take()
+            .expect("child stderr piped")
+    }
+
+    fn try_wait(&mut self) -> Option<std::process::ExitStatus> {
+        self.child
+            .as_mut()
+            .expect("child already reaped")
+            .try_wait()
+            .expect("try_wait on subprocess")
+    }
+
+    /// Sends `SIGINT` and waits up to `timeout` for clean exit. Kills and reaps the
+    /// child on timeout so a shutdown regression fails clearly instead of hanging.
+    fn stop_and_wait_bounded(&mut self, timeout: Duration) -> std::process::ExitStatus {
+        let mut child = self.child.take().expect("child already reaped");
+        let pid = child.id();
+        send_sigint(pid);
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!(
+                            "subprocess (pid={pid}) did not exit within {timeout:?} after SIGINT (killed)"
+                        );
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("try_wait failed on subprocess (pid={pid}): {err}");
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            if matches!(child.try_wait(), Ok(None) | Err(_)) {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Builds an `ab` subprocess command fully isolated from any inherited `AB_*` environment
+/// variables (including `AB_REPO_ROOT`, `AB_BUILD`, `AB_ACTOR`, `AB_UI_DIR`, etc.),
+/// binding both `current_dir` and `AB_REPO_ROOT` explicitly to canonical `repo_root`.
+fn build_isolated_ab_command_from_env<I, K, V>(
+    repo_root: &Path,
+    args: &[&str],
+    parent_env: I,
+    extra_env: &[(&str, &OsStr)],
+) -> Command
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
+    let canonical_repo = fs::canonicalize(repo_root).expect("canonicalize temp repo root");
+    let mut cmd = Command::new(ab_bin());
+    cmd.env_clear();
+    for (k, v) in parent_env {
+        if !k.as_ref().to_string_lossy().starts_with("AB_") {
+            cmd.env(k, v);
+        }
+    }
+    cmd.args(args)
+        .current_dir(&canonical_repo)
+        .env("AB_REPO_ROOT", &canonical_repo);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    cmd
+}
+
+fn spawn_isolated_ab(repo_root: &Path, args: &[&str], extra_env: &[(&str, &OsStr)]) -> ChildGuard {
+    let mut cmd =
+        build_isolated_ab_command_from_env(repo_root, args, std::env::vars_os(), extra_env);
+    ChildGuard::new(cmd.spawn().expect("spawn isolated ab subprocess"))
 }
 
 fn parse_listening_addr(line: &str, prefix: &str) -> Option<SocketAddr> {
@@ -1712,9 +1872,51 @@ fn spawn_stderr_collector(
     (rx, handle)
 }
 
+fn wait_for_stderr_match<T, F>(
+    child: &mut ChildGuard,
+    rx: &std_mpsc::Receiver<String>,
+    timeout: Duration,
+    mut matcher: F,
+) -> T
+where
+    F: FnMut(&str) -> Option<T>,
+{
+    let deadline = Instant::now() + timeout;
+    let mut seen = Vec::new();
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(line) => {
+                if let Some(matched) = matcher(&line) {
+                    return matched;
+                }
+                seen.push(line);
+            }
+            Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(status) = child.try_wait() {
+                    while let Ok(line) = rx.try_recv() {
+                        if let Some(matched) = matcher(&line) {
+                            return matched;
+                        }
+                        seen.push(line);
+                    }
+                    panic!(
+                        "subprocess exited early ({status}) before expected stderr banner; stderr={seen:?}"
+                    );
+                }
+            }
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("subprocess stderr closed before expected banner; stderr={seen:?}");
+            }
+        }
+    }
+    panic!("timed out after {timeout:?} waiting for expected stderr banner; stderr={seen:?}");
+}
+
 #[tokio::test]
 async fn binary_smoke_ab_ui_ab_up_and_env_precedence() {
     let repo = init_temp_git_repo();
+    let canonical_repo = fs::canonicalize(repo.path()).unwrap();
+    let canonical_repo_str = canonical_repo.to_string_lossy().into_owned();
 
     let env_dir = TempDir::new().unwrap();
     fs::write(env_dir.path().join("index.html"), "FROM_AB_UI_DIR").unwrap();
@@ -1723,28 +1925,19 @@ async fn binary_smoke_ab_ui_ab_up_and_env_precedence() {
 
     // A. `ab ui --port 0` with AB_UI_DIR and AB_ACTOR=director (posts must still be authored as `user`).
     {
-        let mut child = Command::new(ab_bin())
-            .args(["ui", "--port", "0"])
-            .current_dir(repo.path())
-            .env("AB_UI_DIR", env_dir.path())
-            .env("AB_ACTOR", "director")
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn ab ui");
+        let mut child = spawn_isolated_ab(
+            repo.path(),
+            &["ui", "--port", "0"],
+            &[
+                ("AB_UI_DIR", env_dir.path().as_os_str()),
+                ("AB_ACTOR", OsStr::new("director")),
+            ],
+        );
 
-        let (rx, stderr_handle) = spawn_stderr_collector(child.stderr.take().unwrap());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut bound_addr = None;
-        while Instant::now() < deadline {
-            if let Ok(line) = rx.recv_timeout(Duration::from_millis(200))
-                && let Some(addr) = parse_listening_addr(&line, "[ab ui] web UI listening on ")
-            {
-                bound_addr = Some(addr);
-                break;
-            }
-        }
-        let addr = bound_addr.expect("ab ui listening banner on stderr");
+        let (rx, stderr_handle) = spawn_stderr_collector(child.take_stderr());
+        let addr = wait_for_stderr_match(&mut child, &rx, Duration::from_secs(10), |line| {
+            parse_listening_addr(line, "[ab ui] web UI listening on ")
+        });
 
         let idx = http_request(addr, "GET", "/", &[], None).await;
         assert_eq!(idx.status, 200);
@@ -1752,6 +1945,11 @@ async fn binary_smoke_ab_ui_ab_up_and_env_precedence() {
 
         let ov = http_request(addr, "GET", "/api/overview", &[], None).await;
         assert_eq!(ov.status, 200);
+        assert_eq!(
+            ov.json()["repo_root"],
+            canonical_repo_str,
+            "ab ui must serve the isolated temp repo, not an inherited host repo"
+        );
 
         let post = http_request(
             addr,
@@ -1762,10 +1960,23 @@ async fn binary_smoke_ab_ui_ab_up_and_env_precedence() {
         )
         .await;
         assert_eq!(post.status, 201);
-        assert_eq!(post.json()["author"], "user");
+        let post_json = post.json();
+        assert_eq!(post_json["author"], "user");
+        let posted_id = post_json["id"].as_i64().unwrap();
 
-        send_sigint(child.id());
-        let status = child.wait().expect("wait ab ui");
+        // Confirm the message was persisted in this temp repo's Board.
+        let board = Board::open(&board_db_path(&canonical_repo)).unwrap();
+        let msgs = board
+            .read_messages(Some("general"), None, None, 50)
+            .unwrap();
+        assert!(
+            msgs.iter().any(|m| {
+                m.id == posted_id && m.author == "user" && m.body == "Hello from smoke test"
+            }),
+            "expected posted smoke message #{posted_id} in temp repo Board, found: {msgs:?}"
+        );
+
+        let status = child.stop_and_wait_bounded(SUBPROCESS_SHUTDOWN_TIMEOUT);
         assert!(
             status.success(),
             "ab ui should exit cleanly on SIGINT: {status}"
@@ -1775,72 +1986,54 @@ async fn binary_smoke_ab_ui_ab_up_and_env_precedence() {
 
     // B. `--ui-dir` overrides `AB_UI_DIR`.
     {
-        let mut child = Command::new(ab_bin())
-            .args([
+        let mut child = spawn_isolated_ab(
+            repo.path(),
+            &[
                 "ui",
                 "--port",
                 "0",
                 "--ui-dir",
                 cli_dir.path().to_str().unwrap(),
-            ])
-            .current_dir(repo.path())
-            .env("AB_UI_DIR", env_dir.path())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn ab ui --ui-dir");
+            ],
+            &[("AB_UI_DIR", env_dir.path().as_os_str())],
+        );
 
-        let (rx, stderr_handle) = spawn_stderr_collector(child.stderr.take().unwrap());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut bound_addr = None;
-        while Instant::now() < deadline {
-            if let Ok(line) = rx.recv_timeout(Duration::from_millis(200))
-                && let Some(addr) = parse_listening_addr(&line, "[ab ui] web UI listening on ")
-            {
-                bound_addr = Some(addr);
-                break;
-            }
-        }
-        let addr = bound_addr.expect("ab ui listening banner");
+        let (rx, stderr_handle) = spawn_stderr_collector(child.take_stderr());
+        let addr = wait_for_stderr_match(&mut child, &rx, Duration::from_secs(10), |line| {
+            parse_listening_addr(line, "[ab ui] web UI listening on ")
+        });
+
+        let ov = http_request(addr, "GET", "/api/overview", &[], None).await;
+        assert_eq!(ov.status, 200);
+        assert_eq!(ov.json()["repo_root"], canonical_repo_str);
+
         let idx = http_request(addr, "GET", "/", &[], None).await;
         assert_eq!(idx.status, 200);
         assert_eq!(idx.text(), "FROM_CLI_UI_DIR");
 
-        send_sigint(child.id());
-        let status = child.wait().expect("wait ab ui");
+        let status = child.stop_and_wait_bounded(SUBPROCESS_SHUTDOWN_TIMEOUT);
         assert!(status.success());
         let _ = stderr_handle.join();
     }
 
     // C. `ab up --ui-port 0` starts web UI and shuts down cleanly on SIGINT.
     {
-        let mut child = Command::new(ab_bin())
-            .args(["up", "--ui-port", "0"])
-            .current_dir(repo.path())
-            .env_remove("AB_UI_DIR")
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn ab up --ui-port 0");
+        let mut child = spawn_isolated_ab(repo.path(), &["up", "--ui-port", "0"], &[]);
 
-        let (rx, stderr_handle) = spawn_stderr_collector(child.stderr.take().unwrap());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut bound_addr = None;
-        while Instant::now() < deadline {
-            if let Ok(line) = rx.recv_timeout(Duration::from_millis(200))
-                && let Some(addr) = parse_listening_addr(&line, "[ab up] web UI listening on ")
-            {
-                bound_addr = Some(addr);
-                break;
-            }
-        }
-        let addr = bound_addr.expect("ab up web UI listening banner");
+        let (rx, stderr_handle) = spawn_stderr_collector(child.take_stderr());
+        let addr = wait_for_stderr_match(&mut child, &rx, Duration::from_secs(10), |line| {
+            parse_listening_addr(line, "[ab up] web UI listening on ")
+        });
 
         let ov = http_request(addr, "GET", "/api/overview", &[], None).await;
         assert_eq!(ov.status, 200);
+        assert_eq!(
+            ov.json()["repo_root"],
+            canonical_repo_str,
+            "ab up must supervise the isolated temp repo"
+        );
 
-        send_sigint(child.id());
-        let status = child.wait().expect("wait ab up");
+        let status = child.stop_and_wait_bounded(SUBPROCESS_SHUTDOWN_TIMEOUT);
         assert!(
             status.success(),
             "ab up should exit cleanly on SIGINT: {status}"
@@ -1848,31 +2041,22 @@ async fn binary_smoke_ab_ui_ab_up_and_env_precedence() {
         let _ = stderr_handle.join();
     }
 
-    // D. `ab up --no-ui` emits no web UI listening line.
+    // D. `ab up --no-ui` emits no web UI listening line and supervises the temp repo.
     {
-        let mut child = Command::new(ab_bin())
-            .args(["up", "--no-ui"])
-            .current_dir(repo.path())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn ab up --no-ui");
+        let mut child = spawn_isolated_ab(repo.path(), &["up", "--no-ui"], &[]);
 
-        let (rx, stderr_handle) = spawn_stderr_collector(child.stderr.take().unwrap());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut saw_supervising = false;
-        while Instant::now() < deadline {
-            if let Ok(line) = rx.recv_timeout(Duration::from_millis(200))
-                && line.contains("[ab up] supervising ")
-            {
-                saw_supervising = true;
-                break;
-            }
-        }
-        assert!(saw_supervising, "expected [ab up] supervising banner");
+        let (rx, stderr_handle) = spawn_stderr_collector(child.take_stderr());
+        let supervising_line =
+            wait_for_stderr_match(&mut child, &rx, Duration::from_secs(10), |line| {
+                line.contains("[ab up] supervising ")
+                    .then(|| line.to_string())
+            });
+        assert!(
+            supervising_line.contains(&canonical_repo_str),
+            "expected [ab up] supervising temp repo `{canonical_repo_str}`, got: {supervising_line}"
+        );
 
-        send_sigint(child.id());
-        let status = child.wait().expect("wait ab up --no-ui");
+        let status = child.stop_and_wait_bounded(SUBPROCESS_SHUTDOWN_TIMEOUT);
         assert!(status.success());
         let lines = stderr_handle.join().unwrap();
         assert!(
@@ -1880,4 +2064,123 @@ async fn binary_smoke_ab_ui_ab_up_and_env_precedence() {
             "expected no web UI listening banner with --no-ui, got: {lines:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn binary_subprocess_isolation_strips_inherited_ab_env_and_protects_decoy_repo() {
+    let decoy_repo = init_temp_git_repo();
+    let target_repo = init_temp_git_repo();
+    let decoy_canonical = fs::canonicalize(decoy_repo.path()).unwrap();
+    let target_canonical = fs::canonicalize(target_repo.path()).unwrap();
+    let target_canonical_str = target_canonical.to_string_lossy().into_owned();
+
+    let decoy_ui_dir = TempDir::new().unwrap();
+    fs::write(decoy_ui_dir.path().join("index.html"), "DECOY_UI_CONTENT").unwrap();
+
+    // Simulate a parent environment containing inherited AB_* vars pointing at the
+    // temporary decoy repo (never referencing the actual host repo).
+    let mut simulated_parent_env: Vec<(OsString, OsString)> = std::env::vars_os()
+        .filter(|(k, _)| !k.to_string_lossy().starts_with("AB_"))
+        .collect();
+    simulated_parent_env.push((
+        OsString::from("AB_REPO_ROOT"),
+        decoy_canonical.as_os_str().to_os_string(),
+    ));
+    simulated_parent_env.push((OsString::from("AB_BUILD"), OsString::from("decoy-build")));
+    simulated_parent_env.push((OsString::from("AB_ACTOR"), OsString::from("director")));
+    simulated_parent_env.push((
+        OsString::from("AB_UI_DIR"),
+        decoy_ui_dir.path().as_os_str().to_os_string(),
+    ));
+    simulated_parent_env.push((
+        OsString::from("AB_EXTRA_MARKER"),
+        OsString::from("must-be-stripped"),
+    ));
+
+    let mut cmd = build_isolated_ab_command_from_env(
+        target_repo.path(),
+        &["ui", "--port", "0"],
+        simulated_parent_env,
+        &[],
+    );
+
+    // Directly verify the Command environment map stripped every decoy AB_* var
+    // and bound AB_REPO_ROOT to canonical target_repo.
+    let child_envs: HashMap<String, Option<OsString>> = cmd
+        .get_envs()
+        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(OsStr::to_os_string)))
+        .collect();
+    assert_eq!(
+        child_envs.get("AB_REPO_ROOT").and_then(|v| v.as_deref()),
+        Some(target_canonical.as_os_str())
+    );
+    for stripped in ["AB_BUILD", "AB_ACTOR", "AB_UI_DIR", "AB_EXTRA_MARKER"] {
+        assert!(
+            !child_envs.contains_key(stripped),
+            "expected inherited {stripped} to be stripped from isolated subprocess env"
+        );
+    }
+
+    let mut child = ChildGuard::new(cmd.spawn().expect("spawn isolated ab ui against target"));
+    let (rx, stderr_handle) = spawn_stderr_collector(child.take_stderr());
+    let addr = wait_for_stderr_match(&mut child, &rx, Duration::from_secs(10), |line| {
+        parse_listening_addr(line, "[ab ui] web UI listening on ")
+    });
+
+    // Overview must report target_repo, never decoy_repo.
+    let ov = http_request(addr, "GET", "/api/overview", &[], None).await;
+    assert_eq!(ov.status, 200);
+    assert_eq!(ov.json()["repo_root"], target_canonical_str);
+    assert_ne!(
+        ov.json()["repo_root"],
+        decoy_canonical.to_string_lossy().as_ref()
+    );
+
+    // Stripped AB_UI_DIR must not serve DECOY_UI_CONTENT.
+    let idx = http_request(addr, "GET", "/", &[], None).await;
+    assert_eq!(idx.status, 200);
+    assert!(
+        !idx.text().contains("DECOY_UI_CONTENT"),
+        "inherited AB_UI_DIR leaked into subprocess"
+    );
+
+    // Post a message and verify it lands ONLY in target_repo's Board while decoy_repo stays untouched.
+    let post = http_request(
+        addr,
+        "POST",
+        "/api/channels/general/messages",
+        &[("Content-Type", "application/json")],
+        Some(br#"{"body":"Isolated target message"}"#),
+    )
+    .await;
+    assert_eq!(post.status, 201);
+    assert_eq!(post.json()["author"], "user");
+    let posted_id = post.json()["id"].as_i64().unwrap();
+
+    let status = child.stop_and_wait_bounded(SUBPROCESS_SHUTDOWN_TIMEOUT);
+    assert!(
+        status.success(),
+        "isolated ab ui should exit cleanly on SIGINT: {status}"
+    );
+    let _ = stderr_handle.join();
+
+    let target_board = Board::open(&board_db_path(&target_canonical)).unwrap();
+    let target_msgs = target_board
+        .read_messages(Some("general"), None, None, 50)
+        .unwrap();
+    assert!(
+        target_msgs
+            .iter()
+            .any(|m| m.id == posted_id && m.body == "Isolated target message"),
+        "expected message #{posted_id} in target repo Board, found: {target_msgs:?}"
+    );
+
+    let decoy_board = Board::open(&board_db_path(&decoy_canonical)).unwrap();
+    let decoy_msgs = decoy_board
+        .read_messages(Some("general"), None, None, 50)
+        .unwrap();
+    assert!(
+        decoy_msgs.is_empty(),
+        "decoy repo Board must remain completely untouched, found: {decoy_msgs:?}"
+    );
 }
