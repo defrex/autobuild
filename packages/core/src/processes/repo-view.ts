@@ -155,6 +155,9 @@ export class RepoViewStore implements BuildStore {
    * `buildFacts` last read them in this epoch, with this view's append count
    * for the build and its record's `updatedAt` at that read. Only
    * `servedBuildFacts` serves them; `buildFacts` always reads. */
+  /** Named builds' entries `buildEntries` read outside the listing (#1512),
+   * dropped by any write or change note naming the build and by a new epoch. */
+  private readonly entryCache = new Map<string, { record: BuildRecord; digest: BuildDigest }>()
   private retained?: Map<
     string,
     {
@@ -191,6 +194,7 @@ export class RepoViewStore implements BuildStore {
     this.epoch++
     await this.refreshJournal()
     await this.metaChain.run(async () => {
+      this.entryCache.clear()
       this.recordsDirty = false
       this.dirtyRecords.clear()
       this.discoveryDirty = false
@@ -206,7 +210,10 @@ export class RepoViewStore implements BuildStore {
   async refreshOpen(): Promise<void> {
     this.epoch++
     await this.refreshJournal()
-    await this.metaChain.run(() => this.readOpen())
+    await this.metaChain.run(() => {
+      this.entryCache.clear()
+      return this.readOpen()
+    })
   }
   private async readOpen(): Promise<void> {
     const epoch = this.epoch
@@ -403,6 +410,54 @@ export class RepoViewStore implements BuildStore {
       return structuredClone(this.discovery)
     })
   }
+  /** The named builds of this view's repository with their digests, in
+   * listing order (creation, then slug), for lookups an indexed query already
+   * narrowed (#1512). Never lists the repository: a build this epoch's
+   * listing holds clean costs nothing; any other costs one record read and
+   * one persisted digest read, cached until a write, change note or new epoch
+   * names it. A gone build or another repository's is omitted. */
+  async buildEntries(
+    slugs: Iterable<string>,
+  ): Promise<{ record: BuildRecord; digest: BuildDigest }[]> {
+    const wanted = [...new Set(slugs)]
+    if (wanted.length === 0) return []
+    return this.metaChain.run(async () => {
+      const listed =
+        this.initialized && !this.recordsDirty && !this.discoveryDirty
+          ? new Map(this.records.map((record) => [record.slug, record]))
+          : undefined
+      const entries: { record: BuildRecord; digest: BuildDigest }[] = []
+      for (const slug of wanted) {
+        const record = listed?.get(slug)
+        const digest = this.discovery.get(slug)
+        if (
+          record !== undefined &&
+          digest !== undefined &&
+          !this.dirtyRecords.has(slug) &&
+          !this.dirtyDigests.has(slug)
+        ) {
+          if (record.repo === this.repo) entries.push({ record, digest })
+          continue
+        }
+        let entry = this.entryCache.get(slug)
+        if (entry === undefined) {
+          const read = await this.backing.getBuild(slug)
+          if (read === null || read.repo !== this.repo) continue
+          const digests = await readPersistedBuildDigests(this.backing, this.repo, [read])
+          entry = { record: read, digest: digests.get(slug)! }
+          this.entryCache.set(slug, entry)
+        }
+        entries.push(entry)
+      }
+      return structuredClone(
+        entries.sort(
+          (a, b) =>
+            a.record.createdAt.localeCompare(b.record.createdAt) ||
+            a.record.slug.localeCompare(b.record.slug),
+        ),
+      )
+    })
+  }
   async getEvents(
     slug: string,
     sinceSeq = 0,
@@ -549,6 +604,7 @@ export class RepoViewStore implements BuildStore {
   noteChanged(slugs: Iterable<string>): void {
     for (const slug of slugs) {
       this.openDirty = true
+      this.entryCache.delete(slug)
       this.dirtyRecords.add(slug)
       this.dirtyDigests.add(slug)
     }
@@ -557,6 +613,7 @@ export class RepoViewStore implements BuildStore {
    * `recordOnly` (a lease change), its log. */
   private invalidate(slug: string, recordOnly = false): void {
     this.openDirty = true
+    this.entryCache.delete(slug)
     this.dirtyRecords.add(slug)
     if (recordOnly) return
     this.dirtyDigests.add(slug)

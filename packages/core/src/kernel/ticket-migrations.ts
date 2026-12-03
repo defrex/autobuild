@@ -86,6 +86,26 @@ export function resolveTicketRef(
   )
   return destination === 'database' ? { ...current, source: 'database' } : current
 }
+/** Every ticket id that may resolve to `target` through the recorded
+ * migrations, `target` included: the reverse closure of the mappings
+ * (identity migrations ignored), sorted. Ids only, across sources, so the
+ * answer is a superset; callers confirm each build with `resolveTicketRef`.
+ * Indexed creation-id lookups (#1512) query each one. */
+export function ticketIdsResolvingTo(state: TicketMigrations, target: string): string[] {
+  const ids = new Set([target])
+  for (let grown = true; grown; ) {
+    grown = false
+    for (const m of state.migrations) {
+      if (m.from === m.to) continue
+      for (const [id, next] of Object.entries(m.mapping))
+        if (ids.has(next) && !ids.has(id)) {
+          ids.add(id)
+          grown = true
+        }
+    }
+  }
+  return [...ids].sort()
+}
 export function migrationIdentity(state: TicketMigrations, destination: string) {
   return (ref: TicketRef, build?: string): string => {
     try {
