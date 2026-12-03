@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -12,6 +12,7 @@ use autobuild::cli::{BuildCmd, Cli, Commands, MergeCmd, MsgCmd, TicketCmd, Timer
 use autobuild::runner::launch_interactive_director;
 use autobuild::service::{Service, parse_duration_seconds};
 use autobuild::supervisor::Supervisor;
+use autobuild::web::{WebServerConfig, spawn_web_server};
 
 fn print_json<T: Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
@@ -54,13 +55,43 @@ fn main() -> Result<()> {
             }
         }
 
-        Commands::Up => {
+        Commands::Up {
+            no_ui,
+            ui_host,
+            ui_port,
+        } => {
             let _ = svc.open_board()?;
+            let ui_enabled = !no_ui && svc.config.ui.enabled;
+            let web_server = if ui_enabled {
+                let host = ui_host.unwrap_or_else(|| svc.config.ui.host.clone());
+                let port = ui_port.unwrap_or(svc.config.ui.port);
+                let server = spawn_web_server(WebServerConfig {
+                    repo_root: svc.repo_root.clone(),
+                    host,
+                    port,
+                    ui_dir: None,
+                })?;
+                eprintln!("[ab up] web UI listening on {}", server.url);
+                if !server.addr.ip().is_loopback() {
+                    eprintln!(
+                        "[ab up] warning: web UI is bound to non-loopback address {} without authentication",
+                        server.addr
+                    );
+                }
+                Some(server)
+            } else {
+                None
+            };
+
             let shutdown = Arc::new(AtomicBool::new(false));
             let s_clone = Arc::clone(&shutdown);
+            let web_shutdown = web_server.as_ref().map(|s| s.shutdown_trigger());
             ctrlc::set_handler(move || {
                 eprintln!("\n[ab up] shutting down...");
                 s_clone.store(true, Ordering::SeqCst);
+                if let Some(tx) = &web_shutdown {
+                    let _ = tx.send(true);
+                }
             })?;
             eprintln!(
                 "[ab up] supervising {} (base_branch={}, director_mode={:?}, max_concurrent_turns={})",
@@ -70,7 +101,53 @@ fn main() -> Result<()> {
                 svc.config.runtime.max_concurrent_turns
             );
             let mut sup = Supervisor::new(svc.repo_root.clone(), svc.config.clone());
-            sup.run_until_shutdown(shutdown)?;
+            let sup_res = sup.run_until_shutdown(shutdown);
+            let web_res = match web_server {
+                Some(server) => server.shutdown_and_join(),
+                None => Ok(()),
+            };
+            sup_res?;
+            web_res?;
+        }
+
+        Commands::Ui { host, port, ui_dir } => {
+            let _ = svc.open_board()?;
+            let host = host.unwrap_or_else(|| svc.config.ui.host.clone());
+            let port = port.unwrap_or(svc.config.ui.port);
+            let server = spawn_web_server(WebServerConfig {
+                repo_root: svc.repo_root.clone(),
+                host,
+                port,
+                ui_dir,
+            })?;
+            eprintln!("[ab ui] web UI listening on {}", server.url);
+            if !server.addr.ip().is_loopback() {
+                eprintln!(
+                    "[ab ui] warning: web UI is bound to non-loopback address {} without authentication",
+                    server.addr
+                );
+            }
+
+            let pair = Arc::new((Mutex::new(false), Condvar::new()));
+            let pair_clone = Arc::clone(&pair);
+            let web_shutdown = server.shutdown_trigger();
+            ctrlc::set_handler(move || {
+                eprintln!("\n[ab ui] shutting down...");
+                let _ = web_shutdown.send(true);
+                let (lock, cvar) = &*pair_clone;
+                if let Ok(mut stopped) = lock.lock() {
+                    *stopped = true;
+                    cvar.notify_all();
+                }
+            })?;
+
+            let (lock, cvar) = &*pair;
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*stopped {
+                stopped = cvar.wait(stopped).unwrap_or_else(|e| e.into_inner());
+            }
+            drop(stopped);
+            server.shutdown_and_join()?;
         }
 
         Commands::Director => {

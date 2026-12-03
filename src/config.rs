@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -25,6 +26,7 @@ pub struct Config {
     pub base_branch: String,
     pub director: DirectorConfig,
     pub runtime: RuntimeConfig,
+    pub ui: UiConfig,
     pub commands: CommandsConfig,
     pub verify: VerifyConfig,
     pub roles: BTreeMap<String, RoleConfig>,
@@ -61,6 +63,7 @@ impl Default for Config {
             base_branch: "main".to_string(),
             director: DirectorConfig::default(),
             runtime: RuntimeConfig::default(),
+            ui: UiConfig::default(),
             commands: CommandsConfig::default(),
             verify: VerifyConfig::default(),
             roles,
@@ -115,6 +118,40 @@ impl Default for RuntimeConfig {
             lease_ttl_seconds: 3600,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            host: "127.0.0.1".to_string(),
+            port: 4242,
+        }
+    }
+}
+
+/// Parses a bind host string into an [`IpAddr`] without performing blocking DNS lookups.
+///
+/// Accepts `"localhost"` (case-insensitive, resolving to `127.0.0.1`) or any valid IPv4/IPv6
+/// address literal. Rejects empty strings, whitespace, URLs, `host:port`, and arbitrary hostnames.
+pub fn parse_bind_host(host: &str) -> Result<IpAddr> {
+    if host.is_empty() || host.chars().any(char::is_whitespace) {
+        bail!("bind host must not be empty or contain whitespace");
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+    host.parse::<IpAddr>().map_err(|_| {
+        anyhow::anyhow!("invalid bind host `{host}` (expected an IP address or `localhost`)")
+    })
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +240,7 @@ impl Config {
         if self.runtime.lease_ttl_seconds > MAX_LEASE_TTL_SECONDS {
             bail!("autobuild.toml: runtime.lease_ttl_seconds must be <= {MAX_LEASE_TTL_SECONDS}");
         }
+        parse_bind_host(&self.ui.host).context("autobuild.toml: ui.host is invalid")?;
         Ok(())
     }
 
@@ -263,6 +301,11 @@ runner = "claude"
 max_concurrent_turns = 4
 default_turns_budget = 25
 turn_timeout_seconds = 1800
+
+[ui]
+enabled = true
+host = "127.0.0.1"
+port = 4242
 
 [verify]
 {verify_block}
@@ -339,5 +382,57 @@ mod tests {
     fn from_toml_bytes_rejects_invalid_utf8() {
         let err = Config::from_toml_bytes(&[0xff, 0xfe], Path::new("autobuild.toml")).unwrap_err();
         assert!(err.to_string().contains("UTF-8"));
+    }
+
+    #[test]
+    fn ui_config_defaults_parsing_and_validation() {
+        // Omitting [ui] preserves defaults.
+        let cfg = Config::from_toml_bytes(b"base_branch = \"main\"\n", Path::new("autobuild.toml"))
+            .unwrap();
+        assert!(cfg.ui.enabled);
+        assert_eq!(cfg.ui.host, "127.0.0.1");
+        assert_eq!(cfg.ui.port, 4242);
+
+        // default_toml includes [ui] and parses cleanly.
+        let default_raw = Config::default_toml("main-v2", &["cargo test"]);
+        let parsed_default =
+            Config::from_toml_bytes(default_raw.as_bytes(), Path::new("autobuild.toml")).unwrap();
+        assert_eq!(parsed_default.ui, UiConfig::default());
+
+        // Custom valid hosts and ephemeral port 0.
+        for (host, expected_ip) in [
+            ("127.0.0.1", IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            ("localhost", IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            ("LocalHost", IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            ("::1", "::1".parse::<IpAddr>().unwrap()),
+            ("0.0.0.0", "0.0.0.0".parse::<IpAddr>().unwrap()),
+        ] {
+            let raw = format!(
+                "base_branch = \"main\"\n[ui]\nenabled = false\nhost = \"{host}\"\nport = 0\n"
+            );
+            let cfg = Config::from_toml_bytes(raw.as_bytes(), Path::new("autobuild.toml")).unwrap();
+            assert!(!cfg.ui.enabled);
+            assert_eq!(cfg.ui.port, 0);
+            assert_eq!(parse_bind_host(&cfg.ui.host).unwrap(), expected_ip);
+        }
+
+        // Invalid hosts are rejected with autobuild.toml: ui.host context.
+        for bad_host in [
+            "",
+            "   ",
+            "127.0.0.1:4242",
+            "http://127.0.0.1",
+            "example.com",
+            "127.0.0.1 ",
+        ] {
+            let raw = format!("base_branch = \"main\"\n[ui]\nhost = \"{bad_host}\"\n");
+            let err =
+                Config::from_toml_bytes(raw.as_bytes(), Path::new("autobuild.toml")).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("ui.host"),
+                "expected ui.host context for `{bad_host}`, got: {msg}"
+            );
+        }
     }
 }

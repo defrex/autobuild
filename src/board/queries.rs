@@ -6,9 +6,10 @@ use rusqlite::{OptionalExtension, Row, params};
 use uuid::Uuid;
 
 use super::{
-    AbortBuildStats, Attachment, Board, Build, Channel, ChannelUnread, CommandResultRecord, Lease,
-    Message, PostOptions, SpecialistJob, Ticket, Timer, TurnRun, TurnUsage, VerifyReceipt, Wake,
-    build_channel_id, new_turn_id, normalize_channel_id, now_rfc3339, turn_transcript_rel_path,
+    AbortBuildStats, Attachment, Board, BoardChangeSnapshot, Build, Channel, ChannelUnread,
+    CommandResultRecord, Lease, Message, PostOptions, SpecialistJob, Ticket, Timer, TurnRun,
+    TurnUsage, VerifyReceipt, Wake, build_channel_id, new_turn_id, normalize_channel_id,
+    now_rfc3339, turn_transcript_rel_path,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2166,6 +2167,317 @@ impl Board {
     pub fn list_running_turns(&self) -> Result<Vec<TurnRun>> {
         self.list_active_turn_runs()
     }
+
+    pub fn get_turn_runs_by_ids(&self, ids: &[String]) -> Result<Vec<TurnRun>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        // Chunk parameters to remain comfortably below SQLite's bind-variable limit.
+        for chunk in ids.chunks(500) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT * FROM turn_runs WHERE id IN ({placeholders}) ORDER BY started_at ASC, rowid ASC"
+            );
+            let mut stmt = self.conn().prepare(&sql)?;
+            let params_iter = rusqlite::params_from_iter(chunk.iter());
+            let rows = stmt.query_map(params_iter, row_to_turn_run)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Computes per-table 128-bit FNV-1a digests over retained Board rows in
+    /// deterministic primary-key order for `/api/events` delta detection.
+    pub fn change_snapshot(&self, actor: &str) -> Result<BoardChangeSnapshot> {
+        let (latest_message_id, message_count): (i64, i64) = self.conn().query_row(
+            "SELECT COALESCE(MAX(id), 0), COUNT(*) FROM messages",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+
+        let mut builds_h = Fnv1a128::new();
+        {
+            let mut stmt = self.conn().prepare(
+                "SELECT id, slug, ticket_id, target_branch, branch, worktree_path,
+                        status, stage, summary, head_sha, verify_receipt_id, verify_sha,
+                        verify_status, blocked_reason, turns_used, turns_budget,
+                        merge_approved_by, merge_approved_sha, merge_approved_at,
+                        created_at, updated_at
+                 FROM builds
+                 ORDER BY id ASC",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                builds_h.hash_str(&row.get::<_, String>(0)?);
+                builds_h.hash_str(&row.get::<_, String>(1)?);
+                builds_h.hash_opt_str(row.get::<_, Option<String>>(2)?.as_deref());
+                builds_h.hash_str(&row.get::<_, String>(3)?);
+                builds_h.hash_str(&row.get::<_, String>(4)?);
+                builds_h.hash_str(&row.get::<_, String>(5)?);
+                builds_h.hash_str(&row.get::<_, String>(6)?);
+                builds_h.hash_str(&row.get::<_, String>(7)?);
+                builds_h.hash_str(&row.get::<_, String>(8)?);
+                builds_h.hash_opt_str(row.get::<_, Option<String>>(9)?.as_deref());
+                builds_h.hash_opt_str(row.get::<_, Option<String>>(10)?.as_deref());
+                builds_h.hash_opt_str(row.get::<_, Option<String>>(11)?.as_deref());
+                builds_h.hash_str(&row.get::<_, String>(12)?);
+                builds_h.hash_opt_str(row.get::<_, Option<String>>(13)?.as_deref());
+                builds_h.hash_i64(row.get(14)?);
+                builds_h.hash_i64(row.get(15)?);
+                builds_h.hash_opt_str(row.get::<_, Option<String>>(16)?.as_deref());
+                builds_h.hash_opt_str(row.get::<_, Option<String>>(17)?.as_deref());
+                builds_h.hash_opt_str(row.get::<_, Option<String>>(18)?.as_deref());
+                builds_h.hash_str(&row.get::<_, String>(19)?);
+                builds_h.hash_str(&row.get::<_, String>(20)?);
+            }
+        }
+
+        let mut tickets_h = Fnv1a128::new();
+        {
+            let mut stmt = self.conn().prepare(
+                "SELECT id, title, body, status, target_branch, created_at, updated_at
+                 FROM tickets
+                 ORDER BY id ASC",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                tickets_h.hash_str(&row.get::<_, String>(0)?);
+                tickets_h.hash_str(&row.get::<_, String>(1)?);
+                tickets_h.hash_str(&row.get::<_, String>(2)?);
+                tickets_h.hash_str(&row.get::<_, String>(3)?);
+                tickets_h.hash_str(&row.get::<_, String>(4)?);
+                tickets_h.hash_str(&row.get::<_, String>(5)?);
+                tickets_h.hash_str(&row.get::<_, String>(6)?);
+            }
+        }
+
+        let mut channels_h = Fnv1a128::new();
+        {
+            let mut stmt = self.conn().prepare(
+                "SELECT id, kind, build_id, pinned_summary, created_at
+                 FROM channels
+                 ORDER BY id ASC",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                channels_h.hash_str(&row.get::<_, String>(0)?);
+                channels_h.hash_str(&row.get::<_, String>(1)?);
+                channels_h.hash_opt_str(row.get::<_, Option<String>>(2)?.as_deref());
+                channels_h.hash_opt_str(row.get::<_, Option<String>>(3)?.as_deref());
+                channels_h.hash_str(&row.get::<_, String>(4)?);
+            }
+        }
+
+        let mut wakes_h = Fnv1a128::new();
+        {
+            let (total_wakes, max_wake_id, max_processed_at): (i64, i64, Option<String>) =
+                self.conn().query_row(
+                    "SELECT COUNT(*), COALESCE(MAX(id), 0), MAX(processed_at) FROM wakes",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+            wakes_h.hash_i64(total_wakes);
+            wakes_h.hash_i64(max_wake_id);
+            wakes_h.hash_opt_str(max_processed_at.as_deref());
+
+            let mut stmt = self.conn().prepare(
+                "SELECT id, target, reason, channel_id, message_id, status, created_at, processed_at
+                 FROM wakes
+                 WHERE status != 'done'
+                 ORDER BY id ASC",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                wakes_h.hash_i64(row.get(0)?);
+                wakes_h.hash_str(&row.get::<_, String>(1)?);
+                wakes_h.hash_str(&row.get::<_, String>(2)?);
+                wakes_h.hash_opt_str(row.get::<_, Option<String>>(3)?.as_deref());
+                wakes_h.hash_opt_i64(row.get(4)?);
+                wakes_h.hash_str(&row.get::<_, String>(5)?);
+                wakes_h.hash_str(&row.get::<_, String>(6)?);
+                wakes_h.hash_opt_str(row.get::<_, Option<String>>(7)?.as_deref());
+            }
+        }
+
+        let mut jobs_h = Fnv1a128::new();
+        {
+            let mut stmt = self.conn().prepare(
+                "SELECT id, build_id, role, thread_id, write_access, status, exit_code,
+                        transcript_path, result_summary, created_at, started_at, ended_at
+                 FROM specialist_jobs
+                 ORDER BY id ASC",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                jobs_h.hash_str(&row.get::<_, String>(0)?);
+                jobs_h.hash_str(&row.get::<_, String>(1)?);
+                jobs_h.hash_str(&row.get::<_, String>(2)?);
+                jobs_h.hash_opt_i64(row.get(3)?);
+                jobs_h.hash_i64(row.get(4)?);
+                jobs_h.hash_str(&row.get::<_, String>(5)?);
+                jobs_h.hash_opt_i64(row.get::<_, Option<i32>>(6)?.map(i64::from));
+                jobs_h.hash_opt_str(row.get::<_, Option<String>>(7)?.as_deref());
+                jobs_h.hash_opt_str(row.get::<_, Option<String>>(8)?.as_deref());
+                jobs_h.hash_str(&row.get::<_, String>(9)?);
+                jobs_h.hash_opt_str(row.get::<_, Option<String>>(10)?.as_deref());
+                jobs_h.hash_opt_str(row.get::<_, Option<String>>(11)?.as_deref());
+            }
+        }
+
+        let mut receipts_h = Fnv1a128::new();
+        {
+            let mut stmt = self.conn().prepare(
+                "SELECT id, build_id, commit_sha, tree_sha, clean, passed, commands_json, log_path, created_at
+                 FROM verify_receipts
+                 ORDER BY id ASC",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                receipts_h.hash_str(&row.get::<_, String>(0)?);
+                receipts_h.hash_str(&row.get::<_, String>(1)?);
+                receipts_h.hash_str(&row.get::<_, String>(2)?);
+                receipts_h.hash_str(&row.get::<_, String>(3)?);
+                receipts_h.hash_i64(row.get(4)?);
+                receipts_h.hash_i64(row.get(5)?);
+                receipts_h.hash_str(&row.get::<_, String>(6)?);
+                receipts_h.hash_str(&row.get::<_, String>(7)?);
+                receipts_h.hash_str(&row.get::<_, String>(8)?);
+            }
+        }
+
+        let mut turns_h = Fnv1a128::new();
+        {
+            let mut stmt = self.conn().prepare(
+                "SELECT id, actor, build_id, runner, model, started_at, ended_at,
+                        exit_code, duration_ms, transcript_path,
+                        input_tokens, output_tokens, cached_tokens, total_tokens
+                 FROM turn_runs
+                 ORDER BY id ASC",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                turns_h.hash_str(&row.get::<_, String>(0)?);
+                turns_h.hash_str(&row.get::<_, String>(1)?);
+                turns_h.hash_opt_str(row.get::<_, Option<String>>(2)?.as_deref());
+                turns_h.hash_str(&row.get::<_, String>(3)?);
+                turns_h.hash_opt_str(row.get::<_, Option<String>>(4)?.as_deref());
+                turns_h.hash_str(&row.get::<_, String>(5)?);
+                turns_h.hash_opt_str(row.get::<_, Option<String>>(6)?.as_deref());
+                turns_h.hash_opt_i64(row.get::<_, Option<i32>>(7)?.map(i64::from));
+                turns_h.hash_opt_i64(row.get(8)?);
+                turns_h.hash_opt_str(row.get::<_, Option<String>>(9)?.as_deref());
+                turns_h.hash_opt_i64(row.get(10)?);
+                turns_h.hash_opt_i64(row.get(11)?);
+                turns_h.hash_opt_i64(row.get(12)?);
+                turns_h.hash_opt_i64(row.get(13)?);
+            }
+        }
+
+        let mut cursors_h = Fnv1a128::new();
+        {
+            let mut stmt = self.conn().prepare(
+                "SELECT channel_id, last_read_message_id
+                 FROM actor_cursors
+                 WHERE actor = ?1
+                 ORDER BY channel_id ASC",
+            )?;
+            let mut rows = stmt.query(params![actor])?;
+            while let Some(row) = rows.next()? {
+                cursors_h.hash_str(&row.get::<_, String>(0)?);
+                cursors_h.hash_i64(row.get(1)?);
+            }
+        }
+
+        Ok(BoardChangeSnapshot {
+            latest_message_id,
+            message_count,
+            builds_digest: builds_h.finish(),
+            tickets_digest: tickets_h.finish(),
+            channels_digest: channels_h.finish(),
+            wakes_digest: wakes_h.finish(),
+            jobs_digest: jobs_h.finish(),
+            receipts_digest: receipts_h.finish(),
+            turns_digest: turns_h.finish(),
+            user_cursors_digest: cursors_h.finish(),
+        })
+    }
+
+    /// Reads a consistent WAL read snapshot of the Board state needed to initialize
+    /// an `/api/events` SSE baseline (`BoardChangeSnapshot`, all active turns, and
+    /// the newest 50 recent turns) within a single deferred read transaction.
+    pub fn events_baseline_snapshot(
+        &self,
+        actor: &str,
+    ) -> Result<(BoardChangeSnapshot, Vec<TurnRun>, Vec<TurnRun>)> {
+        let tx = self.conn().unchecked_transaction()?;
+        let snapshot = self.change_snapshot(actor)?;
+        let active = self.list_active_turn_runs()?;
+        let recent = self.list_turn_runs(None, 50)?;
+        tx.commit()?;
+        Ok((snapshot, active, recent))
+    }
+}
+
+struct Fnv1a128(u128);
+
+impl Fnv1a128 {
+    const OFFSET_BASIS: u128 = 0x6c62272e07bb014262b821756295c58d;
+    const PRIME: u128 = 0x0000000001000000000000000000013b;
+
+    fn new() -> Self {
+        Self(Self::OFFSET_BASIS)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u128::from(b);
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+    }
+
+    fn hash_u8(&mut self, v: u8) {
+        self.write(&[v]);
+    }
+
+    fn hash_i64(&mut self, v: i64) {
+        self.write(&v.to_le_bytes());
+    }
+
+    fn hash_opt_i64(&mut self, v: Option<i64>) {
+        match v {
+            Some(n) => {
+                self.hash_u8(1);
+                self.hash_i64(n);
+            }
+            None => self.hash_u8(0),
+        }
+    }
+
+    fn hash_str(&mut self, s: &str) {
+        let len = s.len() as u64;
+        self.write(&len.to_le_bytes());
+        self.write(s.as_bytes());
+    }
+
+    fn hash_opt_str(&mut self, s: Option<&str>) {
+        match s {
+            Some(v) => {
+                self.hash_u8(1);
+                self.hash_str(v);
+            }
+            None => self.hash_u8(0),
+        }
+    }
+
+    fn finish(self) -> u128 {
+        self.0
+    }
 }
 
 #[cfg(test)]
@@ -3478,5 +3790,123 @@ Unquoted prose @lead:recovered\r\n";
             .unwrap();
         assert_eq!(gen_after.unread_count, 1);
         assert_eq!(gen_after.mention_count, 0);
+    }
+
+    #[test]
+    fn change_snapshot_detects_same_timestamp_field_edits_and_get_turn_runs_by_ids() {
+        let (_dir, mut board) = temp_board();
+        let build = board
+            .create_build(
+                "snap-test",
+                None,
+                "main-v2",
+                "ab/snap-test",
+                "/tmp/snap-test",
+                Some("sha1"),
+                10,
+            )
+            .unwrap();
+
+        // Freeze updated_at to a fixed timestamp so we verify digest sensitivity independent of timestamps.
+        let fixed_ts = "2026-12-03T12:00:00Z";
+        board
+            .conn()
+            .execute(
+                "UPDATE builds SET updated_at = ?1 WHERE id = ?2",
+                params![fixed_ts, build.id],
+            )
+            .unwrap();
+
+        let s0 = board.change_snapshot("user").unwrap();
+
+        // Edit summary with identical updated_at -> builds_digest changes.
+        board
+            .conn()
+            .execute(
+                "UPDATE builds SET summary = 'Updated summary', updated_at = ?1 WHERE id = ?2",
+                params![fixed_ts, build.id],
+            )
+            .unwrap();
+        let s1 = board.change_snapshot("user").unwrap();
+        assert_ne!(s0.builds_digest, s1.builds_digest);
+
+        // Edit blocked_reason with identical updated_at -> builds_digest changes.
+        board
+            .conn()
+            .execute(
+                "UPDATE builds SET blocked_reason = 'waiting on review', updated_at = ?1 WHERE id = ?2",
+                params![fixed_ts, build.id],
+            )
+            .unwrap();
+        let s2 = board.change_snapshot("user").unwrap();
+        assert_ne!(s1.builds_digest, s2.builds_digest);
+
+        // Edit head_sha with identical updated_at -> builds_digest changes.
+        board
+            .conn()
+            .execute(
+                "UPDATE builds SET head_sha = 'sha2', updated_at = ?1 WHERE id = ?2",
+                params![fixed_ts, build.id],
+            )
+            .unwrap();
+        let s3 = board.change_snapshot("user").unwrap();
+        assert_ne!(s2.builds_digest, s3.builds_digest);
+
+        // Edit merge_approved_by with identical updated_at -> builds_digest changes.
+        board
+            .conn()
+            .execute(
+                "UPDATE builds SET merge_approved_by = 'director', updated_at = ?1 WHERE id = ?2",
+                params![fixed_ts, build.id],
+            )
+            .unwrap();
+        let s4 = board.change_snapshot("user").unwrap();
+        assert_ne!(s3.builds_digest, s4.builds_digest);
+
+        // Edit pinned_summary -> channels_digest changes.
+        board
+            .set_pinned_summary("build-snap-test", "Pinned rolling summary")
+            .unwrap();
+        let s5 = board.change_snapshot("user").unwrap();
+        assert_ne!(s4.channels_digest, s5.channels_digest);
+
+        // Turn run lifecycle -> turns_digest changes & get_turn_runs_by_ids resolves rows.
+        let r1 = board
+            .start_turn_run(
+                Some("trn_snap_1"),
+                "lead:snap-test",
+                Some(&build.id),
+                "claude",
+                None,
+                None,
+            )
+            .unwrap();
+        let r2 = board
+            .start_turn_run(
+                Some("trn_snap_2"),
+                "coder:snap-test",
+                Some(&build.id),
+                "codex",
+                Some("o3"),
+                None,
+            )
+            .unwrap();
+        let s6 = board.change_snapshot("user").unwrap();
+        assert_ne!(s5.turns_digest, s6.turns_digest);
+
+        board
+            .finish_turn_run(&r1.id, Some(0), 250, None, None)
+            .unwrap();
+        let s7 = board.change_snapshot("user").unwrap();
+        assert_ne!(s6.turns_digest, s7.turns_digest);
+
+        let fetched = board
+            .get_turn_runs_by_ids(&[r2.id.clone(), "trn_nonexistent".to_string(), r1.id.clone()])
+            .unwrap();
+        assert_eq!(fetched.len(), 2);
+        let ids: HashSet<String> = fetched.iter().map(|r| r.id.clone()).collect();
+        assert!(ids.contains(&r1.id));
+        assert!(ids.contains(&r2.id));
+        assert!(board.get_turn_runs_by_ids(&[]).unwrap().is_empty());
     }
 }

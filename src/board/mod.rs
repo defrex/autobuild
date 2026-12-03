@@ -354,7 +354,7 @@ impl TurnUsage {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnRun {
     pub id: String,
     pub actor: String,
@@ -370,4 +370,20 @@ pub struct TurnRun {
     pub output_tokens: Option<i64>,
     pub cached_tokens: Option<i64>,
     pub total_tokens: Option<i64>,
+}
+
+/// Compact per-table digests of retained Board rows used by `/api/events`
+/// polling to detect UI-visible changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardChangeSnapshot {
+    pub latest_message_id: i64,
+    pub message_count: i64,
+    pub builds_digest: u128,
+    pub tickets_digest: u128,
+    pub channels_digest: u128,
+    pub wakes_digest: u128,
+    pub jobs_digest: u128,
+    pub receipts_digest: u128,
+    pub turns_digest: u128,
+    pub user_cursors_digest: u128,
 }

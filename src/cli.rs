@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
@@ -25,7 +27,34 @@ pub enum Commands {
     },
 
     /// Start the local reactive supervisor daemon
-    Up,
+    Up {
+        /// Disable the embedded local Web UI HTTP + SSE server
+        #[arg(long)]
+        no_ui: bool,
+
+        /// Override the Web UI bind host (defaults to `[ui].host` in `autobuild.toml`)
+        #[arg(long = "ui-host")]
+        ui_host: Option<String>,
+
+        /// Override the Web UI bind port (defaults to `[ui].port` in `autobuild.toml`)
+        #[arg(long = "ui-port")]
+        ui_port: Option<u16>,
+    },
+
+    /// Start the local HTTP + SSE API and Web UI server standalone
+    Ui {
+        /// Bind host IP address or `localhost` (defaults to `[ui].host` in `autobuild.toml`)
+        #[arg(long)]
+        host: Option<String>,
+
+        /// Bind TCP port (use `0` for an ephemeral OS-assigned port; defaults to `[ui].port`)
+        #[arg(long)]
+        port: Option<u16>,
+
+        /// Serve static frontend assets from an external directory instead of embedded assets
+        #[arg(long = "ui-dir")]
+        ui_dir: Option<PathBuf>,
+    },
 
     /// Launch an interactive native CLI session in the Director role
     Director,
