@@ -2343,7 +2343,8 @@ the feed; the integration nodes a woken child's digest targets (a child's
 merge, completion or restack outcome is the node's business); work builds
 due by now (a janitor backoff, an integration poll, an execution lease's
 expiry); and builds that wait on the forge (an open PR, or a target that can
-move), polled every pass as a safety net. A build's own quiet writes never
+move), safety-polled every pass, or once per `policy.forgeSafetyPollSeconds`
+(600 by default) while GitHub webhook delivery is verified (§12). A build's own quiet writes never
 queue it again. The watermark advances to the head read at pass start, and
 every selected build the pass does not finish is recorded, so no wake is
 dropped: one it never started stays pending, in serving order, and one it
@@ -2361,14 +2362,15 @@ default) and acts wherever a janitor visit would, so a missing wake costs at
 most that delay. A full pass or backstop that the work deadline cuts records
 the slug it reached, at most 10,000 pending and 10,000 retried builds and a sweep marker, so no
 build is lost. When the wake reads fail, the pass visits every work build and
-keeps its watermark. An idle pass, with nothing woken, due, pending or waiting
-on the forge, visits nothing, so the janitor meter shows no visits.
+keeps its watermark. An idle pass, with nothing woken, due, pending or due a
+forge safety poll, visits nothing, so the janitor meter shows no visits.
 
 The **dispatcher pass state** is one latest-only, advisory repository fact,
 `dispatcher.pass-state`, that replaces `dispatcher.work-deferred` and
 `dispatcher.pass-cursors`. It carries the wake watermark, the last repository
 wake it handled, the backstop time, pending and retried builds and an owed sweep, the
-forge safety-poll schedule, the deferred work above unchanged (build carries
+forge safety-poll schedule with each polled build's position at the start of its
+latest finished visit, the deferred work above unchanged (build carries
 with step and execution instance, parked admissions with their occupancy
 witness, start requests, ticket carries), and the positions of the other rotated
 loops. A pass reads it once with the repository facts and writes it at most
@@ -2996,7 +2998,8 @@ is `application/json`; the events are `pull_request`, `pull_request_review`,
 - **Facts.** Each signaled build gets one `forge.signaled {forge, deliveryId,
   event, action?, subject}`, a wake. Every verified delivery, pings included,
   then records one quiet `forge.webhook-received {forge, event, deliveryId}` on
-  the repository journal, whose timestamp is the receipt time.
+  the repository journal, whose timestamp is the receipt time. Delivery
+  health (§12) reads the latest one.
 
 Registering the hook on a repository belongs to deployment configuration.
 
@@ -3976,6 +3979,40 @@ event-level mechanics live in the repository catalog and reducer tests):
   closed-unmerged PRs must still merge where the next tick will not reclaim
   them — a bounce filed into Ready is claimed and bounced again forever.
 
+
+**Forge safety poll and webhook delivery health.** A build that waits on the
+forge is safety-polled: its janitor visit observes its PR, CI, target and
+ticket target even when nothing woke it. How often depends on the
+repository's GitHub webhook delivery:
+
+- **Verified.** A verified delivery or ping (`forge.webhook-received`, §8.10)
+  exists and no degradation holds. A quiet repository stays verified. The
+  safety poll runs once per `policy.forgeSafetyPollSeconds` (600 by default);
+  `forge.signaled` wakes a build at once.
+- **Unverified, degraded, or a non-GitHub forge.** The safety poll runs every
+  pass.
+- **Unannounced change.** While delivery is verified, a visit only its safety
+  poll selected (an owed sweep may also cover it) that records a merge, a
+  closed PR, a CI transition, a target move or rewrite, or, on the GitHub
+  ticket source, a ticket-target change, checks the build's `forge.signaled`
+  facts since the start of its previous visit. A change no matching signal
+  announced (same event, subject and, for a merge or close, action) counts.
+  Mergeability-only changes, which GitHub computes asynchronously, and
+  ticket-target changes on other ticket sources never count; neither does a
+  first poll with no recorded previous visit. Each such visit records one
+  quiet `forge.webhook-unannounced {forge, slug, changes}`.
+- **Degraded.** The third unannounced change within 24 hours records one
+  `forge.webhook-degraded {forge, unannounced}`: repository attention in
+  `ab repository status` and `ab watch --operator`. The safety poll reverts to
+  every pass, so no change waits on a missed delivery.
+- **Recovered.** A degradation holds for 24 hours. The first delivery or ping
+  received after that verifies delivery again: the next pass records
+  `forge.webhook-recovered {forge, deliveryId, event}` and widens the poll.
+  The hold keeps a partly broken hook from raising attention more than once a
+  day.
+
+All three facts are dispatcher-written, quiet and advisory: a reader that
+ignores them safety-polls every pass.
 
 **Repository agent context.** At the end of every tick that still has budget
 and repository authority, the dispatcher keeps one repository-level record of
@@ -5949,7 +5986,7 @@ with illustrative members:
 | Ticket waits (§11) | Agent `wait.requested {id, phase, round, tickets, reason, publication?: {branch, base, sha, settlement: published \| requested}}`; dispatcher `wait.published {id, sha}`, `wait.refused {id, cause: unknown-ticket \| own-ticket \| completed \| no-source-ticket \| publication-lost, tickets, message}` and `wait.entered {id, escalation, tickets, reason, question}`; dispatcher, kernel or human `wait.ended {id, cause: operator \| automatic, message}`; dispatcher policy `escalation.raised {policyCause: wait-unresolvable}` ends an open wait whose ticket was rejected or deleted |
 | Optimization (§13.1.1) | Dispatcher `optimization.objective-accepted {objective, revision, harnessPin, specRev}`; human `optimization.objective-revised {changes, revision}` (revision ≥ 2; `changes` a nonempty subset of threshold, epsilon, maxAttempts, maxHours, plateau, stopMode, concurrency); `optimization.baseline-measured {revision, head, harnessPin, samples, median, spread, report?}` (a panel records its self-comparison win rate and that rate's distance from 0.5); advisory `optimization.noise-exceeded {revision, head, harnessPin, median, spread, epsilon, effectiveEpsilon}`; dispatcher `optimization.proposal-requested {id, head, room, budgetUsed: {attempts, hours}}` (`hours` is active hours); dispatcher `optimization.proposal-deferred {reason: paused \| blocked \| command \| restack \| integration \| landing \| compatibility}`; dispatcher `optimization.proposal-withdrawn {request, reason: stopped \| budget \| concurrency}`, which clears an undeposited request and never counts as an empty proposal; dispatcher `optimization.attempts-proposed {request, proposals: [{id, ticket, title, strategy}], reason?}`, written after ticket creation, with `reason` required when `proposals` is empty; `attempt.measurement-requested {id, node, candidate, baseline, harnessPin, revision, metric?, purpose?}` (`metric` the node's command or panel metric; `purpose` the objective purpose, required with a panel metric); kernel `attempt.sampled {request, candidate, baseline, harnessPin, revision, samples, medians?: {candidate, baseline}, winRate?, report}` with exactly one of `medians` and `winRate` (`samples` is a panel's judge count); `attempt.measured {request, candidate, baseline, harnessPin, revision, samples, medians?: {candidate, baseline}, winRate?, delta, decision: improved \| no-improvement \| non-regressing \| regressed, spread?, report?}` with exactly one of `medians` and `winRate`; `optimization.progress-measured {revision, head, start, winRate, judges}`; `attempt.settled {attempt: {proposal, ticket, build?, branch?}, outcome: accepted \| no-improvement \| declined \| stopped \| aborted \| merged-unmeasured, measurement?: {revision, baseline, candidate, delta}, policy?: release-unmeasured, mergedSha?, note?, head?}`, with `measurement` required for `accepted` and `no-improvement`, `policy` required and `measurement` forbidden for `merged-unmeasured` (human actor), `policy` and `mergedSha` allowed only with it, `head` (the landed node head) only for `accepted`, and `attempt.branch` only for `declined` and `no-improvement`; `attempt.merged-unmeasured {proposal, ticket, build, sha?, reason: absent \| stale-head \| unrelated \| unresolvable, measuredCandidate?}`, with `sha` absent exactly for `unresolvable`; dispatcher `attempt.ticket-rejected {proposal, ticket, state}`, recording a settled attempt ticket move to rejected; dispatcher `attempt.branch-deleted {proposal, build, branch}` and `attempt.branch-cleanup-failed {proposal, build?, branch, error}` for a settled attempt's branch cleanup obligation; `optimization.stopped {cause: threshold \| plateau \| budget \| exhausted \| operator, mode: abort \| drain}`; dispatcher `optimization.activity-recorded {facts: [{build, n, instance, kind: started \| ended, at}], accounted, released?, watermark, starts?, settles?}`, at most 200 facts sorted by `at`, with `watermark` the bound through which the clock compacts, which records attempt execution facts into the active-hours clock; dispatcher `execution.accounted {count}`, advisory, acknowledging that a node accounted a build's first `count` execution facts. `execution.accounted`, `attempt.measurement-requested`, `attempt.sampled` and `attempt.measured` are on the attempt's log; every other member, including `attempt.settled`, is on the node's log. The dispatcher records `exhausted` after two consecutive empty proposals. All are decisive except advisory `optimization.noise-exceeded` and `execution.accounted`. A measurement failure is a kernel or dispatcher `escalation.raised {phase: measurement, source: policy, policyCause: measurement-failed}`. |
 | Judge panels (§13.1.1) | Kernel `panel.started {panel, candidate, baseline, harnessPin, purpose, rubric, harness, judges}` (judges 1–20); kernel `panel.judge-started {panel, judge, session, order: candidate-first \| baseline-first, runner, model?, account?, stream?, substitution?}`; agent (judge) `panel.preferred {panel, judge, session, preference: A \| B \| tie, reason}` (nonblank reason, no order); kernel `panel.judged {panel, judge, session, order, preference, reason}`; kernel `panel.judge-ended {panel, judge, session, outcome: completed \| no-terminal \| failed \| expired \| interrupted \| reclaimed, error?, transcript?}`. All live on the log of the build that runs the panel, and all are decisive. |
-| Repository journal | dispatcher setting facts; run lifecycle, effective config, tick/queue diagnostics, reload and runner outcomes; the `harvest.*` workflow, recovery, and ledger facts; `ticket-preparation.*` claim boundaries; `ticket.handed-back` and `ticket.handback-settled`; `ticket.start-requested`, `ticket.start-cancelled`, `ticket.start-settled` and the advisory `ticket.identity-recorded`; configured hook health `hook.failing`, `hook.recovered` and `hook.skipped` (advisory attention, §16.1); quiet advisory ingester `forge.webhook-received {forge, event, deliveryId}` per verified webhook delivery or ping (§8.10) |
+| Repository journal | dispatcher setting facts; run lifecycle, effective config, tick/queue diagnostics, reload and runner outcomes; the `harvest.*` workflow, recovery, and ledger facts; `ticket-preparation.*` claim boundaries; `ticket.handed-back` and `ticket.handback-settled`; `ticket.start-requested`, `ticket.start-cancelled`, `ticket.start-settled` and the advisory `ticket.identity-recorded`; configured hook health `hook.failing`, `hook.recovered` and `hook.skipped` (advisory attention, §16.1); quiet advisory ingester `forge.webhook-received {forge, event, deliveryId}` per verified webhook delivery or ping (§8.10); quiet advisory webhook delivery health `forge.webhook-unannounced`, `forge.webhook-degraded` (repository attention) and `forge.webhook-recovered` (§12) |
 
 Abort cleanup is a dispatcher-owned ordered saga. A runner acknowledges abort
 for a running leaf; for a queued, paused or blocked leaf with no live execution

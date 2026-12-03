@@ -858,6 +858,8 @@ export const policySchema = z.strictObject({
   janitorBackoffMaxSeconds: z.number().int().positive().default(300),
   /** Longest a work build goes without a janitor visit when nothing wakes it (#1493). */
   dispatchBackstopSeconds: z.number().int().positive().default(3600),
+  /** Interval between forge safety polls while GitHub webhook delivery is verified (#1509). */
+  forgeSafetyPollSeconds: z.number().int().positive().default(600),
   harvestMaxDrift: z.number().int().nonnegative().default(3),
   /** Open unmerged root PRs at which high, normal and low intake pauses; unset disables backpressure. */
   maxOpenPrs: z.number().int().positive().optional(),
@@ -897,6 +899,8 @@ documentFields(policySchema, {
   janitorBackoffMaxSeconds: 'Cap on exponential janitor retry delay, starting at 30 seconds.',
   dispatchBackstopSeconds:
     'Longest a work build goes without a janitor visit when nothing wakes it or makes it due; the dispatcher sweeps every work build from digests once per interval.',
+  forgeSafetyPollSeconds:
+    "Interval between forge safety polls of a build that waits on the forge, while the repository's GitHub webhook delivery is verified. Unverified, degraded or non-GitHub delivery polls every pass.",
   harvestMaxDrift:
     'Other builds merged after the oldest unclaimed observation needed to start a run; `0` disables drift.',
   maxOpenPrs:

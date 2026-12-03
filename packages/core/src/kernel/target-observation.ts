@@ -24,6 +24,9 @@ export async function observeTarget(input: {
   sha: string
   recordAccepted?: boolean
   enforceUsedBaseline?: boolean
+  /** Called after this call records a move from an accepted target, or a
+   * rewrite: an observed change of the target (#1509). */
+  onObservedChange?: () => void
   /** Supplied only by the repository-scoped dispatcher. */
   proveRewrite?: (node: string, from: string) => Promise<TargetLineage | undefined>
   actor: EventWrite['actor']
@@ -114,6 +117,8 @@ export async function observeTarget(input: {
           : undefined
     if (!write) return 'unchanged'
     if (!(await store.appendIfCurrent(slug, facts.cursor, write))) continue
+    if (write.type === 'target.rewritten' || (write.type === 'target.moved' && accepted))
+      input.onObservedChange?.()
     return previousSha ? 'rejected' : accepted === sha ? 'cleared' : 'moved'
   }
 }

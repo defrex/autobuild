@@ -120,7 +120,7 @@ Credential/process changes remain subject to the Boundaries below.
 `ab watch --operator --json` is the standing monitor. Keep its default filter: every
 record calls for action. It reports failed node verification, build escalations, persistent janitor failures and their escalations, merge decisions,
 harvest escalations/recovery exhaustion, automatic upgrade failures and runtime rollbacks, rejected configuration, reloads needing
-restart, abnormal dispatcher stops/loss, abandoned ticket preparations, ticket hand-backs (`ticket.handed-back`), single-ticket start settlements (`ticket.start-settled`), ticket-source and forge degradation past reset (15 minutes
+restart, abnormal dispatcher stops/loss, abandoned ticket preparations, ticket hand-backs (`ticket.handed-back`), single-ticket start settlements (`ticket.start-settled`), degraded GitHub webhook delivery (`forge.webhook-degraded`), ticket-source and forge degradation past reset (15 minutes
 for ticket sources without reset), forge rate limits outside the dispatcher's credential
 (`forge.credential-limited`), configured hook failures and skips (`hook.*`), and five minutes of continuous tick failures across consecutive runs, including one-tick hosted runs. Remote store and hosted ticket requests retry transient unavailability briefly; a blip that outlasts the retries, including in hosted ticket policy sync, fails that tick without an abnormal stop. Advertised resets
 wait for a post-reset tick to finish before requiring action; ordinary recovery
@@ -1207,7 +1207,10 @@ started; priority-ordered admission and intake loops keep their order. The
 janitor visits only builds that woke, came due, wait on the forge or are still
 pending from an earlier pass, plus a backstop sweep of every work build once
 per `policy.dispatchBackstopSeconds`, so an idle pass has no `janitor:` line
-and a quiet build may go that long between visits; that is normal.
+and a quiet build may go that long between visits; that is normal. While
+GitHub webhook delivery is verified, a build that waits on the forge is
+safety-polled only once per `policy.forgeSafetyPollSeconds` unless a webhook
+signal wakes it; that is normal too.
 `tick: work deadline reached during <stage>` names the stage and part the
 deadline stopped. The same stage or part stopping at the deadline on
 invocation after invocation means one visit there outlasts the window, and in
@@ -1268,6 +1271,13 @@ unloadable `git` for the bare clone) records no janitor failures. It records
 one durable `dispatcher.kernel-git-unavailable` repository condition, node work
 waits, and `dispatcher.kernel-git-recovered` closes the condition once a clone
 succeeds.
+
+`forge.webhook-degraded` means GitHub webhook deliveries missed three forge
+changes within 24 hours. Builds still progress, because the forge safety poll
+returns to every pass, so nothing is lost. Report it to the maintainer: check
+the repository webhook's recent deliveries and its subscribed events. It clears
+itself with `forge.webhook-recovered` on the first delivery or ping after its
+24-hour hold.
 
 A rate limit the dispatcher classifies on its own authenticated request
 records repository degradation with `resetAt`.

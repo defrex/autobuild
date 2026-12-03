@@ -458,6 +458,7 @@ test('every repository attention type resolves through a specific tool', () => {
         'dispatcher.runtime-rolled-back',
         'dispatcher.upgrade-failed',
         'dispatcher.kernel-git-unavailable',
+        'forge.webhook-degraded',
         'dispatcher.forge-readiness-failed',
         'dispatcher.config-reloaded',
         'dispatcher.run-stopped',

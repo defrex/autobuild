@@ -676,5 +676,10 @@
   "packages/core/src/kernel/verify-diff-base.ts::selectVerifyDiffBase::reduce": {
     "kind": "reduction",
     "reason": "Pure reference reducer/selector over caller-supplied events; store-backed current decisions use typed persisted reads."
+  },
+  "packages/core/src/processes/dispatcher.ts::Dispatcher/checkUnannounced::getEvents": {
+    "kind": "raw",
+    "reason": "Once per finished safety-only visit that observed a forge change while delivery is verified: the build's events after the previous visit's recorded seq, scanned for forge.signaled; a bounded window, never the log from the start, and skipped when the previous seq is unknown.",
+    "cursor": true
   }
 }

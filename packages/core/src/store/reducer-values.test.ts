@@ -103,7 +103,7 @@ describe('named reducer values', () => {
             name === 'buildDigest'
               ? events.map((event) => ({
                   ...event,
-                  ...event.payload,
+                  ...(event.payload as Record<string, unknown>),
                   ...(event.type === 'integration.landed'
                     ? { auditRequested: !!event.payload.operation }
                     : {}),
