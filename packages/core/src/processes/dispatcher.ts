@@ -2733,7 +2733,11 @@ export class Dispatcher {
       rethrowAuthorityLapse(error)
       return false
     }
-    if (BigInt(head) <= BigInt(this.midPassWakePos)) return false
+    const factsBefore = this.store.repositoryFacts()
+    const repoWakeAlreadyFolded =
+      factsBefore.repositoryWakeSeq !== undefined &&
+      factsBefore.repositoryWakeSeq > (this.tickRepositoryWakeSeq ?? -1)
+    if (BigInt(head) <= BigInt(this.midPassWakePos) && !repoWakeAlreadyFolded) return false
 
     let feed: ChangedBuilds
     try {
@@ -2798,6 +2802,7 @@ export class Dispatcher {
           }
           this.placeDone.delete('store-settlement')
           this.placeDone.delete('continuations')
+          if (entry.digest.waitPending === true) this.placeDone.delete('waits')
         }
         if (!selfWake && !selfOnlyWrite) {
           this.janitorStarted.delete(slug)
@@ -2836,33 +2841,31 @@ export class Dispatcher {
     // or non-empty (so a repo wake preceding a build wake in the same interval
     // is never missed).
     try {
-      const journalChanged = await this.store.refreshJournalIfChanged()
-      if (journalChanged) {
-        const facts = this.store.repositoryFacts()
-        if (
-          facts.repositoryWakeSeq !== undefined &&
-          facts.repositoryWakeSeq > (this.tickRepositoryWakeSeq ?? -1)
-        ) {
-          this.tickRepositoryWakeSeq = facts.repositoryWakeSeq
-          this.tickPaused = facts.settings.paused
-          if (!this.intakeExplicitlyForced) this.tickAcceptsNewWork = facts.settings.intake
-          this.admissionBoundary =
-            !this.tickOpts.observationOnly &&
-            !this.claimsEvaluated &&
-            this.claimsCanRun({ acceptNewWork: this.tickAcceptsNewWork }, this.tickPaused)
-          this.deps.config = this.deps.getConfig?.() ?? this.deps.config
-          this.repoWakeWorkPending = true
-          this.tickDiscoveryExpansion = undefined
-          for (const slug of [...this.continuationClassified])
-            if (!this.runnerStarting(slug, this.tickLaunched))
-              this.continuationClassified.delete(slug)
-          await this.applyMidPassRepositoryWake(facts.repositoryWakeSeq)
-          this.placeDone.delete('store-settlement')
-          this.placeDone.delete('continuations')
-          this.placeDone.delete('woken')
-          this.placeDone.delete('due')
-          wokeAny = true
-        }
+      await this.store.refreshJournalIfChanged()
+      const facts = this.store.repositoryFacts()
+      if (
+        facts.repositoryWakeSeq !== undefined &&
+        facts.repositoryWakeSeq > (this.tickRepositoryWakeSeq ?? -1)
+      ) {
+        this.tickRepositoryWakeSeq = facts.repositoryWakeSeq
+        this.tickPaused = facts.settings.paused
+        if (!this.intakeExplicitlyForced) this.tickAcceptsNewWork = facts.settings.intake
+        this.admissionBoundary =
+          !this.tickOpts.observationOnly &&
+          !this.claimsEvaluated &&
+          this.claimsCanRun({ acceptNewWork: this.tickAcceptsNewWork }, this.tickPaused)
+        this.deps.config = this.deps.getConfig?.() ?? this.deps.config
+        this.repoWakeWorkPending = true
+        this.tickDiscoveryExpansion = undefined
+        for (const slug of [...this.continuationClassified])
+          if (!this.runnerStarting(slug, this.tickLaunched))
+            this.continuationClassified.delete(slug)
+        await this.applyMidPassRepositoryWake(facts.repositoryWakeSeq)
+        this.placeDone.delete('store-settlement')
+        this.placeDone.delete('continuations')
+        this.placeDone.delete('woken')
+        this.placeDone.delete('due')
+        wokeAny = true
       }
     } catch (error) {
       rethrowAuthorityLapse(error)
@@ -3244,6 +3247,7 @@ export class Dispatcher {
     doneRequests: Set<string>,
     openState: { done: boolean },
   ): Promise<void> {
+    if (!this.waitsRan) this.nextWaitsCheckedAt = this.passStateBase.waitsCheckedAt
     this.waitsRan = true
     const waiting = await this.store.listWorkBuilds(this.deps.repo, { ticketWait: true })
     if (waiting.length === 0) {
@@ -3252,8 +3256,60 @@ export class Dispatcher {
       this.placeDone.add('waits')
       return
     }
+    const intervalMs = this.deps.config.ticketScanIntervalSeconds * 1000
+    const prevChecked = this.passStateBase.waitsCheckedAt
+    const nowMs = this.deps.clock().getTime()
+    const cadenceDue =
+      !openState.done &&
+      (this.carriedWaits.length > 0 ||
+        intervalMs <= 0 ||
+        prevChecked === undefined ||
+        Number.isNaN(Date.parse(prevChecked)) ||
+        nowMs - Date.parse(prevChecked) >= intervalMs)
+
+    // Between open-wait cadence scans, unchanged parked waiters need no
+    // per-build reads: only waiters that could carry an unserviced
+    // `wait.requested` (woken past the committed watermark, carried, pending,
+    // or when wake reads are unavailable) are hydrated.
+    const watermark = this.passStateBase.watermark
+    const wake = this.tickWake
+    const fullHydrate =
+      cadenceDue || watermark === undefined || wake === undefined || wake === 'unavailable'
+    let toHydrate = waiting
+    if (!fullHydrate) {
+      const watermarkBig = BigInt(watermark)
+      const active = new Set<string>([
+        ...this.carriedWaits,
+        ...this.passStateBase.pending,
+        ...this.discoveryOutstanding,
+        ...this.midPassWokenPending,
+        ...wake.builds,
+      ])
+      toHydrate = waiting.filter(
+        (item) =>
+          !doneRequests.has(item.slug) &&
+          (active.has(item.slug) || BigInt(item.wakePosition) > watermarkBig),
+      )
+    }
+    if (toHydrate.length === 0) {
+      if (!cadenceDue) openState.done = true
+      this.waitsPendingOut = undefined
+      this.placeDone.add('waits')
+      return
+    }
+
+    const orderedHydrate = pendingFirst(toHydrate, ({ slug }) => slug, this.carriedWaits)
     const entries: { record: BuildRecord; digest: BuildDigest }[] = []
-    for (const { slug } of waiting) {
+    let stopped = false
+    let preempted = false
+    const unreached: string[] = []
+    for (let i = 0; i < orderedHydrate.length; i++) {
+      if (!this.placeGate()) {
+        stopped = true
+        for (let j = i; j < orderedHydrate.length; j++) unreached.push(orderedHydrate[j]!.slug)
+        break
+      }
+      const { slug } = orderedHydrate[i]!
       const record = await this.store.getBuild(slug)
       if (record === null) continue
       const digest = { slug, ...(await readPersistedBuildDigest(this.store, slug)).value }
@@ -3269,45 +3325,42 @@ export class Dispatcher {
       this.carriedWaits,
     )
     const openWaits = entries.filter(({ digest }) => digest.ticketWait !== undefined)
-    let stopped = false
-    let preempted = false
-    const unreached: string[] = []
+    let servicedWaitRequest = false
 
-    for (let i = 0; i < waitRequests.length; i++) {
-      const { record } = waitRequests[i]!
-      if (!this.placeGate()) {
-        stopped = true
-        for (let j = i; j < waitRequests.length; j++) unreached.push(waitRequests[j]!.record.slug)
-        break
-      }
-      this.pass.start()
-      doneRequests.add(record.slug)
-      await this.serviceWaitRequests(record, report)
-      const fresh = (await this.store.buildEntries([record.slug]))[0]
-      if (fresh?.digest.waitPending) this.discoveryOutstanding.add(record.slug)
-      if (!this.budgetSpent(this.tickOpts)) this.pass.finish()
-      await this.pollMidPassWakes()
-      if (this.hasHigherPreFloorWork('waits')) {
-        preempted = true
-        for (let j = i + 1; j < waitRequests.length; j++)
-          unreached.push(waitRequests[j]!.record.slug)
-        break
+    if (stopped) {
+      for (const { record } of waitRequests) unreached.push(record.slug)
+    } else {
+      for (let i = 0; i < waitRequests.length; i++) {
+        const { record } = waitRequests[i]!
+        if (!this.placeGate()) {
+          stopped = true
+          for (let j = i; j < waitRequests.length; j++) unreached.push(waitRequests[j]!.record.slug)
+          break
+        }
+        this.pass.start()
+        doneRequests.add(record.slug)
+        servicedWaitRequest = true
+        await this.serviceWaitRequests(record, report)
+        const fresh = (await this.store.buildEntries([record.slug]))[0]
+        if (fresh?.digest.waitPending) this.discoveryOutstanding.add(record.slug)
+        if (!this.budgetSpent(this.tickOpts)) this.pass.finish()
+        await this.pollMidPassWakes()
+        if (this.hasHigherPreFloorWork('waits')) {
+          preempted = true
+          for (let j = i + 1; j < waitRequests.length; j++)
+            unreached.push(waitRequests[j]!.record.slug)
+          break
+        }
       }
     }
 
-    if (openWaits.length === 0) {
-      this.nextWaitsCheckedAt = undefined
+    if (!cadenceDue) {
+      openState.done = true
     } else if (!stopped && !preempted && !openState.done) {
-      const intervalMs = this.deps.config.ticketScanIntervalSeconds * 1000
-      const prevChecked = this.passStateBase.waitsCheckedAt
-      const nowMs = this.deps.clock().getTime()
-      const cadenceDue =
-        this.carriedWaits.length > 0 ||
-        intervalMs <= 0 ||
-        prevChecked === undefined ||
-        Number.isNaN(Date.parse(prevChecked)) ||
-        nowMs - Date.parse(prevChecked) >= intervalMs
-      if (cadenceDue) {
+      if (openWaits.length === 0) {
+        if (!servicedWaitRequest) this.nextWaitsCheckedAt = undefined
+        openState.done = true
+      } else {
         const result = await this.releaseTicketWaitsBounded(openWaits, report)
         if (result.allChecked) {
           openState.done = true
@@ -3317,8 +3370,6 @@ export class Dispatcher {
           if (result.preempted) preempted = true
           unreached.push(...result.unreached)
         }
-      } else {
-        openState.done = true
       }
     } else if (openWaits.length > 0 && !openState.done) {
       for (const { record } of openWaits) unreached.push(record.slug)
@@ -4251,7 +4302,7 @@ export class Dispatcher {
         ? unordered.sort((a, b) => rank(a) - rank(b) || a.seq - b.seq)
         : startReadOrder(unordered, this.carriedStarts)
     const pending = matching.slice(0, late ? this.lateStartRequests : START_REQUESTS_PER_TICK)
-    if (paused) return
+    if (plan !== undefined ? this.tickPaused : paused) return
     // A request filed since the tick started can push one it sampled out of
     // the allowance: the barrier rises to the highest unread tier. A bounded
     // pass has no barrier: an unread request is carried instead.
@@ -4290,7 +4341,14 @@ export class Dispatcher {
     ) =>
       this.claimStartCandidates(
         candidates,
-        { report, launched, autoMergeUser, paused, lookup: ctx.lookup, result },
+        {
+          report,
+          launched,
+          autoMergeUser,
+          paused: plan !== undefined ? this.tickPaused : paused,
+          lookup: ctx.lookup,
+          result,
+        },
         gateOpts,
         preparationDeadlineAt,
       )
@@ -4316,6 +4374,7 @@ export class Dispatcher {
     this.seedStartJournalCost()
     const journalBudgetMs = plan.intakeAt - plan.floorAt
     for (const request of pending) {
+      if (this.tickPaused) break
       // A journaled request is resumed in the next pass's floor and settles
       // there: never looked up again.
       if (this.requestPreparing(request)) {
@@ -7743,7 +7802,14 @@ export class Dispatcher {
       if (this.claimsEvaluated) this.admissionBoundary = false
       for (const [slug, kind] of startDeferred) {
         if (!this.passItem(opts)) break
-        await this.retryDeferredAdmission(slug, kind, report, launched, paused, opts)
+        await this.retryDeferredAdmission(
+          slug,
+          kind,
+          report,
+          launched,
+          this.passPlan !== undefined ? this.tickPaused : paused,
+          opts,
+        )
         if (!this.budgetSpent(this.tickOpts)) this.pass.finish()
         await this.pollMidPassWakes()
       }
@@ -7792,7 +7858,14 @@ export class Dispatcher {
     this.admissionBoundary = false
     for (const [slug, kind] of deferred) {
       if (!this.passItem(opts)) return
-      await this.retryDeferredAdmission(slug, kind, report, launched, paused, opts)
+      await this.retryDeferredAdmission(
+        slug,
+        kind,
+        report,
+        launched,
+        this.passPlan !== undefined ? this.tickPaused : paused,
+        opts,
+      )
       if (!this.budgetSpent(this.tickOpts)) this.pass.finish()
       await this.pollMidPassWakes()
     }
@@ -14991,7 +15064,12 @@ export class Dispatcher {
     }
     let claimLoopCompleted = true
     for (const ticket of ready) {
-      if (ordinaryIntake ? !this.placeGate(opts) : this.outOfBudget(opts)) {
+      if (
+        ordinaryIntake
+          ? !this.placeGate(opts) ||
+            !this.claimsCanRun({ acceptNewWork: this.tickAcceptsNewWork }, this.tickPaused)
+          : this.outOfBudget(opts)
+      ) {
         claimLoopCompleted = false
         break
       }
@@ -15012,7 +15090,7 @@ export class Dispatcher {
           report,
           launched,
           autoMergeUser,
-          paused,
+          this.passPlan !== undefined ? this.tickPaused : paused,
           opts,
           startTiers,
         )
@@ -15035,7 +15113,11 @@ export class Dispatcher {
         for (const decision of pass.journaled)
           if (!reservedStarts.has(decision.seq))
             for (const entry of TICKET_PRIORITIES) budgets[entry] -= 1
-        if (this.outOfBudget(opts)) {
+        if (
+          this.outOfBudget(opts) ||
+          (ordinaryIntake &&
+            !this.claimsCanRun({ acceptNewWork: this.tickAcceptsNewWork }, this.tickPaused))
+        ) {
           claimLoopCompleted = false
           break
         }
@@ -15146,13 +15228,10 @@ export class Dispatcher {
         ...(autoMergeUser !== undefined ? { autoMergeUser } : {}),
         ...(autoMergeSeedFact !== undefined ? { autoMergeSeedFact } : {}),
       })
-      if (
-        ordinaryIntake &&
-        outcome !== 'carried' &&
-        outcome !== 'stop' &&
-        !this.budgetSpent(this.tickOpts)
-      )
-        this.pass.finish()
+      if (ordinaryIntake && outcome !== 'carried' && outcome !== 'stop') {
+        if (!this.budgetSpent(this.tickOpts)) this.pass.finish()
+        await this.pollMidPassWakes()
+      }
       if (outcome === 'blocked') continue
       if (outcome === 'stop') {
         targeted?.reached?.delete(ticket.ref.id)

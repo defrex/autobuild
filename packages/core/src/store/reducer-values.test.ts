@@ -114,9 +114,8 @@ describe('named reducer values', () => {
                   ...(event.type === 'build.created' || event.type === 'build.priority-set'
                     ? {
                         priority:
-                          event.payload.priority === 'urgent' ||
-                          event.payload.priority === 'high' ||
-                          event.payload.priority === 'low'
+                          event.payload.priority !== undefined &&
+                          event.payload.priority !== 'normal'
                             ? event.payload.priority
                             : undefined,
                       }

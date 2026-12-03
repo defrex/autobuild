@@ -585,4 +585,195 @@ describe('bounded pass priority queue (#1495)', () => {
     const events = (await h.store.getEvents('waiter-1')).map((e) => e.type)
     expect(events).toContain('wait.ended')
   })
+
+  test('ordinary intake polls mid-pass wakes between ready ticket preparations and stops on mid-pass pause or intake disable', async () => {
+    for (const signal of ['pause', 'intake-off'] as const) {
+      const h = harness({ capacity: 10 })
+      await h.store.ensureRepo(REPO)
+      h.tickets.add(ticket('READY-1'))
+      h.tickets.add(ticket('READY-2'))
+
+      let wakeHeadReads = 0
+      const origWakeHead = h.store.getRepoWakeHead.bind(h.store)
+      h.store.getRepoWakeHead = async (repo) => {
+        wakeHeadReads++
+        return origWakeHead(repo)
+      }
+
+      const origClaim = h.tickets.claim.bind(h.tickets)
+      h.tickets.claim = async (id) => {
+        const claimed = await origClaim(id)
+        if (id === 'READY-1') {
+          await h.store.appendRepo(
+            REPO,
+            signal === 'pause'
+              ? {
+                  actor: humanActor('operator'),
+                  type: 'dispatcher.pause-set',
+                  payload: { enabled: true },
+                }
+              : {
+                  actor: humanActor('operator'),
+                  type: 'dispatcher.intake-set',
+                  payload: { enabled: false },
+                },
+          )
+        }
+        return claimed
+      }
+
+      const report = await h.invoke({ acceptNewWork: true })
+      expect(report.dispatched).toBe(1)
+      expect(h.tickets.claims).toEqual(['READY-1'])
+      // At least pass-start + post-READY-1 mid-pass poll.
+      expect(wakeHeadReads).toBeGreaterThanOrEqual(2)
+    }
+  })
+
+  test('mid-pass pause during first manual start request halts the second start request', async () => {
+    const h = harness({ capacity: 10 })
+    await h.store.ensureRepo(REPO)
+    h.tickets.add(ticket('START-A'))
+    h.tickets.add(ticket('START-B'))
+    for (const id of ['START-A', 'START-B']) {
+      await h.store.appendRepo(REPO, {
+        actor: humanActor('operator'),
+        type: 'ticket.start-requested',
+        payload: { ticket: { source: 'fake', id }, priority: 'manual' },
+      })
+    }
+
+    const lookedUp: string[] = []
+    const origGet = h.tickets.get.bind(h.tickets)
+    h.tickets.get = async (id) => {
+      lookedUp.push(id)
+      return origGet(id)
+    }
+    const origClaim = h.tickets.claim.bind(h.tickets)
+    h.tickets.claim = async (id) => {
+      const claimed = await origClaim(id)
+      if (id === 'START-A') {
+        await h.store.appendRepo(REPO, {
+          actor: humanActor('operator'),
+          type: 'dispatcher.pause-set',
+          payload: { enabled: true },
+        })
+      }
+      return claimed
+    }
+
+    const report = await h.invoke({ acceptNewWork: true })
+    expect(report.dispatched).toBe(1)
+    expect(h.tickets.claims).toEqual(['START-A'])
+    expect(lookedUp).toContain('START-A')
+    expect(lookedUp).not.toContain('START-B')
+  })
+
+  test('unchanged parked ticket waits incur zero per-waiter reads inside cadence while newly woken wait.requested is serviced immediately', async () => {
+    const h = harness({ capacity: 10, ticketScanIntervalSeconds: 60 })
+    await h.store.ensureRepo(REPO)
+    // Verify webhook delivery so forge safety polls stay on their 15 min
+    // cadence and idle passes exercise the waits cadence gate in isolation.
+    await h.store.appendRepo(REPO, {
+      actor: { kind: 'ingester', source: 'github-webhook' },
+      type: 'forge.webhook-received',
+      payload: { forge: 'github', event: 'push', deliveryId: 'verified' },
+    })
+    h.tickets.add(ticket('T-BLOCKER', 'In Progress'))
+    h.tickets.add(ticket('T-NEW-BLOCKER', 'In Progress'))
+    for (let i = 0; i < 5; i++) {
+      const slug = `parked-wait-${i}`
+      await seedLeaf(h, slug, { lease: false, openExec: 'ended' })
+      await h.append(
+        slug,
+        'wait.requested',
+        {
+          id: `wait-${i}`,
+          phase: 'plan',
+          round: 1,
+          tickets: ['T-BLOCKER'],
+          reason: 'blocked on T-BLOCKER',
+        },
+        agentActor('planner', `sess-${i}`),
+      )
+      await h.append(
+        slug,
+        'escalation.raised',
+        {
+          id: `esc-wait-${i}`,
+          phase: 'plan',
+          source: 'agent',
+          question: 'Waiting on T-BLOCKER',
+        },
+        KERNEL,
+      )
+      await h.append(slug, 'wait.entered', {
+        id: `wait-${i}`,
+        escalation: `esc-wait-${i}`,
+        tickets: [{ source: 'fake', id: 'T-BLOCKER' }],
+        reason: 'blocked on T-BLOCKER',
+        question: 'Waiting on T-BLOCKER',
+      })
+    }
+
+    // Pass 1: settles initial full sweep and records `waitsCheckedAt`.
+    await h.invoke({ acceptNewWork: false })
+    const checkedAt = (await h.latestPassState())?.waitsCheckedAt
+    expect(checkedAt).toBeDefined()
+
+    const getBuildSlugs: string[] = []
+    const origGetBuild = h.store.getBuild.bind(h.store)
+    h.store.getBuild = async (slug) => {
+      getBuildSlugs.push(slug)
+      return origGetBuild(slug)
+    }
+    const depIds: string[] = []
+    const origDepStates = h.tickets.dependencyStates.bind(h.tickets)
+    h.tickets.dependencyStates = async (ids) => {
+      depIds.push(...ids)
+      return origDepStates(ids)
+    }
+    let repoWrites = 0
+    const origAppendRepo = h.store.appendRepo.bind(h.store)
+    h.store.appendRepo = async (repo, event) => {
+      repoWrites++
+      return origAppendRepo(repo, event)
+    }
+
+    // Pass 2 (10 s later, inside 60 s cadence): zero per-waiter getBuild reads,
+    // zero dependencyStates reads, zero pass-state writes; waitsCheckedAt kept.
+    h.clock.advance(10_000)
+    await h.invoke({ acceptNewWork: false })
+    expect(getBuildSlugs).toEqual([])
+    expect(depIds).toEqual([])
+    expect(repoWrites).toBe(0)
+    expect((await h.latestPassState())?.waitsCheckedAt).toBe(checkedAt)
+
+    // Pass 3 (still inside 60 s cadence): a brand-new `wait.requested` on
+    // `waiter-new` is serviced immediately without reading the 5 unchanged waits
+    // or polling their `T-BLOCKER`.
+    await seedLeaf(h, 'waiter-new', { lease: false, openExec: 'ended' })
+    await h.append(
+      'waiter-new',
+      'wait.requested',
+      {
+        id: 'wait-new',
+        phase: 'plan',
+        round: 1,
+        tickets: ['T-NEW-BLOCKER'],
+        reason: 'blocked on T-NEW-BLOCKER',
+      },
+      agentActor('planner', 'sess-new'),
+    )
+    getBuildSlugs.length = 0
+    depIds.length = 0
+    h.clock.advance(5_000)
+    await h.invoke({ acceptNewWork: false })
+    expect(depIds).not.toContain('T-BLOCKER')
+    expect(getBuildSlugs.every((slug) => slug === 'waiter-new')).toBe(true)
+    expect(getBuildSlugs).toContain('waiter-new')
+    const newEvents = (await h.store.getEvents('waiter-new')).map((e) => e.type)
+    expect(newEvents).toContain('wait.entered')
+    expect((await h.latestPassState())?.waitsCheckedAt).toBe(checkedAt)
+  })
 })

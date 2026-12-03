@@ -4533,7 +4533,15 @@ export async function idleAndMidPassWakeReadBudget(): Promise<void> {
 
   const idleBudget: Record<
     number,
-    { rows: number; repoRows: number; appends: number; wakeHead: number; highWater: number }
+    {
+      rows: number
+      repoRows: number
+      appends: number
+      wakeHead: number
+      highWater: number
+      getBuild: number
+      depStates: number
+    }
   > = {}
   for (const fleetSize of [10, 1000]) {
     let t = Date.parse('2026-12-01T00:00:00.000Z')
@@ -4541,10 +4549,18 @@ export async function idleAndMidPassWakeReadBudget(): Promise<void> {
     const s = new MemoryBuildStore({ clock: clk })
     await s.ensureRepo(repo)
     const tix = new FakeTicketSource([])
+    tix.add(ticketOf('T-WAIT-BLOCKER', 'In Progress'))
+    let depStatesCalls = 0
+    const origDepStates = tix.dependencyStates.bind(tix)
+    tix.dependencyStates = async (ids) => {
+      depStatesCalls++
+      return origDepStates(ids)
+    }
+    const parkedWaits = fleetSize === 10 ? 5 : 50
     for (let i = 0; i < fleetSize; i++) {
       const slug = `idle-build-${i}`
       const tk = { source: 'fake', id: `T-${slug}`, title: slug }
-      tix.add(ticketOf(tk.id, 'Done'))
+      tix.add(ticketOf(tk.id, i < parkedWaits ? 'In Progress' : 'Done'))
       await s.createBuild({
         slug,
         repo,
@@ -4556,7 +4572,40 @@ export async function idleAndMidPassWakeReadBudget(): Promise<void> {
           payload: { ticket: tk, repo, baseBranch: 'main' },
         },
       })
-      if (i % 2 === 0) {
+      if (i < parkedWaits) {
+        await s.append(slug, {
+          actor: { kind: 'agent', role: 'plan', session: `s-${i}` },
+          type: 'wait.requested',
+          payload: {
+            id: `w-${i}`,
+            phase: 'plan',
+            round: 1,
+            tickets: ['T-WAIT-BLOCKER'],
+            reason: 'waiting on blocker',
+          },
+        })
+        await s.append(slug, {
+          actor: KERNEL,
+          type: 'escalation.raised',
+          payload: {
+            id: `esc-w-${i}`,
+            phase: 'plan',
+            source: 'agent',
+            question: 'Waiting on T-WAIT-BLOCKER',
+          },
+        })
+        await s.append(slug, {
+          actor: DISPATCHER,
+          type: 'wait.entered',
+          payload: {
+            id: `w-${i}`,
+            escalation: `esc-w-${i}`,
+            tickets: [{ source: 'fake', id: 'T-WAIT-BLOCKER' }],
+            reason: 'waiting on blocker',
+            question: 'Waiting on T-WAIT-BLOCKER',
+          },
+        })
+      } else if (i % 2 === 0) {
         await s.append(slug, {
           actor: DISPATCHER,
           type: 'build.completed',
@@ -4566,8 +4615,6 @@ export async function idleAndMidPassWakeReadBudget(): Promise<void> {
         await s.append(slug, { actor: KERNEL, type: 'build.aborted', payload: {} })
       }
     }
-    await readRepositoryFacts(s, repo)
-    await readBuildDigests(s, repo)
     const ws = new FakeWorkspaceProvider({
       root: '/ws',
       mode: 'logical',
@@ -4575,6 +4622,13 @@ export async function idleAndMidPassWakeReadBudget(): Promise<void> {
     })
     const fg = new FakeForge()
     fg.seedBranch('main', sha)
+    await s.appendRepo(repo, {
+      actor: { kind: 'ingester', source: 'github-webhook' },
+      type: 'forge.webhook-received',
+      payload: { forge: 'github', event: 'push', deliveryId: 'verified' },
+    })
+    await readRepositoryFacts(s, repo)
+    await readBuildDigests(s, repo)
     const runIdleTick = async () => {
       const view = new RepoViewStore(s, { repo })
       const d = new Dispatcher({
@@ -4589,18 +4643,19 @@ export async function idleAndMidPassWakeReadBudget(): Promise<void> {
         ids: sequentialIds(),
         clock: clk,
       })
+      const depBefore = depStatesCalls
       const metrics = await measureStoreReads(s, () =>
         withDispatcherRun('idle-budget', async () => {
           await d.tick({ acceptNewWork: false, deadlineAt: t + 250_000 })
         }),
       )
       t += 1_000
-      return metrics
+      return { metrics, depStates: depStatesCalls - depBefore }
     }
-    // Settle initial full pass + pass-state.
+    // Settle initial full pass + pass-state (including initial open-wait scan).
     await runIdleTick()
     await runIdleTick()
-    const m = await runIdleTick()
+    const { metrics: m, depStates } = await runIdleTick()
     const appends = [...STORE_WRITES].reduce((sum, name) => sum + (m.calls[name] ?? 0), 0)
     idleBudget[fleetSize] = {
       rows: m.rows,
@@ -4608,15 +4663,20 @@ export async function idleAndMidPassWakeReadBudget(): Promise<void> {
       appends,
       wakeHead: m.calls.getRepoWakeHead ?? 0,
       highWater: m.calls.getRepoHighWater ?? 0,
+      getBuild: m.calls.getBuild ?? 0,
+      depStates,
     }
     // Only the single pass-start `getRepoWakeHead`; zero mid-pass wake or
-    // high-water reads, zero writes, zero event rows.
+    // high-water reads, zero per-waiter `getBuild` or `dependencyStates` reads
+    // inside the 60 s cadence, zero writes, zero event rows.
     expect(idleBudget[fleetSize]).toEqual({
       rows: 0,
       repoRows: 0,
       appends: 0,
       wakeHead: 1,
       highWater: 0,
+      getBuild: 0,
+      depStates: 0,
     })
   }
   expect(idleBudget[1000]).toEqual(idleBudget[10])
