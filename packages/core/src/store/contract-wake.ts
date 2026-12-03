@@ -131,7 +131,13 @@ export async function seedWakeHistory(
   }
   const create = async (slug: string, kind: 'work' | 'node' = 'work') => {
     step()
-    await store.createBuild({ slug, repo, created: created(kind) })
+    await store.createBuild({
+      slug,
+      repo,
+      ticket: { source: 'github', id: slug },
+      branch: `ab/${slug}`,
+      created: created(kind),
+    })
   }
   await create('h-open')
   await append(
@@ -141,6 +147,21 @@ export async function seedWakeHistory(
   expect(await store.claimLease('h-open', 'runner', 60_000)).toBe(true)
   await create('h-merged')
   await append('h-merged', provisioned('h-merged'))
+  await append(
+    'h-merged',
+    write(
+      'publication.requested',
+      {
+        operation: 'implement',
+        branch: 'ab/h-merged',
+        sha: SHA('b'),
+        base: SHA('0'),
+        round: 1,
+        artifact: { kind: 'implement-notes', rev: 0 },
+      },
+      KERNEL,
+    ),
+  )
   await append('h-merged', write('pr.merged', { sha: SHA('c') }))
   await append('h-merged', completed())
   await create('h-reclaim')
@@ -715,6 +736,75 @@ export function describeWakeIndexContract(factory: BuildStoreFactory): void {
       })
     })
 
+    test('webhook mapping finds work builds by own branch, ticket and published SHA', async () => {
+      await withClockedStore(factory, async (store) => {
+        const repo = 'work/webhook'
+        const ticket = { source: 'github', id: '42' }
+        const publication = (sha: string) =>
+          write(
+            'publication.requested',
+            {
+              operation: 'implement',
+              branch: 'ab/w-a',
+              sha,
+              base: SHA('0'),
+              round: 1,
+              artifact: { kind: 'implement-notes', rev: 0 },
+            },
+            KERNEL,
+          )
+        const create = (slug: string, branch: string, kind: 'work' | 'node' = 'work') =>
+          store.createBuild({ slug, repo, ticket, branch, created: created(kind) })
+        await create('w-a', 'ab/w-a')
+        await store.createBuild({
+          slug: 'w-other',
+          repo,
+          ticket: { source: 'file', id: '42' },
+          created: created(),
+        })
+        await create('w-done', 'ab/w-done')
+        await store.append('w-done', publication(SHA('c')))
+        await store.append('w-done', completed())
+        // A pending duty keeps a completed build in every key.
+        await create('w-held', 'ab/w-held')
+        await store.append('w-held', started('i1'))
+        await store.append('w-held', completed())
+        await store.append('w-a', publication(SHA('a')))
+        await store.append('w-a', publication(SHA('b').toUpperCase()))
+        await create('w-node', 'ab/w-node', 'node')
+        await store.append('w-node', write('node.opened', { sha: SHA('e') }))
+        await store.append(
+          'w-node',
+          write('node.rewritten', { id: 'tx', previous: SHA('e'), head: SHA('9') }, KERNEL),
+        )
+        const look = async (query: Parameters<BuildStore['listWorkBuilds']>[1]) =>
+          slugs(await store.listWorkBuilds(repo, query))
+        expect(await look({ branch: 'ab/w-a' })).toEqual(['w-a'])
+        expect(await look({ branch: 'ab/w-node' })).toEqual(['w-node'])
+        expect(await look({ branch: 'ab/w-done' })).toEqual([])
+        expect(await look({ branch: 'ab/w-held' })).toEqual(['w-held'])
+        expect(await look({ ticket })).toEqual(['w-a', 'w-held', 'w-node'])
+        expect(await look({ ticket: { source: 'file', id: '42' } })).toEqual(['w-other'])
+        // Every publication stays findable, not just the latest head.
+        expect(await look({ publishedSha: SHA('a') })).toEqual(['w-a'])
+        expect(await look({ publishedSha: SHA('b') })).toEqual(['w-a'])
+        expect(await look({ publishedSha: SHA('e') })).toEqual(['w-node'])
+        expect(await look({ publishedSha: SHA('9') })).toEqual(['w-node'])
+        expect(await look({ publishedSha: SHA('c') })).toEqual([])
+
+        // Leaving the work set leaves every key; re-opening restores them.
+        await store.append('w-a', completed())
+        for (const query of [{ branch: 'ab/w-a' }, { publishedSha: SHA('a') }])
+          expect(await look(query)).toEqual([])
+        expect(await look({ ticket })).toEqual(['w-held', 'w-node'])
+        await store.append('w-a', aborted())
+        expect(await look({ branch: 'ab/w-a' })).toEqual(['w-a'])
+        expect(await look({ publishedSha: SHA('a') })).toEqual(['w-a'])
+        expect(await look({ ticket })).toEqual(['w-a', 'w-held', 'w-node'])
+        expect(await store.listWorkBuilds('work/unknown', { publishedSha: SHA('a') })).toEqual([])
+      })
+    })
+
     test('rejects invalid queries', async () => {
       await withClockedStore(factory, async (store) => {
         for (const query of [
@@ -725,6 +815,10 @@ export function describeWakeIndexContract(factory: BuildStoreFactory): void {
           { headSha: '' },
           { targetBranch: '' },
           { prNumber: 1, headSha: 'a' },
+          { branch: '' },
+          { ticket: { source: 'github' } },
+          { ticket: { source: '', id: '1' } },
+          { publishedSha: 'not-a-sha' },
         ])
           await expect(store.listWorkBuilds('work/repo', query as never)).rejects.toThrow(
             BuildFeedValidationError,

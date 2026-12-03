@@ -3,6 +3,7 @@ import { STREAM_SEED_SCHEMA_DDL } from './stream-seeds'
 import { PROJECT_LIFECYCLE_DDL } from './project-lifecycle-schema'
 import { PostgresProjectRegistry } from './projects'
 import { ensureDispatchFacts } from './wake-index'
+import { ensureWebhookKeys } from './webhook-keys-schema'
 import type { PostgresEnv } from './env'
 import type { BlobStore } from '@defrex/autobuild/plugin-sdk'
 import {
@@ -2123,6 +2124,7 @@ export async function migratePostgres(
       await ensureTicketStateCounts(tx as SQL)
       await ensureOpenBuilds(tx as SQL)
       await ensureDispatchFacts(tx as SQL)
+      await ensureWebhookKeys(tx as SQL)
       const authRows: { version: number; checksum: string }[] =
         await tx`SELECT version, checksum FROM ab_auth_schema_migrations WHERE singleton = true FOR UPDATE`
       const authMarker = authRows[0]

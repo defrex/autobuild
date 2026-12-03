@@ -285,7 +285,8 @@ Service:
   dispatcher or a build agent.
 - `AB_PROJECT_SECRETS_KEY` (optional): base64 of exactly 32 random bytes
   (`openssl rand -base64 32`). It is required before any project can save
-  secrets, and it cannot be rotated. See
+  secrets or fetch a webhook signing key, which it also encrypts, and it
+  cannot be rotated. See
   [project-secret encryption](README.md#project-secret-encryption).
 
 Web sign-in:

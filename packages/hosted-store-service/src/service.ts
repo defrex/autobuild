@@ -11,6 +11,16 @@ import {
 import type { DispatchPlacement, DispatchPlacementFact } from '@defrex/autobuild/remote-store'
 import { projectSecretsHandler } from './project-secrets'
 import {
+  githubWebhookHandler,
+  GITHUB_WEBHOOK_PATH,
+  webhookKeyHandler,
+  WEBHOOK_KEY_PATH,
+} from './webhooks'
+import {
+  openPostgresWebhookKeysFromEnv,
+  type WebhookKeys,
+} from '@defrex/autobuild-postgres-store/webhook-keys'
+import {
   openPostgresProjectSecretsFromEnv,
   type ProjectSecretsManagement,
 } from '@defrex/autobuild-postgres-store/project-secrets'
@@ -104,7 +114,7 @@ import {
   type HostedStoreEnv,
 } from './config'
 
-type HostedBackend = 'store' | 'tickets' | 'operator' | 'secrets' | 'connections'
+type HostedBackend = 'store' | 'tickets' | 'operator' | 'secrets' | 'connections' | 'webhooks'
 
 export interface HostedStoreErrorContext {
   backend: HostedBackend
@@ -122,6 +132,8 @@ export interface HostedStoreServiceOptions {
   canonicalSkills?: () => Promise<CanonicalSkillBundle>
   syncPlacement?: (repo: string, desired: DispatchPlacementFact) => Promise<DispatchPlacement>
   openSecrets?: (env: HostedStoreEnv) => Promise<ProjectSecretsManagement>
+  /** Opens the webhook signing-key store; tests inject one. */
+  openWebhookKeys?: (env: HostedStoreEnv) => Promise<WebhookKeys>
   secretMembership?: (user: string, repo: string) => Promise<boolean>
   diagnostic?: (message: string) => void
   issueDispatcherCredential?: (repo: string, creator: string, expiresAt: Date) => Promise<string>
@@ -1007,6 +1019,31 @@ export function createHostedStoreService(options: HostedStoreServiceOptions = {}
       )),
     onInternalError: (error, req) => report(error, req, 'secrets'),
   })
+  let webhookKeys: Promise<WebhookKeys> | undefined
+  const openWebhookKeys = () =>
+    (webhookKeys ??= (options.openWebhookKeys ?? openPostgresWebhookKeysFromEnv)(env).catch(
+      (error) => {
+        webhookKeys = undefined
+        throw error
+      },
+    ))
+  const keyHandler = webhookKeyHandler({
+    auth: machineAuth,
+    canAccess:
+      options.secretMembership ??
+      (async (user, repo) => {
+        const actor = await access.principal(user)
+        return !!actor && (await access.canAccess(actor, repo))
+      }),
+    keys: openWebhookKeys,
+    origin: (req) => hostedPublicOrigin(env) ?? new URL(req.url).origin,
+    onInternalError: (error, req) => report(error, req, 'webhooks'),
+  })
+  const deliveryHandler = githubWebhookHandler({
+    keys: openWebhookKeys,
+    store: authorityStore,
+    onInternalError: (error, req) => report(error, req, 'webhooks'),
+  })
 
   let inFlight = 0
   let closing = false
@@ -1039,6 +1076,7 @@ export function createHostedStoreService(options: HostedStoreServiceOptions = {}
         opened(connections),
         opened(connectionCredentials),
         opened(secrets),
+        opened(webhookKeys),
         ...leases.map((sql) => sql.close()),
       ])
       const failure = results.find((result) => result.status === 'rejected')
@@ -1058,6 +1096,15 @@ export function createHostedStoreService(options: HostedStoreServiceOptions = {}
           if (url.pathname.startsWith('/secrets/v1/')) {
             route.backend = 'secrets'
             return secretHandler(req)
+          }
+          // GitHub sends no Autobuild identity headers: routed before that gate.
+          if (url.pathname === WEBHOOK_KEY_PATH) {
+            route.backend = 'webhooks'
+            return keyHandler(req)
+          }
+          if (url.pathname.startsWith(GITHUB_WEBHOOK_PATH)) {
+            route.backend = 'webhooks'
+            return deliveryHandler(req)
           }
           if (url.pathname.startsWith('/connect/v1/')) {
             route.backend = 'connections'

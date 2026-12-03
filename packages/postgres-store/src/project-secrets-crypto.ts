@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:crypto'
 import { ProjectSecretError } from '@defrex/autobuild/project-secrets'
+import type { SQL } from 'bun'
 export class SecretCipher {
   private readonly key: Buffer
   constructor(raw: string | undefined) {
@@ -35,4 +36,24 @@ export class SecretCipher {
       .digest('hex')
       .slice(0, 16)
   }
+}
+
+/**
+ * The deployment's cipher, checked against the stored verifier so a wrong
+ * `AB_PROJECT_SECRETS_KEY` never encrypts or decrypts anything. `initialize`
+ * records the verifier on first use. A missing, malformed or mismatched key
+ * raises `ProjectSecretError('key-unavailable')`.
+ */
+export async function deploymentCipher(
+  tx: SQL,
+  raw: string | undefined,
+  initialize = false,
+): Promise<SecretCipher> {
+  const cipher = new SecretCipher(raw)
+  if (initialize)
+    await tx`INSERT INTO project_secret_keys (id,verifier) VALUES ('deployment',${cipher.encrypt('deployment-key-v1', 'verified')}) ON CONFLICT DO NOTHING`
+  const [row] = await tx`SELECT verifier FROM project_secret_keys WHERE id = 'deployment'`
+  if (row && cipher.decrypt('deployment-key-v1', row.verifier) !== 'verified')
+    throw new ProjectSecretError('key-unavailable')
+  return cipher
 }

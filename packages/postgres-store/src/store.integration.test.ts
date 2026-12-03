@@ -1920,6 +1920,7 @@ async function wakeIndexRows(sql: SQL) {
     attachments: (await sql`SELECT * FROM build_pending_attachments ORDER BY slug`).map(plain),
     rejections: (await sql`SELECT * FROM build_pending_rejections ORDER BY slug`).map(plain),
     observations: (await sql`SELECT * FROM node_poll_observations ORDER BY slug, type`).map(plain),
+    published: (await sql`SELECT * FROM build_published_shas ORDER BY slug, sha`).map(plain),
   }
 }
 
@@ -1943,7 +1944,7 @@ if (testUrl)
       for (const { name, table } of triggers)
         await sql.unsafe(`DROP TRIGGER "${name}" ON "${table}"`)
       await sql.unsafe(`DROP TABLE build_pending_attachments, build_pending_rejections,
-        node_poll_observations, build_dispatch_facts, repo_wake_positions`)
+        node_poll_observations, build_published_shas, build_dispatch_facts, repo_wake_positions`)
       await migratePostgres(database.url)
       expect(await wakeIndexRows(sql)).toEqual(maintained)
       // A build last written by a quiet type starts at 0, every other at its
@@ -1979,6 +1980,36 @@ if (testUrl)
   })
 
 if (testUrl)
+  test('a version-1 wake index upgrades once to the trigger-maintained version-2 facts', async () => {
+    const { manualClock, seedWakeHistory } = await import('@defrex/autobuild/testing')
+    const database = await isolatedDatabase()
+    const sql = new SQL(database.url)
+    const clock = manualClock()
+    const store = await openPostgresBuildStore(database.url, new MemoryBlobStore(), { clock })
+    try {
+      await seedWakeHistory(store, clock, 'repo')
+      const maintained = await wakeIndexRows(sql)
+      expect(maintained.published.length).toBeGreaterThan(0)
+      const triggers: { name: string; table: string }[] = await sql`SELECT t.tgname AS name,
+          c.relname AS "table" FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+        WHERE NOT t.tgisinternal AND c.relnamespace = current_schema()::regnamespace
+          AND t.tgname LIKE 'ab\\_dispatch\\_%'`
+      for (const { name, table } of triggers)
+        await sql.unsafe(`DROP TRIGGER "${name}" ON "${table}"`)
+      // Version 1 had no published SHAs and none of the version-2 columns.
+      await sql.unsafe(`DROP TABLE build_published_shas;
+        ALTER TABLE build_dispatch_facts DROP COLUMN own_branch, DROP COLUMN ticket_source,
+          DROP COLUMN ticket_id`)
+      await migratePostgres(database.url)
+      expect(await wakeIndexRows(sql)).toEqual(maintained)
+    } finally {
+      await store.close()
+      await sql.close()
+      await database.cleanup()
+    }
+  })
+
+if (testUrl)
   test('raw writers keep the wake index exact, leases included', async () => {
     const { checkRawWakeWriters, DISPATCHER, manualClock } = await import(
       '@defrex/autobuild/testing'
@@ -2005,6 +2036,58 @@ if (testUrl)
       await database.cleanup()
     }
   })
+
+if (testUrl)
+  test('webhook lookups range-scan only matching work builds among 10,000 finished ones', async () => {
+    const { workBuildsQuery } = await import('./wake-index')
+    const database = await isolatedDatabase()
+    const sql = new SQL(database.url)
+    try {
+      await migratePostgres(database.url)
+      // Every build shares the branch, ticket and a published SHA; all but
+      // one leave the work set, which moves their published rows' flag too.
+      const sha = 'd'.repeat(40)
+      await sql.unsafe(`INSERT INTO builds(slug, repo, ticket, branch, created_at, updated_at)
+        SELECT 's' || lpad(g::text, 6, '0'), 'repo', '{"source":"github","id":"42"}'::jsonb,
+          'ab/shared', now(), now() FROM generate_series(0, 10000) g`)
+      await sql.unsafe(`INSERT INTO build_published_shas(slug, repo, sha, work)
+        SELECT slug, repo, '${sha}', work FROM build_dispatch_facts`)
+      await sql.unsafe("UPDATE build_dispatch_facts SET is_open = false WHERE slug <> 's000000'")
+      expect((await sql`SELECT count(*)::int AS n FROM build_published_shas WHERE work`)[0].n).toBe(
+        1,
+      )
+      await sql.unsafe('ANALYZE')
+      type PlanNode = Record<string, unknown> & { Plans?: PlanNode[] }
+      const scans = (node: PlanNode): PlanNode[] => [
+        ...(node['Index Name'] !== undefined || node['Relation Name'] !== undefined ? [node] : []),
+        ...(node.Plans ?? []).flatMap(scans),
+      ]
+      for (const [index, query] of [
+        ['build_dispatch_own_branch', { kind: 'branch', value: 'ab/shared' }],
+        ['build_dispatch_ticket', { kind: 'ticket', value: { source: 'github', id: '42' } }],
+        ['build_published_sha_work', { kind: 'publishedSha', value: sha }],
+      ] as const) {
+        const { sql: text, params } = workBuildsQuery('repo', query)
+        const [explained] = await sql.unsafe(`EXPLAIN (ANALYZE, FORMAT JSON) ${text}`, params)
+        const visited = scans(explained['QUERY PLAN'][0].Plan).map((scan) => ({
+          index: scan['Index Name'],
+          rows: scan['Actual Rows'],
+          removed: scan['Rows Removed by Filter'] ?? 0,
+        }))
+        expect({ index, first: visited[0] }).toEqual({
+          index,
+          first: { index, rows: 1, removed: 0 },
+        })
+        expect(visited.every((scan) => scan.rows === 1 && scan.removed === 0)).toBe(true)
+        expect((await sql.unsafe(text, params)).map((row: { slug: string }) => row.slug)).toEqual([
+          's000000',
+        ])
+      }
+    } finally {
+      await sql.close()
+      await database.cleanup()
+    }
+  }, 30_000)
 
 if (testUrl)
   test('wake reads use the wake and partial work indexes', async () => {

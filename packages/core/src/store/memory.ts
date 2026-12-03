@@ -692,7 +692,7 @@ export class MemoryBuildStore implements BuildStore {
     if (slug === undefined) return
     const open = this.openByRepo.get(repo)?.has(slug) ?? false
     if (write?.kind === 'created') {
-      this.wakeIndex.created(slug, repo, position, open)
+      this.wakeIndex.created(slug, repo, position, open, this.builds.get(slug)!.record)
       if (write.event) this.wakeIndex.event(slug, write.event, position, open)
     } else if (write?.kind === 'event') this.wakeIndex.event(slug, write.event, position, open)
     const feed = repoFeed(this.feeds, repo)

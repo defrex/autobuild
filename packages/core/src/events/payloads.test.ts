@@ -30,6 +30,35 @@ function finalizeStep(payload: unknown): EventWrite<'finalize.step-completed'> {
   }) as EventWrite<'finalize.step-completed'>
 }
 
+describe('forge signals', () => {
+  const INGESTER = { kind: 'ingester', source: 'github-webhook' } as const
+  const signal = (payload: Record<string, unknown>, actor: unknown = INGESTER) =>
+    validateEventWrite({
+      actor,
+      type: 'forge.signaled',
+      payload: { forge: 'github', deliveryId: 'd-1', event: 'push', ...payload },
+    } as never)
+
+  test('every subject validates from an ingester', () => {
+    for (const subject of [
+      { kind: 'pull-request', number: 7 },
+      { kind: 'commit', sha: 'a'.repeat(40) },
+      { kind: 'branch', branch: 'main', sha: 'b'.repeat(64) },
+      { kind: 'branch', branch: 'main' },
+      { kind: 'merge-group', baseBranch: 'main', headSha: 'c'.repeat(40) },
+      { kind: 'ticket', source: 'github', id: '42' },
+    ])
+      expect(() => signal({ subject, action: 'closed' })).not.toThrow()
+  })
+
+  test('unknown keys, a bad SHA and a non-ingester actor reject', () => {
+    const subject = { kind: 'commit', sha: 'a'.repeat(40) }
+    expect(() => signal({ subject, extra: 1 })).toThrow()
+    expect(() => signal({ subject: { ...subject, sha: 'xyz' } })).toThrow()
+    expect(() => signal({ subject }, DISPATCHER)).toThrow()
+  })
+})
+
 describe('dispatch recovery event protocol', () => {
   test('dispatch failures are strict, positive-attempt dispatcher facts', () => {
     expect(

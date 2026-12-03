@@ -95,6 +95,10 @@
       "types": "./packages/core/src/project-secrets.ts",
       "import": "./packages/core/src/project-secrets.ts"
     },
+    "./forge-signals": {
+      "types": "./packages/core/src/forge-signals/github.ts",
+      "import": "./packages/core/src/forge-signals/github.ts"
+    },
     "./secret-name": {
       "types": "./packages/core/src/secret-name.ts",
       "import": "./packages/core/src/secret-name.ts"

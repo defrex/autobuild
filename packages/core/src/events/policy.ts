@@ -39,6 +39,8 @@ export const buildEventPolicy = {
   'landing.forge-merged': 'decisive',
   'landing.native-applied': 'decisive',
   'target.distance': 'advisory',
+  // A reader that ignores it only learns of the forge change at its safety poll.
+  'forge.signaled': 'advisory',
   'pipeline.settled': 'advisory',
   // A reader that ignores it only counts capacity by its own older rules; no
   // pipeline decision reads it.
@@ -336,6 +338,8 @@ export const repositoryEventPolicy = {
   'dispatcher.forge-degraded': 'decisive',
   'dispatcher.forge-recovered': 'decisive',
   'forge.credential-limited': 'advisory',
+  // A reader that ignores it only sees no recent delivery.
+  'forge.webhook-received': 'advisory',
   'dispatcher.kernel-git-unavailable': 'advisory',
   'dispatcher.kernel-git-recovered': 'advisory',
   // Advisory: an older runtime cannot parse a config carrying `maxOpenPrs`

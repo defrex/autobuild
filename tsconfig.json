@@ -18,6 +18,7 @@
     "paths": {
       "@defrex/autobuild/secret-name": ["./packages/core/src/secret-name.ts"],
       "@defrex/autobuild/project-secrets": ["./packages/core/src/project-secrets.ts"],
+      "@defrex/autobuild/forge-signals": ["./packages/core/src/forge-signals/github.ts"],
       "@defrex/autobuild/connection": ["./packages/core/src/connection.ts"],
       "@defrex/autobuild/plugin-sdk": ["./packages/core/src/plugin-sdk/index.ts"],
       "@defrex/autobuild/remote-store": ["./packages/core/src/store/remote/index.ts"],
