@@ -1,4 +1,9 @@
-import { reverseClosure, storeLandingSource } from '../kernel/change-presence'
+import {
+  reverseClosure,
+  storeLandingSource,
+  probeEvidence,
+  type PresenceProbe,
+} from '../kernel/change-presence'
 import type { Ticket, TicketPriority } from '../ports/types'
 import { upgradeGenerationWrites } from './upgrade-generations'
 import { restoreReplay } from '../kernel/replay-retention'
@@ -12599,6 +12604,8 @@ export async function nodeLookupReadBudget(): Promise<
   const { MemoryBuildStore } = await import('../store/memory')
   const { commandObjective } = await import('../kernel/generators/optimization-log')
   const { manualClock } = await import('./fixed')
+  const { newerFact, seedNewerMemoryFact } = await import('./newer-writer')
+  const { deferMixedVersion } = await import('../kernel/mixed-version')
   const repo = '/node-lookup-budget'
   const sha = 'a'.repeat(40)
   const forbidden = [
@@ -12609,6 +12616,7 @@ export async function nodeLookupReadBudget(): Promise<
     'listOpenBuilds',
   ]
   const costs: Record<number, Record<string, Record<string, number>>> = {}
+  const decisions = new Set<string>()
   for (const n of [100, 10_000]) {
     const clock = manualClock()
     const store = new MemoryBuildStore({ clock })
@@ -12657,6 +12665,11 @@ export async function nodeLookupReadBudget(): Promise<
       const slug = `done-${String(i).padStart(5, '0')}`
       unrelated.push(slug)
       await create(slug, ref(`D-${i}`), 'work', i % 2 === 0 ? 'unrelated-node' : undefined)
+      await store.append(slug, {
+        actor: DISPATCHER,
+        type: 'pr.merged',
+        payload: { sha: `unrelated-${i}` },
+      })
       await complete(slug)
     }
     // The node was claimed under a ticket id a later migration remapped.
@@ -12690,10 +12703,97 @@ export async function nodeLookupReadBudget(): Promise<
       payload: { revision: 1, head: sha, harnessPin: sha, samples: 5, median: 50, spread: 1 },
     })
     await create('attempt', ref('ATTEMPT'), 'work', 'opt')
+    await create('blocker', ref('OLD-B', 'old'), 'work')
+    await store.appendRepo(repo, {
+      actor: humanActor('operator'),
+      type: 'tickets.migration-recorded',
+      payload: {
+        identity: 'blocker-migration',
+        from: 'old',
+        to: 'fake',
+        mapping: { 'OLD-B': 'B' },
+      },
+    })
+    await store.append('blocker', {
+      actor: DISPATCHER,
+      type: 'pr.merged',
+      payload: { sha: 'b'.repeat(40) },
+    })
+    await complete('blocker')
+    for (const [slug, transported, landing] of [
+      ['transport-inner', 'build:blocker', 'c'.repeat(40)],
+      ['transport-outer', 'build:transport-inner', 'd'.repeat(40)],
+    ]) {
+      await create(slug!, ref(slug!), 'node')
+      await store.append(slug!, {
+        actor: DISPATCHER,
+        type: 'pr.merged',
+        payload: { sha: landing! },
+      })
+      await store.append(slug!, {
+        actor: DISPATCHER,
+        type: 'node.contribution-recorded',
+        payload: {
+          landing: landing!,
+          head: sha,
+          base: sha,
+          identities: [transported!],
+        },
+      })
+      await complete(slug!)
+    }
+    for (const slug of ['tied-a', 'tied-b']) {
+      await create(slug, ref('TIED'), 'work')
+      await complete(slug)
+    }
+    clock.advance(1)
+    await create('blocker-newer', ref('B'), 'work')
+    seedNewerMemoryFact(store, newerFact(2, 'decisive', 'blocker-newer'))
+    // A known deferral is durable setup. The consumer must fall back to the
+    // older migrated generation, even in a new dispatcher.
+    await deferMixedVersion(store, 'blocker-newer')
+    const dependency = (id: string, blockedBy: string[] = []): Ticket => ({
+      ref: ref(id),
+      revision: 'fixture',
+      title: id,
+      body: '',
+      state: 'Ready',
+      resolved: false,
+      labels: [],
+      blockedBy,
+    })
+    const source = new FakeTicketSource([
+      dependency('B'),
+      dependency('TIED'),
+      dependency('transitive', ['C-DONE']),
+      dependency('C-DONE', ['never-visit']),
+    ])
     const forge = new FakeForge({})
+    forge.remoteBranches.set('ab-node/node', sha)
+    // A durable probe proves the blocker only through two historical transports.
+    const probe: PresenceProbe = {
+      version: 1,
+      questions: ['build:blocker'],
+      commits: ['b'.repeat(40), 'c'.repeat(40), 'd'.repeat(40)],
+      reachable: ['d'.repeat(40)],
+      builds: ['build:blocker', 'build:transport-inner', 'build:transport-outer'],
+      trailers: [],
+    }
+    await store.appendRepo(repo, {
+      actor: DISPATCHER,
+      type: 'change-presence.observed',
+      payload: {
+        branch: 'ab-node/node',
+        destination: 'node',
+        head: sha,
+        evidence: probeEvidence(probe, ['build:blocker']),
+        identities: ['build:blocker'],
+        probe,
+      },
+    })
     const dispatcher = new Dispatcher({
       store,
-      tickets: new FakeTicketSource([]),
+      tickets: source,
       workspaces: new FakeWorkspaceProvider({
         root: '/ws',
         mode: 'logical',
@@ -12709,6 +12809,26 @@ export async function nodeLookupReadBudget(): Promise<
     })
     type Lookups = {
       store: RepoViewStore
+      scanCheckpoint(
+        mode: 'admission' | 'observation',
+        opts?: { force: boolean },
+      ): Promise<{ readinessFingerprint: string; due: boolean }>
+      dispatch(
+        report: ReturnType<typeof emptyTickReport>,
+        launched: Set<string>,
+        user: undefined,
+        paused: boolean,
+        opts: object,
+        seed: undefined,
+        targeted: {
+          tickets: Ticket[]
+          activeIds: Set<string>
+          requests: Map<string, unknown>
+          outcomes: Map<string, unknown>
+          measured: []
+          budgets: Record<string, number>
+        },
+      ): Promise<void>
       nodeChildren?: unknown
       nodePollingChildren(slug: string): Promise<unknown[]>
       childrenOf(slug: string): Promise<{ slug: string }[]>
@@ -12730,6 +12850,22 @@ export async function nodeLookupReadBudget(): Promise<
         lookup: (slug: string) => { entry: string; order: number } | undefined,
       ): Promise<string[]>
     }
+    // Materialize canonical reducer values once, as a store does before
+    // serving reduced reads. The fresh consumer below has no named/roster cache.
+    for (const slug of [
+      'node',
+      'child-done',
+      'blocker',
+      'blocker-newer',
+      'opt',
+      'tied-a',
+      'tied-b',
+    ]) {
+      await readBuildFacts(store, slug)
+      await readPersistedBuildDigest(store, slug)
+    }
+    await readForgeHealth(store, repo)
+    await readRepositoryFacts(store, repo)
     const d = dispatcher as unknown as Lookups
     await d.store.refreshJournal()
     const ticket = (target: string): Ticket => ({
@@ -12757,6 +12893,34 @@ export async function nodeLookupReadBudget(): Promise<
       return candidates.get(slug)
     }
     const lookups: Record<string, () => Promise<unknown>> = {
+      checkpointObservation: async () => {
+        const result = await d.scanCheckpoint('observation')
+        expect(result.readinessFingerprint).toMatch(/^readiness-head:v1:[0-9]+$/)
+      },
+      checkpointAdmission: () => d.scanCheckpoint('admission'),
+      checkpointForced: async () =>
+        expect((await d.scanCheckpoint('admission', { force: true })).due).toBe(true),
+      targetedPreflight: async () => {
+        const report = emptyTickReport()
+        const dependent = { ...ticket('N'), blockedBy: ['B', 'TIED', 'transitive', 'missing'] }
+        const outcomes = new Map()
+        await d.dispatch(report, new Set(), undefined, false, {}, undefined, {
+          tickets: [dependent],
+          activeIds: new Set(),
+          requests: new Map(),
+          outcomes,
+          measured: [],
+          budgets: { manual: 1, urgent: 1, high: 1, normal: 1, low: 1 },
+        })
+        expect(report.dependencyCheckFailed).toBe(0)
+        expect(report.dependencyBlocked).toBe(1)
+        expect(report.dependencyDiagnostics.join(' ')).toContain('missing')
+        expect(report.dependencyDiagnostics.join(' ')).toContain('ambiguous build generations')
+        expect(report.dependencyDiagnostics.join(' ')).not.toContain('blocker B')
+        expect(source.dependencyQueries.flat()).not.toContain('never-visit')
+        expect(source.claims).toEqual([])
+        decisions.add(JSON.stringify([report.dependencyDiagnostics, [...outcomes]]))
+      },
       nodePollingChildren: () => d.nodePollingChildren('node'),
       childrenOf: async () => {
         d.nodeChildren = undefined
@@ -12808,8 +12972,10 @@ export async function nodeLookupReadBudget(): Promise<
         )
       }
       for (const [name, run] of Object.entries(lookups)) {
-        await run()
+        if (!name.startsWith('checkpoint') && name !== 'targetedPreflight') await run()
         visits = 0
+        const feedReads = Reflect.get(store, 'feedReads') as { examined: number }
+        const examined = feedReads.examined
         const metrics = await measureStoreReads(store, async () => {
           await run()
         })
@@ -12823,10 +12989,23 @@ export async function nodeLookupReadBudget(): Promise<
             label,
             false,
           ])
-        costs[n][label] = metrics.calls
+        costs[n][label] = { ...metrics.calls, indexEntries: feedReads.examined - examined }
+        if (name.startsWith('checkpoint') || name === 'targetedPreflight') {
+          const repeatStart = feedReads.examined
+          const repeat = await measureStoreReads(store, async () => {
+            await run()
+          })
+          for (const call of forbidden) expect(repeat.calls[call]).toBeUndefined()
+          expect([repeat.rows, repeat.repoRows, visits]).toEqual([0, 0, 0])
+          costs[n][`${label}:repeat`] = {
+            ...repeat.calls,
+            indexEntries: feedReads.examined - repeatStart,
+          }
+        }
       }
     }
   }
+  expect(decisions.size).toBe(1)
   expect(costs[10_000]).toEqual(costs[100]!)
   return costs
 }

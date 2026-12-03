@@ -187,7 +187,10 @@ The revision guard skips, with its own notice, in the same two cases. Either way
 read helpers in `store/reduced-reads.ts`; whole-array reducers remain pure
 reference projections for tests and explicit historical output.
 
-**Ticket scan cadence.** BuildStore keeps one replaceable `scan_cadence` row
+**Ticket scan cadence.** Each checkpoint reads `getRepoReadiness` once and
+uses the tagged `readiness-head:v1:<head>` fingerprint, including deferred builds.
+No repository build listing or event rows are read. An older fingerprint causes
+one safe refresh. BuildStore keeps one replaceable `scan_cadence` row
 per repository, shared by fresh dispatcher processes. It acknowledges the
 canonical changed-outcome scan event by sequence and stores only its scheduling
 baseline, mode and input fingerprints. It is disposable coordination metadata,
@@ -1781,7 +1784,7 @@ the browser-safe query codec, and the SQL adapters keep `build_landing_facts`,
 `build_landing_transports` and `repo_landing_revisions` by trigger. The kernel
 reads them through `LandingSource` (`kernel/change-presence.ts`), a
 per-operation keyed source that node availability, node transactions and
-contribution recovery share. The
+contribution recovery and claim dependency preflight share. The
 triggers carry a version suffix (`ab_dispatch_*_v5`): an open or migration
 replaces lower versions and leaves higher ones to the newer binary that
 installed them. Fresh tables backfill everything; upgrades from v1 fill the
@@ -1790,7 +1793,17 @@ backfill only v3 facts, and any store without the landing tables backfills
 them once. The v4 → v5 upgrade adds `repo_readiness`, backfilled once when
 absent. `store/readiness.ts` defines the shared readiness fact list and
 `getRepoReadiness` answers its head and ever-node flag in one keyed read,
-without event rows. Postgres updates that row last in the event function.
+without event rows. Claim preflight uses `everNode` independently of compatibility,
+then queries `listRelatedBuilds({ticketId})` for direct blockers, candidate targets
+and visited dependency frontiers, including migration pre-images. Only matching
+generations are loaded and normalized; source identity, ambiguity and compatibility
+still govern blocker selection. Presence reads named destination ancestry and the
+indexed reverse transport closure of current and retained probe questions, plus
+forward expansion of positive proofs. Contribution recovery precedes a reload of
+named evidence and a fresh landing source. Cost follows visited tickets, matching
+generations and proof closure, never unrelated historical builds or landings.
+`RepoViewStore.refresh` still owns its separately scoped repository listing.
+Postgres updates the readiness row last in the event function.
 These are one-time migrations. The append transaction
 (`appendInTx` in SQLite, `appendLocked` in PostgreSQL) reads the node's facts
 row by key and folds only an older writer's gap into the persisted state.
