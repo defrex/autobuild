@@ -167,3 +167,12 @@ export {
 } from '../store/agent-context'
 
 export { checkRawWakeWriters, seedWakeHistory } from '../store/contract-wake'
+// Active-ticket identity lookups (#1520), for the Postgres equivalence test.
+export {
+  ActiveTicketLookup,
+  candidateRefs,
+  identityNeed,
+  matchesTicket,
+  resolveActiveRef,
+  ticketPreimageIndex,
+} from '../processes/active-tickets'

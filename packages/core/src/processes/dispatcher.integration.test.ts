@@ -10,6 +10,7 @@ import {
   provisionContinuationGuardReadBudget,
   deferredWorkReadBudget,
   passStateReadBudget,
+  identityCoverageReadBudget,
   webhookSafetyPollReadBudget,
   teardownAdoptionReadBudget,
   sampledMeasurementReadBudget,
@@ -10491,22 +10492,28 @@ for (const provider of ['hosted', 'linear', 'file']) {
       workspace: false,
       attached: false,
     })
+    // A hosted dispatcher earns identity coverage in a pass (#1520): its
+    // janitor projects `legacy` once in its life with one `get`.
+    if (provider === 'hosted') {
+      await h.dispatcher.tick({ acceptNewWork: false })
+      expect(
+        (await h.store.getRepoEvents(REPO)).filter((e) => e.type === 'ticket.identity-recorded'),
+      ).toHaveLength(1)
+    }
+    const warm = gets
     for (let i = 0; i < 5; i++) {
       await h.dispatcher.observeReady()
       h.clock.advance(10_000)
     }
     expect(scans).toBe(1)
-    expect(gets).toBe(provider === 'hosted' ? 1 : 0)
     h.clock.advance(10_000)
     await h.dispatcher.observeReady()
     expect(scans).toBe(2)
-    expect(gets).toBe(provider === 'hosted' ? 2 : 0)
-    const raw = h.store.listBuilds.bind(h.store)
-    h.store.listBuilds = async () =>
-      (await raw()).map((r) => ({ ...r, ticket: { source: provider, id: 'ENG-1' } }))
     h.clock.advance(60_000)
     await h.dispatcher.observeReady()
-    expect(gets).toBe(provider === 'hosted' ? 2 : 0)
+    expect(scans).toBe(3)
+    // Scans read the projection, never the source.
+    expect(gets).toBe(warm)
   })
 }
 
@@ -10528,6 +10535,9 @@ for (const operation of ['observe', 'dispatch']) {
       workspace: false,
       attached: false,
     })
+    // A pass earns coverage first; its janitor's rate-limited projection
+    // leaves `legacy` owed and records no degradation itself (#1520).
+    if (operation === 'observe') await h.dispatcher.tick({ acceptNewWork: false })
     await expect(
       operation === 'observe' ? h.dispatcher.observeReady() : h.dispatcher.tick(),
     ).rejects.toBeInstanceOf(TicketSourceRateLimitError)
@@ -22288,3 +22298,7 @@ describe('optimization active hours and attempt priority', () => {
     })
   })
 })
+
+test('hosted identity projection rides janitor visits within the pass budget (#1520)', async () => {
+  await identityCoverageReadBudget()
+}, 120_000)
