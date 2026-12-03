@@ -895,8 +895,10 @@ export function describeWakeIndexContract(factory: BuildStoreFactory): void {
         await store.append('f-sub', completed())
         expect(await flag({ openPr: true })).toEqual([])
         expect(await flag({ node: true })).toEqual(['f-node'])
-        const [listed] = await store.listWorkBuilds(repo, { node: true })
-        expect(listed).toEqual(await entry(store, repo, 'f-node'))
+        const nodeEntry = await entry(store, repo, 'f-node')
+        expect(await store.listWorkBuilds(repo, { node: true })).toEqual(
+          nodeEntry ? [nodeEntry] : [],
+        )
         expect(await store.listWorkBuilds('work/unknown', { node: true })).toEqual([])
       })
     })
