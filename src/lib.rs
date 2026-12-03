@@ -5,5 +5,6 @@ pub mod git;
 pub mod runner;
 pub mod service;
 pub mod skills;
+pub mod stream;
 pub mod supervisor;
 pub mod verify;

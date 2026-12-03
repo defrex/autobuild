@@ -132,10 +132,15 @@ CREATE TABLE IF NOT EXISTS turn_runs (
     ended_at TEXT,
     exit_code INTEGER,
     duration_ms INTEGER,
-    transcript_path TEXT
+    transcript_path TEXT,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cached_tokens INTEGER,
+    total_tokens INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_turn_runs_build ON turn_runs(build_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_turn_runs_started ON turn_runs(started_at DESC);
 
 CREATE TABLE IF NOT EXISTS actor_cursors (
     actor TEXT NOT NULL,

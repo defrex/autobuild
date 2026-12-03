@@ -45,8 +45,14 @@ Every headless turn receives:
 
 Every turn produces:
 - Exit status and wall-clock duration
-- Full captured stdout/stderr transcript saved under `.autobuild/artifacts/runs/<turn_id>.log`
-- Recorded `turn_runs` row on the Board
+- Full live-streamed stdout/stderr transcript saved under `.autobuild/artifacts/runs/<turn_id>.log`:
+  - Created with an atomically flushed v2 metadata header (`# Autobuild Turn Transcript`, `format: v2`, `turn_id`, `actor`, `runner`, optional `model`, `started`, `=== STREAM ===`) **before** spawning the child process.
+  - Pure safe Rust `std::thread::spawn` reader threads stream fixed 8 KiB stdout/stderr chunks incrementally under a shared file mutex and immediately `flush()` each record using unambiguous v2 prefixes (`out| ` / `out+ ` for stdout lines/chunks, `err| ` / `err+ ` for stderr lines/chunks), preventing sentinel spoofing and preserving intact JSON stdout lines across interleaved stderr writes.
+  - Prompt delivery on piped `stdin` runs concurrently on a dedicated writer thread under the `turn_timeout_seconds` deadline loop (`child.kill()` / `child.wait()` on timeout or transcript I/O error), and any transcript write or pipe read error is latched, drains remaining pipes during teardown, and propagates as an error rather than silently succeeding.
+  - Appends an atomic `=== FOOTER ===` block (`exit_code`, `timed_out`, `duration_ms`, `ended`) on completion (or `spawn_error` footer if spawning fails).
+  - Runner-aware stream parsing (`src/stream.rs`) extracts structured `TurnStreamEvent`s and non-double-counted `TurnUsage` (`input_tokens`, `output_tokens`, `cached_tokens`, `total_tokens`) from `agy` `stream-json`, `codex` `--json`, `claude` stream JSON (with plain-text `Raw` fallback), and shell runners.
+  - Stateless offset tailing (`read_transcript_events_from_offset`) supports v2 framed transcripts, legacy v1 (`=== STDOUT ===` / `=== STDERR ===`) transcripts, and raw JSONL files across arbitrary poll boundaries without breaking on partial trailing lines. To keep its public offset API stateless and correctness-first in T-6, it performs a lightweight zero-JSON-parse `O(total transcript bytes)` sequential prefix scan of `0..offset` before streaming the newly appended suffix incrementally via `BufReader` (working I/O and logical-line buffers are bounded by `O(MAX_LINE_PARSE_BYTES)`, while the returned event vector scales with events emitted from the new suffix; T-7 SSE tailers may layer a stateful cursor if large-transcript polling warrants it).
+- Recorded `turn_runs` row on the Board (with `transcript_path` populated immediately at turn start while `ended_at IS NULL`, and extracted token counts persisted on completion)
 
 ### Fresh Turns by Default
 Reactive turns (`lead`, and `director` in reactive mode) start as **fresh CLI invocations** reconstructed from the Board (`builds` row + `pinned_summary` + unread messages + any cross-channel wake-referenced messages outside primary channels). This guarantees zero hidden session drift and makes crash recovery identical to normal operation. Native CLI session resume may be added later purely as an opt-in prompt-cache optimization.

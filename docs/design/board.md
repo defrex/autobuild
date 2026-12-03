@@ -128,7 +128,8 @@ Execution queue for Specialists spawned by a Build Lead, plus full telemetry for
   - `build_id TEXT REFERENCES builds(id)`
   - `runner TEXT NOT NULL`, `model TEXT`
   - `started_at TEXT NOT NULL`, `ended_at TEXT`
-  - `exit_code INTEGER`, `duration_ms INTEGER`, `transcript_path TEXT`
+  - `exit_code INTEGER`, `duration_ms INTEGER`, `transcript_path TEXT` (populated immediately on turn start as `runs/<turn_id>.log` so live UI tailers can stream while `ended_at IS NULL`)
+  - `input_tokens INTEGER`, `output_tokens INTEGER`, `cached_tokens INTEGER`, `total_tokens INTEGER` (nullable additive telemetry columns, migrated online via double-checked `PRAGMA table_info` + `BEGIN IMMEDIATE` `ALTER TABLE` for existing databases)
 - `actor_cursors`:
   - `actor TEXT NOT NULL`, `channel_id TEXT NOT NULL`, `last_read_message_id INTEGER NOT NULL DEFAULT 0` (`PRIMARY KEY (actor, channel_id)`)
 

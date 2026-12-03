@@ -1,15 +1,30 @@
+use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
-use crate::board::{Board, Build, Message, SpecialistJob, build_channel_id};
+use crate::board::{
+    Board, Build, Message, SpecialistJob, TurnUsage, build_channel_id, now_rfc3339,
+    turn_transcript_rel_path,
+};
 use crate::config::{Config, ResolvedRoleRunner, artifacts_dir};
 use crate::skills;
+use crate::stream::{
+    FOOTER_MARKER, MAX_LINE_PARSE_BYTES, STDERR_CHUNK_PREFIX, STDERR_LINE_PREFIX,
+    STDOUT_CHUNK_PREFIX, STDOUT_LINE_PREFIX, STREAM_MARKER, TRANSCRIPT_FORMAT_V2,
+    TRANSCRIPT_HEADER_PREFIX, UsageAccumulator,
+};
+
+const IO_CHUNK_SIZE: usize = 8192;
+const ROLLING_TAIL_MAX_BYTES: usize = 8192;
+const POLL_SLICE: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Clone)]
 pub struct TurnRequest {
@@ -31,6 +46,7 @@ pub struct TurnOutput {
     pub duration_ms: i64,
     pub transcript_rel_path: String,
     pub tail_excerpt: String,
+    pub usage: TurnUsage,
 }
 
 pub fn prepend_self_to_path() -> String {
@@ -47,15 +63,132 @@ pub fn prepend_self_to_path() -> String {
     existing
 }
 
-/// Runs a single non-interactive agent turn using the configured local CLI adapter.
-pub fn run_headless_turn(req: &TurnRequest) -> Result<TurnOutput> {
-    let rel_log = format!("runs/{}.log", req.turn_id);
-    let full_log = artifacts_dir(&req.repo_root).join(&rel_log);
-    if let Some(parent) = full_log.parent() {
-        fs::create_dir_all(parent)?;
+#[derive(Debug, Default)]
+struct RollingTail {
+    buf: VecDeque<u8>,
+}
+
+impl RollingTail {
+    fn push(&mut self, data: &[u8]) {
+        if data.len() >= ROLLING_TAIL_MAX_BYTES {
+            self.buf.clear();
+            self.buf
+                .extend(&data[data.len() - ROLLING_TAIL_MAX_BYTES..]);
+            return;
+        }
+        let total = self.buf.len() + data.len();
+        if total > ROLLING_TAIL_MAX_BYTES {
+            self.buf.drain(..(total - ROLLING_TAIL_MAX_BYTES));
+        }
+        self.buf.extend(data);
     }
 
+    fn into_lossy_string(self) -> String {
+        let bytes: Vec<u8> = self.buf.into_iter().collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+fn frame_chunk(
+    data: &[u8],
+    line_prefix: &[u8],
+    chunk_prefix: &[u8],
+    had_open_partial: &mut bool,
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    let mut rest = data;
+    while !rest.is_empty() {
+        if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+            out.extend_from_slice(line_prefix);
+            out.extend_from_slice(&rest[..nl]);
+            out.push(b'\n');
+            *had_open_partial = false;
+            rest = &rest[nl + 1..];
+        } else {
+            out.extend_from_slice(chunk_prefix);
+            out.extend_from_slice(rest);
+            out.push(b'\n');
+            *had_open_partial = true;
+            break;
+        }
+    }
+}
+
+fn feed_usage_chunk(
+    runner: &str,
+    data: &[u8],
+    pending_line: &mut Vec<u8>,
+    overflowed: &mut bool,
+    acc: &mut UsageAccumulator,
+) {
+    let mut rest = data;
+    while !rest.is_empty() {
+        if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+            append_bounded_line(pending_line, overflowed, &rest[..nl]);
+            if !*overflowed && !pending_line.is_empty() {
+                let s = String::from_utf8_lossy(pending_line);
+                acc.ingest_stdout_line(runner, &s);
+            }
+            pending_line.clear();
+            if pending_line.capacity() > 64 * 1024 {
+                pending_line.shrink_to(8192);
+            }
+            *overflowed = false;
+            rest = &rest[nl + 1..];
+        } else {
+            append_bounded_line(pending_line, overflowed, rest);
+            break;
+        }
+    }
+}
+
+fn append_bounded_line(buf: &mut Vec<u8>, overflowed: &mut bool, src: &[u8]) {
+    if *overflowed {
+        return;
+    }
+    if buf.len().saturating_add(src.len()) > MAX_LINE_PARSE_BYTES {
+        *overflowed = true;
+        buf.clear();
+    } else {
+        buf.extend_from_slice(src);
+    }
+}
+
+fn record_io_error(io_error: &Mutex<Option<String>>, io_failed: &AtomicBool, msg: String) {
+    let mut guard = io_error.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Some(msg);
+    }
+    io_failed.store(true, Ordering::Release);
+}
+
+fn build_transcript_header(req: &TurnRequest) -> String {
+    let mut header = format!(
+        "{TRANSCRIPT_HEADER_PREFIX}\n{TRANSCRIPT_FORMAT_V2}\nturn_id: {}\nactor: {}\nrunner: {}\n",
+        req.turn_id, req.actor, req.runner.runner
+    );
+    if let Some(model) = &req.runner.model {
+        header.push_str(&format!("model: {model}\n"));
+    }
+    header.push_str(&format!("started: {}\n{STREAM_MARKER}\n", now_rfc3339()));
+    header
+}
+
+/// Runs a single non-interactive agent turn using the configured local CLI adapter.
+pub fn run_headless_turn(req: &TurnRequest) -> Result<TurnOutput> {
+    // Validate runner command and monotonic deadline BEFORE creating any transcript file.
     let mut cmd = build_headless_command(&req.runner, &req.prompt)?;
+    let started = Instant::now();
+    let deadline = started
+        .checked_add(Duration::from_secs(req.timeout_seconds))
+        .with_context(|| {
+            format!(
+                "turn timeout_seconds out of range for monotonic clock: {}",
+                req.timeout_seconds
+            )
+        })?;
+
     cmd.current_dir(&req.workdir)
         .env("AB_ACTOR", &req.actor)
         .env("AB_ROLE", &req.role)
@@ -70,93 +203,361 @@ pub fn run_headless_turn(req: &TurnRequest) -> Result<TurnOutput> {
         cmd.env("AB_BUILD", slug);
     }
 
-    let started = Instant::now();
-    let deadline = started
-        .checked_add(Duration::from_secs(req.timeout_seconds))
-        .with_context(|| {
-            format!(
-                "turn timeout_seconds out of range for monotonic clock: {}",
-                req.timeout_seconds
-            )
-        })?;
-    let mut child = cmd.spawn().with_context(|| {
-        format!(
-            "failed to spawn runner `{}` for actor `{}`",
-            req.runner.runner, req.actor
-        )
-    })?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(req.prompt.as_bytes());
-        let _ = stdin.flush();
+    let rel_log = turn_transcript_rel_path(&req.turn_id);
+    let full_log = artifacts_dir(&req.repo_root).join(&rel_log);
+    if let Some(parent) = full_log.parent() {
+        fs::create_dir_all(parent)?;
     }
+    let log_file = File::create(&full_log)
+        .with_context(|| format!("failed to create transcript {}", full_log.display()))?;
 
-    // Drain stdout & stderr concurrently so large outputs never deadlock the child pipe.
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
+    run_headless_turn_with_writer(req, cmd, started, deadline, rel_log, log_file)
+}
 
-    let out_handle = thread::spawn(move || -> Vec<u8> {
-        let mut buf = Vec::new();
-        if let Some(mut p) = stdout_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
-    });
+fn run_headless_turn_with_writer<W: Write + Send + 'static>(
+    req: &TurnRequest,
+    mut cmd: Command,
+    started: Instant,
+    deadline: Instant,
+    rel_log: String,
+    mut writer: W,
+) -> Result<TurnOutput> {
+    // Write and flush the v2 metadata header atomically BEFORE spawning the child process.
+    let header = build_transcript_header(req);
+    writer
+        .write_all(header.as_bytes())
+        .context("failed to write transcript header")?;
+    writer
+        .flush()
+        .context("failed to flush transcript header")?;
 
-    let err_handle = thread::spawn(move || -> Vec<u8> {
-        let mut buf = Vec::new();
-        if let Some(mut p) = stderr_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
-    });
+    let sink = Arc::new(Mutex::new(writer));
 
-    let mut timed_out = false;
-    let status = loop {
-        if let Some(st) = child.try_wait()? {
-            break st;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(spawn_err) => {
+            let err_footer = format!(
+                "{FOOTER_MARKER}\nspawn_error: {spawn_err}\nexit_code: -1 timed_out=false duration_ms=0\nended: {}\n",
+                now_rfc3339()
+            );
+            if let Ok(mut w) = sink.lock() {
+                let _ = w.write_all(err_footer.as_bytes());
+                let _ = w.flush();
+            }
+            return Err(spawn_err).with_context(|| {
+                format!(
+                    "failed to spawn runner `{}` for actor `{}`",
+                    req.runner.runner, req.actor
+                )
+            });
         }
-        if Instant::now() >= deadline {
-            timed_out = true;
-            let _ = child.kill();
-            break child.wait()?;
-        }
-        thread::sleep(Duration::from_millis(50));
     };
 
-    let stdout_bytes = out_handle.join().unwrap_or_default();
-    let stderr_bytes = err_handle.join().unwrap_or_default();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let io_failed = Arc::new(AtomicBool::new(false));
+    let io_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    // Spawn stdout & stderr chunk-streaming reader threads BEFORE writing stdin so large
+    // prompts/outputs never deadlock on pipes.
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdin_pipe = child.stdin.take();
+
+    let out_sink = Arc::clone(&sink);
+    let out_io_failed = Arc::clone(&io_failed);
+    let out_io_error = Arc::clone(&io_error);
+    let runner_name = req.runner.runner.clone();
+    let out_handle = thread::spawn(move || -> (RollingTail, UsageAccumulator) {
+        let mut tail = RollingTail::default();
+        let mut usage_acc = UsageAccumulator::new();
+        let Some(mut pipe) = stdout_pipe else {
+            return (tail, usage_acc);
+        };
+        let mut chunk = [0u8; IO_CHUNK_SIZE];
+        let mut framed = Vec::with_capacity(IO_CHUNK_SIZE + 64);
+        let mut had_open_partial = false;
+        let mut pending_line = Vec::new();
+        let mut line_overflowed = false;
+
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => {
+                    if had_open_partial && !out_io_failed.load(Ordering::Acquire) {
+                        let write_res = (|| -> std::io::Result<()> {
+                            let mut w = out_sink.lock().unwrap_or_else(|e| e.into_inner());
+                            w.write_all(STDOUT_LINE_PREFIX.as_bytes())?;
+                            w.write_all(b"\n")?;
+                            w.flush()
+                        })();
+                        if let Err(e) = write_res {
+                            record_io_error(
+                                &out_io_error,
+                                &out_io_failed,
+                                format!("failed to finalize stdout transcript line: {e}"),
+                            );
+                        }
+                    }
+                    if !line_overflowed && !pending_line.is_empty() {
+                        let s = String::from_utf8_lossy(&pending_line);
+                        usage_acc.ingest_stdout_line(&runner_name, &s);
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    let data = &chunk[..n];
+                    tail.push(data);
+                    feed_usage_chunk(
+                        &runner_name,
+                        data,
+                        &mut pending_line,
+                        &mut line_overflowed,
+                        &mut usage_acc,
+                    );
+                    if !out_io_failed.load(Ordering::Acquire) {
+                        frame_chunk(
+                            data,
+                            STDOUT_LINE_PREFIX.as_bytes(),
+                            STDOUT_CHUNK_PREFIX.as_bytes(),
+                            &mut had_open_partial,
+                            &mut framed,
+                        );
+                        let write_res = (|| -> std::io::Result<()> {
+                            let mut w = out_sink.lock().unwrap_or_else(|e| e.into_inner());
+                            w.write_all(&framed)?;
+                            w.flush()
+                        })();
+                        if let Err(e) = write_res {
+                            record_io_error(
+                                &out_io_error,
+                                &out_io_failed,
+                                format!("failed to write stdout transcript chunk: {e}"),
+                            );
+                            // Keep draining the pipe while shutting down so the child never
+                            // deadlocks on a full stdout pipe.
+                        }
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    record_io_error(
+                        &out_io_error,
+                        &out_io_failed,
+                        format!("failed to read runner stdout: {e}"),
+                    );
+                    break;
+                }
+            }
+        }
+        (tail, usage_acc)
+    });
+
+    let err_sink = Arc::clone(&sink);
+    let err_io_failed = Arc::clone(&io_failed);
+    let err_io_error = Arc::clone(&io_error);
+    let err_handle = thread::spawn(move || -> RollingTail {
+        let mut tail = RollingTail::default();
+        let Some(mut pipe) = stderr_pipe else {
+            return tail;
+        };
+        let mut chunk = [0u8; IO_CHUNK_SIZE];
+        let mut framed = Vec::with_capacity(IO_CHUNK_SIZE + 64);
+        let mut had_open_partial = false;
+
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => {
+                    if had_open_partial && !err_io_failed.load(Ordering::Acquire) {
+                        let write_res = (|| -> std::io::Result<()> {
+                            let mut w = err_sink.lock().unwrap_or_else(|e| e.into_inner());
+                            w.write_all(STDERR_LINE_PREFIX.as_bytes())?;
+                            w.write_all(b"\n")?;
+                            w.flush()
+                        })();
+                        if let Err(e) = write_res {
+                            record_io_error(
+                                &err_io_error,
+                                &err_io_failed,
+                                format!("failed to finalize stderr transcript line: {e}"),
+                            );
+                        }
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    let data = &chunk[..n];
+                    tail.push(data);
+                    if !err_io_failed.load(Ordering::Acquire) {
+                        frame_chunk(
+                            data,
+                            STDERR_LINE_PREFIX.as_bytes(),
+                            STDERR_CHUNK_PREFIX.as_bytes(),
+                            &mut had_open_partial,
+                            &mut framed,
+                        );
+                        let write_res = (|| -> std::io::Result<()> {
+                            let mut w = err_sink.lock().unwrap_or_else(|e| e.into_inner());
+                            w.write_all(&framed)?;
+                            w.flush()
+                        })();
+                        if let Err(e) = write_res {
+                            record_io_error(
+                                &err_io_error,
+                                &err_io_failed,
+                                format!("failed to write stderr transcript chunk: {e}"),
+                            );
+                        }
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    record_io_error(
+                        &err_io_error,
+                        &err_io_failed,
+                        format!("failed to read runner stderr: {e}"),
+                    );
+                    break;
+                }
+            }
+        }
+        tail
+    });
+
+    // Deliver prompt concurrently on a dedicated thread so a child that never reads a large
+    // prompt still hits the hard deadline instead of blocking before supervision starts.
+    let stdin_handle = stdin_pipe.map(|mut stdin| {
+        let prompt_bytes = req.prompt.as_bytes().to_vec();
+        let stop = Arc::clone(&stop_flag);
+        thread::spawn(move || -> std::result::Result<(), String> {
+            let mut offset = 0usize;
+            while offset < prompt_bytes.len() {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let end = (offset + IO_CHUNK_SIZE).min(prompt_bytes.len());
+                match stdin.write(&prompt_bytes[offset..end]) {
+                    Ok(0) => break,
+                    Ok(n) => offset += n,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::BrokenPipe => return Ok(()),
+                    Err(e) => {
+                        if stop.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        return Err(format!("failed to write prompt to runner stdin: {e}"));
+                    }
+                }
+            }
+            if !stop.load(Ordering::Acquire) {
+                match stdin.flush() {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == ErrorKind::BrokenPipe => {}
+                    Err(e) if !stop.load(Ordering::Acquire) => {
+                        return Err(format!("failed to flush runner stdin: {e}"));
+                    }
+                    Err(_) => {}
+                }
+            }
+            Ok(())
+        })
+    });
+
+    // Hard deadline and I/O-failure supervision loop.
+    let mut timed_out = false;
+    let mut wait_err: Option<anyhow::Error> = None;
+    let mut exit_status = None;
+
+    loop {
+        if io_failed.load(Ordering::Acquire) {
+            stop_flag.store(true, Ordering::Release);
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                exit_status = Some(st);
+                break;
+            }
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    timed_out = true;
+                    stop_flag.store(true, Ordering::Release);
+                    let _ = child.kill();
+                    match child.wait() {
+                        Ok(st) => exit_status = Some(st),
+                        Err(e) => wait_err = Some(e.into()),
+                    }
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(remaining.min(POLL_SLICE));
+            }
+            Err(e) => {
+                stop_flag.store(true, Ordering::Release);
+                let _ = child.kill();
+                let _ = child.wait();
+                wait_err = Some(e.into());
+                break;
+            }
+        }
+    }
+
+    stop_flag.store(true, Ordering::Release);
+
+    let (stdout_tail, stdout_usage) = out_handle
+        .join()
+        .map_err(|_| anyhow!("stdout reader thread panicked"))?;
+    let stderr_tail = err_handle
+        .join()
+        .map_err(|_| anyhow!("stderr reader thread panicked"))?;
+    let stdin_res = match stdin_handle {
+        Some(h) => h
+            .join()
+            .map_err(|_| anyhow!("stdin writer thread panicked"))?,
+        None => Ok(()),
+    };
+
+    if let Some(msg) = io_error.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        return Err(anyhow!(msg));
+    }
+    if let Some(err) = wait_err {
+        return Err(err);
+    }
+    if let Err(msg) = stdin_res
+        && !timed_out
+    {
+        return Err(anyhow!(msg));
+    }
+
     let duration_ms = started.elapsed().as_millis() as i64;
     let exit_code = if timed_out {
         124
     } else {
-        status.code().unwrap_or(-1)
+        exit_status.and_then(|s| s.code()).unwrap_or(-1)
     };
 
-    let mut log_file = File::create(&full_log)?;
-    writeln!(log_file, "# Autobuild Turn Transcript")?;
-    writeln!(log_file, "turn_id: {}", req.turn_id)?;
-    writeln!(log_file, "actor: {}", req.actor)?;
-    writeln!(log_file, "runner: {}", req.runner.runner)?;
-    writeln!(
-        log_file,
-        "exit_code: {exit_code} timed_out={timed_out} duration_ms={duration_ms}\n"
-    )?;
-    writeln!(log_file, "=== STDOUT ===")?;
-    log_file.write_all(&stdout_bytes)?;
-    if !stderr_bytes.is_empty() {
-        writeln!(log_file, "\n=== STDERR ===")?;
-        log_file.write_all(&stderr_bytes)?;
+    // Write and flush the atomic completion footer.
+    let footer = format!(
+        "{FOOTER_MARKER}\nexit_code: {exit_code} timed_out={timed_out} duration_ms={duration_ms}\nended: {}\n",
+        now_rfc3339()
+    );
+    {
+        let mut w = sink.lock().unwrap_or_else(|e| e.into_inner());
+        w.write_all(footer.as_bytes())
+            .context("failed to write transcript footer")?;
+        w.flush().context("failed to flush transcript footer")?;
     }
 
-    let stdout_str = String::from_utf8_lossy(&stdout_bytes);
-    let stderr_str = String::from_utf8_lossy(&stderr_bytes);
+    let stdout_str = stdout_tail.into_lossy_string();
+    let stderr_str = stderr_tail.into_lossy_string();
     let combined = if stdout_str.trim().is_empty() {
         stderr_str.trim().to_string()
     } else {
         stdout_str.trim().to_string()
     };
     let tail_excerpt = truncate_tail(&combined, 600);
+    let usage = stdout_usage.finish();
 
     Ok(TurnOutput {
         exit_code,
@@ -164,6 +565,7 @@ pub fn run_headless_turn(req: &TurnRequest) -> Result<TurnOutput> {
         duration_ms,
         transcript_rel_path: rel_log,
         tail_excerpt,
+        usage,
     })
 }
 
@@ -751,6 +1153,287 @@ mod tests {
             !marker.exists(),
             "runner child must not be spawned when timeout overflows monotonic clock"
         );
+        let log_path = artifacts_dir(tmp.path()).join("runs/trn_overflow.log");
+        assert!(
+            !log_path.exists(),
+            "transcript file must not be created when timeout validation fails before spawn"
+        );
+    }
+
+    struct FlagGuard(PathBuf);
+    impl Drop for FlagGuard {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.0, "release\n");
+        }
+    }
+
+    fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut pred: F) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            if pred() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        pred()
+    }
+
+    #[test]
+    fn run_headless_turn_flushes_no_newline_chunks_before_child_exit() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ready = tmp.path().join("stage1.ready");
+        let proceed = tmp.path().join("proceed.flag");
+        let _guard = FlagGuard(proceed.clone());
+
+        let script = format!(
+            "printf 'partial-out'; printf 'partial-err' >&2; : > '{}'; while [ ! -f '{}' ]; do sleep 0.02; done; printf -- '-done\\n'; printf -- '-done\\n' >&2",
+            ready.display(),
+            proceed.display()
+        );
+        let req = TurnRequest {
+            turn_id: "trn_chunk_live".into(),
+            actor: "coder:test".into(),
+            role: "coder".into(),
+            build_slug: Some("test".into()),
+            workdir: tmp.path().to_path_buf(),
+            repo_root: tmp.path().to_path_buf(),
+            prompt: String::new(),
+            runner: ResolvedRoleRunner {
+                runner: format!("sh:{script}"),
+                model: Some("test-model".into()),
+                args: Vec::new(),
+            },
+            timeout_seconds: 15,
+        };
+
+        let log_path = artifacts_dir(tmp.path()).join("runs/trn_chunk_live.log");
+        let handle = thread::spawn(move || run_headless_turn(&req));
+
+        assert!(
+            wait_until(Duration::from_secs(5), || ready.exists()),
+            "child never reached stage1.ready"
+        );
+
+        // Poll transcript with bounded deadline (child write != reader flush).
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                fs::read_to_string(&log_path)
+                    .map(|s| {
+                        s.contains("format: v2\n")
+                            && s.contains("model: test-model\n")
+                            && s.contains("=== STREAM ===\n")
+                            && s.contains("out+ partial-out\n")
+                            && s.contains("err+ partial-err\n")
+                    })
+                    .unwrap_or(false)
+            }),
+            "expected partial no-newline chunks on disk before child release; got: {:?}",
+            fs::read_to_string(&log_path)
+        );
+
+        // Offset reader must defer incomplete stdout/stderr events until newline arrives.
+        let (ev_mid, off_mid) =
+            crate::stream::read_transcript_events_from_offset(&log_path, "sh:test", 0).unwrap();
+        assert!(
+            ev_mid.is_empty(),
+            "incomplete partial chunks should not emit structured events before newline: {ev_mid:?}"
+        );
+        assert!(off_mid > 0);
+
+        // Release child and verify completion.
+        fs::write(&proceed, "go\n").unwrap();
+        let out = handle.join().unwrap().unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert!(!out.timed_out);
+        assert_eq!(out.tail_excerpt, "partial-out-done");
+
+        let (ev_final, _) =
+            crate::stream::read_transcript_events_from_offset(&log_path, "sh:test", off_mid)
+                .unwrap();
+        assert!(ev_final.contains(&crate::stream::TurnStreamEvent::Raw {
+            text: "partial-out-done".to_string()
+        }));
+        assert!(ev_final.contains(&crate::stream::TurnStreamEvent::Stderr {
+            text: "partial-err-done".to_string()
+        }));
+
+        let raw = fs::read_to_string(&log_path).unwrap();
+        assert!(raw.contains("=== FOOTER ===\nexit_code: 0 timed_out=false"));
+    }
+
+    #[test]
+    fn run_headless_turn_large_prompt_delivery_and_non_reading_timeout() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // 1. 256 KiB prompt delivered intact to `wc -c`.
+        let prompt_256k = "a".repeat(256 * 1024);
+        let req_ok = TurnRequest {
+            turn_id: "trn_prompt_256k".into(),
+            actor: "coder:test".into(),
+            role: "coder".into(),
+            build_slug: None,
+            workdir: tmp.path().to_path_buf(),
+            repo_root: tmp.path().to_path_buf(),
+            prompt: prompt_256k.clone(),
+            runner: ResolvedRoleRunner {
+                runner: "sh:wc -c".into(),
+                model: None,
+                args: Vec::new(),
+            },
+            timeout_seconds: 15,
+        };
+        let out_ok = run_headless_turn(&req_ok).unwrap();
+        assert_eq!(out_ok.exit_code, 0);
+        assert_eq!(out_ok.tail_excerpt.trim(), prompt_256k.len().to_string());
+
+        // 2. 512 KiB prompt (> pipe capacity) with child that never reads stdin still hits hard timeout.
+        let prompt_512k = "b".repeat(512 * 1024);
+        let req_to = TurnRequest {
+            turn_id: "trn_prompt_512k_to".into(),
+            actor: "coder:test".into(),
+            role: "coder".into(),
+            build_slug: None,
+            workdir: tmp.path().to_path_buf(),
+            repo_root: tmp.path().to_path_buf(),
+            prompt: prompt_512k,
+            runner: ResolvedRoleRunner {
+                runner: "sh:exec sleep 30".into(),
+                model: None,
+                args: Vec::new(),
+            },
+            timeout_seconds: 1,
+        };
+        let start = Instant::now();
+        let out_to = run_headless_turn(&req_to).unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "timeout took too long: {elapsed:?}"
+        );
+        assert!(out_to.timed_out);
+        assert_eq!(out_to.exit_code, 124);
+
+        let log_path = artifacts_dir(tmp.path()).join(&out_to.transcript_rel_path);
+        let raw = fs::read_to_string(&log_path).unwrap();
+        assert!(raw.contains("=== FOOTER ===\nexit_code: 124 timed_out=true"));
+    }
+
+    struct FailingWriter {
+        remaining_ok_writes: usize,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.remaining_ok_writes > 0 {
+                self.remaining_ok_writes -= 1;
+                Ok(buf.len())
+            } else {
+                Err(std::io::Error::other("simulated disk full"))
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn run_headless_turn_propagates_transcript_write_errors_and_kills_child() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // Child emits > 128 KiB (larger than OS pipe buffer) to verify reader drains pipe
+        // on write failure while supervision kills child without deadlock.
+        let req = TurnRequest {
+            turn_id: "trn_fail_writer".into(),
+            actor: "coder:test".into(),
+            role: "coder".into(),
+            build_slug: None,
+            workdir: tmp.path().to_path_buf(),
+            repo_root: tmp.path().to_path_buf(),
+            prompt: String::new(),
+            runner: ResolvedRoleRunner {
+                runner: "sh:head -c 262144 /dev/zero | tr '\\0' 'x'; echo; exec sleep 30".into(),
+                model: None,
+                args: Vec::new(),
+            },
+            timeout_seconds: 30,
+        };
+        let mut cmd = build_headless_command(&req.runner, &req.prompt).unwrap();
+        cmd.current_dir(&req.workdir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(req.timeout_seconds);
+
+        // Allow 1 write (the header) then fail on first stream chunk write.
+        let writer = FailingWriter {
+            remaining_ok_writes: 1,
+        };
+        let err = run_headless_turn_with_writer(
+            &req,
+            cmd,
+            started,
+            deadline,
+            "runs/trn_fail_writer.log".into(),
+            writer,
+        )
+        .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "writer failure did not abort promptly: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            err.to_string().contains("simulated disk full"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn run_headless_turn_stderr_fallback_excerpt_and_spawn_error_footer() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // Stderr-only fallback for tail_excerpt.
+        let req_err = TurnRequest {
+            turn_id: "trn_stderr_only".into(),
+            actor: "coder:test".into(),
+            role: "coder".into(),
+            build_slug: None,
+            workdir: tmp.path().to_path_buf(),
+            repo_root: tmp.path().to_path_buf(),
+            prompt: String::new(),
+            runner: ResolvedRoleRunner {
+                runner: "sh:echo 'only stderr here' >&2".into(),
+                model: None,
+                args: Vec::new(),
+            },
+            timeout_seconds: 10,
+        };
+        let out_err = run_headless_turn(&req_err).unwrap();
+        assert_eq!(out_err.exit_code, 0);
+        assert_eq!(out_err.tail_excerpt, "only stderr here");
+
+        // Spawn error writes diagnostic footer cleanly.
+        let req_spawn = TurnRequest {
+            turn_id: "trn_bad_spawn".into(),
+            actor: "coder:test".into(),
+            role: "coder".into(),
+            build_slug: None,
+            workdir: tmp.path().to_path_buf(),
+            repo_root: tmp.path().to_path_buf(),
+            prompt: String::new(),
+            runner: ResolvedRoleRunner {
+                runner: "cmd:/nonexistent/autobuild-missing-binary-xyz".into(),
+                model: None,
+                args: Vec::new(),
+            },
+            timeout_seconds: 10,
+        };
+        let err = run_headless_turn(&req_spawn).unwrap_err();
+        assert!(err.to_string().contains("failed to spawn runner"));
+        let log_path = artifacts_dir(tmp.path()).join("runs/trn_bad_spawn.log");
+        let raw = fs::read_to_string(&log_path).unwrap();
+        assert!(raw.contains("=== STREAM ===\n=== FOOTER ===\nspawn_error:"));
     }
 
     fn sample_build() -> Build {

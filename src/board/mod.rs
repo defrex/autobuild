@@ -1,15 +1,25 @@
 pub mod queries;
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
+
+const TURN_RUN_TOKEN_COLUMNS: &[(&str, &str)] = &[
+    ("input_tokens", "INTEGER"),
+    ("output_tokens", "INTEGER"),
+    ("cached_tokens", "INTEGER"),
+    ("total_tokens", "INTEGER"),
+];
 
 pub const REPO_CHANNELS: &[&str] = &["general", "intake", "merges", "escalations"];
 
@@ -28,7 +38,7 @@ impl Board {
         let conn = Connection::open(db_path)
             .with_context(|| format!("failed to open board db at {}", db_path.display()))?;
         conn.busy_timeout(Duration::from_millis(5000))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        enable_wal_with_retry(&conn)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         Ok(Self {
@@ -59,10 +69,47 @@ impl Board {
     }
 
     pub fn migrate(&mut self) -> Result<()> {
-        self.conn
-            .execute_batch(SCHEMA_SQL)
+        if Self::schema_is_current(&self.conn)? {
+            return Ok(());
+        }
+        let tx = self.write_tx()?;
+        tx.execute_batch(SCHEMA_SQL)
             .context("failed to apply Board SQLite schema")?;
+        let missing = Self::missing_turn_run_columns(&tx)?;
+        for (col, decl) in missing {
+            tx.execute(
+                &format!("ALTER TABLE turn_runs ADD COLUMN {col} {decl}"),
+                [],
+            )
+            .with_context(|| format!("failed to add column `{col}` to turn_runs"))?;
+        }
+        tx.commit()?;
         Ok(())
+    }
+
+    fn schema_is_current(conn: &Connection) -> Result<bool> {
+        let has_core_schema: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'counters')
+                AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_turn_runs_started')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_core_schema {
+            return Ok(false);
+        }
+        Ok(Self::missing_turn_run_columns(conn)?.is_empty())
+    }
+
+    fn missing_turn_run_columns(conn: &Connection) -> Result<Vec<(&'static str, &'static str)>> {
+        let mut stmt = conn.prepare("PRAGMA table_info(turn_runs)")?;
+        let existing: HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        Ok(TURN_RUN_TOKEN_COLUMNS
+            .iter()
+            .copied()
+            .filter(|(col, _)| !existing.contains(*col))
+            .collect())
     }
 
     pub fn seed_default_channels(&mut self) -> Result<()> {
@@ -83,12 +130,64 @@ pub fn now_rfc3339() -> String {
     Utc::now().to_rfc3339()
 }
 
+fn enable_wal_with_retry(conn: &Connection) -> Result<()> {
+    for attempt in 0..40 {
+        let mode: std::result::Result<String, rusqlite::Error> =
+            conn.pragma_query_value(None, "journal_mode", |r| r.get(0));
+        match mode {
+            Ok(m) if m.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(_) => {}
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if matches!(
+                    err.code,
+                    ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+                ) && attempt < 39 =>
+            {
+                thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        }
+
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Ok(()) => return Ok(()),
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if matches!(
+                    err.code,
+                    ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+                ) && attempt < 39 =>
+            {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    Ok(())
+}
+
 pub fn build_channel_id(slug: &str) -> String {
     format!("build-{slug}")
 }
 
 pub fn normalize_channel_id(input: &str) -> String {
     input.trim().trim_start_matches('#').to_string()
+}
+
+pub fn new_turn_id() -> String {
+    format!("trn_{}", &Uuid::new_v4().simple().to_string()[..12])
+}
+
+pub fn turn_transcript_rel_path(turn_id: &str) -> String {
+    format!("runs/{turn_id}.log")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelUnread {
+    pub channel_id: String,
+    pub unread_count: i64,
+    pub mention_count: i64,
+    pub latest_message_id: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,6 +337,23 @@ pub struct SpecialistJob {
     pub ended_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnUsage {
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub cached_tokens: Option<i64>,
+    pub total_tokens: Option<i64>,
+}
+
+impl TurnUsage {
+    pub fn is_empty(&self) -> bool {
+        self.input_tokens.is_none()
+            && self.output_tokens.is_none()
+            && self.cached_tokens.is_none()
+            && self.total_tokens.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnRun {
     pub id: String,
@@ -250,4 +366,8 @@ pub struct TurnRun {
     pub exit_code: Option<i32>,
     pub duration_ms: Option<i64>,
     pub transcript_path: Option<String>,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub cached_tokens: Option<i64>,
+    pub total_tokens: Option<i64>,
 }

@@ -1,0 +1,1709 @@
+//! Runner-aware turn transcript stream parser, token usage extractor, and
+//! stateless offset-based transcript reader.
+//!
+//! ## Transcript Format v2
+//! Live transcripts written by [`crate::runner::run_headless_turn`] use an
+//! unambiguous line-framed format between `=== STREAM ===` and `=== FOOTER ===`:
+//! - `out| <bytes>\n`: complete stdout line, or final chunk completing an open
+//!   partial stdout line.
+//! - `out+ <bytes>\n`: partial no-newline stdout chunk; the logical line
+//!   continues in subsequent `out+ ` / `out| ` records.
+//! - `err| <bytes>\n`: complete stderr line, or final chunk completing an open
+//!   partial stderr line.
+//! - `err+ <bytes>\n`: partial no-newline stderr chunk; the logical line
+//!   continues in subsequent `err+ ` / `err| ` records.
+//!
+//! Legacy v1 transcripts (`=== STDOUT ===` / `=== STDERR ===`) and headerless
+//! raw JSONL files are also supported transparently.
+//!
+//! ## Performance & Memory Tradeoffs (T-6 -> T-7 Note)
+//! [`read_transcript_events_from_offset`] keeps its public API stateless by
+//! performing a lightweight, zero-JSON-parse sequential prefix scan of
+//! `0..offset` to reconstruct exact framing state (`Header` / `StreamV2` /
+//! `Footer` / `LegacyStdout` / `LegacyStderr` / open partial chunks). That
+//! makes each poll `O(total transcript bytes)` in I/O scan time — an
+//! intentional correctness-first T-6 tradeoff; T-7 SSE tailers may layer a
+//! stateful cursor if large-transcript polling ever warrants it. Both the
+//! prefix scan and newly appended suffix scan stream incrementally via
+//! [`std::io::BufReader`] with per-line buffers bounded by
+//! `O(MAX_LINE_PARSE_BYTES)`, while the returned `Vec<TurnStreamEvent>` scales
+//! with the events parsed from the newly appended suffix.
+
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::board::TurnUsage;
+
+pub const TRANSCRIPT_HEADER_PREFIX: &str = "# Autobuild Turn Transcript";
+pub const TRANSCRIPT_FORMAT_V2: &str = "format: v2";
+pub const STREAM_MARKER: &str = "=== STREAM ===";
+pub const FOOTER_MARKER: &str = "=== FOOTER ===";
+pub const STDOUT_LINE_PREFIX: &str = "out| ";
+pub const STDOUT_CHUNK_PREFIX: &str = "out+ ";
+pub const STDERR_LINE_PREFIX: &str = "err| ";
+pub const STDERR_CHUNK_PREFIX: &str = "err+ ";
+pub const LEGACY_STDOUT_MARKER: &str = "=== STDOUT ===";
+pub const LEGACY_STDERR_MARKER: &str = "=== STDERR ===";
+
+/// Maximum in-memory logical line size parsed for structured JSON events (4 MiB).
+pub const MAX_LINE_PARSE_BYTES: usize = 4 * 1024 * 1024;
+
+const RECORD_SCAN_LIMIT: usize = MAX_LINE_PARSE_BYTES + 16;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TurnStreamEvent {
+    Init {
+        runner: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    Thinking {
+        text: String,
+    },
+    Text {
+        text: String,
+        delta: bool,
+    },
+    ToolCall {
+        name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        input: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+    ToolResult {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        is_error: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<i64>,
+    },
+    Usage {
+        usage: TurnUsage,
+        /// True for authoritative cumulative totals (e.g. `agy`/`claude` `result.usage`),
+        /// false for per-step/per-turn increments.
+        final_total: bool,
+    },
+    Result {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<i64>,
+        is_error: bool,
+    },
+    Stderr {
+        text: String,
+    },
+    Raw {
+        text: String,
+    },
+}
+
+/// Parses a single logical stdout line emitted by `runner` into zero or more
+/// structured [`TurnStreamEvent`]s.
+pub fn parse_stdout_line(runner: &str, line: &str) -> Vec<TurnStreamEvent> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if line.is_empty() {
+        return Vec::new();
+    }
+
+    match runner {
+        "agy" => parse_agy_line(line),
+        "codex" => parse_codex_line(line),
+        "claude" => parse_claude_line(line),
+        _ => vec![TurnStreamEvent::Raw {
+            text: line.to_string(),
+        }],
+    }
+}
+
+fn parse_agy_line(line: &str) -> Vec<TurnStreamEvent> {
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) else {
+        return vec![TurnStreamEvent::Raw {
+            text: line.to_string(),
+        }];
+    };
+
+    let Some(event_name) = obj.get("event").and_then(Value::as_str) else {
+        return vec![TurnStreamEvent::Raw {
+            text: line.to_string(),
+        }];
+    };
+
+    match event_name {
+        "init" => {
+            let init_obj = obj.get("init").and_then(Value::as_object);
+            let session_id = obj
+                .get("conversation_id")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    init_obj
+                        .and_then(|m| m.get("conversation_id"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::to_string);
+            let model = init_obj
+                .and_then(|m| m.get("model"))
+                .and_then(Value::as_str)
+                .or_else(|| obj.get("model").and_then(Value::as_str))
+                .map(str::to_string);
+            vec![TurnStreamEvent::Init {
+                runner: "agy".to_string(),
+                session_id,
+                model,
+            }]
+        }
+        "step_update" => {
+            let Some(su) = obj.get("step_update").and_then(Value::as_object) else {
+                return vec![TurnStreamEvent::Raw {
+                    text: line.to_string(),
+                }];
+            };
+            let mut events = Vec::new();
+            let step_type = su.get("step_type").and_then(Value::as_str).unwrap_or("");
+            let state = su.get("state").and_then(Value::as_str).unwrap_or("");
+            let call_id = su
+                .get("step_index")
+                .and_then(Value::as_i64)
+                .map(|idx| format!("step_{idx}"));
+
+            // Thinking content can appear as `thinking_delta`, `thinking`, or `step_type == "thinking"`.
+            let thinking_text = su
+                .get("thinking_delta")
+                .and_then(Value::as_str)
+                .or_else(|| su.get("thinking").and_then(Value::as_str))
+                .or_else(|| {
+                    if step_type == "thinking" {
+                        su.get("text_delta")
+                            .and_then(Value::as_str)
+                            .or_else(|| su.get("text").and_then(Value::as_str))
+                    } else {
+                        None
+                    }
+                });
+            if let Some(thinking) = thinking_text
+                && !thinking.is_empty()
+            {
+                events.push(TurnStreamEvent::Thinking {
+                    text: thinking.to_string(),
+                });
+            }
+
+            let mut recognized_step = true;
+            match step_type {
+                "agent_response" => {
+                    if let Some(delta) = su.get("text_delta").and_then(Value::as_str)
+                        && !delta.is_empty()
+                    {
+                        events.push(TurnStreamEvent::Text {
+                            text: delta.to_string(),
+                            delta: true,
+                        });
+                    }
+                }
+                "tool" => {
+                    let tool_info = su.get("tool_info").and_then(Value::as_object);
+                    let tool_name = su
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            tool_info
+                                .and_then(|ti| ti.get("name"))
+                                .and_then(Value::as_str)
+                        })
+                        .unwrap_or("tool")
+                        .to_string();
+                    if state == "ACTIVE" {
+                        let input = tool_info.and_then(|ti| ti.get("parameters")).cloned();
+                        let summary = tool_info
+                            .and_then(|ti| ti.get("summary"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        events.push(TurnStreamEvent::ToolCall {
+                            name: tool_name,
+                            call_id,
+                            input,
+                            summary,
+                        });
+                    } else if matches!(state, "DONE" | "ERROR") {
+                        let err_val =
+                            tool_info.and_then(|ti| ti.get("error").filter(|v| !v.is_null()));
+                        let out_val =
+                            tool_info.and_then(|ti| ti.get("output").filter(|v| !v.is_null()));
+                        let is_error = state == "ERROR" || err_val.is_some();
+                        let output = err_val.or(out_val).map(value_to_string_or_json);
+                        let duration_ms = duration_ms_from_map(su);
+                        events.push(TurnStreamEvent::ToolResult {
+                            name: Some(tool_name),
+                            call_id,
+                            output,
+                            exit_code: None,
+                            is_error,
+                            duration_ms,
+                        });
+                    }
+                }
+                "user_input" | "system_message" | "thinking" => {}
+                _ => {
+                    recognized_step = false;
+                }
+            }
+
+            if let Some(usage) = su.get("usage").and_then(parse_usage_value) {
+                events.push(TurnStreamEvent::Usage {
+                    usage,
+                    final_total: false,
+                });
+            }
+
+            if !recognized_step && events.is_empty() {
+                events.push(TurnStreamEvent::Raw {
+                    text: line.to_string(),
+                });
+            }
+            events
+        }
+        "result" => {
+            let Some(res) = obj.get("result").and_then(Value::as_object) else {
+                return vec![TurnStreamEvent::Raw {
+                    text: line.to_string(),
+                }];
+            };
+            let mut events = Vec::new();
+            if let Some(usage) = res.get("usage").and_then(parse_usage_value) {
+                events.push(TurnStreamEvent::Usage {
+                    usage,
+                    final_total: true,
+                });
+            }
+            let status = res
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let text = res
+                .get("response")
+                .and_then(Value::as_str)
+                .or_else(|| res.get("error").and_then(Value::as_str))
+                .map(str::to_string);
+            let duration_ms = duration_ms_from_map(res);
+            let is_error = status
+                .as_deref()
+                .is_some_and(|s| !s.eq_ignore_ascii_case("SUCCESS"));
+            events.push(TurnStreamEvent::Result {
+                status,
+                text,
+                duration_ms,
+                is_error,
+            });
+            events
+        }
+        _ => vec![TurnStreamEvent::Raw {
+            text: line.to_string(),
+        }],
+    }
+}
+
+fn parse_codex_line(line: &str) -> Vec<TurnStreamEvent> {
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) else {
+        return vec![TurnStreamEvent::Raw {
+            text: line.to_string(),
+        }];
+    };
+
+    let Some(ev_type) = obj.get("type").and_then(Value::as_str) else {
+        return vec![TurnStreamEvent::Raw {
+            text: line.to_string(),
+        }];
+    };
+
+    match ev_type {
+        "thread.started" => {
+            let session_id = obj
+                .get("thread_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let model = obj.get("model").and_then(Value::as_str).map(str::to_string);
+            vec![TurnStreamEvent::Init {
+                runner: "codex".to_string(),
+                session_id,
+                model,
+            }]
+        }
+        "turn.started" => Vec::new(),
+        "item.started" | "item.updated" | "item.completed" => {
+            let Some(item) = obj.get("item").and_then(Value::as_object) else {
+                return vec![TurnStreamEvent::Raw {
+                    text: line.to_string(),
+                }];
+            };
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            let call_id = item.get("id").and_then(Value::as_str).map(str::to_string);
+
+            match item_type {
+                "agent_message" => {
+                    if let Some(text) = item.get("text").and_then(Value::as_str)
+                        && !text.is_empty()
+                    {
+                        vec![TurnStreamEvent::Text {
+                            text: text.to_string(),
+                            delta: false,
+                        }]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                "reasoning" => {
+                    let text = item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| {
+                            item.get("summary").and_then(Value::as_array).map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| {
+                                        v.as_str().or_else(|| v.get("text").and_then(Value::as_str))
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                        });
+                    match text {
+                        Some(t) if !t.is_empty() => vec![TurnStreamEvent::Thinking { text: t }],
+                        _ => Vec::new(),
+                    }
+                }
+                "command_execution" => {
+                    let command = item.get("command").and_then(Value::as_str);
+                    if ev_type == "item.started" {
+                        vec![TurnStreamEvent::ToolCall {
+                            name: "command_execution".to_string(),
+                            call_id,
+                            input: command.map(|c| serde_json::json!({ "command": c })),
+                            summary: command.map(str::to_string),
+                        }]
+                    } else if ev_type == "item.completed" {
+                        let output = item
+                            .get("aggregated_output")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let exit_code = item
+                            .get("exit_code")
+                            .and_then(Value::as_i64)
+                            .and_then(|v| i32::try_from(v).ok());
+                        let status = item.get("status").and_then(Value::as_str);
+                        let is_error =
+                            status == Some("failed") || exit_code.is_some_and(|c| c != 0);
+                        vec![TurnStreamEvent::ToolResult {
+                            name: Some("command_execution".to_string()),
+                            call_id,
+                            output,
+                            exit_code,
+                            is_error,
+                            duration_ms: duration_ms_from_map(item),
+                        }]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                "mcp_tool_call" => {
+                    let name = item
+                        .get("tool")
+                        .and_then(Value::as_str)
+                        .or_else(|| item.get("name").and_then(Value::as_str))
+                        .unwrap_or("mcp_tool_call")
+                        .to_string();
+                    if ev_type == "item.started" {
+                        let summary = item
+                            .get("server")
+                            .and_then(Value::as_str)
+                            .map(|s| format!("{s}:{name}"));
+                        vec![TurnStreamEvent::ToolCall {
+                            name,
+                            call_id,
+                            input: item.get("arguments").cloned(),
+                            summary,
+                        }]
+                    } else if ev_type == "item.completed" {
+                        let err_val = item.get("error").filter(|v| !v.is_null());
+                        let res_val = item.get("result").filter(|v| !v.is_null());
+                        let is_error = item.get("status").and_then(Value::as_str) == Some("failed")
+                            || err_val.is_some();
+                        vec![TurnStreamEvent::ToolResult {
+                            name: Some(name),
+                            call_id,
+                            output: err_val.or(res_val).map(value_to_string_or_json),
+                            exit_code: None,
+                            is_error,
+                            duration_ms: duration_ms_from_map(item),
+                        }]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                "file_change" => {
+                    if ev_type == "item.started" {
+                        vec![TurnStreamEvent::ToolCall {
+                            name: "file_change".to_string(),
+                            call_id,
+                            input: item.get("changes").cloned(),
+                            summary: None,
+                        }]
+                    } else if ev_type == "item.completed" {
+                        let is_error = item.get("status").and_then(Value::as_str) == Some("failed");
+                        vec![TurnStreamEvent::ToolResult {
+                            name: Some("file_change".to_string()),
+                            call_id,
+                            output: item.get("changes").map(value_to_string_or_json),
+                            exit_code: None,
+                            is_error,
+                            duration_ms: None,
+                        }]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                "error" => {
+                    let text = item
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    vec![TurnStreamEvent::Result {
+                        status: Some("error".to_string()),
+                        text,
+                        duration_ms: None,
+                        is_error: true,
+                    }]
+                }
+                _ => vec![TurnStreamEvent::Raw {
+                    text: line.to_string(),
+                }],
+            }
+        }
+        "turn.completed" => {
+            let mut events = Vec::new();
+            if let Some(mut usage) = obj.get("usage").and_then(parse_usage_value) {
+                backfill_total_tokens(&mut usage);
+                events.push(TurnStreamEvent::Usage {
+                    usage,
+                    final_total: false,
+                });
+            }
+            events.push(TurnStreamEvent::Result {
+                status: Some("completed".to_string()),
+                text: None,
+                duration_ms: duration_ms_from_map(&obj),
+                is_error: false,
+            });
+            events
+        }
+        "turn.failed" | "error" => {
+            let text = obj
+                .get("error")
+                .and_then(|e| {
+                    e.get("message")
+                        .and_then(Value::as_str)
+                        .or_else(|| e.as_str())
+                })
+                .or_else(|| obj.get("message").and_then(Value::as_str))
+                .map(str::to_string);
+            vec![TurnStreamEvent::Result {
+                status: Some("failed".to_string()),
+                text,
+                duration_ms: duration_ms_from_map(&obj),
+                is_error: true,
+            }]
+        }
+        _ => vec![TurnStreamEvent::Raw {
+            text: line.to_string(),
+        }],
+    }
+}
+
+fn parse_claude_line(line: &str) -> Vec<TurnStreamEvent> {
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) else {
+        return vec![TurnStreamEvent::Raw {
+            text: line.to_string(),
+        }];
+    };
+
+    let Some(ev_type) = obj.get("type").and_then(Value::as_str) else {
+        return vec![TurnStreamEvent::Raw {
+            text: line.to_string(),
+        }];
+    };
+
+    match ev_type {
+        "system" => {
+            if obj.get("subtype").and_then(Value::as_str) == Some("init") {
+                vec![TurnStreamEvent::Init {
+                    runner: "claude".to_string(),
+                    session_id: obj
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    model: obj.get("model").and_then(Value::as_str).map(str::to_string),
+                }]
+            } else {
+                vec![TurnStreamEvent::Raw {
+                    text: line.to_string(),
+                }]
+            }
+        }
+        "assistant" => {
+            let mut events = Vec::new();
+            let message = obj.get("message").and_then(Value::as_object);
+            if let Some(content) = message
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_array)
+            {
+                for block in content {
+                    let Some(b) = block.as_object() else {
+                        continue;
+                    };
+                    match b.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "thinking" => {
+                            if let Some(t) = b.get("thinking").and_then(Value::as_str)
+                                && !t.is_empty()
+                            {
+                                events.push(TurnStreamEvent::Thinking {
+                                    text: t.to_string(),
+                                });
+                            }
+                        }
+                        "text" => {
+                            if let Some(t) = b.get("text").and_then(Value::as_str)
+                                && !t.is_empty()
+                            {
+                                events.push(TurnStreamEvent::Text {
+                                    text: t.to_string(),
+                                    delta: false,
+                                });
+                            }
+                        }
+                        "tool_use" => {
+                            let name = b
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool")
+                                .to_string();
+                            let call_id = b.get("id").and_then(Value::as_str).map(str::to_string);
+                            let input = b.get("input").cloned();
+                            events.push(TurnStreamEvent::ToolCall {
+                                name,
+                                call_id,
+                                input,
+                                summary: None,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            if let Some(usage) = message
+                .and_then(|m| m.get("usage"))
+                .or_else(|| obj.get("usage"))
+                .and_then(parse_usage_value)
+            {
+                events.push(TurnStreamEvent::Usage {
+                    usage,
+                    final_total: false,
+                });
+            }
+
+            if events.is_empty() {
+                events.push(TurnStreamEvent::Raw {
+                    text: line.to_string(),
+                });
+            }
+            events
+        }
+        "user" => {
+            let mut events = Vec::new();
+            if let Some(content) = obj
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_array)
+            {
+                for block in content {
+                    let Some(b) = block.as_object() else {
+                        continue;
+                    };
+                    if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+                        let call_id = b
+                            .get("tool_use_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let is_error = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                        let output = b.get("content").map(claude_content_to_string);
+                        events.push(TurnStreamEvent::ToolResult {
+                            name: None,
+                            call_id,
+                            output,
+                            exit_code: None,
+                            is_error,
+                            duration_ms: None,
+                        });
+                    }
+                }
+            }
+            events
+        }
+        "result" => {
+            let mut events = Vec::new();
+            if let Some(usage) = obj.get("usage").and_then(parse_usage_value) {
+                events.push(TurnStreamEvent::Usage {
+                    usage,
+                    final_total: true,
+                });
+            }
+            let status = obj
+                .get("subtype")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let text = obj
+                .get("result")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let duration_ms = duration_ms_from_map(&obj);
+            let is_error = obj
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| status.as_deref().is_some_and(|s| s.contains("error")));
+            events.push(TurnStreamEvent::Result {
+                status,
+                text,
+                duration_ms,
+                is_error,
+            });
+            events
+        }
+        _ => vec![TurnStreamEvent::Raw {
+            text: line.to_string(),
+        }],
+    }
+}
+
+fn claude_content_to_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => {
+            let parts: Vec<String> = arr
+                .iter()
+                .map(|item| {
+                    item.get("text")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| value_to_string_or_json(item))
+                })
+                .collect();
+            parts.join("\n")
+        }
+        other => value_to_string_or_json(other),
+    }
+}
+
+fn value_to_string_or_json(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn duration_ms_from_map(map: &Map<String, Value>) -> Option<i64> {
+    if let Some(ms) = map.get("duration_ms").and_then(Value::as_i64) {
+        return Some(ms);
+    }
+    seconds_to_ms(map.get("duration_seconds"))
+}
+
+fn seconds_to_ms(val: Option<&Value>) -> Option<i64> {
+    let secs = val?.as_f64()?;
+    if !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    let ms = (secs * 1000.0).round();
+    if !ms.is_finite() {
+        return None;
+    }
+    if ms >= i64::MAX as f64 {
+        Some(i64::MAX)
+    } else {
+        Some(ms as i64)
+    }
+}
+
+fn parse_usage_value(val: &Value) -> Option<TurnUsage> {
+    let obj = val.as_object()?;
+    let input_tokens = obj.get("input_tokens").and_then(Value::as_i64);
+    let output_tokens = obj.get("output_tokens").and_then(Value::as_i64);
+    let cached_tokens = obj
+        .get("cached_tokens")
+        .and_then(Value::as_i64)
+        .or_else(|| obj.get("cache_read_tokens").and_then(Value::as_i64))
+        .or_else(|| obj.get("cached_input_tokens").and_then(Value::as_i64))
+        .or_else(|| obj.get("cache_read_input_tokens").and_then(Value::as_i64));
+    let total_tokens = obj.get("total_tokens").and_then(Value::as_i64);
+    let usage = TurnUsage {
+        input_tokens,
+        output_tokens,
+        cached_tokens,
+        total_tokens,
+    };
+    if usage.is_empty() { None } else { Some(usage) }
+}
+
+fn backfill_total_tokens(usage: &mut TurnUsage) {
+    if usage.total_tokens.is_none()
+        && (usage.input_tokens.is_some() || usage.output_tokens.is_some())
+    {
+        usage.total_tokens = Some(
+            usage
+                .input_tokens
+                .unwrap_or(0)
+                .saturating_add(usage.output_tokens.unwrap_or(0)),
+        );
+    }
+}
+
+fn add_opt_i64(dst: &mut Option<i64>, src: Option<i64>) {
+    if let Some(v) = src {
+        *dst = Some(dst.unwrap_or(0).saturating_add(v));
+    }
+}
+
+/// Streaming token-usage accumulator that prevents double-counting intermediate
+/// per-step/per-message usage against authoritative final `result.usage`
+/// totals, while retaining summed incremental totals if a turn times out or
+/// crashes before emitting a final result.
+#[derive(Debug, Clone, Default)]
+pub struct UsageAccumulator {
+    final_usage: Option<TurnUsage>,
+    incremental_usage: TurnUsage,
+}
+
+impl UsageAccumulator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn ingest_event(&mut self, event: &TurnStreamEvent) {
+        if let TurnStreamEvent::Usage { usage, final_total } = event {
+            if *final_total {
+                self.final_usage = Some(usage.clone());
+            } else {
+                add_opt_i64(&mut self.incremental_usage.input_tokens, usage.input_tokens);
+                add_opt_i64(
+                    &mut self.incremental_usage.output_tokens,
+                    usage.output_tokens,
+                );
+                add_opt_i64(
+                    &mut self.incremental_usage.cached_tokens,
+                    usage.cached_tokens,
+                );
+                add_opt_i64(&mut self.incremental_usage.total_tokens, usage.total_tokens);
+            }
+        }
+    }
+
+    pub fn ingest_stdout_line(&mut self, runner: &str, line: &str) {
+        for ev in parse_stdout_line(runner, line) {
+            self.ingest_event(&ev);
+        }
+    }
+
+    pub fn finish(&self) -> TurnUsage {
+        let mut usage = self
+            .final_usage
+            .clone()
+            .unwrap_or_else(|| self.incremental_usage.clone());
+        backfill_total_tokens(&mut usage);
+        usage
+    }
+}
+
+pub fn extract_usage_from_events(events: &[TurnStreamEvent]) -> TurnUsage {
+    let mut acc = UsageAccumulator::new();
+    for ev in events {
+        acc.ingest_event(ev);
+    }
+    acc.finish()
+}
+
+pub fn extract_usage_from_lines<'a>(
+    runner: &str,
+    lines: impl IntoIterator<Item = &'a str>,
+) -> TurnUsage {
+    let mut acc = UsageAccumulator::new();
+    for line in lines {
+        acc.ingest_stdout_line(runner, line);
+    }
+    acc.finish()
+}
+
+pub fn extract_usage_from_transcript(path: &Path, runner: &str) -> Result<TurnUsage> {
+    let file = File::open(path)
+        .with_context(|| format!("failed to open transcript {}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut state = TranscriptState::default();
+    let mut rec_buf = Vec::new();
+    let mut acc = UsageAccumulator::new();
+    let mut events = Vec::new();
+
+    loop {
+        let (n, has_nl, truncated) =
+            read_bounded_record(&mut reader, &mut rec_buf, RECORD_SCAN_LIMIT)?;
+        if n == 0 {
+            break;
+        }
+        if !has_nl {
+            // Do not parse an incomplete trailing record.
+            break;
+        }
+        events.clear();
+        state.feed_record(&rec_buf, truncated, runner, Some(&mut events));
+        for ev in &events {
+            acc.ingest_event(ev);
+        }
+    }
+
+    Ok(acc.finish())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TranscriptFormat {
+    #[default]
+    Unknown,
+    V2,
+    LegacyV1,
+    RawJsonl,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TranscriptSection {
+    #[default]
+    Start,
+    Header,
+    StreamV2,
+    LegacyStdout,
+    LegacyStderr,
+    Footer,
+    RawStdout,
+}
+
+#[derive(Debug, Default)]
+struct TranscriptState {
+    format: TranscriptFormat,
+    section: TranscriptSection,
+    pending_stdout: Vec<u8>,
+    stdout_overflowed: bool,
+    pending_stderr: Vec<u8>,
+    stderr_overflowed: bool,
+}
+
+impl TranscriptState {
+    fn append_bounded(buf: &mut Vec<u8>, overflowed: &mut bool, bytes: &[u8]) {
+        if *overflowed {
+            return;
+        }
+        if buf.len().saturating_add(bytes.len()) > MAX_LINE_PARSE_BYTES {
+            let remaining = MAX_LINE_PARSE_BYTES.saturating_sub(buf.len());
+            buf.extend_from_slice(&bytes[..remaining.min(bytes.len())]);
+            *overflowed = true;
+        } else {
+            buf.extend_from_slice(bytes);
+        }
+    }
+
+    fn feed_record(
+        &mut self,
+        record: &[u8],
+        record_truncated: bool,
+        runner: &str,
+        emit: Option<&mut Vec<TurnStreamEvent>>,
+    ) {
+        if self.section == TranscriptSection::Start {
+            let text = std::str::from_utf8(record)
+                .map(|s| s.strip_suffix('\r').unwrap_or(s))
+                .ok();
+            if text == Some(TRANSCRIPT_HEADER_PREFIX) {
+                self.format = TranscriptFormat::LegacyV1;
+                self.section = TranscriptSection::Header;
+                return;
+            }
+            self.format = TranscriptFormat::RawJsonl;
+            self.section = TranscriptSection::RawStdout;
+            // Fall through to parse this first line as RawStdout.
+        }
+
+        match self.section {
+            TranscriptSection::Start => unreachable!(),
+            TranscriptSection::Header => {
+                if let Ok(raw) = std::str::from_utf8(record) {
+                    let s = raw.strip_suffix('\r').unwrap_or(raw);
+                    if s == TRANSCRIPT_FORMAT_V2 {
+                        self.format = TranscriptFormat::V2;
+                    } else if s == STREAM_MARKER {
+                        self.format = TranscriptFormat::V2;
+                        self.section = TranscriptSection::StreamV2;
+                    } else if s == LEGACY_STDOUT_MARKER {
+                        self.format = TranscriptFormat::LegacyV1;
+                        self.section = TranscriptSection::LegacyStdout;
+                    }
+                }
+            }
+            TranscriptSection::StreamV2 => {
+                if record == FOOTER_MARKER.as_bytes()
+                    || record.strip_suffix(b"\r") == Some(FOOTER_MARKER.as_bytes())
+                {
+                    self.section = TranscriptSection::Footer;
+                    self.pending_stdout.clear();
+                    self.stdout_overflowed = false;
+                    self.pending_stderr.clear();
+                    self.stderr_overflowed = false;
+                    return;
+                }
+
+                if let Some(payload) = record.strip_prefix(STDOUT_CHUNK_PREFIX.as_bytes()) {
+                    Self::append_bounded(
+                        &mut self.pending_stdout,
+                        &mut self.stdout_overflowed,
+                        payload,
+                    );
+                    if record_truncated {
+                        self.stdout_overflowed = true;
+                    }
+                } else if let Some(payload) = record.strip_prefix(STDOUT_LINE_PREFIX.as_bytes()) {
+                    Self::append_bounded(
+                        &mut self.pending_stdout,
+                        &mut self.stdout_overflowed,
+                        payload,
+                    );
+                    if record_truncated {
+                        self.stdout_overflowed = true;
+                    }
+                    let line_bytes = std::mem::take(&mut self.pending_stdout);
+                    let overflowed = std::mem::take(&mut self.stdout_overflowed);
+                    if let Some(out) = emit {
+                        if overflowed {
+                            let preview =
+                                String::from_utf8_lossy(&line_bytes[..line_bytes.len().min(512)]);
+                            out.push(TurnStreamEvent::Raw {
+                                text: format!(
+                                    "[truncated stdout line exceeding {MAX_LINE_PARSE_BYTES} bytes]: {preview}..."
+                                ),
+                            });
+                        } else if !line_bytes.is_empty() {
+                            let decoded = String::from_utf8_lossy(&line_bytes);
+                            out.extend(parse_stdout_line(runner, &decoded));
+                        }
+                    }
+                } else if let Some(payload) = record.strip_prefix(STDERR_CHUNK_PREFIX.as_bytes()) {
+                    Self::append_bounded(
+                        &mut self.pending_stderr,
+                        &mut self.stderr_overflowed,
+                        payload,
+                    );
+                    if record_truncated {
+                        self.stderr_overflowed = true;
+                    }
+                } else if let Some(payload) = record.strip_prefix(STDERR_LINE_PREFIX.as_bytes()) {
+                    Self::append_bounded(
+                        &mut self.pending_stderr,
+                        &mut self.stderr_overflowed,
+                        payload,
+                    );
+                    if record_truncated {
+                        self.stderr_overflowed = true;
+                    }
+                    let line_bytes = std::mem::take(&mut self.pending_stderr);
+                    let overflowed = std::mem::take(&mut self.stderr_overflowed);
+                    if let Some(out) = emit {
+                        if overflowed {
+                            let preview =
+                                String::from_utf8_lossy(&line_bytes[..line_bytes.len().min(512)]);
+                            out.push(TurnStreamEvent::Stderr {
+                                text: format!(
+                                    "[truncated stderr line exceeding {MAX_LINE_PARSE_BYTES} bytes]: {preview}..."
+                                ),
+                            });
+                        } else {
+                            let decoded = String::from_utf8_lossy(&line_bytes);
+                            let trimmed = decoded.strip_suffix('\r').unwrap_or(&decoded);
+                            if !trimmed.is_empty() {
+                                out.push(TurnStreamEvent::Stderr {
+                                    text: trimmed.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            TranscriptSection::Footer => {}
+            TranscriptSection::LegacyStdout => {
+                if record == LEGACY_STDERR_MARKER.as_bytes()
+                    || record.strip_suffix(b"\r") == Some(LEGACY_STDERR_MARKER.as_bytes())
+                {
+                    self.section = TranscriptSection::LegacyStderr;
+                    return;
+                }
+                if let Some(out) = emit {
+                    if record_truncated {
+                        let preview = String::from_utf8_lossy(&record[..record.len().min(512)]);
+                        out.push(TurnStreamEvent::Raw {
+                            text: format!(
+                                "[truncated stdout line exceeding {MAX_LINE_PARSE_BYTES} bytes]: {preview}..."
+                            ),
+                        });
+                    } else if !record.is_empty() {
+                        let decoded = String::from_utf8_lossy(record);
+                        out.extend(parse_stdout_line(runner, &decoded));
+                    }
+                }
+            }
+            TranscriptSection::LegacyStderr => {
+                if let Some(out) = emit {
+                    if record_truncated {
+                        let preview = String::from_utf8_lossy(&record[..record.len().min(512)]);
+                        out.push(TurnStreamEvent::Stderr {
+                            text: format!(
+                                "[truncated stderr line exceeding {MAX_LINE_PARSE_BYTES} bytes]: {preview}..."
+                            ),
+                        });
+                    } else if !record.is_empty() {
+                        let decoded = String::from_utf8_lossy(record);
+                        let trimmed = decoded.strip_suffix('\r').unwrap_or(&decoded);
+                        if !trimmed.is_empty() {
+                            out.push(TurnStreamEvent::Stderr {
+                                text: trimmed.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+            TranscriptSection::RawStdout => {
+                if let Some(out) = emit {
+                    if record_truncated {
+                        let preview = String::from_utf8_lossy(&record[..record.len().min(512)]);
+                        out.push(TurnStreamEvent::Raw {
+                            text: format!(
+                                "[truncated stdout line exceeding {MAX_LINE_PARSE_BYTES} bytes]: {preview}..."
+                            ),
+                        });
+                    } else if !record.is_empty() {
+                        let decoded = String::from_utf8_lossy(record);
+                        out.extend(parse_stdout_line(runner, &decoded));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Reads a single `\n`-delimited record from `reader` into `out` (excluding the
+/// trailing `\n`) without allocating more than `max_bytes` even if the physical
+/// record is arbitrarily large.
+///
+/// Returns `(total_bytes_consumed, terminated_by_newline, was_truncated)`.
+fn read_bounded_record<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<(usize, bool, bool)> {
+    out.clear();
+    let mut consumed = 0usize;
+    let mut truncated = false;
+
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if buf.is_empty() {
+            return Ok((consumed, false, truncated));
+        }
+        if let Some(nl_idx) = buf.iter().position(|&b| b == b'\n') {
+            append_up_to(out, &mut truncated, &buf[..nl_idx], max_bytes);
+            let step = nl_idx + 1;
+            reader.consume(step);
+            consumed += step;
+            return Ok((consumed, true, truncated));
+        }
+        let len = buf.len();
+        append_up_to(out, &mut truncated, buf, max_bytes);
+        reader.consume(len);
+        consumed += len;
+    }
+}
+
+fn append_up_to(out: &mut Vec<u8>, truncated: &mut bool, src: &[u8], max_bytes: usize) {
+    if *truncated {
+        return;
+    }
+    if out.len().saturating_add(src.len()) > max_bytes {
+        let rem = max_bytes.saturating_sub(out.len());
+        out.extend_from_slice(&src[..rem.min(src.len())]);
+        *truncated = true;
+    } else {
+        out.extend_from_slice(src);
+    }
+}
+
+/// Reads and parses complete transcript events starting from byte `offset`,
+/// returning `(events, next_offset)` without breaking on partially-written
+/// trailing lines.
+///
+/// Reconstructs framing state (`Header` / `StreamV2` / `Footer` /
+/// `LegacyStdout` / `LegacyStderr` / open partial chunks) from `0..offset`
+/// without parsing JSON (`O(offset)` sequential scan; see module docs), then
+/// streams the newly appended suffix incrementally via [`BufReader`].
+pub fn read_transcript_events_from_offset(
+    path: &Path,
+    runner: &str,
+    offset: u64,
+) -> Result<(Vec<TurnStreamEvent>, u64)> {
+    let mut file = File::open(path)
+        .with_context(|| format!("failed to open transcript {}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .with_context(|| format!("failed to stat transcript {}", path.display()))?
+        .len();
+    if offset >= file_len {
+        return Ok((Vec::new(), file_len));
+    }
+
+    let mut state = TranscriptState::default();
+    let mut rec_buf = Vec::new();
+    let mut aligned_start = 0u64;
+
+    if offset > 0 {
+        let mut prefix_reader = BufReader::new(file.by_ref().take(offset));
+        let mut pos = 0u64;
+        loop {
+            let (n, has_nl, truncated) =
+                read_bounded_record(&mut prefix_reader, &mut rec_buf, RECORD_SCAN_LIMIT)?;
+            if n == 0 {
+                break;
+            }
+            if has_nl {
+                state.feed_record(&rec_buf, truncated, runner, None);
+                pos += n as u64;
+                aligned_start = pos;
+            } else {
+                // Caller passed an unaligned mid-line offset; replay from aligned_start in tail.
+                break;
+            }
+        }
+    }
+
+    file.seek(SeekFrom::Start(aligned_start))
+        .with_context(|| format!("failed to seek transcript {}", path.display()))?;
+    let remaining_len = file_len.saturating_sub(aligned_start);
+    let mut tail_reader = BufReader::new(file.take(remaining_len));
+
+    let mut events = Vec::new();
+    let mut pos = aligned_start;
+    let mut next_offset = offset;
+
+    loop {
+        let (n, has_nl, truncated) =
+            read_bounded_record(&mut tail_reader, &mut rec_buf, RECORD_SCAN_LIMIT)?;
+        if n == 0 {
+            break;
+        }
+        if !has_nl {
+            // Incomplete trailing record at EOF: defer emission and do not advance next_offset.
+            break;
+        }
+        let end_pos = pos + n as u64;
+        state.feed_record(&rec_buf, truncated, runner, Some(&mut events));
+        pos = end_pos;
+        next_offset = end_pos;
+    }
+
+    Ok((events, next_offset))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn parses_agy_stream_json_with_duration_seconds_and_non_double_counted_usage() {
+        let lines = [
+            r#"{"event":"init","conversation_id":"conv-123","init":{"model":"gemini-2.5-pro","cwd":"/tmp"}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":0,"state":"DONE","step_type":"user_input"}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":1,"state":"ACTIVE","step_type":"thinking","thinking_delta":"Checking files..."}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"cargo test"}}}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":0.7699,"tool_info":{"name":"run_command","output":"ok"}}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":3,"state":"ERROR","step_type":"tool","tool_name":"read_file","duration_seconds":0.012,"tool_info":{"name":"read_file","error":"not found"}}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":4,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hello "}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":4,"state":"DONE","step_type":"agent_response","text_delta":"world","usage":{"input_tokens":1000,"output_tokens":200,"cache_read_tokens":500,"total_tokens":1200}}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":5,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":400,"output_tokens":100,"cache_read_tokens":300,"total_tokens":500}}}"#,
+            r#"{"event":"result","result":{"conversation_id":"conv-123","status":"SUCCESS","response":"Hello world","duration_seconds":72.0126,"usage":{"input_tokens":1400,"output_tokens":300,"cache_read_tokens":800,"total_tokens":1700}}}"#,
+        ];
+
+        let mut events = Vec::new();
+        for l in &lines {
+            events.extend(parse_stdout_line("agy", l));
+        }
+
+        assert!(matches!(
+            &events[0],
+            TurnStreamEvent::Init { runner, session_id, model }
+                if runner == "agy"
+                && session_id.as_deref() == Some("conv-123")
+                && model.as_deref() == Some("gemini-2.5-pro")
+        ));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnStreamEvent::Thinking { text } if text == "Checking files..."
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnStreamEvent::ToolCall { name, call_id, .. }
+                if name == "run_command" && call_id.as_deref() == Some("step_2")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnStreamEvent::ToolResult { name, call_id, output, is_error, duration_ms, .. }
+                if name.as_deref() == Some("run_command")
+                && call_id.as_deref() == Some("step_2")
+                && output.as_deref() == Some("ok")
+                && !*is_error
+                && *duration_ms == Some(770)
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnStreamEvent::ToolResult { name, is_error, output, duration_ms, .. }
+                if name.as_deref() == Some("read_file")
+                && *is_error
+                && output.as_deref() == Some("not found")
+                && *duration_ms == Some(12)
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnStreamEvent::Result { status, text, duration_ms, is_error }
+                if status.as_deref() == Some("SUCCESS")
+                && text.as_deref() == Some("Hello world")
+                && *duration_ms == Some(72013)
+                && !*is_error
+        )));
+
+        // Final `result.usage` must NOT double-count with step_update usage.
+        let usage = extract_usage_from_events(&events);
+        assert_eq!(
+            usage,
+            TurnUsage {
+                input_tokens: Some(1400),
+                output_tokens: Some(300),
+                cached_tokens: Some(800),
+                total_tokens: Some(1700),
+            }
+        );
+
+        // If `result` is missing (e.g. turn timed out), summed step_update usages are preserved.
+        let partial_usage =
+            extract_usage_from_lines("agy", lines[..lines.len() - 1].iter().copied());
+        assert_eq!(
+            partial_usage,
+            TurnUsage {
+                input_tokens: Some(1400),
+                output_tokens: Some(300),
+                cached_tokens: Some(800),
+                total_tokens: Some(1700),
+            }
+        );
+    }
+
+    #[test]
+    fn parses_codex_json_events_and_computes_total_tokens() {
+        let lines = [
+            r#"{"type":"thread.started","thread_id":"thr_abc"}"#,
+            r#"{"type":"turn.started"}"#,
+            r#"{"type":"item.completed","item":{"id":"item_r","type":"reasoning","summary":[{"text":"Plan step 1"},{"text":"Plan step 2"}]}}"#,
+            r#"{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"cargo test","aggregated_output":"","exit_code":null,"status":"in_progress"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"cargo test","aggregated_output":"passed","exit_code":0,"status":"completed"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"false","aggregated_output":"boom","exit_code":1,"status":"completed"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"All done."}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":2000,"cached_input_tokens":1500,"output_tokens":350}}"#,
+            r#"{"type":"turn.failed","error":{"message":"rate limit"}}"#,
+        ];
+
+        let mut events = Vec::new();
+        for l in &lines {
+            events.extend(parse_stdout_line("codex", l));
+        }
+
+        assert!(matches!(
+            &events[0],
+            TurnStreamEvent::Init { runner, session_id, .. }
+                if runner == "codex" && session_id.as_deref() == Some("thr_abc")
+        ));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnStreamEvent::Thinking { text } if text == "Plan step 1\nPlan step 2"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnStreamEvent::ToolCall { name, call_id, summary, .. }
+                if name == "command_execution"
+                && call_id.as_deref() == Some("item_1")
+                && summary.as_deref() == Some("cargo test")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnStreamEvent::ToolResult { call_id, exit_code, is_error, .. }
+                if call_id.as_deref() == Some("item_1") && *exit_code == Some(0) && !*is_error
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnStreamEvent::ToolResult { call_id, exit_code, is_error, .. }
+                if call_id.as_deref() == Some("item_2") && *exit_code == Some(1) && *is_error
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnStreamEvent::Text { text, delta } if text == "All done." && !*delta
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnStreamEvent::Result { status, text, is_error, .. }
+                if status.as_deref() == Some("failed")
+                && text.as_deref() == Some("rate limit")
+                && *is_error
+        )));
+
+        let usage = extract_usage_from_events(&events);
+        assert_eq!(
+            usage,
+            TurnUsage {
+                input_tokens: Some(2000),
+                output_tokens: Some(350),
+                cached_tokens: Some(1500),
+                total_tokens: Some(2350),
+            }
+        );
+    }
+
+    #[test]
+    fn parses_claude_stream_json_and_plain_text_fallback() {
+        let lines = [
+            r#"{"type":"system","subtype":"init","session_id":"cl_1","model":"claude-sonnet-4"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Let me check"},{"type":"text","text":"Working..."},{"type":"tool_use","id":"tu_1","name":"Bash","input":{"cmd":"ls"}}],"usage":{"input_tokens":500,"output_tokens":80,"cache_read_input_tokens":200}}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu_1","content":"file.rs","is_error":false}]}}"#,
+            r#"{"type":"result","subtype":"success","result":"Finished","duration_ms":3210,"is_error":false,"usage":{"input_tokens":500,"output_tokens":80,"cache_read_input_tokens":200,"total_tokens":580}}"#,
+            "plain text line from claude",
+        ];
+
+        let mut events = Vec::new();
+        for l in &lines {
+            events.extend(parse_stdout_line("claude", l));
+        }
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnStreamEvent::Init { runner, session_id, model }
+                if runner == "claude"
+                && session_id.as_deref() == Some("cl_1")
+                && model.as_deref() == Some("claude-sonnet-4")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnStreamEvent::Thinking { text } if text == "Let me check"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnStreamEvent::Text { text, delta } if text == "Working..." && !*delta
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnStreamEvent::ToolCall { name, call_id, .. }
+                if name == "Bash" && call_id.as_deref() == Some("tu_1")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnStreamEvent::ToolResult { call_id, output, is_error, .. }
+                if call_id.as_deref() == Some("tu_1")
+                && output.as_deref() == Some("file.rs")
+                && !*is_error
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnStreamEvent::Raw { text } if text == "plain text line from claude"
+        )));
+
+        // Final result.usage must not double-count with assistant message.usage.
+        let usage = extract_usage_from_events(&events);
+        assert_eq!(
+            usage,
+            TurnUsage {
+                input_tokens: Some(500),
+                output_tokens: Some(80),
+                cached_tokens: Some(200),
+                total_tokens: Some(580),
+            }
+        );
+    }
+
+    #[test]
+    fn offset_reader_preserves_section_state_at_every_line_boundary() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("v2.log");
+
+        let content = concat!(
+            "# Autobuild Turn Transcript\n",
+            "format: v2\n",
+            "turn_id: trn_boundary\n",
+            "actor: coder:test\n",
+            "runner: sh:echo\n",
+            "started: 2026-01-01T00:00:00Z\n",
+            "=== STREAM ===\n",
+            "out| hello world\n",
+            "err| warning msg\n",
+            "=== FOOTER ===\n",
+            "exit_code: 0 timed_out=false duration_ms=10\n",
+            "ended: 2026-01-01T00:00:01Z\n",
+        );
+
+        // Write line-by-line, polling after EVERY single line boundary to ensure zero
+        // header or footer metadata ever leaks as Raw.
+        let mut collected = Vec::new();
+        let mut offset = 0u64;
+        fs::write(&path, "").unwrap();
+
+        for line in content.split_inclusive('\n') {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(line.as_bytes()).unwrap();
+            f.flush().unwrap();
+
+            let (ev, next) = read_transcript_events_from_offset(&path, "sh:echo", offset).unwrap();
+            collected.extend(ev);
+            assert_eq!(next, offset + line.len() as u64);
+            offset = next;
+        }
+
+        assert_eq!(
+            collected,
+            vec![
+                TurnStreamEvent::Raw {
+                    text: "hello world".to_string()
+                },
+                TurnStreamEvent::Stderr {
+                    text: "warning msg".to_string()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn offset_reader_resumes_inside_legacy_stderr_without_misclassifying_as_stdout() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("legacy.log");
+
+        let part1 = concat!(
+            "# Autobuild Turn Transcript\n",
+            "turn_id: trn_leg\n",
+            "actor: lead:test\n",
+            "runner: agy\n",
+            "exit_code: 0 timed_out=false duration_ms=5\n",
+            "\n",
+            "=== STDOUT ===\n",
+            "{\"event\":\"init\",\"conversation_id\":\"c1\"}\n",
+            "\n",
+            "=== STDERR ===\n",
+            "first stderr line\n",
+        );
+        let part2 = "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"usage\":{\"input_tokens\":999,\"output_tokens\":999,\"total_tokens\":1998}}}\n";
+
+        fs::write(&path, part1).unwrap();
+        let (ev1, off1) = read_transcript_events_from_offset(&path, "agy", 0).unwrap();
+        assert_eq!(off1, part1.len() as u64);
+        assert_eq!(ev1.len(), 2);
+        assert!(matches!(&ev1[0], TurnStreamEvent::Init { .. }));
+        assert_eq!(
+            ev1[1],
+            TurnStreamEvent::Stderr {
+                text: "first stderr line".to_string()
+            }
+        );
+
+        // Append JSON-looking line inside legacy STDERR and resume from nonzero offset.
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(part2.as_bytes()).unwrap();
+        f.flush().unwrap();
+
+        let (ev2, off2) = read_transcript_events_from_offset(&path, "agy", off1).unwrap();
+        assert_eq!(off2, (part1.len() + part2.len()) as u64);
+        // Must be emitted as Stderr, NEVER parsed as stdout Usage or Result.
+        assert_eq!(
+            ev2,
+            vec![TurnStreamEvent::Stderr {
+                text: part2.trim_end_matches('\n').to_string()
+            }]
+        );
+        assert!(
+            extract_usage_from_transcript(&path, "agy")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn offset_reader_handles_interleaved_partial_chunks_utf8_and_sentinel_spoofing() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("interleaved.log");
+
+        // Multi-byte UTF-8 character '✓' = [0xE2, 0x9C, 0x93] split across two out+ / out| records
+        // inside a codex JSON line, interleaved with an err| record.
+        let full_json = "{\"type\":\"item.completed\",\"item\":{\"id\":\"i1\",\"type\":\"agent_message\",\"text\":\"ok ✓ done\"}}";
+        let bytes = full_json.as_bytes();
+        let split_at = full_json.find('✓').unwrap() + 1; // right in the middle of the 3-byte UTF-8 char!
+
+        {
+            let mut f = File::create(&path).unwrap();
+            writeln!(f, "# Autobuild Turn Transcript").unwrap();
+            writeln!(f, "format: v2").unwrap();
+            writeln!(f, "=== STREAM ===").unwrap();
+            f.write_all(b"out+ ").unwrap();
+            f.write_all(&bytes[..split_at]).unwrap();
+            f.write_all(b"\n").unwrap();
+            writeln!(f, "err| mid-line stderr").unwrap();
+            f.flush().unwrap();
+        }
+
+        // Poll 1: stderr emits immediately; incomplete stdout JSON is deferred.
+        let (ev1, off1) = read_transcript_events_from_offset(&path, "codex", 0).unwrap();
+        assert_eq!(
+            ev1,
+            vec![TurnStreamEvent::Stderr {
+                text: "mid-line stderr".to_string()
+            }]
+        );
+
+        // Append completion of stdout line + literal sentinel spoofing lines in stdout.
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(b"out| ").unwrap();
+            f.write_all(&bytes[split_at..]).unwrap();
+            f.write_all(b"\n").unwrap();
+            writeln!(f, "out| === FOOTER ===").unwrap();
+            writeln!(f, "out| === STREAM ===").unwrap();
+            writeln!(f, "out| [stderr] fake").unwrap();
+            writeln!(f, "out| err| fake").unwrap();
+            writeln!(f, "out| out+ fake").unwrap();
+            writeln!(f, "out| # Autobuild Turn Transcript").unwrap();
+            writeln!(f, "out| after sentinels").unwrap();
+            // Partial unterminated record with no trailing newline
+            f.write_all(b"out| partial-no-nl").unwrap();
+            f.flush().unwrap();
+        }
+
+        let (ev2, off2) = read_transcript_events_from_offset(&path, "codex", off1).unwrap();
+        assert_eq!(
+            ev2,
+            vec![
+                TurnStreamEvent::Text {
+                    text: "ok ✓ done".to_string(),
+                    delta: false,
+                },
+                TurnStreamEvent::Raw {
+                    text: "=== FOOTER ===".to_string()
+                },
+                TurnStreamEvent::Raw {
+                    text: "=== STREAM ===".to_string()
+                },
+                TurnStreamEvent::Raw {
+                    text: "[stderr] fake".to_string()
+                },
+                TurnStreamEvent::Raw {
+                    text: "err| fake".to_string()
+                },
+                TurnStreamEvent::Raw {
+                    text: "out+ fake".to_string()
+                },
+                TurnStreamEvent::Raw {
+                    text: "# Autobuild Turn Transcript".to_string()
+                },
+                TurnStreamEvent::Raw {
+                    text: "after sentinels".to_string()
+                },
+            ]
+        );
+
+        // Polling again before newline arrives does not advance offset.
+        let (ev_noop, off_noop) = read_transcript_events_from_offset(&path, "codex", off2).unwrap();
+        assert!(ev_noop.is_empty());
+        assert_eq!(off_noop, off2);
+
+        // Complete the trailing line.
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(b"\n").unwrap();
+            f.flush().unwrap();
+        }
+        let (ev3, off3) = read_transcript_events_from_offset(&path, "codex", off2).unwrap();
+        assert_eq!(
+            ev3,
+            vec![TurnStreamEvent::Raw {
+                text: "partial-no-nl".to_string()
+            }]
+        );
+        assert!(off3 > off2);
+
+        // Offset past EOF clamps to file_len and returns empty.
+        let (ev_eof, off_eof) =
+            read_transcript_events_from_offset(&path, "codex", off3 + 999).unwrap();
+        assert!(ev_eof.is_empty());
+        assert_eq!(off_eof, off3);
+    }
+
+    #[test]
+    fn offset_reader_handles_raw_jsonl_and_unaligned_mid_line_offset() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("raw.jsonl");
+        let line1 = "{\"type\":\"thread.started\",\"thread_id\":\"t1\"}\n";
+        let line2 = "{\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"hi\"}}\n";
+        fs::write(&path, format!("{line1}{line2}")).unwrap();
+
+        // Start from offset 0 on headerless raw JSONL.
+        let (all, end) = read_transcript_events_from_offset(&path, "codex", 0).unwrap();
+        assert_eq!(end, (line1.len() + line2.len()) as u64);
+        assert_eq!(all.len(), 2);
+
+        // Start from an unaligned offset inside line 2.
+        let mid_line2 = (line1.len() + 10) as u64;
+        let (ev, end2) = read_transcript_events_from_offset(&path, "codex", mid_line2).unwrap();
+        assert_eq!(end2, end);
+        assert_eq!(
+            ev,
+            vec![TurnStreamEvent::Text {
+                text: "hi".to_string(),
+                delta: false
+            }]
+        );
+    }
+}

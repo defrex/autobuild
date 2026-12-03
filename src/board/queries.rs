@@ -6,9 +6,9 @@ use rusqlite::{OptionalExtension, Row, params};
 use uuid::Uuid;
 
 use super::{
-    AbortBuildStats, Attachment, Board, Build, Channel, CommandResultRecord, Lease, Message,
-    PostOptions, SpecialistJob, Ticket, Timer, TurnRun, VerifyReceipt, Wake, build_channel_id,
-    normalize_channel_id, now_rfc3339,
+    AbortBuildStats, Attachment, Board, Build, Channel, ChannelUnread, CommandResultRecord, Lease,
+    Message, PostOptions, SpecialistJob, Ticket, Timer, TurnRun, TurnUsage, VerifyReceipt, Wake,
+    build_channel_id, new_turn_id, normalize_channel_id, now_rfc3339, turn_transcript_rel_path,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -638,6 +638,10 @@ fn row_to_turn_run(row: &Row<'_>) -> rusqlite::Result<TurnRun> {
         exit_code: row.get("exit_code")?,
         duration_ms: row.get("duration_ms")?,
         transcript_path: row.get("transcript_path")?,
+        input_tokens: row.get("input_tokens")?,
+        output_tokens: row.get("output_tokens")?,
+        cached_tokens: row.get("cached_tokens")?,
+        total_tokens: row.get("total_tokens")?,
     })
 }
 
@@ -1141,6 +1145,81 @@ impl Board {
         Ok(out)
     }
 
+    pub fn unread_count_for_channel(&self, actor: &str, channel_id: &str) -> Result<i64> {
+        let cid = normalize_channel_id(channel_id);
+        self.conn()
+            .query_row(
+                "SELECT COUNT(*)
+                 FROM messages m
+                 LEFT JOIN actor_cursors ac
+                     ON ac.actor = ?1 AND ac.channel_id = m.channel_id
+                 WHERE m.channel_id = ?2
+                   AND m.id > COALESCE(ac.last_read_message_id, 0)
+                   AND m.author != ?1",
+                params![actor, cid],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn list_channel_unreads(&self, actor: &str) -> Result<Vec<ChannelUnread>> {
+        let mention_handle = actor.trim().trim_start_matches('@');
+        let mut stmt = self.conn().prepare(
+            "SELECT
+                 c.id AS channel_id,
+                 COALESCE(
+                     SUM(
+                         CASE
+                             WHEN m.id IS NOT NULL
+                                  AND m.id > COALESCE(ac.last_read_message_id, 0)
+                                  AND m.author != ?1
+                             THEN 1
+                             ELSE 0
+                         END
+                     ),
+                     0
+                 ) AS unread_count,
+                 COALESCE(
+                     SUM(
+                         CASE
+                             WHEN m.id IS NOT NULL
+                                  AND m.id > COALESCE(ac.last_read_message_id, 0)
+                                  AND m.author != ?1
+                                  AND EXISTS (
+                                      SELECT 1
+                                      FROM json_each(m.mentions_json) je
+                                      WHERE je.value = ?2
+                                  )
+                             THEN 1
+                             ELSE 0
+                         END
+                     ),
+                     0
+                 ) AS mention_count,
+                 COALESCE(MAX(m.id), 0) AS latest_message_id
+             FROM channels c
+             LEFT JOIN actor_cursors ac
+                 ON ac.actor = ?1 AND ac.channel_id = c.id
+             LEFT JOIN messages m
+                 ON m.channel_id = c.id
+             GROUP BY c.id, c.kind
+             ORDER BY c.kind DESC, c.id ASC",
+        )?;
+        let rows = stmt.query_map(params![actor, mention_handle], |row| {
+            Ok(ChannelUnread {
+                channel_id: row.get("channel_id")?,
+                unread_count: row.get("unread_count")?,
+                mention_count: row.get("mention_count")?,
+                latest_message_id: row.get("latest_message_id")?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     pub fn set_pinned_summary(&mut self, channel_id: &str, summary: &str) -> Result<()> {
         let cid = normalize_channel_id(channel_id);
         let tx = self.write_tx()?;
@@ -1538,7 +1617,7 @@ impl Board {
             .context("verify receipt missing after insert")
     }
 
-    pub fn get_receipt(&self, id: &str) -> Result<Option<VerifyReceipt>> {
+    pub fn get_verify_receipt(&self, id: &str) -> Result<Option<VerifyReceipt>> {
         self.conn()
             .query_row(
                 "SELECT * FROM verify_receipts WHERE id = ?1",
@@ -1547,6 +1626,26 @@ impl Board {
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    pub fn get_receipt(&self, id: &str) -> Result<Option<VerifyReceipt>> {
+        self.get_verify_receipt(id)
+    }
+
+    pub fn list_verify_receipts(&self, build_id: &str, limit: i64) -> Result<Vec<VerifyReceipt>> {
+        let limit = limit.max(0);
+        let mut stmt = self.conn().prepare(
+            "SELECT * FROM verify_receipts
+             WHERE build_id = ?1
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![build_id, limit], row_to_receipt)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     pub fn latest_clean_passing_receipt(
@@ -1941,27 +2040,27 @@ impl Board {
 
     pub fn start_turn_run(
         &mut self,
+        turn_id: Option<&str>,
         actor: &str,
         build_id: Option<&str>,
         runner: &str,
         model: Option<&str>,
+        transcript_path: Option<&str>,
     ) -> Result<TurnRun> {
-        let id = format!("trn_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let id = turn_id.map(str::to_string).unwrap_or_else(new_turn_id);
+        let tpath = transcript_path
+            .map(str::to_string)
+            .unwrap_or_else(|| turn_transcript_rel_path(&id));
         let now = now_rfc3339();
         let tx = self.write_tx()?;
         tx.execute(
-            "INSERT INTO turn_runs (id, actor, build_id, runner, model, started_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, actor, build_id, runner, model, now],
+            "INSERT INTO turn_runs (id, actor, build_id, runner, model, started_at, transcript_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, actor, build_id, runner, model, now, tpath],
         )?;
         tx.commit()?;
-        self.conn()
-            .query_row(
-                "SELECT * FROM turn_runs WHERE id = ?1",
-                params![id],
-                row_to_turn_run,
-            )
-            .map_err(Into::into)
+        self.get_turn_run(&id)?
+            .context("turn_run missing immediately after insert")
     }
 
     pub fn finish_turn_run(
@@ -1970,27 +2069,102 @@ impl Board {
         exit_code: Option<i32>,
         duration_ms: i64,
         transcript_path: Option<&str>,
+        usage: Option<&TurnUsage>,
     ) -> Result<()> {
         let now = now_rfc3339();
+        let (input_tokens, output_tokens, cached_tokens, total_tokens) = usage
+            .map(|u| {
+                (
+                    u.input_tokens,
+                    u.output_tokens,
+                    u.cached_tokens,
+                    u.total_tokens,
+                )
+            })
+            .unwrap_or((None, None, None, None));
         let tx = self.write_tx()?;
         tx.execute(
-            "UPDATE turn_runs SET ended_at = ?2, exit_code = ?3, duration_ms = ?4, transcript_path = ?5 WHERE id = ?1",
-            params![run_id, now, exit_code, duration_ms, transcript_path],
+            "UPDATE turn_runs
+             SET ended_at = ?2,
+                 exit_code = ?3,
+                 duration_ms = ?4,
+                 transcript_path = COALESCE(?5, transcript_path),
+                 input_tokens = ?6,
+                 output_tokens = ?7,
+                 cached_tokens = ?8,
+                 total_tokens = ?9
+             WHERE id = ?1",
+            params![
+                run_id,
+                now,
+                exit_code,
+                duration_ms,
+                transcript_path,
+                input_tokens,
+                output_tokens,
+                cached_tokens,
+                total_tokens
+            ],
         )?;
         tx.commit()?;
         Ok(())
     }
 
-    pub fn list_running_turns(&self) -> Result<Vec<TurnRun>> {
-        let mut stmt = self
-            .conn()
-            .prepare("SELECT * FROM turn_runs WHERE ended_at IS NULL ORDER BY started_at ASC")?;
+    pub fn get_turn_run(&self, id: &str) -> Result<Option<TurnRun>> {
+        self.conn()
+            .query_row(
+                "SELECT * FROM turn_runs WHERE id = ?1",
+                params![id],
+                row_to_turn_run,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_turn_runs(&self, build_id: Option<&str>, limit: i64) -> Result<Vec<TurnRun>> {
+        let limit = limit.max(0);
+        let mut out = Vec::new();
+        if let Some(bid) = build_id {
+            let mut stmt = self.conn().prepare(
+                "SELECT * FROM turn_runs
+                 WHERE build_id = ?1
+                 ORDER BY started_at DESC, rowid DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![bid, limit], row_to_turn_run)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = self.conn().prepare(
+                "SELECT * FROM turn_runs
+                 ORDER BY started_at DESC, rowid DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit], row_to_turn_run)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_active_turn_runs(&self) -> Result<Vec<TurnRun>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT * FROM turn_runs
+             WHERE ended_at IS NULL
+             ORDER BY started_at ASC, rowid ASC",
+        )?;
         let rows = stmt.query_map([], row_to_turn_run)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    pub fn list_running_turns(&self) -> Result<Vec<TurnRun>> {
+        self.list_active_turn_runs()
     }
 }
 
@@ -3019,5 +3193,290 @@ Unquoted prose @lead:recovered\r\n";
         assert_eq!(ids, vec![m_merges_1.id, m_esc_2.id]);
         assert_eq!(msgs[0].channel_id, "merges");
         assert_eq!(msgs[1].channel_id, "escalations");
+    }
+
+    const LEGACY_TURN_RUNS_SCHEMA: &str = r#"
+        CREATE TABLE turn_runs (
+            id TEXT PRIMARY KEY,
+            actor TEXT NOT NULL,
+            build_id TEXT,
+            runner TEXT NOT NULL,
+            model TEXT,
+            started_at TEXT NOT NULL,
+            ended_at TEXT,
+            exit_code INTEGER,
+            duration_ms INTEGER,
+            transcript_path TEXT
+        );
+    "#;
+
+    #[test]
+    fn legacy_turn_runs_migrates_cleanly_and_idempotently() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("legacy.db");
+
+        // Create a pre-T-6 database lacking the 4 token columns, with an existing row.
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(LEGACY_TURN_RUNS_SCHEMA).unwrap();
+            conn.execute(
+                "INSERT INTO turn_runs (id, actor, build_id, runner, model, started_at, ended_at, exit_code, duration_ms, transcript_path)
+                 VALUES ('trn_legacy01', 'lead:old', NULL, 'agy', 'model-x', '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z', 0, 1234, 'runs/trn_legacy01.log')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // First open upgrades the table cleanly.
+        let mut board = Board::open_and_init(&db).unwrap();
+        let legacy = board.get_turn_run("trn_legacy01").unwrap().unwrap();
+        assert_eq!(legacy.actor, "lead:old");
+        assert_eq!(legacy.input_tokens, None);
+        assert_eq!(legacy.output_tokens, None);
+        assert_eq!(legacy.cached_tokens, None);
+        assert_eq!(legacy.total_tokens, None);
+
+        // New rows can persist token counts.
+        let tr = board
+            .start_turn_run(None, "coder:new", None, "codex", None, None)
+            .unwrap();
+        let usage = TurnUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(25),
+            cached_tokens: Some(40),
+            total_tokens: Some(125),
+        };
+        board
+            .finish_turn_run(&tr.id, Some(0), 500, None, Some(&usage))
+            .unwrap();
+        let finished = board.get_turn_run(&tr.id).unwrap().unwrap();
+        assert_eq!(finished.input_tokens, Some(100));
+        assert_eq!(finished.output_tokens, Some(25));
+        assert_eq!(finished.cached_tokens, Some(40));
+        assert_eq!(finished.total_tokens, Some(125));
+
+        // Repeated open_and_init is idempotent.
+        drop(board);
+        let board2 = Board::open_and_init(&db).unwrap();
+        assert_eq!(
+            board2.get_turn_run(&tr.id).unwrap().unwrap().total_tokens,
+            Some(125)
+        );
+    }
+
+    #[test]
+    fn partially_migrated_turn_runs_adds_only_missing_columns() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("partial.db");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(LEGACY_TURN_RUNS_SCHEMA).unwrap();
+            conn.execute("ALTER TABLE turn_runs ADD COLUMN input_tokens INTEGER", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO turn_runs (id, actor, build_id, runner, started_at, input_tokens)
+                 VALUES ('trn_part01', 'director', NULL, 'claude', '2026-01-01T00:00:00Z', 77)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let board = Board::open_and_init(&db).unwrap();
+        let row = board.get_turn_run("trn_part01").unwrap().unwrap();
+        assert_eq!(row.input_tokens, Some(77));
+        assert_eq!(row.output_tokens, None);
+        assert_eq!(row.cached_tokens, None);
+        assert_eq!(row.total_tokens, None);
+    }
+
+    #[test]
+    fn simultaneous_legacy_open_migration_is_race_free() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("concurrent_legacy.db");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(LEGACY_TURN_RUNS_SCHEMA).unwrap();
+            conn.execute(
+                "INSERT INTO turn_runs (id, actor, build_id, runner, started_at)
+                 VALUES ('trn_race01', 'lead:race', NULL, 'agy', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let db_path = db.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                let board = Board::open_and_init(&db_path).expect("concurrent open_and_init");
+                let row = board.get_turn_run("trn_race01").unwrap().unwrap();
+                assert_eq!(row.actor, "lead:race");
+                assert_eq!(row.total_tokens, None);
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread panicked");
+        }
+    }
+
+    #[test]
+    fn turn_runs_verify_receipts_and_channel_unread_queries() {
+        let (_dir, mut board) = temp_board();
+        let b1 = board
+            .create_build("alpha", None, "main-v2", "ab/alpha", "/tmp/alpha", None, 10)
+            .unwrap();
+        let b2 = board
+            .create_build("beta", None, "main-v2", "ab/beta", "/tmp/beta", None, 10)
+            .unwrap();
+
+        // start_turn_run immediately records transcript_path while ended_at IS NULL.
+        let t1 = board
+            .start_turn_run(
+                Some("trn_custom01"),
+                "lead:alpha",
+                Some(&b1.id),
+                "agy",
+                Some("gemini"),
+                Some("runs/trn_custom01.log"),
+            )
+            .unwrap();
+        assert_eq!(t1.id, "trn_custom01");
+        assert_eq!(t1.transcript_path.as_deref(), Some("runs/trn_custom01.log"));
+        assert!(t1.ended_at.is_none());
+
+        // Auto-generated turn_id & transcript_path when None passed.
+        let t2 = board
+            .start_turn_run(None, "coder:beta", Some(&b2.id), "codex", None, None)
+            .unwrap();
+        assert!(t2.id.starts_with("trn_"));
+        assert_eq!(
+            t2.transcript_path.as_deref(),
+            Some(format!("runs/{}.log", t2.id).as_str())
+        );
+
+        let active = board.list_active_turn_runs().unwrap();
+        assert_eq!(active.len(), 2);
+        assert_eq!(active[0].id, t1.id);
+        assert_eq!(active[1].id, t2.id);
+        assert_eq!(board.list_running_turns().unwrap().len(), 2);
+
+        // finish_turn_run preserves transcript_path when None is passed and persists TurnUsage.
+        let usage = TurnUsage {
+            input_tokens: Some(1500),
+            output_tokens: Some(300),
+            cached_tokens: Some(900),
+            total_tokens: Some(1800),
+        };
+        board
+            .finish_turn_run(&t1.id, Some(0), 4200, None, Some(&usage))
+            .unwrap();
+        let t1_done = board.get_turn_run(&t1.id).unwrap().unwrap();
+        assert!(t1_done.ended_at.is_some());
+        assert_eq!(t1_done.exit_code, Some(0));
+        assert_eq!(t1_done.duration_ms, Some(4200));
+        assert_eq!(
+            t1_done.transcript_path.as_deref(),
+            Some("runs/trn_custom01.log")
+        );
+        assert_eq!(t1_done.input_tokens, Some(1500));
+        assert_eq!(t1_done.output_tokens, Some(300));
+        assert_eq!(t1_done.cached_tokens, Some(900));
+        assert_eq!(t1_done.total_tokens, Some(1800));
+
+        assert_eq!(board.list_active_turn_runs().unwrap().len(), 1);
+        assert_eq!(board.list_turn_runs(Some(&b1.id), 10).unwrap().len(), 1);
+        assert_eq!(board.list_turn_runs(None, 10).unwrap().len(), 2);
+        assert_eq!(board.list_turn_runs(None, 1).unwrap().len(), 1);
+        assert_eq!(board.list_turn_runs(None, -5).unwrap().len(), 0);
+
+        // Verify receipt queries.
+        let r1 = board
+            .record_verify_receipt(&b1.id, "sha1", "tree1", true, false, &[], "verify/r1.log")
+            .unwrap();
+        let r2 = board
+            .record_verify_receipt(&b1.id, "sha2", "tree2", true, true, &[], "verify/r2.log")
+            .unwrap();
+        assert_eq!(board.get_verify_receipt(&r1.id).unwrap().unwrap().id, r1.id);
+        assert_eq!(board.get_receipt(&r2.id).unwrap().unwrap().id, r2.id);
+        let listed = board.list_verify_receipts(&b1.id, 10).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, r2.id);
+        assert_eq!(listed[1].id, r1.id);
+        assert_eq!(board.list_verify_receipts(&b1.id, 1).unwrap().len(), 1);
+        assert_eq!(board.list_verify_receipts(&b1.id, -1).unwrap().len(), 0);
+
+        // Channels & unread/mention count queries.
+        let channels = board.list_channels().unwrap();
+        assert!(
+            channels
+                .iter()
+                .any(|c| c.id == "general" && c.kind == "repo")
+        );
+        assert!(
+            channels
+                .iter()
+                .any(|c| c.id == "build-alpha" && c.kind == "build")
+        );
+
+        let m1 = board
+            .post_message("general", None, "director", "hello @user check this", &[])
+            .unwrap();
+        let _m2 = board
+            .post_message("general", None, "user", "own message @user ignored", &[])
+            .unwrap();
+        let m3 = board
+            .post_message("general", None, "lead:alpha", "regular update", &[])
+            .unwrap();
+        let _m4 = board
+            .post_message(
+                "build-alpha",
+                None,
+                "lead:alpha",
+                "ping @user and @director",
+                &[],
+            )
+            .unwrap();
+
+        // Self messages excluded; @user mention counted using stored handle without '@'.
+        assert_eq!(
+            board.unread_count_for_channel("user", "#general").unwrap(),
+            2
+        );
+        assert_eq!(
+            board
+                .unread_count_for_channel("user", "build-alpha")
+                .unwrap(),
+            1
+        );
+
+        let unreads = board.list_channel_unreads("user").unwrap();
+        let general_unread = unreads.iter().find(|u| u.channel_id == "general").unwrap();
+        assert_eq!(general_unread.unread_count, 2);
+        assert_eq!(general_unread.mention_count, 1);
+        assert_eq!(general_unread.latest_message_id, m3.id);
+
+        let b_alpha = unreads
+            .iter()
+            .find(|u| u.channel_id == "build-alpha")
+            .unwrap();
+        assert_eq!(b_alpha.unread_count, 1);
+        assert_eq!(b_alpha.mention_count, 1);
+
+        // Advancing cursor reduces unread and mention counts.
+        board.set_cursor("user", "general", m1.id).unwrap();
+        assert_eq!(
+            board.unread_count_for_channel("user", "general").unwrap(),
+            1
+        );
+        let unreads_after = board.list_channel_unreads("user").unwrap();
+        let gen_after = unreads_after
+            .iter()
+            .find(|u| u.channel_id == "general")
+            .unwrap();
+        assert_eq!(gen_after.unread_count, 1);
+        assert_eq!(gen_after.mention_count, 0);
     }
 }

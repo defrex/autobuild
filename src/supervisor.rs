@@ -10,7 +10,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use uuid::Uuid;
 
-use crate::board::{Board, PostOptions, REPO_CHANNELS, build_channel_id};
+use crate::board::{
+    Board, PostOptions, REPO_CHANNELS, build_channel_id, new_turn_id, turn_transcript_rel_path,
+};
 use crate::config::{CONFIG_FILE, Config, DirectorMode, board_db_path};
 use crate::runner::{
     TurnRequest, compose_lead_prompt, compose_reactive_director_prompt, compose_specialist_prompt,
@@ -266,11 +268,15 @@ impl Supervisor {
 
             let actor = format!("{}:{}", job.role, build.slug);
             let runner_cfg = self.config.resolve_role(&job.role);
+            let turn_id = new_turn_id();
+            let transcript_rel = turn_transcript_rel_path(&turn_id);
             let turn_run = board.start_turn_run(
+                Some(&turn_id),
                 &actor,
                 Some(&build.id),
                 &runner_cfg.runner,
                 runner_cfg.model.as_deref(),
+                Some(&transcript_rel),
             )?;
 
             let req = TurnRequest {
@@ -318,6 +324,7 @@ impl Supervisor {
                                     Some(out.exit_code),
                                     out.duration_ms,
                                     Some(&out.transcript_rel_path),
+                                    Some(&out.usage),
                                 ) {
                                     eprintln!(
                                         "[ab up] failed to finish turn_run `{}`: {err:#}",
@@ -390,7 +397,9 @@ impl Supervisor {
                                 }
                             }
                             Err(err) => {
-                                if let Err(e) = b.finish_turn_run(&turn_run.id, Some(-1), 0, None) {
+                                if let Err(e) =
+                                    b.finish_turn_run(&turn_run.id, Some(-1), 0, None, None)
+                                {
                                     eprintln!(
                                         "[ab up] failed to finish turn_run `{}`: {e:#}",
                                         turn_run.id
@@ -581,11 +590,15 @@ impl Supervisor {
         )?;
 
         let runner_cfg = self.config.resolve_role("lead");
+        let turn_id = new_turn_id();
+        let transcript_rel = turn_transcript_rel_path(&turn_id);
         let turn_run = board.start_turn_run(
+            Some(&turn_id),
             &target,
             Some(&build.id),
             &runner_cfg.runner,
             runner_cfg.model.as_deref(),
+            Some(&transcript_rel),
         )?;
 
         let req = TurnRequest {
@@ -619,6 +632,7 @@ impl Supervisor {
                                 Some(out.exit_code),
                                 out.duration_ms,
                                 Some(&out.transcript_rel_path),
+                                Some(&out.usage),
                             ) {
                                 eprintln!(
                                     "[ab up] failed to finish turn_run `{}`: {err:#}",
@@ -639,7 +653,8 @@ impl Supervisor {
                             }
                         }
                         Err(err) => {
-                            if let Err(e) = b.finish_turn_run(&turn_run.id, Some(-1), 0, None) {
+                            if let Err(e) = b.finish_turn_run(&turn_run.id, Some(-1), 0, None, None)
+                            {
                                 eprintln!(
                                     "[ab up] failed to finish turn_run `{}`: {e:#}",
                                     turn_run.id
@@ -721,11 +736,15 @@ impl Supervisor {
             &cross_channel_msgs,
         )?;
         let runner_cfg = self.config.resolve_role("director");
+        let turn_id = new_turn_id();
+        let transcript_rel = turn_transcript_rel_path(&turn_id);
         let turn_run = board.start_turn_run(
+            Some(&turn_id),
             &target,
             None,
             &runner_cfg.runner,
             runner_cfg.model.as_deref(),
+            Some(&transcript_rel),
         )?;
 
         let req = TurnRequest {
@@ -759,6 +778,7 @@ impl Supervisor {
                                 Some(out.exit_code),
                                 out.duration_ms,
                                 Some(&out.transcript_rel_path),
+                                Some(&out.usage),
                             ) {
                                 eprintln!(
                                     "[ab up] failed to finish turn_run `{}`: {err:#}",
@@ -781,7 +801,8 @@ impl Supervisor {
                             }
                         }
                         Err(err) => {
-                            if let Err(e) = b.finish_turn_run(&turn_run.id, Some(-1), 0, None) {
+                            if let Err(e) = b.finish_turn_run(&turn_run.id, Some(-1), 0, None, None)
+                            {
                                 eprintln!(
                                     "[ab up] failed to finish turn_run `{}`: {e:#}",
                                     turn_run.id
