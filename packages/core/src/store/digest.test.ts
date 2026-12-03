@@ -463,3 +463,33 @@ describe('reduceBuildDigest ticket wait', () => {
     ])
   })
 })
+
+describe('reduceBuildDigest priority (#1495)', () => {
+  test('projects non-normal priority from build.created and build.priority-set and omits normal', () => {
+    const adapt = REDUCERS.buildDigest!.valueRead as unknown as {
+      adapt: (events: AbEvent[]) => DigestEventRow[]
+    }
+    const env = (seq: number, type: AbEvent['type'], payload: object) =>
+      ({ build: 'b', seq, ts: event(type, seq).ts, actor: DISPATCHER, type, payload }) as AbEvent
+
+    const base = { ticket: { source: 'file', id: 'T-1' }, repo: 'r', baseBranch: 'main' }
+    const createdNormal = adapt.adapt([env(1, 'build.created', base)])
+    expect(reduceBuildDigest(createdNormal).priority).toBeUndefined()
+
+    const createdUrgent = adapt.adapt([env(1, 'build.created', { ...base, priority: 'urgent' })])
+    expect(reduceBuildDigest(createdUrgent).priority).toBe('urgent')
+
+    const createdHigh = adapt.adapt([env(1, 'build.created', { ...base, level: 'high' })])
+    expect(reduceBuildDigest(createdHigh).priority).toBe('high')
+
+    const changed = adapt.adapt([
+      env(1, 'build.created', { ...base, priority: 'urgent' }),
+      env(2, 'build.priority-set', { priority: 'normal', level: 'low' }),
+      env(3, 'build.priority-set', { priority: 'normal' }),
+      env(4, 'build.priority-set', { priority: 'normal', level: 'high' }),
+    ])
+    expect(reduceBuildDigest(changed.slice(0, 2)).priority).toBe('low')
+    expect(reduceBuildDigest(changed.slice(0, 3)).priority).toBeUndefined()
+    expect(reduceBuildDigest(changed).priority).toBe('high')
+  })
+})

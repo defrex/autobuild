@@ -23,6 +23,7 @@ import { prioritySetPayload } from '../ports/tickets/priority'
 import type { Ticket } from '../ports/types'
 import { FakeWorkspaceProvider } from '../ports/workspace/fake'
 import { Dispatcher, type TickReport } from '../processes/dispatcher'
+import type { PassState } from '../processes/pass-state'
 import { MemoryBuildStore } from '../store/memory'
 import { manualClock } from '../testing/fixed'
 
@@ -281,9 +282,7 @@ readyState = "Ready"
   }
   const hints = async () =>
     (await store.getRepoEvents(REPO)).filter((event) => event.type === 'dispatcher.pass-state')
-  const hint = async () =>
-    ((await hints()).at(-1)?.payload as RepositoryEventPayload<'dispatcher.pass-state'> | undefined)
-      ?.deferred
+  const hint = async () => (await hints()).at(-1)?.payload as PassState | undefined
   const requestStart = async (id: string, priority: 'manual' | 'urgent' | 'normal') => {
     await store.ensureRepo(REPO)
     await store.appendRepo(REPO, {
@@ -432,18 +431,19 @@ async function heldConflictNode(h: Harness, slug: string): Promise<void> {
   await h.write(slug, 'slot.admitted', { request: 'reconcile', need: `reconcile:${restack.id}` })
 }
 
-const stage = (report: TickReport, name: string) =>
-  report.stages?.find((record) => record.stage === name)
+const place = (report: TickReport, name: string) =>
+  report.places?.find((record) => record.place === name)
 
-/** Continuations launched and carried, summed over a pass's stage records. */
-const continuations = (report: TickReport) =>
-  (report.stages ?? []).reduce(
-    (sum, record) => ({
-      launched: sum.launched + (record.continuations?.launched ?? 0),
-      carried: sum.carried + (record.continuations?.carried ?? 0),
-    }),
-    { launched: 0, carried: 0 },
-  )
+/** Continuations launched and carried, summed over Place 2 (`continuations`)
+ * and Place 8 (`floor-continuations`). */
+const continuations = (report: TickReport) => {
+  const pre = place(report, 'continuations')
+  const floor = place(report, 'floor-continuations')
+  return {
+    launched: (pre?.finished ?? 0) + (floor?.finished ?? 0),
+    carried: floor?.carried ?? pre?.carried ?? 0,
+  }
+}
 
 /** `first` happens before `second` in `actions`. */
 function before(actions: string[], first: string, second: string): void {
@@ -459,14 +459,14 @@ describe('continuations launch ahead of admissions and claims (#1491)', () => {
   test('in the first stage, after carried manual starts and before other carried preparations', async () => {
     const h = harness({ capacity: 8 })
     await seedLeaf(h, 'implementing', true)
-    // Pass 1 journals a manual start in admission, and a normal start and a
+    // Pass 1 journals a manual start in early-starts, and a normal start and a
     // ready ticket in intake, with no time left to prepare any of them.
-    h.preFloorEndsAt(105_000)
+    h.preFloorEndsAt(140_000)
     h.tickets.add(ticket('MANUAL-1'))
-    h.lookupMs.set('MANUAL-1', 40_000)
+    h.lookupMs.set('MANUAL-1', 10_000)
     await h.requestStart('MANUAL-1', 'manual')
     h.tickets.add(ticket('NORMAL-1'))
-    h.lookupMs.set('NORMAL-1', 40_000)
+    h.lookupMs.set('NORMAL-1', 35_000)
     await h.requestStart('NORMAL-1', 'normal')
     h.tickets.add(ticket('READY-1'))
     await h.invoke()
@@ -481,11 +481,15 @@ describe('continuations launch ahead of admissions and claims (#1491)', () => {
     h.lookupMs.clear()
     const second = await h.invoke()
     const actions = h.pass(2)
-    // The manual start is exempt: it keeps its place ahead.
-    before(actions, 'claim:MANUAL-1', 'launch:implementing')
+    // `implementing` runs in Place 2 (`continuations`), ahead of floor
+    // admission (`NORMAL-1`, `READY-1`); `MANUAL-1` runs in Place 7
+    // (`early-starts`), ahead of `NORMAL-1` and `READY-1` (and ahead of
+    // Place 8 `floor-continuations`, covered below).
     before(actions, 'launch:implementing', 'claim:NORMAL-1')
     before(actions, 'launch:implementing', 'claim:READY-1')
-    expect(stage(second, 'deferred')?.continuations?.launched).toBe(1)
+    before(actions, 'claim:MANUAL-1', 'claim:NORMAL-1')
+    before(actions, 'claim:MANUAL-1', 'claim:READY-1')
+    expect(place(second, 'continuations')?.finished).toBe(1)
   })
 
   test('in the first stage, before a carried parked admission', async () => {
@@ -517,7 +521,7 @@ describe('continuations launch ahead of admissions and claims (#1491)', () => {
       before(actions, `launch:${slug}`, 'admit:urgent-w')
       before(actions, `launch:${slug}`, 'claim:READY-1')
     }
-    expect(stage(report, 'deferred')?.continuations?.launched).toBe(3)
+    expect(place(report, 'continuations')?.finished).toBe(3)
   })
 
   test('reached only in the floor, after a manual start and before intake', async () => {
@@ -537,7 +541,7 @@ describe('continuations launch ahead of admissions and claims (#1491)', () => {
       before(actions, 'claim:MANUAL-1', `launch:${slug}`)
       before(actions, `launch:${slug}`, 'claim:READY-1')
     }
-    expect(stage(report, 'admission')?.continuations?.launched).toBe(3)
+    expect(place(report, 'floor-continuations')?.finished).toBe(3)
   })
 })
 
@@ -557,7 +561,7 @@ describe('slow earlier stages delay a continuation by at most one pass (#1491)',
     expect(launches(actions).filter((slug) => slug.startsWith('cont-'))).toHaveLength(6)
     for (let i = 0; i < 6; i++) before(actions, `launch:cont-${i}`, 'claim:READY-1')
     expect(continuations(report)).toEqual({ launched: 6, carried: 0 })
-    expect(stage(report, 'janitor')?.stopped).toBe('share')
+    expect(place(report, 'due')?.stopped).toBe('limit')
   })
 
   test('launches cut by the floor are carried and launched first next pass', async () => {
@@ -573,20 +577,20 @@ describe('slow earlier stages delay a continuation by at most one pass (#1491)',
     // Two 60 s launches start before the floor at 105 s, and one in the
     // floor before `intakeAt` at 165 s.
     expect(launches(h.pass(1))).toEqual(slugs.slice(0, 3))
-    expect((await h.hint())?.builds).toEqual(
+    expect((await h.hint())?.placePending?.continuations).toEqual(
       slugs.slice(3).map((slug) => ({ slug, step: 'launch' })),
     )
     expect(continuations(first)).toEqual({ launched: 3, carried: 2 })
     expect(first.deferredDiagnostics).toContain(
       'build cont-3: launch deferred by the invocation budget; the next invocation runs it first — its next run did not fit this pass',
     )
-    // Continuations are counted on their stage records, not as recovery deferrals.
+    // Continuations are counted on their place records, not as recovery deferrals.
     expect(first.recoveryDeferred).toBe(0)
 
     const second = await h.invoke()
     expect(h.pass(2).slice(0, 2)).toEqual(['launch:cont-3', 'launch:cont-4'])
-    expect(stage(second, 'deferred')?.continuations?.launched).toBe(2)
-    expect((await h.hint())?.builds).toEqual([])
+    expect(place(second, 'continuations')?.finished).toBe(2)
+    expect((await h.hint())?.placePending?.continuations).toBeUndefined()
   })
 
   test('classification cut by the floor carries the unreached; the next pass serves only due ones', async () => {
@@ -603,7 +607,7 @@ describe('slow earlier stages delay a continuation by at most one pass (#1491)',
 
     const first = await h.invoke()
     expect(launches(h.pass(1))).toEqual([])
-    const carried = (await h.hint())?.builds.map(({ slug }) => slug)
+    const carried = (await h.hint())?.placePending?.continuations?.map(({ slug }) => slug)
     // Classified and due first, then the unreached in classification order.
     expect(carried).toEqual(['a-due', 'b-due', 'c-due', 'd-waiter'])
     expect(continuations(first).carried).toBe(4)
@@ -624,14 +628,14 @@ describe('slow earlier stages delay a continuation by at most one pass (#1491)',
     h.readMs.set(slugs[0]!, 170_000)
 
     await h.invoke()
-    expect((await h.hint())?.builds).toHaveLength(64)
+    expect((await h.hint())?.placePending?.continuations).toHaveLength(64)
     h.readMs.clear()
     h.tickets.add(ticket('READY-1'))
     const second = await h.invoke()
     const actions = h.pass(2)
     expect(launches(actions).filter((slug) => slug.startsWith('cont-'))).toHaveLength(70)
     for (const slug of slugs.slice(64)) before(actions, `launch:${slug}`, 'claim:READY-1')
-    expect(stage(second, 'deferred')?.continuations?.launched).toBe(70)
+    expect(place(second, 'continuations')?.finished).toBe(70)
   })
 
   test('an abandoned pass carries its unreached continuations once, in teardown', async () => {
@@ -640,7 +644,7 @@ describe('slow earlier stages delay a continuation by at most one pass (#1491)',
 
     const { written, summary } = await h.invokeAbandoned('cont-0')
     expect(written).toBe(1)
-    expect((await h.hint())?.builds).toEqual([
+    expect((await h.hint())?.placePending?.continuations).toEqual([
       { slug: 'cont-1', step: 'launch' },
       { slug: 'cont-2', step: 'launch' },
     ])
@@ -656,7 +660,7 @@ describe('slow earlier stages delay a continuation by at most one pass (#1491)',
 
     const { written } = await h.invokeAbandoned('cont-0', 'read')
     expect(written).toBe(1)
-    expect((await h.hint())?.builds).toEqual([
+    expect((await h.hint())?.placePending?.continuations).toEqual([
       { slug: 'cont-0', step: 'launch' },
       { slug: 'cont-1', step: 'launch' },
     ])
@@ -671,7 +675,7 @@ describe('slow earlier stages delay a continuation by at most one pass (#1491)',
 
     const { written } = await h.invokeAbandoned('cont-0', 'serve')
     expect(written).toBe(1)
-    expect((await h.hint())?.builds).toEqual([
+    expect((await h.hint())?.placePending?.continuations).toEqual([
       { slug: 'cont-0', step: 'launch' },
       { slug: 'cont-1', step: 'launch' },
     ])
@@ -701,15 +705,15 @@ describe('admission and intake still run', () => {
     ).toBe(true)
   })
 
-  test('an unbounded pass records no stages and serves no continuation early', async () => {
+  test('an unbounded pass records no places and serves no continuation early', async () => {
     const h = harness({ capacity: 10 })
     await seedLeaf(h, 'leaf-a')
     h.tickets.add(ticket('READY-1'))
     const report = await h.invoke({ bounded: false })
-    expect(report.stages).toBeUndefined()
+    expect(report.places).toBeUndefined()
     // The lease sweep relaunches it before intake claims, as before; nothing
     // is carried.
     before(h.pass(1), 'launch:leaf-a', 'claim:READY-1')
-    expect((await h.hint())?.builds ?? []).toEqual([])
+    expect((await h.hint())?.placePending?.continuations ?? []).toEqual([])
   })
 })

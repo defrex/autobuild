@@ -25,6 +25,7 @@ import { FakeTicketSource } from '../ports/tickets/fake'
 import { FakeWorkspaceProvider } from '../ports/workspace/fake'
 import type { WorkspaceProvider } from '../ports/types'
 import { Dispatcher, type TickReport } from '../processes/dispatcher'
+import type { PassState } from '../processes/pass-state'
 import { MemoryBuildStore } from '../store/memory'
 import { manualClock } from '../testing/fixed'
 
@@ -123,7 +124,7 @@ readyState = "Ready"
   const hints = async () =>
     (await store.getRepoEvents(REPO))
       .filter((event) => event.type === 'dispatcher.pass-state')
-      .map((event) => (event.payload as { deferred: { builds: unknown[] } }).deferred.builds)
+      .map((event) => (event.payload as PassState).placePending?.continuations ?? [])
   const types = async (slug: string) => (await store.getEvents(slug)).map((event) => event.type)
   return {
     clock,
@@ -208,8 +209,8 @@ async function seedSlowSibling(h: Harness): Promise<void> {
   expect(await h.store.claimLease(SIBLING, `${SIBLING}-1`, DAY)).toBe(true)
 }
 
-const stage = (report: TickReport, name: string) =>
-  report.stages?.find((record) => record.stage === name)
+const place = (report: TickReport, name: string) =>
+  report.places?.find((record) => record.place === name)
 
 const nodeCalls = (h: Harness) => h.calls.filter((call) => call.includes(NODE))
 const provisions = async (h: Harness) =>
@@ -251,7 +252,11 @@ describe('a held conflicted node with no runner', () => {
       // pass starts it in its first stage, before settlement's slow
       // observation of the sibling could spend the window.
       expect(nodeCalls(h)).toEqual([`provision:ab-node/${NODE}`, `launch:${NODE}`])
-      expect(stage(first, 'deferred')?.continuations).toEqual({ launched: 1, carried: 0 })
+      expect(place(first, 'continuations')).toMatchObject({
+        started: 1,
+        finished: 1,
+        carried: 0,
+      })
       h.slow(false)
       await h.invoke()
       expect(nodeCalls(h)).toEqual([`provision:ab-node/${NODE}`, `launch:${NODE}`])

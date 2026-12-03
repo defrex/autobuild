@@ -22,6 +22,7 @@ import type {
 } from '../ports/workspace/build-execution'
 import { WorkspaceRecoveryDeferred } from '../ports/workspace/recovery-step'
 import { Dispatcher, type TickReport } from '../processes/dispatcher'
+import type { PassState } from '../processes/pass-state'
 import { MemoryBuildStore } from '../store/memory'
 import { manualClock } from '../testing/fixed'
 
@@ -136,14 +137,13 @@ function harness() {
   }
   const append = <T extends EventType>(slug: string, type: T, payload: EventPayload<T>) =>
     store.append(slug, { actor: DISPATCHER, type, payload } as EventWrite)
-  const hints = async () =>
+  const states = async () =>
     (await store.getRepoEvents(REPO))
       .filter((event) => event.type === 'dispatcher.pass-state')
-      .map(
-        (event) =>
-          (event.payload as { deferred: { builds: { slug: string; step: string }[] } }).deferred
-            .builds,
-      )
+      .map((event) => event.payload as PassState)
+  const hints = async () => (await states()).map((state) => state.placePending?.continuations ?? [])
+  const settlementHints = async () =>
+    (await states()).map((state) => state.placePending?.settlement ?? [])
   const types = async (slug: string) => (await store.getEvents(slug)).map((event) => event.type)
   return {
     clock,
@@ -152,6 +152,7 @@ function harness() {
     append,
     invoke,
     hints,
+    settlementHints,
     types,
     launches,
     launchAttempts,
@@ -322,7 +323,7 @@ describe('deadline-deferred work runs first in the next invocation', () => {
 
   test('an open execution on a stopped sandbox is observed first next invocation', async () => {
     const h = harness()
-    await seedSlowSibling(h)
+    await seedSlowContinuation(h)
     const slug = await seedLeaf(h, 'stopped-open')
     await openExecution(h, slug, 'stopped-open-1')
     // The exit-record gate: a resume to read the record must fit.
@@ -338,16 +339,26 @@ describe('deadline-deferred work runs first in the next invocation', () => {
     expect(first.deferredDiagnostics).toEqual([
       expect.stringMatching(/^build stopped-open: resume deferred .* exit record needs a resume$/),
     ])
-    expect(await h.hints()).toEqual([[{ slug, step: 'resume' }]])
+    expect(await h.settlementHints()).toEqual([[{ kind: 'execution', id: slug, step: 'resume' }]])
     expect(await h.types(slug)).not.toContain('execution.ended')
     expectNothingCharged(await h.types(slug))
+
+    // Even with a slow sibling that sorts alphabetically ahead of it in Place 3,
+    // the carried open execution is observed first in the next invocation.
+    await seedLeaf(h, 'a-slow-open')
+    await openExecution(h, 'a-slow-open', 'a-slow-open-1')
+    expect(await h.store.claimLease('a-slow-open', 'a-slow-open-1', 24 * 60 * 60_000)).toBe(true)
+    h.onObserve.set('a-slow-open-g0', async () => {
+      h.clock.advance(SLOW_STAGE)
+      return { state: 'running' }
+    })
 
     const observedBefore = h.observed.filter((ref) => ref === 'stopped-open-g0').length
     await h.invoke()
     const events = await h.types(slug)
     expect(events).toContain('execution.ended')
     expect(h.launches).toContain(slug)
-    // Observed once in the second invocation: the settlement stage skips it.
+    // Observed once in the second invocation: Place 3 settles it first and promotes it to Place 2.
     expect(h.observed.filter((ref) => ref === 'stopped-open-g0').length).toBe(observedBefore + 1)
     expectNothingCharged(events)
   })
@@ -445,9 +456,47 @@ describe('deadline-deferred work runs first in the next invocation', () => {
       const durable = (await h.store.getRepoEvents(REPO)).findLast(
         (event) =>
           event.type === 'dispatcher.pass-state' || event.type === 'dispatcher.work-deferred',
-      )!.payload as { builds?: { slug: string }[]; deferred?: { builds: { slug: string }[] } }
-      const latest = (durable.deferred ?? durable)!.builds!.map(({ slug }) => slug)
+      )!.payload as {
+        builds?: { slug: string }[]
+        placePending?: { continuations?: { slug: string }[] }
+      }
+      const latest = (durable.placePending?.continuations ?? durable.builds ?? []).map(
+        ({ slug }) => slug,
+      )
       expect(latest).toEqual(expect.arrayContaining(['b-leaf', 'c-leaf', 'd-leaf']))
     })
+  })
+
+  test('carried continuations use all time before the floor rather than stopping at half the window (#1495)', async () => {
+    // Replaces #1406's half-window share on carried provisioning/recovery:
+    // continuations outrank all pre-floor polling while the #1460 floor
+    // protects admission and intake, so Place 2 runs until `floorAt`.
+    const h = harness()
+    await seedStoppedPublication(h, 'c-first')
+    await seedStoppedPublication(h, 'c-second')
+    await h.store.ensureRepo(REPO)
+    await h.store.appendRepo(REPO, {
+      actor: DISPATCHER,
+      type: 'dispatcher.pass-state',
+      payload: {
+        pending: [],
+        placePending: {
+          continuations: [
+            { slug: 'c-first', step: 'resume' },
+            { slug: 'c-second', step: 'resume' },
+          ],
+        },
+      },
+    })
+    // First continuation spends 80 s (> half of the 130 s pre-floor window,
+    // still < 130 s floorAt); second continuation still runs in the same pass.
+    h.onLaunch.set('c-first', async () => {
+      h.clock.advance(80_000)
+    })
+    settle(h)
+
+    await h.invoke()
+    expect(h.launches).toEqual(['c-first', 'c-second'])
+    expect((await h.hints()).at(-1)).toEqual([])
   })
 })

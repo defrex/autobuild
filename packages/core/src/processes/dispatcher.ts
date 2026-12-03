@@ -1797,6 +1797,8 @@ export class Dispatcher {
    * latest repository wake seq; undefined wake when `runTick` made no read. */
   private tickWake: JanitorWake | undefined
   private tickDue: string[] = []
+  private tickLeaseDue = new Set<string>()
+  private tickLeaseDueAt: number | undefined
   private tickDiscoveryExpansion: string[] | undefined
   private readonly discoveryOutstanding = new Set<string>()
   private readonly discoveryUnreached = new Set<string>()
@@ -2322,6 +2324,8 @@ export class Dispatcher {
     this.tickOpts = opts
     this.tickWake = undefined
     this.tickDue = []
+    this.tickLeaseDue.clear()
+    this.tickLeaseDueAt = undefined
     this.tickDiscoveryExpansion = undefined
     this.discoveryOutstanding.clear()
     this.discoveryUnreached.clear()
@@ -2391,8 +2395,8 @@ export class Dispatcher {
     if (opts.deadlineAt !== undefined) this.carriedStarts = [...(this.recordedStarts ?? [])]
     // Which builds woke, which are due, before any place lists the fleet.
     if (!opts.observationOnly) await this.readWakes()
-    const wake: JanitorWake | undefined = this.tickWake
-    this.midPassWakePos = wake !== undefined && wake !== 'unavailable' ? wake.position : '0'
+    const wake = this.tickWake as JanitorWake | undefined
+    this.midPassWakePos = wake !== undefined ? wake.position : '0'
     // A pending start request measures capacity from the facts this tick's
     // fleet-wide reads load anyway; keep them only then.
     this.store.retainBuildFacts(
@@ -2749,8 +2753,8 @@ export class Dispatcher {
     }
     this.midPassWakePos = feed.position
     const wokenSlugs = feed.builds.map(({ slug }) => slug)
-    const currentWake: JanitorWake | undefined = this.tickWake
-    if (currentWake !== undefined && currentWake !== 'unavailable') {
+    const currentWake = this.tickWake as JanitorWake | undefined
+    if (currentWake !== undefined) {
       this.tickWake = {
         head: feed.position,
         builds: [...new Set([...currentWake.builds, ...wokenSlugs])],
@@ -2781,35 +2785,37 @@ export class Dispatcher {
       const janitorCandidates: { record: BuildRecord; digest: BuildDigest }[] = []
       for (const entry of wokenEntries) {
         const slug = entry.record.slug
-        this.storeSettledChecked.delete(slug)
-        if (!this.runnerStarting(slug, this.tickLaunched)) {
-          this.continuationClassified.delete(slug)
-          this.tickPrioritized.delete(slug)
-          this.tickSwept.delete(slug)
-        }
-        // Self-wake loop prevention: if this pass already finished a janitor
-        // visit for `slug` and no event past its finished seq exists, do not
-        // re-queue `slug` for janitor (still promote continuations & fanOut).
+        const selfSeq = this.store.lastAppendedSeq(slug)
         const finishedSeq = this.janitorFinishedSeq.get(slug)
         let selfWake = false
-        if (finishedSeq !== undefined) {
+        let selfOnlyWrite = false
+        if (selfSeq !== undefined || finishedSeq !== undefined) {
           try {
             const facts = await this.store.buildFacts(slug)
-            if (facts.state.lastSeq <= finishedSeq) selfWake = true
+            if (selfSeq !== undefined && facts.state.lastSeq <= selfSeq) selfOnlyWrite = true
+            if (finishedSeq !== undefined && facts.state.lastSeq <= finishedSeq) selfWake = true
           } catch (error) {
             rethrowAuthorityLapse(error)
           }
         }
-        if (!selfWake) {
+        if (!selfOnlyWrite) {
+          this.storeSettledChecked.delete(slug)
+          if (!this.runnerStarting(slug, this.tickLaunched)) {
+            this.continuationClassified.delete(slug)
+            this.tickPrioritized.delete(slug)
+            this.tickSwept.delete(slug)
+          }
+          this.placeDone.delete('store-settlement')
+          this.placeDone.delete('continuations')
+        }
+        if (!selfWake && !selfOnlyWrite) {
           this.janitorStarted.delete(slug)
           this.janitorFinished.delete(slug)
           this.janitorFinishedSeq.delete(slug)
           if (isWorkDigest(entry.digest) || entry.digest.integrationAuditPending === true)
             janitorCandidates.push(entry)
         }
-        this.placeDone.delete('store-settlement')
-        this.placeDone.delete('continuations')
-        wokeAny = true
+        if (!selfOnlyWrite) wokeAny = true
       }
       for (const entry of fanOutEntries) {
         const slug = entry.record.slug
@@ -3002,6 +3008,17 @@ export class Dispatcher {
         !this.storeSettledChecked.has(record.slug) &&
         !launched.has(record.slug),
     )
+    // Seed unreached continuation candidates before awaiting per-build reads so
+    // an overrun or abandoned Place 1 read still carries unreached continuations
+    // into Place 2 next pass (Place 2 deletes each slug once classified).
+    if (!this.tickPaused)
+      for (const { record } of candidates)
+        if (
+          !this.continuationClassified.has(record.slug) &&
+          !this.carriedOutstanding.has(record.slug) &&
+          !this.tickPrioritized.has(record.slug)
+        )
+          this.continuationUnreached.set(record.slug, record)
     for (const entry of candidates) {
       if (!this.placeGate()) {
         preemptedOrStopped = true
@@ -3078,6 +3095,7 @@ export class Dispatcher {
         break
       }
       const entry = this.carriedOutstanding.get(slug)!
+      if (entry.visited) continue
       const found = await this.buildEntry(slug)
       if (found === undefined || found.digest.terminal !== undefined) {
         this.retireCarried(slug)
@@ -3441,6 +3459,7 @@ export class Dispatcher {
       }
       if (!this.placeGate()) return
       const entry = this.carriedOutstanding.get(slug)!
+      if (entry.visited) continue
       const found = await this.buildEntry(slug)
       if (found === undefined || found.digest.terminal !== undefined) {
         this.retireCarried(slug)
@@ -3569,14 +3588,10 @@ export class Dispatcher {
     opts: TickOpts,
   ): Promise<void> {
     const now = this.deps.clock().getTime()
-    const due = new Set(
-      (await this.store.listWorkBuilds(this.deps.repo, { dueBy: new Date(now).toISOString() }))
-        .filter(({ due }) => due?.lease !== undefined && Date.parse(due.lease) <= now)
-        .map(({ slug }) => slug),
-    )
+    const due = await this.leaseDueSlugs(now)
     const startup = this.tickOpts.resumeCurrent === true
     const entries = await this.discoveryEntries(startup, due)
-    const candidates = entries
+    const sortedCandidates = entries
       .filter(
         ({ record }) =>
           !this.runnerStarting(record.slug, launched) &&
@@ -3590,6 +3605,11 @@ export class Dispatcher {
             priorityRank(b.digest.priority ?? 'normal') ||
           (a.record.slug < b.record.slug ? -1 : a.record.slug > b.record.slug ? 1 : 0),
       )
+    const candidates = pendingFirst(
+      sortedCandidates,
+      ({ record }) => record.slug,
+      this.passStateBase.pending,
+    )
     let reachedAll = true
     for (let i = 0; i < candidates.length; i++) {
       const entry = candidates[i]!
@@ -3640,7 +3660,12 @@ export class Dispatcher {
             }
           }
         } else if (record.lease === undefined || due.has(record.slug)) {
-          await this.sweepContained(record, report, launched, this.tickPaused, now, { facts })
+          const observableOpen =
+            facts.open !== null &&
+            facts.open.commandId !== undefined &&
+            this.executionOwner(facts.open.provider)?.buildExecution?.observe !== undefined
+          if (!observableOpen)
+            await this.sweepContained(record, report, launched, this.tickPaused, now, { facts })
         }
       }
       if (!this.budgetSpent(this.tickOpts)) this.pass.finish()
@@ -3677,6 +3702,12 @@ export class Dispatcher {
       const changed = new Set(builds)
       const due = await this.store.listWorkBuilds(repo, { dueBy: now.toISOString() })
       this.tickDue = due.map(({ slug }) => slug)
+      this.tickLeaseDue = new Set(
+        due
+          .filter(({ due: d }) => d?.lease !== undefined && Date.parse(d.lease) <= now.getTime())
+          .map(({ slug }) => slug),
+      )
+      this.tickLeaseDueAt = now.getTime()
       for (const slug of this.tickDue) changed.add(slug)
       this.store.noteChanged(changed)
       if (changed.size > 0) await this.store.buildEntries(changed)
@@ -4302,9 +4333,15 @@ export class Dispatcher {
       }
       // The journal budget (#1460, #1495): stop reading once the resumes this
       // pass owes the next one would no longer all start in the next pass's
-      // floor admission window (`intakeAt − floorAt`). The unread requests are
+      // floor admission window (`intakeAt − floorAt`), or when the current
+      // window cannot prepare a start and the next pass's floor admission
+      // window cannot even fit one preparation. The unread requests are
       // carried and read first next pass.
-      if ((this.startJournalCostMs ?? 0) >= journalBudgetMs) {
+      const windowCannotPrepare =
+        this.preparationEstimateMs > 0 &&
+        preparationDeadlineAt - this.deps.clock().getTime() < this.preparationEstimateMs &&
+        journalBudgetMs < this.preparationEstimateMs
+      if ((this.startJournalCostMs ?? 0) >= journalBudgetMs || windowCannotPrepare) {
         if (late) this.lateReadsClosed = true
         else this.earlyReadsClosed = true
         this.pass.stop('limit')
@@ -11568,13 +11605,23 @@ export class Dispatcher {
    * Settlement's freshly settled builds bypass their stale digest's open
    * execution. Ordered by `updatedAt`, then slug, so the longest-waiting
    * come first and the next pass continues down the same list. */
+  private async leaseDueSlugs(now: number): Promise<Set<string>> {
+    if (this.tickLeaseDueAt !== undefined && now <= this.tickLeaseDueAt) return this.tickLeaseDue
+    const due = await this.store.listWorkBuilds(this.deps.repo, {
+      dueBy: new Date(now).toISOString(),
+    })
+    this.tickLeaseDue = new Set(
+      due
+        .filter(({ due: d }) => d?.lease !== undefined && Date.parse(d.lease) <= now)
+        .map(({ slug }) => slug),
+    )
+    this.tickLeaseDueAt = now
+    return this.tickLeaseDue
+  }
+
   private async continuationCandidates(): Promise<{ record: BuildRecord; digest: BuildDigest }[]> {
     const now = this.deps.clock().getTime()
-    const dueLeases = (
-      await this.store.listWorkBuilds(this.deps.repo, { dueBy: new Date(now).toISOString() })
-    )
-      .filter(({ due }) => due?.lease !== undefined && Date.parse(due.lease) <= now)
-      .map(({ slug }) => slug)
+    const dueLeases = await this.leaseDueSlugs(now)
     const entries = (await this.discoveryEntries(false, dueLeases)).filter(
       ({ record }) =>
         !this.hasLiveExecutionLease(record) &&
@@ -11621,7 +11668,7 @@ export class Dispatcher {
       const { record } = entry
       if (this.continuationClassified.has(record.slug)) continue
       if (!this.placeGate()) return false
-      const classified = await this.classifyContinuation(entry, paused)
+      const classified = await this.classifyContinuation(entry, this.tickPaused)
       this.continuationUnreached.delete(record.slug)
       if (classified === 'observable-open') continue
       this.continuationClassified.add(record.slug)
@@ -11759,6 +11806,7 @@ export class Dispatcher {
     paused: boolean,
   ): Promise<'done' | 'waiting' | 'failed'> {
     const { state } = facts
+    if (heldByRepositoryPause(state, paused)) return 'done'
     const now = this.deps.clock()
     // A queued leaf completes its dispatch; one whose record names no ticket
     // has no dispatch to complete and gets the lease sweep's pass, as
@@ -12673,6 +12721,7 @@ export class Dispatcher {
     for (const slug of [...this.carriedOutstanding.keys()]) {
       if (!gate()) break
       const entry = this.carriedOutstanding.get(slug)!
+      if (entry.visited) continue
       const found = await this.buildEntry(slug)
       if (found === undefined || found.digest.terminal !== undefined) {
         this.retireCarried(slug)

@@ -18,7 +18,6 @@ const NOW = Date.parse('2026-12-02T12:00:00.000Z')
 const HOUR = 3_600_000
 const done = { terminal: 'done' as const }
 const open = {}
-const deferred = { builds: [] }
 
 function state(over: Partial<PassState> = {}): PassState {
   return {
@@ -26,8 +25,6 @@ function state(over: Partial<PassState> = {}): PassState {
     repositoryWakeSeq: 5,
     backstopAt: new Date(NOW - 60_000).toISOString(),
     pending: [],
-    deferred,
-    cursors: {},
     ...over,
   }
 }
@@ -64,24 +61,44 @@ function pass(sel: JanitorSelectionInput, reach: number, started: readonly strin
     now: sel.now,
     safetyIntervalMs: sel.safetyIntervalMs,
     forgeWaiting: new Set(),
-    deferred,
-    cursors: {},
   })
   return { plan, finished, next }
 }
 
-describe('janitor selection (#1493)', () => {
-  test('is exactly the union in order, kept to work entries', () => {
+describe('janitor selection split into woken and due (#1493, #1495)', () => {
+  test('splits carried/woken builds (priority-ordered) from due/safety/sweep/retry builds', () => {
     const plan = planJanitorSelection(
       input({
-        previous: state({ pending: ['p', 'gone'] }),
-        wake: { head: '12', builds: ['w', 'finished-child'], position: '12' },
-        entries: [...terminal('p', 'w', 'node', 'd', 'idle'), { slug: 'leaf', digest: open }],
+        previous: state({
+          placePending: { woken: ['carried-w'] },
+          pending: ['p', 'gone'],
+        }),
+        wake: {
+          head: '12',
+          builds: ['w-normal', 'w-urgent', 'w-low', 'finished-child'],
+          position: '12',
+        },
+        entries: [
+          { slug: 'carried-w', digest: done },
+          { slug: 'w-normal', digest: done },
+          { slug: 'w-urgent', digest: { ...done, priority: 'urgent' } },
+          { slug: 'w-low', digest: { ...done, priority: 'low' } },
+          { slug: 'node', digest: { ...done, priority: 'high' } },
+          { slug: 'p', digest: done },
+          { slug: 'd', digest: done },
+          { slug: 'idle', digest: done },
+          { slug: 'leaf', digest: open },
+        ],
         nodeTargets: (slug) => (slug === 'finished-child' ? ['node', 'not-work'] : []),
         due: ['d', 'p'],
       }),
     )
-    expect(plan.order).toEqual(['p', 'w', 'node', 'd', 'leaf'])
+    // Place 5 (`woken`): previously carried woken first, then fresh woken +
+    // fanned-out nodeTargets sorted by priority (urgent → high → normal → low).
+    expect(plan.wokenOrder).toEqual(['carried-w', 'w-urgent', 'node', 'w-normal', 'w-low'])
+    // Place 6 (`due`): previously carried pending, then due, then safety.
+    expect(plan.dueOrder).toEqual(['p', 'd', 'leaf'])
+    expect(plan.order).toEqual([...plan.wokenOrder, ...plan.dueOrder])
     expect(plan.full).toBe(false)
     expect(plan.nextWatermark).toBe('12')
   })
@@ -91,6 +108,9 @@ describe('janitor selection (#1493)', () => {
     const { plan, next } = pass(sel, 0)
     expect(plan.order).toEqual([])
     expect(passStateEqual(next, sel.previous)).toBe(true)
+    expect(next).not.toHaveProperty('deferred')
+    expect(next).not.toHaveProperty('cursors')
+    expect(next).not.toHaveProperty('owed')
   })
 
   test('full passes: missing state, a head below the watermark, a repository wake', () => {
@@ -103,7 +123,7 @@ describe('janitor selection (#1493)', () => {
     ]) {
       const plan = planJanitorSelection(sel)
       expect(plan.full).toBe(true)
-      expect(plan.order).toEqual(['a', 'b'])
+      expect(plan.dueOrder).toEqual(['a', 'b'])
       expect(plan.nextBackstopAt).toBe(new Date(NOW).toISOString())
     }
   })
@@ -112,7 +132,7 @@ describe('janitor selection (#1493)', () => {
     const sel = input({ wake: 'unavailable', entries: terminal('a', 'b') })
     const { plan, next } = pass(sel, 2)
     expect(plan.degraded).toBe(true)
-    expect(plan.order).toEqual(['a', 'b'])
+    expect(plan.dueOrder).toEqual(['a', 'b'])
     expect(next.watermark).toBe('10')
     expect(next.repositoryWakeSeq).toBe(5)
   })
@@ -126,20 +146,22 @@ describe('janitor selection (#1493)', () => {
     })
     const { plan, next } = pass(due, 1)
     expect(plan.backstop).toBe(true)
-    expect(plan.order).toEqual(['a'])
+    expect(plan.dueOrder).toEqual(['a'])
     expect(next.backstopAt).toBe(new Date(NOW).toISOString())
     expect(next.sweep).toBeUndefined()
   })
 
-  test('unfinished selections stay pending; nothing is committed without a janitor stage', () => {
+  test('unfinished woken stays in placePending.woken and due stays in pending; nothing commits without janitor', () => {
     const sel = input({
       previous: state({ pending: ['p'] }),
       wake: { head: '20', builds: ['a', 'b', 'c'], position: '20' },
       entries: terminal('p', 'a', 'b', 'c'),
     })
     const { next } = pass(sel, 2)
-    expect(next.pending).toEqual(['b', 'c'])
+    expect(next.placePending?.woken).toEqual(['c'])
+    expect(next.pending).toEqual(['p'])
     expect(next.watermark).toBe('20')
+
     const kept = nextPassState({
       previous: sel.previous,
       plan: planJanitorSelection(sel),
@@ -148,25 +170,20 @@ describe('janitor selection (#1493)', () => {
       now: NOW,
       safetyIntervalMs: 0,
       forgeWaiting: new Set(),
-      deferred: { builds: [{ slug: 'x', step: 'launch' }] },
-      cursors: { dispatches: 'k' },
-      owed: { sweep: ['s'] },
+      placePending: { continuations: [{ slug: 'x', step: 'launch' }] },
+      waitsCheckedAt: new Date(NOW).toISOString(),
     })
-    expect(kept).toEqual({
-      ...state({ pending: ['p'] }),
-      deferred: kept.deferred,
-      cursors: {},
-      owed: { sweep: ['s'] },
-    })
-    expect(kept.deferred.builds).toEqual([{ slug: 'x', step: 'launch' }])
+    expect(kept.pending).toEqual(['p'])
+    expect(kept.watermark).toBe('10')
+    expect(kept.placePending?.continuations).toEqual([{ slug: 'x', step: 'launch' }])
+    expect(kept.waitsCheckedAt).toBe(new Date(NOW).toISOString())
   })
 
   test('the sweep advances only over its finished prefix', () => {
     const entries = terminal('a', 'b', 'c', 'd')
     const sel = input({ previous: state({ sweep: {} }), entries, due: ['c'] })
     const plan = planJanitorSelection(sel)
-    expect(plan.order).toEqual(['a', 'b', 'c', 'd'])
-    // `b` was deferred: everything from `b` on stays owed.
+    expect(plan.dueOrder).toEqual(['c', 'a', 'b', 'd'])
     const next = nextPassState({
       previous: sel.previous,
       plan,
@@ -175,14 +192,11 @@ describe('janitor selection (#1493)', () => {
       now: NOW,
       safetyIntervalMs: 0,
       forgeWaiting: new Set(),
-      deferred,
-      cursors: {},
     })
     expect(next.sweep).toEqual({ after: 'a' })
     expect(next.pending).toEqual([])
     const drained = pass(input({ previous: next, entries }), 3).next
     expect(drained.sweep).toBeUndefined()
-    // A new demand restarts an owed sweep from the beginning.
     const restarted = planJanitorSelection(
       input({ previous: state({ sweep: { after: 'b' } }), repositoryWakeSeq: 9, entries }),
     )
@@ -205,21 +219,16 @@ describe('janitor selection (#1493)', () => {
         now: NOW,
         safetyIntervalMs: 0,
         forgeWaiting: new Set(),
-        deferred,
-        cursors: {},
       })
     }
-    // `x` started and asked to be retried (a live lease); the cut came
-    // before `y`: the unstarted build is served first next pass.
     const cut = run(['w', 'x', 'y'], ['w', 'x'], ['w'])
-    expect(cut.pending).toEqual(['y'])
+    expect(cut.placePending?.woken).toEqual(['y'])
     expect(cut.retry).toEqual(['x'])
     expect(
       planJanitorSelection(
         input({ previous: cut, entries: terminal('a', 'b', 'c', 'w', 'x', 'y') }),
       ).order,
     ).toEqual(['y', 'a', 'b', 'c', 'w', 'x'])
-    // A retried build inside the sweep does not pin it.
     const swept = run([], ['a', 'b'], ['b'])
     expect(swept.pending).toEqual([])
     expect(swept.retry).toEqual(['a'])
@@ -227,8 +236,6 @@ describe('janitor selection (#1493)', () => {
   })
 
   test('a visit that consumes every deadline never starves the owed sweep', () => {
-    // `a` starts first and runs into the deadline on every pass it is
-    // served; the sweep-only followers `b` and `c` must still be reached.
     const entries = terminal('a', 'b', 'c')
     let previous: PassState = state({ sweep: {} })
     const visited: string[] = []
@@ -237,8 +244,6 @@ describe('janitor selection (#1493)', () => {
       const sel = input({ previous, entries })
       const plan = planJanitorSelection(sel)
       orders.push(plan.order)
-      // Each visit before `a` finishes; `a` starts and is cut by the deadline,
-      // so nothing after it is started this pass.
       const cutAt = plan.order.indexOf('a')
       const finished = new Set(plan.order.slice(0, cutAt === -1 ? plan.order.length : cutAt))
       for (const slug of finished) visited.push(slug)
@@ -251,27 +256,22 @@ describe('janitor selection (#1493)', () => {
         now: NOW,
         safetyIntervalMs: 0,
         forgeWaiting: new Set(),
-        deferred,
-        cursors: {},
       })
     }
     expect(orders[0]).toEqual(['a', 'b', 'c'])
     expect(orders[1]).toEqual(['b', 'c', 'a'])
     expect(visited).toEqual(['b', 'c'])
-    // The sweep drained; only the hanging visit stays owed, and nothing is
-    // lost.
     expect(previous.sweep).toBeUndefined()
     expect(previous.pending).toEqual([])
     expect(previous.retry).toEqual(['a'])
     expect(orders[3]).toEqual(['a'])
   })
 
-  test('a retried visit the pass never reaches is served first next pass', () => {
+  test('a retried visit the pass never reaches stays pending next pass and is kept without janitor', () => {
     const entries = terminal('a', 'b')
     const sel = input({ previous: state({ pending: ['b'], retry: ['a'] }), entries })
     const plan = planJanitorSelection(sel)
-    expect(plan.order).toEqual(['b', 'a'])
-    // A retry stays last even when it is also woken, due or safety-polled.
+    expect(plan.dueOrder).toEqual(['b', 'a'])
     const overlap = planJanitorSelection(
       input({
         previous: state({ retry: ['a'] }),
@@ -284,7 +284,6 @@ describe('janitor selection (#1493)', () => {
       }),
     )
     expect(overlap.order).toEqual(['b', 'a'])
-    // The deadline cut after `b`: `a` was not started this time.
     const next = nextPassState({
       previous: sel.previous,
       plan,
@@ -294,12 +293,9 @@ describe('janitor selection (#1493)', () => {
       now: NOW,
       safetyIntervalMs: 0,
       forgeWaiting: new Set(),
-      deferred,
-      cursors: {},
     })
     expect(next.pending).toEqual(['a'])
     expect(next.retry).toBeUndefined()
-    // Without a janitor stage the retry list is kept as recorded.
     const kept = nextPassState({
       previous: sel.previous,
       plan,
@@ -308,8 +304,6 @@ describe('janitor selection (#1493)', () => {
       now: NOW,
       safetyIntervalMs: 0,
       forgeWaiting: new Set(),
-      deferred,
-      cursors: {},
     })
     expect(kept.retry).toEqual(['a'])
   })
@@ -331,19 +325,16 @@ describe('janitor selection (#1493)', () => {
         const { finished, next } = pass(sel, round === 0 ? 20 : 500)
         for (const slug of finished) visited.add(slug)
         if (round === 0) {
-          // A full pass's cut is held by its sweep; a woken batch past the
-          // cap keeps the first 10,000 pending and owes a full sweep.
           if (first.previous === undefined) {
             expect(next.pending).toEqual([])
             expect(next.sweep).toEqual({ after: slugs[19] })
           } else {
-            expect(next.pending).toHaveLength(MAX_PASS_STATE_PENDING)
+            expect(next.placePending?.woken).toHaveLength(MAX_PASS_STATE_PENDING)
             expect(next.sweep).toEqual({})
           }
           expect(next.watermark).toBe(first.previous === undefined ? '10' : '99')
         }
-        // Every unfinished build is pending or in the owed sweep's range.
-        const pending = new Set(next.pending)
+        const pending = new Set([...next.pending, ...(next.placePending?.woken ?? [])])
         const after = next.sweep?.after
         for (const slug of slugs)
           if (!visited.has(slug))
@@ -351,7 +342,12 @@ describe('janitor selection (#1493)', () => {
               pending.has(slug) ||
                 (next.sweep !== undefined && (after === undefined || slug > after)),
             ).toBe(true)
-        if (next.pending.length === 0 && next.sweep === undefined) break
+        if (
+          next.pending.length === 0 &&
+          (next.placePending?.woken?.length ?? 0) === 0 &&
+          next.sweep === undefined
+        )
+          break
         sel = input({ previous: next, entries })
       }
       expect(visited.size).toBe(slugs.length)
@@ -371,8 +367,6 @@ describe('janitor selection (#1493)', () => {
       now: NOW,
       safetyIntervalMs: 60_000,
       forgeWaiting: new Set(['pr']),
-      deferred,
-      cursors: {},
     })
     expect(next.safetyPolls).toEqual([{ slug: 'pr', at: new Date(NOW + 60_000).toISOString() }])
     expect(
@@ -380,7 +374,6 @@ describe('janitor selection (#1493)', () => {
     ).toEqual([])
     const later = input({ entries, safetyIntervalMs: 60_000, previous: next, now: NOW + 60_000 })
     expect(planJanitorSelection(later).order).toEqual(['pr'])
-    // A build no longer waiting on the forge drops its schedule.
     const dropped = nextPassState({
       previous: next,
       plan: planJanitorSelection(later),
@@ -389,8 +382,6 @@ describe('janitor selection (#1493)', () => {
       now: NOW,
       safetyIntervalMs: 60_000,
       forgeWaiting: new Set(),
-      deferred,
-      cursors: {},
     })
     expect(dropped.safetyPolls).toBeUndefined()
   })
@@ -408,7 +399,6 @@ describe('janitor selection (#1493)', () => {
       }),
     )
     expect(plan.safety.toSorted()).toEqual(slugs.toSorted())
-    // A sweep is an unsignaled poll too.
     expect([...plan.safetyOnly].toSorted()).toEqual(['safety', 'swept'])
   })
 
@@ -439,15 +429,11 @@ describe('janitor selection (#1493)', () => {
         ['woken', 9],
         ['polled', 7],
       ]),
-      deferred,
-      cursors: {},
     })
     const due = new Date(NOW + 60_000).toISOString()
     expect(next.safetyPolls).toEqual([
-      // A visit that never read its facts keeps the earlier position.
       { slug: 'cut', at: due, seq: 3 },
       { slug: 'polled', at: due, seq: 7 },
-      // A woken visit keeps its scheduled poll.
       { slug: 'woken', at, seq: 9 },
     ])
     expect(previousVisitSeq(next, 'polled')).toBe(7)
@@ -455,72 +441,71 @@ describe('janitor selection (#1493)', () => {
   })
 })
 
-describe('pass-state loading', () => {
-  test('legacy facts seed carries without a watermark or retired cursor', () => {
+describe('pass-state loading and legacy migration (#1495)', () => {
+  test('legacy facts migrate into placePending and top-level carries without watermark or cursors', () => {
     const seeded = seedPassState({
-      deferredWork: { seq: 3, builds: [{ slug: 'a', step: 'launch' }], starts: [4] },
+      deferredWork: {
+        seq: 3,
+        builds: [
+          { slug: 'rel', step: 'launch', instance: 'inst-1' },
+          { slug: 'a', step: 'launch' },
+        ],
+        starts: [4],
+      },
       passCursors: { cursors: { janitor: 'x', sweep: 'y', executions: 'z', dispatches: 'd' } },
     })
     expect(seeded).toEqual({
       pending: [],
-      deferred: { builds: [{ slug: 'a', step: 'launch' }], starts: [4] },
-      cursors: {},
+      placePending: {
+        storeSettlement: [{ slug: 'rel', instance: 'inst-1' }],
+        continuations: [{ slug: 'a', step: 'launch' }],
+      },
+      starts: [4],
     })
+    expect(seeded).not.toHaveProperty('deferred')
+    expect(seeded).not.toHaveProperty('cursors')
+    expect(seeded).not.toHaveProperty('owed')
   })
 
-  test('a legacy fact newer than the recorded state replaces its part', () => {
+  test('legacy deferred and owed on recorded pass-state migrate once and retired keys differ once', () => {
     const recorded = {
       seq: 10,
-      ...state({ cursors: { dispatches: 'old' }, owed: { sweep: ['s'] } }),
+      ...state({
+        deferred: { builds: [{ slug: 'old', step: 'provision' }] },
+        cursors: { dispatches: 'old' },
+        owed: { executions: ['ex-1'], sweep: ['s-1'] },
+      }),
     }
     const loaded = loadedPassState({
       passState: recorded,
       deferredWork: { seq: 11, builds: [{ slug: 'b', step: 'provision' }] },
       passCursors: { seq: 9, cursors: { dispatches: 'older' } },
     })
-    expect(loaded.deferred.builds).toEqual([{ slug: 'b', step: 'provision' }])
-    expect(loaded.cursors).toEqual({})
-    expect(loaded.owed).toEqual({ sweep: ['s'] })
+    expect(loaded.placePending?.continuations).toEqual([{ slug: 'b', step: 'provision' }])
+    expect(loaded.placePending?.settlement).toEqual([{ kind: 'execution', id: 'ex-1' }])
+    expect(loaded.pending).toEqual(['s-1'])
     expect(loaded.watermark).toBe('10')
-  })
-
-  test('owed items (#1510) are kept per loop in order, and empty lists dropped', () => {
-    const recorded = state({
-      owed: { sweep: ['b', 'a'], executions: [] as unknown as string[] },
-    })
-    const loaded = loadedPassState({ passState: { seq: 1, ...recorded } })
-    expect(loaded.owed).toEqual({ sweep: ['b', 'a'] })
-    expect(Object.keys(loaded).at(-1)).toBe('owed')
-    expect(loadedPassState({ passState: { seq: 1, ...state({ owed: {} }) } })).not.toHaveProperty(
-      'owed',
-    )
-    expect(
-      passStateEqual(state({ owed: { sweep: ['a'] } }), state({ owed: { sweep: ['b'] } })),
-    ).toBe(false)
-  })
-
-  test('a recorded retired cursor differs from its canonical form once', () => {
-    const recorded = state({ cursors: { sweep: 'y', executions: 'z', dispatches: 'd' } })
-    const loaded = loadedPassState({ passState: { seq: 1, ...recorded } })
-    expect(loaded.cursors).toEqual({})
+    expect(loaded).not.toHaveProperty('deferred')
+    expect(loaded).not.toHaveProperty('cursors')
+    expect(loaded).not.toHaveProperty('owed')
+    // Legacy recorded state differs from migrated canonical state once so the next write clears it.
     expect(passStateEqual(recorded, loaded)).toBe(false)
-    expect(passStateEqual(loaded, loadedPassState({ passState: { seq: 2, ...loaded } }))).toBe(true)
+    expect(passStateEqual(loaded, loadedPassState({ passState: { seq: 12, ...loaded } }))).toBe(
+      true,
+    )
   })
 
   test('equality ignores key order', () => {
     const a = state({
-      deferred: {
-        builds: [],
-        parked: {
-          slugs: ['x'],
-          witness: { position: '1', holders: [], waiters: [], volatile: [] },
-        },
+      parked: {
+        slugs: ['x'],
+        witness: { position: '1', holders: [], waiters: [], volatile: [] },
       },
     })
     const b = JSON.parse(JSON.stringify(a, Object.keys(a).sort())) as PassState
-    b.deferred = {
-      parked: { witness: { volatile: [], waiters: [], holders: [], position: '1' }, slugs: ['x'] },
-      builds: [],
+    b.parked = {
+      witness: { volatile: [], waiters: [], holders: [], position: '1' },
+      slugs: ['x'],
     }
     expect(passStateEqual(a, b)).toBe(true)
   })
@@ -548,14 +533,13 @@ describe('hosted identity coverage (#1520)', () => {
     expect(plan.sweep).toEqual({})
     expect(next.retry).toEqual(['b'])
     expect(identityCovered(next, key)).toBe(true)
-    // Covered and idle: no sweep is forced.
     expect(planJanitorSelection(input({ previous: next, identity: key, entries })).sweep).toBe(
       undefined,
     )
   })
 
   test('a partial sweep stays uncovered and keeps its range under the same key', () => {
-    const { next } = pass(input({ identity: key, entries }), 1)
+    const { next } = pass(input({ identity: key, entries }), 2)
     expect(next.sweep).toEqual({ after: 'a' })
     expect(next.identity).toEqual(key)
     const again = pass(input({ previous: next, identity: key, entries }), 2)
@@ -624,8 +608,6 @@ describe('hosted identity coverage (#1520)', () => {
       now: NOW,
       safetyIntervalMs: 0,
       forgeWaiting: new Set(),
-      deferred,
-      cursors: {},
       identity: key,
     })
     expect(identityCovered(kept, key)).toBe(true)
@@ -658,8 +640,6 @@ test('targeted safety evidence preserves unknown polls and overflow owes a sweep
     safetyIntervalMs: 60_000,
     forgeWaiting: new Set<string>(),
     observed: new Set(['terminal']),
-    deferred: { builds: [] },
-    cursors: {},
   }
   expect(nextPassState(outcome).safetyPolls).toEqual([previous.safetyPolls![0]!])
   const overflow = nextPassState({

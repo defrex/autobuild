@@ -21,6 +21,7 @@ import { FakeTicketSource } from '../ports/tickets/fake'
 import type { Ticket, WorkspaceFenceOutcome, WorkspaceProvider } from '../ports/types'
 import { WorkspaceRecoveryDeferred } from '../ports/workspace/recovery-step'
 import { Dispatcher, type TickReport } from '../processes/dispatcher'
+import type { PassState } from '../processes/pass-state'
 import { LaunchCutByDeadline } from '../processes/launch-cut'
 import { MemoryBuildStore } from '../store/memory'
 import { manualClock } from '../testing/fixed'
@@ -207,7 +208,16 @@ readyState = "Ready"
   const hints = async () =>
     (await store.getRepoEvents(REPO))
       .filter((event) => event.type === 'dispatcher.pass-state')
-      .map((event) => (event.payload as { deferred: { builds: unknown[] } }).deferred.builds)
+      .map((event) => {
+        const state = event.payload as PassState
+        const conts = state.placePending?.continuations ?? []
+        const storeSettle = (state.placePending?.storeSettlement ?? []).map((entry) => ({
+          slug: entry.slug,
+          step: 'launch',
+          ...(entry.instance !== undefined ? { instance: entry.instance } : {}),
+        }))
+        return [...storeSettle, ...conts]
+      })
   const types = async (slug: string) => (await store.getEvents(slug)).map((event) => event.type)
   const holder = async (slug: string) => (await store.getBuild(slug))?.lease?.holder
   return {

@@ -21,7 +21,8 @@ import { prioritySetPayload } from '../ports/tickets/priority'
 import type { BuildPriority, Ticket } from '../ports/types'
 import { FakeWorkspaceProvider } from '../ports/workspace/fake'
 import { Dispatcher, type TickReport } from '../processes/dispatcher'
-import { formatPassStages, type PassAdmission } from '../processes/pass-stages'
+import { formatPassPlaces, type PassAdmission } from '../processes/pass-stages'
+import type { PassState } from '../processes/pass-state'
 import { MemoryBuildStore } from '../store/memory'
 import { manualClock } from '../testing/fixed'
 
@@ -105,9 +106,7 @@ readyState = "Ready"
     store.append(slug, { actor: DISPATCHER, type, payload } as EventWrite)
   const hints = async () =>
     (await store.getRepoEvents(REPO)).flatMap((event) =>
-      event.type === 'dispatcher.pass-state'
-        ? [(event.payload as RepositoryEventPayload<'dispatcher.pass-state'>).deferred]
-        : [],
+      event.type === 'dispatcher.pass-state' ? [event.payload as PassState] : [],
     )
   return { clock, store, tickets, launches, invoke, append, hints }
 }
@@ -239,8 +238,8 @@ async function recordDemand(h: Harness, level: 'urgent' | 'high' | 'normal'): Pr
   })
 }
 
-const admissions = (report: TickReport, stage: string): Omit<PassAdmission, 'part'>[] =>
-  (report.stages?.find((record) => record.stage === stage)?.admissions ?? []).map(
+const admissions = (report: TickReport, place: string): Omit<PassAdmission, 'part'>[] =>
+  (report.places?.find((record) => record.place === place)?.admissions ?? []).map(
     ({ slug, level, outcome }) => ({ slug, level, outcome }),
   )
 
@@ -264,7 +263,7 @@ describe('a parked admission deferred by a bounded pass is carried to the next p
 
       const first = await h.invoke()
       expect(h.launches).toEqual([])
-      expect(admissions(first, 'sweep')).toEqual([{ slug, level, outcome: 'deferred' }])
+      expect(admissions(first, 'admission')).toEqual([{ slug, level, outcome: 'deferred' }])
       expect(admissions(first, 'intake')).toEqual([{ slug, level, outcome: 'carried' }])
       expect(first.deferredDiagnostics).toContain(
         `build ${slug} (${level}): parked admission carried to the next pass — this pass's intake did not decide claims`,
@@ -277,7 +276,7 @@ describe('a parked admission deferred by a bounded pass is carried to the next p
       const second = await h.invoke()
       expect(h.launches).toEqual([slug])
       expect(await admittedRequests(h, slug)).toEqual([request])
-      expect(admissions(second, 'deferred')).toEqual([{ slug, level, outcome: 'admitted' }])
+      expect(admissions(second, 'admission')).toEqual([{ slug, level, outcome: 'admitted' }])
       expect((await h.hints()).at(-1)?.parked).toBeUndefined()
 
       await h.invoke()
@@ -303,7 +302,7 @@ describe('a parked admission deferred by a bounded pass is carried to the next p
       }) as typeof getReducerValue
       const second = await h.invoke()
       expect(h.launches).toEqual(['waiter'])
-      expect(admissions(second, 'deferred')).toEqual([
+      expect(admissions(second, 'admission')).toEqual([
         { slug: 'waiter', level: 'normal', outcome: 'admitted' },
       ])
       // The carried admission reads its holders and waiter, without reading
@@ -330,7 +329,7 @@ describe('the documented admission order still holds for a carried waiter', () =
 
     const second = await h.invoke()
     expect(h.launches).toEqual([])
-    expect(admissions(second, 'deferred')).toEqual([])
+    expect(admissions(second, 'admission')).toEqual([])
     // Decided `wait`: the carry is retired, not repeated.
     expect((await h.hints()).at(-1)?.parked).toBeUndefined()
   })
@@ -369,18 +368,18 @@ describe('the documented admission order still holds for a carried waiter', () =
     for (const slug of waiters) await resumeWaiter(h, slug, 'normal')
 
     const first = await h.invoke()
-    expect(admissions(first, 'sweep').map((entry) => entry.outcome)).toEqual(
+    expect(admissions(first, 'admission').map((entry) => entry.outcome)).toEqual(
       waiters.map(() => 'deferred'),
     )
     expect(admissions(first, 'intake')).toEqual(
       waiters.map((slug) => ({ slug, level: 'normal', outcome: 'carried' })),
     )
-    const line = formatPassStages(first.stages!)
+    const line = formatPassPlaces(first.places!)
     for (const slug of waiters) expect(line).toContain(`${slug} normal`)
 
     const second = await h.invoke()
     expect(h.launches).toEqual(waiters.slice(0, 5))
-    expect(admissions(second, 'deferred')).toEqual(
+    expect(admissions(second, 'admission')).toEqual(
       waiters.slice(0, 5).map((slug) => ({ slug, level: 'normal', outcome: 'admitted' })),
     )
   })
@@ -398,15 +397,15 @@ describe('the carry is bounded and bounded-only', () => {
       payload: { builds: [], parked: { slugs: ['waiter'] } },
     })
     const feed = h.store.listBuildsChangedSince.bind(h.store)
-    let feedCalls = 0
+    let witnessFeedCalls = 0
     h.store.listBuildsChangedSince = async (...args: Parameters<typeof feed>) => {
-      feedCalls++
+      if (!args[2]?.wake) witnessFeedCalls++
       return feed(...args)
     }
     const report = await h.invoke()
-    expect(feedCalls).toBe(0)
+    expect(witnessFeedCalls).toBe(0)
     expect(h.launches).toEqual(['waiter'])
-    expect(admissions(report, 'sweep')).toEqual([
+    expect(admissions(report, 'admission')).toEqual([
       { slug: 'waiter', level: 'normal', outcome: 'admitted' },
     ])
   })
@@ -428,7 +427,7 @@ describe('the carry is bounded and bounded-only', () => {
     await seedBusy(h)
     await resumeWaiter(h, 'waiter', 'normal')
     const report = await h.invoke(false)
-    expect(report.stages).toBeUndefined()
+    expect(report.places).toBeUndefined()
     expect(h.launches).toEqual(['waiter'])
     expect((await h.hints()).some((hint) => hint.parked !== undefined)).toBe(false)
   })
@@ -442,7 +441,7 @@ describe('the carry is bounded and bounded-only', () => {
     // carries change only twice.
     const changes = async () =>
       (await h.hints())
-        .map((hint) => JSON.stringify(hint))
+        .map((hint) => JSON.stringify(hint.parked ?? null))
         .filter((hint, i, all) => i === 0 || hint !== all[i - 1]).length
     await h.invoke()
     expect(await changes()).toBe(1)
@@ -462,7 +461,8 @@ describe('the carry is bounded and bounded-only', () => {
 
     const second = await h.invoke()
     expect(h.launches).toEqual(['carried'])
-    expect(admissions(second, 'sweep')).toEqual([
+    expect(admissions(second, 'admission')).toEqual([
+      { slug: 'carried', level: 'normal', outcome: 'admitted' },
       { slug: 'fresh', level: 'normal', outcome: 'deferred' },
     ])
     expect((await h.hints()).at(-1)?.parked?.slugs).toEqual(['fresh'])

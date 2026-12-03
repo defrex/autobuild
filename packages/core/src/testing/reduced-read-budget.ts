@@ -4090,7 +4090,21 @@ export async function boundedDispatchStagesReadBudget(): Promise<void> {
   const repo = '/repos/bounded-stages'
   const sha = 'a'.repeat(40)
   const config = parseConfig('capacity = 10\n[tickets]\nsource = "file"\nreadyState = "Ready"\n')
-  const STAGES = ['settlement', 'continuations', 'recovery', 'sweep']
+  // Non-janitor places (mirrors original exclusion of `janitor`, which safety-polls
+  // forge-waiting builds under FakeForge; the idle & mid-pass blocks below measure
+  // the entire tick including `woken` and `due`).
+  const STAGES = [
+    'store-settlement',
+    'continuations',
+    'settlement',
+    'waits',
+    'early-starts',
+    'floor-continuations',
+    'admission',
+    'intake',
+    'recovery',
+    'sweep',
+  ]
   const ticketOf = (id: string, state: string): Ticket => ({
     revision: 'fixture',
     ref: { source: 'fake', id, title: id },
@@ -4348,9 +4362,7 @@ export async function boundedDispatchStagesReadBudget(): Promise<void> {
           }),
         )
         const appends = [...STORE_WRITES].reduce((sum, name) => sum + (metrics.calls[name] ?? 0), 0)
-        const sweep = report!.stages
-          ?.find((record) => record.stage === 'sweep')
-          ?.parts?.find((part) => part.part === 'sweep')
+        const admission = report!.places?.find((record) => record.place === 'admission')
         return {
           calls,
           facts,
@@ -4361,7 +4373,7 @@ export async function boundedDispatchStagesReadBudget(): Promise<void> {
           repoRows: metrics.repoRows,
           appends,
           batches: batches - before,
-          sweep: sweep && { items: sweep.items, total: sweep.total },
+          admission: admission && { started: admission.started, finished: admission.finished },
         }
       } finally {
         store.listWorkBuilds = listWorkBuilds
@@ -4417,26 +4429,41 @@ export async function boundedDispatchStagesReadBudget(): Promise<void> {
         expect(key).not.toMatch(
           /:(listBuilds|getRepoBuildDigests|listBuildsForRepo|listOpenBuilds)$/,
         )
-      expect(idle.calls).toEqual({
-        'settlement:listWorkBuilds:execution': 1,
-        'sweep:listWorkBuilds:ticketWait': 1,
-        'sweep:listWorkBuilds:dueBy': 1,
-      })
-      // No event row, no write.
-      expect({ rows: idle.rows, repoRows: idle.repoRows, appends: idle.appends }).toEqual({
-        rows: 0,
-        repoRows: 0,
-        appends: 0,
-      })
+      if (bounded) {
+        expect(idle.calls).toEqual({
+          'settlement:listWorkBuilds:execution': 1,
+          'waits:listWorkBuilds:ticketWait': 1,
+          'admission:listWorkBuilds:node': 1,
+        })
+        // Zero build event rows read; `waitsCheckedAt` advances once per 60 s
+        // interval while an open ticket wait exists (at most 1 append and
+        // constant incremental fold of that 1 repo row across fleet sizes).
+        expect(idle.rows).toBe(0)
+        expect(idle.repoRows).toBeLessThanOrEqual(2)
+        expect(idle.appends).toBeLessThanOrEqual(1)
+      } else {
+        expect(idle.calls).toEqual({
+          'settlement:listWorkBuilds:execution': 1,
+          'admission:listWorkBuilds:ticketWait': 1,
+          'admission:listWorkBuilds:dueBy': 1,
+          'admission:listWorkBuilds:node': 1,
+        })
+        // No event row, no write.
+        expect({ rows: idle.rows, repoRows: idle.repoRows, appends: idle.appends }).toEqual({
+          rows: 0,
+          repoRows: 0,
+          appends: 0,
+        })
+      }
       // A settled build is never read; the open execution once, in settlement.
       for (const slug of w.settled)
         for (const key of Object.keys(idle.facts)) expect(key).not.toEndWith(`:${slug}`)
       expect(idle.facts['settlement:exec-open']).toBe(1)
-      // Only the indexed expired lease is swept; an unwoken blocked build is parked.
+      // Only the indexed expired lease is visited; an unwoken blocked build is parked.
       for (const slug of ['busy-a', 'busy-b', 'exec-open'])
-        expect(idle.facts[`sweep:${slug}`]).toBeUndefined()
-      expect(idle.facts['sweep:blocked']).toBeUndefined()
-      expect(idle.facts['sweep:expired']).toBe(1)
+        expect(idle.facts[`admission:${slug}`]).toBeUndefined()
+      expect(idle.facts['admission:blocked']).toBeUndefined()
+      expect(idle.facts['admission:expired']).toBe(1)
       for (const slug of w.parked) {
         expect(idle.digests).not.toContain(slug)
         for (const key of Object.keys(idle.facts)) expect(key).not.toEndWith(`:${slug}`)
@@ -4474,10 +4501,279 @@ export async function boundedDispatchStagesReadBudget(): Promise<void> {
       .map(([, value]) => value)
     for (const run of runs) expect(run).toEqual(runs[0])
   }
+  // Prove constant idle bounded-pass reads (0 event rows, 0 writes, 0 mid-pass
+  // wake/high-water reads when 0 items run) and bounded mid-pass wake polling
+  // (1 constant `getRepoWakeHead` per item when unchanged; 1 constant
+  // `getRepoHighWater` with 0 `refreshJournal` when only a build wakes;
+  // incremental `repositoryReadFacts` refresh when a repo wake also lands).
+  await idleAndMidPassWakeReadBudget()
+
   console.log('bounded dispatch stages read budget', {
     worlds: ['100 events, 20 settled, 10 parked', '100,000 events, 200 settled, 1000 parked'],
     tick: measured['true:100:20'],
   })
+}
+
+export async function idleAndMidPassWakeReadBudget(): Promise<void> {
+  const { MemoryBuildStore } = await import('../store/memory')
+  const { RepoViewStore } = await import('../processes/repo-view')
+  const { withDispatcherRun } = await import('../store/caller-attribution')
+  const repo = '/repos/bounded-idle-midpass'
+  const sha = 'a'.repeat(40)
+  const config = parseConfig('capacity = 10\n[tickets]\nsource = "file"\nreadyState = "Ready"\n')
+  const ticketOf = (id: string, state: string): Ticket => ({
+    revision: 'fixture',
+    ref: { source: 'fake', id, title: id },
+    title: id,
+    body: 'body',
+    state,
+    resolved: false,
+    labels: ['autobuild'],
+  })
+
+  const idleBudget: Record<
+    number,
+    { rows: number; repoRows: number; appends: number; wakeHead: number; highWater: number }
+  > = {}
+  for (const fleetSize of [10, 1000]) {
+    let t = Date.parse('2026-12-01T00:00:00.000Z')
+    const clk = () => new Date(t)
+    const s = new MemoryBuildStore({ clock: clk })
+    await s.ensureRepo(repo)
+    const tix = new FakeTicketSource([])
+    for (let i = 0; i < fleetSize; i++) {
+      const slug = `idle-build-${i}`
+      const tk = { source: 'fake', id: `T-${slug}`, title: slug }
+      tix.add(ticketOf(tk.id, 'Done'))
+      await s.createBuild({
+        slug,
+        repo,
+        ticket: tk,
+        branch: `ab/${slug}`,
+        created: {
+          actor: DISPATCHER,
+          type: 'build.created',
+          payload: { ticket: tk, repo, baseBranch: 'main' },
+        },
+      })
+      if (i % 2 === 0) {
+        await s.append(slug, {
+          actor: DISPATCHER,
+          type: 'build.completed',
+          payload: { outcome: 'merged' },
+        })
+      } else {
+        await s.append(slug, { actor: KERNEL, type: 'build.aborted', payload: {} })
+      }
+    }
+    await readRepositoryFacts(s, repo)
+    await readBuildDigests(s, repo)
+    const ws = new FakeWorkspaceProvider({
+      root: '/ws',
+      mode: 'logical',
+      base: { source: 'remote', sha },
+    })
+    const fg = new FakeForge()
+    fg.seedBranch('main', sha)
+    const runIdleTick = async () => {
+      const view = new RepoViewStore(s, { repo })
+      const d = new Dispatcher({
+        store: view,
+        tickets: tix,
+        workspaces: ws,
+        forge: fg,
+        config,
+        repo,
+        exec: async () => ({ stdout: `${sha}\trefs/heads/main\n`, stderr: '', exitCode: 0 }),
+        launchRunner: async () => 'scheduled' as const,
+        ids: sequentialIds(),
+        clock: clk,
+      })
+      const metrics = await measureStoreReads(s, () =>
+        withDispatcherRun('idle-budget', async () => {
+          await d.tick({ acceptNewWork: false, deadlineAt: t + 250_000 })
+        }),
+      )
+      t += 1_000
+      return metrics
+    }
+    // Settle initial full pass + pass-state.
+    await runIdleTick()
+    await runIdleTick()
+    const m = await runIdleTick()
+    const appends = [...STORE_WRITES].reduce((sum, name) => sum + (m.calls[name] ?? 0), 0)
+    idleBudget[fleetSize] = {
+      rows: m.rows,
+      repoRows: m.repoRows,
+      appends,
+      wakeHead: m.calls.getRepoWakeHead ?? 0,
+      highWater: m.calls.getRepoHighWater ?? 0,
+    }
+    // Only the single pass-start `getRepoWakeHead`; zero mid-pass wake or
+    // high-water reads, zero writes, zero event rows.
+    expect(idleBudget[fleetSize]).toEqual({
+      rows: 0,
+      repoRows: 0,
+      appends: 0,
+      wakeHead: 1,
+      highWater: 0,
+    })
+  }
+  expect(idleBudget[1000]).toEqual(idleBudget[10])
+
+  // Mid-pass wake polling read budget: unchanged head, build-only wake, and mixed repo+build wake.
+  {
+    let t = Date.parse('2026-12-01T00:00:00.000Z')
+    const clk = () => new Date(t)
+    const s = new MemoryBuildStore({ clock: clk })
+    await s.ensureRepo(repo)
+    const tix = new FakeTicketSource([])
+    const fg = new FakeForge()
+    fg.seedBranch('main', sha)
+    const ws: WorkspaceProvider = {
+      name: 'remote-test',
+      recovery: {
+        fence: async () => ({ outcome: 'confirmed' }),
+        reap: async () => {
+          throw new Error('release deferred')
+        },
+      },
+      async provision() {
+        throw new Error('not used')
+      },
+      async release() {},
+    }
+    for (const slug of ['m-a', 'm-b', 'm-c']) {
+      const tk = { source: 'fake', id: `T-${slug}`, title: slug }
+      tix.add(ticketOf(tk.id, 'In Progress'))
+      await s.createBuild({
+        slug,
+        repo,
+        ticket: tk,
+        branch: `ab/${slug}`,
+        created: {
+          actor: DISPATCHER,
+          type: 'build.created',
+          payload: { ticket: tk, repo, baseBranch: 'main' },
+        },
+      })
+      await s.append(slug, {
+        actor: DISPATCHER,
+        type: 'workspace.provisioned',
+        payload: {
+          provider: 'remote-test',
+          ref: `${slug}-g0`,
+          path: '/remote/ws',
+          branch: `ab/${slug}`,
+          base: { source: 'existing', sha },
+        },
+      })
+      await s.append(slug, { actor: KERNEL, type: 'build.aborted', payload: {} })
+    }
+    const runPass = async (onVisit?: (slug: string) => Promise<void>) => {
+      const view = new RepoViewStore(s, { repo })
+      const d = new Dispatcher({
+        store: view,
+        tickets: tix,
+        workspaces: ws,
+        forge: fg,
+        config,
+        repo,
+        exec: async () => ({ stdout: `${sha}\trefs/heads/main\n`, stderr: '', exitCode: 0 }),
+        launchRunner: async () => 'scheduled' as const,
+        ids: sequentialIds(),
+        clock: clk,
+      })
+      if (onVisit) {
+        const visit = Reflect.get(d, 'janitorVisit') as (...args: unknown[]) => Promise<unknown>
+        Reflect.set(
+          d,
+          'janitorVisit',
+          async (entry: { record: { slug: string } }, ...rest: unknown[]) => {
+            await onVisit(entry.record.slug)
+            return visit.call(d, entry, ...rest)
+          },
+        )
+      }
+      let repoFactsReads = 0
+      const origGetReducer = s.getReducerValue.bind(s)
+      s.getReducerValue = async (...args: Parameters<typeof origGetReducer>) => {
+        if (args[0].kind === 'repo' && args[1].reducer === 'repositoryReadFacts') repoFactsReads++
+        return origGetReducer(...args)
+      }
+      try {
+        const metrics = await measureStoreReads(s, () =>
+          withDispatcherRun('mid-pass-budget', async () => {
+            await d.tick({ acceptNewWork: false, deadlineAt: t + 250_000 })
+          }),
+        )
+        t += 1_000
+        return { metrics, repoFactsReads }
+      } finally {
+        s.getReducerValue = origGetReducer
+      }
+    }
+    // Settle initial full pass so all three aborted builds are backed off and quiet.
+    await runPass()
+    await runPass()
+
+    const wakeBuild = async (slug: string) => {
+      await s.append(slug, {
+        actor: DISPATCHER,
+        type: 'target.moved',
+        payload: { branch: 'main', sha },
+      })
+      await readBuildFacts(s, slug)
+      await readBuildDigests(s, repo)
+    }
+
+    // 1. Unchanged mid-pass wake head: 1 wake head at pass start + 1 per started item, 0 highWater, 0 rows.
+    await wakeBuild('m-a')
+    const unchanged = await runPass()
+    expect(unchanged.metrics.calls.getRepoWakeHead).toBe(3)
+    expect(unchanged.metrics.calls.getRepoHighWater ?? 0).toBe(0)
+    expect(unchanged.metrics.rows).toBe(0)
+
+    // 2. Build-only mid-pass wake: 1 getRepoHighWater (unchanged), 0 extra repositoryReadFacts refresh, 0 rows.
+    await wakeBuild('m-a')
+    let fired = false
+    const buildOnly = await runPass(async () => {
+      if (fired) return
+      fired = true
+      await s.append('m-b', {
+        actor: DISPATCHER,
+        type: 'target.moved',
+        payload: { branch: 'main', sha },
+      })
+    })
+    expect(buildOnly.metrics.calls.getRepoHighWater).toBe(1)
+    // No extra mid-pass refreshJournal beyond a normal pass (view.refresh + pass-state write).
+    expect(buildOnly.repoFactsReads).toBe(unchanged.repoFactsReads)
+    // Only the 1 incremental event on m-b (folded into digest + facts = at most 2 rows), never full-log replay.
+    expect(buildOnly.metrics.rows).toBeLessThanOrEqual(2)
+
+    // 3. Mixed repo + build wake in same interval: incremental repositoryReadFacts refresh, 0 full-journal replay.
+    await wakeBuild('m-a')
+    let mixedFired = false
+    const mixed = await runPass(async () => {
+      if (mixedFired) return
+      mixedFired = true
+      await s.appendRepo(repo, {
+        actor: humanActor('operator'),
+        type: 'dispatcher.pause-set',
+        payload: { enabled: false },
+      })
+      await s.append('m-c', {
+        actor: DISPATCHER,
+        type: 'target.moved',
+        payload: { branch: 'main', sha },
+      })
+    })
+    expect(mixed.metrics.calls.getRepoHighWater).toBe(1)
+    expect(mixed.repoFactsReads).toBe(unchanged.repoFactsReads + 1)
+    expect(mixed.metrics.rows).toBeLessThanOrEqual(2)
+    expect(mixed.metrics.repoRows).toBeLessThanOrEqual(2)
+  }
 }
 
 /** A provision continuation that reaches its launch for a build at the
