@@ -11,14 +11,239 @@ use super::{
     normalize_channel_id, now_rfc3339,
 };
 
-fn strip_blockquote_and_indent(line: &str) -> (usize, &str) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Container {
+    Blockquote,
+    List { indent: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveFence {
+    byte: u8,
+    len: usize,
+    containers: Vec<Container>,
+    max_close_indent: usize,
+}
+
+enum FenceLineAction {
+    Consumed { closed: bool },
+    ExitedContainer,
+}
+
+struct LineCursor<'a> {
+    line: &'a str,
+    idx: usize,
+    col: usize,
+    virtual_spaces: usize,
+}
+
+impl<'a> LineCursor<'a> {
+    fn new(line: &'a str) -> Self {
+        Self {
+            line,
+            idx: 0,
+            col: 0,
+            virtual_spaces: 0,
+        }
+    }
+
+    fn remaining_str(&self) -> &'a str {
+        &self.line[self.idx..]
+    }
+
+    fn is_blank(&self) -> bool {
+        self.remaining_str().trim().is_empty()
+    }
+
+    /// Consume up to `max` columns of spaces/tabs (expanding tabs to 4-column stops).
+    fn advance_spaces(&mut self, max: usize) -> usize {
+        let mut consumed = 0;
+        if self.virtual_spaces > 0 {
+            let take = self.virtual_spaces.min(max);
+            self.virtual_spaces -= take;
+            self.col += take;
+            consumed += take;
+        }
+        let bytes = self.line.as_bytes();
+        while consumed < max && self.idx < bytes.len() {
+            match bytes[self.idx] {
+                b' ' => {
+                    self.idx += 1;
+                    self.col += 1;
+                    consumed += 1;
+                }
+                b'\t' => {
+                    let tab_width = 4 - (self.col % 4);
+                    self.idx += 1;
+                    let remaining = max - consumed;
+                    if tab_width <= remaining {
+                        self.col += tab_width;
+                        consumed += tab_width;
+                    } else {
+                        self.col += remaining;
+                        self.virtual_spaces = tab_width - remaining;
+                        consumed = max;
+                    }
+                }
+                _ => break,
+            }
+        }
+        consumed
+    }
+
+    /// Consume all leading spaces/tabs and return the number of columns consumed.
+    fn skip_all_ws(&mut self) -> usize {
+        let mut consumed = self.virtual_spaces;
+        self.col += self.virtual_spaces;
+        self.virtual_spaces = 0;
+        let bytes = self.line.as_bytes();
+        while self.idx < bytes.len() {
+            match bytes[self.idx] {
+                b' ' => {
+                    self.idx += 1;
+                    self.col += 1;
+                    consumed += 1;
+                }
+                b'\t' => {
+                    let tab_width = 4 - (self.col % 4);
+                    self.idx += 1;
+                    self.col += tab_width;
+                    consumed += tab_width;
+                }
+                _ => break,
+            }
+        }
+        consumed
+    }
+
+    fn consume_ascii_bytes(&mut self, count: usize) {
+        debug_assert_eq!(self.virtual_spaces, 0);
+        self.idx += count;
+        self.col += count;
+    }
+}
+
+fn try_parse_list_marker(cursor: &mut LineCursor<'_>) -> Option<(usize, usize)> {
+    let bytes = cursor.remaining_str().as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+
+    let marker_w = if matches!(bytes[0], b'-' | b'*' | b'+') {
+        1
+    } else if bytes[0].is_ascii_digit() {
+        let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=9).contains(&digits) && digits < bytes.len() && matches!(bytes[digits], b'.' | b')')
+        {
+            digits + 1
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    if marker_w >= bytes.len() || !matches!(bytes[marker_w], b' ' | b'\t') {
+        return None;
+    }
+
+    cursor.consume_ascii_bytes(marker_w);
+    let after_ws = cursor.skip_all_ws();
+    Some((marker_w, after_ws))
+}
+
+fn starts_list_item(rest: &str) -> bool {
+    let mut cursor = LineCursor::new(rest);
+    try_parse_list_marker(&mut cursor).is_some()
+}
+
+fn parse_fence_opener(line: &str) -> Option<ActiveFence> {
+    let mut cursor = LineCursor::new(line);
+    let mut containers = Vec::new();
+
+    loop {
+        let leading = cursor.skip_all_ws();
+        let rest = cursor.remaining_str();
+        if rest.is_empty() {
+            return None;
+        }
+
+        let bt_count = rest.bytes().take_while(|&b| b == b'`').count();
+        if bt_count >= 3 && !rest[bt_count..].contains('`') {
+            return Some(ActiveFence {
+                byte: b'`',
+                len: bt_count,
+                containers,
+                max_close_indent: leading.saturating_add(3),
+            });
+        }
+
+        let tilde_count = rest.bytes().take_while(|&b| b == b'~').count();
+        if tilde_count >= 3 {
+            return Some(ActiveFence {
+                byte: b'~',
+                len: tilde_count,
+                containers,
+                max_close_indent: leading.saturating_add(3),
+            });
+        }
+
+        if rest.starts_with('>') {
+            cursor.consume_ascii_bytes(1);
+            cursor.advance_spaces(1);
+            containers.push(Container::Blockquote);
+            continue;
+        }
+
+        if let Some((marker_w, after_ws)) = try_parse_list_marker(&mut cursor) {
+            if after_ws <= 4 {
+                containers.push(Container::List {
+                    indent: leading.saturating_add(marker_w).saturating_add(after_ws),
+                });
+                continue;
+            }
+            return None;
+        }
+
+        return None;
+    }
+}
+
+fn check_active_fence_line(line: &str, fence: &ActiveFence) -> FenceLineAction {
+    let mut cursor = LineCursor::new(line);
+    for container in &fence.containers {
+        match container {
+            Container::Blockquote => {
+                cursor.skip_all_ws();
+                if cursor.remaining_str().starts_with('>') {
+                    cursor.consume_ascii_bytes(1);
+                    cursor.advance_spaces(1);
+                } else {
+                    return FenceLineAction::ExitedContainer;
+                }
+            }
+            Container::List { indent } => {
+                if !cursor.is_blank() && cursor.advance_spaces(*indent) < *indent {
+                    return FenceLineAction::ExitedContainer;
+                }
+            }
+        }
+    }
+
+    let leading = cursor.skip_all_ws();
+    let rest = cursor.remaining_str();
+    let count = rest.bytes().take_while(|&b| b == fence.byte).count();
+    let closed =
+        leading <= fence.max_close_indent && count >= fence.len && rest[count..].trim().is_empty();
+    FenceLineAction::Consumed { closed }
+}
+
+fn strip_blockquote_and_indent(line: &str) -> &str {
     let mut rest = line.trim_start_matches([' ', '\t']);
-    let mut bq_depth = 0;
     while let Some(after) = rest.strip_prefix('>') {
-        bq_depth += 1;
         rest = after.trim_start_matches([' ', '\t']);
     }
-    (bq_depth, rest)
+    rest
 }
 
 fn strip_inline_code_spans(para: &str) -> String {
@@ -111,41 +336,37 @@ fn flush_paragraph(para: &mut String, out: &mut String) {
 fn strip_markdown_code(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     let mut para = String::new();
-    let mut fence: Option<(u8, usize, usize)> = None;
+    let mut fence: Option<ActiveFence> = None;
 
     for line in body.lines() {
-        let (line_bq_depth, rest) = strip_blockquote_and_indent(line);
-
-        if let Some((fbyte, flen, bq_depth)) = fence {
-            if line_bq_depth < bq_depth {
-                // Exited the enclosing blockquote container; fall through as prose.
-                fence = None;
-            } else {
-                let count = rest.bytes().take_while(|&b| b == fbyte).count();
-                if count >= flen && rest[count..].trim().is_empty() {
+        if let Some(active) = &fence {
+            match check_active_fence_line(line, active) {
+                FenceLineAction::Consumed { closed } => {
+                    if closed {
+                        fence = None;
+                    }
+                    continue;
+                }
+                FenceLineAction::ExitedContainer => {
                     fence = None;
                 }
-                continue;
             }
         }
 
-        let bt_count = rest.bytes().take_while(|&b| b == b'`').count();
-        if bt_count >= 3 && !rest[bt_count..].contains('`') {
+        if let Some(opened) = parse_fence_opener(line) {
             flush_paragraph(&mut para, &mut out);
-            fence = Some((b'`', bt_count, line_bq_depth));
+            fence = Some(opened);
             continue;
         }
 
-        let tilde_count = rest.bytes().take_while(|&b| b == b'~').count();
-        if tilde_count >= 3 {
-            flush_paragraph(&mut para, &mut out);
-            fence = Some((b'~', tilde_count, line_bq_depth));
-            continue;
-        }
-
+        let rest = strip_blockquote_and_indent(line);
         if rest.trim().is_empty() {
             flush_paragraph(&mut para, &mut out);
             continue;
+        }
+
+        if starts_list_item(rest) {
+            flush_paragraph(&mut para, &mut out);
         }
 
         if !para.is_empty() {
@@ -2163,6 +2384,130 @@ Unquoted prose @lead:recovered\r\n";
         // Make counts odd so runs remain unmatched, plus distinct unmatched lengths.
         pathological.push_str("```` ````` @director");
         assert_eq!(parse_mentions(&pathological), vec!["director"]);
+    }
+
+    #[test]
+    fn parse_mentions_list_item_opened_fences_and_list_prose() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            // Exact reviewer repro cases: unordered and ordered list items opening tilde & backtick fences.
+            (
+                "unordered dash tilde fence",
+                "- ~~~text\n  @director\n  ~~~\n@user",
+                &["user"],
+            ),
+            (
+                "unordered dash backtick fence",
+                "- ```text\n  @director\n  ```\n@user",
+                &["user"],
+            ),
+            (
+                "unordered asterisk tilde fence",
+                "* ~~~rust\n  @director\n  ~~~\n@user",
+                &["user"],
+            ),
+            (
+                "unordered plus backtick fence",
+                "+ ```bash\n  echo @director\n  ```\n- @user",
+                &["user"],
+            ),
+            (
+                "ordered dot tilde fence",
+                "1. ~~~text\n   @director\n   ~~~\n@user",
+                &["user"],
+            ),
+            (
+                "ordered dot backtick fence",
+                "1. ```rust\n   @director\n   ```\n2. @user",
+                &["user"],
+            ),
+            (
+                "ordered paren tilde fence",
+                "10) ~~~text\n    @director\n    ~~~\n@user",
+                &["user"],
+            ),
+            (
+                "ordered paren backtick fence",
+                "2) ```\n   @director\n   ```\n@user",
+                &["user"],
+            ),
+            // Blank lines inside list-opened fences stay inside the fence.
+            (
+                "blank line inside list-opened fence",
+                "- ```text\n  @director\n\n  @lead:still-inside\n  ```\n@user",
+                &["user"],
+            ),
+            // Unclosed list-opened fence terminates when list container exits.
+            (
+                "unclosed list-opened fence exits on dedent",
+                "- ```rust\n  @director\n@user",
+                &["user"],
+            ),
+            (
+                "unclosed ordered list-opened fence exits on next item",
+                "1. ~~~text\n   @director\n2. @user",
+                &["user"],
+            ),
+            // Indented nested list items and nested blockquote/list combinations.
+            (
+                "nested list item opening backtick fence",
+                "- outer @lead:outer\n  - ```rust\n    @director\n    ```\n  - @user",
+                &["lead:outer", "user"],
+            ),
+            (
+                "double list marker opening fence",
+                "- - ~~~text\n    @director\n    ~~~\n  - @user",
+                &["user"],
+            ),
+            (
+                "list inside blockquote opening fence",
+                "> - ```rust\n>   @director\n>\n>   @lead:inside\n>   ```\n> @user",
+                &["user"],
+            ),
+            (
+                "blockquote inside list opening fence",
+                "- > ~~~text\n  > @director\n  > ~~~\n- @user",
+                &["user"],
+            ),
+            // Tab-aligned list-opened fence.
+            (
+                "tab after list marker opening fence",
+                "-\t~~~text\n\t@director\n\t~~~\n@user",
+                &["user"],
+            ),
+            // Indented fence-like line inside list-opened fence does not prematurely close it.
+            (
+                "over-indented closer inside list-opened fence ignored",
+                "- ```markdown\n  example:\n      ```\n  @director\n  ```\n@user",
+                &["user"],
+            ),
+            // Single-line triple-backtick inline span on a list item line is NOT an unclosed fence.
+            (
+                "single-line triple-backtick inline span in list item",
+                "- ```@director``` and @lead:ok\n- @user",
+                &["lead:ok", "user"],
+            ),
+            // Normal prose mentions in unordered and ordered lists remain intact.
+            (
+                "normal list-item prose mentions",
+                "- Ping @director\n* Also @lead:alpha\n+ Plus @lead:beta\n1. First @user_1\n2) Second `@director` and @user_2",
+                &["director", "lead:alpha", "lead:beta", "user_1", "user_2"],
+            ),
+            // Unclosed backtick in one list item does not swallow mentions in subsequent list items.
+            (
+                "unclosed backtick isolated to its list item",
+                "- item 1 has unclosed `\n- item 2 pings @director\n- item 3 has stray `",
+                &["director"],
+            ),
+        ];
+
+        for &(label, input, expected) in cases {
+            let expected_vec: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(
+                parse_mentions(input),
+                expected_vec,
+                "case `{label}` failed for input:\n{input}"
+            );
+        }
     }
 
     #[test]

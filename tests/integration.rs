@@ -2662,6 +2662,10 @@ commands = ["true"]
         "Multi-backtick spans: ``@director`` and ```@lead:other```.",
         "Backtick fence:\n```rust\n// @director @lead:other\n```\nDone.",
         "Tilde fence:\n~~~bash\necho @director @lead:other\n~~~\nDone.",
+        "- ~~~text\n  @director @lead:other\n  ~~~\nDone.",
+        "- ```rust\n  // @director @lead:other\n  ```\nDone.",
+        "1. ~~~text\n   @director @lead:other\n   ~~~\nDone.",
+        "1) ```bash\n   echo @director @lead:other\n   ```\nDone.",
         r"Even-parity backslash code spans: \\` @director ` and \\\\`` @lead:other ``.",
     ];
     for body in quoted_posts {
@@ -2674,7 +2678,26 @@ commands = ["true"]
     }
     assert!(
         board.list_pending_wakes(None).unwrap().is_empty(),
-        "code-quoted, fenced, and even-parity backslash code spans must create zero wakes"
+        "code-quoted, fenced, list-item-fenced, and even-parity backslash code spans must create zero wakes"
+    );
+
+    // List-item-opened fences mentioning coordinators followed by a non-coordinator prose mention
+    // must ignore the code-block mentions, preserve the following prose mention, and create zero
+    // coordinator wakes.
+    for body in [
+        "- ~~~text\n  @director\n  ~~~\n@user",
+        "1. ```text\n   @director\n   ```\n@user",
+    ] {
+        let msg = lead.msg_post(&build_ch, body, None, &[]).unwrap();
+        assert_eq!(
+            msg.mentions,
+            vec!["user".to_string()],
+            "list-item-opened fence should hide inner @director and keep trailing @user for `{body}`"
+        );
+    }
+    assert!(
+        board.list_pending_wakes(None).unwrap().is_empty(),
+        "list-item-opened fences must create zero spurious coordinator wakes"
     );
 
     // Odd-parity contrast check (1 and 3 preceding backslashes): backtick opener IS escaped,
