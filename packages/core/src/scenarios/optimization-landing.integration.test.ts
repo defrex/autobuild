@@ -140,7 +140,9 @@ const launchesOf = (h: E2eHarness, slug: string) =>
 /** Tick until `slug` has `count` landing measurement requests, running each
  * new launch of it to its park point. */
 async function driveToRequest(h: E2eHarness, slug: string, count: number) {
-  let ran = launchesOf(h, slug).length
+  // Another child's drive may already have launched this runner. Service that
+  // launch too, rather than waiting for a redundant replacement to appear.
+  let ran = Math.max(0, launchesOf(h, slug).length - 1)
   for (let i = 0; i < 6 && (await requests(h, slug)).length < count; i++) {
     const launches = launchesOf(h, slug)
     if (launches.length > ran) {

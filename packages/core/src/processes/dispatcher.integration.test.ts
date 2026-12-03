@@ -3572,7 +3572,17 @@ describe('Dispatcher interrupted-dispatch recovery', () => {
       ...emptyTickReport(),
       dispatchFailed: 1,
     })
-    expect(await h.dispatcher.tick({ acceptNewWork: false })).toEqual({
+    const retry = harness({
+      store: h.store,
+      clock: h.clock,
+      forge: h.forge,
+      workspaceProvider: h.workspaces,
+      wrapTickets: () => h.tickets,
+      onLaunch: () => {
+        throw new Error('runner scheduler offline')
+      },
+    })
+    expect(await retry.dispatcher.tick({ acceptNewWork: false })).toEqual({
       ...emptyTickReport(),
       dispatchFailed: 1,
     })
@@ -11079,6 +11089,60 @@ command = "run"
     await webhookSafetyPollReadBudget()
   }, 60_000)
 
+  test('first-claim grace retains recovery across a fresh idle invocation', async () => {
+    const h = harness({ opts: { leaseTtlMs: 120_000 } })
+    await h.dispatcher.tick({ acceptNewWork: false })
+    const slug = await seedBuild(h, { slug: 'grace-work', attached: false })
+    await h.dispatcher.tick({ acceptNewWork: false })
+    expect(h.launches).toEqual([])
+    h.clock.advance(120_001)
+    const fresh = harness({
+      store: h.store,
+      clock: h.clock,
+      forge: h.forge,
+      workspaceProvider: h.workspaces,
+      wrapTickets: () => h.tickets,
+      opts: { leaseTtlMs: 120_000 },
+    })
+    await fresh.dispatcher.tick({ acceptNewWork: false })
+    expect(fresh.launches).toEqual([slug])
+  })
+
+  test.each(['startup', 'backstop'] as const)(
+    '%s discovers runnable work behind an idle watermark',
+    async (mode) => {
+      const h = harness()
+      await h.dispatcher.tick({ acceptNewWork: false })
+      const slug = await seedBuild(h, { slug: 'silent-work', attached: false })
+      h.clock.advance(120_000)
+      // Simulate a lost discovery hint: no wake beyond the recorded position,
+      // no pending visit, and no carried start. Startup expands regardless;
+      // otherwise the owed backstop recovers it through the work index.
+      await h.store.appendRepo(REPO, {
+        actor: DISPATCHER,
+        type: 'dispatcher.pass-state',
+        payload: {
+          watermark: await h.store.getRepoWakeHead(REPO),
+          backstopAt: new Date(
+            h.clock().getTime() - (mode === 'backstop' ? 7_200_000 : 0),
+          ).toISOString(),
+          pending: [],
+          deferred: { builds: [] },
+          cursors: {},
+        },
+      })
+      const fresh = harness({
+        store: h.store,
+        clock: h.clock,
+        forge: h.forge,
+        workspaceProvider: h.workspaces,
+        wrapTickets: () => h.tickets,
+      })
+      await fresh.dispatcher.tick({ acceptNewWork: false, resumeCurrent: mode === 'startup' })
+      expect(fresh.launches).toEqual([slug])
+    },
+  )
+
   test('settlement, recovery, ticket waits and the lease sweep read only bounded queries (#1510)', async () => {
     await boundedDispatchStagesReadBudget()
   }, 60_000)
@@ -11198,7 +11262,7 @@ command = "run"
         h.clock.advance(120_000)
         const restarted = harness({ store: h.store, clock: h.clock, getConfig: () => live })
         await h.dispatcher.tick({ acceptNewWork: false })
-        await restarted.dispatcher.tick({ acceptNewWork: false })
+        await restarted.dispatcher.tick({ resumeCurrent: true, acceptNewWork: false })
         expect(h.launches).toEqual(change === 'remove' ? [] : [slug])
         expect(restarted.launches).toEqual(change === 'remove' ? [] : [slug])
       })
@@ -11376,8 +11440,11 @@ command = "run"
     const slug = await seedAwaitingPr(h)
     await pin(h, slug, pipeline('verify', ''))
     h.clock.advance(120_000)
+    // The first two passes discover this build (wake and due); a quiet
+    // third pass has no pipeline decision to make. Without metadata support,
+    // each selected pass still reads the full pinned artifact.
     for (let n = 0; n < 3; n++) await h.dispatcher.tick({ acceptNewWork: false })
-    expect(reads).toBe(3)
+    expect(reads).toBe(2)
     expect(h.launches).toEqual([])
   })
 
@@ -17183,26 +17250,26 @@ test('a failing janitor costs fresh dispatchers the pinned requests at 100 and 1
   // janitor visit samples once, a write and never a read (#1481). Each pass
   // reads the wake head and the due index once; a build that came due has
   // its record and digest re-read once, after the head (#1493). Settlement,
-  // ticket waits and the lease sweep read their duty queries and the open
-  // listing, one each, instead of the build's record and digest (#1510).
+  // ticket waits and the lease sweep read their duty queries. Named
+  // discovery refreshes this changed build's record and saved digest after
+  // the janitor writes; it never lists unrelated open builds.
   // Node admission also reads its open-node duty query (#1511).
   const failingTick = {
     append: 1,
-    getBuild: 1,
+    getBuild: 2,
     getLatestArtifactMeta: 1,
-    getReducerValue: 14,
+    getReducerValue: 15,
     getRepo: 4,
     getRepoBuildDigests: 1,
     getRepoWakeHead: 1,
     listBuilds: 1,
-    listOpenBuilds: 1,
     listWorkBuilds: 5,
     putRepoArtifact: 1,
   }
-  const { getBuild: _, ...firstTick } = failingTick
+  const firstTick = { ...failingTick, getBuild: 1 }
   expect(result.vectors).toEqual({
     // The first failure is visited by the forge safety poll, not as due.
-    start: { ...firstTick, getReducerValue: 13 },
+    start: { ...firstTick, getReducerValue: 14 },
     preAttention: failingTick,
     attention: { ...failingTick, append: 2 },
     preLimit: failingTick,
@@ -17212,7 +17279,8 @@ test('a failing janitor costs fresh dispatchers the pinned requests at 100 and 1
       ...failingTick,
       append: 2,
       appendRepo: 1,
-      getReducerValue: 15,
+      getReducerValue: 16,
+      listWorkBuilds: 6,
       getRepo: 5,
     },
     escalated: failingTick,
@@ -17222,7 +17290,7 @@ test('a failing janitor costs fresh dispatchers the pinned requests at 100 and 1
     recovery: {
       ...failingTick,
       getArtifact: 2,
-      getReducerValue: 23,
+      getReducerValue: 24,
       getRepo: 7,
     },
   })
@@ -18504,6 +18572,7 @@ describe('capacity counts builds running work, not builds parked for a merge dec
         // Only the busy build holds a lease; parked launches are refused
         // leases, so a deferred build defers again on every tick.
         onLaunch: (slug, store) => (slug === 'c-busy' ? claimOnLaunch(slug, store) : undefined),
+        launchResult: 'already-active',
         wrapTickets: (source) => {
           const listReady = source.listReady.bind(source)
           source.listReady = async (...args: Parameters<typeof listReady>) => {
@@ -18547,6 +18616,7 @@ describe('capacity counts builds running work, not builds parked for a merge dec
       const h = harness({
         toml: VERIFY_TOML,
         onLaunch: (slug, store) => (slug === 'c-busy' ? claimOnLaunch(slug, store) : undefined),
+        launchResult: 'already-active',
         wrapTickets: (source) => {
           const listReady = source.listReady.bind(source)
           source.listReady = async (...args: Parameters<typeof listReady>) => {
@@ -18584,6 +18654,7 @@ describe('capacity counts builds running work, not builds parked for a merge dec
       const h = harness({
         toml: VERIFY_TOML,
         onLaunch: (slug, store) => (slug === 'c-busy' ? claimOnLaunch(slug, store) : undefined),
+        launchResult: 'already-active',
         wrapTickets: (source) => {
           const listReady = source.listReady.bind(source)
           source.listReady = async (...args: Parameters<typeof listReady>) => {
@@ -19663,12 +19734,24 @@ describe('dispatcher — ticket waits', () => {
     await h.dispatcher.tick()
     expect((await waitEvents(h)).map((event) => event.type)).toEqual(['wait.requested'])
     expect(reads).not.toContain('B')
+    const fresh = () =>
+      harness({
+        store: h.store,
+        clock: h.clock,
+        forge: h.forge,
+        workspaceProvider: h.workspaces,
+        wrapTickets: () => h.tickets,
+        toml: 'capacity = 1\n',
+      }).dispatcher
+    await fresh().tick({ acceptNewWork: false })
+    expect((await waitEvents(h)).map((event) => event.type)).toEqual(['wait.requested'])
+    expect(reads).not.toContain('B')
     await h.store.append(WAITER, {
       actor: DISPATCHER,
       type: 'wait.published',
       payload: { id: `wait_${WAITER}`, sha: publication.sha },
     })
-    await h.dispatcher.tick()
+    await fresh().tick({ acceptNewWork: false })
     expect((await waitEvents(h)).map((event) => event.type)).toEqual([
       'wait.requested',
       'wait.published',
@@ -19726,14 +19809,28 @@ describe('dispatcher — ticket waits', () => {
         return source
       },
     })
+    const fresh = () =>
+      harness({
+        store: h.store,
+        clock: h.clock,
+        forge: h.forge,
+        workspaceProvider: h.workspaces,
+        wrapTickets: () => h.tickets,
+        toml: 'capacity = 1\n',
+      }).dispatcher
     await seedWaiter(h)
+    await h.store.claimLease(WAITER, 'still-running', 365 * 24 * 3_600_000)
     const report = await h.dispatcher.tick()
     expect(report.janitorDiagnostics).toContainEqual(
       expect.stringContaining(`build ${WAITER}: ticket wait wait_1 not checked — source offline`),
     )
     expect((await waitEvents(h)).map((event) => event.type)).toEqual(['wait.requested'])
+    // No new wake: the request must remain owed despite a healthy lease
+    // and janitor watermark advancement, even in a fresh process.
+    await fresh().tick({ acceptNewWork: false })
+    expect((await waitEvents(h)).map((event) => event.type)).toEqual(['wait.requested'])
     failing = false
-    await h.dispatcher.tick()
+    await fresh().tick({ acceptNewWork: false })
     expect((await waitEvents(h)).map((event) => event.type)).toEqual([
       'wait.requested',
       'wait.entered',
