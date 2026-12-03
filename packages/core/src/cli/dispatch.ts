@@ -73,6 +73,7 @@ import { issueTicketGrant, ticketGrantRequest } from '../ports/tickets/grants'
 import { RemoteBuildStore } from '../store/remote/client'
 import { delegateCredential } from '../store/remote/credentials'
 import { isRemoteStoreRef } from './repo-state'
+import { localWakeCheckMs, sleepUntilWake } from './dispatch-wake'
 import { HookSupervisor, type HookInvoke } from '../processes/hooks'
 import { hookInvoker } from '../processes/hook-webhook'
 import { watchSelection } from './watch'
@@ -529,6 +530,9 @@ export interface DispatchOpts {
   ) => Promise<DispatchNonStoreWiring> | DispatchNonStoreWiring
   /** Injectable sleep (watch loop); default a real timer. Tests use `once`. */
   sleep?: (ms: number) => Promise<void>
+  /** Local-store wake check step (ms). Production uses 1000; when `sleep` is
+   * injected, wake checks run only if this is set. Ignored for remote stores. */
+  wakeCheckMs?: number
   /** Force line-oriented output with no terminal control sequences (`--plain`),
    * whatever the terminal says. */
   plain?: boolean
@@ -6033,9 +6037,17 @@ class DispatchLoop {
     }
 
     const intervalMs = this.opts.intervalMs ?? DEFAULT_INTERVAL_MS
-    const sleep =
+    const delay =
       this.opts.sleep ??
       ((ms: number) => interruptibleSleep(ms, [this.opts.signal, this.inputStop.signal]))
+    // Local stores only: between successful ticks, reread the repository wake
+    // head once a second and start the next tick early when it moved.
+    const wakeCheckMs = localWakeCheckMs({
+      storeRef: this.wiring.storeRef,
+      sleepInjected: this.opts.sleep !== undefined,
+      ...(this.opts.wakeCheckMs !== undefined ? { wakeCheckMs: this.opts.wakeCheckMs } : {}),
+    })
+    const readWakeHead = () => this.wiring.store.getRepoWakeHead(this.repoIdentity)
     if (!this.dashboard) {
       this.say(
         `ab dispatch — watching ${this.opts.targetRepo} (capacity ${capacity}, ` +
@@ -6054,8 +6066,12 @@ class DispatchLoop {
         this.triageSampler?.poke()
       while (!this.watchStopped && !this.superseded) {
         let failed = false
+        // Read at tick start, never after it, so a wake that lands mid-tick
+        // still ends the following sleep early.
+        let baseline: string | undefined
         try {
           await this.prepareTickets()
+          if (wakeCheckMs !== undefined) baseline = await readWakeHead().catch(() => undefined)
           const report = await this.dispatcherTick(startup)
           this.printReport(report, this.harvestInFlight === undefined)
           startup = false
@@ -6072,7 +6088,25 @@ class DispatchLoop {
         if (this.ticketsPrepared) this.triageSampler?.poke()
         await this.syncHooks()
         if (this.watchStopped || this.superseded) break
-        await sleep(failed || this.pendingTickFailure ? Math.max(intervalMs, 1000) : intervalMs)
+        if (failed || this.pendingTickFailure) {
+          await delay(Math.max(intervalMs, 1000))
+        } else if (wakeCheckMs !== undefined && baseline !== undefined) {
+          await sleepUntilWake({
+            ms: intervalMs,
+            checkMs: wakeCheckMs,
+            baseline,
+            readHead: readWakeHead,
+            delay,
+            now: () => Date.now(),
+            stopped: () =>
+              this.watchStopped ||
+              this.superseded ||
+              this.opts.signal?.aborted === true ||
+              this.inputStop.signal.aborted,
+          })
+        } else {
+          await delay(intervalMs)
+        }
       }
       if (this.superseded) {
         this.warn('dispatcher superseded by another invocation — detaching')
