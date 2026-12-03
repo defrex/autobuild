@@ -12308,7 +12308,9 @@ export async function mergedReleaseReadBudget(): Promise<void> {
  * children of another node: each is one indexed store query plus reads of the
  * builds it names, never `listBuilds`, `getRepoBuildDigests` or another
  * repository listing, and reads zero event and repository rows. The view
- * holds no listing (it is never `refresh`ed), so nothing is served from one.
+ * is measured cold (never `refresh`ed, so nothing is served from a listing)
+ * and warm (after `refresh`), where no lookup visits an element of the
+ * epoch's cached roster.
  * Target resolution finds a node created under a pre-migration ticket id;
  * nested contribution discovery makes one keyed candidate lookup per child,
  * never a candidate scan, and keeps candidate order. Returns each lookup's
@@ -12510,16 +12512,42 @@ export async function nodeLookupReadBudget(): Promise<
       },
     }
     costs[n] = {}
-    for (const [name, run] of Object.entries(lookups)) {
-      await run()
-      const metrics = await measureStoreReads(store, async () => {
+    // Cold (no listing), then warm: after `refresh`, the epoch's listing
+    // serves named builds, and no lookup visits a roster element.
+    let visits = 0
+    for (const view of ['cold', 'warm'] as const) {
+      if (view === 'warm') {
+        await d.store.refresh()
+        const roster = Reflect.get(d.store, 'records') as unknown[]
+        Reflect.set(
+          d.store,
+          'records',
+          new Proxy(roster, {
+            get(target, key, receiver) {
+              if (typeof key === 'string' && /^\d+$/.test(key)) visits++
+              return Reflect.get(target, key, receiver)
+            },
+          }),
+        )
+      }
+      for (const [name, run] of Object.entries(lookups)) {
         await run()
-      })
-      for (const call of forbidden) expect([name, metrics.calls[call]]).toEqual([name, undefined])
-      expect([name, metrics.rows, metrics.repoRows]).toEqual([name, 0, 0])
-      for (const slug of Object.keys(metrics.slugs))
-        expect([name, slug.startsWith('done-') || slug === 'unrelated-node']).toEqual([name, false])
-      costs[n][name] = metrics.calls
+        visits = 0
+        const metrics = await measureStoreReads(store, async () => {
+          await run()
+        })
+        const label = `${name}:${view}`
+        expect([label, visits]).toEqual([label, 0])
+        for (const call of forbidden)
+          expect([label, metrics.calls[call]]).toEqual([label, undefined])
+        expect([label, metrics.rows, metrics.repoRows]).toEqual([label, 0, 0])
+        for (const slug of Object.keys(metrics.slugs))
+          expect([label, slug.startsWith('done-') || slug === 'unrelated-node']).toEqual([
+            label,
+            false,
+          ])
+        costs[n][label] = metrics.calls
+      }
     }
   }
   expect(costs[10_000]).toEqual(costs[100]!)
