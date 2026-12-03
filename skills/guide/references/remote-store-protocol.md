@@ -856,6 +856,7 @@ from one build's log:
 {
   "integrationAuditPending": true, // optional: kernel merge audit requested, not yet settled
   "slug": "ab-fix-login-3",
+  "priority": "urgent",             // optional: "urgent" | "high" | "low", omitted when normal
   "terminal": "done",               // optional: "done" | "aborted", omitted while the log has neither
   "observations": [                 // ascending-seq pairs for the log's observation.recorded events
     { "seq": 1, "ts": "2026-07-15T12:00:01.000Z" },
@@ -890,6 +891,12 @@ services always send it, possibly empty. The field is additive and keeps the
 protocol version: older clients ignore it. A client that needs it and gets an
 answer without it, from an older service, fails with a typed error instead of
 reading each build's facts.
+
+`priority` (`"urgent" | "high" | "low"`, omitted for `"normal"`, folded from
+`build.created` and `build.priority-set`) lets a bounded dispatcher sort woken
+builds by priority in Place 5 (`woken`) without reading each build's full facts.
+The field is additive and keeps the protocol version; older clients ignore it
+and older services that omit it fall back to `"normal"` ordering.
 
 `waitPending` (`true` while a declared ticket wait awaits the dispatcher's
 check) and `ticketWait` (`{id, escalation, tickets}` while an entered ticket
