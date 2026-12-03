@@ -61,6 +61,7 @@ export const SESSIONLESS_COMMANDS = new Set([
   'init',
   'connect',
   'disconnect',
+  'forge',
   'secrets',
   'accounts',
   'upgrade',
@@ -614,6 +615,21 @@ async function dispatch(argv: string[], deps: SessionlessCliDeps): Promise<numbe
         exec: deps.exec ?? spawnExec,
         print: stdout,
         json: parsed.flags.get('json') === true,
+      })
+      return 0
+    }
+    case 'forge': {
+      const { abForgeWebhook } = await import('./forge-webhook')
+      const usage = 'usage: ab forge webhook [--rotate]'
+      const parsed = parseArgs(rest, { rotate: 'boolean' }, usage)
+      if (parsed.positionals.length !== 1 || parsed.positionals[0] !== 'webhook')
+        throw new Error(usage)
+      await abForgeWebhook({
+        cwd: deps.workspacePath,
+        env: deps.processEnv ?? process.env,
+        exec: deps.exec ?? spawnExec,
+        print: stdout,
+        rotate: parsed.flags.get('rotate') === true,
       })
       return 0
     }

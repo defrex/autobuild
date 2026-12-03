@@ -10,6 +10,7 @@
  */
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { z } from 'zod'
+import type { ForgeWebhook, ForgeWebhookSpec } from '../ports/types'
 import type { BuildStore } from '../store/types'
 import type { WorkBuildQuery } from '../store/wake-index'
 
@@ -25,6 +26,10 @@ export const GITHUB_WEBHOOK_EVENTS = [
 ] as const
 
 export const GITHUB_WEBHOOK_CONTENT_TYPE = 'application/json'
+
+/** The hosted delivery route; a project's hook URL is this path plus its
+ * endpoint id on the service origin. */
+export const GITHUB_WEBHOOK_PATH = '/webhooks/v1/github/'
 
 /** How long a rotated-out signing key still verifies deliveries. */
 export const WEBHOOK_PREVIOUS_KEY_GRACE_MS = 24 * 60 * 60 * 1000
@@ -55,6 +60,38 @@ export const webhookKeyResponseSchema = z.strictObject({
   key: z.string().min(1).optional(),
 })
 export type WebhookKeyResponse = z.infer<typeof webhookKeyResponseSchema>
+
+/** The hook whose URL equals `url` exactly. */
+export function findWebhookByUrl(
+  hooks: readonly ForgeWebhook[],
+  url: string,
+): ForgeWebhook | undefined {
+  return hooks.find((hook) => hook.url === url)
+}
+
+/** The first hook delivering to `serviceOrigin`'s GitHub webhook route. */
+export function findHostedWebhook(
+  hooks: readonly ForgeWebhook[],
+  serviceOrigin: string,
+): ForgeWebhook | undefined {
+  const prefix = `${serviceOrigin}${GITHUB_WEBHOOK_PATH}`
+  return hooks.find((hook) => hook.url.startsWith(prefix))
+}
+
+export type WebhookDrift = 'events' | 'active' | 'contentType' | 'sslVerification'
+
+/** How `hook` differs from `spec`; events compare as sets. Empty when it
+ * matches. */
+export function webhookDrift(hook: ForgeWebhook, spec: ForgeWebhookSpec): WebhookDrift[] {
+  const drift: WebhookDrift[] = []
+  const have = new Set(hook.events)
+  const want = new Set(spec.events)
+  if (have.size !== want.size || [...want].some((event) => !have.has(event))) drift.push('events')
+  if (!hook.active) drift.push('active')
+  if (hook.contentType !== spec.contentType) drift.push('contentType')
+  if (!hook.sslVerification) drift.push('sslVerification')
+  return drift
+}
 
 const SIGNATURE = /^sha256=([0-9a-f]{64})$/
 

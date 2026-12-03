@@ -2,7 +2,15 @@ import { describe, expect, test } from 'bun:test'
 import type { EventWrite } from '../events/catalog'
 import { DISPATCHER, KERNEL } from '../events/envelope'
 import { MemoryBuildStore } from '../store/memory'
-import { signalGitHubDelivery, verifyGitHubSignature } from './github'
+import type { ForgeWebhook } from '../ports/types'
+import {
+  findHostedWebhook,
+  findWebhookByUrl,
+  GITHUB_WEBHOOK_PATH,
+  signalGitHubDelivery,
+  verifyGitHubSignature,
+  webhookDrift,
+} from './github'
 
 const REPO = 'acme/app'
 const SHA = (char: string) => char.repeat(40)
@@ -240,5 +248,50 @@ describe('signalGitHubDelivery', () => {
     expect(
       await deliver('push', { ref: 'refs/heads/ab/node', after: SHA('7'), deleted: false }),
     ).toEqual([])
+  })
+})
+
+describe('webhook matching', () => {
+  const ORIGIN = 'https://svc.example'
+  const hook = (url: string, over: Partial<ForgeWebhook> = {}): ForgeWebhook => ({
+    id: url,
+    url,
+    contentType: 'application/json',
+    events: ['push', 'issues'],
+    active: true,
+    sslVerification: true,
+    ...over,
+  })
+  const ours = `${ORIGIN}${GITHUB_WEBHOOK_PATH}${'e'.repeat(32)}`
+
+  test('by exact URL, and hosted hooks by origin plus the GitHub route', () => {
+    const hooks = [
+      hook('https://other.example/webhooks/v1/github/x'),
+      hook(`${ORIGIN}/webhooks/v1/other/x`),
+      hook(ours),
+    ]
+    expect(findWebhookByUrl(hooks, ours)?.url).toBe(ours)
+    expect(findWebhookByUrl(hooks, `${ours}/`)).toBeUndefined()
+    expect(findHostedWebhook(hooks, ORIGIN)?.url).toBe(ours)
+    expect(findHostedWebhook(hooks.slice(0, 2), ORIGIN)).toBeUndefined()
+  })
+
+  test('drift compares events as sets and names each difference', () => {
+    const spec = { url: ours, contentType: 'application/json' as const, events: ['issues', 'push'] }
+    expect(webhookDrift(hook(ours), spec)).toEqual([])
+    expect(webhookDrift(hook(ours, { events: ['push'] }), spec)).toEqual(['events'])
+    expect(webhookDrift(hook(ours, { events: ['push', 'issues', 'status'] }), spec)).toEqual([
+      'events',
+    ])
+    expect(
+      webhookDrift(
+        hook(ours, {
+          active: false,
+          contentType: 'application/x-www-form-urlencoded',
+          sslVerification: false,
+        }),
+        spec,
+      ),
+    ).toEqual(['active', 'contentType', 'sslVerification'])
   })
 })

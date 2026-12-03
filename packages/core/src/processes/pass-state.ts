@@ -37,6 +37,19 @@ export type OwedSweep = NonNullable<PassState['sweep']>
  * was; a later ticket makes it configurable (#1496). */
 export const FORGE_SAFETY_POLL_INTERVAL_MS = 0
 
+/** How often the dispatcher pings the hosted webhook (SPEC §8.10). */
+export const WEBHOOK_PING_INTERVAL_MS = 24 * 60 * 60 * 1000
+
+/** Whether a webhook ping is due: no reservation recorded (or an unparsable
+ * one), the latest at least a day old, or more than a day in the future
+ * (clock skew). */
+export function webhookPingDue(reservedAt: string | undefined, now: number): boolean {
+  if (reservedAt === undefined) return true
+  const at = Date.parse(reservedAt)
+  if (!Number.isFinite(at)) return true
+  return now - at >= WEBHOOK_PING_INTERVAL_MS || at - now > WEBHOOK_PING_INTERVAL_MS
+}
+
 /** A build that waits on the forge: an open PR, or a target that can move.
  * Every open build's janitor visit observes its target, distance and PR, and
  * the digest cannot tell a queued build from a running one, so every
