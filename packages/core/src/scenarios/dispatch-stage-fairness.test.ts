@@ -546,11 +546,11 @@ describe('every stage of a bounded pass gets a share of the window', () => {
     expect(sweep).toMatchObject({ items: 1, total: 4, stopped: 'share' })
     expect(await owed()).toEqual({ sweep: ['sweep-b', 'sweep-c', 'sweep-d'] })
     expect(await settled()).toBe(false)
-    // Served first next pass, sweep-d is admitted; the capacity reads of its
-    // admission are slow too, so sweep-a, now last, is owed in turn.
+    // Unreached candidates are served next pass. The parked sweep-a was
+    // reached already and has no new wake or obligation, so it is not reread.
     await invoke()
     expect(await settled()).toBe(true)
-    expect(await owed()).toEqual({ sweep: ['sweep-a'] })
+    expect((await owed())?.sweep).toBeUndefined()
     // A pass that reaches every candidate owes none.
     slow = false
     await invoke()
