@@ -96,8 +96,9 @@ items for half of the time left when they begin, the continuations stage for
 all of it, and the other stages for a quarter. Admission stops when intake's reserve begins, and intake stops
 claiming 5 s before the work deadline so its ticket scan completes. Loops whose items stay listed (settlement,
 hand-backs, dispatch recovery, resume and the lease sweep) carry on next
-invocation: execution settlement and the lease sweep serve the items they
-didn't reach first, and the others continue after the last item they started.
+invocation by recording their unreached identities as owed suffixes and
+serving them first. Historical cursor positions remain readable and clear once;
+canonical pass state emits empty `cursors`.
 Priority-ordered loops (node admission, start requests, ready tickets, ticket
 waits) keep their order.
 
@@ -113,6 +114,15 @@ The janitor doesn't walk every build. Each pass visits:
   pass, or once per `policy.forgeSafetyPollSeconds` (600 by default) while
   GitHub webhook delivery is verified (see [delivery health](#webhook-endpoint)).
 
+Refresh starts a lazy epoch without build listings. Named reads resolve only
+wake/due/pending/duty candidates, local changes and due safety identities. Full,
+backstop, owed, identity-coverage and degraded sweeps share the work-build index;
+settled history is excluded. Every nonterminal build qualifies for safety
+polling. Full discovery seeds the durable schedule, targeted passes preserve
+future entries they did not resolve, and overflow owes a sweep. An idle pass
+reads zero event rows and writes nothing, at constant store-read cost even in
+a fresh process with thousands of parked or settled builds.
+
 A visit's own bookkeeping writes never wake its build again, so an idle pass
 visits nothing. A full pass queues every work build and drains them over as
 many invocations as it takes; it follows missing pass state, a wake head below
@@ -120,7 +130,7 @@ the watermark (a reset store), and a repository wake such as pause, resume, a
 setting change or a configuration reload. A backstop sweep visits every work
 build at least once per `policy.dispatchBackstopSeconds` (3600 by default).
 If the wake reads fail, the pass visits every work build. The watermark,
-pending and retried builds, deferred work and loop positions are one latest-only
+pending and retried builds, the safety schedule, deferred work and owed suffixes are one latest-only
 `dispatcher.pass-state` fact, written at most once per invocation, in
 teardown, and only when it changed.
 

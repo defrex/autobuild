@@ -18,7 +18,6 @@
 import {
   MAX_PASS_STATE_PENDING,
   OWED_PASS_PARTS,
-  ROTATED_PASS_PARTS,
   type RepositoryEventPayload,
   type deferredWorkSchema,
 } from '../events/repository'
@@ -259,6 +258,9 @@ export interface PassOutcome {
   safetyIntervalMs: number
   /** Work entries that wait on the forge this pass. */
   forgeWaiting: ReadonlySet<string>
+  /** Entries actually resolved this pass; absent identities remain unknown.
+   * Omission preserves the legacy complete-set caller contract. */
+  observed?: ReadonlySet<string>
   /** Each visit's start position this pass: the build's `lastSeq` when its
    * visit first read its facts, keyed by slug (#1509). */
   visitCursors?: ReadonlyMap<string, number>
@@ -338,24 +340,36 @@ export function nextPassState(outcome: PassOutcome): PassState {
     retry = retry.slice(0, MAX_PASS_STATE_PENDING)
   }
   let safetyPolls: PassState['safetyPolls']
-  if (outcome.safetyIntervalMs > 0) {
+  {
     type Poll = NonNullable<PassState['safetyPolls']>[number]
     const polls = new Map((previous?.safetyPolls ?? []).map((poll) => [poll.slug, { ...poll }]))
     const next = new Date(outcome.now + outcome.safetyIntervalMs).toISOString()
     for (const slug of plan.safety)
-      if (outcome.finished.has(slug)) polls.set(slug, { ...polls.get(slug), slug, at: next })
-    // Every finished visit of a build that waits on the forge records where
-    // it started, so the next safety poll checks signals since then. A build
-    // with no entry yet was just visited: its poll comes due an interval on.
+      if (outcome.finished.has(slug) && outcome.safetyIntervalMs > 0)
+        polls.set(slug, { ...polls.get(slug), slug, at: next })
+    // Interval polling records each finished visit's start for signal
+    // checks. Per-pass polling retains identities without witnesses, as
+    // before: the first interval poll after verification starts a witness.
+    // An unseen open entry joins the schedule an interval from now.
     for (const [slug, seq] of outcome.visitCursors ?? []) {
       if (!outcome.finished.has(slug) || !outcome.forgeWaiting.has(slug)) continue
       const poll: Poll = polls.get(slug) ?? { slug, at: next }
-      polls.set(slug, { ...poll, seq })
+      polls.set(slug, outcome.safetyIntervalMs > 0 ? { ...poll, seq } : { slug, at: poll.at })
     }
+    for (const slug of outcome.forgeWaiting)
+      if (!polls.has(slug)) polls.set(slug, { slug, at: next })
     safetyPolls = [...polls.values()]
-      .filter(({ slug }) => outcome.forgeWaiting.has(slug))
+      .filter(
+        ({ slug }) =>
+          outcome.forgeWaiting.has(slug) ||
+          (outcome.observed !== undefined && !outcome.observed.has(slug)),
+      )
       .sort((a, b) => bySlug(a.slug, b.slug))
-      .slice(0, MAX_PASS_STATE_PENDING)
+    if (safetyPolls.length > MAX_PASS_STATE_PENDING) {
+      overflow = true
+      sweep = {}
+      safetyPolls = safetyPolls.slice(0, MAX_PASS_STATE_PENDING)
+    }
   }
   const watermark = plan.nextWatermark ?? previous?.watermark
   const repositoryWakeSeq = plan.nextRepositoryWakeSeq ?? previous?.repositoryWakeSeq
@@ -426,14 +440,10 @@ export function loadedPassState(facts: {
 
 /** The payload with a fixed key order and no undefined members, so two equal
  * states serialize identically. A reduced fact's `seq` is dropped, and so are
- * the retired cursors (`executions`, `sweep`, `janitor`) and empty owed
- * lists. */
+ * all historical cursors and empty owed lists. */
 export function canonicalPassState(state: PassState & { seq?: number }): PassState {
   const { deferred } = state
   const cursors: Record<string, string> = {}
-  const recordedCursors = state.cursors as Partial<Record<string, string>>
-  for (const key of [...ROTATED_PASS_PARTS].sort())
-    if (recordedCursors[key] !== undefined) cursors[key] = recordedCursors[key]
   const owed: PassStateOwed = {}
   for (const part of OWED_PASS_PARTS) {
     const slugs = state.owed?.[part]
@@ -503,10 +513,9 @@ export function passStateEqual(a: PassState | undefined, b: PassState | undefine
 }
 
 function retiredCursors(state: PassState): Record<string, string> {
-  const live = new Set<string>(ROTATED_PASS_PARTS)
   return Object.fromEntries(
     Object.entries(state.cursors as Record<string, string | undefined>).filter(
-      (entry): entry is [string, string] => !live.has(entry[0]) && entry[1] !== undefined,
+      (entry): entry is [string, string] => entry[1] !== undefined,
     ),
   )
 }
