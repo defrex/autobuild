@@ -324,10 +324,11 @@ source promise chains. Its build and journal facts come from persisted reduced
 values. Reads after an append or lost conditional append consult that boundary
 again, so no process-local memo suppresses a required delta. The adapter owns
 cache persistence and recovery; the view neither writes work bundles nor hydrates
-whole logs for decisions. The dispatcher's discovery (`refresh`) uses persisted
-build digests, including for settled builds. Within an epoch, a write or lease
-change through the view re-reads only that build's record and digest, never the
-whole roster. `buildEntries` serves named builds' records and digests for
+whole logs for decisions. Dispatcher `refresh` starts a lazy epoch without
+build discovery. Named entries use persisted digests; writes and change notes
+invalidate them, and a later epoch cannot serve stale roster entries.
+Explicit listing APIs initialize their full listing only when requested.
+`buildEntries` serves named builds' records and digests for
 the dispatcher's indexed node, target and attempt lookups: from the epoch's
 listing when it holds them clean, otherwise with one record and one
 persisted digest read each, and it never lists the roster. Operator passes discover through
@@ -918,16 +919,14 @@ configured or engaged. `openNodeEntries` lists the `node` duty query for
 (`targetEntries`) so unrelated nodes add no reads. Ready-ticket dedup uses the shared
 per-ticket indexed lookup (`ActiveTicketLookup`, detailed under Contract suites),
 independently of the capacity list, which omits idle builds.
-Stage fairness lives in `processes/pass-stages.ts` (pure: shares, rotation,
+Stage fairness lives in `processes/pass-stages.ts` (pure: shares, owed suffixes,
 the stage record and its rendering). `Dispatcher.runTick` wraps each stage in
 `runStage`, which hands its helpers a copy of the tick options whose
 `deadlineAt` is the stage's cut, and every per-item loop gates on `stageGate`,
 which stops at the invocation budget or, past the cut, after the part's first
-item. Rotated loops go through `rotated()`, which orders items after the
-position read from the pass state's `cursors`. Each started item's key becomes
-the live position at once, so a pass abandoned mid-visit still records where
-its loops reached. Execution settlement and the lease sweep go through
-`owedLoop()` instead (#1510): `owedFirst` serves the pass state's `owed` items
+item. Harvest and sandbox settlement, hand-backs, dispatch recovery, startup
+resume, execution settlement and the lease sweep all go through
+`owedLoop()`: `owedFirst` serves the pass state's `owed` items
 for that loop first, then the rest in cyclic slug order after the last
 recorded owed key, wrapping around. This keeps candidates omitted by the
 capped carry ahead of already-served candidates. `persistPassState` records
@@ -939,15 +938,15 @@ the wake reads and the work entries into the pass's visit order (pending,
 woken, fan-out to `nodeTargets`, an owed sweep's expansion, due, forge safety
 polls, then retries of visits an earlier pass started and did not finish,
 which stay last even when another category also selects them) and decides full passes and the backstop; `nextPassState` folds what the
-pass finished, the deferred work, the loop positions and the owed loops' items into the next state;
+pass finished, the deferred work and the owed loops' items into the next state;
 `loadedPassState` and `seedPassState` read it, or seed it from the legacy
 `dispatcher.work-deferred` and `dispatcher.pass-cursors` facts. Before any
 stage reads digests, `Dispatcher.readWakes` reads the wake head
 (`getRepoWakeHead`), the feed past the watermark when the head moved
 (`listBuildsChangedSince`) and the due index (`listWorkBuilds({ dueBy })`), and
 calls `RepoViewStore.noteChanged` for every slug they name so the view re-reads
-those records and digests after the head; a full pass also reconciles the work
-index with its cached snapshot. `janitorVisit` reports each build `finished` or
+those records and digests after the head. Sweep discovery shares one work-index
+expansion across the pass. `janitorVisit` reports each build `finished` or
 `retry`, and `persistPassState` writes the next state once a pass, only when it
 changed, through `writeHint`; `ab dispatch --once` calls it in bounded
 teardown, after the starts settle. For a hosted source each started visit also
@@ -955,13 +954,10 @@ runs the identity duty (`identityNeed`): it projects an open hosted build's
 canonical identity once in its life or releases a completed one, and a
 projection that cannot finish downgrades the visit to `retry`. The pass state's
 `identity` records the coverage key, and `covered` once a sweep drained under
-it; `planJanitorSelection` forces a sweep while it is missing. In a bounded pass `tickDigests()`
-lists unfiltered and `checkCompatibility` checks the build each decision acts
-on, memoized per pass. Execution settlement, continuations, hand-backs,
-dispatch recovery, startup resume, ticket waits and the lease sweep never read
-`tickDigests()`: execution settlement and ticket waits use the `execution`
-and `ticketWait` duty filters. Continuations, dispatch recovery and the lease
-sweep discover named candidates from wakes, due builds, pending/retry visits,
+it; `planJanitorSelection` forces a sweep while it is missing. Each named
+entry acted on passes the memoized mixed-version check. Execution settlement
+and ticket waits use the `execution` and `ticketWait` duty filters.
+Continuations, dispatch recovery and the lease sweep discover named candidates from wakes, due builds, pending/retry visits,
 sweep obligations, deferred carries, freshly settled executions and changes
 made earlier in the pass. Entries are read by name through the view and
 invalidated after writes; discovery never caches eligibility. Lease recovery
@@ -973,9 +969,16 @@ startup resume expands it regardless of the watermark. Janitor alone advances
 the sweep. Outstanding dispatch boundaries, pending wait requests and first-claim
 grace, configuration-repair retries and capacity waiters retain named pending
 work across fresh dispatcher invocations. Normal
-idle stages read no unrelated parked digest or facts. `RepoViewStore.refresh`
-still lists the fleet and janitor still uses `tickDigests()`; their whole-pass
-cost is separate. Each stage checks builds it acts on with `versionDeferred`,
+idle passes read no unrelated parked digest or facts. `RepoViewStore.refresh`
+refreshes repository facts and starts a lazy epoch, invalidating named entries
+and listing validity without build discovery. Janitor resolves named wake,
+due, pending/retry, locally changed and due safety identities, including a
+terminal child's node fan-out. Full discovery seeds the safety schedule for
+every nonterminal build; targeted passes preserve absent future entries and
+retire only confirmed ineligible entries. Overflow owes a sweep. Canonical
+pass state clears all historical cursors once and records owed suffixes.
+Whole-pass read budgets cover fresh processes, including refresh and
+persistence. Each stage checks builds it acts on with `versionDeferred`,
 sharing the same memo. `passSummary()` closes a stage still in flight as
 stopped by the deadline; bounded teardown in `cli/dispatch.ts` prints it and
 closes the open tick boundary with that partial summary under the cleanup
@@ -1834,7 +1837,7 @@ indexed reverse transport closure of current and retained probe questions, plus
 forward expansion of positive proofs. Contribution recovery precedes a reload of
 named evidence and a fresh landing source. Cost follows visited tickets, matching
 generations and proof closure, never unrelated historical builds or landings.
-`RepoViewStore.refresh` still owns its separately scoped repository listing.
+`RepoViewStore.refresh` performs no build listing; discovery resolves indexed names.
 Postgres updates the readiness row last in the event function.
 These are one-time migrations. The append transaction
 (`appendInTx` in SQLite, `appendLocked` in PostgreSQL) reads the node's facts

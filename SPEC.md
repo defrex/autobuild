@@ -2388,20 +2388,16 @@ the next pass classifies it again in its first stage and launches it if it is
 still a continuation. An unbounded pass has no continuations stage: the lease
 sweep and recovery launch next runs, ahead of admission and intake.
 
-Loops whose items stay listed after handling (harvest and operator-sandbox settlement,
-hand-back settlement, dispatch recovery and startup resume) visit their items
-in key order from the last item they started, so
-every item is reached within a bounded number of passes whatever order the
-listing returns; their positions are part of the pass state, so a pass the
-work deadline abandons mid-visit does not retry the visit cut short first.
-Execution settlement (the `execution` filter's open executions, bounded by the
-slot limit) and the lease sweep (open builds with no lease holder, plus builds
-whose lease due time passed) carry no position. Instead, a bounded pass
-records in the pass state's `owed` the items it listed and did not reach; the
-next bounded pass serves those first, then the rest in cyclic slug order
-after the last recorded owed key, wrapping around. Candidates omitted by the
-capped carry therefore stay ahead of already-served candidates, so every
-item is still reached within a bounded number of passes.
+Harvest and operator-sandbox settlement, hand-back settlement, dispatch recovery,
+startup resume, execution settlement and the lease sweep carry no live loop
+position. A bounded pass records in the pass state's `owed` the stable
+identities it discovered and did not reach. The next bounded pass resolves
+those obligations against current authoritative facts, serves them first,
+then serves the rest in cyclic key order after the last recorded owed key,
+wrapping around. Completed or disappeared identities drain; a gate before an
+item retains that item and its suffix. Candidates omitted by the capped carry
+stay ahead of already-served candidates. Historical cursor schemas remain
+readable, but canonical state emits empty `cursors`, clearing old positions once.
 Priority-ordered loops (node admission, start requests, ready
 tickets, parked admission, ticket waits) keep their order. In a bounded pass a
 node's integration receipts are recovered at the start of its own janitor
@@ -2468,9 +2464,8 @@ wake it handled, the backstop time, pending and retried builds and an owed sweep
 forge safety-poll schedule with each polled build's position at the start of its
 latest finished visit, the deferred work above unchanged (build carries
 with step and execution instance, parked admissions with their occupancy
-witness, start requests, ticket carries), the positions of the other rotated
-loops, the items the execution settlement and lease sweep loops owe, and, for a
-hosted ticket source, the identity coverage the source and recorded migration
+witness, start requests, ticket carries), the items each owed loop has yet to
+reach, and, for a hosted ticket source, the identity coverage the source and recorded migration
 count were earned under. Coverage is lost, forcing a fresh sweep, when the
 watermark is missing or regressed, pending overflows into a sweep, or the source
 or migrations change. A pass reads it once with the repository facts and writes it at most
@@ -3788,6 +3783,19 @@ signals (telemetry, observations)
    → dispatch                  (claim → spec import/author → name → workspace → launch build-runner)
    → build → PR → merge
 ```
+
+Dispatcher refresh starts a lazy epoch: it refreshes repository facts and
+invalidates named entry caches without listing builds or reading fleet digests.
+Normal passes resolve only names from wakes, due indexes, pending/retry work,
+duty queries, local changes and due safety polls. Sweeps share one
+`listWorkBuilds` expansion for full/reset/repository-wake, backstop, owed,
+identity-coverage and degraded discovery; settled history is never expanded.
+All nonterminal builds qualify for safety polling. Full discovery seeds their
+durable schedule; targeted discovery adds new open entries and retains future
+polls for absent identities. Only positive evidence retires an identity. Schedule
+overflow owes a sweep. Healthy idle passes read zero event rows, write nothing
+and cost the same across fresh processes at any parked or settled population.
+Explicit operator listings retain their complete-list contract.
 
 **Intake order.** When a slot is free, dispatch claims ready candidates by
 level, `urgent`, `high`, `normal` and then `low`, each level in the source's
