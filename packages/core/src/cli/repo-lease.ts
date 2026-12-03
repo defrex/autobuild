@@ -156,6 +156,7 @@ export const FORGE_READ_ALLOWLIST: readonly string[] = [
   'readFile',
   'readTree',
   'readBlob',
+  'inspectWebhooks',
 ]
 
 /** The forge's nested capability objects. */

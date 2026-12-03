@@ -52,6 +52,7 @@ Origin mode and Vercel Sandbox need an exported token. Never forward kernel cred
 | Contents: write | publishing branches |
 | Pull requests: write | opening and updating PRs |
 | Metadata, Administration: read | readiness checks |
+| Webhooks: read and write (optional) | `ab forge webhook` and the daily ping on a hosted store |
 
 A classic token on a private repository needs the `repo` scope instead. Validation doesn't guarantee a merge: branch protection, required checks, merge settings and permissions can still defer merge.
 
@@ -115,6 +116,14 @@ Reconciliation needs the optional `Forge.rewrite` group: immutable exact-SHA arc
 - `readBlob(oid)` returns the blob's exact bytes, verified against `oid`.
 
 Without them the dispatcher still dispatches; it reports `unavailable` once and captures no agent context.
+
+[Webhook registration](dispatcher-hosting.md#webhook-endpoint) and the daily ping need three optional capabilities:
+
+- `inspectWebhooks()` lists the repository's hooks and reports whether the credential can `manage` them, is `unknown` until a write settles it, or is `denied`. A refused listing reports `denied`; never throw for it.
+- `ensureWebhook(spec)` creates, verifies or repairs the hook whose URL equals `spec.url` exactly. A matching hook with no `spec.secret` is left unwritten. Any write needs `spec.secret`: without it, throw `ForgeWebhookSecretRequired` before writing.
+- `pingWebhook(id)` asks the forge to deliver a ping.
+
+Throw `ForgeWebhookDenied` (SDK, with `isForgeWebhookDenied`) when the forge refuses a write or ping. Without these capabilities `ab forge webhook` prints manual setup and the dispatcher sends no ping.
 
 Classify failures with `ForgeFailure` (API 1.8):
 
