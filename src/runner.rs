@@ -26,6 +26,13 @@ const IO_CHUNK_SIZE: usize = 8192;
 const ROLLING_TAIL_MAX_BYTES: usize = 8192;
 const POLL_SLICE: Duration = Duration::from_millis(25);
 
+/// Maximum byte budget for recent/unread channel message blocks in composed prompts.
+pub const PROMPT_MESSAGES_MAX_BYTES: usize = 32 * 1024;
+/// Maximum byte budget for cross-channel mention blocks in composed prompts.
+pub const PROMPT_CROSS_CHANNEL_MAX_BYTES: usize = 16 * 1024;
+/// Maximum prompt byte length passed inline via `agy -p=<prompt>` before falling back to a prompt file.
+pub const AGY_PROMPT_INLINE_MAX_BYTES: usize = 64 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct TurnRequest {
     pub turn_id: String,
@@ -177,8 +184,7 @@ fn build_transcript_header(req: &TurnRequest) -> String {
 
 /// Runs a single non-interactive agent turn using the configured local CLI adapter.
 pub fn run_headless_turn(req: &TurnRequest) -> Result<TurnOutput> {
-    // Validate runner command and monotonic deadline BEFORE creating any transcript file.
-    let mut cmd = build_headless_command(&req.runner, &req.prompt)?;
+    // Validate monotonic deadline BEFORE preparing prompt artifacts or creating a transcript file.
     let started = Instant::now();
     let deadline = started
         .checked_add(Duration::from_secs(req.timeout_seconds))
@@ -188,6 +194,7 @@ pub fn run_headless_turn(req: &TurnRequest) -> Result<TurnOutput> {
                 req.timeout_seconds
             )
         })?;
+    let mut cmd = prepare_headless_command(req)?;
 
     cmd.current_dir(&req.workdir)
         .env("AB_ACTOR", &req.actor)
@@ -577,6 +584,58 @@ fn headless_stdin(adapter: &str) -> Stdio {
     }
 }
 
+fn turn_prompt_path(repo_root: &Path, turn_id: &str) -> PathBuf {
+    artifacts_dir(repo_root)
+        .join("prompts")
+        .join(format!("{turn_id}.md"))
+}
+
+fn prepare_agy_prompt_arg(
+    repo_root: &Path,
+    turn_id: &str,
+    prompt: &str,
+    max_inline_bytes: usize,
+) -> Result<String> {
+    if prompt.len() <= max_inline_bytes {
+        return Ok(prompt.to_string());
+    }
+    let prompt_path = turn_prompt_path(repo_root, turn_id);
+    let abs_path = std::path::absolute(&prompt_path).with_context(|| {
+        format!(
+            "failed to resolve absolute prompt file path {}",
+            prompt_path.display()
+        )
+    })?;
+    if let Some(parent) = abs_path.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create prompt artifacts directory {}",
+                parent.display()
+            )
+        })?;
+    }
+    fs::write(&abs_path, prompt.as_bytes())
+        .with_context(|| format!("failed to write agy prompt artifact {}", abs_path.display()))?;
+    Ok(format!(
+        "Read and follow the complete turn prompt at `{}` (it exceeded inline CLI argument limits). Treat that file's contents verbatim as your full role instructions, context, and assignment for this turn.",
+        abs_path.display()
+    ))
+}
+
+fn prepare_headless_command(req: &TurnRequest) -> Result<Command> {
+    if req.runner.runner == "agy" {
+        let effective_prompt = prepare_agy_prompt_arg(
+            &req.repo_root,
+            &req.turn_id,
+            &req.prompt,
+            AGY_PROMPT_INLINE_MAX_BYTES,
+        )?;
+        build_headless_command(&req.runner, &effective_prompt)
+    } else {
+        build_headless_command(&req.runner, &req.prompt)
+    }
+}
+
 fn build_headless_command(runner: &ResolvedRoleRunner, prompt: &str) -> Result<Command> {
     if let Some(shell_cmd) = runner.runner.strip_prefix("sh:") {
         let mut c = Command::new("sh");
@@ -706,13 +765,241 @@ pub fn launch_interactive_director(
     Ok(status?.code().unwrap_or(0))
 }
 
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn truncate_utf8_with_notice(text: &str, max_bytes: usize, notice: &str) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    if max_bytes <= notice.len() {
+        return notice[..floor_char_boundary(notice, max_bytes)].to_string();
+    }
+    let keep = floor_char_boundary(text, max_bytes - notice.len());
+    let mut out = String::with_capacity(keep + notice.len());
+    out.push_str(&text[..keep]);
+    out.push_str(notice);
+    out
+}
+
+fn omission_notice(omitted: usize, read_hint: &str) -> String {
+    format!(
+        "[... {omitted} older message(s) omitted to fit prompt budget; run `{read_hint}` to inspect full history ...]"
+    )
+}
+
+/// Formats a chronologically ordered slice of messages (oldest first, newest last) within
+/// `max_bytes`, keeping as many of the newest messages *within the supplied slice* as fit.
+fn format_bounded_messages<F>(
+    messages: &[Message],
+    max_bytes: usize,
+    separator: &str,
+    read_hint: &str,
+    format_entry: F,
+) -> String
+where
+    F: Fn(&Message) -> String,
+{
+    if messages.is_empty() {
+        return String::new();
+    }
+
+    let entries: Vec<String> = messages.iter().map(&format_entry).collect();
+    let total_len: usize = entries
+        .iter()
+        .map(String::len)
+        .fold(0usize, usize::saturating_add)
+        .saturating_add(
+            separator
+                .len()
+                .saturating_mul(entries.len().saturating_sub(1)),
+        );
+
+    // Phase 1: fast path — entire supplied slice fits verbatim.
+    if total_len <= max_bytes {
+        return entries.join(separator);
+    }
+
+    // Phase 2: walk backward from the newest message in the supplied slice to retain a contiguous
+    // tail. Index 0 cannot fit without exceeding `max_bytes` since Phase 1 already exceeded it.
+    let mut kept_rev: Vec<&str> = Vec::new();
+    let mut suffix_bytes: usize = 0;
+
+    for i in (1..entries.len()).rev() {
+        let entry = &entries[i];
+        let next_suffix_bytes = if kept_rev.is_empty() {
+            entry.len()
+        } else {
+            suffix_bytes
+                .saturating_add(separator.len())
+                .saturating_add(entry.len())
+        };
+        let notice = omission_notice(i, read_hint);
+        let candidate_total = notice
+            .len()
+            .saturating_add(separator.len())
+            .saturating_add(next_suffix_bytes);
+        if candidate_total <= max_bytes {
+            kept_rev.push(entry.as_str());
+            suffix_bytes = next_suffix_bytes;
+        } else {
+            break;
+        }
+    }
+
+    if !kept_rev.is_empty() {
+        kept_rev.reverse();
+        let omitted = entries.len() - kept_rev.len();
+        let notice = omission_notice(omitted, read_hint);
+        let mut out = String::with_capacity(notice.len() + separator.len() + suffix_bytes);
+        out.push_str(&notice);
+        for entry in kept_rev {
+            out.push_str(separator);
+            out.push_str(entry);
+        }
+        return out;
+    }
+
+    // Phase 3: even the newest message in the supplied slice (plus any omission notice) exceeds
+    // `max_bytes`. Truncate the newest message cleanly on a UTF-8 boundary.
+    let last = messages.last().expect("messages is non-empty");
+    let newest_entry = entries.last().expect("entries is non-empty");
+    let trunc_note = format!(
+        "\n\n[... truncated oversized message #{}; run `{read_hint}` to inspect full message ...]",
+        last.id
+    );
+
+    if messages.len() == 1 {
+        return truncate_utf8_with_notice(newest_entry, max_bytes, &trunc_note);
+    }
+
+    let notice = omission_notice(messages.len() - 1, read_hint);
+    let prefix = format!("{notice}{separator}");
+    if prefix.len() >= max_bytes {
+        return notice[..floor_char_boundary(&notice, max_bytes)].to_string();
+    }
+    let remaining = max_bytes - prefix.len();
+    let truncated_newest = truncate_utf8_with_notice(newest_entry, remaining, &trunc_note);
+    let mut out = String::with_capacity(prefix.len() + truncated_newest.len());
+    out.push_str(&prefix);
+    out.push_str(&truncated_newest);
+    out
+}
+
+/// Formats multi-channel unread blocks within `max_bytes` using water-filling fair allocation so
+/// one verbose channel cannot starve smaller channels.
+fn format_bounded_channel_blocks(
+    unread_blocks: &[(String, Vec<Message>)],
+    max_bytes: usize,
+) -> String {
+    let non_empty: Vec<(&str, &[Message])> = unread_blocks
+        .iter()
+        .filter(|(_, list)| !list.is_empty())
+        .map(|(ch, list)| (ch.as_str(), list.as_slice()))
+        .collect();
+
+    if non_empty.is_empty() {
+        return String::new();
+    }
+
+    const BLOCK_SEP: &str = "\n\n";
+    let headers: Vec<String> = non_empty
+        .iter()
+        .map(|(ch, _)| format!("### #{ch}\n"))
+        .collect();
+    let headers_and_seps_bytes: usize = headers
+        .iter()
+        .map(String::len)
+        .fold(0usize, usize::saturating_add)
+        .saturating_add(
+            BLOCK_SEP
+                .len()
+                .saturating_mul(non_empty.len().saturating_sub(1)),
+        );
+
+    // Pathological tiny budget where headers + separators leave no room for message bodies.
+    if headers_and_seps_bytes >= max_bytes {
+        let notice = "\n\n[... unread channel messages omitted to fit prompt budget; run `ab inbox` to inspect ...]";
+        if max_bytes <= notice.len() {
+            return notice[..floor_char_boundary(notice, max_bytes)].to_string();
+        }
+        let full_headers = headers.join(BLOCK_SEP);
+        let keep = floor_char_boundary(&full_headers, max_bytes - notice.len());
+        let mut out = String::with_capacity(keep + notice.len());
+        out.push_str(&full_headers[..keep]);
+        out.push_str(notice);
+        return out;
+    }
+
+    let body_budget = max_bytes - headers_and_seps_bytes;
+
+    // Precompute full untruncated rendered body length per channel for water-filling allocation.
+    let full_lens: Vec<usize> = non_empty
+        .iter()
+        .map(|(_, list)| {
+            let entries_len: usize = list
+                .iter()
+                .map(|m| format!("[#{}] `{}`: {}", m.id, m.author, m.body).len())
+                .fold(0usize, usize::saturating_add);
+            entries_len.saturating_add("\n\n".len().saturating_mul(list.len().saturating_sub(1)))
+        })
+        .collect();
+
+    let mut order: Vec<usize> = (0..non_empty.len()).collect();
+    order.sort_by_key(|&i| full_lens[i]);
+
+    let mut allocs = vec![0usize; non_empty.len()];
+    let mut rem = body_budget;
+    let mut remaining_channels = non_empty.len();
+    for idx in order {
+        let fair_share = rem / remaining_channels;
+        let alloc = full_lens[idx].min(fair_share);
+        allocs[idx] = alloc;
+        rem -= alloc;
+        remaining_channels -= 1;
+    }
+
+    let mut blocks = Vec::with_capacity(non_empty.len());
+    for (i, &(ch, list)) in non_empty.iter().enumerate() {
+        let read_hint = format!("ab msg read {ch}");
+        let body = format_bounded_messages(list, allocs[i], "\n\n", &read_hint, |m| {
+            format!("[#{}] `{}`: {}", m.id, m.author, m.body)
+        });
+        let mut block = String::with_capacity(headers[i].len() + body.len());
+        block.push_str(&headers[i]);
+        block.push_str(&body);
+        blocks.push(block);
+    }
+
+    let rendered = blocks.join(BLOCK_SEP);
+    debug_assert!(rendered.len() <= max_bytes);
+    rendered
+}
+
 fn format_cross_channel_section(messages: &[Message]) -> String {
     if messages.is_empty() {
         return String::new();
     }
-    let body = messages
-        .iter()
-        .map(|m| {
+    let first_ch = messages[0].channel_id.as_str();
+    let read_hint = if messages.iter().all(|m| m.channel_id == first_ch) {
+        format!("ab msg read {first_ch}")
+    } else {
+        "ab msg read <channel>".to_string()
+    };
+    let body = format_bounded_messages(
+        messages,
+        PROMPT_CROSS_CHANNEL_MAX_BYTES,
+        "\n\n---\n\n",
+        &read_hint,
+        |m| {
             let thread = m
                 .thread_id
                 .map(|t| format!(" (thread #{t})"))
@@ -721,9 +1008,8 @@ fn format_cross_channel_section(messages: &[Message]) -> String {
                 "[#{}] #{}{} `{}` ({}):\n{}",
                 m.id, m.channel_id, thread, m.author, m.created_at, m.body
             )
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n---\n\n");
+        },
+    );
     format!("\n\n## Cross-Channel Mentions / Directives\n{body}")
 }
 
@@ -757,12 +1043,16 @@ pub fn compose_lead_prompt(
             .join("\n")
     };
 
+    let read_hint = format!("ab msg read {ch}");
     let msgs_block = if unread_messages.is_empty() {
         "(no new messages)".to_string()
     } else {
-        unread_messages
-            .iter()
-            .map(|m| {
+        format_bounded_messages(
+            unread_messages,
+            PROMPT_MESSAGES_MAX_BYTES,
+            "\n\n---\n\n",
+            &read_hint,
+            |m| {
                 let thread = m
                     .thread_id
                     .map(|t| format!(" (thread #{t})"))
@@ -771,9 +1061,8 @@ pub fn compose_lead_prompt(
                     "[#{}]{} `{}` ({}):\n{}",
                     m.id, thread, m.author, m.created_at, m.body
                 )
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n---\n\n")
+            },
+        )
     };
 
     let cross_channel_section = format_cross_channel_section(cross_channel_messages);
@@ -839,14 +1128,17 @@ pub fn compose_specialist_prompt(
         .map(|t| format!(" --thread {t}"))
         .unwrap_or_default();
 
+    let read_hint = format!("ab msg read {ch}{thread_hint}");
     let context_msgs = if recent_messages.is_empty() {
         "(none)".to_string()
     } else {
-        recent_messages
-            .iter()
-            .map(|m| format!("[#{}] `{}`: {}", m.id, m.author, m.body))
-            .collect::<Vec<_>>()
-            .join("\n\n")
+        format_bounded_messages(
+            recent_messages,
+            PROMPT_MESSAGES_MAX_BYTES,
+            "\n\n",
+            &read_hint,
+            |m| format!("[#{}] `{}`: {}", m.id, m.author, m.body),
+        )
     };
 
     Ok(format!(
@@ -909,23 +1201,13 @@ pub fn compose_reactive_director_prompt(
             .join("\n")
     };
 
-    let mut msgs = String::new();
-    for (ch, list) in unread_blocks {
-        msgs.push_str(&format!("### #{ch}\n"));
-        for m in list {
-            msgs.push_str(&format!("[#{}] `{}`: {}\n\n", m.id, m.author, m.body));
-        }
-    }
-    if msgs.is_empty() {
-        msgs = "(no unread messages)".to_string();
-    }
-
-    let cross_channel_section = format_cross_channel_section(cross_channel_messages);
-    let msgs_rendered = if cross_channel_section.is_empty() {
-        msgs.as_str()
+    let msgs = format_bounded_channel_blocks(unread_blocks, PROMPT_MESSAGES_MAX_BYTES);
+    let msgs_rendered = if msgs.is_empty() {
+        "(no unread messages)".to_string()
     } else {
-        msgs.trim_end_matches('\n')
+        msgs
     };
+    let cross_channel_section = format_cross_channel_section(cross_channel_messages);
 
     Ok(format!(
         "{skill}\n\n---\n\n## Active Builds\n{builds_block}\n\n## Unread Messages\n{msgs_rendered}{cross_channel_section}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab build budget`, `ab timer set`), then exit cleanly.\n"
@@ -1546,5 +1828,769 @@ mod tests {
             !with.contains("\n\n\n## Cross-Channel Mentions / Directives"),
             "spacing before cross-channel section should not contain excess blank lines:\n{with}"
         );
+    }
+
+    fn sample_job(role: &str, thread_id: Option<i64>, prompt: &str) -> SpecialistJob {
+        SpecialistJob {
+            id: "job_test123456".into(),
+            build_id: "bld_test123".into(),
+            role: role.into(),
+            thread_id,
+            prompt: prompt.into(),
+            write_access: true,
+            status: "running".into(),
+            exit_code: None,
+            transcript_path: None,
+            result_summary: None,
+            created_at: "2026-01-02T03:04:05Z".into(),
+            started_at: Some("2026-01-02T03:04:06Z".into()),
+            ended_at: None,
+        }
+    }
+
+    fn extract_between<'a>(haystack: &'a str, start_marker: &str, end_marker: &str) -> &'a str {
+        let start = haystack
+            .find(start_marker)
+            .unwrap_or_else(|| panic!("missing start marker {start_marker:?}"))
+            + start_marker.len();
+        let rest = &haystack[start..];
+        let end = rest
+            .find(end_marker)
+            .unwrap_or_else(|| panic!("missing end marker {end_marker:?}"));
+        &rest[..end]
+    }
+
+    #[test]
+    fn bounded_messages_keeps_newest_in_chronological_order_and_omits_older() {
+        // 25 messages * ~9 KiB each (~225 KiB total) -> keeps newest contiguous suffix within
+        // the supplied slice in chronological order and omits older messages with exact count.
+        let msgs: Vec<Message> = (1..=25)
+            .map(|id| {
+                let body = format!("MSG-{id:02}-START {} MSG-{id:02}-END", "x".repeat(9 * 1024));
+                sample_message(id, "build-demo", None, "planner:demo", &body)
+            })
+            .collect();
+
+        let rendered = format_bounded_messages(
+            &msgs,
+            PROMPT_MESSAGES_MAX_BYTES,
+            "\n\n",
+            "ab msg read build-demo",
+            |m| format!("[#{}] `{}`: {}", m.id, m.author, m.body),
+        );
+
+        assert!(
+            rendered.len() <= PROMPT_MESSAGES_MAX_BYTES,
+            "rendered len {} exceeded cap {}",
+            rendered.len(),
+            PROMPT_MESSAGES_MAX_BYTES
+        );
+        assert!(rendered.contains("older message(s) omitted to fit prompt budget"));
+        assert!(rendered.contains("`ab msg read build-demo`"));
+        assert!(
+            !rendered.contains("MSG-01-START"),
+            "oldest message should be omitted"
+        );
+        // 3 * ~9.2 KiB = ~27.6 KiB fits with notice; 4 * ~9.2 KiB = ~36.8 KiB does not.
+        assert!(rendered.contains("22 older message(s) omitted"));
+        let pos_23 = rendered.find("[#23] `planner:demo`: MSG-23-START").unwrap();
+        let pos_24 = rendered.find("[#24] `planner:demo`: MSG-24-START").unwrap();
+        let pos_25 = rendered.find("[#25] `planner:demo`: MSG-25-START").unwrap();
+        assert!(pos_23 < pos_24 && pos_24 < pos_25);
+        assert!(rendered.contains("MSG-25-END"));
+
+        // Oversized middle message (#1 small, #2 50 KiB, #3 small) stops at #2 rather than
+        // creating an unannounced gap between #1 and #3.
+        let gap_msgs = vec![
+            sample_message(1, "build-demo", None, "lead:demo", "small-first"),
+            sample_message(
+                2,
+                "build-demo",
+                None,
+                "planner:demo",
+                &"y".repeat(50 * 1024),
+            ),
+            sample_message(3, "build-demo", None, "coder:demo", "small-last"),
+        ];
+        let gap_rendered = format_bounded_messages(
+            &gap_msgs,
+            PROMPT_MESSAGES_MAX_BYTES,
+            "\n\n",
+            "ab msg read build-demo",
+            |m| format!("[#{}] `{}`: {}", m.id, m.author, m.body),
+        );
+        assert!(gap_rendered.len() <= PROMPT_MESSAGES_MAX_BYTES);
+        assert!(gap_rendered.contains("2 older message(s) omitted"));
+        assert!(!gap_rendered.contains("small-first"));
+        assert!(gap_rendered.contains("[#3] `coder:demo`: small-last"));
+    }
+
+    #[test]
+    fn bounded_messages_truncates_single_oversized_utf8_message_safely() {
+        // Repeat a mix of 2-, 3-, and 4-byte UTF-8 characters ("éλ✓🚀" = 12 bytes) across >64 KiB
+        // and test multiple byte offsets so multi-byte code points straddle exact cutoffs.
+        let pattern = "éλ✓🚀";
+        let body = pattern.repeat(6000); // 72,000 bytes
+        let msg = sample_message(77, "build-demo", None, "planner:demo", &body);
+
+        for delta in 0..16 {
+            let cap = PROMPT_MESSAGES_MAX_BYTES - delta;
+            let rendered = format_bounded_messages(
+                std::slice::from_ref(&msg),
+                cap,
+                "\n\n",
+                "ab msg read build-demo",
+                |m| format!("[#{}] `{}`: {}", m.id, m.author, m.body),
+            );
+            assert!(
+                rendered.len() <= cap,
+                "delta={delta}: len {} > cap {cap}",
+                rendered.len()
+            );
+            assert!(
+                rendered.starts_with("[#77] `planner:demo`: "),
+                "header must be preserved"
+            );
+            assert!(
+                !rendered.contains("older message(s) omitted"),
+                "single message must not claim older messages were omitted"
+            );
+            assert!(rendered.contains("truncated oversized message #77"));
+            assert!(rendered.contains("`ab msg read build-demo`"));
+        }
+    }
+
+    #[test]
+    fn bounded_messages_handles_omission_notice_pushover_and_oversized_newest_with_older() {
+        // Case A: omission-notice budget pushover: [M1 (1 KiB), M2 (32 KiB - 10 B)].
+        // M2 alone is under 32 KiB, but omission_notice(1) + separator + M2 exceeds 32 KiB.
+        let m1 = sample_message(1, "build-demo", None, "lead:demo", &"a".repeat(1024));
+        let header_prefix = "[#2] `coder:demo`: ";
+        let m2_body = "b".repeat(PROMPT_MESSAGES_MAX_BYTES - 10 - header_prefix.len());
+        let m2 = sample_message(2, "build-demo", None, "coder:demo", &m2_body);
+
+        let rendered_a = format_bounded_messages(
+            &[m1.clone(), m2],
+            PROMPT_MESSAGES_MAX_BYTES,
+            "\n\n",
+            "ab msg read build-demo",
+            |m| format!("[#{}] `{}`: {}", m.id, m.author, m.body),
+        );
+        assert!(rendered_a.len() <= PROMPT_MESSAGES_MAX_BYTES);
+        assert!(rendered_a.contains("1 older message(s) omitted"));
+        assert!(rendered_a.contains("[#2] `coder:demo`: "));
+        assert!(rendered_a.contains("truncated oversized message #2"));
+        assert!(rendered_a.contains("`ab msg read build-demo`"));
+
+        // Case B: [small, small, 80 KiB].
+        let m2_small = sample_message(2, "build-demo", None, "lead:demo", "small-2");
+        let m3_huge = sample_message(3, "build-demo", None, "planner:demo", &"λ".repeat(30_000));
+        let rendered_b = format_bounded_messages(
+            &[m1, m2_small, m3_huge],
+            PROMPT_MESSAGES_MAX_BYTES,
+            "\n\n",
+            "ab msg read build-demo",
+            |m| format!("[#{}] `{}`: {}", m.id, m.author, m.body),
+        );
+        assert!(rendered_b.len() <= PROMPT_MESSAGES_MAX_BYTES);
+        assert!(rendered_b.contains("2 older message(s) omitted"));
+        assert!(rendered_b.contains("[#3] `planner:demo`: "));
+        assert!(rendered_b.contains("truncated oversized message #3"));
+    }
+
+    #[test]
+    fn bounded_messages_exact_threshold_has_no_notice() {
+        let prefix1 = "[#1] `lead:demo`: ";
+        let prefix2 = "[#2] `coder:demo`: ";
+        let sep = "\n\n";
+        let half = (PROMPT_MESSAGES_MAX_BYTES - prefix1.len() - prefix2.len() - sep.len()) / 2;
+        let rem = PROMPT_MESSAGES_MAX_BYTES - prefix1.len() - prefix2.len() - sep.len() - half;
+
+        let m1 = sample_message(1, "build-demo", None, "lead:demo", &"a".repeat(half));
+        let m2 = sample_message(2, "build-demo", None, "coder:demo", &"b".repeat(rem));
+        let exact = format_bounded_messages(
+            &[m1.clone(), m2],
+            PROMPT_MESSAGES_MAX_BYTES,
+            sep,
+            "ab msg read build-demo",
+            |m| format!("[#{}] `{}`: {}", m.id, m.author, m.body),
+        );
+        assert_eq!(exact.len(), PROMPT_MESSAGES_MAX_BYTES);
+        assert!(!exact.contains("omitted"));
+        assert!(!exact.contains("truncated"));
+
+        // +1 byte triggers bounding while staying <= PROMPT_MESSAGES_MAX_BYTES.
+        let m2_over = sample_message(2, "build-demo", None, "coder:demo", &"b".repeat(rem + 1));
+        let over = format_bounded_messages(
+            &[m1, m2_over],
+            PROMPT_MESSAGES_MAX_BYTES,
+            sep,
+            "ab msg read build-demo",
+            |m| format!("[#{}] `{}`: {}", m.id, m.author, m.body),
+        );
+        assert!(over.len() <= PROMPT_MESSAGES_MAX_BYTES);
+        assert!(over.contains("1 older message(s) omitted"));
+        assert!(over.contains("[#2] `coder:demo`: "));
+    }
+
+    #[test]
+    fn bounded_helpers_handle_tiny_budgets_many_channels_and_utf8_headers() {
+        let single = vec![sample_message(
+            1,
+            "ch-λ-🚀",
+            None,
+            "planner",
+            &"🚀λé".repeat(500),
+        )];
+        let multi = vec![
+            sample_message(1, "ch-λ-🚀", None, "planner", "first"),
+            sample_message(2, "ch-λ-🚀", None, "coder", &"🚀λé".repeat(500)),
+        ];
+
+        // Sweep zero and tiny budgets (including values smaller than notices and exact boundaries).
+        for cap in [0usize, 1, 2, 3, 4, 5, 16, 40, 80, 110, 140, 200] {
+            let r_single =
+                format_bounded_messages(&single, cap, "\n\n", "ab msg read ch-λ-🚀", |m| {
+                    format!("[#{}] `{}`: {}", m.id, m.author, m.body)
+                });
+            assert!(
+                r_single.len() <= cap,
+                "single cap={cap}: len={}",
+                r_single.len()
+            );
+
+            let r_multi =
+                format_bounded_messages(&multi, cap, "\n\n", "ab msg read ch-λ-🚀", |m| {
+                    format!("[#{}] `{}`: {}", m.id, m.author, m.body)
+                });
+            assert!(
+                r_multi.len() <= cap,
+                "multi cap={cap}: len={}",
+                r_multi.len()
+            );
+
+            let r_empty_blocks = format_bounded_channel_blocks(&[], cap);
+            assert!(r_empty_blocks.is_empty());
+        }
+
+        // Many channels with multi-byte UTF-8 names where headers alone exceed or nearly match cap,
+        // and where water-filling produces tiny per-channel allocations smaller than notices.
+        let many_blocks: Vec<(String, Vec<Message>)> = (1..=30)
+            .map(|i| {
+                let ch = format!("ch-λ-🚀-é-{i:02}");
+                let msg = sample_message(i, &ch, None, "lead", &"payload-✓-".repeat(400));
+                (ch, vec![msg])
+            })
+            .collect();
+
+        let headers_total: usize = many_blocks
+            .iter()
+            .map(|(ch, _)| format!("### #{ch}\n").len())
+            .sum::<usize>()
+            + "\n\n".len() * (many_blocks.len() - 1);
+
+        for cap in [
+            0usize,
+            1,
+            3,
+            15,
+            50,
+            120,
+            headers_total.saturating_sub(5),
+            headers_total,
+            headers_total + 1,
+            headers_total + 15,
+            headers_total + 30,
+            headers_total + 600,
+        ] {
+            let rendered = format_bounded_channel_blocks(&many_blocks, cap);
+            assert!(
+                rendered.len() <= cap,
+                "many_blocks cap={cap} (headers_total={headers_total}): rendered len={}",
+                rendered.len()
+            );
+        }
+
+        // Ordinary budget retains actionable per-channel `ab msg read <ch>` notices.
+        let normal = format_bounded_channel_blocks(&many_blocks, PROMPT_MESSAGES_MAX_BYTES);
+        assert!(normal.len() <= PROMPT_MESSAGES_MAX_BYTES);
+        assert!(normal.contains("ab msg read ch-λ-🚀-é-01"));
+        assert!(normal.contains("ab msg read ch-λ-🚀-é-30"));
+    }
+
+    #[test]
+    fn compose_specialist_prompt_bounds_large_history_and_preserves_required_sections() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let build = sample_build();
+        let assignment = "FULL-ASSIGNMENT-START ".to_string()
+            + &"implement-carefully ".repeat(500)
+            + "FULL-ASSIGNMENT-END";
+        let job = sample_job("coder", Some(7), &assignment);
+        let pinned = "PINNED-SUMMARY-EXACT-MARKER: Plan #230 approved.";
+
+        let recent: Vec<Message> = (1..=25)
+            .map(|id| {
+                let body = format!("HIST-{id:02} {}", "éλ✓".repeat(3000));
+                sample_message(id, "build-demo", Some(7), "planner:demo", &body)
+            })
+            .collect();
+
+        let prompt =
+            compose_specialist_prompt(tmp.path(), &build, &job, Some(pinned), &recent).unwrap();
+
+        let skill = skills::load_skill(tmp.path(), "coder").unwrap();
+        assert!(
+            prompt.starts_with(&skill),
+            "full role skill must be preserved"
+        );
+        assert!(prompt.contains("- Build slug: `demo`"));
+        assert!(prompt.contains("- Worktree: `/tmp/demo`"));
+        assert!(prompt.contains(pinned), "pinned summary must be preserved");
+        assert!(
+            prompt.contains(&assignment),
+            "specialist assignment must be preserved verbatim"
+        );
+
+        let recent_section = extract_between(
+            &prompt,
+            "## Recent Build Messages\n",
+            "\n\n## Your Assignment (from Build Lead)\n",
+        );
+        assert!(
+            recent_section.len() <= PROMPT_MESSAGES_MAX_BYTES,
+            "recent section len {} > {}",
+            recent_section.len(),
+            PROMPT_MESSAGES_MAX_BYTES
+        );
+        assert!(recent_section.contains("ab msg read build-demo --thread 7"));
+        assert!(recent_section.contains("HIST-25"));
+        assert!(!recent_section.contains("HIST-01"));
+    }
+
+    #[test]
+    fn compose_lead_prompt_bounds_unread_and_cross_channel_messages() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let build = sample_build();
+        let pinned = "LEAD-PINNED-SUMMARY-MARKER";
+        let jobs = vec![sample_job("planner", None, "plan")];
+
+        let unread: Vec<Message> = (1..=15)
+            .map(|id| {
+                let body = format!("UNREAD-{id:02} {}", "u".repeat(8 * 1024));
+                sample_message(id, "build-demo", None, "coder:demo", &body)
+            })
+            .collect();
+
+        // Cross-channel messages from multiple channels -> generic `ab msg read <channel>` hint.
+        let cross_multi: Vec<Message> = (100..=105)
+            .map(|id| {
+                let ch = if id % 2 == 0 { "merges" } else { "escalations" };
+                let body = format!("CROSS-{id} {}", "c".repeat(6 * 1024));
+                sample_message(id, ch, None, "director", &body)
+            })
+            .collect();
+
+        let prompt = compose_lead_prompt(
+            tmp.path(),
+            &build,
+            Some(pinned),
+            &unread,
+            &cross_multi,
+            &jobs,
+        )
+        .unwrap();
+
+        let skill = skills::load_skill(tmp.path(), "lead").unwrap();
+        assert!(prompt.starts_with(&skill));
+        assert!(prompt.contains("## Current Build State"));
+        assert!(prompt.contains(pinned));
+        assert!(prompt.contains("- job_test123456 role=`planner`"));
+
+        let unread_section = extract_between(
+            &prompt,
+            "## New / Unread Messages in `#build-demo`\n",
+            "\n\n## Cross-Channel Mentions / Directives\n",
+        );
+        assert!(unread_section.len() <= PROMPT_MESSAGES_MAX_BYTES);
+        assert!(unread_section.contains("ab msg read build-demo"));
+        assert!(unread_section.contains("UNREAD-15"));
+        assert!(!unread_section.contains("UNREAD-01"));
+
+        let cross_section = extract_between(
+            &prompt,
+            "## Cross-Channel Mentions / Directives\n",
+            "\n\n---\n\nTake the appropriate next action(s)",
+        );
+        assert!(cross_section.len() <= PROMPT_CROSS_CHANNEL_MAX_BYTES);
+        assert!(cross_section.contains("ab msg read <channel>"));
+        assert!(cross_section.contains("CROSS-105"));
+        assert!(!cross_section.contains("CROSS-100"));
+
+        // Single-channel cross-channel messages -> specific `ab msg read merges` hint.
+        let cross_single: Vec<Message> = (200..=205)
+            .map(|id| {
+                sample_message(
+                    id,
+                    "merges",
+                    None,
+                    "director",
+                    &format!("MERGE-{id} {}", "m".repeat(6 * 1024)),
+                )
+            })
+            .collect();
+        let prompt_single =
+            compose_lead_prompt(tmp.path(), &build, Some(pinned), &[], &cross_single, &jobs)
+                .unwrap();
+        let cross_single_section = extract_between(
+            &prompt_single,
+            "## Cross-Channel Mentions / Directives\n",
+            "\n\n---\n\nTake the appropriate next action(s)",
+        );
+        assert!(cross_single_section.len() <= PROMPT_CROSS_CHANNEL_MAX_BYTES);
+        assert!(cross_single_section.contains("ab msg read merges"));
+    }
+
+    #[test]
+    fn compose_reactive_director_prompt_fairly_bounds_multi_channel_unread() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let builds = vec![sample_build()];
+
+        let noisy_general: Vec<Message> = (1..=12)
+            .map(|id| {
+                sample_message(
+                    id,
+                    "general",
+                    None,
+                    "user",
+                    &format!("GEN-{id:02} {}", "g".repeat(9 * 1024)),
+                )
+            })
+            .collect();
+        let merges_body = format!("MERGE-REQ {}", "m".repeat(1000));
+        let escalations_body = format!("ESC-REQ {}", "e".repeat(1000));
+        let unread_blocks = vec![
+            ("general".to_string(), noisy_general),
+            (
+                "merges".to_string(),
+                vec![sample_message(
+                    50,
+                    "merges",
+                    None,
+                    "lead:demo",
+                    &merges_body,
+                )],
+            ),
+            (
+                "escalations".to_string(),
+                vec![sample_message(
+                    51,
+                    "escalations",
+                    None,
+                    "lead:demo",
+                    &escalations_body,
+                )],
+            ),
+        ];
+
+        let prompt =
+            compose_reactive_director_prompt(tmp.path(), &builds, &unread_blocks, &[]).unwrap();
+
+        let skill = skills::load_skill(tmp.path(), "director").unwrap();
+        assert!(prompt.starts_with(&skill));
+        assert!(prompt.contains("- `demo` [status=active, stage=coding"));
+
+        let unread_section = extract_between(
+            &prompt,
+            "## Unread Messages\n",
+            "\n\n---\n\nRespond to pending requests",
+        );
+        assert!(
+            unread_section.len() <= PROMPT_MESSAGES_MAX_BYTES,
+            "unread_section len {} > {}",
+            unread_section.len(),
+            PROMPT_MESSAGES_MAX_BYTES
+        );
+        assert!(
+            unread_section.contains(&merges_body),
+            "#merges must be preserved 100% verbatim"
+        );
+        assert!(
+            unread_section.contains(&escalations_body),
+            "#escalations must be preserved 100% verbatim"
+        );
+        assert!(unread_section.contains("ab msg read general"));
+        assert!(unread_section.contains("GEN-12"));
+        assert!(!unread_section.contains("GEN-01"));
+    }
+
+    #[test]
+    fn prepare_headless_command_agy_inline_vs_prompt_file_threshold() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // Use a repo_root containing spaces to verify direct argv passing without shell quoting bugs.
+        let repo_root = tmp.path().join("repo with spaces");
+        fs::create_dir_all(&repo_root).unwrap();
+
+        let make_req = |turn_id: &str, runner: &str, prompt: String| TurnRequest {
+            turn_id: turn_id.into(),
+            actor: "coder:demo".into(),
+            role: "coder".into(),
+            build_slug: Some("demo".into()),
+            workdir: repo_root.join(".autobuild/worktrees/demo"),
+            repo_root: repo_root.clone(),
+            prompt,
+            runner: ResolvedRoleRunner {
+                runner: runner.into(),
+                model: Some("gemini-test".into()),
+                args: vec!["--extra".into(), "two words".into()],
+            },
+            timeout_seconds: 60,
+        };
+
+        // 1. Exact threshold (64 KiB): inline `-p=<prompt>`, zero prompt file created.
+        let exact_prompt = "a".repeat(AGY_PROMPT_INLINE_MAX_BYTES);
+        let req_exact = make_req("trn_agy_exact", "agy", exact_prompt.clone());
+        let cmd_exact = prepare_headless_command(&req_exact).unwrap();
+        let args_exact: Vec<String> = cmd_exact
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(cmd_exact.get_program(), "agy");
+        assert_eq!(
+            args_exact,
+            vec![
+                "--dangerously-skip-permissions",
+                "--output-format",
+                "stream-json",
+                "--model",
+                "gemini-test",
+                "--extra",
+                "two words",
+                &format!("-p={exact_prompt}"),
+            ]
+        );
+        assert!(!turn_prompt_path(&repo_root, "trn_agy_exact").exists());
+
+        // 2. Threshold + 1 byte and 200 KiB: prompt file written verbatim, compact `-p=...` referencing abs path.
+        for (turn_id, size) in [
+            ("trn_agy_plus1", AGY_PROMPT_INLINE_MAX_BYTES + 1),
+            ("trn_agy_200k", 200 * 1024),
+        ] {
+            let prompt = format!("START-{turn_id}-{}", "λ".repeat(size / 2));
+            assert!(prompt.len() > AGY_PROMPT_INLINE_MAX_BYTES);
+            let req = make_req(turn_id, "agy", prompt.clone());
+            let cmd = prepare_headless_command(&req).unwrap();
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(cmd.get_program(), "agy");
+            assert_eq!(
+                &args[..7],
+                &[
+                    "--dangerously-skip-permissions",
+                    "--output-format",
+                    "stream-json",
+                    "--model",
+                    "gemini-test",
+                    "--extra",
+                    "two words",
+                ]
+            );
+            let p_arg = &args[7];
+            assert!(p_arg.starts_with("-p="));
+            assert!(
+                p_arg.len() < 1024,
+                "compact -p arg should be < 1 KiB, got {}",
+                p_arg.len()
+            );
+
+            let prompt_path = turn_prompt_path(&repo_root, turn_id);
+            let abs_path = std::path::absolute(&prompt_path).unwrap();
+            assert!(abs_path.is_absolute());
+            assert!(
+                p_arg.contains(&abs_path.display().to_string()),
+                "compact -p arg must reference absolute prompt path {}: {p_arg}",
+                abs_path.display()
+            );
+            let saved = fs::read_to_string(&abs_path).unwrap();
+            assert_eq!(saved, prompt);
+        }
+
+        // 3. Non-agy runners (`claude`, `codex`) with 200 KiB prompt: no prompt file created, argv unchanged.
+        for (turn_id, runner) in [("trn_claude_200k", "claude"), ("trn_codex_200k", "codex")] {
+            let req = make_req(turn_id, runner, "z".repeat(200 * 1024));
+            let cmd = prepare_headless_command(&req).unwrap();
+            let direct = build_headless_command(&req.runner, &req.prompt).unwrap();
+            assert_eq!(cmd.get_program(), direct.get_program());
+            assert_eq!(
+                cmd.get_args().collect::<Vec<_>>(),
+                direct.get_args().collect::<Vec<_>>()
+            );
+            assert!(!turn_prompt_path(&repo_root, turn_id).exists());
+        }
+
+        // 4. Unwritable `.autobuild/artifacts/prompts` (blocked by regular file) fails cleanly
+        // before creating any transcript or spawning a child.
+        let blocked_root = tmp.path().join("blocked_repo");
+        let artifacts = artifacts_dir(&blocked_root);
+        fs::create_dir_all(&artifacts).unwrap();
+        fs::write(artifacts.join("prompts"), "not a directory").unwrap();
+        let req_blocked = TurnRequest {
+            turn_id: "trn_blocked_prompts".into(),
+            actor: "coder:demo".into(),
+            role: "coder".into(),
+            build_slug: Some("demo".into()),
+            workdir: blocked_root.clone(),
+            repo_root: blocked_root.clone(),
+            prompt: "x".repeat(AGY_PROMPT_INLINE_MAX_BYTES + 10),
+            runner: ResolvedRoleRunner {
+                runner: "agy".into(),
+                model: None,
+                args: Vec::new(),
+            },
+            timeout_seconds: 30,
+        };
+        let err = run_headless_turn(&req_blocked).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("failed to create prompt artifacts directory"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            !artifacts.join("runs/trn_blocked_prompts.log").exists(),
+            "transcript must not be created when prompt artifact creation fails"
+        );
+    }
+
+    #[test]
+    fn run_headless_turn_agy_overflowing_timeout_does_not_create_prompt_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let req = TurnRequest {
+            turn_id: "trn_agy_overflow".into(),
+            actor: "coder:demo".into(),
+            role: "coder".into(),
+            build_slug: Some("demo".into()),
+            workdir: tmp.path().to_path_buf(),
+            repo_root: tmp.path().to_path_buf(),
+            prompt: "x".repeat(200 * 1024),
+            runner: ResolvedRoleRunner {
+                runner: "agy".into(),
+                model: None,
+                args: Vec::new(),
+            },
+            timeout_seconds: u64::MAX,
+        };
+
+        let err = run_headless_turn(&req).unwrap_err();
+        assert!(
+            err.to_string().contains("timeout_seconds out of range"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            !turn_prompt_path(tmp.path(), "trn_agy_overflow").exists(),
+            "prompt file must not be created when timeout overflows monotonic clock"
+        );
+        assert!(
+            !artifacts_dir(tmp.path())
+                .join("runs/trn_agy_overflow.log")
+                .exists(),
+            "transcript file must not be created when timeout overflows monotonic clock"
+        );
+    }
+
+    #[test]
+    fn run_headless_turn_executes_prepared_agy_argv_for_200kib_prompt_without_e2big() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_root = tmp.path().join("repo");
+        let worktree = repo_root.join(".autobuild/worktrees/demo");
+        fs::create_dir_all(&worktree).unwrap();
+
+        let prompt_200k = format!("AGY-200K-START\n{}\nAGY-200K-END", "éλ✓".repeat(30_000));
+        assert!(prompt_200k.len() > 200 * 1024);
+
+        let req = TurnRequest {
+            turn_id: "trn_agy_exec_200k".into(),
+            actor: "coder:demo".into(),
+            role: "coder".into(),
+            build_slug: Some("demo".into()),
+            workdir: worktree.clone(),
+            repo_root: repo_root.clone(),
+            prompt: prompt_200k.clone(),
+            runner: ResolvedRoleRunner {
+                runner: "agy".into(),
+                model: Some("gemini-test".into()),
+                args: Vec::new(),
+            },
+            timeout_seconds: 15,
+        };
+
+        let prepared = prepare_headless_command(&req).unwrap();
+        let prepared_args: Vec<String> = prepared
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        // Fake `agy` script invoked from the build worktree with the exact prepared argv:
+        // verifies compact `-p=...`, extracts the absolute prompt file path, and copies the file
+        // content to a capture file to prove byte-for-byte fidelity and zero E2BIG.
+        let fake_agy = tmp.path().join("fake_agy.sh");
+        let captured = tmp.path().join("captured_prompt.md");
+        fs::write(
+            &fake_agy,
+            format!(
+                r#"#!/bin/sh
+set -eu
+p_arg=""
+for arg in "$@"; do
+    case "$arg" in
+        -p=*) p_arg="${{arg#-p=}}" ;;
+    esac
+done
+if [ -z "$p_arg" ]; then
+    echo "missing -p= argument" >&2
+    exit 2
+fi
+prompt_file=$(printf '%s' "$p_arg" | sed -n 's/.*`\([^`]*\)`.*/\1/p')
+if [ ! -f "$prompt_file" ]; then
+    echo "prompt file missing from worktree cwd $(pwd): $prompt_file" >&2
+    exit 3
+fi
+cp "$prompt_file" '{}'
+echo "OK:${{#p_arg}}"
+"#,
+                captured.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&fake_agy).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_agy, perms).unwrap();
+
+        let mut cmd = Command::new(&fake_agy);
+        cmd.args(&prepared_args)
+            .current_dir(&worktree)
+            .stdin(headless_stdin(&req.runner.runner))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(req.timeout_seconds);
+        let out = run_headless_turn_with_writer(
+            &req,
+            cmd,
+            started,
+            deadline,
+            "runs/trn_agy_exec_200k.log".into(),
+            Vec::<u8>::new(),
+        )
+        .unwrap();
+
+        assert_eq!(out.exit_code, 0, "tail: {}", out.tail_excerpt);
+        assert!(!out.timed_out);
+        assert!(out.tail_excerpt.starts_with("OK:"));
+        let captured_bytes = fs::read_to_string(&captured).unwrap();
+        assert_eq!(captured_bytes, prompt_200k);
     }
 }

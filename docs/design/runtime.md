@@ -40,7 +40,9 @@ Autobuild 2.0 invokes native local CLIs on the host machine so users leverage th
 Every headless turn receives:
 - Working directory: the Build's worktree path (or repo root for `director`)
 - Environment: `AB_ACTOR`, `AB_BUILD` (when build-scoped), `AB_REPO_ROOT`, and `PATH` ensuring the running `ab` binary is first
-- Prompt payload: role skill + Build state + pinned summary + unread messages / specialist assignment. `agy` receives it as a single final bound `-p=<prompt>` argument and reads EOF from null stdin; `claude`, `codex`, `sh:`, and `cmd:` receive the prompt through piped stdin.
+- Prompt payload: role skill + Build state / active builds + pinned summary + recent specialist jobs + specialist assignment (always preserved in full), plus byte-bounded channel message windows:
+  - Primary recent/unread channel message blocks are capped at `32 KiB` (`PROMPT_MESSAGES_MAX_BYTES`; multi-channel director blocks use water-filling fair allocation across channels) and cross-channel mention blocks are capped at `16 KiB` (`PROMPT_CROSS_CHANNEL_MAX_BYTES`). Within the supplied message slice, the newest messages are retained verbatim in chronological order; omitted older messages and oversized individual messages are bounded on UTF-8 character boundaries with notices pointing to `ab msg read <channel>` (plus `--thread <id>` when thread-scoped).
+  - `agy` receives the prompt inline as a single final bound `-p=<prompt>` argument up to `64 KiB` (`AGY_PROMPT_INLINE_MAX_BYTES`) and reads EOF from null stdin. If the assembled `agy` prompt exceeds `64 KiB`, the runner writes the full prompt verbatim to `.autobuild/artifacts/prompts/<turn_id>.md` (after timeout validation) and passes a compact `-p=...` instruction referencing that absolute path so `agy` never hits Linux `execve()` `MAX_ARG_STRLEN` (`E2BIG`) even from a build worktree. `claude`, `codex`, `sh:`, and `cmd:` receive the prompt unchanged through piped stdin.
 - Timeout: configured `turn_timeout_seconds`
 
 Every turn produces:
