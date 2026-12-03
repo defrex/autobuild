@@ -343,6 +343,30 @@ fn main() -> Result<()> {
                     );
                 }
             }
+            BuildCmd::Abort { slug, reason } => {
+                let res = svc.build_abort(&slug, reason.as_deref())?;
+                if cli.json {
+                    print_json(&res)?;
+                } else {
+                    println!(
+                        "Aborted build `{}` (cancelled: {} job(s), {} wake(s), {} timer(s); worktree_removed={}, branch_deleted={})",
+                        res.build.slug,
+                        res.cancelled_jobs,
+                        res.cancelled_wakes,
+                        res.cancelled_timers,
+                        res.worktree_removed,
+                        res.branch_deleted
+                    );
+                    if res.ticket_reset
+                        && let Some(tid) = &res.build.ticket_id
+                    {
+                        println!("  ticket {tid} reset to `ready`");
+                    }
+                    for w in &res.warnings {
+                        eprintln!("warning: {w}");
+                    }
+                }
+            }
         },
 
         Commands::Msg { cmd } => match cmd {

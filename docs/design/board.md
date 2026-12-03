@@ -149,7 +149,7 @@ Every command below is implemented over a clean internal Rust service layer (`au
 ### Actor Identity & Scoping
 - Spawned agents receive `AB_ACTOR` (e.g., `lead:sqlite-board`, `coder:sqlite-board`) and `AB_BUILD` in their environment.
 - Human invocations default to `user`; an interactive Director session runs with `AB_ACTOR=director` (e.g., via `ab director` or shell env).
-- Commands enforce role authority deterministically (e.g., only `director` or `user` may call `ab merge approve` or `ab build budget`).
+- Commands enforce role authority deterministically (e.g., only `director` or `user` may call `ab merge approve`, `ab build budget`, or `ab build abort`).
 
 ### CLI Surface (Bootstrap)
 
@@ -166,6 +166,7 @@ Every command below is implemented over a clean internal Rust service layer (`au
 | `ab build list\|show [slug]` | Any | Inspects Build record(s), latest Verify Receipt, and active Specialists. |
 | `ab build update --stage <s> --status <s> --summary <text> [--blocked <reason>]` | `lead`, `director` | Updates Build status/stage/summary. |
 | `ab build budget <slug> --add <n>` | `director`, `user` | Grants additional turns to a paused/budget-capped Build and re-wakes its `lead`. |
+| `ab build abort <slug> [--reason <text>]` | `director`, `user` | Marks an active or blocked Build `aborted`, cancels queued specialist jobs, drains pending `lead:<slug>` wakes, cancels pending build timers, releases its ticket lease, resets an `in_progress` ticket to `ready`, removes its worktree and `ab/<slug>` branch, and posts audit notices to `#build-<slug>` and `#general`. |
 | `ab msg post <channel> <body...> [--thread <id>] [--attach <kind:ref>]` | Any | Appends a message to a channel/thread, parses `@mentions`, and enqueues appropriate Wakes. |
 | `ab msg read <channel> [--thread <id>] [--since <id>] [--limit <n>]` | Any | Reads messages from a channel or thread. |
 | `ab msg pin-summary <channel> <text>` | `lead`, `director` | Updates the channel's rolling summary used to seed fresh reactive turns. |

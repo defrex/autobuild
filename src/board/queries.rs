@@ -4,8 +4,9 @@ use rusqlite::{OptionalExtension, Row, params};
 use uuid::Uuid;
 
 use super::{
-    Attachment, Board, Build, Channel, CommandResultRecord, Lease, Message, SpecialistJob, Ticket,
-    Timer, TurnRun, VerifyReceipt, Wake, build_channel_id, normalize_channel_id, now_rfc3339,
+    AbortBuildStats, Attachment, Board, Build, Channel, CommandResultRecord, Lease, Message,
+    SpecialistJob, Ticket, Timer, TurnRun, VerifyReceipt, Wake, build_channel_id,
+    normalize_channel_id, now_rfc3339,
 };
 
 pub fn parse_mentions(body: &str) -> Vec<String> {
@@ -537,6 +538,105 @@ impl Board {
             .context("build missing after merge")
     }
 
+    pub fn abort_build(
+        &mut self,
+        slug_or_id: &str,
+        actor: &str,
+        reason: Option<&str>,
+    ) -> Result<AbortBuildStats> {
+        let clean_reason = reason.map(str::trim).filter(|s| !s.is_empty());
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+
+        let existing = tx
+            .query_row(
+                "SELECT * FROM builds WHERE slug = ?1 OR id = ?1",
+                params![slug_or_id],
+                row_to_build,
+            )
+            .optional()?
+            .with_context(|| format!("build not found: {slug_or_id}"))?;
+
+        if existing.status == "merged" {
+            bail!(
+                "cannot abort build `{}`: build is already merged",
+                existing.slug
+            );
+        }
+        if existing.status == "aborted" {
+            bail!("build `{}` is already aborted", existing.slug);
+        }
+
+        let summary = match clean_reason {
+            Some(r) => format!("Aborted by {actor}: {r}"),
+            None => format!("Aborted by {actor}"),
+        };
+        tx.execute(
+            "UPDATE builds
+             SET status = 'aborted', summary = ?2, blocked_reason = NULL, updated_at = ?3
+             WHERE id = ?1",
+            params![existing.id, summary, now],
+        )?;
+
+        let job_summary = match clean_reason {
+            Some(r) => format!("cancelled: build aborted by {actor}: {r}"),
+            None => format!("cancelled: build aborted by {actor}"),
+        };
+        let cancelled_jobs = tx.execute(
+            "UPDATE specialist_jobs
+             SET status = 'cancelled', ended_at = ?2, result_summary = ?3
+             WHERE build_id = ?1 AND status = 'queued'",
+            params![existing.id, now, job_summary],
+        )?;
+
+        let lead_target = format!("lead:{}", existing.slug);
+        let cancelled_wakes = tx.execute(
+            "UPDATE wakes
+             SET status = 'done', processed_at = ?2
+             WHERE status = 'pending' AND target = ?1",
+            params![lead_target, now],
+        )?;
+
+        let channel_id = build_channel_id(&existing.slug);
+        let cancelled_timers = tx.execute(
+            "UPDATE timers
+             SET status = 'cancelled'
+             WHERE status = 'pending' AND (target = ?1 OR channel_id = ?2)",
+            params![lead_target, channel_id],
+        )?;
+
+        let mut lease_released = false;
+        let mut ticket_reset = false;
+        if let Some(tid) = existing.ticket_id.as_deref() {
+            let deleted = tx.execute(
+                "DELETE FROM leases WHERE resource = ?1 AND holder = ?2",
+                params![format!("ticket:{tid}"), format!("build:{}", existing.slug)],
+            )?;
+            lease_released = deleted > 0;
+
+            let updated = tx.execute(
+                "UPDATE tickets
+                 SET status = 'ready', updated_at = ?2
+                 WHERE id = ?1 AND status = 'in_progress'",
+                params![tid, now],
+            )?;
+            ticket_reset = updated > 0;
+        }
+
+        tx.commit()?;
+        let build = self
+            .get_build_by_slug(&existing.id)?
+            .context("build missing after abort")?;
+        Ok(AbortBuildStats {
+            build,
+            cancelled_jobs,
+            cancelled_wakes,
+            cancelled_timers,
+            lease_released,
+            ticket_reset,
+        })
+    }
+
     // --- Channels & Messages ---
 
     pub fn get_channel(&self, channel_id: &str) -> Result<Option<Channel>> {
@@ -651,7 +751,24 @@ impl Board {
             }
         }
 
+        // Suppress message-triggered wakes for finished (`merged` or `aborted`) builds so
+        // audit posts or later comments do not enqueue zombie lead wakes. Note: this covers
+        // `post_message` routing only; an already-running specialist finishing after abort may
+        // still call `enqueue_wake` (`specialist_done`), which `Supervisor::dispatch_reactive_lead`
+        // drains without launching a turn.
         for (target, reason) in wake_targets {
+            if let Some(slug) = target.strip_prefix("lead:") {
+                let build_status: Option<String> = tx
+                    .query_row(
+                        "SELECT status FROM builds WHERE slug = ?1",
+                        params![slug],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if matches!(build_status.as_deref(), Some("merged" | "aborted")) {
+                    continue;
+                }
+            }
             tx.execute(
                 "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at)
                  VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
@@ -949,6 +1066,28 @@ impl Board {
         )?;
         tx.commit()?;
         Ok(changed > 0)
+    }
+
+    pub fn list_timers(&self, status_filter: Option<&str>) -> Result<Vec<Timer>> {
+        let mut out = Vec::new();
+        if let Some(status) = status_filter {
+            let mut stmt = self
+                .conn()
+                .prepare("SELECT * FROM timers WHERE status = ?1 ORDER BY created_at ASC")?;
+            let rows = stmt.query_map(params![status], row_to_timer)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = self
+                .conn()
+                .prepare("SELECT * FROM timers ORDER BY created_at ASC")?;
+            let rows = stmt.query_map([], row_to_timer)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
     }
 
     pub fn fire_due_timers(&mut self) -> Result<Vec<Timer>> {

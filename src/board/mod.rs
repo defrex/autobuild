@@ -155,6 +155,16 @@ pub struct Build {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AbortBuildStats {
+    pub build: Build,
+    pub cancelled_jobs: usize,
+    pub cancelled_wakes: usize,
+    pub cancelled_timers: usize,
+    pub lease_released: bool,
+    pub ticket_reset: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandResultRecord {
     pub cmd: String,
     pub exit_code: i32,

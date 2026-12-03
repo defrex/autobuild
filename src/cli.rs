@@ -197,6 +197,13 @@ pub enum BuildCmd {
         #[arg(long)]
         add: i64,
     },
+    /// Abort an active or blocked build and clean up its worktree, branch, and queued work (Director / User)
+    Abort {
+        slug: String,
+        /// Optional reason for aborting the build
+        #[arg(long)]
+        reason: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]

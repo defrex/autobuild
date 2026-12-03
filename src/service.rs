@@ -74,6 +74,20 @@ pub struct BuildDetailResponse {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct BuildAbortResponse {
+    pub build: Build,
+    pub reason: Option<String>,
+    pub cancelled_jobs: usize,
+    pub cancelled_wakes: usize,
+    pub cancelled_timers: usize,
+    pub lease_released: bool,
+    pub ticket_reset: bool,
+    pub worktree_removed: bool,
+    pub branch_deleted: bool,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct MergeApproveResponse {
     pub build: Build,
     pub merged_sha: String,
@@ -341,15 +355,22 @@ impl Service {
             .get_ticket(ticket_id)?
             .with_context(|| format!("ticket not found: {ticket_id}"))?;
 
-        let derived_slug = slug
-            .map(sanitize_slug)
-            .unwrap_or_else(|| sanitize_slug(&format!("{}-{}", ticket.id, ticket.title)));
-        if derived_slug.is_empty() {
-            bail!("could not derive a valid build slug");
-        }
-        if board.get_build_by_slug(&derived_slug)?.is_some() {
-            bail!("a build with slug `{derived_slug}` already exists");
-        }
+        let derived_slug = if let Some(explicit) = slug {
+            let s = sanitize_slug(explicit);
+            if s.is_empty() {
+                bail!("could not derive a valid build slug");
+            }
+            if board.get_build_by_slug(&s)?.is_some() {
+                bail!("a build with slug `{s}` already exists");
+            }
+            s
+        } else {
+            let base = sanitize_slug(&format!("{}-{}", ticket.id, ticket.title));
+            if base.is_empty() {
+                bail!("could not derive a valid build slug");
+            }
+            resolve_unique_implicit_slug(&board, &base)?
+        };
 
         let lease_key = format!("ticket:{}", ticket.id);
         let acquired = board.acquire_lease(
@@ -492,6 +513,102 @@ impl Service {
             &[],
         )?;
         Ok(updated)
+    }
+
+    pub fn build_abort(&self, slug: &str, reason: Option<&str>) -> Result<BuildAbortResponse> {
+        self.require_director_or_user("abort a build")?;
+        let mut board = self.open_board()?;
+        let clean_reason = reason.map(str::trim).filter(|s| !s.is_empty());
+        let stats = board.abort_build(slug, &self.actor, clean_reason)?;
+
+        // DB teardown is committed; keep all post-commit Git cleanup and audit-post failures in
+        // `warnings` with explicit context rather than returning an ambiguous generic error.
+        let mut warnings = Vec::new();
+        let wt_path = PathBuf::from(&stats.build.worktree_path);
+        let wt_existed = wt_path.exists();
+        let worktree_removed = match git::remove_worktree(&self.repo_root, &wt_path) {
+            Ok(()) => wt_existed,
+            Err(err) => {
+                warnings.push(format!("worktree cleanup warning: {err}"));
+                false
+            }
+        };
+
+        let branch_deleted = match git::branch_exists(&self.repo_root, &stats.build.branch) {
+            Ok(true) => match git::delete_branch(&self.repo_root, &stats.build.branch) {
+                Ok(()) => true,
+                Err(err) => {
+                    warnings.push(format!("branch cleanup warning: {err}"));
+                    false
+                }
+            },
+            Ok(false) => false,
+            Err(err) => {
+                warnings.push(format!(
+                    "branch existence check warning for `{}`: {err}",
+                    stats.build.branch
+                ));
+                false
+            }
+        };
+
+        let audit_body = match clean_reason {
+            Some(r) => format!(
+                "Build `{}` aborted by `{}`: {r}",
+                stats.build.slug, self.actor
+            ),
+            None => format!("Build `{}` aborted by `{}`.", stats.build.slug, self.actor),
+        };
+        let attachments: Vec<Attachment> = stats
+            .build
+            .ticket_id
+            .as_ref()
+            .map(|tid| {
+                vec![Attachment {
+                    kind: "ticket".to_string(),
+                    reference: tid.clone(),
+                }]
+            })
+            .unwrap_or_default();
+
+        let build_ch = build_channel_id(&stats.build.slug);
+        match board.get_channel(&build_ch) {
+            Ok(Some(_)) => {
+                if let Err(err) =
+                    board.post_message(&build_ch, None, &self.actor, &audit_body, &attachments)
+                {
+                    warnings.push(format!(
+                        "audit message post to #{build_ch} failed after build teardown committed: {err}"
+                    ));
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warnings.push(format!(
+                    "channel lookup for #{build_ch} failed after build teardown committed: {err}"
+                ));
+            }
+        }
+        if let Err(err) =
+            board.post_message("general", None, &self.actor, &audit_body, &attachments)
+        {
+            warnings.push(format!(
+                "audit message post to #general failed after build teardown committed: {err}"
+            ));
+        }
+
+        Ok(BuildAbortResponse {
+            build: stats.build,
+            reason: clean_reason.map(ToString::to_string),
+            cancelled_jobs: stats.cancelled_jobs,
+            cancelled_wakes: stats.cancelled_wakes,
+            cancelled_timers: stats.cancelled_timers,
+            lease_released: stats.lease_released,
+            ticket_reset: stats.ticket_reset,
+            worktree_removed,
+            branch_deleted,
+            warnings,
+        })
     }
 
     // --- Messages ---
@@ -755,6 +872,27 @@ pub fn sanitize_slug(raw: &str) -> String {
         }
     }
     out.trim_matches('-').to_string()
+}
+
+fn resolve_unique_implicit_slug(board: &Board, base_slug: &str) -> Result<String> {
+    if board.get_build_by_slug(base_slug)?.is_none() {
+        return Ok(base_slug.to_string());
+    }
+    for n in 2usize..=10_000 {
+        let suffix = format!("-{n}");
+        let max_prefix = 40usize.saturating_sub(suffix.len());
+        let prefix = &base_slug[..base_slug.len().min(max_prefix)];
+        let prefix = prefix.trim_end_matches('-');
+        let candidate = if prefix.is_empty() {
+            format!("build{suffix}")
+        } else {
+            format!("{prefix}{suffix}")
+        };
+        if board.get_build_by_slug(&candidate)?.is_none() {
+            return Ok(candidate);
+        }
+    }
+    bail!("could not allocate a unique build slug derived from `{base_slug}`");
 }
 
 pub fn parse_duration_seconds(input: &str) -> Result<i64> {

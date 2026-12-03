@@ -57,6 +57,11 @@ Reactive turns (`lead`, and `director` in reactive mode) start as **fresh CLI in
   3. Inspects `HEAD` of the build worktree and verifies an immutable, **clean, passing** `verify_receipts` row exists matching that exact `commit_sha` and `tree_sha` (unless an explicit `--waive-verify "<reason>"` override is supplied by `user`/`director`, which is logged publicly to `#merges`).
   4. Checks that merging `ab/<slug>` into `<target_branch>` succeeds cleanly without conflicts (fast-forward if possible, or clean merge commit; if conflicted, refuses and instructs `lead:<slug>` to rebase and re-verify).
   5. Updates `<target_branch>` locally (safely handling the case where `<target_branch>` is checked out in the root worktree — refusing if the root working tree is dirty!), marks the Build `merged`, removes the build worktree and temporary branch, releases the merge lease, and posts confirmation to `#merges` and `#build-<slug>`.
+- **Teardown (`ab build abort <slug> [--reason <text>]`):**
+  1. Enforces caller identity (`director` or `user` only) and refuses already-`merged` or already-`aborted` builds.
+  2. Atomically marks the Build `aborted` (recording actor/reason in `summary` and clearing `blocked_reason`), cancels queued `specialist_jobs`, drains pending `lead:<slug>` wakes, cancels pending timers targeting `lead:<slug>` or `#build-<slug>`, releases the build-held `ticket:<id>` lease, and resets an `in_progress` linked ticket back to `ready`.
+  3. Removes the Git worktree (`.autobuild/worktrees/<slug>`) and local branch (`ab/<slug>`) if present, recording any post-commit cleanup failures as warnings without rolling back committed Board state.
+  4. Posts audit notices to `#build-<slug>` and `#general`. Message routing (`post_message`) suppresses new lead wakes for `merged` or `aborted` builds; if an already-running specialist completes after abort and directly enqueues a `specialist_done` wake, the supervisor drains it without launching a turn.
 - **Post-Bootstrap Forge:** GitHub pull request creation and merge will layer onto this exact seam once Autobuild 2.0 is self-hosting.
 
 ---

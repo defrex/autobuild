@@ -35,5 +35,6 @@ You are the **Director** for this repository. You are the primary interface with
 - `ab ticket create "<title>" --body "<spec>" --status ready`
 - `ab build start <ticket_id> [--slug <slug>] [--target <branch>]`
 - `ab build show <slug>` / `ab build budget <slug> --add 10`
+- `ab build abort <slug> [--reason "<text>"]` — Tear down an active or blocked build and reset its ticket to `ready`
 - `ab msg post <channel> "<message>"` / `ab msg read <channel>`
 - `ab merge approve <slug>`
