@@ -64,8 +64,8 @@ export function attemptTicketKey(
 /**
  * The newest build of one in-flight attempt in `builds`: a build targeting
  * `nodeSlug` whose ticket resolves, under the repository's ticket-migration
- * identity, to the attempt's ticket. A pure scan of the listing the tick
- * already holds; undefined when no such build exists.
+ * identity, to the attempt's ticket. A pure scan of the node's related builds
+ * the tick already holds; undefined when no such build exists.
  */
 export function newestAttemptBuild(
   deps: Pick<OptimizationStopDeps, 'migrations' | 'ticketSource'>,
@@ -91,8 +91,9 @@ export function newestAttemptBuild(
 }
 
 /**
- * One tick of the stop duty for a node. `builds` is the repository's
- * unfiltered build listing, so terminal attempt builds are visible. Returns
+ * One tick of the stop duty for a node. `builds` is the node's related
+ * builds (its children index), settled included, so terminal attempt builds
+ * are visible. Returns
  * whether the node's log was written; the caller rereads its facts.
  */
 export async function enforceOptimizationStop(

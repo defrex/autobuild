@@ -15461,7 +15461,13 @@ test('node child discovery against digests without node targets fails typed, nev
       created: {
         actor: DISPATCHER,
         type: 'build.created',
-        payload: { ticket: { source: 'fake', id: `OLD-${i}` }, repo: REPO, baseBranch: 'main' },
+        // Children of the node, so the children index names them (#1512).
+        payload: {
+          ticket: { source: 'fake', id: `OLD-${i}` },
+          repo: REPO,
+          baseBranch: 'main',
+          target: { ticket: node.ticket!, build: node.slug },
+        },
       },
     })
     await h.store.append(`old-${i}`, {
