@@ -248,6 +248,7 @@ readyState = "Ready"
         deadlineAt,
         workSignal: work.signal,
         teardownWrite: (write) => write(),
+        passStateInTeardown: true,
       })
       .catch(() => undefined)
     await inLaunch
@@ -256,9 +257,8 @@ readyState = "Ready"
     clock.advance(deadlineAt - clock().getTime() + 1)
     work.abort()
     const writes = (await hints()).length
-    await abandoned.persistPassPositions()
-    await abandoned.persistContinuationCarries()
-    await abandoned.persistContinuationCarries()
+    await abandoned.persistPassState()
+    await abandoned.persistPassState()
     const written = (await hints()).length - writes
     const summary = abandoned.passReport()
     release()
@@ -280,11 +280,10 @@ readyState = "Ready"
     })
   }
   const hints = async () =>
-    (await store.getRepoEvents(REPO)).filter((event) => event.type === 'dispatcher.work-deferred')
+    (await store.getRepoEvents(REPO)).filter((event) => event.type === 'dispatcher.pass-state')
   const hint = async () =>
-    (await hints()).at(-1)?.payload as
-      | RepositoryEventPayload<'dispatcher.work-deferred'>
-      | undefined
+    ((await hints()).at(-1)?.payload as RepositoryEventPayload<'dispatcher.pass-state'> | undefined)
+      ?.deferred
   const requestStart = async (id: string, priority: 'manual' | 'urgent' | 'normal') => {
     await store.ensureRepo(REPO)
     await store.appendRepo(REPO, {
@@ -711,6 +710,6 @@ describe('admission and intake still run', () => {
     // The lease sweep relaunches it before intake claims, as before; nothing
     // is carried.
     before(h.pass(1), 'launch:leaf-a', 'claim:READY-1')
-    expect(await h.hint()).toBeUndefined()
+    expect((await h.hint())?.builds ?? []).toEqual([])
   })
 })

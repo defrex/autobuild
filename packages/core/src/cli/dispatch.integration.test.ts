@@ -1183,7 +1183,11 @@ describe('abDispatch guards', () => {
       const completed = repoEvents.findLast((event) => event.type === 'dispatcher.tick-completed')
       expect(completed?.payload).toMatchObject({ counters: { recoveryDeferred: 1 } })
       expect(
-        repoEvents.findLast((event) => event.type === 'dispatcher.work-deferred')?.payload,
+        (
+          repoEvents.findLast((event) => event.type === 'dispatcher.pass-state')?.payload as
+            | { deferred: unknown }
+            | undefined
+        )?.deferred,
       ).toEqual({ builds: [{ slug: 'deferred-launch', step: 'resume' }] })
     } finally {
       await fx.cleanup()
@@ -1366,9 +1370,11 @@ describe('abDispatch guards', () => {
       // Teardown records where the abandoned loop reached: the next
       // invocation continues after the visit the deadline cut short.
       const positions = (await fx.store.getRepoEvents(fx.origin)).findLast(
-        (event) => event.type === 'dispatcher.pass-cursors',
+        (event) => event.type === 'dispatcher.pass-state',
       )
-      expect(positions?.payload).toEqual({ cursors: { resume: 'slow-resume' } })
+      expect((positions?.payload as { cursors: unknown } | undefined)?.cursors).toEqual({
+        resume: 'slow-resume',
+      })
       await expectCleanBudgetStop(fx)
       budget.dispose()
     } finally {
@@ -1404,7 +1410,7 @@ describe('abDispatch guards', () => {
     }
     const appendRepo = fx.store.appendRepo.bind(fx.store)
     fx.store.appendRepo = (repo, write) => {
-      if (write.type !== 'dispatcher.work-deferred') return appendRepo(repo, write)
+      if (write.type !== 'dispatcher.pass-state') return appendRepo(repo, write)
       carryStalled = true
       return stallUntilPhaseEnds()
     }
@@ -1459,16 +1465,18 @@ describe('abDispatch guards', () => {
     const hintSignals: (AbortSignal | undefined)[] = []
     const appendRepo = fx.store.appendRepo.bind(fx.store)
     fx.store.appendRepo = async (repo, write) => {
-      if (write.type === 'dispatcher.work-deferred') hintSignals.push(invocationSignal())
+      if (write.type === 'dispatcher.pass-state') hintSignals.push(invocationSignal())
       return appendRepo(repo, write)
     }
     try {
       await abDispatch({ ...opts, wire: () => ({ ...fx.wire(), buildExecution: execution }) })
       expect(hintSignals).toEqual([budget.cleanup])
       const hint = (await fx.store.getRepoEvents(fx.origin)).findLast(
-        (event) => event.type === 'dispatcher.work-deferred',
+        (event) => event.type === 'dispatcher.pass-state',
       )
-      expect(hint?.payload).toEqual({ builds: [{ slug: 'late-deferral', step: 'resume' }] })
+      expect((hint?.payload as { deferred: unknown } | undefined)?.deferred).toEqual({
+        builds: [{ slug: 'late-deferral', step: 'resume' }],
+      })
       budget.dispose()
     } finally {
       await fx.cleanup()
@@ -1489,7 +1497,11 @@ describe('abDispatch guards', () => {
     expect((await fx.store.getBuild(slug))?.lease).toBeUndefined()
     const repoEvents = await fx.store.getRepoEvents(fx.origin)
     expect(
-      repoEvents.findLast((event) => event.type === 'dispatcher.work-deferred')?.payload,
+      (
+        repoEvents.findLast((event) => event.type === 'dispatcher.pass-state')?.payload as
+          | { deferred: unknown }
+          | undefined
+      )?.deferred,
     ).toEqual({ builds: [{ slug, step: 'launch' }] })
     expect(hintSignals).toEqual([budget.cleanup])
     expect(
@@ -1520,7 +1532,7 @@ describe('abDispatch guards', () => {
     const hintSignals: (AbortSignal | undefined)[] = []
     const appendRepo = fx.store.appendRepo.bind(fx.store)
     fx.store.appendRepo = async (repo, write) => {
-      if (write.type === 'dispatcher.work-deferred') {
+      if (write.type === 'dispatcher.pass-state') {
         hintSignals.push(invocationSignal())
         order.push('hint')
       }
@@ -6852,7 +6864,13 @@ describe('abDispatch --once with an interactive terminal', () => {
       opts: { kernelRunId?: string; frontendStatus?: boolean },
       source: 'counting' | 'without-counts' = 'counting',
     ) => {
-      const fx = await makeFixture([], happyHandlers(), DISPATCH_CONFIG_TOML, steppingClock())
+      // 100 ms a clock read keeps both ticks inside one 60 s sample interval.
+      const fx = await makeFixture(
+        [],
+        happyHandlers(),
+        DISPATCH_CONFIG_TOML,
+        steppingClock(undefined, 100),
+      )
       const probe =
         source === 'counting'
           ? countingTriageStates(fx.tickets, fx.store)
@@ -7632,6 +7650,8 @@ describe('abDispatch interactive keyboard controls', () => {
       ).toEqual([
         'dispatcher.run-started',
         'dispatcher.runtime-recorded',
+        // The first pass records its pass state (#1493).
+        'dispatcher.pass-state',
         'dispatcher.tick-started',
         'dispatcher.tick-completed',
         'harvest.resume-requested',
@@ -7802,6 +7822,8 @@ describe('abDispatch interactive keyboard controls', () => {
       ).toEqual([
         'dispatcher.run-started',
         'dispatcher.runtime-recorded',
+        // The first pass records its pass state (#1493).
+        'dispatcher.pass-state',
         'dispatcher.tick-started',
         'dispatcher.tick-completed',
       ])
@@ -12285,7 +12307,7 @@ test('unfocused frontend leaves the supervised kernel ticking and running a read
 for (const intake of [true, false]) {
   for (const hosted of [true, false]) {
     for (const interactive of [false, true]) {
-      test(`warmed idle tick makes exactly six backing calls (intake=${intake}, hosted=${hosted}, interactive=${interactive})`, async () => {
+      test(`warmed idle tick makes exactly eight backing calls (intake=${intake}, hosted=${hosted}, interactive=${interactive})`, async () => {
         const clock = manualClock()
         const fx = await makeFixture([], happyHandlers(), DISPATCH_CONFIG_TOML, clock)
         await fx.store.ensureRepo(fx.origin)
@@ -12367,6 +12389,10 @@ for (const intake of [true, false]) {
                 'getReducerValue',
                 'listBuilds',
                 'getRepoBuildDigests',
+                // The janitor's wake head and due builds (#1493); no feed
+                // read while the head has not moved.
+                'getRepoWakeHead',
+                'listWorkBuilds',
                 'finishRepoTick',
               ])
               // A healthy renewal of an idle holder's lease is one request:

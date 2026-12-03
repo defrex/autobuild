@@ -1201,9 +1201,13 @@ it was first read. Parked work recorded `deferred` and then `admitted` in
 intake is normal. A stage's `continuations launched N, carried M` counts
 builds owed their next run; carried ones are launched first next invocation,
 so a carry is normal under load. Report a build named in a `launch deferred`
-line that still has not launched after the next invocation. Settlement, janitor, hand-back, recovery, resume
+line that still has not launched after the next invocation. Settlement, hand-back, recovery, resume
 and lease-sweep loops continue next invocation after the last item they
-started; priority-ordered admission and intake loops keep their order.
+started; priority-ordered admission and intake loops keep their order. The
+janitor visits only builds that woke, came due, wait on the forge or are still
+pending from an earlier pass, plus a backstop sweep of every work build once
+per `policy.dispatchBackstopSeconds`, so an idle pass has no `janitor:` line
+and a quiet build may go that long between visits; that is normal.
 `tick: work deadline reached during <stage>` names the stage and part the
 deadline stopped. The same stage or part stopping at the deadline on
 invocation after invocation means one visit there outlasts the window, and in
