@@ -119,4 +119,5 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'repositoryReadFacts/shape/xsl0n6sfjg': '#1509 webhook delivery health',
   'repositoryReadFacts/shape/gxzhsoo0q2': '#1508 daily webhook ping reservation',
   'repositoryReadFacts/fold/8uw8nm6y4x': '#1508 daily webhook ping reservation',
+  'repositoryReadFacts/shape/fe0yyptm3m': '#1520 pass-state identity coverage',
 }

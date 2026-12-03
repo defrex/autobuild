@@ -100,6 +100,8 @@ import {
   loadedPassState,
   waitsOnForge,
   webhookPingDue,
+  identityCovered,
+  type IdentityKey,
   type JanitorSelection,
   type JanitorWake,
   type PassState,
@@ -320,7 +322,7 @@ import {
   type CurrentBuildFacts,
 } from '../store/reduced-reads'
 import { ensureExecutionProgress } from './execution-no-progress'
-import { ticketIdentity } from '../ports/tickets/identity'
+import { ActiveTicketLookup, identityNeed, type ActiveTicketRef } from './active-tickets'
 import { holdsState, ticketLifecycle } from '../ports/tickets/lifecycle'
 import {
   byPriorityBy,
@@ -918,13 +920,6 @@ interface TargetedDispatch {
   journaled?: Set<string>
 }
 
-/** An active build's ticket ref, normalized through recorded migrations. */
-interface ActiveTicketRef {
-  slug: string
-  createdAt: string
-  ref: TicketRef
-}
-
 /** Gate-passing ticket claims one admission scan left waiting for a slot, by
  * the levels that reserve ahead of lower-level parked work. */
 type ScanClaimWaiting = { urgent?: number; high?: number; normal?: number }
@@ -939,9 +934,8 @@ interface StartCandidate {
 
 /** What every start lookup of one pass shares, computed once. */
 interface StartLookupContext {
-  refs: ActiveTicketRef[]
+  lookup: ActiveTicketLookup
   identified: boolean
-  identities: TicketStarts['identities']
   lifecycle: ReturnType<typeof ticketLifecycle>
   migrations: ReturnType<RepoViewStore['repositoryFacts']>['ticketMigrations']
 }
@@ -955,10 +949,23 @@ interface StartPassResult {
   journaled: { seq: number; tier: StartTier }[]
 }
 
-/** Hosted active-build identities one tick resolves; each build once in its life. */
+/** Hosted build identities one tick resolves live, shared by the janitor's
+ * identity duty and the start gate; each build once in its life (#1520). */
 const IDENTITY_RESOLUTIONS_PER_TICK = 16
-/** Released identity slugs one projection append carries. */
+/** Identities and released slugs one projection append carries (the
+ * `ticket.identity-recorded` schema's bounds). */
+const IDENTITIES_PER_APPEND = 16
 const IDENTITY_RELEASES_PER_APPEND = 256
+
+/** A hosted identity gate's answer (#1520): `identified` once every owed
+ * open hosted build has a projected identity under earned coverage. */
+type IdentityGate = {
+  identified: boolean | 'rate-limited'
+  /** Owed hosted builds still unprojected, or undefined when coverage
+   * itself is missing. */
+  left?: number
+  identities: TicketStarts['identities']
+}
 
 // ── Dispatcher ───────────────────────────────────────────────────────────────
 
@@ -1759,6 +1766,14 @@ export class Dispatcher {
   private janitorStageStarted = false
   private readonly janitorFinished = new Set<string>()
   private readonly janitorStarted = new Set<string>()
+  /** Per tick (#1520): hosted identities resolved this tick, flushed or
+   * not; the slugs still buffered for the next append; released entries;
+   * dispatcher-created builds' claim-time identities; live resolutions
+   * spent against `IDENTITY_RESOLUTIONS_PER_TICK`. */
+  private readonly identityOverlay = new Map<string, { recorded: string; canonical: string }>()
+  private readonly identityBuffered = new Set<string>()
+  private readonly identityReleased = new Set<string>()
+  private identityResolutions = 0
   /** Per tick (#1509): webhook delivery health, and the forge safety-poll
    * interval the janitor both plans and records with. */
   private tickWebhook: WebhookDeliveryHealth = { status: 'unavailable' }
@@ -2102,6 +2117,10 @@ export class Dispatcher {
     this.janitorStageStarted = false
     this.janitorFinished.clear()
     this.janitorStarted.clear()
+    this.identityOverlay.clear()
+    this.identityBuffered.clear()
+    this.identityReleased.clear()
+    this.identityResolutions = 0
     this.tickWebhook = { status: 'unavailable' }
     this.tickSafetyIntervalMs = 0
     this.janitorVisitCursors.clear()
@@ -2889,18 +2908,6 @@ export class Dispatcher {
     return this.boundedListings ? entries : this.withoutDeferred(entries)
   }
 
-  /** The tickets of this repository's nonterminal builds, for ready-ticket
-   * dedup in `dispatch`: from the tick's build listing, never the capacity
-   * list, which omits idle builds. A build another writer aborted since the
-   * view refreshed counts as active until the next tick, which only defers a
-   * claim. Owned by the active-ticket identity follow-up blocking #1513,
-   * which replaces the listing. */
-  private async activeTicketRefs(): Promise<TicketRef[]> {
-    return (await this.repoBuildDigests(true))
-      .filter(({ digest }) => digest.terminal === undefined)
-      .flatMap(({ record }) => (record.ticket ? [record.ticket] : []))
-  }
-
   /** Builds with no terminal fact: the only ones whose tick duties change
    * their state (decide, resume, lease sweep, capacity). */
   private async nonterminalEntries(): Promise<{ record: BuildRecord; digest: BuildDigest }[]> {
@@ -3067,7 +3074,7 @@ export class Dispatcher {
   /** Admit pending operator start requests of the given tiers through
    * `dispatch()`'s gates and settle each one that reaches a decision. Zero
    * reads while none of those tiers is pending; otherwise one targeted `get`
-   * per request over the view-cached build digests: at most
+   * and one per-ticket active-build lookup per request (#1520): at most
    * START_REQUESTS_PER_TICK a tick for the early tiers, and as many shared by
    * every late pass of the tick. Waiting conditions (pause, no slot in the request's tier,
    * creation holds, an in-flight preparation, a failed dependency read, a
@@ -3128,31 +3135,19 @@ export class Dispatcher {
     if (late) this.lateStartRequests -= pending.length
     const { tickets, config } = this.deps
     const migrations = this.store.repositoryFacts().ticketMigrations
-    // Deferred mixed-version builds are still active: include them, so a
-    // build the tick cannot decide is never mistaken for a free ticket.
-    const active = (await this.repoBuildDigests(true)).filter(
-      ({ digest }) => digest.terminal === undefined,
-    )
-    const refs = active.flatMap(({ record }) => {
-      if (!record.ticket) return []
-      try {
-        const ref = resolveTicketRef(migrations, record.ticket, tickets.name, record.slug)
-        return [{ slug: record.slug, createdAt: record.createdAt, ref }]
-      } catch (error) {
-        // The same policy as activeTicketIdentities: a recorded cutover that
-        // omits a live claim must block admission.
-        if (migrations.migrations.some((m) => m.from === record.ticket!.source && m.from !== m.to))
-          throw error
-        return [{ slug: record.slug, createdAt: record.createdAt, ref: record.ticket }]
-      }
-    })
-    const identified =
-      tickets.name !== 'hosted' || (await this.ensureActiveIdentities(refs, active))
-    if (identified === 'rate-limited') return
+    // Each request's ticket is looked up on its own (#1520): no listing.
+    // Deferred mixed-version builds are still active, so a build the tick
+    // cannot decide is never mistaken for a free ticket.
+    const gate = await this.identityGate('start')
+    if (gate.identified === 'rate-limited') return
     const ctx: StartLookupContext = {
-      refs,
-      identified,
-      identities: this.store.repositoryFacts().ticketStarts.identities,
+      lookup: new ActiveTicketLookup(this.store, {
+        repo: this.deps.repo,
+        destination: tickets.name,
+        migrations,
+        identities: gate.identities,
+      }),
+      identified: gate.identified,
       lifecycle: ticketLifecycle(config.tickets),
       migrations,
     }
@@ -3164,7 +3159,7 @@ export class Dispatcher {
     ) =>
       this.claimStartCandidates(
         candidates,
-        { report, launched, autoMergeUser, paused, refs, result },
+        { report, launched, autoMergeUser, paused, lookup: ctx.lookup, result },
         gateOpts,
         preparationDeadlineAt,
       )
@@ -3291,7 +3286,7 @@ export class Dispatcher {
       })
       return 'settled'
     }
-    const build = this.targetedActiveBuild(ticket.ref, ctx.refs, ctx.identities)
+    const build: ActiveTicketRef | undefined = (await ctx.lookup.find(ticket.ref))[0]
     if (build !== undefined) {
       // A build created after the request is this request's own claim
       // whose settlement was lost, or intake's claim in the same window.
@@ -3331,13 +3326,13 @@ export class Dispatcher {
       launched: Set<string>
       autoMergeUser: string | undefined
       paused: boolean
-      refs: ActiveTicketRef[]
+      lookup: ActiveTicketLookup
       result: StartPassResult
     },
     gateOpts: TickOpts,
     preparationDeadlineAt?: number,
   ): Promise<void> {
-    const { report, launched, autoMergeUser, paused, refs, result } = ctx
+    const { report, launched, autoMergeUser, paused, lookup, result } = ctx
     const { config } = this.deps
     const starts = this.store.repositoryFacts().ticketStarts
     const bounded = this.passPlan !== undefined
@@ -3379,10 +3374,10 @@ export class Dispatcher {
     if (passing.length === 0) return
     for (const { request, ticket } of passing)
       if (!free(request) && ticket.kind !== 'node') this.startBlockersChecked.add(request.seq)
-    const key = (ref: TicketRef) => `${ref.source}:${ref.id}`
     const targeted: TargetedDispatch = {
       tickets: passing.map(({ ticket }) => ticket),
-      activeIds: new Set(refs.map(({ ref }) => key(ref))),
+      // Memoized by the lookups that admitted them: no further reads.
+      activeIds: await lookup.activeKeys(passing.map(({ ticket }) => ticket)),
       requests: new Map(passing.map(({ request, ticket }) => [ticket.ref.id, request])),
       outcomes: new Map(),
       measured,
@@ -3433,76 +3428,138 @@ export class Dispatcher {
     }
   }
 
-  /** The active build embodying `requested`, matched with no source reads:
-   * by the build's normalized recorded id, or, for hosted, by its projected
-   * canonical identity. Hosted ids compare case-insensitively. */
-  private targetedActiveBuild(
-    requested: TicketRef,
-    refs: readonly ActiveTicketRef[],
-    identities: TicketStarts['identities'],
-  ): ActiveTicketRef | undefined {
-    const hosted = requested.source === 'hosted'
-    const same = (a: string, b: string) => (hosted ? a.toLowerCase() === b.toLowerCase() : a === b)
-    return refs.find(({ slug, ref }) => {
-      if (ref.source !== requested.source) return false
-      if (same(ref.id, requested.id)) return true
-      const identity = identities[slug]
-      return hosted && identity?.recorded === ref.id && same(identity.canonical, requested.id)
+  /** The hosted identity gate (#1520) a tick's start or ready-scan check
+   * applies before trusting per-ticket lookups: every owed open hosted build
+   * (selected by this pass's janitor and not finished, or carried from the
+   * recorded state when no janitor ran) must have a projected identity,
+   * under coverage a drained sweep earned. Zero reads in a tick with a
+   * janitor plan; live `get`s only for owed builds still unprojected: within
+   * the per-tick cap for a start, uncapped for a ready scan, whose failure
+   * degrades the source and rethrows. */
+  private async identityGate(context: 'start' | 'ready'): Promise<IdentityGate> {
+    const key = this.identityKey()
+    if (key === undefined) return { identified: true, identities: this.currentIdentities() }
+    const plan = this.janitorPlan
+    let covered: boolean
+    let owed: { record: BuildRecord; digest: BuildDigest | undefined }[]
+    if (plan !== undefined) {
+      const drained =
+        plan.sweep !== undefined &&
+        plan.expansion.every(
+          (slug) => this.janitorFinished.has(slug) || this.janitorStarted.has(slug),
+        )
+      covered = (identityCovered(this.passStateBase, key) && plan.continuity) || drained
+      const bySlug = new Map((this.janitorEntries ?? []).map((entry) => [entry.record.slug, entry]))
+      owed = plan.order.flatMap((slug) => {
+        const entry = bySlug.get(slug)
+        return entry !== undefined && !this.janitorFinished.has(slug) ? [entry] : []
+      })
+    } else {
+      const wake = this.tickWake
+      const base = this.passStateBase
+      if (wake === undefined || wake === 'unavailable' || base.watermark === undefined)
+        return { identified: false, identities: this.currentIdentities() }
+      covered = identityCovered(base, key) && BigInt(wake.head) >= BigInt(base.watermark)
+      owed = covered
+        ? await this.owedEntries([...base.pending, ...(base.retry ?? []), ...wake.builds])
+        : []
+    }
+    if (!covered) return { identified: false, identities: this.currentIdentities() }
+    const unprojected = () => this.unprojected(owed)
+    let left = unprojected()
+    if (left.length > 0) {
+      if (context === 'ready') {
+        try {
+          await this.resolveIdentities(left, { uncapped: true, strict: true })
+        } catch (error) {
+          await this.sourceFailure(error, 'ready-scan')
+          throw error
+        }
+      } else {
+        const resolved = await this.resolveIdentities(left)
+        if (resolved instanceof TicketSourceRateLimitError) {
+          await this.sourceFailure(resolved, 'dependency-check')
+          return { identified: 'rate-limited', identities: this.currentIdentities() }
+        }
+      }
+      await this.flushIdentities()
+      left = unprojected()
+    }
+    return {
+      identified: left.length === 0,
+      left: left.length,
+      identities: this.currentIdentities(),
+    }
+  }
+
+  /** The owed builds among `entries` that are open, resolve to hosted and
+   * have no current identity. In memory. */
+  private unprojected(
+    entries: readonly { record: BuildRecord; digest: BuildDigest | undefined }[],
+  ): { slug: string; ref: TicketRef }[] {
+    const identities = this.currentIdentities()
+    const migrations = this.store.repositoryFacts().ticketMigrations
+    return entries.flatMap(({ record, digest }) => {
+      const want = identityNeed(record, digest, identities, migrations, this.deps.tickets.name)
+      return want.need === 'project' ? [{ slug: record.slug, ref: want.ref }] : []
     })
   }
 
-  /** Project the canonical identity of every active hosted build once in its
-   * life, at most IDENTITY_RESOLUTIONS_PER_TICK per tick, and release builds
-   * no longer active in the same append. True once every active hosted build
-   * has a current entry; false while resolution is incomplete or failed, and
-   * `rate-limited` after a source rate limit. Zero reads and writes once
-   * complete. */
-  private async ensureActiveIdentities(
-    refs: readonly ActiveTicketRef[],
-    active: readonly { record: BuildRecord }[],
-  ): Promise<boolean | 'rate-limited'> {
-    const identities = this.store.repositoryFacts().ticketStarts.identities
-    const missing = refs.filter(
-      ({ slug, ref }) => ref.source === 'hosted' && identities[slug]?.recorded !== ref.id,
-    )
-    const live = new Set(active.map(({ record }) => record.slug))
-    const released = Object.keys(identities)
-      .filter((slug) => !live.has(slug))
-      .slice(0, IDENTITY_RELEASES_PER_APPEND)
-    if (missing.length === 0 && released.length === 0) return true
-    const resolved: { build: string; recorded: string; canonical: string }[] = []
-    let complete = missing.length <= IDENTITY_RESOLUTIONS_PER_TICK
-    for (const { slug, ref } of missing.slice(0, IDENTITY_RESOLUTIONS_PER_TICK)) {
-      try {
-        const ticket = await this.deps.tickets.get(ref.id)
-        resolved.push({
-          build: slug,
-          recorded: ref.id,
-          canonical: ticket?.ref.source === 'hosted' ? ticket.ref.id : ref.id,
-        })
-      } catch (error) {
-        if (error instanceof TicketSourceRateLimitError) {
-          await this.sourceFailure(error, 'dependency-check')
-          return 'rate-limited'
-        }
-        complete = false
-      }
+  /** Each named build's record and persisted digest: one keyed read and one
+   * saved reducer value per distinct slug, zero event rows when current. */
+  private async owedEntries(
+    slugs: readonly string[],
+  ): Promise<{ record: BuildRecord; digest: BuildDigest | undefined }[]> {
+    const entries: { record: BuildRecord; digest: BuildDigest | undefined }[] = []
+    for (const slug of new Set(slugs)) {
+      const record = await this.store.getBuild(slug)
+      if (record === null || record.repo !== this.deps.repo) continue
+      const { value } = await readPersistedBuildDigest(this.store, slug)
+      entries.push({ record, digest: { slug, ...value } as BuildDigest })
     }
-    if (resolved.length === 0 && released.length === 0) return false
-    if (this.deps.holdsRepoAuthority?.() === false) return false
+    return entries
+  }
+
+  /** The identity gate for `observeReady` (#1520), which runs outside any
+   * tick and makes no janitor visit: coverage and the owed set come from the
+   * recorded pass state plus the wake feed past its watermark. One wake-head
+   * read, the feed only when the head moved, and per-owed-build reads.
+   * Identities are resolved live and never written. */
+  private async observeIdentityGate(): Promise<IdentityGate> {
+    const key = this.identityKey()
+    const durable = () => this.store.repositoryFacts().ticketStarts.identities
+    if (key === undefined) return { identified: true, identities: durable() }
+    const state = loadedPassState(this.store.repositoryFacts())
+    const watermark = state.watermark
+    if (!identityCovered(state, key) || watermark === undefined)
+      return { identified: false, identities: durable() }
+    const head = await this.store.getRepoWakeHead(this.deps.repo)
+    if (BigInt(head) < BigInt(watermark)) return { identified: false, identities: durable() }
+    const woken =
+      BigInt(head) > BigInt(watermark)
+        ? (
+            await this.store.listBuildsChangedSince(this.deps.repo, watermark, { wake: true })
+          ).builds.map(({ slug }) => slug)
+        : []
+    const owed = await this.owedEntries([...state.pending, ...(state.retry ?? []), ...woken])
+    const identities = { ...durable() }
+    const migrations = this.store.repositoryFacts().ticketMigrations
     try {
-      await this.store.ensureRepo(this.deps.repo)
-      await this.store.appendRepo(this.deps.repo, {
-        actor: DISPATCHER,
-        type: 'ticket.identity-recorded',
-        payload: { identities: resolved, ...(released.length > 0 ? { released } : {}) },
-      })
-      await this.store.refreshJournal()
+      for (const { record, digest } of owed) {
+        const want = identityNeed(record, digest, identities, migrations, this.deps.tickets.name)
+        if (want.need !== 'project') continue
+        const ticket = await this.deps.tickets.get(want.ref.id)
+        identities[record.slug] = {
+          recorded: want.ref.id,
+          canonical: ticket?.ref.source === this.deps.tickets.name ? ticket.ref.id : want.ref.id,
+        }
+      }
     } catch (error) {
       rethrowAuthorityLapse(error)
-      return false
+      await this.sourceFailure(error, 'ready-scan')
+      throw error
     }
-    return complete
+    return { identified: true, left: 0, identities }
   }
 
   /** Whether the request a targeted ticket answers is still pending at the
@@ -3595,41 +3652,29 @@ export class Dispatcher {
     })
   }
 
-  private async activeTicketIdentities(refs: TicketRef[], listed: Ticket[]): Promise<Set<string>> {
-    const key = (ref: TicketRef) => `${ref.source}:${ref.id}`
-    const migrations = this.store.repositoryFacts().ticketMigrations
-    // Identity only: a deferred build's slug names its own ticket.
-    const records = await this.tickDigests()
-    const normalized = refs.map((ref) => {
-      try {
-        return resolveTicketRef(
-          migrations,
-          ref,
-          this.deps.tickets.name,
-          records.find(
-            ({ record }) => record.ticket?.source === ref.source && record.ticket.id === ref.id,
-          )?.record.slug,
-        )
-      } catch (error) {
-        // An unrelated source remains excluded only in its original namespace.
-        // A recorded cutover that omits a live claim must block admission.
-        if (migrations.migrations.some((m) => m.from === ref.source && m.from !== m.to)) throw error
-        return ref
+  /** The `source:id` keys of the listed ready tickets that already have an
+   * active build, by per-ticket lookups (#1520): an empty listing reads
+   * nothing. `undecided` while hosted identity coverage is being earned or
+   * owed hosted builds are unprojected: the scan makes no claim and does not
+   * complete. */
+  private async activeTicketIdentities(
+    listed: readonly Ticket[],
+    observe = false,
+  ): Promise<Set<string> | { undecided: string }> {
+    if (listed.length === 0) return new Set()
+    const gate = observe ? await this.observeIdentityGate() : await this.identityGate('ready')
+    if (gate.identified !== true)
+      return {
+        undecided: `hosted ticket identities are being projected (${
+          gate.left === undefined ? 'coverage sweep in progress' : `${gate.left} builds left`
+        }); ready tickets wait`,
       }
-    })
-    const ids = new Set(normalized.map(key))
-    if (this.deps.tickets.name !== 'hosted' || listed.length === 0) return ids
-    const listedIds = new Set(listed.map((ticket) => key(ticket.ref)))
-    const identity = ticketIdentity(this.deps.tickets)
-    try {
-      for (const ref of normalized) {
-        if (ref.source === 'hosted' && !listedIds.has(key(ref))) ids.add(await identity(ref))
-      }
-    } catch (error) {
-      await this.sourceFailure(error, 'ready-scan')
-      throw error
-    }
-    return ids
+    return new ActiveTicketLookup(this.store, {
+      repo: this.deps.repo,
+      destination: this.deps.tickets.name,
+      migrations: this.store.repositoryFacts().ticketMigrations,
+      identities: gate.identities,
+    }).activeKeys(listed)
   }
 
   /** Observation-only ready listing for Store-backed frontends while intake is
@@ -3663,11 +3708,15 @@ export class Dispatcher {
     const checkpoint = await this.scanCheckpoint('observation')
     if (checkpoint.due) {
       const listing = await this.listReady()
-      const refs: TicketRef[] = []
-      for (const { record, digest } of await this.tickDigests()) {
-        if (record.ticket && digest.terminal === undefined) refs.push(record.ticket)
+      const activeTicketIds = await this.activeTicketIdentities(listing.tickets, true)
+      if (!(activeTicketIds instanceof Set)) {
+        report.ticketDiagnostics.push(activeTicketIds.undecided)
+        return {
+          queued: report.queued,
+          invalidTickets: report.invalidTickets,
+          ticketDiagnostics: report.ticketDiagnostics,
+        }
       }
-      const activeTicketIds = await this.activeTicketIdentities(refs, listing.tickets)
       const conflicts = this.profileConflicts(
         listing.tickets.filter(
           (ticket) => !activeTicketIds.has(`${ticket.ref.source}:${ticket.ref.id}`),
@@ -4779,10 +4828,145 @@ export class Dispatcher {
         this.visitForgeChanges = undefined
       }
       if (visit.cursor !== undefined) this.janitorVisitCursors.set(record.slug, visit.cursor)
+      // The identity duty (#1520): a projection that cannot finish leaves
+      // the visit unfinished, so the build is carried in `retry`.
+      if (!(await this.identityDuty(entry)) && outcome === 'finished') outcome = 'retry'
       if (outcome === 'finished') {
         this.janitorFinished.add(record.slug)
         await this.checkUnannounced(record.slug, plan, visit.changes, report)
       }
+    }
+    this.releaseIdentities(plan, entries)
+    await this.flushIdentities(true)
+  }
+
+  /** The hosted identity-coverage key (#1520); undefined for another source. */
+  private identityKey(): IdentityKey | undefined {
+    if (this.deps.tickets.name !== 'hosted' && this.deps.tickets.name !== 'database')
+      return undefined
+    return {
+      source: this.deps.tickets.name,
+      migrations: this.store.repositoryFacts().ticketMigrations.migrations.length,
+    }
+  }
+
+  /** Durable identities, with this tick's resolutions over them and its
+   * releases removed. */
+  private currentIdentities(): TicketStarts['identities'] {
+    const identities = { ...this.store.repositoryFacts().ticketStarts.identities }
+    for (const slug of this.identityReleased) delete identities[slug]
+    for (const [slug, identity] of this.identityOverlay) identities[slug] = identity
+    return identities
+  }
+
+  /** One visited build's identity duty (#1520): project an open hosted
+   * build's canonical identity once in its life with one `get`, or release
+   * a terminal build's entry, buffered for one append after the janitor
+   * loop. False when the projection failed, was rate limited or met the
+   * per-tick cap; the source's health is the gate's to report. */
+  private async identityDuty(entry: {
+    record: BuildRecord
+    digest: BuildDigest
+  }): Promise<boolean> {
+    if (this.identityKey() === undefined) return true
+    const { tickets } = this.deps
+    const want = identityNeed(
+      entry.record,
+      entry.digest,
+      this.currentIdentities(),
+      this.store.repositoryFacts().ticketMigrations,
+      tickets.name,
+    )
+    if (want.need === 'none') return true
+    if (want.need === 'release') {
+      this.identityReleased.add(entry.record.slug)
+      return true
+    }
+    return (await this.resolveIdentities([{ slug: entry.record.slug, ref: want.ref }])) === true
+  }
+
+  /** Resolve hosted identities live, within the per-tick cap unless
+   * `uncapped`, into the overlay and the append buffer. True when every one
+   * resolved; false on a failure or the cap; the rate-limit error itself
+   * when the source limited. Another error propagates only when `strict`. */
+  private async resolveIdentities(
+    owed: readonly { slug: string; ref: TicketRef }[],
+    { uncapped = false, strict = false } = {},
+  ): Promise<boolean | TicketSourceRateLimitError> {
+    let complete = true
+    for (const { slug, ref } of owed) {
+      if (!uncapped && this.identityResolutions >= IDENTITY_RESOLUTIONS_PER_TICK) return false
+      this.identityResolutions++
+      try {
+        const ticket = await this.deps.tickets.get(ref.id)
+        this.identityOverlay.set(slug, {
+          recorded: ref.id,
+          canonical: ticket?.ref.source === this.deps.tickets.name ? ticket.ref.id : ref.id,
+        })
+        this.identityBuffered.add(slug)
+        this.identityReleased.delete(slug)
+      } catch (error) {
+        rethrowAuthorityLapse(error)
+        if (strict) throw error
+        if (error instanceof TicketSourceRateLimitError) return error
+        complete = false
+      }
+    }
+    return complete
+  }
+
+  /** Release identity entries no work build needs, in memory: woken builds
+   * that are no longer work builds, and, when this pass's sweep spans every
+   * work build, any entry whose build is not one. Zero reads. */
+  private releaseIdentities(
+    plan: JanitorSelection,
+    entries: readonly { record: BuildRecord }[],
+  ): void {
+    if (this.identityKey() === undefined) return
+    const durable = this.store.repositoryFacts().ticketStarts.identities
+    const work = new Set(entries.map(({ record }) => record.slug))
+    const woken =
+      this.tickWake === undefined || this.tickWake === 'unavailable' ? [] : this.tickWake.builds
+    const stale =
+      plan.sweep !== undefined && plan.sweep.after === undefined ? Object.keys(durable) : woken
+    for (const slug of stale)
+      if (durable[slug] !== undefined && !work.has(slug)) this.identityReleased.add(slug)
+  }
+
+  /** Append buffered identities and releases in schema-sized batches,
+   * guarded by authority. Best effort: on a failure the buffered builds'
+   * visits count as unfinished (`fromJanitor`), so they stay owed. */
+  private async flushIdentities(fromJanitor = false): Promise<boolean> {
+    const durable = this.store.repositoryFacts().ticketStarts.identities
+    const identities = [...this.identityBuffered].map((build) => ({
+      build,
+      ...this.identityOverlay.get(build)!,
+    }))
+    const released = [...this.identityReleased].filter((slug) => durable[slug] !== undefined)
+    if (identities.length === 0 && released.length === 0) return true
+    const failed = () => {
+      if (fromJanitor) for (const slug of this.identityBuffered) this.janitorFinished.delete(slug)
+      return false
+    }
+    if (this.deps.holdsRepoAuthority?.() === false) return failed()
+    try {
+      await this.store.ensureRepo(this.deps.repo)
+      while (identities.length > 0 || released.length > 0) {
+        const batch = identities.splice(0, IDENTITIES_PER_APPEND)
+        const releases = released.splice(0, IDENTITY_RELEASES_PER_APPEND)
+        await this.store.appendRepo(this.deps.repo, {
+          actor: DISPATCHER,
+          type: 'ticket.identity-recorded',
+          payload: { identities: batch, ...(releases.length > 0 ? { released: releases } : {}) },
+        })
+        for (const { build } of batch) this.identityBuffered.delete(build)
+      }
+      this.identityReleased.clear()
+      await this.store.refreshJournal()
+      return true
+    } catch (error) {
+      rethrowAuthorityLapse(error)
+      return failed()
     }
   }
 
@@ -4899,6 +5083,7 @@ export class Dispatcher {
       entries: entries.map(({ record, digest }) => ({ slug: record.slug, digest })),
       nodeTargets: (slug) => digests.get(slug)?.nodeTargets ?? [],
       due: this.tickDue,
+      ...(this.identityKey() !== undefined ? { identity: this.identityKey()! } : {}),
     })
   }
 
@@ -11669,6 +11854,10 @@ export class Dispatcher {
 
   private async writePassState(): Promise<void> {
     if (!this.passStateLoaded) return
+    // Claim-time and gate-resolved identities (#1520) not yet appended.
+    // Best effort: a build whose identity is lost is projected by its visit.
+    if (this.identityBuffered.size > 0 || this.identityReleased.size > 0)
+      await this.writeHint(() => this.flushIdentities())
     this.finalizeContinuationCarries()
     this.finalizeParkedCarries()
     const builds = this.nextDeferralList()
@@ -11698,6 +11887,7 @@ export class Dispatcher {
       },
       // An unbounded pass keeps the recorded positions; it saves none.
       cursors: bounded ? { ...this.nextPassCursors } : this.passStateBase.cursors,
+      ...(this.identityKey() !== undefined ? { identity: this.identityKey()! } : {}),
     })
     if (passStateEqual(next, this.recordedPassState)) return
     const outcome = await this.writeHint(async () => {
@@ -12966,7 +13156,6 @@ export class Dispatcher {
       await store.appendRepo(this.deps.repo, { actor: DISPATCHER, ...transition })
     }
     const nonUrgentPaused = backpressure?.active === true
-    const activeRefs = targeted ? [] : await this.activeTicketRefs()
     const adjust = { settled: this.parkedSettled, denied: this.slotWaiters }
     // Each level's claim budget; a claim spends every level's slot, and ready
     // tickets are visited highest level first.
@@ -13035,10 +13224,16 @@ export class Dispatcher {
     const listing = targeted
       ? { tickets: targeted.tickets, diagnostics: [] as string[] }
       : await this.listReady()
-    // Targeted admission never fans `get` out over unrelated active builds:
-    // its caller matched them without source reads (see honorStartRequests).
+    // Each listed ticket is looked up on its own (#1520); targeted admission
+    // reuses the lookups that admitted its requests (see honorStartRequests).
     const activeTicketIds =
-      targeted?.activeIds ?? (await this.activeTicketIdentities(activeRefs, listing.tickets))
+      targeted?.activeIds ?? (await this.activeTicketIdentities(listing.tickets))
+    if (!(activeTicketIds instanceof Set)) {
+      // No claim and no completed scan: the standing report stays as recorded.
+      this.restoreScan(report)
+      report.ticketDiagnostics.push(activeTicketIds.undecided)
+      return
+    }
     // A provider listing can race reservation and blocker filing. Preserve
     // the before/after union, refreshing once only when admission is possible.
     if (listing.tickets.length > 0) await this.store.refreshJournal()
@@ -13764,6 +13959,12 @@ export class Dispatcher {
           return created
         })(),
       )
+      // A dispatcher-created hosted build records the canonical ref: its
+      // identity is known without a `get` (#1520), appended at tick end.
+      if (this.identityKey() !== undefined) {
+        this.identityOverlay.set(record.slug, { recorded: ticket.ref.id, canonical: ticket.ref.id })
+        this.identityBuffered.add(record.slug)
+      }
       settle({ outcome: 'started', slug: record.slug })
     } catch (error) {
       // A lapse is not a preparation failure: the successor recovers the

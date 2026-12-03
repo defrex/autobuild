@@ -816,6 +816,16 @@ export const dispatcherStatusEventPayloadSchemas = {
       .optional(),
     deferred: deferredWorkSchema,
     cursors: passCursorsSchema.omit({ janitor: true }),
+    /** Hosted ticket-identity coverage (#1520): the source and recorded
+     * migration count it was earned under, and `covered` once one drained
+     * janitor sweep projected every open hosted build's identity. */
+    identity: z
+      .strictObject({
+        source: z.string().trim().min(1),
+        migrations: z.number().int().nonnegative(),
+        covered: z.literal(true).optional(),
+      })
+      .optional(),
   }),
   /** The dispatcher claimed today's webhook ping (SPEC §8.10). Appended
    * before any forge call, so a ping follows only a durable reservation; the
