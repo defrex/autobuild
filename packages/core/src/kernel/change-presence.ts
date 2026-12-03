@@ -253,6 +253,35 @@ export async function reverseClosure(
   return [...found.values()]
 }
 
+/** Evidence for validating old probes and answering the current questions.
+ * Validation needs the reverse fixpoint of every stored question; projection
+ * additionally follows each probe's positive proofs forward. */
+export async function probeLandings(
+  source: LandingSource,
+  questions: Iterable<ChangeIdentity>,
+  probes: readonly PresenceProbe[],
+  aliases: Map<string, string>,
+): Promise<LandingEvidence[]> {
+  const found = new Map(
+    (await reverseClosure(source, [...questions, ...probes.flatMap((p) => p.questions)])).map(
+      (landing) => [landing.slug, landing],
+    ),
+  )
+  for (const probe of probes)
+    for (const landing of await landingsFor(
+      source,
+      {
+        version: 1,
+        commits: probe.reachable,
+        identities: probe.trailers,
+      },
+      aliases,
+      false,
+    ))
+      found.set(landing.slug, landing)
+  return [...found.values()]
+}
+
 /**
  * The confirmed landings `projectPresence(witness, …)` can consult, so that
  * projecting over them answers exactly as projecting over every confirmed
@@ -529,6 +558,8 @@ export interface PresenceInputs {
   states: Map<string, BuildState>
   aliases: Map<string, string>
   landings: LandingEvidence[]
+  /** Optional indexed evidence source for a claim preflight. */
+  landingSource?: LandingSource
 }
 /** Read full state only for the destinations whose histories are inspected.
  * Confirmed landing/contribution evidence comes from the batched digest read. */
