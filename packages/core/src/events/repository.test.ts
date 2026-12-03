@@ -7,6 +7,7 @@ import {
   isHarvestEvent,
   JANITOR_OPERATION_NAMES,
   MAX_PASS_STATE_PENDING,
+  dispatcherStatusEventPayloadSchemas,
   janitorVisitsArtifactSchema,
   validateRepositoryEventWrite,
   type RepositoryEvent,
@@ -993,6 +994,16 @@ test('pass state is a bounded dispatcher fact whose loop positions exclude the j
   const over = Array.from({ length: MAX_PASS_STATE_PENDING + 1 }, (_, i) => `b-${i}`)
   expect(write({ ...state, pending: over })).toThrow()
   expect(write({ ...state, pending: over.slice(1) })().payload).toBeDefined()
+  // Hosted identity coverage (#1520): additive, strict, and stripped for an
+  // older reader's schema.
+  const identity = { source: 'hosted', migrations: 2, covered: true }
+  expect(write({ ...state, identity })().payload).toEqual({ ...state, identity })
+  expect(write({ ...state, identity: { ...identity, extra: 1 } })).toThrow()
+  expect(write({ ...state, identity: { ...identity, covered: false } })).toThrow()
+  const older = dispatcherStatusEventPayloadSchemas['dispatcher.pass-state'].omit({
+    identity: true,
+  })
+  expect(projectPayload(older, { ...state, identity })).toEqual(state)
 })
 
 test('pass positions are a dispatcher fact over rotated loops; stage records are bounded', () => {

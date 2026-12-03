@@ -816,6 +816,16 @@ export const dispatcherStatusEventPayloadSchemas = {
       .optional(),
     deferred: deferredWorkSchema,
     cursors: passCursorsSchema.omit({ janitor: true }),
+    /** Hosted ticket-identity coverage (#1520): the source and recorded
+     * migration count it was earned under, and `covered` once one drained
+     * janitor sweep projected every open hosted build's identity. */
+    identity: z
+      .strictObject({
+        source: z.string().trim().min(1),
+        migrations: z.number().int().nonnegative(),
+        covered: z.literal(true).optional(),
+      })
+      .optional(),
   }),
   /** Completed ticket-source measurement, independent of dispatcher runs. */
   'dispatcher.ticket-scan-completed': z.strictObject({
