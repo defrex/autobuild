@@ -9400,6 +9400,8 @@ export async function ticketStartReadBudget(): Promise<{
     }
     return extra
   }
+  // Two ticket identity probes plus one slot-candidate query (#1511).
+  const REQUEST_LOOKUP = { listWorkBuilds: 3 }
   // History length at a small fleet, fleet size at a short history.
   for (const [builds, history] of [
     [5, 100],
@@ -9425,18 +9427,21 @@ export async function ticketStartReadBudget(): Promise<{
     expect(invocation.calls.appendRepo).toBe(1)
     expect(invocation.calls.getRepoEvents).toBeUndefined()
     expect(invocation.calls.listBuilds).toBeUndefined()
-    // Projection: at most 16 identity reads per tick, each build once in total.
+    // Projection (#1520): each build's janitor visit projects its identity,
+    // at most 16 reads per tick and each build once in total, in both worlds
+    // alike: the pending request adds only its own read.
     const projectionTicks = Math.ceil(builds / 16)
     const resolved: string[] = []
     for (let tick = 0; tick < projectionTicks; tick++) {
       const base = await control.tick()
       const measured = await pending.tick()
-      const extra = subtract(measured.gets, base.gets)
-      expect(extra.filter((id) => id === 'AB-0')).toHaveLength(1)
-      const identity = extra.filter((id) => id !== 'AB-0')
-      expect(identity.length).toBeLessThanOrEqual(16)
-      resolved.push(...identity)
+      expect(subtract(measured.gets, base.gets)).toEqual(['AB-0'])
       expect(measured.appended.map((event) => event.type)).toEqual(['ticket.identity-recorded'])
+      const identities = measured.appended.flatMap((event) =>
+        event.type === 'ticket.identity-recorded' ? event.payload.identities : [],
+      )
+      expect(identities.length).toBeLessThanOrEqual(16)
+      resolved.push(...identities.map(({ recorded }) => recorded))
     }
     const recorded = Array.from({ length: builds }, (_, i) =>
       (i + 1) % 2 ? `ticket-${i + 1}` : `ab-${i + 1}`,
@@ -9463,7 +9468,10 @@ export async function ticketStartReadBudget(): Promise<{
           snapshotTail: _tail,
           ...reads
         } = difference(measured.calls, base.calls)
-        expect(reads).toEqual({ listWorkBuilds: 1 })
+        // The request's own lookup (#1520): one indexed `{ticket}` query per
+        // candidate ref (its id and the `database` alias), whatever the
+        // fleet size; no build matches, so no record is read.
+        expect(reads).toEqual(REQUEST_LOOKUP)
       }
       // Each tick advances the clock past the default scan interval, so
       // nothing the stage serves expires with time.
@@ -9486,7 +9494,7 @@ export async function ticketStartReadBudget(): Promise<{
         calls = difference(measured.calls, base.calls)
         for (const replay of ['getEvents', 'getRepoEvents', 'getBuildEventPage'])
           expect(calls[replay]).toBeUndefined()
-        expect(calls).toEqual({ listWorkBuilds: 1 })
+        expect(calls).toEqual(REQUEST_LOOKUP)
       }
       const key = `${builds}:${fresh}`
       const run = { gets: extra.length, calls, rows, repoRows }
@@ -9669,8 +9677,7 @@ export async function ticketStartReadBudget(): Promise<{
     await world.store.close()
   }
   expect(tiers.get(5_000)).toEqual(tiers.get(100))
-  // Each tier's capacity measurement lists its slot candidates once (#1511).
-  for (const calls of tiers.get(100)!) expect(calls).toEqual({ listWorkBuilds: 1 })
+  for (const calls of tiers.get(100)!) expect(calls).toEqual(REQUEST_LOOKUP)
 
   // More start requests than one tick evaluates, beside ready tickets at
   // every level, with free slots for all of them. Intake runs a late pass
@@ -13200,4 +13207,360 @@ export async function slotCandidateReadBudget(): Promise<void> {
     ])
     expect(grown.requests.listWorkBuilds).toBe(base.requests.listWorkBuilds)
   }
+}
+
+/**
+ * #1520: active-ticket identity by per-ticket lookups. For K candidate
+ * tickets beside N unrelated open builds and H completed historical builds
+ * of the same tickets, `activeKeys` makes no listing at all: one indexed
+ * `listWorkBuilds({ticket})` per candidate ref (the ticket and its
+ * `database` alias) and one record and digest read per open hit, zero event
+ * rows. Identical at every N and H; doubling K doubles every count.
+ */
+export async function activeTicketIdentityReadBudget(): Promise<
+  Record<number, Record<string, number>>
+> {
+  const { MemoryBuildStore } = await import('../store/memory')
+  const { ActiveTicketLookup } = await import('../processes/active-tickets')
+  const repo = 'identity-budget/repo'
+  const create = async (
+    store: import('../store/memory').MemoryBuildStore,
+    slug: string,
+    ticket: { source: string; id: string },
+  ) =>
+    store.createBuild({
+      slug,
+      repo,
+      ticket,
+      created: {
+        actor: DISPATCHER,
+        type: 'build.created',
+        payload: { ticket, repo, baseBranch: 'main' },
+      },
+    })
+  const costs: Record<number, Record<string, number>> = {}
+  for (const k of [2, 4]) {
+    const runs: Record<string, number>[] = []
+    for (const [open, history] of [
+      [10, 0],
+      [200, 0],
+      [10, 500],
+      [200, 500],
+    ] as const) {
+      const store = new MemoryBuildStore({ clock: () => new Date('2026-12-03T00:00:00.000Z') })
+      for (let i = 0; i < open; i++)
+        await create(store, `other-${i}`, { source: 'hosted', id: `OTHER-${i}` })
+      for (let i = 0; i < history; i++) {
+        const slug = `old-${i}`
+        await create(store, slug, { source: 'hosted', id: `ENG-${(i % k) + 1}` })
+        await store.append(slug, {
+          actor: DISPATCHER,
+          type: 'build.completed',
+          payload: { outcome: 'merged' },
+        })
+      }
+      for (let i = 1; i <= k; i++)
+        await create(store, `match-${i}`, { source: 'hosted', id: `ENG-${i}` })
+      // The one reduction per key happens before anything is measured.
+      for (const record of await store.listBuilds())
+        await readPersistedBuildDigest(store, record.slug)
+      const tickets = Array.from({ length: k }, (_, i) => ({
+        ref: { source: 'hosted', id: `ENG-${i + 1}` },
+      }))
+      let keys: Set<string> | undefined
+      const metrics = await measureStoreReads(store, async () => {
+        keys = await new ActiveTicketLookup(store, {
+          repo,
+          destination: 'hosted',
+          migrations: { migrations: [] },
+          identities: {},
+        }).activeKeys(tickets)
+      })
+      expect([...keys!].sort()).toEqual(tickets.map(({ ref }) => `hosted:${ref.id}`).sort())
+      for (const listing of [
+        'listBuilds',
+        'listOpenBuilds',
+        'getRepoBuildDigests',
+        'listBuildsPage',
+        'listBuildsChangedSince',
+      ])
+        expect(metrics.calls[listing]).toBeUndefined()
+      expect(metrics.rows).toBe(0)
+      expect(metrics.repoRows).toBe(0)
+      expect(metrics.calls.listWorkBuilds).toBe(2 * k)
+      expect(metrics.calls.getBuild).toBe(k)
+      runs.push(metrics.calls)
+      await store.close()
+    }
+    for (const run of runs) expect(run).toEqual(runs[0]!)
+    costs[k] = runs[0]!
+  }
+  for (const [name, count] of Object.entries(costs[2]!)) expect(costs[4]![name]).toBe(2 * count)
+  return costs
+}
+
+/**
+ * #1520: hosted identity projection rides the janitor's own visits. A hosted
+ * world whose open builds record legacy aliases runs bounded passes beside a
+ * lockstep control whose file source projects nothing; every pass runs on a
+ * fresh dispatcher, so no per-process cache helps. The identity work is the
+ * difference between the two, identical at 10 and 200 open builds:
+ *
+ * - the first pass after upgrade owes one sweep, records coverage when it
+ *   drains, and resolves at most `IDENTITY_RESOLUTIONS_PER_TICK` per pass;
+ * - a steady covered pass, and an idle `observeReady`, read nothing more
+ *   than the control beyond the observation's one wake-head read;
+ * - a legacy build entering work costs one `get` and one append, a failing
+ *   `get` one read per pass for that build alone, and no listing.
+ */
+export async function identityCoverageReadBudget(): Promise<Record<string, unknown>> {
+  const { MemoryBuildStore } = await import('../store/memory')
+  const { CONFORMING_BODY } = await import('../scenarios/harness')
+  const sha = 'a'.repeat(40)
+  const LISTINGS = [
+    'listBuilds',
+    'listOpenBuilds',
+    'getRepoBuildDigests',
+    'listBuildsPage',
+    'listWorkBuilds',
+  ]
+  async function world(n: number, hosted: boolean) {
+    let now = Date.parse('2026-12-03T00:00:00.000Z')
+    let slow = false
+    const clock = () => new Date(now)
+    const store = new MemoryBuildStore({ clock })
+    const repo = `/repos/identity-${hosted ? 'hosted' : 'control'}-${n}`
+    await store.ensureRepo(repo)
+    const name = hosted ? 'hosted' : 'file'
+    const ref = (i: number | string) =>
+      hosted ? { source: 'hosted', id: `ticket-${i}` } : { source: 'file', id: `F-${i}` }
+    const fake = new FakeTicketSource(
+      [
+        {
+          revision: 'budget',
+          ref: { source: name, id: 'AB-R' },
+          title: 'ready',
+          body: CONFORMING_BODY,
+          state: 'Ready',
+          resolved: false,
+          labels: [],
+        },
+      ],
+      { doneState: 'done' },
+    )
+    const gets: string[] = []
+    let failing = false
+    const tickets = new Proxy(fake, {
+      get(target, key) {
+        if (key === 'name') return name
+        if (key === 'assets') return store
+        if (key === 'get')
+          return async (id: string) => {
+            gets.push(id)
+            if (failing && id.endsWith('-new')) throw new Error('source offline')
+            const ticket = await target.get(id)
+            return ticket ?? null
+          }
+        return Reflect.get(target, key, target)
+      },
+    }) as unknown as import('../ports/types').TicketSource
+    // Each build runs under an attached runner's live lease, as in
+    // `ticketStartReadBudget`, so its janitor visits write nothing.
+    const create = async (slug: string, ticket: { source: string; id: string }) => {
+      await store.createBuild({
+        slug,
+        repo,
+        ticket,
+        branch: `ab/${slug}`,
+        created: {
+          actor: DISPATCHER,
+          type: 'build.created',
+          payload: { ticket, repo, baseBranch: 'main' },
+        },
+      })
+      await store.append(slug, {
+        actor: KERNEL,
+        type: 'runner.attached',
+        payload: { instance: `${slug}-runner`, host: 'budget' },
+      })
+      await store.claimLease(slug, `${slug}-runner`, 365 * 24 * 3_600_000)
+    }
+    for (let i = 1; i <= n; i++) await create(`build-${String(i).padStart(3, '0')}`, ref(i))
+    await readRepositoryFacts(store, repo)
+    await readBuildDigests(store, repo)
+    const config = parseConfig(
+      hosted
+        ? `capacity = ${n + 5}\n[tickets]\nsource = "hosted"\nteamKey = "ENG"\nreadyState = "Ready"\n`
+        : `capacity = ${n + 5}\n[tickets]\nsource = "file"\nreadyState = "Ready"\n`,
+    )
+    const forge = new FakeForge()
+    forge.seedBranch('main', sha)
+    const dispatcher = () =>
+      new Dispatcher({
+        store,
+        tickets,
+        workspaces: new FakeWorkspaceProvider({
+          root: '/ws',
+          mode: 'logical',
+          base: { source: 'remote', sha },
+        }),
+        forge,
+        config,
+        repo,
+        exec: async () => ({ stdout: `${sha}\trefs/heads/main\n`, stderr: '', exitCode: 0 }),
+        launchRunner: async () => 'scheduled' as const,
+        ids: sequentialIds(),
+        clock,
+        // Advance a manual clock during each visit in both worlds. Identity
+        // projection runs outside this meter, so both get the same share cut.
+        opts: {
+          janitorClock: () => {
+            if (slow) now += 12_000
+            return now
+          },
+        },
+      })
+    const identityEvents = async () =>
+      (await store.getRepoEvents(repo)).filter((e) => e.type === 'ticket.identity-recorded')
+    const measure = async (run: (d: Dispatcher) => Promise<unknown>) => {
+      now += 60_000
+      gets.length = 0
+      const before = (await identityEvents()).length
+      const current = dispatcher()
+      const metrics = await measureStoreReads(store, async () => {
+        await run(current)
+      })
+      const appended = (await identityEvents()).slice(before)
+      const state = (await readRepositoryFacts(store, repo)).value.passState
+      return {
+        calls: metrics.calls,
+        rows: metrics.rows,
+        gets: gets.length,
+        identities: appended.flatMap((e) =>
+          e.type === 'ticket.identity-recorded' ? e.payload.identities : [],
+        ).length,
+        covered: state?.identity?.covered === true,
+        sweep: state?.sweep,
+      }
+    }
+    return {
+      store,
+      tick: () => measure((d) => d.tick({ acceptNewWork: false, deadlineAt: now + 250_000 })),
+      observe: () => measure((d) => d.observeReady({ deadlineAt: now + 250_000 })),
+      enter: () => create('build-new', ref('new')),
+      slow: (value: boolean) => {
+        slow = value
+      },
+      fail: (value: boolean) => {
+        failing = value
+      },
+    }
+  }
+  /** The hosted pass's store calls beyond the control's. */
+  const beyond = (a: Record<string, number>, b: Record<string, number>) => {
+    const out: Record<string, number> = {}
+    for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+      const delta = (a[key] ?? 0) - (b[key] ?? 0)
+      if (delta !== 0) out[key] = delta
+    }
+    // Snapshot upkeep after an append is not a read.
+    delete out.putSnapshot
+    delete out.snapshotTail
+    return out
+  }
+  const results: Record<number, Record<string, unknown>> = {}
+  for (const n of [10, 200]) {
+    const hosted = await world(n, true)
+    const control = await world(n, false)
+    const lockstep = async (step: 'tick' | 'observe') => {
+      const base = await control[step]()
+      const measured = await hosted[step]()
+      expect(base.identities).toBe(0)
+      expect(measured.rows - base.rows).toBe(0)
+      return {
+        ...measured,
+        gets: measured.gets - base.gets,
+        extra: beyond(measured.calls, base.calls),
+      }
+    }
+    const run: Record<string, unknown> = {}
+    // (e) The first pass after upgrade owes a sweep, drained in this pass:
+    // coverage is recorded at once; projection is capped per pass and the
+    // carried builds finish over later passes.
+    const first = await lockstep('tick')
+    expect(first.covered).toBe(true)
+    let projected = first.identities
+    expect(first.gets).toBeLessThanOrEqual(16)
+    for (let pass = 1; projected < n; pass++) {
+      expect(pass).toBeLessThan(20)
+      const next = await lockstep('tick')
+      expect(next.gets).toBeLessThanOrEqual(16)
+      for (const listing of LISTINGS) expect(next.extra[listing] ?? 0).toBe(0)
+      projected += next.identities
+    }
+    expect(projected).toBe(n)
+    // (a, f) A steady covered pass, each on a fresh process: nothing extra.
+    for (let i = 0; i < 2; i++) {
+      const idle = await lockstep('tick')
+      expect(idle.covered).toBe(true)
+      expect([idle.gets, idle.identities]).toEqual([0, 0])
+      expect(idle.extra).toEqual({})
+    }
+    // (b) An idle observation: one wake-head read, then the ready ticket's
+    // own lookup alias; no feed and no build read.
+    const observed = await lockstep('observe')
+    expect(observed.gets).toBe(0)
+    expect(observed.extra).toEqual({ getRepoWakeHead: 1, listWorkBuilds: 1 })
+    run.observe = observed.extra
+    // (d) A legacy build entering work whose `get` fails: one read per pass,
+    // only that build carried, no listing added, each pass a fresh process.
+    hosted.fail(true)
+    await hosted.enter()
+    await control.enter()
+    const failing: Record<string, number>[] = []
+    for (let i = 0; i < 3; i++) {
+      const pass = await lockstep('tick')
+      expect([pass.gets, pass.identities]).toEqual([1, 0])
+      for (const listing of LISTINGS) expect(pass.extra[listing] ?? 0).toBe(0)
+      failing.push(pass.extra)
+    }
+    run.failing = failing.at(-1)
+    // (c) Once the source answers: exactly one `get` and one append.
+    hosted.fail(false)
+    const entered = await lockstep('tick')
+    expect([entered.gets, entered.identities]).toEqual([1, 1])
+    for (const listing of LISTINGS) expect(entered.extra[listing] ?? 0).toBe(0)
+    run.entered = entered.extra
+    const settled = await lockstep('tick')
+    expect([settled.gets, settled.identities]).toEqual([0, 0])
+    expect(settled.extra).toEqual({})
+    // A deadline-cut upgrade sweep advances durably over several passes.
+    // It adds no listing relative to the same janitor work without identities.
+    const partialHosted = await world(n, true)
+    const partialControl = await world(n, false)
+    partialHosted.slow(true)
+    partialControl.slow(true)
+    const partialBase = await partialControl.tick()
+    const partial = await partialHosted.tick()
+    expect(partial.covered).toBe(false)
+    expect(partial.sweep?.after).toBeDefined()
+    expect(partial.gets).toBeLessThanOrEqual(16)
+    const partialExtra = beyond(partial.calls, partialBase.calls)
+    for (const listing of LISTINGS) expect(partialExtra[listing] ?? 0).toBe(0)
+    partialHosted.slow(false)
+    partialControl.slow(false)
+    const drainedControl = await partialControl.tick()
+    const drained = await partialHosted.tick()
+    expect(drained.covered).toBe(true)
+    expect(drained.sweep).toBeUndefined()
+    const extra = beyond(drained.calls, drainedControl.calls)
+    for (const listing of LISTINGS) expect(extra[listing] ?? 0).toBe(0)
+    await partialHosted.store.close()
+    await partialControl.store.close()
+    results[n] = run
+    await hosted.store.close()
+    await control.store.close()
+  }
+  expect(results[200]).toEqual(results[10]!)
+  return results[10]!
 }
