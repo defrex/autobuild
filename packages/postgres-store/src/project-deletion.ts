@@ -129,6 +129,7 @@ export class PostgresProjectDeletion implements ProjectDeletion {
         'project_ticket_policy',
         'project_secret_audit',
         'project_secrets',
+        'project_webhook_keys',
         'project_credentials',
         'project_connections',
         'operator_presence',

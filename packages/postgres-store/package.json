@@ -55,6 +55,10 @@
       "types": "./src/project-secrets.ts",
       "import": "./src/project-secrets.ts"
     },
+    "./webhook-keys": {
+      "types": "./src/webhook-keys.ts",
+      "import": "./src/webhook-keys.ts"
+    },
     "./project-deletion": {
       "types": "./src/project-deletion.ts",
       "import": "./src/project-deletion.ts"
