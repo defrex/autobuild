@@ -3,7 +3,7 @@
 base_branch = "main-v2"
 
 [director]
-mode = "interactive" # "interactive" | "reactive"
+mode = "reactive" # "interactive" | "reactive"
 runner = "agy"
 
 [runtime]
