@@ -122,7 +122,9 @@ test('the open listing is read once an epoch, then re-reads only changed builds 
   let now = Date.parse('2026-12-01T00:00:00.000Z')
   const store = new MemoryBuildStore({ clock: () => new Date(now++) })
   await store.ensureRepo('repo')
-  for (const slug of ['build', 'other']) await store.createBuild({ slug, repo: 'repo' })
+  // Quiet open builds keep a few changed ones cheaper to re-read than the listing.
+  const quiet = ['q1', 'q2', 'q3', 'q4']
+  for (const slug of [...quiet, 'build', 'other']) await store.createBuild({ slug, repo: 'repo' })
   const view = new RepoViewStore(store, { repo: 'repo', resident: true })
   const calls: string[] = []
   const counted = (key: 'listOpenBuilds' | 'getBuild') => {
@@ -135,14 +137,16 @@ test('the open listing is read once an epoch, then re-reads only changed builds 
   counted('listOpenBuilds')
   counted('getBuild')
   const listed = async () =>
-    (await view.listOpenBuilds('repo')).map(({ record, digest }) =>
-      digest.terminal ? `${record.slug}:${digest.terminal}` : record.slug,
-    )
+    (await view.listOpenBuilds('repo'))
+      .filter(({ record }) => !quiet.includes(record.slug))
+      .map(({ record, digest }) =>
+        digest.terminal ? `${record.slug}:${digest.terminal}` : record.slug,
+      )
   await view.refreshOpen()
   expect(await listed()).toEqual(['build', 'other'])
   expect(calls).toEqual(['listOpenBuilds:repo'])
   // A write through the view re-reads that build alone; a completed build
-  // stays listed with its terminal digest until the next epoch.
+  // stays listed with its terminal digest until the listing is read again.
   calls.length = 0
   await view.append('build', {
     actor: DISPATCHER,
@@ -168,7 +172,13 @@ test('the open listing is read once an epoch, then re-reads only changed builds 
   await view.claimLease('other', 'holder', 60_000)
   await expect(view.listOpenBuilds('repo')).rejects.toThrow('unavailable')
   store.getBuild = getBuild
-  expect((await view.listOpenBuilds('repo'))[1]?.record.lease?.holder).toBe('holder')
+  const other = (await view.listOpenBuilds('repo')).find(({ record }) => record.slug === 'other')
+  expect(other?.record.lease?.holder).toBe('holder')
+  // More changed builds than the listing costs read the listing again.
+  calls.length = 0
+  view.noteChanged([...quiet, 'other', 'new'])
+  expect(await listed()).toEqual(['other', 'new', 'foreign', 'unseen'])
+  expect(calls).toEqual(['listOpenBuilds:repo'])
   // A new epoch reads the listing again.
   calls.length = 0
   await view.refreshOpen()

@@ -938,7 +938,8 @@ dispatch recovery, startup resume, ticket waits and the lease sweep never read
 `tickDigests()` (#1510): they read `listWorkBuilds` duty filters (`execution`,
 `ticketWait`, `dueBy` lease due times) and the open-build listing
 (`listOpenBuilds`, which `RepoViewStore` reads once an epoch and then keeps
-current per own write or `noteChanged`, one record and digest read each), and
+current per own write or `noteChanged`, one record and digest read each, or
+the whole listing again when that costs less), and
 check each build they act on with `versionDeferred` in every pass, sharing the
 same memo. `passSummary()` closes a stage still in flight as
 stopped by the deadline; bounded teardown in `cli/dispatch.ts` prints it and

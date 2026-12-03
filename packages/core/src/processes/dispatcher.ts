@@ -10572,7 +10572,9 @@ export class Dispatcher {
       if (!loop.start(opts)) break
       this.tickSwept.add(record.slug)
       if (await this.versionDeferred(entry)) continue
-      if (launched.has(record.slug)) continue
+      // Launched this tick, or its provisioning continuation is still in
+      // flight in this process: its runner is already starting.
+      if (this.runnerStarting(record.slug, launched)) continue
       // The early stage already swept it this tick.
       if (this.tickPrioritized.has(record.slug)) continue
       await this.sweepContained(record, report, launched, paused, now)
