@@ -109,6 +109,14 @@ export interface DispatchFacts {
   prNumber: number | null
   headSha: string | null
   targetBranch: string | null
+  /** The build's own branch and claimed ticket, set by the adapter from the
+   * build record at creation, like `open`. */
+  ownBranch: string | null
+  ticketSource: string | null
+  ticketId: string | null
+  /** Every SHA the kernel published for the build: publication requests,
+   * node openings and node rewrites. Kept for the build's life. */
+  publishedShas: Set<string>
 }
 
 export function initialDispatchFacts(): DispatchFacts {
@@ -132,6 +140,10 @@ export function initialDispatchFacts(): DispatchFacts {
     prNumber: null,
     headSha: null,
     targetBranch: null,
+    ownBranch: null,
+    ticketSource: null,
+    ticketId: null,
+    publishedShas: new Set(),
   }
 }
 
@@ -163,6 +175,26 @@ const text = (value: unknown): string | null =>
   typeof value === 'string' && value !== '' ? value : null
 
 const REJECTION_EXEMPT = new Set(['accepted', 'merged-unmeasured'])
+
+/** The SHA a publication fact says the kernel published, lower-cased, or
+ * null for any other event. */
+export function publishedShaOf(event: Pick<DispatchFactEvent, 'type' | 'payload'>): string | null {
+  const sha =
+    event.type === 'publication.requested' || event.type === 'node.opened'
+      ? text(field(event.payload, 'sha'))
+      : event.type === 'node.rewritten'
+        ? text(field(event.payload, 'head'))
+        : null
+  return sha === null ? null : sha.toLowerCase()
+}
+
+/** Record a SHA the kernel published; returns the entries touched. */
+function publish(facts: DispatchFacts, event: DispatchFactEvent): number {
+  const sha = publishedShaOf(event)
+  if (sha === null || facts.publishedShas.has(sha)) return 0
+  facts.publishedShas.add(sha)
+  return 1
+}
 
 /**
  * Fold one build event into `facts`, in place, in log order. Each event does
@@ -260,10 +292,12 @@ export function foldDispatchEvent(
     }
     case 'publication.requested':
     case 'node.opened':
+      touched += publish(facts, event)
       facts.headSha = text(field(payload, 'sha')) ?? facts.headSha
       break
     // The facts that move a published head, as the reducer moves `pr.headSha`.
     case 'node.rewritten':
+      touched += publish(facts, event)
       facts.headSha = text(field(payload, 'head')) ?? facts.headSha
       break
     case 'restack.completed':

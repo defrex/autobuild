@@ -35,7 +35,7 @@ import {
 } from '@defrex/autobuild/store-adapter'
 import type { SQL } from 'bun'
 
-export const DISPATCH_FACTS_TRIGGER_VERSION = 1
+export const DISPATCH_FACTS_TRIGGER_VERSION = 2
 
 const V = `_v${DISPATCH_FACTS_TRIGGER_VERSION}`
 const FACTS = 'UPDATE build_dispatch_facts SET'
@@ -55,6 +55,13 @@ const WAKE = `INSERT INTO repo_change_positions(repo, position) VALUES (r, 1)
   UPDATE build_change_positions SET position = GREATEST(position, p) ${ROW};
   INSERT INTO repo_wake_positions(repo, position) VALUES (r, p)
   ON CONFLICT(repo) DO UPDATE SET position = GREATEST(repo_wake_positions.position, EXCLUDED.position);`
+
+/** Record a SHA the kernel published for the build, carrying its current
+ * work membership; one keyed insert. */
+const PUBLISH = (sha: string) => `IF NULLIF(${sha}, '') IS NOT NULL THEN
+   INSERT INTO build_published_shas(slug, repo, sha, work) SELECT NEW.build, r, lower(${sha}), f.work
+   FROM build_dispatch_facts f WHERE f.slug = NEW.build ON CONFLICT DO NOTHING;
+  END IF;`
 
 /**
  * The tables, indexes, functions and triggers. Pure text; a change to it
@@ -91,12 +98,24 @@ CREATE TABLE IF NOT EXISTS build_dispatch_facts (
   work boolean NOT NULL DEFAULT true,
   due_at timestamptz
 );
+ALTER TABLE build_dispatch_facts ADD COLUMN IF NOT EXISTS own_branch text,
+  ADD COLUMN IF NOT EXISTS ticket_source text, ADD COLUMN IF NOT EXISTS ticket_id text;
 CREATE INDEX IF NOT EXISTS build_dispatch_wake ON build_dispatch_facts(repo, wake_position);
 CREATE INDEX IF NOT EXISTS build_dispatch_work ON build_dispatch_facts(repo, slug) WHERE work;
 CREATE INDEX IF NOT EXISTS build_dispatch_due ON build_dispatch_facts(repo, due_at, slug) WHERE work AND due_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS build_dispatch_pr ON build_dispatch_facts(repo, pr_number, slug) WHERE work;
 CREATE INDEX IF NOT EXISTS build_dispatch_sha ON build_dispatch_facts(repo, head_sha, slug) WHERE work;
 CREATE INDEX IF NOT EXISTS build_dispatch_branch ON build_dispatch_facts(repo, target_branch, slug) WHERE work;
+CREATE INDEX IF NOT EXISTS build_dispatch_own_branch ON build_dispatch_facts(repo, own_branch, slug) WHERE work;
+CREATE INDEX IF NOT EXISTS build_dispatch_ticket ON build_dispatch_facts(repo, ticket_source, ticket_id, slug) WHERE work;
+CREATE TABLE IF NOT EXISTS build_published_shas (
+  slug text NOT NULL REFERENCES builds(slug) ON DELETE CASCADE,
+  repo text NOT NULL,
+  sha text NOT NULL,
+  work boolean NOT NULL,
+  PRIMARY KEY (slug, sha)
+);
+CREATE INDEX IF NOT EXISTS build_published_sha_work ON build_published_shas(repo, sha, slug) WHERE work;
 CREATE TABLE IF NOT EXISTS build_pending_attachments (
   slug text NOT NULL REFERENCES builds(slug) ON DELETE CASCADE,
   hosted_seq bigint NOT NULL,
@@ -132,8 +151,10 @@ BEGIN
  INSERT INTO repo_change_positions(repo, position) VALUES (NEW.repo, 1)
  ON CONFLICT(repo) DO UPDATE SET position = repo_change_positions.position + 1
  RETURNING position INTO p;
- INSERT INTO build_dispatch_facts(slug, repo, wake_position) VALUES (NEW.slug, NEW.repo, p)
- ON CONFLICT(slug) DO UPDATE SET wake_position = EXCLUDED.wake_position;
+ INSERT INTO build_dispatch_facts(slug, repo, wake_position, own_branch, ticket_source, ticket_id)
+ VALUES (NEW.slug, NEW.repo, p, NULLIF(NEW.branch, ''), NEW.ticket->>'source', NEW.ticket->>'id')
+ ON CONFLICT(slug) DO UPDATE SET wake_position = EXCLUDED.wake_position,
+  own_branch = EXCLUDED.own_branch, ticket_source = EXCLUDED.ticket_source, ticket_id = EXCLUDED.ticket_id;
  UPDATE build_change_positions SET position = GREATEST(position, p) WHERE slug = NEW.slug;
  INSERT INTO repo_wake_positions(repo, position) VALUES (NEW.repo, p)
  ON CONFLICT(repo) DO UPDATE SET position = GREATEST(repo_wake_positions.position, EXCLUDED.position);
@@ -145,6 +166,13 @@ BEGIN
   OR OLD.lease_expires_at IS DISTINCT FROM NEW.lease_expires_at THEN
   UPDATE build_dispatch_facts SET lease_due = CASE WHEN NEW.lease_holder IS NOT NULL
    THEN NEW.lease_expires_at END WHERE slug = NEW.slug;
+ END IF;
+ RETURN NULL;
+END $$;
+CREATE OR REPLACE FUNCTION ab_dispatch_published_work${V}() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF OLD.work IS DISTINCT FROM NEW.work THEN
+  UPDATE build_published_shas SET work = NEW.work WHERE slug = NEW.slug;
  END IF;
  RETURN NULL;
 END $$;
@@ -206,8 +234,10 @@ BEGIN
    head_sha = COALESCE(NULLIF(pl->'pr'->>'headSha', ''), head_sha) ${ROW};
  ELSIF t IN ('publication.requested', 'node.opened') THEN
   ${FACTS} head_sha = COALESCE(NULLIF(pl->>'sha', ''), head_sha) ${ROW};
+  ${PUBLISH("pl->>'sha'")}
  ELSIF t = 'node.rewritten' THEN
   ${FACTS} head_sha = COALESCE(NULLIF(pl->>'head', ''), head_sha) ${ROW};
+  ${PUBLISH("pl->>'head'")}
  ELSIF t = 'restack.completed' THEN
   ${FACTS} head_sha = COALESCE(NULLIF(pl->>'headSha', ''), head_sha) ${ROW};
  ELSIF t IN ('restack.rewritten', 'reconcile.rewritten') THEN
@@ -268,6 +298,7 @@ BEGIN
  RETURN NULL;
 END $$;
 ${trigger('derive', 'build_dispatch_facts', 'BEFORE INSERT OR UPDATE', 'derive')}
+${trigger('published_work', 'build_dispatch_facts', 'AFTER UPDATE', 'published_work')}
 ${trigger('build_created', 'builds', 'AFTER INSERT', 'build_created')}
 ${trigger('lease', 'builds', 'AFTER UPDATE', 'lease')}
 ${trigger('open', 'open_builds', 'AFTER INSERT OR DELETE', 'open')}
@@ -313,6 +344,21 @@ WHERE f.repo = $1 AND f.work${where} ORDER BY ${order}`
       return { sql: select(' AND f.head_sha = $2', 'f.slug'), params: [repo, query.value] }
     case 'targetBranch':
       return { sql: select(' AND f.target_branch = $2', 'f.slug'), params: [repo, query.value] }
+    case 'branch':
+      return { sql: select(' AND f.own_branch = $2', 'f.slug'), params: [repo, query.value] }
+    case 'ticket':
+      return {
+        sql: select(' AND f.ticket_source = $2 AND f.ticket_id = $3', 'f.slug'),
+        params: [repo, query.value.source, query.value.id],
+      }
+    case 'publishedSha':
+      // The partial index's range holds only work builds that published it.
+      return {
+        sql: `SELECT ${WORK_BUILD_COLUMNS} FROM build_published_shas p
+JOIN build_dispatch_facts f ON f.slug = p.slug
+WHERE p.repo = $1 AND p.sha = $2 AND p.work AND f.work ORDER BY f.slug`,
+        params: [repo, query.value],
+      }
   }
 }
 
@@ -339,11 +385,33 @@ export async function ensureDispatchFacts(tx: SQL): Promise<void> {
   if (Math.max(0, ...versions) >= DISPATCH_FACTS_TRIGGER_VERSION) return
   for (const { name, table } of installed)
     await tx.unsafe(`DROP TRIGGER IF EXISTS "${name}" ON "${table}"`)
-  const [row] = (await tx`SELECT to_regclass('build_dispatch_facts') IS NULL AS fresh`) as {
+  const [row] = (await tx`SELECT to_regclass('build_dispatch_facts') IS NULL AS fresh,
+    to_regclass('build_published_shas') IS NULL AS "beforeV2"`) as {
     fresh: boolean
+    beforeV2: boolean
   }[]
   await tx.unsafe(DISPATCH_FACTS_DDL)
   if (row?.fresh) await backfillDispatchFacts(tx)
+  else if (row?.beforeV2) await fillV2Facts(tx)
+}
+
+/**
+ * The version-2 facts for existing rows, once, inside the migration (never a
+ * read path): each build's own branch and ticket from its record, and every
+ * SHA its log says the kernel published, carrying the build's current `work`.
+ * Both are single server-side statements.
+ */
+export async function fillV2Facts(tx: SQL): Promise<void> {
+  await tx.unsafe(`UPDATE build_dispatch_facts f SET own_branch = NULLIF(b.branch, ''),
+    ticket_source = b.ticket->>'source', ticket_id = b.ticket->>'id'
+    FROM builds b WHERE b.slug = f.slug`)
+  await tx.unsafe(`INSERT INTO build_published_shas(slug, repo, sha, work)
+    SELECT e.build, f.repo, lower(x.sha), f.work FROM events e
+    JOIN build_dispatch_facts f ON f.slug = e.build
+    CROSS JOIN LATERAL (SELECT NULLIF(CASE WHEN e.type = 'node.rewritten' THEN e.payload->>'head'
+      ELSE e.payload->>'sha' END, '') AS sha) x
+    WHERE e.type IN ('publication.requested', 'node.opened', 'node.rewritten') AND x.sha IS NOT NULL
+    ON CONFLICT DO NOTHING`)
 }
 
 const PAGE = 5000
@@ -578,6 +646,7 @@ async function backfillDispatchFacts(tx: SQL): Promise<void> {
      ON CONFLICT (repo) DO UPDATE SET position = GREATEST(repo_wake_positions.position, EXCLUDED.position)`,
     [...heads].map(([repo, position]) => ({ repo, position: position.toString() })),
   )
+  await fillV2Facts(tx)
 }
 
 const BATCH = 1000

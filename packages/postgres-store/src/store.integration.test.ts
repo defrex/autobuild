@@ -1920,6 +1920,7 @@ async function wakeIndexRows(sql: SQL) {
     attachments: (await sql`SELECT * FROM build_pending_attachments ORDER BY slug`).map(plain),
     rejections: (await sql`SELECT * FROM build_pending_rejections ORDER BY slug`).map(plain),
     observations: (await sql`SELECT * FROM node_poll_observations ORDER BY slug, type`).map(plain),
+    published: (await sql`SELECT * FROM build_published_shas ORDER BY slug, sha`).map(plain),
   }
 }
 
@@ -1943,7 +1944,7 @@ if (testUrl)
       for (const { name, table } of triggers)
         await sql.unsafe(`DROP TRIGGER "${name}" ON "${table}"`)
       await sql.unsafe(`DROP TABLE build_pending_attachments, build_pending_rejections,
-        node_poll_observations, build_dispatch_facts, repo_wake_positions`)
+        node_poll_observations, build_published_shas, build_dispatch_facts, repo_wake_positions`)
       await migratePostgres(database.url)
       expect(await wakeIndexRows(sql)).toEqual(maintained)
       // A build last written by a quiet type starts at 0, every other at its
@@ -1971,6 +1972,36 @@ if (testUrl)
       await migratePostgres(database.url)
       expect(await wakeIndexRows(sql)).toEqual(maintained)
       expect(await wake()).toEqual(expected)
+    } finally {
+      await store.close()
+      await sql.close()
+      await database.cleanup()
+    }
+  })
+
+if (testUrl)
+  test('a version-1 wake index upgrades once to the trigger-maintained version-2 facts', async () => {
+    const { manualClock, seedWakeHistory } = await import('@defrex/autobuild/testing')
+    const database = await isolatedDatabase()
+    const sql = new SQL(database.url)
+    const clock = manualClock()
+    const store = await openPostgresBuildStore(database.url, new MemoryBlobStore(), { clock })
+    try {
+      await seedWakeHistory(store, clock, 'repo')
+      const maintained = await wakeIndexRows(sql)
+      expect(maintained.published.length).toBeGreaterThan(0)
+      const triggers: { name: string; table: string }[] = await sql`SELECT t.tgname AS name,
+          c.relname AS "table" FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+        WHERE NOT t.tgisinternal AND c.relnamespace = current_schema()::regnamespace
+          AND t.tgname LIKE 'ab\\_dispatch\\_%'`
+      for (const { name, table } of triggers)
+        await sql.unsafe(`DROP TRIGGER "${name}" ON "${table}"`)
+      // Version 1 had no published SHAs and none of the version-2 columns.
+      await sql.unsafe(`DROP TABLE build_published_shas;
+        ALTER TABLE build_dispatch_facts DROP COLUMN own_branch, DROP COLUMN ticket_source,
+          DROP COLUMN ticket_id`)
+      await migratePostgres(database.url)
+      expect(await wakeIndexRows(sql)).toEqual(maintained)
     } finally {
       await store.close()
       await sql.close()

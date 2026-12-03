@@ -37,7 +37,7 @@ import {
 } from '../dispatch-facts'
 import type { ResolvedWorkBuildQuery } from '../wake-index'
 
-export const DISPATCH_FACTS_TRIGGER_VERSION = 1
+export const DISPATCH_FACTS_TRIGGER_VERSION = 2
 
 const V = `_v${DISPATCH_FACTS_TRIGGER_VERSION}`
 const ISO = (value: string) => `strftime('%Y-%m-%dT%H:%M:%fZ', ${value})`
@@ -81,6 +81,9 @@ const onEvent = (name: string, when: string, body: string) =>
 const typeIs = (...types: string[]) =>
   types.length === 1 ? `NEW.type = '${types[0]}'` : `NEW.type IN (${sqlTextList(types)})`
 
+/** The SHA a publication fact published, as `publishedShaOf` reads it. */
+const PUBLISHED_SHA = `NULLIF(CASE WHEN NEW.type = 'node.rewritten' THEN ${J('$.head')} ELSE ${J('$.sha')} END, '')`
+
 const ADVANCE_FOR_BUILD = `INSERT INTO repo_change_positions(repo, position) SELECT repo, 1 FROM builds WHERE slug = NEW.build
  ON CONFLICT(repo) DO UPDATE SET position = position + 1;`
 
@@ -117,7 +120,10 @@ CREATE TABLE IF NOT EXISTS build_dispatch_facts (
   head_sha TEXT,
   target_branch TEXT,
   work INTEGER NOT NULL DEFAULT 1,
-  due_at TEXT
+  due_at TEXT,
+  own_branch TEXT,
+  ticket_source TEXT,
+  ticket_id TEXT
 );
 CREATE INDEX IF NOT EXISTS build_dispatch_wake ON build_dispatch_facts(repo, wake_position);
 CREATE INDEX IF NOT EXISTS build_dispatch_work ON build_dispatch_facts(repo, slug) WHERE work = 1;
@@ -125,6 +131,16 @@ CREATE INDEX IF NOT EXISTS build_dispatch_due ON build_dispatch_facts(repo, due_
 CREATE INDEX IF NOT EXISTS build_dispatch_pr ON build_dispatch_facts(repo, pr_number, slug) WHERE work = 1;
 CREATE INDEX IF NOT EXISTS build_dispatch_sha ON build_dispatch_facts(repo, head_sha, slug) WHERE work = 1;
 CREATE INDEX IF NOT EXISTS build_dispatch_branch ON build_dispatch_facts(repo, target_branch, slug) WHERE work = 1;
+CREATE INDEX IF NOT EXISTS build_dispatch_own_branch ON build_dispatch_facts(repo, own_branch, slug) WHERE work = 1;
+CREATE INDEX IF NOT EXISTS build_dispatch_ticket ON build_dispatch_facts(repo, ticket_source, ticket_id, slug) WHERE work = 1;
+CREATE TABLE IF NOT EXISTS build_published_shas (
+  slug TEXT NOT NULL REFERENCES builds(slug) ON DELETE CASCADE,
+  repo TEXT NOT NULL,
+  sha TEXT NOT NULL,
+  work INTEGER NOT NULL,
+  PRIMARY KEY (slug, sha)
+);
+CREATE INDEX IF NOT EXISTS build_published_sha_work ON build_published_shas(repo, sha, slug) WHERE work = 1;
 CREATE TABLE IF NOT EXISTS build_pending_attachments (
   slug TEXT NOT NULL REFERENCES builds(slug) ON DELETE CASCADE,
   hosted_seq INTEGER NOT NULL,
@@ -147,9 +163,11 @@ CREATE TABLE IF NOT EXISTS repo_wake_positions (repo TEXT PRIMARY KEY, position 
 CREATE TRIGGER IF NOT EXISTS ab_dispatch_builds_created${V} AFTER INSERT ON builds BEGIN
  INSERT INTO repo_change_positions(repo, position) VALUES (NEW.repo, 1)
  ON CONFLICT(repo) DO UPDATE SET position = position + 1;
- INSERT INTO build_dispatch_facts(slug, repo, wake_position)
- SELECT NEW.slug, NEW.repo, position FROM repo_change_positions WHERE repo = NEW.repo
- ON CONFLICT(slug) DO UPDATE SET wake_position = excluded.wake_position;
+ INSERT INTO build_dispatch_facts(slug, repo, wake_position, own_branch, ticket_source, ticket_id)
+ SELECT NEW.slug, NEW.repo, position, NULLIF(NEW.branch, ''), json_extract(NEW.ticket, '$.source'),
+  json_extract(NEW.ticket, '$.id') FROM repo_change_positions WHERE repo = NEW.repo
+ ON CONFLICT(slug) DO UPDATE SET wake_position = excluded.wake_position,
+  own_branch = excluded.own_branch, ticket_source = excluded.ticket_source, ticket_id = excluded.ticket_id;
  UPDATE build_change_positions SET position = MAX(position,
   (SELECT p.position FROM repo_change_positions p WHERE p.repo = NEW.repo)) WHERE slug = NEW.slug;
  INSERT INTO repo_wake_positions(repo, position)
@@ -225,6 +243,12 @@ ${onEvent(
   'rewritten_head',
   typeIs('node.rewritten'),
   `${FACTS} head_sha = COALESCE(${TEXT('$.head')}, head_sha) ${ROW};`,
+)}
+${onEvent(
+  'published',
+  `${typeIs('publication.requested', 'node.opened', 'node.rewritten')} AND ${PUBLISHED_SHA} IS NOT NULL`,
+  `INSERT OR IGNORE INTO build_published_shas(slug, repo, sha, work)
+ SELECT NEW.build, f.repo, lower(${PUBLISHED_SHA}), f.work FROM build_dispatch_facts f ${ROW.replace('slug', 'f.slug')};`,
 )}
 ${onEvent(
   'restacked_head',
@@ -331,6 +355,9 @@ CREATE TRIGGER IF NOT EXISTS ab_dispatch_derive_inserted${V} AFTER INSERT ON bui
 CREATE TRIGGER IF NOT EXISTS ab_dispatch_derive_updated${V}
  AFTER UPDATE OF ${COMPONENT_COLUMNS.join(', ')} ON build_dispatch_facts BEGIN
  UPDATE build_dispatch_facts SET work = ${WORK_EXPR}, due_at = ${DUE_EXPR} WHERE slug = NEW.slug; END;
+CREATE TRIGGER IF NOT EXISTS ab_dispatch_published_work${V} AFTER UPDATE OF work ON build_dispatch_facts
+ WHEN OLD.work IS NOT NEW.work BEGIN
+ UPDATE build_published_shas SET work = NEW.work WHERE slug = NEW.slug; END;
 `
 
 /** The wake feed: the wake head plus an index range scan, one snapshot. */
@@ -383,6 +410,27 @@ WHERE f.repo = ? AND f.work = 1${where} ORDER BY ${order}`
         sql: select('build_dispatch_branch', ' AND f.target_branch = ?', 'f.slug'),
         params: [repo, query.value],
       }
+    case 'branch':
+      return {
+        sql: select('build_dispatch_own_branch', ' AND f.own_branch = ?', 'f.slug'),
+        params: [repo, query.value],
+      }
+    case 'ticket':
+      return {
+        sql: select(
+          'build_dispatch_ticket',
+          ' AND f.ticket_source = ? AND f.ticket_id = ?',
+          'f.slug',
+        ),
+        params: [repo, query.value.source, query.value.id],
+      }
+    case 'publishedSha':
+      return {
+        sql: `SELECT ${WORK_BUILD_COLUMNS} FROM build_published_shas p INDEXED BY build_published_sha_work
+JOIN build_dispatch_facts f ON f.slug = p.slug
+WHERE p.repo = ? AND p.sha = ? AND p.work = 1 AND f.work = 1 ORDER BY f.slug`,
+        params: [repo, query.value],
+      }
   }
 }
 
@@ -419,16 +467,53 @@ export function ensureDispatchFacts(sqlite: Database): void {
       const installed = installedVersion(sqlite)
       if ((installed.max ?? 0) >= DISPATCH_FACTS_TRIGGER_VERSION) return
       for (const name of installed.names) sqlite.exec(`DROP TRIGGER IF EXISTS "${name}"`)
-      const fresh =
+      const absent = (table: string) =>
         sqlite
-          .query(
-            "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'build_dispatch_facts'",
-          )
-          .get() === null
+          .query("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?")
+          .get(table) === null
+      const fresh = absent('build_dispatch_facts')
+      const beforeV2 = !fresh && absent('build_published_shas')
+      if (beforeV2) addV2Columns(sqlite)
       sqlite.exec(DISPATCH_FACTS_DDL)
       if (fresh) backfillDispatchFacts(sqlite)
+      else if (beforeV2) fillV2Facts(sqlite)
     })
     .immediate()
+}
+
+/** The columns version 2 added to `build_dispatch_facts`. */
+const V2_COLUMNS = ['own_branch', 'ticket_source', 'ticket_id'] as const
+
+/** Add the version-2 columns a version-1 table lacks, before the DDL indexes
+ * them (SQLite has no `ADD COLUMN IF NOT EXISTS`). */
+function addV2Columns(sqlite: Database): void {
+  const present = new Set(
+    (
+      sqlite.query("SELECT name FROM pragma_table_info('build_dispatch_facts')").all() as {
+        name: string
+      }[]
+    ).map((row) => row.name),
+  )
+  for (const column of V2_COLUMNS)
+    if (!present.has(column))
+      sqlite.exec(`ALTER TABLE build_dispatch_facts ADD COLUMN ${column} TEXT`)
+}
+
+/**
+ * The version-2 facts for existing rows, once (a migration, never a read
+ * path): each build's own branch and ticket from its record, and every SHA
+ * its log says the kernel published, carrying the build's current `work`.
+ */
+export function fillV2Facts(sqlite: Database): void {
+  sqlite.exec(`UPDATE build_dispatch_facts SET
+  own_branch = (SELECT NULLIF(b.branch, '') FROM builds b WHERE b.slug = build_dispatch_facts.slug),
+  ticket_source = (SELECT json_extract(b.ticket, '$.source') FROM builds b WHERE b.slug = build_dispatch_facts.slug),
+  ticket_id = (SELECT json_extract(b.ticket, '$.id') FROM builds b WHERE b.slug = build_dispatch_facts.slug)`)
+  const sha = `NULLIF(CASE WHEN e.type = 'node.rewritten' THEN json_extract(e.payload, '$.head')
+  ELSE json_extract(e.payload, '$.sha') END, '')`
+  sqlite.exec(`INSERT OR IGNORE INTO build_published_shas(slug, repo, sha, work)
+  SELECT e.build, f.repo, lower(${sha}), f.work FROM events e JOIN build_dispatch_facts f ON f.slug = e.build
+  WHERE e.type IN ('publication.requested', 'node.opened', 'node.rewritten') AND ${sha} IS NOT NULL`)
 }
 
 type EventRow = { build: string; seq: number; ts: string; type: string; payload: string }
@@ -611,4 +696,5 @@ export function backfillDispatchFacts(sqlite: Database): void {
     'INSERT INTO repo_wake_positions(repo, position) VALUES (?, ?) ON CONFLICT(repo) DO UPDATE SET position = MAX(position, excluded.position)',
   )
   for (const [repo, position] of heads) head.run(repo, position)
+  fillV2Facts(sqlite)
 }
