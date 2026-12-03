@@ -1240,7 +1240,7 @@ function dropDispatchFacts(sqlite: Database): void {
   for (const { name } of triggers) sqlite.exec(`DROP TRIGGER "${name}"`)
   sqlite.exec(`DROP TABLE build_pending_attachments; DROP TABLE build_pending_rejections;
     DROP TABLE node_poll_observations; DROP TABLE build_node_targets; DROP TABLE build_published_shas;
-    DROP TABLE build_dispatch_facts; DROP TABLE repo_wake_positions;`)
+    DROP TABLE build_dispatch_facts; DROP TABLE repo_wake_positions; DROP TABLE repo_readiness;`)
   dropLandingFacts(sqlite)
 }
 
@@ -1250,13 +1250,20 @@ function dropLandingFacts(sqlite: Database): void {
     DROP TABLE repo_landing_revisions;`)
 }
 
-/** Restore an older version's schema: version 3 lacks the landing index;
+/** Restore an older version's schema: version 4 lacks readiness, version 3 the landing index;
  * versions 1 and 2 also the duty indexes, retaining upstream v2 facts. */
-function downgradeDispatchFacts(sqlite: Database, version: 1 | 2 | 3): void {
+function downgradeDispatchFacts(sqlite: Database, version: 1 | 2 | 3 | 4): void {
   for (const { name } of sqlite
     .query("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'ab_dispatch_%'")
     .all() as { name: string }[])
     sqlite.exec(`DROP TRIGGER "${name}"`)
+  sqlite.exec('DROP TABLE repo_readiness')
+  if (version === 4) {
+    sqlite.exec(
+      'CREATE TRIGGER ab_dispatch_legacy_v4 AFTER INSERT ON repo_wake_positions BEGIN SELECT 1; END',
+    )
+    return
+  }
   dropLandingFacts(sqlite)
   if (version === 3) {
     sqlite.exec(
@@ -1305,6 +1312,7 @@ function wakeIndexRows(sqlite: Database) {
         ? { optimization_version: null, optimization_folded_through: null }
         : {}),
     })),
+    readiness: sqlite.query('SELECT * FROM repo_readiness ORDER BY repo').all(),
     targets: sqlite.query('SELECT * FROM build_node_targets ORDER BY slug, node').all(),
     attachments: sqlite.query('SELECT * FROM build_pending_attachments ORDER BY slug').all(),
     rejections: sqlite.query('SELECT * FROM build_pending_rejections ORDER BY slug').all(),
@@ -1380,7 +1388,7 @@ test('the wake index backfill matches its triggers and initializes wake position
   }
 })
 
-for (const version of [1, 2, 3] as const)
+for (const version of [1, 2, 3, 4] as const)
   test(`a version-${version} wake index upgrades once to current facts`, async () => {
     const clock = manualClock()
     const store = openLocalStore(await freshRoot(), { clock })
@@ -1389,11 +1397,14 @@ for (const version of [1, 2, 3] as const)
       const sqlite = sqliteOf(store)
       // A version-3 file keeps its idle slot verdicts: its v3 facts are not
       // backfilled again.
-      if (version === 3) {
+      if (version >= 3) {
         const { builds } = await store.listBuildsChangedSince('repo', '0')
         const open = builds.find((build) => build.slug === 'h-open')!
         expect(await store.recordSlotIdle('repo', 'h-open', { ...open, rules: 'r' })).toBe(true)
       }
+      const readiness = await store.getRepoReadiness('repo')
+      expect(readiness.everNode).toBe(true)
+      expect(readiness.head).not.toBe('0')
       const maintained = wakeIndexRows(sqlite)
       const answers = await landingAnswers(store)
       expect(answers.confirmed.map((landing) => landing.slug)).toEqual(['h-landed', 'h-merged'])
@@ -1408,6 +1419,7 @@ for (const version of [1, 2, 3] as const)
       downgradeDispatchFacts(sqlite, version)
       ensureDispatchFacts(sqlite)
       expect(wakeIndexRows(sqlite)).toEqual(maintained)
+      expect(await store.getRepoReadiness('repo')).toEqual(readiness)
       expect(await landingAnswers(store)).toEqual(answers)
       expect(wake()).toEqual(before)
       expect([

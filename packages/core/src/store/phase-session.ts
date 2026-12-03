@@ -55,6 +55,7 @@ import type {
   MergedBuildPageOptions,
   LandingEntry,
   LandingQuery,
+  RepoReadiness,
   RelatedBuild,
   RelatedBuildQuery,
   SlotIdleVerdict,
@@ -310,6 +311,10 @@ export function scopeLocalStoreToPhaseSession(
     async getRepoLandingRevision(repo: string): Promise<string> {
       own('getRepoLandingRevision', 'repo', repo)
       return store.getRepoLandingRevision(repo)
+    },
+    async getRepoReadiness(repo: string): Promise<RepoReadiness> {
+      own('getRepoReadiness', 'repo', repo)
+      return store.getRepoReadiness(repo)
     },
     async listBuildsPage(repo: string, opts?: BuildPageOptions): Promise<BuildPage> {
       own('listBuildsPage', 'repo', repo)
@@ -772,6 +777,7 @@ const JUDGE_REFUSED: Record<
   recordSlotIdle: 'write',
   listLandings: 'read',
   getRepoLandingRevision: 'read',
+  getRepoReadiness: 'read',
   appendIfCurrent: 'write',
   appendWithArtifacts: 'write',
   appendWithArtifactsIfCurrent: 'write',

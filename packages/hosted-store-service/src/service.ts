@@ -268,6 +268,7 @@ const storeResourceRoutes = new Set([
   // The landing index and revision (SPEC §7.2), beside the work-build index.
   'POST landings',
   'GET landing-revision',
+  'GET readiness',
   'GET placement',
   'GET builds',
   // The bounded repository-journal read (AUT-489); unlike build-digests this

@@ -1,3 +1,4 @@
+import { repoReadiness } from '@defrex/autobuild/remote-store'
 import {
   BUILD_CREATION_KEY_CAPABILITY,
   creationBuildSlug,
@@ -1894,6 +1895,11 @@ export function createStoreServer(opts: StoreServerOptions): StoreServer {
         )
       }
       if (segments.length === 3 && req.method === 'GET') {
+        if (segments[2] === 'readiness')
+          return json(
+            200,
+            await buildFeedRead(async () => repoReadiness(await store.getRepoReadiness(repo))),
+          )
         if (segments[2] === 'landing-revision')
           return json(
             200,

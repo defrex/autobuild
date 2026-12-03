@@ -118,6 +118,7 @@ export class BuildFeedUnsupportedError extends Error {
       | 'relatedBuilds'
       | 'slotIdle'
       | 'landings'
+      | 'readiness'
       | 'landingRevision',
   ) {
     super(
@@ -136,6 +137,7 @@ export class BuildFeedUnsupportedError extends Error {
               slotIdle: 'idle slot verdicts',
               landings: 'the landing index',
               landingRevision: 'the repository landing revision',
+              readiness: 'the repository readiness head',
             }[capability]
           }`,
     )
