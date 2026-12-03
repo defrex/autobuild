@@ -237,9 +237,11 @@ the saved owner credential and the dispatcher's forge token.
   Webhooks read and write. Repository admin is required in every case.
   Fine-grained and `public_repo` tokens are tried; a refused write falls back
   to manual setup.
-- **`ab forge webhook --rotate`** replaces the key and writes it to the hook.
-  Run it when a hand-configured key is lost, or when the command reports
-  refused deliveries.
+- **`ab forge webhook --rotate`** replaces the signing key. When the token
+  can manage webhooks, it writes the new key to the hook. Otherwise it prints
+  the new key once; replace the secret in the repository's webhook settings
+  within 24 hours, while the previous key still verifies. Run it when a key
+  is lost, or when the command reports refused deliveries.
 
 **Daily ping.** A dispatcher on a hosted store pings the hook at most once a
 day, so a quiet repository still shows recent deliveries. It records
