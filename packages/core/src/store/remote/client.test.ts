@@ -2313,3 +2313,20 @@ test('readiness answers strip extras and reject malformed scalar facts', async (
     else await expect(store.getRepoReadiness('org/repo')).rejects.toThrow()
   }
 })
+
+test('related ticket lookup forwards a hosted readable id unchanged without listing builds', async () => {
+  const urls: URL[] = []
+  const store = new RemoteBuildStore({
+    url: 'http://store.test',
+    fetchFn: (async (input: RequestInfo | URL) => {
+      urls.push(new URL(String(input)))
+      return Response.json({ builds: [{ slug: 'settled-generation' }] })
+    }) as unknown as typeof fetch,
+  })
+  expect(await store.listRelatedBuilds('org/repo', { ticketId: 'AUT-1522' })).toEqual([
+    { slug: 'settled-generation' },
+  ])
+  expect(urls).toHaveLength(1)
+  expect(urls[0]!.pathname).toEndWith('/related-builds')
+  expect(urls[0]!.searchParams.get('ticketId')).toBe('AUT-1522')
+})
