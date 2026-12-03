@@ -8673,7 +8673,8 @@ describe('dispatcher — operator sandbox idle settlement (AUT-340)', () => {
     const types = (await h.store.getRepoEvents(REPO)).map((event) => event.type)
     expect(types).toContain('orchestrator.sandbox.stopped')
     const stopped = (await h.store.getRepoEvents(REPO)).findLast(
-      (event) => event.type !== 'dispatcher.ticket-scan-completed',
+      (event) =>
+        event.type !== 'dispatcher.ticket-scan-completed' && event.type !== 'dispatcher.pass-state',
     )!
     expect(stopped.actor).toEqual({ kind: 'dispatcher' })
     expect(stopped.payload).toMatchObject({
@@ -8757,8 +8758,9 @@ describe('dispatcher — operator sandbox idle settlement (AUT-340)', () => {
         return getRepo(repo)
       }
       const report = await h.dispatcher.tick({ acceptNewWork: false })
-      // Initial sample, plus an impending stop and its append refresh when idle.
-      expect(reads).toBe(idle ? 3 : 1)
+      // Initial sample, plus an impending stop and its append refresh when
+      // idle, plus the first pass state's append refresh (#1493).
+      expect(reads).toBe(idle ? 4 : 2)
       expect(report.sandboxIdleStops).toBe(idle ? 1 : 0)
       expect(
         (await h.store.getRepoEvents(REPO)).some(
@@ -8808,7 +8810,8 @@ describe('dispatcher — operator sandbox idle settlement (AUT-340)', () => {
     h.clock.advance(21 * 60 * 1000)
     const report = await h.dispatcher.tick()
     const last = (await h.store.getRepoEvents(REPO)).findLast(
-      (event) => event.type !== 'dispatcher.ticket-scan-completed',
+      (event) =>
+        event.type !== 'dispatcher.ticket-scan-completed' && event.type !== 'dispatcher.pass-state',
     )!
     expect(last.type).toBe('orchestrator.sandbox.released')
     expect(last.actor).toEqual({ kind: 'dispatcher' })
@@ -8842,7 +8845,8 @@ describe('dispatcher — operator sandbox idle settlement (AUT-340)', () => {
     h.clock.advance(31 * 60 * 1000)
     const report = await h.dispatcher.tick()
     const last = (await h.store.getRepoEvents(REPO)).findLast(
-      (event) => event.type !== 'dispatcher.ticket-scan-completed',
+      (event) =>
+        event.type !== 'dispatcher.ticket-scan-completed' && event.type !== 'dispatcher.pass-state',
     )!
     expect(last.type).toBe('orchestrator.sandbox.released')
     expect(last.actor).toEqual({ kind: 'dispatcher' })
@@ -9067,11 +9071,13 @@ describe('the dispatcher tick reads a bounded journal (AUT-489)', () => {
       measured.push(counting.journalRows())
       // The tick still recorded its own facts under the new run.
       const tail = await raw.getRepoEvents(REPO)
-      expect(tail.slice(-4).map((event) => event.type)).toEqual([
+      expect(tail.slice(-5).map((event) => event.type)).toEqual([
         'dispatcher.run-started',
         'dispatcher.tick-completed',
         'dispatcher.run-stopped',
         'dispatcher.ticket-scan-completed',
+        // The first pass records its pass state (#1493).
+        'dispatcher.pass-state',
       ])
     }
     // The bound does not depend on the invocation history length.
@@ -15470,7 +15476,12 @@ test('node child discovery against digests without node targets fails typed, nev
   store.getReducerValue = async (scope, request) => {
     if (scope.kind === 'build' && scope.slug !== node.slug && request.reducer !== 'buildDigest')
       facts.push(`${scope.slug}:${request.reducer}`)
-    return reduced(scope, request)
+    const answer = await reduced(scope, request)
+    // A woken build's digest is re-read one at a time (#1493): the older
+    // peer answers it without node targets too.
+    if (request.reducer === 'buildDigest' && answer !== null && typeof answer.value === 'object')
+      delete (answer.value as { nodeTargets?: unknown }).nodeTargets
+    return answer
   }
   const { BuildDigestCapabilityError } = await import('../store/digest')
   await harness({

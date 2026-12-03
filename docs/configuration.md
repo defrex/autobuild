@@ -3466,6 +3466,20 @@ status` reports the state as `capacity.backpressure`.
 
 **Constraints:** safe integer; > 0
 
+#### `policy.dispatchBackstopSeconds`
+
+**TOML key:** `policy.dispatchBackstopSeconds`
+
+- **Type:** `number`
+- **Default:** `3600`
+- **Required:** Optional
+- **Reload:** Hot: next dispatcher action captures the accepted value. A running invocation keeps its captured values.
+- **Local override:** Committed only: set in autobuild.toml.
+
+**Description:** Longest a work build goes without a janitor visit when nothing wakes it or makes it due; the dispatcher sweeps every work build from digests once per interval.
+
+**Constraints:** safe integer; > 0
+
 #### `policy.harvestMaxDrift`
 
 **TOML key:** `policy.harvestMaxDrift`

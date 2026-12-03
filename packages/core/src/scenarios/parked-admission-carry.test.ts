@@ -105,8 +105,8 @@ readyState = "Ready"
     store.append(slug, { actor: DISPATCHER, type, payload } as EventWrite)
   const hints = async () =>
     (await store.getRepoEvents(REPO)).flatMap((event) =>
-      event.type === 'dispatcher.work-deferred'
-        ? [event.payload as RepositoryEventPayload<'dispatcher.work-deferred'>]
+      event.type === 'dispatcher.pass-state'
+        ? [(event.payload as RepositoryEventPayload<'dispatcher.pass-state'>).deferred]
         : [],
     )
   return { clock, store, tickets, launches, invoke, append, hints }
@@ -437,12 +437,18 @@ describe('the carry is bounded and bounded-only', () => {
     await seedBusy(h)
     await resumeWaiter(h, 'waiter', 'normal')
     // Pass 1 carries, pass 2 admits and clears, pass 3 has nothing to carry.
+    // The pass state is also written for janitor progress (#1493); its
+    // carries change only twice.
+    const changes = async () =>
+      (await h.hints())
+        .map((hint) => JSON.stringify(hint))
+        .filter((hint, i, all) => i === 0 || hint !== all[i - 1]).length
     await h.invoke()
-    expect((await h.hints()).length).toBe(1)
+    expect(await changes()).toBe(1)
     await h.invoke()
-    expect((await h.hints()).length).toBe(2)
+    expect(await changes()).toBe(2)
     await h.invoke()
-    expect((await h.hints()).length).toBe(2)
+    expect(await changes()).toBe(2)
   })
 
   test('the boundary stays open for a newly parked waiter beside a carried one', async () => {

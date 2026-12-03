@@ -87,12 +87,12 @@ export const PASS_STAGE_PART_NAMES = [
   'continuations',
 ] as const
 /** The loops that continue from a saved position on the next bounded pass:
- * handling one of their items does not remove it. */
+ * handling one of their items does not remove it. The janitor visits a
+ * selected set instead (#1493) and keeps no position. */
 export const ROTATED_PASS_PARTS = [
   'executions',
   'harvest',
   'sandboxes',
-  'janitor',
   'handbacks',
   'dispatches',
   'resume',
@@ -689,82 +689,122 @@ export const orchestratorSandboxEventPayloadSchemas = {
   }),
 } as const
 
+/** The deferred-work carries (`dispatcher.pass-state`'s `deferred`, and the
+ * legacy `dispatcher.work-deferred` payload): the builds whose deadline-gated
+ * work (a provision, a runner launch the work deadline cut, or a stopped-sandbox
+ * recovery step) a bounded invocation deferred for budget. The next tick
+ * serves these builds first, re-deriving every decision from fresh build
+ * state; it is never authority. An empty list clears it. `instance` names a
+ * deadline-cut execution whose exact-holder lease teardown could not
+ * settle: the next tick fences it first (step `fence`) or only releases it
+ * (step `launch`), and only while that instance still holds the lease.
+ * `tickets` names carried ticket-preparation attempts (#1431): an admission
+ * intake journaled but did not start because the preparation would not fit
+ * before the work deadline, or a preparation the deadline cut. The next
+ * tick resumes each attempt first from its durable boundaries; absent when
+ * none is carried. `parked` names parked leaves whose slot admission a
+ * bounded pass deferred and whose retry did not run (#1435), with the
+ * occupancy that pass measured: the next bounded pass decides them first,
+ * from that occupancy plus the builds changed since its position, against
+ * the latest durable claim demand. Absent when none is carried. `starts`
+ * names pending start requests (by request seq, in read order) a bounded
+ * pass could not evaluate (#1460): the next bounded pass reads them first
+ * within their tier. Absent when none is carried. */
+export const deferredWorkSchema = z.strictObject({
+  builds: z
+    .array(
+      z.strictObject({
+        slug: z.string().min(1),
+        step: z.enum(['provision', 'launch', 'resume', 'fence', 'preserve', 'cleanup']),
+        instance: z.string().min(1).optional(),
+      }),
+    )
+    .max(64),
+  tickets: z
+    .array(z.strictObject({ ticket: ticketRefSchema, attempt: z.string().min(1) }))
+    .max(8)
+    .optional(),
+  parked: z
+    .strictObject({
+      /** Leaves whose parked admission a bounded pass deferred and did not retry. */
+      slugs: z.array(z.string().min(1)).min(1).max(64),
+      /** The occupancy the deferring pass measured; absent means none is usable. */
+      witness: z
+        .strictObject({
+          /** Repository change position taken before that measurement. */
+          position: z.string().min(1),
+          /** Builds holding a slot then. */
+          holders: z.array(z.string().min(1)).max(256),
+          /** Builds requesting a slot then, with their level. */
+          waiters: z
+            .array(z.strictObject({ slug: z.string().min(1), level: buildLevelSchema }))
+            .max(64),
+          /** Open nodes whose slot state can change without an event on
+           * the node (`nodeSlotTimeDependent`); the next pass re-reads them. */
+          volatile: z.array(z.string().min(1)).max(64),
+        })
+        .optional(),
+    })
+    .optional(),
+  /** Pending start requests a bounded pass could not evaluate; the next
+   * bounded pass reads them first within their tier (#1460). */
+  starts: z.array(z.number().int().positive()).min(1).max(8).optional(),
+})
+/** Where each rotated loop of a bounded pass continues on the next pass: the
+ * key of the last item it started. Never authority; every visit re-derives
+ * its decision from fresh state. */
+export const passCursorsSchema = z.strictObject({
+  executions: z.string().min(1).optional(),
+  harvest: z.string().min(1).optional(),
+  sandboxes: z.string().min(1).optional(),
+  janitor: z.string().min(1).optional(),
+  handbacks: z.string().min(1).optional(),
+  dispatches: z.string().min(1).optional(),
+  resume: z.string().min(1).optional(),
+  sweep: z.string().min(1).optional(),
+})
+/** Most janitor visits one `dispatcher.pass-state` names as pending; an
+ * overflow becomes an owed sweep, never a dropped visit (#1493). */
+export const MAX_PASS_STATE_PENDING = 10_000
+/** A canonical unsigned decimal change position (see `store/build-feed`). */
+const changePositionSchema = z.string().regex(/^(0|[1-9][0-9]*)$/)
+
 export const dispatcherStatusEventPayloadSchemas = {
-  /** A latest-only scheduling hint: the builds whose deadline-gated work
-   * (a provision, a runner launch the work deadline cut, or a stopped-sandbox
-   * recovery step) a bounded invocation deferred for budget. The next tick
-   * serves these builds first, re-deriving every decision from fresh build
-   * state; it is never authority. An empty list clears it. `instance` names a
-   * deadline-cut execution whose exact-holder lease teardown could not
-   * settle: the next tick fences it first (step `fence`) or only releases it
-   * (step `launch`), and only while that instance still holds the lease.
-   * `tickets` names carried ticket-preparation attempts (#1431): an admission
-   * intake journaled but did not start because the preparation would not fit
-   * before the work deadline, or a preparation the deadline cut. The next
-   * tick resumes each attempt first from its durable boundaries; absent when
-   * none is carried. `parked` names parked leaves whose slot admission a
-   * bounded pass deferred and whose retry did not run (#1435), with the
-   * occupancy that pass measured: the next bounded pass decides them first,
-   * from that occupancy plus the builds changed since its position, against
-   * the latest durable claim demand. Absent when none is carried. `starts`
-   * names pending start requests (by request seq, in read order) a bounded
-   * pass could not evaluate (#1460): the next bounded pass reads them first
-   * within their tier. Absent when none is carried. */
-  'dispatcher.work-deferred': z.strictObject({
-    builds: z
-      .array(
-        z.strictObject({
-          slug: z.string().min(1),
-          step: z.enum(['provision', 'launch', 'resume', 'fence', 'preserve', 'cleanup']),
-          instance: z.string().min(1).optional(),
-        }),
-      )
-      .max(64),
-    tickets: z
-      .array(z.strictObject({ ticket: ticketRefSchema, attempt: z.string().min(1) }))
-      .max(8)
+  /** A latest-only scheduling hint written by earlier releases: the
+   * deferred-work carries (`deferredWorkSchema`). This release writes them in
+   * `dispatcher.pass-state` and reads this type only to seed that fact once. */
+  'dispatcher.work-deferred': deferredWorkSchema,
+  /** A latest-only scheduling hint written by earlier releases: the rotated
+   * loops' positions (`passCursorsSchema`). An empty `cursors` object clears
+   * every position. Read only to seed `dispatcher.pass-state` once. */
+  'dispatcher.pass-cursors': z.strictObject({ cursors: passCursorsSchema }),
+  /** The dispatcher's one latest-only pass-state fact (#1493, RFC 0008 §5.4),
+   * replacing `dispatcher.work-deferred` and `dispatcher.pass-cursors`.
+   * Advisory, never authority: every visit re-derives its decision from
+   * fresh build state. A pass writes it at most once, only when it changed.
+   *
+   * `watermark` is the wake head the last pass that reached the janitor
+   * consumed; `repositoryWakeSeq` the latest repository wake fact it handled;
+   * `backstopAt` when it last started a sweep over every work build.
+   * `pending` names janitor visits an earlier pass owed and did not finish,
+   * in serving order; `sweep` an owed sweep over every work build whose slug
+   * sorts after `after` (absent: all of them), which records a full pass or
+   * backstop losslessly in constant size. `safetyPolls` holds the next forge
+   * safety poll of builds polled on an interval. `deferred` carries the
+   * deferred-work payload unchanged, and `cursors` the rotated loops'
+   * positions (the janitor no longer rotates). */
+  'dispatcher.pass-state': z.strictObject({
+    watermark: changePositionSchema.optional(),
+    repositoryWakeSeq: z.number().int().nonnegative().optional(),
+    backstopAt: z.iso.datetime().optional(),
+    pending: z.array(z.string().min(1)).max(MAX_PASS_STATE_PENDING),
+    sweep: z.strictObject({ after: z.string().min(1).optional() }).optional(),
+    safetyPolls: z
+      .array(z.strictObject({ slug: z.string().min(1), at: z.iso.datetime() }))
+      .max(MAX_PASS_STATE_PENDING)
       .optional(),
-    parked: z
-      .strictObject({
-        /** Leaves whose parked admission a bounded pass deferred and did not retry. */
-        slugs: z.array(z.string().min(1)).min(1).max(64),
-        /** The occupancy the deferring pass measured; absent means none is usable. */
-        witness: z
-          .strictObject({
-            /** Repository change position taken before that measurement. */
-            position: z.string().min(1),
-            /** Builds holding a slot then. */
-            holders: z.array(z.string().min(1)).max(256),
-            /** Builds requesting a slot then, with their level. */
-            waiters: z
-              .array(z.strictObject({ slug: z.string().min(1), level: buildLevelSchema }))
-              .max(64),
-            /** Open nodes whose slot state can change without an event on
-             * the node (`nodeSlotTimeDependent`); the next pass re-reads them. */
-            volatile: z.array(z.string().min(1)).max(64),
-          })
-          .optional(),
-      })
-      .optional(),
-    /** Pending start requests a bounded pass could not evaluate; the next
-     * bounded pass reads them first within their tier (#1460). */
-    starts: z.array(z.number().int().positive()).min(1).max(8).optional(),
-  }),
-  /** A latest-only scheduling hint: where each rotated loop of a bounded
-   * pass continues on the next pass, the key of the last item it started.
-   * Never authority; every visit re-derives its decision from fresh state.
-   * An empty `cursors` object clears every position. */
-  'dispatcher.pass-cursors': z.strictObject({
-    cursors: z.strictObject({
-      executions: z.string().min(1).optional(),
-      harvest: z.string().min(1).optional(),
-      sandboxes: z.string().min(1).optional(),
-      janitor: z.string().min(1).optional(),
-      handbacks: z.string().min(1).optional(),
-      dispatches: z.string().min(1).optional(),
-      resume: z.string().min(1).optional(),
-      sweep: z.string().min(1).optional(),
-    }),
+    deferred: deferredWorkSchema,
+    cursors: passCursorsSchema.omit({ janitor: true }),
   }),
   /** Completed ticket-source measurement, independent of dispatcher runs. */
   'dispatcher.ticket-scan-completed': z.strictObject({
@@ -1532,6 +1572,7 @@ const allowedActorKinds: Record<RepositoryEventType, readonly ActorKind[]> = {
   'dispatcher.ticket-scan-completed': ['dispatcher'],
   'dispatcher.work-deferred': ['dispatcher'],
   'dispatcher.pass-cursors': ['dispatcher'],
+  'dispatcher.pass-state': ['dispatcher'],
   'dispatcher.ticket-source-dependency-limited': ['dispatcher'],
   'dispatcher.forge-degraded': ['dispatcher', 'kernel'],
   'dispatcher.forge-recovered': ['dispatcher', 'kernel', 'human'],
