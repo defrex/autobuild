@@ -1378,10 +1378,23 @@ Selected continuation, dispatch recovery and lease-sweep candidates come from
 named wakes, due builds, pending visits and durable carries, with work-index
 expansion on cold/reset passes, owed sweeps and backstops. Outstanding work
 survives watermark advancement; unrelated parked builds need no stage reads.
-Execution settlement and the lease sweep serve unreached items first. The
-remaining rotated loops, including hand-backs, dispatch recovery and startup
-resume, continue after the last item they started. Startup resume explicitly
+Execution, harvest and sandbox settlement, hand-backs, dispatch recovery,
+startup resume and the lease sweep serve their recorded unreached identities
+first, resolving current authoritative facts and draining completed identities.
+A gate before an item retains that item and its suffix. Historical cursor
+positions remain readable, but canonical state emits empty `cursors` and
+clears old positions once. Startup resume explicitly
 expands work builds; hand-backs resolve only their named build identities.
+Refresh starts a lazy epoch and refreshes repository facts without listing
+builds. Named entry reads resolve only wake, due, pending/retry, duty, locally
+changed and due safety candidates. Full/reset/repository-wake, backstop, owed,
+identity-coverage and degraded sweeps share a work-index expansion, including
+terminal cleanup work but excluding settled history. Every nonterminal build
+qualifies for safety polling. Full discovery seeds the durable schedule;
+targeted passes retain future polls for entries they did not resolve, and
+schedule overflow owes a sweep. An idle pass reads zero event rows, writes
+nothing and has constant store-read cost across fresh processes regardless of
+parked or settled population. Explicit operator listing APIs remain complete.
 The janitor does not walk every build. A pass visits builds pending from an
 earlier pass (a visit it started and did not finish is retried after every
 other selected build), builds that woke since the recorded wake watermark (with the
@@ -1398,7 +1411,7 @@ every work build from digests at least once per
 `policy.dispatchBackstopSeconds` (3600 by default). When the wake reads fail,
 the pass visits every work build and keeps its watermark. An idle pass makes
 no janitor visit. The watermark, pending and retried builds, safety-poll schedule, the
-deferred work above and the loop positions are one latest-only
+deferred work above and owed suffixes are one latest-only
 `dispatcher.pass-state` fact that a pass reads once and writes at most once,
 only when it changed; a bounded invocation writes it in teardown. Each pass logs `stages:` with time
 and items per stage, `continuations launched N, carried M` on a stage that
