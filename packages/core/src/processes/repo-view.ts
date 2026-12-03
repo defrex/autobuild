@@ -170,6 +170,10 @@ export class RepoViewStore implements BuildStore {
   private markSeq = 0
   private readonly marked = new Map<string, number>()
   private repoFacts = repositoryReadFactsReducer.finish(repositoryReadFactsReducer.initial())
+  /** Latest repository journal cursor incorporated into `repoFacts`. */
+  private repoFactsCursor = 0
+  /** Latest event seq appended by this view per build, for self-wake tracking (#1495). */
+  private readonly appendedSeqs = new Map<string, number>()
   /** While retained (`retainBuildFacts`): each build's facts as
    * `buildFacts` last read them in this epoch, with this view's append count
    * for the build and its record's `updatedAt` at that read. Only
@@ -368,11 +372,25 @@ export class RepoViewStore implements BuildStore {
     await this.journalChain.run(async () => {
       const record = await this.backing.getRepo(this.repo)
       const recorded = record !== null
-      const facts = (await readRepositoryFacts(this.backing, this.repo, recorded)).value
+      const reduced = await readRepositoryFacts(this.backing, this.repo, recorded)
       this.recorded = recorded
-      this.repoFacts = facts
+      this.repoFacts = reduced.value
+      this.repoFactsCursor = reduced.cursor
       this.tickSample = record?.tick?.finished
     })
+  }
+  /** Refresh `repositoryFacts()` only when the repository journal has advanced
+   * past `repoFactsCursor`: one constant `getRepoHighWater` read (zero event
+   * rows) when unchanged (#1495). */
+  async refreshJournalIfChanged(): Promise<boolean> {
+    const highWater = await this.backing.getRepoHighWater(this.repo)
+    if (highWater <= this.repoFactsCursor) return false
+    await this.refreshJournal()
+    return true
+  }
+  /** Latest event seq appended through this view for `slug`; zero reads. */
+  lastAppendedSeq(slug: string): number | undefined {
+    return this.appendedSeqs.get(slug)
   }
   /** The repository record's latest durable tick sample, as the last journal
    * refresh read it — published or not. Served from that read; never a new one. */
@@ -715,6 +733,8 @@ export class RepoViewStore implements BuildStore {
   }
 
   private foldBuildAppend(slug: string, event: AbEvent): void {
+    const prev = this.appendedSeqs.get(slug) ?? 0
+    if (event.seq > prev) this.appendedSeqs.set(slug, event.seq)
     const window = this.windows.get(slug)
     if (!window || event.seq <= window.cursor) return
     if (event.seq !== window.cursor + 1) {
