@@ -3867,6 +3867,18 @@ confers a slot. A build that holds no slot
 keeps its branch, workspace and completed phase work, so retained workspaces
 can exceed `capacity`; slots cannot.
 
+The dispatcher measures occupancy over the repository's `slotCandidates`
+(§7.2) under its slot-rules token, which names its slot-rules revision and the
+build facts reducer's version. It records an idle verdict only from facts it
+read after that listing, and only for a terminal build, a leaf that holds and
+requests nothing, or a non-optimization node whose slot state reads no clock
+or lease; it never records a holder, a waiter, or a build with mixed-version
+facts. Open-PR backpressure counts the `openPr` duty query, confirmed from
+facts, and reads it only while the policy is configured or engaged. A store
+without these filters fails the reads with a typed unsupported-capability
+error. The dispatcher never falls back to listing builds or reading events,
+so such a server must be upgraded before the dispatcher can admit work.
+
 Additional scheduled ingesters such as `ingest:sentry` remain an open design
 thread and have no shipped config surface. Observation harvest is
 pressure-driven: on the existing one-pass scan of repository build streams, the

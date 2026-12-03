@@ -25,6 +25,7 @@ import {
   epilogueLeaf,
   settlementKey,
   type CapacityBuild,
+  type SlotState,
 } from '../kernel/dispatch-capacity'
 import { expectSlotAgreement } from '../testing/slot-agreement'
 import { listOperatorBuilds } from '../operator/query'
@@ -87,6 +88,7 @@ import type { BuildExecution } from '../ports/workspace/build-execution'
 import { FakeWorkspaceProvider } from '../ports/workspace/fake'
 import type { Exec } from '../ports/workspace/git-worktree'
 import { MemoryBuildStore } from '../store/memory'
+import { BuildFeedUnsupportedError } from '../store/build-feed'
 import { textContent, type BuildStore, type NewBuildInput } from '../store/types'
 import { creationBuildSlug, projectBuildSlugBase } from '../kernel/build-creation'
 import { manualClock } from '../testing/fixed'
@@ -291,7 +293,14 @@ async function reportedSlot(h: Pick<Harness, 'store' | 'clock'>, slug: string) {
     now: h.clock(),
   })
   const reported = listed.find((summary) => summary.slug === slug)?.slot
-  expect({ slug, reported }).toEqual({ slug, reported: capacity.slots?.[slug] })
+  // A build the measurement omitted carries an idle verdict (#1511): it
+  // holds and requests nothing, so it reports none (or nothing once done).
+  const measured = builds.some((build) => build.record.slug === slug)
+  const idle: SlotState | undefined = reported === undefined ? undefined : { state: 'none' }
+  expect({ slug, reported }).toEqual({
+    slug,
+    reported: measured ? capacity.slots?.[slug] : idle,
+  })
   return reported
 }
 
@@ -812,6 +821,32 @@ describe('Dispatcher open-PR backpressure', () => {
     await disabled.dispatcher.tick()
     expect(disabled.tickets.claims).toEqual(['N1'])
     expect(await backpressureEvents(disabled)).toEqual([])
+  })
+
+  test('open PRs recorded idle still count toward backpressure and its clearing (#1511)', async () => {
+    let config = parseConfig(withReadyState(POLICY('maxOpenPrs = 2')))
+    const h = harness({ tickets: ready().slice(0, 1), getConfig: () => config })
+    for (const slug of ['open-a', 'open-b', 'open-c']) await seedAwaitingPr(h, slug)
+    await h.dispatcher.tick()
+    h.clock.advance(60_000)
+    await h.dispatcher.tick()
+    // Every open-PR leaf holds and requests nothing: none is a slot candidate.
+    const rules = Reflect.get(h.dispatcher, 'slotRules') as string
+    expect(await h.store.listWorkBuilds(REPO, { slotCandidates: rules })).toEqual([])
+    expect(h.tickets.claims).toEqual([])
+    expect(await backpressureEvents(h)).toEqual([
+      {
+        type: 'dispatcher.open-pr-backpressure-engaged',
+        payload: { openPrs: 3, maxOpenPrs: 2, resumeOpenPrs: 1, excludeHeld: false },
+      },
+    ])
+    config = parseConfig(withReadyState(POLICY('resumeOpenPrs = 0')))
+    h.clock.advance(60_000)
+    await h.dispatcher.tick()
+    expect((await backpressureEvents(h)).at(-1)).toEqual({
+      type: 'dispatcher.open-pr-backpressure-cleared',
+      payload: { openPrs: 3, reason: 'disabled' },
+    })
   })
 
   test('a quiet intake tick reads no more under backpressure than without it', async () => {
@@ -17024,7 +17059,8 @@ test('a failing janitor costs fresh dispatchers the pinned requests at 100 and 1
   // the whole roster again (#1435). Each fresh dispatcher's pass deposits its
   // janitor visit samples once, a write and never a read (#1481). Each pass
   // reads the wake head and the due index once; a build that came due has
-  // its record and digest re-read once, after the head (#1493).
+  // its record and digest re-read once, after the head (#1493). Node
+  // admission lists the open nodes through their duty query (#1511).
   const failingTick = {
     append: 1,
     getBuild: 2,
@@ -17034,7 +17070,7 @@ test('a failing janitor costs fresh dispatchers the pinned requests at 100 and 1
     getRepoBuildDigests: 1,
     getRepoWakeHead: 1,
     listBuilds: 1,
-    listWorkBuilds: 1,
+    listWorkBuilds: 2,
     putRepoArtifact: 1,
   }
   expect(result.vectors).toEqual({
@@ -18328,6 +18364,11 @@ describe('capacity counts builds running work, not builds parked for a merge dec
       expect(h.launches).toEqual([parked])
     })
 
+    test('capacity, backpressure, node admission and carries read slot candidates, never the fleet (#1511)', async () => {
+      const { slotCandidateReadBudget } = await import('../testing/reduced-read-budget')
+      await slotCandidateReadBudget()
+    }, 120_000)
+
     test('waiting parked builds and a refused deferred launch keep idle ticks bounded', async () => {
       const { slotAdmissionReadBudget } = await import('../testing/reduced-read-budget')
       let calls = 0
@@ -18466,6 +18507,133 @@ describe('capacity counts builds running work, not builds parked for a merge dec
     }
     const admissions = async (h: Harness, slug: string) =>
       (await types(h, slug)).filter((type) => type === 'slot.admitted').length
+
+    test('a waiter recorded idle while blocked is admitted once answered and a slot frees (#1511)', async () => {
+      const h = harness({ toml: VERIFY_TOML, onLaunch: claimOnLaunch })
+      const busy = await busyBuild(h, 'b-busy')
+      const slug = 'a-blocked'
+      await ticketed(h, slug)
+      await firstRunEnded(h, slug)
+      await h.store.append(slug, {
+        actor: KERNEL,
+        type: 'escalation.raised',
+        payload: { id: `esc-${slug}`, phase: 'implement', source: 'stall', question: 'why?' },
+      })
+      await h.dispatcher.tick()
+      const rules = Reflect.get(h.dispatcher, 'slotRules') as string
+      const candidates = async () =>
+        (await h.store.listWorkBuilds(REPO, { slotCandidates: rules })).map(({ slug }) => slug)
+      expect(await candidates()).not.toContain(slug)
+      // The answer moves the build, which erases its verdict.
+      await h.store.append(slug, {
+        actor: humanActor('operator'),
+        type: 'escalation.answered',
+        payload: { id: `esc-${slug}`, answer: 'retry', resolution: 'retry' },
+      })
+      expect(await candidates()).toContain(slug)
+      h.clock.advance(60_000)
+      await h.dispatcher.tick()
+      expect(h.launches).toEqual([])
+      expect(await slotWait(h, slug)).toBe('resume')
+      await finish(h, busy)
+      h.clock.advance(60_000)
+      await h.dispatcher.tick()
+      expect(h.launches).toEqual([slug])
+      expect(await admissions(h, slug)).toBe(1)
+    })
+
+    test('a node recorded idle that comes to need verification is admitted (#1511)', async () => {
+      const h = harness({ toml: VERIFY_TOML, onLaunch: claimOnLaunch })
+      const slug = 'node'
+      const ref = { source: 'fake', id: `T-${slug}`, title: slug }
+      await h.store.createBuild({ slug, repo: REPO, ticket: ref, branch: `ab-node/${slug}` })
+      h.forge.seedBranch(`ab-node/${slug}`, BASE_SHA)
+      await h.store.append(slug, {
+        actor: DISPATCHER,
+        type: 'build.created',
+        payload: { ticket: ref, repo: REPO, baseBranch: 'main', kind: 'node' },
+      })
+      await h.store.append(slug, {
+        actor: DISPATCHER,
+        type: 'node.opened',
+        payload: { sha: BASE_SHA },
+      })
+      const view = Reflect.get(h.dispatcher, 'store') as RepoViewStore
+      const call = (method: string, ...args: unknown[]) =>
+        (Reflect.get(h.dispatcher, method) as (...a: unknown[]) => Promise<unknown>).apply(
+          h.dispatcher,
+          args,
+        )
+      const rules = Reflect.get(h.dispatcher, 'slotRules') as string
+      const candidates = async () =>
+        (await h.store.listWorkBuilds(REPO, { slotCandidates: rules })).map(({ slug }) => slug)
+      await view.refresh()
+      await call('capacityBuilds')
+      expect(await candidates()).not.toContain(slug)
+      // A verification cycle is new runner work: its events erase the verdict.
+      const head = 'c'.repeat(40)
+      await h.store.append(slug, {
+        actor: DISPATCHER,
+        type: 'integration.observed',
+        payload: { openChildren: [], diagnostics: [], contributions: ['child'] },
+      })
+      await h.store.append(slug, {
+        actor: DISPATCHER,
+        type: 'node.compared',
+        payload: { headSha: head, parentSha: BASE_SHA, ahead: 1 },
+      })
+      await h.store.append(slug, {
+        actor: DISPATCHER,
+        type: 'integration.prepared',
+        payload: { id: 'cycle', head, parent: BASE_SHA, config: '{"verify":{"steps":["unit"]}}' },
+      })
+      expect(await candidates()).toContain(slug)
+      expect(await reportedSlot(h, slug)).toEqual({ state: 'requested', request: 'verification' })
+      // Node admission, with this pass's claims already evaluated.
+      Reflect.set(h.dispatcher, 'admissionBoundary', false)
+      await view.refresh()
+      await call('admitWaitingNodes', emptyTickReport(), new Set(), {})
+      expect(await admissions(h, slug)).toBe(1)
+    })
+
+    test('a store without the duty filters fails capacity reads, never lists the fleet (#1511)', async () => {
+      const h = harness({ toml: VERIFY_TOML, onLaunch: claimOnLaunch })
+      await answeredLeaf(h, 'a-answered')
+      const store = h.store as MemoryBuildStore
+      const listWorkBuilds = store.listWorkBuilds.bind(store)
+      store.listWorkBuilds = async (repo, query) => {
+        if (query && ('slotCandidates' in query || 'openPr' in query || 'node' in query))
+          throw new BuildFeedUnsupportedError('workBuildFilters')
+        return listWorkBuilds(repo, query)
+      }
+      const { memoryStoreRequestCounter } = await import('../testing/reduced-read-budget')
+      const toml = `${VERIFY_TOML}\n[policy]\nmaxOpenPrs = 5\n`
+      const dispatcher = harness({ store, clock: h.clock, toml }).dispatcher
+      const view = Reflect.get(dispatcher, 'store') as RepoViewStore
+      await view.refresh()
+      const counters = [memoryStoreRequestCounter(store), memoryStoreRequestCounter(view)]
+      const call = (method: string, ...args: unknown[]) =>
+        (Reflect.get(dispatcher, method) as (...a: unknown[]) => Promise<unknown>).apply(
+          dispatcher,
+          args,
+        )
+      for (const run of [
+        () => call('capacityBuilds'),
+        () => call('withOpenPrBuilds', [], new Set(), false),
+        () => call('admitWaitingNodes', emptyTickReport(), new Set(), {}),
+      ])
+        await expect(run()).rejects.toBeInstanceOf(BuildFeedUnsupportedError)
+      for (const counter of counters) {
+        const vector = counter.vector()
+        for (const name of ['listBuilds', 'listOpenBuilds', 'getRepoBuildDigests'])
+          expect([name, vector[name] ?? 0]).toEqual([name, 0])
+        counter.restore()
+      }
+      // A whole tick fails before it admits anything.
+      await expect(dispatcher.tick()).rejects.toBeInstanceOf(BuildFeedUnsupportedError)
+      expect(await admissions(h, 'a-answered')).toBe(0)
+      expect(h.launches).toEqual([])
+    })
 
     test('answering escalations never raises occupancy; a freed slot admits one, urgent first', async () => {
       const h = harness({ toml: `capacity = 2\n${VERIFY_TOML}`, onLaunch: claimOnLaunch })
@@ -21625,6 +21793,27 @@ describe('optimization active hours and attempt priority', () => {
         expect(await createdPriority(h, 'T-a')).toBe(level)
         expect(h.launches).not.toContain('waiter')
       })
+
+    test('an older finished generation of the node ticket does not stop the tier (#1511)', async () => {
+      const h = harness({ toml: 'capacity = 2\n' })
+      // A finished earlier build for the node's ticket: tiers read open
+      // nodes only, and an older generation never outranks the open node.
+      h.clock.set(day('08:00'))
+      await seedBuild(h, { slug: 'node-gen-0', ticketId: 'NODE' })
+      await h.store.append('node-gen-0', {
+        actor: DISPATCHER,
+        type: 'build.completed',
+        payload: { outcome: 'merged' },
+      })
+      h.clock.set(day('09:00'))
+      await openNode(h, { priority: 'high', concurrency: 1 })
+      h.tickets.add(readyTicket('OLD'))
+      h.tickets.add(readyTicket('T-a', { target: 'NODE' }))
+      await propose(h, ['a'])
+      await h.dispatcher.tick()
+      expect(await createdPriority(h, 'T-a')).toBe('high')
+      expect(h.tickets.claims).toEqual(['T-a', 'OLD'])
+    })
 
     test("a normal node's attempt keeps the source's order", async () => {
       const h = harness({ toml: 'capacity = 1\n' })

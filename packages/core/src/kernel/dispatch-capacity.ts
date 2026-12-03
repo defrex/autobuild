@@ -837,6 +837,44 @@ export function slotRequest(build: CapacityBuild, now: Date): SlotRequest | unde
   return nodeSlotNeed(build, now)?.request
 }
 
+/** The revision of the slot rules an idle verdict (`slotIdle`) is decided
+ * under. Bump it whenever slot rules or anything `slotIdle` reads changes
+ * meaning: `leafHoldsSlot`, `leafSlotRequest`, `leafOutsideWait`,
+ * `slotAdmitted`, `nodeHoldsSlot`, `nodeSlotNeed`, `legacyNodeRunner`,
+ * `nodeSlotTimeDependent`, `landingRestackDue`, `slotIdle` itself, and the
+ * dispatcher's own use of its capacity list (proposers, stranded workspaces,
+ * `higherClaimsPossible`). A bump starts a fresh verdict key, so every open
+ * build is a slot candidate again until it is re-decided. */
+export const SLOT_IDLE_RULES_REVISION = 1
+
+/** The slot-rules token the dispatcher lists `slotCandidates` and records
+ * idle verdicts under: the rules revision and the build facts reducer's
+ * version, so a fold or shape change of the facts the verdict was decided
+ * from starts a fresh key too. */
+export function slotIdleRules(factsVersion: number): string {
+  return `slot.r${SLOT_IDLE_RULES_REVISION}.f${factsVersion}`
+}
+
+/** Whether a build can be recorded idle for `slotCandidates`: it holds no
+ * slot, requests none, and nothing but an event on the build can change
+ * that. True for a terminal build (`done`, or `aborted` in cleanup: only
+ * `build.reopened` changes it). A nonterminal build must also have been
+ * decided under current rules (`slotAdmittedSeq` set), carry no
+ * mixed-version facts (a runtime upgrade can change its request with no
+ * event), and, for a node, be neither an optimization node (its signal feeds
+ * proposers, stranded workspace release and `higherClaimsPossible`) nor
+ * `nodeSlotTimeDependent` (its slot state reads a clock or a lease). A merged
+ * leaf is idle once its facts say so; no index flag is a shortcut. */
+export function slotIdle(build: CapacityBuild, now: Date): boolean {
+  const { state } = build
+  if (terminal(state)) return true
+  if (state.slotAdmittedSeq === undefined) return false
+  if ((state.compatibility?.decisiveFacts ?? 0) > 0) return false
+  if (state.kind === 'node' && (state.optimization !== undefined || nodeSlotTimeDependent(state)))
+    return false
+  return !occupiesCapacity(build, now) && slotRequest(build, now) === undefined
+}
+
 export function dispatchCapacity(
   builds: readonly CapacityBuild[],
   configured: number,
