@@ -39,8 +39,8 @@ function activityApplies(state: BuildState): boolean {
 }
 
 /**
- * One tick of the activity pass for a node. `builds` is the repository's
- * unfiltered build listing. Returns whether the node's log was written; the
+ * One tick of the activity pass for a node. `builds` is the node's related
+ * builds (its children index), settled attempts included. Returns whether the node's log was written; the
  * caller rereads its facts. Throws `BuildDigestCapabilityError` when an older
  * store's digest lacks `executionFacts`.
  */

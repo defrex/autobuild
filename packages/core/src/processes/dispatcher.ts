@@ -62,6 +62,7 @@ import {
   resolveTicketRef,
   migrationIdentity,
   historicalTicketIdentity,
+  ticketIdsResolvingTo,
 } from '../kernel/ticket-migrations'
 import { suspendNativeLanding } from '../kernel/landing-publication'
 import {
@@ -454,6 +455,7 @@ import type {
   BuildRecord,
   BuildStore,
   Clock,
+  RelatedBuildQuery,
 } from '../store/types'
 import { compareChangePositions, type ChangedBuilds } from '../store/build-feed'
 import { creationBuildSlug } from '../kernel/build-creation'
@@ -1440,7 +1442,9 @@ export class Dispatcher {
       slug: string
       state: Pick<BuildState, 'pollingActivity'>
     }[] = []
-    for (const entry of await this.tickDigests()) {
+    // The children index names every build that ever targeted or moved to or
+    // from this node (#1512); nothing else is read.
+    for (const entry of await this.relatedEntries({ childrenOf: slug })) {
       const { record, digest } = entry
       if (record.slug === slug) continue
       // The digest names every node a build ever targeted, so a build it does
@@ -1884,10 +1888,10 @@ export class Dispatcher {
    */
   private startJournalCostMs: number | undefined
   /** Per tick: the janitor's work listing, and the nonterminal children of
-   * each node indexed from it on the first landing turn that needs them. The
-   * landing gate reads its turn candidates here, never from a new listing. */
+   * each node the landing turn asked for, read once per node per tick through
+   * the children index (#1512), never from a new listing. */
   private janitorEntries?: { record: BuildRecord; digest: BuildDigest }[]
-  private nodeChildren?: Map<string, BuildRecord[]>
+  private nodeChildren?: Map<string, Promise<BuildRecord[]>>
   /** Set once kernel Git proved unable to run this tick; later node work in
    * the same tick defers on it without spawning again. */
   private kernelGitUnavailable?: KernelGitUnavailable
@@ -2684,6 +2688,58 @@ export class Dispatcher {
       this.compatibilityVerdicts.set(slug, verdict)
     }
     return verdict
+  }
+
+  /** The named builds as `tickDigests()` would list them (#1512), without
+   * listing the repository: a bounded pass keeps deferred builds (each call
+   * site still runs `checkCompatibility`); an unbounded pass drops a build
+   * `deferMixedVersion` defers, as `repoBuildDigests(false)` does. Costs what
+   * `RepoViewStore.buildEntries` costs, plus a facts read per named build
+   * with decisive facts in an unbounded pass. */
+  private async namedEntries(
+    slugs: Iterable<string>,
+  ): Promise<{ record: BuildRecord; digest: BuildDigest }[]> {
+    const entries = await this.store.buildEntries(slugs)
+    if (this.boundedListings) return entries
+    const store = this.store
+    const readFacts = (slug: string) =>
+      this.startPass ? store.servedBuildFacts(slug) : store.buildFacts(slug)
+    const kept: { record: BuildRecord; digest: BuildDigest }[] = []
+    for (const entry of entries) {
+      if (
+        (entry.digest.compatibility?.decisiveFacts ?? 0) > 0 &&
+        (await deferMixedVersion(store, entry.record.slug, undefined, readFacts))
+      )
+        continue
+      kept.push(entry)
+    }
+    return kept
+  }
+
+  /** A node's or a ticket's related builds (`listRelatedBuilds`, settled
+   * included), as `namedEntries` serves them: one indexed query that reads no
+   * event rows, then the named builds only. */
+  private async relatedEntries(
+    query: RelatedBuildQuery,
+  ): Promise<{ record: BuildRecord; digest: BuildDigest }[]> {
+    const related = await this.store.listRelatedBuilds(this.deps.repo, query)
+    return this.namedEntries(related.map((build) => build.slug))
+  }
+
+  /** Builds whose ticket resolves to `target`, newest first, as
+   * `targetBuilds` confirms them: one `listRelatedBuilds({ ticketId })` per
+   * id the recorded migrations map to `target` (normally just `target`),
+   * since the index keys a build by the id recorded at its creation. */
+  private async targetEntries(
+    target: string,
+    source: string,
+  ): Promise<{ record: BuildRecord; digest: BuildDigest }[]> {
+    const ids = ticketIdsResolvingTo(this.store.repositoryFacts().ticketMigrations, target)
+    const slugs = new Set<string>()
+    for (const ticketId of ids)
+      for (const build of await this.store.listRelatedBuilds(this.deps.repo, { ticketId }))
+        slugs.add(build.slug)
+    return this.targetBuilds(target, source, await this.namedEntries(slugs))
   }
 
   /** Agent-context stage: contained, so a capture failure never fails the
@@ -4635,7 +4691,7 @@ export class Dispatcher {
       let outcome: 'finished' | 'retry'
       try {
         outcome = await this.janitorPass.visit(record.slug, () =>
-          this.janitorVisit(entry, allBuilds, report, launched, bounded, recoverReceipts),
+          this.janitorVisit(entry, report, launched, bounded, recoverReceipts),
         )
       } finally {
         this.visitForgeChanges = undefined
@@ -4767,7 +4823,6 @@ export class Dispatcher {
   /** One build's janitor visit, metered per operation (#1481). */
   private async janitorVisit(
     entry: { record: BuildRecord; digest: BuildDigest },
-    allBuilds: { record: BuildRecord; digest: BuildDigest }[],
     report: TickReport,
     launched: Set<string>,
     bounded: boolean,
@@ -4814,9 +4869,11 @@ export class Dispatcher {
         // hours budget must fire on a node with no other activity.
         if (state.optimization !== undefined && !mixedVersionDeferred(state)) {
           enterJanitorOperation('optimization')
+          // The node's related builds, settled attempts included (#1512).
+          const attempts = await this.relatedEntries({ childrenOf: record.slug })
           const builds = this.boundedListings
-            ? await this.compatibleAttempts(record.slug, allBuilds)
-            : allBuilds
+            ? await this.compatibleAttempts(record.slug, attempts)
+            : attempts
           const deps = {
             store: this.store,
             clock: this.deps.clock,
@@ -5452,7 +5509,7 @@ export class Dispatcher {
 
   /** `builds` without the mixed-version deferred builds targeting `node`, in
    * a bounded pass (#1409): the optimization duties decide and write for a
-   * node's attempt builds, and its unfiltered listing must not hand them a
+   * node's attempt builds, and its unfiltered related builds must not hand them a
    * build this runtime cannot decide. Reads only attempts with decisive facts,
    * at most once a pass. */
   private async compatibleAttempts(
@@ -6522,17 +6579,20 @@ export class Dispatcher {
 
   /**
    * The creation keys of attempts a node deposited and has not recorded yet,
-   * from the build digests alone: no per-node read, and one set lookup per
-   * ready ticket. A node digest without the optimization signal (an older
-   * peer) fails closed: every ready ticket with a creation key is withheld.
+   * from the open nodes' digests alone (#1512): one indexed open-node query,
+   * no per-node facts read, and one set lookup per ready ticket. A node
+   * digest without the optimization signal (an older peer) fails closed:
+   * every ready ticket with a creation key is withheld.
    */
   private async optimizationCreationHolds(): Promise<{
     holds: Map<string, { node: string; request: string }>
     failure?: string
   }> {
     const holds = new Map<string, { node: string; request: string }>()
+    const nodes = await this.store.listWorkBuilds(this.deps.repo, { node: true })
     // Digest signals only: a deferred node's deposit still holds its tickets.
-    for (const { record, digest } of await this.tickDigests()) {
+    // Open includes aborted nodes, so the terminal skip stays.
+    for (const { record, digest } of await this.namedEntries(nodes.map((node) => node.slug))) {
       if (digest.terminal !== undefined) continue
       let signal: ReturnType<typeof digestOptimization>
       try {
@@ -7009,33 +7069,39 @@ export class Dispatcher {
     return (ref) => identity(ref)
   }
 
-  /** The nonterminal children of `nodeSlug` in this tick's janitor listing,
-   * indexed once per tick. Attempts ride in the work set while nonterminal,
-   * and a build created later in the tick has never been overtaken, so it
-   * cannot hold the turn. */
-  private childrenOf(nodeSlug: string): BuildRecord[] {
-    const entries = this.janitorEntries
-    if (entries === undefined)
-      throw new Error('the landing turn reads the janitor listing; run it inside the janitor')
-    if (this.nodeChildren === undefined) {
-      const index = new Map<string, BuildRecord[]>()
-      for (const { record, digest } of entries) {
-        if (digest.terminal !== undefined || record.ticket === undefined) continue
-        for (const target of digestNodeTargets(digest)) {
-          const children = index.get(target)
-          if (children) children.push(record)
-          else index.set(target, [record])
-        }
-      }
-      this.nodeChildren = index
+  /** The nonterminal children of `nodeSlug`, read once per node per tick
+   * from the children index (#1512). Attempts stay nonterminal while in
+   * flight, and a build created later in the tick has never been overtaken,
+   * so it cannot hold the turn. */
+  private childrenOf(nodeSlug: string): Promise<BuildRecord[]> {
+    this.nodeChildren ??= new Map()
+    let children = this.nodeChildren.get(nodeSlug)
+    if (children === undefined) {
+      children = this.relatedEntries({ childrenOf: nodeSlug }).then((entries) =>
+        entries
+          .filter(
+            ({ record, digest }) =>
+              digest.terminal === undefined &&
+              record.ticket !== undefined &&
+              digestNodeTargets(digest).includes(nodeSlug),
+          )
+          .map(({ record }) => record),
+      )
+      this.nodeChildren.set(nodeSlug, children)
+      // A failed read is not memoized: the next landing turn retries it.
+      const memo = this.nodeChildren
+      const read = children
+      read.catch(() => {
+        if (memo.get(nodeSlug) === read) memo.delete(nodeSlug)
+      })
     }
-    return this.nodeChildren.get(nodeSlug) ?? []
+    return children
   }
 
   /** The gate's verdict for one child of an optimization node, from the
    * child's and the node's reduced facts. The turn costs at most one reduced
    * read per other in-flight attempt, and only for a would-be request or
-   * landing; its candidates come from the tick's janitor listing, so it never
+   * landing; its candidates come from the node's children index, so it never
    * lists the repository. */
   private async landingVerdict(
     record: BuildRecord,
@@ -7084,7 +7150,7 @@ export class Dispatcher {
         const wanted = new Set(digest.inFlight.map((entry) => key(entry.ticket)))
         const candidates: TurnCandidate[] =
           record.ticket !== undefined ? [{ slug: record.slug, ticket: record.ticket, state }] : []
-        for (const other of this.childrenOf(nodeSlug)) {
+        for (const other of await this.childrenOf(nodeSlug)) {
           if (other.slug === record.slug || !wanted.has(key(other.ticket!))) continue
           const otherState = (await this.store.buildFacts(other.slug)).state
           if (
@@ -13628,7 +13694,8 @@ export class Dispatcher {
   }
 
   /** Builds whose ticket resolves to `target` under the repository's
-   * ticket migrations, newest first. A pure scan of the tick's listing. */
+   * ticket migrations, newest first. A pure filter of `all`, which
+   * `targetEntries` narrows through the ticket index. */
   private targetBuilds(
     target: string,
     source: string,
@@ -13678,11 +13745,18 @@ export class Dispatcher {
       (ticket) => ticket.target !== undefined && ticket.kind !== 'node',
     )
     if (candidates.length === 0) return tiers
-    const all = await this.tickDigests()
+    // One indexed lookup per distinct target, never a repository listing (#1512).
+    const targets = new Map<string, ReturnType<Dispatcher['targetEntries']>>()
     const nodes = new Map<string, BuildState>()
     const key = this.attemptIdentity()
     for (const ticket of candidates) {
-      const [latest, tied] = this.targetBuilds(ticket.target!, ticket.ref.source, all)
+      const at = `${ticket.ref.source}\u0000${ticket.target!}`
+      let entries = targets.get(at)
+      if (entries === undefined) {
+        entries = this.targetEntries(ticket.target!, ticket.ref.source)
+        targets.set(at, entries)
+      }
+      const [latest, tied] = await entries
       if (latest === undefined || tied?.record.createdAt === latest.record.createdAt) continue
       const { record, digest } = latest
       if (digest.terminal !== undefined || !digest.nodeOpened) continue
@@ -13732,12 +13806,11 @@ export class Dispatcher {
       return `integration requires forge ${forge.name} capabilities createNodeBranch, compareBranches and remoteBranchSha; upgrade the plugin`
     if (ticket.target === undefined) return undefined
     const migrations = this.store.repositoryFacts().ticketMigrations
-    const all = await this.tickDigests()
-    const entries = this.targetBuilds(ticket.target, ticket.ref.source, all)
+    const entries = await this.targetEntries(ticket.target, ticket.ref.source)
     const latest = entries[0]
     if (latest && entries[1]?.record.createdAt === latest.record.createdAt)
       return `target node ${ticket.target} has ambiguous build generations at ${latest.record.createdAt}`
-    if (!latest) return this.foreignTargetDiagnostic(ticket.target, ticket.ref.source, all, scan)
+    if (!latest) return this.foreignTargetDiagnostic(ticket.target, ticket.ref.source, scan)
     const { record, digest } = latest
     if (digest.kind !== 'node') return `target ${ticket.target} is not a node`
     if (digest.terminal || digest.prClosed || digest.merged)
@@ -13966,6 +14039,28 @@ export class Dispatcher {
     }
   }
 
+  /** Before a node replay, suspend the native landing of each open-PR leaf
+   * child currently targeting the node. Reads facts only for the node's
+   * nonterminal leaf children, found through the children index (#1512). */
+  private async suspendChildLandings(
+    node: string,
+    operation: string,
+    forge: Forge,
+    checkout: string,
+  ): Promise<void> {
+    for (const child of await this.relatedEntries({ childrenOf: node })) {
+      if (child.digest.terminal || child.digest.kind === 'node') continue
+      const childState = (await this.store.buildFacts(child.record.slug)).state
+      if (this.boundedListings && (await this.checkCompatibility(child, childState))) continue
+      if (childState.target?.build !== node || !childState.pr || childState.prState !== 'open')
+        continue
+      await suspendNativeLanding(
+        { store: this.store, forge, slug: child.record.slug, workspacePath: checkout },
+        `node:${node}:${operation}`,
+      )
+    }
+  }
+
   private async cascadeNode(
     record: BuildRecord,
     state: BuildState,
@@ -14114,28 +14209,8 @@ export class Dispatcher {
       )
       if (result.exitCode !== 0) throw new Error(result.stderr)
       added = true
-      const beforeReplay = async (operation: string) => {
-        for (const child of await this.tickDigests()) {
-          if (child.digest.terminal || child.digest.kind === 'node') continue
-          const childState = (await this.store.buildFacts(child.record.slug)).state
-          if (this.boundedListings && (await this.checkCompatibility(child, childState))) continue
-          if (
-            childState.target?.build !== record.slug ||
-            !childState.pr ||
-            childState.prState !== 'open'
-          )
-            continue
-          await suspendNativeLanding(
-            {
-              store: this.store,
-              forge,
-              slug: child.record.slug,
-              workspacePath: checkout,
-            },
-            `node:${record.slug}:${operation}`,
-          )
-        }
-      }
+      const beforeReplay = (operation: string) =>
+        this.suspendChildLandings(record.slug, operation, forge, checkout)
       const outcome = await runNodeTransaction(
         {
           store: this.store,
@@ -14675,6 +14750,24 @@ export class Dispatcher {
     })
   }
 
+  /** The contribution candidates among `node`'s children, in candidate
+   * order (#1512): one children-index query plus one keyed `lookup` per
+   * child, never a scan of the candidates. */
+  private async nestedContributionChildren<E>(
+    node: string,
+    lookup: (slug: string) => { entry: E; order: number } | undefined,
+  ): Promise<E[]> {
+    const hits: { entry: E; order: number }[] = []
+    for (const { slug } of await this.store.listRelatedBuilds(this.deps.repo, {
+      childrenOf: node,
+    })) {
+      if (slug === node) continue
+      const hit = lookup(slug)
+      if (hit !== undefined) hits.push(hit)
+    }
+    return hits.sort((a, b) => a.order - b.order).map(({ entry }) => entry)
+  }
+
   /** Recover manifests after merge-observation crashes as well as before
    * recording a new merge. Never synthesize an empty historical manifest.
    * Candidates are the landing index's merged nodes whose contribution is not
@@ -14713,6 +14806,8 @@ export class Dispatcher {
       pending,
     )
     const source = storeLandingSource(store, repo)
+    // Keyed once per call, preserving the landing index's pending order.
+    const candidateOrder = new Map(pending.map((slug, order) => [slug, { entry: slug, order }]))
     try {
       await this.withKernelRepository(async (path) => {
         const forge = this.kernelForge()
@@ -14757,8 +14852,9 @@ export class Dispatcher {
           }
           // Nested completed nodes must be expanded before their parent is
           // frozen; a squash can erase every original child SHA.
-          for (const child of pending) {
-            if (child === slug) continue
+          for (const child of await this.nestedContributionChildren(slug, (s) =>
+            candidateOrder.get(s),
+          )) {
             const childState = inputs.states.get(child)
             if (childState?.target?.build === slug && childState.mergedSha) await recover(child)
           }
@@ -15190,7 +15286,6 @@ export class Dispatcher {
   private foreignTargetDiagnostic(
     target: string,
     source: string,
-    all: readonly { record: BuildRecord }[],
     scan: TargetScan,
   ): Promise<string> {
     const pending = `target node ${target} is not yet claimed`
@@ -15215,15 +15310,26 @@ export class Dispatcher {
       if (ticket.comments === undefined || exists === undefined) return pending
       // Only a node branch this store owns is not evidence of another store:
       // separate stores may reuse a slug for unrelated tickets or prefixes.
-      const owned = new Set(all.flatMap(({ record }) => record.branch ?? []))
-      const slugs = [
+      // A node's branch is always `ab-node/<its slug>`, so one record read
+      // per dispatch-comment slug answers ownership (#1512).
+      const named = [
         ...new Set(
           [...ticket.comments]
             .reverse()
-            .flatMap((comment) => DISPATCH_COMMENT.exec(comment.body)?.[1] ?? [])
-            .filter((slug) => !owned.has(`ab-node/${slug}`)),
+            .flatMap((comment) => DISPATCH_COMMENT.exec(comment.body)?.[1] ?? []),
         ),
       ]
+      const slugs: string[] = []
+      try {
+        for (const slug of named) {
+          const record = await this.store.getBuild(slug)
+          if (record?.repo !== this.deps.repo || record.branch !== `ab-node/${slug}`)
+            slugs.push(slug)
+        }
+      } catch (error) {
+        rethrowAuthorityLapse(error)
+        return pending
+      }
       if (slugs.length === 0) return pending
       const fingerprint = `${ticket.revision}\n${[...slugs].sort().join(',')}`
       const cached = this.foreignBranchCache.get(target)
