@@ -1,12 +1,16 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::thread;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
+use chrono::DateTime;
 use tempfile::TempDir;
 
-use autobuild::config::{Config, board_db_path};
+use autobuild::board::Board;
+use autobuild::config::{CONFIG_FILE, Config, DirectorMode, board_db_path};
 use autobuild::git;
 use autobuild::service::Service;
 use autobuild::supervisor::Supervisor;
@@ -44,7 +48,7 @@ fn write_config(repo: &Path, body: &str) {
     run_git(repo, &["commit", "-m", "add autobuild.toml"]);
 }
 
-fn wait_until_idle(sup: &Supervisor, max_ticks: usize) {
+fn wait_until_idle(sup: &mut Supervisor, max_ticks: usize) {
     let mut idle_streak = 0;
     for _ in 0..max_ticks {
         let launched = sup.tick_once().expect("tick_once");
@@ -232,8 +236,8 @@ runner = "cmd:{}"
         .unwrap();
 
     let cfg = Config::load(&root).unwrap();
-    let sup = Supervisor::new(root.clone(), cfg);
-    wait_until_idle(&sup, 80);
+    let mut sup = Supervisor::new(root.clone(), cfg);
+    wait_until_idle(&mut sup, 80);
 
     // Build Lead should have spawned coder, coder committed + verified, lead posted in #merges.
     let detail = director.build_show(Some(&build.slug)).unwrap();
@@ -292,9 +296,9 @@ runner = "sh:cat >/dev/null"
         .unwrap();
 
     let cfg = Config::load(&root).unwrap();
-    let sup = Supervisor::new(root.clone(), cfg);
+    let mut sup = Supervisor::new(root.clone(), cfg);
     // Turn 1 runs cleanly (uses 1/1 budget).
-    wait_until_idle(&sup, 40);
+    wait_until_idle(&mut sup, 40);
     let after_one = director.build_show(Some(&b.slug)).unwrap().build;
     assert_eq!(after_one.turns_used, 1);
     assert_eq!(after_one.status, "active");
@@ -303,7 +307,7 @@ runner = "sh:cat >/dev/null"
     director
         .msg_post("build-budget-cap", "@lead another turn please", None, &[])
         .unwrap();
-    wait_until_idle(&sup, 40);
+    wait_until_idle(&mut sup, 40);
 
     let blocked = director.build_show(Some(&b.slug)).unwrap().build;
     assert_eq!(blocked.status, "blocked");
@@ -319,7 +323,7 @@ runner = "sh:cat >/dev/null"
 
     // Director tops up budget -> build unblocks and consumes turn 2.
     director.build_budget("budget-cap", 2).unwrap();
-    wait_until_idle(&sup, 40);
+    wait_until_idle(&mut sup, 40);
     let resumed = director.build_show(Some(&b.slug)).unwrap().build;
     assert_eq!(resumed.status, "active");
     assert_eq!(resumed.turns_used, 2);
@@ -654,7 +658,7 @@ runner = "sh:cat >/dev/null"
         )
         .unwrap();
     let cfg = Config::load(&root).unwrap();
-    let sup = Supervisor::new(root.clone(), cfg);
+    let mut sup = Supervisor::new(root.clone(), cfg);
     let launched = sup.tick_once().unwrap();
     assert_eq!(launched, 0);
     assert!(
@@ -1134,7 +1138,7 @@ fn turn_runs_count_for_actor(board: &autobuild::board::Board, actor: &str) -> i6
         .unwrap()
 }
 
-fn tick_until<F>(sup: &Supervisor, timeout: Duration, mut pred: F)
+fn tick_until<F>(sup: &mut Supervisor, timeout: Duration, mut pred: F)
 where
     F: FnMut() -> bool,
 {
@@ -1519,10 +1523,10 @@ runner = "cmd:{}"
         .unwrap();
 
     let cfg = Config::load(&root).unwrap();
-    let sup = Supervisor::new(root.clone(), cfg);
+    let mut sup = Supervisor::new(root.clone(), cfg);
 
     // 1. Wait until lead Turn 1 completes and coder reaches the post-verify barrier.
-    tick_until(&sup, Duration::from_secs(15), || {
+    tick_until(&mut sup, Duration::from_secs(15), || {
         sync_dir.join("after-verify.ready").exists()
     });
 
@@ -1552,7 +1556,7 @@ runner = "cmd:{}"
 
     // 2. Release coder to post its `@lead` report and wait at the post-report barrier.
     fs::write(sync_dir.join("allow-post.go"), "go\n").unwrap();
-    tick_until(&sup, Duration::from_secs(15), || {
+    tick_until(&mut sup, Duration::from_secs(15), || {
         sync_dir.join("after-post.ready").exists()
     });
 
@@ -1585,13 +1589,13 @@ runner = "cmd:{}"
 
     // 3. Release coder to exit, wait for build completion, and drain extra idle ticks.
     fs::write(sync_dir.join("allow-exit.go"), "go\n").unwrap();
-    tick_until(&sup, Duration::from_secs(15), || {
+    tick_until(&mut sup, Duration::from_secs(15), || {
         director
             .build_show(Some(&build.slug))
             .map(|d| d.build.status == "ready_to_merge")
             .unwrap_or(false)
     });
-    wait_until_idle(&sup, 40);
+    wait_until_idle(&mut sup, 40);
     for _ in 0..5 {
         assert_eq!(sup.tick_once().unwrap(), 0);
         thread::sleep(Duration::from_millis(20));
@@ -1729,10 +1733,10 @@ runner = "cmd:{}"
         .unwrap();
 
     let cfg = Config::load(&root).unwrap();
-    let sup = Supervisor::new(root.clone(), cfg);
+    let mut sup = Supervisor::new(root.clone(), cfg);
 
     // Wait until coder is actively running and paused.
-    tick_until(&sup, Duration::from_secs(15), || {
+    tick_until(&mut sup, Duration::from_secs(15), || {
         sync_dir.join("coder-running.ready").exists()
     });
 
@@ -1745,18 +1749,18 @@ runner = "cmd:{}"
             &[],
         )
         .unwrap();
-    tick_until(&sup, Duration::from_secs(15), || {
+    tick_until(&mut sup, Duration::from_secs(15), || {
         let board = autobuild::board::Board::open_and_init(&board_db_path(&root)).unwrap();
         turn_runs_count_for_actor(&board, "lead:immediate-wake") >= 2
     });
 
     // Release coder -> specialist_done triggers Turn 3.
     fs::write(sync_dir.join("coder-exit.go"), "go\n").unwrap();
-    tick_until(&sup, Duration::from_secs(15), || {
+    tick_until(&mut sup, Duration::from_secs(15), || {
         let board = autobuild::board::Board::open_and_init(&board_db_path(&root)).unwrap();
         turn_runs_count_for_actor(&board, "lead:immediate-wake") >= 3
     });
-    wait_until_idle(&sup, 40);
+    wait_until_idle(&mut sup, 40);
 
     let detail = director.build_show(Some(&b.slug)).unwrap();
     assert_eq!(detail.build.turns_used, 4); // lead(1) + coder(1) + lead(director msg) + lead(specialist_done)
@@ -1803,15 +1807,15 @@ runner = "sh:cat >/dev/null; echo boom >&2; exit 42"
             .unwrap();
 
         let cfg = Config::load(&root).unwrap();
-        let sup = Supervisor::new(root.clone(), cfg);
+        let mut sup = Supervisor::new(root.clone(), cfg);
         // Drain initial kickoff turn first.
-        wait_until_idle(&sup, 40);
+        wait_until_idle(&mut sup, 40);
 
         // Queue failing coder directly.
         director
             .spawn_specialist("coder", "fail silently", None, Some(&b.slug), false)
             .unwrap();
-        wait_until_idle(&sup, 60);
+        wait_until_idle(&mut sup, 60);
 
         let detail = director.build_show(Some(&b.slug)).unwrap();
         assert_eq!(detail.specialist_jobs.len(), 1);
@@ -1871,13 +1875,13 @@ runner = "cmd:/nonexistent/autobuild-missing-runner-binary"
             .unwrap();
 
         let cfg = Config::load(&root).unwrap();
-        let sup = Supervisor::new(root.clone(), cfg);
-        wait_until_idle(&sup, 40);
+        let mut sup = Supervisor::new(root.clone(), cfg);
+        wait_until_idle(&mut sup, 40);
 
         director
             .spawn_specialist("coder", "fail to launch", None, Some(&b.slug), false)
             .unwrap();
-        wait_until_idle(&sup, 60);
+        wait_until_idle(&mut sup, 60);
 
         let detail = director.build_show(Some(&b.slug)).unwrap();
         assert_eq!(detail.specialist_jobs.len(), 1);
@@ -1968,8 +1972,8 @@ runner = "cmd:{}"
         .unwrap();
 
     let cfg = Config::load(&root).unwrap();
-    let sup = Supervisor::new(root.clone(), cfg);
-    wait_until_idle(&sup, 60);
+    let mut sup = Supervisor::new(root.clone(), cfg);
+    wait_until_idle(&mut sup, 60);
 
     let board = autobuild::board::Board::open_and_init(&board_db_path(&root)).unwrap();
     assert_eq!(turn_runs_count_for_actor(&board, "director"), 1);
@@ -1991,4 +1995,624 @@ runner = "cmd:{}"
     let inbox = director.inbox(Some("director"), false).unwrap();
     assert!(inbox.unread.is_empty());
     assert!(inbox.pending_wakes.is_empty());
+}
+
+fn write_executable_script(path: &Path, body: &str) {
+    fs::write(path, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+}
+
+fn list_turn_runs(board: &Board) -> Vec<(String, String, Option<String>, Option<i32>)> {
+    let mut stmt = board
+        .conn()
+        .prepare("SELECT actor, runner, model, exit_code FROM turn_runs ORDER BY rowid ASC")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap();
+    rows.map(|r| r.unwrap()).collect()
+}
+
+struct BarrierCleanupGuard {
+    files: Vec<PathBuf>,
+}
+
+impl Drop for BarrierCleanupGuard {
+    fn drop(&mut self) {
+        for p in &self.files {
+            let _ = fs::write(p, "release\n");
+        }
+    }
+}
+
+struct ShutdownGuard {
+    shutdown: Arc<AtomicBool>,
+    handle: Option<JoinHandle<anyhow::Result<()>>>,
+}
+
+impl ShutdownGuard {
+    fn stop(mut self) -> anyhow::Result<()> {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            return handle.join().expect("supervisor thread panicked");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut pred: F, desc: &str) {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if pred() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!("timed out waiting for: {desc}");
+}
+
+#[test]
+fn supervisor_hot_reloads_config_recovers_from_invalid_and_extreme_values() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+
+    let marker_log = root.join("marker-runs.log");
+    let marker_script = root.join("marker-runner.sh");
+    write_executable_script(
+        &marker_script,
+        &format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+cat >/dev/null
+printf '%s|%s\n' "$AB_ACTOR" "$*" >> "{}"
+"#,
+            marker_log.display()
+        ),
+    );
+    run_git(&root, &["add", "marker-runner.sh"]);
+    run_git(&root, &["commit", "-m", "add marker runner"]);
+
+    write_config(
+        &root,
+        r#"
+base_branch = "main-v2"
+
+[director]
+mode = "interactive"
+runner = "sh:cat >/dev/null"
+model = "dir-v1"
+
+[runtime]
+max_concurrent_turns = 2
+default_turns_budget = 20
+turn_timeout_seconds = 60
+poll_interval_ms = 50
+lease_ttl_seconds = 300
+
+[verify]
+commands = ["true"]
+
+[roles.default]
+runner = "sh:cat >/dev/null"
+model = "model-v1"
+"#,
+    );
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let ticket = director
+        .ticket_create("Hot reload test", "Verify live reload", "ready", None)
+        .unwrap();
+    let build = director
+        .build_start(&ticket.id, Some("reload-demo"), None)
+        .unwrap();
+
+    let cfg = Config::load(&root).unwrap();
+    let mut sup = Supervisor::new(root.clone(), cfg);
+
+    // Tick 1: initial build_created wake runs with model-v1.
+    wait_until_idle(&mut sup, 60);
+    let board = Board::open_and_init(&board_db_path(&root)).unwrap();
+    let runs = list_turn_runs(&board);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].0, format!("lead:{}", build.slug));
+    assert_eq!(runs[0].2.as_deref(), Some("model-v1"));
+    assert_eq!(runs[0].3, Some(0));
+
+    // Malformed TOML: supervisor keeps running with last good config (model-v1).
+    fs::write(root.join(CONFIG_FILE), "director = [broken toml").unwrap();
+    director
+        .msg_post(
+            "build-reload-demo",
+            "@lead ping during malformed toml",
+            None,
+            &[],
+        )
+        .unwrap();
+    wait_until_idle(&mut sup, 60);
+    let runs = list_turn_runs(&board);
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[1].2.as_deref(), Some("model-v1"));
+    assert_eq!(runs[1].3, Some(0));
+
+    // Extreme out-of-range lease_ttl_seconds: rejected cleanly, no panic, lease acquisition succeeds.
+    fs::write(
+        root.join(CONFIG_FILE),
+        r#"
+base_branch = "main-v2"
+[runtime]
+lease_ttl_seconds = 9223372036854775807
+"#,
+    )
+    .unwrap();
+    director
+        .msg_post("build-reload-demo", "@lead ping extreme ttl", None, &[])
+        .unwrap();
+    wait_until_idle(&mut sup, 60);
+    let runs = list_turn_runs(&board);
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[2].2.as_deref(), Some("model-v1"));
+    assert_eq!(runs[2].3, Some(0));
+
+    // Extreme out-of-range turn_timeout_seconds: rejected cleanly, no panic, lease acquisition succeeds.
+    fs::write(
+        root.join(CONFIG_FILE),
+        r#"
+base_branch = "main-v2"
+[runtime]
+turn_timeout_seconds = 9223372036854775807
+"#,
+    )
+    .unwrap();
+    director
+        .msg_post("build-reload-demo", "@lead ping extreme timeout", None, &[])
+        .unwrap();
+    wait_until_idle(&mut sup, 60);
+    let runs = list_turn_runs(&board);
+    assert_eq!(runs.len(), 4);
+    assert_eq!(runs[3].2.as_deref(), Some("model-v1"));
+    assert_eq!(runs[3].3, Some(0));
+
+    // Valid live update: new runner/model/args, reactive director mode, updated runtime knobs.
+    fs::write(
+        root.join(CONFIG_FILE),
+        format!(
+            r#"
+base_branch = "main-v2"
+
+[director]
+mode = "reactive"
+runner = "cmd:{script}"
+model = "dir-v2"
+args = ["--dir-flag"]
+
+[runtime]
+max_concurrent_turns = 4
+default_turns_budget = 20
+turn_timeout_seconds = 120
+poll_interval_ms = 75
+lease_ttl_seconds = 600
+
+[verify]
+commands = ["true"]
+
+[roles.default]
+runner = "cmd:{script}"
+model = "model-v2"
+args = ["--lead-flag"]
+"#,
+            script = marker_script.display()
+        ),
+    )
+    .unwrap();
+
+    director
+        .msg_post("build-reload-demo", "@lead run with v2 config", None, &[])
+        .unwrap();
+    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    user.msg_post("general", "@director wake reactive director", None, &[])
+        .unwrap();
+    wait_until_idle(&mut sup, 80);
+
+    let runs = list_turn_runs(&board);
+    assert_eq!(
+        runs.len(),
+        6,
+        "expected 4 v1 runs + 1 v2 lead + 1 reactive director"
+    );
+    let v2_lead = runs
+        .iter()
+        .find(|r| r.0 == "lead:reload-demo" && r.2.as_deref() == Some("model-v2"))
+        .expect("expected v2 lead turn run");
+    assert_eq!(v2_lead.1, format!("cmd:{}", marker_script.display()));
+    assert_eq!(v2_lead.3, Some(0));
+
+    let reactive_dir = runs
+        .iter()
+        .find(|r| r.0 == "director")
+        .expect("expected reactive director turn run");
+    assert_eq!(reactive_dir.1, format!("cmd:{}", marker_script.display()));
+    assert_eq!(reactive_dir.2.as_deref(), Some("dir-v2"));
+    assert_eq!(reactive_dir.3, Some(0));
+
+    let marker_contents = fs::read_to_string(&marker_log).unwrap();
+    assert!(
+        marker_contents.contains("lead:reload-demo|--lead-flag"),
+        "marker log missing lead args: {marker_contents}"
+    );
+    assert!(
+        marker_contents.contains("director|--dir-flag"),
+        "marker log missing director args: {marker_contents}"
+    );
+    assert_eq!(sup.config.director.mode, DirectorMode::Reactive);
+    assert_eq!(sup.config.runtime.max_concurrent_turns, 4);
+    assert_eq!(sup.config.runtime.turn_timeout_seconds, 120);
+    assert_eq!(sup.config.runtime.poll_interval_ms, 75);
+    assert_eq!(sup.config.runtime.lease_ttl_seconds, 600);
+
+    // Deleting autobuild.toml falls back cleanly to Config::default().
+    fs::remove_file(root.join(CONFIG_FILE)).unwrap();
+    sup.tick_once().unwrap();
+    assert_eq!(sup.config, Config::default());
+}
+
+#[test]
+fn supervisor_live_lease_ttl_respects_floor_and_hot_reload() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+
+    let release_file = root.join("release.gate");
+    let _guard = BarrierCleanupGuard {
+        files: vec![release_file.clone()],
+    };
+    let barrier_script = root.join("barrier-runner.sh");
+    write_executable_script(
+        &barrier_script,
+        &format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+cat >/dev/null
+i=0
+while [ ! -f "{gate}" ] && [ "$i" -lt 200 ]; do
+  sleep 0.05
+  i=$((i + 1))
+done
+"#,
+            gate = release_file.display()
+        ),
+    );
+    run_git(&root, &["add", "barrier-runner.sh"]);
+    run_git(&root, &["commit", "-m", "add barrier runner"]);
+
+    // Case 1: lease_ttl_seconds (30) < turn_timeout_seconds + 60 (180) -> floor 180s applies.
+    write_config(
+        &root,
+        &format!(
+            r#"
+base_branch = "main-v2"
+
+[runtime]
+max_concurrent_turns = 2
+default_turns_budget = 10
+turn_timeout_seconds = 120
+poll_interval_ms = 50
+lease_ttl_seconds = 30
+
+[roles.default]
+runner = "cmd:{}"
+"#,
+            barrier_script.display()
+        ),
+    );
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let ticket = director
+        .ticket_create("Lease TTL test", "Spec", "ready", None)
+        .unwrap();
+    director
+        .build_start(&ticket.id, Some("lease-check"), None)
+        .unwrap();
+
+    let cfg = Config::load(&root).unwrap();
+    let mut sup = Supervisor::new(root.clone(), cfg);
+    let launched = sup.tick_once().unwrap();
+    assert_eq!(launched, 1);
+    wait_until(
+        Duration::from_secs(5),
+        || sup.active_count() == 1,
+        "lead worker active (case 1)",
+    );
+
+    let board = Board::open_and_init(&board_db_path(&root)).unwrap();
+    let lease = board
+        .get_active_lease("turn:lead:lease-check")
+        .unwrap()
+        .expect("expected active lead lease");
+    let acquired = DateTime::parse_from_rfc3339(&lease.acquired_at).unwrap();
+    let expires = DateTime::parse_from_rfc3339(&lease.expires_at).unwrap();
+    assert_eq!((expires - acquired).num_seconds(), 180);
+
+    // Release barrier and wait for idle.
+    fs::write(&release_file, "go\n").unwrap();
+    wait_until_idle(&mut sup, 80);
+    fs::remove_file(&release_file).unwrap();
+
+    // Case 2: hot-reload lease_ttl_seconds (900) > turn_timeout_seconds + 60 (180) -> 900s applies.
+    fs::write(
+        root.join(CONFIG_FILE),
+        format!(
+            r#"
+base_branch = "main-v2"
+
+[runtime]
+max_concurrent_turns = 2
+default_turns_budget = 10
+turn_timeout_seconds = 120
+poll_interval_ms = 50
+lease_ttl_seconds = 900
+
+[roles.default]
+runner = "cmd:{}"
+"#,
+            barrier_script.display()
+        ),
+    )
+    .unwrap();
+    director
+        .msg_post(
+            "build-lease-check",
+            "@lead second turn for 900s lease",
+            None,
+            &[],
+        )
+        .unwrap();
+    let launched = sup.tick_once().unwrap();
+    assert_eq!(launched, 1);
+    wait_until(
+        Duration::from_secs(5),
+        || sup.active_count() == 1,
+        "lead worker active (case 2)",
+    );
+
+    let lease2 = board
+        .get_active_lease("turn:lead:lease-check")
+        .unwrap()
+        .expect("expected active lead lease after reload");
+    let acquired2 = DateTime::parse_from_rfc3339(&lease2.acquired_at).unwrap();
+    let expires2 = DateTime::parse_from_rfc3339(&lease2.expires_at).unwrap();
+    assert_eq!((expires2 - acquired2).num_seconds(), 900);
+
+    fs::write(&release_file, "go\n").unwrap();
+    wait_until_idle(&mut sup, 80);
+}
+
+#[test]
+fn supervisor_live_concurrency_limit_gates_active_dispatch() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+
+    let slot1_dir = root.join("slot1.lock");
+    let release_1 = root.join("release_1.gate");
+    let release_2 = root.join("release_2.gate");
+    let _guard = BarrierCleanupGuard {
+        files: vec![release_1.clone(), release_2.clone()],
+    };
+
+    let barrier_script = root.join("slot-barrier.sh");
+    write_executable_script(
+        &barrier_script,
+        &format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+cat >/dev/null
+if mkdir "{slot1}" 2>/dev/null; then
+  gate="{rel1}"
+else
+  gate="{rel2}"
+fi
+i=0
+while [ ! -f "$gate" ] && [ "$i" -lt 200 ]; do
+  sleep 0.05
+  i=$((i + 1))
+done
+"#,
+            slot1 = slot1_dir.display(),
+            rel1 = release_1.display(),
+            rel2 = release_2.display()
+        ),
+    );
+    run_git(&root, &["add", "slot-barrier.sh"]);
+    run_git(&root, &["commit", "-m", "add slot barrier runner"]);
+
+    let make_config = |max_concurrent: usize| {
+        format!(
+            r#"
+base_branch = "main-v2"
+
+[runtime]
+max_concurrent_turns = {max_concurrent}
+default_turns_budget = 20
+turn_timeout_seconds = 60
+poll_interval_ms = 50
+
+[roles.default]
+runner = "sh:cat >/dev/null"
+
+[roles.planner]
+runner = "cmd:{}"
+"#,
+            barrier_script.display()
+        )
+    };
+
+    write_config(&root, &make_config(2));
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let ticket = director
+        .ticket_create("Concurrency cap test", "Spec", "ready", None)
+        .unwrap();
+    let build = director
+        .build_start(&ticket.id, Some("conc-cap"), None)
+        .unwrap();
+
+    let cfg = Config::load(&root).unwrap();
+    let mut sup = Supervisor::new(root.clone(), cfg);
+    // Drain initial build_created lead wake cleanly before testing specialist concurrency.
+    wait_until_idle(&mut sup, 60);
+
+    // Queue 3 read-only planner jobs (using force=true to allow overlapping same-role jobs).
+    let lead = Service::for_repo(
+        root.clone(),
+        "lead:conc-cap".into(),
+        Some("conc-cap".into()),
+    )
+    .unwrap();
+    for i in 1..=3 {
+        lead.spawn_specialist(
+            "planner",
+            &format!("task {i}"),
+            None,
+            Some(&build.slug),
+            true,
+        )
+        .unwrap();
+    }
+
+    // Tick 1 (cap = 2): launches 2, job 3 stays queued.
+    assert_eq!(sup.tick_once().unwrap(), 2);
+    assert_eq!(sup.active_count(), 2);
+
+    // Lower cap to 1 while both workers are active: Tick 2 launches 0 and keeps active workers alive.
+    fs::write(root.join(CONFIG_FILE), make_config(1)).unwrap();
+    assert_eq!(sup.tick_once().unwrap(), 0);
+    assert_eq!(sup.config.runtime.max_concurrent_turns, 1);
+    assert_eq!(sup.active_count(), 2);
+
+    // Release slot 1 and wait until active_count drops to 1.
+    fs::write(&release_1, "go\n").unwrap();
+    wait_until(
+        Duration::from_secs(5),
+        || sup.active_count() == 1,
+        "slot 1 worker to exit",
+    );
+
+    // Tick 3 (cap = 1, active = 1): still launches 0 because lowered cap blocks job 3.
+    assert_eq!(sup.tick_once().unwrap(), 0);
+    assert_eq!(sup.active_count(), 1);
+
+    // Raise cap back to 2: Tick 4 immediately launches job 3.
+    fs::write(root.join(CONFIG_FILE), make_config(2)).unwrap();
+    assert_eq!(sup.tick_once().unwrap(), 1);
+    assert_eq!(sup.active_count(), 2);
+
+    // Release remaining workers and wait until idle; verify all 3 planner jobs completed.
+    fs::write(&release_2, "go\n").unwrap();
+    wait_until_idle(&mut sup, 80);
+
+    let detail = director.build_show(Some(&build.slug)).unwrap();
+    assert_eq!(detail.specialist_jobs.len(), 3);
+    assert!(
+        detail
+            .specialist_jobs
+            .iter()
+            .all(|j| j.status == "completed"),
+        "expected all 3 planner jobs completed: {:?}",
+        detail.specialist_jobs
+    );
+}
+
+#[test]
+fn supervisor_run_until_shutdown_applies_live_config_reload() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+
+    write_config(
+        &root,
+        r#"
+base_branch = "main-v2"
+
+[director]
+mode = "interactive"
+runner = "sh:cat >/dev/null"
+model = "dir-initial"
+
+[runtime]
+max_concurrent_turns = 2
+turn_timeout_seconds = 60
+poll_interval_ms = 50
+"#,
+    );
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+
+    let cfg = Config::load(&root).unwrap();
+    let mut sup = Supervisor::new(root.clone(), cfg);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_bg = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || sup.run_until_shutdown(shutdown_bg));
+    let guard = ShutdownGuard {
+        shutdown,
+        handle: Some(handle),
+    };
+
+    // Post a wake for @director while interactive mode is active; should remain pending.
+    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    user.msg_post("general", "@director please check inbox", None, &[])
+        .unwrap();
+    thread::sleep(Duration::from_millis(200));
+
+    let board = Board::open_and_init(&board_db_path(&root)).unwrap();
+    assert!(
+        list_turn_runs(&board).is_empty(),
+        "director turn must not dispatch while mode=interactive"
+    );
+
+    // Live-edit autobuild.toml to reactive mode + new model + poll_interval_ms = 60.
+    fs::write(
+        root.join(CONFIG_FILE),
+        r#"
+base_branch = "main-v2"
+
+[director]
+mode = "reactive"
+runner = "sh:cat >/dev/null"
+model = "dir-reloaded"
+
+[runtime]
+max_concurrent_turns = 2
+turn_timeout_seconds = 60
+poll_interval_ms = 60
+"#,
+    )
+    .unwrap();
+
+    wait_until(
+        Duration::from_secs(5),
+        || {
+            list_turn_runs(&board).iter().any(|r| {
+                r.0 == "director" && r.2.as_deref() == Some("dir-reloaded") && r.3 == Some(0)
+            })
+        },
+        "reactive director turn to finish after live config reload",
+    );
+
+    guard.stop().unwrap();
 }

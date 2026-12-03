@@ -1,23 +1,45 @@
 use std::collections::HashSet;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::board::{Board, PostOptions, REPO_CHANNELS, build_channel_id};
-use crate::config::{Config, DirectorMode, board_db_path};
+use crate::config::{CONFIG_FILE, Config, DirectorMode, board_db_path};
 use crate::runner::{
     TurnRequest, compose_lead_prompt, compose_reactive_director_prompt, compose_specialist_prompt,
     run_headless_turn,
 };
 
+const TURN_LEASE_GRACE_SECONDS: i64 = 60;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConfigFileState {
+    Unobserved,
+    Missing,
+    Present(Vec<u8>),
+    ReadError,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConfigReloadOutcome {
+    Unchanged,
+    Reloaded,
+    ReloadedDefault,
+    Error { message: String, logged: bool },
+}
+
 pub struct Supervisor {
     pub repo_root: PathBuf,
     pub config: Config,
     active_workers: Arc<AtomicUsize>,
+    last_config_state: ConfigFileState,
+    last_config_error: Option<String>,
 }
 
 impl Supervisor {
@@ -26,6 +48,8 @@ impl Supervisor {
             repo_root,
             config,
             active_workers: Arc::new(AtomicUsize::new(0)),
+            last_config_state: ConfigFileState::Unobserved,
+            last_config_error: None,
         }
     }
 
@@ -33,14 +57,121 @@ impl Supervisor {
         self.active_workers.load(Ordering::SeqCst)
     }
 
+    fn current_poll_interval(&self) -> Duration {
+        Duration::from_millis(self.config.runtime.poll_interval_ms.max(50))
+    }
+
+    fn turn_lease_ttl_seconds(&self) -> Result<i64> {
+        let timeout_i64 =
+            i64::try_from(self.config.runtime.turn_timeout_seconds).with_context(|| {
+                format!(
+                    "turn_timeout_seconds out of range: {}",
+                    self.config.runtime.turn_timeout_seconds
+                )
+            })?;
+        let timeout_floor = timeout_i64
+            .checked_add(TURN_LEASE_GRACE_SECONDS)
+            .with_context(|| {
+                format!(
+                    "turn_timeout_seconds + {} overflows i64: {}",
+                    TURN_LEASE_GRACE_SECONDS, self.config.runtime.turn_timeout_seconds
+                )
+            })?;
+        Ok(self.config.runtime.lease_ttl_seconds.max(timeout_floor))
+    }
+
+    fn record_config_error(&mut self, msg: String) -> ConfigReloadOutcome {
+        let logged = self.last_config_error.as_deref() != Some(msg.as_str());
+        if logged {
+            eprintln!(
+                "[ab up] warning: failed to reload autobuild.toml (keeping previous config): {msg}"
+            );
+            self.last_config_error = Some(msg.clone());
+        }
+        ConfigReloadOutcome::Error {
+            message: msg,
+            logged,
+        }
+    }
+
+    fn reload_config_if_changed(&mut self) -> ConfigReloadOutcome {
+        let path = self.repo_root.join(CONFIG_FILE);
+        let was_unobserved = self.last_config_state == ConfigFileState::Unobserved;
+
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let observed = ConfigFileState::Present(bytes);
+                if !was_unobserved && observed == self.last_config_state {
+                    return ConfigReloadOutcome::Unchanged;
+                }
+                let raw_bytes = match &observed {
+                    ConfigFileState::Present(b) => b.as_slice(),
+                    _ => unreachable!(),
+                };
+                match Config::from_toml_bytes(raw_bytes, &path) {
+                    Ok(new_cfg) => {
+                        self.last_config_state = observed;
+                        self.last_config_error = None;
+                        if was_unobserved && new_cfg == self.config {
+                            return ConfigReloadOutcome::Unchanged;
+                        }
+                        self.config = new_cfg;
+                        eprintln!(
+                            "[ab up] reloaded autobuild.toml (director_mode={:?}, max_concurrent_turns={}, poll_interval_ms={}, turn_timeout_seconds={}, lease_ttl_seconds={})",
+                            self.config.director.mode,
+                            self.config.runtime.max_concurrent_turns,
+                            self.config.runtime.poll_interval_ms,
+                            self.config.runtime.turn_timeout_seconds,
+                            self.config.runtime.lease_ttl_seconds
+                        );
+                        ConfigReloadOutcome::Reloaded
+                    }
+                    Err(err) => {
+                        self.last_config_state = observed;
+                        self.record_config_error(format!("{err:#}"))
+                    }
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if self.last_config_state == ConfigFileState::Missing {
+                    return ConfigReloadOutcome::Unchanged;
+                }
+                self.last_config_state = ConfigFileState::Missing;
+                self.last_config_error = None;
+                let defaults = Config::default();
+                if was_unobserved && self.config == defaults {
+                    return ConfigReloadOutcome::Unchanged;
+                }
+                self.config = defaults;
+                eprintln!("[ab up] autobuild.toml removed; reloaded default config");
+                ConfigReloadOutcome::ReloadedDefault
+            }
+            Err(err) => {
+                self.last_config_state = ConfigFileState::ReadError;
+                self.record_config_error(format!("failed to read {}: {err}", path.display()))
+            }
+        }
+    }
+
     /// Runs the reactive supervisor loop until `shutdown` becomes true (e.g. via Ctrl-C).
-    pub fn run_until_shutdown(&self, shutdown: Arc<AtomicBool>) -> Result<()> {
-        let poll = Duration::from_millis(self.config.runtime.poll_interval_ms.max(50));
+    pub fn run_until_shutdown(&mut self, shutdown: Arc<AtomicBool>) -> Result<()> {
+        self.run_until_shutdown_with_sleep(shutdown, thread::sleep)
+    }
+
+    fn run_until_shutdown_with_sleep<F: FnMut(Duration)>(
+        &mut self,
+        shutdown: Arc<AtomicBool>,
+        mut sleep_fn: F,
+    ) -> Result<()> {
         while !shutdown.load(Ordering::SeqCst) {
             if let Err(err) = self.tick_once() {
                 eprintln!("[ab up] supervisor tick error: {err:#}");
             }
-            thread::sleep(poll);
+            if shutdown.load(Ordering::SeqCst) {
+                break;
+            }
+            let poll = self.current_poll_interval();
+            sleep_fn(poll);
         }
         // Wait briefly for in-flight workers to wrap up cleanly on shutdown.
         for _ in 0..50 {
@@ -53,12 +184,15 @@ impl Supervisor {
     }
 
     /// Executes one non-blocking supervisor pass:
+    /// 0. Hot-reloads `autobuild.toml` if changed on disk.
     /// 1. Fires due Timers into Wakes.
     /// 2. Spawns runnable Specialist jobs (up to concurrency limit).
     /// 3. Dispatches runnable Wakes for `lead:<slug>` (and `director` if reactive).
     ///
     /// Returns the number of worker threads launched during this tick.
-    pub fn tick_once(&self) -> Result<usize> {
+    pub fn tick_once(&mut self) -> Result<usize> {
+        let _ = self.reload_config_if_changed();
+
         let db_path = board_db_path(&self.repo_root);
         let mut board = Board::open_and_init(&db_path)?;
 
@@ -101,11 +235,8 @@ impl Supervisor {
 
             let write_lease_key = format!("worktree-write:{}", build.slug);
             if job.write_access {
-                let got = board.acquire_lease(
-                    &write_lease_key,
-                    &job.id,
-                    self.config.runtime.turn_timeout_seconds as i64 + 60,
-                )?;
+                let lease_ttl = self.turn_lease_ttl_seconds()?;
+                let got = board.acquire_lease(&write_lease_key, &job.id, lease_ttl)?;
                 if !got {
                     continue;
                 }
@@ -413,11 +544,8 @@ impl Supervisor {
         }
 
         let lease_key = format!("turn:{target}");
-        let got = board.acquire_lease(
-            &lease_key,
-            "supervisor",
-            self.config.runtime.turn_timeout_seconds as i64 + 60,
-        )?;
+        let lease_ttl = self.turn_lease_ttl_seconds()?;
+        let got = board.acquire_lease(&lease_key, "supervisor", lease_ttl)?;
         if !got {
             return Ok(false);
         }
@@ -548,11 +676,8 @@ impl Supervisor {
     fn dispatch_reactive_director(&self, board: &mut Board, db_path: &Path) -> Result<bool> {
         let target = "director".to_string();
         let lease_key = "turn:director".to_string();
-        let got = board.acquire_lease(
-            &lease_key,
-            "supervisor",
-            self.config.runtime.turn_timeout_seconds as i64 + 60,
-        )?;
+        let lease_ttl = self.turn_lease_ttl_seconds()?;
+        let got = board.acquire_lease(&lease_key, "supervisor", lease_ttl)?;
         if !got {
             return Ok(false);
         }
@@ -670,5 +795,507 @@ impl Supervisor {
         });
 
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn write_toml(dir: &Path, contents: &str) {
+        fs::write(dir.join(CONFIG_FILE), contents).unwrap();
+    }
+
+    #[test]
+    fn startup_unchanged_file_and_missing_file_record_baseline_without_reload() {
+        // Existing config file matching Startup Config -> tick 1 records baseline without Reloaded.
+        let tmp = TempDir::new().unwrap();
+        write_toml(
+            tmp.path(),
+            r#"
+base_branch = "main-v2"
+
+[runtime]
+max_concurrent_turns = 2
+"#,
+        );
+        let cfg = Config::load(tmp.path()).unwrap();
+        let mut sup = Supervisor::new(tmp.path().to_path_buf(), cfg);
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+
+        write_toml(
+            tmp.path(),
+            r#"
+base_branch = "main-v2"
+
+[runtime]
+max_concurrent_turns = 5
+"#,
+        );
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config.runtime.max_concurrent_turns, 5);
+
+        // Missing file with Config::default() -> tick 1 records baseline without ReloadedDefault.
+        let tmp_missing = TempDir::new().unwrap();
+        let default_cfg = Config::load(tmp_missing.path()).unwrap();
+        let mut sup_missing = Supervisor::new(tmp_missing.path().to_path_buf(), default_cfg);
+        assert_eq!(
+            sup_missing.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+        assert_eq!(
+            sup_missing.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+
+        write_toml(
+            tmp_missing.path(),
+            r#"
+base_branch = "main-v2"
+"#,
+        );
+        assert_eq!(
+            sup_missing.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup_missing.config.base_branch, "main-v2");
+    }
+
+    #[test]
+    fn startup_race_edit_delete_and_invalid_between_load_and_first_tick() {
+        // 1. Load A, overwrite with B before tick 1 -> tick 1 applies B.
+        let tmp_edit = TempDir::new().unwrap();
+        write_toml(
+            tmp_edit.path(),
+            r#"
+base_branch = "main-v2"
+[runtime]
+max_concurrent_turns = 2
+"#,
+        );
+        let cfg_a = Config::load(tmp_edit.path()).unwrap();
+        write_toml(
+            tmp_edit.path(),
+            r#"
+base_branch = "main-v2"
+[runtime]
+max_concurrent_turns = 6
+"#,
+        );
+        let mut sup_edit = Supervisor::new(tmp_edit.path().to_path_buf(), cfg_a);
+        assert_eq!(
+            sup_edit.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup_edit.config.runtime.max_concurrent_turns, 6);
+
+        // 2. Load non-default A, delete autobuild.toml before tick 1 -> tick 1 applies defaults.
+        let tmp_del = TempDir::new().unwrap();
+        write_toml(
+            tmp_del.path(),
+            r#"
+base_branch = "main-v2"
+[runtime]
+max_concurrent_turns = 7
+"#,
+        );
+        let cfg_del = Config::load(tmp_del.path()).unwrap();
+        fs::remove_file(tmp_del.path().join(CONFIG_FILE)).unwrap();
+        let mut sup_del = Supervisor::new(tmp_del.path().to_path_buf(), cfg_del);
+        assert_eq!(
+            sup_del.reload_config_if_changed(),
+            ConfigReloadOutcome::ReloadedDefault
+        );
+        assert_eq!(sup_del.config, Config::default());
+
+        // 3. Load A, overwrite with invalid TOML before tick 1 -> tick 1 warns once and keeps A; tick 2 Unchanged.
+        let tmp_bad = TempDir::new().unwrap();
+        write_toml(
+            tmp_bad.path(),
+            r#"
+base_branch = "main-v2"
+[runtime]
+max_concurrent_turns = 3
+"#,
+        );
+        let cfg_bad = Config::load(tmp_bad.path()).unwrap();
+        write_toml(tmp_bad.path(), "not = [valid toml");
+        let mut sup_bad = Supervisor::new(tmp_bad.path().to_path_buf(), cfg_bad.clone());
+        match sup_bad.reload_config_if_changed() {
+            ConfigReloadOutcome::Error { logged, .. } => assert!(logged),
+            other => panic!("expected Error with logged=true, got {other:?}"),
+        }
+        assert_eq!(sup_bad.config, cfg_bad);
+        assert_eq!(
+            sup_bad.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+    }
+
+    #[test]
+    fn reload_applies_valid_edits_including_same_size_rapid_edit() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_v1 = r#"
+base_branch = "main-v2"
+
+[director]
+mode = "interactive"
+runner = "claude"
+model = "dir-v1"
+args = ["--flag-a"]
+
+[runtime]
+max_concurrent_turns = 2
+poll_interval_ms = 120
+turn_timeout_seconds = 100
+lease_ttl_seconds = 400
+
+[roles.default]
+runner = "claude"
+model = "mod-v1"
+args = ["--arg-a"]
+"#;
+        let cfg_v2 = r#"
+base_branch = "main-v2"
+
+[director]
+mode = "reactive"
+runner = "codex"
+model = "dir-v2"
+args = ["--flag-b"]
+
+[runtime]
+max_concurrent_turns = 4
+poll_interval_ms = 250
+turn_timeout_seconds = 200
+lease_ttl_seconds = 900
+
+[roles.default]
+runner = "agy"
+model = "mod-v2"
+args = ["--arg-b"]
+"#;
+        let cfg_v3_same_size =
+            cfg_v2.replace("max_concurrent_turns = 4", "max_concurrent_turns = 8");
+        assert_eq!(cfg_v2.len(), cfg_v3_same_size.len());
+
+        write_toml(tmp.path(), cfg_v1);
+        let initial = Config::load(tmp.path()).unwrap();
+        let mut sup = Supervisor::new(tmp.path().to_path_buf(), initial);
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+
+        write_toml(tmp.path(), cfg_v2);
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config.director.mode, DirectorMode::Reactive);
+        let dir = sup.config.resolve_role("director");
+        assert_eq!(dir.runner, "codex");
+        assert_eq!(dir.model.as_deref(), Some("dir-v2"));
+        assert_eq!(dir.args, vec!["--flag-b"]);
+        let lead = sup.config.resolve_role("lead");
+        assert_eq!(lead.runner, "agy");
+        assert_eq!(lead.model.as_deref(), Some("mod-v2"));
+        assert_eq!(lead.args, vec!["--arg-b"]);
+        assert_eq!(sup.config.runtime.max_concurrent_turns, 4);
+        assert_eq!(sup.config.runtime.poll_interval_ms, 250);
+        assert_eq!(sup.config.runtime.turn_timeout_seconds, 200);
+        assert_eq!(sup.config.runtime.lease_ttl_seconds, 900);
+
+        // Immediate same-length edit with no sleep must still be detected.
+        write_toml(tmp.path(), &cfg_v3_same_size);
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config.runtime.max_concurrent_turns, 8);
+    }
+
+    #[test]
+    fn reload_invalid_toml_same_error_different_bytes_and_recovery() {
+        let tmp = TempDir::new().unwrap();
+        let good_toml = r#"
+base_branch = "main-v2"
+[runtime]
+max_concurrent_turns = 3
+"#;
+        write_toml(tmp.path(), good_toml);
+        let good_cfg = Config::load(tmp.path()).unwrap();
+        let mut sup = Supervisor::new(tmp.path().to_path_buf(), good_cfg.clone());
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+
+        // 1. Malformed TOML -> logged=true; unchanged broken file -> Unchanged.
+        let malformed = "base_branch = [unclosed";
+        write_toml(tmp.path(), malformed);
+        match sup.reload_config_if_changed() {
+            ConfigReloadOutcome::Error { logged, .. } => assert!(logged),
+            other => panic!("expected Error(logged=true), got {other:?}"),
+        }
+        assert_eq!(sup.config, good_cfg);
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+
+        // 2. Validation error (max_concurrent_turns = 0) -> new error, logged=true.
+        write_toml(
+            tmp.path(),
+            "base_branch = \"main-v2\"\n[runtime]\nmax_concurrent_turns = 0\n",
+        );
+        match sup.reload_config_if_changed() {
+            ConfigReloadOutcome::Error { message, logged } => {
+                assert!(logged);
+                assert!(message.contains("max_concurrent_turns"));
+            }
+            other => panic!("expected Error(logged=true), got {other:?}"),
+        }
+        assert_eq!(sup.config, good_cfg);
+
+        // 3. Different bytes yielding the exact same validation error -> logged=false.
+        write_toml(
+            tmp.path(),
+            "# comment changing raw bytes\nbase_branch = \"main-v2\"\n[runtime]\nmax_concurrent_turns = 0\n",
+        );
+        match sup.reload_config_if_changed() {
+            ConfigReloadOutcome::Error { message, logged } => {
+                assert!(!logged);
+                assert!(message.contains("max_concurrent_turns"));
+            }
+            other => panic!("expected Error(logged=false), got {other:?}"),
+        }
+        assert_eq!(sup.config, good_cfg);
+
+        // 4. Different validation error (turn_timeout_seconds = 0) -> logged=true.
+        write_toml(
+            tmp.path(),
+            "base_branch = \"main-v2\"\n[runtime]\nturn_timeout_seconds = 0\n",
+        );
+        match sup.reload_config_if_changed() {
+            ConfigReloadOutcome::Error { message, logged } => {
+                assert!(logged);
+                assert!(message.contains("turn_timeout_seconds"));
+            }
+            other => panic!("expected Error(logged=true), got {other:?}"),
+        }
+        assert_eq!(sup.config, good_cfg);
+
+        // 5. Recover back to the exact original valid bytes -> Reloaded, error state cleared.
+        write_toml(tmp.path(), good_toml);
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config, good_cfg);
+
+        // 6. Break again with the same malformed TOML -> logged=true proves error state reset.
+        write_toml(tmp.path(), malformed);
+        match sup.reload_config_if_changed() {
+            ConfigReloadOutcome::Error { logged, .. } => assert!(logged),
+            other => panic!("expected Error(logged=true) after recovery, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reload_read_error_directory_dedups_and_recovers() {
+        let tmp = TempDir::new().unwrap();
+        write_toml(
+            tmp.path(),
+            r#"
+base_branch = "main-v2"
+[runtime]
+max_concurrent_turns = 3
+"#,
+        );
+        let initial = Config::load(tmp.path()).unwrap();
+        let mut sup = Supervisor::new(tmp.path().to_path_buf(), initial.clone());
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+
+        // Replace autobuild.toml with a directory to force a deterministic non-NotFound I/O error.
+        let cfg_path = tmp.path().join(CONFIG_FILE);
+        fs::remove_file(&cfg_path).unwrap();
+        fs::create_dir(&cfg_path).unwrap();
+
+        match sup.reload_config_if_changed() {
+            ConfigReloadOutcome::Error { logged, .. } => assert!(logged),
+            other => panic!("expected Error(logged=true) for directory, got {other:?}"),
+        }
+        assert_eq!(sup.config, initial);
+
+        match sup.reload_config_if_changed() {
+            ConfigReloadOutcome::Error { logged, .. } => assert!(!logged),
+            other => {
+                panic!("expected Error(logged=false) on repeated directory read, got {other:?}")
+            }
+        }
+        assert_eq!(sup.config, initial);
+
+        // Remove directory and write valid file -> Reloaded, error state reset.
+        fs::remove_dir(&cfg_path).unwrap();
+        write_toml(
+            tmp.path(),
+            r#"
+base_branch = "main-v2"
+[runtime]
+max_concurrent_turns = 9
+"#,
+        );
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config.runtime.max_concurrent_turns, 9);
+
+        // Replace with directory again -> logged=true again.
+        fs::remove_file(&cfg_path).unwrap();
+        fs::create_dir(&cfg_path).unwrap();
+        match sup.reload_config_if_changed() {
+            ConfigReloadOutcome::Error { logged, .. } => assert!(logged),
+            other => panic!("expected Error(logged=true) after recovery, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reload_deleted_falls_back_to_default_and_recreated_reloads() {
+        let tmp = TempDir::new().unwrap();
+        write_toml(
+            tmp.path(),
+            r#"
+base_branch = "main-v2"
+[director]
+mode = "reactive"
+[runtime]
+max_concurrent_turns = 6
+"#,
+        );
+        let initial = Config::load(tmp.path()).unwrap();
+        let mut sup = Supervisor::new(tmp.path().to_path_buf(), initial);
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+
+        fs::remove_file(tmp.path().join(CONFIG_FILE)).unwrap();
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::ReloadedDefault
+        );
+        assert_eq!(sup.config, Config::default());
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+
+        write_toml(
+            tmp.path(),
+            r#"
+base_branch = "main-v2"
+[runtime]
+max_concurrent_turns = 2
+"#,
+        );
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config.runtime.max_concurrent_turns, 2);
+    }
+
+    #[test]
+    fn run_until_shutdown_updates_poll_interval_dynamically() {
+        let tmp = TempDir::new().unwrap();
+        write_toml(
+            tmp.path(),
+            r#"
+base_branch = "main-v2"
+[runtime]
+poll_interval_ms = 10
+"#,
+        );
+        let initial = Config::load(tmp.path()).unwrap();
+        let mut sup = Supervisor::new(tmp.path().to_path_buf(), initial);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_for_cb = Arc::clone(&shutdown);
+        let root = tmp.path().to_path_buf();
+        let mut observed = Vec::new();
+
+        sup.run_until_shutdown_with_sleep(shutdown, |dur| {
+            observed.push(dur);
+            match observed.len() {
+                1 => {
+                    write_toml(
+                        &root,
+                        "base_branch = \"main-v2\"\n[runtime]\npoll_interval_ms = 275\n",
+                    );
+                }
+                2 => {
+                    write_toml(&root, "invalid = [toml");
+                }
+                3 => {
+                    fs::remove_file(root.join(CONFIG_FILE)).unwrap();
+                }
+                _ => {
+                    shutdown_for_cb.store(true, Ordering::SeqCst);
+                }
+            }
+        })
+        .unwrap();
+
+        assert_eq!(
+            observed,
+            vec![
+                Duration::from_millis(50),
+                Duration::from_millis(275),
+                Duration::from_millis(275),
+                Duration::from_millis(300),
+            ]
+        );
+    }
+
+    #[test]
+    fn turn_lease_ttl_seconds_respects_floor_and_rejects_overflow() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = Config::default();
+        cfg.runtime.turn_timeout_seconds = 120;
+        cfg.runtime.lease_ttl_seconds = 30;
+        let sup = Supervisor::new(tmp.path().to_path_buf(), cfg);
+        assert_eq!(sup.turn_lease_ttl_seconds().unwrap(), 180);
+
+        let mut cfg_above = Config::default();
+        cfg_above.runtime.turn_timeout_seconds = 120;
+        cfg_above.runtime.lease_ttl_seconds = 900;
+        let sup_above = Supervisor::new(tmp.path().to_path_buf(), cfg_above);
+        assert_eq!(sup_above.turn_lease_ttl_seconds().unwrap(), 900);
+
+        let mut cfg_overflow = Config::default();
+        cfg_overflow.runtime.turn_timeout_seconds = u64::MAX;
+        let sup_overflow = Supervisor::new(tmp.path().to_path_buf(), cfg_overflow);
+        assert!(sup_overflow.turn_lease_ttl_seconds().is_err());
+
+        let mut cfg_i64_add_overflow = Config::default();
+        cfg_i64_add_overflow.runtime.turn_timeout_seconds = i64::MAX as u64;
+        let sup_add_overflow = Supervisor::new(tmp.path().to_path_buf(), cfg_i64_add_overflow);
+        assert!(sup_add_overflow.turn_lease_ttl_seconds().is_err());
     }
 }

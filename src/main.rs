@@ -69,7 +69,7 @@ fn main() -> Result<()> {
                 svc.config.director.mode,
                 svc.config.runtime.max_concurrent_turns
             );
-            let sup = Supervisor::new(svc.repo_root.clone(), svc.config.clone());
+            let mut sup = Supervisor::new(svc.repo_root.clone(), svc.config.clone());
             sup.run_until_shutdown(shutdown)?;
         }
 

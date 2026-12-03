@@ -71,6 +71,14 @@ pub fn run_headless_turn(req: &TurnRequest) -> Result<TurnOutput> {
     }
 
     let started = Instant::now();
+    let deadline = started
+        .checked_add(Duration::from_secs(req.timeout_seconds))
+        .with_context(|| {
+            format!(
+                "turn timeout_seconds out of range for monotonic clock: {}",
+                req.timeout_seconds
+            )
+        })?;
     let mut child = cmd.spawn().with_context(|| {
         format!(
             "failed to spawn runner `{}` for actor `{}`",
@@ -103,7 +111,6 @@ pub fn run_headless_turn(req: &TurnRequest) -> Result<TurnOutput> {
         buf
     });
 
-    let deadline = started + Duration::from_secs(req.timeout_seconds);
     let mut timed_out = false;
     let status = loop {
         if let Some(st) = child.try_wait()? {
@@ -680,6 +687,37 @@ mod tests {
             "prompt",
             "/some/program",
             &["--configured", "two words"],
+        );
+    }
+
+    #[test]
+    fn run_headless_turn_rejects_overflowing_timeout_before_spawn() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let marker = tmp.path().join("spawned.marker");
+        let req = TurnRequest {
+            turn_id: "trn_overflow".into(),
+            actor: "lead:test".into(),
+            role: "lead".into(),
+            build_slug: Some("test".into()),
+            workdir: tmp.path().to_path_buf(),
+            repo_root: tmp.path().to_path_buf(),
+            prompt: "hello".into(),
+            runner: ResolvedRoleRunner {
+                runner: format!("sh:touch {}", marker.display()),
+                model: None,
+                args: Vec::new(),
+            },
+            timeout_seconds: u64::MAX,
+        };
+
+        let err = run_headless_turn(&req).unwrap_err();
+        assert!(
+            err.to_string().contains("timeout_seconds out of range"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            !marker.exists(),
+            "runner child must not be spawned when timeout overflows monotonic clock"
         );
     }
 }

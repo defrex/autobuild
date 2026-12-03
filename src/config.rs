@@ -9,7 +9,17 @@ pub const CONFIG_FILE: &str = "autobuild.toml";
 pub const STATE_DIR: &str = ".autobuild";
 pub const BOARD_DB_FILE: &str = "board.db";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Maximum supported `runtime.turn_timeout_seconds` (30 days).
+/// Checked arithmetic in the runner and board remains the final safety check
+/// for monotonic-clock and timestamp representability across platforms.
+pub const MAX_TURN_TIMEOUT_SECONDS: u64 = 30 * 86_400; // 2_592_000
+
+/// Maximum supported `runtime.lease_ttl_seconds` (365 days).
+/// Keeps lease expirations within 4-digit RFC3339 years alongside checked
+/// timestamp arithmetic in the board.
+pub const MAX_LEASE_TTL_SECONDS: i64 = 365 * 86_400; // 31_536_000
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub base_branch: String,
@@ -65,7 +75,7 @@ pub enum DirectorMode {
     Reactive,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DirectorConfig {
     pub mode: DirectorMode,
@@ -85,7 +95,7 @@ impl Default for DirectorConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuntimeConfig {
     pub max_concurrent_turns: usize,
@@ -107,13 +117,13 @@ impl Default for RuntimeConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CommandsConfig {
     pub setup: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VerifyConfig {
     pub command: Option<String>,
@@ -135,7 +145,7 @@ impl VerifyConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RoleConfig {
     pub runner: Option<String>,
@@ -151,17 +161,22 @@ pub struct ResolvedRoleRunner {
 }
 
 impl Config {
-    pub fn load(repo_root: &Path) -> Result<Self> {
-        let path = repo_root.join(CONFIG_FILE);
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
+    pub(crate) fn from_toml_bytes(bytes: &[u8], path: &Path) -> Result<Self> {
+        let raw = std::str::from_utf8(bytes)
+            .with_context(|| format!("failed to read {} as UTF-8", path.display()))?;
         let cfg: Self =
-            toml::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))?;
+            toml::from_str(raw).with_context(|| format!("failed to parse {}", path.display()))?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    pub fn load(repo_root: &Path) -> Result<Self> {
+        let path = repo_root.join(CONFIG_FILE);
+        match fs::read(&path) {
+            Ok(bytes) => Self::from_toml_bytes(&bytes, &path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -176,6 +191,17 @@ impl Config {
         }
         if self.runtime.turn_timeout_seconds == 0 {
             bail!("autobuild.toml: runtime.turn_timeout_seconds must be >= 1");
+        }
+        if self.runtime.turn_timeout_seconds > MAX_TURN_TIMEOUT_SECONDS {
+            bail!(
+                "autobuild.toml: runtime.turn_timeout_seconds must be <= {MAX_TURN_TIMEOUT_SECONDS}"
+            );
+        }
+        if self.runtime.lease_ttl_seconds <= 0 {
+            bail!("autobuild.toml: runtime.lease_ttl_seconds must be >= 1");
+        }
+        if self.runtime.lease_ttl_seconds > MAX_LEASE_TTL_SECONDS {
+            bail!("autobuild.toml: runtime.lease_ttl_seconds must be <= {MAX_LEASE_TTL_SECONDS}");
         }
         Ok(())
     }
@@ -268,4 +294,50 @@ pub fn artifacts_dir(repo_root: &Path) -> PathBuf {
 
 pub fn worktrees_dir(repo_root: &Path) -> PathBuf {
     state_dir(repo_root).join("worktrees")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_bounds_for_turn_timeout_and_lease_ttl() {
+        for bad_timeout in [0, MAX_TURN_TIMEOUT_SECONDS + 1, u64::MAX] {
+            let mut cfg = Config::default();
+            cfg.runtime.turn_timeout_seconds = bad_timeout;
+            assert!(
+                cfg.validate().is_err(),
+                "expected turn_timeout_seconds={bad_timeout} to fail validation"
+            );
+        }
+
+        for bad_ttl in [0, -1, MAX_LEASE_TTL_SECONDS + 1, i64::MAX] {
+            let mut cfg = Config::default();
+            cfg.runtime.lease_ttl_seconds = bad_ttl;
+            assert!(
+                cfg.validate().is_err(),
+                "expected lease_ttl_seconds={bad_ttl} to fail validation"
+            );
+        }
+
+        for (timeout, ttl) in [
+            (1, 1),
+            (MAX_TURN_TIMEOUT_SECONDS, MAX_LEASE_TTL_SECONDS),
+            (1, MAX_LEASE_TTL_SECONDS),
+            (MAX_TURN_TIMEOUT_SECONDS, 1),
+        ] {
+            let mut cfg = Config::default();
+            cfg.runtime.turn_timeout_seconds = timeout;
+            cfg.runtime.lease_ttl_seconds = ttl;
+            cfg.validate().unwrap_or_else(|e| {
+                panic!("expected timeout={timeout}, ttl={ttl} to validate cleanly: {e}")
+            });
+        }
+    }
+
+    #[test]
+    fn from_toml_bytes_rejects_invalid_utf8() {
+        let err = Config::from_toml_bytes(&[0xff, 0xfe], Path::new("autobuild.toml")).unwrap_err();
+        assert!(err.to_string().contains("UTF-8"));
+    }
 }

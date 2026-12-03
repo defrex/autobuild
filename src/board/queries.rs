@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{Datelike, Duration as ChronoDuration, Utc};
 use rusqlite::{OptionalExtension, Row, params};
 use uuid::Uuid;
 
@@ -276,9 +276,20 @@ impl Board {
         holder: &str,
         ttl_seconds: i64,
     ) -> Result<bool> {
+        if ttl_seconds <= 0 {
+            bail!("lease ttl_seconds must be >= 1, got {ttl_seconds}");
+        }
         let now = Utc::now();
+        let delta = ChronoDuration::try_seconds(ttl_seconds)
+            .with_context(|| format!("lease ttl_seconds out of range: {ttl_seconds}"))?;
+        let expires_at = now
+            .checked_add_signed(delta)
+            .filter(|dt| dt.year() <= 9999)
+            .with_context(|| {
+                format!("lease expiration timestamp out of range for ttl_seconds={ttl_seconds}")
+            })?;
         let now_str = now.to_rfc3339();
-        let exp_str = (now + ChronoDuration::seconds(ttl_seconds)).to_rfc3339();
+        let exp_str = expires_at.to_rfc3339();
         let tx = self.write_tx()?;
         tx.execute(
             "DELETE FROM leases WHERE resource = ?1 AND expires_at <= ?2",
@@ -1828,5 +1839,24 @@ mod tests {
             None
         );
         assert!(m4.id < baseline);
+    }
+
+    #[test]
+    fn acquire_lease_rejects_nonpositive_and_unrepresentable_ttls_without_panicking() {
+        let tmp = TempDir::new().unwrap();
+        let mut board = Board::open_and_init(&tmp.path().join("board.db")).unwrap();
+
+        for bad_ttl in [0, -5, i64::MIN, i64::MAX, 300_000_000_000] {
+            let err = board
+                .acquire_lease("turn:test", "holder", bad_ttl)
+                .expect_err(&format!("expected ttl_seconds={bad_ttl} to fail"));
+            assert!(
+                err.to_string().contains("lease"),
+                "unexpected error for ttl_seconds={bad_ttl}: {err}"
+            );
+        }
+
+        assert!(board.acquire_lease("turn:test", "holder", 60).unwrap());
+        assert!(board.get_active_lease("turn:test").unwrap().is_some());
     }
 }

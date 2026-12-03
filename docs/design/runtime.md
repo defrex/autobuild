@@ -15,6 +15,11 @@ Running `ab up` in a repository starts the local supervisor daemon over `.autobu
 3. **Specialist executor:** Picks queued `specialist_jobs` respecting global concurrency and per-build `worktree-write:<slug>` leases (ensuring at most one mutating specialist — `coder` or `reconciler` — edits a build worktree at a time while allowing read-only specialists safely).
    - **Atomic duplicate-spawn guard:** `ab spawn <role>` checks inside a `BEGIN IMMEDIATE` transaction whether the build already has an active (`queued` or `running`) `specialist_jobs` row for the same `(build_id, role)` and rejects duplicate spawns by default (naming the existing job ID and status) unless `--force` is passed. Concurrent spawns of *different* specialist roles on the same build and spawns across different builds remain permitted.
    - **Single coalesced completion wake:** While a specialist job is `running`, posts by `<role>:<slug>` to `#build-<slug>` (both default channel routing and explicit `@lead` / `@lead:<slug>` mentions) suppress `lead:<slug>` wakes, and `ab verify` `system` posts to `#build-<slug>` suppress `lead:<slug>` wakes while any specialist job is `running` (or when `lead:<slug>` itself runs `ab verify`). Messages from `user` or `director` in `#build-<slug>`, `@director` escalations, and `@lead:<slug>` mentions from repo channels (e.g., `#merges`) still wake immediately. When a Specialist exits (success, failure, timeout, or launch error), the daemon first releases any write lease and finalizes `turn_runs` and `specialist_jobs`, checks via SQL whether `<role>:<slug>` posted to `#build-<slug>` since launch (posting a wake-suppressed fallback `system` notice if not; note that because specialist actor identities are `<role>:<slug>`, overlapping `--force` jobs of the same role share an author string and cannot be attributed per-job by author alone), and enqueues a single `specialist_done` Wake for `lead:<slug>`.
+4. **Live `autobuild.toml` hot-reload:** At the start of each tick, the supervisor checks `<repo_root>/autobuild.toml` for changes and reloads it without restarting `ab up`.
+   - Valid updates apply immediately to the current and subsequent ticks (`roles.*`, `director.*`, `runtime.max_concurrent_turns`, `runtime.turn_timeout_seconds`, `runtime.poll_interval_ms`, and `runtime.lease_ttl_seconds`).
+   - In-flight turns retain the runner, model, arguments, and timeout they were launched with. Existing builds retain their persisted `turns_budget` (`default_turns_budget` is applied only when starting new builds).
+   - If `autobuild.toml` cannot be read, fails TOML parsing, or fails validation (including out-of-range timeouts or lease TTLs), the supervisor emits a deduplicated warning to stderr and continues running with the last known good `Config`.
+   - If `autobuild.toml` is deleted, the supervisor falls back to `Config::default()`, and re-reloads if the file is later recreated.
 
 When no builds are active and no wakes are pending, `ab up` consumes negligible CPU and zero model tokens.
 
@@ -86,9 +91,10 @@ The repository declares deterministic verification command(s) in `autobuild.toml
 ## 5. Budgets & Circuit Breakers
 
 Hard deterministic caps configured in `autobuild.toml`:
-- `max_concurrent_turns` — Global cap on simultaneous CLI subprocesses across all active builds.
-- `default_turns_budget` — Maximum turns (`lead` + Specialists) per Build before the daemon pauses wakes for that Build and posts to `#escalations`.
-- `turn_timeout_seconds` — Hard wall-clock timeout per CLI invocation (terminates the process group cleanly on expiry).
+- `max_concurrent_turns` — Global cap on simultaneous CLI subprocesses across all active builds (`>= 1`).
+- `default_turns_budget` — Maximum turns (`lead` + Specialists) per Build (`>= 1`) before the daemon pauses wakes for that Build and posts to `#escalations`.
+- `turn_timeout_seconds` — Hard wall-clock timeout per CLI invocation, validated to `1..=2592000` seconds (30 days); checked monotonic-clock arithmetic in the runner is the final safety check against platform clock overflow before spawning a subprocess (terminates the process cleanly on expiry).
+- `lease_ttl_seconds` — Lease duration validated to `1..=31536000` seconds (365 days); supervisor turn and `worktree-write` leases use an effective TTL of `max(lease_ttl_seconds, turn_timeout_seconds + 60)` computed with checked arithmetic, and the Board enforces checked timestamp addition with a 4-digit RFC3339 year (`<= 9999`) guard.
 - `director` or `user` can unblock a budget-paused Build with `ab build budget <slug> --add <n>`.
 
 ---
