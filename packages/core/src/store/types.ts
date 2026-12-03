@@ -29,6 +29,8 @@ export type {
 } from './wake-index'
 import type { LandingEntry, LandingQuery } from './landing-index'
 export type { LandingEntry, LandingQuery } from './landing-index'
+import type { RepoReadiness } from './readiness'
+export type { RepoReadiness } from './readiness'
 export type {
   BuildPage,
   BuildPageFilters,
@@ -560,6 +562,24 @@ export interface BuildStore extends BoundedEventReads {
    * yet, answers "0" and creates no state. Scoped handles reject.
    */
   getRepoLandingRevision(repo: string): Promise<string>
+
+  /**
+   * The repository readiness row (SPEC §7.2), kept in the writing
+   * transaction of the event that changes it, never from reduced values:
+   *
+   * - `head`: a canonical unsigned decimal that advances by exactly one for
+   *   each readiness fact (`READINESS_FACT_EVENT_TYPES`, the build digest's
+   *   `readinessChangeSeq` list) appended to any of the repository's builds,
+   *   mixed-version deferred ones included, and never otherwise. Two equal
+   *   heads mean no build's readiness changed between them;
+   * - `everNode`: true once any build of the repository was created with
+   *   `kind: 'node'`, whatever became of it since, and never cleared.
+   *
+   * One keyed read, zero event rows. An unknown repository answers
+   * `{ head: '0', everNode: false }` and creates no state. Scoped handles
+   * reject.
+   */
+  getRepoReadiness(repo: string): Promise<RepoReadiness>
 
   /**
    * One page of `repo`'s builds, newest first by creation with slug

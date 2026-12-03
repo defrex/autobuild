@@ -35,6 +35,7 @@ import type {
   LandingEntry,
   MergedBuildPage,
   RelatedBuild,
+  RepoReadiness,
   WorkBuild,
 } from './types'
 import type {
@@ -157,6 +158,9 @@ export function createBuildScopedStore(store: BuildStore, scope: string): BuildS
     },
     getRepoLandingRevision(repo: string): Promise<string> {
       return Promise.reject(new BuildScopeError(scope, 'getRepoLandingRevision', repo))
+    },
+    getRepoReadiness(repo: string): Promise<RepoReadiness> {
+      return Promise.reject(new BuildScopeError(scope, 'getRepoReadiness', repo))
     },
     listBuilds(): Promise<BuildRecord[]> {
       return Promise.reject(new BuildScopeError(scope, 'listBuilds'))

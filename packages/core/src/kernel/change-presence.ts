@@ -231,6 +231,28 @@ export async function forwardClosure(
   return [...found.values()]
 }
 
+/** Reverse transport fixpoint, with one indexed lookup per round. */
+export async function reverseClosure(
+  source: LandingSource,
+  seeds: Iterable<ChangeIdentity>,
+): Promise<LandingEvidence[]> {
+  const visited = new Set<ChangeIdentity>()
+  const found = new Map<string, LandingEvidence>()
+  let frontier = [...seeds]
+  while (frontier.length > 0) {
+    const fresh = [...new Set(frontier)].filter((id) => !visited.has(id))
+    if (fresh.length === 0) break
+    for (const id of fresh) visited.add(id)
+    frontier = []
+    for (const landing of await source.lookup({ transports: fresh })) {
+      if (found.has(landing.slug)) continue
+      found.set(landing.slug, landing)
+      frontier.push(`build:${landing.slug}`, `foreign:${landing.sha}`)
+    }
+  }
+  return [...found.values()]
+}
+
 /**
  * The confirmed landings `projectPresence(witness, …)` can consult, so that
  * projecting over them answers exactly as projecting over every confirmed

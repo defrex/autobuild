@@ -1,3 +1,4 @@
+import { reverseClosure, storeLandingSource } from '../kernel/change-presence'
 import type { Ticket, TicketPriority } from '../ports/types'
 import { upgradeGenerationWrites } from './upgrade-generations'
 import { restoreReplay } from '../kernel/replay-retention'
@@ -11039,6 +11040,20 @@ export async function wakeIndexReadBudget(): Promise<
     expect(revision.result).toBe(String(n + 1))
     expect(revision.cost.examined).toBe(1)
     run.landingRevision = revision.cost
+    const readiness = await measure(store, () => store.getRepoReadiness(repo))
+    expect(readiness.result.everNode).toBe(true)
+    expect(readiness.cost.examined).toBe(1)
+    await store.append('done-00001', wakeWrite('pr.closed', {}))
+    const after = await measure(store, () => store.getRepoReadiness(repo))
+    expect(BigInt(after.result.head) - BigInt(readiness.result.head)).toBe(1n)
+    expect(after.cost.examined).toBe(1)
+    run.readiness = after.cost
+    const closure = await measure(store, () =>
+      reverseClosure(storeLandingSource(store, repo), ['build:done-00000']),
+    )
+    expect(closure.result.map((l) => l.slug).sort()).toEqual(['done-00000', 'land-node'])
+    expect(closure.cost.examined).toBe(2)
+    run.reverseClosure = closure.cost
     for (const cost of Object.values(run)) {
       expect(cost.rows).toBe(0)
       expect(cost.repoRows).toBe(0)
@@ -11282,6 +11297,9 @@ export async function wakeIndexWriteBudget(): Promise<Record<number, Record<stri
       )
     })
     // A node's merge marks it unrecorded; its contribution confirms it.
+    await measure('readinessFact', async () => {
+      await store.append('node', wakeWrite('pr.closed', {}))
+    })
     await measure('landingMerge', async () => {
       await store.append('node', wakeWrite('pr.merged', { sha: WAKE_SHA('b') }))
     })

@@ -42,6 +42,7 @@ import {
   type LandingEntry,
   type LandingQuery,
 } from './landing-index'
+import { isReadinessFact, type RepoReadiness } from './readiness'
 import {
   resolveRelatedBuildQuery,
   resolveSlotIdle,
@@ -125,6 +126,10 @@ interface RepoWake {
   /** Merged nodes whose contribution is not recorded at their merged SHA. */
   unrecordedNodes: Set<string>
   landingRevision: bigint
+  /** The readiness head: readiness facts appended to any build. */
+  readinessHead: bigint
+  /** Whether any build was ever created as a node. */
+  everNode: boolean
 }
 
 const NO_FLAGS: Record<WorkBuildFlag, boolean> = {
@@ -209,6 +214,8 @@ export class MemoryWakeIndex {
         landingsByTransport: new Map(),
         unrecordedNodes: new Set(),
         landingRevision: 0n,
+        readinessHead: 0n,
+        everNode: false,
       }
       this.repos.set(repo, state)
     }
@@ -299,6 +306,14 @@ export class MemoryWakeIndex {
     if (isWakeBuildEventType(envelope.type)) this.wake(build, position)
     this.reindex(build)
     if (foldLandingEvent(build.landing, envelope)) this.reindexLanding(build)
+    if (isReadinessFact(envelope.type)) {
+      this.repo(build.repo).readinessHead++
+      this.maintenance.examined++
+    }
+    if (envelope.type === 'build.created' && build.landing.node) {
+      this.repo(build.repo).everNode = true
+      this.maintenance.examined++
+    }
   }
 
   /** Move the build in or out of the landing index to match its landing
@@ -559,6 +574,13 @@ export class MemoryWakeIndex {
   landingRevision(repo: string): string {
     this.reads.examined++
     return (this.repos.get(repo)?.landingRevision ?? 0n).toString()
+  }
+
+  /** One keyed read; an unknown repository creates no state. */
+  readiness(repo: string): RepoReadiness {
+    this.reads.examined++
+    const state = this.repos.get(repo)
+    return { head: (state?.readinessHead ?? 0n).toString(), everNode: state?.everNode ?? false }
   }
 
   relatedBuilds(repo: string, query: RelatedBuildQuery): RelatedBuild[] {
