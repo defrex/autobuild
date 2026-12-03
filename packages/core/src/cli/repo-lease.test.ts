@@ -297,6 +297,8 @@ describe('fenceForge', () => {
       prAttachments: { upload: record('prAttachments.upload'), reclaim: record('reclaim') },
       pushBranch: record('pushBranch'),
       openPr: record('openPr'),
+      ensureWebhook: record('ensureWebhook'),
+      pingWebhook: record('pingWebhook'),
       pluginWrite: record('pluginWrite'),
       kernelExec: (async (cmd: string[]) => {
         calls.push(`kernelExec ${cmd.join(' ')}`)
@@ -323,6 +325,8 @@ describe('fenceForge', () => {
       () => fenced.rewrite!.archive({} as never),
       () => fenced.prAttachments!.upload({} as never),
       () => fenced.pushBranch('w', 'b'),
+      () => fenced.ensureWebhook!({} as never),
+      () => fenced.pingWebhook!('1'),
       () => (fenced.pluginWrite as () => Promise<void>)(),
       () => fenced.kernelExec!(['git', 'push', 'origin', 'x'], {}),
     ]
