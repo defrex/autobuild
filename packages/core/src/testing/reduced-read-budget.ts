@@ -3763,6 +3763,8 @@ export async function passStateReadBudget(): Promise<void> {
               'getRepoWakeHead',
               'listBuildsChangedSince',
               'listWorkBuilds',
+              // The open-build listing recovery and the sweep share (#1510).
+              'listOpenBuilds',
             ].includes(name),
           ),
         )
@@ -3794,7 +3796,19 @@ export async function passStateReadBudget(): Promise<void> {
         type: 'target.moved',
         payload: { branch: 'main', sha },
       })
-    return { tick, carry, wake, deferred }
+    /** Record the latest pass state again with retired cursors, as a
+     * release before #1510 would. */
+    const retire = async (cursors: Record<string, string>) => {
+      const latest = (await store.getRepoEvents(repo)).findLast(
+        (event) => event.type === 'dispatcher.pass-state',
+      )!.payload as import('../processes/pass-state').PassState
+      await store.appendRepo(repo, {
+        actor: DISPATCHER,
+        type: 'dispatcher.pass-state',
+        payload: { ...latest, cursors: { ...latest.cursors, ...cursors } },
+      })
+    }
+    return { tick, carry, wake, retire, deferred }
   }
 
   const measured: Record<string, unknown> = {}
@@ -3811,9 +3825,12 @@ export async function passStateReadBudget(): Promise<void> {
       expect(plain.wrote).toBe(0)
       expect(plain.repoRows).toBe(0)
       // The janitor's wake reads (#1493): one head read and one due read,
-      // and no feed read while the head has not moved.
+      // and no feed read while the head has not moved. Settlement, ticket
+      // waits and the lease sweep add one indexed read each, and recovery
+      // and the sweep share one open-build listing (#1510).
       expect(plain.calls.getRepoWakeHead).toBe(1)
-      expect(plain.calls.listWorkBuilds).toBe(1)
+      expect(plain.calls.listWorkBuilds).toBe(4)
+      expect(plain.calls.listOpenBuilds).toBe(1)
       expect(plain.calls.listBuildsChangedSince).toBeUndefined()
       // Settled deferred builds are never read; the live one at most once.
       for (const slug of w.deferred) expect(plain.facts[slug]).toBeUndefined()
@@ -3841,7 +3858,7 @@ export async function passStateReadBudget(): Promise<void> {
       await w.carry({})
       const baseline = await w.tick()
       expect(baseline.wrote).toBe(0)
-      await w.carry({ sweep: 'busy-a' })
+      await w.carry({ dispatches: 'busy-a' })
       const carried = await w.tick()
       expect(carried.wrote).toBe(1)
       expect(carried.calls).toEqual({
@@ -3854,6 +3871,12 @@ export async function passStateReadBudget(): Promise<void> {
       expect((await w.tick()).repoRows).toBeLessThanOrEqual(baseline.repoRows)
       const idle = await w.tick()
       expect(idle).toMatchObject({ wrote: 0, repoRows: 0, deposits: 1, artifactReads: 0 })
+      // A pass state recorded with retired cursors (#1510) is cleared by one
+      // write; they are never read or kept, and the pass then idles.
+      await w.retire({ sweep: 'busy-a', executions: 'busy-b' })
+      expect((await w.tick()).wrote).toBe(1)
+      await w.tick()
+      expect(await w.tick()).toMatchObject({ wrote: 0, repoRows: 0 })
       measured[`${length}:${settled}`] = { calls: plain.calls, facts: plain.facts }
     }
   }
