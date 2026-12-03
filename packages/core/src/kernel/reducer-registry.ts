@@ -290,6 +290,22 @@ function digestTicketWaitOf(
   return {}
 }
 
+/** The non-normal build priority one digest row carries (`build.created` / `build.priority-set`). */
+function digestPriorityOf(
+  event: Parameters<ValueCatalogEntry['adapt']>[0][number],
+): Pick<DigestEventRow, 'priority'> {
+  if (event.type !== 'build.created' && event.type !== 'build.priority-set') return {}
+  const payload = event.payload
+  if (payload === null || typeof payload !== 'object') return {}
+  const level =
+    'level' in payload && (payload.level === 'high' || payload.level === 'low')
+      ? payload.level
+      : undefined
+  const priority =
+    level ?? ('priority' in payload && payload.priority === 'urgent' ? 'urgent' : undefined)
+  return priority !== undefined ? { priority } : {}
+}
+
 /** The build digest folds compact rows rather than whole events. */
 function adaptDigestRows(events: Parameters<ValueCatalogEntry['adapt']>[0]) {
   return events.map((event) => ({
@@ -304,6 +320,7 @@ function adaptDigestRows(events: Parameters<ValueCatalogEntry['adapt']>[0]) {
     ...(event.type === 'pr.merged' ? { mergedSha: event.payload.sha } : {}),
     ...(event.type === 'node.contribution-recorded' ? { nodeContribution: event.payload } : {}),
     ...(event.type === 'build.created' ? { kind: event.payload.kind } : {}),
+    ...digestPriorityOf(event),
     ...digestNodeTargetsOf(event),
     ...(event.payload !== null && typeof event.payload === 'object' && 'instance' in event.payload
       ? { instance: event.payload.instance }

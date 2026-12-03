@@ -469,8 +469,9 @@ response was lost.
 A bounded hosted invocation may journal an admission without a claim, when the
 preparation would not fit before its work deadline, and stamps every intent with
 that deadline. An attempt the deadline interrupted, with no failure or bounce
-recorded, is carried: the next invocation resumes it first from its durable
-boundaries, and it is never returned to Ready.
+recorded, is carried: the next bounded invocation resumes it first in its floor
+place (`early-starts` for urgent or manual starts, `admission` for other
+preparations) from its durable boundaries, and it is never returned to Ready.
 Unavailable or conflicting readback never authorizes release or a replacement
 build. Pending attempts retain the original failure, latest recovery error and
 retry deadline in the canonical repository reduced value; resolved attempts

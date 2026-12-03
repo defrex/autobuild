@@ -31,7 +31,7 @@ All four manifest maps have production selectors. Omitted forge and workspace se
 
 ### `ticket-source`
 
-Lists, gets and claims tickets to start builds; receives comments, transitions, creates and updates. Owns lifecycle names, dependency completion, idempotent creation with a stable external creation-key projection, and partial-list diagnostics. A build never consults it mid-build. The dispatcher reads tickets and adds blockers to validate a declared ticket wait, and while any ticket wait is open it makes one batched `dependencyStates` read per tick to release waits whose tickets completed and escalate waits on rejected or deleted tickets. Not artifact storage.
+Lists, gets and claims tickets to start builds; receives comments, transitions, creates and updates. Owns lifecycle names, dependency completion, idempotent creation with a stable external creation-key projection, and partial-list diagnostics. A build never consults it mid-build. The dispatcher reads tickets and adds blockers to validate a declared ticket wait, and while any ticket wait is open it makes one batched `dependencyStates` read — once per tick on unbounded passes, and on the `ticketScanIntervalSeconds` cadence (or immediately when carried) on bounded (hosted) passes — to release waits whose tickets completed and escalate waits on rejected or deleted tickets. Not artifact storage.
 
 ### `agent-runtime`
 

@@ -1185,10 +1185,10 @@ describe('abDispatch guards', () => {
       expect(
         (
           repoEvents.findLast((event) => event.type === 'dispatcher.pass-state')?.payload as
-            | { deferred: unknown }
+            | { placePending?: { continuations?: unknown } }
             | undefined
-        )?.deferred,
-      ).toEqual({ builds: [{ slug: 'deferred-launch', step: 'resume' }] })
+        )?.placePending?.continuations,
+      ).toEqual([{ slug: 'deferred-launch', step: 'resume' }])
     } finally {
       await fx.cleanup()
     }
@@ -1353,7 +1353,7 @@ describe('abDispatch guards', () => {
       timers.fire(WORK_MS)
       await dispatch
       const lines = out.join('\n')
-      expect(lines).toContain('tick: work deadline reached during recovery: resume 1 of 1')
+      expect(lines).toContain('tick: work deadline reached during admission (started 1, finished 0')
       expect(out.filter((line) => line.startsWith('stages: '))).toHaveLength(1)
       // The janitor's per-operation breakdown follows it, once (#1481).
       const janitorLines = out.filter((line) => line.startsWith('janitor: '))
@@ -1363,8 +1363,8 @@ describe('abDispatch guards', () => {
       )
       expect(lines).not.toContain('tick: idle')
       const finished = (await fx.store.getRepo(fx.origin))?.tick?.finished
-      expect(finished?.outcome === 'completed' && finished.counters.stages?.at(-1)).toMatchObject({
-        stage: 'recovery',
+      expect(finished?.outcome === 'completed' && finished.counters.places?.at(-1)).toMatchObject({
+        place: 'admission',
         stopped: 'deadline',
       })
       // Teardown records where the abandoned loop reached: the next
@@ -1373,9 +1373,9 @@ describe('abDispatch guards', () => {
         (event) => event.type === 'dispatcher.pass-state',
       )
       expect(positions?.payload).toMatchObject({
-        cursors: {},
         pending: ['slow-resume'],
       })
+      expect((positions?.payload as { cursors?: unknown } | undefined)?.cursors).toBeUndefined()
       await expectCleanBudgetStop(fx)
       budget.dispose()
     } finally {
@@ -1475,9 +1475,10 @@ describe('abDispatch guards', () => {
       const hint = (await fx.store.getRepoEvents(fx.origin)).findLast(
         (event) => event.type === 'dispatcher.pass-state',
       )
-      expect((hint?.payload as { deferred: unknown } | undefined)?.deferred).toEqual({
-        builds: [{ slug: 'late-deferral', step: 'resume' }],
-      })
+      expect(
+        (hint?.payload as { placePending?: { continuations?: unknown } } | undefined)?.placePending
+          ?.continuations,
+      ).toEqual([{ slug: 'late-deferral', step: 'resume' }])
       budget.dispose()
     } finally {
       await fx.cleanup()
@@ -1500,10 +1501,10 @@ describe('abDispatch guards', () => {
     expect(
       (
         repoEvents.findLast((event) => event.type === 'dispatcher.pass-state')?.payload as
-          | { deferred: unknown }
+          | { placePending?: { continuations?: unknown } }
           | undefined
-      )?.deferred,
-    ).toEqual({ builds: [{ slug, step: 'launch' }] })
+      )?.placePending?.continuations,
+    ).toEqual([{ slug, step: 'launch' }])
     expect(hintSignals).toEqual([budget.cleanup])
     expect(
       out.filter((line) =>

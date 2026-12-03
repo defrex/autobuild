@@ -188,19 +188,23 @@ The route is a generated file that the builder will not let you edit, so an
 installed deployment cannot raise the 300 second duration today, even on a
 plan that allows longer functions. Work that does not finish in one invocation
 resumes on the next tick. Provisioning or a stopped-sandbox recovery that
-would not fit the remaining budget waits for the next invocation, which runs it
-first, within half of the window, and provisioning cut off at the budget
-resumes there.
+would not fit the remaining budget waits for the next invocation, which serves
+it first in its place (`continuations` using all time before the admission and
+intake floor, or `settlement` for open-execution observation), and provisioning
+cut off at the budget resumes there.
 
-- Each stage of an invocation gets a share of the window, so the janitor
-  cannot starve the lease sweep or ticket intake. Settlement, hand-backs,
-  dispatch recovery, resume and the lease sweep continue on the next
-  invocation after the last item they started; priority-ordered admission and
-  intake loops keep their order. The janitor visits only builds that woke,
-  came due, wait on the forge or are still pending, plus a backstop sweep of
-  every work build once per `policy.dispatchBackstopSeconds`. Each invocation logs a
-  `stages:` line with the time and items per stage, and a `janitor:` line with
-  the janitor's cost per operation.
+- Each invocation serves work in ten priority-ordered places divided at the
+  admission and intake floor (`store-settlement`, `continuations`, `settlement`,
+  `waits`, `woken`, `due` before the floor; `early-starts`, `floor-continuations`,
+  `admission`, `intake` inside the floor), polling mid-pass wakes between work
+  items so newly woken higher-priority work runs in the same pass. Any item cut
+  by a place limit, the floor, or the work deadline is carried as pending for
+  its place and served first there next invocation. The janitor visits only
+  builds that woke (in `woken`, priority-ordered), came due, wait on the forge,
+  or are still pending (in `due`), plus a backstop sweep of every work build
+  once per `policy.dispatchBackstopSeconds`. Each invocation logs a `stages:`
+  line with each place's time and `started/finished/carried` counts, and a
+  `janitor:` line with the janitor's cost per operation.
 
 ### Check the endpoint
 
@@ -405,12 +409,13 @@ and never authorizes on it.
 | `runner` | `runner` (`build` or `harvest`), `build`, `harvest`, `execution`, `session`, `phase`, `command` | Build and harvest runners, and `ab` commands inside their sessions |
 | `operator` | `client` (`cli`, `mcp` or `web`), `command` | `ab` commands, MCP tool calls and the operator app |
 
-`stage` is a pass stage (`deferred`, `settlement`, `preparations`,
-`janitor`, `recovery`, `sweep`, `admission`, `intake`), `setup` for hosted
-setup before a run starts, or `teardown`. A dispatcher line without `stage` is
-pass bookkeeping outside a stage: the lease, the tick boundary, hooks.
-Provisioning, landing and harvest triggers carry the stage that started them;
-the harvest runner's own traffic is `kind: runner`.
+`stage` is the active pass place (`store-settlement`, `continuations`,
+`settlement`, `waits`, `woken`, `due`, `early-starts`, `floor-continuations`,
+`admission`, `intake`), `setup` for hosted setup before a run starts, or
+`teardown`. A dispatcher line without `stage` is pass bookkeeping outside a
+place: the lease, the tick boundary, hooks. Provisioning, landing and harvest
+triggers carry the place that started them; the harvest runner's own traffic is
+`kind: runner`.
 
 `principal` carries a `kind` and opaque identifiers only: `purpose` and
 `credential` (id) for a project credential, `delegation.kind` and
