@@ -5903,7 +5903,10 @@ export class Dispatcher {
     /** Serve the facts this tick already read (`servedBuildFacts`). */
     served = false,
   ): Promise<CapacityBuild[]> {
-    const now = this.deps.clock()
+    // An idle verdict reads no clock in substance: time moves only a node's
+    // slot state, and a time-dependent node is never idle. Reuse the tick's
+    // instant, read lazily, so measuring adds no clock reads.
+    let now: Date | undefined
     const builds: CapacityBuild[] = []
     for (const candidate of await this.store.listWorkBuilds(this.deps.repo, {
       slotCandidates: this.slotRules,
@@ -5932,8 +5935,9 @@ export class Dispatcher {
         : await this.store.buildFacts(record.slug)
       const build = await this.capacityBuildOf(record, digest, facts, launched, served)
       builds.push(build)
-      if (position !== undefined && slotIdle(build, now))
-        await this.recordSlotIdle(record.slug, position)
+      if (position === undefined) continue
+      now ??= this.tickNow ?? this.deps.clock()
+      if (slotIdle(build, now)) await this.recordSlotIdle(record.slug, position)
     }
     return builds
   }
