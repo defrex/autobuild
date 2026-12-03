@@ -5,10 +5,10 @@ Autobuild 2.0 is organized into four thin, decoupled layers. Deterministic infra
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐
 │  Layer 4: Interfaces (CLI / TUI / Ticket Board + Channel Web UI)     │
-│  Reads Cards, Channels, Receipts, and live streams; lets User chime  │
+│  Reads Builds, Channels, Receipts, and live streams; lets User chime │
 │  in anywhere via messages.                                           │
 ├──────────────────────────────────────────────────────────────────────┤
-│  Layer 3: Roles & Skills (Operator, Build Lead, Specialists)         │
+│  Layer 3: Roles & Skills (Director, Build Lead, Specialists)         │
 │  Markdown SOPs defining engineering judgment, handoffs, and norms.   │
 ├──────────────────────────────────────────────────────────────────────┤
 │  Layer 2: Local Runtime & Guardrails                                 │
@@ -16,7 +16,7 @@ Autobuild 2.0 is organized into four thin, decoupled layers. Deterministic infra
 │  receipt signing, reactive wake dispatcher, budgets, merge execution.│
 ├──────────────────────────────────────────────────────────────────────┤
 │  Layer 1: Durable Local Board (Storage & Coordination Bus)           │
-│  Channels, threads, messages, Build Cards, Leases, Receipts, Wakes,  │
+│  Channels, threads, messages, Build records, Leases, Receipts, Wakes,│
 │  Timers, and linked run transcripts/telemetry.                       │
 └──────────────────────────────────────────────────────────────────────┘
 ```
@@ -27,8 +27,8 @@ Autobuild 2.0 is organized into four thin, decoupled layers. Deterministic infra
 
 ### Layer 1: The Board (`design/board.md`)
 The single durable source of truth for a repository's active and historical work:
-- **Append-only messaging:** Channels and threads where the User, Operator, Build Leads, and Specialists communicate in plain text with optional structured attachments.
-- **Build Cards:** Small, queryable structured records per build so ticket-centric views stay fast and cheap without replaying or reducing a large event log.
+- **Append-only messaging:** Channels and threads where the User, Director, Build Leads, and Specialists communicate in plain text with optional structured attachments.
+- **Build records:** Small, queryable structured rows per build so ticket-centric views stay fast and cheap without replaying or reducing a large event log.
 - **Leases & Locks:** Atomic claims on tickets, worktrees, and target-branch merges.
 - **Wakes & Timers:** A durable queue of pending triggers that drive reactive agent turns.
 - **Telemetry & Artifacts:** Links every agent turn to its raw transcript, token/duration metrics, and Verify Receipts.
@@ -39,26 +39,26 @@ The deterministic local supervisor/CLI that executes work on behalf of the Board
 - **CLI Runner Adapters:** Thin wrappers over native local CLIs (`claude`, `codex`, `agy`, etc.) so agents run on the user's subscriptions with minimal vendor coupling.
 - **Git Worktrees:** Isolated per-build working copies rooted off the configured target branch (e.g., `main` or `main-v2`).
 - **Deterministic Verification (`ab verify`):** Runs the repository's verify script and writes a tamper-evident **Verify Receipt** bound to the exact Git commit/tree SHA.
-- **Hard Guardrails:** Enforces concurrency limits, per-build and per-turn budgets, lease ownership, and merge prerequisites (e.g., matching passing receipt + Operator authorization) before executing irreversible Git/forge operations.
+- **Hard Guardrails:** Enforces concurrency limits, per-build and per-turn budgets, lease ownership, and merge prerequisites (e.g., matching passing receipt + Director authorization) before executing irreversible Git/forge operations.
 
 ### Layer 3: Roles & Skills (`design/workflow.md`)
 Markdown SOPs that define how the engineering team operates:
-- **Operator** manages the portfolio, talks to the User, starts builds, arbitrates cross-build conflicts, and owns **merge authority**.
-- **Build Lead** drives a single build reactively through planning, plan review, implementation + verification, code review, and first-class acceptance testing.
-- **Specialists** execute focused tasks and post results back to the build channel/thread.
+- **Director** manages the portfolio, talks to the User, starts builds, arbitrates cross-build conflicts, and owns **merge authority**.
+- **Build Lead** drives a single build reactively through planning, plan review, coding + verification, code review, and first-class acceptance testing.
+- **Specialists** execute focused tasks (`planner`, `plan-reviewer`, `coder`, `code-reviewer`, `tester`, `reconciler`) and post results back to the build channel/thread.
 
 Because workflow policy lives in skills rather than hardcoded state machines, teams can adapt conventions by editing prose — and agents can handle novel failure modes in real time by messaging each other rather than crashing against a rigid transition table.
 
 ### Layer 4: Interfaces (`design/interface.md`)
 Two complementary views backed by the exact same Board data:
-1. **Ticket-centric view** (rendered from Build Cards + Receipts): at-a-glance status of every active build, stage, verification state, blockers, and merge queue position.
+1. **Ticket-centric view** (rendered from Build records + Receipts): at-a-glance status of every active build, stage, verification state, blockers, and merge queue position.
 2. **Channel / Slack-like view** (rendered from Channels + Threads): live visibility into how agents are coordinating, with the ability for the User to drop into any `#build-<slug>` or `#merges` channel and `@mention` any agent directly.
 
 ---
 
 ## 2. How Reactive Execution Works
 
-Neither the Operator nor a Build Lead stays running as a permanent, idle LLM process. Instead, every coordinating agent operates **reactively**:
+Neither the Director nor a Build Lead stays running as a permanent, idle LLM process. Instead, every coordinating agent operates **reactively**:
 
 1. An event occurs and writes to the Board:
    - A User posts in `#general` or `#build-42`.
@@ -66,34 +66,34 @@ Neither the Operator nor a Build Lead stays running as a permanent, idle LLM pro
    - A Specialist finishes its turn and posts its output in `#build-42`.
    - A self-scheduled **Timer** fires (e.g., "re-check merge queue in 5 minutes").
    - A budget threshold or verification failure posts an alert.
-2. The Board enqueues a **Wake** targeting the responsible agent (`operator` or `lead:build-42`), coalescing duplicate wakes if that agent already has a pending wake or active turn.
+2. The Board enqueues a **Wake** targeting the responsible agent (`director` or `lead:build-42`), coalescing duplicate wakes if that agent already has a pending wake or active turn.
 3. The Runtime launches a fresh (or resumed `[OPEN]`) CLI turn for that agent with:
    - Its role skill
-   - The current Build Card (or portfolio summary for `operator`)
+   - The current Build record (or portfolio summary for `director`)
    - Unread messages / relevant thread context
-4. During its turn, the agent reads, reasons, updates its Card, spawns Specialists, sets Timers, or posts messages — then exits cleanly.
+4. During its turn, the agent reads, reasons, updates Build state, spawns Specialists, sets Timers, or posts messages — then exits cleanly.
 
 **Why this matters:**
 - **Zero idle token/process cost** while waiting on slow tests, reviews, or sibling builds.
-- **Natural crash recovery:** A crashed or context-exhausted Build Lead loses nothing; the next Wake reconstructs context from the durable Board + Build Card + Git worktree.
+- **Natural crash recovery:** A crashed or context-exhausted Build Lead loses nothing; the next Wake reconstructs context from the durable Board + Build record + Git worktree.
 - **Future portability:** Even though 2.0 is local-first, reactive turns do not assume persistent in-process agents, keeping the door open for networked/remote runners later.
 
 ---
 
-## 3. Solving Merge Thrash (Operator Merge Authority)
+## 3. Solving Merge Thrash (Director Merge Authority)
 
 A primary motivation for 2.0 is parallel merge contention: a large or slow-to-verify build finishes, tries to land, discovers `main` moved, rebases, re-verifies, and loses the race again while faster builds keep landing ahead of it.
 
 In Autobuild 2.0:
-1. A Build Lead does **not** merge directly into the target branch. When verification, code review, and acceptance testing are green, the Lead posts a merge request in `#merges` (`@operator`) citing its branch, commit SHA, Verify Receipt, and acceptance evidence.
-2. The **Operator** holds merge authority and views all ready and in-flight builds together.
-3. Under normal conditions, the Operator authorizes clean fast merges immediately.
-4. When the Operator detects repeated rebases, overlapping file hotspots, or a fragile/slow build trying to land, it can actively coordinate:
+1. A Build Lead does **not** merge directly into the target branch. When verification, code review, and acceptance testing are green, the Lead posts a merge request in `#merges` (`@director`) citing its branch, commit SHA, Verify Receipt, and acceptance evidence.
+2. The **Director** holds merge authority and views all ready and in-flight builds together.
+3. Under normal conditions, the Director authorizes clean fast merges immediately.
+4. When the Director detects repeated rebases, overlapping file hotspots, or a fragile/slow build trying to land, it can actively coordinate:
    - Hold newer ready builds in `#merges`.
    - Instruct the fragile build's Lead to rebase once against current target HEAD and re-verify.
    - Grant the merge lease exclusively to that build as soon as its fresh Verify Receipt lands, then release the queue.
 
-This turns a notoriously hard distributed-scheduling problem into a small conversation between the Operator and Build Leads, backed by a single deterministic merge lock.
+This turns a notoriously hard distributed-scheduling problem into a small conversation between the Director and Build Leads, backed by a single deterministic merge lock.
 
 ---
 
@@ -101,10 +101,10 @@ This turns a notoriously hard distributed-scheduling problem into a small conver
 
 Moving coordination into agents trades deterministic rigidity for adaptability. Four deterministic guardrails keep that trade safe:
 
-1. **Budgets & circuit breakers:** Hard caps on turns, wall-clock duration, and active specialist concurrency per build. Hitting a cap pauses wakes for that build and notifies `#escalations` until the Operator or User explicitly grants more budget.
+1. **Budgets & circuit breakers:** Hard caps on turns, wall-clock duration, and active specialist concurrency per build. Hitting a cap pauses wakes for that build and notifies `#escalations` until the Director or User explicitly grants more budget.
 2. **Tamper-evident Verify Receipts:** `ab verify` executes outside the agent's self-report and records the exact `HEAD` commit/tree SHA, commands, and exit codes. Code review and merge execution verify that a passing receipt exists for the exact SHA being merged.
-3. **Separation of duties:** Implementing, reviewing, acceptance testing, and authorizing merge are distinct roles with distinct scoped identities.
-4. **Scoped tool permissions:** Only the deterministic merge command (gated on an Operator authorization record + valid Verify Receipt) can push/merge to the target branch.
+3. **Separation of duties:** Coding, code reviewing, acceptance testing, and authorizing merge are distinct roles with distinct scoped identities.
+4. **Scoped tool permissions:** Only the deterministic merge command (gated on a Director authorization record + valid Verify Receipt) can push/merge to the target branch.
 
 ---
 
@@ -112,5 +112,5 @@ Moving coordination into agents trades deterministic rigidity for adaptability. 
 
 Key unresolved decisions tracked before implementation begins:
 - **Implementation stack (`[OPEN]`):** Rust core daemon/CLI vs. TypeScript/Bun, or hybrid (Rust core + TS web UI). See [`decisions/004-implementation-stack.md`](decisions/004-implementation-stack.md).
-- **Agent session continuity (`[OPEN]`):** Should reactive turns for `operator` and `lead` prefer native CLI session resume when available, or always start fresh from Board context + rolling summaries? See [`design/runtime.md`](design/runtime.md).
+- **Agent session continuity (`[OPEN]`):** Should reactive turns for `director` and `lead` prefer native CLI session resume when available, or always start fresh from Board context + rolling summaries? See [`design/runtime.md`](design/runtime.md).
 - **Ticket source integration (`[OPEN]`):** Minimal first-class ticket intake (GitHub Issues vs. local file tracker vs. pluggable CLI/MCP adapters). See [`design/workflow.md`](design/workflow.md).

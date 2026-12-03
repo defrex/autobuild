@@ -9,7 +9,7 @@ This directory is the architectural source of truth for Autobuild 2.0, kept sepa
 | [`VISION.md`](VISION.md) | Why 2.0 exists, core principles, and what is in vs. out of scope. |
 | [`ONTOLOGY.md`](ONTOLOGY.md) | Canonical vocabulary for roles, system objects, and authority boundaries. |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | End-to-end system map, the four layers, reactive wakes, and guardrails. |
-| [`design/board.md`](design/board.md) | Durable message board: channels, threads, build cards, leases, wakes, and timers. |
+| [`design/board.md`](design/board.md) | Durable message board: channels, threads, build records, leases, wakes, and timers. |
 | [`design/runtime.md`](design/runtime.md) | Local CLI runner adapters, git worktrees, verification receipts, and budgets. |
 | [`design/workflow.md`](design/workflow.md) | Build lifecycle, SOP skills, acceptance testing, and merge coordination. |
 | [`design/interface.md`](design/interface.md) | Observability model: ticket-centric view, channel inspector, and telemetry. |
@@ -19,7 +19,7 @@ This directory is the architectural source of truth for Autobuild 2.0, kept sepa
 
 - **Status markers:** Sections are decided design unless explicitly marked `[OPEN]`. Implementation tickets should not guess past an `[OPEN]` item — settle it in the docs first.
 - **Docs-before-tickets workflow:**
-  1. Work through the next milestone or subsystem design with the Operator.
+  1. Work through the next milestone or subsystem design with the Director.
   2. Resolve the relevant `[OPEN]` sections in `docs/design/` and record non-obvious trade-offs in `docs/decisions/`.
   3. Commit the updated docs to `main-v2`.
   4. File implementation tickets referencing the settled sections.

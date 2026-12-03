@@ -15,8 +15,8 @@ Autobuild 2.0 separates the two concerns cleanly inside the Board:
 
 | Concern | Backing Data | Who Writes It |
 |---|---|---|
-| **Ticket / Build Status** | **Build Cards** (compact structured rows) | Build Lead (stage, summary, blocked) + Deterministic Runtime (`verify_sha`, `verify_status`, `turns_used`, `merged`) |
-| **Conversations & Reasoning** | **Channels & Threads** (append-only markdown messages + attachments) | All roles (`user`, `operator`, `lead`, specialists) |
+| **Ticket / Build Status** | **Build records** (compact structured rows) | Build Lead (stage, summary, blocked) + Deterministic Runtime (`verify_sha`, `verify_status`, `turns_used`, `merged`) |
+| **Conversations & Reasoning** | **Channels & Threads** (append-only markdown messages + attachments) | All roles (`user`, `director`, `lead`, specialists) |
 | **Execution Telemetry** | **Turn Runs** table (`actor`, `runner`, `model`, `started_at`, `ended_at`, `tokens`, `exit_code`, `transcript_path`) | Deterministic Runtime on every CLI turn |
 | **Verification Evidence** | **Verify Receipts** + captured logs/screenshots | `ab verify` and `tester` |
 
@@ -27,25 +27,25 @@ This gives instant, O(active builds) dashboard rendering alongside full conversa
 ## 2. Two Views, One Surface
 
 ### Ticket-Centric Overview
-- Lists active, waiting, blocked, ready-to-merge, and recently completed builds from **Build Cards**.
+- Lists active, waiting, blocked, ready-to-merge, and recently completed builds from **Build records**.
 - Surfaces key signals at a glance:
   - Build slug & ticket link
   - Current stage & one-line Lead summary
-  - Active running agents (live presence indicator: e.g., `reviewer running · 1m 20s`)
+  - Active running agents (live presence indicator: e.g., `code-reviewer running · 1m 20s`)
   - Verify status badge (green only when `verify_sha == head_sha`)
   - Merge queue status & pending escalations
-- Clicking any build opens its `#build-<slug>` channel right next to its Card, Receipts, and Diff/PR link.
+- Clicking any build opens its `#build-<slug>` channel right next to its Build state, Receipts, and Diff/PR link.
 
 ### Channel / Slack-Like View
 - Left sidebar: repo-wide channels (`#general`, `#intake`, `#merges`, `#escalations`) and active `#build-<slug>` channels with unread/attention badges.
-- Main pane: threaded conversation showing human and agent messages, inline structured cards for Verify Receipts and specialist completions, and live indicators for currently executing turns.
-- **Human intervention:** Typing in any channel (or `@mention`-ing `operator` or `lead`) immediately writes to the Board and enqueues a Wake — letting the human step in, answer a question, redirect an approach, or pause a build without leaving the conversation.
+- Main pane: threaded conversation showing human and agent messages, inline structured blocks for Verify Receipts and specialist completions, and live indicators for currently executing turns.
+- **Human intervention:** Typing in any channel (or `@mention`-ing `director` or `lead`) immediately writes to the Board and enqueues a Wake — letting the human step in, answer a question, redirect an approach, or pause a build without leaving the conversation.
 
 ---
 
 ## 3. Incremental Rollout (Avoid UI Distraction Early)
 
-Building a full custom web UI before validating the agent-org workflow risks polishing the wrong interaction model. Suggested progression (`[OPEN]`):
+Building a full custom web UI before validating the agent-board workflow risks polishing the wrong interaction model. Suggested progression (`[OPEN]`):
 
 1. **CLI + live tail / watch** (`ab status`, `ab chat`, `ab tail #build-42`): Zero UI overhead while proving the core Board + Runtime + Skills loop.
 2. **Terminal UI (TUI) or lightweight local Web UI** backed by the Board's local HTTP + SSE/WebSocket API: Brings the split Ticket-Board + Channel view to life once real multi-build runs reveal what humans actually inspect and interrupt.

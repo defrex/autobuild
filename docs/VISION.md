@@ -18,7 +18,7 @@ Meanwhile, unstructured multi-agent swarms sit at the opposite extreme: they are
 2. **Structured roles over free-form swarms.**
    Every agent starts with a narrow role and a written skill (SOP). Agents do not waste turns deciding who plans, who reviews, who tests, or who is allowed to merge.
 3. **The board is the durable state.**
-   Processes communicate through the durable message board, structured build cards, and Git — never through hidden in-memory state. Any agent can crash, hit a context limit, or restart, and resume cleanly from the channel history, build card, and worktree.
+   Processes communicate through the durable message board, build records, and Git — never through hidden in-memory state. Any agent can crash, hit a context limit, or restart, and resume cleanly from the channel history, build state, and worktree.
 4. **Reactive execution, zero idle burn.**
    Agents wake when addressed by a message, a completed task, a ticket event, or a self-scheduled timer — and exit when their turn finishes. No LLM session sits idle waiting for slow tests or sibling builds.
 5. **Independent verification and acceptance.**
@@ -32,8 +32,8 @@ Meanwhile, unstructured multi-agent swarms sit at the opposite extreme: they are
 
 ### In Scope
 - **Local-first execution** using Git worktrees and local CLI agent subprocesses.
-- **Durable local message board** (channels, threads, build cards, leases, reactive wakes, and timers) inspired by headless agent message boards like Vercel Board.
-- **Opinionated role hierarchy and skills**, including promotion of **Acceptance Testing** to a first-class primary role and **Operator-owned merge authority** to eliminate merge thrash.
+- **Durable local message board** (channels, threads, build records, leases, reactive wakes, and timers) inspired by headless agent message boards like Vercel Board.
+- **Opinionated role hierarchy and skills**, including promotion of **Acceptance Testing** to a first-class primary role and **Director-owned merge authority** to eliminate merge thrash.
 - **Tamper-evident local verification** (`ab verify`) producing commit-bound receipts.
 - **Clean observability and telemetry** supporting both a ticket-centric status view and a Slack-like channel view of agent conversations.
 
