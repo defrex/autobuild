@@ -262,6 +262,19 @@ describe('janitor selection (#1493)', () => {
     const sel = input({ previous: state({ pending: ['b'], retry: ['a'] }), entries })
     const plan = planJanitorSelection(sel)
     expect(plan.order).toEqual(['b', 'a'])
+    // A retry stays last even when it is also woken, due or safety-polled.
+    const overlap = planJanitorSelection(
+      input({
+        previous: state({ retry: ['a'] }),
+        wake: { head: '11', builds: ['a'], position: '11' },
+        entries: [
+          { slug: 'a', digest: open },
+          { slug: 'b', digest: open },
+        ],
+        due: ['a'],
+      }),
+    )
+    expect(overlap.order).toEqual(['b', 'a'])
     // The deadline cut after `b`: `a` was not started this time.
     const next = nextPassState({
       previous: sel.previous,

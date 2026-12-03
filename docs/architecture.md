@@ -914,7 +914,8 @@ The janitor does not rotate. `processes/pass-state.ts` (pure) owns the
 `dispatcher.pass-state` fact: `planJanitorSelection` turns the previous state,
 the wake reads and the work entries into the pass's visit order (pending,
 woken, fan-out to `nodeTargets`, an owed sweep's expansion, due, forge safety
-polls, then retries of visits an earlier pass started and did not finish) and decides full passes and the backstop; `nextPassState` folds what the
+polls, then retries of visits an earlier pass started and did not finish,
+which stay last even when another category also selects them) and decides full passes and the backstop; `nextPassState` folds what the
 pass finished, the deferred work and the loop positions into the next state;
 `loadedPassState` and `seedPassState` read it, or seed it from the legacy
 `dispatcher.work-deferred` and `dispatcher.pass-cursors` facts. Before any

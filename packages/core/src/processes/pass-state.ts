@@ -132,9 +132,14 @@ export function planJanitorSelection(input: JanitorSelectionInput): JanitorSelec
   })
   const order: string[] = []
   const seen = new Set<string>()
-  const add = (slugs: readonly string[]) => {
+  // A visit that keeps running into the deadline is served after every other
+  // selected build, the owed sweep's range included, even when it is also
+  // woken, due or safety-polled this pass.
+  const retry = previous?.retry ?? []
+  const tail = new Set(retry)
+  const add = (slugs: readonly string[], last = false) => {
     for (const slug of slugs) {
-      if (seen.has(slug) || !work.has(slug)) continue
+      if (seen.has(slug) || !work.has(slug) || (tail.has(slug) && !last)) continue
       seen.add(slug)
       order.push(slug)
     }
@@ -151,13 +156,9 @@ export function planJanitorSelection(input: JanitorSelectionInput): JanitorSelec
   }
   owned(input.due)
   owned(safety)
-  owned(previous?.retry ?? [])
   add(input.due)
   add(safety)
-  // Last, so a visit that keeps running into the deadline is served after
-  // every build the pass would otherwise never reach, the owed sweep's range
-  // included.
-  add(previous?.retry ?? [])
+  add(retry, true)
   return {
     order,
     full,
