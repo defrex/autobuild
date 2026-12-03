@@ -113,7 +113,10 @@ export class BuildFeedUnsupportedError extends Error {
       | 'mergedBuildPage'
       | 'wakeFeed'
       | 'wakeHead'
-      | 'workBuilds',
+      | 'workBuilds'
+      | 'workBuildFilters'
+      | 'relatedBuilds'
+      | 'slotIdle',
   ) {
     super(
       capability === 'buildPageFilters'
@@ -126,6 +129,9 @@ export class BuildFeedUnsupportedError extends Error {
               wakeFeed: 'the wake feed',
               wakeHead: 'the repository wake head',
               workBuilds: 'the work-build index',
+              workBuildFilters: 'the work-build duty filters',
+              relatedBuilds: 'the related-build index',
+              slotIdle: 'idle slot verdicts',
             }[capability]
           }`,
     )
