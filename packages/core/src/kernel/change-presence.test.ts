@@ -9,6 +9,10 @@ import { expect, test } from 'bun:test'
 import {
   answers,
   compactProbe,
+  forwardClosure,
+  landingsFor,
+  storeLandingSource,
+  type LandingSource,
   presenceNeeds,
   presenceWitness,
   probeEvidence,
@@ -484,4 +488,83 @@ test('destination aliases ignore other ready nodes and fail closed on uncertain 
   expect(() => destinationAliases(inputs, 'missing')).toThrow('missing')
   parent.target = { build: 'child', ticket: { source: 'fake', id: 'CHILD' } }
   expect(() => destinationAliases(inputs, 'child')).toThrow('cyclic')
+})
+
+const arraySource = (all: LandingEvidence[]): LandingSource => ({
+  lookup: async ({ slugs = [], shas = [], transports = [] }) =>
+    all.filter(
+      (l) =>
+        slugs.includes(l.slug) ||
+        shas.includes(l.sha) ||
+        (l.contribution ?? [`build:${l.slug}`]).some((id) => transports.includes(id)),
+    ),
+})
+
+test('keyed landing lookups project exactly what every landing projects', async () => {
+  const sha = (c: string) => c.repeat(40)
+  const witness: PresenceWitness = {
+    version: 1,
+    commits: [sha('a'), sha('b'), sha('c'), sha('d'), sha('e')].sort(),
+    identities: ['build:leaf'],
+  }
+  const aliases = new Map([[sha('e'), sha('f')]])
+  const landings: LandingEvidence[] = [
+    { slug: 'leaf', sha: sha('1') },
+    // A trailerless squash, found by its merged SHA.
+    { slug: 'squash', sha: sha('b') },
+    // A node transporting a leaf, a foreign change and an older manifest's
+    // nested node identity, which transports its own leaf in turn.
+    {
+      slug: 'node',
+      sha: sha('c'),
+      contribution: ['build:x', `foreign:${sha('9')}`, 'build:nested'],
+    },
+    { slug: 'nested', sha: sha('2'), contribution: ['build:y'] },
+    { slug: 'x', sha: sha('3') },
+    // Relevant only because it transports a commit's original foreign id.
+    { slug: 'relevant', sha: sha('4'), contribution: [`foreign:${sha('d')}`] },
+    // Keyed by an alias's original foreign SHA.
+    { slug: 'aliased', sha: sha('f') },
+    ...unrelatedLandings(20, (i) => syntheticSha(1000 + i)),
+  ]
+  const source = arraySource(landings)
+  for (const includeForeign of [false, true]) {
+    const subset = await landingsFor(source, witness, aliases, includeForeign)
+    expect(projectPresence(witness, subset, aliases, includeForeign)).toEqual(
+      projectPresence(witness, landings, aliases, includeForeign),
+    )
+    expect(subset.some((l) => l.slug.startsWith('unrelated-'))).toBe(false)
+    // Without includeForeign it decides whether foreign:d is present.
+    expect(subset.some((l) => l.slug === 'relevant')).toBe(!includeForeign)
+  }
+  expect((await forwardClosure(source, [`foreign:${sha('c')}`])).map((l) => l.slug).sort()).toEqual(
+    ['nested', 'node', 'x'],
+  )
+})
+
+test('a store landing source reads each key once, chunks large lookups and prefers added landings', async () => {
+  const queries: { slugs: string[]; shas: string[]; transports: string[] }[] = []
+  const stored = [{ slug: 's', sha: 'a'.repeat(40) }]
+  const source = storeLandingSource(
+    {
+      listLandings: async (_repo, query) => {
+        const keys = query as { slugs: string[]; shas: string[]; transports: string[] }
+        queries.push(keys)
+        return stored.filter((l) => keys.slugs.includes(l.slug))
+      },
+    },
+    'repo',
+  )
+  const slugs = ['s', ...Array.from({ length: 1500 }, (_, i) => `k${i}`)]
+  expect(await source.lookup({ slugs })).toEqual(stored)
+  expect(queries.map((q) => q.slugs.length)).toEqual([1000, 501])
+  expect(await source.lookup({ slugs: ['s'] })).toEqual(stored)
+  expect(queries).toHaveLength(2)
+  source.add({ slug: 's', sha: 'b'.repeat(40), contribution: ['build:t'] })
+  expect(await source.lookup({ transports: ['build:t'] })).toEqual([
+    { slug: 's', sha: 'b'.repeat(40), contribution: ['build:t'] },
+  ])
+  expect(await source.lookup({ slugs: ['s'] })).toEqual([
+    { slug: 's', sha: 'b'.repeat(40), contribution: ['build:t'] },
+  ])
 })
