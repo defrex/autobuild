@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { MAX_PASS_STATE_PENDING, OWED_PASS_PARTS, ROTATED_PASS_PARTS } from '../events/repository'
+import { MAX_PASS_STATE_PENDING, OWED_PASS_PARTS } from '../events/repository'
 import {
   PASS_STAGE_NAMES,
   PRE_FLOOR_STAGES,
@@ -10,7 +10,6 @@ import {
   boundedStageCut,
   formatDeadlineStop,
   formatPassStages,
-  nextPosition,
   owedFirst,
   owedSuffix,
   rotateFrom,
@@ -121,16 +120,17 @@ test('rotation starts after the saved key in key order, whatever the listing ord
   expect(rotateFrom(['a', 'b'], key, 'z')).toEqual(['a', 'b'])
 })
 
-test('the next position clears after a full visit and keeps its place otherwise', () => {
-  expect(nextPosition({ lastStarted: 'c', reachedAll: true, previous: 'a' })).toBeUndefined()
-  expect(nextPosition({ lastStarted: 'c', reachedAll: false, previous: 'a' })).toBe('c')
-  expect(nextPosition({ lastStarted: undefined, reachedAll: false, previous: 'a' })).toBe('a')
-})
-
 test('owed loops (#1510) serve owed items first, then slug order, and owe the unreached suffix', () => {
   const key = (item: string) => item
-  // Retired positions: settlement's executions and the lease sweep carry items.
-  for (const part of OWED_PASS_PARTS) expect(ROTATED_PASS_PARTS).not.toContain(part as never)
+  expect(OWED_PASS_PARTS).toEqual([
+    'executions',
+    'sweep',
+    'harvest',
+    'sandboxes',
+    'handbacks',
+    'dispatches',
+    'resume',
+  ])
   expect(owedFirst(['d', 'a', 'c', 'b'], key)).toEqual(['a', 'b', 'c', 'd'])
   // Owed items still listed come first in recorded order; a vanished one drops.
   expect(owedFirst(['d', 'a', 'c', 'b'], key, ['c', 'gone', 'a'])).toEqual(['c', 'a', 'b', 'd'])

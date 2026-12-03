@@ -3,7 +3,7 @@
  * pass. The janitor visits every build with work and makes forge calls for
  * each; with enough builds those visits outlast the work window, and the
  * lease sweep and intake behind it never ran. Each stage now gets a share of
- * the window and the rotated loops continue next pass where they stopped.
+ * the window and owed loops serve their unreached identities next pass.
  * In-memory: memory store, fakes, logical workspaces, manual clock; each
  * invocation is a fresh Dispatcher with no process memory.
  */
@@ -70,6 +70,7 @@ function harness(
   opts: {
     /** Extend the logical workspace provider, e.g. with a harvest capability. */
     workspaces?: (base: WorkspaceProvider) => WorkspaceProvider
+    config?: typeof CONFIG
   } = {},
 ) {
   const clock = manualClock()
@@ -125,7 +126,7 @@ function harness(
       tickets,
       workspaces,
       forge,
-      config: CONFIG,
+      config: opts.config ?? CONFIG,
       repo: REPO,
       exec: async () => ({ stdout: `${BASE}\trefs/heads/main\n`, stderr: '', exitCode: 0 }),
       launchRunner: async (slug) => {
@@ -604,12 +605,14 @@ describe('every stage of a bounded pass gets a share of the window', () => {
     expect(stage(report, 'settlement')).toBeUndefined()
   })
 
-  test('settlement names its harvest part, not its first, when the deadline stops it', async () => {
+  test('harvest settlement names the stopped part and serves its owed suffix next pass', async () => {
+    const observed: string[] = []
     const h = harness({
       workspaces: (base) =>
         Object.assign(Object.create(base) as WorkspaceProvider, {
           harvestExecution: {
-            observe: async () => {
+            observe: async (input: { environmentId: string }) => {
+              observed.push(input.environmentId)
               h.pastDeadline()
               return { state: 'running' as const }
             },
@@ -618,7 +621,7 @@ describe('every stage of a bounded pass gets a share of the window', () => {
     })
     await seedLeaf(h, 'worker', true)
     await h.store.ensureRepo(REPO)
-    for (const execution of ['h-1', 'h-2'])
+    for (const execution of ['h-1', 'h-2', 'h-3'])
       await h.store.appendRepo(REPO, {
         actor: DISPATCHER,
         type: 'harvest.execution.started',
@@ -629,8 +632,55 @@ describe('every stage of a bounded pass gets a share of the window', () => {
     // The worker has no open execution, so execution settlement lists none
     // (#1510): only the harvest executions count.
     expect(formatDeadlineStop(report.stages!)).toBe(
-      'work deadline reached during settlement: harvest 1 of 2 (1 of 2 overall)',
+      'work deadline reached during settlement: harvest 1 of 3 (1 of 3 overall)',
     )
+    await h.invoke({ acceptNewWork: false })
+    await h.invoke({ acceptNewWork: false })
+    expect(observed).toEqual(['env-h-1', 'env-h-2', 'env-h-3'])
+    const latest = (await h.repoEvents('dispatcher.pass-state')).at(-1)!.payload as PassState
+    expect(latest.owed?.harvest).toEqual(['"h-1"', '"h-2"'])
+    expect(latest.cursors).toEqual({})
+    for (const execution of ['h-1', 'h-2', 'h-3'])
+      await h.store.appendRepo(REPO, {
+        actor: DISPATCHER,
+        type: 'harvest.execution.released',
+        payload: {
+          execution,
+          environmentId: `env-${execution}`,
+          snapshots: { outcome: 'confirmed' },
+        },
+      })
+    await h.invoke({ acceptNewWork: false })
+    expect(
+      ((await h.repoEvents('dispatcher.pass-state')).at(-1)!.payload as PassState).owed?.harvest,
+    ).toBeUndefined()
+  })
+
+  test('sandbox settlement serves its owed identities behind a persistent slow first stop', async () => {
+    const stopped: string[] = []
+    const h = harness({
+      config: { ...CONFIG, orchestrator: { ...CONFIG.orchestrator, enabled: true } },
+      workspaces: (base) =>
+        Object.assign(Object.create(base) as WorkspaceProvider, {
+          orchestratorSandbox: {
+            stop: async ({ environmentId }: { environmentId: string }) => {
+              stopped.push(environmentId)
+              h.pastDeadline()
+              return { outcome: 'unsupported' as const }
+            },
+          },
+        }),
+    })
+    await h.store.ensureRepo(REPO)
+    for (const environmentId of ['env-a', 'env-b', 'env-c'])
+      await h.store.appendRepo(REPO, {
+        actor: humanActor('operator'),
+        type: 'orchestrator.sandbox.provisioned',
+        payload: { operator: 'operator', environmentId, provider: 'fake', workspacePath: '/ws' },
+      })
+    h.clock.advance(31 * 60_000)
+    for (let i = 0; i < 3; i++) await h.invoke({ acceptNewWork: false })
+    expect(stopped).toEqual(['env-a', 'env-b', 'env-c'])
   })
 
   test('no listing scans the fleet for mixed-version deferral before intake claims', async () => {

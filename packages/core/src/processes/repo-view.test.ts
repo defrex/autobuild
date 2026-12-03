@@ -249,6 +249,7 @@ test('own writes re-read only the changed records, never the roster', async () =
   })
   const view = new RepoViewStore(counted, { repo: 'repo' })
   await view.refresh()
+  await view.listBuilds()
   calls.length = 0
   await view.append('c', { actor: KERNEL, type: 'build.paused', payload: {} })
   await view.claimLease('a', 'holder', 60000)
@@ -511,14 +512,29 @@ test('buildEntries serves named builds without listing the roster (#1512)', asyn
   failGet = false
   expect((await cold.buildEntries(['c']))[0]!.digest.terminal).toBe('aborted')
   expect(calls).toEqual(['getBuild:c', 'getBuild:c', 'digest:c'])
-  // A refreshed view serves clean listed builds with no backing call.
+  // Refresh starts a lazy epoch; only named entries are resolved.
   const warm = new RepoViewStore(counted, { repo: 'repo' })
-  await warm.refresh()
   calls.length = 0
+  await warm.refresh()
+  expect(calls).toEqual([])
+  expect(await warm.buildEntries([])).toEqual([])
+  expect(calls).toEqual([])
   expect(slugsOf(await warm.buildEntries(['c', 'b', 'a']))).toEqual(
     (await store.listBuildsForRepo('repo')).map((r) => r.slug),
   )
-  expect(calls).toEqual([])
+  expect(calls).toEqual([
+    'getBuild:c',
+    'digest:c',
+    'getBuild:b',
+    'digest:b',
+    'getBuild:a',
+    'digest:a',
+  ])
+  calls.length = 0
+  await warm.refresh()
+  await store.append('b', { actor: KERNEL, type: 'build.aborted', payload: {} })
+  expect((await warm.buildEntries(['b']))[0]!.digest.terminal).toBe('aborted')
+  expect(calls).toEqual(['getBuild:b', 'digest:b'])
 })
 
 test('node child, target-node and attempt lookups never list the repository (#1512)', async () => {
