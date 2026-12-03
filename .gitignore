@@ -13,6 +13,8 @@
 target/
 dist/
 node_modules/
+web/dist/
+web/node_modules/
 *.tsbuildinfo
 
 # OS metadata

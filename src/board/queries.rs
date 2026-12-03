@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result, bail};
 use chrono::{Datelike, Duration as ChronoDuration, Utc};
@@ -6,9 +6,9 @@ use rusqlite::{OptionalExtension, Row, params};
 use uuid::Uuid;
 
 use super::{
-    AbortBuildStats, Attachment, Board, BoardChangeSnapshot, Build, Channel, ChannelUnread,
-    CommandResultRecord, Lease, Message, PostOptions, SpecialistJob, Ticket, Timer, TurnRun,
-    TurnUsage, VerifyReceipt, Wake, build_channel_id, new_turn_id, normalize_channel_id,
+    AbortBuildStats, Attachment, Board, BoardChangeSnapshot, Build, BuildTelemetry, Channel,
+    ChannelUnread, CommandResultRecord, Lease, Message, PostOptions, SpecialistJob, Ticket, Timer,
+    TurnRun, TurnUsage, VerifyReceipt, Wake, build_channel_id, new_turn_id, normalize_channel_id,
     now_rfc3339, turn_transcript_rel_path,
 };
 
@@ -2166,6 +2166,40 @@ impl Board {
 
     pub fn list_running_turns(&self) -> Result<Vec<TurnRun>> {
         self.list_active_turn_runs()
+    }
+
+    pub fn list_build_telemetry(&self) -> Result<BTreeMap<String, BuildTelemetry>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT
+                 build_id,
+                 COUNT(*) AS turn_count,
+                 COALESCE(SUM(duration_ms), 0) AS total_duration_ms,
+                 SUM(input_tokens) AS input_tokens,
+                 SUM(output_tokens) AS output_tokens,
+                 SUM(cached_tokens) AS cached_tokens,
+                 SUM(total_tokens) AS total_tokens
+             FROM turn_runs
+             WHERE build_id IS NOT NULL
+             GROUP BY build_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let build_id: String = row.get(0)?;
+            let telemetry = BuildTelemetry {
+                turn_count: row.get(1)?,
+                total_duration_ms: row.get(2)?,
+                input_tokens: row.get(3)?,
+                output_tokens: row.get(4)?,
+                cached_tokens: row.get(5)?,
+                total_tokens: row.get(6)?,
+            };
+            Ok((build_id, telemetry))
+        })?;
+        let mut out = BTreeMap::new();
+        for r in rows {
+            let (build_id, telemetry) = r?;
+            out.insert(build_id, telemetry);
+        }
+        Ok(out)
     }
 
     pub fn get_turn_runs_by_ids(&self, ids: &[String]) -> Result<Vec<TurnRun>> {

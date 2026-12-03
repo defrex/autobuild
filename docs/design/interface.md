@@ -94,7 +94,7 @@ All endpoints live under `/api/` and are backed by the internal Rust `Service` /
 
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/api/overview` | `GET` | Repo metadata, `director.mode`, all active + recent `builds`, `tickets`, `channels` (with `user` unread/attention counts), active `turn_runs`, and pending wake counts. |
+| `/api/overview` | `GET` | Repo metadata, `director.mode`, all active + recent `builds`, per-build `build_telemetry` aggregates, `tickets`, `channels` (with `user` unread/attention counts), active `turn_runs`, and pending wake counts. |
 | `/api/builds/:slug` | `GET` | Detailed `Build`, linked `Ticket`, recent `VerifyReceipt`s, `specialist_jobs`, and `turn_runs` for the build. |
 | `/api/channels/:id/messages` | `GET` | Messages for a channel or thread (`?thread=&since=&limit=`) plus `pinned_summary`. |
 | `/api/channels/:id/messages` | `POST` | Post a message or thread reply as `user` (`{ body, thread_id? }`), returning the persisted `Message` and triggering Board wakes. |
@@ -103,6 +103,15 @@ All endpoints live under `/api/` and are backed by the internal Rust `Service` /
 | `/api/runs/:turn_id/stream` | `GET` (SSE) | Real-time stream of parsed turn events (`event: turn_event`) + status completion (`event: turn_done`), replaying existing log lines from offset 0 then tailing live until `ended_at` is set. |
 | `/api/receipts/:receipt_id` | `GET` | `VerifyReceipt` record plus full verification log content. |
 | `/api/events` | `GET` (SSE) | Live Board change stream polling SQLite at low interval and emitting lightweight delta events (`board_update`, `message`, `turn_update`) so all UI panes stay synchronized in real time. |
+
+### `/api/overview` `build_telemetry` Field
+
+`GET /api/overview` includes an additive `build_telemetry` object keyed by `build.id`, computed in a single `GROUP BY build_id` SQL aggregation over `turn_runs` (`O(turn_runs)` scan in SQLite, avoiding per-build N+1 `/api/builds/:slug` requests):
+
+- `turn_count` (`integer`): total number of `turn_runs` rows associated with the build (completed and in-flight).
+- `total_duration_ms` (`integer`): sum of recorded `duration_ms` across the build's turns (`0` when no durations are recorded yet; in-flight turns with `NULL` `duration_ms` contribute `0` until completed).
+- `input_tokens`, `output_tokens`, `cached_tokens`, `total_tokens` (`integer | null`): sum of non-null reported token counts for that metric across the build's turns, or `null` when no turn for that build reported that token metric.
+- Builds with zero `turn_runs` rows are omitted from `build_telemetry` (consumers treat absent entries as `turn_count: 0`, `total_duration_ms: 0`, and unknown/`null` token totals).
 
 ---
 

@@ -14,7 +14,7 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
 use tokio::net::TcpStream;
 
-use autobuild::board::{Board, CommandResultRecord};
+use autobuild::board::{Board, CommandResultRecord, TurnUsage};
 use autobuild::config::{artifacts_dir, board_db_path};
 use autobuild::service::Service;
 use autobuild::stream::{STREAM_MARKER, TRANSCRIPT_FORMAT_V2, TRANSCRIPT_HEADER_PREFIX};
@@ -2183,4 +2183,172 @@ async fn binary_subprocess_isolation_strips_inherited_ab_env_and_protects_decoy_
         decoy_msgs.is_empty(),
         "decoy repo Board must remain completely untouched, found: {decoy_msgs:?}"
     );
+}
+
+#[tokio::test]
+async fn overview_includes_build_telemetry_aggregates() {
+    let repo = init_temp_git_repo();
+    let db_path = board_db_path(repo.path());
+    let mut board = Board::open_and_init(&db_path).unwrap();
+
+    let build_a = board
+        .create_build(
+            "telemetry-a",
+            None,
+            "main-v2",
+            "ab/telemetry-a",
+            "/tmp/wt/telemetry-a",
+            Some("aaaa1111"),
+            20,
+        )
+        .unwrap();
+    let build_b = board
+        .create_build(
+            "telemetry-b",
+            None,
+            "main-v2",
+            "ab/telemetry-b",
+            "/tmp/wt/telemetry-b",
+            Some("bbbb2222"),
+            20,
+        )
+        .unwrap();
+    let build_empty = board
+        .create_build(
+            "telemetry-empty",
+            None,
+            "main-v2",
+            "ab/telemetry-empty",
+            "/tmp/wt/telemetry-empty",
+            Some("cccc3333"),
+            20,
+        )
+        .unwrap();
+
+    // Build A: two completed turns with tokens (one missing cached_tokens) + one active turn (NULL duration/tokens).
+    let a1 = board
+        .start_turn_run(
+            Some("trn_tel_a1"),
+            "planner:telemetry-a",
+            Some(&build_a.id),
+            "agy",
+            Some("gemini"),
+            None,
+        )
+        .unwrap();
+    board
+        .finish_turn_run(
+            &a1.id,
+            Some(0),
+            1250,
+            None,
+            Some(&TurnUsage {
+                input_tokens: Some(1000),
+                output_tokens: Some(250),
+                cached_tokens: Some(400),
+                total_tokens: Some(1250),
+            }),
+        )
+        .unwrap();
+
+    let a2 = board
+        .start_turn_run(
+            Some("trn_tel_a2"),
+            "coder:telemetry-a",
+            Some(&build_a.id),
+            "codex",
+            Some("gpt-5"),
+            None,
+        )
+        .unwrap();
+    board
+        .finish_turn_run(
+            &a2.id,
+            Some(0),
+            2750,
+            None,
+            Some(&TurnUsage {
+                input_tokens: Some(2000),
+                output_tokens: Some(500),
+                cached_tokens: None,
+                total_tokens: Some(2500),
+            }),
+        )
+        .unwrap();
+
+    // Active turn for build A (duration_ms = NULL, tokens = NULL -> contributes 0 duration, +1 turn_count).
+    let _a3 = board
+        .start_turn_run(
+            Some("trn_tel_a3"),
+            "code-reviewer:telemetry-a",
+            Some(&build_a.id),
+            "claude",
+            Some("sonnet"),
+            None,
+        )
+        .unwrap();
+
+    // Build B: one completed turn with duration only (all token fields NULL).
+    let b1 = board
+        .start_turn_run(
+            Some("trn_tel_b1"),
+            "lead:telemetry-b",
+            Some(&build_b.id),
+            "agy",
+            None,
+            None,
+        )
+        .unwrap();
+    board
+        .finish_turn_run(&b1.id, Some(0), 900, None, None)
+        .unwrap();
+
+    // Director turn (build_id = NULL) must not appear in build_telemetry.
+    let d1 = board
+        .start_turn_run(Some("trn_tel_dir"), "director", None, "agy", None, None)
+        .unwrap();
+    board
+        .finish_turn_run(
+            &d1.id,
+            Some(0),
+            500,
+            None,
+            Some(&TurnUsage {
+                input_tokens: Some(99),
+                output_tokens: Some(1),
+                cached_tokens: None,
+                total_tokens: Some(100),
+            }),
+        )
+        .unwrap();
+
+    let server = start_test_server(repo.path());
+    let res = http_request(server.addr, "GET", "/api/overview", &[], None).await;
+    assert_eq!(res.status, 200);
+    let ov = res.json();
+    let telemetry = ov["build_telemetry"]
+        .as_object()
+        .expect("build_telemetry object in /api/overview");
+
+    // Build A aggregates across completed + active runs.
+    let tel_a = &telemetry[&build_a.id];
+    assert_eq!(tel_a["turn_count"], 3);
+    assert_eq!(tel_a["total_duration_ms"], 4000);
+    assert_eq!(tel_a["input_tokens"], 3000);
+    assert_eq!(tel_a["output_tokens"], 750);
+    assert_eq!(tel_a["cached_tokens"], 400);
+    assert_eq!(tel_a["total_tokens"], 3750);
+
+    // Build B has duration recorded, but nullable tokens stay null.
+    let tel_b = &telemetry[&build_b.id];
+    assert_eq!(tel_b["turn_count"], 1);
+    assert_eq!(tel_b["total_duration_ms"], 900);
+    assert!(tel_b["input_tokens"].is_null());
+    assert!(tel_b["output_tokens"].is_null());
+    assert!(tel_b["cached_tokens"].is_null());
+    assert!(tel_b["total_tokens"].is_null());
+
+    // Build with zero runs is omitted from build_telemetry; director turn is excluded.
+    assert!(!telemetry.contains_key(&build_empty.id));
+    assert_eq!(telemetry.len(), 2);
 }

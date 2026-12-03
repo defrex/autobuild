@@ -35,8 +35,9 @@ use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::board::{
-    Board, BoardChangeSnapshot, Build, Channel, ChannelUnread, REPO_CHANNELS, SpecialistJob,
-    Ticket, TurnRun, VerifyReceipt, build_channel_id, normalize_channel_id, now_rfc3339,
+    Board, BoardChangeSnapshot, Build, BuildTelemetry, Channel, ChannelUnread, REPO_CHANNELS,
+    SpecialistJob, Ticket, TurnRun, VerifyReceipt, build_channel_id, normalize_channel_id,
+    now_rfc3339,
 };
 use crate::config::{Config, DirectorMode, board_db_path, parse_bind_host};
 use crate::service::Service;
@@ -553,6 +554,7 @@ struct OverviewResponse {
     base_branch: String,
     director_mode: String,
     builds: Vec<Build>,
+    build_telemetry: BTreeMap<String, BuildTelemetry>,
     tickets: Vec<Ticket>,
     channels: Vec<OverviewChannel>,
     active_turn_runs: Vec<TurnRun>,
@@ -734,6 +736,9 @@ async fn get_overview(State(state): State<Arc<AppState>>) -> Result<Response, Ap
         let active_turn_runs = board
             .list_active_turn_runs()
             .map_err(ApiError::from_anyhow)?;
+        let build_telemetry = board
+            .list_build_telemetry()
+            .map_err(ApiError::from_anyhow)?;
         let pending_wakes = board
             .list_pending_wakes(None)
             .map_err(ApiError::from_anyhow)?;
@@ -755,6 +760,7 @@ async fn get_overview(State(state): State<Arc<AppState>>) -> Result<Response, Ap
             base_branch: cfg.base_branch,
             director_mode: director_mode_str(&cfg.director.mode).to_string(),
             builds,
+            build_telemetry,
             tickets,
             channels,
             active_turn_runs,
