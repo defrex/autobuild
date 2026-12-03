@@ -959,13 +959,24 @@ it; `planJanitorSelection` forces a sweep while it is missing. In a bounded pass
 lists unfiltered and `checkCompatibility` checks the build each decision acts
 on, memoized per pass. Execution settlement, continuations, hand-backs,
 dispatch recovery, startup resume, ticket waits and the lease sweep never read
-`tickDigests()` (#1510): they read `listWorkBuilds` duty filters (`execution`,
-`ticketWait`, `dueBy` lease due times) and the open-build listing
-(`listOpenBuilds`, which `RepoViewStore` reads once an epoch and then keeps
-current per own write or `noteChanged`, one record and digest read each, or
-the whole listing again when that costs less), and
-check each build they act on with `versionDeferred` in every pass, sharing the
-same memo. `passSummary()` closes a stage still in flight as
+`tickDigests()`: execution settlement and ticket waits use the `execution`
+and `ticketWait` duty filters. Continuations, dispatch recovery and the lease
+sweep discover named candidates from wakes, due builds, pending/retry visits,
+sweep obligations, deferred carries, freshly settled executions and changes
+made earlier in the pass. Entries are read by name through the view and
+invalidated after writes; discovery never caches eligibility. Lease recovery
+also filters the indexed `dueBy` answer for the lease component. Hand-backs
+resolve only repository-fact `build:` identities, with zero reads when empty.
+Cold/reset/repository-wake passes, owed sweeps, backstops and unavailable wake
+reads expand the work index (respecting an owed sweep's suffix); explicit
+startup resume expands it regardless of the watermark. Janitor alone advances
+the sweep. Outstanding dispatch boundaries, pending wait requests and first-claim
+grace, configuration-repair retries and capacity waiters retain named pending
+work across fresh dispatcher invocations. Normal
+idle stages read no unrelated parked digest or facts. `RepoViewStore.refresh`
+still lists the fleet and janitor still uses `tickDigests()`; their whole-pass
+cost is separate. Each stage checks builds it acts on with `versionDeferred`,
+sharing the same memo. `passSummary()` closes a stage still in flight as
 stopped by the deadline; bounded teardown in `cli/dispatch.ts` prints it and
 closes the open tick boundary with that partial summary under the cleanup
 scope. Those advisory writes race beside provisioning abandonment and
@@ -2041,9 +2052,12 @@ admission wait until coverage is earned and every owed open hosted build has
 an identity.
 Continuations (#1491) are classified by `continuationDue` (a held leaf) and
 `nodeContinuationNeed` (an admitted node's due janitor-owned work) in
-`kernel/dispatch-capacity.ts`. A bounded pass's `serviceContinuations` reads
-candidates from the epoch-cached listing, checks each one's compatibility and
-facts once a pass, and launches them in priority order in three places: the
+`kernel/dispatch-capacity.ts`. A bounded pass's `serviceContinuations` discovers
+named candidates from wakes, due work, pending/retry and carried work, settled
+executions, and builds changed in the current epoch. Owed full/backstop discovery
+expands candidates through the work-build index, as described in the dispatcher
+discovery boundary above. It checks each candidate's compatibility and facts
+once a pass, and launches them in priority order in three places: the
 deferred stage's `continuations` part after early start preparations and
 carried builds, the `continuations` stage after settlement, and admission's
 `continuations` part after early starts and before `admitWaitingNodes`.
