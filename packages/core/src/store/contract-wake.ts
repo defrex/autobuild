@@ -267,6 +267,26 @@ export async function seedWakeHistory(
   await append('h-child', completed('abandoned'))
   await append('h-open', write('pr.closed', {}))
   await append('h-open', prOpened(8))
+  // Landings: a node recorded at its merge, an unrecorded node, an aborted
+  // merge and a merge whose PR later closed.
+  await create('h-landed', 'node')
+  await append('h-landed', write('pr.merged', { sha: SHA('d') }))
+  await append(
+    'h-landed',
+    write('node.contribution-recorded', {
+      landing: SHA('d'),
+      head: SHA('e'),
+      base: SHA('f'),
+      identities: ['build:h-merged', `foreign:${SHA('1')}`],
+    }),
+  )
+  await create('h-unrecorded', 'node')
+  await append('h-unrecorded', write('pr.merged', { sha: SHA('e') }))
+  await create('h-unmerged')
+  await append('h-unmerged', write('pr.merged', { sha: SHA('2') }))
+  await append('h-unmerged', aborted())
+  await append('h-unmerged', write('pr.merged', { sha: SHA('3') }))
+  await append('h-unmerged', write('pr.closed', {}))
   await create('h-quiet')
   await append('h-quiet', quiet())
   step()
@@ -1103,6 +1123,171 @@ export function describeWakeIndexContract(factory: BuildStoreFactory): void {
           { slug: 'r-gen-2' },
         ])
         expect(await store.listRelatedBuilds(repo, { ticketId: 'T-404' })).toEqual([])
+      })
+    })
+  })
+
+  describe('landing index', () => {
+    const merged = (sha: string) => write('pr.merged', { sha })
+    const closed = () => write('pr.closed', {})
+    const contribution = (landing: string, identities: string[]) =>
+      write('node.contribution-recorded', { landing, head: SHA('e'), base: SHA('f'), identities })
+
+    test('answers confirmed landings by slug, merged SHA and transport, and unrecorded nodes', async () => {
+      await withClockedStore(factory, async (store) => {
+        const repo = 'land/query'
+        const build = async (slug: string, kind: 'work' | 'node', ...events: EventWrite[]) => {
+          await store.createBuild({ slug, repo, created: created(kind) })
+          for (const event of events) await store.append(slug, event)
+        }
+        await build('l-leaf', 'work', merged(SHA('1')))
+        // The latest terminal fact decides: an abort, then a completion.
+        await build('l-reborn', 'work', merged(SHA('2')), aborted(), completed())
+        await build('l-aborted', 'work', merged(SHA('3')), aborted())
+        await build('l-closed', 'work', merged(SHA('3')), closed())
+        await build('l-open', 'work')
+        const foreign = `foreign:${SHA('9')}`
+        await build(
+          'l-node',
+          'node',
+          contribution(SHA('5'), ['build:l-other']),
+          merged(SHA('4')),
+          contribution(SHA('4'), ['build:l-leaf', foreign]),
+        )
+        await build('l-unrecorded', 'node', merged(SHA('6')))
+        await build('l-stale', 'node', merged(SHA('7')), contribution(SHA('8'), []))
+        await build('l-closed-node', 'node', merged(SHA('a')), closed(), aborted())
+
+        const leaf = { slug: 'l-leaf', sha: SHA('1') }
+        const node = { slug: 'l-node', sha: SHA('4'), contribution: ['build:l-leaf', foreign] }
+        expect(
+          await store.listLandings(repo, {
+            slugs: ['l-open', 'l-leaf', 'l-closed', 'l-aborted', 'l-unrecorded', 'l-missing'],
+          }),
+        ).toEqual([leaf])
+        expect(await store.listLandings(repo, { shas: [SHA('4'), SHA('2'), SHA('3')] })).toEqual([
+          node,
+          { slug: 'l-reborn', sha: SHA('2') },
+        ])
+        // A leaf transports itself; a node its recorded contribution.
+        expect(await store.listLandings(repo, { transports: ['build:l-leaf'] })).toEqual([
+          leaf,
+          node,
+        ])
+        expect(await store.listLandings(repo, { transports: [foreign, 'build:l-other'] })).toEqual([
+          node,
+        ])
+        expect(
+          await store.listLandings(repo, {
+            slugs: ['l-node'],
+            shas: [SHA('4'), SHA('1')],
+            transports: ['build:l-leaf'],
+          }),
+        ).toEqual([leaf, node])
+        expect(await store.listLandings(repo, { unrecordedNodes: true })).toEqual([
+          { slug: 'l-closed-node', sha: SHA('a') },
+          { slug: 'l-stale', sha: SHA('7') },
+          { slug: 'l-unrecorded', sha: SHA('6') },
+        ])
+
+        // A re-merge moves the SHA key; recording the contribution leaves
+        // the unrecorded set.
+        await store.append('l-leaf', merged(SHA('b')))
+        expect(await store.listLandings(repo, { shas: [SHA('1')] })).toEqual([])
+        expect(await store.listLandings(repo, { shas: [SHA('b')] })).toEqual([
+          { slug: 'l-leaf', sha: SHA('b') },
+        ])
+        await store.append('l-unrecorded', contribution(SHA('6'), []))
+        expect(await store.listLandings(repo, { slugs: ['l-unrecorded'] })).toEqual([
+          { slug: 'l-unrecorded', sha: SHA('6'), contribution: [] },
+        ])
+        expect(slugs(await store.listLandings(repo, { unrecordedNodes: true }))).toEqual([
+          'l-closed-node',
+          'l-stale',
+        ])
+      })
+    })
+
+    test('the landing revision moves exactly when a confirmed landing changes', async () => {
+      await withClockedStore(factory, async (store) => {
+        const repo = 'land/revision'
+        let last = await store.getRepoLandingRevision(repo)
+        expect(last).toBe('0')
+        const step = async (moves: boolean) => {
+          const next = await store.getRepoLandingRevision(repo)
+          expect(compareChangePositions(next, last)).toBe(moves ? 1 : 0)
+          last = next
+        }
+        await store.createBuild({ slug: 'v-leaf', repo, created: created() })
+        await store.append('v-leaf', wake())
+        await step(false)
+        await store.append('v-leaf', merged(SHA('1')))
+        await step(true)
+        await store.append('v-leaf', wake())
+        await step(false)
+        await store.append('v-leaf', merged(SHA('2')))
+        await step(true)
+        await store.append('v-leaf', merged(SHA('2')))
+        await step(false)
+        await store.append('v-leaf', aborted())
+        await step(true)
+        await store.append('v-leaf', aborted())
+        await step(false)
+        await store.append('v-leaf', completed())
+        await step(true)
+        await store.append('v-leaf', closed())
+        await step(true)
+        await store.append('v-leaf', closed())
+        await step(false)
+
+        await store.createBuild({ slug: 'v-node', repo, created: created('node') })
+        await store.append('v-node', merged(SHA('3')))
+        await step(false)
+        await store.append('v-node', contribution(SHA('4'), ['build:v-leaf']))
+        await step(false)
+        await store.append('v-node', contribution(SHA('3'), ['build:v-leaf']))
+        await step(true)
+        await store.append('v-node', contribution(SHA('3'), ['build:v-leaf']))
+        await step(false)
+        await store.append('v-node', contribution(SHA('3'), ['build:v-leaf', 'build:v-other']))
+        await step(true)
+        expect(slugs(await store.listLandings(repo, { transports: ['build:v-other'] }))).toEqual([
+          'v-node',
+        ])
+        // Another repository's landings never move this one's revision.
+        await store.createBuild({ slug: 'v-elsewhere', repo: 'land/other', created: created() })
+        await store.append('v-elsewhere', merged(SHA('5')))
+        await step(false)
+        expect(await store.getRepoLandingRevision('land/other')).not.toBe('0')
+      })
+    })
+
+    test('rejects invalid queries; an unknown repository answers empty; scoped handles reject', async () => {
+      await withClockedStore(factory, async (store) => {
+        expect(await store.listLandings('land/unknown', { slugs: ['x'] })).toEqual([])
+        expect(await store.listLandings('land/unknown', { unrecordedNodes: true })).toEqual([])
+        expect(await store.getRepoLandingRevision('land/unknown')).toBe('0')
+        expect(await store.getRepo('land/unknown')).toBeNull()
+        const invalid: unknown[] = [
+          {},
+          { slugs: [] },
+          { slugs: [''] },
+          { shas: [' '] },
+          { transports: [1] },
+          { slugs: 'x' },
+          { slugs: ['x'], unrecordedNodes: true },
+          { unrecordedNodes: false },
+          { other: ['x'] },
+          { shas: Array.from({ length: 1001 }, (_, i) => `sha-${i}`) },
+        ]
+        for (const query of invalid)
+          await expect(
+            store.listLandings('land/repo', query as { slugs: string[] }),
+          ).rejects.toThrow(BuildFeedValidationError)
+        await store.createBuild({ slug: 'land-scoped', repo: 'land/repo' })
+        const scoped = store.scopeBuild('land-scoped')
+        await expect(scoped.listLandings('land/repo', { slugs: ['x'] })).rejects.toThrow()
+        await expect(scoped.getRepoLandingRevision('land/repo')).rejects.toThrow()
       })
     })
   })

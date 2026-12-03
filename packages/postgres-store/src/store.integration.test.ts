@@ -1916,14 +1916,38 @@ async function wakeIndexRows(sql: SQL) {
   const facts: Record<string, unknown>[] =
     await sql`SELECT * FROM build_dispatch_facts ORDER BY slug`
   return {
-    facts: facts.map(({ wake_position: _, ...row }) => plain(row)),
+    facts: facts.map(({ wake_position: _, ...row }) => ({
+      ...plain(row),
+      // A node that never wrote an optimization fact has no state either
+      // way; only a current append stamps its fold version.
+      ...(row.optimization_state === null && row.optimization_written_through === null
+        ? { optimization_version: null, optimization_folded_through: null }
+        : {}),
+    })),
     targets: (await sql`SELECT * FROM build_node_targets ORDER BY slug, node`).map(plain),
     attachments: (await sql`SELECT * FROM build_pending_attachments ORDER BY slug`).map(plain),
     rejections: (await sql`SELECT * FROM build_pending_rejections ORDER BY slug`).map(plain),
     observations: (await sql`SELECT * FROM node_poll_observations ORDER BY slug, type`).map(plain),
     published: (await sql`SELECT * FROM build_published_shas ORDER BY slug, sha`).map(plain),
+    landings: (await sql`SELECT * FROM build_landing_facts ORDER BY slug`).map(plain),
+    transports: (await sql`SELECT * FROM build_landing_transports ORDER BY slug, identity`).map(
+      plain,
+    ),
   }
 }
+
+/** Every landing answer for the seeded history, and the revision's sign. */
+async function landingAnswers(store: PostgresBuildStore) {
+  const slugs = (await store.listBuildsForRepo('repo')).map((record) => record.slug)
+  return {
+    confirmed: await store.listLandings('repo', { slugs }),
+    unrecorded: await store.listLandings('repo', { unrecordedNodes: true }),
+    landed: (await store.getRepoLandingRevision('repo')) !== '0',
+  }
+}
+
+const DROP_LANDINGS =
+  'DROP TABLE build_landing_transports, build_landing_facts, repo_landing_revisions'
 
 if (testUrl)
   test('the wake index backfill matches its triggers and initializes wake positions once', async () => {
@@ -1946,6 +1970,7 @@ if (testUrl)
         await sql.unsafe(`DROP TRIGGER "${name}" ON "${table}"`)
       await sql.unsafe(`DROP TABLE build_pending_attachments, build_pending_rejections,
         node_poll_observations, build_node_targets, build_published_shas, build_dispatch_facts, repo_wake_positions`)
+      await sql.unsafe(DROP_LANDINGS)
       await migratePostgres(database.url)
       expect(await wakeIndexRows(sql)).toEqual(maintained)
       // A build last written by a quiet type starts at 0, every other at its
@@ -1980,17 +2005,29 @@ if (testUrl)
     }
   })
 
-for (const version of [1, 2] as const)
+for (const version of [1, 2, 3] as const)
   if (testUrl)
-    test(`a version-${version} wake index upgrades once to version-3 facts`, async () => {
+    test(`a version-${version} wake index upgrades once to current facts`, async () => {
       const { manualClock, seedWakeHistory } = await import('@defrex/autobuild/testing')
+      const { DISPATCH_FACTS_TRIGGER_VERSION } = await import('./wake-index')
       const database = await isolatedDatabase()
       const sql = new SQL(database.url)
       const clock = manualClock()
       const store = await openPostgresBuildStore(database.url, new MemoryBlobStore(), { clock })
       try {
         await seedWakeHistory(store, clock, 'repo')
+        // A version-3 database keeps its idle slot verdicts: its v3 facts are
+        // not backfilled again.
+        if (version === 3) {
+          const { builds } = await store.listBuildsChangedSince('repo', '0')
+          const open = builds.find((build) => build.slug === 'h-open')!
+          expect(await store.recordSlotIdle('repo', 'h-open', { ...open, rules: 'r' })).toBe(true)
+        }
         const maintained = await wakeIndexRows(sql)
+        const answers = await landingAnswers(store)
+        expect(answers.confirmed.map((landing) => landing.slug)).toEqual(['h-landed', 'h-merged'])
+        expect(answers.unrecorded.map((landing) => landing.slug)).toEqual(['h-unrecorded'])
+        expect(answers.landed).toBe(true)
         expect(maintained.published.length).toBeGreaterThan(0)
         const wake = async () =>
           (await sql`SELECT slug, wake_position::text AS wake, work, due_at
@@ -2006,7 +2043,9 @@ for (const version of [1, 2] as const)
           AND t.tgname LIKE 'ab\\_dispatch\\_%'`
         for (const { name, table } of triggers)
           await sql.unsafe(`DROP TRIGGER "${name}" ON "${table}"`)
-        await sql.unsafe(`DROP TABLE build_node_targets;
+        await sql.unsafe(DROP_LANDINGS)
+        if (version < 3)
+          await sql.unsafe(`DROP TABLE build_node_targets;
         ALTER TABLE build_dispatch_facts DROP COLUMN wait_pending, DROP COLUMN wait_id,
           DROP COLUMN wait_escalation, DROP COLUMN pr_live, DROP COLUMN node_target,
           DROP COLUMN slot_idle_rules`)
@@ -2015,9 +2054,10 @@ for (const version of [1, 2] as const)
           ALTER TABLE build_dispatch_facts DROP COLUMN own_branch, DROP COLUMN ticket_source,
             DROP COLUMN ticket_id`)
         await sql.unsafe(`CREATE TRIGGER ab_dispatch_legacy_v${version} AFTER INSERT ON builds
-        FOR EACH ROW EXECUTE FUNCTION ab_dispatch_lease_v3()`)
+        FOR EACH ROW EXECUTE FUNCTION ab_dispatch_lease_v${DISPATCH_FACTS_TRIGGER_VERSION}()`)
         await migratePostgres(database.url)
         expect(await wakeIndexRows(sql)).toEqual(maintained)
+        expect(await landingAnswers(store)).toEqual(answers)
         expect(await wake()).toEqual(before)
         expect([
           await store.getRepoWakeHead('repo'),

@@ -108,6 +108,7 @@ import {
 } from './ticket-assets'
 import { pollingSubscribe } from './subscribe'
 import { MemoryWakeIndex } from './memory-wake-index'
+import type { LandingEntry, LandingQuery } from './landing-index'
 import type {
   RelatedBuild,
   RelatedBuildQuery,
@@ -760,6 +761,14 @@ export class MemoryBuildStore implements BuildStore {
 
   async recordSlotIdle(repo: string, slug: string, verdict: SlotIdleVerdict): Promise<boolean> {
     return this.wakeIndex.recordSlotIdle(repo, slug, verdict)
+  }
+
+  async listLandings(repo: string, query: LandingQuery): Promise<LandingEntry[]> {
+    return this.wakeIndex.landings(repo, query)
+  }
+
+  async getRepoLandingRevision(repo: string): Promise<string> {
+    return this.wakeIndex.landingRevision(repo)
   }
 
   async listBuildsPage(repo: string, opts: BuildPageOptions = {}): Promise<BuildPage> {

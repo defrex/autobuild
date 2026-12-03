@@ -245,6 +245,25 @@ export const slotIdleBodySchema = z.object({
 /** `POST repos/:repo/slot-idle` answer. An older server answers 404. */
 export const slotIdleSchema = z.object({ recorded: z.boolean() })
 
+/** `POST repos/:repo/landings` answer (SPEC §7.2): the confirmed landings
+ * matching a key query, or the unrecorded merged nodes. The body is the
+ * validated query; a read, safe to retry. The server echoes the query form,
+ * and a client requires the echo. An older server answers 404. */
+export const landingsSchema = z.object({
+  query: z.enum(['keys', 'unrecordedNodes']).optional(),
+  landings: z.array(
+    z.object({
+      slug: z.string(),
+      sha: z.string(),
+      contribution: z.array(z.string()).optional(),
+    }),
+  ),
+})
+
+/** `GET repos/:repo/landing-revision`: the repository landing revision
+ * (SPEC §7.2). An older server answers 404. */
+export const landingRevisionSchema = z.object({ revision: positionText })
+
 /** The normalized filters a server applied to a build page. */
 export const buildPageFiltersSchema = z.object({
   kind: z.enum(['leaf', 'node']).optional(),

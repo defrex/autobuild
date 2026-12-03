@@ -1,5 +1,12 @@
 import { StoreWriteTooLargeError } from './errors'
 import {
+  landingEntry,
+  landingQueryBody,
+  resolveLandingQuery,
+  type LandingEntry,
+  type LandingQuery,
+} from '../landing-index'
+import {
   relatedBuildQueryParams,
   resolveRelatedBuildQuery,
   resolveSlotIdle,
@@ -190,6 +197,8 @@ import {
   repoWakeHeadSchema,
   wakeFeedSchema,
   workBuildsSchema,
+  landingRevisionSchema,
+  landingsSchema,
   relatedBuildsSchema,
   slotIdleSchema,
   conditionalEventResponseSchema,
@@ -1485,6 +1494,33 @@ export class RemoteBuildStore implements BuildStore {
     return body.recorded
   }
 
+  async listLandings(repo: string, query: LandingQuery): Promise<LandingEntry[]> {
+    const resolved = resolveLandingQuery(query)
+    const body = await this.buildFeedRequest(
+      'landings',
+      repo,
+      'landings',
+      new URLSearchParams(),
+      landingsSchema,
+      landingQueryBody(resolved),
+    )
+    // The server echoes the form it answered; anything else is a server that
+    // does not serve the landing index, never an answer to rebuild here.
+    if (body.query !== resolved.kind) throw new BuildFeedUnsupportedError('landings')
+    return body.landings.map(landingEntry)
+  }
+
+  async getRepoLandingRevision(repo: string): Promise<string> {
+    const body = await this.buildFeedRequest(
+      'landingRevision',
+      repo,
+      'landing-revision',
+      new URLSearchParams(),
+      landingRevisionSchema,
+    )
+    return body.revision
+  }
+
   async listBuildsPage(repo: string, opts: BuildPageOptions = {}): Promise<BuildPage> {
     const query = new URLSearchParams({
       limit: String(resolveBuildPageLimit(opts.limit)),
@@ -1568,7 +1604,9 @@ export class RemoteBuildStore implements BuildStore {
       | 'wakeHead'
       | 'workBuilds'
       | 'relatedBuilds'
-      | 'slotIdle',
+      | 'slotIdle'
+      | 'landings'
+      | 'landingRevision',
     repo: string,
     route:
       | 'changed-builds'
@@ -1577,10 +1615,12 @@ export class RemoteBuildStore implements BuildStore {
       | 'wake-head'
       | 'work-builds'
       | 'related-builds'
-      | 'slot-idle',
+      | 'slot-idle'
+      | 'landings'
+      | 'landing-revision',
     query: URLSearchParams,
     schema: { parse: (data: unknown) => T },
-    /** A body makes it a POST: a cache write, safe to retry. */
+    /** A body makes it a POST: a cache write or a keyed read, safe to retry. */
     payload?: unknown,
   ): Promise<T> {
     const search = query.size === 0 ? '' : `?${query}`
