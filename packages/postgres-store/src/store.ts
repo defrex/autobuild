@@ -82,13 +82,23 @@ import {
 import {
   applyOptimizationMaintenance,
   planOptimizationMaintenance,
+  resolveRelatedBuildQuery,
+  resolveSlotIdle,
   resolveWorkBuildQuery,
   workBuildFromRow,
+  type RelatedBuild,
+  type RelatedBuildQuery,
+  type SlotIdleVerdict,
   type WorkBuild,
   type WorkBuildQuery,
   type WorkBuildRow,
 } from '@defrex/autobuild/store-adapter'
-import { OPTIMIZATION_GAP_SQL, WAKE_FEED_SQL, workBuildsQuery } from './wake-index'
+import {
+  OPTIMIZATION_GAP_SQL,
+  relatedBuildsQuery,
+  WAKE_FEED_SQL,
+  workBuildsQuery,
+} from './wake-index'
 import {
   contentHash,
   humanActor,
@@ -521,6 +531,28 @@ export class PostgresBuildStore implements BuildStore {
     return this.run(async (q) => {
       const rows = (await q.unsafe(text, params)) as unknown as WorkBuildRow[]
       return rows.flatMap((row) => workBuildFromRow(row) ?? [])
+    })
+  }
+
+  async listRelatedBuilds(repo: string, query: RelatedBuildQuery): Promise<RelatedBuild[]> {
+    const { sql: text, params } = relatedBuildsQuery(repo, resolveRelatedBuildQuery(query))
+    return this.run(async (q) =>
+      ((await q.unsafe(text, params)) as { slug: string }[]).map((row) => ({ slug: row.slug })),
+    )
+  }
+
+  async recordSlotIdle(repo: string, slug: string, verdict: SlotIdleVerdict): Promise<boolean> {
+    const { position, rules } = resolveSlotIdle(verdict)
+    return this.tx(async (tx) => {
+      // Lock the row every append updates first: a plain UPDATE ... FROM under
+      // READ COMMITTED rechecks only its target row after a concurrent append
+      // and could record a verdict at an outdated position.
+      const [current] = (await tx`SELECT position::text AS position FROM build_change_positions
+        WHERE slug = ${slug} AND repo = ${repo} FOR UPDATE`) as { position: string }[]
+      if (current?.position !== position) return false
+      const updated = await tx`UPDATE build_dispatch_facts SET slot_idle_rules = ${rules}
+        WHERE slug = ${slug} AND repo = ${repo} AND is_open RETURNING slug`
+      return updated.length > 0
     })
   }
 

@@ -49,8 +49,8 @@ describe('wake classification', () => {
     // stores on the old triggers. Bump the constant, then update this pin.
     const digest = new Bun.CryptoHasher('sha256').update(DISPATCH_FACTS_DDL).digest('hex')
     expect({ version: DISPATCH_FACTS_TRIGGER_VERSION, digest }).toEqual({
-      version: 1,
-      digest: '6bf6de46ae81c09f21a595ba047e7f45f8e500272b8a671ff846ec0cfbe0635a',
+      version: 2,
+      digest: '296e51f686f5fd96f3693f36a04b5ce41612bdcdac66ab226e9fe371b5f15aac',
     })
   })
 })

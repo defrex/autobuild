@@ -1758,6 +1758,11 @@ describe('changed-builds feed and paged listing compatibility', () => {
       capability: 'workBuilds',
       act: (store: RemoteBuildStore) => store.listWorkBuilds('org/repo', { prNumber: 7 }),
     },
+    {
+      route: 'related-builds',
+      capability: 'relatedBuilds',
+      act: (store: RemoteBuildStore) => store.listRelatedBuilds('org/repo', { childrenOf: 'n' }),
+    },
   ] as const
   for (const operation of operations)
     for (const [status, kind, error] of unsupported)
@@ -1801,6 +1806,57 @@ describe('changed-builds feed and paged listing compatibility', () => {
         expect(failure).not.toBeInstanceOf(BuildFeedUnsupportedError)
         expect(calls).toBe(1)
       })
+  test('a filter answer without its query echo, or a missing slot-idle route, is a capability error', async () => {
+    const requests: { url: string; method: string }[] = []
+    const answers: Response[] = []
+    const store = new RemoteBuildStore({
+      url: 'http://store.test',
+      fetchFn: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        requests.push({ url: String(input), method: init?.method ?? 'GET' })
+        return answers.shift()!
+      }) as unknown as typeof fetch,
+    })
+    const build = {
+      slug: 'a',
+      wakePosition: '3',
+      duties: ['open' as const],
+      changePosition: '5',
+    }
+    // An older server ignores the filter and answers every work build.
+    answers.push(Response.json({ builds: [build] }))
+    const failure = await store
+      .listWorkBuilds('org/repo', { slotCandidates: 'r1' })
+      .catch((caught: unknown) => caught)
+    expect((failure as BuildFeedUnsupportedError).capability).toBe('workBuildFilters')
+    expect(requests).toHaveLength(1)
+    expect(new URL(requests[0]!.url).search).toBe('?slotCandidates=r1')
+    answers.push(Response.json({ query: 'slotCandidates', builds: [build] }))
+    expect(await store.listWorkBuilds('org/repo', { slotCandidates: 'r1' })).toEqual([build])
+    answers.push(Response.json({ query: 'all', builds: [] }))
+    await expect(store.listWorkBuilds('org/repo', { execution: true })).rejects.toThrow(
+      BuildFeedUnsupportedError,
+    )
+    expect(new URL(requests.at(-1)!.url).search).toBe('?execution=1')
+
+    requests.length = 0
+    answers.push(
+      Response.json(
+        { kind: 'not-found', error: 'no route: POST /repos/:repo/slot-idle' },
+        { status: 404 },
+      ),
+    )
+    const verdict = { position: '5', rules: 'r1' }
+    const missing = await store
+      .recordSlotIdle('org/repo', 'a', verdict)
+      .catch((caught: unknown) => caught)
+    expect((missing as BuildFeedUnsupportedError).capability).toBe('slotIdle')
+    expect(requests).toEqual([
+      { url: 'http://store.test/repos/org%2Frepo/slot-idle', method: 'POST' },
+    ])
+    answers.push(Response.json({ recorded: true }))
+    expect(await store.recordSlotIdle('org/repo', 'a', verdict)).toBe(true)
+  })
+
   test('arguments are validated before any request', async () => {
     let calls = 0
     const store = new RemoteBuildStore({
