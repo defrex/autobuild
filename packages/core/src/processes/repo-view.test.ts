@@ -4,6 +4,7 @@ import { RepoViewStore } from './repo-view'
 import { MemoryBuildStore } from '../store/memory'
 import { KERNEL, DISPATCHER, humanActor } from '../events/envelope'
 import { reduceBuild } from '../kernel/reducer'
+import { nodeLookupReadBudget } from '../testing/reduced-read-budget'
 
 async function setup() {
   const store = new MemoryBuildStore()
@@ -412,3 +413,71 @@ test('served facts reuse this epoch’s retained read until a write or refresh',
   view.retainBuildFacts(false)
   expect(view.retainedBuildFacts('build')).toBeUndefined()
 })
+
+test('buildEntries serves named builds without listing the roster (#1512)', async () => {
+  const store = new MemoryBuildStore()
+  await store.ensureRepo('repo')
+  await store.ensureRepo('other')
+  for (const slug of ['b', 'a', 'c']) await store.createBuild({ slug, repo: 'repo' })
+  await store.createBuild({ slug: 'foreign', repo: 'other' })
+  const calls: string[] = []
+  let failGet = false
+  const counted = new Proxy(store, {
+    get(target, key) {
+      if (key === 'getReducerValue')
+        return async (...args: Parameters<BuildStore['getReducerValue']>) => {
+          if (args[1].reducer === 'buildDigest' && args[0].kind === 'build')
+            calls.push(`digest:${args[0].slug}`)
+          return target.getReducerValue(...args)
+        }
+      const value = Reflect.get(target, key, target)
+      if (key !== 'listBuilds' && key !== 'getBuild' && key !== 'getRepoBuildDigests')
+        return typeof value === 'function' ? value.bind(target) : value
+      return async (...args: unknown[]) => {
+        calls.push(`${String(key)}:${String(args[0])}`)
+        if (key === 'getBuild' && failGet) throw new Error('read failed')
+        return (value as (...args: unknown[]) => unknown).apply(target, args)
+      }
+    },
+  })
+  const slugsOf = (entries: { record: { slug: string } }[]) => entries.map((e) => e.record.slug)
+  // A cold view: one record and one digest read per named build, in listing order.
+  const cold = new RepoViewStore(counted, { repo: 'repo' })
+  expect(slugsOf(await cold.buildEntries(['c', 'gone', 'a', 'foreign', 'a']))).toEqual(['a', 'c'])
+  expect(calls.toSorted()).toEqual([
+    'digest:a',
+    'digest:c',
+    'getBuild:a',
+    'getBuild:c',
+    'getBuild:foreign',
+    'getBuild:gone',
+  ])
+  // Cached until a write or change note names the build.
+  calls.length = 0
+  expect(slugsOf(await cold.buildEntries(['a', 'c']))).toEqual(['a', 'c'])
+  expect(calls).toEqual([])
+  await cold.append('a', { actor: KERNEL, type: 'build.aborted', payload: {} })
+  const [a] = await cold.buildEntries(['a', 'c'])
+  expect(a!.digest.terminal).toBe('aborted')
+  expect(calls).toEqual(['getBuild:a', 'digest:a'])
+  calls.length = 0
+  await store.append('c', { actor: KERNEL, type: 'build.aborted', payload: {} })
+  cold.noteChanged(['c'])
+  failGet = true
+  await expect(cold.buildEntries(['c'])).rejects.toThrow('read failed')
+  failGet = false
+  expect((await cold.buildEntries(['c']))[0]!.digest.terminal).toBe('aborted')
+  expect(calls).toEqual(['getBuild:c', 'getBuild:c', 'digest:c'])
+  // A refreshed view serves clean listed builds with no backing call.
+  const warm = new RepoViewStore(counted, { repo: 'repo' })
+  await warm.refresh()
+  calls.length = 0
+  expect(slugsOf(await warm.buildEntries(['c', 'b', 'a']))).toEqual(
+    (await store.listBuildsForRepo('repo')).map((r) => r.slug),
+  )
+  expect(calls).toEqual([])
+})
+
+test('node child, target-node and attempt lookups never list the repository (#1512)', async () => {
+  await nodeLookupReadBudget()
+}, 60_000)

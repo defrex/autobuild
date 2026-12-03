@@ -2242,7 +2242,8 @@ async function measureProposerStages(
  * after one warm-up pass that records the refused nodes' deferrals:
  *
  * - unchanged passes in a warm dispatcher, at a clock moving past backoffs
- *   and hours budgets, make zero backing calls, return zero bytes and read
+ *   and hours budgets, make one backing call (the creation hold's indexed
+ *   open-node query, whose answer follows open nodes, not history), read
  *   zero event rows, and write nothing;
  * - so do passes in fresh dispatchers over the same store;
  * - a wake fact on one deferred node costs reads of that node alone, then
@@ -2277,8 +2278,7 @@ export async function optimizationProposerReadBudget(opts: {
     }
     for (const _ of [0, 1]) unchanged.push(await measureProposerStages(store, fixture.dispatcher()))
     for (const metrics of unchanged) {
-      expect(metrics.calls).toEqual({})
-      expect(metrics.bytes).toBe(0)
+      expect(metrics.calls).toEqual({ listWorkBuilds: 1 })
       expect(metrics.rows).toBe(0)
     }
     totals[size] = unchanged
@@ -2288,7 +2288,7 @@ export async function optimizationProposerReadBudget(opts: {
     expect(Object.keys(wake.slugs)).toEqual([woken])
     expect(writes(wake)).toBe(1)
     const after = await measureProposerStages(store, warm)
-    expect(after.calls).toEqual({})
+    expect(after.calls).toEqual({ listWorkBuilds: 1 })
 
     const waiting = await fixture.release()
     const launched = fixture.launches().length
@@ -12535,4 +12535,256 @@ export async function webhookSafetyPollReadBudget(): Promise<void> {
     }
   }
   expect(measured[100]).toEqual(measured[100_000])
+}
+
+/**
+ * The dispatcher's node child, target-node and optimization-attempt lookups
+ * (#1512) cost the same at 100 and 10,000 finished builds, half of them
+ * children of another node: each is one indexed store query plus reads of the
+ * builds it names, never `listBuilds`, `getRepoBuildDigests` or another
+ * repository listing, and reads zero event and repository rows. The view
+ * is measured cold (never `refresh`ed, so nothing is served from a listing)
+ * and warm (after `refresh`), where no lookup visits an element of the
+ * epoch's cached roster.
+ * Target resolution finds a node created under a pre-migration ticket id;
+ * nested contribution discovery makes one keyed candidate lookup per child,
+ * never a candidate scan, and keeps candidate order. Returns each lookup's
+ * store calls per size.
+ */
+export async function nodeLookupReadBudget(): Promise<
+  Record<number, Record<string, Record<string, number>>>
+> {
+  const { MemoryBuildStore } = await import('../store/memory')
+  const { commandObjective } = await import('../kernel/generators/optimization-log')
+  const { manualClock } = await import('./fixed')
+  const repo = '/node-lookup-budget'
+  const sha = 'a'.repeat(40)
+  const forbidden = [
+    'listBuilds',
+    'getRepoBuildDigests',
+    'listBuildsForRepo',
+    'listBuildsPage',
+    'listOpenBuilds',
+  ]
+  const costs: Record<number, Record<string, Record<string, number>>> = {}
+  for (const n of [100, 10_000]) {
+    const clock = manualClock()
+    const store = new MemoryBuildStore({ clock })
+    await store.ensureRepo(repo)
+    const create = async (
+      slug: string,
+      ticket: TicketRef,
+      kind: 'work' | 'node',
+      node?: string,
+    ) => {
+      await store.createBuild({
+        slug,
+        repo,
+        ticket,
+        branch: `${kind === 'node' ? 'ab-node' : 'ab'}/${slug}`,
+        created: {
+          actor: DISPATCHER,
+          type: 'build.created',
+          payload: {
+            ticket,
+            repo,
+            baseBranch: 'main',
+            kind,
+            ...(node !== undefined ? { target: { ticket, build: node } } : {}),
+          },
+        } as never,
+      })
+      if (kind === 'node')
+        await store.append(slug, {
+          actor: DISPATCHER,
+          type: 'node.opened',
+          payload: { sha },
+        })
+    }
+    const complete = (slug: string) =>
+      store.append(slug, {
+        actor: DISPATCHER,
+        type: 'build.completed',
+        payload: { outcome: 'abandoned' },
+      } as never)
+    const ref = (id: string, source = 'fake'): TicketRef => ({ source, id, title: id })
+    await create('unrelated-node', ref('UN'), 'node')
+    await complete('unrelated-node')
+    const unrelated: string[] = []
+    for (let i = 0; i < n; i++) {
+      const slug = `done-${String(i).padStart(5, '0')}`
+      unrelated.push(slug)
+      await create(slug, ref(`D-${i}`), 'work', i % 2 === 0 ? 'unrelated-node' : undefined)
+      await complete(slug)
+    }
+    // The node was claimed under a ticket id a later migration remapped.
+    await create('node', ref('OLD-N', 'old'), 'node')
+    await store.appendRepo(repo, {
+      actor: humanActor('operator'),
+      type: 'tickets.migration-recorded',
+      payload: { identity: 'old-to-fake', from: 'old', to: 'fake', mapping: { 'OLD-N': 'N' } },
+    })
+    await create('child-open', ref('C-OPEN'), 'work', 'node')
+    await create('child-done', ref('C-DONE'), 'work', 'node')
+    await complete('child-done')
+    for (const slug of ['child-node', 'child-node-a']) {
+      await create(slug, ref(slug), 'node', 'node')
+      await complete(slug)
+    }
+    await create('opt', ref('OPT'), 'node')
+    await store.append('opt', {
+      actor: DISPATCHER,
+      type: 'optimization.objective-accepted',
+      payload: {
+        objective: commandObjective({ budget: { maxAttempts: 20 } }),
+        revision: 1,
+        harnessPin: sha,
+        specRev: 0,
+      },
+    })
+    await store.append('opt', {
+      actor: KERNEL,
+      type: 'optimization.baseline-measured',
+      payload: { revision: 1, head: sha, harnessPin: sha, samples: 5, median: 50, spread: 1 },
+    })
+    await create('attempt', ref('ATTEMPT'), 'work', 'opt')
+    const forge = new FakeForge({})
+    const dispatcher = new Dispatcher({
+      store,
+      tickets: new FakeTicketSource([]),
+      workspaces: new FakeWorkspaceProvider({
+        root: '/ws',
+        mode: 'logical',
+        base: { source: 'remote', sha },
+      }),
+      forge,
+      config: parseConfig('[tickets]\nsource = "file"\nreadyState = "Ready"\n'),
+      repo,
+      exec: async () => ({ stdout: '', stderr: '', exitCode: 0 }),
+      launchRunner: async () => 'scheduled',
+      ids: sequentialIds(),
+      clock,
+    })
+    type Lookups = {
+      store: RepoViewStore
+      nodeChildren?: unknown
+      nodePollingChildren(slug: string): Promise<unknown[]>
+      childrenOf(slug: string): Promise<{ slug: string }[]>
+      relatedEntries(query: { childrenOf: string }): Promise<{ record: { slug: string } }[]>
+      optimizationCreationHolds(): Promise<unknown>
+      attemptClaimTiers(tickets: Ticket[]): Promise<unknown>
+      resolveNodeTarget(
+        ticket: Ticket,
+        scan: { listed: Set<string>; foreign: Map<string, Promise<string>>; generation: number },
+      ): Promise<unknown>
+      suspendChildLandings(
+        node: string,
+        operation: string,
+        forge: FakeForge,
+        checkout: string,
+      ): Promise<void>
+      nestedContributionChildren(
+        node: string,
+        lookup: (slug: string) => { entry: string; order: number } | undefined,
+      ): Promise<string[]>
+    }
+    const d = dispatcher as unknown as Lookups
+    await d.store.refreshJournal()
+    const ticket = (target: string): Ticket => ({
+      revision: 'fixture',
+      ref: ref('NEW'),
+      title: 'NEW',
+      body: '',
+      state: 'Ready',
+      resolved: false,
+      labels: [],
+      target,
+    })
+    const scan = () => ({ listed: new Set<string>(), foreign: new Map(), generation: 1 })
+    // Candidates: every unrelated build, then the node's two merged child
+    // nodes in reverse slug order.
+    const candidates = new Map<string, { entry: string; order: number }>(
+      [...unrelated, 'child-node-a', 'child-node'].map((slug, order) => [
+        slug,
+        { entry: slug, order },
+      ]),
+    )
+    let looked = 0
+    const lookup = (slug: string) => {
+      looked++
+      return candidates.get(slug)
+    }
+    const lookups: Record<string, () => Promise<unknown>> = {
+      nodePollingChildren: () => d.nodePollingChildren('node'),
+      childrenOf: async () => {
+        d.nodeChildren = undefined
+        expect((await d.childrenOf('node')).map((r) => r.slug)).toEqual(['child-open'])
+      },
+      optimizationAttempts: async () =>
+        expect((await d.relatedEntries({ childrenOf: 'opt' })).map((e) => e.record.slug)).toEqual([
+          'attempt',
+        ]),
+      optimizationCreationHolds: () => d.optimizationCreationHolds(),
+      attemptClaimTiers: () => d.attemptClaimTiers([ticket('OPT')]),
+      resolveMigratedTarget: async () =>
+        expect(await d.resolveNodeTarget(ticket('N'), scan())).toMatchObject({
+          target: { build: 'node', ticket: { source: 'fake', id: 'N' } },
+          branch: 'ab-node/node',
+        }),
+      resolveUnclaimedTarget: async () =>
+        expect(await d.resolveNodeTarget(ticket('GONE'), scan())).toBe(
+          'target node GONE is not yet claimed',
+        ),
+      suspendChildLandings: () => d.suspendChildLandings('node', 'probe', forge, '/ws'),
+      nestedContributionChildren: async () => {
+        looked = 0
+        expect(await d.nestedContributionChildren('node', lookup)).toEqual([
+          'child-node-a',
+          'child-node',
+        ])
+        // One keyed lookup per child of the node, never one per candidate.
+        expect(looked).toBe(4)
+      },
+    }
+    costs[n] = {}
+    // Cold (no listing), then warm: after `refresh`, the epoch's listing
+    // serves named builds, and no lookup visits a roster element.
+    let visits = 0
+    for (const view of ['cold', 'warm'] as const) {
+      if (view === 'warm') {
+        await d.store.refresh()
+        const roster = Reflect.get(d.store, 'records') as unknown[]
+        Reflect.set(
+          d.store,
+          'records',
+          new Proxy(roster, {
+            get(target, key, receiver) {
+              if (typeof key === 'string' && /^\d+$/.test(key)) visits++
+              return Reflect.get(target, key, receiver)
+            },
+          }),
+        )
+      }
+      for (const [name, run] of Object.entries(lookups)) {
+        await run()
+        visits = 0
+        const metrics = await measureStoreReads(store, async () => {
+          await run()
+        })
+        const label = `${name}:${view}`
+        expect([label, visits]).toEqual([label, 0])
+        for (const call of forbidden)
+          expect([label, metrics.calls[call]]).toEqual([label, undefined])
+        expect([label, metrics.rows, metrics.repoRows]).toEqual([label, 0, 0])
+        for (const slug of Object.keys(metrics.slugs))
+          expect([label, slug.startsWith('done-') || slug === 'unrelated-node']).toEqual([
+            label,
+            false,
+          ])
+        costs[n][label] = metrics.calls
+      }
+    }
+  }
+  expect(costs[10_000]).toEqual(costs[100]!)
+  return costs
 }

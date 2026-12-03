@@ -7,7 +7,7 @@
  * candidate.
  *
  * Choosing candidates is a pure scan of the node's in-flight entries over the
- * build listing the tick already holds. Each candidate costs one reduced
+ * node's related builds the tick already holds. Each candidate costs one reduced
  * `buildFacts` of its child and ends in a guarded write that removes it from
  * the candidate set, so a node with nothing to reconcile costs no read.
  */

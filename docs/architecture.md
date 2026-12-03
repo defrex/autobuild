@@ -324,7 +324,10 @@ cache persistence and recovery; the view neither writes work bundles nor hydrate
 whole logs for decisions. The dispatcher's discovery (`refresh`) uses persisted
 build digests, including for settled builds. Within an epoch, a write or lease
 change through the view re-reads only that build's record and digest, never the
-whole roster. Operator passes discover through
+whole roster. `buildEntries` serves named builds' records and digests for
+the dispatcher's indexed node, target and attempt lookups: from the epoch's
+listing when it holds them clean, otherwise with one record and one
+persisted digest read each, and it never lists the roster. Operator passes discover through
 `refreshOpen` and the store's `listOpenBuilds`, which never reads a settled
 build. Raw methods forward actual cursor event output.
 
