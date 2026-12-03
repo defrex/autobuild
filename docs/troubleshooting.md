@@ -133,8 +133,8 @@ A step the invocation deadline defers is not a failure:
 - It charges no infrastructure attempt.
 - The dispatch log names it: `build <slug>: <step> deferred by the invocation budget`. The step is `provision`, `launch` or a recovery step.
 - The tick counts it as `recoveryDeferred` (or `provisioningDeferred`) and never reports `tick: idle`.
-- The build keeps its slot, and the next invocation runs it first.
-- A `launch` the deadline cut never waits on a lease TTL. Teardown fences the sandbox when the start was requested, then releases the lease; the next invocation's first stage finishes whatever teardown couldn't.
+- The build keeps its slot, and the next invocation serves it first in its place (`continuations` for carried provisions, launches, fences, and recoveries; `settlement` for open-execution observation).
+- A `launch` the deadline cut never waits on a lease TTL. Teardown fences the sandbox when the start was requested, then releases the lease; on the next invocation, any remaining lease release finishes first in `store-settlement` and any remaining fence or relaunch finishes first in `continuations`.
 
 See [Vercel sandbox recovery](configuration.md#vercel-sandbox).
 
@@ -149,7 +149,7 @@ A ticket preparation the invocation deadline carries is not a failure either:
 
 **Symptom.** The same ticket logs `preparation carried by the invocation budget` on several invocations in a row, and no build is created.
 
-**Cause.** The deadline keeps cutting its preparation even though it runs first, so one preparation outlasts the hosted invocation budget. The usual culprit is a slow tracker claim or spec authoring.
+**Cause.** The deadline keeps cutting its preparation even though it resumes first in its floor place (`early-starts` or `admission`), so one preparation outlasts the floor window or hosted invocation budget. The usual culprit is a slow tracker claim or spec authoring.
 
 **Action.** Report it to the instance operator with the stage the carry line names, such as `(claim)`. Retrying the ticket doesn't help.
 
@@ -157,7 +157,7 @@ A ticket preparation the invocation deadline carries is not a failure either:
 
 **Symptom.** The same build logs `resume`, `provision` or `launch deferred by the invocation budget` on several invocations in a row, and stays STARTING.
 
-**Cause.** Even with the build served first, the hosted invocation budget can't fit the work. A provision needs about 150 s; a resume needs about 105 s by default (a realistic resume plus the cleanup reserve).
+**Cause.** Even with the build served first in its place, the hosted invocation budget can't fit the work. A provision needs about 150 s; a resume needs about 105 s by default (a realistic resume plus the cleanup reserve).
 
 **Action.** Report it to the instance operator: the invocation budget is too small for this work. Retrying the build doesn't help.
 
@@ -233,16 +233,16 @@ janitor: 4 visits 131.4s — PR check 62.0s ×4 (forge 18, store 22; changed 1) 
 **Reading the lines.** Every Autobuild client names itself on store and ticket requests with the [`X-Autobuild-Caller` header](remote-store-protocol.md#1-transport-and-conventions). The hosted store service logs one `"type":"autobuild.store-request"` line per request:
 
 ```json
-{"type":"autobuild.store-request","method":"GET","path":"/repos/…/events","backend":"store","status":200,"ms":41,"caller":{"kind":"dispatcher","run":"host-dispatch-a1","stage":"janitor"},"principal":{"kind":"project","purpose":"dispatcher","credential":"…"}}
+{"type":"autobuild.store-request","method":"GET","path":"/repos/…/events","backend":"store","status":200,"ms":41,"caller":{"kind":"dispatcher","run":"host-dispatch-a1","stage":"woken"},"principal":{"kind":"project","purpose":"dispatcher","credential":"…"}}
 ```
 
-- **`caller.kind`:** `dispatcher` (with `invocation`, `run` and pass `stage`), `runner` (`build` or `harvest`, with the build slug or harvest run), or `operator` (`cli`, `mcp` or `web`).
-- **`caller.stage`:** the pass stage that made the request, `setup` before a hosted run starts, or `teardown`. Work a stage starts, such as provisioning or a harvest trigger, carries that stage.
+- **`caller.kind`:** `dispatcher` (with `invocation`, `run`, and pass place in `stage`), `runner` (`build` or `harvest`, with the build slug or harvest run), or `operator` (`cli`, `mcp` or `web`).
+- **`caller.stage`:** the active pass place (`store-settlement`, `continuations`, `settlement`, `waits`, `woken`, `due`, `early-starts`, `floor-continuations`, `admission`, `intake`), `setup` before a hosted run starts, or `teardown`. Work a place starts, such as provisioning or a harvest trigger, carries that place.
 - **`caller: null`:** an older client or a non-Autobuild caller. `principal` still names the credential kind.
 
-**Cause.** Usually one caller polling or replaying: a stage revisiting many builds, an operator watch, or an older client.
+**Cause.** Usually one caller polling or replaying: a place revisiting many builds, an operator watch, or an older client.
 
-**Action.** Count a window of lines by `caller.kind` and `caller.stage` (or `caller.run`, `caller.build`), and report the callers and stages that dominate to the instance operator with a few sample lines.
+**Action.** Count a window of lines by `caller.kind` and `caller.stage` (or `caller.run`, `caller.build`), and report the callers and places (`caller.stage`) that dominate to the instance operator with a few sample lines.
 
 ## Remote project access
 

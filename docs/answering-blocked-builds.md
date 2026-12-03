@@ -120,9 +120,13 @@ ticket lists those tickets in `blockedBy`, and the build holds no capacity
 slot. `ab builds` and both dashboards show it as `WAITING` on those tickets
 rather than as a blocked question; in `ab builds --json` its `status` stays
 `blocked` and a `wait` field names the tickets. On either dashboard, `r` or
-RESUME on a waiting build answers it. The dispatcher ends the wait on its
-first tick after every named ticket completes; a wait with some tickets still
-open stays in place. To end it early, for example when the work landed another
+RESUME on a waiting build answers it. An unbounded dispatcher checks open waits
+on every tick and ends the wait on its first tick after every named ticket
+completes; a bounded (hosted) dispatcher checks open waits in Place 4 (`waits`)
+on the `ticketScanIntervalSeconds` cadence (tracked via `waitsCheckedAt`,
+independent of intake) and ends the wait on the first cadence-due invocation (or
+carried wait pass) after every named ticket completes. A wait with some tickets
+still open stays in place. To end it early, for example when the work landed another
 way, `ab answer <slug> <text>` or a bare `ab answer <slug>` ends the wait.
 Either way the build waits as a `resume` request and takes the next free slot ahead of ticket claims at its level (higher levels first; `ab priority <slug> urgent` expedites it). If its target
 branch has moved past the base the build's work sits on, the build first

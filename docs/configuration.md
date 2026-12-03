@@ -648,7 +648,11 @@ standing diagnostics repeat the last completed measurement, including across
 process restarts. Tickets groomed directly in the tracker are picked up within
 one scan interval plus one tick when capacity permits. Observation while intake
 is off shares the cadence; an observation measurement cannot suppress a fresh
-admission scan when intake is enabled.
+admission scan when intake is enabled. In bounded (hosted) passes,
+`ticketScanIntervalSeconds` also governs how often open ticket waits are checked
+in Place 4 (`waits`, tracked via `waitsCheckedAt` in `dispatcher.pass-state`,
+independent of whether intake is enabled); newly requested waits (`waitPending`)
+on woken builds are still validated without waiting for the cadence.
 
 Only changed scan outcomes append `dispatcher.ticket-scan-completed`; comparison
 includes counts, ordered diagnostics, readiness and criteria fingerprints, and

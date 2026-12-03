@@ -133,9 +133,13 @@ spec → plan ⇄ plan-review → implement ⇄ code-review → verify:* → fin
   whose question begins `Waiting on`, and it holds no slot while keeping its
   branch, workspace and completed phase work. That escalation alone is not
   attention: `ab wait --for attention` and default `ab watch` stay quiet,
-  while status surfaces show the wait. The dispatcher ends the wait
-  (cause `automatic`) on its first tick after every named ticket completes;
-  while any is still open the wait stays in place. A named ticket that is
+  while status surfaces show the wait. An unbounded dispatcher checks open waits
+  on every tick and ends the wait (cause `automatic`) on its first tick after
+  every named ticket completes; a bounded (hosted) dispatcher checks open waits
+  in Place 4 (`waits`) on the `ticketScanIntervalSeconds` cadence (tracked via
+  `waitsCheckedAt`, independent of intake) and ends the wait on the first
+  cadence-due invocation after every named ticket completes. While any named
+  ticket is still open the wait stays in place. A named ticket that is
   rejected or deleted can never complete: the dispatcher instead raises an
   ordinary policy escalation, `wait-unresolvable`, naming the ticket and why.
   It ends the wait (cause `unresolvable`), shows in the default attention
@@ -655,7 +659,11 @@ standing diagnostics repeat the last completed measurement, including across
 process restarts. Tickets groomed directly in the tracker are picked up within
 one scan interval plus one tick when capacity permits. Observation while intake
 is off shares the cadence; an observation measurement cannot suppress a fresh
-admission scan when intake is enabled.
+admission scan when intake is enabled. In bounded (hosted) passes,
+`ticketScanIntervalSeconds` also sets how often open ticket waits are checked
+in Place 4 (`waits`, tracked via `waitsCheckedAt` in `dispatcher.pass-state`,
+independent of whether intake is enabled); pending wait requests on woken builds
+are still validated without waiting for the cadence.
 
 The readiness fingerprint is the version-tagged repository readiness head,
 read once by key, including deferred builds. Checkpoints do not enumerate build
@@ -731,7 +739,7 @@ under the preceding table.
 | Field | Default | Allowed / constraints | Effect |
 |---|---|---|---|
 | `baseBranch` | `"main"` | nonempty string | The branch builds branch from and target with their PR; what `reconcile` replays the build change onto. |
-| `ticketScanIntervalSeconds` | `60` | positive integer seconds | Hot-reloaded ready scan cadence; tick spacing is the floor, and same-repository merge/completion/abort forces an early scan. |
+| `ticketScanIntervalSeconds` | `60` | positive integer seconds | Hot-reloaded ready scan cadence (and, in bounded passes, open ticket-wait check cadence in Place 4 `waits`, independent of intake); tick spacing is the floor, and same-repository merge/completion/abort forces an early ready scan. |
 | `capacity` | `1` | positive integer | Slots for this repository. A build holds one from admission until it waits on a human, another ticket, the forge or its children, or ends; occupancy never exceeds it. |
 | `forge` | `"github"` | nonblank string | Selects shipped `github` or `local-git`, or a plugin-registered Forge adapter. `github` authenticates with `GITHUB_TOKEN`, then `GH_TOKEN`, then the gh CLI's stored login. |
 | `plugins` | `[]` | array of unique nonblank module specifiers | Trusted Bun plugin modules loaded before dispatch, `ab ticket`, and scoped phase wiring. |

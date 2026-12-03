@@ -558,7 +558,11 @@ standing diagnostics repeat the last completed measurement, including across
 process restarts. Tickets groomed directly in the tracker are picked up within
 one scan interval plus one tick when capacity permits. Observation while intake
 is off shares the cadence; an observation measurement cannot suppress a fresh
-admission scan when intake is enabled.
+admission scan when intake is enabled. In bounded passes,
+`ticketScanIntervalSeconds` also governs how often open ticket waits are checked
+in Place 4 (`waits`, tracked via `waitsCheckedAt` in `dispatcher.pass-state`,
+independent of intake); newly requested waits (`waitPending`) on woken builds
+are still validated without waiting for the cadence.
 
 The readiness fingerprint is the version-tagged repository readiness head,
 read once by key, including deferred builds. Checkpoints do not enumerate build
@@ -3704,19 +3708,23 @@ budget.
 The dispatcher ends waits itself. The build digest carries `ticketWait {id,
 escalation, tickets}` exactly while an entered wait is open: set by
 `wait.entered`, cleared by a matching `wait.ended`, by an answer to its
-escalation, or by a `wait-unresolvable` raise. Once per tick, in the sweep
-stage before the lease sweep's per-build pass, whether or not intake is on or
-the repository is paused, the dispatcher lists the builds the work-build
-index's `ticketWait` filter names, reads only those builds' records and
-digests, collects the open waits of the nonterminal work builds among them,
-resolves each ref through the repository's ticket
+escalation, or by a `wait-unresolvable` raise. On unbounded passes once per
+tick (in the lease sweep before per-build visits), and on bounded passes in
+Place 4 (`waits`) on the `ticketScanIntervalSeconds` cadence (tracked via
+`waitsCheckedAt` in `dispatcher.pass-state`, or immediately for carried waits),
+whether or not intake is on or the repository is paused, the dispatcher lists
+the builds the work-build index's `ticketWait` filter names, reads only those
+builds' records and digests, collects the open waits of the nonterminal work
+builds among them, resolves each ref through the repository's ticket
 migrations, and reads the union of their ids in one batched
 `dependencyStates` call with the rejected-role overlay (§12). No open wait
 means no call, and the stage reads no event rows. Per wait:
 
 - every ticket exists, is resolved and is not rejected: `wait.ended {id,
   cause: automatic, message}`, appended conditionally on the build's reduced
-  `lastSeq`, ends the wait on the tick after the last ticket completes;
+  `lastSeq`, ends the wait on the next check after the last ticket completes
+  (the next tick on an unbounded dispatcher, or the first cadence-due invocation
+  on a bounded dispatcher);
 - any ticket is rejected or no longer exists: one `escalation.raised {source:
   policy, policyCause: wait-unresolvable, phase, round, question, refs}` with
   the wait's phase and round, the offending ids as `refs`, and a question

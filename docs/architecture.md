@@ -854,17 +854,26 @@ Work a bounded invocation defers for budget (a provision, or a stopped-sandbox
 recovery the Vercel provider admits on a realistic resume estimate rather than
 the `recoveryTimeoutMs` ceiling) is noted per tick by `Dispatcher.noteDeferral`,
 counted as `provisioningDeferred` or `recoveryDeferred` with one diagnostic line
-per build, and carried in the deferred work of the latest-only
+per build, and carried in `placePending` on the latest-only
 `dispatcher.pass-state` fact, which the tick writes once at its end (a bounded
 invocation in teardown, through the tick's `teardownWrite` scope under the
-cleanup signal). The
-next tick's first stage, `serviceDeferredWork`, serves those builds before
-settlement and the janitor through `serviceCarriedStart`: a carried cut
-holder first, then `attemptDispatchCompletion` for a build still queued (a
-first provision the budget gate deferred after a claim), and the ordinary
-`sweepBuild` pass otherwise, with the facts it already read and without the
-first-claim grace. Settlement, dispatch recovery (`recoverDispatches`) and the
-lease sweep skip what it took up. `sweepBuildPass` starts a conflicted node
+cleanup signal): release-only cut-launch leases in `placePending.storeSettlement`,
+provider-settlement deferrals in `placePending.settlement`, and carried
+provisions, fenced cut launches, recoveries, and continuations in
+`placePending.continuations`. On bounded passes (`runBoundedTick`), carried work
+runs first in its own place: Place 1 (`store-settlement`) settles carried
+release-only cut-launch leases through `settleCutHolder` and queues the released
+builds for Place 2; Place 2 (`continuations`, and Place 8 `floor-continuations`
+for any remainder) serves carried builds first through `serviceCarriedStart` —
+settling a fenced cut holder first, then `attemptDispatchCompletion` for a build
+still queued (a first provision the budget gate deferred after a claim), and the
+ordinary `sweepBuild` pass otherwise, with the facts it already read and without
+the first-claim grace; and Place 3 (`settlement`) serves deferred open-execution
+observations first. `serviceDeferredWork` runs only on unbounded ticks
+(`runUnboundedTick`), serving carried builds and preparations before settlement
+and the janitor. Later places (`settlement`, `recoverDispatches`, and
+`admission`) skip what an earlier place already took up. `sweepBuildPass` starts
+a conflicted node
 that holds its slot with no workspace through `startNodeConflictRunner`, the
 helper the cascade's conflict branch also calls, so a node conflict start the
 conflict visit deferred is carried like any other; such a never-started
@@ -882,8 +891,12 @@ teardown scope: it fences a requested start with the owning provider's
 `recovery.fence` (passing `{ teardown: true }`, so Vercel bounds the calls by
 its operation timeout and the cleanup scope), then releases the exact-holder
 lease. What it cannot finish is noted with the cut `instance` and the step
-still owed, and the next invocation's `serviceCarriedStart` settles that exact
-holder before anything else. Starts are tracked in flight, and bounded
+still owed: a release-only cut lease is recorded in
+`placePending.storeSettlement` and settled first in Place 1 (`store-settlement`)
+on the next bounded invocation through `settleCutHolder`, while a fenced cut
+launch is recorded in `placePending.continuations` and settled first in Place 2
+(`continuations`) through `serviceCarriedStart` (on an unbounded tick,
+`serviceDeferredWork` handles both). Starts are tracked in flight, and bounded
 teardown awaits `Dispatcher.settleCutStarts()` as a racer beside provisioning
 abandonment, before the repository lease is released; it prints each deferral
 line the tick has not reported, and the cut pass's partial summary counts them.
@@ -896,10 +909,15 @@ compares the time left with `preparationEstimateMs` (default 30 s), and
 `deferPreparation` journals the admission as `intended` with `claimDeferred`
 and no tracker call. A preparation the deadline cuts takes `prepareTicket`'s
 cut branch instead of `failPreparation`. Both note the attempt through
-`notePreparationCarry`, which writes the hint's `tickets` list beside its
-builds and records the ticket on the pass's stage part (`PassStageTracker.carry`).
-`serviceDeferredWork` resumes carried attempts after carried builds through
-`resumeCarriedPreparation`, which re-reads the ticket, confirms or claims as
+`notePreparationCarry`, which writes the top-level `tickets` list on
+`dispatcher.pass-state` and records the ticket on the active place
+(`PassPlaceTracker.carryTicket`). Bounded passes resume carried attempts inside
+the floor through `resumeCarriedPreparations` and `resumeCarriedPreparation` —
+carried urgent and manual start-answering preparations first in Place 7
+(`early-starts`), and carried late start-answering and other carried ticket
+preparations in Place 9 (`admission`); unbounded ticks resume them in
+`serviceDeferredWork` after carried builds. `resumeCarriedPreparation` re-reads
+the ticket, confirms or claims as
 the attempt's durable boundaries require (journaling a second `intended` as
 the claim-started boundary of a deferred claim), and re-enters `prepareTicket`
 with `resume`. It uses `creationReadback`, the readback it shares with
@@ -993,7 +1011,7 @@ nonterminal build; targeted passes preserve absent future entries and retire
 only confirmed ineligible entries. Overflow owes a sweep. Whole-pass read
 budgets cover fresh processes, including refresh, idle passes, and mid-pass wake
 polling. Each place checks builds it acts on with `versionDeferred`, sharing the
-same memo. `pass.summary(true)` closes a place still in flight as stopped by the
+same memo. `pass.summary()` closes a place still in flight as stopped by the
 deadline; bounded teardown in `cli/dispatch.ts` prints it and closes the open
 tick boundary with `counters.places` under the cleanup scope. Those advisory
 writes race beside provisioning abandonment and execution teardown, so a stalled

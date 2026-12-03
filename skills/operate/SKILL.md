@@ -1028,9 +1028,13 @@ a red blocker; its escalation question begins `Waiting on`. Its agent declared w
 the named tickets complete, and the dispatcher recorded them in the build
 ticket's `blockedBy`. It holds no capacity slot and keeps its branch and
 workspace; `ab build status` shows a `waiting on:` line naming the tickets.
-Drive the named tickets to completion: the dispatcher ends the wait on its
-first tick after every named ticket completes, with no answer needed, and a
-wait with some tickets still open stays in place. Answer sooner only when the
+Drive the named tickets to completion: an unbounded dispatcher checks open waits
+on every tick and ends the wait on its first tick after every named ticket
+completes, while a bounded (hosted) dispatcher checks open waits in Place 4
+(`waits`) on the `ticketScanIntervalSeconds` cadence (independent of intake) and
+ends the wait on the first cadence-due invocation after every named ticket
+completes, with no answer needed; a wait with some tickets still open stays in
+place. Answer sooner only when the
 needed work landed another way or the wait is mistaken; any answer ends the
 wait early. Either way the build then waits as a `resume` request and takes a
 slot ahead of ticket claims at its level (higher levels first). If its target moved, it first restacks onto the
@@ -1174,15 +1178,19 @@ next launch installs the newly selected runtime.
 A dispatch log line `build X: resume deferred by the invocation budget` (or
 `provision deferred`, or `launch deferred` for a launch the work deadline cut),
 counted as `recoveryDeferred` or `provisioningDeferred`, is normal: nothing is
-charged, the build keeps its slot, and the next invocation runs that build
-first. The same build deferring across several invocations means the hosted
+charged, the build keeps its slot, and the next invocation serves that build
+first in its place (`continuations` for carried provisions, launches, fences,
+and recoveries; `store-settlement` for a release-only cut-launch lease;
+`settlement` for open-execution observation). The same build deferring across
+several invocations means the hosted
 budget cannot fit that work: report it, and do not retry it. A `fence` line that
 repeats with an infrastructure failure at step `fence` means the provider
 cannot confirm the sandbox stopped: check the sandbox.
 A line `ticket X: preparation carried by the invocation budget`, counted as
 `preparationsCarried`, is normal too: the hosted invocation had no time to
 finish preparing that ticket, so it holds the ticket and the next invocation
-prepares it first. Do not retry, move or re-file the ticket. The same ticket
+resumes it first in its floor place (`early-starts` for urgent or manual starts,
+`admission` for other preparations). Do not retry, move or re-file the ticket. The same ticket
 carried across several invocations means its preparation outlasts the hosted
 budget: report it with the stage the line names.
 A line `build X (<level>): parked admission carried to the next pass` is normal
