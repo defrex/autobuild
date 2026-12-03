@@ -4,7 +4,7 @@
   "title": "Forges",
   "group": "reference",
   "description": "Choose GitHub or local git and implement safe code publication and merge.",
-  "textHash": "df7283e6ab9c6e46d91df8a12acf087d69a08e1cbd6f78d2e660d8ef8b14b0e6",
+  "textHash": "c67721895c7b2aa809653e408f4a84f9ac528f439377e2de6c3e6c08c8b33ae7",
   "headings": [
     "Responsibility",
     "Shipped adapters",

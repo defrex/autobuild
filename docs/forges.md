@@ -117,13 +117,13 @@ Reconciliation needs the optional `Forge.rewrite` group: immutable exact-SHA arc
 
 Without them the dispatcher still dispatches; it reports `unavailable` once and captures no agent context.
 
-[Webhook registration](dispatcher-hosting.md#webhook-endpoint) and the daily ping need three optional capabilities:
+[Webhook registration](dispatcher-hosting.md#webhook-endpoint) needs all three optional capabilities below; the daily ping needs only `inspectWebhooks` and `pingWebhook`:
 
 - `inspectWebhooks()` lists the repository's hooks and reports whether the credential can `manage` them, is `unknown` until a write settles it, or is `denied`. A refused listing reports `denied`; never throw for it.
 - `ensureWebhook(spec)` creates, verifies or repairs the hook whose URL equals `spec.url` exactly. A matching hook with no `spec.secret` is left unwritten. Any write needs `spec.secret`: without it, throw `ForgeWebhookSecretRequired` before writing.
 - `pingWebhook(id)` asks the forge to deliver a ping.
 
-Throw `ForgeWebhookDenied` (SDK, with `isForgeWebhookDenied`) when the forge refuses a write or ping. Without these capabilities `ab forge webhook` prints manual setup and the dispatcher sends no ping.
+Throw `ForgeWebhookDenied` (SDK, with `isForgeWebhookDenied`) when the forge refuses a write or ping. Without all three, `ab forge webhook` prints manual setup. Without `inspectWebhooks` or `pingWebhook`, the dispatcher also sends no ping.
 
 Classify failures with `ForgeFailure` (API 1.8):
 
