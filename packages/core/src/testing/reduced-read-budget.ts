@@ -2198,16 +2198,15 @@ function writes(metrics: StoreReadMetrics): number {
  * view: the proposer stage over the digest batch `admitWaitingNodes`
  * already reads, the attempt creation hold, and proposer admission over the
  * capacity states that pass already loads. The tick's shared refresh,
- * digest batch and capacity reads happen outside the window. */
+ * named node and capacity reads happen outside the window. */
 async function measureProposerStages(
   store: import('../store/memory').MemoryBuildStore,
   dispatcher: Dispatcher,
 ): Promise<StoreReadMetrics> {
   type Stages = {
-    store: { refresh(): Promise<void> }
-    deps: { clock(): Date }
+    store: { refresh(): Promise<void>; buildEntries(slugs: string[]): Promise<unknown[]> }
+    deps: { clock(): Date; repo: string }
     capacityBuilds(): Promise<unknown[]>
-    repoBuildDigests(): Promise<unknown[]>
     advanceOptimizationNodes(
       report: unknown,
       opts: object,
@@ -2232,7 +2231,9 @@ async function measureProposerStages(
   }
   const stages = dispatcher as unknown as Stages
   await stages.store.refresh()
-  const entries = await stages.repoBuildDigests()
+  // Include deferred nodes too: their deposited proposals still hold tickets.
+  const nodes = await store.listWorkBuilds(stages.deps.repo, { node: true })
+  const entries = await stages.store.buildEntries(nodes.map(({ slug }) => slug))
   const builds = await stages.capacityBuilds()
   const report = emptyTickReport()
   return measureStoreReads(store, async () => {
@@ -9764,8 +9765,8 @@ export async function ticketStartReadBudget(): Promise<{
   repoRows: number
 }> {
   // While a request waits at full capacity, or is admitted, capacity comes
-  // from the build facts the tick's fleet-wide stages already read, so the
-  // stage adds no per-build read on a fresh process or a warm one.
+  // from named slot candidates. Lazy refresh does not preload those builds;
+  // the pending world's extra reads are pinned to that candidate set.
   const { MemoryBuildStore } = await import('../store/memory')
   const { CONFORMING_BODY } = await import('../scenarios/harness')
   const { requestTicketStart } = await import('../operator/ticket-start')
@@ -9986,6 +9987,32 @@ export async function ticketStartReadBudget(): Promise<{
   }
   // Two ticket identity probes plus one slot-candidate query (#1511).
   const REQUEST_LOOKUP = { listWorkBuilds: 3 }
+  // Lazy epochs no longer preload active slot candidates. A pending start
+  // resolves exactly those identities, once each, beyond the idle control.
+  const capacityReads = (builds: number) =>
+    Object.fromEntries(
+      ['getBuild', 'getReducerValue', 'readValue', 'snapshot', 'state'].map((key) => [
+        key,
+        builds + Math.ceil(builds / 5),
+      ]),
+    )
+  const withoutCapacityReads = (calls: Record<string, number>, builds: number) => {
+    const extra = difference(calls, capacityReads(builds))
+    // Deferred candidates may need another compatibility value, plus one
+    // repository value after pass-state persistence. Neither replays events.
+    for (const key of ['getReducerValue', 'readValue', 'state']) {
+      expect(extra[key] ?? 0).toBeGreaterThanOrEqual(0)
+      expect(extra[key] ?? 0).toBeLessThanOrEqual(Math.ceil(builds / 5) + 1)
+      delete extra[key]
+    }
+    expect(extra.snapshotTail ?? 0).toBeGreaterThanOrEqual(0)
+    expect(extra.snapshotTail ?? 0).toBeLessThanOrEqual(builds + 2 * Math.ceil(builds / 5))
+    delete extra.snapshotTail
+    expect(extra.putSnapshot ?? 0).toBeGreaterThanOrEqual(0)
+    expect(extra.putSnapshot ?? 0).toBeLessThanOrEqual(1)
+    delete extra.putSnapshot
+    return extra
+  }
   // History length at a small fleet, fleet size at a short history.
   for (const [builds, history] of [
     [5, 100],
@@ -10055,7 +10082,7 @@ export async function ticketStartReadBudget(): Promise<{
         // The request's own lookup (#1520): one indexed `{ticket}` query per
         // candidate ref (its id and the `database` alias), whatever the
         // fleet size; no build matches, so no record is read.
-        expect(reads).toEqual(REQUEST_LOOKUP)
+        expect(withoutCapacityReads(reads, builds)).toEqual(REQUEST_LOOKUP)
       }
       // Each tick advances the clock past the default scan interval, so
       // nothing the stage serves expires with time.
@@ -10078,10 +10105,10 @@ export async function ticketStartReadBudget(): Promise<{
         calls = difference(measured.calls, base.calls)
         for (const replay of ['getEvents', 'getRepoEvents', 'getBuildEventPage'])
           expect(calls[replay]).toBeUndefined()
-        expect(calls).toEqual(REQUEST_LOOKUP)
+        expect(withoutCapacityReads(calls, builds)).toEqual(REQUEST_LOOKUP)
       }
       const key = `${builds}:${fresh}`
-      const run = { gets: extra.length, calls, rows, repoRows }
+      const run = { gets: extra.length, calls: withoutCapacityReads(calls, builds), rows, repoRows }
       results.set(key, [...(results.get(key) ?? []), run])
     }
     await pending.deferredHeld()
@@ -10106,8 +10133,8 @@ export async function ticketStartReadBudget(): Promise<{
     await control.store.close()
     await pending.store.close()
   }
-  // Identical at every history length; source reads and store requests
-  // identical at every build count.
+  // Identical at every history length; source reads and requests beyond
+  // the named capacity budget are identical at every build count.
   for (const runs of results.values()) for (const run of runs) expect(run).toEqual(runs[0]!)
   const baseline = results.get('5:false')![0]!
   for (const runs of results.values()) {
@@ -10117,7 +10144,7 @@ export async function ticketStartReadBudget(): Promise<{
 
   // A free slot: a wait the slot cannot end (a failed dependency read),
   // repeated on a warm and on a fresh process, then an admission. Each costs
-  // the same beyond the lockstep control at every fleet size.
+  // the same beyond the lockstep control and named capacity reads at every fleet size.
   const admissions = new Map<number, Record<string, number>[]>()
   for (const builds of [5, 20]) {
     const control = await open(builds, 100, builds + 1, 'admission-control')
@@ -10173,7 +10200,11 @@ export async function ticketStartReadBudget(): Promise<{
       for (const replay of ['getEvents', 'getRepoEvents', 'getBuildEventPage'])
         expect(calls[replay]).toBeUndefined()
       return {
-        calls,
+        calls: difference(difference(calls, capacityReads(builds)), {
+          getReducerValue: Math.ceil(builds / 5),
+          readValue: Math.ceil(builds / 5),
+          state: Math.ceil(builds / 5),
+        }),
         settled: measured.appended
           .filter((event) => event.type === 'ticket.start-settled')
           .map((event) => event.payload as { outcome: string; ticket: { id: string } }),
@@ -10201,7 +10232,8 @@ export async function ticketStartReadBudget(): Promise<{
     await control.store.close()
     await world.store.close()
   }
-  // No per-build read: identical store requests at 5 and at 20 builds.
+  // After accounting for named capacity/compatibility reads, admission's
+  // remaining requests are identical at 5 and at 20 active builds.
   expect(admissions.get(20)).toEqual(admissions.get(5))
 
   // Priority tiers at full capacity: a normal request is read only by the
@@ -10261,7 +10293,8 @@ export async function ticketStartReadBudget(): Promise<{
     await world.store.close()
   }
   expect(tiers.get(5_000)).toEqual(tiers.get(100))
-  for (const calls of tiers.get(100)!) expect(calls).toEqual(REQUEST_LOOKUP)
+  for (const calls of tiers.get(100)!)
+    expect(withoutCapacityReads(calls, 5)).toEqual(REQUEST_LOOKUP)
 
   // More start requests than one tick evaluates, beside ready tickets at
   // every level, with free slots for all of them. Intake runs a late pass
