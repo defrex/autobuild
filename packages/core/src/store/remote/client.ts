@@ -197,6 +197,7 @@ import {
   repoWakeHeadSchema,
   wakeFeedSchema,
   workBuildsSchema,
+  readinessSchema,
   landingRevisionSchema,
   landingsSchema,
   relatedBuildsSchema,
@@ -1510,6 +1511,17 @@ export class RemoteBuildStore implements BuildStore {
     return body.landings.map(landingEntry)
   }
 
+  async getRepoReadiness(repo: string) {
+    const body = await this.buildFeedRequest(
+      'readiness',
+      repo,
+      'readiness',
+      new URLSearchParams(),
+      readinessSchema,
+    )
+    return { head: body.head, everNode: body.everNode }
+  }
+
   async getRepoLandingRevision(repo: string): Promise<string> {
     const body = await this.buildFeedRequest(
       'landingRevision',
@@ -1606,6 +1618,7 @@ export class RemoteBuildStore implements BuildStore {
       | 'relatedBuilds'
       | 'slotIdle'
       | 'landings'
+      | 'readiness'
       | 'landingRevision',
     repo: string,
     route:
@@ -1617,6 +1630,7 @@ export class RemoteBuildStore implements BuildStore {
       | 'related-builds'
       | 'slot-idle'
       | 'landings'
+      | 'readiness'
       | 'landing-revision',
     query: URLSearchParams,
     schema: { parse: (data: unknown) => T },

@@ -157,3 +157,5 @@ export {
   AGENT_CONTEXT_CACHE_SLOT_PAYLOAD,
   AGENT_CONTEXT_MAX_BYTES,
 } from '../agent-context'
+
+export { repoReadiness, type RepoReadiness } from '../readiness'

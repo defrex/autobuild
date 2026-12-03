@@ -46,6 +46,7 @@ import {
 import { resolveLandingQuery, type LandingEntry, type LandingQuery } from '../landing-index'
 import {
   ensureDispatchFacts,
+  READINESS_SQL,
   LANDING_REVISION_SQL,
   landingFromRow,
   landingsQuery,
@@ -1199,6 +1200,13 @@ export class SqliteBuildStore implements BuildStore {
         contribution: string | null
       }[]
     ).map(landingFromRow)
+  }
+
+  async getRepoReadiness(repo: string) {
+    const row = this.sqlite
+      .query<{ head: string; ever_node: number }, [string]>(READINESS_SQL)
+      .get(repo)
+    return { head: row?.head ?? '0', everNode: row?.ever_node === 1 }
   }
 
   async getRepoLandingRevision(repo: string): Promise<string> {

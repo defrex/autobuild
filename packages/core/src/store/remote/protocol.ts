@@ -260,8 +260,11 @@ export const landingsSchema = z.object({
   ),
 })
 
-/** `GET repos/:repo/landing-revision`: the repository landing revision
+/** `GET repos/:repo/readiness`: readiness head and ever-node fact
  * (SPEC §7.2). An older server answers 404. */
+export const readinessSchema = z.object({ head: positionText, everNode: z.boolean() })
+
+/** `GET repos/:repo/landing-revision`: repository landing revision (SPEC §7.2). */
 export const landingRevisionSchema = z.object({ revision: positionText })
 
 /** The normalized filters a server applied to a build page. */
