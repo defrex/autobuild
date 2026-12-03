@@ -155,7 +155,7 @@ describe('janitor selection (#1493)', () => {
     expect(kept).toEqual({
       ...state({ pending: ['p'] }),
       deferred: kept.deferred,
-      cursors: { dispatches: 'k' },
+      cursors: {},
       owed: { sweep: ['s'] },
     })
     expect(kept.deferred.builds).toEqual([{ slug: 'x', step: 'launch' }])
@@ -464,7 +464,7 @@ describe('pass-state loading', () => {
     expect(seeded).toEqual({
       pending: [],
       deferred: { builds: [{ slug: 'a', step: 'launch' }], starts: [4] },
-      cursors: { dispatches: 'd' },
+      cursors: {},
     })
   })
 
@@ -479,7 +479,7 @@ describe('pass-state loading', () => {
       passCursors: { seq: 9, cursors: { dispatches: 'older' } },
     })
     expect(loaded.deferred.builds).toEqual([{ slug: 'b', step: 'provision' }])
-    expect(loaded.cursors).toEqual({ dispatches: 'old' })
+    expect(loaded.cursors).toEqual({})
     expect(loaded.owed).toEqual({ sweep: ['s'] })
     expect(loaded.watermark).toBe('10')
   })
@@ -502,7 +502,7 @@ describe('pass-state loading', () => {
   test('a recorded retired cursor differs from its canonical form once', () => {
     const recorded = state({ cursors: { sweep: 'y', executions: 'z', dispatches: 'd' } })
     const loaded = loadedPassState({ passState: { seq: 1, ...recorded } })
-    expect(loaded.cursors).toEqual({ dispatches: 'd' })
+    expect(loaded.cursors).toEqual({})
     expect(passStateEqual(recorded, loaded)).toBe(false)
     expect(passStateEqual(loaded, loadedPassState({ passState: { seq: 2, ...loaded } }))).toBe(true)
   })
@@ -630,4 +630,44 @@ describe('hosted identity coverage (#1520)', () => {
     })
     expect(identityCovered(kept, key)).toBe(true)
   })
+})
+
+test('targeted safety evidence preserves unknown polls and overflow owes a sweep', () => {
+  const previous = state({
+    safetyPolls: [
+      { slug: 'future', at: new Date(NOW + 60_000).toISOString(), seq: 7 },
+      { slug: 'terminal', at: new Date(NOW + 60_000).toISOString() },
+    ],
+  })
+  const plan = planJanitorSelection({
+    previous,
+    wake: { head: '10', position: '10', builds: [] },
+    now: NOW,
+    backstopMs: 3_600_000,
+    safetyIntervalMs: 60_000,
+    entries: [],
+    nodeTargets: () => [],
+    due: [],
+  })
+  const outcome = {
+    previous,
+    plan,
+    janitorStarted: true,
+    finished: new Set<string>(),
+    now: NOW,
+    safetyIntervalMs: 60_000,
+    forgeWaiting: new Set<string>(),
+    observed: new Set(['terminal']),
+    deferred: { builds: [] },
+    cursors: {},
+  }
+  expect(nextPassState(outcome).safetyPolls).toEqual([previous.safetyPolls![0]!])
+  const overflow = nextPassState({
+    ...outcome,
+    forgeWaiting: new Set(
+      Array.from({ length: MAX_PASS_STATE_PENDING + 1 }, (_, i) => `open-${i}`),
+    ),
+  })
+  expect(overflow.safetyPolls).toHaveLength(MAX_PASS_STATE_PENDING)
+  expect(overflow.sweep).toEqual({})
 })
