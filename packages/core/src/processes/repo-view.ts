@@ -138,6 +138,9 @@ export class RepoViewStore implements BuildStore {
   private recorded = false
   private tickSample: RepoTickObservation['finished']
   private records: BuildRecord[] = []
+  /** `records` by slug, kept with every change to it, so a named-build read
+   * never walks the roster (#1512). */
+  private readonly recordIndex = new Map<string, BuildRecord>()
   private recordsDirty = true
   /** Records this view's own writes changed since the last listing: the next
    * `listBuilds` re-reads each one (`getBuild`) instead of the whole roster,
@@ -157,6 +160,9 @@ export class RepoViewStore implements BuildStore {
    * `buildFacts` last read them in this epoch, with this view's append count
    * for the build and its record's `updatedAt` at that read. Only
    * `servedBuildFacts` serves them; `buildFacts` always reads. */
+  /** Named builds' entries `buildEntries` read outside the listing (#1512),
+   * dropped by any write or change note naming the build and by a new epoch. */
+  private readonly entryCache = new Map<string, { record: BuildRecord; digest: BuildDigest }>()
   private retained?: Map<
     string,
     {
@@ -193,11 +199,12 @@ export class RepoViewStore implements BuildStore {
     this.epoch++
     await this.refreshJournal()
     await this.metaChain.run(async () => {
+      this.entryCache.clear()
       this.recordsDirty = false
       this.dirtyRecords.clear()
       this.discoveryDirty = false
       this.dirtyDigests.clear()
-      this.records = await this.backing.listBuilds()
+      this.setRecords(await this.backing.listBuilds())
       this.discovery = await readBuildDigests(this.backing, this.repo)
       this.initialized = true
     })
@@ -208,7 +215,10 @@ export class RepoViewStore implements BuildStore {
   async refreshOpen(): Promise<void> {
     this.epoch++
     await this.refreshJournal()
-    await this.metaChain.run(() => this.readOpen())
+    await this.metaChain.run(() => {
+      this.entryCache.clear()
+      return this.readOpen()
+    })
   }
   private async readOpen(): Promise<void> {
     const epoch = this.epoch
@@ -298,8 +308,7 @@ export class RepoViewStore implements BuildStore {
   }
   private recordUpdatedAt(slug: string): string | undefined {
     return (
-      this.records.find((record) => record.slug === slug) ??
-      this.open?.find((entry) => entry.record.slug === slug)?.record
+      this.recordIndex.get(slug) ?? this.open?.find((entry) => entry.record.slug === slug)?.record
     )?.updatedAt
   }
   /** One served read, retained when asked. Runs on the build's chain. */
@@ -367,7 +376,7 @@ export class RepoViewStore implements BuildStore {
       if (this.recordsDirty) {
         this.recordsDirty = false
         this.dirtyRecords.clear()
-        this.records = await this.backing.listBuilds()
+        this.setRecords(await this.backing.listBuilds())
       } else {
         // Own writes since the last listing: one record read each, never the roster.
         for (const slug of [...this.dirtyRecords]) {
@@ -411,6 +420,54 @@ export class RepoViewStore implements BuildStore {
         for (const [slug, digest] of await readPersistedBuildDigests(this.backing, repo, missing))
           this.discovery.set(slug, digest)
       return structuredClone(this.discovery)
+    })
+  }
+  /** The named builds of this view's repository with their digests, in
+   * listing order (creation, then slug), for lookups an indexed query already
+   * narrowed (#1512). Never lists the repository: a build this epoch's
+   * listing holds clean costs nothing; any other costs one record read and
+   * one persisted digest read, cached until a write, change note or new epoch
+   * names it. A gone build or another repository's is omitted. */
+  async buildEntries(
+    slugs: Iterable<string>,
+  ): Promise<{ record: BuildRecord; digest: BuildDigest }[]> {
+    const wanted = [...new Set(slugs)]
+    if (wanted.length === 0) return []
+    return this.metaChain.run(async () => {
+      const listed =
+        this.initialized && !this.recordsDirty && !this.discoveryDirty
+          ? this.recordIndex
+          : undefined
+      const entries: { record: BuildRecord; digest: BuildDigest }[] = []
+      for (const slug of wanted) {
+        const record = listed?.get(slug)
+        const digest = this.discovery.get(slug)
+        if (
+          record !== undefined &&
+          digest !== undefined &&
+          !this.dirtyRecords.has(slug) &&
+          !this.dirtyDigests.has(slug)
+        ) {
+          if (record.repo === this.repo) entries.push({ record, digest })
+          continue
+        }
+        let entry = this.entryCache.get(slug)
+        if (entry === undefined) {
+          const read = await this.backing.getBuild(slug)
+          if (read === null || read.repo !== this.repo) continue
+          const digests = await readPersistedBuildDigests(this.backing, this.repo, [read])
+          entry = { record: read, digest: digests.get(slug)! }
+          this.entryCache.set(slug, entry)
+        }
+        entries.push(entry)
+      }
+      return structuredClone(
+        entries.sort(
+          (a, b) =>
+            a.record.createdAt.localeCompare(b.record.createdAt) ||
+            a.record.slug.localeCompare(b.record.slug),
+        ),
+      )
     })
   }
   async getEvents(
@@ -532,14 +589,22 @@ export class RepoViewStore implements BuildStore {
     window.events.push(event)
     window.cursor = event.seq
   }
+  /** Replace the listing and its slug index together. */
+  private setRecords(records: BuildRecord[]): void {
+    this.records = records
+    this.recordIndex.clear()
+    for (const record of records) this.recordIndex.set(record.slug, record)
+  }
   /** Put a re-read record in place: replaced, removed when gone, or inserted
    * in the listing's creation-then-slug order. */
   private placeRecord(slug: string, record: BuildRecord | null): void {
     const at = this.records.findIndex((entry) => entry.slug === slug)
     if (record === null) {
       if (at >= 0) this.records.splice(at, 1)
+      this.recordIndex.delete(slug)
       return
     }
+    this.recordIndex.set(slug, record)
     if (at >= 0) {
       this.records[at] = record
       return
@@ -559,6 +624,7 @@ export class RepoViewStore implements BuildStore {
   noteChanged(slugs: Iterable<string>): void {
     for (const slug of slugs) {
       this.openDirty = true
+      this.entryCache.delete(slug)
       this.dirtyRecords.add(slug)
       this.dirtyDigests.add(slug)
     }
@@ -567,6 +633,7 @@ export class RepoViewStore implements BuildStore {
    * `recordOnly` (a lease change), its log. */
   private invalidate(slug: string, recordOnly = false): void {
     this.openDirty = true
+    this.entryCache.delete(slug)
     this.dirtyRecords.add(slug)
     if (recordOnly) return
     this.dirtyDigests.add(slug)
