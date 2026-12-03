@@ -1202,8 +1202,10 @@ intake is normal. A stage's `continuations launched N, carried M` counts
 builds owed their next run; carried ones are launched first next invocation,
 so a carry is normal under load. Report a build named in a `launch deferred`
 line that still has not launched after the next invocation. Settlement, hand-back, recovery, resume
-and lease-sweep loops continue next invocation after the last item they
-started; priority-ordered admission and intake loops keep their order. The
+and lease-sweep loops carry on next invocation: execution settlement and the
+lease sweep serve the items they didn't reach first, and the others continue
+after the last item they started. Priority-ordered admission and intake loops
+keep their order. The
 janitor visits only builds that woke, came due, wait on the forge or are still
 pending from an earlier pass, plus a backstop sweep of every work build once
 per `policy.dispatchBackstopSeconds`, so an idle pass has no `janitor:` line

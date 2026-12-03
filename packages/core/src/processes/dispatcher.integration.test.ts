@@ -11,6 +11,7 @@ import {
   deferredWorkReadBudget,
   passStateReadBudget,
   webhookSafetyPollReadBudget,
+  boundedDispatchStagesReadBudget,
   teardownAdoptionReadBudget,
   sampledMeasurementReadBudget,
 } from '../testing/reduced-read-budget'
@@ -11010,6 +11011,10 @@ command = "run"
     await webhookSafetyPollReadBudget()
   }, 60_000)
 
+  test('settlement, recovery, ticket waits and the lease sweep read only bounded queries (#1510)', async () => {
+    await boundedDispatchStagesReadBudget()
+  }, 60_000)
+
   test('provision continuation guard read budget stays bounded at 100 and 100,000 events', async () => {
     const clock = manualClock()
     const store = new MemoryBuildStore({ clock })
@@ -17029,22 +17034,26 @@ test('a failing janitor costs fresh dispatchers the pinned requests at 100 and 1
   // the whole roster again (#1435). Each fresh dispatcher's pass deposits its
   // janitor visit samples once, a write and never a read (#1481). Each pass
   // reads the wake head and the due index once; a build that came due has
-  // its record and digest re-read once, after the head (#1493).
+  // its record and digest re-read once, after the head (#1493). Settlement,
+  // ticket waits and the lease sweep read their duty queries and the open
+  // listing, one each, instead of the build's record and digest (#1510).
   const failingTick = {
     append: 1,
-    getBuild: 2,
+    getBuild: 1,
     getLatestArtifactMeta: 1,
-    getReducerValue: 16,
+    getReducerValue: 14,
     getRepo: 4,
     getRepoBuildDigests: 1,
     getRepoWakeHead: 1,
     listBuilds: 1,
-    listWorkBuilds: 1,
+    listOpenBuilds: 1,
+    listWorkBuilds: 4,
     putRepoArtifact: 1,
   }
+  const { getBuild: _, ...firstTick } = failingTick
   expect(result.vectors).toEqual({
     // The first failure is visited by the forge safety poll, not as due.
-    start: { ...failingTick, getBuild: 1, getReducerValue: 15 },
+    start: { ...firstTick, getReducerValue: 13 },
     preAttention: failingTick,
     attention: { ...failingTick, append: 2 },
     preLimit: failingTick,
@@ -17054,7 +17063,7 @@ test('a failing janitor costs fresh dispatchers the pinned requests at 100 and 1
       ...failingTick,
       append: 2,
       appendRepo: 1,
-      getReducerValue: 17,
+      getReducerValue: 15,
       getRepo: 5,
     },
     escalated: failingTick,
@@ -17064,7 +17073,7 @@ test('a failing janitor costs fresh dispatchers the pinned requests at 100 and 1
     recovery: {
       ...failingTick,
       getArtifact: 2,
-      getReducerValue: 25,
+      getReducerValue: 23,
       getRepo: 7,
     },
   })
