@@ -912,8 +912,9 @@ for each candidate `slotIdle` finds idle. `withOpenPrBuilds` merges the
 `openPr` duty query into `dispatch()`'s measurement while backpressure is
 configured or engaged. `openNodeEntries` lists the `node` duty query for
 `admitWaitingNodes`; `attemptClaimTiers` keeps its indexed target-ticket lookup
-(`targetEntries`) so unrelated nodes add no reads. Ready-ticket dedup reads its own
-listing (`activeTicketRefs`), because the capacity list omits idle builds.
+(`targetEntries`) so unrelated nodes add no reads. Ready-ticket dedup uses the shared
+per-ticket indexed lookup (`ActiveTicketLookup`, detailed under Contract suites),
+independently of the capacity list, which omits idle builds.
 Stage fairness lives in `processes/pass-stages.ts` (pure: shares, rotation,
 the stage record and its rendering). `Dispatcher.runTick` wraps each stage in
 `runStage`, which hands its helpers a copy of the tick options whose
