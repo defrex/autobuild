@@ -1491,8 +1491,15 @@ decisions evaluate from digests and the repository journal alone, so
 gate-evaluation cost is flat in accumulated build history, with the full
 per-build scan paid only when a gate actually trips and a scan packet is built.
 The digest also carries the build's node targets, every node its target or
-parent moves ever named, so the dispatcher finds a node's child builds from
-digests and reads full facts only for builds that name that node. Optimization
+parent moves ever named; the children index follows the same rule. The
+dispatcher finds a node's children and an optimization node's attempts
+through `listRelatedBuilds({ childrenOf })`, a target node's generations
+through `listRelatedBuilds({ ticketId })` over the target and every
+pre-migration id mapped to it (confirmed by ticket resolution), and open
+nodes for attempt creation holds through `listWorkBuilds({ node: true })`. It
+reads records, digests and facts only for the builds those name, never a
+pass-wide listing, and full facts only for builds whose digest names that
+node. Optimization
 nodes add an `optimization` signal from which the dispatcher's proposer stage
 selects work (§13.1.1).
 

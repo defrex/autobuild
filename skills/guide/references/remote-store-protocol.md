@@ -877,8 +877,9 @@ than substituting source completion. They do not change the protocol version.
 `nodeTargets` lists every node build named by the build's `build.created`
 target or by either side of a `node.parent-requested` or
 `node.parent-accepted` move. The set only grows, so it is a superset of the
-nodes the build relates to, and a dispatcher finds a node's child builds from
-digests, reading full facts only for builds that name that node. Current
+nodes the build relates to. `listRelatedBuilds` with `childrenOf` follows the
+same rule: a dispatcher finds a node's child builds there and checks each
+one's `nodeTargets` before reading its full facts. Current
 services always send it, possibly empty. The field is additive and keeps the
 protocol version: older clients ignore it. A client that needs it and gets an
 answer without it, from an older service, fails with a typed error instead of

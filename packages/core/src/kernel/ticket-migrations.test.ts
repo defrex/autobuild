@@ -1,5 +1,9 @@
 import { expect, test } from 'bun:test'
-import { ticketMigrationsReducer, resolveTicketRef } from './ticket-migrations'
+import {
+  ticketMigrationsReducer,
+  resolveTicketRef,
+  ticketIdsResolvingTo,
+} from './ticket-migrations'
 import { validateRepositoryEventWrite, type RepositoryEvent } from '../events/repository'
 import { projectRepositoryStateEvents } from '../store/repo-state-events'
 const actor = { kind: 'human', user: 'operator' } as const
@@ -140,4 +144,16 @@ test('history scans preserve uncovered identities without relaxing current opera
   expect(() =>
     resolveTicketRef(state, { source: 'linear', id: 'PURGED' }, 'file', 'cleanup-build'),
   ).toThrow('build cleanup-build ticket linear:PURGED')
+})
+
+test('ticketIdsResolvingTo collects every pre-migration id mapped to a target', () => {
+  const state = ticketMigrationsReducer.reduce([
+    fact('one', 'linear', 'file', { A: 'B', X: 'Y' }),
+    fact('two', 'file', 'hosted', { B: 'C' }),
+    fact('same', 'hosted', 'hosted', { Z: 'C' }),
+  ])
+  expect(ticketIdsResolvingTo(state, 'C')).toEqual(['A', 'B', 'C'])
+  expect(ticketIdsResolvingTo(state, 'B')).toEqual(['A', 'B'])
+  expect(ticketIdsResolvingTo(state, 'UNMAPPED')).toEqual(['UNMAPPED'])
+  expect(ticketIdsResolvingTo(ticketMigrationsReducer.reduce([]), 'C')).toEqual(['C'])
 })
