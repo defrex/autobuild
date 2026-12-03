@@ -117,30 +117,63 @@ test('metadata invalidates on writes and refresh detects foreign completion', as
   expect((await view.getRepoBuildDigests('repo')).get('build')?.terminal).toBe('done')
 })
 
-test('the open listing is served within an epoch and re-read after a write or refresh', async () => {
-  const { store, view } = await setup()
-  let reads = 0
-  const listOpenBuilds = store.listOpenBuilds.bind(store)
-  store.listOpenBuilds = async (repo) => {
-    reads++
-    return listOpenBuilds(repo)
+test('the open listing is read once an epoch, then re-reads only changed builds (#1510)', async () => {
+  // Each read of the clock is a later instant: creation order is listing order.
+  let now = Date.parse('2026-12-01T00:00:00.000Z')
+  const store = new MemoryBuildStore({ clock: () => new Date(now++) })
+  await store.ensureRepo('repo')
+  for (const slug of ['build', 'other']) await store.createBuild({ slug, repo: 'repo' })
+  const view = new RepoViewStore(store, { repo: 'repo', resident: true })
+  const calls: string[] = []
+  const counted = (key: 'listOpenBuilds' | 'getBuild') => {
+    const original = store[key].bind(store) as (arg: string) => Promise<unknown>
+    Reflect.set(store, key, async (arg: string) => {
+      calls.push(`${key}:${arg}`)
+      return original(arg)
+    })
   }
-  const slugs = async () => (await view.listOpenBuilds('repo')).map(({ record }) => record.slug)
+  counted('listOpenBuilds')
+  counted('getBuild')
+  const listed = async () =>
+    (await view.listOpenBuilds('repo')).map(({ record, digest }) =>
+      digest.terminal ? `${record.slug}:${digest.terminal}` : record.slug,
+    )
   await view.refreshOpen()
-  expect(await slugs()).toEqual(['build'])
-  expect(reads).toBe(1)
+  expect(await listed()).toEqual(['build', 'other'])
+  expect(calls).toEqual(['listOpenBuilds:repo'])
+  // A write through the view re-reads that build alone; a completed build
+  // stays listed with its terminal digest until the next epoch.
+  calls.length = 0
   await view.append('build', {
     actor: DISPATCHER,
     type: 'build.completed',
     payload: { outcome: 'merged' },
   })
-  expect(await slugs()).toEqual([])
-  expect(reads).toBe(2)
+  await view.createBuild({ slug: 'new', repo: 'repo' })
+  expect(await listed()).toEqual(['build:done', 'other', 'new'])
+  expect(calls.toSorted()).toEqual(['getBuild:build', 'getBuild:new'])
+  // A reopen another writer announced joins it; an unannounced change does not.
+  calls.length = 0
   await store.createBuild({ slug: 'foreign', repo: 'repo' })
-  expect(await slugs()).toEqual([])
+  await store.createBuild({ slug: 'unseen', repo: 'repo' })
+  view.noteChanged(['foreign'])
+  expect(await listed()).toEqual(['build:done', 'other', 'new', 'foreign'])
+  expect(calls).toEqual(['getBuild:foreign'])
+  // A failed re-read keeps the build changed for the next call.
+  calls.length = 0
+  const getBuild = store.getBuild
+  store.getBuild = async () => {
+    throw new Error('unavailable')
+  }
+  await view.claimLease('other', 'holder', 60_000)
+  await expect(view.listOpenBuilds('repo')).rejects.toThrow('unavailable')
+  store.getBuild = getBuild
+  expect((await view.listOpenBuilds('repo'))[1]?.record.lease?.holder).toBe('holder')
+  // A new epoch reads the listing again.
+  calls.length = 0
   await view.refreshOpen()
-  expect(await slugs()).toEqual(['foreign'])
-  expect(reads).toBe(3)
+  expect(await listed()).toEqual(['other', 'new', 'foreign', 'unseen'])
+  expect(calls).toEqual(['listOpenBuilds:repo'])
 })
 
 test('raw cursor reads pass through event output, independently of facts', async () => {

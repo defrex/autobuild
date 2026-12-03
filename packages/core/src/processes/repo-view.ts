@@ -145,11 +145,13 @@ export class RepoViewStore implements BuildStore {
   private readonly dirtyDigests = new Set<string>()
   private discoveryDirty = true
   /** The repository's open builds as `refreshOpen` (or the first
-   * `listOpenBuilds` of an epoch) read them; re-read after any write through
-   * this view. */
+   * `listOpenBuilds` of an epoch) read them, kept current for the builds this
+   * view wrote or was told changed since (`dirtyOpen`), one record and digest
+   * read each (#1510); a lease change re-reads the record alone. Each value
+   * says whether the build's log changed too. */
   private open?: OpenBuild[]
   private openEpoch = -1
-  private openDirty = true
+  private readonly dirtyOpen = new Map<string, boolean>()
   private repoFacts = repositoryReadFactsReducer.finish(repositoryReadFactsReducer.initial())
   /** While retained (`retainBuildFacts`): each build's facts as
    * `buildFacts` last read them in this epoch, with this view's append count
@@ -210,22 +212,65 @@ export class RepoViewStore implements BuildStore {
   }
   private async readOpen(): Promise<void> {
     const epoch = this.epoch
-    this.openDirty = false
-    try {
-      this.open = await this.backing.listOpenBuilds(this.repo)
-      this.openEpoch = epoch
-    } catch (error) {
-      this.openDirty = true
-      throw error
-    }
+    this.open = await this.backing.listOpenBuilds(this.repo)
+    this.openEpoch = epoch
+    this.dirtyOpen.clear()
   }
+  /** This epoch's open builds, ordered by createdAt then slug: the first call
+   * of an epoch reads them once; later calls re-read only the builds this
+   * view wrote or was told changed since (`noteChanged`), one record and one
+   * persisted digest each, never the listing again. Such a build stays listed
+   * for the rest of the epoch once it completes, with its `terminal` digest,
+   * and joins it when it is new or was reopened. Every other entry is as the
+   * epoch's read left it. */
   async listOpenBuilds(repo: string): Promise<OpenBuild[]> {
     if (repo !== this.repo) return this.backing.listOpenBuilds(repo)
     return this.metaChain.run(async () => {
-      if (this.openDirty || this.openEpoch !== this.epoch || this.open === undefined)
-        await this.readOpen()
+      if (this.openEpoch !== this.epoch || this.open === undefined) await this.readOpen()
+      else
+        for (const [slug, logChanged] of [...this.dirtyOpen]) {
+          this.dirtyOpen.delete(slug)
+          try {
+            await this.placeOpen(slug, logChanged)
+          } catch (error) {
+            this.markOpen(slug, logChanged)
+            throw error
+          }
+        }
       return structuredClone(this.open!)
     })
+  }
+  private markOpen(slug: string, logChanged: boolean): void {
+    this.dirtyOpen.set(slug, logChanged || this.dirtyOpen.get(slug) === true)
+  }
+  /** Re-read one build of the open listing: replaced, removed when gone, or
+   * inserted in creation-then-slug order while it has no terminal fact. A
+   * listed build whose log did not change keeps its digest. */
+  private async placeOpen(slug: string, logChanged: boolean): Promise<void> {
+    const open = this.open!
+    const record = await this.backing.getBuild(slug)
+    const at = open.findIndex((entry) => entry.record.slug === slug)
+    if (record === null || record.repo !== this.repo) {
+      if (at >= 0) open.splice(at, 1)
+      return
+    }
+    if (at >= 0 && !logChanged) {
+      open[at] = { record, digest: open[at]!.digest }
+      return
+    }
+    const digest = (await readPersistedBuildDigests(this.backing, this.repo, [record])).get(slug)
+    if (digest === undefined) return
+    if (at >= 0) {
+      open[at] = { record, digest }
+      return
+    }
+    if (digest.terminal !== undefined) return
+    const after = open.findIndex(
+      ({ record: entry }) =>
+        entry.createdAt.localeCompare(record.createdAt) > 0 ||
+        (entry.createdAt === record.createdAt && entry.slug.localeCompare(record.slug) > 0),
+    )
+    open.splice(after < 0 ? open.length : after, 0, { record, digest })
   }
   async startJournal(): Promise<void> {
     await this.refreshJournal()
@@ -548,7 +593,7 @@ export class RepoViewStore implements BuildStore {
    * facts need not postdate anything. */
   noteChanged(slugs: Iterable<string>): void {
     for (const slug of slugs) {
-      this.openDirty = true
+      this.markOpen(slug, true)
       this.dirtyRecords.add(slug)
       this.dirtyDigests.add(slug)
     }
@@ -556,7 +601,7 @@ export class RepoViewStore implements BuildStore {
   /** A write through this view changed `slug`'s record and, unless
    * `recordOnly` (a lease change), its log. */
   private invalidate(slug: string, recordOnly = false): void {
-    this.openDirty = true
+    this.markOpen(slug, !recordOnly)
     this.dirtyRecords.add(slug)
     if (recordOnly) return
     this.dirtyDigests.add(slug)
