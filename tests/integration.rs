@@ -2616,3 +2616,562 @@ poll_interval_ms = 60
 
     guard.stop().unwrap();
 }
+
+#[test]
+fn code_quoted_and_fenced_mentions_create_zero_wakes() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+
+    write_config(
+        &root,
+        r#"
+base_branch = "main-v2"
+[verify]
+commands = ["true"]
+"#,
+    );
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let ticket = director
+        .ticket_create("Code-quoted mentions", "Spec", "ready", None)
+        .unwrap();
+    let build = director
+        .build_start(&ticket.id, Some("mention-guard"), None)
+        .unwrap();
+    let build_ch = format!("build-{}", build.slug);
+    let lead_actor = format!("lead:{}", build.slug);
+
+    // Drain initial kickoff wakes so subsequent assertions observe only new wakes.
+    let mut board = Board::open_and_init(&board_db_path(&root)).unwrap();
+    let initial_ids: Vec<i64> = board
+        .list_pending_wakes(None)
+        .unwrap()
+        .into_iter()
+        .map(|w| w.id)
+        .collect();
+    board.complete_wakes(&initial_ids).unwrap();
+
+    // Self-authored `#build-<slug>` fixture: lead posting to its own build channel triggers
+    // neither channel_activity wakes for lead nor default wakes for director.
+    let lead =
+        Service::for_repo(root.clone(), lead_actor.clone(), Some(build.slug.clone())).unwrap();
+
+    let quoted_posts = [
+        "Inline single ticks: `@director` and `@lead:other`.",
+        "Multi-backtick spans: ``@director`` and ```@lead:other```.",
+        "Backtick fence:\n```rust\n// @director @lead:other\n```\nDone.",
+        "Tilde fence:\n~~~bash\necho @director @lead:other\n~~~\nDone.",
+        r"Even-parity backslash code spans: \\` @director ` and \\\\`` @lead:other ``.",
+    ];
+    for body in quoted_posts {
+        let msg = lead.msg_post(&build_ch, body, None, &[]).unwrap();
+        assert!(
+            msg.mentions.is_empty(),
+            "expected no mentions for `{body}`, got {:?}",
+            msg.mentions
+        );
+    }
+    assert!(
+        board.list_pending_wakes(None).unwrap().is_empty(),
+        "code-quoted, fenced, and even-parity backslash code spans must create zero wakes"
+    );
+
+    // Odd-parity contrast check (1 and 3 preceding backslashes): backtick opener IS escaped,
+    // so `@director` is prose and creates a `mention` wake for `director` (and none for lead).
+    for body in [r"\` @director `", r"\\\` @director `"] {
+        let msg = lead.msg_post(&build_ch, body, None, &[]).unwrap();
+        assert_eq!(
+            msg.mentions,
+            vec!["director".to_string()],
+            "odd-parity backslash should escape backtick opener for `{body}`"
+        );
+    }
+    let dir_wakes = board.list_pending_wakes(Some("director")).unwrap();
+    assert_eq!(dir_wakes.len(), 2);
+    assert!(dir_wakes.iter().all(|w| w.reason == "mention"));
+    assert!(
+        board
+            .list_pending_wakes(Some(&lead_actor))
+            .unwrap()
+            .is_empty()
+    );
+    let clear_ids: Vec<i64> = dir_wakes.iter().map(|w| w.id).collect();
+    board.complete_wakes(&clear_ids).unwrap();
+
+    // Director posting code-quoted and fenced `@lead:<slug>` in `#merges` creates zero lead wakes.
+    let merges_quoted = format!(
+        "Note `@lead:{}` and:\n```\n@lead:{}\n```\n~~~\n@lead:{}\n~~~",
+        build.slug, build.slug, build.slug
+    );
+    let merges_msg = director
+        .msg_post("merges", &merges_quoted, None, &[])
+        .unwrap();
+    assert!(merges_msg.mentions.is_empty());
+    assert!(
+        board
+            .list_pending_wakes(Some(&lead_actor))
+            .unwrap()
+            .is_empty()
+    );
+
+    // Normal prose mentions in the same setup still enqueue wakes as expected.
+    let prose_lead = director
+        .msg_post(
+            "merges",
+            &format!("@lead:{} please rebase", build.slug),
+            None,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(prose_lead.mentions, vec![lead_actor.clone()]);
+    let lead_wakes = board.list_pending_wakes(Some(&lead_actor)).unwrap();
+    assert_eq!(lead_wakes.len(), 1);
+    assert_eq!(lead_wakes[0].reason, "mention");
+    assert_eq!(lead_wakes[0].message_id, Some(prose_lead.id));
+
+    let prose_dir = lead
+        .msg_post(&build_ch, "@director ready for review", None, &[])
+        .unwrap();
+    assert_eq!(prose_dir.mentions, vec!["director".to_string()]);
+    let dir_wakes = board.list_pending_wakes(Some("director")).unwrap();
+    assert_eq!(dir_wakes.len(), 1);
+    assert_eq!(dir_wakes[0].reason, "mention");
+    assert_eq!(dir_wakes[0].message_id, Some(prose_dir.id));
+}
+
+#[test]
+fn cross_channel_merges_mention_delivers_message_to_lead_prompt() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let capture_dir = root.join(".autobuild-capture");
+    fs::create_dir_all(&capture_dir).unwrap();
+
+    let capture_script = root.join("capture-lead.sh");
+    write_executable_script(
+        &capture_script,
+        &format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+DIR="{dir}"
+shopt -s nullglob
+files=("$DIR"/turn-*.txt)
+N=$(( ${{#files[@]}} + 1 ))
+cat > "$DIR/turn-${{N}}.txt"
+"#,
+            dir = capture_dir.display()
+        ),
+    );
+    run_git(&root, &["add", "capture-lead.sh"]);
+    run_git(&root, &["commit", "-m", "add capture runner"]);
+
+    write_config(
+        &root,
+        &format!(
+            r#"
+base_branch = "main-v2"
+
+[director]
+mode = "interactive"
+
+[runtime]
+max_concurrent_turns = 2
+default_turns_budget = 10
+turn_timeout_seconds = 60
+poll_interval_ms = 50
+
+[verify]
+commands = ["true"]
+
+[roles.default]
+runner = "cmd:{}"
+"#,
+            capture_script.display()
+        ),
+    );
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let ticket = director
+        .ticket_create("Cross-channel lead test", "Spec", "ready", None)
+        .unwrap();
+    let build = director
+        .build_start(&ticket.id, Some("merges-wake"), None)
+        .unwrap();
+    let lead_actor = format!("lead:{}", build.slug);
+    let build_ch = format!("build-{}", build.slug);
+
+    let cfg = Config::load(&root).unwrap();
+    let mut sup = Supervisor::new(root.clone(), cfg);
+
+    // Drain kickoff Turn 1.
+    wait_until_idle(&mut sup, 60);
+    let turn1 = fs::read_to_string(capture_dir.join("turn-1.txt")).unwrap();
+    assert!(!turn1.contains("## Cross-Channel Mentions / Directives"));
+
+    let board = Board::open_and_init(&board_db_path(&root)).unwrap();
+    let before_merges_cursor = board.get_cursor(&lead_actor, "merges").unwrap();
+
+    // Post rebase directive to #merges while #build-merges-wake remains completely quiet.
+    let directive_body =
+        format!("@{lead_actor} rebase onto main-v2 and re-run ab verify (token-42)");
+    let merges_msg = director
+        .msg_post("merges", &directive_body, None, &[])
+        .unwrap();
+
+    // Turn 2 runs and receives the cross-channel directive.
+    wait_until_idle(&mut sup, 60);
+    let turn2 = fs::read_to_string(capture_dir.join("turn-2.txt")).unwrap();
+    assert!(turn2.contains("## Cross-Channel Mentions / Directives"));
+    assert!(turn2.contains(&format!("[#{}] #merges `director`", merges_msg.id)));
+    assert!(turn2.contains(&directive_body));
+    assert!(
+        board
+            .list_pending_wakes(Some(&lead_actor))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        board.get_cursor(&lead_actor, "merges").unwrap(),
+        before_merges_cursor,
+        "external-channel cursor on #merges must remain unchanged"
+    );
+
+    // Follow-up normal message in #build-<slug> triggers Turn 3 without repeating old #merges directive.
+    director
+        .msg_post(&build_ch, "@lead status check in build channel", None, &[])
+        .unwrap();
+    wait_until_idle(&mut sup, 60);
+    let turn3 = fs::read_to_string(capture_dir.join("turn-3.txt")).unwrap();
+    assert!(turn3.contains("status check in build channel"));
+    assert!(!turn3.contains("## Cross-Channel Mentions / Directives"));
+    assert!(!turn3.contains("token-42"));
+}
+
+#[test]
+fn cross_channel_in_flight_directive_retires_only_claimed_wakes_and_preserves_cursors() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let capture_dir = root.join(".autobuild-capture");
+    fs::create_dir_all(&capture_dir).unwrap();
+
+    let arm_file = root.join("arm.gate");
+    let lock_dir = root.join("turn1.lock");
+    let started_file = root.join("turn1.started");
+    let release_file = root.join("turn1.release");
+    // Declared after `tmp` so Drop releases the barrier before TempDir cleanup if an assert fails.
+    let _guard = BarrierCleanupGuard {
+        files: vec![release_file.clone()],
+    };
+
+    let runner_script = root.join("in-flight-runner.sh");
+    write_executable_script(
+        &runner_script,
+        &format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+DIR="{dir}"
+shopt -s nullglob
+files=("$DIR"/turn-*.txt)
+N=$(( ${{#files[@]}} + 1 ))
+cat > "$DIR/turn-${{N}}.txt"
+if [ -f "{arm}" ] && mkdir "{lock}" 2>/dev/null; then
+  touch "{started}"
+  i=0
+  while [ ! -f "{release}" ] && [ "$i" -lt 200 ]; do
+    sleep 0.05
+    i=$((i + 1))
+  done
+fi
+"#,
+            dir = capture_dir.display(),
+            arm = arm_file.display(),
+            lock = lock_dir.display(),
+            started = started_file.display(),
+            release = release_file.display(),
+        ),
+    );
+    run_git(&root, &["add", "in-flight-runner.sh"]);
+    run_git(&root, &["commit", "-m", "add in-flight runner"]);
+
+    write_config(
+        &root,
+        &format!(
+            r#"
+base_branch = "main-v2"
+
+[director]
+mode = "interactive"
+
+[runtime]
+max_concurrent_turns = 2
+default_turns_budget = 10
+turn_timeout_seconds = 60
+poll_interval_ms = 50
+
+[verify]
+commands = ["true"]
+
+[roles.default]
+runner = "cmd:{}"
+"#,
+            runner_script.display()
+        ),
+    );
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let ticket = director
+        .ticket_create("In-flight directive test", "Spec", "ready", None)
+        .unwrap();
+    let build = director
+        .build_start(&ticket.id, Some("in-flight"), None)
+        .unwrap();
+    let lead_actor = format!("lead:{}", build.slug);
+
+    let cfg = Config::load(&root).unwrap();
+    let mut sup = Supervisor::new(root.clone(), cfg);
+
+    // Drain kickoff turn (turn-1.txt) before arming the barrier.
+    wait_until_idle(&mut sup, 60);
+    assert!(capture_dir.join("turn-1.txt").exists());
+
+    let board = Board::open_and_init(&board_db_path(&root)).unwrap();
+    let before_merges_cursor = board.get_cursor(&lead_actor, "merges").unwrap();
+
+    // Arm barrier for Directive 1 turn and post Directive 1.
+    fs::write(&arm_file, "arm\n").unwrap();
+    let dir1_body = format!("@{lead_actor} DIRECTIVE-ONE-ALPHA");
+    director.msg_post("merges", &dir1_body, None, &[]).unwrap();
+    let wakes_after_1 = board.list_pending_wakes(Some(&lead_actor)).unwrap();
+    assert_eq!(wakes_after_1.len(), 1);
+    let wake1_id = wakes_after_1[0].id;
+
+    // Launch Directive 1 turn and wait (bounded deadline) until the fake runner is active inside it.
+    assert_eq!(sup.tick_once().unwrap(), 1);
+    wait_until(
+        Duration::from_secs(5),
+        || started_file.exists(),
+        "directive turn 1 sentinel file",
+    );
+
+    // While Turn 1 is actively running, post Directive 2.
+    let dir2_body = format!("@{lead_actor} DIRECTIVE-TWO-BETA");
+    director.msg_post("merges", &dir2_body, None, &[]).unwrap();
+    let pending_while_running = board.list_pending_wakes(Some(&lead_actor)).unwrap();
+    assert_eq!(pending_while_running.len(), 1);
+    let wake2_id = pending_while_running[0].id;
+    assert_ne!(wake2_id, wake1_id);
+
+    // Supervisor must not launch a second concurrent turn while the turn lease is held.
+    assert_eq!(sup.tick_once().unwrap(), 0);
+    assert_eq!(
+        board.list_pending_wakes(Some(&lead_actor)).unwrap().len(),
+        1
+    );
+
+    // Release Turn 1 and wait (bounded deadline) for Turn 1 worker to finish BEFORE ticking again.
+    fs::write(&release_file, "go\n").unwrap();
+    wait_until(
+        Duration::from_secs(5),
+        || sup.active_count() == 0,
+        "directive turn 1 worker to exit",
+    );
+
+    let all_after_t1 = all_wakes_for_target(&board, &lead_actor);
+    let status_of = |id: i64| -> String {
+        all_after_t1
+            .iter()
+            .find(|(wid, _, _)| *wid == id)
+            .map(|(_, _, st)| st.clone())
+            .expect("wake id present")
+    };
+    assert_eq!(status_of(wake1_id), "done", "Wake 1 must be retired");
+    assert_eq!(
+        status_of(wake2_id),
+        "pending",
+        "Wake 2 posted in-flight must remain pending"
+    );
+
+    let prompt_dir1 = fs::read_to_string(capture_dir.join("turn-2.txt")).unwrap();
+    assert!(prompt_dir1.contains("## Cross-Channel Mentions / Directives"));
+    assert!(prompt_dir1.contains("DIRECTIVE-ONE-ALPHA"));
+    assert!(!prompt_dir1.contains("DIRECTIVE-TWO-BETA"));
+    assert_eq!(
+        board.get_cursor(&lead_actor, "merges").unwrap(),
+        before_merges_cursor
+    );
+
+    // Now run supervisor until idle so Turn 2 delivers Directive 2.
+    wait_until_idle(&mut sup, 60);
+    let prompt_dir2 = fs::read_to_string(capture_dir.join("turn-3.txt")).unwrap();
+    assert!(prompt_dir2.contains("## Cross-Channel Mentions / Directives"));
+    assert!(prompt_dir2.contains("DIRECTIVE-TWO-BETA"));
+    assert!(!prompt_dir2.contains("DIRECTIVE-ONE-ALPHA"));
+
+    let all_after_t2 = all_wakes_for_target(&board, &lead_actor);
+    assert_eq!(
+        all_after_t2
+            .iter()
+            .find(|(wid, _, _)| *wid == wake2_id)
+            .map(|(_, _, st)| st.as_str()),
+        Some("done")
+    );
+    assert!(
+        board
+            .list_pending_wakes(Some(&lead_actor))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        board.get_cursor(&lead_actor, "merges").unwrap(),
+        before_merges_cursor
+    );
+}
+
+#[test]
+fn cross_channel_build_mention_delivers_to_reactive_director_and_inbox() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let capture_dir = root.join(".autobuild-capture");
+    fs::create_dir_all(&capture_dir).unwrap();
+
+    let dir_script = root.join("capture-director.sh");
+    write_executable_script(
+        &dir_script,
+        &format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+DIR="{dir}"
+shopt -s nullglob
+files=("$DIR"/dir-*.txt)
+N=$(( ${{#files[@]}} + 1 ))
+cat > "$DIR/dir-${{N}}.txt"
+"#,
+            dir = capture_dir.display()
+        ),
+    );
+    run_git(&root, &["add", "capture-director.sh"]);
+    run_git(&root, &["commit", "-m", "add director capture runner"]);
+
+    let make_config = |mode: &str| {
+        format!(
+            r#"
+base_branch = "main-v2"
+
+[director]
+mode = "{mode}"
+runner = "cmd:{dir_script}"
+
+[runtime]
+max_concurrent_turns = 2
+default_turns_budget = 10
+turn_timeout_seconds = 60
+poll_interval_ms = 50
+
+[verify]
+commands = ["true"]
+
+[roles.default]
+runner = "sh:cat >/dev/null"
+"#,
+            dir_script = dir_script.display()
+        )
+    };
+
+    write_config(&root, &make_config("interactive"));
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let ticket = director
+        .ticket_create("Director cross-channel test", "Spec", "ready", None)
+        .unwrap();
+    let build = director
+        .build_start(&ticket.id, Some("dir-wake"), None)
+        .unwrap();
+    let build_ch = format!("build-{}", build.slug);
+    let lead_actor = format!("lead:{}", build.slug);
+    let lead =
+        Service::for_repo(root.clone(), lead_actor.clone(), Some(build.slug.clone())).unwrap();
+
+    // Acknowledge any initial repo-channel activity (e.g., #intake ticket ready notice) so
+    // repo channels are completely quiet when testing cross-channel #build-<slug> mentions.
+    let _ = director.inbox(Some("director"), true).unwrap();
+
+    let board = Board::open_and_init(&board_db_path(&root)).unwrap();
+    let before_build_cursor = board.get_cursor("director", &build_ch).unwrap();
+
+    // Subcase A: interactive `ab inbox` surfaces non-repo wake messages and clears on --ack
+    // without advancing director's external-channel cursor.
+    let inbox_msg = lead
+        .msg_post(
+            &build_ch,
+            "@director please check build-channel escalation A",
+            None,
+            &[],
+        )
+        .unwrap();
+
+    let peek = director.inbox(Some("director"), false).unwrap();
+    assert_eq!(peek.pending_wakes.len(), 1);
+    assert!(
+        peek.unread.iter().any(|ch| {
+            ch.channel_id == build_ch
+                && ch
+                    .messages
+                    .iter()
+                    .any(|m| m.id == inbox_msg.id && m.body.contains("build-channel escalation A"))
+        }),
+        "expected #{build_ch} message in director inbox: {peek:?}"
+    );
+
+    let acked = director.inbox(Some("director"), true).unwrap();
+    assert_eq!(acked.pending_wakes.len(), 1);
+    assert!(
+        acked
+            .unread
+            .iter()
+            .any(|ch| ch.channel_id == build_ch && ch.messages.len() == 1)
+    );
+
+    let after_ack = director.inbox(Some("director"), false).unwrap();
+    assert!(after_ack.unread.is_empty());
+    assert!(after_ack.pending_wakes.is_empty());
+    assert_eq!(
+        board.get_cursor("director", &build_ch).unwrap(),
+        before_build_cursor,
+        "ab inbox --ack must not advance non-repo actor_cursors"
+    );
+
+    // Subcase B: reactive Director wakes on non-repo `@director` mention and receives the
+    // message under `## Cross-Channel Mentions / Directives` without advancing non-repo cursors.
+    fs::write(root.join(CONFIG_FILE), make_config("reactive")).unwrap();
+    let cfg = Config::load(&root).unwrap();
+    let mut sup = Supervisor::new(root.clone(), cfg);
+    // Drain initial lead kickoff turn first so only the reactive director turn runs next.
+    wait_until_idle(&mut sup, 60);
+    assert!(!capture_dir.join("dir-1.txt").exists());
+
+    let reactive_body = "@director need reactive guidance in build channel B";
+    let reactive_msg = lead.msg_post(&build_ch, reactive_body, None, &[]).unwrap();
+
+    wait_until_idle(&mut sup, 60);
+    let captured = fs::read_to_string(capture_dir.join("dir-1.txt")).unwrap();
+    assert!(captured.contains("## Cross-Channel Mentions / Directives"));
+    assert!(captured.contains(&format!(
+        "[#{}] #{build_ch} `{lead_actor}`",
+        reactive_msg.id
+    )));
+    assert!(captured.contains(reactive_body));
+    assert!(
+        board
+            .list_pending_wakes(Some("director"))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        board.get_cursor("director", &build_ch).unwrap(),
+        before_build_cursor,
+        "reactive director dispatch must not mutate non-repo actor_cursors"
+    );
+}

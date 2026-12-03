@@ -304,11 +304,33 @@ pub fn launch_interactive_director(
     Ok(status?.code().unwrap_or(0))
 }
 
+fn format_cross_channel_section(messages: &[Message]) -> String {
+    if messages.is_empty() {
+        return String::new();
+    }
+    let body = messages
+        .iter()
+        .map(|m| {
+            let thread = m
+                .thread_id
+                .map(|t| format!(" (thread #{t})"))
+                .unwrap_or_default();
+            format!(
+                "[#{}] #{}{} `{}` ({}):\n{}",
+                m.id, m.channel_id, thread, m.author, m.created_at, m.body
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n---\n\n");
+    format!("\n\n## Cross-Channel Mentions / Directives\n{body}")
+}
+
 pub fn compose_lead_prompt(
     repo_root: &Path,
     build: &Build,
     pinned_summary: Option<&str>,
     unread_messages: &[Message],
+    cross_channel_messages: &[Message],
     jobs: &[SpecialistJob],
 ) -> Result<String> {
     let skill = skills::load_skill(repo_root, "lead")?;
@@ -352,6 +374,8 @@ pub fn compose_lead_prompt(
             .join("\n\n---\n\n")
     };
 
+    let cross_channel_section = format_cross_channel_section(cross_channel_messages);
+
     Ok(format!(
         r#"{skill}
 
@@ -375,7 +399,7 @@ pub fn compose_lead_prompt(
 {jobs_block}
 
 ## New / Unread Messages in `#{ch}`
-{msgs_block}
+{msgs_block}{cross_channel_section}
 
 ---
 
@@ -459,6 +483,7 @@ pub fn compose_reactive_director_prompt(
     repo_root: &Path,
     builds: &[Build],
     unread_blocks: &[(String, Vec<Message>)],
+    cross_channel_messages: &[Message],
 ) -> Result<String> {
     let skill = skills::load_skill(repo_root, "director")?;
     let builds_block = if builds.is_empty() {
@@ -493,8 +518,15 @@ pub fn compose_reactive_director_prompt(
         msgs = "(no unread messages)".to_string();
     }
 
+    let cross_channel_section = format_cross_channel_section(cross_channel_messages);
+    let msgs_rendered = if cross_channel_section.is_empty() {
+        msgs.as_str()
+    } else {
+        msgs.trim_end_matches('\n')
+    };
+
     Ok(format!(
-        "{skill}\n\n---\n\n## Active Builds\n{builds_block}\n\n## Unread Messages\n{msgs}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab build budget`, `ab timer set`), then exit cleanly.\n"
+        "{skill}\n\n---\n\n## Active Builds\n{builds_block}\n\n## Unread Messages\n{msgs_rendered}{cross_channel_section}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab build budget`, `ab timer set`), then exit cleanly.\n"
     ))
 }
 
@@ -718,6 +750,118 @@ mod tests {
         assert!(
             !marker.exists(),
             "runner child must not be spawned when timeout overflows monotonic clock"
+        );
+    }
+
+    fn sample_build() -> Build {
+        Build {
+            id: "bld_test123".into(),
+            slug: "demo".into(),
+            ticket_id: Some("T-5".into()),
+            target_branch: "main-v2".into(),
+            branch: "ab/demo".into(),
+            worktree_path: "/tmp/demo".into(),
+            status: "active".into(),
+            stage: "coding".into(),
+            summary: "Working".into(),
+            head_sha: Some("deadbeef".into()),
+            verify_receipt_id: None,
+            verify_sha: None,
+            verify_status: "none".into(),
+            blocked_reason: None,
+            turns_used: 1,
+            turns_budget: 10,
+            merge_approved_by: None,
+            merge_approved_sha: None,
+            merge_approved_at: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    fn sample_message(
+        id: i64,
+        channel_id: &str,
+        thread_id: Option<i64>,
+        author: &str,
+        body: &str,
+    ) -> Message {
+        Message {
+            id,
+            channel_id: channel_id.into(),
+            thread_id,
+            author: author.into(),
+            body: body.into(),
+            mentions: Vec::new(),
+            attachments: Vec::new(),
+            created_at: "2026-01-02T03:04:05Z".into(),
+        }
+    }
+
+    #[test]
+    fn compose_lead_prompt_renders_cross_channel_section_only_when_present() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let build = sample_build();
+
+        let without = compose_lead_prompt(tmp.path(), &build, None, &[], &[], &[]).unwrap();
+        assert!(!without.contains("## Cross-Channel Mentions / Directives"));
+
+        let cross = vec![
+            sample_message(
+                42,
+                "merges",
+                Some(10),
+                "director",
+                "@lead:demo please rebase onto main-v2",
+            ),
+            sample_message(43, "escalations", None, "user", "@lead:demo priority check"),
+        ];
+        let with = compose_lead_prompt(tmp.path(), &build, None, &[], &cross, &[]).unwrap();
+        assert!(with.contains("## Cross-Channel Mentions / Directives"));
+        assert!(with.contains(
+            "[#42] #merges (thread #10) `director` (2026-01-02T03:04:05Z):\n@lead:demo please rebase onto main-v2"
+        ));
+        assert!(with.contains(
+            "[#43] #escalations `user` (2026-01-02T03:04:05Z):\n@lead:demo priority check"
+        ));
+        assert!(with.contains("\n\n---\n\n[#43]"));
+    }
+
+    #[test]
+    fn compose_reactive_director_prompt_renders_cross_channel_section_only_when_present() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let builds = vec![sample_build()];
+        let unread_blocks = vec![(
+            "merges".to_string(),
+            vec![sample_message(
+                11,
+                "merges",
+                None,
+                "lead:demo",
+                "ready to merge",
+            )],
+        )];
+
+        let without =
+            compose_reactive_director_prompt(tmp.path(), &builds, &unread_blocks, &[]).unwrap();
+        assert!(!without.contains("## Cross-Channel Mentions / Directives"));
+
+        let cross = vec![sample_message(
+            55,
+            "build-demo",
+            Some(9),
+            "lead:demo",
+            "@director need approval on scope",
+        )];
+        let with =
+            compose_reactive_director_prompt(tmp.path(), &builds, &unread_blocks, &cross).unwrap();
+        assert!(with.contains("## Cross-Channel Mentions / Directives"));
+        assert!(with.contains(
+            "[#55] #build-demo (thread #9) `lead:demo` (2026-01-02T03:04:05Z):\n@director need approval on scope"
+        ));
+        assert!(
+            !with.contains("\n\n\n## Cross-Channel Mentions / Directives"),
+            "spacing before cross-channel section should not contain excess blank lines:\n{with}"
         );
     }
 }

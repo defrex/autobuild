@@ -38,7 +38,7 @@ Append-only prose + structured attachments.
 - `thread_id INTEGER REFERENCES messages(id)` (NULL for top-level messages)
 - `author TEXT NOT NULL` (verified actor identity: `user`, `director`, `lead:<slug>`, `planner:<slug>`, `coder:<slug>`, `code-reviewer:<slug>`, `tester:<slug>`, `system`)
 - `body TEXT NOT NULL` (markdown prose)
-- `mentions_json TEXT NOT NULL DEFAULT '[]'` (parsed `@handle` targets)
+- `mentions_json TEXT NOT NULL DEFAULT '[]'` (markdown code-aware parsed `@handle` targets: ignores fenced code blocks ```` ``` ```` / `~~~` and inline code spans with CommonMark backslash-escape parity, deduplicates in order of appearance, and handles unclosed backticks/fences gracefully in linear time)
 - `attachments_json TEXT NOT NULL DEFAULT '[]'` (typed links: `{kind: "receipt"|"artifact"|"commit"|"ticket", ref: "..."}`)
 - `created_at TEXT NOT NULL`
 
@@ -137,7 +137,7 @@ Execution queue for Specialists spawned by a Build Lead, plus full telemetry for
 ## 3. Channel Context Compaction
 
 To keep fresh reactive turns fast and bounded on long builds:
-1. Each `lead` turn receives: its `lead` skill, the current `builds` row, `channels.pinned_summary` (if set), any active/recently-finished `specialist_jobs`, and all unread messages since `actor_cursors.last_read_message_id` (capped with a tail window if huge).
+1. Each `lead` turn receives: its `lead` skill, the current `builds` row, `channels.pinned_summary` (if set), any active/recently-finished `specialist_jobs`, all unread messages in `#build-<slug>` since `actor_cursors.last_read_message_id` (capped with a tail window if huge), and — under `## Cross-Channel Mentions / Directives` — any deduplicated, non-self-authored messages outside `#build-<slug>` referenced by the turn's claimed wakes (e.g., `@lead:<slug>` directives in `#merges` or `#escalations`), without mutating `actor_cursors` on those external channels. Reactive `director` turns similarly receive non-repo wake-referenced messages (e.g., an explicit `@director` mention inside `#build-<slug>`) under `## Cross-Channel Mentions / Directives` without mutating non-repo `actor_cursors`.
 2. The `lead` SOP instructs the Lead to update `channels.pinned_summary` (`ab msg pin-summary ...`) whenever a major phase settles (e.g., plan approved, code review round complete), and agents can inspect older history on demand via `ab msg read`.
 
 ---
@@ -159,7 +159,7 @@ Every command below is implemented over a clean internal Rust service layer (`au
 | `ab up` | `user` | Starts the local supervisor daemon (runs reactive `lead` wakes, `specialist_jobs`, `timers`; respects `director` mode). |
 | `ab director` | `user` | Launches the configured native interactive CLI (`claude`, `codex`, `agy`) with `AB_ACTOR=director` and the `director` skill loaded. |
 | `ab status` | `user`, `director` | Renders concise overview of all active/recent Builds, running turns, pending merges, and escalations. |
-| `ab inbox` | `director`, `user` | Shows unread messages across `#merges`, `#escalations`, `#intake`, and `#general` (updates read cursor when acknowledged). |
+| `ab inbox` | `director`, `user` | Shows unread messages across `#merges`, `#escalations`, `#intake`, and `#general`, plus any non-repo messages referenced by pending wakes (e.g., `@director` mentions in `#build-<slug>`). With `--ack`, advances repo-channel read cursors and completes pending wakes without mutating non-repo cursors. |
 | `ab wait --for <actor> [--timeout <s>]` | `director`, `user` | Blocks until a new Wake or unread message arrives for `<actor>` (or timeout expires), printing the trigger so an interactive Director can monitor live builds without polling loops. |
 | `ab ticket create\|list\|show\|update` | `user`, `director` | Manages local bootstrap tickets in the Board. |
 | `ab build start <ticket_id> [--slug <slug>] [--target <branch>]` | `director`, `user` | Acquires ticket lease, creates Git worktree + `ab/<slug>` branch + `#build-<slug>` channel + `builds` row, and enqueues initial Wake for `lead:<slug>`. |

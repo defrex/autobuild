@@ -8,6 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use uuid::Uuid;
 
 use crate::board::{Board, PostOptions, REPO_CHANNELS, build_channel_id};
 use crate::config::{CONFIG_FILE, Config, DirectorMode, board_db_path};
@@ -544,15 +545,16 @@ impl Supervisor {
         }
 
         let lease_key = format!("turn:{target}");
+        let lease_holder = format!("supervisor:{}", &Uuid::new_v4().simple().to_string()[..12]);
         let lease_ttl = self.turn_lease_ttl_seconds()?;
-        let got = board.acquire_lease(&lease_key, "supervisor", lease_ttl)?;
+        let got = board.acquire_lease(&lease_key, &lease_holder, lease_ttl)?;
         if !got {
             return Ok(false);
         }
 
         let claimed = board.claim_wakes_for_target(&target)?;
         if claimed.is_empty() {
-            let _ = board.release_lease(&lease_key, Some("supervisor"));
+            let _ = board.release_lease(&lease_key, Some(&lease_holder));
             return Ok(false);
         }
         let wake_ids: Vec<i64> = claimed.iter().map(|w| w.id).collect();
@@ -566,6 +568,7 @@ impl Supervisor {
             .into_iter()
             .filter(|m| m.author != target)
             .collect();
+        let cross_channel_msgs = board.cross_channel_wake_messages(&claimed, &target, &[&ch])?;
         let channel = board.get_channel(&ch)?;
         let jobs = board.list_specialist_jobs(Some(&build.id), None)?;
         let prompt = compose_lead_prompt(
@@ -573,6 +576,7 @@ impl Supervisor {
             &build,
             channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
             &unread,
+            &cross_channel_msgs,
             &jobs,
         )?;
 
@@ -657,7 +661,7 @@ impl Supervisor {
                     if let Err(err) = b.complete_wakes(&wake_ids) {
                         eprintln!("[ab up] failed to complete wakes for `{target}`: {err:#}");
                     }
-                    if let Err(err) = b.release_lease(&lease_key, Some("supervisor")) {
+                    if let Err(err) = b.release_lease(&lease_key, Some(&lease_holder)) {
                         eprintln!("[ab up] failed to release lease `{lease_key}`: {err:#}");
                     }
                 }
@@ -676,15 +680,16 @@ impl Supervisor {
     fn dispatch_reactive_director(&self, board: &mut Board, db_path: &Path) -> Result<bool> {
         let target = "director".to_string();
         let lease_key = "turn:director".to_string();
+        let lease_holder = format!("supervisor:{}", &Uuid::new_v4().simple().to_string()[..12]);
         let lease_ttl = self.turn_lease_ttl_seconds()?;
-        let got = board.acquire_lease(&lease_key, "supervisor", lease_ttl)?;
+        let got = board.acquire_lease(&lease_key, &lease_holder, lease_ttl)?;
         if !got {
             return Ok(false);
         }
 
         let claimed = board.claim_wakes_for_target(&target)?;
         if claimed.is_empty() {
-            let _ = board.release_lease(&lease_key, Some("supervisor"));
+            let _ = board.release_lease(&lease_key, Some(&lease_holder));
             return Ok(false);
         }
         let wake_ids: Vec<i64> = claimed.iter().map(|w| w.id).collect();
@@ -707,7 +712,14 @@ impl Supervisor {
             }
         }
 
-        let prompt = compose_reactive_director_prompt(&self.repo_root, &builds, &unread_blocks)?;
+        let cross_channel_msgs =
+            board.cross_channel_wake_messages(&claimed, &target, REPO_CHANNELS)?;
+        let prompt = compose_reactive_director_prompt(
+            &self.repo_root,
+            &builds,
+            &unread_blocks,
+            &cross_channel_msgs,
+        )?;
         let runner_cfg = self.config.resolve_role("director");
         let turn_run = board.start_turn_run(
             &target,
@@ -781,7 +793,7 @@ impl Supervisor {
                     if let Err(err) = b.complete_wakes(&wake_ids) {
                         eprintln!("[ab up] failed to complete wakes for `{target}`: {err:#}");
                     }
-                    if let Err(err) = b.release_lease(&lease_key, Some("supervisor")) {
+                    if let Err(err) = b.release_lease(&lease_key, Some(&lease_holder)) {
                         eprintln!("[ab up] failed to release lease `{lease_key}`: {err:#}");
                     }
                 }

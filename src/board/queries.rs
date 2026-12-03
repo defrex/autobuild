@@ -1,3 +1,5 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+
 use anyhow::{Context, Result, bail};
 use chrono::{Datelike, Duration as ChronoDuration, Utc};
 use rusqlite::{OptionalExtension, Row, params};
@@ -9,13 +11,161 @@ use super::{
     normalize_channel_id, now_rfc3339,
 };
 
+fn strip_blockquote_and_indent(line: &str) -> (usize, &str) {
+    let mut rest = line.trim_start_matches([' ', '\t']);
+    let mut bq_depth = 0;
+    while let Some(after) = rest.strip_prefix('>') {
+        bq_depth += 1;
+        rest = after.trim_start_matches([' ', '\t']);
+    }
+    (bq_depth, rest)
+}
+
+fn strip_inline_code_spans(para: &str) -> String {
+    let bytes = para.as_bytes();
+    // Single O(N) pre-pass indexing maximal raw backtick runs by length.
+    // Per CommonMark, backslashes are literal inside open code spans, so valid closing
+    // delimiters are always maximal contiguous raw backtick runs of exact length `k`.
+    let mut runs_by_len: HashMap<usize, (Vec<(usize, usize)>, usize)> = HashMap::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let len = i - start;
+            runs_by_len
+                .entry(len)
+                .or_insert_with(|| (Vec::new(), 0))
+                .0
+                .push((start, i));
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut out = String::with_capacity(para.len());
+    let mut pos = 0;
+    let mut literal_start = 0;
+
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\\' => {
+                // Consume escaped backslash pairs (`\\`) and escaped backticks (`\``) outside
+                // code spans so even consecutive backslash runs leave a following backtick
+                // unescaped, while odd runs escape only the immediately following backtick.
+                if pos + 1 < bytes.len() && matches!(bytes[pos + 1], b'\\' | b'`') {
+                    pos += 2;
+                } else {
+                    pos += 1;
+                }
+            }
+            b'`' => {
+                let run_start = pos;
+                while pos < bytes.len() && bytes[pos] == b'`' {
+                    pos += 1;
+                }
+                let k = pos - run_start;
+                let mut matched_end = None;
+                if let Some((runs, next_idx)) = runs_by_len.get_mut(&k) {
+                    while *next_idx < runs.len() && runs[*next_idx].0 < pos {
+                        *next_idx += 1;
+                    }
+                    if *next_idx < runs.len() {
+                        matched_end = Some(runs[*next_idx].1);
+                        *next_idx += 1;
+                    }
+                }
+                if let Some(close_end) = matched_end {
+                    if literal_start < run_start {
+                        out.push_str(&para[literal_start..run_start]);
+                    }
+                    out.push(' ');
+                    pos = close_end;
+                    literal_start = close_end;
+                }
+            }
+            _ => {
+                pos += 1;
+            }
+        }
+    }
+
+    if literal_start < bytes.len() {
+        out.push_str(&para[literal_start..]);
+    }
+    out
+}
+
+fn flush_paragraph(para: &mut String, out: &mut String) {
+    if !para.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&strip_inline_code_spans(para));
+        para.clear();
+    }
+}
+
+fn strip_markdown_code(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut para = String::new();
+    let mut fence: Option<(u8, usize, usize)> = None;
+
+    for line in body.lines() {
+        let (line_bq_depth, rest) = strip_blockquote_and_indent(line);
+
+        if let Some((fbyte, flen, bq_depth)) = fence {
+            if line_bq_depth < bq_depth {
+                // Exited the enclosing blockquote container; fall through as prose.
+                fence = None;
+            } else {
+                let count = rest.bytes().take_while(|&b| b == fbyte).count();
+                if count >= flen && rest[count..].trim().is_empty() {
+                    fence = None;
+                }
+                continue;
+            }
+        }
+
+        let bt_count = rest.bytes().take_while(|&b| b == b'`').count();
+        if bt_count >= 3 && !rest[bt_count..].contains('`') {
+            flush_paragraph(&mut para, &mut out);
+            fence = Some((b'`', bt_count, line_bq_depth));
+            continue;
+        }
+
+        let tilde_count = rest.bytes().take_while(|&b| b == b'~').count();
+        if tilde_count >= 3 {
+            flush_paragraph(&mut para, &mut out);
+            fence = Some((b'~', tilde_count, line_bq_depth));
+            continue;
+        }
+
+        if rest.trim().is_empty() {
+            flush_paragraph(&mut para, &mut out);
+            continue;
+        }
+
+        if !para.is_empty() {
+            para.push('\n');
+        }
+        para.push_str(rest);
+    }
+
+    flush_paragraph(&mut para, &mut out);
+    out
+}
+
 pub fn parse_mentions(body: &str) -> Vec<String> {
+    let stripped = strip_markdown_code(body);
     let mut out = Vec::new();
-    for token in body.split_whitespace() {
+    for token in stripped.split_whitespace() {
         let trimmed = token.trim_matches(|c: char| {
             matches!(
                 c,
-                '(' | ')' | '[' | ']' | ',' | '.' | ':' | ';' | '!' | '?' | '"' | '\'' | '`'
+                '(' | ')' | '[' | ']' | ',' | '.' | ':' | ';' | '!' | '?' | '"' | '\''
             )
         });
         if let Some(handle) = trimmed.strip_prefix('@')
@@ -1187,6 +1337,41 @@ impl Board {
         Ok(())
     }
 
+    pub fn cross_channel_wake_messages(
+        &self,
+        wakes: &[Wake],
+        actor: &str,
+        covered_channels: &[&str],
+    ) -> Result<Vec<Message>> {
+        let covered: HashSet<String> = covered_channels
+            .iter()
+            .map(|c| normalize_channel_id(c))
+            .collect();
+        let mut msg_ids = BTreeSet::new();
+        for wake in wakes {
+            let Some(mid) = wake.message_id else {
+                continue;
+            };
+            if let Some(cid) = wake.channel_id.as_deref()
+                && covered.contains(&normalize_channel_id(cid))
+            {
+                continue;
+            }
+            msg_ids.insert(mid);
+        }
+
+        let mut out = Vec::new();
+        for mid in msg_ids {
+            if let Some(msg) = self.get_message(mid)?
+                && msg.author != actor
+                && !covered.contains(&normalize_channel_id(&msg.channel_id))
+            {
+                out.push(msg);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn set_timer(
         &mut self,
         target: &str,
@@ -1858,5 +2043,259 @@ mod tests {
 
         assert!(board.acquire_lease("turn:test", "holder", 60).unwrap());
         assert!(board.get_active_lease("turn:test").unwrap().is_some());
+    }
+
+    #[test]
+    fn parse_mentions_ignores_inline_and_fenced_code_and_handles_edge_cases() {
+        // Normal prose mentions with punctuation, deduplication, and order preservation.
+        assert_eq!(
+            parse_mentions(
+                "Hey (@director), please check [@lead:my-slug] with @lead, \"@director:\" and '@user_1'! Ignore @, email@example.com, and @bad/slug."
+            ),
+            vec!["director", "lead:my-slug", "lead", "user_1"]
+        );
+
+        // Single-backtick and multi-backtick inline code spans.
+        assert_eq!(
+            parse_mentions("Quoted `@director` and `@lead:foo`"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parse_mentions(
+                "Double ``@director`` and `` ` @lead ` `` and triple ```@user``` and quad ````@lead:bar````"
+            ),
+            Vec::<String>::new()
+        );
+        // Line-start triple-backtick inline span is NOT treated as an unclosed fenced block.
+        assert_eq!(
+            parse_mentions("```@director```\nNext line mentions @lead:real"),
+            vec!["lead:real"]
+        );
+        // Adjacent non-space inline spans do not merge surrounding prose tokens.
+        assert_eq!(
+            parse_mentions("foo`@director`bar @director`code`@lead:next"),
+            vec!["director", "lead:next"]
+        );
+        // Multi-line single-paragraph inline code span.
+        assert_eq!(
+            parse_mentions("See `line one\n@director\nline three` then @user"),
+            vec!["user"]
+        );
+
+        // Fenced code blocks: backticks, info strings, tildes, nested fences, trailing text on closer.
+        let fenced_backticks = "\
+Before @director
+```rust
+let msg = \"@lead:inside\";
+```
+After @user";
+        assert_eq!(parse_mentions(fenced_backticks), vec!["director", "user"]);
+
+        let fenced_tildes = "\
+~~~bash
+echo @director
+~~~
+Prose @lead:after";
+        assert_eq!(parse_mentions(fenced_tildes), vec!["lead:after"]);
+
+        let nested_and_bad_closer = "\
+````markdown
+```
+@director
+``` not-a-closer
+~~~
+@lead:still-inside
+````
+Outside @lead:outside";
+        assert_eq!(parse_mentions(nested_and_bad_closer), vec!["lead:outside"]);
+
+        // List-indented fences, blockquoted fences, exiting blockquote container, and CRLF endings.
+        let indented_and_bq = "\
+- item:\r\n\
+  ```text\r\n\
+  @director\r\n\
+  ```\r\n\
+> ```\r\n\
+> @lead:bq-inside\r\n\
+> ```\r\n\
+> > ~~~\r\n\
+> > @lead:unclosed-bq\r\n\
+Unquoted prose @lead:recovered\r\n";
+        assert_eq!(parse_mentions(indented_and_bq), vec!["lead:recovered"]);
+
+        // Unclosed backticks, paragraph boundaries, glued unclosed backtick, unclosed fence at EOF.
+        assert_eq!(
+            parse_mentions("Unclosed ` here and @director in prose"),
+            vec!["director"]
+        );
+        assert_eq!(
+            parse_mentions("Unclosed `` before `@lead` and @director"),
+            vec!["director"]
+        );
+        assert_eq!(
+            parse_mentions("Para 1 has unclosed `\n\nPara 2 has @director\n\nPara 3 has stray `"),
+            vec!["director"]
+        );
+        assert_eq!(
+            parse_mentions("Glued unclosed `@director should not parse"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parse_mentions("Before @director\n```rust\n@lead:eof-inside\n"),
+            vec!["director"]
+        );
+
+        // Empty, backtick-only, and multibyte UTF-8 inputs.
+        assert_eq!(parse_mentions(""), Vec::<String>::new());
+        assert_eq!(parse_mentions("`````"), Vec::<String>::new());
+        assert_eq!(
+            parse_mentions("λ ✓ @director `code ✓ @lead` 🎉 @user"),
+            vec!["director", "user"]
+        );
+
+        // Large unmatched-run regression input completes linearly and parses trailing mention.
+        let mut pathological = String::new();
+        for n in 1..=1500 {
+            let ticks = if n % 2 == 0 { "``" } else { "`" };
+            pathological.push_str(ticks);
+            pathological.push(' ');
+        }
+        // Make counts odd so runs remain unmatched, plus distinct unmatched lengths.
+        pathological.push_str("```` ````` @director");
+        assert_eq!(parse_mentions(&pathological), vec!["director"]);
+    }
+
+    #[test]
+    fn parse_mentions_backslash_escape_parity_table() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            // 1..4 backslashes before single-backtick delimiters.
+            ("1 backslash + 1 tick", r"\` @director `", &["director"]),
+            ("2 backslashes + 1 tick", r"\\` @director `", &[]),
+            ("3 backslashes + 1 tick", r"\\\` @director `", &["director"]),
+            ("4 backslashes + 1 tick", r"\\\\` @director `", &[]),
+            // 1..4 backslashes before double-backtick delimiters.
+            (
+                "1 backslash + 2 ticks + 2-tick closer",
+                r"\`` @director ``",
+                &["director"],
+            ),
+            (
+                "1 backslash + 2 ticks + 1-tick closer",
+                r"\`` @director `",
+                &[],
+            ),
+            ("2 backslashes + 2 ticks", r"\\`` @director ``", &[]),
+            (
+                "3 backslashes + 2 ticks + 2-tick closer",
+                r"\\\`` @director ``",
+                &["director"],
+            ),
+            (
+                "3 backslashes + 2 ticks + 1-tick closer",
+                r"\\\`` @director `",
+                &[],
+            ),
+            ("4 backslashes + 2 ticks", r"\\\\`` @director ``", &[]),
+            // 1..4 backslashes before triple-backtick inline delimiters.
+            (
+                "1 backslash + 3 ticks + 3-tick closer",
+                r"x \``` @director ```",
+                &["director"],
+            ),
+            (
+                "1 backslash + 3 ticks + 2-tick closer",
+                r"x \``` @director ``",
+                &[],
+            ),
+            ("2 backslashes + 3 ticks", r"x \\``` @director ```", &[]),
+            (
+                "3 backslashes + 3 ticks + 3-tick closer",
+                r"x \\\``` @director ```",
+                &["director"],
+            ),
+            (
+                "3 backslashes + 3 ticks + 2-tick closer",
+                r"x \\\``` @director ``",
+                &[],
+            ),
+            ("4 backslashes + 3 ticks", r"x \\\\``` @director ```", &[]),
+            // Literal backslash before closer inside open code span (never escapes closer).
+            (
+                "literal backslash before 1-tick closer",
+                r"`@director \`",
+                &[],
+            ),
+            (
+                "literal backslash before 2-tick closer",
+                r"`` @director \``",
+                &[],
+            ),
+        ];
+
+        for &(label, input, expected) in cases {
+            let expected_vec: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(
+                parse_mentions(input),
+                expected_vec,
+                "case `{label}` failed for input: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn cross_channel_wake_messages_dedups_orders_and_filters() {
+        let (_dir, mut board) = temp_board();
+        let _build = board
+            .create_build("alpha", None, "main-v2", "ab/alpha", "/tmp/alpha", None, 10)
+            .unwrap();
+
+        let m_build = board
+            .post_message("build-alpha", None, "director", "inside build channel", &[])
+            .unwrap();
+        let m_merges_1 = board
+            .post_message("merges", None, "director", "rebase directive 1", &[])
+            .unwrap();
+        let m_self = board
+            .post_message("escalations", None, "lead:alpha", "self-authored post", &[])
+            .unwrap();
+        let m_esc_2 = board
+            .post_message("escalations", None, "user", "urgent escalation 2", &[])
+            .unwrap();
+
+        let make_wake = |id: i64, channel_id: Option<&str>, message_id: Option<i64>| Wake {
+            id,
+            target: "lead:alpha".to_string(),
+            reason: "mention".to_string(),
+            channel_id: channel_id.map(str::to_string),
+            message_id,
+            status: "running".to_string(),
+            created_at: now_rfc3339(),
+            processed_at: None,
+        };
+
+        let wakes = vec![
+            // Out-of-order external message + duplicate reference.
+            make_wake(1, Some("escalations"), Some(m_esc_2.id)),
+            make_wake(2, Some("#escalations"), Some(m_esc_2.id)),
+            // Covered channel with Some(channel_id) (with '#' prefix).
+            make_wake(3, Some("#build-alpha"), Some(m_build.id)),
+            // Covered channel with None channel_id -> still filtered via loaded msg.channel_id.
+            make_wake(4, None, Some(m_build.id)),
+            // External message with None channel_id -> resolved and included.
+            make_wake(5, None, Some(m_merges_1.id)),
+            // Self-authored external message -> filtered out.
+            make_wake(6, Some("escalations"), Some(m_self.id)),
+            // Missing message_id or nonexistent row -> skipped gracefully.
+            make_wake(7, Some("merges"), None),
+            make_wake(8, Some("merges"), Some(999_999)),
+        ];
+
+        let msgs = board
+            .cross_channel_wake_messages(&wakes, "lead:alpha", &["build-alpha"])
+            .unwrap();
+        let ids: Vec<i64> = msgs.iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec![m_merges_1.id, m_esc_2.id]);
+        assert_eq!(msgs[0].channel_id, "merges");
+        assert_eq!(msgs[1].channel_id, "escalations");
     }
 }
