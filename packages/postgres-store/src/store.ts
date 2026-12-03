@@ -82,10 +82,13 @@ import {
 import {
   applyOptimizationMaintenance,
   planOptimizationMaintenance,
+  resolveLandingQuery,
   resolveRelatedBuildQuery,
   resolveSlotIdle,
   resolveWorkBuildQuery,
   workBuildFromRow,
+  type LandingEntry,
+  type LandingQuery,
   type RelatedBuild,
   type RelatedBuildQuery,
   type SlotIdleVerdict,
@@ -94,6 +97,9 @@ import {
   type WorkBuildRow,
 } from '@defrex/autobuild/store-adapter'
 import {
+  LANDING_REVISION_SQL,
+  landingFromRow,
+  landingsQuery,
   OPTIMIZATION_GAP_SQL,
   relatedBuildsQuery,
   WAKE_FEED_SQL,
@@ -539,6 +545,22 @@ export class PostgresBuildStore implements BuildStore {
     return this.run(async (q) =>
       ((await q.unsafe(text, params)) as { slug: string }[]).map((row) => ({ slug: row.slug })),
     )
+  }
+
+  async listLandings(repo: string, query: LandingQuery): Promise<LandingEntry[]> {
+    const { sql: text, params } = landingsQuery(repo, resolveLandingQuery(query))
+    return this.run(async (q) =>
+      (
+        (await q.unsafe(text, params)) as { slug: string; sha: string; contribution: unknown }[]
+      ).map(landingFromRow),
+    )
+  }
+
+  async getRepoLandingRevision(repo: string): Promise<string> {
+    return this.run(async (q) => {
+      const rows = (await q.unsafe(LANDING_REVISION_SQL, [repo])) as { revision: string }[]
+      return rows[0] ? String(rows[0].revision) : '0'
+    })
   }
 
   async recordSlotIdle(repo: string, slug: string, verdict: SlotIdleVerdict): Promise<boolean> {

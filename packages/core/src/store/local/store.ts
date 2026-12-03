@@ -43,8 +43,12 @@ import {
   type WorkBuild,
   type WorkBuildQuery,
 } from '../wake-index'
+import { resolveLandingQuery, type LandingEntry, type LandingQuery } from '../landing-index'
 import {
   ensureDispatchFacts,
+  LANDING_REVISION_SQL,
+  landingFromRow,
+  landingsQuery,
   OPTIMIZATION_GAP_SQL,
   WAKE_FEED_SQL,
   relatedBuildsQuery,
@@ -1184,6 +1188,24 @@ export class SqliteBuildStore implements BuildStore {
   async recordSlotIdle(repo: string, slug: string, verdict: SlotIdleVerdict): Promise<boolean> {
     const { position, rules } = resolveSlotIdle(verdict)
     return this.sqlite.query(SLOT_IDLE_SQL).run(slug, repo, rules, BigInt(position)).changes > 0
+  }
+
+  async listLandings(repo: string, query: LandingQuery): Promise<LandingEntry[]> {
+    const { sql: text, params } = landingsQuery(repo, resolveLandingQuery(query))
+    return (
+      this.sqlite.query(text).all(...params) as {
+        slug: string
+        sha: string
+        contribution: string | null
+      }[]
+    ).map(landingFromRow)
+  }
+
+  async getRepoLandingRevision(repo: string): Promise<string> {
+    return (
+      this.sqlite.query<{ revision: string }, [string]>(LANDING_REVISION_SQL).get(repo)?.revision ??
+      '0'
+    )
   }
 
   async listBuildsPage(repo: string, opts: BuildPageOptions = {}): Promise<BuildPage> {

@@ -74,6 +74,8 @@ import type {
   ChangedBuildsOptions,
   MergedBuildPage,
   MergedBuildPageOptions,
+  LandingEntry,
+  LandingQuery,
   RelatedBuild,
   RelatedBuildQuery,
   SlotIdleVerdict,
@@ -337,6 +339,14 @@ export class RepoViewStore implements BuildStore {
 
   recordSlotIdle(repo: string, slug: string, verdict: SlotIdleVerdict): Promise<boolean> {
     return this.backing.recordSlotIdle(repo, slug, verdict)
+  }
+
+  listLandings(repo: string, query: LandingQuery): Promise<LandingEntry[]> {
+    return this.backing.listLandings(repo, query)
+  }
+
+  getRepoLandingRevision(repo: string): Promise<string> {
+    return this.backing.getRepoLandingRevision(repo)
   }
 
   listBuildsPage(repo: string, opts?: BuildPageOptions): Promise<BuildPage> {

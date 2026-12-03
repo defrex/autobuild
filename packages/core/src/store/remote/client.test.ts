@@ -1763,6 +1763,11 @@ describe('changed-builds feed and paged listing compatibility', () => {
       capability: 'relatedBuilds',
       act: (store: RemoteBuildStore) => store.listRelatedBuilds('org/repo', { childrenOf: 'n' }),
     },
+    {
+      route: 'landing-revision',
+      capability: 'landingRevision',
+      act: (store: RemoteBuildStore) => store.getRepoLandingRevision('org/repo'),
+    },
   ] as const
   for (const operation of operations)
     for (const [status, kind, error] of unsupported)
@@ -1855,6 +1860,51 @@ describe('changed-builds feed and paged listing compatibility', () => {
     ])
     answers.push(Response.json({ recorded: true }))
     expect(await store.recordSlotIdle('org/repo', 'a', verdict)).toBe(true)
+  })
+
+  test('a landing answer needs its query echo; a missing landings route is a capability error', async () => {
+    const requests: { url: string; method: string; body: unknown }[] = []
+    const answers: Response[] = []
+    const store = new RemoteBuildStore({
+      url: 'http://store.test',
+      fetchFn: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        requests.push({
+          url: String(input),
+          method: init?.method ?? 'GET',
+          body: init?.body === undefined ? undefined : JSON.parse(String(init.body)),
+        })
+        return answers.shift()!
+      }) as unknown as typeof fetch,
+    })
+    const query = { shas: ['b', 'a', 'a'] }
+    const landing = { slug: 'n', sha: 'a', contribution: ['build:x'] }
+    for (const answer of [
+      Response.json(
+        { kind: 'not-found', error: 'no route: POST /repos/:repo/landings' },
+        { status: 404 },
+      ),
+      Response.json({ landings: [landing] }),
+      Response.json({ query: 'unrecordedNodes', landings: [landing] }),
+    ]) {
+      answers.push(answer)
+      const failure = await store.listLandings('org/repo', query).catch((caught: unknown) => caught)
+      expect((failure as BuildFeedUnsupportedError).capability).toBe('landings')
+    }
+    // One request each, the validated query as the body; never a fallback.
+    expect(requests).toHaveLength(3)
+    for (const request of requests)
+      expect(request).toEqual({
+        url: 'http://store.test/repos/org%2Frepo/landings',
+        method: 'POST',
+        body: { slugs: [], shas: ['a', 'b'], transports: [] },
+      })
+    answers.push(Response.json({ query: 'keys', landings: [{ ...landing, extra: 1 }] }))
+    expect(await store.listLandings('org/repo', query)).toEqual([landing])
+    answers.push(Response.json({ query: 'unrecordedNodes', landings: [{ slug: 'n', sha: 'a' }] }))
+    expect(await store.listLandings('org/repo', { unrecordedNodes: true })).toEqual([
+      { slug: 'n', sha: 'a' },
+    ])
+    expect(requests.at(-1)!.body).toEqual({ unrecordedNodes: true })
   })
 
   test('arguments are validated before any request', async () => {

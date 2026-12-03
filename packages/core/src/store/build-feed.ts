@@ -116,7 +116,9 @@ export class BuildFeedUnsupportedError extends Error {
       | 'workBuilds'
       | 'workBuildFilters'
       | 'relatedBuilds'
-      | 'slotIdle',
+      | 'slotIdle'
+      | 'landings'
+      | 'landingRevision',
   ) {
     super(
       capability === 'buildPageFilters'
@@ -132,6 +134,8 @@ export class BuildFeedUnsupportedError extends Error {
               workBuildFilters: 'the work-build duty filters',
               relatedBuilds: 'the related-build index',
               slotIdle: 'idle slot verdicts',
+              landings: 'the landing index',
+              landingRevision: 'the repository landing revision',
             }[capability]
           }`,
     )

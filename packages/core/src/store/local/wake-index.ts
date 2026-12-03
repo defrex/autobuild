@@ -36,9 +36,18 @@ import {
   workDuties,
   type DispatchFacts,
 } from '../dispatch-facts'
+import {
+  confirmedLanding,
+  foldLandingEvent,
+  initialLandingFacts,
+  LANDING_FACT_EVENT_TYPES,
+  transportedBy,
+  type LandingFacts,
+} from '../landing-facts'
+import type { LandingEntry, ResolvedLandingQuery } from '../landing-index'
 import type { ResolvedRelatedBuildQuery, ResolvedWorkBuildQuery } from '../wake-index'
 
-export const DISPATCH_FACTS_TRIGGER_VERSION = 3
+export const DISPATCH_FACTS_TRIGGER_VERSION = 4
 
 const V = `_v${DISPATCH_FACTS_TRIGGER_VERSION}`
 const ISO = (value: string) => `strftime('%Y-%m-%dT%H:%M:%fZ', ${value})`
@@ -106,6 +115,16 @@ export const DISPATCH_FACTS_V3_COLUMNS: readonly [string, string][] = [
   ['ticket_id', 'TEXT'],
   ['slot_idle_rules', 'TEXT'],
 ]
+
+/** The confirmed landing's SHA for a landing-facts row `r`, else NULL (the
+ * `confirmedLanding` rule). */
+const LANDED_SHA = (r: string) => `CASE WHEN ${r}.merged_sha IS NOT NULL AND ${r}.aborted = 0
+ AND ${r}.pr_closed = 0 AND (${r}.node = 0 OR ${r}.contribution_landing = ${r}.merged_sha)
+ THEN ${r}.merged_sha END`
+/** A confirmed node landing's contribution JSON, else NULL. */
+const LANDED_CONTRIBUTION = (r: string) =>
+  `CASE WHEN ${r}.node = 1 AND (${LANDED_SHA(r)}) IS NOT NULL THEN COALESCE(${r}.contribution, '[]') END`
+const LANDING = `UPDATE build_landing_facts SET`
 
 const ADVANCE_FOR_BUILD = `INSERT INTO repo_change_positions(repo, position) SELECT repo, 1 FROM builds WHERE slug = NEW.build
  ON CONFLICT(repo) DO UPDATE SET position = position + 1;`
@@ -431,6 +450,52 @@ CREATE TRIGGER IF NOT EXISTS ab_dispatch_derive_updated${V}
 CREATE TRIGGER IF NOT EXISTS ab_dispatch_published_work${V} AFTER UPDATE OF work ON build_dispatch_facts
  WHEN OLD.work IS NOT NEW.work BEGIN
  UPDATE build_published_shas SET work = NEW.work WHERE slug = NEW.slug; END;
+CREATE TABLE IF NOT EXISTS build_landing_facts (
+  slug TEXT PRIMARY KEY REFERENCES builds(slug) ON DELETE CASCADE,
+  repo TEXT NOT NULL,
+  node INTEGER NOT NULL DEFAULT 0,
+  merged_sha TEXT,
+  aborted INTEGER NOT NULL DEFAULT 0,
+  pr_closed INTEGER NOT NULL DEFAULT 0,
+  contribution_landing TEXT,
+  contribution TEXT,
+  landed_sha TEXT,
+  landed_contribution TEXT
+);
+CREATE INDEX IF NOT EXISTS build_landing_sha ON build_landing_facts(repo, landed_sha, slug) WHERE landed_sha IS NOT NULL;
+CREATE INDEX IF NOT EXISTS build_landing_unrecorded ON build_landing_facts(repo, slug) WHERE node = 1 AND merged_sha IS NOT NULL AND contribution_landing IS NOT merged_sha;
+CREATE TABLE IF NOT EXISTS build_landing_transports (
+  slug TEXT NOT NULL REFERENCES builds(slug) ON DELETE CASCADE,
+  repo TEXT NOT NULL,
+  identity TEXT NOT NULL,
+  PRIMARY KEY (slug, identity)
+);
+CREATE INDEX IF NOT EXISTS build_landing_transport ON build_landing_transports(repo, identity, slug);
+CREATE TABLE IF NOT EXISTS repo_landing_revisions (repo TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+CREATE TRIGGER IF NOT EXISTS ab_dispatch_landing_build${V} AFTER INSERT ON builds BEGIN
+ INSERT INTO build_landing_facts(slug, repo) VALUES (NEW.slug, NEW.repo) ON CONFLICT(slug) DO NOTHING; END;
+${onEvent('landing_created', typeIs('build.created'), `${LANDING} node = COALESCE(${J('$.kind')} = 'node', 0) ${ROW};`)}
+${onEvent('landing_merged', typeIs('pr.merged'), `${LANDING} merged_sha = NULLIF(${STR('$.sha')}, '') ${ROW};`)}
+${onEvent('landing_closed', typeIs('pr.closed'), `${LANDING} pr_closed = 1 ${ROW};`)}
+${onEvent('landing_completed', typeIs('build.completed'), `${LANDING} aborted = 0 ${ROW};`)}
+${onEvent('landing_aborted', typeIs('build.aborted'), `${LANDING} aborted = 1 ${ROW};`)}
+${onEvent(
+  'landing_contribution',
+  typeIs('node.contribution-recorded'),
+  `${LANDING} contribution_landing = NULLIF(${STR('$.landing')}, ''),
+ contribution = CASE WHEN json_type(NEW.payload, '$.identities') = 'array'
+  THEN json(${J('$.identities')}) ELSE '[]' END ${ROW};`,
+)}
+CREATE TRIGGER IF NOT EXISTS ab_dispatch_landing_sync${V} AFTER UPDATE ON build_landing_facts
+ WHEN (${LANDED_SHA('NEW')}) IS NOT NEW.landed_sha OR (${LANDED_CONTRIBUTION('NEW')}) IS NOT NEW.landed_contribution BEGIN
+ DELETE FROM build_landing_transports WHERE slug = NEW.slug;
+ INSERT OR IGNORE INTO build_landing_transports(slug, repo, identity)
+ SELECT NEW.slug, NEW.repo, j.value FROM json_each(${LANDED_CONTRIBUTION('NEW')}) j WHERE NEW.node = 1
+ UNION ALL SELECT NEW.slug, NEW.repo, 'build:' || NEW.slug WHERE NEW.node = 0 AND (${LANDED_SHA('NEW')}) IS NOT NULL;
+ UPDATE build_landing_facts SET landed_sha = ${LANDED_SHA('NEW')},
+  landed_contribution = ${LANDED_CONTRIBUTION('NEW')} WHERE slug = NEW.slug;
+ INSERT INTO repo_landing_revisions(repo, revision) VALUES (NEW.repo, 1)
+ ON CONFLICT(repo) DO UPDATE SET revision = revision + 1; END;
 `
 
 /** The wake feed: the wake head plus an index range scan, one snapshot. */
@@ -580,6 +645,63 @@ WHERE repo = ? AND ticket_id = ? ORDER BY slug`,
       }
 }
 
+const LANDING_COLUMNS = `f.slug AS slug, f.landed_sha AS sha, f.landed_contribution AS contribution`
+
+/** `listLandings`: up to three indexed probes — by slug (the primary key),
+ * by merged SHA and by transported identity — over confirmed landings, the
+ * key lists bound as JSON arrays; or the unrecorded-node partial index. */
+export function landingsQuery(
+  repo: string,
+  query: ResolvedLandingQuery,
+): { sql: string; params: string[] } {
+  if (query.kind === 'unrecordedNodes')
+    return {
+      sql: `SELECT f.slug AS slug, f.merged_sha AS sha, NULL AS contribution
+FROM build_landing_facts f INDEXED BY build_landing_unrecorded
+WHERE f.repo = ?1 AND f.node = 1 AND f.merged_sha IS NOT NULL AND f.contribution_landing IS NOT f.merged_sha
+ORDER BY f.slug`,
+      params: [repo],
+    }
+  const branches: string[] = []
+  const params = [repo]
+  // Each probe drives from its key list (CROSS JOIN fixes the join order),
+  // so it costs its keys and their matches, never a range of the index.
+  const probe = (keys: string[], join: string) => {
+    if (keys.length === 0) return
+    params.push(JSON.stringify(keys))
+    branches.push(`SELECT ${LANDING_COLUMNS} FROM json_each(?${params.length}) k CROSS JOIN ${join}
+AND f.landed_sha IS NOT NULL`)
+  }
+  probe(query.slugs, 'build_landing_facts f ON f.slug = k.value AND f.repo = ?1')
+  probe(
+    query.shas,
+    'build_landing_facts f INDEXED BY build_landing_sha ON f.repo = ?1 AND f.landed_sha = k.value',
+  )
+  probe(
+    query.transports,
+    `build_landing_transports t INDEXED BY build_landing_transport ON t.repo = ?1 AND t.identity = k.value
+CROSS JOIN build_landing_facts f ON f.slug = t.slug`,
+  )
+  return { sql: `${branches.join('\nUNION\n')}\nORDER BY slug`, params }
+}
+
+export const LANDING_REVISION_SQL = `SELECT CAST(revision AS TEXT) AS revision FROM repo_landing_revisions WHERE repo = ?1`
+
+/** One landing row as the queries select it. */
+export function landingFromRow(row: {
+  slug: string
+  sha: string
+  contribution: string | null
+}): LandingEntry {
+  return {
+    slug: row.slug,
+    sha: row.sha,
+    ...(row.contribution !== null
+      ? { contribution: JSON.parse(row.contribution) as string[] }
+      : {}),
+  }
+}
+
 const VERSIONED = /^ab_dispatch_.*_v(\d+)$/
 
 /** The highest trigger version on the file, or undefined when none. */
@@ -619,6 +741,7 @@ export function ensureDispatchFacts(sqlite: Database): void {
           .get(table) === null
       const fresh = absent('build_dispatch_facts')
       const beforeV2 = !fresh && absent('build_published_shas')
+      const landingsAbsent = absent('build_landing_facts')
       if (beforeV2) addV2Columns(sqlite)
       if (!fresh) {
         // Add the v3 columns to an existing table before the DDL's indexes name them.
@@ -638,8 +761,11 @@ export function ensureDispatchFacts(sqlite: Database): void {
       if (fresh) backfillDispatchFacts(sqlite)
       else {
         if (beforeV2) fillV2Facts(sqlite)
-        backfillDispatchFactsV3(sqlite)
+        // The v3 facts already exist from v3 on; re-running would wipe
+        // recorded idle slot verdicts.
+        if ((installed.max ?? 0) < 3) backfillDispatchFactsV3(sqlite)
       }
+      if (landingsAbsent) backfillLandingFacts(sqlite)
     })
     .immediate()
 }
@@ -921,4 +1047,62 @@ export function backfillDispatchFactsV3(sqlite: Database): void {
     update.run(...v3Values(state, build.ticketId), build.slug)
     for (const node of state.nodeTargets) target.run(build.slug, build.repo, node)
   }
+}
+
+/**
+ * The one-time landing backfill (SPEC §7.2 migration rule), whenever the
+ * landing tables are new: each build's landing facts folded from its
+ * type-filtered events, its confirmed landing and transported identities,
+ * and a landing revision of 1 for every repository with a confirmed landing.
+ * Touches nothing else.
+ */
+export function backfillLandingFacts(sqlite: Database): void {
+  const builds = sqlite.query('SELECT slug, repo FROM builds').all() as {
+    slug: string
+    repo: string
+  }[]
+  if (builds.length === 0) return
+  const facts = new Map<string, LandingFacts>(
+    builds.map((build) => [build.slug, initialLandingFacts()]),
+  )
+  const select = sqlite.query(
+    `SELECT build, seq, ts, type, payload FROM events INDEXED BY events_type_build_seq
+     WHERE type IN (${sqlTextList(LANDING_FACT_EVENT_TYPES)}) ORDER BY build, seq`,
+  )
+  for (const row of select.iterate() as Iterable<EventRow>) {
+    const target = facts.get(row.build)
+    if (target) foldLandingEvent(target, parseRow(row))
+  }
+  const insert = sqlite.query(
+    `INSERT INTO build_landing_facts (slug, repo, node, merged_sha, aborted, pr_closed,
+     contribution_landing, contribution, landed_sha, landed_contribution)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(slug) DO NOTHING`,
+  )
+  const transport = sqlite.query(
+    'INSERT OR IGNORE INTO build_landing_transports(slug, repo, identity) VALUES (?, ?, ?)',
+  )
+  const landed = new Set<string>()
+  for (const build of builds) {
+    const state = facts.get(build.slug)!
+    const landing = confirmedLanding(build.slug, state)
+    insert.run(
+      build.slug,
+      build.repo,
+      state.node ? 1 : 0,
+      state.mergedSha,
+      state.aborted ? 1 : 0,
+      state.prClosed ? 1 : 0,
+      state.contributionLanding,
+      state.contribution === null ? null : JSON.stringify(state.contribution),
+      landing?.sha ?? null,
+      landing?.contribution === undefined ? null : JSON.stringify(landing.contribution),
+    )
+    if (landing === undefined) continue
+    landed.add(build.repo)
+    for (const identity of transportedBy(landing)) transport.run(build.slug, build.repo, identity)
+  }
+  const revision = sqlite.query(
+    'INSERT INTO repo_landing_revisions(repo, revision) VALUES (?, 1) ON CONFLICT(repo) DO NOTHING',
+  )
+  for (const repo of landed) revision.run(repo)
 }

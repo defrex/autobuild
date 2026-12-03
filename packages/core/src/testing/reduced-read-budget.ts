@@ -37,7 +37,7 @@ import {
 } from '../operator/query'
 import { buildRegistry } from '../operator/registry'
 import { expect } from 'bun:test'
-import type { BuildStore } from '../store/types'
+import type { BuildStore, LandingQuery } from '../store/types'
 import type { TicketRef } from '../ontology'
 import { KERNEL, DISPATCHER, humanActor } from '../events/envelope'
 import {
@@ -10735,6 +10735,11 @@ export async function wakeIndexReadBudget(): Promise<
       const slug = `done-${String(i).padStart(5, '0')}`
       await store.createBuild({ slug, repo, ...shared, created: wakeCreated('work') as never })
       await publish(slug, WAKE_SHA('d'))
+      // Every finished build is a confirmed landing of its own SHA.
+      await store.append(
+        slug,
+        wakeWrite('pr.merged', { sha: (i + 1).toString(16).padStart(40, '0') }),
+      )
       await store.append(slug, wakeWrite('build.completed', { outcome: 'abandoned' }))
     }
     await store.createBuild({
@@ -10973,6 +10978,47 @@ export async function wakeIndexReadBudget(): Promise<
       expect(listed.cost.examined).toBe(answer.length)
       run[name] = listed.cost
     }
+    // Confirmed landing evidence: a recorded node transporting a finished
+    // build, an unrecorded one, and each key form. Every lookup visits only
+    // its keys' entries, and the revision is one counter.
+    for (const [slug, sha, contribution] of [
+      ['land-node', WAKE_SHA('2'), ['build:done-00000', 'build:land-x']],
+      ['land-unrecorded', WAKE_SHA('3'), undefined],
+    ] as const) {
+      await create(slug, 'node')
+      await store.append(slug, wakeWrite('pr.merged', { sha }))
+      if (contribution)
+        await store.append(
+          slug,
+          wakeWrite('node.contribution-recorded', {
+            landing: sha,
+            head: WAKE_SHA('e'),
+            base: WAKE_SHA('f'),
+            identities: contribution,
+          }),
+        )
+      await store.append(slug, wakeWrite('build.completed', { outcome: 'merged' }))
+    }
+    const landingQueries: Record<string, [LandingQuery, string[], number]> = {
+      unrecorded: [{ unrecordedNodes: true }, ['land-unrecorded'], 1],
+      slugs: [{ slugs: ['done-00007', 'missing'] }, ['done-00007'], 2],
+      shas: [{ shas: [WAKE_SHA('2'), WAKE_SHA('9')] }, ['land-node'], 1],
+      transports: [{ transports: ['build:done-00000'] }, ['done-00000', 'land-node'], 2],
+    }
+    for (const [name, [query, answer, visits]] of Object.entries(landingQueries)) {
+      const listed = await measure(store, () => store.listLandings(repo, query))
+      expect(listed.result.map((landing) => landing.slug)).toEqual(answer)
+      expect(listed.cost.examined).toBe(visits)
+      run[`landings.${name}`] = listed.cost
+    }
+    const revision = await measure(store, () => store.getRepoLandingRevision(repo))
+    expect(revision.result).toBe(String(n + 1))
+    expect(revision.cost.examined).toBe(1)
+    run.landingRevision = revision.cost
+    for (const cost of Object.values(run)) {
+      expect(cost.rows).toBe(0)
+      expect(cost.repoRows).toBe(0)
+    }
     costs[n] = run
   }
   expect(costs[10_000]).toEqual(costs[100]!)
@@ -11208,6 +11254,21 @@ export async function wakeIndexWriteBudget(): Promise<Record<number, Record<stri
         'node',
         wakeWrite('pr.opened', {
           pr: { number: 7, url: 'https://example.invalid/7', headSha: WAKE_SHA('c') },
+        }),
+      )
+    })
+    // A node's merge marks it unrecorded; its contribution confirms it.
+    await measure('landingMerge', async () => {
+      await store.append('node', wakeWrite('pr.merged', { sha: WAKE_SHA('b') }))
+    })
+    await measure('landingContribution', async () => {
+      await store.append(
+        'node',
+        wakeWrite('node.contribution-recorded', {
+          landing: WAKE_SHA('b'),
+          head: WAKE_SHA('c'),
+          base: WAKE_SHA('d'),
+          identities: ['build:a', 'build:b'],
         }),
       )
     })
