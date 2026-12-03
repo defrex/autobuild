@@ -75,12 +75,13 @@ describe('janitor selection split into woken and due (#1493, #1495)', () => {
         }),
         wake: {
           head: '12',
-          builds: ['w-normal', 'w-urgent', 'w-low', 'finished-child'],
+          builds: ['w-normal-z', 'w-urgent', 'w-normal-a', 'w-low', 'finished-child'],
           position: '12',
         },
         entries: [
           { slug: 'carried-w', digest: done },
-          { slug: 'w-normal', digest: done },
+          { slug: 'w-normal-z', digest: done },
+          { slug: 'w-normal-a', digest: done },
           { slug: 'w-urgent', digest: { ...done, priority: 'urgent' } },
           { slug: 'w-low', digest: { ...done, priority: 'low' } },
           { slug: 'node', digest: { ...done, priority: 'high' } },
@@ -94,8 +95,17 @@ describe('janitor selection split into woken and due (#1493, #1495)', () => {
       }),
     )
     // Place 5 (`woken`): previously carried woken first, then fresh woken +
-    // fanned-out nodeTargets sorted by priority (urgent → high → normal → low).
-    expect(plan.wokenOrder).toEqual(['carried-w', 'w-urgent', 'node', 'w-normal', 'w-low'])
+    // fanned-out nodeTargets sorted by priority (urgent → high → normal → low),
+    // preserving wake arrival order within each priority tier (`w-normal-z`
+    // ahead of `w-normal-a`).
+    expect(plan.wokenOrder).toEqual([
+      'carried-w',
+      'w-urgent',
+      'node',
+      'w-normal-z',
+      'w-normal-a',
+      'w-low',
+    ])
     // Place 6 (`due`): previously carried pending, then due, then safety.
     expect(plan.dueOrder).toEqual(['p', 'd', 'leaf'])
     expect(plan.order).toEqual([...plan.wokenOrder, ...plan.dueOrder])

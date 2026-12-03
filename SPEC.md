@@ -2394,7 +2394,8 @@ places run before `floorAt`:
    before `floorAt`.
 5. `woken` — repository-scoped wake work (`webhookPassHealth`) and builds woken
    since the watermark plus fanned-out `nodeTargets`, ordered by
-   `BuildDigest.priority` then slug, until half the time left before `floorAt`.
+   `BuildDigest.priority` (preserving wake arrival order within each priority
+   tier), until half the time left before `floorAt`.
 6. `due` — due/safety/sweep/retry janitor visits (pending, due, safety polls,
    owed sweep expansion, then retries last), until half the time left before
    `floorAt`.
@@ -2467,7 +2468,8 @@ woken builds by change position and an index of work builds with their next
 due time. Each pass reads the wake head, the feed past the recorded watermark
 only when the head moved, and the builds due by now from the index. In a bounded
 pass, newly woken builds (plus carried `placePending.woken` and fanned-out
-`nodeTargets`, sorted by `BuildDigest.priority` then slug) run in Place 5
+`nodeTargets`, sorted by `BuildDigest.priority` while preserving wake arrival
+order within each priority tier) run in Place 5
 (`woken`), while pending due visits, due builds (janitor backoff, integration
 poll, lease expiry), forge safety polls (every pass, or once per
 `policy.forgeSafetyPollSeconds`, 600 by default, while GitHub webhook delivery

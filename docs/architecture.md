@@ -945,7 +945,8 @@ record.
 The janitor does not rotate. `processes/pass-state.ts` (pure) owns the unified
 `dispatcher.pass-state` fact: `planJanitorSelection` splits the pass's visit
 order into `wokenOrder` (carried `placePending.woken` first, then newly woken
-builds and `nodeTargets` sorted by `BuildDigest.priority` then slug, served in
+builds and `nodeTargets` sorted by `BuildDigest.priority` while preserving wake
+arrival order within each priority tier, served in
 Place 5 `woken`) and `dueOrder` (pending, due, safety polls, owed sweep
 expansion, then retries last, served in Place 6 `due`) and decides full passes
 and the backstop; `nextPassState` emits canonical state with `placePending`,

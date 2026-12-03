@@ -1373,7 +1373,8 @@ Before `floorAt`, six places run in priority order:
    intake; starts its first item while before `floorAt` and continues until
    half the time left before `floorAt`);
 5. `woken` (repository-scoped wake work and newly woken builds plus fanned-out
-   `nodeTargets`, ordered by `BuildDigest.priority` then slug; runs until half
+   `nodeTargets`, ordered by `BuildDigest.priority` while preserving wake
+   arrival order within each priority tier; runs until half
    the time left before `floorAt`);
 6. `due` (due, safety-poll, owed sweep, and retry janitor visits; runs until
    half the time left before `floorAt`).
