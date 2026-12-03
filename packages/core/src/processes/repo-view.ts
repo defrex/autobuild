@@ -214,24 +214,27 @@ export class RepoViewStore implements BuildStore {
     this.epoch++
     await this.refreshJournal()
     await this.metaChain.run(async () => {
-      this.entryCache.clear()
-      this.recordsDirty = false
-      this.dirtyRecords.clear()
-      this.discoveryDirty = false
-      this.dirtyDigests.clear()
-      this.setRecords(await this.backing.listBuilds())
-      this.discovery = await readBuildDigests(this.backing, this.repo)
+      this.invalidateEntries()
       this.initialized = true
     })
   }
+  private invalidateEntries(): void {
+    this.entryCache.clear()
+    this.recordsDirty = true
+    this.dirtyRecords.clear()
+    this.discoveryDirty = true
+    this.dirtyDigests.clear()
+    this.recordIndex.clear()
+    this.discovery.clear()
+  }
   /** Start an epoch that discovers builds through the open-build listing:
    * one read whose cost follows open builds, never settled history. Operator
-   * passes use it; `refresh` still discovers every build for the dispatcher. */
+   * passes use it; dispatcher `refresh` leaves build discovery lazy. */
   async refreshOpen(): Promise<void> {
     this.epoch++
     await this.refreshJournal()
     await this.metaChain.run(() => {
-      this.entryCache.clear()
+      this.invalidateEntries()
       return this.readOpen()
     })
   }
@@ -584,11 +587,12 @@ export class RepoViewStore implements BuildStore {
         }
         let entry = this.entryCache.get(slug)
         if (entry === undefined) {
+          const since = this.markSeq
           const read = await this.backing.getBuild(slug)
           if (read === null || read.repo !== this.repo) continue
           const digests = await readPersistedBuildDigests(this.backing, this.repo, [read])
           entry = { record: read, digest: digests.get(slug)! }
-          this.entryCache.set(slug, entry)
+          if (!this.changedSince(slug, since)) this.entryCache.set(slug, entry)
         }
         entries.push(entry)
       }

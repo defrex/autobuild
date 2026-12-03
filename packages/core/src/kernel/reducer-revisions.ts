@@ -121,4 +121,5 @@ export const REDUCER_REVISIONS: Readonly<Record<string, string>> = {
   'repositoryReadFacts/fold/8uw8nm6y4x': '#1508 daily webhook ping reservation',
   'repositoryReadFacts/shape/l4v30c7qs3': '#1510 pass-state owed carry',
   'repositoryReadFacts/shape/fe0yyptm3m': '#1520 pass-state identity coverage',
+  'repositoryReadFacts/shape/x0yczzaynp': 'replace dispatcher rotated cursors with owed items',
 }

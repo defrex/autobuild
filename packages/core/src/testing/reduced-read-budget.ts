@@ -3852,6 +3852,153 @@ export async function passStateReadBudget(): Promise<void> {
     return { tick, carry, wake, retire, deferred }
   }
 
+  // Whole-pass boundary, with fresh Dispatcher and RepoViewStore each time.
+  // Vary parked work independently of settled history; a warm cache cannot
+  // hide discovery, safety scheduling or snapshot repair costs.
+  async function quietWorld(settled: number, parked: number, hosted: boolean, bounded: boolean) {
+    const now = Date.parse('2026-12-01T00:00:00.000Z')
+    const clock = () => new Date(now)
+    const store = new MemoryBuildStore({ clock })
+    await store.ensureRepo(repo)
+    const tickets = new FakeTicketSource([])
+    if (hosted) Object.defineProperty(tickets, 'name', { value: 'hosted' })
+    const future = new Date(now + 600_000).toISOString()
+    const safetyPolls: { slug: string; at: string }[] = []
+    for (const [prefix, count] of [
+      ['settled', settled],
+      ['parked', parked],
+    ] as const) {
+      for (let i = 0; i < count; i++) {
+        const slug = `${prefix}-${i}`
+        await store.createBuild({ slug, repo, branch: `ab/${slug}` })
+        await store.append(
+          slug,
+          prefix === 'settled'
+            ? { actor: DISPATCHER, type: 'build.completed', payload: { outcome: 'merged' } }
+            : { actor: KERNEL, type: 'build.paused', payload: {} },
+        )
+        if (prefix === 'parked') safetyPolls.push({ slug, at: future })
+        await readBuildFacts(store, slug)
+      }
+    }
+    await store.appendRepo(repo, {
+      actor: { kind: 'ingester', source: 'github-webhook' },
+      type: 'forge.webhook-received',
+      payload: { forge: 'github', event: 'push', deliveryId: 'verified' },
+    })
+    await store.appendRepo(repo, {
+      actor: DISPATCHER,
+      type: 'dispatcher.pass-state',
+      payload: {
+        watermark: await store.getRepoWakeHead(repo),
+        backstopAt: clock().toISOString(),
+        pending: [],
+        safetyPolls: safetyPolls.sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0)),
+        deferred: { builds: [] },
+        cursors: {},
+        ...(hosted ? { identity: { source: 'hosted', migrations: 0, covered: true } } : {}),
+      },
+    })
+    await readRepositoryFacts(store, repo)
+    await readBuildDigests(store, repo)
+    const tick = async (idle = true) => {
+      const actions: string[] = []
+      const guard = <T extends object>(port: T): T =>
+        new Proxy(port, {
+          get(target, key) {
+            const value = Reflect.get(target, key, target)
+            return typeof value === 'function'
+              ? (...args: unknown[]) => {
+                  actions.push(String(key))
+                  return value.apply(target, args)
+                }
+              : value
+          },
+        })
+      const digests: string[] = []
+      const read = store.getReducerValue.bind(store)
+      store.getReducerValue = async (...args: Parameters<typeof read>) => {
+        if (args[0].kind === 'build' && args[1].reducer === 'buildDigest')
+          digests.push(args[0].slug)
+        return read(...args)
+      }
+      try {
+        const dispatcher = new Dispatcher({
+          store: new RepoViewStore(store, { repo }),
+          tickets,
+          workspaces: guard(
+            new FakeWorkspaceProvider({
+              root: '/ws',
+              mode: 'logical',
+              base: { source: 'remote', sha },
+            }),
+          ),
+          forge: guard(new FakeForge()),
+          config,
+          repo,
+          clock,
+          ids: sequentialIds(),
+          exec: async () => {
+            actions.push('git')
+            return { stdout: '', stderr: '', exitCode: 0 }
+          },
+          launchRunner: async () => {
+            actions.push('launch')
+            return 'scheduled' as const
+          },
+        })
+        const metrics = await measureStoreReads(store, () =>
+          dispatcher
+            .tick({
+              acceptNewWork: false,
+              ...(bounded ? { deadlineAt: now + 250_000 } : {}),
+            })
+            .then(() => {}),
+        )
+        for (const name of ['listBuilds', 'listOpenBuilds', 'getRepoBuildDigests'])
+          expect(metrics.calls[name] ?? 0).toBe(0)
+        if (idle) {
+          expect(metrics.rows).toBe(0)
+          expect(metrics.repoRows).toBe(0)
+          expect([...STORE_WRITES].reduce((n, name) => n + (metrics.calls[name] ?? 0), 0)).toBe(0)
+          expect(actions).toEqual([])
+        }
+        return { calls: metrics.calls, digests }
+      } finally {
+        store.getReducerValue = read
+      }
+    }
+    const idle = await tick()
+    expect(idle.digests).toEqual([])
+    expect(await tick()).toEqual(idle)
+    // A quiet bookkeeping write must not advance the wake feed.
+    const wake = await store.getRepoWakeHead(repo)
+    await store.append('parked-0', {
+      actor: DISPATCHER,
+      type: 'target.distance',
+      payload: { branch: 'main', sha, head: null, count: null },
+    })
+    expect(await store.getRepoWakeHead(repo)).toBe(wake)
+    expect(await tick()).toEqual(idle)
+    await store.append('parked-0', {
+      actor: DISPATCHER,
+      type: 'target.moved',
+      payload: { branch: 'main', sha },
+    })
+    const woken = await tick(false)
+    expect([...new Set(woken.digests)]).toEqual(['parked-0'])
+    // Any quiet writes performed by that visit do not rediscover the build.
+    const after = await tick()
+    expect(after.digests).toEqual([])
+    return idle
+  }
+  for (const hosted of [false, true])
+    for (const bounded of [false, true]) {
+      const baseline = await quietWorld(10, 10, hosted, bounded)
+      expect(await quietWorld(1000, 10, hosted, bounded)).toEqual(baseline)
+      expect(await quietWorld(10, 1000, hosted, bounded)).toEqual(baseline)
+    }
+
   const measured: Record<string, unknown> = {}
   for (const length of [100, 100_000]) {
     for (const settled of [20, 200]) {
@@ -3888,27 +4035,20 @@ export async function passStateReadBudget(): Promise<void> {
       const woken = await w.tick()
       expect(woken.calls).toMatchObject({
         listBuildsChangedSince: 1,
-        getBuild: (plain.calls.getBuild ?? 0) + 1,
-        listBuilds: plain.calls.listBuilds,
-        getRepoBuildDigests: plain.calls.getRepoBuildDigests,
+        getBuild: plain.calls.getBuild,
       })
       await w.tick()
-      // A carried position reads what a pass after any other new repository
-      // row reads, the refresh's tail, plus the later refresh of the one
-      // append that clears it once every build was reached.
+      // Legacy cursor facts are readable but have no scheduling effect.
       await w.carry({})
       const baseline = await w.tick()
       expect(baseline.wrote).toBe(0)
       await w.carry({ dispatches: 'busy-a' })
       const carried = await w.tick()
-      expect(carried.wrote).toBe(1)
-      expect(carried.calls).toEqual({
-        ...baseline.calls,
-        getReducerValue: baseline.calls.getReducerValue! + 1,
-        getRepo: baseline.calls.getRepo! + 1,
-      })
-      expect(carried.repoRows).toBe(baseline.repoRows + 1)
-      // The clearing row is read at most once more, then nothing.
+      // A newer legacy cursor fact has no live scheduling effect.
+      expect(carried.wrote).toBe(0)
+      expect(carried.calls).toEqual(baseline.calls)
+      expect(carried.repoRows).toBe(baseline.repoRows)
+      // The legacy row is read at most once more, then nothing.
       expect((await w.tick()).repoRows).toBeLessThanOrEqual(baseline.repoRows)
       const idle = await w.tick()
       expect(idle).toMatchObject({ wrote: 0, repoRows: 0, deposits: 1, artifactReads: 0 })
@@ -3922,8 +4062,7 @@ export async function passStateReadBudget(): Promise<void> {
     }
   }
   // The same reads at 100 and 100,000 events; the same facts reads whatever
-  // the number of deferred builds (only the store's own digest batch grows
-  // with the fleet).
+  // the number of deferred builds, without any fleet digest batch.
   expect(measured['100:20']).toEqual(measured['100000:20'])
   expect(measured['100:200']).toEqual(measured['100000:200'])
   const facts = Object.values(measured).map((entry) => (entry as { facts: unknown }).facts)
@@ -8923,15 +9062,14 @@ export async function optimizationLandingReadBudget(): Promise<void> {
       const record = (await store.getBuild('attempt-2'))!
       const tick = async () => {
         const d = dispatcher()
-        // The janitor's one listing per tick, which the gate reuses.
-        Reflect.set(d, 'janitorEntries', await call(d, 'repoBuildDigests'))
-        // A cached view would hide a second listing from the store counters;
-        // the gate must not scan the repository's builds even in memory.
+        // The landing gate must not discover the repository, even through
+        // a cached view. Janitor now supplies only targeted entries.
         let listings = 0
-        Reflect.set(d, 'repoBuildDigests', async () => {
-          listings += 1
-          return []
-        })
+        for (const name of ['listBuilds', 'getRepoBuildDigests'])
+          Reflect.set(Reflect.get(d, 'store'), name, async () => {
+            listings += 1
+            return name === 'listBuilds' ? [] : new Map()
+          })
         return { d, listings: () => listings }
       }
       await call((await tick()).d, 'landingVerdict', record, node)
