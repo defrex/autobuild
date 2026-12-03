@@ -86,22 +86,16 @@ export const PASS_STAGE_PART_NAMES = [
   'context',
   'continuations',
 ] as const
-/** The loops that continue from a saved position on the next bounded pass:
- * handling one of their items does not remove it. The janitor visits a
- * selected set instead (#1493) and keeps no position; execution settlement
- * and the lease sweep carry the items they did not reach (`OWED_PASS_PARTS`,
- * #1510). */
-export const ROTATED_PASS_PARTS = [
+/** A bounded pass owes each loop's unreached identities to the next pass. */
+export const OWED_PASS_PARTS = [
+  'executions',
+  'sweep',
   'harvest',
   'sandboxes',
   'handbacks',
   'dispatches',
   'resume',
 ] as const
-/** The loops that carry no position (#1510): a bounded pass records the
- * items it listed and did not reach in the pass state's `owed`, and the next
- * bounded pass serves those first, then the rest in slug order. */
-export const OWED_PASS_PARTS = ['executions', 'sweep'] as const
 const passCount = z.number().int().nonnegative()
 const passStopSchema = z.enum(['share', 'deadline'])
 const passCarriedSchema = z.array(z.string().min(1)).max(8)
@@ -756,9 +750,8 @@ export const deferredWorkSchema = z.strictObject({
 })
 /** Where each rotated loop of a bounded pass continues on the next pass: the
  * key of the last item it started. Never authority; every visit re-derives
- * its decision from fresh state. The `executions`, `janitor` and `sweep` keys
- * are retired (#1493, #1510): kept so historical facts still replay, never
- * read or written. */
+ * its decision from fresh state. All keys are retired: kept so historical
+ * facts still replay, never used for live scheduling. */
 export const passCursorsSchema = z.strictObject({
   executions: z.string().min(1).optional(),
   harvest: z.string().min(1).optional(),
@@ -802,8 +795,8 @@ export const dispatcherStatusEventPayloadSchemas = {
    * safety poll of builds polled on an interval and, as `seq`, the build's
    * `lastSeq` at the start of its latest finished janitor visit: where the
    * unannounced-change check reads from (#1509). `deferred` carries the
-   * deferred-work payload unchanged, and `cursors` the rotated loops'
-   * positions (the janitor no longer rotates). `owed` names, per loop of
+   * deferred-work payload unchanged. `cursors` accepts historical positions
+   * but canonical state emits an empty object. `owed` names, per loop of
    * `OWED_PASS_PARTS`, the candidates a bounded pass listed and did not
    * reach, which the next bounded pass serves first (#1510). */
   'dispatcher.pass-state': z.strictObject({
@@ -826,7 +819,15 @@ export const dispatcherStatusEventPayloadSchemas = {
     deferred: deferredWorkSchema,
     cursors: passCursorsSchema.omit({ janitor: true }),
     owed: z
-      .strictObject({ executions: owedSlugsSchema.optional(), sweep: owedSlugsSchema.optional() })
+      .strictObject({
+        executions: owedSlugsSchema.optional(),
+        sweep: owedSlugsSchema.optional(),
+        harvest: owedSlugsSchema.optional(),
+        sandboxes: owedSlugsSchema.optional(),
+        handbacks: owedSlugsSchema.optional(),
+        dispatches: owedSlugsSchema.optional(),
+        resume: owedSlugsSchema.optional(),
+      })
       .optional(),
     /** Hosted ticket-identity coverage (#1520): the source and recorded
      * migration count it was earned under, and `covered` once one drained
