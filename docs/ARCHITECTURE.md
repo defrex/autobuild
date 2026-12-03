@@ -117,4 +117,4 @@ Moving coordination into agents trades deterministic rigidity for adaptability. 
 Bootstrap Milestone 1 focuses on local SQLite Board + interactive Director + reactive Build Leads + local Git merges + CLI. Deferred until Autobuild 2.0 is self-hosting:
 - **External forge & ticket adapters:** GitHub PR creation/merge and GitHub Issues / Linear via out-of-process stdio/HTTP/MCP boundaries.
 - **MCP server facade:** Exposing the Board's internal Rust service layer over MCP for non-shell agent environments.
-- **Dedicated UI & reactive Director mode:** Split Ticket-Board + Channel inspector web/TUI client and autonomous reactive Director turns. See [`design/interface.md`](design/interface.md).
+- **Dedicated UI & reactive Director mode:** Local Vite Web UI (split Ticket-Board + Channel inspector + live turn streaming, served by `ab up` / `ab ui` — settled in [`design/interface.md`](design/interface.md) and [`decisions/005-local-web-ui.md`](decisions/005-local-web-ui.md)) and autonomous reactive Director turns.
