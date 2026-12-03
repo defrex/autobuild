@@ -12191,3 +12191,177 @@ export async function mergedReleaseReadBudget(): Promise<void> {
   }
   expect(perPass[100]).toEqual(perPass[100_000])
 }
+
+/** GitHub #1509: while webhook delivery is verified, a pass inside the forge
+ * safety-poll interval visits no build that waits on the forge, and reads no
+ * build or repository row; a safety poll that finds a change makes one tail
+ * read from the build's previous visit, whose size does not grow with the
+ * build's history or the repository's delivery history. */
+export async function webhookSafetyPollReadBudget(): Promise<void> {
+  const { MemoryBuildStore } = await import('../store/memory')
+  const repo = '/repos/webhook-health'
+  const base = 'a'.repeat(40)
+  const moved = 'd'.repeat(40)
+  const config = parseConfig('[tickets]\nsource = "file"\nreadyState = "Ready"\n')
+  const poll = config.policy.forgeSafetyPollSeconds * 1000
+  async function world(length: number, deliveries: number) {
+    let now = Date.parse('2026-12-01T00:00:00.000Z')
+    const clock = () => new Date(now)
+    const store = new MemoryBuildStore({ clock })
+    await store.ensureRepo(repo)
+    const slug = 'leaf'
+    const ticket = { source: 'fake', id: 'T-leaf', title: slug }
+    await store.createBuild({ slug, repo, branch: `ab/${slug}` })
+    const writes = [
+      [DISPATCHER, 'build.created', { ticket, repo, baseBranch: 'main' }],
+      [
+        DISPATCHER,
+        'workspace.provisioned',
+        {
+          provider: 'fake',
+          ref: `${slug}-g0`,
+          path: '/ws/leaf',
+          branch: `ab/${slug}`,
+          base: { source: 'existing', sha: base },
+        },
+      ],
+      [DISPATCHER, 'spec.imported', { artifact: { kind: 'spec', rev: 0 }, ticket }],
+      [DISPATCHER, 'target.moved', { branch: 'main', sha: base }],
+      [DISPATCHER, 'slot.admitted', {}],
+      [KERNEL, 'runner.attached', { instance: `${slug}-1`, host: 'local' }],
+      [
+        DISPATCHER,
+        'execution.started',
+        { provider: 'fake', workspaceRef: `${slug}-g0`, instance: `${slug}-1` },
+      ],
+      [
+        KERNEL,
+        'finalize.completed',
+        { pr: { number: 1, url: 'https://fake.forge/pr/1', headSha: 'b'.repeat(40) } },
+      ],
+      [
+        DISPATCHER,
+        'execution.ended',
+        { instance: `${slug}-1`, workspaceRef: `${slug}-g0`, outcome: 'completed', exitCode: 0 },
+      ],
+    ] as const
+    for (const [actor, type, payload] of writes)
+      await store.append(slug, { actor, type, payload } as never)
+    await seedBuildFiller(store, slug, length, INERT_BUILD_FILLER)
+    await seedRepoFiller(store, repo, deliveries, {
+      actor: { kind: 'ingester', source: 'github-webhook' },
+      type: 'forge.webhook-received',
+      payload: { forge: 'github', event: 'push', deliveryId: 'd-1' },
+    })
+    const forge = new FakeForge()
+    forge.seedBranch('main', base)
+    forge.seedCommit(base)
+    forge.seedCommit(moved, [base])
+    forge.setPrState(1, { state: 'open', mergeable: true })
+    const tick = async () => {
+      const dispatcher = new Dispatcher({
+        store,
+        tickets: new FakeTicketSource([]),
+        workspaces: new FakeWorkspaceProvider({
+          root: '/ws',
+          mode: 'logical',
+          base: { source: 'remote', sha: base },
+        }),
+        forge,
+        config,
+        repo,
+        exec: async () => ({ stdout: `${base}\trefs/heads/main\n`, stderr: '', exitCode: 0 }),
+        launchRunner: async () => 'scheduled' as const,
+        ids: sequentialIds(),
+        clock,
+      })
+      let facts = 0
+      const tails: { since: number | undefined; rows: number }[] = []
+      const readValue = store.getReducerValue.bind(store)
+      const readEvents = store.getEvents.bind(store)
+      store.getReducerValue = async (...args: Parameters<typeof readValue>) => {
+        const [scope, request] = args
+        if (scope.kind === 'build' && request.reducer === 'buildReadFacts') facts++
+        return readValue(...args)
+      }
+      store.getEvents = async (...args: Parameters<typeof readEvents>) => {
+        const events = await readEvents(...args)
+        tails.push({ since: args[1], rows: events.length })
+        return events
+      }
+      const prReads = forge.getPrStateCalls.length
+      const before = (await store.getRepoEvents(repo)).length
+      try {
+        let janitor: import('../events/repository').JanitorPassRecord | undefined
+        const metrics = await measureStoreReads(store, async () => {
+          await dispatcher.tick({ acceptNewWork: false })
+          janitor = dispatcher.janitorPassSummary()
+        })
+        const wrote = (await store.getRepoEvents(repo)).slice(before).map((event) => event.type)
+        return {
+          visits: janitor?.visits ?? 0,
+          facts,
+          tails,
+          getEvents: metrics.calls.getEvents ?? 0,
+          rows: metrics.rows,
+          repoRows: metrics.repoRows,
+          prReads: forge.getPrStateCalls.length - prReads,
+          wrote,
+        }
+      } finally {
+        store.getReducerValue = readValue
+        store.getEvents = readEvents
+        now += 1_000
+      }
+    }
+    const advance = (ms: number) => {
+      now += ms
+    }
+    return { tick, advance, forge }
+  }
+
+  const measured: Record<string, unknown> = {}
+  for (const [length, deliveries] of [
+    [100, 10],
+    [100_000, 10_000],
+  ] as const) {
+    const w = await world(length, deliveries)
+    let settled = false
+    for (let i = 0; i < 6 && !settled; i++) {
+      const pass = await w.tick()
+      settled = pass.visits === 0 && pass.wrote.length === 0
+    }
+    expect(settled).toBe(true)
+    // Inside the interval: no visit, no build or repository row, no forge
+    // read. Other stages' reduced reads of the running leaf are unchanged.
+    const idle = await w.tick()
+    expect(idle).toMatchObject({
+      visits: 0,
+      tails: [],
+      getEvents: 0,
+      rows: 0,
+      repoRows: 0,
+      prReads: 0,
+      wrote: [],
+    })
+    // A quiet safety poll reads no event rows.
+    w.advance(poll)
+    const quiet = await w.tick()
+    expect(quiet.visits).toBe(1)
+    expect(quiet.getEvents).toBe(0)
+    // A safety poll that finds an unsignaled target move reads one tail.
+    w.advance(poll)
+    w.forge.seedBranch('main', moved)
+    const detect = await w.tick()
+    expect(detect.wrote).toContain('forge.webhook-unannounced')
+    // From the previous visit's start, never the build's history.
+    expect(detect.tails).toHaveLength(1)
+    expect(detect.tails[0]!.since).toBeGreaterThan(length)
+    measured[length] = {
+      idle,
+      quiet,
+      detect: { ...detect, tails: detect.tails.map((t) => t.rows) },
+    }
+  }
+  expect(measured[100]).toEqual(measured[100_000])
+}
