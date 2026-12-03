@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { MAX_PASS_STATE_PENDING } from '../events/repository'
 import {
+  identityCovered,
   loadedPassState,
   nextPassState,
   passStateEqual,
@@ -48,11 +49,14 @@ function input(over: Partial<JanitorSelectionInput> = {}): JanitorSelectionInput
 
 const terminal = (...slugs: string[]) => slugs.map((slug) => ({ slug, digest: done }))
 
-/** Run a pass that finishes the first `reach` selected builds. */
-function pass(sel: JanitorSelectionInput, reach: number) {
+/** Run a pass that finishes the first `reach` selected builds; `started`
+ * builds that did not finish are retried. */
+function pass(sel: JanitorSelectionInput, reach: number, started: readonly string[] = []) {
   const plan = planJanitorSelection(sel)
-  const finished = new Set(plan.order.slice(0, reach))
+  const finished = new Set(plan.order.slice(0, reach).filter((slug) => !started.includes(slug)))
   const next = nextPassState({
+    ...(sel.identity !== undefined ? { identity: sel.identity } : {}),
+    started: new Set([...finished, ...started]),
     previous: sel.previous,
     plan,
     janitorStarted: true,
@@ -530,4 +534,100 @@ test('a webhook ping is due a day after its reservation, and after skew or garba
   expect(webhookPingDue(at(NOW + WEBHOOK_PING_INTERVAL_MS), NOW)).toBe(false)
   expect(webhookPingDue(at(NOW + WEBHOOK_PING_INTERVAL_MS + 1), NOW)).toBe(true)
   expect(webhookPingDue('garbage', NOW)).toBe(true)
+})
+
+describe('hosted identity coverage (#1520)', () => {
+  const key = { source: 'hosted', migrations: 1 }
+  const entries = [...terminal('a', 'b'), { slug: 'c', digest: open }]
+  const covered = (over: Partial<PassState> = {}) =>
+    state({ identity: { ...key, covered: true }, ...over })
+
+  test('absent coverage forces a sweep, earned once it drains with retried builds still owed', () => {
+    const first = input({ identity: key, entries })
+    const { plan, next } = pass(first, 3, ['b'])
+    expect(plan.sweep).toEqual({})
+    expect(next.retry).toEqual(['b'])
+    expect(identityCovered(next, key)).toBe(true)
+    // Covered and idle: no sweep is forced.
+    expect(planJanitorSelection(input({ previous: next, identity: key, entries })).sweep).toBe(
+      undefined,
+    )
+  })
+
+  test('a partial sweep stays uncovered and keeps its range under the same key', () => {
+    const { next } = pass(input({ identity: key, entries }), 1)
+    expect(next.sweep).toEqual({ after: 'a' })
+    expect(next.identity).toEqual(key)
+    const again = pass(input({ previous: next, identity: key, entries }), 2)
+    expect(again.plan.sweep).toEqual({ after: 'a' })
+    expect(identityCovered(again.next, key)).toBe(true)
+  })
+
+  test('a sweep owed under another key, or by a writer recording none, restarts', () => {
+    for (const previous of [
+      state({ sweep: { after: 'a' } }),
+      state({ sweep: { after: 'a' }, identity: { source: 'hosted', migrations: 0 } }),
+    ])
+      expect(planJanitorSelection(input({ previous, identity: key, entries })).sweep).toEqual({})
+  })
+
+  test('watermark loss, regression and pending overflow lose coverage', () => {
+    const lost = pass(
+      input({ previous: covered({ watermark: undefined }), identity: key, entries }),
+      0,
+    )
+    expect(lost.next.identity).toEqual(key)
+    const regressed = input({
+      previous: covered({ watermark: '20' }),
+      wake: { head: '5', builds: [], position: '5' },
+      identity: key,
+      entries,
+    })
+    expect(pass(regressed, 0).next.identity).toEqual(key)
+    const slugs = Array.from({ length: MAX_PASS_STATE_PENDING + 1 }, (_, i) => `p-${i}`)
+    const overflow = input({
+      previous: covered(),
+      wake: { head: '11', builds: slugs, position: '11' },
+      identity: key,
+      entries: terminal(...slugs),
+    })
+    expect(pass(overflow, 0).next.identity).toEqual(key)
+  })
+
+  test('a source or migration-count change is uncovered with a forced sweep', () => {
+    for (const changed of [
+      { source: 'database', migrations: 1 },
+      { source: 'hosted', migrations: 2 },
+    ]) {
+      const { plan, next } = pass(input({ previous: covered(), identity: changed, entries }), 0)
+      expect(plan.sweep).toEqual({})
+      expect(identityCovered(next, changed)).toBe(false)
+    }
+  })
+
+  test('repository wakes, backstops and degraded wake reads keep coverage', () => {
+    for (const sel of [
+      input({ previous: covered(), repositoryWakeSeq: 9, identity: key, entries }),
+      input({ previous: covered({ backstopAt: undefined }), identity: key, entries }),
+      input({ previous: covered(), wake: 'unavailable', identity: key, entries }),
+    ])
+      expect(identityCovered(pass(sel, 0).next, key)).toBe(true)
+  })
+
+  test('a non-hosted key records nothing; a pass without a janitor keeps the recorded value', () => {
+    const plain = pass(input({ entries }), 3).next
+    expect(plain.identity).toBeUndefined()
+    const kept = nextPassState({
+      previous: covered(),
+      janitorStarted: false,
+      finished: new Set(),
+      now: NOW,
+      safetyIntervalMs: 0,
+      forgeWaiting: new Set(),
+      deferred,
+      cursors: {},
+      identity: key,
+    })
+    expect(identityCovered(kept, key)).toBe(true)
+  })
 })

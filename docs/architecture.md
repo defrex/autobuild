@@ -946,7 +946,12 @@ those records and digests after the head; a full pass also reconciles the work
 index with its cached snapshot. `janitorVisit` reports each build `finished` or
 `retry`, and `persistPassState` writes the next state once a pass, only when it
 changed, through `writeHint`; `ab dispatch --once` calls it in bounded
-teardown, after the starts settle. In a bounded pass `tickDigests()`
+teardown, after the starts settle. For a hosted source each started visit also
+runs the identity duty (`identityNeed`): it projects an open hosted build's
+canonical identity once in its life or releases a completed one, and a
+projection that cannot finish downgrades the visit to `retry`. The pass state's
+`identity` records the coverage key, and `covered` once a sweep drained under
+it; `planJanitorSelection` forces a sweep while it is missing. In a bounded pass `tickDigests()`
 lists unfiltered and `checkCompatibility` checks the build each decision acts
 on, memoized per pass. Execution settlement, continuations, hand-backs,
 dispatch recovery, startup resume, ticket waits and the lease sweep never read
@@ -2010,6 +2015,16 @@ decides it again after intake. Bounded admission looks up and claims each
 request in turn, journals a claim whose preparation won't fit as a carried
 preparation that the next pass's deferred stage resumes first, and carries the
 requests it does not evaluate.
+`processes/active-tickets.ts` answers whether a ticket already has an active
+build without listing builds (#1520): `ActiveTicketLookup` queries
+`listWorkBuilds({ ticket })` for each ref `candidateRefs` names (the ticket,
+its migration pre-images from `ticketPreimageIndex`, and its projected hosted
+aliases expanded the same way), then checks each open hit forward with
+`resolveActiveRef` and `matchesTicket`. Start lookups, intake's and
+`observeReady`'s ready-scan dedupe share it. For a hosted source the
+dispatcher's `identityGate` (and `observeIdentityGate` outside a tick) makes
+admission wait until coverage is earned and every owed open hosted build has
+an identity.
 Continuations (#1491) are classified by `continuationDue` (a held leaf) and
 `nodeContinuationNeed` (an admitted node's due janitor-owned work) in
 `kernel/dispatch-capacity.ts`. A bounded pass's `serviceContinuations` reads
