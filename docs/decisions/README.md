@@ -1,0 +1,10 @@
+# Architectural Decision Records
+
+Short records capturing *why* key architectural decisions were made (or outlining active `[OPEN]` trade-offs before implementation).
+
+| ADR | Status | Summary |
+|---|---|---|
+| [`001-local-first.md`](001-local-first.md) | Decided | Local-first execution with Git worktrees; defer cloud-native agent runners |
+| [`002-reactive-builds.md`](002-reactive-builds.md) | Decided | Reactive wake-on-event coordinators with self-scheduled timers |
+| [`003-operator-merge-authority.md`](003-operator-merge-authority.md) | Decided | Operator owns merge authority to prevent parallel merge thrash |
+| [`004-implementation-stack.md`](004-implementation-stack.md) | `[OPEN]` | Rust core vs. TypeScript/Bun vs. hybrid split |

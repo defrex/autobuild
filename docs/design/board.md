@@ -1,0 +1,70 @@
+# Design: Durable Local Board
+
+The **Board** is the durable storage and coordination bus for a repository. Every message, status card, lock, verification receipt, reactive wake, and transcript link flows through it.
+
+---
+
+## 1. Storage Model
+
+- **Local-first, single-file database (SQLite in WAL mode)** stored under ignored `.autobuild/` (exact path `[OPEN]`), alongside an artifact/transcript blob directory on local disk.
+- **Bounded reads by design:** Because Build Cards hold current structured state directly, dashboard queries and wake polls never replay message history. Full channel/thread reads happen only when rendering a conversation or assembling an agent's context window.
+
+---
+
+## 2. Core Primitives
+
+### Channels & Threads
+- **Repo-wide channels** (created automatically on init):
+  - `#general` — Direct conversation between `user` and `operator`.
+  - `#intake` — Ticket readiness events posted by ticket watchers or the `user`.
+  - `#merges` — Merge requests from Build Leads and merge sequencing decisions from `operator`.
+  - `#escalations` — Budget limits, blocked builds, and policy questions needing attention.
+- **Per-build channels:** `#build-<slug>` created when a build starts.
+- **Messages:** Append-only records with:
+  - `id`, `channel_id`, optional `thread_id` (root message ID)
+  - `author` (verified role/instance identity, e.g., `user`, `operator`, `lead:build-42`, `reviewer:build-42`, `system`)
+  - `body` (markdown prose)
+  - `mentions` (parsed `@handle` targets for wake routing)
+  - `attachments` (optional structured references: Verify Receipt ID, plan/report artifact path, PR URL, diff SHA)
+  - `created_at`
+
+### Build Cards
+Each build owns one compact, mutable **Card** row updated via CLI (`ab card ...`) or automatically by deterministic tools (`ab verify`, merge execution):
+
+| Field | Owner | Purpose |
+|---|---|---|
+| `build_id`, `slug`, `ticket_ref` | Runtime (immutable) | Identity and link to external ticket |
+| `target_branch`, `branch`, `worktree_path` | Runtime | Git coordinates |
+| `status` | Build Lead / Runtime | High-level state (`active`, `waiting`, `blocked`, `ready_to_merge`, `merged`, `aborted`) |
+| `stage` | Build Lead | Free-form or conventional stage label (`planning`, `implementing`, `review`, `acceptance`, `reconciling`) |
+| `summary` | Build Lead | Short one-line current status for dashboards and restart recovery |
+| `head_sha`, `verify_sha`, `verify_status` | `ab verify` (automatic) | Tamper-evident verification status |
+| `pr_url` | Runtime / Build Lead | Associated pull request, if opened |
+| `blocked_reason` | Build Lead / Runtime | Why the build is paused or escalated |
+| `turns_used`, `turns_budget` | Runtime (automatic) | Hard budget accounting |
+
+### Leases
+Atomic, TTL-backed locks preventing concurrent races:
+- **Ticket claim lease:** Ensures at most one active build owns a given `ticket_ref`.
+- **Target-branch merge lease:** Ensures merges into a target branch (`main`, `main-v2`, etc.) serialize cleanly once authorized by `operator`.
+- **Agent turn lease:** Ensures at most one active turn runs per stateful role instance (`operator`, `lead:<build>`), preventing overlapping context mutations.
+
+### Wakes & Timers
+- **Wake queue:** Durable pending triggers targeting an agent identity (`operator` or `lead:<build>`), carrying the trigger reason (`mention`, `specialist_done`, `ticket_ready`, `timer`, `budget_alert`, `user_message`) and cursor pointer to unread messages.
+- **Coalescing:** Multiple messages arriving while an agent is already running or queued coalesce into a single next turn so agents process batches coherently instead of thrashing.
+- **Timers:** An agent can schedule a future Wake (`ab timer set --in 10m --note "check if #build-39 merged"`), and cancel or replace pending timers when conditions resolve earlier.
+
+---
+
+## 3. Agent Access & Identity
+
+- Every spawned agent receives a scoped environment (`AB_ACTOR`, `AB_BUILD`, scoped token/handle) so the Board records verified authorship — a Specialist cannot forge messages as `operator` or `user`, and cannot invoke Operator-only commands like merge authorization.
+- Agents interact with the Board through a minimal `ab` CLI (and optionally a thin local MCP server wrapping the same commands `[OPEN]`).
+
+---
+
+## 4. `[OPEN]` Design Questions
+
+- **Channel context compaction:** When a `#build-<slug>` channel grows long over many review rounds, how do we bound the context injected on a fresh Lead wake? (Candidate: Build Lead maintains a pinned rolling summary message + runtime injects unread messages since last turn, with `ab msg read` available on demand.)
+- **CLI vs. MCP for agent-to-board calls:** Start with `ab` CLI only (works identically across every local coding CLI with zero MCP config friction), or expose both CLI and local MCP from day one?
+- **Board transport:** Direct SQLite access by CLI subprocesses + local daemon HTTP/WebSocket stream for live UIs, or all CLI writes routed through a single local daemon process?
