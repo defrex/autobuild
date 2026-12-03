@@ -109,6 +109,7 @@ import {
 import { pollingSubscribe } from './subscribe'
 import { MemoryWakeIndex } from './memory-wake-index'
 import type { LandingEntry, LandingQuery } from './landing-index'
+import type { RepoReadiness } from './readiness'
 import type {
   RelatedBuild,
   RelatedBuildQuery,
@@ -769,6 +770,10 @@ export class MemoryBuildStore implements BuildStore {
 
   async getRepoLandingRevision(repo: string): Promise<string> {
     return this.wakeIndex.landingRevision(repo)
+  }
+
+  async getRepoReadiness(repo: string): Promise<RepoReadiness> {
+    return this.wakeIndex.readiness(repo)
   }
 
   async listBuildsPage(repo: string, opts: BuildPageOptions = {}): Promise<BuildPage> {

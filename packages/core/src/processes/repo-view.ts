@@ -76,6 +76,7 @@ import type {
   MergedBuildPageOptions,
   LandingEntry,
   LandingQuery,
+  RepoReadiness,
   RelatedBuild,
   RelatedBuildQuery,
   SlotIdleVerdict,
@@ -347,6 +348,10 @@ export class RepoViewStore implements BuildStore {
 
   getRepoLandingRevision(repo: string): Promise<string> {
     return this.backing.getRepoLandingRevision(repo)
+  }
+
+  getRepoReadiness(repo: string): Promise<RepoReadiness> {
+    return this.backing.getRepoReadiness(repo)
   }
 
   listBuildsPage(repo: string, opts?: BuildPageOptions): Promise<BuildPage> {

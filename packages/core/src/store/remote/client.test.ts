@@ -1764,6 +1764,11 @@ describe('changed-builds feed and paged listing compatibility', () => {
       act: (store: RemoteBuildStore) => store.listRelatedBuilds('org/repo', { childrenOf: 'n' }),
     },
     {
+      route: 'readiness',
+      capability: 'readiness',
+      act: (store: RemoteBuildStore) => store.getRepoReadiness('org/repo'),
+    },
+    {
       route: 'landing-revision',
       capability: 'landingRevision',
       act: (store: RemoteBuildStore) => store.getRepoLandingRevision('org/repo'),
@@ -2291,4 +2296,20 @@ describe('transient retries', () => {
       expect(await rejectionOf(pending)).toBeInstanceOf(RemoteUnavailableError)
     }
   })
+})
+
+test('readiness answers strip extras and reject malformed scalar facts', async () => {
+  for (const body of [
+    { head: '7', everNode: true, extra: 1 },
+    { head: '07', everNode: true },
+    { head: '7' },
+  ]) {
+    const store = new RemoteBuildStore({
+      url: 'http://store.test',
+      fetchFn: (async () => Response.json(body)) as typeof fetch,
+    })
+    if ('extra' in body)
+      expect(await store.getRepoReadiness('org/repo')).toEqual({ head: '7', everNode: true })
+    else await expect(store.getRepoReadiness('org/repo')).rejects.toThrow()
+  }
 })

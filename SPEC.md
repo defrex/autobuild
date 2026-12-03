@@ -1417,6 +1417,24 @@ duties and due times are untouched and verdicts start empty. Version-1 and
 version-2 binaries leave version-3 triggers in place, so their writes keep the
 new facts exact.
 
+**Readiness head and ever-node fact.** `getRepoReadiness(repo)` answers
+`{ head, everNode }` with one keyed row read and zero event rows. `head` is a
+canonical unsigned decimal count, advancing by exactly one per appended
+`node.writer-settled`, `node.opened`, `node.contribution-recorded`, `pr.closed`,
+`pr.merged`, `build.completed` or `build.aborted` fact, the digest's
+`readinessChangeSeq` list. Equal heads mean no build's readiness fingerprint
+changed, project deletion aside. `everNode` becomes true once any build is
+created with `kind: 'node'` and never clears; deferred, completed and aborted
+nodes count. An unknown repository answers `{ head: '0', everNode: false }`
+without creating state. Build- and session-scoped handles reject this read.
+
+SQL adapters maintain `repo_readiness` in the event transaction at dispatch
+trigger version 5. Postgres locks this row last, after landing revisions,
+preserving the facts-first lock order. When the table is absent, a single
+type-filtered aggregate backfills it under the migration lock from any older
+version. Later opens do not repeat the aggregate. Older binaries leave
+version-5 triggers in place, so their writes keep both facts exact.
+
 **Landing index.** Confirmed landing evidence is indexed too, so node
 availability, node transactions and node contribution recovery never list
 builds or fold repository digests. A build is a *confirmed landing* when its
@@ -1434,7 +1452,9 @@ identity is a key (at least one and at most 1,000 nonblank keys in all), or
 `{ unrecordedNodes: true }`, answering every merged node whose contribution is
 not recorded at its merged SHA, with that SHA and no contribution, whatever
 its terminal or PR facts. Malformed, empty, oversized and mixed queries are
-rejected. A lookup costs its keys and its matches, never the repository's
+rejected. The `transports` key is the reverse transport lookup `presenceNeeds` needs;
+`reverseClosure` follows its fixpoint, one indexed lookup per round, costing
+its keys and matches. A lookup costs its keys and its matches, never the repository's
 build or landing count. `getRepoLandingRevision(repo)` is a decimal counter,
 `"0"` for a repository with none, that moves exactly when some build's
 confirmed landing (its SHA or its contribution) changes; it is one row. A
@@ -1445,7 +1465,7 @@ each node once more after the upgrade.
 
 The SQL adapters keep `build_landing_facts` (the folded facts plus the
 answered `landed_sha` / `landed_contribution`), `build_landing_transports`
-and `repo_landing_revisions`, all by trigger at dispatch trigger version 4,
+and `repo_landing_revisions`, all by trigger (introduced at dispatch trigger version 4),
 with partial indexes on landed SHA and on unrecorded nodes. One sync step
 rewrites a build's transports and bumps the revision only when the answered
 landing differs from the stored one; Postgres runs it inside the event
@@ -5726,7 +5746,8 @@ the work-build index, echoing the applied `query` kind (a client requires the
 echo for the duty filters and slot candidates, which an older server would
 answer as every work build), `/repos/:repo/related-builds?childrenOf=|ticketId=`
 the related builds, POST `/repos/:repo/landings` the landing index (echoing
-the applied `query` kind, which a client requires), `/repos/:repo/landing-revision`
+the applied `query` kind, which a client requires), `/repos/:repo/readiness`
+the readiness head and ever-node fact, `/repos/:repo/landing-revision`
 the landing revision, and POST `/repos/:repo/slot-idle` records an idle slot
 verdict. All of these routes authorize the repository before reading and
 support repositories with builds but no journal; a server without a route
