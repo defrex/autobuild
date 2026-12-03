@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { MAX_PASS_STATE_PENDING, OWED_PASS_PARTS, ROTATED_PASS_PARTS } from '../events/repository'
 import {
   PASS_STAGE_NAMES,
   PRE_FLOOR_STAGES,
@@ -10,6 +11,8 @@ import {
   formatDeadlineStop,
   formatPassStages,
   nextPosition,
+  owedFirst,
+  owedSuffix,
   rotateFrom,
   stageCut,
   startFit,
@@ -122,6 +125,43 @@ test('the next position clears after a full visit and keeps its place otherwise'
   expect(nextPosition({ lastStarted: 'c', reachedAll: true, previous: 'a' })).toBeUndefined()
   expect(nextPosition({ lastStarted: 'c', reachedAll: false, previous: 'a' })).toBe('c')
   expect(nextPosition({ lastStarted: undefined, reachedAll: false, previous: 'a' })).toBe('a')
+})
+
+test('owed loops (#1510) serve owed items first, then slug order, and owe the unreached suffix', () => {
+  const key = (item: string) => item
+  // Retired positions: settlement's executions and the lease sweep carry items.
+  for (const part of OWED_PASS_PARTS) expect(ROTATED_PASS_PARTS).not.toContain(part as never)
+  expect(owedFirst(['d', 'a', 'c', 'b'], key)).toEqual(['a', 'b', 'c', 'd'])
+  // Owed items still listed come first in recorded order; a vanished one drops.
+  expect(owedFirst(['d', 'a', 'c', 'b'], key, ['c', 'gone', 'a'])).toEqual(['c', 'a', 'b', 'd'])
+  expect(owedSuffix(['c', 'a', 'b'], 1)).toEqual(['a', 'b'])
+  expect(owedSuffix(['c', 'a', 'b'], 3)).toBeUndefined()
+  const many = Array.from({ length: MAX_PASS_STATE_PENDING + 5 }, (_, i) => `s${i}`)
+  expect(owedSuffix(many, 0)).toHaveLength(MAX_PASS_STATE_PENDING)
+  // A persistent slow first item: each pass reaches only the item it starts
+  // first, and still every item is reached within as many passes as items.
+  const items = ['a', 'b', 'c', 'd', 'e']
+  const reached = new Set<string>()
+  let owed: string[] | undefined
+  for (let pass = 0; pass < items.length; pass++) {
+    const order = owedFirst(items, key, owed)
+    reached.add(order[0]!)
+    owed = owedSuffix(order, 1)
+  }
+  expect([...reached].sort()).toEqual(items)
+  // Above the carry cap (finding f_946dc5c0): the items the cap leaves out
+  // are served before the ones already reached, so none starves.
+  for (const reach of [1, 2]) {
+    const listed = Array.from({ length: 7 }, (_, i) => `s${i}`)
+    const seen = new Set<string>()
+    let carry: string[] | undefined
+    for (let pass = 0; pass < Math.ceil(listed.length / reach); pass++) {
+      const order = owedFirst(listed, key, carry)
+      for (const item of order.slice(0, reach)) seen.add(item)
+      carry = owedSuffix(order, reach, 2)
+    }
+    expect([...seen].sort()).toEqual(listed)
+  }
 })
 
 test('stage records add their parts, and an unreported total stays unknown', () => {

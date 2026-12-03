@@ -912,14 +912,18 @@ which stops at the invocation budget or, past the cut, after the part's first
 item. Rotated loops go through `rotated()`, which orders items after the
 position read from the pass state's `cursors`. Each started item's key becomes
 the live position at once, so a pass abandoned mid-visit still records where
-its loops reached.
+its loops reached. Execution settlement and the lease sweep go through
+`owedLoop()` instead (#1510): `owedFirst` serves the pass state's `owed` items
+for that loop first, then the rest in slug order, and `persistPassState`
+records the unreached suffix (`owedSuffix`), so a persistent slow first item
+moves one position per pass.
 The janitor does not rotate. `processes/pass-state.ts` (pure) owns the
 `dispatcher.pass-state` fact: `planJanitorSelection` turns the previous state,
 the wake reads and the work entries into the pass's visit order (pending,
 woken, fan-out to `nodeTargets`, an owed sweep's expansion, due, forge safety
 polls, then retries of visits an earlier pass started and did not finish,
 which stay last even when another category also selects them) and decides full passes and the backstop; `nextPassState` folds what the
-pass finished, the deferred work and the loop positions into the next state;
+pass finished, the deferred work, the loop positions and the owed loops' items into the next state;
 `loadedPassState` and `seedPassState` read it, or seed it from the legacy
 `dispatcher.work-deferred` and `dispatcher.pass-cursors` facts. Before any
 stage reads digests, `Dispatcher.readWakes` reads the wake head
@@ -932,7 +936,15 @@ index with its cached snapshot. `janitorVisit` reports each build `finished` or
 changed, through `writeHint`; `ab dispatch --once` calls it in bounded
 teardown, after the starts settle. In a bounded pass `tickDigests()`
 lists unfiltered and `checkCompatibility` checks the build each decision acts
-on, memoized per pass. `passSummary()` closes a stage still in flight as
+on, memoized per pass. Execution settlement, continuations, hand-backs,
+dispatch recovery, startup resume, ticket waits and the lease sweep never read
+`tickDigests()` (#1510): they read `listWorkBuilds` duty filters (`execution`,
+`ticketWait`, `dueBy` lease due times) and the open-build listing
+(`listOpenBuilds`, which `RepoViewStore` reads once an epoch and then keeps
+current per own write or `noteChanged`, one record and digest read each, or
+the whole listing again when that costs less), and
+check each build they act on with `versionDeferred` in every pass, sharing the
+same memo. `passSummary()` closes a stage still in flight as
 stopped by the deadline; bounded teardown in `cli/dispatch.ts` prints it and
 closes the open tick boundary with that partial summary under the cleanup
 scope. Those advisory writes race beside provisioning abandonment and
@@ -1099,7 +1111,8 @@ the engine, capacity, `ab context` and `ab build status` share: a pending
 request decides `wait ticket-wait`, an entered wait parks the leaf without a
 slot, and an ended one requests a `resume` slot. The digest's `ticketWait`
 names each open wait, and the dispatcher's `releaseTicketWaits` stage, run once
-per tick before the lease sweep's per-build pass, checks them all with one
+per tick before the lease sweep's per-build pass from `serviceTicketWaits`
+(which reads only the builds the `ticketWait` filter names), checks them all with one
 batched `dependencyStates` read: all completed appends `wait.ended {cause:
 automatic}`, and a rejected or deleted ticket raises `policy/wait-unresolvable`,
 which the reducer reads as the wait's end (`ticketWaitRelease` decides). An implement declaration
