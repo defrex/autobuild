@@ -52,6 +52,9 @@ export const REPOSITORY_STATE_EVENT_TYPES: readonly RepositoryEventType[] = [
   'forge.credential-limited',
   'dispatcher.kernel-git-unavailable',
   'dispatcher.kernel-git-recovered',
+  'forge.webhook-unannounced',
+  'forge.webhook-degraded',
+  'forge.webhook-recovered',
   'dispatcher.open-pr-backpressure-engaged',
   'dispatcher.open-pr-backpressure-cleared',
   ...Object.keys(changePresenceEventPayloadSchemas),
@@ -85,7 +88,9 @@ export const REPOSITORY_RUN_SCOPED_EVENT_TYPES: readonly RepositoryEventType[] =
   'dispatcher.config-reloaded',
   // Hook delivery health is attention only: no state reducer consumes it.
   ...Object.keys(hookEventPayloadSchemas),
-  // Webhook delivery facts are diagnostic only: no state reducer consumes them.
+  // Delivery receipts: delivery health reads the latest one from the
+  // incrementally reduced repository facts, never from this tail; a status
+  // projection over the tail sees the latest run's deliveries.
   ...Object.keys(forgeWebhookEventPayloadSchemas),
 ] as RepositoryEventType[]
 
