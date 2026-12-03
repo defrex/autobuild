@@ -8,6 +8,13 @@ test('local-git does not declare issue-closing support, so builds emit no keywor
   expect(forge.updatePrIssueLinks).toBeUndefined()
 })
 
+test('local-git cannot manage webhooks, so registration falls back to manual setup', () => {
+  const forge: Forge = new LocalGitForge()
+  expect(forge.inspectWebhooks).toBeUndefined()
+  expect(forge.ensureWebhook).toBeUndefined()
+  expect(forge.pingWebhook).toBeUndefined()
+})
+
 test('remote branch existence requires the served repository root', async () => {
   await expect(new LocalGitForge().remoteBranchExists('ab/any')).rejects.toThrow(
     'no repository root',

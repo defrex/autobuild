@@ -1773,6 +1773,12 @@ holds the encrypted per-project signing keys (`project_webhook_keys`, created by
 contract. `packages/hosted-store-service/src/webhooks.ts` serves the
 owner-authenticated key route and the signature-authenticated delivery route,
 both routed ahead of the client-identity gate in `service.ts`.
+`packages/core/src/cli/forge-webhook.ts` is `ab forge webhook`, the key
+route's client: `registerWebhook` holds its decisions over the forge's
+`inspectWebhooks`/`ensureWebhook`/`pingWebhook` capabilities
+(`ports/forge/github-webhooks.ts` for GitHub). The dispatcher's
+`pingWebhookIfDue` appends `dispatcher.webhook-ping-reserved` before the
+daily ping, and the reduced repository facts carry its time.
 `detail.ts` projects chronological session history from the same retained log,
 including a distinct transcriptless `reclaimed` ending, and `transcript.ts`
 heuristically presents ordinary opaque transcript artifacts with a raw

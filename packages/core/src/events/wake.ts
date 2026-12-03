@@ -323,6 +323,7 @@ export const repositoryEventWake = {
   'dispatcher.work-deferred': Q,
   'dispatcher.pass-cursors': Q,
   'dispatcher.pass-state': Q,
+  'dispatcher.webhook-ping-reserved': Q,
   'dispatcher.ticket-scan-completed': Q,
   'dispatcher.upgrade-target-resolved': Q,
   'dispatcher.target-prepared': Q,

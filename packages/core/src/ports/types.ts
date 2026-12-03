@@ -1051,6 +1051,36 @@ export interface ForgeTreeEntry {
   size?: number
 }
 
+/** A repository webhook as the forge reports it (`Forge.inspectWebhooks`). */
+export interface ForgeWebhook {
+  id: string
+  url: string
+  /** MIME type, e.g. `application/json`. */
+  contentType: string
+  events: string[]
+  active: boolean
+  sslVerification: boolean
+}
+
+/** The webhook `Forge.ensureWebhook` converges on. `secret` is the signing key
+ * to set; without it no write is possible. */
+export interface ForgeWebhookSpec {
+  url: string
+  contentType: 'application/json'
+  events: readonly string[]
+  secret?: string
+}
+
+/** `Forge.inspectWebhooks`: the repository's hooks and whether this credential
+ * can manage them. `unknown` means the credential's write access is settled
+ * only by trying the write. */
+export interface ForgeWebhookInspection {
+  access: 'manage' | 'unknown' | 'denied'
+  /** Why access is `denied` or `unknown`. */
+  detail?: string
+  webhooks: ForgeWebhook[]
+}
+
 export interface Forge {
   /** Optional observation epoch. Concurrent operations outside the callback stay independent. */
   withReadScope?<T>(work: () => Promise<T>): Promise<T>
@@ -1223,6 +1253,24 @@ export interface Forge {
    * Ref omitted → the repository's default branch. Throws when the path does
    * not exist. Its absence retains reading configuration from a checkout. */
   readFile?(path: string, ref?: string): Promise<string>
+  /** Optional capability, a read: the repository's webhooks and whether this
+   * credential can manage them. A refused listing reports `denied`, never
+   * throws. Absence, with `ensureWebhook` and `pingWebhook`, means the forge
+   * cannot manage webhooks. */
+  inspectWebhooks?(): Promise<ForgeWebhookInspection>
+  /** Optional capability, an effect: create, verify or repair the hook whose
+   * URL equals `spec.url` exactly, active, with SSL verification and exactly
+   * `spec.events`. A matching hook with no `secret` given is left unwritten
+   * (`verified`). Any write (a create, a repair, or setting a given secret)
+   * requires `spec.secret`; without it, throws `ForgeWebhookSecretRequired`
+   * before writing. A refusal throws `ForgeWebhookDenied`. */
+  ensureWebhook?(spec: ForgeWebhookSpec): Promise<{
+    outcome: 'created' | 'updated' | 'verified'
+    webhook: ForgeWebhook
+  }>
+  /** Optional capability, an effect: ask the forge to deliver a ping to hook
+   * `id`. A refusal throws `ForgeWebhookDenied`. */
+  pingWebhook?(id: string): Promise<void>
 }
 
 // ── AgentRunner (SPEC §9) ────────────────────────────────────────────────────
