@@ -2879,11 +2879,9 @@ export class Dispatcher {
   private insertMidPassWoken(
     entries: readonly { record: BuildRecord; digest: BuildDigest }[],
   ): void {
-    const bySlug = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
     const sorted = [...entries].sort(
       (a, b) =>
-        priorityRank(a.digest.priority ?? 'normal') - priorityRank(b.digest.priority ?? 'normal') ||
-        bySlug(a.record.slug, b.record.slug),
+        priorityRank(a.digest.priority ?? 'normal') - priorityRank(b.digest.priority ?? 'normal'),
     )
     if (this.janitorPlan === undefined) {
       for (const entry of sorted) this.midPassWokenPending.add(entry.record.slug)
@@ -2906,7 +2904,7 @@ export class Dispatcher {
           const other = plan.wokenOrder[i]!
           if (this.janitorStarted.has(other) || this.janitorFinished.has(other)) continue
           const otherRank = priorityRank(this.janitorBySlug.get(other)?.digest.priority ?? 'normal')
-          if (rank < otherRank || (rank === otherRank && slug < other)) {
+          if (rank < otherRank) {
             insertAt = i
             break
           }
@@ -3179,7 +3177,7 @@ export class Dispatcher {
 
     const itemKey = (item: { kind: string; id: string }) => `${item.kind}\u0000${item.id}`
     const pendingKeys = this.carriedSettlement.map(itemKey)
-    const ordered = pendingFirst(
+    const ordered = pendingFirst<Item>(
       rawItems.filter((item) => !doneIds.has(itemKey(item))),
       itemKey,
       pendingKeys,
@@ -7864,7 +7862,7 @@ export class Dispatcher {
     // `parked`.
     if (this.passPlan !== undefined && !this.waitingLeavesReached && !this.budgetSpent(opts)) {
       if (this.claimsEvaluated) this.admissionBoundary = false
-      if (this.carriedParked.size > 0)
+      if ([...this.carriedParked.values()].some((entry) => !entry.decided))
         await this.serviceCarriedAdmissions(report, launched, this.tickPaused, opts)
       const now = this.deps.clock().getTime()
       const urgentCandidates = (await this.discoveryEntries()).filter(

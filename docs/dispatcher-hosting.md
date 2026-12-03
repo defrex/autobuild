@@ -109,8 +109,8 @@ give `F = 105 s` (`floorAt` at 105 s) and `I = 45 s` (`intakeAt` at 165 s,
    intake), starting its first item while before `floorAt`, then continuing
    until half the time left before `floorAt`.
 5. `woken`: repository wake work and builds woken since the watermark plus
-   fanned-out `nodeTargets`, sorted by build priority then slug, until half the
-   time left before `floorAt`.
+   fanned-out `nodeTargets`, sorted by build priority (preserving wake order
+   within each priority tier), until half the time left before `floorAt`.
 6. `due`: due, safety-poll, owed sweep, and retry janitor visits, until half
    the time left before `floorAt`.
 

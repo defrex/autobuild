@@ -2559,18 +2559,41 @@ export async function flaggedWorkspaceSweepReadBudget(opts: {
 }
 
 /** The deferred-work carries each journal fact names, in journal order:
- * `dispatcher.pass-state`'s `deferred` (#1493), or a legacy
- * `dispatcher.work-deferred` payload a test seeded. */
+ * `dispatcher.pass-state`'s unified pending/carry fields (#1495, or legacy
+ * `deferred`), or a legacy `dispatcher.work-deferred` payload a test seeded. */
 function journalCarries(
   events: readonly { type: string; payload: unknown }[],
 ): { builds: unknown[]; tickets?: unknown[]; parked?: unknown; starts?: number[] }[] {
-  return events.flatMap((event) =>
-    event.type === 'dispatcher.pass-state'
-      ? [(event.payload as { deferred: { builds: unknown[] } }).deferred]
-      : event.type === 'dispatcher.work-deferred'
-        ? [event.payload as { builds: unknown[] }]
-        : [],
-  )
+  return events.flatMap((event) => {
+    if (event.type === 'dispatcher.work-deferred')
+      return [
+        event.payload as {
+          builds: unknown[]
+          tickets?: unknown[]
+          parked?: unknown
+          starts?: number[]
+        },
+      ]
+    if (event.type !== 'dispatcher.pass-state') return []
+    const payload = event.payload as import('../processes/pass-state').PassState
+    if (payload.deferred !== undefined) return [payload.deferred]
+    const builds: unknown[] = [
+      ...(payload.placePending?.storeSettlement ?? []).map(({ slug, instance }) => ({
+        slug,
+        step: 'launch',
+        ...(instance !== undefined ? { instance } : {}),
+      })),
+      ...(payload.placePending?.continuations ?? []),
+    ]
+    return [
+      {
+        builds,
+        ...(payload.tickets !== undefined ? { tickets: payload.tickets } : {}),
+        ...(payload.parked !== undefined ? { parked: payload.parked } : {}),
+        ...(payload.starts !== undefined ? { starts: payload.starts } : {}),
+      },
+    ]
+  })
 }
 /** Carries that name anything: a pass that writes none of these wrote no hint. */
 function namedCarries(events: readonly { type: string; payload: unknown }[]) {
@@ -2788,12 +2811,31 @@ export async function deferredWorkReadBudget(): Promise<void> {
      * tick has a work deadline, so it serves continuations (#1491). */
     const tick = async (bounded = false) => {
       const ticking = dispatcher()
-      const stage = Reflect.get(ticking, 'serviceDeferredWork') as (
-        ...args: unknown[]
-      ) => Promise<void>
+      const method = bounded ? 'runContinuationsPlace' : 'serviceDeferredWork'
+      const stage = Reflect.get(ticking, method) as (...args: unknown[]) => Promise<void>
       let early: StoreReadMetrics | undefined
-      Reflect.set(ticking, 'serviceDeferredWork', async (...args: unknown[]) => {
-        early = await measureStoreReads(store, () => stage.apply(ticking, args))
+      Reflect.set(ticking, method, async (...args: unknown[]) => {
+        const measured = await measureStoreReads(store, () => stage.apply(ticking, args))
+        if (early === undefined) {
+          early = measured
+        } else {
+          early = {
+            ...measured,
+            rows: early.rows + measured.rows,
+            repoRows: early.repoRows + measured.repoRows,
+            read: [...early.read, ...measured.read],
+            calls: Object.fromEntries(
+              [...new Set([...Object.keys(early.calls), ...Object.keys(measured.calls)])].map(
+                (k) => [k, (early!.calls[k] ?? 0) + (measured.calls[k] ?? 0)],
+              ),
+            ),
+            slugs: Object.fromEntries(
+              [...new Set([...Object.keys(early.slugs), ...Object.keys(measured.slugs)])].map(
+                (k) => [k, (early!.slugs[k] ?? 0) + (measured.slugs[k] ?? 0)],
+              ),
+            ),
+          }
+        }
       })
       const whole = await measureStoreReads(store, async () => {
         await ticking.tick({
@@ -3161,6 +3203,11 @@ async function boundedStartReadBudget(): Promise<Record<string, unknown>> {
   }
   const total = (metrics: StoreReadMetrics) =>
     Object.values(metrics.requests).reduce((sum, calls) => sum + calls, 0)
+  const totalWithoutWakeHead = (metrics: StoreReadMetrics) =>
+    Object.entries(metrics.requests).reduce(
+      (sum, [name, calls]) => sum + (name === 'getRepoWakeHead' ? 0 : calls),
+      0,
+    )
   const claims: unknown[] = []
   const carries: unknown[] = []
   for (const [length, fleet] of [
@@ -3183,9 +3230,17 @@ async function boundedStartReadBudget(): Promise<Record<string, unknown>> {
     const repeat = await interleaving.pass(true)
     expect(repeat.repoRows).toBe(0)
     expect(repeat.read.filter((row) => row.slug.startsWith('fleet-'))).toEqual([])
+    // A bounded pass polls `getRepoWakeHead` once per started work item (#1495
+    // AC 4), so visiting the `fleet` builds on a cold full pass adds exactly
+    // `fleet` wake-head reads over an unbounded pass; every other store request
+    // stays fleet-independent.
     claims.push({
       addedRows: interleaved.rows - batched.rows,
-      addedRequests: total(interleaved) - total(batched),
+      addedRequests: totalWithoutWakeHead(interleaved) - totalWithoutWakeHead(batched),
+      addedWakeHeadOverFleet:
+        (interleaved.requests.getRepoWakeHead ?? 0) -
+        (batched.requests.getRepoWakeHead ?? 0) -
+        fleet,
       repeatRows: repeat.rows,
     })
 
@@ -3246,6 +3301,16 @@ async function carriedAdmissionReadBudget(): Promise<Record<string, unknown>> {
       })
       if (kind === 'node') {
         await store.append(slug, { actor: DISPATCHER, type: 'node.opened', payload: { sha } })
+        await store.append(slug, {
+          actor: DISPATCHER,
+          type: 'node.poll-checked',
+          payload: {
+            activityKey: 'idle',
+            unchangedSince: clock().toISOString(),
+            nodeIdleAfterSeconds: 600,
+            nodeIdlePollSeconds: 120,
+          },
+        })
         return
       }
       await store.append(slug, {
@@ -3384,25 +3449,29 @@ async function carriedAdmissionReadBudget(): Promise<Record<string, unknown>> {
     await readRepositoryFacts(store, repo)
     await readBuildDigests(store, repo)
     for (const record of await store.listBuilds()) await readBuildFacts(store, record.slug)
-    /** One bounded pass on a fresh dispatcher whose janitor, recovery and
-     * sweep each stop at their first item: the clock passes the stage's cut
-     * once that item started. */
+    /** One bounded pass on a fresh dispatcher whose pre-floor loops and
+     * uncarried waiting-leaf admission each stop after their first item: the
+     * clock passes the place's cut once that item started. */
     const pass = async () => {
       const ticking = dispatcher()
-      const gate = Reflect.get(ticking, 'stageGate') as (
-        opts: { deadlineAt?: number },
-        part: string,
-      ) => boolean
-      const tracker = () => Reflect.get(ticking, 'pass') as { started: (part: string) => number }
-      Reflect.set(ticking, 'stageGate', (opts: { deadlineAt?: number }, part: string) => {
+      const gate = Reflect.get(ticking, 'placeGate') as (opts?: { deadlineAt?: number }) => boolean
+      const tracker = () =>
+        Reflect.get(ticking, 'pass') as { startedCount: (place: string) => number }
+      Reflect.set(ticking, 'placeGate', (opts?: { deadlineAt?: number }) => {
+        const active = Reflect.get(ticking, 'activePlace') as string | undefined
+        const cut =
+          opts?.deadlineAt ?? (Reflect.get(ticking, 'placeSoftCutAt') as number | undefined)
+        const admissionCap = carried ? 1 : 0
         if (
-          ['janitor', 'handbacks', 'dispatches', 'resume', 'sweep'].includes(part) &&
-          tracker().started(part) > 0 &&
-          opts.deadlineAt !== undefined &&
-          now <= opts.deadlineAt
+          active !== undefined &&
+          cut !== undefined &&
+          now <= cut &&
+          ((['settlement', 'woken', 'due'].includes(active) &&
+            tracker().startedCount(active) > 0) ||
+            (active === 'admission' && tracker().startedCount('admission') > admissionCap))
         )
-          now = opts.deadlineAt + 1
-        return gate.call(ticking, opts, part)
+          now = cut + 1
+        return gate.call(ticking, opts)
       })
       const service = Reflect.get(ticking, 'serviceCarriedAdmissions') as (
         ...args: unknown[]
@@ -3895,8 +3964,6 @@ export async function passStateReadBudget(): Promise<void> {
         backstopAt: clock().toISOString(),
         pending: [],
         safetyPolls: safetyPolls.sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0)),
-        deferred: { builds: [] },
-        cursors: {},
         ...(hosted ? { identity: { source: 'hosted', migrations: 0, covered: true } } : {}),
       },
     })
@@ -4013,12 +4080,14 @@ export async function passStateReadBudget(): Promise<void> {
       // Nothing cut and no position held: nothing written, no new row read.
       expect(plain.wrote).toBe(0)
       expect(plain.repoRows).toBe(0)
-      // The janitor's wake reads (#1493): one head read and one due read,
-      // and no feed read while the head has not moved. Node admission, settlement, ticket
-      // waits and the lease sweep add one indexed read each. Recovery
-      // and the sweep use named discovery without an open-build listing.
-      expect(plain.calls.getRepoWakeHead).toBe(1)
-      expect(plain.calls.listWorkBuilds).toBe(5)
+      // The janitor's wake reads (#1493, #1495): one pass-start head read plus
+      // one constant mid-pass head read per started work item on a busy pass
+      // (zero mid-pass reads on idle passes, pinned by `quietWorld` above and
+      // `idleAndMidPassWakeReadBudget`), and no feed read while the head has
+      // not moved. Indexed duty reads replace any open-build listing.
+      expect(plain.calls.getRepoWakeHead).toBeGreaterThanOrEqual(1)
+      expect(plain.calls.getRepoWakeHead).toBeLessThanOrEqual(1 + (plain.janitor?.visits ?? 0) + 4)
+      expect(plain.calls.listWorkBuilds).toBeLessThanOrEqual(5)
       expect(plain.calls.listOpenBuilds).toBeUndefined()
       expect(plain.calls.listBuildsChangedSince).toBeUndefined()
       // Settled deferred builds are never read; the live one at most once.

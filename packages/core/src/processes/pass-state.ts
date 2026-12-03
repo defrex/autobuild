@@ -8,7 +8,8 @@
  *
  * Place 5 (`woken`) visits previously carried `placePending.woken` builds
  * first, then newly woken builds and fanned-out `nodeTargets` ordered by build
- * priority (`urgent → high → normal → low`, tie-broken by slug). Place 6
+ * priority (`urgent → high → normal → low`, preserving wake order within each
+ * priority tier). Place 6
  * (`due`) visits previously carried `pending` builds, due builds, forge safety
  * polls, an owed full-pass or backstop sweep, and unfinished `retry` visits
  * last. Nothing a pass selected and did not finish is ever dropped.
@@ -102,7 +103,8 @@ export interface JanitorSelectionInput {
 
 export interface JanitorSelection {
   /** Builds Place 5 (`woken`) visits: previously carried `placePending.woken`
-   * first, then newly woken + fanned-out `nodeTargets` by priority then slug. */
+   * first, then newly woken + fanned-out `nodeTargets` by priority (preserving
+   * wake order within each priority tier). */
   wokenOrder: string[]
   /** Builds Place 6 (`due`) visits: previously carried `pending`, due, safety,
    * sweep/degraded expansion, then `retry` last; deduplicated against `wokenOrder`. */
@@ -144,8 +146,9 @@ const bySlug = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
 /** Which builds Place 5 (`woken`) and Place 6 (`due`) visit this pass, and in
  * which order:
  * - `wokenOrder`: carried `placePending.woken` first, then newly woken and
- *   fanned-out `nodeTargets` sorted by priority (`urgent → high → normal → low`)
- *   then slug, excluding builds in `retry`.
+ *   fanned-out `nodeTargets` sorted by priority (`urgent → high → normal → low`,
+ *   preserving wake order within each priority tier), excluding builds in
+ *   `retry`.
  * - `dueOrder`: carried `pending`, due, safety polls, sweep/degraded expansion,
  *   then `retry` last, deduplicated against `wokenOrder`. */
 export function planJanitorSelection(input: JanitorSelectionInput): JanitorSelection {
@@ -196,7 +199,8 @@ export function planJanitorSelection(input: JanitorSelectionInput): JanitorSelec
   const dueOrder: string[] = []
 
   // Place 5 (`woken`): previously carried woken builds first, then newly woken
-  // + fanned-out nodes sorted by build priority then slug.
+  // + fanned-out nodes sorted by build priority (preserving wake arrival order
+  // within each priority tier).
   const addWoken = (slugs: readonly string[]) => {
     for (const slug of slugs) {
       if (seen.has(slug) || !work.has(slug) || tail.has(slug)) continue
@@ -211,7 +215,7 @@ export function planJanitorSelection(input: JanitorSelectionInput): JanitorSelec
     .sort(
       (a, b) =>
         priorityRank(work.get(a)?.priority ?? 'normal') -
-          priorityRank(work.get(b)?.priority ?? 'normal') || bySlug(a, b),
+        priorityRank(work.get(b)?.priority ?? 'normal'),
     )
   addWoken(freshWoken)
 
