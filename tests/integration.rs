@@ -503,17 +503,17 @@ runner = "sh:cat >/dev/null"
         Service::for_repo(root.clone(), "lead:keep-me".into(), Some("keep-me".into())).unwrap();
 
     let queued_job = lead1
-        .spawn_specialist("planner", "Draft plan", None, None)
+        .spawn_specialist("planner", "Draft plan", None, None, false)
         .unwrap();
     let running_job = lead1
-        .spawn_specialist("coder", "In-flight work", None, None)
+        .spawn_specialist("coder", "In-flight work", None, None, false)
         .unwrap();
     {
         let mut board = autobuild::board::Board::open_and_init(&board_db_path(&root)).unwrap();
         assert!(board.mark_specialist_running(&running_job.id).unwrap());
     }
     let keep_job = lead2
-        .spawn_specialist("planner", "Keep plan", None, None)
+        .spawn_specialist("planner", "Keep plan", None, None, false)
         .unwrap();
 
     // Timer targeting lead:abort-me in another channel + timer targeting director in #build-abort-me
@@ -1107,4 +1107,888 @@ commands = ["true"]
             .unwrap()
             .is_empty()
     );
+}
+
+fn all_wakes_for_target(
+    board: &autobuild::board::Board,
+    target: &str,
+) -> Vec<(i64, String, String)> {
+    let mut stmt = board
+        .conn()
+        .prepare("SELECT id, reason, status FROM wakes WHERE target = ?1 ORDER BY id ASC")
+        .unwrap();
+    stmt.query_map([target], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+}
+
+fn turn_runs_count_for_actor(board: &autobuild::board::Board, actor: &str) -> i64 {
+    board
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM turn_runs WHERE actor = ?1",
+            [actor],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn tick_until<F>(sup: &Supervisor, timeout: Duration, mut pred: F)
+where
+    F: FnMut() -> bool,
+{
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        let _ = sup.tick_once().expect("tick_once");
+        if pred() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    panic!(
+        "timed out after {:?} waiting for supervisor condition",
+        timeout
+    );
+}
+
+#[test]
+fn duplicate_spawn_rejected_in_service_and_cli_with_force_override() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let ab_bin = env!("CARGO_BIN_EXE_ab");
+
+    write_config(
+        &root,
+        r#"
+base_branch = "main-v2"
+[verify]
+commands = ["true"]
+"#,
+    );
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let t = director
+        .ticket_create("Dup spawn guard", "Spec", "ready", None)
+        .unwrap();
+    let b = director
+        .build_start(&t.id, Some("dup-guard"), None)
+        .unwrap();
+
+    // Clear initial kickoff wake so we can verify spawn_specialist suppresses lead wakes.
+    {
+        let mut board = autobuild::board::Board::open_and_init(&board_db_path(&root)).unwrap();
+        let wakes = board.list_pending_wakes(Some("lead:dup-guard")).unwrap();
+        let ids: Vec<i64> = wakes.iter().map(|w| w.id).collect();
+        board.complete_wakes(&ids).unwrap();
+    }
+
+    // Director spawning coder succeeds and must not wake lead prematurely.
+    let first = director
+        .spawn_specialist("coder", "first pass", None, Some(&b.slug), false)
+        .unwrap();
+    {
+        let board = autobuild::board::Board::open_and_init(&board_db_path(&root)).unwrap();
+        assert!(
+            board
+                .list_pending_wakes(Some("lead:dup-guard"))
+                .unwrap()
+                .is_empty(),
+            "Queued specialist notice from director must suppress lead wake"
+        );
+    }
+
+    let msgs_before = director
+        .msg_read("build-dup-guard", None, None, 50)
+        .unwrap()
+        .len();
+
+    // Duplicate via Service::spawn_specialist fails without creating a job or posting a message.
+    let err = director
+        .spawn_specialist("coder", "second pass", None, Some(&b.slug), false)
+        .unwrap_err();
+    assert!(err.to_string().contains(&first.id));
+    assert!(err.to_string().contains("queued"));
+    assert_eq!(
+        director
+            .msg_read("build-dup-guard", None, None, 50)
+            .unwrap()
+            .len(),
+        msgs_before
+    );
+
+    // CLI duplicate without --force exits non-zero and names existing job ID + status.
+    let dup_out = Command::new(ab_bin)
+        .current_dir(&root)
+        .env("AB_REPO_ROOT", &root)
+        .env("AB_ACTOR", "lead:dup-guard")
+        .env("AB_BUILD", &b.slug)
+        .args(["spawn", "coder", "--prompt", "cli duplicate"])
+        .output()
+        .expect("run ab spawn");
+    assert!(!dup_out.status.success(), "expected non-zero exit");
+    let stderr = String::from_utf8_lossy(&dup_out.stderr);
+    assert!(
+        stderr.contains(&first.id),
+        "stderr missing job id: {stderr}"
+    );
+    assert!(stderr.contains("queued"), "stderr missing status: {stderr}");
+
+    // CLI spawning a different role succeeds without --force.
+    let other_role = Command::new(ab_bin)
+        .current_dir(&root)
+        .env("AB_REPO_ROOT", &root)
+        .env("AB_ACTOR", "lead:dup-guard")
+        .env("AB_BUILD", &b.slug)
+        .args(["spawn", "tester", "--prompt", "run acceptance"])
+        .output()
+        .expect("run ab spawn tester");
+    assert!(
+        other_role.status.success(),
+        "different role should succeed: {}",
+        String::from_utf8_lossy(&other_role.stderr)
+    );
+
+    // CLI duplicate WITH --force succeeds.
+    let forced_out = Command::new(ab_bin)
+        .current_dir(&root)
+        .env("AB_REPO_ROOT", &root)
+        .env("AB_ACTOR", "lead:dup-guard")
+        .env("AB_BUILD", &b.slug)
+        .args(["spawn", "coder", "--prompt", "forced coder", "--force"])
+        .output()
+        .expect("run ab spawn --force");
+    assert!(
+        forced_out.status.success(),
+        "--force should succeed: {}",
+        String::from_utf8_lossy(&forced_out.stderr)
+    );
+
+    let detail = director.build_show(Some(&b.slug)).unwrap();
+    assert_eq!(detail.specialist_jobs.len(), 3);
+}
+
+#[test]
+fn verify_build_suppresses_lead_wake_while_specialist_running_or_when_run_by_lead() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+
+    write_config(
+        &root,
+        r#"
+base_branch = "main-v2"
+[verify]
+commands = ["true"]
+"#,
+    );
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    run_git(&root, &["add", ".agents"]);
+    run_git(&root, &["commit", "-m", "commit vendored skills"]);
+
+    let t = director
+        .ticket_create("Verify wake test", "Spec", "ready", None)
+        .unwrap();
+    let b = director
+        .build_start(&t.id, Some("verify-wake"), None)
+        .unwrap();
+
+    // Clear initial kickoff wake.
+    let mut board = autobuild::board::Board::open_and_init(&board_db_path(&root)).unwrap();
+    let kickoff_ids: Vec<i64> = board
+        .list_pending_wakes(Some("lead:verify-wake"))
+        .unwrap()
+        .into_iter()
+        .map(|w| w.id)
+        .collect();
+    board.complete_wakes(&kickoff_ids).unwrap();
+
+    // Mark a coder job as running.
+    let job = board
+        .enqueue_specialist_job(&b.id, "coder", None, "work", true, false)
+        .unwrap();
+    assert!(board.mark_specialist_running(&job.id).unwrap());
+
+    // Coder running `ab verify` while running -> 0 lead wakes.
+    let coder = Service::for_repo(
+        root.clone(),
+        "coder:verify-wake".into(),
+        Some("verify-wake".into()),
+    )
+    .unwrap();
+    let r1 = coder.verify_build(None).unwrap();
+    assert!(r1.passed && r1.clean);
+    assert!(
+        board
+            .list_pending_wakes(Some("lead:verify-wake"))
+            .unwrap()
+            .is_empty(),
+        "ab verify while specialist is running must not wake lead"
+    );
+
+    // Finish the coder job.
+    board
+        .finish_specialist_job(&job.id, true, Some(0), None, None)
+        .unwrap();
+
+    // Lead itself running `ab verify` -> 0 lead wakes.
+    let lead = Service::for_repo(
+        root.clone(),
+        "lead:verify-wake".into(),
+        Some("verify-wake".into()),
+    )
+    .unwrap();
+    let r2 = lead.verify_build(None).unwrap();
+    assert!(r2.passed && r2.clean);
+    assert!(
+        board
+            .list_pending_wakes(Some("lead:verify-wake"))
+            .unwrap()
+            .is_empty(),
+        "ab verify invoked by lead itself must not wake lead"
+    );
+
+    // Director running `ab verify` with no running specialist -> wakes lead.
+    let r3 = director.verify_build(Some("verify-wake")).unwrap();
+    assert!(r3.passed && r3.clean);
+    let wakes = board.list_pending_wakes(Some("lead:verify-wake")).unwrap();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].reason, "channel_activity");
+}
+
+#[test]
+fn inbox_and_wait_filter_self_messages_and_ack_raw_last_id() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+
+    write_config(
+        &root,
+        r#"
+base_branch = "main-v2"
+[verify]
+commands = ["true"]
+"#,
+    );
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+
+    // Director posts alone -> inbox is empty and wait_for times out (does not return empty block).
+    director
+        .msg_post("general", "director status note", None, &[])
+        .unwrap();
+    let inbox_self_only = director.inbox(Some("director"), false).unwrap();
+    assert!(inbox_self_only.unread.is_empty());
+    assert!(inbox_self_only.pending_wakes.is_empty());
+
+    let wait_res = director.wait_for("director", 1).unwrap();
+    assert!(
+        wait_res.timed_out,
+        "wait_for must time out when only self-authored messages exist"
+    );
+
+    // User posts #A, then director posts #B (interleaved) -> inbox returns only #A,
+    // and ack advances cursor to raw last id #B.
+    let user_msg = user
+        .msg_post("general", "hello director", None, &[])
+        .unwrap();
+    let dir_msg = director
+        .msg_post("general", "director reply", None, &[])
+        .unwrap();
+
+    let acked = director.inbox(Some("director"), true).unwrap();
+    assert_eq!(acked.unread.len(), 1);
+    assert_eq!(acked.unread[0].channel_id, "general");
+    assert_eq!(acked.unread[0].messages.len(), 1);
+    assert_eq!(acked.unread[0].messages[0].id, user_msg.id);
+
+    let board = autobuild::board::Board::open_and_init(&board_db_path(&root)).unwrap();
+    assert_eq!(board.get_cursor("director", "general").unwrap(), dir_msg.id);
+
+    // Subsequent inbox check is completely clean.
+    let after_ack = director.inbox(Some("director"), false).unwrap();
+    assert!(after_ack.unread.is_empty());
+    assert!(after_ack.pending_wakes.is_empty());
+}
+
+#[test]
+fn specialist_verify_and_report_produces_single_coalesced_lead_wake_deterministically() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let sync_tmp = TempDir::new().expect("sync tempdir");
+    let sync_dir = sync_tmp.path().to_path_buf();
+    let ab_bin = env!("CARGO_BIN_EXE_ab");
+
+    let fake_runner = root.join("barrier-runner.sh");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+AB="{ab_bin}"
+SYNC="{sync}"
+PROMPT_CONTENT=$(cat)
+
+if [ "$AB_ROLE" = "lead" ]; then
+  TURN=1
+  if [ -f "$SYNC/lead-turn.count" ]; then
+    TURN=$(( $(cat "$SYNC/lead-turn.count") + 1 ))
+  fi
+  echo "$TURN" > "$SYNC/lead-turn.count"
+  printf '%s' "$PROMPT_CONTENT" > "$SYNC/lead-prompt-$TURN.txt"
+
+  STATUS=$("$AB" build show --json | grep -o '"verify_status": *"[^"]*"' | head -n1 | cut -d'"' -f4)
+  if [ "$STATUS" != "passed" ]; then
+    "$AB" build update --stage coding --summary "Spawning coder"
+    "$AB" spawn coder --prompt "Create feature.txt and verify"
+  else
+    "$AB" build update --status ready_to_merge --stage merging --summary "Ready for Director merge"
+    "$AB" msg post merges "@director Build $AB_BUILD verified and ready to merge."
+  fi
+elif [ "$AB_ROLE" = "coder" ]; then
+  echo "deterministic feature" > feature.txt
+  git add feature.txt
+  git commit -m "implement feature.txt"
+  "$AB" verify
+  touch "$SYNC/after-verify.ready"
+  while [ ! -f "$SYNC/allow-post.go" ]; do
+    sleep 0.02
+  done
+  "$AB" msg post "build-$AB_BUILD" "@lead Implemented feature.txt and ab verify passed."
+  touch "$SYNC/after-post.ready"
+  while [ ! -f "$SYNC/allow-exit.go" ]; do
+    sleep 0.02
+  done
+fi
+"#,
+        ab_bin = ab_bin,
+        sync = sync_dir.display()
+    );
+    fs::write(&fake_runner, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&fake_runner).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_runner, perms).unwrap();
+    }
+    run_git(&root, &["add", "barrier-runner.sh"]);
+    run_git(&root, &["commit", "-m", "add deterministic barrier runner"]);
+
+    write_config(
+        &root,
+        &format!(
+            r#"
+base_branch = "main-v2"
+
+[director]
+mode = "interactive"
+
+[runtime]
+max_concurrent_turns = 4
+default_turns_budget = 10
+turn_timeout_seconds = 60
+poll_interval_ms = 50
+
+[verify]
+commands = ["test -f feature.txt"]
+
+[roles.default]
+runner = "cmd:{}"
+"#,
+            fake_runner.display()
+        ),
+    );
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    run_git(&root, &["add", ".agents"]);
+    run_git(&root, &["commit", "-m", "commit vendored skills"]);
+
+    let ticket = director
+        .ticket_create(
+            "Deterministic wake test",
+            "Create feature.txt",
+            "ready",
+            None,
+        )
+        .unwrap();
+    let build = director
+        .build_start(&ticket.id, Some("coalesced-wake"), None)
+        .unwrap();
+
+    let cfg = Config::load(&root).unwrap();
+    let sup = Supervisor::new(root.clone(), cfg);
+
+    // 1. Wait until lead Turn 1 completes and coder reaches the post-verify barrier.
+    tick_until(&sup, Duration::from_secs(15), || {
+        sync_dir.join("after-verify.ready").exists()
+    });
+
+    // Tick repeatedly while coder is blocked right after `ab verify`:
+    // zero premature lead wakes or lead turns may occur.
+    for _ in 0..6 {
+        let launched = sup.tick_once().unwrap();
+        assert_eq!(launched, 0, "no new worker should launch after ab verify");
+        thread::sleep(Duration::from_millis(20));
+    }
+    {
+        let board = autobuild::board::Board::open_and_init(&board_db_path(&root)).unwrap();
+        assert!(
+            board
+                .list_pending_wakes(Some("lead:coalesced-wake"))
+                .unwrap()
+                .is_empty(),
+            "ab verify must not enqueue a pending lead wake while coder is running"
+        );
+        assert_eq!(
+            turn_runs_count_for_actor(&board, "lead:coalesced-wake"),
+            1,
+            "lead must still have only 1 turn while coder is paused after ab verify"
+        );
+        assert_eq!(sup.active_count(), 1);
+    }
+
+    // 2. Release coder to post its `@lead` report and wait at the post-report barrier.
+    fs::write(sync_dir.join("allow-post.go"), "go\n").unwrap();
+    tick_until(&sup, Duration::from_secs(15), || {
+        sync_dir.join("after-post.ready").exists()
+    });
+
+    // Tick repeatedly while coder is blocked after posting `@lead ...` (still running!):
+    // still zero premature lead wakes or lead turns.
+    for _ in 0..6 {
+        let launched = sup.tick_once().unwrap();
+        assert_eq!(
+            launched, 0,
+            "no new worker should launch while coder still runs"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    {
+        let board = autobuild::board::Board::open_and_init(&board_db_path(&root)).unwrap();
+        assert!(
+            board
+                .list_pending_wakes(Some("lead:coalesced-wake"))
+                .unwrap()
+                .is_empty(),
+            "coder's @lead report must not enqueue a premature lead wake while coder is running"
+        );
+        assert_eq!(
+            turn_runs_count_for_actor(&board, "lead:coalesced-wake"),
+            1,
+            "lead must still have only 1 turn before coder exits"
+        );
+        assert_eq!(sup.active_count(), 1);
+    }
+
+    // 3. Release coder to exit, wait for build completion, and drain extra idle ticks.
+    fs::write(sync_dir.join("allow-exit.go"), "go\n").unwrap();
+    tick_until(&sup, Duration::from_secs(15), || {
+        director
+            .build_show(Some(&build.slug))
+            .map(|d| d.build.status == "ready_to_merge")
+            .unwrap_or(false)
+    });
+    wait_until_idle(&sup, 40);
+    for _ in 0..5 {
+        assert_eq!(sup.tick_once().unwrap(), 0);
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Verify exact turn counts, single coalesced specialist_done wake, and single merge request.
+    let detail = director.build_show(Some(&build.slug)).unwrap();
+    assert_eq!(detail.build.status, "ready_to_merge");
+    assert_eq!(detail.build.verify_status, "passed");
+    assert_eq!(
+        detail.build.turns_used, 3,
+        "expected exactly 3 turns: lead -> coder -> lead"
+    );
+    assert_eq!(detail.specialist_jobs.len(), 1);
+    assert_eq!(detail.specialist_jobs[0].status, "completed");
+
+    let board = autobuild::board::Board::open_and_init(&board_db_path(&root)).unwrap();
+    assert_eq!(turn_runs_count_for_actor(&board, "lead:coalesced-wake"), 2);
+    assert_eq!(turn_runs_count_for_actor(&board, "coder:coalesced-wake"), 1);
+
+    let wakes = all_wakes_for_target(&board, "lead:coalesced-wake");
+    let wake_reasons: Vec<&str> = wakes.iter().map(|(_, r, _)| r.as_str()).collect();
+    assert_eq!(
+        wake_reasons,
+        vec!["mention", "specialist_done"],
+        "expected only kickoff mention wake + single specialist_done wake, got: {:?}",
+        wakes
+    );
+
+    let merges = director.msg_read("merges", None, None, 20).unwrap();
+    assert_eq!(
+        merges.len(),
+        1,
+        "expected exactly 1 merge request in #merges"
+    );
+
+    // Verify Turn 2 prompt contains ab verify + coder report, and excludes lead's own Queued notice.
+    let turn2_prompt = fs::read_to_string(sync_dir.join("lead-prompt-2.txt")).unwrap();
+    assert!(
+        turn2_prompt.contains("`ab verify` PASSED"),
+        "Turn 2 prompt missing ab verify result:\n{turn2_prompt}"
+    );
+    assert!(
+        turn2_prompt.contains("Implemented feature.txt and ab verify passed."),
+        "Turn 2 prompt missing coder report:\n{turn2_prompt}"
+    );
+    assert!(
+        !turn2_prompt.contains("Queued specialist `coder`"),
+        "Turn 2 prompt must not include lead's own Queued specialist message:\n{turn2_prompt}"
+    );
+
+    // Lead's cursor must leave zero unread messages in #build-coalesced-wake.
+    let lead_cursor = board
+        .get_cursor("lead:coalesced-wake", "build-coalesced-wake")
+        .unwrap();
+    let remaining = board
+        .read_messages(Some("build-coalesced-wake"), None, Some(lead_cursor), 50)
+        .unwrap();
+    assert!(
+        remaining.is_empty(),
+        "expected zero unread messages remaining for lead: {:?}",
+        remaining
+    );
+}
+
+#[test]
+fn director_message_wakes_lead_immediately_while_specialist_is_running() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let sync_tmp = TempDir::new().expect("sync tempdir");
+    let sync_dir = sync_tmp.path().to_path_buf();
+    let ab_bin = env!("CARGO_BIN_EXE_ab");
+
+    let fake_runner = root.join("interrupt-runner.sh");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+AB="{ab_bin}"
+SYNC="{sync}"
+cat >/dev/null
+
+if [ "$AB_ROLE" = "lead" ]; then
+  if [ ! -f "$SYNC/spawned.flag" ]; then
+    touch "$SYNC/spawned.flag"
+    "$AB" spawn coder --prompt "Long running task"
+  fi
+elif [ "$AB_ROLE" = "coder" ]; then
+  touch "$SYNC/coder-running.ready"
+  while [ ! -f "$SYNC/coder-exit.go" ]; do
+    sleep 0.02
+  done
+  "$AB" msg post "build-$AB_BUILD" "@lead Done after pause"
+fi
+"#,
+        ab_bin = ab_bin,
+        sync = sync_dir.display()
+    );
+    fs::write(&fake_runner, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&fake_runner).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_runner, perms).unwrap();
+    }
+    run_git(&root, &["add", "interrupt-runner.sh"]);
+    run_git(&root, &["commit", "-m", "add interrupt runner"]);
+
+    write_config(
+        &root,
+        &format!(
+            r#"
+base_branch = "main-v2"
+[runtime]
+max_concurrent_turns = 4
+default_turns_budget = 10
+turn_timeout_seconds = 60
+poll_interval_ms = 50
+[verify]
+commands = ["true"]
+[roles.default]
+runner = "cmd:{}"
+"#,
+            fake_runner.display()
+        ),
+    );
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let t = director
+        .ticket_create("Immediate interrupt test", "Spec", "ready", None)
+        .unwrap();
+    let b = director
+        .build_start(&t.id, Some("immediate-wake"), None)
+        .unwrap();
+
+    let cfg = Config::load(&root).unwrap();
+    let sup = Supervisor::new(root.clone(), cfg);
+
+    // Wait until coder is actively running and paused.
+    tick_until(&sup, Duration::from_secs(15), || {
+        sync_dir.join("coder-running.ready").exists()
+    });
+
+    // Director posts while coder is running -> lead must wake and run Turn 2 immediately.
+    director
+        .msg_post(
+            "build-immediate-wake",
+            "Urgent scope note from director",
+            None,
+            &[],
+        )
+        .unwrap();
+    tick_until(&sup, Duration::from_secs(15), || {
+        let board = autobuild::board::Board::open_and_init(&board_db_path(&root)).unwrap();
+        turn_runs_count_for_actor(&board, "lead:immediate-wake") >= 2
+    });
+
+    // Release coder -> specialist_done triggers Turn 3.
+    fs::write(sync_dir.join("coder-exit.go"), "go\n").unwrap();
+    tick_until(&sup, Duration::from_secs(15), || {
+        let board = autobuild::board::Board::open_and_init(&board_db_path(&root)).unwrap();
+        turn_runs_count_for_actor(&board, "lead:immediate-wake") >= 3
+    });
+    wait_until_idle(&sup, 40);
+
+    let detail = director.build_show(Some(&b.slug)).unwrap();
+    assert_eq!(detail.build.turns_used, 4); // lead(1) + coder(1) + lead(director msg) + lead(specialist_done)
+    let board = autobuild::board::Board::open_and_init(&board_db_path(&root)).unwrap();
+    let wakes = all_wakes_for_target(&board, "lead:immediate-wake");
+    let reasons: Vec<&str> = wakes.iter().map(|(_, r, _)| r.as_str()).collect();
+    assert_eq!(
+        reasons,
+        vec!["mention", "channel_activity", "specialist_done"]
+    );
+}
+
+#[test]
+fn silent_nonzero_exit_and_launch_failure_each_produce_single_specialist_done_wake() {
+    // Subcase A: Specialist exits non-zero without posting.
+    {
+        let tmp = init_temp_repo("main-v2");
+        let root = tmp.path().to_path_buf();
+
+        write_config(
+            &root,
+            r#"
+base_branch = "main-v2"
+[runtime]
+max_concurrent_turns = 2
+default_turns_budget = 10
+turn_timeout_seconds = 30
+[verify]
+commands = ["true"]
+[roles.default]
+runner = "sh:cat >/dev/null"
+[roles.coder]
+runner = "sh:cat >/dev/null; echo boom >&2; exit 42"
+"#,
+        );
+
+        let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+        director.init(false).unwrap();
+        let t = director
+            .ticket_create("Nonzero exit test", "Spec", "ready", None)
+            .unwrap();
+        let b = director
+            .build_start(&t.id, Some("nonzero-exit"), None)
+            .unwrap();
+
+        let cfg = Config::load(&root).unwrap();
+        let sup = Supervisor::new(root.clone(), cfg);
+        // Drain initial kickoff turn first.
+        wait_until_idle(&sup, 40);
+
+        // Queue failing coder directly.
+        director
+            .spawn_specialist("coder", "fail silently", None, Some(&b.slug), false)
+            .unwrap();
+        wait_until_idle(&sup, 60);
+
+        let detail = director.build_show(Some(&b.slug)).unwrap();
+        assert_eq!(detail.specialist_jobs.len(), 1);
+        assert_eq!(detail.specialist_jobs[0].status, "failed");
+        assert_eq!(detail.specialist_jobs[0].exit_code, Some(42));
+
+        let msgs = director
+            .msg_read("build-nonzero-exit", None, None, 50)
+            .unwrap();
+        assert!(
+            msgs.iter()
+                .any(|m| m.author == "system" && m.body.contains("failed (exit 42)")),
+            "expected fallback system failure message: {:?}",
+            msgs
+        );
+
+        let board = autobuild::board::Board::open_and_init(&board_db_path(&root)).unwrap();
+        let wakes = all_wakes_for_target(&board, "lead:nonzero-exit");
+        let reasons: Vec<&str> = wakes.iter().map(|(_, r, _)| r.as_str()).collect();
+        assert_eq!(
+            reasons,
+            vec!["mention", "specialist_done"],
+            "fallback system post must not double-wake lead: {:?}",
+            wakes
+        );
+    }
+
+    // Subcase B: Specialist runner fails to launch (missing executable).
+    {
+        let tmp = init_temp_repo("main-v2");
+        let root = tmp.path().to_path_buf();
+
+        write_config(
+            &root,
+            r#"
+base_branch = "main-v2"
+[runtime]
+max_concurrent_turns = 2
+default_turns_budget = 10
+turn_timeout_seconds = 30
+[verify]
+commands = ["true"]
+[roles.default]
+runner = "sh:cat >/dev/null"
+[roles.coder]
+runner = "cmd:/nonexistent/autobuild-missing-runner-binary"
+"#,
+        );
+
+        let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+        director.init(false).unwrap();
+        let t = director
+            .ticket_create("Launch error test", "Spec", "ready", None)
+            .unwrap();
+        let b = director
+            .build_start(&t.id, Some("launch-err"), None)
+            .unwrap();
+
+        let cfg = Config::load(&root).unwrap();
+        let sup = Supervisor::new(root.clone(), cfg);
+        wait_until_idle(&sup, 40);
+
+        director
+            .spawn_specialist("coder", "fail to launch", None, Some(&b.slug), false)
+            .unwrap();
+        wait_until_idle(&sup, 60);
+
+        let detail = director.build_show(Some(&b.slug)).unwrap();
+        assert_eq!(detail.specialist_jobs.len(), 1);
+        assert_eq!(detail.specialist_jobs[0].status, "failed");
+        assert_eq!(detail.specialist_jobs[0].exit_code, Some(-1));
+
+        let msgs = director
+            .msg_read("build-launch-err", None, None, 50)
+            .unwrap();
+        assert!(
+            msgs.iter()
+                .any(|m| m.author == "system" && m.body.contains("failed to launch")),
+            "expected launch failure system message: {:?}",
+            msgs
+        );
+
+        let board = autobuild::board::Board::open_and_init(&board_db_path(&root)).unwrap();
+        let wakes = all_wakes_for_target(&board, "lead:launch-err");
+        let reasons: Vec<&str> = wakes.iter().map(|(_, r, _)| r.as_str()).collect();
+        assert_eq!(
+            reasons,
+            vec!["mention", "specialist_done"],
+            "launch failure system post must not double-wake lead: {:?}",
+            wakes
+        );
+    }
+}
+
+#[test]
+fn reactive_director_advances_cursors_across_all_repo_channels_including_initially_quiet_ones() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let ab_bin = env!("CARGO_BIN_EXE_ab");
+
+    let fake_runner = root.join("director-runner.sh");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+AB="{ab_bin}"
+cat >/dev/null
+if [ "$AB_ROLE" = "director" ]; then
+  "$AB" msg post intake "Acknowledged intake ticket."
+  "$AB" msg post general "Broadcast update in previously quiet general channel."
+fi
+"#
+    );
+    fs::write(&fake_runner, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&fake_runner).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_runner, perms).unwrap();
+    }
+    run_git(&root, &["add", "director-runner.sh"]);
+    run_git(&root, &["commit", "-m", "add reactive director runner"]);
+
+    write_config(
+        &root,
+        &format!(
+            r#"
+base_branch = "main-v2"
+
+[director]
+mode = "reactive"
+runner = "cmd:{}"
+
+[runtime]
+max_concurrent_turns = 2
+default_turns_budget = 10
+turn_timeout_seconds = 30
+
+[verify]
+commands = ["true"]
+
+[roles.default]
+runner = "cmd:{}"
+"#,
+            fake_runner.display(),
+            fake_runner.display()
+        ),
+    );
+
+    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    user.init(false).unwrap();
+    // Only #intake has an initial unread message; #general starts completely empty.
+    user.msg_post("intake", "@director New ticket ready", None, &[])
+        .unwrap();
+
+    let cfg = Config::load(&root).unwrap();
+    let sup = Supervisor::new(root.clone(), cfg);
+    wait_until_idle(&sup, 60);
+
+    let board = autobuild::board::Board::open_and_init(&board_db_path(&root)).unwrap();
+    assert_eq!(turn_runs_count_for_actor(&board, "director"), 1);
+
+    let general_latest = board.latest_message_id("general").unwrap();
+    let intake_latest = board.latest_message_id("intake").unwrap();
+    assert!(general_latest > 0);
+    assert!(intake_latest > 0);
+    assert_eq!(
+        board.get_cursor("director", "general").unwrap(),
+        general_latest
+    );
+    assert_eq!(
+        board.get_cursor("director", "intake").unwrap(),
+        intake_latest
+    );
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let inbox = director.inbox(Some("director"), false).unwrap();
+    assert!(inbox.unread.is_empty());
+    assert!(inbox.pending_wakes.is_empty());
 }

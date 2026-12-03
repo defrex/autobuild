@@ -170,7 +170,7 @@ Every command below is implemented over a clean internal Rust service layer (`au
 | `ab msg post <channel> <body...> [--thread <id>] [--attach <kind:ref>]` | Any | Appends a message to a channel/thread, parses `@mentions`, and enqueues appropriate Wakes. |
 | `ab msg read <channel> [--thread <id>] [--since <id>] [--limit <n>]` | Any | Reads messages from a channel or thread. |
 | `ab msg pin-summary <channel> <text>` | `lead`, `director` | Updates the channel's rolling summary used to seed fresh reactive turns. |
-| `ab spawn <role> --prompt <text> [--thread <id>]` | `lead` | Queues a Specialist job (`planner`, `plan-reviewer`, `coder`, `code-reviewer`, `tester`, `reconciler`) in the current Build's worktree. |
+| `ab spawn <role> --prompt <text> [--thread <id>] [--force]` | `lead` | Queues a Specialist job (`planner`, `plan-reviewer`, `coder`, `code-reviewer`, `tester`, `reconciler`) in the current Build's worktree. Rejects duplicates when an active (`queued`/`running`) job for the same `(build_id, role)` already exists unless `--force` is passed. |
 | `ab timer set --in <duration> --note <text>` / `ab timer cancel <id>` | `lead`, `director` | Schedules or cancels a future self-Wake. |
 | `ab verify` | `coder`, `lead`, `user` | Runs configured verification command(s) in the current Build worktree and writes an immutable `verify_receipts` row bound to `HEAD` SHA. |
 | `ab merge approve <slug>` | `director`, `user` | Checks passing clean Verify Receipt for `HEAD`, acquires `merge:<target_branch>` lease, merges locally into target branch, updates Build to `merged`, cleans up worktree, and posts confirmation. |

@@ -93,6 +93,10 @@ pub enum Commands {
         /// Optional explicit build slug (defaults to AB_BUILD)
         #[arg(long)]
         build: Option<String>,
+
+        /// Override the duplicate-spawn guard when an active job for the same role already exists
+        #[arg(long)]
+        force: bool,
     },
 
     /// Schedule or cancel self-wake timers

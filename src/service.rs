@@ -8,8 +8,8 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::board::{
-    Attachment, Board, Build, Channel, Message, SpecialistJob, Ticket, Timer, TurnRun,
-    VerifyReceipt, Wake, build_channel_id, normalize_channel_id,
+    Attachment, Board, Build, Channel, Message, PostOptions, REPO_CHANNELS, SpecialistJob, Ticket,
+    Timer, TurnRun, VerifyReceipt, Wake, build_channel_id, normalize_channel_id,
 };
 use crate::config::{CONFIG_FILE, Config, artifacts_dir, board_db_path, worktrees_dir};
 use crate::git;
@@ -235,15 +235,18 @@ impl Service {
     pub fn inbox(&self, actor: Option<&str>, ack: bool) -> Result<InboxResponse> {
         let target = actor.unwrap_or(&self.actor);
         let mut board = self.open_board()?;
-        let channels = ["general", "intake", "merges", "escalations"];
         let mut unread = Vec::new();
-        for ch in channels {
+        for &ch in REPO_CHANNELS {
             let cursor = board.get_cursor(target, ch)?;
-            let msgs = board.read_messages(Some(ch), None, Some(cursor), 100)?;
+            let raw_msgs = board.read_messages(Some(ch), None, Some(cursor), 100)?;
+            if ack && let Some(last) = raw_msgs.last() {
+                board.set_cursor(target, ch, last.id)?;
+            }
+            let msgs: Vec<Message> = raw_msgs
+                .into_iter()
+                .filter(|m| m.author != target)
+                .collect();
             if !msgs.is_empty() {
-                if ack && let Some(last) = msgs.last() {
-                    board.set_cursor(target, ch, last.id)?;
-                }
                 unread.push(InboxChannel {
                     channel_id: ch.to_string(),
                     messages: msgs,
@@ -649,6 +652,7 @@ impl Service {
         prompt: &str,
         thread_id: Option<i64>,
         slug: Option<&str>,
+        force: bool,
     ) -> Result<SpecialistJob> {
         self.require_lead_or_director_or_user("spawn a specialist")?;
         if !skills::is_valid_specialist(role) {
@@ -663,14 +667,24 @@ impl Service {
             .get_build_by_slug(&resolved)?
             .with_context(|| format!("build not found: {resolved}"))?;
         let write_access = skills::specialist_requires_write_access(role);
-        let job = board.enqueue_specialist_job(&build.id, role, thread_id, prompt, write_access)?;
+        let job = board.enqueue_specialist_job(
+            &build.id,
+            role,
+            thread_id,
+            prompt,
+            write_access,
+            force,
+        )?;
         let ch = build_channel_id(&build.slug);
-        let _ = board.post_message(
+        let _ = board.post_message_with_options(
             &ch,
             thread_id,
             &self.actor,
             &format!("Queued specialist `{role}` ({}).", job.id),
             &[],
+            PostOptions {
+                suppress_lead_wake: true,
+            },
         );
         Ok(job)
     }
@@ -729,7 +743,10 @@ impl Service {
         } else {
             "FAILED"
         };
-        let _ = board.post_message(
+        let has_running_specialist = board.has_running_specialist_job(&build.id, None)?;
+        let lead_actor = format!("lead:{}", build.slug);
+        let suppress_lead_wake = has_running_specialist || self.actor == lead_actor;
+        let _ = board.post_message_with_options(
             &ch,
             None,
             "system",
@@ -743,6 +760,7 @@ impl Service {
                 kind: "receipt".to_string(),
                 reference: receipt.id.clone(),
             }],
+            PostOptions { suppress_lead_wake },
         );
         Ok(receipt)
     }

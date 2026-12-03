@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 
-use crate::board::{Board, build_channel_id};
+use crate::board::{Board, PostOptions, REPO_CHANNELS, build_channel_id};
 use crate::config::{Config, DirectorMode, board_db_path};
 use crate::runner::{
     TurnRequest, compose_lead_prompt, compose_reactive_director_prompt, compose_specialist_prompt,
@@ -122,11 +122,7 @@ impl Supervisor {
             let ch_id = build_channel_id(&build.slug);
             let channel = board.get_channel(&ch_id)?;
             let recent = board.read_messages(Some(&ch_id), job.thread_id, None, 25)?;
-            let last_msg_before = board
-                .read_messages(Some(&ch_id), None, None, 1000)?
-                .last()
-                .map(|m| m.id)
-                .unwrap_or(0);
+            let last_msg_before = board.latest_message_id(&ch_id)?;
 
             let prompt = compose_specialist_prompt(
                 &self.repo_root,
@@ -169,85 +165,154 @@ impl Supervisor {
             eprintln!("[ab up] spawning specialist `{actor}` ({job_id})");
             thread::spawn(move || {
                 let res = run_headless_turn(&req);
-                if let Ok(mut b) = Board::open_and_init(&db_path_clone) {
-                    if job_write {
-                        let _ =
-                            b.release_lease(&format!("worktree-write:{build_slug}"), Some(&job_id));
-                    }
-                    let ch = build_channel_id(&build_slug);
-                    match res {
-                        Ok(out) => {
-                            let ok = out.exit_code == 0 && !out.timed_out;
-                            let _ = b.finish_turn_run(
-                                &turn_run.id,
-                                Some(out.exit_code),
-                                out.duration_ms,
-                                Some(&out.transcript_rel_path),
+                match Board::open_and_init(&db_path_clone) {
+                    Ok(mut b) => {
+                        if job_write
+                            && let Err(err) = b.release_lease(
+                                &format!("worktree-write:{build_slug}"),
+                                Some(&job_id),
+                            )
+                        {
+                            eprintln!(
+                                "[ab up] failed to release worktree-write lease for `{job_id}`: {err:#}"
                             );
-                            let _ = b.finish_specialist_job(
-                                &job_id,
-                                ok,
-                                Some(out.exit_code),
-                                Some(&out.transcript_rel_path),
-                                Some(&out.tail_excerpt),
-                            );
-                            // Check if the specialist posted to the build channel; if not, post fallback summary.
-                            let posted = b
-                                .read_messages(Some(&ch), None, Some(last_msg_before), 100)
-                                .unwrap_or_default()
-                                .into_iter()
-                                .any(|m| m.author == actor);
-                            if !posted {
-                                let status_str = if out.timed_out {
-                                    "TIMED OUT".to_string()
-                                } else if ok {
-                                    "completed".to_string()
-                                } else {
-                                    format!("failed (exit {})", out.exit_code)
-                                };
-                                let excerpt = if out.tail_excerpt.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!("\n\n```\n{}\n```", out.tail_excerpt)
-                                };
-                                let _ = b.post_message(
+                        }
+                        let ch = build_channel_id(&build_slug);
+                        let wake_msg_id: Option<i64> = match res {
+                            Ok(out) => {
+                                let ok = out.exit_code == 0 && !out.timed_out;
+                                if let Err(err) = b.finish_turn_run(
+                                    &turn_run.id,
+                                    Some(out.exit_code),
+                                    out.duration_ms,
+                                    Some(&out.transcript_rel_path),
+                                ) {
+                                    eprintln!(
+                                        "[ab up] failed to finish turn_run `{}`: {err:#}",
+                                        turn_run.id
+                                    );
+                                }
+                                if let Err(err) = b.finish_specialist_job(
+                                    &job_id,
+                                    ok,
+                                    Some(out.exit_code),
+                                    Some(&out.transcript_rel_path),
+                                    Some(&out.tail_excerpt),
+                                ) {
+                                    eprintln!(
+                                        "[ab up] failed to finish specialist_job `{job_id}`: {err:#}"
+                                    );
+                                }
+                                // Check via SQL whether the specialist posted to the build channel
+                                // since launch; if not, post a fallback summary.
+                                // Note: actor identity is `role:slug`, so overlapping `--force`
+                                // jobs of the same role share an author and cannot be attributed
+                                // per-job by author alone.
+                                match b.latest_message_id_by_author_since(
+                                    &ch,
+                                    &actor,
+                                    last_msg_before,
+                                ) {
+                                    Ok(Some(msg_id)) => Some(msg_id),
+                                    Ok(None) => {
+                                        let status_str = if out.timed_out {
+                                            "TIMED OUT".to_string()
+                                        } else if ok {
+                                            "completed".to_string()
+                                        } else {
+                                            format!("failed (exit {})", out.exit_code)
+                                        };
+                                        let excerpt = if out.tail_excerpt.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!("\n\n```\n{}\n```", out.tail_excerpt)
+                                        };
+                                        match b.post_message_with_options(
+                                            &ch,
+                                            job_thread,
+                                            "system",
+                                            &format!(
+                                                "Specialist `{job_role}` ({job_id}) {status_str}. Transcript: `.autobuild/artifacts/{}`{excerpt}",
+                                                out.transcript_rel_path
+                                            ),
+                                            &[],
+                                            PostOptions {
+                                                suppress_lead_wake: true,
+                                            },
+                                        ) {
+                                            Ok(msg) => Some(msg.id),
+                                            Err(err) => {
+                                                eprintln!(
+                                                    "[ab up] failed to post fallback summary for `{job_id}`: {err:#}"
+                                                );
+                                                None
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        eprintln!(
+                                            "[ab up] failed to query specialist report for `{job_id}`: {err:#}"
+                                        );
+                                        None
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                if let Err(e) = b.finish_turn_run(&turn_run.id, Some(-1), 0, None) {
+                                    eprintln!(
+                                        "[ab up] failed to finish turn_run `{}`: {e:#}",
+                                        turn_run.id
+                                    );
+                                }
+                                if let Err(e) = b.finish_specialist_job(
+                                    &job_id,
+                                    false,
+                                    Some(-1),
+                                    None,
+                                    Some(&err.to_string()),
+                                ) {
+                                    eprintln!(
+                                        "[ab up] failed to finish specialist_job `{job_id}`: {e:#}"
+                                    );
+                                }
+                                match b.post_message_with_options(
                                     &ch,
                                     job_thread,
                                     "system",
                                     &format!(
-                                        "Specialist `{job_role}` ({job_id}) {status_str}. Transcript: `.autobuild/artifacts/{}`{excerpt}",
-                                        out.transcript_rel_path
+                                        "Specialist `{job_role}` ({job_id}) failed to launch: {err}"
                                     ),
                                     &[],
-                                );
-                            } else {
-                                let _ = b.enqueue_wake(
-                                    &format!("lead:{build_slug}"),
-                                    "specialist_done",
-                                    Some(&ch),
-                                    None,
-                                );
+                                    PostOptions {
+                                        suppress_lead_wake: true,
+                                    },
+                                ) {
+                                    Ok(msg) => Some(msg.id),
+                                    Err(e) => {
+                                        eprintln!(
+                                            "[ab up] failed to post launch failure notice for `{job_id}`: {e:#}"
+                                        );
+                                        None
+                                    }
+                                }
                             }
-                        }
-                        Err(err) => {
-                            let _ = b.finish_turn_run(&turn_run.id, Some(-1), 0, None);
-                            let _ = b.finish_specialist_job(
-                                &job_id,
-                                false,
-                                Some(-1),
-                                None,
-                                Some(&err.to_string()),
-                            );
-                            let _ = b.post_message(
-                                &ch,
-                                job_thread,
-                                "system",
-                                &format!(
-                                    "Specialist `{job_role}` ({job_id}) failed to launch: {err}"
-                                ),
-                                &[],
+                        };
+
+                        if let Err(err) = b.enqueue_wake(
+                            &format!("lead:{build_slug}"),
+                            "specialist_done",
+                            Some(&ch),
+                            wake_msg_id,
+                        ) {
+                            eprintln!(
+                                "[ab up] failed to enqueue specialist_done wake for `lead:{build_slug}` ({job_id}): {err:#}"
                             );
                         }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[ab up] failed to open board after specialist `{job_id}` finished: {err:#}"
+                        );
                     }
                 }
                 counter.fetch_sub(1, Ordering::SeqCst);
@@ -367,8 +432,12 @@ impl Supervisor {
         let _ = board.increment_build_turns(&build.id)?;
         let ch = build_channel_id(slug);
         let cursor = board.get_cursor(&target, &ch)?;
-        let unread = board.read_messages(Some(&ch), None, Some(cursor), 100)?;
-        let last_seen = unread.last().map(|m| m.id).unwrap_or(cursor);
+        let raw_unread = board.read_messages(Some(&ch), None, Some(cursor), 100)?;
+        let last_seen = raw_unread.last().map(|m| m.id).unwrap_or(cursor);
+        let unread: Vec<_> = raw_unread
+            .into_iter()
+            .filter(|m| m.author != target)
+            .collect();
         let channel = board.get_channel(&ch)?;
         let jobs = board.list_specialist_jobs(Some(&build.id), None)?;
         let prompt = compose_lead_prompt(
@@ -409,32 +478,66 @@ impl Supervisor {
         );
         thread::spawn(move || {
             let res = run_headless_turn(&req);
-            if let Ok(mut b) = Board::open_and_init(&db_path_clone) {
-                match res {
-                    Ok(out) => {
-                        let _ = b.finish_turn_run(
-                            &turn_run.id,
-                            Some(out.exit_code),
-                            out.duration_ms,
-                            Some(&out.transcript_rel_path),
-                        );
-                        if last_seen > cursor {
-                            let _ = b.set_cursor(&target, &ch, last_seen);
+            match Board::open_and_init(&db_path_clone) {
+                Ok(mut b) => {
+                    match res {
+                        Ok(out) => {
+                            if let Err(err) = b.finish_turn_run(
+                                &turn_run.id,
+                                Some(out.exit_code),
+                                out.duration_ms,
+                                Some(&out.transcript_rel_path),
+                            ) {
+                                eprintln!(
+                                    "[ab up] failed to finish turn_run `{}`: {err:#}",
+                                    turn_run.id
+                                );
+                            }
+                            if last_seen > cursor
+                                && let Err(err) = b.set_cursor(&target, &ch, last_seen)
+                            {
+                                eprintln!(
+                                    "[ab up] failed to advance cursor for `{target}` on `#{ch}`: {err:#}"
+                                );
+                            }
+                            if let Err(err) = b.advance_cursor_past_own_messages(&target, &ch) {
+                                eprintln!(
+                                    "[ab up] failed to advance cursor past own messages for `{target}` on `#{ch}`: {err:#}"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            if let Err(e) = b.finish_turn_run(&turn_run.id, Some(-1), 0, None) {
+                                eprintln!(
+                                    "[ab up] failed to finish turn_run `{}`: {e:#}",
+                                    turn_run.id
+                                );
+                            }
+                            if let Err(e) = b.post_message(
+                                "escalations",
+                                None,
+                                "system",
+                                &format!("Failed to run turn for `{target}`: {err}"),
+                                &[],
+                            ) {
+                                eprintln!(
+                                    "[ab up] failed to post escalation for `{target}`: {e:#}"
+                                );
+                            }
                         }
                     }
-                    Err(err) => {
-                        let _ = b.finish_turn_run(&turn_run.id, Some(-1), 0, None);
-                        let _ = b.post_message(
-                            "escalations",
-                            None,
-                            "system",
-                            &format!("Failed to run turn for `{target}`: {err}"),
-                            &[],
-                        );
+                    if let Err(err) = b.complete_wakes(&wake_ids) {
+                        eprintln!("[ab up] failed to complete wakes for `{target}`: {err:#}");
+                    }
+                    if let Err(err) = b.release_lease(&lease_key, Some("supervisor")) {
+                        eprintln!("[ab up] failed to release lease `{lease_key}`: {err:#}");
                     }
                 }
-                let _ = b.complete_wakes(&wake_ids);
-                let _ = b.release_lease(&lease_key, Some("supervisor"));
+                Err(err) => {
+                    eprintln!(
+                        "[ab up] failed to open board after `{target}` turn finished: {err:#}"
+                    );
+                }
             }
             counter.fetch_sub(1, Ordering::SeqCst);
         });
@@ -464,11 +567,17 @@ impl Supervisor {
         let builds = board.list_builds(false)?;
         let mut unread_blocks = Vec::new();
         let mut new_cursors = Vec::new();
-        for ch in ["general", "intake", "merges", "escalations"] {
+        for &ch in REPO_CHANNELS {
             let cur = board.get_cursor(&target, ch)?;
-            let msgs = board.read_messages(Some(ch), None, Some(cur), 100)?;
-            if let Some(last) = msgs.last() {
+            let raw_msgs = board.read_messages(Some(ch), None, Some(cur), 100)?;
+            if let Some(last) = raw_msgs.last() {
                 new_cursors.push((ch.to_string(), last.id));
+            }
+            let msgs: Vec<_> = raw_msgs
+                .into_iter()
+                .filter(|m| m.author != target)
+                .collect();
+            if !msgs.is_empty() {
                 unread_blocks.push((ch.to_string(), msgs));
             }
         }
@@ -504,26 +613,58 @@ impl Supervisor {
         );
         thread::spawn(move || {
             let res = run_headless_turn(&req);
-            if let Ok(mut b) = Board::open_and_init(&db_path_clone) {
-                match res {
-                    Ok(out) => {
-                        let _ = b.finish_turn_run(
-                            &turn_run.id,
-                            Some(out.exit_code),
-                            out.duration_ms,
-                            Some(&out.transcript_rel_path),
-                        );
-                        for (ch, id) in new_cursors {
-                            let _ = b.set_cursor(&target, &ch, id);
+            match Board::open_and_init(&db_path_clone) {
+                Ok(mut b) => {
+                    match res {
+                        Ok(out) => {
+                            if let Err(err) = b.finish_turn_run(
+                                &turn_run.id,
+                                Some(out.exit_code),
+                                out.duration_ms,
+                                Some(&out.transcript_rel_path),
+                            ) {
+                                eprintln!(
+                                    "[ab up] failed to finish turn_run `{}`: {err:#}",
+                                    turn_run.id
+                                );
+                            }
+                            for (ch, id) in new_cursors {
+                                if let Err(err) = b.set_cursor(&target, &ch, id) {
+                                    eprintln!(
+                                        "[ab up] failed to advance cursor for `{target}` on `#{ch}`: {err:#}"
+                                    );
+                                }
+                            }
+                            for &ch in REPO_CHANNELS {
+                                if let Err(err) = b.advance_cursor_past_own_messages(&target, ch) {
+                                    eprintln!(
+                                        "[ab up] failed to advance cursor past own messages for `{target}` on `#{ch}`: {err:#}"
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if let Err(e) = b.finish_turn_run(&turn_run.id, Some(-1), 0, None) {
+                                eprintln!(
+                                    "[ab up] failed to finish turn_run `{}`: {e:#}",
+                                    turn_run.id
+                                );
+                            }
+                            eprintln!("[ab up] reactive director failed: {err}");
                         }
                     }
-                    Err(err) => {
-                        let _ = b.finish_turn_run(&turn_run.id, Some(-1), 0, None);
-                        eprintln!("[ab up] reactive director failed: {err}");
+                    if let Err(err) = b.complete_wakes(&wake_ids) {
+                        eprintln!("[ab up] failed to complete wakes for `{target}`: {err:#}");
+                    }
+                    if let Err(err) = b.release_lease(&lease_key, Some("supervisor")) {
+                        eprintln!("[ab up] failed to release lease `{lease_key}`: {err:#}");
                     }
                 }
-                let _ = b.complete_wakes(&wake_ids);
-                let _ = b.release_lease(&lease_key, Some("supervisor"));
+                Err(err) => {
+                    eprintln!(
+                        "[ab up] failed to open board after reactive `director` turn finished: {err:#}"
+                    );
+                }
             }
             counter.fetch_sub(1, Ordering::SeqCst);
         });

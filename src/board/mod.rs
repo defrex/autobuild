@@ -100,6 +100,12 @@ pub struct Channel {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PostOptions {
+    /// Suppress enqueuing any wake targeting `lead:<slug>` for this message.
+    pub suppress_lead_wake: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Attachment {
     pub kind: String,

@@ -119,6 +119,8 @@ CREATE TABLE IF NOT EXISTS specialist_jobs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_specialist_jobs_status ON specialist_jobs(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_specialist_jobs_build_role_status
+    ON specialist_jobs(build_id, role, status);
 
 CREATE TABLE IF NOT EXISTS turn_runs (
     id TEXT PRIMARY KEY,

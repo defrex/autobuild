@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use super::{
     AbortBuildStats, Attachment, Board, Build, Channel, CommandResultRecord, Lease, Message,
-    SpecialistJob, Ticket, Timer, TurnRun, VerifyReceipt, Wake, build_channel_id,
+    PostOptions, SpecialistJob, Ticket, Timer, TurnRun, VerifyReceipt, Wake, build_channel_id,
     normalize_channel_id, now_rfc3339,
 };
 
@@ -685,6 +685,25 @@ impl Board {
         body: &str,
         attachments: &[Attachment],
     ) -> Result<Message> {
+        self.post_message_with_options(
+            channel_id,
+            thread_id,
+            author,
+            body,
+            attachments,
+            PostOptions::default(),
+        )
+    }
+
+    pub fn post_message_with_options(
+        &mut self,
+        channel_id: &str,
+        thread_id: Option<i64>,
+        author: &str,
+        body: &str,
+        attachments: &[Attachment],
+        options: PostOptions,
+    ) -> Result<Message> {
         let cid = normalize_channel_id(channel_id);
         let channel = self
             .get_channel(&cid)?
@@ -701,6 +720,10 @@ impl Board {
             params![cid, thread_id, author, body, mentions_json, attachments_json, now],
         )?;
         let msg_id = tx.last_insert_rowid();
+
+        if author != "system" {
+            Self::advance_cursor_past_own_messages_tx(&tx, author, &cid)?;
+        }
 
         // Determine wake targets triggered by this message.
         let mut wake_targets: Vec<(String, String)> = Vec::new();
@@ -747,7 +770,34 @@ impl Board {
                 } else {
                     "channel_activity"
                 };
-                wake_targets.push((lead_actor, reason.to_string()));
+                wake_targets.push((lead_actor.clone(), reason.to_string()));
+            }
+
+            let suppress_lead = if options.suppress_lead_wake {
+                true
+            } else if author == "user" || author == "director" {
+                false
+            } else if let Some((role, author_slug)) = author.split_once(':')
+                && author_slug == slug
+                && crate::skills::is_valid_specialist(role)
+                && let Some(build_id) = channel.build_id.as_deref()
+            {
+                let running: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM specialist_jobs
+                         WHERE build_id = ?1 AND role = ?2 AND status = 'running'
+                         LIMIT 1",
+                        params![build_id, role],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                running.is_some()
+            } else {
+                false
+            };
+
+            if suppress_lead {
+                wake_targets.retain(|(t, _)| t != &lead_actor);
             }
         }
 
@@ -837,6 +887,36 @@ impl Board {
         Ok(out)
     }
 
+    pub fn latest_message_id(&self, channel_id: &str) -> Result<i64> {
+        let cid = normalize_channel_id(channel_id);
+        self.conn()
+            .query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM messages WHERE channel_id = ?1",
+                params![cid],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    /// Returns the latest message ID posted by `author` in `channel_id` strictly after `since_id`.
+    /// Note: Specialist actor identities are `role:slug`, so overlapping `--force` jobs of the
+    /// same role share an author and cannot be attributed to individual jobs by author alone.
+    pub fn latest_message_id_by_author_since(
+        &self,
+        channel_id: &str,
+        author: &str,
+        since_id: i64,
+    ) -> Result<Option<i64>> {
+        let cid = normalize_channel_id(channel_id);
+        self.conn()
+            .query_row(
+                "SELECT MAX(id) FROM messages WHERE channel_id = ?1 AND author = ?2 AND id > ?3",
+                params![cid, author, since_id],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+    }
+
     pub fn get_cursor(&self, actor: &str, channel_id: &str) -> Result<i64> {
         let cid = normalize_channel_id(channel_id);
         Ok(self
@@ -861,6 +941,72 @@ impl Board {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    fn advance_cursor_past_own_messages_tx(
+        tx: &rusqlite::Transaction<'_>,
+        actor: &str,
+        cid: &str,
+    ) -> Result<i64> {
+        if actor == "system" {
+            return Ok(0);
+        }
+        let cursor: i64 = tx
+            .query_row(
+                "SELECT last_read_message_id FROM actor_cursors WHERE actor = ?1 AND channel_id = ?2",
+                params![actor, cid],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+
+        let first_other: Option<i64> = tx.query_row(
+            "SELECT MIN(id) FROM messages WHERE channel_id = ?1 AND id > ?2 AND author != ?3",
+            params![cid, cursor, actor],
+            |r| r.get(0),
+        )?;
+
+        let next_id: Option<i64> = if let Some(bound) = first_other {
+            tx.query_row(
+                "SELECT MAX(id) FROM messages WHERE channel_id = ?1 AND id > ?2 AND id < ?3 AND author = ?4",
+                params![cid, cursor, bound, actor],
+                |r| r.get(0),
+            )?
+        } else {
+            tx.query_row(
+                "SELECT MAX(id) FROM messages WHERE channel_id = ?1 AND id > ?2 AND author = ?3",
+                params![cid, cursor, actor],
+                |r| r.get(0),
+            )?
+        };
+
+        let target_id = next_id.unwrap_or(cursor);
+        if target_id > cursor {
+            tx.execute(
+                "INSERT INTO actor_cursors (actor, channel_id, last_read_message_id)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(actor, channel_id) DO UPDATE SET last_read_message_id = MAX(last_read_message_id, excluded.last_read_message_id)",
+                params![actor, cid, target_id],
+            )?;
+            Ok(target_id)
+        } else {
+            Ok(cursor)
+        }
+    }
+
+    pub fn advance_cursor_past_own_messages(
+        &mut self,
+        actor: &str,
+        channel_id: &str,
+    ) -> Result<i64> {
+        if actor == "system" {
+            return Ok(0);
+        }
+        let cid = normalize_channel_id(channel_id);
+        let tx = self.write_tx()?;
+        let advanced = Self::advance_cursor_past_own_messages_tx(&tx, actor, &cid)?;
+        tx.commit()?;
+        Ok(advanced)
     }
 
     // --- Verify Receipts ---
@@ -1134,10 +1280,27 @@ impl Board {
         thread_id: Option<i64>,
         prompt: &str,
         write_access: bool,
+        force: bool,
     ) -> Result<SpecialistJob> {
         let id = format!("job_{}", &Uuid::new_v4().simple().to_string()[..12]);
         let now = now_rfc3339();
         let tx = self.write_tx()?;
+        if !force {
+            let existing: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT id, status FROM specialist_jobs
+                     WHERE build_id = ?1 AND role = ?2 AND status IN ('queued', 'running')
+                     ORDER BY created_at ASC LIMIT 1",
+                    params![build_id, role],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((existing_id, existing_status)) = existing {
+                bail!(
+                    "refusing to queue duplicate specialist `{role}`: active job `{existing_id}` is already `{existing_status}` (pass `--force` to override)"
+                );
+            }
+        }
         tx.execute(
             "INSERT INTO specialist_jobs (id, build_id, role, thread_id, prompt, write_access, status, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7)",
@@ -1154,6 +1317,27 @@ impl Board {
         tx.commit()?;
         self.get_specialist_job(&id)?
             .context("specialist job missing after insert")
+    }
+
+    pub fn has_running_specialist_job(&self, build_id: &str, role: Option<&str>) -> Result<bool> {
+        let found: Option<i64> = if let Some(r) = role {
+            self.conn()
+                .query_row(
+                    "SELECT 1 FROM specialist_jobs WHERE build_id = ?1 AND role = ?2 AND status = 'running' LIMIT 1",
+                    params![build_id, r],
+                    |row| row.get(0),
+                )
+                .optional()?
+        } else {
+            self.conn()
+                .query_row(
+                    "SELECT 1 FROM specialist_jobs WHERE build_id = ?1 AND status = 'running' LIMIT 1",
+                    params![build_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+        };
+        Ok(found.is_some())
     }
 
     pub fn get_specialist_job(&self, id: &str) -> Result<Option<SpecialistJob>> {
@@ -1294,5 +1478,355 @@ impl Board {
             out.push(r?);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn temp_board() -> (TempDir, Board) {
+        let dir = TempDir::new().expect("tempdir");
+        let db = dir.path().join("board.db");
+        let board = Board::open_and_init(&db).expect("open_and_init");
+        (dir, board)
+    }
+
+    #[test]
+    fn duplicate_spawn_guard_enforces_active_per_build_role_and_force_override() {
+        let (_dir, mut board) = temp_board();
+        let b1 = board
+            .create_build("alpha", None, "main-v2", "ab/alpha", "/tmp/alpha", None, 10)
+            .unwrap();
+        let b2 = board
+            .create_build("beta", None, "main-v2", "ab/beta", "/tmp/beta", None, 10)
+            .unwrap();
+
+        let job1 = board
+            .enqueue_specialist_job(&b1.id, "coder", None, "implement", true, false)
+            .unwrap();
+        assert_eq!(job1.status, "queued");
+
+        // Duplicate while queued must fail naming the existing job ID and status.
+        let err = board
+            .enqueue_specialist_job(&b1.id, "coder", None, "implement again", true, false)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(&job1.id), "unexpected error: {msg}");
+        assert!(msg.contains("queued"), "unexpected error: {msg}");
+        assert!(msg.contains("--force"), "unexpected error: {msg}");
+
+        // Different role on the same build is allowed.
+        let rev = board
+            .enqueue_specialist_job(&b1.id, "code-reviewer", None, "review", false, false)
+            .unwrap();
+        assert_eq!(rev.status, "queued");
+
+        // Same role on a different build is allowed.
+        let other = board
+            .enqueue_specialist_job(&b2.id, "coder", None, "implement beta", true, false)
+            .unwrap();
+        assert_eq!(other.status, "queued");
+
+        // Duplicate while running must fail naming the existing job ID and `running`.
+        assert!(board.mark_specialist_running(&job1.id).unwrap());
+        assert!(
+            board
+                .has_running_specialist_job(&b1.id, Some("coder"))
+                .unwrap()
+        );
+        assert!(board.has_running_specialist_job(&b1.id, None).unwrap());
+        assert!(
+            !board
+                .has_running_specialist_job(&b1.id, Some("tester"))
+                .unwrap()
+        );
+
+        let err_running = board
+            .enqueue_specialist_job(&b1.id, "coder", None, "dup while running", true, false)
+            .unwrap_err();
+        let msg_running = err_running.to_string();
+        assert!(
+            msg_running.contains(&job1.id),
+            "unexpected error: {msg_running}"
+        );
+        assert!(
+            msg_running.contains("running"),
+            "unexpected error: {msg_running}"
+        );
+
+        // Explicit --force override succeeds while active job exists.
+        let forced = board
+            .enqueue_specialist_job(&b1.id, "coder", None, "forced override", true, true)
+            .unwrap();
+        assert_ne!(forced.id, job1.id);
+        assert_eq!(forced.status, "queued");
+
+        // Once active jobs finish, normal spawning succeeds again without --force.
+        board
+            .finish_specialist_job(&job1.id, true, Some(0), None, None)
+            .unwrap();
+        board
+            .finish_specialist_job(&forced.id, false, Some(1), None, None)
+            .unwrap();
+        assert!(
+            !board
+                .has_running_specialist_job(&b1.id, Some("coder"))
+                .unwrap()
+        );
+
+        let next_round = board
+            .enqueue_specialist_job(&b1.id, "coder", None, "round 2", true, false)
+            .unwrap();
+        assert_eq!(next_round.status, "queued");
+    }
+
+    #[test]
+    fn concurrent_two_connection_enqueue_allows_only_one_without_force() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("board.db");
+        let mut init_board = Board::open_and_init(&db_path).unwrap();
+        let build = init_board
+            .create_build("race", None, "main-v2", "ab/race", "/tmp/race", None, 10)
+            .unwrap();
+        drop(init_board);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for idx in 0..2 {
+            let db_clone = db_path.clone();
+            let build_id = build.id.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let mut conn = Board::open_and_init(&db_clone).unwrap();
+                b.wait();
+                conn.enqueue_specialist_job(
+                    &build_id,
+                    "coder",
+                    None,
+                    &format!("worker-{idx}"),
+                    true,
+                    false,
+                )
+            }));
+        }
+
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|h| h.join().expect("thread join"))
+            .collect();
+        let successes = results.iter().filter(|r| r.is_ok()).count();
+        let failures: Vec<_> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+
+        assert_eq!(successes, 1, "expected exactly one winning enqueue");
+        assert_eq!(failures.len(), 1, "expected exactly one rejected enqueue");
+        assert!(
+            failures[0]
+                .to_string()
+                .contains("refusing to queue duplicate specialist"),
+            "unexpected error: {}",
+            failures[0]
+        );
+
+        let verify_board = Board::open_and_init(&db_path).unwrap();
+        let jobs = verify_board
+            .list_specialist_jobs(Some(&build.id), None)
+            .unwrap();
+        assert_eq!(jobs.len(), 1);
+    }
+
+    #[test]
+    fn wake_suppression_rules_for_running_specialist_user_director_and_repo_mentions() {
+        let (_dir, mut board) = temp_board();
+        let build = board
+            .create_build("demo", None, "main-v2", "ab/demo", "/tmp/demo", None, 10)
+            .unwrap();
+        let job = board
+            .enqueue_specialist_job(&build.id, "coder", None, "work", true, false)
+            .unwrap();
+        assert!(board.mark_specialist_running(&job.id).unwrap());
+
+        // Plain post by running coder -> suppressed.
+        board
+            .post_message("build-demo", None, "coder:demo", "progress update", &[])
+            .unwrap();
+        assert!(
+            board
+                .list_pending_wakes(Some("lead:demo"))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Explicit @lead / @lead:demo mentions by running coder -> suppressed.
+        board
+            .post_message(
+                "build-demo",
+                None,
+                "coder:demo",
+                "@lead @lead:demo finished coding",
+                &[],
+            )
+            .unwrap();
+        assert!(
+            board
+                .list_pending_wakes(Some("lead:demo"))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Escalation to @director while running -> wakes director, NOT lead:demo.
+        board
+            .post_message(
+                "build-demo",
+                None,
+                "coder:demo",
+                "@director @lead need decision",
+                &[],
+            )
+            .unwrap();
+        assert!(
+            board
+                .list_pending_wakes(Some("lead:demo"))
+                .unwrap()
+                .is_empty()
+        );
+        let dir_wakes = board.list_pending_wakes(Some("director")).unwrap();
+        assert_eq!(dir_wakes.len(), 1);
+        assert_eq!(dir_wakes[0].reason, "mention");
+
+        // Explicit suppress_lead_wake option suppresses even director/system posts.
+        board
+            .post_message_with_options(
+                "build-demo",
+                None,
+                "director",
+                "Queued specialist `coder`.",
+                &[],
+                PostOptions {
+                    suppress_lead_wake: true,
+                },
+            )
+            .unwrap();
+        assert!(
+            board
+                .list_pending_wakes(Some("lead:demo"))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Normal user and director messages in #build-demo still wake lead:demo immediately.
+        board
+            .post_message("build-demo", None, "user", "please check this", &[])
+            .unwrap();
+        board
+            .post_message("build-demo", None, "director", "priority update", &[])
+            .unwrap();
+        // Repo-channel @lead:demo mention wakes lead:demo immediately.
+        board
+            .post_message("merges", None, "system", "@lead:demo merge conflict", &[])
+            .unwrap();
+
+        let lead_wakes = board.list_pending_wakes(Some("lead:demo")).unwrap();
+        assert_eq!(lead_wakes.len(), 3);
+        assert_eq!(lead_wakes[0].reason, "user_message");
+        assert_eq!(lead_wakes[1].reason, "channel_activity");
+        assert_eq!(lead_wakes[2].reason, "mention");
+
+        let ids: Vec<i64> = lead_wakes.iter().map(|w| w.id).collect();
+        board.complete_wakes(&ids).unwrap();
+
+        // After coder job finishes, ad-hoc coder:demo post wakes lead:demo normally.
+        board
+            .finish_specialist_job(&job.id, true, Some(0), None, None)
+            .unwrap();
+        board
+            .post_message("build-demo", None, "coder:demo", "follow-up note", &[])
+            .unwrap();
+        let after_finish = board.list_pending_wakes(Some("lead:demo")).unwrap();
+        assert_eq!(after_finish.len(), 1);
+        assert_eq!(after_finish[0].reason, "channel_activity");
+    }
+
+    #[test]
+    fn self_message_cursor_advancement_and_high_volume_author_lookup() {
+        let (_dir, mut board) = temp_board();
+        let _build = board
+            .create_build("curs", None, "main-v2", "ab/curs", "/tmp/curs", None, 10)
+            .unwrap();
+
+        // Kickoff from director (#1), then lead posts (#2) before cursor is set.
+        let m1 = board
+            .post_message("build-curs", None, "director", "kickoff", &[])
+            .unwrap();
+        let m2 = board
+            .post_message(
+                "build-curs",
+                None,
+                "lead:curs",
+                "Queued specialist `coder`.",
+                &[],
+            )
+            .unwrap();
+        // Cursor must NOT skip director's unread message #1.
+        assert_eq!(board.get_cursor("lead:curs", "build-curs").unwrap(), 0);
+
+        // Lead finishes turn 1: set cursor to last_seen (m1) then advance past own contiguous posts.
+        board.set_cursor("lead:curs", "build-curs", m1.id).unwrap();
+        let adv = board
+            .advance_cursor_past_own_messages("lead:curs", "build-curs")
+            .unwrap();
+        assert_eq!(adv, m2.id);
+        assert_eq!(board.get_cursor("lead:curs", "build-curs").unwrap(), m2.id);
+
+        // Posting another own message when caught up advances cursor immediately.
+        let m3 = board
+            .post_message("build-curs", None, "lead:curs", "another note", &[])
+            .unwrap();
+        assert_eq!(board.get_cursor("lead:curs", "build-curs").unwrap(), m3.id);
+
+        // Interleaved user message followed by lead message must NOT skip user's message.
+        let m4 = board
+            .post_message("build-curs", None, "user", "urgent input", &[])
+            .unwrap();
+        let _m5 = board
+            .post_message("build-curs", None, "lead:curs", "mid-turn post", &[])
+            .unwrap();
+        assert_eq!(board.get_cursor("lead:curs", "build-curs").unwrap(), m3.id);
+        assert_eq!(
+            board
+                .advance_cursor_past_own_messages("lead:curs", "build-curs")
+                .unwrap(),
+            m3.id
+        );
+
+        // High-volume (>100 messages) SQL lookup still finds specialist post accurately.
+        let baseline = board.latest_message_id("build-curs").unwrap();
+        for i in 0..115 {
+            board
+                .post_message("build-curs", None, "system", &format!("log {i}"), &[])
+                .unwrap();
+        }
+        let report = board
+            .post_message("build-curs", None, "coder:curs", "final report", &[])
+            .unwrap();
+        assert_eq!(board.latest_message_id("build-curs").unwrap(), report.id);
+        assert_eq!(
+            board
+                .latest_message_id_by_author_since("build-curs", "coder:curs", baseline)
+                .unwrap(),
+            Some(report.id)
+        );
+        assert_eq!(
+            board
+                .latest_message_id_by_author_since("build-curs", "tester:curs", baseline)
+                .unwrap(),
+            None
+        );
+        assert!(m4.id < baseline);
     }
 }

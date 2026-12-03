@@ -423,8 +423,9 @@ fn main() -> Result<()> {
             prompt,
             thread,
             build,
+            force,
         } => {
-            let job = svc.spawn_specialist(&role, &prompt, thread, build.as_deref())?;
+            let job = svc.spawn_specialist(&role, &prompt, thread, build.as_deref(), force)?;
             if cli.json {
                 print_json(&job)?;
             } else {
