@@ -8,3 +8,4 @@ pub mod skills;
 pub mod stream;
 pub mod supervisor;
 pub mod verify;
+pub mod web;

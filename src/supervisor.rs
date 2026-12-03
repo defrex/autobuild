@@ -118,6 +118,7 @@ impl Supervisor {
                         if was_unobserved && new_cfg == self.config {
                             return ConfigReloadOutcome::Unchanged;
                         }
+                        let ui_changed = new_cfg.ui != self.config.ui;
                         self.config = new_cfg;
                         eprintln!(
                             "[ab up] reloaded autobuild.toml (director_mode={:?}, max_concurrent_turns={}, poll_interval_ms={}, turn_timeout_seconds={}, lease_ttl_seconds={})",
@@ -127,6 +128,11 @@ impl Supervisor {
                             self.config.runtime.turn_timeout_seconds,
                             self.config.runtime.lease_ttl_seconds
                         );
+                        if ui_changed {
+                            eprintln!(
+                                "[ab up] note: [ui] settings changed in autobuild.toml; restart `ab up` to apply bind/enable changes"
+                            );
+                        }
                         ConfigReloadOutcome::Reloaded
                     }
                     Err(err) => {
@@ -145,8 +151,14 @@ impl Supervisor {
                 if was_unobserved && self.config == defaults {
                     return ConfigReloadOutcome::Unchanged;
                 }
+                let ui_changed = defaults.ui != self.config.ui;
                 self.config = defaults;
                 eprintln!("[ab up] autobuild.toml removed; reloaded default config");
+                if ui_changed {
+                    eprintln!(
+                        "[ab up] note: [ui] settings changed in autobuild.toml; restart `ab up` to apply bind/enable changes"
+                    );
+                }
                 ConfigReloadOutcome::ReloadedDefault
             }
             Err(err) => {
@@ -1330,5 +1342,67 @@ poll_interval_ms = 10
         cfg_i64_add_overflow.runtime.turn_timeout_seconds = i64::MAX as u64;
         let sup_add_overflow = Supervisor::new(tmp.path().to_path_buf(), cfg_i64_add_overflow);
         assert!(sup_add_overflow.turn_lease_ttl_seconds().is_err());
+    }
+
+    #[test]
+    fn reload_ui_config_accepts_valid_and_keeps_prior_on_invalid_host() {
+        let tmp = TempDir::new().unwrap();
+        write_toml(
+            tmp.path(),
+            r#"
+base_branch = "main-v2"
+[ui]
+enabled = true
+host = "127.0.0.1"
+port = 4242
+"#,
+        );
+        let initial = Config::load(tmp.path()).unwrap();
+        let mut sup = Supervisor::new(tmp.path().to_path_buf(), initial);
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+
+        // Valid [ui] edit reloads cleanly.
+        write_toml(
+            tmp.path(),
+            r#"
+base_branch = "main-v2"
+[ui]
+enabled = false
+host = "::1"
+port = 5050
+"#,
+        );
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert!(!sup.config.ui.enabled);
+        assert_eq!(sup.config.ui.host, "::1");
+        assert_eq!(sup.config.ui.port, 5050);
+
+        let valid_before_error = sup.config.clone();
+
+        // Invalid [ui].host is rejected while retaining previous config.
+        write_toml(
+            tmp.path(),
+            r#"
+base_branch = "main-v2"
+[ui]
+enabled = true
+host = "not-a-valid-host"
+port = 4242
+"#,
+        );
+        match sup.reload_config_if_changed() {
+            ConfigReloadOutcome::Error { message, logged } => {
+                assert!(logged);
+                assert!(message.contains("ui.host"));
+            }
+            other => panic!("expected Error(logged=true), got {other:?}"),
+        }
+        assert_eq!(sup.config, valid_before_error);
     }
 }
