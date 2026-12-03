@@ -3572,7 +3572,17 @@ describe('Dispatcher interrupted-dispatch recovery', () => {
       ...emptyTickReport(),
       dispatchFailed: 1,
     })
-    expect(await h.dispatcher.tick({ acceptNewWork: false })).toEqual({
+    const retry = harness({
+      store: h.store,
+      clock: h.clock,
+      forge: h.forge,
+      workspaceProvider: h.workspaces,
+      wrapTickets: () => h.tickets,
+      onLaunch: () => {
+        throw new Error('runner scheduler offline')
+      },
+    })
+    expect(await retry.dispatcher.tick({ acceptNewWork: false })).toEqual({
       ...emptyTickReport(),
       dispatchFailed: 1,
     })
@@ -11078,6 +11088,60 @@ command = "run"
   test('a verified repository safety-polls on its interval with bounded reads (#1509)', async () => {
     await webhookSafetyPollReadBudget()
   }, 60_000)
+
+  test('first-claim grace retains recovery across a fresh idle invocation', async () => {
+    const h = harness({ opts: { leaseTtlMs: 120_000 } })
+    await h.dispatcher.tick({ acceptNewWork: false })
+    const slug = await seedBuild(h, { slug: 'grace-work', attached: false })
+    await h.dispatcher.tick({ acceptNewWork: false })
+    expect(h.launches).toEqual([])
+    h.clock.advance(120_001)
+    const fresh = harness({
+      store: h.store,
+      clock: h.clock,
+      forge: h.forge,
+      workspaceProvider: h.workspaces,
+      wrapTickets: () => h.tickets,
+      opts: { leaseTtlMs: 120_000 },
+    })
+    await fresh.dispatcher.tick({ acceptNewWork: false })
+    expect(fresh.launches).toEqual([slug])
+  })
+
+  test.each(['startup', 'backstop'] as const)(
+    '%s discovers runnable work behind an idle watermark',
+    async (mode) => {
+      const h = harness()
+      await h.dispatcher.tick({ acceptNewWork: false })
+      const slug = await seedBuild(h, { slug: 'silent-work', attached: false })
+      h.clock.advance(120_000)
+      // Simulate a lost discovery hint: no wake beyond the recorded position,
+      // no pending visit, and no carried start. Startup expands regardless;
+      // otherwise the owed backstop recovers it through the work index.
+      await h.store.appendRepo(REPO, {
+        actor: DISPATCHER,
+        type: 'dispatcher.pass-state',
+        payload: {
+          watermark: await h.store.getRepoWakeHead(REPO),
+          backstopAt: new Date(
+            h.clock().getTime() - (mode === 'backstop' ? 7_200_000 : 0),
+          ).toISOString(),
+          pending: [],
+          deferred: { builds: [] },
+          cursors: {},
+        },
+      })
+      const fresh = harness({
+        store: h.store,
+        clock: h.clock,
+        forge: h.forge,
+        workspaceProvider: h.workspaces,
+        wrapTickets: () => h.tickets,
+      })
+      await fresh.dispatcher.tick({ acceptNewWork: false, resumeCurrent: mode === 'startup' })
+      expect(fresh.launches).toEqual([slug])
+    },
+  )
 
   test('settlement, recovery, ticket waits and the lease sweep read only bounded queries (#1510)', async () => {
     await boundedDispatchStagesReadBudget()
@@ -19663,12 +19727,24 @@ describe('dispatcher — ticket waits', () => {
     await h.dispatcher.tick()
     expect((await waitEvents(h)).map((event) => event.type)).toEqual(['wait.requested'])
     expect(reads).not.toContain('B')
+    const fresh = () =>
+      harness({
+        store: h.store,
+        clock: h.clock,
+        forge: h.forge,
+        workspaceProvider: h.workspaces,
+        wrapTickets: () => h.tickets,
+        toml: 'capacity = 1\n',
+      }).dispatcher
+    await fresh().tick({ acceptNewWork: false })
+    expect((await waitEvents(h)).map((event) => event.type)).toEqual(['wait.requested'])
+    expect(reads).not.toContain('B')
     await h.store.append(WAITER, {
       actor: DISPATCHER,
       type: 'wait.published',
       payload: { id: `wait_${WAITER}`, sha: publication.sha },
     })
-    await h.dispatcher.tick()
+    await fresh().tick({ acceptNewWork: false })
     expect((await waitEvents(h)).map((event) => event.type)).toEqual([
       'wait.requested',
       'wait.published',
@@ -19726,14 +19802,28 @@ describe('dispatcher — ticket waits', () => {
         return source
       },
     })
+    const fresh = () =>
+      harness({
+        store: h.store,
+        clock: h.clock,
+        forge: h.forge,
+        workspaceProvider: h.workspaces,
+        wrapTickets: () => h.tickets,
+        toml: 'capacity = 1\n',
+      }).dispatcher
     await seedWaiter(h)
+    await h.store.claimLease(WAITER, 'still-running', 365 * 24 * 3_600_000)
     const report = await h.dispatcher.tick()
     expect(report.janitorDiagnostics).toContainEqual(
       expect.stringContaining(`build ${WAITER}: ticket wait wait_1 not checked — source offline`),
     )
     expect((await waitEvents(h)).map((event) => event.type)).toEqual(['wait.requested'])
+    // No new wake: the request must remain owed despite a healthy lease
+    // and janitor watermark advancement, even in a fresh process.
+    await fresh().tick({ acceptNewWork: false })
+    expect((await waitEvents(h)).map((event) => event.type)).toEqual(['wait.requested'])
     failing = false
-    await h.dispatcher.tick()
+    await fresh().tick({ acceptNewWork: false })
     expect((await waitEvents(h)).map((event) => event.type)).toEqual([
       'wait.requested',
       'wait.entered',

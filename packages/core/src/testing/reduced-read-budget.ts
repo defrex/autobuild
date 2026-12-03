@@ -3930,14 +3930,12 @@ export async function passStateReadBudget(): Promise<void> {
   })
 }
 
-/** #1510: execution settlement, continuations, recovery (hand-backs,
- * dispatch recovery, startup resume), ticket waits and the lease sweep read
- * only bounded store queries: the work-build index's `execution`,
- * `ticketWait` and `dueBy` answers, and one open-build listing a pass. None
- * of them issues a pass-wide listing or reads an event row, a settled build
- * is never read, and the reads are the same at 100 and 100,000 events and at
- * 20 and 200 settled builds, in bounded and unbounded passes alike. Fresh
- * dispatcher and repository view per tick: no per-process cache. */
+/** Dispatch stage read budgets with fresh dispatcher and view each tick.
+ * Named discovery must not read unrelated blocked or paused builds at 10 or
+ * 1,000 parked builds, or event history at 100 or 100,000 events. Execution
+ * settlement, ticket waits and expired leases are intentional indexed duties,
+ * measured separately from the parked fleet. Includes a wake that launches a
+ * build and named hand-backs that settle completed and missing builds. */
 export async function boundedDispatchStagesReadBudget(): Promise<void> {
   const { newerFact, seedNewerMemoryFact } = await import('./newer-writer')
   const { MemoryBuildStore } = await import('../store/memory')
@@ -3946,7 +3944,7 @@ export async function boundedDispatchStagesReadBudget(): Promise<void> {
   const { agentActor } = await import('../events/envelope')
   const repo = '/repos/bounded-stages'
   const sha = 'a'.repeat(40)
-  const config = parseConfig('[tickets]\nsource = "file"\nreadyState = "Ready"\n')
+  const config = parseConfig('capacity = 10\n[tickets]\nsource = "file"\nreadyState = "Ready"\n')
   const STAGES = ['settlement', 'continuations', 'recovery', 'sweep']
   const ticketOf = (id: string, state: string): Ticket => ({
     revision: 'fixture',
@@ -3957,7 +3955,7 @@ export async function boundedDispatchStagesReadBudget(): Promise<void> {
     resolved: false,
     labels: ['autobuild'],
   })
-  async function world(length: number, settled: number) {
+  async function world(length: number, settled: number, parked: number) {
     let now = Date.parse('2026-12-01T00:00:00.000Z')
     const clock = () => new Date(now)
     const store = new MemoryBuildStore({ clock })
@@ -3979,7 +3977,7 @@ export async function boundedDispatchStagesReadBudget(): Promise<void> {
       })
       return ticket
     }
-    const running = async (slug: string) => {
+    const running = async (slug: string, filler = length) => {
       const ticket = await create(slug)
       for (const event of [
         {
@@ -3997,7 +3995,7 @@ export async function boundedDispatchStagesReadBudget(): Promise<void> {
       ])
         await store.append(slug, { actor: DISPATCHER, ...event } as never)
       await store.append(slug, { actor: KERNEL, type: 'plan.started', payload: { round: 1 } })
-      await seedBuildFiller(store, slug, length, INERT_BUILD_FILLER)
+      await seedBuildFiller(store, slug, filler, INERT_BUILD_FILLER)
     }
     const escalate = (slug: string) =>
       store.append(slug, {
@@ -4006,6 +4004,14 @@ export async function boundedDispatchStagesReadBudget(): Promise<void> {
         payload: { id: `esc_${slug}`, phase: 'plan', source: 'agent', question: 'which way?' },
       })
     const YEAR = 365 * 24 * 3_600_000
+    const parkedSlugs: string[] = []
+    for (let i = 0; i < parked; i++) {
+      const slug = `parked-${i}`
+      await running(slug, 0)
+      if (i % 2 === 0) await escalate(slug)
+      else await store.append(slug, { actor: KERNEL, type: 'build.paused', payload: {} })
+      parkedSlugs.push(slug)
+    }
     // Live runners: settlement, recovery and the sweep never read them.
     for (const slug of ['busy-a', 'busy-b']) {
       await running(slug)
@@ -4048,18 +4054,19 @@ export async function boundedDispatchStagesReadBudget(): Promise<void> {
         question: 'Waiting on B to complete.',
       },
     })
-    // An open hand-back of a running build.
-    await store.appendRepo(repo, {
-      actor: DISPATCHER,
-      type: 'ticket.handed-back',
-      payload: {
-        ticket: { source: 'fake', id: 'T-busy-a' },
-        build: 'busy-a',
-        cause: 'abort',
-        state: 'Ready',
-        role: 'ready',
-      },
-    })
+    const handback = async (slug: string) => {
+      await store.appendRepo(repo, {
+        actor: DISPATCHER,
+        type: 'ticket.handed-back',
+        payload: {
+          ticket: { source: 'fake', id: `T-${slug}` },
+          build: slug,
+          cause: 'abort',
+          state: 'Ready',
+          role: 'ready',
+        },
+      })
+    }
     // Settled builds, half of them deferred by a newer writer's decisive fact.
     const settledSlugs: string[] = []
     for (let i = 1; i <= settled; i++) {
@@ -4093,6 +4100,7 @@ export async function boundedDispatchStagesReadBudget(): Promise<void> {
         observe: async () => ({ state: 'running' as const }),
       },
     })
+    const launches: string[] = []
     let batches = 0
     const dependencyStates = tickets.dependencyStates.bind(tickets)
     tickets.dependencyStates = async (ids) => {
@@ -4110,17 +4118,31 @@ export async function boundedDispatchStagesReadBudget(): Promise<void> {
       /** Pass-wide listings and the stages' bounded queries, by stage. */
       const calls: Record<string, number> = {}
       const facts: Record<string, number> = {}
+      const digests: string[] = []
+      const values: Record<string, number> = {}
+      const records: Record<string, number> = {}
       const note = (key: string) => {
         calls[key] = (calls[key] ?? 0) + 1
       }
       const view = new RepoViewStore(store, { repo })
-      for (const name of ['listBuilds', 'getRepoBuildDigests', 'listBuildsForRepo'] as const) {
+      for (const name of [
+        'listBuilds',
+        'getRepoBuildDigests',
+        'listBuildsForRepo',
+        'listOpenBuilds',
+      ] as const) {
         const original = (view[name] as (...args: unknown[]) => Promise<unknown>).bind(view)
         Reflect.set(view, name, (...args: unknown[]) => {
           const at = stage()
           if (at !== undefined) note(`${at}:${name}`)
           return original(...args)
         })
+      }
+      const buildEntries = view.buildEntries.bind(view)
+      view.buildEntries = async (slugs) => {
+        const entries = await buildEntries(slugs)
+        if (stage() !== undefined) digests.push(...entries.map(({ record }) => record.slug))
+        return entries
       }
       const listWorkBuilds = store.listWorkBuilds.bind(store)
       store.listWorkBuilds = async (...args) => {
@@ -4130,15 +4152,28 @@ export async function boundedDispatchStagesReadBudget(): Promise<void> {
       }
       const listOpenBuilds = store.listOpenBuilds.bind(store)
       store.listOpenBuilds = async (...args) => {
-        note('listOpenBuilds')
+        const at = stage()
+        if (at !== undefined) note(`${at}:listOpenBuilds`)
         return listOpenBuilds(...args)
+      }
+      const getBuild = store.getBuild.bind(store)
+      store.getBuild = async (slug) => {
+        const at = stage()
+        if (at !== undefined) records[`${at}:${slug}`] = (records[`${at}:${slug}`] ?? 0) + 1
+        return getBuild(slug)
       }
       const read = store.getReducerValue.bind(store)
       store.getReducerValue = async (...args: Parameters<typeof read>) => {
         const [scope, request] = args
         const at = stage()
+        if (at !== undefined && scope.kind === 'build') {
+          const key = `${at}:${scope.slug}:${request.reducer}`
+          values[key] = (values[key] ?? 0) + 1
+        }
         if (at !== undefined && scope.kind === 'build' && request.reducer === 'buildReadFacts')
           facts[`${at}:${scope.slug}`] = (facts[`${at}:${scope.slug}`] ?? 0) + 1
+        if (at !== undefined && scope.kind === 'build' && request.reducer === 'buildDigest')
+          digests.push(scope.slug)
         return read(...args)
       }
       const dispatcher = new Dispatcher({
@@ -4149,7 +4184,10 @@ export async function boundedDispatchStagesReadBudget(): Promise<void> {
         config,
         repo,
         exec: async () => ({ stdout: `${sha}\trefs/heads/main\n`, stderr: '', exitCode: 0 }),
-        launchRunner: async () => 'scheduled' as const,
+        launchRunner: async (slug) => {
+          launches.push(slug)
+          return 'scheduled' as const
+        },
         ids: sequentialIds(),
         clock,
       })
@@ -4171,6 +4209,9 @@ export async function boundedDispatchStagesReadBudget(): Promise<void> {
         return {
           calls,
           facts,
+          digests,
+          records,
+          values,
           rows: metrics.rows,
           repoRows: metrics.repoRows,
           appends,
@@ -4181,19 +4222,45 @@ export async function boundedDispatchStagesReadBudget(): Promise<void> {
         store.listWorkBuilds = listWorkBuilds
         store.listOpenBuilds = listOpenBuilds
         store.getReducerValue = read
+        store.getBuild = getBuild
         now += 60_000
       }
     }
-    return { tick, settled: settledSlugs }
+    return {
+      tick,
+      settled: settledSlugs,
+      parked: parkedSlugs,
+      handback,
+      launches,
+      wake: async () => {
+        await store.append('blocked', {
+          actor: humanActor('budget'),
+          type: 'escalation.answered',
+          payload: { id: 'esc_blocked', answer: 'retry', resolution: 'retry' },
+        })
+        await readBuildFacts(store, 'blocked')
+        await readBuildDigests(store, repo)
+      },
+      complete: async (slug: string) => {
+        await store.append(slug, {
+          actor: DISPATCHER,
+          type: 'build.completed',
+          payload: { outcome: 'merged' },
+        })
+        await readBuildFacts(store, slug)
+        await readBuildDigests(store, repo)
+      },
+      handbacks: () => readRepositoryFacts(store, repo),
+    }
   }
 
   const measured: Record<string, unknown> = {}
   for (const bounded of [true, false]) {
-    for (const [length, settled] of [
-      [100, 20],
-      [100_000, 200],
+    for (const [length, settled, parked] of [
+      [100, 20, 10],
+      [100_000, 200, 1000],
     ] as const) {
-      const w = await world(length, settled)
+      const w = await world(length, settled, parked)
       // Settle the first ticks' own writes (deferral, observations, the
       // pass state and the hand-back's settlement attempt).
       await w.tick(bounded)
@@ -4202,12 +4269,13 @@ export async function boundedDispatchStagesReadBudget(): Promise<void> {
       const idle = await w.tick(bounded)
       // No pass-wide listing in these stages, and one bounded query each.
       for (const key of Object.keys(idle.calls))
-        expect(key).not.toMatch(/:(listBuilds|getRepoBuildDigests|listBuildsForRepo)$/)
+        expect(key).not.toMatch(
+          /:(listBuilds|getRepoBuildDigests|listBuildsForRepo|listOpenBuilds)$/,
+        )
       expect(idle.calls).toEqual({
         'settlement:listWorkBuilds:execution': 1,
         'sweep:listWorkBuilds:ticketWait': 1,
         'sweep:listWorkBuilds:dueBy': 1,
-        listOpenBuilds: 1,
       })
       // No event row, no write.
       expect({ rows: idle.rows, repoRows: idle.repoRows, appends: idle.appends }).toEqual({
@@ -4219,15 +4287,41 @@ export async function boundedDispatchStagesReadBudget(): Promise<void> {
       for (const slug of w.settled)
         for (const key of Object.keys(idle.facts)) expect(key).not.toEndWith(`:${slug}`)
       expect(idle.facts['settlement:exec-open']).toBe(1)
-      // The sweep visits the holder-less and expired builds, never a live lease.
+      // Only the indexed expired lease is swept; an unwoken blocked build is parked.
       for (const slug of ['busy-a', 'busy-b', 'exec-open'])
         expect(idle.facts[`sweep:${slug}`]).toBeUndefined()
-      expect(idle.facts['sweep:blocked']).toBe(1)
+      expect(idle.facts['sweep:blocked']).toBeUndefined()
       expect(idle.facts['sweep:expired']).toBe(1)
-      if (bounded) expect(idle.sweep).toEqual({ items: 4, total: 4 })
+      for (const slug of w.parked) {
+        expect(idle.digests).not.toContain(slug)
+        for (const key of Object.keys(idle.facts)) expect(key).not.toEndWith(`:${slug}`)
+      }
       // One batched dependency read for the open wait.
       expect(idle.batches).toBe(1)
-      measured[`${bounded}:${length}:${settled}`] = { calls: idle.calls, facts: idle.facts }
+      measured[`${bounded}:${length}:${settled}`] = {
+        calls: idle.calls,
+        facts: idle.facts,
+        digests: idle.digests,
+        records: idle.records,
+        values: idle.values,
+      }
+      expect(idle.digests).not.toContain('busy-a') // no hand-back, no named duty
+      await w.wake()
+      const awake = await w.tick(bounded)
+      expect(w.launches).toContain('blocked')
+      expect(awake.digests).toContain('blocked')
+      for (const slug of w.parked) {
+        expect(awake.digests).not.toContain(slug)
+        for (const key of Object.keys(awake.facts)) expect(key).not.toEndWith(`:${slug}`)
+      }
+      await w.handback('busy-a')
+      const handed = await w.tick(bounded)
+      expect(handed.digests).toContain('busy-a')
+      expect((await w.handbacks()).value.handbacks['build:busy-a']).toBeDefined()
+      await w.complete('busy-a')
+      await w.handback('missing')
+      await w.tick(bounded)
+      expect((await w.handbacks()).value.handbacks).toEqual({})
     }
     // The same reads whatever the history length and the settled fleet.
     const runs = Object.entries(measured)
@@ -4236,7 +4330,7 @@ export async function boundedDispatchStagesReadBudget(): Promise<void> {
     for (const run of runs) expect(run).toEqual(runs[0])
   }
   console.log('bounded dispatch stages read budget', {
-    worlds: ['100 events, 20 settled', '100,000 events, 200 settled'],
+    worlds: ['100 events, 20 settled, 10 parked', '100,000 events, 200 settled, 1000 parked'],
     tick: measured['true:100:20'],
   })
 }

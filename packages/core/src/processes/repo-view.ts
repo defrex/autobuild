@@ -159,9 +159,14 @@ export class RepoViewStore implements BuildStore {
   private open?: OpenBuild[]
   private openEpoch = -1
   private readonly dirtyOpen = new Map<string, boolean>()
-  /** Each changed build's latest change mark (`markSeq` at the change): a
-   * read shares its result with another listing only for a build not marked
-   * since the read began, so a racing write is never settled by stale data. */
+  private readonly epochChanges = new Set<string>()
+
+  /** Named changes since the current dispatcher epoch began; no store reads. */
+  changedBuilds(): readonly string[] {
+    return [...this.epochChanges]
+  }
+
+  /** Each changed build's latest mark guards cached reads against racing writes. */
   private markSeq = 0
   private readonly marked = new Map<string, number>()
   private repoFacts = repositoryReadFactsReducer.finish(repositoryReadFactsReducer.initial())
@@ -205,6 +210,7 @@ export class RepoViewStore implements BuildStore {
     return chain.run(task)
   }
   async refresh(): Promise<void> {
+    this.epochChanges.clear()
     this.epoch++
     await this.refreshJournal()
     await this.metaChain.run(async () => {
@@ -748,6 +754,7 @@ export class RepoViewStore implements BuildStore {
    * facts need not postdate anything. */
   noteChanged(slugs: Iterable<string>): void {
     for (const slug of slugs) {
+      this.epochChanges.add(slug)
       this.entryCache.delete(slug)
       this.marked.set(slug, ++this.markSeq)
       this.markOpen(slug, true)
@@ -758,6 +765,7 @@ export class RepoViewStore implements BuildStore {
   /** A write through this view changed `slug`'s record and, unless
    * `recordOnly` (a lease change), its log. */
   private invalidate(slug: string, recordOnly = false): void {
+    this.epochChanges.add(slug)
     this.entryCache.delete(slug)
     this.marked.set(slug, ++this.markSeq)
     this.markOpen(slug, !recordOnly)
