@@ -7,6 +7,7 @@ import {
   isHarvestEvent,
   JANITOR_OPERATION_NAMES,
   MAX_PASS_STATE_PENDING,
+  dispatcherStatusEventPayloadSchemas,
   janitorVisitsArtifactSchema,
   validateRepositoryEventWrite,
   type RepositoryEvent,
@@ -993,6 +994,15 @@ test('pass state is a bounded dispatcher fact whose loop positions exclude the j
   const over = Array.from({ length: MAX_PASS_STATE_PENDING + 1 }, (_, i) => `b-${i}`)
   expect(write({ ...state, pending: over })).toThrow()
   expect(write({ ...state, pending: over.slice(1) })().payload).toBeDefined()
+  // The owed loops' unreached items (#1510): nonempty, bounded lists.
+  const owed = { ...state, owed: { executions: ['e'], sweep: ['s', 't'] } }
+  expect(write(owed)().payload).toEqual(owed)
+  expect(write({ ...state, owed: { sweep: [] } })).toThrow()
+  expect(write({ ...state, owed: { janitor: ['a'] } })).toThrow()
+  expect(write({ ...state, owed: { sweep: over } })).toThrow()
+  // An older reader projects the field away and keeps the rest.
+  const older = dispatcherStatusEventPayloadSchemas['dispatcher.pass-state'].omit({ owed: true })
+  expect(projectPayload(older, owed)).toEqual(state)
 })
 
 test('pass positions are a dispatcher fact over rotated loops; stage records are bounded', () => {

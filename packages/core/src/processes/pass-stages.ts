@@ -25,20 +25,25 @@
  * cannot reach is carried to the next pass's first stage.
  */
 import {
+  MAX_PASS_STATE_PENDING,
   MAX_STAGE_ADMISSIONS,
+  OWED_PASS_PARTS,
   PASS_STAGE_NAMES,
   PASS_STAGE_PART_NAMES,
   ROTATED_PASS_PARTS,
 } from '../events/repository'
 import type { BuildPriority } from '../ports/types'
 
-export { PASS_STAGE_NAMES, PASS_STAGE_PART_NAMES, ROTATED_PASS_PARTS }
+export { OWED_PASS_PARTS, PASS_STAGE_NAMES, PASS_STAGE_PART_NAMES, ROTATED_PASS_PARTS }
 
 export type PassStage = (typeof PASS_STAGE_NAMES)[number]
 export type PassStagePart = (typeof PASS_STAGE_PART_NAMES)[number]
 export type RotatedPassPart = (typeof ROTATED_PASS_PARTS)[number]
+export type OwedPassPart = (typeof OWED_PASS_PARTS)[number]
 export type PassStop = 'share' | 'deadline'
 export type PassCursors = Partial<Record<RotatedPassPart, string>>
+/** Per owed loop, the items a bounded pass listed and did not reach (#1510). */
+export type PassOwed = Partial<Record<OwedPassPart, string[]>>
 
 /** Each stage's parts, in the order its helpers run. */
 export const PASS_STAGE_PARTS: Record<PassStage, readonly PassStagePart[]> = {
@@ -195,6 +200,41 @@ export function nextPosition(input: {
 }): string | undefined {
   if (input.reachedAll) return undefined
   return input.lastStarted ?? input.previous
+}
+
+/** An owed loop's serving order (#1510): the owed keys still present in
+ * `items`, in recorded order, then every other item in canonical key order,
+ * continuing cyclically after the last recorded owed key. A capped carry
+ * ends where a cyclic window ends, so the items the cap left out are served
+ * next, ahead of the items the earlier pass already reached: with a stable
+ * listing, the order is a rotating cursor and every item is reached within
+ * as many passes as there are items, at any listing size. */
+export function owedFirst<T>(
+  items: readonly T[],
+  key: (item: T) => string,
+  owed?: readonly string[],
+): T[] {
+  const byKey = new Map(items.map((item) => [key(item), item]))
+  const first: T[] = []
+  for (const slug of owed ?? []) {
+    const item = byKey.get(slug)
+    if (item === undefined) continue
+    byKey.delete(slug)
+    first.push(item)
+  }
+  return [...first, ...rotateFrom([...byKey.values()], key, owed?.at(-1))]
+}
+
+/** The keys an owed loop did not reach, in serving order and capped at the
+ * pass state's list limit (`cap`, overridable for tests); undefined once
+ * every item was reached. */
+export function owedSuffix(
+  ordered: readonly string[],
+  reached: number,
+  cap = MAX_PASS_STATE_PENDING,
+): string[] | undefined {
+  if (reached >= ordered.length) return undefined
+  return ordered.slice(reached, reached + cap)
 }
 
 export interface PassStagePartRecord {
