@@ -19,8 +19,7 @@ commands = [
 ]
 
 [roles.default]
-runner = "codex"
-model = "gpt-6.1-sol"
+runner = "agy"
 
 [roles.plan-reviewer]
 runner = "codex"
