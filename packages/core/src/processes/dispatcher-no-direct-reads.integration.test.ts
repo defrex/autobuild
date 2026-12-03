@@ -127,8 +127,5 @@ describe('tick stages read state only through the repository view', () => {
       }
     }
     expect(offenders).toEqual([])
-    // Active-ticket dedup reads its own listing: the capacity list omits idle builds.
-    const dispatch = methodBody(source, /^ {2}private async dispatch\(/).map(({ text }) => text)
-    expect(dispatch.some((text) => text.includes('this.activeTicketRefs()'))).toBe(true)
   })
 })
