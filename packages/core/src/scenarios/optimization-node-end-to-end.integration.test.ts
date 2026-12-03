@@ -215,8 +215,14 @@ function logs(h: E2eHarness): Map<string, { events: AbEvent[] }> {
 
 /** Every write so far: each build's log and the repository journal,
  * optionally without the idle node checkpoints a due poll records. */
+const passStates = async (h: E2eHarness) =>
+  (await h.store.getRepoEvents(h.origin)).filter((event) => event.type === 'dispatcher.pass-state')
+    .length
+
 async function written(h: E2eHarness, checkpoints = true) {
   let count = (await h.store.getRepoStateEvents(h.origin)).length
+  // The state subset keeps only the latest pass state; count every one (#1493).
+  count += await passStates(h)
   for (const { events } of logs(h).values())
     count += checkpoints
       ? events.length
@@ -249,19 +255,28 @@ async function expectIdleReadBudget(h: E2eHarness, slug: string) {
     const boundary = new Map<string, number>()
     for (const [build, { events }] of logs(h)) boundary.set(build, events.at(-1)?.seq ?? 0)
     const before = await written(h)
+    const statesBefore = await passStates(h)
     h.clock.advance(advance)
     const metrics = await measureStoreReads(h.store, async () => {
       await h.dispatcher.tick()
     })
     expect(metrics.read.filter((row) => row.seq <= (boundary.get(row.slug) ?? 0))).toEqual([])
-    expect(metrics.repoRows).toBe(0)
-    return { metrics, wrote: (await written(h)) - before, after: boundary.get(slug)! }
+    // A pass that records new dispatcher state (#1493) reads back only that row.
+    const states = (await passStates(h)) - statesBefore
+    expect(metrics.repoRows).toBeLessThanOrEqual(states)
+    return {
+      metrics,
+      wrote: (await written(h)) - before - states,
+      states,
+      after: boundary.get(slug)!,
+    }
   }
   /** Between checks nothing changes: zero rows read, nothing written. */
   const quiet = async () => {
-    const { metrics, wrote } = await tick(60_000)
+    const { metrics, wrote, states } = await tick(60_000)
     expect(metrics.rows).toBe(0)
     expect(wrote).toBe(0)
+    expect(states).toBe(0)
   }
   await settle(h, 60_000)
   const costs: { rows: number; calls: Record<string, number> }[] = []
@@ -283,7 +298,10 @@ async function expectIdleReadBudget(h: E2eHarness, slug: string) {
     // between checks.
     await settle(h, 15 * 60_000)
     await quiet()
+    // Two hours on, the default hourly backstop is also due: the pass may
+    // record its new time in one dispatcher-state write.
     const due = await tick(2 * 3_600_000)
+    expect(due.states).toBeLessThanOrEqual(1)
     const appended = logs(h)
       .get(slug)!
       .events.filter((event) => event.seq > due.after)
@@ -294,6 +312,12 @@ async function expectIdleReadBudget(h: E2eHarness, slug: string) {
       due.metrics.read.filter((row) => row.slug !== slug || row.seq !== appended[0]!.seq),
     ).toEqual([])
     costs.push({ rows: due.metrics.rows, calls: due.metrics.calls })
+    if (due.states > 0) {
+      // The next pass catches up the state the due pass recorded, well
+      // before the node's next idle check.
+      h.clock.advance(1_000)
+      await h.dispatcher.tick()
+    }
     await quiet()
   }
   expect(costs[1]).toEqual(costs[0]!)

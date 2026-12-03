@@ -9,7 +9,7 @@ import {
   optimizationProposerReadBudget,
   provisionContinuationGuardReadBudget,
   deferredWorkReadBudget,
-  passCursorsReadBudget,
+  passStateReadBudget,
   teardownAdoptionReadBudget,
   sampledMeasurementReadBudget,
 } from '../testing/reduced-read-budget'
@@ -8673,7 +8673,8 @@ describe('dispatcher — operator sandbox idle settlement (AUT-340)', () => {
     const types = (await h.store.getRepoEvents(REPO)).map((event) => event.type)
     expect(types).toContain('orchestrator.sandbox.stopped')
     const stopped = (await h.store.getRepoEvents(REPO)).findLast(
-      (event) => event.type !== 'dispatcher.ticket-scan-completed',
+      (event) =>
+        event.type !== 'dispatcher.ticket-scan-completed' && event.type !== 'dispatcher.pass-state',
     )!
     expect(stopped.actor).toEqual({ kind: 'dispatcher' })
     expect(stopped.payload).toMatchObject({
@@ -8757,8 +8758,9 @@ describe('dispatcher — operator sandbox idle settlement (AUT-340)', () => {
         return getRepo(repo)
       }
       const report = await h.dispatcher.tick({ acceptNewWork: false })
-      // Initial sample, plus an impending stop and its append refresh when idle.
-      expect(reads).toBe(idle ? 3 : 1)
+      // Initial sample, plus an impending stop and its append refresh when
+      // idle, plus the first pass state's append refresh (#1493).
+      expect(reads).toBe(idle ? 4 : 2)
       expect(report.sandboxIdleStops).toBe(idle ? 1 : 0)
       expect(
         (await h.store.getRepoEvents(REPO)).some(
@@ -8808,7 +8810,8 @@ describe('dispatcher — operator sandbox idle settlement (AUT-340)', () => {
     h.clock.advance(21 * 60 * 1000)
     const report = await h.dispatcher.tick()
     const last = (await h.store.getRepoEvents(REPO)).findLast(
-      (event) => event.type !== 'dispatcher.ticket-scan-completed',
+      (event) =>
+        event.type !== 'dispatcher.ticket-scan-completed' && event.type !== 'dispatcher.pass-state',
     )!
     expect(last.type).toBe('orchestrator.sandbox.released')
     expect(last.actor).toEqual({ kind: 'dispatcher' })
@@ -8842,7 +8845,8 @@ describe('dispatcher — operator sandbox idle settlement (AUT-340)', () => {
     h.clock.advance(31 * 60 * 1000)
     const report = await h.dispatcher.tick()
     const last = (await h.store.getRepoEvents(REPO)).findLast(
-      (event) => event.type !== 'dispatcher.ticket-scan-completed',
+      (event) =>
+        event.type !== 'dispatcher.ticket-scan-completed' && event.type !== 'dispatcher.pass-state',
     )!
     expect(last.type).toBe('orchestrator.sandbox.released')
     expect(last.actor).toEqual({ kind: 'dispatcher' })
@@ -9067,11 +9071,13 @@ describe('the dispatcher tick reads a bounded journal (AUT-489)', () => {
       measured.push(counting.journalRows())
       // The tick still recorded its own facts under the new run.
       const tail = await raw.getRepoEvents(REPO)
-      expect(tail.slice(-4).map((event) => event.type)).toEqual([
+      expect(tail.slice(-5).map((event) => event.type)).toEqual([
         'dispatcher.run-started',
         'dispatcher.tick-completed',
         'dispatcher.run-stopped',
         'dispatcher.ticket-scan-completed',
+        // The first pass records its pass state (#1493).
+        'dispatcher.pass-state',
       ])
     }
     // The bound does not depend on the invocation history length.
@@ -10995,8 +11001,8 @@ command = "run"
     await deferredWorkReadBudget()
   }, 60_000)
 
-  test('pass positions and targeted compatibility checks add no recurring reads', async () => {
-    await passCursorsReadBudget()
+  test('pass state and targeted compatibility checks add no recurring reads', async () => {
+    await passStateReadBudget()
   }, 60_000)
 
   test('provision continuation guard read budget stays bounded at 100 and 100,000 events', async () => {
@@ -12357,7 +12363,10 @@ describe('declarative merge reconciliation', () => {
       await restarted.dispatcher.tick({ acceptNewWork: false })
       expect(h.forge.isAutoMergeEnabled(1)).toBe(true)
       expect((await h.state()).landing?.applicationFailure).toBeUndefined()
-      expect((await h.store.getRepoEvents(REPO)).at(-1)?.type).toBe('dispatcher.forge-recovered')
+      expect(
+        (await h.store.getRepoEvents(REPO)).findLast((e) => e.type !== 'dispatcher.pass-state')
+          ?.type,
+      ).toBe('dispatcher.forge-recovered')
       h.forge.setPrState(1, { state: 'merged', sha: 'landed' })
       await restarted.dispatcher.tick({ acceptNewWork: false })
       expect((await h.state()).status).toBe('done')
@@ -14317,10 +14326,13 @@ test('100 and 100,000 preparation facts leave a bounded reduced answer and zero-
     await h.dispatcher.tick({ acceptNewWork: false })
     await h.dispatcher.tick({ acceptNewWork: false })
     expect(store.drainRows()).toBe(0)
-    expect(counter.rows).toBe(0)
+    // The only row is the pass state the first pass recorded (#1493).
+    expect(counter.rows).toBe(1)
+    counter.reset()
     const quietBuildReads = buildReads.splice(0)
     await h.dispatcher.tick({ acceptNewWork: false })
     expect(buildReads.splice(0)).toEqual(quietBuildReads.slice(quietBuildReads.length / 2))
+    expect(counter.rows).toBe(0)
     // The parked attempt comes due and is abandoned: one diagnostic, at the
     // same read cost for both history lengths, and never repeated.
     h.tickets.add(readyTicket('pending', { state: 'Doing' }))
@@ -15470,7 +15482,12 @@ test('node child discovery against digests without node targets fails typed, nev
   store.getReducerValue = async (scope, request) => {
     if (scope.kind === 'build' && scope.slug !== node.slug && request.reducer !== 'buildDigest')
       facts.push(`${scope.slug}:${request.reducer}`)
-    return reduced(scope, request)
+    const answer = await reduced(scope, request)
+    // A woken build's digest is re-read one at a time (#1493): the older
+    // peer answers it without node targets too.
+    if (request.reducer === 'buildDigest' && answer !== null && typeof answer.value === 'object')
+      delete (answer.value as { nodeTargets?: unknown }).nodeTargets
+    return answer
   }
   const { BuildDigestCapabilityError } = await import('../store/digest')
   await harness({
@@ -17005,37 +17022,45 @@ test('a failing janitor costs fresh dispatchers the pinned requests at 100 and 1
   // scenario. The threshold tick adds exactly the one escalation append.
   // After a write the view re-reads that build's record (`getBuild`), never
   // the whole roster again (#1435). Each fresh dispatcher's pass deposits its
-  // janitor visit samples once, a write and never a read (#1481).
+  // janitor visit samples once, a write and never a read (#1481). Each pass
+  // reads the wake head and the due index once; a build that came due has
+  // its record and digest re-read once, after the head (#1493).
   const failingTick = {
     append: 1,
-    getBuild: 1,
+    getBuild: 2,
     getLatestArtifactMeta: 1,
-    getReducerValue: 15,
+    getReducerValue: 16,
     getRepo: 4,
     getRepoBuildDigests: 1,
+    getRepoWakeHead: 1,
     listBuilds: 1,
+    listWorkBuilds: 1,
     putRepoArtifact: 1,
   }
   expect(result.vectors).toEqual({
-    start: failingTick,
+    // The first failure is visited by the forge safety poll, not as due.
+    start: { ...failingTick, getBuild: 1, getReducerValue: 15 },
     preAttention: failingTick,
     attention: { ...failingTick, append: 2 },
     preLimit: failingTick,
-    threshold: { ...failingTick, append: 2 },
+    // An hour in, the default backstop also comes due: the pass records its
+    // new time in one dispatcher-state write.
+    threshold: {
+      ...failingTick,
+      append: 2,
+      appendRepo: 1,
+      getReducerValue: 17,
+      getRepo: 5,
+    },
     escalated: failingTick,
     // The recovering poll reaches the open-PR epilogue, whose forge CI read
     // pays the forge guard's constant cooldown check before and after the
     // call (two served repository reads, no event rows), like getPrState.
     recovery: {
-      append: 1,
+      ...failingTick,
       getArtifact: 2,
-      getBuild: 1,
-      getLatestArtifactMeta: 1,
-      getReducerValue: 24,
+      getReducerValue: 25,
       getRepo: 7,
-      getRepoBuildDigests: 1,
-      listBuilds: 1,
-      putRepoArtifact: 1,
     },
   })
   expect(result.escalations).toEqual([1, 1])
