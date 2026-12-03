@@ -88,6 +88,6 @@ live('rotation keeps the endpoint and verifies the previous key only within its 
     const deletion = new PostgresProjectDeletion(sql, { delete: async () => {} })
     const actor = { email: 'operator@example.com', isSuperUser: () => true }
     await deletion.delete(actor, repo, (await deletion.preview(actor, repo)).token)
-    expect(await sql`SELECT * FROM project_webhook_keys`).toEqual([])
+    expect((await sql`SELECT * FROM project_webhook_keys`) as unknown[]).toEqual([])
   }),
 )

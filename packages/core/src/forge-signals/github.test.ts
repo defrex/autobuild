@@ -93,7 +93,8 @@ async function fixture() {
       })
     return signaled
   }
-  const lastSubject = async (slug: string) => (await store.getEvents(slug)).at(-1)?.payload
+  const lastSubject = async (slug: string) =>
+    (await store.getEvents(slug)).at(-1)?.payload as Record<string, unknown> | undefined
   return { store, create, publish, deliver, lastSubject }
 }
 
