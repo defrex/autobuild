@@ -1373,12 +1373,15 @@ and resumed first next pass, which settles the request without reading it
 again, and a pass journals no more than the next can begin resuming before
 its floor. Requests a pass doesn't evaluate (at most eight) are carried in
 the pass state and read first next pass. So a request is
-decided in the first pass that reads it and honored by the end of the next. Loops whose items stay listed (execution
-and harvest settlement, hand-backs, dispatch recovery, resume, the lease sweep)
-carry on next invocation: execution settlement and the lease sweep serve the
-items they didn't reach first, and the other loops continue after the last item
-they started. Either way, every build is visited within a bounded number of
-passes.
+decided in the first pass that reads it and honored by the end of the next.
+Selected continuation, dispatch recovery and lease-sweep candidates come from
+named wakes, due builds, pending visits and durable carries, with work-index
+expansion on cold/reset passes, owed sweeps and backstops. Outstanding work
+survives watermark advancement; unrelated parked builds need no stage reads.
+Execution settlement and the lease sweep serve unreached items first. The
+remaining rotated loops, including hand-backs, dispatch recovery and startup
+resume, continue after the last item they started. Startup resume explicitly
+expands work builds; hand-backs resolve only their named build identities.
 The janitor does not walk every build. A pass visits builds pending from an
 earlier pass (a visit it started and did not finish is retried after every
 other selected build), builds that woke since the recorded wake watermark (with the

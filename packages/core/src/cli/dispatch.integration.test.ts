@@ -12314,7 +12314,7 @@ test('unfocused frontend leaves the supervised kernel ticking and running a read
 for (const intake of [true, false]) {
   for (const hosted of [true, false]) {
     for (const interactive of [false, true]) {
-      test(`warmed idle tick makes exactly fourteen backing calls (intake=${intake}, hosted=${hosted}, interactive=${interactive})`, async () => {
+      test(`warmed idle tick makes exactly thirteen backing calls (intake=${intake}, hosted=${hosted}, interactive=${interactive})`, async () => {
         const clock = manualClock()
         const fx = await makeFixture([], happyHandlers(), DISPATCH_CONFIG_TOML, clock)
         await fx.store.ensureRepo(fx.origin)
@@ -12402,11 +12402,10 @@ for (const intake of [true, false]) {
                 // read while the head has not moved.
                 'getRepoWakeHead',
                 'listWorkBuilds',
-                // Bounded duty reads (#1510): settlement's open executions,
-                // recovery's open-build listing, then the sweep's ticket
-                // waits and lease due times. None reads an event row.
+                // Bounded duty reads: settlement's open executions, then the
+                // sweep's ticket waits and lease due times. Recovery needs
+                // no listing on a quiet tick. None reads an event row.
                 'listWorkBuilds',
-                'listOpenBuilds',
                 'listWorkBuilds',
                 // Node admission's open-node duty query (#1511).
                 'listWorkBuilds',
