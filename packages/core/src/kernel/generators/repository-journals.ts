@@ -230,16 +230,46 @@ export function randomStatusJournal(seed: number, length: number): RepositoryEve
   for (let i = 0; i < length; i++) {
     const run = pick(rand, ['run-a', 'run-b'])
     const templates: Array<() => Spec> = [
-      () => ({
-        type: 'dispatcher.forge-degraded',
-        payload: {
-          forge: 'github',
-          message: 'rate limited',
-          firstFailureAt: '2026-01-01T00:00:00.000Z',
-          resetAt: '2026-01-01T00:01:00.000Z',
-        },
-      }),
-      () => ({ type: 'dispatcher.forge-recovered', payload: { forge: 'github' } }),
+      // Shares a slot deterministically (no rand draw) so the sequence holds.
+      (): Spec =>
+        i % 2 === 0
+          ? {
+              type: 'dispatcher.forge-degraded',
+              payload: {
+                forge: 'github',
+                message: 'rate limited',
+                firstFailureAt: '2026-01-01T00:00:00.000Z',
+                resetAt: '2026-01-01T00:01:00.000Z',
+              },
+            }
+          : {
+              type: 'forge.webhook-received',
+              payload: { forge: 'github', event: 'push', deliveryId: `d-${i}` },
+              actor: { kind: 'ingester', source: 'github-webhook' },
+            },
+      // Shares a slot deterministically (no rand draw) so the sequence holds.
+      (): Spec =>
+        i % 4 === 0
+          ? { type: 'dispatcher.forge-recovered', payload: { forge: 'github' } }
+          : i % 4 === 1
+            ? {
+                type: 'forge.webhook-unannounced',
+                payload: { forge: 'github', slug: `b${i % 3}`, changes: ['merge'] },
+              }
+            : i % 4 === 2
+              ? {
+                  type: 'forge.webhook-degraded',
+                  payload: {
+                    forge: 'github',
+                    unannounced: [
+                      { slug: 'b', changes: ['target'], at: '2026-01-01T00:00:00.000Z' },
+                    ],
+                  },
+                }
+              : {
+                  type: 'forge.webhook-recovered',
+                  payload: { forge: 'github', deliveryId: `d-${i}`, event: 'ping' },
+                },
       () => ({
         type: 'dispatcher.kernel-git-unavailable',
         payload: { executable: 'git', detail: 'Executable not found in $PATH: "git"' },
@@ -316,7 +346,7 @@ export function randomStatusJournal(seed: number, length: number): RepositoryEve
         payload: { run, outcome: pick(rand, ['normal', 'abnormal']) },
       }),
     ]
-    specs.push({ ...pick(rand, templates)(), actor: DISPATCHER })
+    specs.push({ actor: DISPATCHER, ...pick(rand, templates)() })
   }
   return toJournal(specs)
 }

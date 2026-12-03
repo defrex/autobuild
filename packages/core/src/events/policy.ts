@@ -340,6 +340,10 @@ export const repositoryEventPolicy = {
   'forge.credential-limited': 'advisory',
   // A reader that ignores it only sees no recent delivery.
   'forge.webhook-received': 'advisory',
+  // A reader that ignores delivery health only safety-polls every pass.
+  'forge.webhook-unannounced': 'advisory',
+  'forge.webhook-degraded': 'advisory',
+  'forge.webhook-recovered': 'advisory',
   'dispatcher.kernel-git-unavailable': 'advisory',
   'dispatcher.kernel-git-recovered': 'advisory',
   // Advisory: an older runtime cannot parse a config carrying `maxOpenPrs`

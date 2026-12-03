@@ -3480,6 +3480,20 @@ status` reports the state as `capacity.backpressure`.
 
 **Constraints:** safe integer; > 0
 
+#### `policy.forgeSafetyPollSeconds`
+
+**TOML key:** `policy.forgeSafetyPollSeconds`
+
+- **Type:** `number`
+- **Default:** `600`
+- **Required:** Optional
+- **Reload:** Hot: next dispatcher action captures the accepted value. A running invocation keeps its captured values.
+- **Local override:** Committed only: set in autobuild.toml.
+
+**Description:** Interval between forge safety polls of a build that waits on the forge, while the repository's GitHub webhook delivery is verified. Unverified, degraded or non-GitHub delivery polls every pass.
+
+**Constraints:** safe integer; > 0
+
 #### `policy.harvestMaxDrift`
 
 **TOML key:** `policy.harvestMaxDrift`

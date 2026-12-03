@@ -792,7 +792,9 @@ export const dispatcherStatusEventPayloadSchemas = {
    * into the deadline never starves the rest; `sweep` an owed sweep over every work build whose slug
    * sorts after `after` (absent: all of them), which records a full pass or
    * backstop losslessly in constant size. `safetyPolls` holds the next forge
-   * safety poll of builds polled on an interval. `deferred` carries the
+   * safety poll of builds polled on an interval and, as `seq`, the build's
+   * `lastSeq` at the start of its latest finished janitor visit: where the
+   * unannounced-change check reads from (#1509). `deferred` carries the
    * deferred-work payload unchanged, and `cursors` the rotated loops'
    * positions (the janitor no longer rotates). */
   'dispatcher.pass-state': z.strictObject({
@@ -803,7 +805,13 @@ export const dispatcherStatusEventPayloadSchemas = {
     retry: z.array(z.string().min(1)).min(1).max(MAX_PASS_STATE_PENDING).optional(),
     sweep: z.strictObject({ after: z.string().min(1).optional() }).optional(),
     safetyPolls: z
-      .array(z.strictObject({ slug: z.string().min(1), at: z.iso.datetime() }))
+      .array(
+        z.strictObject({
+          slug: z.string().min(1),
+          at: z.iso.datetime(),
+          seq: z.number().int().nonnegative().optional(),
+        }),
+      )
       .max(MAX_PASS_STATE_PENDING)
       .optional(),
     deferred: deferredWorkSchema,
@@ -1166,6 +1174,44 @@ export const forgeWebhookEventPayloadSchemas = {
   }),
 } as const
 
+/** The forge changes a safety poll can observe without a matching
+ * `forge.signaled` (SPEC §12 "Forge safety poll and webhook delivery health"). */
+export const FORGE_CHANGE_KINDS = ['merge', 'pr-check', 'target', 'ticket-target'] as const
+const forgeChangeKinds = z.array(z.enum(FORGE_CHANGE_KINDS)).min(1).max(FORGE_CHANGE_KINDS.length)
+const unannouncedChangeSchema = z.strictObject({
+  slug: z.string().min(1),
+  changes: forgeChangeKinds,
+  /** The `forge.webhook-unannounced` envelope `ts`. */
+  at: z.iso.datetime(),
+})
+
+/** Webhook delivery health (SPEC §12, #1509). Dispatcher-written, advisory
+ * and quiet: a reader that ignores them only safety-polls every pass. One
+ * `forge.webhook-degraded` opens the repository condition and one
+ * `forge.webhook-recovered` closes it, so a fresh process sees it without
+ * re-reporting it. */
+export const forgeWebhookHealthEventPayloadSchemas = {
+  /** A safety-poll visit observed forge changes no matching `forge.signaled`
+   * announced since the build's previous visit; `changes` lists only those. */
+  'forge.webhook-unannounced': z.strictObject({
+    forge: z.enum(['github']),
+    slug: z.string().min(1),
+    changes: forgeChangeKinds,
+  }),
+  /** The threshold of unannounced changes within its window was reached: the
+   * forge safety poll reverts to every pass until delivery is verified again. */
+  'forge.webhook-degraded': z.strictObject({
+    forge: z.enum(['github']),
+    unannounced: z.array(unannouncedChangeSchema).min(1).max(3),
+  }),
+  /** A delivery received after the degradation's hold verified delivery again. */
+  'forge.webhook-recovered': z.strictObject({
+    forge: z.enum(['github']),
+    deliveryId: z.string().min(1).max(200),
+    event: z.string().min(1).max(100),
+  }),
+} as const
+
 /** The dispatcher could not execute Git for kernel-side node work. One event
  * opens the repository condition and one closes it; node janitors defer while
  * it is active instead of each recording failed attempts. */
@@ -1448,6 +1494,7 @@ export const repositoryEventPayloadSchemas = {
   ...ticketMigrationEventPayloadSchemas,
   ...forgeHealthEventPayloadSchemas,
   ...forgeWebhookEventPayloadSchemas,
+  ...forgeWebhookHealthEventPayloadSchemas,
   ...kernelGitHealthEventPayloadSchemas,
   ...openPrBackpressureEventPayloadSchemas,
   ...hookEventPayloadSchemas,
@@ -1596,6 +1643,9 @@ const allowedActorKinds: Record<RepositoryEventType, readonly ActorKind[]> = {
   'dispatcher.forge-recovered': ['dispatcher', 'kernel', 'human'],
   'forge.credential-limited': ['dispatcher', 'kernel'],
   'forge.webhook-received': ['ingester'],
+  'forge.webhook-unannounced': ['dispatcher'],
+  'forge.webhook-degraded': ['dispatcher'],
+  'forge.webhook-recovered': ['dispatcher'],
   'dispatcher.kernel-git-unavailable': ['dispatcher'],
   'dispatcher.kernel-git-recovered': ['dispatcher'],
   'dispatcher.open-pr-backpressure-engaged': ['dispatcher'],
