@@ -24,6 +24,8 @@ import {
   reservedAhead,
   settlementDue,
   settlementKey,
+  slotIdle,
+  slotIdleRules,
   slotRequest,
   slotState,
   slotWaitText,
@@ -42,6 +44,7 @@ import {
   type DispatchCapacity,
 } from './dispatch-capacity'
 import { expectSlotAgreement } from '../testing/slot-agreement'
+import { SLOT_RULES_PATTERN } from '../store/wake-index'
 
 /** Every projection in this file also proves the reported slot state agrees
  * with what admission counts (#1341). */
@@ -1857,4 +1860,51 @@ describe('the start barrier (SPEC §12)', () => {
     expect(barred('claim')).toEqual(['high', 'normal'])
     expect(admissionBarred(undefined, 'claim', 'low')).toBe(false)
   })
+})
+
+test('an idle verdict covers only builds that hold, request and time nothing (#1511)', () => {
+  const verdicts = (builds: CapacityBuild[]) =>
+    builds.map((entry) => [entry.record.slug, slotIdle(entry, now)])
+  const merged = finished('merged', { settled: 10, admitted: true })
+  merged.state.prState = 'merged'
+  const idle = [
+    build('done', 'work', 'done'),
+    build('aborted', 'work', 'aborted'),
+    merged,
+    build('blocked', 'work', 'blocked'),
+    build('paused', 'work', 'paused'),
+    finished('awaiting-merge', { settled: 10 }),
+    build('collecting', 'node', 'collecting'),
+  ]
+  expect(verdicts(idle)).toEqual(idle.map((entry) => [entry.record.slug, true]))
+
+  const resume = finished('resume', { settled: 10 })
+  resume.state.restartSince = 12
+  const reconcile = finished('reconcile', { settled: 10 })
+  reconcile.state.prState = 'conflicted'
+  const reverify = finished('reverify', { settled: 10 })
+  reverify.restackDue = true
+  const deferred = build('deferred', 'work', 'blocked')
+  deferred.state.compatibility = { decisiveFacts: 1 } as never
+  const older = build('older', 'work', 'blocked')
+  delete older.state.slotAdmittedSeq
+  const optimization = build('optimization', 'node', 'collecting')
+  optimization.state.optimization = { stopped: { seq: 3 } } as never
+  const busy = [
+    build('holder'),
+    resume,
+    reconcile,
+    reverify,
+    deferred,
+    older,
+    optimization,
+    // Never admitted for its need: a legacy runner's evidence can be a lease.
+    verifying('time-dependent'),
+    admit(verifying('holding'), 'integration:cycle:1'),
+    admit(verifying('requesting'), 'integration:cycle:0'),
+  ]
+  expect(verdicts(busy)).toEqual(busy.map((entry) => [entry.record.slug, false]))
+
+  expect(slotIdleRules(157)).toMatch(SLOT_RULES_PATTERN)
+  expect(slotIdleRules(158)).not.toBe(slotIdleRules(157))
 })
