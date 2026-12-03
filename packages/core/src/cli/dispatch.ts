@@ -969,6 +969,18 @@ class HostedHarvestFence {
   }
 }
 
+/** The daily webhook ping's origin (SPEC §8.10): a hosted store's own
+ * HTTPS face, the same origin its key route advertises. Anything else,
+ * including a malformed reference, means no ping. */
+function webhookOriginOf(storeRef: string): { webhookOrigin?: string } {
+  if (!/^https?:/i.test(storeRef)) return {}
+  try {
+    return { webhookOrigin: new URL(storeRef).origin }
+  } catch {
+    return {}
+  }
+}
+
 class DispatchLoop {
   private readonly dispatcher: Dispatcher
   /** The incremental repository view (AUT-647) the dispatcher and this
@@ -1342,6 +1354,7 @@ class DispatchLoop {
         ? {}
         : { retiredWorkspaces: wiring.retiredWorkspaces.map((runtime) => runtime.provider) }),
       forge: wiring.forge,
+      ...webhookOriginOf(wiring.storeRef),
       config,
       getConfig: () => this.liveConfig.current().config,
       missingAccounts: () => this.missingAccounts(),

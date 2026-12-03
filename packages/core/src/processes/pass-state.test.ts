@@ -6,6 +6,8 @@ import {
   passStateEqual,
   planJanitorSelection,
   seedPassState,
+  webhookPingDue,
+  WEBHOOK_PING_INTERVAL_MS,
   type JanitorSelectionInput,
   type PassState,
 } from './pass-state'
@@ -429,4 +431,14 @@ describe('pass-state loading', () => {
     }
     expect(passStateEqual(a, b)).toBe(true)
   })
+})
+
+test('a webhook ping is due a day after its reservation, and after skew or garbage', () => {
+  const at = (ms: number) => new Date(ms).toISOString()
+  expect(webhookPingDue(undefined, NOW)).toBe(true)
+  expect(webhookPingDue(at(NOW - WEBHOOK_PING_INTERVAL_MS + 1), NOW)).toBe(false)
+  expect(webhookPingDue(at(NOW - WEBHOOK_PING_INTERVAL_MS), NOW)).toBe(true)
+  expect(webhookPingDue(at(NOW + WEBHOOK_PING_INTERVAL_MS), NOW)).toBe(false)
+  expect(webhookPingDue(at(NOW + WEBHOOK_PING_INTERVAL_MS + 1), NOW)).toBe(true)
+  expect(webhookPingDue('garbage', NOW)).toBe(true)
 })

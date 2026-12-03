@@ -21,6 +21,8 @@ import {
   ForgeTreeUnlistable,
   isForgeFailure,
   isForgeRejection,
+  isForgeWebhookDenied,
+  isForgeWebhookSecretRequired,
 } from '../forge-failure'
 import { ForgeRequestDeferred } from '../forge-request-context'
 import { isForgeMergeQueueRejection, NoCommitsBetweenBranchesError } from '../types'
@@ -3580,5 +3582,163 @@ describe('GitHubForge tree reads', () => {
     })
     expect(await forge.readBlob(oid)).toEqual(bytes)
     await expect(forge.readBlob('0'.repeat(40))).rejects.toThrow('does not match')
+  })
+})
+
+describe('GitHubForge webhooks', () => {
+  const URL_ = 'https://svc.example/webhooks/v1/github/endpoint'
+  const EVENTS = ['pull_request', 'push']
+  const SECRET = 'marker-signing-key'
+  /** GitHub's full Webhook schema (REST reference, repos/webhooks). */
+  const hook = (
+    id: number,
+    over: { events?: string[]; content_type?: string; insecure_ssl?: string | number } = {},
+  ) => ({
+    type: 'Repository',
+    id,
+    name: 'web',
+    active: true,
+    events: over.events ?? EVENTS,
+    config: {
+      url: URL_,
+      content_type: over.content_type ?? 'json',
+      insecure_ssl: over.insecure_ssl ?? '0',
+      secret: '********',
+    },
+    updated_at: '2026-12-01T00:00:00Z',
+    created_at: '2026-12-01T00:00:00Z',
+    url: `https://api.github.com/repos/acme/app/hooks/${id}`,
+    test_url: `https://api.github.com/repos/acme/app/hooks/${id}/test`,
+    ping_url: `https://api.github.com/repos/acme/app/hooks/${id}/pings`,
+    last_response: { code: null, status: 'unused', message: null },
+  })
+  const list = (hooks: unknown[], scopes?: string): Scripted => ({
+    json: hooks,
+    ...(scopes !== undefined ? { headers: { 'x-oauth-scopes': scopes } } : {}),
+  })
+  const spec = (secret?: string) => ({
+    url: URL_,
+    contentType: 'application/json' as const,
+    events: EVENTS,
+    ...(secret !== undefined ? { secret } : {}),
+  })
+  const noConfigRoute = (calls: ApiCall[]) =>
+    expect(calls.some((call) => call.path.endsWith('/config'))).toBe(false)
+
+  test('inspection maps GitHub vocabulary and classifies token scopes exactly', async () => {
+    const access = async (scopes?: string) => {
+      const { transport } = makeTransport([list([hook(7, { insecure_ssl: 0 })], scopes)])
+      return new GitHubForge({ transport, repository: 'acme/app' }).inspectWebhooks()
+    }
+    const managed = await access('repo')
+    expect(managed).toEqual({
+      access: 'manage',
+      webhooks: [
+        {
+          id: '7',
+          url: URL_,
+          contentType: 'application/json',
+          events: EVENTS,
+          active: true,
+          sslVerification: true,
+        },
+      ],
+    })
+    for (const scopes of ['write:repo_hook', 'admin:repo_hook, read:org'])
+      expect((await access(scopes)).access).toBe('manage')
+    for (const scopes of ['public_repo', 'public_repo, read:org', undefined])
+      expect((await access(scopes)).access).toBe('unknown')
+    for (const scopes of ['read:repo_hook', 'read:org', '', 'repository_hook']) {
+      const denied = await access(scopes)
+      expect(denied.access).toBe('denied')
+      expect(denied.detail).toContain('`public_repo` on a public')
+    }
+    expect((await access('read:org')).detail).toContain('(read:org)')
+    for (const status of [403, 404]) {
+      const { transport } = makeTransport([{ status, json: { message: 'Not Found' } }])
+      const forge = new GitHubForge({ transport, repository: 'acme/app' })
+      expect(await forge.inspectWebhooks()).toMatchObject({ access: 'denied', webhooks: [] })
+    }
+  })
+
+  test('ensure creates, verifies or repairs with the secret, never through the config route', async () => {
+    const created = makeTransport([list([]), { status: 201, json: hook(9) }])
+    const forge = new GitHubForge({ transport: created.transport, repository: 'acme/app' })
+    expect(await forge.ensureWebhook(spec(SECRET))).toMatchObject({
+      outcome: 'created',
+      webhook: { id: '9' },
+    })
+    expect(created.calls[1]).toMatchObject({
+      method: 'POST',
+      path: 'repos/acme/app/hooks',
+      opts: {
+        body: {
+          name: 'web',
+          active: true,
+          events: EVENTS,
+          config: { url: URL_, content_type: 'json', insecure_ssl: '0', secret: SECRET },
+        },
+      },
+    })
+
+    const verified = makeTransport([list([hook(7, { events: [...EVENTS].reverse() })])])
+    expect(
+      await new GitHubForge({
+        transport: verified.transport,
+        repository: 'acme/app',
+      }).ensureWebhook(spec()),
+    ).toMatchObject({ outcome: 'verified', webhook: { id: '7' } })
+    expect(verified.calls).toHaveLength(1)
+
+    const repaired = makeTransport([list([hook(7, { events: ['push'] })]), { json: hook(7) }])
+    expect(
+      await new GitHubForge({
+        transport: repaired.transport,
+        repository: 'acme/app',
+      }).ensureWebhook(spec(SECRET)),
+    ).toMatchObject({ outcome: 'updated', webhook: { id: '7', events: EVENTS } })
+    expect(repaired.calls[1]).toMatchObject({
+      method: 'PATCH',
+      path: 'repos/acme/app/hooks/7',
+      opts: { body: { active: true, events: EVENTS, config: { secret: SECRET } } },
+    })
+    for (const { calls } of [created, verified, repaired]) noConfigRoute(calls)
+  })
+
+  test('ensure refuses to write without a secret and maps refusals without leaking it', async () => {
+    for (const hooks of [[], [hook(7, { content_type: 'form' })]]) {
+      const { transport, calls } = makeTransport([list(hooks)])
+      const error = await new GitHubForge({ transport, repository: 'acme/app' })
+        .ensureWebhook(spec())
+        .catch((e: unknown) => e)
+      expect(isForgeWebhookSecretRequired(error)).toBe(true)
+      expect(calls).toHaveLength(1)
+    }
+    const refused = makeTransport([list([]), { status: 403, json: { message: 'Forbidden' } }])
+    const denied = await new GitHubForge({ transport: refused.transport, repository: 'acme/app' })
+      .ensureWebhook(spec(SECRET))
+      .catch((e: unknown) => e)
+    expect(isForgeWebhookDenied(denied)).toBe(true)
+    expect(String((denied as Error).message)).not.toContain(SECRET)
+
+    const { id: _id, ...noId } = hook(7)
+    const malformed = makeTransport([list([hook(7, { events: ['push'] })]), { json: noId }])
+    const error = await new GitHubForge({ transport: malformed.transport, repository: 'acme/app' })
+      .ensureWebhook(spec(SECRET))
+      .catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(Error)
+    expect(String((error as Error).message)).toContain('webhook update')
+    expect(String((error as Error).message)).not.toContain(SECRET)
+  })
+
+  test('ping posts to the hook pings route; a 404 is a denial', async () => {
+    const ok = makeTransport([{ status: 204 }])
+    await new GitHubForge({ transport: ok.transport, repository: 'acme/app' }).pingWebhook('7')
+    expect(ok.calls).toEqual([{ method: 'POST', path: 'repos/acme/app/hooks/7/pings' }])
+    const missing = makeTransport([{ status: 404, json: { message: 'Not Found' } }])
+    const error = await new GitHubForge({ transport: missing.transport, repository: 'acme/app' })
+      .pingWebhook('7')
+      .catch((e: unknown) => e)
+    expect(isForgeWebhookDenied(error)).toBe(true)
   })
 })
