@@ -18,12 +18,24 @@ import {
   foldDispatchEvent,
   initialDispatchFacts,
   publishedShaOf,
+  nodeTargetsOf,
+  onTicketWait,
+  openRootPrCandidate,
   toWorkBuild,
   workDuties,
   type DispatchFacts,
 } from './dispatch-facts'
 import { foldOptimizationFacts, isOptimizationFoldType } from './dispatch-optimization'
-import { resolveWorkBuildQuery, type WorkBuild, type WorkBuildQuery } from './wake-index'
+import {
+  resolveRelatedBuildQuery,
+  resolveSlotIdle,
+  resolveWorkBuildQuery,
+  type RelatedBuild,
+  type RelatedBuildQuery,
+  type WorkBuild,
+  type WorkBuildFlag,
+  type WorkBuildQuery,
+} from './wake-index'
 
 interface WakeNode {
   slug: string
@@ -43,6 +55,7 @@ interface Indexed {
   ticket?: string
   /** Whether the build is indexed under its published SHAs. */
   published?: boolean
+  flags: Record<WorkBuildFlag, boolean>
 }
 
 const ticketKey = (source: string, id: string) => `${source}\0${id}`
@@ -55,6 +68,12 @@ interface BuildWake {
   optimization?: OptimizationState
   /** Present while the build is a work build. */
   indexed?: Indexed
+  /** The build's change position: its latest creation or event write. */
+  changePosition: bigint
+  /** The rules of its idle slot verdict, erased by any change-position move. */
+  slotIdle?: string
+  /** Whether it is in the slot population (open). */
+  slotListed: boolean
 }
 
 interface RepoWake {
@@ -71,7 +90,33 @@ interface RepoWake {
   byOwnBranch: Map<string, Set<string>>
   byTicket: Map<string, Set<string>>
   byPublished: Map<string, Set<string>>
+  flags: Record<WorkBuildFlag, Set<string>>
+  /** Open builds without an idle verdict. */
+  slotUnverdicted: Set<string>
+  /** Open builds with an idle verdict, by its rules. */
+  slotIdle: Map<string, Set<string>>
+  children: Map<string, Set<string>>
+  relatedByTicket: Map<string, Set<string>>
 }
+
+const NO_FLAGS: Record<WorkBuildFlag, boolean> = {
+  execution: false,
+  ticketWait: false,
+  node: false,
+  openPr: false,
+}
+
+function flagsOf(facts: DispatchFacts): Record<WorkBuildFlag, boolean> {
+  return {
+    execution: facts.executionInstance !== null,
+    ticketWait: onTicketWait(facts),
+    node: facts.open && facts.node,
+    openPr: openRootPrCandidate(facts),
+  }
+}
+
+const bySlug = (a: { slug: string }, b: { slug: string }) =>
+  a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0
 
 function dueIndex(order: RepoWake['due'], dueAt: string, slug: string): number {
   let low = 0
@@ -126,6 +171,11 @@ export class MemoryWakeIndex {
         byOwnBranch: new Map(),
         byTicket: new Map(),
         byPublished: new Map(),
+        flags: { execution: new Set(), ticketWait: new Set(), node: new Set(), openPr: new Set() },
+        slotUnverdicted: new Set(),
+        slotIdle: new Map(),
+        children: new Map(),
+        relatedByTicket: new Map(),
       }
       this.repos.set(repo, state)
     }
@@ -146,10 +196,51 @@ export class MemoryWakeIndex {
     facts.ownBranch = record.branch || null
     facts.ticketSource = record.ticket?.source ?? null
     facts.ticketId = record.ticket?.id ?? null
-    const build: BuildWake = { slug, repo, facts, wakePosition: 0n }
+    const build: BuildWake = {
+      slug,
+      repo,
+      facts,
+      wakePosition: 0n,
+      changePosition: position,
+      slotListed: false,
+    }
     this.builds.set(slug, build)
+    if (facts.ticketId !== null)
+      this.maintenance.examined += addTo(this.repo(repo).relatedByTicket, facts.ticketId, slug)
     this.wake(build, position)
     this.reindex(build)
+  }
+
+  /** The build's change position moved (a creation or an event write): any
+   * idle slot verdict is erased. */
+  changed(slug: string, position: bigint): void {
+    const build = this.builds.get(slug)
+    if (!build) return
+    build.changePosition = position
+    if (build.slotIdle === undefined) return
+    const state = this.repo(build.repo)
+    if (build.slotListed) {
+      removeFrom(state.slotIdle, build.slotIdle, slug)
+      state.slotUnverdicted.add(slug)
+      this.maintenance.examined += 2
+    }
+    build.slotIdle = undefined
+  }
+
+  /** Record an idle slot verdict (`BuildStore.recordSlotIdle`). */
+  recordSlotIdle(repo: string, slug: string, verdict: unknown): boolean {
+    const { position, rules } = resolveSlotIdle(verdict)
+    const build = this.builds.get(slug)
+    if (!build || build.repo !== repo || !build.slotListed) return false
+    if (build.changePosition !== BigInt(position)) return false
+    if (build.slotIdle === rules) return true
+    const state = this.repo(repo)
+    if (build.slotIdle === undefined) state.slotUnverdicted.delete(slug)
+    else removeFrom(state.slotIdle, build.slotIdle, slug)
+    addTo(state.slotIdle, rules, slug)
+    build.slotIdle = rules
+    this.maintenance.examined += 2
+    return true
   }
 
   /** A build event was appended at change `position`. */
@@ -158,6 +249,8 @@ export class MemoryWakeIndex {
     if (!build) return
     const { facts } = build
     this.maintenance.examined += foldDispatchEvent(facts, envelope)
+    for (const node of nodeTargetsOf(envelope))
+      this.maintenance.examined += addTo(this.repo(build.repo).children, node, slug)
     facts.open = open
     // A work build's publication joins the index at once: one entry.
     const sha = publishedShaOf(envelope)
@@ -227,6 +320,7 @@ export class MemoryWakeIndex {
               ? { ticket: ticketKey(facts.ticketSource, facts.ticketId) }
               : {}),
             published: true,
+            flags: flagsOf(facts),
           }
     const previous = build.indexed
     let touched = 0
@@ -273,6 +367,23 @@ export class MemoryWakeIndex {
         touched += next?.published
           ? addTo(state.byPublished, sha, slug)
           : removeFrom(state.byPublished, sha, slug)
+    const previousFlags = previous?.flags ?? NO_FLAGS
+    const nextFlags = next?.flags ?? NO_FLAGS
+    for (const flag of Object.keys(nextFlags) as WorkBuildFlag[])
+      if (previousFlags[flag] !== nextFlags[flag]) {
+        if (nextFlags[flag]) state.flags[flag].add(slug)
+        else state.flags[flag].delete(slug)
+        touched++
+      }
+    if (build.slotListed !== facts.open) {
+      if (facts.open) {
+        if (build.slotIdle === undefined) state.slotUnverdicted.add(slug)
+        else addTo(state.slotIdle, build.slotIdle, slug)
+      } else if (build.slotIdle === undefined) state.slotUnverdicted.delete(slug)
+      else removeFrom(state.slotIdle, build.slotIdle, slug)
+      build.slotListed = facts.open
+      touched++
+    }
     build.indexed = next
     this.maintenance.examined += touched
   }
@@ -305,8 +416,26 @@ export class MemoryWakeIndex {
       }
       return answer
     }
+    if (resolved.kind === 'slotCandidates') {
+      const answer: WorkBuild[] = []
+      const visit = (slugs: Iterable<string>) => {
+        for (const slug of slugs) {
+          this.reads.examined++
+          const build = this.builds.get(slug)!
+          answer.push({ ...entry(slug), changePosition: build.changePosition.toString() })
+        }
+      }
+      visit(state.slotUnverdicted)
+      for (const [rules, slugs] of state.slotIdle) if (rules !== resolved.value) visit(slugs)
+      return answer.sort(bySlug)
+    }
     const slugs = (() => {
       switch (resolved.kind) {
+        case 'execution':
+        case 'ticketWait':
+        case 'node':
+        case 'openPr':
+          return state.flags[resolved.kind]
         case 'all':
           return state.work
         case 'prNumber':
@@ -328,6 +457,22 @@ export class MemoryWakeIndex {
       this.reads.examined++
       answer.push(entry(slug))
     }
-    return answer.sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
+    return answer.sort(bySlug)
+  }
+
+  relatedBuilds(repo: string, query: RelatedBuildQuery): RelatedBuild[] {
+    const resolved = resolveRelatedBuildQuery(query)
+    const state = this.repos.get(repo)
+    if (!state) return []
+    const slugs =
+      resolved.kind === 'childrenOf'
+        ? state.children.get(resolved.value)
+        : state.relatedByTicket.get(resolved.value)
+    const answer: RelatedBuild[] = []
+    for (const slug of slugs ?? []) {
+      this.reads.examined++
+      answer.push({ slug })
+    }
+    return answer.sort(bySlug)
   }
 }
