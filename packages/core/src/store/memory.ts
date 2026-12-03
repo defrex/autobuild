@@ -108,7 +108,13 @@ import {
 } from './ticket-assets'
 import { pollingSubscribe } from './subscribe'
 import { MemoryWakeIndex } from './memory-wake-index'
-import type { WorkBuild, WorkBuildQuery } from './wake-index'
+import type {
+  RelatedBuild,
+  RelatedBuildQuery,
+  SlotIdleVerdict,
+  WorkBuild,
+  WorkBuildQuery,
+} from './wake-index'
 import { StreamLocks } from './streams/lock'
 import { assembleUIMessageDocument } from './streams/assemble'
 import { EVENT_WAIT_POLL_MS, readEventsWithWait, readStreamWithWait } from './streams/wait'
@@ -214,7 +220,7 @@ function trackOpenBuild(
 
 /** What an `advanceRepo` call records in the wake index. */
 type WakeWrite =
-  | { kind: 'created'; event?: AbEvent }
+  | { kind: 'created'; event?: AbEvent; ticketId?: string }
   | { kind: 'event'; event: AbEvent }
   | { kind: 'repository'; type: string }
 
@@ -650,7 +656,11 @@ export class MemoryBuildStore implements BuildStore {
     openBuildSet(this.openByRepo, input.repo).add(input.slug)
     if (created !== undefined) trackOpenBuild(this.openByRepo, state, created.type)
     insertListing(repoFeed(this.feeds, input.repo), this.builds, state, ['createdAt', 'updatedAt'])
-    this.advanceRepo(input.repo, input.slug, { kind: 'created', event: state.events[0] })
+    this.advanceRepo(input.repo, input.slug, {
+      kind: 'created',
+      event: state.events[0],
+      ...(input.ticket?.id !== undefined ? { ticketId: input.ticket.id } : {}),
+    })
     return this.snapshot(state)
   }
 
@@ -692,9 +702,10 @@ export class MemoryBuildStore implements BuildStore {
     if (slug === undefined) return
     const open = this.openByRepo.get(repo)?.has(slug) ?? false
     if (write?.kind === 'created') {
-      this.wakeIndex.created(slug, repo, position, open)
+      this.wakeIndex.created(slug, repo, position, open, write.ticketId ?? null)
       if (write.event) this.wakeIndex.event(slug, write.event, position, open)
     } else if (write?.kind === 'event') this.wakeIndex.event(slug, write.event, position, open)
+    this.wakeIndex.changed(slug, position)
     const feed = repoFeed(this.feeds, repo)
     const existing = feed.nodes.get(slug)
     if (existing) {
@@ -741,6 +752,14 @@ export class MemoryBuildStore implements BuildStore {
 
   async listWorkBuilds(repo: string, query?: WorkBuildQuery): Promise<WorkBuild[]> {
     return this.wakeIndex.workBuilds(repo, query)
+  }
+
+  async listRelatedBuilds(repo: string, query: RelatedBuildQuery): Promise<RelatedBuild[]> {
+    return this.wakeIndex.relatedBuilds(repo, query)
+  }
+
+  async recordSlotIdle(repo: string, slug: string, verdict: SlotIdleVerdict): Promise<boolean> {
+    return this.wakeIndex.recordSlotIdle(repo, slug, verdict)
   }
 
   async listBuildsPage(repo: string, opts: BuildPageOptions = {}): Promise<BuildPage> {

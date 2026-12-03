@@ -1350,6 +1350,56 @@ repositories answer empty, and scoped handles reject both methods. The shared
 contract (`packages/core/src/store/contract-wake.ts`) runs every case on
 every adapter, and the in-memory read and write budgets prove the bounds.
 
+`listWorkBuilds` also takes one duty filter, each a range of its own partial
+index whose cost is the builds it answers:
+
+| Key | Answers | Kept from |
+|---|---|---|
+| `execution: true` | builds with an open execution, completed ones included | the `execution` duty |
+| `ticketWait: true` | work builds with a requested ticket wait not yet entered or refused, or an entered one not yet ended | `wait.*`, `escalation.answered` (the wait's escalation) and `escalation.raised` with `policyCause: wait-unresolvable`, as the build digest folds `waitPending` and `ticketWait` |
+| `node: true` | open node builds | `build.created` kind |
+| `openPr: true` | open builds whose latest PR fact (`pr.opened`, `finalize.completed`, `pr.conflicted` set it, `pr.merged`, `pr.closed` clear it) leaves a PR open and that target no node | the PR facts and the current node target: `build.created`'s `target.build`, moved by a node's `node.parent-accepted` |
+| `slotCandidates: rules` | every open build without an idle slot verdict recorded under `rules`, each with its current `changePosition` | `recordSlotIdle` |
+
+`openPr` is a superset of the root PRs open-PR backpressure counts (an aborted
+build or a held PR stays listed); callers confirm from build facts.
+
+**Idle slot verdicts.** Whether a build holds or requests a capacity slot is a
+function of its whole reduced state, so no trigger keeps it. Instead
+`recordSlotIdle(repo, slug, { position, rules })` caches a dispatcher's
+decision: as of change position `position`, under slot rules version `rules`
+(a token matching `[A-Za-z0-9._:-]{1,64}`), the build holds no slot, requests
+none and its slot state reads no clock or lease. It records only while the
+build is open and its change position is exactly `position`, and answers
+whether it did. It is not an event: it moves no change position, wake head or
+`updatedAt`, and every later move of the build's change position (an event,
+quiet ones included) erases it, by trigger on the SQL adapters. The caller
+must decide from facts covering every event at or before `position`, and must
+never record a holder, a waiter or a time-dependent node. `slotCandidates`
+therefore always contains every holder and waiter; in steady state it is
+those, time-dependent nodes, and builds written since their verdict. A cold
+store or a new rules version lists every open build once, which is the
+computed-once rule keyed by build, change position and rules. Both SQL
+adapters read it as three disjoint ranges of the `(repo, slot_idle_rules,
+slug)` index (no verdict, rules before and after the queried rules), never a
+`<>` that would scan the builds recorded idle under the queried rules.
+
+`listRelatedBuilds(repo, { childrenOf: node } | { ticketId: id })` answers
+`{ slug }[]` by slug, settled builds included, and also reads no event rows:
+`childrenOf` lists every build whose `build.created` target or either side of
+a `node.parent-requested` / `node.parent-accepted` named the node, the build
+digest's `nodeTargets` rule, insert-only, so an optimization node's attempts
+are its children; `ticketId` lists every build created for that ticket id, as
+recorded in `builds.ticket` at creation, before any read projection or ticket
+migration. The SQL adapters keep these facts as columns of the wake index row
+(`wait_pending`, `wait_id`, `wait_escalation`, `pr_live`, `node_target`,
+`ticket_id`, `slot_idle_rules`) and the `build_node_targets` table, all by
+trigger. The trigger version is 2. A store whose index predates them gains
+the columns and table once, under the migration lock, backfilled from the
+type-filtered events and `builds.ticket`; wake positions, duties and due times
+are untouched and verdicts start empty. A version-1 binary leaves version-2
+triggers in place, so its writes keep the new facts exact.
+
 Two implementations of one contract (`packages/core/src/store/contract.ts` is the shared
 conformance suite):
 
@@ -5490,9 +5540,15 @@ build records; `/repos/:repo/changed-builds?since=` and
 feed and the paged listing, and `/repos/:repo/merged-build-page?limit=&cursor=&since=&until=`
 the merged listing. `/repos/:repo/changed-builds?since=&wake=1` serves the wake
 feed and echoes `wake: true`, `/repos/:repo/wake-head` the wake head and
-`/repos/:repo/work-builds?dueBy=|prNumber=|headSha=|targetBranch=` the
-work-build index. All of these routes authorize the repository
-before reading and support repositories with builds but no journal.
+`/repos/:repo/work-builds?dueBy=|prNumber=|headSha=|targetBranch=|execution=1|ticketWait=1|node=1|openPr=1|slotCandidates=`
+the work-build index, echoing the applied `query` kind (a client requires the
+echo for the duty filters and slot candidates, which an older server would
+answer as every work build), `/repos/:repo/related-builds?childrenOf=|ticketId=`
+the related builds, and POST `/repos/:repo/slot-idle` records an idle slot
+verdict. All of these routes authorize the repository before reading and
+support repositories with builds but no journal; a server without a route
+answers 404, which a client reports as a typed capability error and never
+answers by listing builds or reading events.
 
 Durable operator settings (intake, repository pause, harvest gate) and pending
 single-ticket start requests survive restarts through the repository journal. Per-merge hold and merge commands
