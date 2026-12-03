@@ -125,6 +125,11 @@ readyState = "Ready"
     await hook?.()
     return claim(id)
   }
+  const createBuild = store.createBuild.bind(store)
+  store.createBuild = async (input) => {
+    calls.push(`create:${input.slug}`)
+    return createBuild(input)
+  }
   const ids = sequentialIds()
   const invoke = async (
     opts: { bounded?: boolean } = {},
@@ -262,17 +267,19 @@ async function expectNeverHandedBack(h: Harness): Promise<void> {
   expect(h.tickets.transitions).toEqual([])
 }
 
-/** The next invocation claims, creates and provisions the ticket's build
- * before settlement observes the sibling, under the one attempt. */
+/** The next invocation claims and creates the ticket's build before
+ * settlement observes the sibling, and provisions and launches it, under the
+ * one attempt. Provisioning is a continuation the tick never awaits, so its
+ * provider call may follow settlement's first observation (#1510). */
 async function expectPreparedFirst(h: Harness, attempt: string): Promise<void> {
   h.calls.length = 0
   await h.invoke()
   const sibling = h.calls.indexOf(`observe:${SIBLING}-g0`)
   const [slug] = await h.builds()
   expect(slug).toBeDefined()
-  const provision = h.calls.indexOf(`provision:ab/${slug}`)
-  expect(provision).toBeGreaterThanOrEqual(0)
-  expect(provision).toBeLessThan(sibling)
+  expect(h.calls.indexOf(`create:${slug}`)).toBeGreaterThanOrEqual(0)
+  expect(h.calls.indexOf(`create:${slug}`)).toBeLessThan(sibling)
+  expect(h.calls).toContain(`provision:ab/${slug}`)
   expect(h.calls).toContain(`launch:${slug}`)
   expect(await h.builds()).toHaveLength(1)
   const owned = (await h.preparation()).filter(
