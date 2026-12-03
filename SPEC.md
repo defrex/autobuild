@@ -2363,7 +2363,9 @@ Execution settlement (the `execution` filter's open executions, bounded by the
 slot limit) and the lease sweep (open builds with no lease holder, plus builds
 whose lease due time passed) carry no position. Instead, a bounded pass
 records in the pass state's `owed` the items it listed and did not reach; the
-next bounded pass serves those first, then the rest in slug order, so every
+next bounded pass serves those first, then the rest in cyclic slug order
+after the last recorded owed key, wrapping around. Candidates omitted by the
+capped carry therefore stay ahead of already-served candidates, so every
 item is still reached within a bounded number of passes.
 Priority-ordered loops (node admission, start requests, ready
 tickets, parked admission, ticket waits) keep their order. In a bounded pass a

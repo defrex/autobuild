@@ -914,9 +914,11 @@ position read from the pass state's `cursors`. Each started item's key becomes
 the live position at once, so a pass abandoned mid-visit still records where
 its loops reached. Execution settlement and the lease sweep go through
 `owedLoop()` instead (#1510): `owedFirst` serves the pass state's `owed` items
-for that loop first, then the rest in slug order, and `persistPassState`
-records the unreached suffix (`owedSuffix`), so a persistent slow first item
-moves one position per pass.
+for that loop first, then the rest in cyclic slug order after the last
+recorded owed key, wrapping around. This keeps candidates omitted by the
+capped carry ahead of already-served candidates. `persistPassState` records
+the unreached suffix (`owedSuffix`), so a persistent slow first item moves
+one position per pass.
 The janitor does not rotate. `processes/pass-state.ts` (pure) owns the
 `dispatcher.pass-state` fact: `planJanitorSelection` turns the previous state,
 the wake reads and the work entries into the pass's visit order (pending,
