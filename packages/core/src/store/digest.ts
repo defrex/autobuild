@@ -28,6 +28,7 @@ import {
   type OptimizationState,
 } from '../kernel/optimization'
 import type { PolicyEscalationCause, TicketRef } from '../ontology'
+import type { MarkedPriority } from '../kernel/dispatch-capacity'
 import type { BuildDigest, BuildDigestTicketWait } from './types'
 
 /** The event types a digest is derived from. Adapters filter their event
@@ -35,6 +36,7 @@ import type { BuildDigest, BuildDigestTicketWait } from './types'
  * cost growing with the actual signal, not with total history. */
 export const DIGEST_EVENT_TYPES = [
   'build.created',
+  'build.priority-set',
   'node.parent-requested',
   'node.parent-accepted',
   'integration.landed',
@@ -79,6 +81,8 @@ export type DigestEventRow = Pick<AbEvent, 'type' | 'seq' | 'ts'> & {
   mergedSha?: string
   nodeContribution?: BuildDigest['nodeContribution']
   kind?: 'work' | 'node'
+  /** Non-normal build priority from `build.created` or `build.priority-set`. */
+  priority?: MarkedPriority
   /** Node build slugs this event's target or parent move names. */
   nodeTargets?: string[]
   hostedSeq?: number
@@ -115,6 +119,7 @@ export interface DigestAcc {
   mergedSha?: string
   nodeContribution?: BuildDigest['nodeContribution']
   kind?: 'work' | 'node'
+  priority?: MarkedPriority
   nodeOpened?: true
   prClosed?: true
   readinessChangeSeq?: number
@@ -229,6 +234,10 @@ export const buildDigestReducer: IncrementalReducer<
         acc.integrationAuditPending = event.auditRequested ? true : undefined
       if (event.type === 'integration.audited') acc.integrationAuditPending = undefined
       if (event.type === 'build.created') acc.kind = event.kind
+      if (event.type === 'build.created' || event.type === 'build.priority-set') {
+        if (event.priority !== undefined) acc.priority = event.priority
+        else delete acc.priority
+      }
       if (event.type === 'node.contribution-recorded') acc.nodeContribution = event.nodeContribution
       if (event.type === 'node.opened') acc.nodeOpened = true
       if (event.type === 'pr.closed') acc.prClosed = true
@@ -296,6 +305,7 @@ export const buildDigestReducer: IncrementalReducer<
     mergedSha,
     nodeContribution,
     kind,
+    priority,
     nodeOpened,
     prClosed,
     readinessChangeSeq,
@@ -325,6 +335,7 @@ export const buildDigestReducer: IncrementalReducer<
         ? { nodeContribution: structuredClone(nodeContribution) }
         : {}),
       ...(kind !== undefined ? { kind } : {}),
+      ...(priority !== undefined ? { priority } : {}),
       ...(nodeOpened ? { nodeOpened } : {}),
       ...(prClosed ? { prClosed } : {}),
       observations: [...observations],

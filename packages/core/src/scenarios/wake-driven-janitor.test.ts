@@ -277,10 +277,10 @@ describe('janitor visit selection (#1493)', () => {
     expect(cut.visited).toHaveLength(1)
     expect(cut.state?.watermark).toBe(head)
     const owed = ['a', 'b', 'c'].filter((slug) => !cut.visited.includes(slug))
-    expect(cut.state?.pending).toEqual(owed)
+    expect(cut.state?.placePending?.woken).toEqual(owed)
     const next = await h.invoke()
     expect(next.visited).toEqual(owed)
-    expect(next.state?.pending).toEqual([])
+    expect(next.state?.placePending?.woken).toBeUndefined()
   })
 
   test('a fan-out visits the integration node a woken child targets', async () => {
