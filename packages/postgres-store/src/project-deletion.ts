@@ -108,6 +108,8 @@ export class PostgresProjectDeletion implements ProjectDeletion {
         WHERE (SELECT action FROM project_journal WHERE repo = ${repo} ORDER BY seq DESC LIMIT 1) = 'added'`
       await tx`DELETE FROM project_connections WHERE repo = ${repo}`
       await tx`DELETE FROM project_credentials WHERE repo = ${repo}`
+      // Webhook signing keys stop verifying with the generation they belong to.
+      await tx`DELETE FROM project_webhook_keys WHERE repo = ${repo}`
       await this.inventory(tx, repo)
       await this.purgeContent(tx, repo)
       return true

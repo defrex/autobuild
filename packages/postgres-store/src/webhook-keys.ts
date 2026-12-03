@@ -133,14 +133,21 @@ export class PostgresWebhookKeys implements WebhookKeys {
   }
 
   async resolve(endpoint: string): Promise<{ repo: string; keys: string[] } | null> {
-    const [row]: Row[] = await this.sql`SELECT * FROM project_webhook_keys
+    const [owner]: Pick<Row, 'repo'>[] = await this.sql`SELECT repo FROM project_webhook_keys
       WHERE endpoint = ${endpoint}`
-    if (!row) return null
+    if (!owner) return null
     // Capture the registered generation before the caller reads the body: a
     // hosted request's later mutations are fenced to it, so a delivery held
     // across project deletion can never recreate state or write into a fresh
     // registration. A project being deleted has no endpoint.
-    if ((await findProject(this.sql, row.repo)) === null) return null
+    if ((await findProject(this.sql, owner.repo)) === null) return null
+    // Read the key only after the capture. Deletion removes the row in the
+    // same transaction that rotates the generation, and a later registration
+    // gets a new random endpoint, so a row still present here belongs to the
+    // captured generation: a deleted key never binds to a fresh registration.
+    const [row]: Row[] = await this.sql`SELECT * FROM project_webhook_keys
+      WHERE endpoint = ${endpoint} AND repo = ${owner.repo}`
+    if (!row) return null
     const cipher = await deploymentCipher(this.sql, this.key())
     const keys = [cipher.decrypt(context(row.repo, row.generation), row.key) as string]
     if (

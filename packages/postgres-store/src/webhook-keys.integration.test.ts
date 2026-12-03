@@ -32,6 +32,26 @@ async function fixture(work: (sql: SQL, projects: PostgresProjectRegistry) => Pr
   }
 }
 
+/** `sql` that holds the first query matching `pattern` until `hold` settles. */
+function pausing(sql: SQL, pattern: string, hold: () => Promise<void>): SQL {
+  let held = false
+  return new Proxy(sql, {
+    apply(target, _self, args: [TemplateStringsArray, ...unknown[]]) {
+      const query = Reflect.apply(target, target, args) as Promise<unknown>
+      if (held || !args[0]?.join?.('?').includes(pattern)) return query
+      held = true
+      return Promise.resolve(query).then(async (rows) => {
+        await hold()
+        return rows
+      })
+    },
+    get(target, key) {
+      const value = Reflect.get(target, key, target)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+}
+
 live('the signing key is revealed once per generation, even to concurrent first fetches', () =>
   fixture(async (sql, projects) => {
     const keys = new PostgresWebhookKeys(sql, projects, () => key)
@@ -118,5 +138,19 @@ live('a delivery held across project deletion recreates nothing, even after re-r
     expect(await sql`SELECT * FROM repo_streams WHERE repo = ${repo}`).toHaveLength(0)
     // The deleted generation's endpoint is gone; the new registration has none yet.
     expect(await withHostedProjectContext(() => keys.resolve(endpoint))).toBeNull()
+
+    // Deletion and re-registration between reading the endpoint and capturing
+    // the project never bind the deleted key to the fresh registration.
+    const { endpoint: renewed } = await keys.fetch(repo)
+    const racing = new PostgresWebhookKeys(
+      pausing(sql, 'WHERE endpoint', async () => {
+        await deletion.delete(actor, repo, (await deletion.preview(actor, repo)).token)
+        await projects.add(repo, 'owner')
+        await keys.fetch(repo)
+      }),
+      projects,
+      () => key,
+    )
+    expect(await withHostedProjectContext(() => racing.resolve(renewed))).toBeNull()
   }),
 )
