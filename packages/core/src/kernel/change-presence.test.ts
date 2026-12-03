@@ -9,6 +9,7 @@ import { expect, test } from 'bun:test'
 import {
   answers,
   compactProbe,
+  reverseClosure,
   forwardClosure,
   landingsFor,
   storeLandingSource,
@@ -566,5 +567,30 @@ test('a store landing source reads each key once, chunks large lookups and prefe
   ])
   expect(await source.lookup({ slugs: ['s'] })).toEqual([
     { slug: 's', sha: 'b'.repeat(40), contribution: ['build:t'] },
+  ])
+})
+
+test('reverse transport closure preserves presenceNeeds for nested landings and aliases', async () => {
+  const sha = (c: string) => c.repeat(40)
+  const all: LandingEvidence[] = [
+    { slug: 'a', sha: sha('1') },
+    { slug: 'n1', sha: sha('2'), contribution: ['build:a', `foreign:${sha('9')}`] },
+    { slug: 'n2', sha: sha('3'), contribution: ['build:n1'] },
+    { slug: 'z', sha: sha('4') },
+  ]
+  for (const query of [
+    ['build:a'],
+    [`foreign:${sha('9')}`],
+    ['build:z'],
+    ['build:a', 'build:z'],
+  ] as ChangeIdentity[][]) {
+    const closure = await reverseClosure(arraySource(all), query)
+    for (const aliases of [new Map<string, string>(), new Map([[sha('1'), sha('8')]])])
+      expect(presenceNeeds(query, closure, aliases)).toEqual(presenceNeeds(query, all, aliases))
+  }
+  expect((await reverseClosure(arraySource(all), ['build:a'])).map((l) => l.slug).sort()).toEqual([
+    'a',
+    'n1',
+    'n2',
   ])
 })

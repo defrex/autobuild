@@ -1772,12 +1772,16 @@ the browser-safe query codec, and the SQL adapters keep `build_landing_facts`,
 reads them through `LandingSource` (`kernel/change-presence.ts`), a
 per-operation keyed source that node availability, node transactions and
 contribution recovery share. The
-triggers carry a version suffix (`ab_dispatch_*_v4`): an open or migration
+triggers carry a version suffix (`ab_dispatch_*_v5`): an open or migration
 replaces lower versions and leaves higher ones to the newer binary that
 installed them. Fresh tables backfill everything; upgrades from v1 fill the
 upstream v2 facts and new v3 facts, upgrades from v2 preserve its facts and
 backfill only v3 facts, and any store without the landing tables backfills
-them once. These are one-time migrations. The append transaction
+them once. The v4 → v5 upgrade adds `repo_readiness`, backfilled once when
+absent. `store/readiness.ts` defines the shared readiness fact list and
+`getRepoReadiness` answers its head and ever-node flag in one keyed read,
+without event rows. Postgres updates that row last in the event function.
+These are one-time migrations. The append transaction
 (`appendInTx` in SQLite, `appendLocked` in PostgreSQL) reads the node's facts
 row by key and folds only an older writer's gap into the persisted state.
 Like the other additive DDL, the PostgreSQL index must be migrated before a

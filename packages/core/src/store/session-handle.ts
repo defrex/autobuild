@@ -36,6 +36,7 @@ import type {
   LandingEntry,
   MergedBuildPage,
   RelatedBuild,
+  RepoReadiness,
   WorkBuild,
 } from './types'
 import type {
@@ -156,6 +157,9 @@ export function createSessionScopedStore(store: BuildStore, scope: string): Sess
     },
     getRepoLandingRevision(repo: string): Promise<string> {
       return Promise.reject(new SessionScopeError(scope, 'getRepoLandingRevision', repo))
+    },
+    getRepoReadiness(repo: string): Promise<RepoReadiness> {
+      return Promise.reject(new SessionScopeError(scope, 'getRepoReadiness', repo))
     },
     listBuilds(): Promise<BuildRecord[]> {
       return Promise.reject(new SessionScopeError(scope, 'listBuilds'))

@@ -549,3 +549,9 @@ export const operatorPresence = sqliteTable(
   },
   (t) => [primaryKey({ columns: [t.repo, t.id] })],
 )
+
+export const repoReadiness = sqliteTable('repo_readiness', {
+  repo: text('repo').primaryKey(),
+  head: integer('head').notNull().default(0),
+  everNode: integer('ever_node').notNull().default(0),
+})

@@ -5,6 +5,7 @@
  * SQLite, Postgres, and the remote client over each — answers identically.
  */
 import { describe, expect, test } from 'bun:test'
+import { reverseClosure, storeLandingSource } from '../kernel/change-presence'
 import type { EventWrite } from '../events/catalog'
 import { DISPATCHER, humanActor, KERNEL } from '../events/envelope'
 import type { Objective } from '../objective'
@@ -1127,6 +1128,67 @@ export function describeWakeIndexContract(factory: BuildStoreFactory): void {
     })
   })
 
+  describe('repository readiness', () => {
+    test('counts exactly readiness facts, preserves ever-node and isolates repositories', async () => {
+      await withClockedStore(factory, async (store) => {
+        const repo = 'readiness/repo'
+        expect(await store.getRepoReadiness(repo)).toEqual({ head: '0', everNode: false })
+        expect(await store.getRepo(repo)).toBeNull()
+        await store.createBuild({ slug: 'ready-work', repo, created: created() })
+        for (const event of [
+          wake(),
+          quiet(),
+          write('pr.opened', {
+            pr: { number: 1, url: 'https://example.com/1', headSha: SHA('a') },
+          }),
+        ])
+          await store.append('ready-work', event)
+        expect(await store.getRepoReadiness(repo)).toEqual({ head: '0', everNode: false })
+        const facts = [
+          write('node.writer-settled', { id: 'w', outcome: 'completed' }),
+          write('node.opened', { sha: SHA('a') }),
+          write('node.contribution-recorded', {
+            landing: SHA('a'),
+            head: SHA('b'),
+            base: SHA('c'),
+            identities: [],
+          }),
+          write('pr.closed', {}),
+          write('pr.merged', { sha: SHA('a') }),
+          completed(),
+          aborted(),
+          write('pr.closed', {}),
+        ]
+        for (const [i, event] of facts.entries()) {
+          const before = await store.getRepoReadiness(repo)
+          await store.append('ready-work', event)
+          const after = await store.getRepoReadiness(repo)
+          expect(compareChangePositions(after.head, before.head)).toBe(1)
+          expect(BigInt(after.head) - BigInt(before.head)).toBe(1n)
+          expect(after.head).toBe(String(i + 1))
+        }
+        await store.createBuild({ slug: 'ready-node', repo, created: created('node') })
+        expect((await store.getRepoReadiness(repo)).everNode).toBe(true)
+        await store.append('ready-node', completed())
+        await store.append('ready-node', aborted())
+        expect((await store.getRepoReadiness(repo)).everNode).toBe(true)
+        await store.createBuild({
+          slug: 'other-ready',
+          repo: 'other/readiness',
+          created: created(),
+        })
+        expect(await store.getRepoReadiness('other/readiness')).toEqual({
+          head: '0',
+          everNode: false,
+        })
+        const before = await store.getRepoReadiness(repo)
+        await store.append('other-ready', completed())
+        expect(await store.getRepoReadiness(repo)).toEqual(before)
+        await expect(store.scopeBuild('ready-node').getRepoReadiness(repo)).rejects.toThrow()
+      })
+    })
+  })
+
   describe('landing index', () => {
     const merged = (sha: string) => write('pr.merged', { sha })
     const closed = () => write('pr.closed', {})
@@ -1174,6 +1236,11 @@ export function describeWakeIndexContract(factory: BuildStoreFactory): void {
           leaf,
           node,
         ])
+        expect(
+          (await reverseClosure(storeLandingSource(store, repo), ['build:l-leaf'])).sort((a, b) =>
+            a.slug.localeCompare(b.slug),
+          ),
+        ).toEqual([leaf, node])
         expect(await store.listLandings(repo, { transports: [foreign, 'build:l-other'] })).toEqual([
           node,
         ])

@@ -1,3 +1,4 @@
+import { READINESS_FACT_EVENT_TYPES } from '../readiness'
 /**
  * The SQLite wake index (SPEC §7.2): per-build dispatch facts, two keyed
  * duty side tables, the node-poll observation table and the per-repository
@@ -47,7 +48,7 @@ import {
 import type { LandingEntry, ResolvedLandingQuery } from '../landing-index'
 import type { ResolvedRelatedBuildQuery, ResolvedWorkBuildQuery } from '../wake-index'
 
-export const DISPATCH_FACTS_TRIGGER_VERSION = 4
+export const DISPATCH_FACTS_TRIGGER_VERSION = 5
 
 const V = `_v${DISPATCH_FACTS_TRIGGER_VERSION}`
 const ISO = (value: string) => `strftime('%Y-%m-%dT%H:%M:%fZ', ${value})`
@@ -471,6 +472,9 @@ CREATE TABLE IF NOT EXISTS build_landing_transports (
   PRIMARY KEY (slug, identity)
 );
 CREATE INDEX IF NOT EXISTS build_landing_transport ON build_landing_transports(repo, identity, slug);
+CREATE TABLE IF NOT EXISTS repo_readiness (repo TEXT PRIMARY KEY, head INTEGER NOT NULL DEFAULT 0, ever_node INTEGER NOT NULL DEFAULT 0);
+${onEvent('readiness', typeIs(...READINESS_FACT_EVENT_TYPES), `INSERT INTO repo_readiness(repo, head) SELECT repo, 1 FROM builds WHERE slug = NEW.build ON CONFLICT(repo) DO UPDATE SET head = head + 1;`)}
+${onEvent('ever_node', `NEW.type = 'build.created' AND ${J('$.kind')} = 'node'`, `INSERT INTO repo_readiness(repo, ever_node) SELECT repo, 1 FROM builds WHERE slug = NEW.build ON CONFLICT(repo) DO UPDATE SET ever_node = 1;`)}
 CREATE TABLE IF NOT EXISTS repo_landing_revisions (repo TEXT PRIMARY KEY, revision INTEGER NOT NULL);
 CREATE TRIGGER IF NOT EXISTS ab_dispatch_landing_build${V} AFTER INSERT ON builds BEGIN
  INSERT INTO build_landing_facts(slug, repo) VALUES (NEW.slug, NEW.repo) ON CONFLICT(slug) DO NOTHING; END;
@@ -741,6 +745,7 @@ export function ensureDispatchFacts(sqlite: Database): void {
           .get(table) === null
       const fresh = absent('build_dispatch_facts')
       const beforeV2 = !fresh && absent('build_published_shas')
+      const readinessAbsent = absent('repo_readiness')
       const landingsAbsent = absent('build_landing_facts')
       if (beforeV2) addV2Columns(sqlite)
       if (!fresh) {
@@ -766,6 +771,7 @@ export function ensureDispatchFacts(sqlite: Database): void {
         if ((installed.max ?? 0) < 3) backfillDispatchFactsV3(sqlite)
       }
       if (landingsAbsent) backfillLandingFacts(sqlite)
+      if (readinessAbsent) backfillReadiness(sqlite)
     })
     .immediate()
 }
@@ -1105,4 +1111,16 @@ export function backfillLandingFacts(sqlite: Database): void {
     'INSERT INTO repo_landing_revisions(repo, revision) VALUES (?, 1) ON CONFLICT(repo) DO NOTHING',
   )
   for (const repo of landed) revision.run(repo)
+}
+
+export const READINESS_SQL =
+  'SELECT CAST(head AS TEXT) AS head, ever_node FROM repo_readiness WHERE repo = ?1'
+/** SPEC §7.2: once-only migration aggregate, never a recurring read. */
+export function backfillReadiness(sqlite: Database): void {
+  const facts = sqlTextList(READINESS_FACT_EVENT_TYPES)
+  sqlite.exec(`INSERT INTO repo_readiness(repo, head, ever_node)
+ SELECT b.repo, SUM(e.type IN (${facts})), MAX(e.type = 'build.created' AND COALESCE(json_extract(e.payload, '$.kind') = 'node', 0))
+ FROM events e INDEXED BY events_type_build_seq JOIN builds b ON b.slug = e.build
+ WHERE e.type IN (${facts}, 'build.created') GROUP BY b.repo
+ HAVING SUM(e.type IN (${facts})) > 0 OR MAX(e.type = 'build.created' AND json_extract(e.payload, '$.kind') = 'node') = 1`)
 }
