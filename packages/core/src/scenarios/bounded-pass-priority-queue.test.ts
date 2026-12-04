@@ -12,6 +12,7 @@ import { parseConfig } from '../config/load'
 import type { EventWrite } from '../events/catalog'
 import { DISPATCHER, KERNEL, agentActor, humanActor } from '../events/envelope'
 import type { EventPayload, EventType } from '../events/payloads'
+import { signalGitHubDelivery } from '../forge-signals/github'
 import { sequentialIds } from '../ids'
 import { FakeForge } from '../ports/forge/fake'
 import { forgeRequestContext } from '../ports/forge-request-context'
@@ -1005,5 +1006,121 @@ describe('bounded pass priority queue (#1495)', () => {
       'janitor:n-second',
       'janitor:h-demote',
     ])
+  })
+
+  test('mid-pass GitHub webhook signal settles a merged PR build in the same running pass (#1497)', async () => {
+    const h = harness({ capacity: 10 })
+    const headSha = 'b'.repeat(40)
+    const squashSha = 'c'.repeat(40)
+    await seedLeaf(h, 'a-busy', { lease: true, openExec: 'none' })
+
+    // Seed a settled open-PR build waiting only on the forge.
+    const prTicket = { source: 'fake', id: 'T-b-pr', title: 'b-pr' }
+    h.tickets.add(ticket(prTicket.id, 'In Progress'))
+    await h.store.createBuild({ slug: 'b-pr', repo: REPO, ticket: prTicket, branch: 'ab/b-pr' })
+    await h.append('b-pr', 'build.created', { ticket: prTicket, repo: REPO, baseBranch: 'main' })
+    await h.append('b-pr', 'workspace.provisioned', {
+      provider: 'remote-test',
+      ref: 'b-pr-g0',
+      path: '/remote/workspace',
+      branch: 'ab/b-pr',
+      base: { source: 'existing', sha: BASE },
+    })
+    await h.append('b-pr', 'spec.imported', {
+      artifact: { kind: 'spec', rev: 0 },
+      ticket: prTicket,
+    })
+    await h.append('b-pr', 'target.moved', { branch: 'main', sha: BASE })
+    await h.append('b-pr', 'slot.admitted', {})
+    await h.append('b-pr', 'runner.attached', { instance: 'b-pr-1', host: 'remote' }, KERNEL)
+    await h.append('b-pr', 'execution.started', {
+      provider: 'remote-test',
+      workspaceRef: 'b-pr-g0',
+      instance: 'b-pr-1',
+    })
+    await h.append(
+      'b-pr',
+      'plan.completed',
+      { round: 1, artifact: { kind: 'plan', rev: 0 } },
+      agentActor('planner', 'b-pr-s1'),
+    )
+    await h.append(
+      'b-pr',
+      'plan-review.verdict',
+      { round: 1, verdict: 'approve', findings: [], artifact: { kind: 'plan-review', rev: 0 } },
+      agentActor('plan-reviewer', 'b-pr-s2'),
+    )
+    await h.append(
+      'b-pr',
+      'implement.completed',
+      {
+        round: 1,
+        commits: { base: BASE, head: headSha },
+        artifact: { kind: 'implement-notes', rev: 0 },
+      },
+      agentActor('implementer', 'b-pr-s3'),
+    )
+    await h.append(
+      'b-pr',
+      'code-review.verdict',
+      { round: 1, verdict: 'approve', findings: [], artifact: { kind: 'code-review', rev: 0 } },
+      agentActor('code-reviewer', 'b-pr-s4'),
+    )
+    await h.append('b-pr', 'pr.opened', {
+      pr: { number: 7, url: 'https://fake.forge/pr/7', headSha },
+    })
+    const finalized = await h.append(
+      'b-pr',
+      'finalize.completed',
+      { pr: { number: 7, url: 'https://fake.forge/pr/7', headSha } },
+      KERNEL,
+    )
+    await h.append('b-pr', 'pipeline.settled', { cycle: finalized.seq })
+    await h.append('b-pr', 'execution.ended', {
+      instance: 'b-pr-1',
+      workspaceRef: 'b-pr-g0',
+      outcome: 'completed',
+      exitCode: 0,
+    })
+    h.forge.setPrState(7, { state: 'open', mergeable: true })
+
+    // Record a verified webhook ping and settle pass 1 so pass 2 starts warm
+    // and `b-pr` is not due for a safety poll.
+    await h.store.ensureRepo(REPO)
+    await h.store.appendRepo(REPO, {
+      actor: { kind: 'ingester', source: 'github-webhook' },
+      type: 'forge.webhook-received',
+      payload: { forge: 'github', event: 'ping', deliveryId: 'd-init' },
+    })
+    await h.invoke({ acceptNewWork: false })
+    await h.invoke({ acceptNewWork: false })
+    h.actions.length = 0
+
+    // Before pass 2: wake `a-busy` and hold a live repository lease (as a running
+    // hosted pass does when the webhook endpoint skips triggering).
+    await h.append('a-busy', 'target.moved', { branch: 'main', sha: BASE })
+    expect(await h.store.claimRepoLease(REPO, 'running-pass', 60_000)).toBe(true)
+
+    // Mid-pass: while `a-busy` is being visited (after pass 2 already read its
+    // initial wake head and planned `janitorPlan`), PR #7 merges and GitHub
+    // delivers the webhook signal.
+    h.onForge.set('a-busy', async () => {
+      h.forge.setPrState(7, { state: 'merged', sha: squashSha, headSha })
+      const delivered = await signalGitHubDelivery(h.store, REPO, {
+        event: 'pull_request',
+        deliveryId: 'd-mid-merge',
+        payload: {
+          action: 'closed',
+          pull_request: { number: 7, head: { sha: headSha } },
+        },
+      })
+      expect(delivered.signaled).toEqual(['b-pr'])
+    })
+
+    await h.invoke({ acceptNewWork: false })
+    const bPrEvents = (await h.store.getEvents('b-pr')).map((event) => event.type)
+    expect(bPrEvents).toContain('forge.signaled')
+    expect(bPrEvents).toContain('pr.merged')
+    expect(bPrEvents).toContain('build.completed')
   })
 })

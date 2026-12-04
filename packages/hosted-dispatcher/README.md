@@ -2,7 +2,11 @@
 
 The optional package that lets a hosted deployment own the dispatch kernel: a
 cron-authenticated endpoint — `GET /api/dispatch` — runs one bounded dispatcher
-tick per configured repository per invocation. It drives the same core
+tick per configured repository per invocation, and
+`GET /api/dispatch?repository=REPO` runs a single-repository pass for the
+webhook fast path under the same authorization, budget, lease, and teardown
+rules (quietly skipping with nothing written when the repository lease is
+already held). It drives the same core
 `abDispatch` entry point a local `ab dispatch --once --repository <origin>`
 pass runs — claim, provision, launch, observe, settle, merge PRs, janitor,
 lease sweep — and reuses `@defrex/autobuild-hosted-store-service`'s validated
@@ -112,18 +116,22 @@ Dispatcher variables (server-only, like every secret; none reach the browser):
   origin; https required in production.
 - `AB_DISPATCHER_REPOSITORIES`: comma-separated repositories the dispatcher
   selects in configured order, intersected with the current durable project
-  registry. When unset, every authorized invocation queries all active
-  registrations. An empty registry is a successful zero-project tick. Removing
-  a project stops subsequent ticks, without cancelling already-started work.
-  Registry failures fail closed. Configure `AB_POSTGRES_URL` or `DATABASE_URL`;
-  the registry, placement, secrets and per-tick credential stores share one
-  pool per process, capped by `AB_POSTGRES_POOL_MAX` (default 5), so a tick
-  opens no new pool. Membership is queried each invocation.
-  Each invocation synchronizes durable placement for included and excluded
-  registered projects before dispatch; a failed synchronization prevents that
-  project's dispatch. Project reads publish the same selection before first cron.
-  Unset or blank `CRON_SECRET` disables hosted responsibility; reads publish
-  `hosted: false` without requiring an origin.
+  registry. On cron invocations (`GET /api/dispatch`), leaving it unset queries
+  all active registrations (an empty registry is a successful zero-project
+  tick), and each invocation synchronizes durable placement for included and
+  excluded registered projects before dispatch; a failed synchronization
+  prevents that project's dispatch. On single-repository invocations
+  (`GET /api/dispatch?repository=REPO`), the dispatcher checks only that
+  repository's registration and selection (`not-served` skip otherwise) and
+  synchronizes only its placement after pre-claiming the repository lease.
+  Removing a project stops subsequent ticks, without cancelling already-started
+  work. Registry failures fail closed. Configure `AB_POSTGRES_URL` or
+  `DATABASE_URL`; the registry, placement, secrets and per-tick credential
+  stores share one pool per process, capped by `AB_POSTGRES_POOL_MAX` (default
+  5), so a tick opens no new pool. Membership is queried each invocation.
+  Project reads publish the same selection before first cron. Unset or blank
+  `CRON_SECRET` disables hosted responsibility; reads publish `hosted: false`
+  without requiring an origin.
 - `AB_DISPATCHER_BUDGET_SECONDS`: per-invocation wall-time budget for work and
   teardown (default 240, clamped 10–780); work stops `min(30 s, budget/4)`
   before it ends, and credential cleanup may take up to 5 seconds past it.
@@ -139,8 +147,8 @@ Dispatcher variables (server-only, like every secret; none reach the browser):
   100 expired/revoked dispatcher rows per tick. Legacy unexpired rows keep
   their existing expiry and drain afterward; owner credentials are unaffected.
 - `CRON_SECRET`: the cron authorization shared secret. Unset or blank disables
-  the endpoint entirely. It is never a signing input and is unrelated to
-  `AB_STORE_SECRET`.
+  the endpoint, dispatch placement, and webhook-triggered passes. It is never a
+  signing input and is unrelated to `AB_STORE_SECRET`.
 - `GITHUB_TOKEN` or `GH_TOKEN`: the shared forge credentials the kernel (and
   its publication settlement) use. They stay on the service; guests never
   receive one.

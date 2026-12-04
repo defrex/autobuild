@@ -2043,13 +2043,17 @@ secret route lists it and no dispatcher, kernel or guest receives it.
 | Route | Authorization | Input | Response |
 | --- | --- | --- | --- |
 | `POST /webhooks/v1/key` | Standard client/version headers and a `project-owner` credential, as for project secrets | `{version: 1, repo, rotate?: boolean}` | `{version: 1, url, contentType: "application/json", events, generation, revealedAt, refused: {count, lastAt?}, key?}` with `Cache-Control: no-store` |
-| `POST /webhooks/v1/github/<endpoint>` | `X-Hub-Signature-256` only; no client headers or bearer token | The raw GitHub delivery, `application/json`, with `X-GitHub-Event` and `X-GitHub-Delivery` | `200 {signaled}` (builds signaled); `401` unsigned or mismatched (counted); `404` unknown endpoint; `413` over 25 MB; `415` other content types; `400` missing delivery headers or invalid JSON |
+| `POST /webhooks/v1/github/<endpoint>` | `X-Hub-Signature-256` only; no client headers or bearer token | The raw GitHub delivery, `application/json`, with `X-GitHub-Event` and `X-GitHub-Delivery` | `200 {signaled, triggered}` (builds signaled and whether a single-repository pass was triggered); `401` unsigned or mismatched (counted); `404` unknown endpoint; `413` over 25 MB; `415` other content types; `400` missing delivery headers or invalid JSON |
 
 `key` appears in exactly one key-route response per generation: the first fetch,
 or a `rotate: true` fetch, which makes a new key. After rotation the previous key
 still verifies deliveries for 24 hours. A caller that needs the key and receives
 none rotates. A verified delivery appends `forge.signaled` to each work build it
-maps to and one quiet `forge.webhook-received` repository event.
+maps to and one quiet `forge.webhook-received` repository event. When at least
+one build is signaled for a project this deployment dispatches, and no pass
+holds the repository lease, the handler claims a durable 10-second trigger slot
+and starts `GET /api/dispatch?repository=<origin>` in the background; skipped
+triggers write nothing.
 
 `ab forge webhook` is the key route's client. It rotates only when it must
 write a hook with no key in hand, or on `--rotate`.

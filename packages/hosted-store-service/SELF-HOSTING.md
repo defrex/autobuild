@@ -210,19 +210,46 @@ cut off at the budget resumes there.
 
 ```sh
 curl -H "Authorization: Bearer $CRON_SECRET" https://ORIGIN/api/dispatch
+# Or start a single-repository pass (used by the webhook fast path):
+curl -H "Authorization: Bearer $CRON_SECRET" \
+  "https://ORIGIN/api/dispatch?repository=https%3A%2F%2Fgithub.com%2FOWNER%2FREPO"
 ```
 
-- 200 with `{"ok":true,"repositories":[...]}`: the tick ran, with one outcome
-  per repository.
+- 200 with `{"ok":true,"repositories":[...]}`: the cron tick (or an inline
+  single-repository pass without a background seam) ran, with one outcome per
+  repository.
+- 202 with `{"ok":true,"accepted":true,"repository":"..."}`: a single-repository
+  pass was accepted and runs inside the function's `after()` window.
+- 400: the `repository` query parameter is blank or invalid.
 - 401: the bearer is missing or wrong.
 - 403: `CRON_SECRET` is unset or blank, so the endpoint is disabled.
 - 500: the dispatcher configuration is invalid. The message names the
   variable, never its value.
 
+### Webhook fast path
+
+When a verified GitHub webhook delivery signals at least one build on a project
+this deployment dispatches, the webhook handler checks the repository lease,
+claims a durable 10-second rate-limit slot in PostgreSQL, and triggers
+`GET ${AB_DISPATCHER_ORIGIN}/api/dispatch?repository=REPO` inside `after()`.
+
+- `AB_DISPATCHER_ORIGIN` must be reachable from the deployment's own functions
+  (for example, Vercel Deployment Protection must not block self-requests to
+  `/api/dispatch`).
+- The staged webhook route declares `maxDuration = 60` so the `after()` trigger
+  start finishes inside the function's duration while the pass itself runs
+  inside `/api/dispatch`'s 300-second window.
+- See [Webhook endpoint](https://github.com/defrex/autobuild/blob/main/docs/dispatcher-hosting.md#webhook-endpoint)
+  for trigger eligibility, overlap handling, and rate limits.
+
 ### Pausing
 
-Remove the cron entry, or unset or rotate `CRON_SECRET`, to stop all
-dispatch. To stop intake for one repository, turn it off from the dashboard.
+Unset or blank `CRON_SECRET` to stop all hosted dispatch (both the scheduled
+cron and webhook-triggered single-repository passes). Removing the cron entry
+stops only the per-minute scheduled cron, and rotating `CRON_SECRET` to another
+nonblank value keeps webhook-triggered passes running because the webhook
+handler reads the same variable. To stop intake for one repository, turn it off
+from the dashboard.
 
 ## Vercel requirements
 
@@ -329,7 +356,7 @@ bound connections.
 Set these only on a dispatcher-enabled deployment:
 
 - `CRON_SECRET` (required): the cron bearer secret. Unset or blank disables the
-  endpoint and dispatch placement.
+  endpoint, dispatch placement, and the webhook fast path.
 - `AB_DISPATCHER_ORIGIN` (required): the deployment's public https origin.
   The kernel, the hosted ticket source and the guests use it as their store.
 - `AB_DISPATCHER_REPOSITORIES` (optional): comma-separated repositories to

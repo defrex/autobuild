@@ -1665,7 +1665,13 @@ The hosted dispatcher queries the registry each authorized invocation when
 `AB_DISPATCHER_REPOSITORIES` is unset. An explicit list is intersected with
 current registration in its configured order. Empty registration is a
 successful zero-project tick. Removal stops later invocations, without
-cancelling already-started work or changing machine-route token authority.
+cancelling already-started work or changing machine-route token authority. A
+single-repository invocation (`GET /api/dispatch?repository=<origin>`) checks
+only that project's registration and selection and synchronizes only its
+placement, with the same authorization, budget, lease, and teardown rules; it
+pre-claims the repository lease as its kernel run id before any write and holds
+it into the kernel, so a refused claim ends the invocation with nothing
+written, while cron takes no pre-claim and keeps recording yields.
 
 `AB_WEB_REPOSITORIES` is deprecated: the first initialization with a nonempty
 CSV imports absent projects once per database as `system:AB_WEB_REPOSITORIES`.
@@ -3142,6 +3148,19 @@ is `application/json`; the events are `pull_request`, `pull_request_review`,
   then records one quiet `forge.webhook-received {forge, event, deliveryId}` on
   the repository journal, whose timestamp is the receipt time. Delivery
   health (§12) reads the latest one.
+- **Pass trigger.** After appending at least one `forge.signaled`, if this
+  deployment hosts dispatch for the project (`CRON_SECRET` set, project
+  selected, valid `AB_DISPATCHER_ORIGIN`), the delivery handler reads the
+  repository lease once (`getRepo`). When a live lease holder exists, it skips
+  with nothing written and lets the running pass serve the signal. Otherwise it
+  attempts a durable conditional claim on the project's webhook-key record
+  enforcing at most one trigger per project per 10 s across service instances;
+  a lost claim writes nothing. A winning claim sends
+  `GET ${AB_DISPATCHER_ORIGIN}/api/dispatch?repository=<origin>` with the cron
+  bearer inside `after()` so the self-request outlives the webhook response,
+  while `/api/dispatch` answers `202` and runs the pass inside its own
+  `after()` window. Trigger failures are reported internally and never alter
+  the `200 {signaled, triggered}` response.
 
 - **Registration.** `ab forge webhook [--rotate]` registers or verifies the
   hook. It runs outside sessions with the project-owner credential from
