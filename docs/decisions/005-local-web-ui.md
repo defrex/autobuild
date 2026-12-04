@@ -1,6 +1,6 @@
 # ADR 005: Local Vite Web UI with Live Turn Streaming and Message-First Control
 
-- **Status:** Decided
+- **Status:** Partially Superseded by [`006-tui-default.md`](006-tui-default.md) (Web UI is now opt-in; TUI is the default)
 - **Date:** 2026-12-03
 
 ## Context
