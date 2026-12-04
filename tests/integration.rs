@@ -118,10 +118,10 @@ commands = ["test -f hello.txt"]
         Some("add-hello".into()),
     )
     .unwrap();
-    assert!(lead.merge_approve("add-hello", None).is_err());
+    assert!(lead.merge_approve("add-hello", None, false).is_err());
 
     // Director cannot merge before a clean passing Verify Receipt exists.
-    assert!(director.merge_approve("add-hello", None).is_err());
+    assert!(director.merge_approve("add-hello", None, false).is_err());
 
     // Write hello.txt WITHOUT committing -> verify passes command, but receipt is marked dirty.
     let wt = Path::new(&build.worktree_path);
@@ -132,7 +132,7 @@ commands = ["test -f hello.txt"]
         !dirty_receipt.clean,
         "uncommitted file must mark receipt dirty"
     );
-    assert!(director.merge_approve("add-hello", None).is_err());
+    assert!(director.merge_approve("add-hello", None, false).is_err());
 
     // Commit cleanly and re-verify -> clean passing receipt.
     run_git(wt, &["add", "hello.txt"]);
@@ -142,7 +142,7 @@ commands = ["test -f hello.txt"]
     assert!(clean_receipt.clean);
 
     // Director approves and executes local merge into main-v2.
-    let merged = director.merge_approve("add-hello", None).unwrap();
+    let merged = director.merge_approve("add-hello", None, false).unwrap();
     assert_eq!(merged.build.status, "merged");
     assert_eq!(
         merged.receipt_id.as_deref(),
@@ -256,7 +256,7 @@ runner = "cmd:{}"
     );
 
     // Interactive Director approves and lands the build locally.
-    let merged = director.merge_approve(&build.slug, None).unwrap();
+    let merged = director.merge_approve(&build.slug, None, false).unwrap();
     assert_eq!(merged.build.status, "merged");
     assert_eq!(
         fs::read_to_string(root.join("feature.txt")).unwrap().trim(),
@@ -424,10 +424,10 @@ commands = ["true"]
     director.verify_build(Some("edit-b")).unwrap();
 
     // Build A lands cleanly.
-    director.merge_approve("edit-a", None).unwrap();
+    director.merge_approve("edit-a", None, false).unwrap();
 
     // Build B conflicts -> refuses cleanly, leaves main checkout clean, notifies @lead:edit-b.
-    let err = director.merge_approve("edit-b", None).unwrap_err();
+    let err = director.merge_approve("edit-b", None, false).unwrap_err();
     assert!(err.to_string().contains("conflicted") || err.to_string().contains("failed"));
     assert!(
         git::is_clean(&root).unwrap(),
@@ -643,7 +643,7 @@ runner = "sh:cat >/dev/null"
 
     // Merged build cannot be aborted.
     director.verify_build(Some("keep-me")).unwrap();
-    director.merge_approve("keep-me", None).unwrap();
+    director.merge_approve("keep-me", None, false).unwrap();
     let merged_err = director.build_abort("keep-me", None).unwrap_err();
     assert!(merged_err.to_string().contains("already merged"));
 
@@ -1025,7 +1025,7 @@ commands = ["true"]
         .build_abort("aborted-b", Some("not needed"))
         .unwrap();
     director.verify_build(Some("merged-b")).unwrap();
-    director.merge_approve("merged-b", None).unwrap();
+    director.merge_approve("merged-b", None, false).unwrap();
 
     // Drain all existing pending wakes so assertions test only new posts.
     let mut board = autobuild::board::Board::open_and_init(&board_db_path(&root)).unwrap();
@@ -3205,5 +3205,567 @@ runner = "sh:cat >/dev/null"
         board.get_cursor("director", &build_ch).unwrap(),
         before_build_cursor,
         "reactive director dispatch must not mutate non-repo actor_cursors"
+    );
+}
+
+#[test]
+fn integration_branch_end_to_end_child_merges_parent_wakes_guard_and_final_merge() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+
+    write_config(
+        &root,
+        r#"
+base_branch = "main-v2"
+
+[verify]
+commands = ["true"]
+"#,
+    );
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    run_git(&root, &["add", ".agents"]);
+    run_git(&root, &["commit", "-m", "commit vendored skills"]);
+
+    // 1. Start parent integration branch build, commit an initial scaffold, verify cleanly, and mark ready_to_merge.
+    let t_parent = director
+        .ticket_create("Parent epic", "Integration branch parent", "ready", None)
+        .unwrap();
+    let parent = director
+        .build_start(&t_parent.id, Some("parent"), None)
+        .unwrap();
+    let parent_wt = PathBuf::from(&parent.worktree_path);
+    fs::write(parent_wt.join("epic.txt"), "parent scaffold\n").unwrap();
+    run_git(&parent_wt, &["add", "epic.txt"]);
+    run_git(&parent_wt, &["commit", "-m", "parent scaffold"]);
+    let initial_parent_verify = director.verify_build(Some("parent")).unwrap();
+    assert!(initial_parent_verify.clean && initial_parent_verify.passed);
+    director
+        .build_update(
+            Some("parent"),
+            Some("ready_to_merge"),
+            Some("merging"),
+            Some("Verified initial parent"),
+            None,
+        )
+        .unwrap();
+
+    // 2. Start 2 child builds targeting `ab/parent`.
+    let t_c1 = director
+        .ticket_create("Child 1", "Add part 1", "ready", Some(&parent.branch))
+        .unwrap();
+    let t_c2 = director
+        .ticket_create("Child 2", "Add part 2", "ready", Some(&parent.branch))
+        .unwrap();
+    let child1 = director
+        .build_start(&t_c1.id, Some("child-1"), Some(&parent.branch))
+        .unwrap();
+    let child2 = director
+        .build_start(&t_c2.id, Some("child-2"), Some(&parent.branch))
+        .unwrap();
+
+    // Drain prior pending wakes for lead:parent so we assert specifically on the child-1 landing wake.
+    let mut board = Board::open_and_init(&board_db_path(&root)).unwrap();
+    let prior_wakes: Vec<i64> = board
+        .list_pending_wakes(Some("lead:parent"))
+        .unwrap()
+        .into_iter()
+        .map(|w| w.id)
+        .collect();
+    board.complete_wakes(&prior_wakes).unwrap();
+
+    // 3. Commit + verify + merge child-1 into ab/parent while parent worktree exists.
+    let c1_wt = Path::new(&child1.worktree_path);
+    fs::write(c1_wt.join("part1.txt"), "child 1 feature\n").unwrap();
+    run_git(c1_wt, &["add", "part1.txt"]);
+    run_git(c1_wt, &["commit", "-m", "add part1"]);
+    let c1_receipt = director.verify_build(Some("child-1")).unwrap();
+    assert!(c1_receipt.clean && c1_receipt.passed);
+
+    let c1_merge = director.merge_approve("child-1", None, false).unwrap();
+    assert_eq!(c1_merge.build.status, "merged");
+    assert_eq!(c1_merge.parent_build_slug.as_deref(), Some("parent"));
+    assert!(c1_merge.parent_verify_invalidated);
+    assert_eq!(c1_merge.parent_update_error, None);
+    assert!(!c1_wt.exists(), "child-1 worktree should be cleaned up");
+    assert!(
+        parent_wt.exists(),
+        "parent worktree must remain intact after child merge"
+    );
+    assert_eq!(
+        git::head_sha(&parent_wt).unwrap(),
+        c1_merge.merged_sha,
+        "parent worktree HEAD must match merged SHA"
+    );
+    assert_eq!(
+        fs::read_to_string(parent_wt.join("part1.txt")).unwrap(),
+        "child 1 feature\n"
+    );
+
+    // Parent build record updated: head_sha synced, verify invalidated, status reverted from ready_to_merge -> active.
+    let parent_after_c1 = director.build_show(Some("parent")).unwrap().build;
+    assert_eq!(
+        parent_after_c1.head_sha.as_deref(),
+        Some(c1_merge.merged_sha.as_str())
+    );
+    assert_eq!(parent_after_c1.verify_status, "none");
+    assert_eq!(parent_after_c1.verify_sha, None);
+    assert_eq!(parent_after_c1.verify_receipt_id, None);
+    assert_eq!(parent_after_c1.status, "active");
+
+    // `#build-parent` received landing notification mentioning `@lead:parent`, `child-1`, short SHA, and `1/2`.
+    let parent_msgs = director.msg_read("build-parent", None, None, 50).unwrap();
+    let short_sha = &c1_merge.merged_sha[..10];
+    let landing_msg = parent_msgs
+        .iter()
+        .find(|m| {
+            m.body.contains("@lead:parent")
+                && m.body.contains("child-1")
+                && m.body.contains(short_sha)
+                && m.body.contains("1/2")
+        })
+        .expect("expected child-1 landing message in #build-parent");
+    assert!(
+        landing_msg.body.contains("stale"),
+        "landing notice should warn about stale verification/in-flight runs"
+    );
+
+    // `lead:parent` has a pending wake pointing at the landing message.
+    let parent_wakes = board.list_pending_wakes(Some("lead:parent")).unwrap();
+    assert!(
+        parent_wakes
+            .iter()
+            .any(|w| w.message_id == Some(landing_msg.id) && w.reason == "mention"),
+        "expected pending mention wake for lead:parent, got: {parent_wakes:?}"
+    );
+    assert!(board.get_active_lease("merge:ab/parent").unwrap().is_none());
+    assert!(
+        board
+            .get_active_lease("worktree-write:parent")
+            .unwrap()
+            .is_none()
+    );
+
+    // 4. Attempting `ab merge approve parent` while child-2 is still active fails listing child-2
+    //    (even though parent's verify_status is now `none`, because the active-children guard runs first).
+    let guard_err = director.merge_approve("parent", None, false).unwrap_err();
+    let guard_msg = guard_err.to_string();
+    assert!(
+        guard_msg.contains("child-2") && guard_msg.contains("--allow-active-children"),
+        "expected active-children guard listing child-2, got: {guard_msg}"
+    );
+
+    // 5. Commit + verify + merge child-2 into ab/parent.
+    let c2_wt = Path::new(&child2.worktree_path);
+    fs::write(c2_wt.join("part2.txt"), "child 2 feature\n").unwrap();
+    run_git(c2_wt, &["add", "part2.txt"]);
+    run_git(c2_wt, &["commit", "-m", "add part2"]);
+    director.verify_build(Some("child-2")).unwrap();
+
+    let c2_merge = director.merge_approve("child-2", None, false).unwrap();
+    assert_eq!(c2_merge.build.status, "merged");
+    assert_eq!(c2_merge.parent_build_slug.as_deref(), Some("parent"));
+    assert_eq!(c2_merge.parent_update_error, None);
+    assert_eq!(git::head_sha(&parent_wt).unwrap(), c2_merge.merged_sha);
+
+    let parent_msgs_after_c2 = director.msg_read("build-parent", None, None, 50).unwrap();
+    assert!(
+        parent_msgs_after_c2.iter().any(|m| {
+            m.body.contains("@lead:parent") && m.body.contains("child-2") && m.body.contains("2/2")
+        }),
+        "expected 2/2 landing message in #build-parent"
+    );
+
+    // 6. Parent still cannot merge before re-verifying the integrated HEAD.
+    let unverified_err = director.merge_approve("parent", None, false).unwrap_err();
+    assert!(
+        unverified_err
+            .to_string()
+            .contains("no clean passing Verify Receipt"),
+        "expected verify receipt failure before parent re-verify, got: {unverified_err}"
+    );
+
+    // 7. Re-verify parent and land cleanly onto main-v2.
+    let parent_reverify = director.verify_build(Some("parent")).unwrap();
+    assert!(parent_reverify.clean && parent_reverify.passed);
+
+    let parent_merge = director.merge_approve("parent", None, false).unwrap();
+    assert_eq!(parent_merge.build.status, "merged");
+    assert_eq!(parent_merge.target_branch, "main-v2");
+    assert_eq!(
+        fs::read_to_string(root.join("epic.txt")).unwrap(),
+        "parent scaffold\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("part1.txt")).unwrap(),
+        "child 1 feature\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("part2.txt")).unwrap(),
+        "child 2 feature\n"
+    );
+    assert!(!parent_wt.exists());
+}
+
+#[test]
+fn integration_branch_aborting_remaining_child_unblocks_parent_merge_and_override_flag() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+
+    write_config(
+        &root,
+        r#"
+base_branch = "main-v2"
+
+[verify]
+commands = ["true"]
+"#,
+    );
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    run_git(&root, &["add", ".agents"]);
+    run_git(&root, &["commit", "-m", "commit vendored skills"]);
+
+    // Subcase A: Aborting child-2 unblocks parent merge without `--allow-active-children`.
+    let t_p = director
+        .ticket_create("Parent A", "Epic A", "ready", None)
+        .unwrap();
+    let parent_a = director
+        .build_start(&t_p.id, Some("parent-a"), None)
+        .unwrap();
+    let t_c1 = director
+        .ticket_create("Child A1", "Part 1", "ready", Some(&parent_a.branch))
+        .unwrap();
+    let t_c2 = director
+        .ticket_create("Child A2", "Part 2", "ready", Some(&parent_a.branch))
+        .unwrap();
+    let c1 = director
+        .build_start(&t_c1.id, Some("child-a1"), Some(&parent_a.branch))
+        .unwrap();
+    let _c2 = director
+        .build_start(&t_c2.id, Some("child-a2"), Some(&parent_a.branch))
+        .unwrap();
+
+    let c1_wt = Path::new(&c1.worktree_path);
+    fs::write(c1_wt.join("a1.txt"), "part a1\n").unwrap();
+    run_git(c1_wt, &["add", "a1.txt"]);
+    run_git(c1_wt, &["commit", "-m", "add a1"]);
+    director.verify_build(Some("child-a1")).unwrap();
+    director.merge_approve("child-a1", None, false).unwrap();
+
+    // Parent blocked while child-a2 is active.
+    let err = director.merge_approve("parent-a", None, false).unwrap_err();
+    assert!(err.to_string().contains("child-a2"));
+
+    // Abort child-a2 -> trying to merge an aborted build fails clearly; parent-a is unblocked once re-verified.
+    director
+        .build_abort("child-a2", Some("dropped from scope"))
+        .unwrap();
+    let aborted_merge_err = director.merge_approve("child-a2", None, false).unwrap_err();
+    assert!(aborted_merge_err.to_string().contains("aborted"));
+
+    director.verify_build(Some("parent-a")).unwrap();
+    let merged_a = director.merge_approve("parent-a", None, false).unwrap();
+    assert_eq!(merged_a.build.status, "merged");
+    assert_eq!(
+        fs::read_to_string(root.join("a1.txt")).unwrap(),
+        "part a1\n"
+    );
+
+    // Subcase B: `--allow-active-children` explicitly overrides the guard and logs it to `#merges`.
+    let t_pb = director
+        .ticket_create("Parent B", "Epic B", "ready", None)
+        .unwrap();
+    let parent_b = director
+        .build_start(&t_pb.id, Some("parent-b"), None)
+        .unwrap();
+    let t_cb = director
+        .ticket_create("Child B1", "Still open", "ready", Some(&parent_b.branch))
+        .unwrap();
+    let _cb = director
+        .build_start(&t_cb.id, Some("child-b1"), Some(&parent_b.branch))
+        .unwrap();
+
+    let pb_wt = Path::new(&parent_b.worktree_path);
+    fs::write(pb_wt.join("b.txt"), "parent b work\n").unwrap();
+    run_git(pb_wt, &["add", "b.txt"]);
+    run_git(pb_wt, &["commit", "-m", "parent b"]);
+    director.verify_build(Some("parent-b")).unwrap();
+
+    assert!(director.merge_approve("parent-b", None, false).is_err());
+    let merged_b = director.merge_approve("parent-b", None, true).unwrap();
+    assert_eq!(merged_b.build.status, "merged");
+    let merges = director.msg_read("merges", None, None, 50).unwrap();
+    assert!(
+        merges.iter().any(|m| {
+            m.body.contains("parent-b")
+                && m.body.contains("--allow-active-children")
+                && m.body.contains("child-b1")
+        }),
+        "expected --allow-active-children override audit message in #merges"
+    );
+}
+
+#[test]
+fn integration_branch_conflicting_and_dirty_parent_worktree_handling() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+
+    write_config(
+        &root,
+        r#"
+base_branch = "main-v2"
+
+[verify]
+commands = ["true"]
+"#,
+    );
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    run_git(&root, &["add", ".agents"]);
+    run_git(&root, &["commit", "-m", "commit vendored skills"]);
+
+    let t_parent = director
+        .ticket_create("Parent", "Integration parent", "ready", None)
+        .unwrap();
+    let parent = director
+        .build_start(&t_parent.id, Some("parent"), None)
+        .unwrap();
+    let parent_wt = PathBuf::from(&parent.worktree_path);
+
+    let t_c1 = director
+        .ticket_create("Child 1", "Edit README A", "ready", Some(&parent.branch))
+        .unwrap();
+    let t_c2 = director
+        .ticket_create("Child 2", "Edit README B", "ready", Some(&parent.branch))
+        .unwrap();
+    let c1 = director
+        .build_start(&t_c1.id, Some("child-1"), Some(&parent.branch))
+        .unwrap();
+    let c2 = director
+        .build_start(&t_c2.id, Some("child-2"), Some(&parent.branch))
+        .unwrap();
+
+    // Commit + verify child-1 and child-2 editing the same file differently.
+    let c1_wt = Path::new(&c1.worktree_path);
+    fs::write(c1_wt.join("README.md"), "# Test Repo\nChild 1 line\n").unwrap();
+    run_git(c1_wt, &["add", "README.md"]);
+    run_git(c1_wt, &["commit", "-m", "child 1 edit"]);
+    director.verify_build(Some("child-1")).unwrap();
+
+    let c2_wt = Path::new(&c2.worktree_path);
+    fs::write(
+        c2_wt.join("README.md"),
+        "# Test Repo\nChild 2 conflicting line\n",
+    )
+    .unwrap();
+    run_git(c2_wt, &["add", "README.md"]);
+    run_git(c2_wt, &["commit", "-m", "child 2 edit"]);
+    director.verify_build(Some("child-2")).unwrap();
+
+    let mut board = Board::open_and_init(&board_db_path(&root)).unwrap();
+
+    // 1. Dirty parent worktree (tracked uncommitted change): fails without bogus rebase wake, releases both leases.
+    fs::write(parent_wt.join("README.md"), "# Dirty tracked edit\n").unwrap();
+    let dirty_tracked = director.merge_approve("child-1", None, false).unwrap_err();
+    assert!(
+        dirty_tracked.to_string().contains("uncommitted changes"),
+        "expected dirty worktree error, got: {dirty_tracked}"
+    );
+    assert!(board.get_active_lease("merge:ab/parent").unwrap().is_none());
+    assert!(
+        board
+            .get_active_lease("worktree-write:parent")
+            .unwrap()
+            .is_none()
+    );
+    let merges_after_tracked = director.msg_read("merges", None, None, 50).unwrap();
+    assert!(
+        !merges_after_tracked
+            .iter()
+            .any(|m| m.body.contains("@lead:child-1") && m.body.contains("please rebase")),
+        "dirty parent worktree must not post misleading rebase wake to child-1"
+    );
+    run_git(&parent_wt, &["checkout", "--", "README.md"]);
+
+    // 2. Dirty parent worktree (untracked file): fails without bogus rebase wake, releases both leases.
+    fs::write(parent_wt.join("untracked_note.txt"), "scratch\n").unwrap();
+    let dirty_untracked = director.merge_approve("child-1", None, false).unwrap_err();
+    assert!(
+        dirty_untracked.to_string().contains("uncommitted changes"),
+        "expected dirty worktree error for untracked file, got: {dirty_untracked}"
+    );
+    assert!(board.get_active_lease("merge:ab/parent").unwrap().is_none());
+    assert!(
+        board
+            .get_active_lease("worktree-write:parent")
+            .unwrap()
+            .is_none()
+    );
+    let merges_after_untracked = director.msg_read("merges", None, None, 50).unwrap();
+    assert!(
+        !merges_after_untracked
+            .iter()
+            .any(|m| m.body.contains("@lead:child-1") && m.body.contains("please rebase")),
+        "untracked file in parent worktree must not post misleading rebase wake to child-1"
+    );
+    fs::remove_file(parent_wt.join("untracked_note.txt")).unwrap();
+
+    // 3. Active `worktree-write:parent` lease contention: fails cleanly, releases `merge:ab/parent`, leaves specialist lease intact.
+    assert!(
+        board
+            .acquire_lease("worktree-write:parent", "coder:parent", 300)
+            .unwrap()
+    );
+    let lease_err = director.merge_approve("child-1", None, false).unwrap_err();
+    assert!(
+        lease_err.to_string().contains("worktree-write:parent"),
+        "expected worktree-write lease contention error, got: {lease_err}"
+    );
+    assert!(
+        board.get_active_lease("merge:ab/parent").unwrap().is_none(),
+        "merge:ab/parent lease must be released on worktree-write contention"
+    );
+    assert_eq!(
+        board
+            .get_active_lease("worktree-write:parent")
+            .unwrap()
+            .map(|l| l.holder),
+        Some("coder:parent".to_string())
+    );
+    board
+        .release_lease("worktree-write:parent", Some("coder:parent"))
+        .unwrap();
+
+    // 4. Child-1 now merges cleanly into parent.
+    let c1_res = director.merge_approve("child-1", None, false).unwrap();
+    let parent_head_after_c1 = git::head_sha(&parent_wt).unwrap();
+    assert_eq!(parent_head_after_c1, c1_res.merged_sha);
+
+    // 5. Conflicting merge of child-2 into parent worktree aborts cleanly, leaves zero markers,
+    //    keeps parent HEAD unchanged, notifies `@lead:child-2` in `#merges`, and releases both leases.
+    let conflict_err = director.merge_approve("child-2", None, false).unwrap_err();
+    assert!(
+        conflict_err.to_string().contains("aborted cleanly"),
+        "expected clean abort error, got: {conflict_err}"
+    );
+    assert!(
+        git::is_clean(&parent_wt).unwrap(),
+        "parent worktree must be completely clean after aborted conflict"
+    );
+    assert_eq!(git::head_sha(&parent_wt).unwrap(), parent_head_after_c1);
+    let readme = fs::read_to_string(parent_wt.join("README.md")).unwrap();
+    assert!(
+        !readme.contains("<<<<<<<") && !readme.contains("=======") && !readme.contains(">>>>>>>"),
+        "conflict markers must not remain in parent worktree"
+    );
+    assert!(board.get_active_lease("merge:ab/parent").unwrap().is_none());
+    assert!(
+        board
+            .get_active_lease("worktree-write:parent")
+            .unwrap()
+            .is_none()
+    );
+    let merges = director.msg_read("merges", None, None, 50).unwrap();
+    assert!(
+        merges
+            .iter()
+            .any(|m| m.body.contains("@lead:child-2") && m.body.contains("please rebase")),
+        "expected conflict rebase directive for @lead:child-2 in #merges"
+    );
+}
+
+#[test]
+fn integration_branch_parent_bookkeeping_failure_does_not_fail_committed_merge() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+
+    write_config(
+        &root,
+        r#"
+base_branch = "main-v2"
+
+[verify]
+commands = ["true"]
+"#,
+    );
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    run_git(&root, &["add", ".agents"]);
+    run_git(&root, &["commit", "-m", "commit vendored skills"]);
+
+    let t_parent = director
+        .ticket_create("Parent", "Integration parent", "ready", None)
+        .unwrap();
+    let parent = director
+        .build_start(&t_parent.id, Some("parent"), None)
+        .unwrap();
+    let parent_wt = PathBuf::from(&parent.worktree_path);
+
+    let t_child = director
+        .ticket_create("Child", "Add feature", "ready", Some(&parent.branch))
+        .unwrap();
+    let child = director
+        .build_start(&t_child.id, Some("child-1"), Some(&parent.branch))
+        .unwrap();
+    let c_wt = Path::new(&child.worktree_path);
+    fs::write(c_wt.join("child.txt"), "committed child change\n").unwrap();
+    run_git(c_wt, &["add", "child.txt"]);
+    run_git(c_wt, &["commit", "-m", "add child.txt"]);
+    director.verify_build(Some("child-1")).unwrap();
+
+    // Force parent bookkeeping (`record_integration_child_merged`) to fail AFTER the git merge
+    // and `mark_build_merged` on child-1 have already committed.
+    let board = Board::open_and_init(&board_db_path(&root)).unwrap();
+    board
+        .conn()
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_parent_bookkeeping
+             BEFORE UPDATE ON builds
+             WHEN NEW.id = '{}'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated parent bookkeeping failure');
+             END;",
+            parent.id
+        ))
+        .unwrap();
+
+    let res = director
+        .merge_approve("child-1", None, false)
+        .expect("committed merge must still return Ok when post-merge parent bookkeeping fails");
+    assert_eq!(res.build.status, "merged");
+    assert_eq!(res.parent_build_slug.as_deref(), Some("parent"));
+    assert!(
+        res.parent_update_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("simulated parent bookkeeping failure"),
+        "expected parent_update_error to record bookkeeping failure, got: {:?}",
+        res.parent_update_error
+    );
+    assert_eq!(
+        fs::read_to_string(parent_wt.join("child.txt")).unwrap(),
+        "committed child change\n"
+    );
+    assert!(board.get_active_lease("merge:ab/parent").unwrap().is_none());
+    assert!(
+        board
+            .get_active_lease("worktree-write:parent")
+            .unwrap()
+            .is_none()
+    );
+
+    let merges = director.msg_read("merges", None, None, 50).unwrap();
+    assert!(
+        merges.iter().any(|m| {
+            m.body.contains("Warning:")
+                && m.body.contains("parent")
+                && m.body.contains("simulated parent bookkeeping failure")
+        }),
+        "expected warning posted to #merges on parent bookkeeping failure"
     );
 }

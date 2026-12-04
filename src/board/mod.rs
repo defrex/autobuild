@@ -270,6 +270,16 @@ pub struct AbortBuildStats {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntegrationLandingUpdate {
+    pub parent: Build,
+    pub previous_verify_status: String,
+    pub verify_invalidated: bool,
+    pub landed_children: usize,
+    pub total_children: usize,
+    pub active_children: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandResultRecord {
     pub cmd: String,
     pub exit_code: i32,

@@ -410,6 +410,9 @@ pub enum MergeCmd {
         /// Explicitly waive the clean passing Verify Receipt check with a logged reason
         #[arg(long)]
         waive_verify: Option<String>,
+        /// Allow merging a parent integration branch while non-merged, non-aborted child builds still target it
+        #[arg(long = "allow-active-children")]
+        allow_active_children: bool,
     },
 }
 
@@ -588,5 +591,73 @@ mod tests {
         assert!(parse_cli(&["ab", "ui", "--keys", "j"]).is_err());
         assert!(parse_cli(&["ab", "ui", "--web", "--dump-frame", "80x24"]).is_err());
         assert!(parse_cli(&["ab", "ui", "--fixture", "nonexistent"]).is_err());
+    }
+
+    #[test]
+    fn merge_approve_flag_parsing() {
+        match parse_cli(&["ab", "merge", "approve", "foo"])
+            .unwrap()
+            .command
+        {
+            Commands::Merge {
+                cmd:
+                    MergeCmd::Approve {
+                        slug,
+                        waive_verify,
+                        allow_active_children,
+                    },
+            } => {
+                assert_eq!(slug, "foo");
+                assert_eq!(waive_verify, None);
+                assert!(!allow_active_children);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        match parse_cli(&["ab", "merge", "approve", "foo", "--allow-active-children"])
+            .unwrap()
+            .command
+        {
+            Commands::Merge {
+                cmd:
+                    MergeCmd::Approve {
+                        slug,
+                        waive_verify,
+                        allow_active_children,
+                    },
+            } => {
+                assert_eq!(slug, "foo");
+                assert_eq!(waive_verify, None);
+                assert!(allow_active_children);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        match parse_cli(&[
+            "ab",
+            "merge",
+            "approve",
+            "foo",
+            "--waive-verify",
+            "emergency",
+            "--allow-active-children",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Merge {
+                cmd:
+                    MergeCmd::Approve {
+                        slug,
+                        waive_verify,
+                        allow_active_children,
+                    },
+            } => {
+                assert_eq!(slug, "foo");
+                assert_eq!(waive_verify.as_deref(), Some("emergency"));
+                assert!(allow_active_children);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

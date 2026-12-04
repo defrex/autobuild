@@ -7,9 +7,9 @@ use uuid::Uuid;
 
 use super::{
     AbortBuildStats, Attachment, Board, BoardChangeSnapshot, Build, BuildTelemetry, Channel,
-    ChannelUnread, CommandResultRecord, Lease, Message, PostOptions, SpecialistJob, Ticket, Timer,
-    TurnRun, TurnUsage, VerifyReceipt, Wake, build_channel_id, new_turn_id, normalize_channel_id,
-    now_rfc3339, turn_transcript_rel_path,
+    ChannelUnread, CommandResultRecord, IntegrationLandingUpdate, Lease, Message, PostOptions,
+    SpecialistJob, Ticket, Timer, TurnRun, TurnUsage, VerifyReceipt, Wake, build_channel_id,
+    new_turn_id, normalize_channel_id, now_rfc3339, turn_transcript_rel_path,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1117,6 +1117,141 @@ impl Board {
             cancelled_timers,
             lease_released,
             ticket_reset,
+        })
+    }
+
+    pub fn get_active_build_by_branch(
+        &self,
+        branch: &str,
+        exclude_build_id: Option<&str>,
+    ) -> Result<Option<Build>> {
+        self.conn()
+            .query_row(
+                "SELECT * FROM builds
+                 WHERE branch = ?1
+                   AND status NOT IN ('merged', 'aborted')
+                   AND (?2 IS NULL OR id != ?2)
+                 ORDER BY created_at DESC
+                 LIMIT 1",
+                params![branch, exclude_build_id],
+                row_to_build,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_active_children_for_branch(
+        &self,
+        branch: &str,
+        exclude_build_id: &str,
+    ) -> Result<Vec<Build>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT * FROM builds
+             WHERE target_branch = ?1
+               AND id != ?2
+               AND status NOT IN ('merged', 'aborted')
+             ORDER BY slug ASC",
+        )?;
+        let rows = stmt.query_map(params![branch, exclude_build_id], row_to_build)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn record_integration_child_merged(
+        &mut self,
+        parent_build_id: &str,
+        new_head_sha: &str,
+    ) -> Result<IntegrationLandingUpdate> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+
+        let parent = tx
+            .query_row(
+                "SELECT * FROM builds WHERE id = ?1",
+                params![parent_build_id],
+                row_to_build,
+            )
+            .optional()?
+            .with_context(|| format!("parent build not found: {parent_build_id}"))?;
+
+        let previous_verify_status = parent.verify_status.clone();
+        let verify_invalidated =
+            parent.verify_status != "none" && parent.verify_sha.as_deref() != Some(new_head_sha);
+        let head_changed = parent.head_sha.as_deref() != Some(new_head_sha);
+        let next_status =
+            if parent.status == "ready_to_merge" && (verify_invalidated || head_changed) {
+                "active"
+            } else {
+                parent.status.as_str()
+            };
+
+        if verify_invalidated {
+            tx.execute(
+                "UPDATE builds
+                 SET head_sha = ?2,
+                     verify_status = 'none',
+                     verify_sha = NULL,
+                     verify_receipt_id = NULL,
+                     status = ?3,
+                     updated_at = ?4
+                 WHERE id = ?1",
+                params![parent.id, new_head_sha, next_status, now],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE builds
+                 SET head_sha = ?2,
+                     status = ?3,
+                     updated_at = ?4
+                 WHERE id = ?1",
+                params![parent.id, new_head_sha, next_status, now],
+            )?;
+        }
+
+        let mut stmt = tx.prepare(
+            "SELECT slug, status FROM builds
+             WHERE target_branch = ?1
+               AND id != ?2
+               AND status != 'aborted'
+             ORDER BY slug ASC",
+        )?;
+        let child_rows = stmt.query_map(params![parent.branch, parent.id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+
+        let mut total_children = 0usize;
+        let mut landed_children = 0usize;
+        let mut active_children = Vec::new();
+        for row in child_rows {
+            let (slug, status) = row?;
+            total_children += 1;
+            if status == "merged" {
+                landed_children += 1;
+            } else {
+                active_children.push(slug);
+            }
+        }
+        drop(stmt);
+
+        let updated_parent = tx
+            .query_row(
+                "SELECT * FROM builds WHERE id = ?1",
+                params![parent.id],
+                row_to_build,
+            )
+            .context("parent build missing after integration landing update")?;
+
+        tx.commit()?;
+        Ok(IntegrationLandingUpdate {
+            parent: updated_parent,
+            previous_verify_status,
+            verify_invalidated,
+            landed_children,
+            total_children,
+            active_children,
         })
     }
 
@@ -3942,5 +4077,155 @@ Unquoted prose @lead:recovered\r\n";
         assert!(ids.contains(&r1.id));
         assert!(ids.contains(&r2.id));
         assert!(board.get_turn_runs_by_ids(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn integration_branch_queries_and_verify_invalidation() {
+        let (_dir, mut board) = temp_board();
+        let parent = board
+            .create_build(
+                "parent-int",
+                None,
+                "main-v2",
+                "ab/parent-int",
+                "/tmp/parent-int",
+                Some("sha_p0"),
+                20,
+            )
+            .unwrap();
+        let c1 = board
+            .create_build(
+                "child-b",
+                None,
+                "ab/parent-int",
+                "ab/child-b",
+                "/tmp/child-b",
+                Some("sha_c1"),
+                20,
+            )
+            .unwrap();
+        let c2 = board
+            .create_build(
+                "child-a",
+                None,
+                "ab/parent-int",
+                "ab/child-a",
+                "/tmp/child-a",
+                Some("sha_c2"),
+                20,
+            )
+            .unwrap();
+        let c3 = board
+            .create_build(
+                "child-c",
+                None,
+                "ab/parent-int",
+                "ab/child-c",
+                "/tmp/child-c",
+                Some("sha_c3"),
+                20,
+            )
+            .unwrap();
+
+        // get_active_build_by_branch matches active parent and honors exclude_build_id.
+        let found = board
+            .get_active_build_by_branch("ab/parent-int", Some(&c1.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.id, parent.id);
+        assert!(
+            board
+                .get_active_build_by_branch("ab/parent-int", Some(&parent.id))
+                .unwrap()
+                .is_none()
+        );
+
+        // list_active_children_for_branch returns deterministic slug order and excludes aborted/merged.
+        let active = board
+            .list_active_children_for_branch("ab/parent-int", &parent.id)
+            .unwrap();
+        let slugs: Vec<&str> = active.iter().map(|b| b.slug.as_str()).collect();
+        assert_eq!(slugs, vec!["child-a", "child-b", "child-c"]);
+
+        board
+            .abort_build(&c3.slug, "director", Some("dropped"))
+            .unwrap();
+        let active_after_abort = board
+            .list_active_children_for_branch("ab/parent-int", &parent.id)
+            .unwrap();
+        let slugs_after_abort: Vec<&str> =
+            active_after_abort.iter().map(|b| b.slug.as_str()).collect();
+        assert_eq!(slugs_after_abort, vec!["child-a", "child-b"]);
+
+        // Give parent a clean passing receipt on sha_p0 and mark ready_to_merge.
+        board
+            .record_verify_receipt(&parent.id, "sha_p0", "tree_p0", true, true, &[], "v.log")
+            .unwrap();
+        board
+            .update_build_fields(
+                &parent.slug,
+                Some("ready_to_merge"),
+                Some("merging"),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        // Same SHA -> does NOT invalidate verify_status.
+        let noop_update = board
+            .record_integration_child_merged(&parent.id, "sha_p0")
+            .unwrap();
+        assert!(!noop_update.verify_invalidated);
+        assert_eq!(noop_update.parent.verify_status, "passed");
+        assert_eq!(noop_update.parent.status, "ready_to_merge");
+
+        // Mark child-a merged and advance parent HEAD -> invalidates passed receipt, resets ready_to_merge -> active,
+        // and excludes aborted child-c from total_children (1/2).
+        board
+            .mark_build_merged(&c2.id, "director", "sha_p1")
+            .unwrap();
+        let landing1 = board
+            .record_integration_child_merged(&parent.id, "sha_p1")
+            .unwrap();
+        assert!(landing1.verify_invalidated);
+        assert_eq!(landing1.previous_verify_status, "passed");
+        assert_eq!(landing1.parent.head_sha.as_deref(), Some("sha_p1"));
+        assert_eq!(landing1.parent.verify_status, "none");
+        assert_eq!(landing1.parent.verify_sha, None);
+        assert_eq!(landing1.parent.verify_receipt_id, None);
+        assert_eq!(landing1.parent.status, "active");
+        assert_eq!(landing1.landed_children, 1);
+        assert_eq!(landing1.total_children, 2);
+        assert_eq!(landing1.active_children, vec!["child-b".to_string()]);
+
+        // Stale `failed` or `dirty` verify status is ALSO invalidated on new SHA.
+        board
+            .record_verify_receipt(&parent.id, "sha_p1", "tree_p1", true, false, &[], "v2.log")
+            .unwrap();
+        board
+            .mark_build_merged(&c1.id, "director", "sha_p2")
+            .unwrap();
+        let landing2 = board
+            .record_integration_child_merged(&parent.id, "sha_p2")
+            .unwrap();
+        assert!(landing2.verify_invalidated);
+        assert_eq!(landing2.previous_verify_status, "failed");
+        assert_eq!(landing2.parent.verify_status, "none");
+        assert_eq!(landing2.parent.verify_sha, None);
+        assert_eq!(landing2.landed_children, 2);
+        assert_eq!(landing2.total_children, 2);
+        assert!(landing2.active_children.is_empty());
+
+        // Merged parent is no longer returned by get_active_build_by_branch.
+        board
+            .mark_build_merged(&parent.id, "director", "sha_main")
+            .unwrap();
+        assert!(
+            board
+                .get_active_build_by_branch("ab/parent-int", None)
+                .unwrap()
+                .is_none()
+        );
     }
 }

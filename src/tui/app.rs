@@ -403,11 +403,14 @@ impl App {
             .collect()
     }
 
-    /// Returns whether `build` acts as an integration branch (targeted by at least one child build).
+    /// Returns whether `build` acts as an integration branch (targeted by at least one
+    /// non-aborted child build, or a visible aborted child when `show_all_builds` is enabled).
     pub fn is_integration_branch(&self, build: &Build) -> bool {
-        self.builds
-            .iter()
-            .any(|other| other.id != build.id && other.target_branch == build.branch)
+        self.builds.iter().any(|other| {
+            other.id != build.id
+                && other.target_branch == build.branch
+                && (other.status != "aborted" || self.show_all_builds)
+        })
     }
 
     /// Builds arranged into a display tree grouping child builds underneath their parent
@@ -469,10 +472,18 @@ impl App {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            let is_integration = !all_kids.is_empty();
-            let total_children = all_kids.len();
+            let non_aborted_kids: Vec<&Build> = all_kids
+                .iter()
+                .copied()
+                .filter(|c| c.status != "aborted")
+                .collect();
+            let has_visible_kids = visible_children
+                .get(node.id.as_str())
+                .is_some_and(|kids| !kids.is_empty());
+            let is_integration = !non_aborted_kids.is_empty() || has_visible_kids;
+            let total_children = non_aborted_kids.len();
             let mut landed_timestamps = Vec::new();
-            for c in &all_kids {
+            for c in &non_aborted_kids {
                 if c.status == "merged" {
                     landed_timestamps.push(c.updated_at.clone());
                 }
@@ -1533,5 +1544,45 @@ mod tests {
         assert!(parse_key_sequence("j,,k").is_err());
         assert!(parse_key_sequence("NotAKey").is_err());
         assert!(parse_key_sequence("Ctrl+long").is_err());
+    }
+
+    #[test]
+    fn visible_build_rows_excludes_aborted_children_from_total_children() {
+        let make_build = |id: &str, slug: &str, target: &str, branch: &str, status: &str| Build {
+            id: id.to_string(),
+            slug: slug.to_string(),
+            ticket_id: None,
+            target_branch: target.to_string(),
+            branch: branch.to_string(),
+            worktree_path: format!("/tmp/{slug}"),
+            status: status.to_string(),
+            stage: "coding".to_string(),
+            summary: String::new(),
+            head_sha: None,
+            verify_receipt_id: None,
+            verify_sha: None,
+            verify_status: "none".to_string(),
+            blocked_reason: None,
+            turns_used: 0,
+            turns_budget: 25,
+            merge_approved_by: None,
+            merge_approved_sha: None,
+            merge_approved_at: None,
+            created_at: "2026-12-04T00:00:00Z".to_string(),
+            updated_at: "2026-12-04T00:00:00Z".to_string(),
+        };
+
+        let mut app = App::new(None, None);
+        app.builds = vec![
+            make_build("b_parent", "parent", "main-v2", "ab/parent", "active"),
+            make_build("b_c1", "child-1", "ab/parent", "ab/child-1", "merged"),
+            make_build("b_c2", "child-2", "ab/parent", "ab/child-2", "aborted"),
+        ];
+
+        let rows = app.visible_build_rows();
+        let parent_row = rows.iter().find(|r| r.build.slug == "parent").unwrap();
+        assert!(parent_row.is_integration_branch);
+        assert_eq!(parent_row.landed_children, 1);
+        assert_eq!(parent_row.total_children, 1);
     }
 }

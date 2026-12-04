@@ -1,7 +1,43 @@
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+
+/// Parsed entry from `git worktree list --porcelain`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeInfo {
+    pub path: PathBuf,
+    pub branch: Option<String>,
+    pub bare: bool,
+    pub detached: bool,
+    pub prunable: bool,
+    pub locked: bool,
+}
+
+/// Typed preflight error returned when the target branch is checked out in a
+/// worktree (either `repo_root` or a linked worktree) that has uncommitted
+/// changes or an in-progress Git operation.
+#[derive(Debug)]
+pub struct DirtyTargetWorktreeError {
+    pub branch: String,
+    pub worktree_path: PathBuf,
+    pub detail: String,
+}
+
+impl fmt::Display for DirtyTargetWorktreeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "cannot merge into `{}` because worktree at {} {}",
+            self.branch,
+            self.worktree_path.display(),
+            self.detail
+        )
+    }
+}
+
+impl std::error::Error for DirtyTargetWorktreeError {}
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
     let output = Command::new("git")
@@ -149,6 +185,174 @@ pub fn delete_branch(repo_root: &Path, branch: &str) -> Result<()> {
     Ok(())
 }
 
+/// Parses the raw stdout of `git worktree list --porcelain`.
+pub fn parse_worktree_list_porcelain(output: &str) -> Vec<WorktreeInfo> {
+    let mut entries = Vec::new();
+    let mut current: Option<WorktreeInfo> = None;
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            if let Some(info) = current.take() {
+                entries.push(info);
+            }
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("worktree ") {
+            if let Some(info) = current.take() {
+                entries.push(info);
+            }
+            current = Some(WorktreeInfo {
+                path: PathBuf::from(path),
+                branch: None,
+                bare: false,
+                detached: false,
+                prunable: false,
+                locked: false,
+            });
+            continue;
+        }
+        if let Some(info) = current.as_mut() {
+            if let Some(short) = line.strip_prefix("branch refs/heads/") {
+                info.branch = Some(short.to_string());
+            } else if line == "bare" {
+                info.bare = true;
+            } else if line == "detached" {
+                info.detached = true;
+            } else if line == "prunable" || line.starts_with("prunable ") {
+                info.prunable = true;
+            } else if line == "locked" || line.starts_with("locked ") {
+                info.locked = true;
+            }
+        }
+    }
+
+    if let Some(info) = current.take() {
+        entries.push(info);
+    }
+    entries
+}
+
+/// Lists all Git worktrees registered for `repo_root`.
+pub fn list_worktrees(repo_root: &Path) -> Result<Vec<WorktreeInfo>> {
+    let out = run_git(repo_root, &["worktree", "list", "--porcelain"])?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "`git worktree list --porcelain` failed in {} (status {}): {}",
+            repo_root.display(),
+            out.status,
+            stderr.trim()
+        );
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    Ok(parse_worktree_list_porcelain(&raw))
+}
+
+/// Finds the active Git worktree that currently has `branch` checked out, if any.
+///
+/// If a matching worktree entry is stale (`prunable` or missing on disk):
+/// - If it is `locked`, returns an actionable error (since `git worktree prune` cannot remove it).
+/// - Otherwise prunes stale worktree metadata and returns `Ok(None)` so a temporary worktree
+///   fallback can proceed cleanly.
+pub fn find_worktree_for_branch(repo_root: &Path, branch: &str) -> Result<Option<PathBuf>> {
+    let entries = list_worktrees(repo_root)?;
+    for entry in entries {
+        if entry.branch.as_deref() != Some(branch) {
+            continue;
+        }
+        let missing = !entry.path.exists();
+        if missing || entry.prunable {
+            if entry.locked {
+                bail!(
+                    "cannot merge into `{branch}`: worktree at {} is locked and missing/prunable on disk (unlock with `git worktree unlock` and prune before retrying)",
+                    entry.path.display()
+                );
+            }
+            let _ = run_git(repo_root, &["worktree", "prune"]);
+            return Ok(None);
+        }
+        return Ok(Some(entry.path));
+    }
+    Ok(None)
+}
+
+fn in_progress_git_op(dir: &Path) -> Option<&'static str> {
+    for (git_ref, label) in [
+        ("MERGE_HEAD", "has an in-progress git merge"),
+        ("REBASE_HEAD", "has an in-progress git rebase"),
+        ("CHERRY_PICK_HEAD", "has an in-progress git cherry-pick"),
+        ("REVERT_HEAD", "has an in-progress git revert"),
+    ] {
+        if let Ok(out) = run_git(dir, &["rev-parse", "-q", "--verify", git_ref])
+            && out.status.success()
+        {
+            return Some(label);
+        }
+    }
+    None
+}
+
+fn merge_in_existing_worktree(
+    wt_path: &Path,
+    target_branch: &str,
+    source_branch: &str,
+    commit_message: &str,
+    is_root: bool,
+) -> Result<String> {
+    if let Some(op_detail) = in_progress_git_op(wt_path) {
+        return Err(DirtyTargetWorktreeError {
+            branch: target_branch.to_string(),
+            worktree_path: wt_path.to_path_buf(),
+            detail: op_detail.to_string(),
+        }
+        .into());
+    }
+    if !is_clean(wt_path)? {
+        let detail = if is_root {
+            "has uncommitted changes (main checkout)".to_string()
+        } else {
+            "has uncommitted changes".to_string()
+        };
+        return Err(DirtyTargetWorktreeError {
+            branch: target_branch.to_string(),
+            worktree_path: wt_path.to_path_buf(),
+            detail,
+        }
+        .into());
+    }
+
+    let pre_merge_head = head_sha(wt_path)?;
+    let out = run_git(
+        wt_path,
+        &["merge", "--no-edit", "-m", commit_message, source_branch],
+    )?;
+    if !out.status.success() {
+        let abort_out = run_git(wt_path, &["merge", "--abort"]);
+        let restored_clean = is_clean(wt_path).unwrap_or(false);
+        let restored_head = head_sha(wt_path).ok().as_deref() == Some(pre_merge_head.as_str());
+        let abort_status = if abort_out.as_ref().is_ok_and(|o| o.status.success())
+            && restored_clean
+            && restored_head
+        {
+            "aborted cleanly; worktree verified clean at pre-merge HEAD".to_string()
+        } else {
+            format!(
+                "merge --abort did not cleanly restore worktree (clean={restored_clean}, head_restored={restored_head})"
+            )
+        };
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        bail!(
+            "merge of `{source_branch}` into `{target_branch}` in worktree {} conflicted or failed ({abort_status}): {} {}",
+            wt_path.display(),
+            stdout.trim(),
+            stderr.trim()
+        );
+    }
+    head_sha(wt_path)
+}
+
 /// Safely merges `source_branch` into local `target_branch`.
 /// Returns the resulting commit SHA on `target_branch`.
 pub fn merge_branch_locally(
@@ -157,6 +361,9 @@ pub fn merge_branch_locally(
     source_branch: &str,
     commit_message: &str,
 ) -> Result<String> {
+    if target_branch == source_branch {
+        bail!("cannot merge branch `{source_branch}` into itself");
+    }
     if !branch_exists(repo_root, target_branch)? {
         bail!("target branch `{target_branch}` does not exist locally");
     }
@@ -164,33 +371,35 @@ pub fn merge_branch_locally(
         bail!("source branch `{source_branch}` does not exist locally");
     }
 
-    let root_branch = current_branch(repo_root)?;
-    if root_branch == target_branch {
-        // Target branch is checked out in repo_root; require a clean tree before merging.
-        if !is_clean(repo_root)? {
-            bail!(
-                "cannot merge into `{target_branch}` because main checkout at {} has uncommitted changes",
-                repo_root.display()
-            );
-        }
-        let out = run_git(
+    // Case 1: target_branch is checked out directly in repo_root.
+    if current_branch(repo_root).ok().as_deref() == Some(target_branch) {
+        return merge_in_existing_worktree(
             repo_root,
-            &["merge", "--no-edit", "-m", commit_message, source_branch],
-        )?;
-        if !out.status.success() {
-            let _ = run_git(repo_root, &["merge", "--abort"]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            bail!(
-                "merge of `{source_branch}` into `{target_branch}` conflicted or failed (aborted cleanly): {} {}",
-                stdout.trim(),
-                stderr.trim()
-            );
-        }
-        return head_sha(repo_root);
+            target_branch,
+            source_branch,
+            commit_message,
+            true,
+        );
     }
 
-    // Target branch is NOT checked out in repo_root: perform merge in a short-lived temporary worktree.
+    // Case 2: target_branch is already checked out in an existing linked worktree
+    // (e.g., an active parent Integration Branch worktree or another clean linked worktree).
+    if let Some(wt_path) = find_worktree_for_branch(repo_root, target_branch)? {
+        let canon_root = repo_root
+            .canonicalize()
+            .unwrap_or_else(|_| repo_root.to_path_buf());
+        let canon_wt = wt_path.canonicalize().unwrap_or_else(|_| wt_path.clone());
+        let is_root = canon_wt == canon_root;
+        return merge_in_existing_worktree(
+            &wt_path,
+            target_branch,
+            source_branch,
+            commit_message,
+            is_root,
+        );
+    }
+
+    // Case 3: target_branch is NOT checked out anywhere — merge via short-lived temp worktree.
     let tmp_wt = repo_root.join(".autobuild").join("worktrees").join(format!(
         "_merge-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..8]
@@ -225,4 +434,220 @@ pub fn merge_branch_locally(
 
     let _ = remove_worktree(repo_root, &tmp_wt);
     merge_res
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let out = run_git(dir, args).expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn init_repo() -> TempDir {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path();
+        git_ok(root, &["init", "-b", "main-v2"]);
+        git_ok(root, &["config", "user.email", "test@autobuild.local"]);
+        git_ok(root, &["config", "user.name", "Autobuild Test"]);
+        fs::write(root.join("shared.txt"), "base line\n").unwrap();
+        git_ok(root, &["add", "."]);
+        git_ok(root, &["commit", "-m", "initial"]);
+        tmp
+    }
+
+    #[test]
+    fn parse_worktree_list_porcelain_handles_all_stanza_forms() {
+        let sample = "\
+worktree /tmp/my repo/root
+HEAD 1111111111111111111111111111111111111111
+branch refs/heads/main-v2
+
+worktree /tmp/my repo/.autobuild/worktrees/foo
+HEAD 2222222222222222222222222222222222222222
+branch refs/heads/ab/foo
+
+worktree /tmp/my repo/.autobuild/worktrees/foo-2
+HEAD 3333333333333333333333333333333333333333
+branch refs/heads/ab/foo-2
+locked on removable drive
+
+worktree /tmp/detached wt
+HEAD 4444444444444444444444444444444444444444
+detached
+prunable gitdir file points to non-existent location
+
+worktree /tmp/bare.git
+bare
+";
+        let parsed = parse_worktree_list_porcelain(sample);
+        assert_eq!(parsed.len(), 5);
+
+        assert_eq!(parsed[0].path, PathBuf::from("/tmp/my repo/root"));
+        assert_eq!(parsed[0].branch.as_deref(), Some("main-v2"));
+        assert!(!parsed[0].bare && !parsed[0].detached && !parsed[0].prunable && !parsed[0].locked);
+
+        assert_eq!(
+            parsed[1].path,
+            PathBuf::from("/tmp/my repo/.autobuild/worktrees/foo")
+        );
+        assert_eq!(parsed[1].branch.as_deref(), Some("ab/foo"));
+
+        assert_eq!(parsed[2].branch.as_deref(), Some("ab/foo-2"));
+        assert!(parsed[2].locked);
+        assert!(!parsed[2].prunable);
+
+        assert_eq!(parsed[3].path, PathBuf::from("/tmp/detached wt"));
+        assert_eq!(parsed[3].branch, None);
+        assert!(parsed[3].detached);
+        assert!(parsed[3].prunable);
+
+        assert_eq!(parsed[4].path, PathBuf::from("/tmp/bare.git"));
+        assert!(parsed[4].bare);
+    }
+
+    #[test]
+    fn find_worktree_for_branch_handles_exact_match_prunable_and_locked() {
+        let tmp = init_repo();
+        let root = tmp.path();
+
+        let wt_foo = root.join(".autobuild/worktrees/foo");
+        let wt_foo2 = root.join(".autobuild/worktrees/foo-2");
+        create_worktree(root, "main-v2", "ab/foo", &wt_foo).unwrap();
+        create_worktree(root, "main-v2", "ab/foo-2", &wt_foo2).unwrap();
+
+        // Exact branch match does not collide on prefix (`ab/foo` vs `ab/foo-2`).
+        let found_foo = find_worktree_for_branch(root, "ab/foo").unwrap().unwrap();
+        assert_eq!(
+            found_foo.canonicalize().unwrap(),
+            wt_foo.canonicalize().unwrap()
+        );
+        let found_foo2 = find_worktree_for_branch(root, "ab/foo-2").unwrap().unwrap();
+        assert_eq!(
+            found_foo2.canonicalize().unwrap(),
+            wt_foo2.canonicalize().unwrap()
+        );
+
+        // Locked + missing worktree returns clear actionable error.
+        git_ok(
+            root,
+            &[
+                "worktree",
+                "lock",
+                wt_foo2.to_str().unwrap(),
+                "--reason",
+                "test",
+            ],
+        );
+        fs::remove_dir_all(&wt_foo2).unwrap();
+        let err = find_worktree_for_branch(root, "ab/foo-2").unwrap_err();
+        assert!(
+            err.to_string().contains("locked"),
+            "expected locked worktree error, got: {err}"
+        );
+
+        // Unlocked + missing worktree gets pruned and returns Ok(None).
+        fs::remove_dir_all(&wt_foo).unwrap();
+        assert_eq!(find_worktree_for_branch(root, "ab/foo").unwrap(), None);
+    }
+
+    #[test]
+    fn merge_branch_locally_handles_linked_worktree_clean_dirty_conflict_and_temp_fallback() {
+        let tmp = init_repo();
+        let root = tmp.path();
+
+        // Create parent integration branch worktree (`ab/parent`).
+        let parent_wt = root.join(".autobuild/worktrees/parent");
+        create_worktree(root, "main-v2", "ab/parent", &parent_wt).unwrap();
+
+        // Create child-1 worktree from ab/parent and commit a clean change.
+        let child1_wt = root.join(".autobuild/worktrees/child-1");
+        create_worktree(root, "ab/parent", "ab/child-1", &child1_wt).unwrap();
+        fs::write(child1_wt.join("child1.txt"), "from child 1\n").unwrap();
+        git_ok(&child1_wt, &["add", "child1.txt"]);
+        git_ok(&child1_wt, &["commit", "-m", "child 1 change"]);
+
+        // Dirty parent worktree (tracked change) -> DirtyTargetWorktreeError.
+        fs::write(parent_wt.join("shared.txt"), "dirty tracked edit\n").unwrap();
+        let dirty_tracked_err =
+            merge_branch_locally(root, "ab/parent", "ab/child-1", "Merge child-1").unwrap_err();
+        assert!(
+            dirty_tracked_err
+                .downcast_ref::<DirtyTargetWorktreeError>()
+                .is_some(),
+            "expected DirtyTargetWorktreeError, got: {dirty_tracked_err}"
+        );
+        git_ok(&parent_wt, &["checkout", "--", "shared.txt"]);
+
+        // Dirty parent worktree (untracked file) -> DirtyTargetWorktreeError.
+        fs::write(parent_wt.join("scratch.tmp"), "untracked\n").unwrap();
+        let dirty_untracked_err =
+            merge_branch_locally(root, "ab/parent", "ab/child-1", "Merge child-1").unwrap_err();
+        assert!(
+            dirty_untracked_err
+                .downcast_ref::<DirtyTargetWorktreeError>()
+                .is_some(),
+            "expected DirtyTargetWorktreeError for untracked file, got: {dirty_untracked_err}"
+        );
+        fs::remove_file(parent_wt.join("scratch.tmp")).unwrap();
+
+        // Clean linked parent worktree -> merges directly inside parent_wt and updates HEAD.
+        let merged_sha =
+            merge_branch_locally(root, "ab/parent", "ab/child-1", "Merge child-1").unwrap();
+        assert_eq!(head_sha(&parent_wt).unwrap(), merged_sha);
+        assert_eq!(
+            fs::read_to_string(parent_wt.join("child1.txt")).unwrap(),
+            "from child 1\n"
+        );
+
+        // Conflicting merge into linked parent worktree -> aborts cleanly at pre-merge HEAD.
+        let child2_wt = root.join(".autobuild/worktrees/child-2");
+        create_worktree(root, "ab/parent", "ab/child-2", &child2_wt).unwrap();
+        fs::write(parent_wt.join("shared.txt"), "parent line\n").unwrap();
+        git_ok(&parent_wt, &["add", "shared.txt"]);
+        git_ok(&parent_wt, &["commit", "-m", "parent edit"]);
+        let pre_conflict_head = head_sha(&parent_wt).unwrap();
+
+        fs::write(child2_wt.join("shared.txt"), "child 2 conflicting line\n").unwrap();
+        git_ok(&child2_wt, &["add", "shared.txt"]);
+        git_ok(&child2_wt, &["commit", "-m", "child 2 conflicting edit"]);
+
+        let conflict_err =
+            merge_branch_locally(root, "ab/parent", "ab/child-2", "Merge child-2").unwrap_err();
+        assert!(
+            conflict_err
+                .downcast_ref::<DirtyTargetWorktreeError>()
+                .is_none(),
+            "conflict must not be classified as DirtyTargetWorktreeError"
+        );
+        assert!(
+            conflict_err.to_string().contains("aborted cleanly"),
+            "expected verified clean abort in error, got: {conflict_err}"
+        );
+        assert!(is_clean(&parent_wt).unwrap());
+        assert_eq!(head_sha(&parent_wt).unwrap(), pre_conflict_head);
+        assert!(
+            !fs::read_to_string(parent_wt.join("shared.txt"))
+                .unwrap()
+                .contains("<<<<<<<")
+        );
+
+        // Target branch NOT checked out anywhere -> temp worktree fallback still works.
+        git_ok(root, &["branch", "release"]);
+        let rel_sha =
+            merge_branch_locally(root, "release", "ab/parent", "Merge parent into release")
+                .unwrap();
+        assert!(!rel_sha.is_empty());
+        assert_eq!(find_worktree_for_branch(root, "release").unwrap(), None);
+    }
 }

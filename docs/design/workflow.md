@@ -74,7 +74,19 @@ Merge authority lives exclusively with the `director` (see [`decisions/003-direc
 
 ---
 
-## 5. Handling Adaptations & Exceptions
+## 5. Integration Branches
+
+For multi-ticket initiatives that should integrate and verify together before touching the repository's base branch, Autobuild supports **Integration Branches** — ordinary parent Builds whose branch (`ab/<parent>`) is targeted by child Builds:
+
+1. **Creation:** Director starts a parent Build targeting the base branch (`ab build start <parent-ticket> --slug <parent>`), then starts child Builds targeting the parent's branch (`ab build start <child-ticket> --target ab/<parent>`).
+2. **Child landings into the parent worktree:** When a child Build finishes verification, review, and acceptance, Director runs `ab merge approve <child>`. Because `ab/<parent>` is checked out in the parent's linked worktree, Autobuild acquires both `merge:ab/<parent>` and `worktree-write:<parent>`, verifies the parent worktree is clean, merges the child directly inside the parent worktree (aborting cleanly on conflict), and cleans up the child worktree/branch.
+3. **Parent Lead wakes & verify invalidation:** After a child lands, Autobuild updates the parent's `head_sha`, invalidates any stale `verify_status` (resetting to `none` and reverting `ready_to_merge` to `active`), and posts a landing notice mentioning `@lead:<parent>` in `#build-<parent>` with the child slug, merged SHA, and `(landed/total)` progress (counting non-aborted children consistently with the Mission Control TUI). Any in-flight verification, review, or acceptance in the parent worktree is now stale.
+4. **Active-children merge guard:** `ab merge approve <parent>` refuses while any non-merged, non-aborted child Build still targets `ab/<parent>`, listing each active child. Aborting or merging all remaining children clears the guard (or Director/User can explicitly override with `--allow-active-children`).
+5. **Final verification & landing:** Once all non-aborted children have settled, the parent Lead runs `ab verify` on the integrated `HEAD` plus integration code review and acceptance testing, then requests final merge from `@director` in `#merges`.
+
+---
+
+## 6. Handling Adaptations & Exceptions
 
 When something unexpected happens (e.g., a broken external dependency on `main`, a flaky unrelated test blocking every build, or a ticket that turns out to be two tickets):
 - Specialists escalate to their **Build Lead** in `#build-<slug>`.
@@ -84,14 +96,14 @@ When something unexpected happens (e.g., a broken external dependency on `main`,
 
 ---
 
-## 6. Skills & Packaging
+## 7. Skills & Packaging
 
 - Product default skills ship with Autobuild (`director`, `lead`, `planner`, `plan-reviewer`, `coder`, `code-reviewer`, `tester`, `reconciler`) and are installed/vendored into a consuming repository via `ab init` so teams can inspect and customize them for their own codebase.
 - Repository-specific instructions (how to run the app for acceptance testing, local coding conventions, domain rules) stay in the consuming repository's own docs/skills — never hardcoded in Autobuild's product skills.
 
 ---
 
-## 7. `[OPEN]` Post-Bootstrap Questions
+## 8. `[OPEN]` Post-Bootstrap Questions
 
 - **External ticket adapters:** First external ticket source once self-hosting (likely GitHub Issues via an out-of-process stdio/HTTP adapter) and whether `#intake` auto-wakes a reactive Director or stays opt-in.
 - **Dedicated spec-grooming skill:** Whether `director` handles grooming directly or delegates to a reusable `spec` skill.

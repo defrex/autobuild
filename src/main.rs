@@ -797,8 +797,13 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
         }
 
         Commands::Merge { cmd } => match cmd {
-            MergeCmd::Approve { slug, waive_verify } => {
-                let res = svc.merge_approve(&slug, waive_verify.as_deref())?;
+            MergeCmd::Approve {
+                slug,
+                waive_verify,
+                allow_active_children,
+            } => {
+                let res =
+                    svc.merge_approve(&slug, waive_verify.as_deref(), allow_active_children)?;
                 if cli_json {
                     print_json(&res)?;
                 } else {
@@ -806,6 +811,18 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                         "Merged `{}` into `{}` at {}",
                         res.build.slug, res.target_branch, res.merged_sha
                     );
+                    if let Some(parent_slug) = &res.parent_build_slug {
+                        if res.parent_verify_invalidated {
+                            println!(
+                                "  notified parent integration build `{parent_slug}` (previous verify status invalidated)"
+                            );
+                        } else if res.parent_update_error.is_none() {
+                            println!("  notified parent integration build `{parent_slug}`");
+                        }
+                    }
+                    if let Some(err) = &res.parent_update_error {
+                        eprintln!("warning: parent integration build update failed: {err}");
+                    }
                 }
             }
         },

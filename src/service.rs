@@ -94,6 +94,9 @@ pub struct MergeApproveResponse {
     pub target_branch: String,
     pub receipt_id: Option<String>,
     pub waived_reason: Option<String>,
+    pub parent_build_slug: Option<String>,
+    pub parent_verify_invalidated: bool,
+    pub parent_update_error: Option<String>,
 }
 
 impl Service {
@@ -788,6 +791,7 @@ impl Service {
         &self,
         slug: &str,
         waive_verify: Option<&str>,
+        allow_active_children: bool,
     ) -> Result<MergeApproveResponse> {
         self.require_director_or_user("approve and execute a merge")?;
         let mut board = self.open_board()?;
@@ -796,6 +800,27 @@ impl Service {
             .with_context(|| format!("build not found: {slug}"))?;
         if build.status == "merged" {
             bail!("build `{}` is already merged", build.slug);
+        }
+        if build.status == "aborted" {
+            bail!("cannot merge `{}`: build is aborted", build.slug);
+        }
+
+        // Preflight active-children guard runs before worktree/receipt checks so parents
+        // with stale verify receipts still report the actionable active-children error first.
+        let active_children = board.list_active_children_for_branch(&build.branch, &build.id)?;
+        if !active_children.is_empty() && !allow_active_children {
+            let listing = active_children
+                .iter()
+                .map(|c| format!("{} ({}/{})", c.slug, c.status, c.stage))
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "refusing to merge `{}`: {} active child build(s) still target `{}`: {}. Wait for them to merge or abort, or pass `--allow-active-children` to override.",
+                build.slug,
+                active_children.len(),
+                build.branch,
+                listing
+            );
         }
 
         let wt = PathBuf::from(&build.worktree_path);
@@ -821,10 +846,42 @@ impl Service {
             );
         }
 
+        let lease_holder = format!("merge:{}", build.slug);
         let merge_lease = format!("merge:{}", build.target_branch);
-        if !board.acquire_lease(&merge_lease, &self.actor, 300)? {
+        if !board.acquire_lease(&merge_lease, &lease_holder, 300)? {
             bail!("merge lock `{merge_lease}` is currently held by another merge in progress");
         }
+
+        let parent_build =
+            match board.get_active_build_by_branch(&build.target_branch, Some(&build.id)) {
+                Ok(parent) => parent,
+                Err(err) => {
+                    let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+                    return Err(err);
+                }
+            };
+
+        let parent_write_lease = if let Some(parent) = &parent_build {
+            let pw_lease = format!("worktree-write:{}", parent.slug);
+            match board.acquire_lease(&pw_lease, &lease_holder, 300) {
+                Ok(true) => Some(pw_lease),
+                Ok(false) => {
+                    let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+                    bail!(
+                        "cannot merge `{}` into `{}`: parent build `{}` worktree write lease (`{pw_lease}`) is currently held by another specialist or merge",
+                        build.slug,
+                        build.target_branch,
+                        parent.slug
+                    );
+                }
+                Err(err) => {
+                    let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
 
         let commit_msg = format!(
             "Merge build {} ({})",
@@ -839,35 +896,63 @@ impl Service {
             &commit_msg,
         );
 
+        if let Some(pw_lease) = &parent_write_lease {
+            let _ = board.release_lease(pw_lease, Some(&lease_holder));
+        }
+
         let merged_sha = match merge_result {
             Ok(sha) => sha,
             Err(err) => {
-                let _ = board.release_lease(&merge_lease, Some(&self.actor));
-                let _ = board.post_message(
-                    "merges",
-                    None,
-                    "system",
-                    &format!(
-                        "Merge of `{}` into `{}` failed: {}. @lead:{} please rebase and re-verify.",
-                        build.slug, build.target_branch, err, build.slug
-                    ),
-                    &[],
-                );
+                let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+                if err
+                    .downcast_ref::<git::DirtyTargetWorktreeError>()
+                    .is_none()
+                {
+                    let _ = board.post_message(
+                        "merges",
+                        None,
+                        "system",
+                        &format!(
+                            "Merge of `{}` into `{}` failed: {}. @lead:{} please rebase and re-verify.",
+                            build.slug, build.target_branch, err, build.slug
+                        ),
+                        &[],
+                    );
+                }
                 return Err(err);
             }
         };
 
-        let updated = board.mark_build_merged(&build.id, &self.actor, &merged_sha)?;
+        let updated = match board.mark_build_merged(&build.id, &self.actor, &merged_sha) {
+            Ok(b) => b,
+            Err(err) => {
+                let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+                return Err(err);
+            }
+        };
         let _ = git::remove_worktree(&self.repo_root, &wt);
         let _ = git::delete_branch(&self.repo_root, &build.branch);
-        let _ = board.release_lease(&merge_lease, Some(&self.actor));
+        let _ = board.release_lease(&merge_lease, Some(&lease_holder));
 
-        let waiver_note = waive_verify
-            .map(|w| format!(" (verify waived by `{}`: {w})", self.actor))
-            .unwrap_or_default();
+        let mut notes = String::new();
+        if let Some(w) = waive_verify {
+            notes.push_str(&format!(" (verify waived by `{}`: {w})", self.actor));
+        }
+        if allow_active_children && !active_children.is_empty() {
+            let remaining = active_children
+                .iter()
+                .map(|c| c.slug.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            notes.push_str(&format!(
+                " (merged with `--allow-active-children` by `{}`; remaining active children: {remaining})",
+                self.actor
+            ));
+        }
+
         let receipt_id = receipt.as_ref().map(|r| r.id.clone());
         let notice = format!(
-            "Merged `{}` into `{}` at `{}`.{waiver_note}",
+            "Merged `{}` into `{}` at `{}`.{notes}",
             updated.slug,
             updated.target_branch,
             &merged_sha[..merged_sha.len().min(10)]
@@ -881,13 +966,98 @@ impl Service {
             &[],
         );
 
+        let mut parent_build_slug = None;
+        let mut parent_verify_invalidated = false;
+        let mut parent_update_error = None;
+
+        if let Some(parent) = parent_build {
+            parent_build_slug = Some(parent.slug.clone());
+            match self.notify_parent_integration_landing(
+                &mut board,
+                &parent,
+                &updated.slug,
+                &merged_sha,
+            ) {
+                Ok(invalidated) => {
+                    parent_verify_invalidated = invalidated;
+                }
+                Err(err) => {
+                    let warning = format!(
+                        "Warning: child `{}` merged into `{}` at `{}`, but updating/notifying parent integration build `{}` failed: {}",
+                        updated.slug,
+                        updated.target_branch,
+                        &merged_sha[..merged_sha.len().min(10)],
+                        parent.slug,
+                        err
+                    );
+                    let _ = board.post_message("merges", None, "system", &warning, &[]);
+                    parent_update_error = Some(err.to_string());
+                }
+            }
+        }
+
         Ok(MergeApproveResponse {
             build: updated,
             merged_sha,
             target_branch: build.target_branch,
             receipt_id,
             waived_reason: waive_verify.map(ToString::to_string),
+            parent_build_slug,
+            parent_verify_invalidated,
+            parent_update_error,
         })
+    }
+
+    fn notify_parent_integration_landing(
+        &self,
+        board: &mut Board,
+        parent: &Build,
+        child_slug: &str,
+        merged_sha: &str,
+    ) -> Result<bool> {
+        let landing = board.record_integration_child_merged(&parent.id, merged_sha)?;
+        let short_sha = &merged_sha[..merged_sha.len().min(10)];
+        let mut parts = vec![format!(
+            "@lead:{} Child build `{child_slug}` merged into `{}` at `{short_sha}` ({}/{} child builds landed).",
+            parent.slug, parent.branch, landing.landed_children, landing.total_children
+        )];
+        if landing.verify_invalidated {
+            parts.push(format!(
+                "Previous verification (`{}`) is now stale and has been reset (`verify_status` -> `none`).",
+                landing.previous_verify_status
+            ));
+        }
+        parts.push(
+            "Any in-flight review, verification, or acceptance run in the parent worktree is now stale and must be re-run against the new integrated HEAD."
+                .to_string(),
+        );
+        if !landing.active_children.is_empty() {
+            parts.push(format!(
+                "Remaining active child build(s): {}.",
+                landing.active_children.join(", ")
+            ));
+        } else {
+            parts.push(
+                "All child builds have settled. Run `ab verify` plus integration code review and acceptance testing on the integrated HEAD before requesting final merge in `#merges`."
+                    .to_string(),
+            );
+        }
+
+        let parent_ch = build_channel_id(&parent.slug);
+        if board.get_channel(&parent_ch)?.is_none() {
+            bail!("parent build channel `#{parent_ch}` does not exist");
+        }
+        board.post_message(
+            &parent_ch,
+            None,
+            &self.actor,
+            &parts.join(" "),
+            &[Attachment {
+                kind: "commit".to_string(),
+                reference: merged_sha.to_string(),
+            }],
+        )?;
+        Ok(landing.verify_invalidated)
     }
 }
 
