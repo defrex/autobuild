@@ -10,3 +10,4 @@ Short records capturing *why* key architectural decisions were made (or outlinin
 | [`004-implementation-stack.md`](004-implementation-stack.md) | Decided | Rust core (`ab` binary), language-independent extensions, CLI-first / MCP-ready |
 | [`005-local-web-ui.md`](005-local-web-ui.md) | Superseded (partial) | Local Vite Web UI served by `ab` (now opt-in via ADR 006), live file-backed turn streaming, message-first control |
 | [`006-tui-default.md`](006-tui-default.md) | Decided | Native Rust TUI (`ratatui`) as default interface for `ab up` and `ab ui`; Web UI opt-in; fixture & frame-dump harness; reactive Director default & Briefing workflow |
+| [`007-distribution.md`](007-distribution.md) | Decided | GitHub Releases single-binary matrix (`darwin`/`linux-musl`) + `@defrex/autobuild` npm `optionalDependencies` packages (`next` for prereleases, zero `postinstall`) + `cargo binstall` |
