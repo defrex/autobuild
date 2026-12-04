@@ -6,6 +6,7 @@
 pub mod app;
 pub mod composer;
 pub mod data;
+pub mod markdown;
 pub mod terminal;
 pub mod ui;
 
@@ -1482,5 +1483,301 @@ mod tests {
         for (w, h) in [(80, 24), (40, 8), (20, 8), (12, 8), (10, 6)] {
             let _ = render_test_frame(&mut app, w, h);
         }
+    }
+
+    #[test]
+    fn real_board_markdown_feeds_and_director_chat_render_and_scroll_at_120x40_and_80x24() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let mut board = Board::open_and_init(&board_db_path(dir.path())).unwrap();
+        let build = board
+            .create_build(
+                "t-20-markdown-demo",
+                None,
+                "main-v2",
+                "ab/t-20-markdown-demo",
+                "/tmp/wt/t-20",
+                Some("1234567890abcdef"),
+                20,
+            )
+            .unwrap();
+        let build_ch = crate::board::build_channel_id(&build.slug);
+
+        // Set Markdown pinned summaries for both Briefing (`#general`) and `#build-<slug>`.
+        board
+            .set_pinned_summary(
+                "general",
+                "NEEDS YOUR INPUT\n1. Approve *GFM* ~~draft~~ [design](https://example.com/md) for @user",
+            )
+            .unwrap();
+        board
+            .set_pinned_summary(
+                &build_ch,
+                "## Build Status\n- [x] Plan approved\n- [ ] Verify build-<slug>",
+            )
+            .unwrap();
+
+        // Rich Markdown message in `#general` (`@director` chat).
+        board
+            .post_message(
+                "general",
+                None,
+                "director",
+                "## Director Update\n\
+                 Check **bold**, *italic*, ~~old~~, `inline()`, and [docs](https://autobuild.dev) for @user.\n\
+                 - [x] Parsed tables\n\
+                 - [ ] Shipped release\n\n\
+                 > Blockquote note with **emphasis**\n\n\
+                 ```rust\n\
+                 let msg = \"\x1b[31m@lead **raw**\x1b[0m\";\n\
+                 ```\n\n\
+                 | Stage | Status | Notes |\n\
+                 |---|:---:|---:|\n\
+                 | Plan | **ok** | 100% |\n\
+                 | Code | `wip` | 80% |\n\n\
+                 ---\n\
+                 DIRECTOR_CHAT_BOTTOM_MARKER",
+                &[],
+            )
+            .unwrap();
+
+        // Rich Markdown root message + `↳` thread reply in `#build-<slug>`.
+        let root_msg = board
+            .post_message(
+                &build_ch,
+                None,
+                "planner:t-20-markdown-demo",
+                "## Implementation Plan\n\
+                 Run `ab msg post build-<slug>` after checks:\n\
+                 - Top item\n\
+                   - Nested item\n\
+                 - [x] Ready for review\n\
+                 - [ ] Pending verify\n\n\
+                 > Quote from reviewer\n\n\
+                 ```rust\n\
+                 let secret = \"\x1b[32m@director **literal**\x1b[0m\";\n\
+                 ```\n\n\
+                 | Check | Result |\n\
+                 |---|---:|\n\
+                 | fmt | pass |\n\
+                 | clippy | pass |\n\n\
+                 ---\n\
+                 FEED_ROOT_MARKER",
+                &[],
+            )
+            .unwrap();
+        board
+            .post_message(
+                &build_ch,
+                Some(root_msg.id),
+                "coder:t-20-markdown-demo",
+                "Reply to @lead:t-20-markdown-demo with [link](https://example.org/pr) and **wrapped** tail FEED_REPLY_BOTTOM_MARKER",
+                &[],
+            )
+            .unwrap();
+
+        let unreads_before = board.list_channel_unreads("user").unwrap();
+        let wakes_before = board.list_pending_wakes(None).unwrap().len();
+        drop(board);
+
+        let render_app_text = |app: &App, w: u16, h: u16| -> (String, HitRegions) {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            let mut hits = HitRegions::default();
+            terminal
+                .draw(|frame| {
+                    hits = ui::render(frame, app);
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let mut out = Vec::with_capacity(h as usize);
+            for y in 0..h {
+                let mut row = String::with_capacity(w as usize);
+                for x in 0..w {
+                    if let Some(cell) = buf.cell((x, y)) {
+                        row.push_str(cell.symbol());
+                    }
+                }
+                out.push(row.trim_end().to_string());
+            }
+            (out.join("\n"), hits)
+        };
+
+        for (w, h) in [(120, 40), (80, 24)] {
+            let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
+            let mut app = App::new(None, None);
+            let snap = loader.load_full(app.active_feed_load_target()).unwrap();
+            app.apply_snapshot(snap);
+
+            // 1. Build mode: Briefing + `@director` chat follow_bottom shows bottom marker + table + zero ANSI leaks.
+            let (build_bottom, hits) = render_app_text(&app, w, h);
+            app.sync_layout_metrics(&hits);
+            assert!(
+                !build_bottom.contains('\x1b'),
+                "raw ANSI leaked in Build mode at {w}x{h}:\n{build_bottom}"
+            );
+            assert!(
+                build_bottom.contains("DIRECTOR_CHAT_BOTTOM_MARKER"),
+                "follow_bottom clipped @director chat bottom at {w}x{h}:\n{build_bottom}"
+            );
+            assert!(
+                build_bottom.contains("Code") && build_bottom.contains("80%"),
+                "missing GFM table body row in @director chat at {w}x{h}:\n{build_bottom}"
+            );
+            assert!(
+                build_bottom.contains("GFM") && build_bottom.contains("https://example.com/md"),
+                "missing Briefing GFM inline markdown at {w}x{h}:\n{build_bottom}"
+            );
+
+            // Scroll `@director` chat up 1 tick (3 rows) via mouse wheel to verify the GFM table header rule `┼`.
+            let chat_rect = hits.director_chat_pane.expect("director_chat_pane");
+            app.handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::ScrollUp,
+                    column: chat_rect.x + 2,
+                    row: chat_rect.y + 1,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &hits,
+            );
+            let (build_mid, _) = render_app_text(&app, w, h);
+            assert!(
+                build_mid.contains("┼"),
+                "missing GFM table header rule `┼` after scrolling @director chat at {w}x{h}:\n{build_mid}"
+            );
+
+            // Scroll `@director` chat to top via mouse wheel up, then back to bottom via `G`.
+            for _ in 0..30 {
+                app.handle_mouse(
+                    MouseEvent {
+                        kind: MouseEventKind::ScrollUp,
+                        column: chat_rect.x + 2,
+                        row: chat_rect.y + 1,
+                        modifiers: KeyModifiers::NONE,
+                    },
+                    &hits,
+                );
+            }
+            let (build_top, _) = render_app_text(&app, w, h);
+            assert!(
+                build_top.contains("Director Update") && !build_top.contains("## Director Update"),
+                "heading should render cleanly at top of @director chat at {w}x{h}:\n{build_top}"
+            );
+            if h >= 30 {
+                assert!(
+                    build_top.contains("[x] Parsed tables")
+                        && build_top.contains("[ ] Shipped release"),
+                    "tasklists missing in @director chat at {w}x{h}:\n{build_top}"
+                );
+            } else {
+                // At 80x24 the stacked chat pane is only 4 rows tall; scroll down 1 tick to see tasklists.
+                app.handle_mouse(
+                    MouseEvent {
+                        kind: MouseEventKind::ScrollDown,
+                        column: chat_rect.x + 2,
+                        row: chat_rect.y + 1,
+                        modifiers: KeyModifiers::NONE,
+                    },
+                    &hits,
+                );
+                let (build_top_next, _) = render_app_text(&app, w, h);
+                assert!(
+                    build_top_next.contains("[x] Parsed tables")
+                        && build_top_next.contains("[ ] Shipped release"),
+                    "tasklists missing after scrolling down in 80x24 @director chat:\n{build_top_next}"
+                );
+            }
+
+            app.focus = FocusPane::DirectorChat;
+            app.handle_key(parse_key_sequence("G").unwrap()[0]);
+            let (build_back_bottom, _) = render_app_text(&app, w, h);
+            assert!(
+                build_back_bottom.contains("DIRECTOR_CHAT_BOTTOM_MARKER"),
+                "`G` should jump @director chat back to bottom at {w}x{h}:\n{build_back_bottom}"
+            );
+
+            // 2. Feed mode: open `#build-t-20-markdown-demo` (Enter on the single build).
+            app.focus = FocusPane::Builds;
+            let act = app.handle_key(parse_key_sequence("Enter").unwrap()[0]);
+            assert_eq!(act, AppAction::SelectionChanged);
+            let snap = loader.load_full(app.active_feed_load_target()).unwrap();
+            app.apply_snapshot(snap);
+
+            let (feed_bottom, feed_hits) = render_app_text(&app, w, h);
+            app.sync_layout_metrics(&feed_hits);
+            assert!(
+                !feed_bottom.contains('\x1b'),
+                "raw ANSI leaked in Feed mode at {w}x{h}:\n{feed_bottom}"
+            );
+            assert!(
+                feed_bottom.contains("↳") && feed_bottom.contains("FEED_REPLY_BOTTOM_MARKER"),
+                "missing thread reply marker/tail at bottom of Feed at {w}x{h}:\n{feed_bottom}"
+            );
+            assert!(
+                feed_bottom.contains("https://example.org/pr"),
+                "missing link URL in reply at {w}x{h}:\n{feed_bottom}"
+            );
+            assert!(
+                feed_bottom.contains("┼"),
+                "missing GFM table separator in Feed at {w}x{h}:\n{feed_bottom}"
+            );
+
+            // Scroll Feed view to top with `k` presses and verify pinned summary + top blocks.
+            app.feed_modal_focus = FeedModalFocus::View;
+            let k_key = parse_key_sequence("k").unwrap()[0];
+            for _ in 0..50 {
+                app.handle_key(k_key);
+            }
+            let (feed_top, _) = render_app_text(&app, w, h);
+            assert!(
+                feed_top.contains("Pinned:") && feed_top.contains("Build Status"),
+                "missing multi-line Markdown pinned summary at top of Feed at {w}x{h}:\n{feed_top}"
+            );
+            assert!(
+                feed_top.contains("build-<slug>"),
+                "raw HTML `<slug>` placeholder lost in Feed at {w}x{h}:\n{feed_top}"
+            );
+            assert!(
+                feed_top.contains("Implementation Plan")
+                    && !feed_top.contains("## Implementation Plan"),
+                "heading raw hashes leaked in Feed at {w}x{h}:\n{feed_top}"
+            );
+
+            // Scroll slightly down via `j` to verify blockquote & code block bars render cleanly.
+            let j_key = parse_key_sequence("j").unwrap()[0];
+            for _ in 0..8 {
+                app.handle_key(j_key);
+            }
+            let (feed_mid, _) = render_app_text(&app, w, h);
+            assert!(
+                feed_mid.contains("▎") && feed_mid.contains("│"),
+                "missing blockquote `▎` or code `│` bar in Feed at {w}x{h}:\n{feed_mid}"
+            );
+            assert!(
+                !feed_mid.contains("[32m"),
+                "ANSI CSI params leaked from fenced code block at {w}x{h}:\n{feed_mid}"
+            );
+
+            // Jump back to bottom with `G`.
+            app.handle_key(parse_key_sequence("G").unwrap()[0]);
+            let (feed_end, _) = render_app_text(&app, w, h);
+            assert!(
+                feed_end.contains("FEED_REPLY_BOTTOM_MARKER"),
+                "`G` should jump Feed back to bottom at {w}x{h}:\n{feed_end}"
+            );
+        }
+
+        // Rendering & scrolling must stay strictly read-only.
+        let board_after = Board::open(&board_db_path(dir.path())).unwrap();
+        assert_eq!(
+            board_after.list_channel_unreads("user").unwrap(),
+            unreads_before
+        );
+        assert_eq!(
+            board_after.list_pending_wakes(None).unwrap().len(),
+            wakes_before
+        );
     }
 }

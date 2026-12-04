@@ -8,8 +8,6 @@
 //! - Full-screen Feed mode (`#channels` + running `@agents`, zero unread badges) toggled
 //!   via `f` or `Enter`/double-click on a build
 
-use std::collections::HashMap;
-
 use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
@@ -17,7 +15,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph, Wrap};
 
-use crate::board::queries::extract_mention_token;
 use crate::board::{Build, Message};
 use crate::stream::TurnStreamEvent;
 
@@ -27,6 +24,7 @@ use super::app::{
 };
 use super::composer::ComposerGeometry;
 use super::data::{FeedLoadTarget, LoadedVerifyReceipt};
+use super::markdown::{self, MarkdownOptions};
 
 /// Minimum terminal width to render Briefing and `@director` chat side-by-side;
 /// narrower terminals stack them vertically automatically.
@@ -923,9 +921,12 @@ fn render_briefing_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hit
                             .fg(Color::Yellow)
                             .add_modifier(Modifier::BOLD),
                     )];
-                    spans.extend(parse_inline_markdown(
+                    spans.extend(markdown::render_inline_markdown(
                         rest,
-                        Style::default().fg(Color::White),
+                        MarkdownOptions {
+                            base_style: Style::default().fg(Color::White),
+                            allowed_mentions: None,
+                        },
                     ));
                     lines.push(Line::from(spans));
                 } else if let Some(rest) = trimmed
@@ -935,9 +936,12 @@ fn render_briefing_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hit
                 {
                     let mut spans =
                         vec![Span::styled("  • ", Style::default().fg(Color::DarkGray))];
-                    spans.extend(parse_inline_markdown(
+                    spans.extend(markdown::render_inline_markdown(
                         rest,
-                        Style::default().fg(Color::Gray),
+                        MarkdownOptions {
+                            base_style: Style::default().fg(Color::Gray),
+                            allowed_mentions: None,
+                        },
                     ));
                     lines.push(Line::from(spans));
                 } else {
@@ -947,7 +951,13 @@ fn render_briefing_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hit
                         Color::Gray
                     });
                     let mut spans = vec![Span::styled("  ", base)];
-                    spans.extend(parse_inline_markdown(trimmed, base));
+                    spans.extend(markdown::render_inline_markdown(
+                        trimmed,
+                        MarkdownOptions {
+                            base_style: base,
+                            allowed_mentions: None,
+                        },
+                    ));
                     lines.push(Line::from(spans));
                 }
             }
@@ -1013,7 +1023,7 @@ fn render_director_chat_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mu
         return;
     }
 
-    let lines = render_message_lines(&app.director_messages);
+    let lines = render_message_lines(&app.director_messages, inner.width as usize);
     hits.director_chat_max_scroll = render_scrollable_lines(
         frame,
         inner,
@@ -1023,7 +1033,7 @@ fn render_director_chat_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mu
     );
 }
 
-fn render_message_lines(messages: &[Message]) -> Vec<Line<'static>> {
+fn render_message_lines(messages: &[Message], width: usize) -> Vec<Line<'static>> {
     if messages.is_empty() {
         return vec![Line::from(Span::styled(
             "(no messages)",
@@ -1069,37 +1079,15 @@ fn render_message_lines(messages: &[Message]) -> Vec<Line<'static>> {
         lines.push(Line::from(header_spans));
 
         let body_indent = if is_reply { "      " } else { "  " };
-        let mut open_fence: Option<CodeFence> = None;
-        for body_line in m.body.lines() {
-            if let Some(fence) = open_fence {
-                if is_fence_close(body_line, fence) {
-                    open_fence = None;
-                    lines.push(Line::from(Span::styled(
-                        format!("{body_indent}{body_line}"),
-                        Style::default().fg(Color::DarkGray),
-                    )));
-                } else {
-                    lines.push(Line::from(vec![
-                        Span::raw(body_indent),
-                        Span::styled(body_line.to_string(), Style::default().fg(Color::Yellow)),
-                    ]));
-                }
-            } else if let Some(fence) = parse_fence_open(body_line) {
-                open_fence = Some(fence);
-                lines.push(Line::from(Span::styled(
-                    format!("{body_indent}{body_line}"),
-                    Style::default().fg(Color::DarkGray),
-                )));
-            } else {
-                let mut spans = vec![Span::raw(body_indent)];
-                spans.extend(parse_inline_markdown_with_mentions(
-                    body_line,
-                    Style::default(),
-                    Some(&m.mentions),
-                ));
-                lines.push(Line::from(spans));
-            }
-        }
+        lines.extend(markdown::render_markdown_lines(
+            &m.body,
+            body_indent,
+            width,
+            MarkdownOptions {
+                base_style: Style::default(),
+                allowed_mentions: Some(&m.mentions),
+            },
+        ));
     }
     lines
 }
@@ -1424,7 +1412,10 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                     content_area
                 };
 
-                let lines = render_message_lines(&app.loaded_channel_messages);
+                let lines = render_message_lines(
+                    &app.loaded_channel_messages,
+                    messages_area.width as usize,
+                );
                 hits.modal_view_max_scroll = render_scrollable_lines(
                     frame,
                     messages_area,
@@ -1968,7 +1959,7 @@ fn wrap_styled_spans(spans: Vec<Span<'static>>, max_width: usize) -> Vec<Line<'s
 
     let push_segments = |out: &mut Vec<Span<'static>>, segs: &[(String, Style)]| {
         for (text, style) in segs {
-            push_merged_span(out, text, *style);
+            markdown::push_merged_span(out, text, *style);
         }
     };
 
@@ -2029,7 +2020,7 @@ fn wrap_styled_spans(spans: Vec<Span<'static>>, max_width: usize) -> Vec<Line<'s
                     let ch_w = char_display_width(ch);
                     if (!cur_spans.is_empty() || !buf.is_empty()) && cur_w + ch_w > max_width {
                         if !buf.is_empty() {
-                            push_merged_span(&mut cur_spans, &buf, style);
+                            markdown::push_merged_span(&mut cur_spans, &buf, style);
                             buf.clear();
                         }
                         lines.push(Line::from(std::mem::take(&mut cur_spans)));
@@ -2039,7 +2030,7 @@ fn wrap_styled_spans(spans: Vec<Span<'static>>, max_width: usize) -> Vec<Line<'s
                     cur_w += ch_w;
                 }
                 if !buf.is_empty() {
-                    push_merged_span(&mut cur_spans, &buf, style);
+                    markdown::push_merged_span(&mut cur_spans, &buf, style);
                 }
             }
         }
@@ -2077,7 +2068,7 @@ fn truncate_line_with_ellipsis(
             let ch_w = char_display_width(ch);
             if cur_w + ch_w > limit {
                 if !acc.is_empty() {
-                    push_merged_span(&mut kept, &acc, style);
+                    markdown::push_merged_span(&mut kept, &acc, style);
                 }
                 break 'outer;
             }
@@ -2085,7 +2076,7 @@ fn truncate_line_with_ellipsis(
             cur_w += ch_w;
         }
         if !acc.is_empty() {
-            push_merged_span(&mut kept, &acc, style);
+            markdown::push_merged_span(&mut kept, &acc, style);
         }
     }
 
@@ -2101,7 +2092,7 @@ fn truncate_line_with_ellipsis(
         }
     }
 
-    push_merged_span(&mut kept, "…", ellipsis_style);
+    markdown::push_merged_span(&mut kept, "…", ellipsis_style);
     Line::from(kept)
 }
 
@@ -2111,7 +2102,7 @@ fn build_pinned_summary_lines(
     max_text_rows: usize,
 ) -> Vec<Line<'static>> {
     let trimmed = summary.trim();
-    if trimmed.is_empty() || max_width == 0 {
+    if trimmed.is_empty() || max_width == 0 || max_text_rows == 0 {
         return Vec::new();
     }
 
@@ -2119,16 +2110,36 @@ fn build_pinned_summary_lines(
     let label_style = Style::default()
         .fg(Color::Yellow)
         .add_modifier(Modifier::BOLD);
+    let md_opts = MarkdownOptions {
+        base_style,
+        allowed_mentions: None,
+    };
 
-    let mut wrapped: Vec<Line<'static>> = Vec::new();
-    for (idx, raw_line) in trimmed.lines().enumerate() {
-        let mut spans = Vec::new();
-        if idx == 0 {
-            spans.push(Span::styled("Pinned: ", label_style));
+    let mut wrapped: Vec<Line<'static>> = if !trimmed.contains('\n') {
+        let mut spans = vec![Span::styled("Pinned: ", label_style)];
+        spans.extend(markdown::render_inline_markdown(trimmed, md_opts));
+        wrap_styled_spans(spans, max_width)
+    } else if max_text_rows == 1 {
+        // When only a single text row fits (tiny terminal height), place the first
+        // rendered Markdown line inline after `Pinned: ` so the banner shows real
+        // summary text + `…` instead of a bare `Pinned:…` label.
+        let md_lines = markdown::render_markdown_lines(trimmed, "", max_width, md_opts);
+        let mut spans = vec![Span::styled("Pinned: ", label_style)];
+        if let Some(first) = md_lines.first() {
+            spans.extend(first.spans.iter().cloned());
         }
-        spans.extend(parse_inline_markdown(raw_line, base_style));
-        wrapped.extend(wrap_styled_spans(spans, max_width));
-    }
+        let mut lines = wrap_styled_spans(spans, max_width);
+        if md_lines.len() > 1 && lines.len() <= 1 {
+            lines.push(Line::default());
+        }
+        lines
+    } else {
+        let mut lines = wrap_styled_spans(vec![Span::styled("Pinned:", label_style)], max_width);
+        lines.extend(markdown::render_markdown_lines(
+            trimmed, "  ", max_width, md_opts,
+        ));
+        lines
+    };
 
     if wrapped.len() > max_text_rows {
         wrapped.truncate(max_text_rows);
@@ -2179,320 +2190,6 @@ fn format_duration_ms(ms: u64) -> String {
         let secs = ms / 1000;
         format!("{}m{:02}s", secs / 60, secs % 60)
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct CodeFence {
-    marker: char,
-    len: usize,
-}
-
-fn parse_fence_open(line: &str) -> Option<CodeFence> {
-    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
-    if leading_spaces > 3 {
-        return None;
-    }
-    let rest = &line[leading_spaces..];
-    let first = rest.chars().next()?;
-    if first != '`' && first != '~' {
-        return None;
-    }
-    let len = rest.bytes().take_while(|&b| b == first as u8).count();
-    if len < 3 {
-        return None;
-    }
-    if first == '`' && rest[len..].contains('`') {
-        return None;
-    }
-    Some(CodeFence { marker: first, len })
-}
-
-fn is_fence_close(line: &str, open: CodeFence) -> bool {
-    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
-    if leading_spaces > 3 {
-        return false;
-    }
-    let rest = &line[leading_spaces..];
-    let count = rest.bytes().take_while(|&b| b == open.marker as u8).count();
-    count >= open.len && rest[count..].trim().is_empty()
-}
-
-struct BacktickIndex {
-    runs_by_len: HashMap<usize, Vec<(usize, usize)>>,
-    by_start: HashMap<usize, (usize, usize)>,
-}
-
-impl BacktickIndex {
-    fn build(input: &str) -> Self {
-        let mut runs_by_len: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
-        let mut by_start: HashMap<usize, (usize, usize)> = HashMap::new();
-        let bytes = input.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'`' {
-                let start = i;
-                while i < bytes.len() && bytes[i] == b'`' {
-                    i += 1;
-                }
-                let len = i - start;
-                let list = runs_by_len.entry(len).or_default();
-                let idx = list.len();
-                list.push((start, i));
-                by_start.insert(start, (len, idx));
-            } else {
-                i += 1;
-            }
-        }
-        Self {
-            runs_by_len,
-            by_start,
-        }
-    }
-
-    fn matching_close(&self, start: usize) -> Option<(usize, usize, usize)> {
-        let &(len, idx) = self.by_start.get(&start)?;
-        let list = self.runs_by_len.get(&len)?;
-        let &(_, open_end) = list.get(idx)?;
-        let &(close_start, close_end) = list.get(idx + 1)?;
-        Some((open_end, close_start, close_end))
-    }
-
-    fn run_end(&self, start: usize) -> Option<usize> {
-        let &(len, idx) = self.by_start.get(&start)?;
-        let list = self.runs_by_len.get(&len)?;
-        list.get(idx).map(|&(_, end)| end)
-    }
-}
-
-/// Parses lightweight inline Markdown (`**bold**`, `` `inline code` ``, and `@mentions`)
-/// into styled ratatui [`Span`]s in linear O(n) time without breaking UTF-8 boundaries.
-pub(crate) fn parse_inline_markdown(input: &str, base_style: Style) -> Vec<Span<'static>> {
-    parse_inline_markdown_with_mentions(input, base_style, None)
-}
-
-/// Same as [`parse_inline_markdown`], optionally gating `@mention` highlights to handles
-/// present in `allowed_mentions` (e.g., `Message.mentions`) so highlighted channel mentions
-/// match Board mention routing exactly.
-pub(crate) fn parse_inline_markdown_with_mentions(
-    input: &str,
-    base_style: Style,
-    allowed_mentions: Option<&[String]>,
-) -> Vec<Span<'static>> {
-    let mut out = Vec::new();
-    parse_inline_markdown_inner(input, base_style, true, allowed_mentions, &mut out);
-    out
-}
-
-fn parse_inline_markdown_inner(
-    input: &str,
-    base_style: Style,
-    allow_bold: bool,
-    allowed_mentions: Option<&[String]>,
-    out: &mut Vec<Span<'static>>,
-) {
-    if input.is_empty() {
-        return;
-    }
-
-    let bt_index = if input.contains('`') {
-        Some(BacktickIndex::build(input))
-    } else {
-        None
-    };
-
-    let code_style = {
-        let mut s = Style::default().fg(Color::Yellow);
-        if base_style.add_modifier.contains(Modifier::BOLD) {
-            s = s.add_modifier(Modifier::BOLD);
-        }
-        s
-    };
-
-    let bytes = input.as_bytes();
-    let mut pos = 0usize;
-    let mut plain_start = 0usize;
-    let mut no_more_bold_closer = false;
-
-    while pos < bytes.len() {
-        // 1. Inline code (highest precedence)
-        if bytes[pos] == b'`'
-            && let Some(index) = bt_index.as_ref()
-        {
-            if let Some((open_end, close_start, close_end)) = index.matching_close(pos) {
-                push_plain_with_mentions(
-                    &input[plain_start..pos],
-                    base_style,
-                    allowed_mentions,
-                    out,
-                );
-                push_merged_span(out, &input[open_end..close_start], code_style);
-                pos = close_end;
-                plain_start = pos;
-                continue;
-            }
-            if let Some(run_end) = index.run_end(pos) {
-                pos = run_end;
-                continue;
-            }
-        }
-
-        // 2. Bold (`**...**`)
-        if allow_bold
-            && !no_more_bold_closer
-            && pos + 1 < bytes.len()
-            && bytes[pos] == b'*'
-            && bytes[pos + 1] == b'*'
-        {
-            let content_start = pos + 2;
-            let is_left_flanking = input[content_start..]
-                .chars()
-                .next()
-                .is_some_and(|c| !c.is_whitespace());
-            if is_left_flanking {
-                if let Some(close_pos) = find_bold_closer(input, content_start, bt_index.as_ref()) {
-                    push_plain_with_mentions(
-                        &input[plain_start..pos],
-                        base_style,
-                        allowed_mentions,
-                        out,
-                    );
-                    let mut bold_style = base_style.add_modifier(Modifier::BOLD);
-                    if bold_style.fg == Some(Color::Gray) {
-                        bold_style = bold_style.fg(Color::White);
-                    }
-                    parse_inline_markdown_inner(
-                        &input[content_start..close_pos],
-                        bold_style,
-                        false,
-                        allowed_mentions,
-                        out,
-                    );
-                    pos = close_pos + 2;
-                    plain_start = pos;
-                    continue;
-                } else {
-                    no_more_bold_closer = true;
-                }
-            }
-            pos += 2;
-            continue;
-        }
-
-        let ch = input[pos..].chars().next().unwrap();
-        pos += ch.len_utf8();
-    }
-
-    push_plain_with_mentions(&input[plain_start..], base_style, allowed_mentions, out);
-}
-
-fn find_bold_closer(
-    input: &str,
-    content_start: usize,
-    bt: Option<&BacktickIndex>,
-) -> Option<usize> {
-    let bytes = input.as_bytes();
-    let mut i = content_start;
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            if let Some(index) = bt {
-                if let Some((_, _, close_end)) = index.matching_close(i) {
-                    i = close_end;
-                    continue;
-                }
-                if let Some(run_end) = index.run_end(i) {
-                    i = run_end;
-                    continue;
-                }
-            }
-            i += 1;
-            continue;
-        }
-        if i > content_start && i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'*' {
-            if let Some(prev_ch) = input[content_start..i].chars().next_back()
-                && !prev_ch.is_whitespace()
-            {
-                return Some(i);
-            }
-            i += 2;
-            continue;
-        }
-        let ch = input[i..].chars().next()?;
-        i += ch.len_utf8();
-    }
-    None
-}
-
-fn push_plain_with_mentions(
-    seg: &str,
-    base_style: Style,
-    allowed_mentions: Option<&[String]>,
-    out: &mut Vec<Span<'static>>,
-) {
-    if seg.is_empty() {
-        return;
-    }
-    if !seg.contains('@') {
-        push_merged_span(out, seg, base_style);
-        return;
-    }
-
-    let mention_style = Style::default()
-        .fg(Color::Cyan)
-        .add_modifier(Modifier::BOLD);
-
-    let mut idx = 0usize;
-    while idx < seg.len() {
-        let ch = seg[idx..].chars().next().unwrap();
-        if ch.is_whitespace() {
-            let start = idx;
-            idx += ch.len_utf8();
-            while idx < seg.len() {
-                let c = seg[idx..].chars().next().unwrap();
-                if !c.is_whitespace() {
-                    break;
-                }
-                idx += c.len_utf8();
-            }
-            push_merged_span(out, &seg[start..idx], base_style);
-        } else {
-            let start = idx;
-            idx += ch.len_utf8();
-            while idx < seg.len() {
-                let c = seg[idx..].chars().next().unwrap();
-                if c.is_whitespace() {
-                    break;
-                }
-                idx += c.len_utf8();
-            }
-            let token = &seg[start..idx];
-            if let Some((range, handle)) = extract_mention_token(token)
-                && allowed_mentions.is_none_or(|allowed| allowed.iter().any(|m| m == handle))
-            {
-                if range.start > 0 {
-                    push_merged_span(out, &token[..range.start], base_style);
-                }
-                push_merged_span(out, &token[range.start..range.end], mention_style);
-                if range.end < token.len() {
-                    push_merged_span(out, &token[range.end..], base_style);
-                }
-            } else {
-                push_merged_span(out, token, base_style);
-            }
-        }
-    }
-}
-
-fn push_merged_span(out: &mut Vec<Span<'static>>, text: &str, style: Style) {
-    if text.is_empty() {
-        return;
-    }
-    if let Some(last) = out.last_mut()
-        && last.style == style
-    {
-        last.content.to_mut().push_str(text);
-        return;
-    }
-    out.push(Span::styled(text.to_string(), style));
 }
 
 fn build_header_status_badge(status: &str, compact: bool) -> Option<(&'static str, Style)> {
@@ -3010,6 +2707,23 @@ mod tests {
         }
     }
 
+    fn make_reply_message(body: &str, thread_id: i64) -> Message {
+        let mut msg = make_message(body);
+        msg.id = thread_id + 1;
+        msg.thread_id = Some(thread_id);
+        msg
+    }
+
+    fn inline_md(input: &str, base_style: Style) -> Vec<Span<'static>> {
+        markdown::render_inline_markdown(
+            input,
+            MarkdownOptions {
+                base_style,
+                allowed_mentions: None,
+            },
+        )
+    }
+
     fn spans_text(spans: &[Span<'_>]) -> String {
         spans.iter().map(|s| s.content.as_ref()).collect()
     }
@@ -3017,7 +2731,7 @@ mod tests {
     #[test]
     fn parse_inline_markdown_styles_bold_code_and_mentions() {
         let base = Style::default().fg(Color::Gray);
-        let spans = parse_inline_markdown(
+        let spans = inline_md(
             "Check **status** in `src/tui/ui.rs` with @lead:t-103-webhook-retry-backoff!",
             base,
         );
@@ -3051,7 +2765,7 @@ mod tests {
         let base = Style::default();
 
         // Inline code suppresses **bold** and @mention.
-        let spans = parse_inline_markdown("Run `**not bold** @director` now", base);
+        let spans = inline_md("Run `**not bold** @director` now", base);
         let code = spans
             .iter()
             .find(|s| s.content == "**not bold** @director")
@@ -3060,12 +2774,12 @@ mod tests {
         assert!(!spans.iter().any(|s| s.style.fg == Some(Color::Cyan)));
 
         // Multi-backtick code span preserves inner single backticks.
-        let spans = parse_inline_markdown("Use ``a `b` c`` here", base);
+        let spans = inline_md("Use ``a `b` c`` here", base);
         let code = spans.iter().find(|s| s.content == "a `b` c").unwrap();
         assert_eq!(code.style.fg, Some(Color::Yellow));
 
         // Bold containing inline code (even with `**` inside code) and @mention.
-        let spans = parse_inline_markdown("**ping @user with `x ** y` ok**", base);
+        let spans = inline_md("**ping @user with `x ** y` ok**", base);
         assert_eq!(spans_text(&spans), "ping @user with x ** y ok");
         let mention = spans.iter().find(|s| s.content == "@user").unwrap();
         assert_eq!(mention.style.fg, Some(Color::Cyan));
@@ -3089,13 +2803,19 @@ mod tests {
             "@",
             "@.",
         ] {
-            let spans = parse_inline_markdown(input, base);
+            let spans = inline_md(input, base);
             assert_eq!(spans_text(&spans), input, "input `{input}` lost characters");
             assert!(
                 spans.iter().all(|s| s.style == base),
                 "expected plain style for `{input}`, got {spans:?}"
             );
         }
+
+        // CommonMark backslash escapes and HTML entities decode cleanly.
+        assert_eq!(
+            spans_text(&inline_md(r"\*literal\* &amp; ok", base)),
+            "*literal* & ok"
+        );
     }
 
     #[test]
@@ -3103,9 +2823,15 @@ mod tests {
         let base = Style::default();
 
         // Non-routable tokens must NOT highlight as mentions.
-        for input in ["@bad/slug", "@lead's", "@lead—see", "user@example.com"] {
-            let spans = parse_inline_markdown(input, base);
-            assert_eq!(spans_text(&spans), input);
+        for input in [
+            "@bad/slug",
+            "@lead's",
+            "@lead—see",
+            "user@example.com",
+            "**@lead**",
+            "foo**@user**",
+        ] {
+            let spans = inline_md(input, base);
             assert!(
                 !spans.iter().any(|s| s.style.fg == Some(Color::Cyan)),
                 "unexpected mention highlight in `{input}`: {spans:?}"
@@ -3113,7 +2839,7 @@ mod tests {
         }
 
         // Routable tokens keep leading/trailing punctuation plain while styling `@handle`.
-        let spans = parse_inline_markdown("Ask (@user), or @director: please.", base);
+        let spans = inline_md("Ask (@user), or @director: please.", base);
         assert_eq!(spans_text(&spans), "Ask (@user), or @director: please.");
         let cyan: Vec<&str> = spans
             .iter()
@@ -3126,7 +2852,7 @@ mod tests {
     #[test]
     fn render_message_lines_gates_mentions_and_handles_backtick_and_tilde_fences() {
         let msg_tilde = make_message("~~~text\n@lead **bold**\n~~~\nOutside @director");
-        let lines = render_message_lines(&[msg_tilde]);
+        let lines = render_message_lines(&[msg_tilde], 80);
 
         // Inside ~~~ fence: `@lead` is NOT highlighted cyan, line rendered as fenced code (Yellow).
         let fenced_line = lines
@@ -3159,22 +2885,30 @@ mod tests {
         );
 
         // Unclosed fence in message 1 must NOT bleed into message 2; blockquote-nested
-        // fence mention omitted from `m.mentions` by Board's CommonMark stripper is also
-        // never highlighted because `render_message_lines` gates mentions on `m.mentions`.
+        // fence renders with blockquote bar + code bar and never highlights `@lead` Cyan.
         let m1 = make_message("```\n@lead unclosed");
         let m2 = make_message("> ~~~\n> @lead\n> ~~~\nNow **bold** and @user");
         assert_eq!(m2.mentions, vec!["user"]);
-        let lines = render_message_lines(&[m1, m2]);
+        let lines = render_message_lines(&[m1, m2], 80);
         let bq_fenced_line = lines
             .iter()
-            .find(|l| l.spans.iter().any(|s| s.content.contains("> @lead")))
+            .find(|l| {
+                let t = spans_text(&l.spans);
+                t.contains("▎ ") && t.contains("│ ") && t.contains("@lead")
+            })
             .expect("blockquote fenced line");
         assert!(
             !bq_fenced_line
                 .spans
                 .iter()
-                .any(|s| s.style.fg == Some(Color::Cyan)),
+                .any(|s| s.content.contains("@lead") && s.style.fg == Some(Color::Cyan)),
             "blockquote-fenced @lead was not routed by Board and must not be highlighted"
+        );
+        assert!(
+            bq_fenced_line
+                .spans
+                .iter()
+                .any(|s| s.content.contains("@lead") && s.style.fg == Some(Color::Yellow))
         );
         let recovered = lines
             .iter()
@@ -3195,10 +2929,139 @@ mod tests {
     }
 
     #[test]
+    fn render_message_lines_preserves_thread_reply_indentation_for_wrapped_blocks() {
+        let root = make_message("Root message body");
+        let reply = make_reply_message(
+            "## Reply Heading\n- Wrapped reply item with several words to force wrapping\n\n```sh\necho ok\n```",
+            1,
+        );
+        let lines = render_message_lines(&[root, reply], 36);
+        let rendered: Vec<String> = lines.iter().map(|l| spans_text(&l.spans)).collect();
+
+        let root_body = rendered
+            .iter()
+            .find(|l| l.contains("Root message"))
+            .unwrap();
+        assert!(
+            root_body.starts_with("  Root"),
+            "root indent: {root_body:?}"
+        );
+
+        let reply_hdr_idx = rendered
+            .iter()
+            .position(|l| l.starts_with("  ↳ "))
+            .expect("reply header");
+        for l in &rendered[reply_hdr_idx + 1..] {
+            if !l.is_empty() {
+                assert!(
+                    l.starts_with("      "),
+                    "every non-empty reply body line must preserve 6-space indent: {l:?}"
+                );
+            }
+        }
+        for l in &lines[reply_hdr_idx + 1..] {
+            assert!(
+                l.width() <= 36,
+                "reply line overflowed 36 cols: {:?}",
+                spans_text(&l.spans)
+            );
+        }
+    }
+
+    #[test]
+    fn briefing_pane_keeps_structured_headers_and_renders_gfm_inline_markdown() {
+        let mut app = App::new(None, None);
+        app.director_briefing = Some(
+            "NEEDS YOUR INPUT\n1. Review *italic* and ~~old~~ [spec](https://example.com) with @user\n\nFYI\n- **Done** `cargo test` in build-<slug>".to_string(),
+        );
+        let buf = render_app_buffer(&app, 120, 32);
+        let text = buffer_to_string(&buf);
+        assert!(text.contains("NEEDS YOUR INPUT"), "missing header:\n{text}");
+        assert!(
+            text.contains("1. Review italic and old spec")
+                && text.contains("(https://example.com) with @user"),
+            "missing formatted item:\n{text}"
+        );
+        assert!(text.contains("FYI"), "missing FYI header:\n{text}");
+        assert!(
+            text.contains("• Done cargo test in build-<slug>"),
+            "missing FYI bullet:\n{text}"
+        );
+
+        // Verify NEEDS YOUR INPUT keeps Red+Bold styling and `1.` keeps Yellow+Bold styling.
+        let hdr_pos = find_substring_pos(&buf, "NEEDS YOUR INPUT").unwrap();
+        let hdr_cell = buf.cell(hdr_pos).unwrap();
+        assert_eq!(hdr_cell.fg, Color::Red);
+        assert!(hdr_cell.modifier.contains(Modifier::BOLD));
+
+        let num_pos = find_substring_pos(&buf, "1. Review").unwrap();
+        let num_cell = buf.cell(num_pos).unwrap();
+        assert_eq!(num_cell.fg, Color::Yellow);
+        assert!(num_cell.modifier.contains(Modifier::BOLD));
+
+        let italic_pos = find_substring_pos(&buf, "italic").unwrap();
+        assert!(
+            buf.cell(italic_pos)
+                .unwrap()
+                .modifier
+                .contains(Modifier::ITALIC)
+        );
+
+        let strike_pos = find_substring_pos(&buf, "old").unwrap();
+        assert!(
+            buf.cell(strike_pos)
+                .unwrap()
+                .modifier
+                .contains(Modifier::CROSSED_OUT)
+        );
+    }
+
+    #[test]
+    fn feed_view_renders_single_line_and_multiline_markdown_pinned_summaries() {
+        use super::super::data::TuiChannelSummary;
+
+        let mut app = App::new(None, None);
+        app.feeds_open = true;
+        app.channels = vec![TuiChannelSummary {
+            id: "build-demo".to_string(),
+            kind: "build".to_string(),
+            build_id: None,
+            pinned_summary: Some("Stage: **coding** | see [plan](https://example.com)".to_string()),
+        }];
+        app.selected_feed = FeedLoadTarget::Channel("build-demo".to_string());
+        app.loaded_channel_id = Some("build-demo".to_string());
+        app.loaded_channel_pinned_summary =
+            Some("Stage: **coding** | see [plan](https://example.com)".to_string());
+
+        let single = buffer_to_string(&render_app_buffer(&app, 120, 24));
+        assert!(
+            single.contains("Pinned: Stage: coding | see plan (https://example.com)"),
+            "expected compact single-line pinned summary:\n{single}"
+        );
+
+        // Multi-line pinned summary uses block renderer under `Pinned:`.
+        app.loaded_channel_pinned_summary =
+            Some("## Build Summary\n- [x] Plan approved\n- [ ] Coding".to_string());
+        let multi = buffer_to_string(&render_app_buffer(&app, 120, 24));
+        assert!(
+            multi.contains("Pinned:"),
+            "missing Pinned: header:\n{multi}"
+        );
+        assert!(
+            multi.contains("Build Summary") && !multi.contains("## Build Summary"),
+            "expected rendered heading in multi-line pinned summary:\n{multi}"
+        );
+        assert!(
+            multi.contains("[x] Plan approved") && multi.contains("[ ] Coding"),
+            "expected rendered tasklist in multi-line pinned summary:\n{multi}"
+        );
+    }
+
+    #[test]
     fn parse_inline_markdown_multibyte_utf8_and_linear_pathological_runtime() {
         let base = Style::default();
         let utf8 = "✓ **héllo 🚀** `cödé — 日本語` @lead:t-1 — café";
-        let spans = parse_inline_markdown(utf8, base);
+        let spans = inline_md(utf8, base);
         assert_eq!(
             spans_text(&spans),
             "✓ héllo 🚀 cödé — 日本語 @lead:t-1 — café"
@@ -3226,16 +3089,16 @@ mod tests {
         let pathological_unclosed = "**word ".repeat(3000);
         let started = std::time::Instant::now();
         assert_eq!(
-            spans_text(&parse_inline_markdown(&pathological_bold, base)),
-            pathological_bold
+            spans_text(&inline_md(&pathological_bold, base)),
+            pathological_bold.trim_end()
         );
         assert_eq!(
-            spans_text(&parse_inline_markdown(&pathological_unmatched_code, base)),
-            pathological_unmatched_code
+            spans_text(&inline_md(&pathological_unmatched_code, base)),
+            pathological_unmatched_code.trim_end()
         );
         assert_eq!(
-            spans_text(&parse_inline_markdown(&pathological_unclosed, base)),
-            pathological_unclosed
+            spans_text(&inline_md(&pathological_unclosed, base)),
+            pathological_unclosed.trim_end()
         );
         assert!(
             started.elapsed().as_secs() < 2,
@@ -3245,18 +3108,17 @@ mod tests {
     }
 
     #[test]
-    fn follow_bottom_displays_full_long_wrapping_final_line_without_clipping() {
-        let backend = TestBackend::new(28, 6);
+    fn follow_bottom_displays_full_long_wrapping_final_markdown_block_without_clipping() {
+        let backend = TestBackend::new(34, 10);
         let mut terminal = Terminal::new(backend).unwrap();
 
-        let mut lines: Vec<Line<'static>> = (0..6)
-            .map(|i| Line::from(format!("earlier message line {i}")))
-            .collect();
-        let final_styled = Line::from(parse_inline_markdown(
-            "Long wrapping **final** line with `inline_code_token` and @director ending_marker_xyz",
-            Style::default(),
-        ));
-        lines.push(final_styled);
+        let msgs = vec![
+            make_message("Earlier message 1\n\nEarlier message 2\n\nEarlier message 3"),
+            make_message(
+                "```rust\nlet k = 1;\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\nLong wrapping **final** line with `inline_code_token` and @director ending_marker_xyz",
+            ),
+        ];
+        let lines = render_message_lines(&msgs, 34);
 
         terminal
             .draw(|frame| {
@@ -3267,8 +3129,8 @@ mod tests {
 
         let buf = terminal.backend().buffer();
         let mut rendered = String::new();
-        for y in 0..6 {
-            for x in 0..28 {
+        for y in 0..10 {
+            for x in 0..34 {
                 if let Some(cell) = buf.cell((x, y)) {
                     rendered.push_str(cell.symbol());
                 }
@@ -3285,7 +3147,7 @@ mod tests {
         );
         assert!(
             rendered.contains("ending_marker_xyz"),
-            "follow_bottom clipped the tail of the final wrapped line:\n{rendered}"
+            "follow_bottom clipped the tail of the final wrapped block:\n{rendered}"
         );
     }
 
@@ -3756,7 +3618,7 @@ mod tests {
         let base = Style::default().fg(Color::Gray);
 
         // Cross-span word `(@lead),` stays intact across style transitions and wraps cleanly.
-        let spans = parse_inline_markdown("Ask (@lead), about **sticky** `pinned_summary`", base);
+        let spans = inline_md("Ask (@lead), about **sticky** `pinned_summary`", base);
         let wrapped = wrap_styled_spans(spans, 14);
         let texts: Vec<String> = wrapped.iter().map(|l| spans_text(&l.spans)).collect();
         assert_eq!(
@@ -3784,7 +3646,7 @@ mod tests {
         );
 
         // Leading indentation at start of a logical line is preserved while soft-wrap drops spaces.
-        let indented = wrap_styled_spans(parse_inline_markdown("  - item one two", base), 10);
+        let indented = wrap_styled_spans(inline_md("  - item one two", base), 10);
         let indented_texts: Vec<String> = indented.iter().map(|l| spans_text(&l.spans)).collect();
         assert_eq!(indented_texts, vec!["  - item", "one two"]);
 
@@ -3795,7 +3657,7 @@ mod tests {
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         )];
-        url_spans.extend(parse_inline_markdown(
+        url_spans.extend(inline_md(
             "https://example.com/very/long/path/without/spaces",
             base,
         ));
@@ -3909,13 +3771,15 @@ mod tests {
         );
         assert_eq!(spans_text(&short[1].spans), "─".repeat(40));
 
-        // 2. Exact-fit multi-line summary (2 lines == max_text_rows 2): verbatim, no ellipsis.
-        let exact = build_pinned_summary_lines("Line one\n  - Line two", 30, 2);
-        assert_eq!(exact.len(), 3);
-        assert_eq!(spans_text(&exact[0].spans), "Pinned: Line one");
-        assert_eq!(spans_text(&exact[1].spans), "  - Line two");
-        assert!(!spans_text(&exact[1].spans).ends_with('…'));
-        assert_eq!(spans_text(&exact[2].spans), "─".repeat(30));
+        // 2. Exact-fit multi-line Markdown summary (header + 2 rendered lines == max_text_rows 3):
+        //    renders block Markdown cleanly with no ellipsis.
+        let exact = build_pinned_summary_lines("Line one\n  - Line two", 30, 3);
+        assert_eq!(exact.len(), 4);
+        assert_eq!(spans_text(&exact[0].spans), "Pinned:");
+        assert_eq!(spans_text(&exact[1].spans), "  Line one");
+        assert_eq!(spans_text(&exact[2].spans), "  • Line two");
+        assert!(!spans_text(&exact[2].spans).ends_with('…'));
+        assert_eq!(spans_text(&exact[3].spans), "─".repeat(30));
 
         // 3. Long multi-line overflow with Markdown: capped at max_text_rows + 1, ends with `…`,
         //    preserves divider, and never leaves raw `**` or `` ` `` delimiters.
@@ -3929,8 +3793,20 @@ mod tests {
             row1_text.ends_with('…'),
             "expected ellipsis on capped last row, got: {row1_text:?}"
         );
-        assert!(!spans_text(&capped[0].spans).contains("**"));
-        assert!(!spans_text(&capped[0].spans).contains('`'));
+        for row in &capped[..2] {
+            let text = spans_text(&row.spans);
+            assert!(!text.contains("**"), "raw `**` leaked in: {text:?}");
+            assert!(!text.contains('`'), "raw backtick leaked in: {text:?}");
+        }
         assert_eq!(spans_text(&capped[2].spans), "─".repeat(32));
+
+        // 4. Single-row cap on multi-line Markdown collapses first rendered line inline after
+        //    `Pinned: ` so tiny heights never show a bare `Pinned:…` label.
+        let tiny_multi = build_pinned_summary_lines("## Build Status\n- [x] Done", 32, 1);
+        assert_eq!(tiny_multi.len(), 2);
+        let tiny_row = spans_text(&tiny_multi[0].spans);
+        assert_eq!(tiny_row, "Pinned: Build Status…");
+        assert!(tiny_multi[0].width() <= 32);
+        assert_eq!(spans_text(&tiny_multi[1].spans), "─".repeat(32));
     }
 }
