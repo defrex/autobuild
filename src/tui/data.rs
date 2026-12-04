@@ -1,14 +1,15 @@
 //! Board snapshot loader, per-agent live transcript tailer, and Director messaging for the TUI.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
 use crate::board::{
     Board, BoardChangeSnapshot, Build, Channel, Message, REPO_CHANNELS, Ticket, TurnRun,
+    VerifyReceipt, build_channel_id,
 };
 use crate::config::board_db_path;
 use crate::service::Service;
@@ -18,6 +19,8 @@ const MAX_LIVE_EVENTS: usize = 300;
 const MAX_RAW_LINES: usize = 300;
 const MAX_CHANNEL_MESSAGES: i64 = 120;
 const MAX_GANTT_TURN_RUNS: i64 = 500;
+const MAX_RECEIPT_LOG_BYTES: u64 = 64 * 1024;
+const MAX_RECEIPT_LOG_LINES: usize = 120;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FeedLoadTarget {
@@ -29,7 +32,16 @@ pub enum FeedLoadTarget {
 pub struct TuiChannelSummary {
     pub id: String,
     pub kind: String,
+    pub build_id: Option<String>,
     pub pinned_summary: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedVerifyReceipt {
+    pub receipt: VerifyReceipt,
+    pub log_lines: Vec<String>,
+    pub log_truncated: bool,
+    pub log_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +65,8 @@ pub struct TuiDataSnapshot {
     pub loaded_channel_id: Option<String>,
     pub loaded_channel_pinned_summary: Option<String>,
     pub loaded_channel_messages: Vec<Message>,
+    pub loaded_channel_build: Option<Build>,
+    pub loaded_channel_receipt: Option<LoadedVerifyReceipt>,
     pub loaded_agent_turn: Option<TurnRun>,
     pub loaded_agent_events: Vec<TurnStreamEvent>,
     pub loaded_agent_raw_lines: Vec<String>,
@@ -157,6 +171,7 @@ impl TuiDataLoader {
             .map(|ch| TuiChannelSummary {
                 id: ch.id,
                 kind: ch.kind,
+                build_id: ch.build_id,
                 pinned_summary: ch.pinned_summary,
             })
             .collect();
@@ -200,6 +215,8 @@ impl TuiDataLoader {
         let mut loaded_channel_id = None;
         let mut loaded_channel_pinned_summary = None;
         let mut loaded_channel_messages = Vec::new();
+        let mut loaded_channel_build = None;
+        let mut loaded_channel_receipt = None;
         let mut target_agent_turn: Option<TurnRun> = None;
 
         if let Some(target) = feed_target {
@@ -213,6 +230,52 @@ impl TuiDataLoader {
                         } else {
                             board.read_messages(Some(&ch.id), None, None, MAX_CHANNEL_MESSAGES)?
                         };
+
+                        if ch.kind == "build" || ch.id.starts_with("build-") {
+                            let resolved_build = builds
+                                .iter()
+                                .find(|b| {
+                                    ch.build_id.as_deref() == Some(b.id.as_str())
+                                        || build_channel_id(&b.slug) == ch.id
+                                })
+                                .cloned()
+                                .or_else(|| {
+                                    ch.id
+                                        .strip_prefix("build-")
+                                        .and_then(|slug| board.get_build_by_slug(slug).ok())
+                                        .flatten()
+                                });
+
+                            if let Some(build) = resolved_build {
+                                let receipt = if let Some(rid) = build.verify_receipt_id.as_deref()
+                                {
+                                    match board.get_verify_receipt(rid)? {
+                                        Some(r) => Some(r),
+                                        None => board
+                                            .list_verify_receipts(&build.id, 1)?
+                                            .into_iter()
+                                            .next(),
+                                    }
+                                } else {
+                                    board.list_verify_receipts(&build.id, 1)?.into_iter().next()
+                                };
+
+                                if let Some(receipt) = receipt {
+                                    let (log_lines, log_truncated, log_error) =
+                                        read_receipt_log_excerpt(
+                                            &self.repo_root,
+                                            &receipt.log_path,
+                                        );
+                                    loaded_channel_receipt = Some(LoadedVerifyReceipt {
+                                        receipt,
+                                        log_lines,
+                                        log_truncated,
+                                        log_error,
+                                    });
+                                }
+                                loaded_channel_build = Some(build);
+                            }
+                        }
                     }
                     self.sync_tailed_turn(None);
                 }
@@ -247,6 +310,8 @@ impl TuiDataLoader {
             loaded_channel_id,
             loaded_channel_pinned_summary,
             loaded_channel_messages,
+            loaded_channel_build,
+            loaded_channel_receipt,
             loaded_agent_turn: self.tailed_turn.clone().or(target_agent_turn),
             loaded_agent_events: self.live_events.iter().cloned().collect(),
             loaded_agent_raw_lines: self.raw_lines.clone(),
@@ -416,4 +481,330 @@ fn resolve_artifact_path(repo_root: &Path, rel_path: &str) -> Result<PathBuf> {
     }
 
     Ok(cur)
+}
+
+/// Loads a bounded, sanitized tail of a Verify Receipt log file strictly inside
+/// `<repo_root>/.autobuild/artifacts/`.
+///
+/// Always checks `metadata.is_file()` before opening so FIFOs/directories cannot hang
+/// or error the UI thread, and reports missing/invalid logs via `log_error`.
+pub(crate) fn read_receipt_log_excerpt(
+    repo_root: &Path,
+    log_path: &str,
+) -> (Vec<String>, bool, Option<String>) {
+    let full_path = match resolve_artifact_path(repo_root, log_path) {
+        Ok(p) => p,
+        Err(err) => return (Vec::new(), false, Some(format!("invalid log path: {err}"))),
+    };
+
+    let meta = match fs::metadata(&full_path) {
+        Ok(m) => m,
+        Err(err) => return (Vec::new(), false, Some(format!("log unavailable: {err}"))),
+    };
+    if !meta.is_file() {
+        return (
+            Vec::new(),
+            false,
+            Some("log path is not a regular file".to_string()),
+        );
+    }
+
+    let mut file = match File::open(&full_path) {
+        Ok(f) => f,
+        Err(err) => {
+            return (
+                Vec::new(),
+                false,
+                Some(format!("failed to open log: {err}")),
+            );
+        }
+    };
+
+    let file_len = meta.len();
+    let mut byte_truncated = false;
+    if file_len > MAX_RECEIPT_LOG_BYTES {
+        if let Err(err) = file.seek(SeekFrom::Start(file_len - MAX_RECEIPT_LOG_BYTES)) {
+            return (
+                Vec::new(),
+                false,
+                Some(format!("failed to seek log: {err}")),
+            );
+        }
+        byte_truncated = true;
+    }
+
+    let mut buf = Vec::new();
+    if let Err(err) = file.take(MAX_RECEIPT_LOG_BYTES).read_to_end(&mut buf) {
+        return (
+            Vec::new(),
+            false,
+            Some(format!("failed to read log: {err}")),
+        );
+    }
+
+    let text = String::from_utf8_lossy(&buf);
+    let mut raw_lines: Vec<&str> = text.lines().collect();
+    if byte_truncated && raw_lines.len() > 1 {
+        raw_lines.remove(0);
+    }
+
+    let line_truncated = raw_lines.len() > MAX_RECEIPT_LOG_LINES;
+    let start = raw_lines.len().saturating_sub(MAX_RECEIPT_LOG_LINES);
+    let sanitized: Vec<String> = raw_lines[start..]
+        .iter()
+        .map(|l| sanitize_log_line(l))
+        .collect();
+
+    (sanitized, byte_truncated || line_truncated, None)
+}
+
+/// Strips complete ANSI escape sequences (CSI, OSC, DCS/PM/APC, 2-byte ESC),
+/// expands `\t` to 4 spaces, and removes remaining control characters while
+/// preserving all printable ASCII and valid multi-byte UTF-8.
+pub(crate) fn sanitize_log_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                // CSI: ESC [ <params 0x30..=0x3F>* <intermediates 0x20..=0x2F>* <final 0x40..=0x7E>
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: ESC ] ... (BEL | ST)
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // DCS / SOS / PM / APC: ESC (P|X|^|_) ... ST
+                Some('P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // nF sequence: ESC <intermediates 0x20..=0x2F>+ <final 0x30..=0x7E>
+                Some(c) if (' '..='/').contains(&c) => {
+                    chars.next();
+                    for c2 in chars.by_ref() {
+                        if ('0'..='~').contains(&c2) {
+                            break;
+                        }
+                    }
+                }
+                // 2-byte Fe/Fp/Fs sequence: ESC <0x30..=0x7E>
+                Some(c) if ('0'..='~').contains(&c) => {
+                    chars.next();
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        if ch == '\t' {
+            out.push_str("    ");
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::CommandResultRecord;
+    use crate::config::artifacts_dir;
+    use tempfile::TempDir;
+
+    fn setup_board() -> (TempDir, Board) {
+        let dir = TempDir::new().unwrap();
+        let art = artifacts_dir(dir.path());
+        fs::create_dir_all(art.join("verify")).unwrap();
+        let board = Board::open_and_init(&board_db_path(dir.path())).unwrap();
+        (dir, board)
+    }
+
+    #[test]
+    fn load_full_populates_build_and_receipt_only_for_build_channels() {
+        let (dir, mut board) = setup_board();
+        let b_with = board
+            .create_build(
+                "t-1-with-receipt",
+                None,
+                "main-v2",
+                "ab/t-1-with-receipt",
+                "/tmp/wt1",
+                Some("11111112222222"),
+                25,
+            )
+            .unwrap();
+        let b_without = board
+            .create_build(
+                "t-2-no-receipt",
+                None,
+                "main-v2",
+                "ab/t-2-no-receipt",
+                "/tmp/wt2",
+                Some("33333334444444"),
+                25,
+            )
+            .unwrap();
+
+        let log_rel = "verify/t-1.log";
+        fs::write(
+            artifacts_dir(dir.path()).join(log_rel),
+            "==> $ cargo test\nok 10 passed\n<== exit_code=0 duration_ms=420\n",
+        )
+        .unwrap();
+        board
+            .record_verify_receipt(
+                &b_with.id,
+                "11111112222222",
+                "aaaaaaa0000000",
+                true,
+                true,
+                &[CommandResultRecord {
+                    cmd: "cargo test".to_string(),
+                    exit_code: 0,
+                    duration_ms: 420,
+                }],
+                log_rel,
+            )
+            .unwrap();
+        drop(board);
+
+        let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
+
+        // Repo channel -> neither build nor receipt
+        let snap_gen = loader
+            .load_full(Some(&FeedLoadTarget::Channel("general".to_string())))
+            .unwrap();
+        assert!(snap_gen.loaded_channel_build.is_none());
+        assert!(snap_gen.loaded_channel_receipt.is_none());
+
+        // Build without receipt -> build loaded, receipt None
+        let snap_no = loader
+            .load_full(Some(&FeedLoadTarget::Channel(build_channel_id(
+                &b_without.slug,
+            ))))
+            .unwrap();
+        assert_eq!(
+            snap_no.loaded_channel_build.as_ref().unwrap().slug,
+            b_without.slug
+        );
+        assert!(snap_no.loaded_channel_receipt.is_none());
+
+        // Build with receipt -> build + receipt + log lines loaded
+        let snap_yes = loader
+            .load_full(Some(&FeedLoadTarget::Channel(build_channel_id(
+                &b_with.slug,
+            ))))
+            .unwrap();
+        assert_eq!(
+            snap_yes.loaded_channel_build.as_ref().unwrap().slug,
+            b_with.slug
+        );
+        let loaded = snap_yes.loaded_channel_receipt.as_ref().unwrap();
+        assert!(loaded.receipt.passed && loaded.receipt.clean);
+        assert!(!loaded.log_truncated);
+        assert!(loaded.log_error.is_none());
+        assert_eq!(loaded.log_lines.len(), 3);
+        assert_eq!(loaded.log_lines[0], "==> $ cargo test");
+    }
+
+    #[test]
+    fn receipt_log_handles_missing_traversal_directory_and_truncation() {
+        let (dir, _board) = setup_board();
+        let art = artifacts_dir(dir.path());
+
+        // 1. Missing file
+        let (lines, trunc, err) = read_receipt_log_excerpt(dir.path(), "verify/missing.log");
+        assert!(lines.is_empty());
+        assert!(!trunc);
+        assert!(err.as_deref().unwrap().contains("log unavailable"));
+
+        // 2. Path traversal rejected
+        let (lines, trunc, err) = read_receipt_log_excerpt(dir.path(), "../outside.log");
+        assert!(lines.is_empty());
+        assert!(!trunc);
+        assert!(err.as_deref().unwrap().contains("invalid log path"));
+
+        // 3. Directory rejected before open
+        fs::create_dir_all(art.join("verify/a_dir")).unwrap();
+        let (lines, trunc, err) = read_receipt_log_excerpt(dir.path(), "verify/a_dir");
+        assert!(lines.is_empty());
+        assert!(!trunc);
+        assert!(err.as_deref().unwrap().contains("not a regular file"));
+
+        // 4. Line-cap truncation (small file < 64 KiB, > 120 lines) sets log_truncated = true
+        let many_lines: String = (0..180).map(|i| format!("line-{i:03}\n")).collect();
+        fs::write(art.join("verify/many_lines.log"), &many_lines).unwrap();
+        let (lines, trunc, err) = read_receipt_log_excerpt(dir.path(), "verify/many_lines.log");
+        assert!(err.is_none());
+        assert!(trunc, "line-capped log must set log_truncated = true");
+        assert_eq!(lines.len(), MAX_RECEIPT_LOG_LINES);
+        assert_eq!(lines.first().unwrap(), "line-060");
+        assert_eq!(lines.last().unwrap(), "line-179");
+
+        // 5. Byte-cap truncation (> 64 KiB with multi-byte UTF-8) stays bounded & valid UTF-8
+        let mut huge = String::new();
+        for i in 0..2500 {
+            huge.push_str(&format!(
+                "entry-{i:04}: ✓ café 日本語 — payload padding for byte cap\n"
+            ));
+        }
+        assert!(huge.len() as u64 > MAX_RECEIPT_LOG_BYTES);
+        fs::write(art.join("verify/huge_utf8.log"), &huge).unwrap();
+        let (lines, trunc, err) = read_receipt_log_excerpt(dir.path(), "verify/huge_utf8.log");
+        assert!(err.is_none());
+        assert!(trunc);
+        assert_eq!(lines.len(), MAX_RECEIPT_LOG_LINES);
+        assert!(lines.last().unwrap().contains("entry-2499: ✓ café 日本語"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receipt_log_rejects_fifo_without_blocking() {
+        let (dir, _board) = setup_board();
+        let fifo = artifacts_dir(dir.path()).join("verify/pipe.log");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let (lines, trunc, err) = read_receipt_log_excerpt(dir.path(), "verify/pipe.log");
+        assert!(lines.is_empty());
+        assert!(!trunc);
+        assert!(
+            err.as_deref().unwrap().contains("not a regular file"),
+            "expected non-regular-file error for FIFO, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn sanitize_log_line_strips_ansi_csi_osc_and_control_chars_preserving_utf8() {
+        let raw = "\x1b[1;31mFAIL\x1b[0m\t\x1b]0;term title\x07\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ \r\x00✓ 日本語";
+        assert_eq!(sanitize_log_line(raw), "FAIL    link ✓ 日本語");
+        assert_eq!(sanitize_log_line("\x1b[31"), "");
+    }
 }

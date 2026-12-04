@@ -476,21 +476,54 @@ fn strip_markdown_code(body: &str) -> String {
     out
 }
 
+fn is_mention_trim_punct(c: char) -> bool {
+    matches!(
+        c,
+        '(' | ')' | '[' | ']' | ',' | '.' | ':' | ';' | '!' | '?' | '"' | '\''
+    )
+}
+
+/// Extracts a valid Board mention token from a single whitespace-delimited slice,
+/// matching `parse_mentions` exactly.
+///
+/// Returns `(byte_range_of_at_and_handle, handle)` within `token`, excluding trimmed
+/// leading/trailing punctuation in `()[],.:;!?"'` so callers (such as the TUI) can
+/// keep punctuation plain while highlighting `@handle`.
+pub(crate) fn extract_mention_token(token: &str) -> Option<(std::ops::Range<usize>, &str)> {
+    let start = token
+        .char_indices()
+        .find(|&(_, c)| !is_mention_trim_punct(c))
+        .map(|(i, _)| i)?;
+    let end = token
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !is_mention_trim_punct(c))
+        .map(|(i, c)| i + c.len_utf8())?;
+    if start >= end {
+        return None;
+    }
+    let trimmed = &token[start..end];
+    let handle = trimmed.strip_prefix('@')?;
+    if handle.is_empty()
+        || !handle
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+    {
+        return None;
+    }
+    Some((start..end, handle))
+}
+
+#[allow(dead_code)]
+pub(crate) fn mention_handle(token: &str) -> Option<&str> {
+    extract_mention_token(token).map(|(_, handle)| handle)
+}
+
 pub fn parse_mentions(body: &str) -> Vec<String> {
     let stripped = strip_markdown_code(body);
     let mut out = Vec::new();
     for token in stripped.split_whitespace() {
-        let trimmed = token.trim_matches(|c: char| {
-            matches!(
-                c,
-                '(' | ')' | '[' | ']' | ',' | '.' | ':' | ';' | '!' | '?' | '"' | '\''
-            )
-        });
-        if let Some(handle) = trimmed.strip_prefix('@')
-            && !handle.is_empty()
-            && handle
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+        if let Some(handle) = mention_handle(token)
             && !out.iter().any(|h| h == handle)
         {
             out.push(handle.to_string());
@@ -4274,5 +4307,37 @@ Unquoted prose @lead:recovered\r\n";
             .clear_pinned_summary("nonexistent-channel")
             .unwrap_err();
         assert!(err.to_string().contains("channel not found"));
+    }
+
+    #[test]
+    fn extract_mention_token_matches_parse_mentions_parity() {
+        assert_eq!(extract_mention_token("(@user),"), Some((1..6, "user")));
+        assert_eq!(
+            extract_mention_token("@director:"),
+            Some((0..9, "director"))
+        );
+        assert_eq!(
+            extract_mention_token("@lead:t-103-webhook:"),
+            Some((0..19, "lead:t-103-webhook"))
+        );
+        for invalid in [
+            "@bad/slug",
+            "@lead's",
+            "@lead—see",
+            "user@example.com",
+            "@",
+            "@.",
+            "...",
+        ] {
+            assert_eq!(
+                extract_mention_token(invalid),
+                None,
+                "expected None for `{invalid}`"
+            );
+            assert!(
+                parse_mentions(invalid).is_empty(),
+                "expected parse_mentions empty for `{invalid}`"
+            );
+        }
     }
 }

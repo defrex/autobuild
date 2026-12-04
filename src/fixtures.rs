@@ -239,13 +239,29 @@ fn write_v2_transcript(
     fs::write(path, out).with_context(|| format!("failed to write transcript {}", path.display()))
 }
 
-fn write_verify_log(path: &Path, slug: &str, commit_sha: &str) -> Result<()> {
-    let content = format!(
-        "# Autobuild Verify Log\nbuild: {slug}\ncommit: {commit_sha}\n\n\
-         $ cargo fmt --check\n[exit 0 | 180ms]\n\n\
-         $ cargo clippy --all-targets -- -D warnings\n[exit 0 | 2410ms]\n\n\
-         $ cargo test\ntest result: ok. 142 passed; 0 failed; 0 ignored\n[exit 0 | 5120ms]\n"
+fn write_verify_log(
+    path: &Path,
+    slug: &str,
+    commit_sha: &str,
+    commands: &[CommandResultRecord],
+) -> Result<()> {
+    let mut content = format!(
+        "# Autobuild Verify Log\nbuild: {slug}\ncommit: {commit_sha}\nclean_before: true\n\n"
     );
+    for cmd in commands {
+        content.push_str(&format!("==> $ {}\n", cmd.cmd));
+        if cmd.cmd.contains("cargo test") {
+            content.push_str("test result: ok. 142 passed; 0 failed; 0 ignored\n");
+        }
+        content.push_str(&format!(
+            "<== exit_code={} duration_ms={}\n\n",
+            cmd.exit_code, cmd.duration_ms
+        ));
+    }
+    let all_passed = commands.iter().all(|c| c.exit_code == 0);
+    content.push_str(&format!(
+        "summary: passed={all_passed} clean=true commit_after={commit_sha}\n"
+    ));
     fs::write(path, content)
         .with_context(|| format!("failed to write verify log {}", path.display()))
 }
@@ -263,32 +279,32 @@ fn populate_showcase(
     board.set_pinned_summary(
         "general",
         "NEEDS YOUR INPUT\n\
-         1. t-103-webhook-retry-backoff — Should dead-lettered webhook payloads expire after 7d or 30d?\n\
+         1. **t-103-webhook-retry-backoff** — Should dead-lettered webhook payloads expire after **7d** or **30d**? (from @lead:t-103-webhook-retry-backoff)\n\
          \n\
          FYI\n\
-         • t-100-bootstrap-config-schema landed cleanly on integration branch t-105-observability-v2 (1/3).\n\
-         • t-104-sqlite-wal-checkpoint passed verify, code review & acceptance; waiting on merge window.\n\
-         • All 8/8 worker slots are full; t-101-auth-session-refresh is queued next for plan review.",
+         • `t-100-bootstrap-config-schema` landed cleanly on integration branch `t-105-observability-v2` (1/3).\n\
+         • `t-104-sqlite-wal-checkpoint` passed `ab verify`, code review & acceptance; waiting on merge window.\n\
+         • All **8/8** worker slots are full; `t-101-auth-session-refresh` is queued next for plan review.",
     )?;
     let gen_msg_1 = board.post_message(
         "general",
         None,
         "director",
-        "All 8 worker slots are active across `t-105-observability-v2` and standalone builds. `t-103-webhook-retry-backoff` is paused on a retention window decision (7d vs 30d) — details in the Briefing.",
+        "All **8/8** worker slots are active across `t-105-observability-v2` and standalone builds. `t-103-webhook-retry-backoff` is paused on a **7d vs 30d** retention decision — details in the Briefing.",
         &[],
     )?;
     let _gen_msg_2 = board.post_message(
         "general",
         Some(gen_msg_1.id),
         "user",
-        "Probably 30d unless dead-letter storage blows up SQLite size. How big are typical payloads?",
+        "@director Probably **30d** unless dead-letter storage blows up SQLite size. How big are typical payloads?",
         &[],
     )?;
     let _gen_msg_3 = board.post_message(
         "general",
         Some(gen_msg_1.id),
         "director",
-        "Roughly 2 KB average, ~200 failures/day worst case (<12 MB over 30d). Want me to tell `lead:t-103` to proceed with 30d?",
+        "Roughly **2 KB** average, ~200 failures/day worst case (`<12 MB` over 30d). Want me to tell `lead:t-103` to proceed with **30d**?",
         &[],
     )?;
 
@@ -401,10 +417,28 @@ fn populate_showcase(
     )?;
 
     let merged_vfy_rel = format!("verify/{slug_merged}.log");
+    let merged_commands = [
+        CommandResultRecord {
+            cmd: "cargo fmt --check".to_string(),
+            exit_code: 0,
+            duration_ms: 180,
+        },
+        CommandResultRecord {
+            cmd: "cargo clippy --all-targets -- -D warnings".to_string(),
+            exit_code: 0,
+            duration_ms: 2410,
+        },
+        CommandResultRecord {
+            cmd: "cargo test".to_string(),
+            exit_code: 0,
+            duration_ms: 5120,
+        },
+    ];
     write_verify_log(
         &art_dir.join(&merged_vfy_rel),
         slug_merged,
         "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        &merged_commands,
     )?;
     let merged_receipt = board.record_verify_receipt(
         &b_merged.id,
@@ -412,23 +446,7 @@ fn populate_showcase(
         "1111222233334444555566667777888899990000",
         true,
         true,
-        &[
-            CommandResultRecord {
-                cmd: "cargo fmt --check".to_string(),
-                exit_code: 0,
-                duration_ms: 180,
-            },
-            CommandResultRecord {
-                cmd: "cargo clippy --all-targets -- -D warnings".to_string(),
-                exit_code: 0,
-                duration_ms: 2410,
-            },
-            CommandResultRecord {
-                cmd: "cargo test".to_string(),
-                exit_code: 0,
-                duration_ms: 5120,
-            },
-        ],
+        &merged_commands,
         &merged_vfy_rel,
     )?;
     board.mark_build_merged(
@@ -818,30 +836,36 @@ fn populate_showcase(
     )?;
 
     let ready_vfy_rel = format!("verify/{slug_ready}.log");
-    write_verify_log(&art_dir.join(&ready_vfy_rel), slug_ready, ready_sha)?;
+    let ready_commands = [
+        CommandResultRecord {
+            cmd: "cargo fmt --check".to_string(),
+            exit_code: 0,
+            duration_ms: 170,
+        },
+        CommandResultRecord {
+            cmd: "cargo clippy --all-targets -- -D warnings".to_string(),
+            exit_code: 0,
+            duration_ms: 2290,
+        },
+        CommandResultRecord {
+            cmd: "cargo test".to_string(),
+            exit_code: 0,
+            duration_ms: 4890,
+        },
+    ];
+    write_verify_log(
+        &art_dir.join(&ready_vfy_rel),
+        slug_ready,
+        ready_sha,
+        &ready_commands,
+    )?;
     let ready_receipt = board.record_verify_receipt(
         &b_ready.id,
         ready_sha,
         "2222333344445555666677778888999900001111",
         true,
         true,
-        &[
-            CommandResultRecord {
-                cmd: "cargo fmt --check".to_string(),
-                exit_code: 0,
-                duration_ms: 170,
-            },
-            CommandResultRecord {
-                cmd: "cargo clippy --all-targets -- -D warnings".to_string(),
-                exit_code: 0,
-                duration_ms: 2290,
-            },
-            CommandResultRecord {
-                cmd: "cargo test".to_string(),
-                exit_code: 0,
-                duration_ms: 4890,
-            },
-        ],
+        &ready_commands,
         &ready_vfy_rel,
     )?;
 

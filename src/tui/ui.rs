@@ -8,6 +8,8 @@
 //! - Full-screen Feed mode (`#channels` + running `@agents`, zero unread badges) toggled
 //!   via `f` or `Enter`/double-click on a build
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
@@ -15,6 +17,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph, Wrap};
 
+use crate::board::queries::extract_mention_token;
 use crate::board::{Build, Message};
 use crate::stream::TurnStreamEvent;
 
@@ -23,7 +26,7 @@ use super::app::{
     ZoomPane,
 };
 use super::composer::ComposerGeometry;
-use super::data::FeedLoadTarget;
+use super::data::{FeedLoadTarget, LoadedVerifyReceipt};
 
 /// Minimum terminal width to render Briefing and `@director` chat side-by-side;
 /// narrower terminals stack them vertically automatically.
@@ -921,34 +924,38 @@ fn render_briefing_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hit
                             .add_modifier(Modifier::BOLD),
                     )));
                 } else if in_needs_input && let Some((num, rest)) = split_numbered_item(trimmed) {
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            format!("  {num} "),
-                            Style::default()
-                                .fg(Color::Yellow)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(rest.to_string(), Style::default().fg(Color::White)),
-                    ]));
+                    let mut spans = vec![Span::styled(
+                        format!("  {num} "),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    )];
+                    spans.extend(parse_inline_markdown(
+                        rest,
+                        Style::default().fg(Color::White),
+                    ));
+                    lines.push(Line::from(spans));
                 } else if let Some(rest) = trimmed
                     .strip_prefix("• ")
                     .or_else(|| trimmed.strip_prefix("- "))
                     .or_else(|| trimmed.strip_prefix("* "))
                 {
-                    lines.push(Line::from(vec![
-                        Span::styled("  • ", Style::default().fg(Color::DarkGray)),
-                        Span::styled(rest.to_string(), Style::default().fg(Color::Gray)),
-                    ]));
+                    let mut spans =
+                        vec![Span::styled("  • ", Style::default().fg(Color::DarkGray))];
+                    spans.extend(parse_inline_markdown(
+                        rest,
+                        Style::default().fg(Color::Gray),
+                    ));
+                    lines.push(Line::from(spans));
                 } else {
-                    let color = if in_needs_input {
+                    let base = Style::default().fg(if in_needs_input {
                         Color::White
                     } else {
                         Color::Gray
-                    };
-                    lines.push(Line::from(Span::styled(
-                        format!("  {trimmed}"),
-                        Style::default().fg(color),
-                    )));
+                    });
+                    let mut spans = vec![Span::styled("  ", base)];
+                    spans.extend(parse_inline_markdown(trimmed, base));
+                    lines.push(Line::from(spans));
                 }
             }
         }
@@ -1070,8 +1077,36 @@ fn render_message_lines(messages: &[Message]) -> Vec<Line<'static>> {
         lines.push(Line::from(header_spans));
 
         let body_indent = if is_reply { "      " } else { "  " };
+        let mut open_fence: Option<CodeFence> = None;
         for body_line in m.body.lines() {
-            lines.push(Line::from(format!("{body_indent}{body_line}")));
+            if let Some(fence) = open_fence {
+                if is_fence_close(body_line, fence) {
+                    open_fence = None;
+                    lines.push(Line::from(Span::styled(
+                        format!("{body_indent}{body_line}"),
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                } else {
+                    lines.push(Line::from(vec![
+                        Span::raw(body_indent),
+                        Span::styled(body_line.to_string(), Style::default().fg(Color::Yellow)),
+                    ]));
+                }
+            } else if let Some(fence) = parse_fence_open(body_line) {
+                open_fence = Some(fence);
+                lines.push(Line::from(Span::styled(
+                    format!("{body_indent}{body_line}"),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            } else {
+                let mut spans = vec![Span::raw(body_indent)];
+                spans.extend(parse_inline_markdown_with_mentions(
+                    body_line,
+                    Style::default(),
+                    Some(&m.mentions),
+                ));
+                lines.push(Line::from(spans));
+            }
         }
     }
     lines
@@ -1303,13 +1338,37 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
 
     match &app.selected_feed {
         FeedLoadTarget::Channel(cid) => {
-            let label = format!("{focus_marker}#{cid}");
-            let pane_hints = if focused && app.feed_max_scroll > 0 {
-                "↑/↓ scroll · G bottom"
+            let active_build = app.active_channel_build();
+            let active_receipt = app.active_channel_receipt();
+            let show_receipt = app.feed_receipt_view && active_receipt.is_some();
+
+            let title_budget = (area.width as usize).saturating_sub(4);
+            let label = if show_receipt {
+                let suffix = " [Verify Receipt]";
+                let prefix = format!("{focus_marker}#{cid}");
+                if display_width(&prefix) + display_width(suffix) <= title_budget {
+                    format!("{prefix}{suffix}")
+                } else {
+                    let prefix_budget = title_budget.saturating_sub(display_width(suffix)).max(6);
+                    format!("{}{suffix}", truncate_display_width(&prefix, prefix_budget))
+                }
             } else {
-                ""
+                format!("{focus_marker}#{cid}")
             };
-            let block = with_pane_hints(pane_block(label, focused), pane_hints)
+
+            let mut hint_parts: Vec<&str> = Vec::new();
+            if focused && app.feed_max_scroll > 0 {
+                hint_parts.push("↑/↓ scroll · G bottom");
+            }
+            if active_receipt.is_some() {
+                hint_parts.push(if show_receipt {
+                    "v messages"
+                } else {
+                    "v receipt"
+                });
+            }
+            let pane_hints = hint_parts.join(" · ");
+            let block = with_pane_hints(pane_block(label, focused), &pane_hints)
                 .padding(Padding::horizontal(1));
             let inner = block.inner(area);
             frame.render_widget(block, area);
@@ -1318,29 +1377,54 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                 return;
             }
 
-            let mut lines: Vec<Line> = Vec::new();
-            if let Some(pinned) = &app.loaded_channel_pinned_summary
-                && cid != "general"
+            let content_area = if let Some(build) = active_build
+                && inner.height >= 5
             {
-                lines.push(Line::from(vec![
-                    Span::styled(
+                let split = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(3), Constraint::Min(1)])
+                    .split(inner);
+                let header_lines =
+                    build_feed_header_lines(build, active_receipt, split[0].width as usize);
+                // Render pinned header rows with NO wrap so an overflowing row can never
+                // push the divider line out of its fixed 3-row slot.
+                frame.render_widget(Paragraph::new(header_lines), split[0]);
+                split[1]
+            } else {
+                inner
+            };
+
+            let lines: Vec<Line<'static>> = if show_receipt && let Some(loaded) = active_receipt {
+                render_receipt_lines(loaded)
+            } else {
+                let mut lines: Vec<Line<'static>> = Vec::new();
+                if app.loaded_channel_id.as_deref() == Some(cid.as_str())
+                    && let Some(pinned) = &app.loaded_channel_pinned_summary
+                    && cid != "general"
+                {
+                    let mut pinned_spans = vec![Span::styled(
                         "Pinned: ",
                         Style::default()
                             .fg(Color::Yellow)
                             .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(pinned.clone(), Style::default().fg(Color::Gray)),
-                ]));
-                lines.push(Line::from(Span::styled(
-                    "─".repeat(inner.width as usize),
-                    Style::default().fg(Color::DarkGray),
-                )));
-            }
+                    )];
+                    pinned_spans.extend(parse_inline_markdown(
+                        pinned,
+                        Style::default().fg(Color::Gray),
+                    ));
+                    lines.push(Line::from(pinned_spans));
+                    lines.push(Line::from(Span::styled(
+                        "─".repeat(content_area.width as usize),
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
+                lines.extend(render_message_lines(&app.loaded_channel_messages));
+                lines
+            };
 
-            lines.extend(render_message_lines(&app.loaded_channel_messages));
             hits.modal_view_max_scroll = render_scrollable_lines(
                 frame,
-                inner,
+                content_area,
                 lines,
                 app.feed_scroll,
                 app.feed_follow_bottom,
@@ -1450,26 +1534,18 @@ fn render_scrollable_lines(
     manual_scroll: u16,
     follow_bottom: bool,
 ) -> u16 {
-    // Estimate wrapped line count so `follow_bottom` pins neatly to the latest output.
-    let width = area.width.max(1) as usize;
-    let total_visual_lines: usize = lines
-        .iter()
-        .map(|l| {
-            let len: usize = l.spans.iter().map(|s| s.content.chars().count()).sum();
-            len.max(1).div_ceil(width)
-        })
-        .sum();
-    let max_scroll = total_visual_lines.saturating_sub(area.height as usize) as u16;
+    let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let total_visual_lines = para.line_count(area.width);
+    let max_scroll = total_visual_lines
+        .saturating_sub(area.height as usize)
+        .min(u16::MAX as usize) as u16;
     let scroll_y = if follow_bottom {
         max_scroll
     } else {
         manual_scroll.min(max_scroll)
     };
 
-    let para = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .scroll((scroll_y, 0));
-    frame.render_widget(para, area);
+    frame.render_widget(para.scroll((scroll_y, 0)), area);
     max_scroll
 }
 
@@ -1811,4 +1887,1256 @@ fn truncate_ellipsis(input: &str, max_chars: usize) -> String {
 fn truncate_one_line(input: &str, max_chars: usize) -> String {
     let single = input.lines().next().unwrap_or("").trim();
     truncate_ellipsis(single, max_chars)
+}
+
+fn display_width(input: &str) -> usize {
+    Span::raw(input).width()
+}
+
+fn truncate_display_width(input: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if display_width(input) <= max_width {
+        return input.to_string();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let limit = max_width - 1;
+    let mut out = String::new();
+    let mut cur_w = 0usize;
+    let mut buf = [0u8; 4];
+    for ch in input.chars() {
+        let ch_w = display_width(ch.encode_utf8(&mut buf));
+        if cur_w + ch_w > limit {
+            break;
+        }
+        out.push(ch);
+        cur_w += ch_w;
+    }
+    out.push('…');
+    out
+}
+
+fn format_duration_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.2}s", ms as f64 / 1000.0)
+    } else {
+        let secs = ms / 1000;
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CodeFence {
+    marker: char,
+    len: usize,
+}
+
+fn parse_fence_open(line: &str) -> Option<CodeFence> {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let rest = &line[leading_spaces..];
+    let first = rest.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let len = rest.bytes().take_while(|&b| b == first as u8).count();
+    if len < 3 {
+        return None;
+    }
+    if first == '`' && rest[len..].contains('`') {
+        return None;
+    }
+    Some(CodeFence { marker: first, len })
+}
+
+fn is_fence_close(line: &str, open: CodeFence) -> bool {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return false;
+    }
+    let rest = &line[leading_spaces..];
+    let count = rest.bytes().take_while(|&b| b == open.marker as u8).count();
+    count >= open.len && rest[count..].trim().is_empty()
+}
+
+struct BacktickIndex {
+    runs_by_len: HashMap<usize, Vec<(usize, usize)>>,
+    by_start: HashMap<usize, (usize, usize)>,
+}
+
+impl BacktickIndex {
+    fn build(input: &str) -> Self {
+        let mut runs_by_len: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+        let mut by_start: HashMap<usize, (usize, usize)> = HashMap::new();
+        let bytes = input.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                let start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                let len = i - start;
+                let list = runs_by_len.entry(len).or_default();
+                let idx = list.len();
+                list.push((start, i));
+                by_start.insert(start, (len, idx));
+            } else {
+                i += 1;
+            }
+        }
+        Self {
+            runs_by_len,
+            by_start,
+        }
+    }
+
+    fn matching_close(&self, start: usize) -> Option<(usize, usize, usize)> {
+        let &(len, idx) = self.by_start.get(&start)?;
+        let list = self.runs_by_len.get(&len)?;
+        let &(_, open_end) = list.get(idx)?;
+        let &(close_start, close_end) = list.get(idx + 1)?;
+        Some((open_end, close_start, close_end))
+    }
+
+    fn run_end(&self, start: usize) -> Option<usize> {
+        let &(len, idx) = self.by_start.get(&start)?;
+        let list = self.runs_by_len.get(&len)?;
+        list.get(idx).map(|&(_, end)| end)
+    }
+}
+
+/// Parses lightweight inline Markdown (`**bold**`, `` `inline code` ``, and `@mentions`)
+/// into styled ratatui [`Span`]s in linear O(n) time without breaking UTF-8 boundaries.
+pub(crate) fn parse_inline_markdown(input: &str, base_style: Style) -> Vec<Span<'static>> {
+    parse_inline_markdown_with_mentions(input, base_style, None)
+}
+
+/// Same as [`parse_inline_markdown`], optionally gating `@mention` highlights to handles
+/// present in `allowed_mentions` (e.g., `Message.mentions`) so highlighted channel mentions
+/// match Board mention routing exactly.
+pub(crate) fn parse_inline_markdown_with_mentions(
+    input: &str,
+    base_style: Style,
+    allowed_mentions: Option<&[String]>,
+) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    parse_inline_markdown_inner(input, base_style, true, allowed_mentions, &mut out);
+    out
+}
+
+fn parse_inline_markdown_inner(
+    input: &str,
+    base_style: Style,
+    allow_bold: bool,
+    allowed_mentions: Option<&[String]>,
+    out: &mut Vec<Span<'static>>,
+) {
+    if input.is_empty() {
+        return;
+    }
+
+    let bt_index = if input.contains('`') {
+        Some(BacktickIndex::build(input))
+    } else {
+        None
+    };
+
+    let code_style = {
+        let mut s = Style::default().fg(Color::Yellow);
+        if base_style.add_modifier.contains(Modifier::BOLD) {
+            s = s.add_modifier(Modifier::BOLD);
+        }
+        s
+    };
+
+    let bytes = input.as_bytes();
+    let mut pos = 0usize;
+    let mut plain_start = 0usize;
+    let mut no_more_bold_closer = false;
+
+    while pos < bytes.len() {
+        // 1. Inline code (highest precedence)
+        if bytes[pos] == b'`'
+            && let Some(index) = bt_index.as_ref()
+        {
+            if let Some((open_end, close_start, close_end)) = index.matching_close(pos) {
+                push_plain_with_mentions(
+                    &input[plain_start..pos],
+                    base_style,
+                    allowed_mentions,
+                    out,
+                );
+                push_merged_span(out, &input[open_end..close_start], code_style);
+                pos = close_end;
+                plain_start = pos;
+                continue;
+            }
+            if let Some(run_end) = index.run_end(pos) {
+                pos = run_end;
+                continue;
+            }
+        }
+
+        // 2. Bold (`**...**`)
+        if allow_bold
+            && !no_more_bold_closer
+            && pos + 1 < bytes.len()
+            && bytes[pos] == b'*'
+            && bytes[pos + 1] == b'*'
+        {
+            let content_start = pos + 2;
+            let is_left_flanking = input[content_start..]
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_whitespace());
+            if is_left_flanking {
+                if let Some(close_pos) = find_bold_closer(input, content_start, bt_index.as_ref()) {
+                    push_plain_with_mentions(
+                        &input[plain_start..pos],
+                        base_style,
+                        allowed_mentions,
+                        out,
+                    );
+                    let mut bold_style = base_style.add_modifier(Modifier::BOLD);
+                    if bold_style.fg == Some(Color::Gray) {
+                        bold_style = bold_style.fg(Color::White);
+                    }
+                    parse_inline_markdown_inner(
+                        &input[content_start..close_pos],
+                        bold_style,
+                        false,
+                        allowed_mentions,
+                        out,
+                    );
+                    pos = close_pos + 2;
+                    plain_start = pos;
+                    continue;
+                } else {
+                    no_more_bold_closer = true;
+                }
+            }
+            pos += 2;
+            continue;
+        }
+
+        let ch = input[pos..].chars().next().unwrap();
+        pos += ch.len_utf8();
+    }
+
+    push_plain_with_mentions(&input[plain_start..], base_style, allowed_mentions, out);
+}
+
+fn find_bold_closer(
+    input: &str,
+    content_start: usize,
+    bt: Option<&BacktickIndex>,
+) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut i = content_start;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            if let Some(index) = bt {
+                if let Some((_, _, close_end)) = index.matching_close(i) {
+                    i = close_end;
+                    continue;
+                }
+                if let Some(run_end) = index.run_end(i) {
+                    i = run_end;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if i > content_start && i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'*' {
+            if let Some(prev_ch) = input[content_start..i].chars().next_back()
+                && !prev_ch.is_whitespace()
+            {
+                return Some(i);
+            }
+            i += 2;
+            continue;
+        }
+        let ch = input[i..].chars().next()?;
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn push_plain_with_mentions(
+    seg: &str,
+    base_style: Style,
+    allowed_mentions: Option<&[String]>,
+    out: &mut Vec<Span<'static>>,
+) {
+    if seg.is_empty() {
+        return;
+    }
+    if !seg.contains('@') {
+        push_merged_span(out, seg, base_style);
+        return;
+    }
+
+    let mention_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+
+    let mut idx = 0usize;
+    while idx < seg.len() {
+        let ch = seg[idx..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            let start = idx;
+            idx += ch.len_utf8();
+            while idx < seg.len() {
+                let c = seg[idx..].chars().next().unwrap();
+                if !c.is_whitespace() {
+                    break;
+                }
+                idx += c.len_utf8();
+            }
+            push_merged_span(out, &seg[start..idx], base_style);
+        } else {
+            let start = idx;
+            idx += ch.len_utf8();
+            while idx < seg.len() {
+                let c = seg[idx..].chars().next().unwrap();
+                if c.is_whitespace() {
+                    break;
+                }
+                idx += c.len_utf8();
+            }
+            let token = &seg[start..idx];
+            if let Some((range, handle)) = extract_mention_token(token)
+                && allowed_mentions.is_none_or(|allowed| allowed.iter().any(|m| m == handle))
+            {
+                if range.start > 0 {
+                    push_merged_span(out, &token[..range.start], base_style);
+                }
+                push_merged_span(out, &token[range.start..range.end], mention_style);
+                if range.end < token.len() {
+                    push_merged_span(out, &token[range.end..], base_style);
+                }
+            } else {
+                push_merged_span(out, token, base_style);
+            }
+        }
+    }
+}
+
+fn push_merged_span(out: &mut Vec<Span<'static>>, text: &str, style: Style) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = out.last_mut()
+        && last.style == style
+    {
+        last.content.to_mut().push_str(text);
+        return;
+    }
+    out.push(Span::styled(text.to_string(), style));
+}
+
+fn build_header_status_badge(status: &str, compact: bool) -> Option<(&'static str, Style)> {
+    match status {
+        "active" => None,
+        "blocked" => Some((
+            "BLOCKED",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )),
+        "ready_to_merge" => Some((
+            if compact { "READY" } else { "READY_TO_MERGE" },
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )),
+        "merged" => Some((
+            "MERGED",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )),
+        "aborted" => Some(("ABORTED", Style::default().fg(Color::DarkGray))),
+        _ => None,
+    }
+}
+
+fn build_feed_header_lines(
+    build: &Build,
+    receipt: Option<&LoadedVerifyReceipt>,
+    max_width: usize,
+) -> Vec<Line<'static>> {
+    vec![
+        build_header_line_1(build, max_width),
+        build_header_line_2(build, receipt, max_width),
+        Line::from(Span::styled(
+            "─".repeat(max_width),
+            Style::default().fg(Color::DarkGray),
+        )),
+    ]
+}
+
+fn build_header_line_1(build: &Build, max_width: usize) -> Line<'static> {
+    let make_right = |with_labels: bool, compact_status: bool| -> Vec<Span<'static>> {
+        let mut spans = vec![Span::styled(" · ", Style::default().fg(Color::DarkGray))];
+        if with_labels {
+            spans.push(Span::styled(
+                "stage: ",
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        spans.push(Span::styled(
+            build.stage.clone(),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ));
+        if let Some((badge, style)) = build_header_status_badge(&build.status, compact_status) {
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(format!("[{badge}]"), style));
+        }
+        spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+        if with_labels {
+            spans.push(Span::styled(
+                "turns: ",
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        let turns_color = if build.turns_used >= build.turns_budget {
+            Color::Yellow
+        } else {
+            Color::Gray
+        };
+        spans.push(Span::styled(
+            format!("{}/{}", build.turns_used, build.turns_budget),
+            Style::default().fg(turns_color),
+        ));
+        spans
+    };
+
+    let make_left = |branch: String, target: String| -> Vec<Span<'static>> {
+        vec![
+            Span::styled(
+                branch,
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" → ", Style::default().fg(Color::DarkGray)),
+            Span::styled(target, Style::default().fg(Color::Gray)),
+        ]
+    };
+
+    // Tier 1: Full branch -> target + labeled stage & turns
+    let mut tier1 = make_left(build.branch.clone(), build.target_branch.clone());
+    tier1.extend(make_right(true, false));
+    let line1 = Line::from(tier1);
+    if line1.width() <= max_width {
+        return line1;
+    }
+
+    // Tier 2: Drop word labels ("stage: " / "turns: ") first
+    let mut tier2 = make_left(build.branch.clone(), build.target_branch.clone());
+    tier2.extend(make_right(false, false));
+    let line2 = Line::from(tier2);
+    if line2.width() <= max_width {
+        return line2;
+    }
+
+    // Tier 3: Ellipsize branch by display width, always preserving stage, status, turns
+    let right_full = make_right(false, false);
+    let right_full_w = Line::from(right_full.clone()).width();
+    let right = if max_width.saturating_sub(right_full_w) >= 16 {
+        right_full
+    } else {
+        make_right(false, true)
+    };
+    let right_w = Line::from(right.clone()).width();
+    let left_budget = max_width.saturating_sub(right_w);
+
+    let mut spans = Vec::new();
+    let target_w = display_width(&build.target_branch);
+    let arrow_w = display_width(" → ");
+    if left_budget >= target_w + arrow_w + 4 {
+        let branch_budget = left_budget - target_w - arrow_w;
+        spans.extend(make_left(
+            truncate_display_width(&build.branch, branch_budget),
+            build.target_branch.clone(),
+        ));
+    } else if left_budget >= arrow_w + 6 {
+        let target_budget = ((left_budget - arrow_w) / 3).max(4);
+        let branch_budget = left_budget.saturating_sub(arrow_w + target_budget).max(2);
+        spans.extend(make_left(
+            truncate_display_width(&build.branch, branch_budget),
+            truncate_display_width(&build.target_branch, target_budget),
+        ));
+    } else if left_budget >= 4 {
+        spans.push(Span::styled(
+            truncate_display_width(&build.branch, left_budget),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    if spans.is_empty() {
+        // Skip leading " · " separator when nothing fits on the left
+        spans.extend(right.into_iter().skip(1));
+    } else {
+        spans.extend(right);
+    }
+    Line::from(spans)
+}
+
+fn build_header_line_2(
+    build: &Build,
+    receipt: Option<&LoadedVerifyReceipt>,
+    max_width: usize,
+) -> Line<'static> {
+    let verify_style = match build.verify_status.as_str() {
+        "passed" => Style::default()
+            .fg(Color::Green)
+            .add_modifier(Modifier::BOLD),
+        "failed" => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        "dirty" => Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+        _ => Style::default().fg(Color::DarkGray),
+    };
+    let short_sha: Option<String> = build
+        .verify_sha
+        .as_deref()
+        .map(|s| s.chars().take(7).collect());
+    let is_stale = match (build.head_sha.as_deref(), build.verify_sha.as_deref()) {
+        (Some(h), Some(v)) => h != v,
+        _ => false,
+    };
+
+    let build_candidate = |verify_label: bool,
+                           receipt_label: bool,
+                           show_receipt_id: bool,
+                           show_clean_tag: bool,
+                           show_cmds_word: bool|
+     -> Line<'static> {
+        let mut spans = Vec::new();
+        if verify_label {
+            spans.push(Span::styled(
+                "verify: ",
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        spans.push(Span::styled(build.verify_status.clone(), verify_style));
+        if let Some(sha) = &short_sha {
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(sha.clone(), Style::default().fg(Color::Gray)));
+        }
+        if is_stale {
+            spans.push(Span::styled(
+                " (stale)",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+
+        spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+        if receipt_label {
+            spans.push(Span::styled(
+                "receipt: ",
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+
+        if let Some(loaded) = receipt {
+            let r = &loaded.receipt;
+            let (outcome_label, outcome_style) = if !r.passed {
+                (
+                    "FAIL",
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )
+            } else if !r.clean {
+                (
+                    "DIRTY",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                (
+                    "PASS",
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                )
+            };
+
+            let passed_cmds = r.commands.iter().filter(|c| c.exit_code == 0).count();
+            let total_cmds = r.commands.len();
+            let cmds_text = if show_cmds_word {
+                format!("{passed_cmds}/{total_cmds} cmds")
+            } else {
+                format!("{passed_cmds}/{total_cmds}")
+            };
+
+            if show_receipt_id {
+                spans.push(Span::styled(r.id.clone(), Style::default().fg(Color::Gray)));
+                spans.push(Span::styled(" (", Style::default().fg(Color::DarkGray)));
+            }
+            spans.push(Span::styled(outcome_label, outcome_style));
+            // Avoid redundant "DIRTY · dirty"; show "dirty" on FAIL+dirty, and "clean" when wide.
+            if !r.clean && outcome_label != "DIRTY" {
+                spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+                spans.push(Span::styled("dirty", Style::default().fg(Color::Yellow)));
+            } else if r.clean && show_clean_tag {
+                spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+                spans.push(Span::styled("clean", Style::default().fg(Color::Green)));
+            }
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(cmds_text, Style::default().fg(Color::Gray)));
+            if show_receipt_id {
+                spans.push(Span::styled(")", Style::default().fg(Color::DarkGray)));
+            }
+        } else {
+            spans.push(Span::styled("none", Style::default().fg(Color::DarkGray)));
+        }
+
+        Line::from(spans)
+    };
+
+    // Progressive compaction order: drop receipt ID -> drop receipt label & clean tag ->
+    // drop verify label -> drop "cmds" word, always keeping verify status + SHA + (stale) +
+    // PASS/FAIL/DIRTY + P/N.
+    let tiers = [
+        (true, true, true, true, true),
+        (true, true, false, true, true),
+        (true, false, false, false, true),
+        (false, false, false, false, true),
+        (false, false, false, false, false),
+    ];
+
+    for (v_lbl, r_lbl, r_id, clean_tag, cmds_word) in tiers {
+        let candidate = build_candidate(v_lbl, r_lbl, r_id, clean_tag, cmds_word);
+        if candidate.width() <= max_width {
+            return candidate;
+        }
+    }
+    build_candidate(false, false, false, false, false)
+}
+
+fn render_receipt_lines(loaded: &LoadedVerifyReceipt) -> Vec<Line<'static>> {
+    let r = &loaded.receipt;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    let (outcome_badge, outcome_style, worktree_note, worktree_style) = if !r.passed {
+        (
+            "FAIL",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            if r.clean {
+                "clean worktree"
+            } else {
+                "dirty worktree"
+            },
+            Style::default().fg(if r.clean { Color::Gray } else { Color::Yellow }),
+        )
+    } else if !r.clean {
+        (
+            "DIRTY",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+            "uncommitted changes",
+            Style::default().fg(Color::Yellow),
+        )
+    } else {
+        (
+            "PASS",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+            "clean worktree",
+            Style::default().fg(Color::Green),
+        )
+    };
+
+    lines.push(Line::from(vec![
+        Span::styled("Receipt ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            r.id.clone(),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(format!("[{outcome_badge}]"), outcome_style),
+        Span::styled(" · ", Style::default().fg(Color::DarkGray)),
+        Span::styled(worktree_note, worktree_style),
+    ]));
+
+    let short_commit: String = r.commit_sha.chars().take(10).collect();
+    let short_tree: String = r.tree_sha.chars().take(10).collect();
+    lines.push(Line::from(vec![
+        Span::styled("commit: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(short_commit, Style::default().fg(Color::Gray)),
+        Span::styled(" · tree: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(short_tree, Style::default().fg(Color::Gray)),
+        Span::styled(" · ran: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(format_hhmm(&r.created_at), Style::default().fg(Color::Gray)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("log: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(r.log_path.clone(), Style::default().fg(Color::DarkGray)),
+    ]));
+    lines.push(Line::from(""));
+
+    let passed_cmds = r.commands.iter().filter(|c| c.exit_code == 0).count();
+    let total_cmds = r.commands.len();
+    lines.push(Line::from(Span::styled(
+        format!("COMMANDS ({passed_cmds}/{total_cmds} passed)"),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    if r.commands.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (no commands recorded)",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        for cmd in &r.commands {
+            let ok = cmd.exit_code == 0;
+            let (icon, status_color) = if ok {
+                ("✓ ", Color::Green)
+            } else {
+                ("✗ ", Color::Red)
+            };
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    icon,
+                    Style::default()
+                        .fg(status_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("exit {:<2}", cmd.exit_code),
+                    Style::default().fg(status_color),
+                ),
+                Span::styled(
+                    format!("  {:>6}  ", format_duration_ms(cmd.duration_ms)),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(cmd.cmd.clone(), Style::default().fg(Color::White)),
+            ]));
+        }
+    }
+
+    lines.push(Line::from(""));
+    let mut log_header = vec![Span::styled(
+        "LOG EXCERPT",
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if loaded.log_truncated {
+        log_header.push(Span::styled(
+            " (tail — earlier lines omitted)",
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    lines.push(Line::from(log_header));
+
+    if let Some(err) = &loaded.log_error {
+        lines.push(Line::from(Span::styled(
+            format!("  ({err})"),
+            Style::default().fg(Color::Yellow),
+        )));
+    } else if loaded.log_lines.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (log file is empty)",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        for raw in &loaded.log_lines {
+            let style = if raw.starts_with("==> $") || raw.starts_with("$ ") {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else if raw.starts_with("--- stderr ---") {
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+            } else if raw.starts_with("<== exit_code=") {
+                if raw.contains("exit_code=0") {
+                    Style::default().fg(Color::Green)
+                } else {
+                    Style::default().fg(Color::Red)
+                }
+            } else if raw.starts_with("[exit ") {
+                if raw.starts_with("[exit 0") {
+                    Style::default().fg(Color::Green)
+                } else {
+                    Style::default().fg(Color::Red)
+                }
+            } else if raw.starts_with("summary: ") {
+                if raw.contains("passed=true") && raw.contains("clean=true") {
+                    Style::default().fg(Color::Green)
+                } else {
+                    Style::default().fg(Color::Yellow)
+                }
+            } else if raw.starts_with("# ") {
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(raw.clone(), style),
+            ]));
+        }
+    }
+
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::queries::parse_mentions;
+    use crate::board::{CommandResultRecord, VerifyReceipt};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn sample_build(
+        slug: &str,
+        status: &str,
+        stage: &str,
+        head_sha: Option<&str>,
+        verify_sha: Option<&str>,
+        verify_status: &str,
+    ) -> Build {
+        Build {
+            id: format!("bld_{slug}"),
+            slug: slug.to_string(),
+            ticket_id: None,
+            target_branch: "main-v2".to_string(),
+            branch: format!("ab/{slug}"),
+            worktree_path: format!("/tmp/{slug}"),
+            status: status.to_string(),
+            stage: stage.to_string(),
+            summary: String::new(),
+            head_sha: head_sha.map(str::to_string),
+            verify_receipt_id: None,
+            verify_sha: verify_sha.map(str::to_string),
+            verify_status: verify_status.to_string(),
+            blocked_reason: None,
+            turns_used: 9,
+            turns_budget: 25,
+            merge_approved_by: None,
+            merge_approved_sha: None,
+            merge_approved_at: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:05:00Z".to_string(),
+        }
+    }
+
+    fn make_message(body: &str) -> Message {
+        Message {
+            id: 1,
+            channel_id: "general".to_string(),
+            thread_id: None,
+            author: "director".to_string(),
+            body: body.to_string(),
+            mentions: parse_mentions(body),
+            attachments: Vec::new(),
+            created_at: "2026-01-01T12:00:00Z".to_string(),
+        }
+    }
+
+    fn spans_text(spans: &[Span<'_>]) -> String {
+        spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn parse_inline_markdown_styles_bold_code_and_mentions() {
+        let base = Style::default().fg(Color::Gray);
+        let spans = parse_inline_markdown(
+            "Check **status** in `src/tui/ui.rs` with @lead:t-103-webhook-retry-backoff!",
+            base,
+        );
+        assert_eq!(
+            spans_text(&spans),
+            "Check status in src/tui/ui.rs with @lead:t-103-webhook-retry-backoff!"
+        );
+
+        let bold = spans.iter().find(|s| s.content == "status").unwrap();
+        assert!(bold.style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(bold.style.fg, Some(Color::White));
+
+        let code = spans.iter().find(|s| s.content == "src/tui/ui.rs").unwrap();
+        assert_eq!(code.style.fg, Some(Color::Yellow));
+
+        let mention = spans
+            .iter()
+            .find(|s| s.content == "@lead:t-103-webhook-retry-backoff")
+            .unwrap();
+        assert_eq!(mention.style.fg, Some(Color::Cyan));
+        assert!(mention.style.add_modifier.contains(Modifier::BOLD));
+
+        // Trailing punctuation stays plain.
+        let last = spans.last().unwrap();
+        assert_eq!(last.content, "!");
+        assert_eq!(last.style, base);
+    }
+
+    #[test]
+    fn parse_inline_markdown_precedence_and_nesting() {
+        let base = Style::default();
+
+        // Inline code suppresses **bold** and @mention.
+        let spans = parse_inline_markdown("Run `**not bold** @director` now", base);
+        let code = spans
+            .iter()
+            .find(|s| s.content == "**not bold** @director")
+            .unwrap();
+        assert_eq!(code.style.fg, Some(Color::Yellow));
+        assert!(!spans.iter().any(|s| s.style.fg == Some(Color::Cyan)));
+
+        // Multi-backtick code span preserves inner single backticks.
+        let spans = parse_inline_markdown("Use ``a `b` c`` here", base);
+        let code = spans.iter().find(|s| s.content == "a `b` c").unwrap();
+        assert_eq!(code.style.fg, Some(Color::Yellow));
+
+        // Bold containing inline code (even with `**` inside code) and @mention.
+        let spans = parse_inline_markdown("**ping @user with `x ** y` ok**", base);
+        assert_eq!(spans_text(&spans), "ping @user with x ** y ok");
+        let mention = spans.iter().find(|s| s.content == "@user").unwrap();
+        assert_eq!(mention.style.fg, Some(Color::Cyan));
+        assert!(mention.style.add_modifier.contains(Modifier::BOLD));
+        let inner_code = spans.iter().find(|s| s.content == "x ** y").unwrap();
+        assert_eq!(inner_code.style.fg, Some(Color::Yellow));
+        assert!(inner_code.style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn parse_inline_markdown_unclosed_and_degenerate_delimiters_lose_zero_chars() {
+        let base = Style::default();
+        for input in [
+            "**unclosed bold",
+            "`unclosed code",
+            "****",
+            "``",
+            "** **",
+            "2 ** 3 ** 4",
+            "foo@example.com",
+            "@",
+            "@.",
+        ] {
+            let spans = parse_inline_markdown(input, base);
+            assert_eq!(spans_text(&spans), input, "input `{input}` lost characters");
+            assert!(
+                spans.iter().all(|s| s.style == base),
+                "expected plain style for `{input}`, got {spans:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_inline_markdown_matches_board_mention_routing_rules() {
+        let base = Style::default();
+
+        // Non-routable tokens must NOT highlight as mentions.
+        for input in ["@bad/slug", "@lead's", "@lead—see", "user@example.com"] {
+            let spans = parse_inline_markdown(input, base);
+            assert_eq!(spans_text(&spans), input);
+            assert!(
+                !spans.iter().any(|s| s.style.fg == Some(Color::Cyan)),
+                "unexpected mention highlight in `{input}`: {spans:?}"
+            );
+        }
+
+        // Routable tokens keep leading/trailing punctuation plain while styling `@handle`.
+        let spans = parse_inline_markdown("Ask (@user), or @director: please.", base);
+        assert_eq!(spans_text(&spans), "Ask (@user), or @director: please.");
+        let cyan: Vec<&str> = spans
+            .iter()
+            .filter(|s| s.style.fg == Some(Color::Cyan))
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(cyan, vec!["@user", "@director"]);
+    }
+
+    #[test]
+    fn render_message_lines_gates_mentions_and_handles_backtick_and_tilde_fences() {
+        let msg_tilde = make_message("~~~text\n@lead **bold**\n~~~\nOutside @director");
+        let lines = render_message_lines(&[msg_tilde]);
+
+        // Inside ~~~ fence: `@lead` is NOT highlighted cyan, line rendered as fenced code (Yellow).
+        let fenced_line = lines
+            .iter()
+            .find(|l| l.spans.iter().any(|s| s.content.contains("@lead **bold**")))
+            .expect("fenced line present");
+        assert!(
+            !fenced_line
+                .spans
+                .iter()
+                .any(|s| s.style.fg == Some(Color::Cyan))
+        );
+        assert!(
+            fenced_line
+                .spans
+                .iter()
+                .any(|s| s.style.fg == Some(Color::Yellow))
+        );
+
+        // Outside fence: routed `@director` IS highlighted cyan.
+        let outside_line = lines
+            .iter()
+            .find(|l| l.spans.iter().any(|s| s.content == "@director"))
+            .expect("outside line present");
+        assert!(
+            outside_line
+                .spans
+                .iter()
+                .any(|s| s.content == "@director" && s.style.fg == Some(Color::Cyan))
+        );
+
+        // Unclosed fence in message 1 must NOT bleed into message 2; blockquote-nested
+        // fence mention omitted from `m.mentions` by Board's CommonMark stripper is also
+        // never highlighted because `render_message_lines` gates mentions on `m.mentions`.
+        let m1 = make_message("```\n@lead unclosed");
+        let m2 = make_message("> ~~~\n> @lead\n> ~~~\nNow **bold** and @user");
+        assert_eq!(m2.mentions, vec!["user"]);
+        let lines = render_message_lines(&[m1, m2]);
+        let bq_fenced_line = lines
+            .iter()
+            .find(|l| l.spans.iter().any(|s| s.content.contains("> @lead")))
+            .expect("blockquote fenced line");
+        assert!(
+            !bq_fenced_line
+                .spans
+                .iter()
+                .any(|s| s.style.fg == Some(Color::Cyan)),
+            "blockquote-fenced @lead was not routed by Board and must not be highlighted"
+        );
+        let recovered = lines
+            .iter()
+            .find(|l| l.spans.iter().any(|s| s.content == "@user"))
+            .expect("message 2 line recovered");
+        assert!(
+            recovered
+                .spans
+                .iter()
+                .any(|s| s.content == "bold" && s.style.add_modifier.contains(Modifier::BOLD))
+        );
+        assert!(
+            recovered
+                .spans
+                .iter()
+                .any(|s| s.content == "@user" && s.style.fg == Some(Color::Cyan))
+        );
+    }
+
+    #[test]
+    fn parse_inline_markdown_multibyte_utf8_and_linear_pathological_runtime() {
+        let base = Style::default();
+        let utf8 = "✓ **héllo 🚀** `cödé — 日本語` @lead:t-1 — café";
+        let spans = parse_inline_markdown(utf8, base);
+        assert_eq!(
+            spans_text(&spans),
+            "✓ héllo 🚀 cödé — 日本語 @lead:t-1 — café"
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.content == "héllo 🚀" && s.style.add_modifier.contains(Modifier::BOLD))
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.content == "cödé — 日本語" && s.style.fg == Some(Color::Yellow))
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.content == "@lead:t-1" && s.style.fg == Some(Color::Cyan))
+        );
+
+        let pathological_bold = "** ".repeat(5000);
+        // Unmatched backtick runs of distinct lengths (1..=80) stay literal and finish in O(n).
+        let pathological_unmatched_code: String =
+            (1..=80).map(|n| format!("{} ", "`".repeat(n))).collect();
+        let pathological_unclosed = "**word ".repeat(3000);
+        let started = std::time::Instant::now();
+        assert_eq!(
+            spans_text(&parse_inline_markdown(&pathological_bold, base)),
+            pathological_bold
+        );
+        assert_eq!(
+            spans_text(&parse_inline_markdown(&pathological_unmatched_code, base)),
+            pathological_unmatched_code
+        );
+        assert_eq!(
+            spans_text(&parse_inline_markdown(&pathological_unclosed, base)),
+            pathological_unclosed
+        );
+        assert!(
+            started.elapsed().as_secs() < 2,
+            "pathological inline markdown parsing took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn follow_bottom_displays_full_long_wrapping_final_line_without_clipping() {
+        let backend = TestBackend::new(28, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let mut lines: Vec<Line<'static>> = (0..6)
+            .map(|i| Line::from(format!("earlier message line {i}")))
+            .collect();
+        let final_styled = Line::from(parse_inline_markdown(
+            "Long wrapping **final** line with `inline_code_token` and @director ending_marker_xyz",
+            Style::default(),
+        ));
+        lines.push(final_styled);
+
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                let _ = render_scrollable_lines(frame, area, lines.clone(), 0, true);
+            })
+            .unwrap();
+
+        let buf = terminal.backend().buffer();
+        let mut rendered = String::new();
+        for y in 0..6 {
+            for x in 0..28 {
+                if let Some(cell) = buf.cell((x, y)) {
+                    rendered.push_str(cell.symbol());
+                }
+            }
+            rendered.push('\n');
+        }
+        assert!(
+            rendered.contains("inline_code_token"),
+            "missing wrapped middle token:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("@director"),
+            "missing wrapped mention:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("ending_marker_xyz"),
+            "follow_bottom clipped the tail of the final wrapped line:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn build_header_fits_52_columns_and_avoids_redundant_dirty_and_false_stale() {
+        // 1. Stale + failing + dirty at 52 columns (80x24 Feed view inner width)
+        let b_fail = sample_build(
+            "t-104-sqlite-wal-checkpoint",
+            "blocked",
+            "coding",
+            Some("aaaaaaa1111111"),
+            Some("bbbbbbb2222222"),
+            "failed",
+        );
+        let fail_receipt = LoadedVerifyReceipt {
+            receipt: VerifyReceipt {
+                id: "vfy_abcdef123456".to_string(),
+                build_id: b_fail.id.clone(),
+                commit_sha: "bbbbbbb2222222".to_string(),
+                tree_sha: "ccccccc3333333".to_string(),
+                clean: false,
+                passed: false,
+                commands: vec![
+                    CommandResultRecord {
+                        cmd: "cargo fmt --check".to_string(),
+                        exit_code: 0,
+                        duration_ms: 120,
+                    },
+                    CommandResultRecord {
+                        cmd: "cargo test".to_string(),
+                        exit_code: 1,
+                        duration_ms: 3450,
+                    },
+                ],
+                log_path: "verify/vfy_abcdef123456.log".to_string(),
+                created_at: "2026-01-01T12:00:00Z".to_string(),
+            },
+            log_lines: Vec::new(),
+            log_truncated: false,
+            log_error: None,
+        };
+        let hdr = build_feed_header_lines(&b_fail, Some(&fail_receipt), 52);
+        assert_eq!(hdr.len(), 3);
+        assert!(hdr[0].width() <= 52, "line 1 width {}", hdr[0].width());
+        assert!(hdr[1].width() <= 52, "line 2 width {}", hdr[1].width());
+        let l1: String = hdr[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        let l2: String = hdr[1].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(l1.contains("coding") && l1.contains("BLOCKED") && l1.contains("9/25"));
+        assert!(
+            l2.contains("failed")
+                && l2.contains("bbbbbbb")
+                && l2.contains("(stale)")
+                && l2.contains("FAIL")
+                && l2.contains("dirty")
+                && l2.contains("1/2"),
+            "line 2 missing expected tokens: {l2}"
+        );
+
+        // 2. Dirty passing receipt must NOT emit redundant "DIRTY · dirty",
+        //    and missing head_sha must NOT emit "(stale)".
+        let b_dirty = sample_build(
+            "t-200-dirty",
+            "active",
+            "coding",
+            None,
+            Some("ddddddd4444444"),
+            "dirty",
+        );
+        let dirty_receipt = LoadedVerifyReceipt {
+            receipt: VerifyReceipt {
+                id: "vfy_dirty1234567".to_string(),
+                build_id: b_dirty.id.clone(),
+                commit_sha: "ddddddd4444444".to_string(),
+                tree_sha: "eeeeeee5555555".to_string(),
+                clean: false,
+                passed: true,
+                commands: vec![CommandResultRecord {
+                    cmd: "cargo test".to_string(),
+                    exit_code: 0,
+                    duration_ms: 500,
+                }],
+                log_path: "verify/vfy_dirty.log".to_string(),
+                created_at: "2026-01-01T12:00:00Z".to_string(),
+            },
+            log_lines: Vec::new(),
+            log_truncated: false,
+            log_error: None,
+        };
+        let hdr_dirty = build_feed_header_lines(&b_dirty, Some(&dirty_receipt), 85);
+        let l2_dirty: String = hdr_dirty[1]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(l2_dirty.contains("DIRTY"), "expected DIRTY in: {l2_dirty}");
+        assert!(
+            !l2_dirty.contains("DIRTY · dirty"),
+            "redundant DIRTY · dirty in: {l2_dirty}"
+        );
+        assert!(
+            !l2_dirty.contains("(stale)"),
+            "(stale) must not appear when head_sha is None: {l2_dirty}"
+        );
+    }
 }

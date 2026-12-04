@@ -440,4 +440,293 @@ mod tests {
         assert_eq!(act, AppAction::SelectionChanged);
         assert!(!app.feeds_open);
     }
+
+    #[test]
+    fn feed_mode_build_header_and_receipt_inspector_toggle_and_noop_without_receipt() {
+        let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
+
+        let board_before = Board::open(&board_db_path(fixture.repo_root())).unwrap();
+        let unreads_before = board_before.list_channel_unreads("user").unwrap();
+        let wakes_before = board_before.list_pending_wakes(None).unwrap().len();
+        drop(board_before);
+
+        // 1. Open `#build-t-104-sqlite-wal-checkpoint` (row 11 in Showcase) -> build header + `v receipt`
+        let open_t104 = parse_key_sequence("j,j,j,j,j,j,j,j,j,j,Enter").unwrap();
+        let frame_msgs =
+            render_frame_to_string(fixture.repo_root(), 120, 40, &open_t104, Some("showcase"))
+                .unwrap();
+        assert!(frame_msgs.contains("ab/t-104-sqlite-wal-checkpoint"));
+        assert!(frame_msgs.contains("main-v2"));
+        assert!(frame_msgs.contains("merging"));
+        assert!(frame_msgs.contains("passed"));
+        assert!(frame_msgs.contains("e5f6071"));
+        assert!(frame_msgs.contains("9/25"));
+        assert!(frame_msgs.contains("PASS"));
+        assert!(frame_msgs.contains("3/3 cmds"));
+        assert!(frame_msgs.contains("v receipt"));
+        // Global footer stays strictly global-only.
+        let footer = frame_msgs.lines().last().unwrap();
+        assert_eq!(footer, "Tab: pane  Esc/f: builds  q: quit");
+        assert!(!footer.contains("receipt"));
+
+        // 2. Press `v` -> Verify Receipt inspector with commands, durations, and matching log excerpt.
+        let open_receipt = parse_key_sequence("j,j,j,j,j,j,j,j,j,j,Enter,v").unwrap();
+        let frame_rcpt = render_frame_to_string(
+            fixture.repo_root(),
+            120,
+            40,
+            &open_receipt,
+            Some("showcase"),
+        )
+        .unwrap();
+        assert!(frame_rcpt.contains("[Verify Receipt]"));
+        assert!(frame_rcpt.contains("v messages"));
+        assert!(frame_rcpt.contains("COMMANDS (3/3 passed)"));
+        assert!(frame_rcpt.contains("exit 0"));
+        assert!(frame_rcpt.contains("170ms"));
+        assert!(frame_rcpt.contains("2.29s"));
+        assert!(frame_rcpt.contains("4.89s"));
+        assert!(frame_rcpt.contains("cargo fmt --check"));
+        assert!(frame_rcpt.contains("cargo clippy --all-targets -- -D warnings"));
+        assert!(frame_rcpt.contains("cargo test"));
+        assert!(frame_rcpt.contains("==> $ cargo fmt --check"));
+        assert!(frame_rcpt.contains("<== exit_code=0 duration_ms=170"));
+        assert!(frame_rcpt.contains("<== exit_code=0 duration_ms=2290"));
+        assert!(frame_rcpt.contains("<== exit_code=0 duration_ms=4890"));
+        assert!(frame_rcpt.contains("test result: ok. 142 passed"));
+
+        // 3. Press `v` again -> cleanly toggles back to channel messages.
+        let toggle_back = parse_key_sequence("j,j,j,j,j,j,j,j,j,j,Enter,v,v").unwrap();
+        let frame_back =
+            render_frame_to_string(fixture.repo_root(), 120, 40, &toggle_back, Some("showcase"))
+                .unwrap();
+        assert!(!frame_back.contains("[Verify Receipt]"));
+        assert!(frame_back.contains("v receipt"));
+        assert!(frame_back.contains("Verification passed, code review approved"));
+
+        // 4. Build without receipt (`t-102-streaming-log-tailer`, row 2) -> no `v receipt`, `v` is no-op.
+        let no_rcpt_keys = parse_key_sequence("j,Enter,v").unwrap();
+        let frame_no_rcpt = render_frame_to_string(
+            fixture.repo_root(),
+            120,
+            40,
+            &no_rcpt_keys,
+            Some("showcase"),
+        )
+        .unwrap();
+        assert!(frame_no_rcpt.contains("ab/t-102-streaming-log-tailer"));
+        assert!(frame_no_rcpt.contains("verify: none"));
+        assert!(frame_no_rcpt.contains("receipt: none"));
+        assert!(!frame_no_rcpt.contains("v receipt"));
+        assert!(!frame_no_rcpt.contains("[Verify Receipt]"));
+
+        // 5. Repo channel (`#general`) -> no `v receipt`, `v` is no-op.
+        let general_keys = parse_key_sequence("f,v").unwrap();
+        let frame_gen = render_frame_to_string(
+            fixture.repo_root(),
+            120,
+            40,
+            &general_keys,
+            Some("showcase"),
+        )
+        .unwrap();
+        assert!(!frame_gen.contains("v receipt"));
+        assert!(!frame_gen.contains("[Verify Receipt]"));
+
+        // 6. Read-only invariant preserved across all Feed & Receipt navigation.
+        let board_after = Board::open(&board_db_path(fixture.repo_root())).unwrap();
+        assert_eq!(
+            board_after.list_channel_unreads("user").unwrap(),
+            unreads_before
+        );
+        assert_eq!(
+            board_after.list_pending_wakes(None).unwrap().len(),
+            wakes_before
+        );
+    }
+
+    #[test]
+    fn stale_target_guard_prevents_leaking_build_header_or_receipt_on_failed_reload() {
+        let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
+        let mut loader = TuiDataLoader::new(fixture.repo_root().to_path_buf());
+        let mut app = App::new(None, Some("showcase".to_string()));
+        let snap = loader.load_full(None).unwrap();
+        app.apply_snapshot(snap);
+
+        // Open `#build-t-104-sqlite-wal-checkpoint` and load its build + receipt.
+        app.feeds_open = true;
+        app.feed_modal_focus = FeedModalFocus::View;
+        app.select_channel("build-t-104-sqlite-wal-checkpoint".to_string());
+        let snap = loader.load_full(app.active_feed_load_target()).unwrap();
+        app.apply_snapshot(snap);
+        assert!(app.active_channel_build().is_some());
+        assert!(app.active_channel_receipt().is_some());
+
+        // Enter receipt view, then switch to `#general` WITHOUT applying a new snapshot
+        // (simulating a failed reload where `loaded_channel_id` still points at t-104).
+        let v_key = parse_key_sequence("v").unwrap()[0];
+        app.handle_key(v_key);
+        assert!(app.feed_receipt_view);
+
+        // Even if someone manually changes selected_feed without clearing fields,
+        // the `loaded_channel_id` guard must block stale build/receipt access & `v`.
+        app.selected_feed = data::FeedLoadTarget::Channel("general".to_string());
+        assert!(app.active_channel_build().is_none());
+        assert!(app.active_channel_receipt().is_none());
+
+        app.feed_receipt_view = false;
+        app.handle_key(v_key);
+        assert!(
+            !app.feed_receipt_view,
+            "`v` must be a no-op when target is stale"
+        );
+
+        // Rendering must not show t-104's header or `v receipt` hint on `#general`.
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                let _ = ui::render(frame, &app);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let mut text = String::new();
+        for y in 0..40 {
+            for x in 0..120 {
+                if let Some(cell) = buf.cell((x, y)) {
+                    text.push_str(cell.symbol());
+                }
+            }
+            text.push('\n');
+        }
+        assert!(!text.contains("v receipt"));
+        assert!(!text.contains("ab/t-104-sqlite-wal-checkpoint"));
+
+        // Normal `select_channel` also clears `loaded_channel_build`, `loaded_channel_receipt`,
+        // and `feed_receipt_view`.
+        app.select_channel("build-t-104-sqlite-wal-checkpoint".to_string());
+        let snap = loader.load_full(app.active_feed_load_target()).unwrap();
+        app.apply_snapshot(snap);
+        app.handle_key(v_key);
+        assert!(app.feed_receipt_view);
+        app.select_channel("general".to_string());
+        assert!(!app.feed_receipt_view);
+        assert!(app.loaded_channel_build.is_none());
+        assert!(app.loaded_channel_receipt.is_none());
+    }
+
+    #[test]
+    fn real_board_failing_dirty_stale_receipt_with_missing_log_renders_at_120x40_and_80x24() {
+        use crate::board::CommandResultRecord;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let mut board = Board::open_and_init(&board_db_path(dir.path())).unwrap();
+        let build = board
+            .create_build(
+                "t-77-failing-verify-check",
+                None,
+                "main-v2",
+                "ab/t-77-failing-verify-check",
+                "/tmp/wt/t-77",
+                Some("aaaa1111bbbb2222cccc3333"),
+                20,
+            )
+            .unwrap();
+        board
+            .update_build_fields(
+                &build.slug,
+                Some("blocked"),
+                Some("coding"),
+                Some("Verify failed on dirty tree"),
+                Some(Some("cargo test failed")),
+                None,
+            )
+            .unwrap();
+        // Record a failing, dirty receipt pointing at a missing log file, then advance
+        // `head_sha` to a newer commit so `head_sha != verify_sha` triggers `(stale)`.
+        board
+            .record_verify_receipt(
+                &build.id,
+                "999988887777666655554444",
+                "111122223333444455556666",
+                false,
+                false,
+                &[
+                    CommandResultRecord {
+                        cmd: "cargo fmt --check".to_string(),
+                        exit_code: 0,
+                        duration_ms: 95,
+                    },
+                    CommandResultRecord {
+                        cmd: "cargo test".to_string(),
+                        exit_code: 1,
+                        duration_ms: 3120,
+                    },
+                ],
+                "verify/does-not-exist.log",
+            )
+            .unwrap();
+        board
+            .update_build_fields(
+                &build.slug,
+                None,
+                None,
+                None,
+                None,
+                Some("aaaa1111bbbb2222cccc3333"),
+            )
+            .unwrap();
+
+        let unreads_before = board.list_channel_unreads("user").unwrap();
+        let wakes_before = board.list_pending_wakes(None).unwrap().len();
+        drop(board);
+
+        let keys_receipt = parse_key_sequence("Enter,v").unwrap();
+        for (w, h) in [(120, 40), (80, 24)] {
+            let frame = render_frame_to_string(dir.path(), w, h, &keys_receipt, None).unwrap();
+            assert!(
+                frame.contains("[Verify Receipt]"),
+                "missing [Verify Receipt] at {w}x{h}:\n{frame}"
+            );
+            assert!(
+                frame.contains("coding") && frame.contains("BLOCKED"),
+                "missing stage/status at {w}x{h}:\n{frame}"
+            );
+            assert!(
+                frame.contains("dirty") && frame.contains("9999888") && frame.contains("(stale)"),
+                "missing verify status/sha/stale at {w}x{h}:\n{frame}"
+            );
+            assert!(
+                frame.contains("FAIL") && frame.contains("1/2"),
+                "missing receipt outcome/ratio at {w}x{h}:\n{frame}"
+            );
+            assert!(
+                frame.contains("exit 0") && frame.contains("exit 1"),
+                "missing per-command exit codes at {w}x{h}:\n{frame}"
+            );
+            assert!(
+                frame.contains("log unavailable"),
+                "missing graceful missing-log notice at {w}x{h}:\n{frame}"
+            );
+            assert!(
+                frame.contains("v messages"),
+                "missing v messages border hint at {w}x{h}:\n{frame}"
+            );
+            assert_eq!(
+                frame.lines().last().unwrap(),
+                "Tab: pane  Esc/f: builds  q: quit"
+            );
+        }
+
+        let board_after = Board::open(&board_db_path(dir.path())).unwrap();
+        assert_eq!(
+            board_after.list_channel_unreads("user").unwrap(),
+            unreads_before
+        );
+        assert_eq!(
+            board_after.list_pending_wakes(None).unwrap().len(),
+            wakes_before
+        );
+    }
 }

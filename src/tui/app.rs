@@ -16,7 +16,7 @@ use crate::stream::TurnStreamEvent;
 use crate::supervisor::SupervisorLogEntry;
 
 use super::composer::{Composer, ComposerEvent, ComposerGeometry};
-use super::data::{FeedLoadTarget, TuiChannelSummary, TuiDataSnapshot};
+use super::data::{FeedLoadTarget, LoadedVerifyReceipt, TuiChannelSummary, TuiDataSnapshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusPane {
@@ -179,6 +179,8 @@ pub struct App {
     pub loaded_channel_id: Option<String>,
     pub loaded_channel_pinned_summary: Option<String>,
     pub loaded_channel_messages: Vec<Message>,
+    pub loaded_channel_build: Option<Build>,
+    pub loaded_channel_receipt: Option<LoadedVerifyReceipt>,
     pub loaded_agent_turn: Option<TurnRun>,
     pub loaded_agent_events: Vec<TurnStreamEvent>,
     pub loaded_agent_raw_lines: Vec<String>,
@@ -208,6 +210,7 @@ pub struct App {
     pub feed_scroll: u16,
     pub feed_max_scroll: u16,
     pub feed_follow_bottom: bool,
+    pub feed_receipt_view: bool,
     pub agent_raw_mode: bool,
 
     // Single @director composer input
@@ -244,6 +247,8 @@ impl App {
             loaded_channel_id: None,
             loaded_channel_pinned_summary: None,
             loaded_channel_messages: Vec::new(),
+            loaded_channel_build: None,
+            loaded_channel_receipt: None,
             loaded_agent_turn: None,
             loaded_agent_events: Vec::new(),
             loaded_agent_raw_lines: Vec::new(),
@@ -266,6 +271,7 @@ impl App {
             feed_scroll: 0,
             feed_max_scroll: 0,
             feed_follow_bottom: true,
+            feed_receipt_view: false,
             agent_raw_mode: false,
             composer: Composer::new(),
             last_composer_width: 60,
@@ -296,6 +302,8 @@ impl App {
         self.loaded_channel_id = snap.loaded_channel_id;
         self.loaded_channel_pinned_summary = snap.loaded_channel_pinned_summary;
         self.loaded_channel_messages = snap.loaded_channel_messages;
+        self.loaded_channel_build = snap.loaded_channel_build;
+        self.loaded_channel_receipt = snap.loaded_channel_receipt;
         self.loaded_agent_turn = snap.loaded_agent_turn.clone();
         self.loaded_agent_events = snap.loaded_agent_events;
         self.loaded_agent_raw_lines = snap.loaded_agent_raw_lines;
@@ -336,6 +344,36 @@ impl App {
             && let Some(first_ch) = self.channels.first()
         {
             self.selected_feed = FeedLoadTarget::Channel(first_ch.id.clone());
+        }
+
+        if self.active_channel_receipt().is_none() {
+            self.feed_receipt_view = false;
+        }
+    }
+
+    /// Returns the loaded `Build` for the currently selected channel only if the snapshot
+    /// matches the active channel selection (preventing stale headers after a failed reload).
+    pub fn active_channel_build(&self) -> Option<&Build> {
+        match &self.selected_feed {
+            FeedLoadTarget::Channel(cid)
+                if self.loaded_channel_id.as_deref() == Some(cid.as_str()) =>
+            {
+                self.loaded_channel_build.as_ref()
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the loaded `VerifyReceipt` for the currently selected channel only if the
+    /// snapshot matches the active channel selection.
+    pub fn active_channel_receipt(&self) -> Option<&LoadedVerifyReceipt> {
+        match &self.selected_feed {
+            FeedLoadTarget::Channel(cid)
+                if self.loaded_channel_id.as_deref() == Some(cid.as_str()) =>
+            {
+                self.loaded_channel_receipt.as_ref()
+            }
+            _ => None,
         }
     }
 
@@ -727,8 +765,13 @@ impl App {
     }
 
     pub fn select_channel(&mut self, channel_id: String) {
+        if self.loaded_channel_id.as_deref() != Some(channel_id.as_str()) {
+            self.loaded_channel_build = None;
+            self.loaded_channel_receipt = None;
+        }
         self.selected_feed = FeedLoadTarget::Channel(channel_id);
         self.pinned_agent_turn = None;
+        self.feed_receipt_view = false;
         self.feed_scroll = 0;
         self.feed_follow_bottom = true;
     }
@@ -768,6 +811,7 @@ impl App {
                 }
                 KeyCode::Char('f') => {
                     self.feeds_open = true;
+                    self.feed_receipt_view = false;
                     self.feed_modal_focus = FeedModalFocus::List;
                     return AppAction::SelectionChanged;
                 }
@@ -928,7 +972,16 @@ impl App {
                 }
                 KeyCode::Esc | KeyCode::Char('f') => {
                     self.feeds_open = false;
+                    self.feed_receipt_view = false;
                     return AppAction::SelectionChanged;
+                }
+                KeyCode::Char('v') => {
+                    if self.active_channel_receipt().is_some() {
+                        self.feed_receipt_view = !self.feed_receipt_view;
+                        self.feed_scroll = 0;
+                        self.feed_follow_bottom = !self.feed_receipt_view;
+                    }
+                    return AppAction::None;
                 }
                 KeyCode::Char('r') => {
                     if matches!(self.selected_feed, FeedLoadTarget::Agent(_)) {
@@ -1188,6 +1241,9 @@ impl App {
             {
                 self.pinned_agent_turn = None;
             }
+            self.loaded_channel_build = None;
+            self.loaded_channel_receipt = None;
+            self.feed_receipt_view = false;
             self.feed_scroll = 0;
             self.feed_follow_bottom = true;
             return AppAction::SelectionChanged;
@@ -1339,6 +1395,7 @@ impl App {
                 // Clicking the `← Builds` pill in the top bar returns to Build mode.
                 if hits.back_to_builds.is_some_and(|r| r.contains(pos)) {
                     self.feeds_open = false;
+                    self.feed_receipt_view = false;
                     self.hovered_feed_item = None;
                     return AppAction::SelectionChanged;
                 }
