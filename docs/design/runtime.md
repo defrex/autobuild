@@ -11,7 +11,7 @@ Running `ab up` in a repository starts the local supervisor daemon over `.autobu
 1. **Timer wheel:** Promotes any `timers` row with `fire_at <= now()` into a pending `wakes` row and marks the timer `fired`.
 2. **Wake dispatcher:** Picks runnable pending `wakes` (coalescing multiple pending wakes for the same `target`), respects global concurrency limits and per-target `turn:<actor>` leases, checks per-build turn budgets, and spawns a fresh CLI turn.
    - **Cross-channel wake delivery:** When claimed wakes reference messages outside a coordinator's primary channel(s) (`#build-<slug>` for `lead:<slug>`, repo channels for reactive `director`), the dispatcher loads those deduplicated, non-self-authored messages and injects them under `## Cross-Channel Mentions / Directives` without mutating external-channel `actor_cursors`, so neither coordinator wakes blind.
-   - **Director mode gating:** When `[director].mode = "interactive"` (bootstrap default) or an active `director:interactive` lease exists, the daemon **does not** spawn background headless `director` turns. Wakes targeting `director` remain visible in `ab inbox` / `ab wait --for director` for the interactive Director session.
+   - **Director mode gating:** `[director].mode = "reactive"` is the default so `ab up` dispatches headless `director` turns automatically on incoming wakes alongside the Mission Control TUI. When `[director].mode = "interactive"` (retained for backward compatibility) or an active `director:interactive` lease exists, the daemon **does not** spawn background headless `director` turns; wakes targeting `director` remain visible in `ab inbox` / `ab wait --for director` for the interactive `ab director` session.
    - **Self-message unread & cursor hygiene:** Self-authored posts (such as `lead:<slug>`'s `Queued specialist ...` notices) never trigger self-wakes, are excluded from unread turn prompts and `ab inbox` / `ab wait` results, and advance `actor_cursors` past contiguous self-authored messages on post and at turn completion without skipping interleaved messages from other actors.
 3. **Specialist executor:** Picks queued `specialist_jobs` respecting global concurrency and per-build `worktree-write:<slug>` leases (ensuring at most one mutating specialist — `coder` or `reconciler` — edits a build worktree at a time while allowing read-only specialists safely).
    - **Atomic duplicate-spawn guard:** `ab spawn <role>` checks inside a `BEGIN IMMEDIATE` transaction whether the build already has an active (`queued` or `running`) `specialist_jobs` row for the same `(build_id, role)` and rejects duplicate spawns by default (naming the existing job ID and status) unless `--force` is passed. Concurrent spawns of *different* specialist roles on the same build and spawns across different builds remain permitted.
@@ -40,7 +40,7 @@ Autobuild 2.0 invokes native local CLIs on the host machine so users leverage th
 Every headless turn receives:
 - Working directory: the Build's worktree path (or repo root for `director`)
 - Environment: `AB_ACTOR`, `AB_BUILD` (when build-scoped), `AB_REPO_ROOT`, and `PATH` ensuring the running `ab` binary is first
-- Prompt payload: role skill + Build state / active builds + pinned summary + recent specialist jobs + specialist assignment (always preserved in full), plus byte-bounded channel message windows:
+- Prompt payload: role skill + Build state / active builds + pinned summary (for `lead`/specialists) or `## Current Briefing` (for reactive `director`, loaded from `#general`'s `pinned_summary` and bounded to `8 KiB` via `PROMPT_BRIEFING_MAX_BYTES` on UTF-8 character boundaries with an empty placeholder when unset and a truncation notice pointing to `ab briefing show`) + recent specialist jobs + specialist assignment (always preserved in full), plus byte-bounded channel message windows:
   - Primary recent/unread channel message blocks are capped at `32 KiB` (`PROMPT_MESSAGES_MAX_BYTES`; multi-channel director blocks use water-filling fair allocation across channels) and cross-channel mention blocks are capped at `16 KiB` (`PROMPT_CROSS_CHANNEL_MAX_BYTES`). Within the supplied message slice, the newest messages are retained verbatim in chronological order; omitted older messages and oversized individual messages are bounded on UTF-8 character boundaries with notices pointing to `ab msg read <channel>` (plus `--thread <id>` when thread-scoped).
   - `agy` receives the prompt inline as a single final bound `-p=<prompt>` argument up to `64 KiB` (`AGY_PROMPT_INLINE_MAX_BYTES`) and reads EOF from null stdin. If the assembled `agy` prompt exceeds `64 KiB`, the runner writes the full prompt verbatim to `.autobuild/artifacts/prompts/<turn_id>.md` (after timeout validation) and passes a compact `-p=...` instruction referencing that absolute path so `agy` never hits Linux `execve()` `MAX_ARG_STRLEN` (`E2BIG`) even from a build worktree. `claude`, `codex`, `sh:`, and `cmd:` receive the prompt unchanged through piped stdin.
 - Timeout: configured `turn_timeout_seconds`
@@ -120,8 +120,8 @@ Hard deterministic caps configured in `autobuild.toml`:
 base_branch = "main-v2"
 
 [director]
-mode = "interactive"      # "interactive" (bootstrap default) | "reactive"
-runner = "claude"         # default CLI launched by `ab director`
+mode = "reactive"         # "reactive" (default) | "interactive"
+runner = "claude"         # default CLI for reactive Director turns and `ab director`
 model = "claude-opus-4-5" # optional model override
 
 [runtime]

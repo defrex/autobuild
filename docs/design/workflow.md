@@ -4,17 +4,16 @@ In Autobuild 2.0, the software development lifecycle is expressed as **written s
 
 ---
 
-## 1. Interactive Director & Bootstrap Workflow
+## 1. Reactive Director & Mission Control Workflow
 
-Before a dedicated chat UI exists, the user interacts with **Director** directly inside their native interactive coding CLI (`claude`, `codex`, `agy`):
+By default (`[director].mode = "reactive"`), the user interacts with **Director** directly inside **Mission Control** (`ab up`, which runs the local supervisor daemon alongside the foreground TUI):
 
-1. Start the local supervisor daemon in one terminal: `ab up`.
-2. Launch an interactive Director session in another terminal: `ab director` (or open your preferred CLI with `AB_ACTOR=director` and load the `director` skill).
-3. Talk through what to build next, update `docs/` and commit to the target branch (`main-v2`), then have Director create local tickets (`ab ticket create ...`) and launch Builds (`ab build start <ticket_id>`).
-4. Each Build runs autonomously in the background via its reactive **Build Lead** and **Specialists**, posting updates to `#build-<slug>`, merge requests to `#merges`, and problems to `#escalations`.
-5. Director inspects progress on demand (`ab status`, `ab inbox`, `ab msg read #merges`) or watches live (`ab wait --for director`), resolves escalations, sequences merges to avoid thrash, and runs `ab merge approve <slug>`.
+1. Start the local supervisor and Mission Control TUI: `ab up`.
+2. Converse with **Director** in the `#general` chat composer (posting as `user` wakes reactive `director` turns automatically) to discuss what to build next, settle architectural decisions in `docs/`, create tickets (`ab ticket create ...`), and launch Builds (`ab build start <ticket_id>`).
+3. Each Build runs autonomously in the background via its reactive **Build Lead** and **Specialists**, posting updates to `#build-<slug>`, merge requests to `#merges`, and problems to `#escalations`.
+4. Reactive **Director** triages `#general`, `#intake`, `#merges`, `#escalations`, and cross-channel `@director` mentions; coordinates merge order (`ab merge approve <slug>`); and maintains the concise **Briefing** (`#general`'s pinned summary) via `ab briefing show` / `ab briefing set` so Mission Control surfaces `NEEDS YOUR INPUT` decisions and high-signal `FYI` updates without forcing the user to scan internal build logs.
 
-Once a chat UI is built (or when running unattended), switching `[director].mode = "reactive"` uses the exact same `director` skill and `ab` CLI commands automatically.
+If you prefer running **Director** manually inside a native interactive coding CLI (`claude`, `codex`, `agy`), set `[director].mode = "interactive"` in `autobuild.toml` and launch `ab director` in a second terminal — it uses the exact same `director` skill, Briefing commands, and `ab` CLI contract (`ab status`, `ab inbox`, `ab wait --for director`, `ab merge approve`).
 
 ---
 

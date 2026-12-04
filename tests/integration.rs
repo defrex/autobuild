@@ -274,6 +274,9 @@ fn turn_budget_pauses_build_escalates_and_resumes_after_top_up() {
         r#"
 base_branch = "main-v2"
 
+[director]
+mode = "interactive"
+
 [runtime]
 default_turns_budget = 1
 turn_timeout_seconds = 30
@@ -446,6 +449,9 @@ fn build_abort_enforces_authority_tears_down_state_and_allows_restart() {
         &root,
         r#"
 base_branch = "main-v2"
+
+[director]
+mode = "interactive"
 
 [verify]
 commands = ["true"]
@@ -1709,6 +1715,8 @@ fi
         &format!(
             r#"
 base_branch = "main-v2"
+[director]
+mode = "interactive"
 [runtime]
 max_concurrent_turns = 4
 default_turns_budget = 10
@@ -1784,6 +1792,8 @@ fn silent_nonzero_exit_and_launch_failure_each_produce_single_specialist_done_wa
             &root,
             r#"
 base_branch = "main-v2"
+[director]
+mode = "interactive"
 [runtime]
 max_concurrent_turns = 2
 default_turns_budget = 10
@@ -1852,6 +1862,8 @@ runner = "sh:cat >/dev/null; echo boom >&2; exit 42"
             &root,
             r#"
 base_branch = "main-v2"
+[director]
+mode = "interactive"
 [runtime]
 max_concurrent_turns = 2
 default_turns_budget = 10
@@ -2306,6 +2318,9 @@ done
             r#"
 base_branch = "main-v2"
 
+[director]
+mode = "interactive"
+
 [runtime]
 max_concurrent_turns = 2
 default_turns_budget = 10
@@ -2359,6 +2374,9 @@ runner = "cmd:{}"
         format!(
             r#"
 base_branch = "main-v2"
+
+[director]
+mode = "interactive"
 
 [runtime]
 max_concurrent_turns = 2
@@ -2444,6 +2462,9 @@ done
         format!(
             r#"
 base_branch = "main-v2"
+
+[director]
+mode = "interactive"
 
 [runtime]
 max_concurrent_turns = {max_concurrent}
@@ -3768,4 +3789,380 @@ commands = ["true"]
         }),
         "expected warning posted to #merges on parent bookkeeping failure"
     );
+}
+
+#[test]
+fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let ab_bin = env!("CARGO_BIN_EXE_ab");
+
+    let run_ab = |args: &[&str], actor: Option<&str>, stdin_bytes: Option<&[u8]>| {
+        let mut cmd = Command::new(ab_bin);
+        cmd.current_dir(&root)
+            .args(args)
+            .env_remove("AB_REPO_ROOT")
+            .env_remove("AB_ACTOR")
+            .env_remove("AB_BUILD")
+            .env_remove("AB_ROLE")
+            .env_remove("AB_TURN_ID");
+        if let Some(a) = actor {
+            cmd.env("AB_ACTOR", a);
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        if stdin_bytes.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        let mut child = cmd.spawn().expect("spawn ab");
+        if let Some(bytes) = stdin_bytes {
+            child
+                .stdin
+                .take()
+                .expect("stdin piped")
+                .write_all(bytes)
+                .expect("write stdin");
+        }
+        child.wait_with_output().expect("wait ab")
+    };
+
+    // 1. `ab init` writes mode = "reactive" and `ab status --json` reports director_mode = "reactive".
+    let init_out = run_ab(&["init"], None, None);
+    assert!(
+        init_out.status.success(),
+        "ab init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let cfg_raw = fs::read_to_string(root.join(CONFIG_FILE)).unwrap();
+    assert!(
+        cfg_raw.contains("mode = \"reactive\""),
+        "expected mode = \"reactive\" in generated autobuild.toml:\n{cfg_raw}"
+    );
+    let status_out = run_ab(&["status", "--json"], None, None);
+    assert!(status_out.status.success());
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_json["director_mode"], "reactive");
+
+    // 2. Empty `ab briefing show` (human and --json).
+    let show_empty = run_ab(&["briefing", "show"], None, None);
+    assert!(show_empty.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&show_empty.stdout).trim(),
+        "(no briefing set)"
+    );
+    let show_empty_json = run_ab(&["briefing", "show", "--json"], None, None);
+    assert!(show_empty_json.status.success());
+    let show_empty_val: serde_json::Value =
+        serde_json::from_slice(&show_empty_json.stdout).unwrap();
+    assert_eq!(
+        show_empty_val,
+        serde_json::json!({"channel": "general", "briefing": null})
+    );
+
+    // 3. Inline `ab briefing set` as `director` (human + --json) and leading-hyphen inline text.
+    let brief_v1 = "NEEDS YOUR INPUT\n1. auth — choose OAuth vs PAT\n\nFYI\n- T-10 landed";
+    let set_inline = run_ab(&["briefing", "set", brief_v1], Some("director"), None);
+    assert!(
+        set_inline.status.success(),
+        "briefing set failed: {}",
+        String::from_utf8_lossy(&set_inline.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&set_inline.stdout).trim(),
+        "Updated Director Briefing."
+    );
+    let show_v1 = run_ab(&["briefing", "show"], None, None);
+    assert!(show_v1.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&show_v1.stdout).trim_end(),
+        brief_v1
+    );
+
+    let set_hyphen = run_ab(
+        &["briefing", "set", "- merged T-10 cleanly", "--json"],
+        None,
+        None,
+    );
+    assert!(
+        set_hyphen.status.success(),
+        "leading-hyphen briefing set failed: {}",
+        String::from_utf8_lossy(&set_hyphen.stderr)
+    );
+    let hyphen_val: serde_json::Value = serde_json::from_slice(&set_hyphen.stdout).unwrap();
+    assert_eq!(
+        hyphen_val,
+        serde_json::json!({"channel": "general", "briefing": "- merged T-10 cleanly"})
+    );
+
+    // 4. `--file` (valid, missing file, non-UTF-8 file) — errors leave stored briefing untouched.
+    let brief_file = root.join("briefing.md");
+    fs::write(&brief_file, "FYI\n- loaded from file\n").unwrap();
+    let set_file = run_ab(
+        &["briefing", "set", "--file", brief_file.to_str().unwrap()],
+        Some("director"),
+        None,
+    );
+    assert!(set_file.status.success());
+    let show_file: serde_json::Value =
+        serde_json::from_slice(&run_ab(&["briefing", "show", "--json"], None, None).stdout)
+            .unwrap();
+    assert_eq!(show_file["briefing"], "FYI\n- loaded from file");
+
+    let missing_file = root.join("does-not-exist.md");
+    let err_missing = run_ab(
+        &["briefing", "set", "--file", missing_file.to_str().unwrap()],
+        Some("director"),
+        None,
+    );
+    assert!(!err_missing.status.success());
+
+    let bad_utf8_file = root.join("bad-utf8.bin");
+    fs::write(&bad_utf8_file, [0xffu8, 0xfe, 0x00]).unwrap();
+    let err_utf8_file = run_ab(
+        &["briefing", "set", "--file", bad_utf8_file.to_str().unwrap()],
+        Some("director"),
+        None,
+    );
+    assert!(!err_utf8_file.status.success());
+    let still_file: serde_json::Value =
+        serde_json::from_slice(&run_ab(&["briefing", "show", "--json"], None, None).stdout)
+            .unwrap();
+    assert_eq!(still_file["briefing"], "FYI\n- loaded from file");
+
+    // 5. `--stdin` (valid and non-UTF-8).
+    let set_stdin = run_ab(
+        &["briefing", "set", "--stdin", "--json"],
+        Some("director"),
+        Some(b"NEEDS YOUR INPUT\n1. Ship v2?\n"),
+    );
+    assert!(set_stdin.status.success());
+    let stdin_val: serde_json::Value = serde_json::from_slice(&set_stdin.stdout).unwrap();
+    assert_eq!(
+        stdin_val,
+        serde_json::json!({"channel": "general", "briefing": "NEEDS YOUR INPUT\n1. Ship v2?"})
+    );
+
+    let err_stdin_utf8 = run_ab(
+        &["briefing", "set", "--stdin"],
+        Some("director"),
+        Some(&[0xffu8, 0xfe]),
+    );
+    assert!(!err_stdin_utf8.status.success());
+
+    // 6. Authority checks: `lead:*` and `coder:*` rejected without mutating state,
+    //    and `--stdin` rejects BEFORE reading stdin (does not hang on an open pipe).
+    for unauthorized in ["lead:demo", "coder:demo"] {
+        let rejected = run_ab(
+            &["briefing", "set", "unauthorized overwrite"],
+            Some(unauthorized),
+            None,
+        );
+        assert!(
+            !rejected.status.success(),
+            "expected `{unauthorized}` to be rejected"
+        );
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains("permission denied"),
+            "expected permission denied for `{unauthorized}`"
+        );
+    }
+
+    // Spawn `AB_ACTOR=lead:demo ab briefing set --stdin` while keeping stdin pipe OPEN.
+    {
+        let mut child = Command::new(ab_bin)
+            .current_dir(&root)
+            .args(["briefing", "set", "--stdin"])
+            .env_remove("AB_REPO_ROOT")
+            .env_remove("AB_BUILD")
+            .env("AB_ACTOR", "lead:demo")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn unauthorized stdin test");
+        let _keep_stdin_open = child.stdin.take().expect("piped stdin");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "unauthorized `ab briefing set --stdin` hung waiting on stdin"
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(!status.success());
+    }
+
+    // Stored briefing must still be intact after all rejected attempts.
+    let intact: serde_json::Value =
+        serde_json::from_slice(&run_ab(&["briefing", "show", "--json"], None, None).stdout)
+            .unwrap();
+    assert_eq!(intact["briefing"], "NEEDS YOUR INPUT\n1. Ship v2?");
+
+    // 7. Whitespace-only input and `--clear` clear to SQL NULL.
+    let ws_clear = run_ab(&["briefing", "set", "   \n\t  "], Some("director"), None);
+    assert!(ws_clear.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&ws_clear.stdout).trim(),
+        "Cleared Director Briefing."
+    );
+    let board = Board::open_and_init(&board_db_path(&root)).unwrap();
+    assert_eq!(
+        board
+            .get_channel("general")
+            .unwrap()
+            .unwrap()
+            .pinned_summary,
+        None
+    );
+
+    let set_again = run_ab(&["briefing", "set", "FYI\n- temporary"], None, None);
+    assert!(set_again.status.success());
+    let cleared = run_ab(&["briefing", "set", "--clear", "--json"], None, None);
+    assert!(cleared.status.success());
+    let cleared_val: serde_json::Value = serde_json::from_slice(&cleared.stdout).unwrap();
+    assert_eq!(
+        cleared_val,
+        serde_json::json!({"channel": "general", "briefing": null})
+    );
+    assert_eq!(
+        board
+            .get_channel("general")
+            .unwrap()
+            .unwrap()
+            .pinned_summary,
+        None
+    );
+
+    // 8. Interop with `ab msg pin-summary general`.
+    let pin_out = run_ab(
+        &["msg", "pin-summary", "general", "FYI\n- pinned via msg"],
+        Some("director"),
+        None,
+    );
+    assert!(pin_out.status.success());
+    let via_briefing: serde_json::Value =
+        serde_json::from_slice(&run_ab(&["briefing", "show", "--json"], None, None).stdout)
+            .unwrap();
+    assert_eq!(via_briefing["briefing"], "FYI\n- pinned via msg");
+
+    let pin_blank = run_ab(
+        &["msg", "pin-summary", "general", "   "],
+        Some("director"),
+        None,
+    );
+    assert!(pin_blank.status.success());
+    let blank_briefing: serde_json::Value =
+        serde_json::from_slice(&run_ab(&["briefing", "show", "--json"], None, None).stdout)
+            .unwrap();
+    assert_eq!(blank_briefing["briefing"], serde_json::Value::Null);
+}
+
+#[test]
+fn reactive_director_supervisor_injects_and_bounds_current_briefing() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let capture_dir = root.join("captured-briefing-prompts");
+    fs::create_dir_all(&capture_dir).unwrap();
+    let dir_counter = capture_dir.join("count.txt");
+    let fake_director = root.join("capture-director-briefing.sh");
+
+    write_executable_script(
+        &fake_director,
+        &format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+count=0
+if [ -f "{counter}" ]; then
+  count=$(cat "{counter}")
+fi
+count=$((count + 1))
+echo "$count" > "{counter}"
+cat > "{dir}/turn-${{count}}.txt"
+"#,
+            counter = dir_counter.display(),
+            dir = capture_dir.display(),
+        ),
+    );
+    run_git(&root, &["add", "capture-director-briefing.sh"]);
+    run_git(&root, &["commit", "-m", "add briefing capture script"]);
+
+    write_config(
+        &root,
+        &format!(
+            r#"
+base_branch = "main-v2"
+
+[director]
+mode = "reactive"
+runner = "cmd:{}"
+
+[runtime]
+max_concurrent_turns = 2
+default_turns_budget = 10
+turn_timeout_seconds = 30
+poll_interval_ms = 50
+
+[roles.default]
+runner = "sh:cat >/dev/null"
+"#,
+            fake_director.display()
+        ),
+    );
+
+    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    user.init(false).unwrap();
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+
+    let cfg = Config::load(&root).unwrap();
+    let mut sup = Supervisor::new(root.clone(), cfg);
+
+    // Turn 1: No briefing set yet -> prompt renders placeholder under `## Current Briefing`.
+    user.msg_post("general", "hello director, first turn", None, &[])
+        .unwrap();
+    wait_until_idle(&mut sup, 60);
+    let turn1 = fs::read_to_string(capture_dir.join("turn-1.txt")).unwrap();
+    assert!(turn1.contains("## Current Briefing\n(none yet — run `ab briefing set`"));
+    assert!(
+        turn1.contains(
+            "only when open user questions, resolutions, or notable FYIs actually change"
+        )
+    );
+
+    // Turn 2: Set Briefing via Service (`ab briefing set` path) -> injected verbatim.
+    let updated_briefing =
+        "NEEDS YOUR INPUT\n1. api-auth — choose OAuth vs API key\n\nFYI\n- T-10 merged cleanly";
+    director.briefing_set(Some(updated_briefing)).unwrap();
+    user.msg_post("general", "checking in after briefing update", None, &[])
+        .unwrap();
+    wait_until_idle(&mut sup, 60);
+    let turn2 = fs::read_to_string(capture_dir.join("turn-2.txt")).unwrap();
+    let start2 = turn2.find("## Current Briefing\n").unwrap() + "## Current Briefing\n".len();
+    let end2 = turn2[start2..].find("\n\n## Unread Messages\n").unwrap() + start2;
+    assert_eq!(&turn2[start2..end2], updated_briefing);
+
+    // Turn 3: Oversized multi-byte Briefing -> bounded <= PROMPT_BRIEFING_MAX_BYTES with notice.
+    let oversized = "• éλ✓🚀 ".repeat(2_500);
+    assert!(oversized.len() > autobuild::runner::PROMPT_BRIEFING_MAX_BYTES * 3);
+    director.briefing_set(Some(&oversized)).unwrap();
+    user.msg_post("general", "checking oversized briefing bounds", None, &[])
+        .unwrap();
+    wait_until_idle(&mut sup, 60);
+    let turn3 = fs::read_to_string(capture_dir.join("turn-3.txt")).unwrap();
+    let start3 = turn3.find("## Current Briefing\n").unwrap() + "## Current Briefing\n".len();
+    let end3 = turn3[start3..].find("\n\n## Unread Messages\n").unwrap() + start3;
+    let briefing_section = &turn3[start3..end3];
+    assert!(
+        briefing_section.len() <= autobuild::runner::PROMPT_BRIEFING_MAX_BYTES,
+        "briefing section {} > {}",
+        briefing_section.len(),
+        autobuild::runner::PROMPT_BRIEFING_MAX_BYTES
+    );
+    assert!(briefing_section.contains("ab briefing show"));
 }

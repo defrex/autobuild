@@ -9,4 +9,4 @@ Short records capturing *why* key architectural decisions were made (or outlinin
 | [`003-director-merge-authority.md`](003-director-merge-authority.md) | Decided | Director owns merge authority to prevent parallel merge thrash |
 | [`004-implementation-stack.md`](004-implementation-stack.md) | Decided | Rust core (`ab` binary), language-independent extensions, CLI-first / MCP-ready |
 | [`005-local-web-ui.md`](005-local-web-ui.md) | Superseded (partial) | Local Vite Web UI served by `ab` (now opt-in via ADR 006), live file-backed turn streaming, message-first control |
-| [`006-tui-default.md`](006-tui-default.md) | Decided | Native Rust TUI (`ratatui`) as default interface for `ab up` and `ab ui`; Web UI opt-in; fixture & frame-dump harness |
+| [`006-tui-default.md`](006-tui-default.md) | Decided | Native Rust TUI (`ratatui`) as default interface for `ab up` and `ab ui`; Web UI opt-in; fixture & frame-dump harness; reactive Director default & Briefing workflow |

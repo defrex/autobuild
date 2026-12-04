@@ -59,7 +59,7 @@ Two complementary views backed by the exact same Board data:
 
 ## 2. How Reactive Execution Works
 
-Build Leads never stay running as permanent, idle LLM processes — they operate **reactively** via fresh CLI turns reconstructed from the Board. The **Director** uses the exact same Board and CLI contract in either **interactive mode** (bootstrap default: a live user session in a native CLI like `claude`, `codex`, or `agy` loaded with the `director` skill) or **reactive mode** (once a UI or unattended operation is desired).
+Build Leads never stay running as permanent, idle LLM processes — they operate **reactively** via fresh CLI turns reconstructed from the Board. The **Director** uses the exact same Board and CLI contract in **reactive mode** (the default alongside Mission Control TUI, maintaining the `#general` Briefing via `ab briefing set`) or **interactive mode** (opt-in via `[director].mode = "interactive"` and `ab director` for a live user session in a native CLI like `claude`, `codex`, or `agy`).
 
 For reactive agents (`lead`, and `director` in reactive mode):
 
@@ -77,7 +77,7 @@ For reactive agents (`lead`, and `director` in reactive mode):
 4. During its turn, the agent reads, reasons, updates Build state, spawns Specialists, sets Timers, or posts messages — then exits cleanly.
 
 **Why this matters:**
-- **Fluent day-one UX:** Interactive Director works immediately inside native agent CLIs before any custom UI exists.
+- **Single-command Mission Control UX:** `ab up` brings up the supervisor, reactive Director, and native TUI together out of the box, while opt-in interactive Director (`ab director`) remains available for native CLI sessions.
 - **Zero idle token/process cost** for active builds waiting on slow tests, reviews, or sibling builds.
 - **Natural crash recovery:** A crashed or context-exhausted Build Lead loses nothing; the next Wake reconstructs context from the durable Board + Build record + Git worktree.
 - **Future portability:** Reactive turns do not assume persistent in-process coordinators, keeping the door open for networked/remote runners later.
@@ -114,7 +114,6 @@ Moving coordination into agents trades deterministic rigidity for adaptability. 
 
 ## 5. Post-Bootstrap Roadmap (`[OPEN]`)
 
-Bootstrap Milestone 1 focuses on local SQLite Board + interactive Director + reactive Build Leads + local Git merges + CLI. Deferred until Autobuild 2.0 is self-hosting:
+The local-first core (SQLite Board, reactive Director + Briefing workflow, opt-in interactive Director, reactive Build Leads, local Git merges, native TUI, and opt-in local Web UI) is self-hosting. Post-bootstrap extensions:
 - **External forge & ticket adapters:** GitHub PR creation/merge and GitHub Issues / Linear via out-of-process stdio/HTTP/MCP boundaries.
 - **MCP server facade:** Exposing the Board's internal Rust service layer over MCP for non-shell agent environments.
-- **Dedicated UI & reactive Director mode:** Native Rust TUI as the default interface for `ab up` and `ab ui` plus opt-in local Vite Web UI (split Ticket-Board + Channel inspector + live turn streaming — settled in [`design/interface.md`](design/interface.md), [`decisions/005-local-web-ui.md`](decisions/005-local-web-ui.md), and [`decisions/006-tui-default.md`](decisions/006-tui-default.md)) and autonomous reactive Director turns.

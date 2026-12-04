@@ -138,8 +138,8 @@ Execution queue for Specialists spawned by a Build Lead, plus full telemetry for
 ## 3. Channel Context Compaction
 
 To keep fresh reactive turns fast and bounded on long builds:
-1. Each `lead` turn receives: its `lead` skill, the current `builds` row, `channels.pinned_summary` (if set), any active/recently-finished `specialist_jobs`, all unread messages in `#build-<slug>` since `actor_cursors.last_read_message_id` (capped with a tail window if huge), and — under `## Cross-Channel Mentions / Directives` — any deduplicated, non-self-authored messages outside `#build-<slug>` referenced by the turn's claimed wakes (e.g., `@lead:<slug>` directives in `#merges` or `#escalations`), without mutating `actor_cursors` on those external channels. Reactive `director` turns similarly receive non-repo wake-referenced messages (e.g., an explicit `@director` mention inside `#build-<slug>`) under `## Cross-Channel Mentions / Directives` without mutating non-repo `actor_cursors`.
-2. The `lead` SOP instructs the Lead to update `channels.pinned_summary` (`ab msg pin-summary ...`) whenever a major phase settles (e.g., plan approved, code review round complete), and agents can inspect older history on demand via `ab msg read`.
+1. Each `lead` turn receives: its `lead` skill, the current `builds` row, `channels.pinned_summary` (if set), any active/recently-finished `specialist_jobs`, all unread messages in `#build-<slug>` since `actor_cursors.last_read_message_id` (capped with a tail window if huge), and — under `## Cross-Channel Mentions / Directives` — any deduplicated, non-self-authored messages outside `#build-<slug>` referenced by the turn's claimed wakes (e.g., `@lead:<slug>` directives in `#merges` or `#escalations`), without mutating `actor_cursors` on those external channels. Reactive `director` turns similarly receive `#general`'s `pinned_summary` under `## Current Briefing` (bounded to `8 KiB` with an empty placeholder when unset), bounded unread repo-channel messages, and non-repo wake-referenced messages (e.g., an explicit `@director` mention inside `#build-<slug>`) under `## Cross-Channel Mentions / Directives` without mutating non-repo `actor_cursors`.
+2. The `lead` SOP instructs the Lead to update `channels.pinned_summary` (`ab msg pin-summary ...`) whenever a major phase settles (e.g., plan approved, code review round complete), while the `director` SOP instructs the Director to maintain `#general`'s Briefing via `ab briefing set` only when open user questions, resolutions, or notable FYIs actually change. Agents can inspect older history on demand via `ab msg read` (or the full Briefing via `ab briefing show`).
 
 ---
 
@@ -150,7 +150,7 @@ Every command below is implemented over a clean internal Rust service layer (`au
 ### Actor Identity & Scoping
 - Spawned agents receive `AB_ACTOR` (e.g., `lead:sqlite-board`, `coder:sqlite-board`) and `AB_BUILD` in their environment.
 - Human invocations default to `user`; an interactive Director session runs with `AB_ACTOR=director` (e.g., via `ab director` or shell env).
-- Commands enforce role authority deterministically (e.g., only `director` or `user` may call `ab merge approve`, `ab build budget`, or `ab build abort`).
+- Commands enforce role authority deterministically (e.g., only `director` or `user` may call `ab merge approve`, `ab build budget`, `ab build abort`, or `ab briefing set`).
 
 ### CLI Surface (Bootstrap)
 
@@ -170,7 +170,9 @@ Every command below is implemented over a clean internal Rust service layer (`au
 | `ab build abort <slug> [--reason <text>]` | `director`, `user` | Marks an active or blocked Build `aborted`, cancels queued specialist jobs, drains pending `lead:<slug>` wakes, cancels pending build timers, releases its ticket lease, resets an `in_progress` ticket to `ready`, removes its worktree and `ab/<slug>` branch, and posts audit notices to `#build-<slug>` and `#general`. |
 | `ab msg post <channel> <body...> [--thread <id>] [--attach <kind:ref>]` | Any | Appends a message to a channel/thread, parses `@mentions`, and enqueues appropriate Wakes. |
 | `ab msg read <channel> [--thread <id>] [--since <id>] [--limit <n>]` | Any | Reads messages from a channel or thread. |
-| `ab msg pin-summary <channel> <text>` | `lead`, `director` | Updates the channel's rolling summary used to seed fresh reactive turns. |
+| `ab msg pin-summary <channel> <text>` | `lead`, `director`, `user` | Updates the channel's rolling summary used to seed fresh reactive turns. Remains backward-compatible for `general` (sharing `#general`'s `pinned_summary` column with `ab briefing`; note that `lead:*` retains legacy write access via `pin-summary`, whereas `ab briefing set` strictly enforces `director`/`user` authority). |
+| `ab briefing show` | Any | Prints the current Director Briefing (`#general`'s `pinned_summary`, or `(no briefing set)` when unset/blank). |
+| `ab briefing set [<text> \| --file <path> \| --stdin \| --clear]` | `director`, `user` | Replaces or clears the Director Briefing (`#general`'s `pinned_summary`), immediately refreshing TUI/Web SSE consumers. Inline `<text>` accepts leading `-` (e.g., FYI-only bullets); empty/whitespace input clears to `NULL`. |
 | `ab spawn <role> --prompt <text> [--thread <id>] [--force]` | `lead` | Queues a Specialist job (`planner`, `plan-reviewer`, `coder`, `code-reviewer`, `tester`, `reconciler`) in the current Build's worktree. Rejects duplicates when an active (`queued`/`running`) job for the same `(build_id, role)` already exists unless `--force` is passed. |
 | `ab timer set --in <duration> --note <text>` / `ab timer cancel <id>` | `lead`, `director` | Schedules or cancels a future self-Wake. |
 | `ab verify` | `coder`, `lead`, `user` | Runs configured verification command(s) in the current Build worktree and writes an immutable `verify_receipts` row bound to `HEAD` SHA. |

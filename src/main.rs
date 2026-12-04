@@ -10,7 +10,8 @@ use serde::Serialize;
 
 use autobuild::board::Attachment;
 use autobuild::cli::{
-    BuildCmd, Cli, Commands, MergeCmd, MsgCmd, TicketCmd, TimerCmd, UpUiFlags, resolve_up_ui,
+    BriefingCmd, BuildCmd, Cli, Commands, MergeCmd, MsgCmd, TicketCmd, TimerCmd, UpUiFlags,
+    resolve_up_ui,
 };
 use autobuild::config::{Config, deprecated_ui_enabled_warning, supervisor_log_path};
 use autobuild::fixtures::FixtureWorkspace;
@@ -718,6 +719,44 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     print_json(&serde_json::json!({"ok": true, "channel": channel}))?;
                 } else {
                     println!("Updated pinned summary for #{channel}.");
+                }
+            }
+        },
+
+        Commands::Briefing { cmd } => match cmd {
+            BriefingCmd::Show => {
+                let res = svc.briefing_show()?;
+                if cli_json {
+                    print_json(&res)?;
+                } else if let Some(text) = &res.briefing {
+                    println!("{text}");
+                } else {
+                    println!("(no briefing set)");
+                }
+            }
+            BriefingCmd::Set {
+                text,
+                file,
+                stdin,
+                clear,
+            } => {
+                let res = if clear {
+                    svc.briefing_set(None)?
+                } else if let Some(path) = file {
+                    svc.briefing_set_from_file(&path)?
+                } else if stdin {
+                    svc.briefing_set_from_reader(std::io::stdin().lock())?
+                } else if let Some(inline) = text {
+                    svc.briefing_set(Some(&inline))?
+                } else {
+                    bail!("one of <text>, --file, --stdin, or --clear is required");
+                };
+                if cli_json {
+                    print_json(&res)?;
+                } else if res.briefing.is_some() {
+                    println!("Updated Director Briefing.");
+                } else {
+                    println!("Cleared Director Briefing.");
                 }
             }
         },

@@ -90,7 +90,7 @@ pub struct DirectorConfig {
 impl Default for DirectorConfig {
     fn default() -> Self {
         Self {
-            mode: DirectorMode::Interactive,
+            mode: DirectorMode::Reactive,
             runner: "claude".to_string(),
             model: None,
             args: Vec::new(),
@@ -314,7 +314,7 @@ impl Config {
 base_branch = "{base_branch}"
 
 [director]
-mode = "interactive" # "interactive" | "reactive"
+mode = "reactive" # "reactive" | "interactive"
 runner = "claude"
 
 [runtime]
@@ -472,5 +472,30 @@ mod tests {
                 "expected ui.host context for `{bad_host}`, got: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn director_mode_defaults_to_reactive_and_allows_interactive_override() {
+        assert_eq!(Config::default().director.mode, DirectorMode::Reactive);
+        assert_eq!(DirectorConfig::default().mode, DirectorMode::Reactive);
+
+        // Omitting [director] defaults to reactive.
+        let omitted =
+            Config::from_toml_bytes(b"base_branch = \"main\"\n", Path::new("autobuild.toml"))
+                .unwrap();
+        assert_eq!(omitted.director.mode, DirectorMode::Reactive);
+
+        // default_toml emits mode = "reactive" and parses to Reactive.
+        let default_raw = Config::default_toml("main-v2", &["cargo test"]);
+        assert!(default_raw.contains("mode = \"reactive\""));
+        let parsed_default =
+            Config::from_toml_bytes(default_raw.as_bytes(), Path::new("autobuild.toml")).unwrap();
+        assert_eq!(parsed_default.director.mode, DirectorMode::Reactive);
+
+        // Explicit interactive override still parses cleanly.
+        let interactive_raw = b"base_branch = \"main\"\n[director]\nmode = \"interactive\"\n";
+        let parsed_interactive =
+            Config::from_toml_bytes(interactive_raw, Path::new("autobuild.toml")).unwrap();
+        assert_eq!(parsed_interactive.director.mode, DirectorMode::Interactive);
     }
 }

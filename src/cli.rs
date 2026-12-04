@@ -224,6 +224,12 @@ pub enum Commands {
         cmd: MsgCmd,
     },
 
+    /// Show or update the Director Briefing (`#general` pinned summary)
+    Briefing {
+        #[command(subcommand)]
+        cmd: BriefingCmd,
+    },
+
     /// Queue a specialist agent inside the current build worktree
     Spawn {
         /// Specialist role: planner, plan-reviewer, coder, code-reviewer, tester, reconciler
@@ -381,6 +387,33 @@ pub enum MsgCmd {
     },
     /// Update the channel's pinned rolling summary
     PinSummary { channel: String, summary: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BriefingCmd {
+    /// Show the current Director Briefing (`#general` pinned summary)
+    Show,
+    /// Replace or clear the Director Briefing (Director / User only)
+    #[command(group(
+        clap::ArgGroup::new("briefing_input")
+            .required(true)
+            .multiple(false)
+            .args(["text", "file", "stdin", "clear"])
+    ))]
+    Set {
+        /// Inline briefing text (allows leading `-`, e.g. FYI-only bullets)
+        #[arg(allow_hyphen_values = true)]
+        text: Option<String>,
+        /// Read briefing text from a file path
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+        /// Read briefing text from standard input
+        #[arg(long)]
+        stdin: bool,
+        /// Clear the current briefing
+        #[arg(long)]
+        clear: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -658,6 +691,114 @@ mod tests {
                 assert!(allow_active_children);
             }
             other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn briefing_flag_parsing_inputs_and_conflicts() {
+        // Show forms (with --json before or after)
+        for args in [
+            &["ab", "briefing", "show"][..],
+            &["ab", "--json", "briefing", "show"][..],
+            &["ab", "briefing", "show", "--json"][..],
+        ] {
+            let cli = parse_cli(args).unwrap();
+            assert!(matches!(
+                cli.command,
+                Commands::Briefing {
+                    cmd: BriefingCmd::Show
+                }
+            ));
+        }
+
+        // Inline text (normal and leading hyphen, e.g. FYI-only bullets)
+        match parse_cli(&["ab", "briefing", "set", "FYI\n- merged foo"])
+            .unwrap()
+            .command
+        {
+            Commands::Briefing {
+                cmd:
+                    BriefingCmd::Set {
+                        text,
+                        file,
+                        stdin,
+                        clear,
+                    },
+            } => {
+                assert_eq!(text.as_deref(), Some("FYI\n- merged foo"));
+                assert!(file.is_none());
+                assert!(!stdin);
+                assert!(!clear);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        match parse_cli(&["ab", "briefing", "set", "- merged foo"])
+            .unwrap()
+            .command
+        {
+            Commands::Briefing {
+                cmd: BriefingCmd::Set { text, .. },
+            } => assert_eq!(text.as_deref(), Some("- merged foo")),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // --file, --stdin, --clear, and --json placement
+        match parse_cli(&["ab", "briefing", "set", "--file", "/tmp/brief.md", "--json"])
+            .unwrap()
+            .command
+        {
+            Commands::Briefing {
+                cmd:
+                    BriefingCmd::Set {
+                        text,
+                        file,
+                        stdin,
+                        clear,
+                    },
+            } => {
+                assert!(text.is_none());
+                assert_eq!(file.as_deref(), Some(std::path::Path::new("/tmp/brief.md")));
+                assert!(!stdin);
+                assert!(!clear);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        match parse_cli(&["ab", "--json", "briefing", "set", "--stdin"])
+            .unwrap()
+            .command
+        {
+            Commands::Briefing {
+                cmd: BriefingCmd::Set { stdin, .. },
+            } => assert!(stdin),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        match parse_cli(&["ab", "briefing", "set", "--clear"])
+            .unwrap()
+            .command
+        {
+            Commands::Briefing {
+                cmd: BriefingCmd::Set { clear, .. },
+            } => assert!(clear),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Missing input and every mutually exclusive pair must fail.
+        for bad in [
+            &["ab", "briefing", "set"][..],
+            &["ab", "briefing", "set", "hi", "--file", "/tmp/b.md"][..],
+            &["ab", "briefing", "set", "hi", "--stdin"][..],
+            &["ab", "briefing", "set", "hi", "--clear"][..],
+            &["ab", "briefing", "set", "--file", "/tmp/b.md", "--stdin"][..],
+            &["ab", "briefing", "set", "--file", "/tmp/b.md", "--clear"][..],
+            &["ab", "briefing", "set", "--stdin", "--clear"][..],
+        ] {
+            assert!(
+                parse_cli(bad).is_err(),
+                "expected invalid args to fail: {bad:?}"
+            );
         }
     }
 }

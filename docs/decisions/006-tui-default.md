@@ -29,3 +29,11 @@ In addition, visual and interactive UI ergonomics are much faster to refine thro
 - **Zero-friction default workflow:** A single `ab up` command gives developers both the local supervisor and a live terminal dashboard without opening a browser tab or building frontend assets.
 - **No wasted prior work:** File-backed live transcripts (`src/stream.rs`), Board telemetry queries, and the message-first control model serve both the TUI and the opt-in Web UI identically.
 - **Fast subjective UI iteration:** Separating the foundational plumbing (flag flip, supervisor log redirection, fixture generator, bare TUI shell, and frame-dump helper) from visual/UX iteration lets the foundation land cleanly via a ticket while layout and interaction polish happen in tight interactive loops.
+
+## Amendment: Reactive Director Default & Briefing Workflow
+
+With Mission Control TUI (Builds Gantt, Director Briefing pane, and `#general` `@director` chat + inline composer) live as the default `ab up` interface, leaving `[director].mode` defaulted to `"interactive"` would leave `#general` messages unanswered unless a second `ab director` terminal were opened manually.
+
+- **`[director].mode = "reactive"` becomes the default** in `DirectorConfig::default()` and `ab init` (`autobuild.toml`), while `mode = "interactive"` and `ab director` remain fully supported as opt-in for backward compatibility.
+- **Briefing workflow (`ab briefing show` / `set`):** Reactive Director turns inject `#general`'s `pinned_summary` under `## Current Briefing` (bounded to `8 KiB`) and maintain the TUI-recognized `NEEDS YOUR INPUT` + `FYI` layout via `ab briefing set` (restricted to `director`/`user`, keeping `ab msg pin-summary general` compatible).
+

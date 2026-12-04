@@ -30,6 +30,8 @@ const POLL_SLICE: Duration = Duration::from_millis(25);
 pub const PROMPT_MESSAGES_MAX_BYTES: usize = 32 * 1024;
 /// Maximum byte budget for cross-channel mention blocks in composed prompts.
 pub const PROMPT_CROSS_CHANNEL_MAX_BYTES: usize = 16 * 1024;
+/// Maximum byte budget for the `#general` Briefing block in reactive Director prompts.
+pub const PROMPT_BRIEFING_MAX_BYTES: usize = 8 * 1024;
 /// Maximum prompt byte length passed inline via `agy -p=<prompt>` before falling back to a prompt file.
 pub const AGY_PROMPT_INLINE_MAX_BYTES: usize = 64 * 1024;
 
@@ -1173,9 +1175,23 @@ pub fn compose_specialist_prompt(
     ))
 }
 
+const EMPTY_BRIEFING_PLACEHOLDER: &str =
+    "(none yet — run `ab briefing set` when open questions or notable FYIs arise)";
+const BRIEFING_TRUNCATION_NOTICE: &str = "\n\n[... briefing truncated to fit prompt budget; run `ab briefing show` to inspect full briefing ...]";
+
+fn format_bounded_briefing(current_briefing: Option<&str>, max_bytes: usize) -> String {
+    match current_briefing.map(str::trim).filter(|s| !s.is_empty()) {
+        None => EMPTY_BRIEFING_PLACEHOLDER
+            [..floor_char_boundary(EMPTY_BRIEFING_PLACEHOLDER, max_bytes)]
+            .to_string(),
+        Some(trimmed) => truncate_utf8_with_notice(trimmed, max_bytes, BRIEFING_TRUNCATION_NOTICE),
+    }
+}
+
 pub fn compose_reactive_director_prompt(
     repo_root: &Path,
     builds: &[Build],
+    current_briefing: Option<&str>,
     unread_blocks: &[(String, Vec<Message>)],
     cross_channel_messages: &[Message],
 ) -> Result<String> {
@@ -1201,6 +1217,7 @@ pub fn compose_reactive_director_prompt(
             .join("\n")
     };
 
+    let briefing_block = format_bounded_briefing(current_briefing, PROMPT_BRIEFING_MAX_BYTES);
     let msgs = format_bounded_channel_blocks(unread_blocks, PROMPT_MESSAGES_MAX_BYTES);
     let msgs_rendered = if msgs.is_empty() {
         "(no unread messages)".to_string()
@@ -1210,7 +1227,7 @@ pub fn compose_reactive_director_prompt(
     let cross_channel_section = format_cross_channel_section(cross_channel_messages);
 
     Ok(format!(
-        "{skill}\n\n---\n\n## Active Builds\n{builds_block}\n\n## Unread Messages\n{msgs_rendered}{cross_channel_section}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab build budget`, `ab timer set`), then exit cleanly.\n"
+        "{skill}\n\n---\n\n## Active Builds\n{builds_block}\n\n## Current Briefing\n{briefing_block}\n\n## Unread Messages\n{msgs_rendered}{cross_channel_section}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab briefing set`, `ab build budget`, `ab timer set`), then exit cleanly. Update the `#general` Briefing via `ab briefing set` (or `ab briefing set --clear` when nothing needs attention) only when open user questions, resolutions, or notable FYIs actually change — do not rewrite the Briefing if its content is unchanged.\n"
     ))
 }
 
@@ -1808,7 +1825,8 @@ mod tests {
         )];
 
         let without =
-            compose_reactive_director_prompt(tmp.path(), &builds, &unread_blocks, &[]).unwrap();
+            compose_reactive_director_prompt(tmp.path(), &builds, None, &unread_blocks, &[])
+                .unwrap();
         assert!(!without.contains("## Cross-Channel Mentions / Directives"));
 
         let cross = vec![sample_message(
@@ -1819,7 +1837,8 @@ mod tests {
             "@director need approval on scope",
         )];
         let with =
-            compose_reactive_director_prompt(tmp.path(), &builds, &unread_blocks, &cross).unwrap();
+            compose_reactive_director_prompt(tmp.path(), &builds, None, &unread_blocks, &cross)
+                .unwrap();
         assert!(with.contains("## Cross-Channel Mentions / Directives"));
         assert!(with.contains(
             "[#55] #build-demo (thread #9) `lead:demo` (2026-01-02T03:04:05Z):\n@director need approval on scope"
@@ -2293,7 +2312,8 @@ mod tests {
         ];
 
         let prompt =
-            compose_reactive_director_prompt(tmp.path(), &builds, &unread_blocks, &[]).unwrap();
+            compose_reactive_director_prompt(tmp.path(), &builds, None, &unread_blocks, &[])
+                .unwrap();
 
         let skill = skills::load_skill(tmp.path(), "director").unwrap();
         assert!(prompt.starts_with(&skill));
@@ -2321,6 +2341,85 @@ mod tests {
         assert!(unread_section.contains("ab msg read general"));
         assert!(unread_section.contains("GEN-12"));
         assert!(!unread_section.contains("GEN-01"));
+    }
+
+    #[test]
+    fn compose_reactive_director_prompt_injects_and_bounds_current_briefing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let builds = vec![sample_build()];
+        let unread_blocks = vec![(
+            "general".to_string(),
+            vec![sample_message(1, "general", None, "user", "status?")],
+        )];
+
+        // Empty (`None`) and whitespace-only briefings render the placeholder between
+        // `## Active Builds` and `## Unread Messages`, plus the no-churn closing reminder.
+        for empty in [None, Some("   \n\t  ")] {
+            let prompt =
+                compose_reactive_director_prompt(tmp.path(), &builds, empty, &unread_blocks, &[])
+                    .unwrap();
+            let active_idx = prompt.find("## Active Builds\n").unwrap();
+            let briefing_idx = prompt.find("## Current Briefing\n").unwrap();
+            let unread_idx = prompt.find("## Unread Messages\n").unwrap();
+            assert!(active_idx < briefing_idx && briefing_idx < unread_idx);
+
+            let briefing_section =
+                extract_between(&prompt, "## Current Briefing\n", "\n\n## Unread Messages\n");
+            assert_eq!(briefing_section, EMPTY_BRIEFING_PLACEHOLDER);
+            assert!(prompt.contains("ab briefing set"));
+            assert!(prompt.contains(
+                "only when open user questions, resolutions, or notable FYIs actually change"
+            ));
+        }
+
+        // Tiny max_bytes truncates placeholder cleanly on UTF-8 boundary (contains multi-byte `—`).
+        for tiny in [0usize, 1, 10, 12, 13, 14, 15, 20] {
+            let bounded = format_bounded_briefing(None, tiny);
+            assert!(bounded.len() <= tiny);
+        }
+
+        // Populated briefing renders verbatim.
+        let populated = "NEEDS YOUR INPUT\n1. auth — pick OAuth vs PAT\n\nFYI\n- T-10 landed";
+        let with_briefing = compose_reactive_director_prompt(
+            tmp.path(),
+            &builds,
+            Some(populated),
+            &unread_blocks,
+            &[],
+        )
+        .unwrap();
+        let section = extract_between(
+            &with_briefing,
+            "## Current Briefing\n",
+            "\n\n## Unread Messages\n",
+        );
+        assert_eq!(section, populated);
+
+        // Oversized multi-byte briefing (> PROMPT_BRIEFING_MAX_BYTES) is safely truncated on UTF-8
+        // char boundaries and includes the `ab briefing show` notice.
+        let huge_briefing = "• éλ✓🚀 ".repeat(2_500); // > 32 KiB of multi-byte UTF-8
+        assert!(huge_briefing.len() > 3 * PROMPT_BRIEFING_MAX_BYTES);
+        let bounded_prompt = compose_reactive_director_prompt(
+            tmp.path(),
+            &builds,
+            Some(&huge_briefing),
+            &unread_blocks,
+            &[],
+        )
+        .unwrap();
+        let bounded_section = extract_between(
+            &bounded_prompt,
+            "## Current Briefing\n",
+            "\n\n## Unread Messages\n",
+        );
+        assert!(
+            bounded_section.len() <= PROMPT_BRIEFING_MAX_BYTES,
+            "bounded_section len {} > {}",
+            bounded_section.len(),
+            PROMPT_BRIEFING_MAX_BYTES
+        );
+        assert!(bounded_section.contains("ab briefing show"));
+        assert!(bounded_section.starts_with("• éλ✓🚀 "));
     }
 
     #[test]

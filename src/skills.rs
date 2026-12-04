@@ -85,3 +85,32 @@ pub fn install_default_skills(repo_root: &Path, overwrite: bool) -> Result<Vec<S
     }
     Ok(installed)
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn director_skill_copies_match_and_document_briefing_repo_agnostically() {
+        let canonical = include_str!("../skills/director/SKILL.md");
+        let vendored = include_str!("../.agents/skills/ab-director/SKILL.md");
+        assert_eq!(
+            canonical, vendored,
+            "skills/director/SKILL.md and .agents/skills/ab-director/SKILL.md must stay byte-for-byte identical"
+        );
+
+        assert!(canonical.contains("NEEDS YOUR INPUT"));
+        assert!(canonical.contains("FYI"));
+        assert!(canonical.contains("ab briefing show"));
+        assert!(canonical.contains("ab briefing set"));
+        assert!(
+            canonical
+                .contains("Only call `ab briefing set` when the Briefing content actually changes")
+        );
+
+        for repo_specific in ["main-v2", "autobuild-v2", "cargo test", "cargo clippy"] {
+            assert!(
+                !canonical.contains(repo_specific),
+                "director skill must remain repo-agnostic; found `{repo_specific}`"
+            );
+        }
+    }
+}

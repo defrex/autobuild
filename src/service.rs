@@ -99,6 +99,12 @@ pub struct MergeApproveResponse {
     pub parent_update_error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct BriefingResponse {
+    pub channel: String,
+    pub briefing: Option<String>,
+}
+
 impl Service {
     pub fn from_env(cwd: &Path) -> Result<Self> {
         let repo_root = git::resolve_main_repo_root(cwd)?;
@@ -662,6 +668,63 @@ impl Service {
         self.require_lead_or_director_or_user("pin a channel summary")?;
         let mut board = self.open_board()?;
         board.set_pinned_summary(channel, summary)
+    }
+
+    // --- Director Briefing (`#general` pinned summary) ---
+
+    pub fn briefing_show(&self) -> Result<BriefingResponse> {
+        let board = self.open_board()?;
+        let briefing = board
+            .get_channel("general")?
+            .and_then(|c| c.pinned_summary)
+            .filter(|s| !s.trim().is_empty());
+        Ok(BriefingResponse {
+            channel: "general".to_string(),
+            briefing,
+        })
+    }
+
+    pub fn briefing_set(&self, text: Option<&str>) -> Result<BriefingResponse> {
+        self.require_director_or_user("update the Director briefing")?;
+        let mut board = self.open_board()?;
+        let normalized = text
+            .map(|s| s.trim_end_matches(['\r', '\n']))
+            .filter(|s| !s.trim().is_empty());
+        match normalized {
+            Some(body) => {
+                board.set_pinned_summary("general", body)?;
+                Ok(BriefingResponse {
+                    channel: "general".to_string(),
+                    briefing: Some(body.to_string()),
+                })
+            }
+            None => {
+                board.clear_pinned_summary("general")?;
+                Ok(BriefingResponse {
+                    channel: "general".to_string(),
+                    briefing: None,
+                })
+            }
+        }
+    }
+
+    pub fn briefing_set_from_file(&self, path: &Path) -> Result<BriefingResponse> {
+        self.require_director_or_user("update the Director briefing")?;
+        let contents = fs::read_to_string(path)
+            .with_context(|| format!("failed to read briefing file {}", path.display()))?;
+        self.briefing_set(Some(&contents))
+    }
+
+    pub fn briefing_set_from_reader<R: std::io::Read>(
+        &self,
+        mut reader: R,
+    ) -> Result<BriefingResponse> {
+        self.require_director_or_user("update the Director briefing")?;
+        let mut contents = String::new();
+        reader
+            .read_to_string(&mut contents)
+            .context("failed to read briefing text from stdin")?;
+        self.briefing_set(Some(&contents))
     }
 
     // --- Specialists & Timers ---

@@ -1,10 +1,10 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc as std_mpsc;
+use std::sync::{OnceLock, mpsc as std_mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -50,6 +50,33 @@ fn init_temp_git_repo() -> TempDir {
     dir
 }
 
+/// Returns a cached directory containing failing stubs for real CLI runners (`claude`, `codex`,
+/// `agy`) so isolated `ab` subprocess tests never silently invoke a host LLM CLI.
+fn failing_runner_stub_dir() -> &'static Path {
+    static STUB_DIR: OnceLock<TempDir> = OnceLock::new();
+    STUB_DIR
+        .get_or_init(|| {
+            let dir = TempDir::new().expect("create failing runner stub dir");
+            for name in ["claude", "codex", "agy"] {
+                let path = dir.path().join(name);
+                fs::write(
+                    &path,
+                    "#!/bin/sh\necho \"ERROR: real CLI runner '$0' invoked unexpectedly during isolated test\" >&2\nexit 97\n",
+                )
+                .expect("write failing runner stub");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut perms = fs::metadata(&path).unwrap().permissions();
+                    perms.set_mode(0o755);
+                    fs::set_permissions(&path, perms).unwrap();
+                }
+            }
+            dir
+        })
+        .path()
+}
+
 /// Builds an isolated `ab` command that strips inherited `AB_*` vars and applies explicit
 /// `extra_env` overrides, with deterministic non-TTY stdio (`stdin(Stdio::null())`).
 fn build_isolated_ab_command_from_env<I, K, V>(
@@ -66,12 +93,30 @@ where
     let canonical_dir = fs::canonicalize(workdir).expect("canonicalize workdir");
     let mut cmd = Command::new(ab_bin());
     cmd.env_clear();
+    let mut parent_path: Option<OsString> = None;
     for (k, v) in parent_env {
-        if !k.as_ref().to_string_lossy().starts_with("AB_") {
+        let key_str = k.as_ref().to_string_lossy();
+        if key_str.starts_with("AB_") {
+            continue;
+        }
+        if key_str == "PATH" {
+            parent_path = Some(v.as_ref().to_os_string());
+        } else {
             cmd.env(k, v);
         }
     }
-    cmd.args(args).current_dir(&canonical_dir);
+    let stub_dir = failing_runner_stub_dir();
+    let guarded_path = match parent_path {
+        Some(existing) if !existing.is_empty() => {
+            let mut paths = vec![stub_dir.to_path_buf()];
+            paths.extend(std::env::split_paths(&existing));
+            std::env::join_paths(paths).expect("join guarded PATH")
+        }
+        _ => stub_dir.as_os_str().to_os_string(),
+    };
+    cmd.args(args)
+        .current_dir(&canonical_dir)
+        .env("PATH", guarded_path);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }

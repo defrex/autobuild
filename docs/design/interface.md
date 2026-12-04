@@ -37,7 +37,7 @@ The default native TUI (`src/tui/`) treats the **Director** as the primary human
   - **Closed slot-ownership `STATUS` vocabulary:** Active running agents show green text (slot held) with a phase-colored `●` dot (`● planner`, `● review`, `● coder`, `● tester`, `● lead`, `● reconcile`); other states encode who owes the next move: cyan `QUEUED`, amber `COLLECTING` / `WAITING` / `PAUSED`, red `BLOCKED`, dim `MERGED` / `ABORTED`.
   - **Wall-clock Gantt timeline (`right = NOW`):** Phase-colored bars from real `turn_runs` (`● plan`, `● review`, `● code`, `● test`), blocked/wait tails (`▒` / `░`), and `[` / `]` timeline window zoom (`5m`..`4h` / `auto`).
 - **Responsive Director surface (bottom):** Renders side-by-side when terminal width `>= 96` (`46%` Briefing | `54%` `@director` chat + composer) and stacks vertically on narrower terminals.
-  - **Briefing pane:** Renders `#general`'s `pinned_summary`, highlighting `NEEDS YOUR INPUT` (numbered action items) and `FYI` sections maintained by the Director so the user sees what needs attention without scanning chat logs.
+  - **Briefing pane:** Renders `#general`'s `pinned_summary`, highlighting `NEEDS YOUR INPUT` (numbered action items) and `FYI` sections maintained by the Director via `ab briefing set` so the user sees what needs attention without scanning chat logs.
   - **`@director` chat & inline composer:** Shows live `#general` conversation alongside Director presence (`● working` or `○ idle · last seen HH:MM`) and an auto-expanding, word-wrapping multi-line composer (`Message @director`) directly below the chat column. This is the single human message input in the TUI; sending posts as `user` to `#general` and wakes `director`.
 
 ### Full-Screen Feed Mode (Read-Only Inspector)
@@ -140,4 +140,4 @@ All endpoints live under `/api/` and are backed by the internal Rust `Service` /
 ## 5. Deferred (`[OPEN]`)
 
 - **External chat bridges (e.g., Slack):** Deferred until local TUI / Web UI usage proves whether an external bridge is still needed.
-- **Interactive Director deprecation:** External interactive Director mode was a temporary bootstrap bridge; once the reactive Director reliably maintains the Briefing and handles user conversation directly in `#general`, external interactive Director mode can be deprecated (while still allowing external agents to post messages to the Board to coordinate with the Director).
+- **Interactive Director deprecation:** Reactive Director (`[director].mode = "reactive"`) is now the default alongside Mission Control TUI and the `ab briefing` workflow. External interactive Director mode (`mode = "interactive"` + `ab director`) remains retained for backward compatibility and opt-in use until field usage confirms it can be deprecated (while still allowing external agents to post messages to the Board to coordinate with the Director).

@@ -1356,7 +1356,7 @@ impl Board {
         Ok(out)
     }
 
-    pub fn set_pinned_summary(&mut self, channel_id: &str, summary: &str) -> Result<()> {
+    fn set_pinned_summary_opt(&mut self, channel_id: &str, summary: Option<&str>) -> Result<()> {
         let cid = normalize_channel_id(channel_id);
         let tx = self.write_tx()?;
         let changed = tx.execute(
@@ -1368,6 +1368,14 @@ impl Board {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn set_pinned_summary(&mut self, channel_id: &str, summary: &str) -> Result<()> {
+        self.set_pinned_summary_opt(channel_id, Some(summary))
+    }
+
+    pub fn clear_pinned_summary(&mut self, channel_id: &str) -> Result<()> {
+        self.set_pinned_summary_opt(channel_id, None)
     }
 
     pub fn post_message(
@@ -4227,5 +4235,44 @@ Unquoted prose @lead:recovered\r\n";
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn clear_pinned_summary_resets_column_updates_digest_and_errors_on_unknown_channel() {
+        let (_dir, mut board) = temp_board();
+        let snap0 = board.change_snapshot("user").unwrap();
+
+        board
+            .set_pinned_summary("general", "NEEDS YOUR INPUT\n1. Check API")
+            .unwrap();
+        assert_eq!(
+            board
+                .get_channel("general")
+                .unwrap()
+                .unwrap()
+                .pinned_summary
+                .as_deref(),
+            Some("NEEDS YOUR INPUT\n1. Check API")
+        );
+        let snap1 = board.change_snapshot("user").unwrap();
+        assert_ne!(snap0.channels_digest, snap1.channels_digest);
+
+        board.clear_pinned_summary("general").unwrap();
+        assert_eq!(
+            board
+                .get_channel("general")
+                .unwrap()
+                .unwrap()
+                .pinned_summary,
+            None
+        );
+        let snap2 = board.change_snapshot("user").unwrap();
+        assert_ne!(snap1.channels_digest, snap2.channels_digest);
+        assert_eq!(snap0.channels_digest, snap2.channels_digest);
+
+        let err = board
+            .clear_pinned_summary("nonexistent-channel")
+            .unwrap_err();
+        assert!(err.to_string().contains("channel not found"));
     }
 }

@@ -202,6 +202,9 @@ printf -- '-done\n'
             r#"
 base_branch = "main-v2"
 
+[director]
+mode = "interactive"
+
 [runtime]
 max_concurrent_turns = 2
 turn_timeout_seconds = 30
@@ -362,10 +365,20 @@ ab msg post "build-$AB_BUILD" "Coder finished implementation." >/dev/null
 "#,
     );
 
+    // Failing `claude` stub on isolated child PATH so host `claude` can never be invoked.
+    let fake_claude = fake_bin.path().join("claude");
+    write_executable(
+        &fake_claude,
+        "#!/bin/sh\necho \"ERROR: real CLI runner '$0' invoked unexpectedly during isolated test\" >&2\nexit 97\n",
+    );
+
     write_config(
         &root,
         r#"
 base_branch = "main-v2"
+
+[director]
+mode = "interactive"
 
 [runtime]
 max_concurrent_turns = 2

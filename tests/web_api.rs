@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc as std_mpsc;
+use std::sync::{OnceLock, mpsc as std_mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -440,7 +440,7 @@ async fn overview_build_detail_messages_post_wakes_ack_and_extractor_rejections(
     assert_eq!(res.header("x-content-type-options"), Some("nosniff"));
     let ov = res.json();
     assert_eq!(ov["base_branch"], "main-v2");
-    assert_eq!(ov["director_mode"], "interactive");
+    assert_eq!(ov["director_mode"], "reactive");
     assert_eq!(ov["builds"].as_array().unwrap().len(), 1);
     assert_eq!(ov["builds"][0]["slug"], "api-srv");
     assert_eq!(ov["tickets"].as_array().unwrap().len(), 1);
@@ -1315,7 +1315,7 @@ async fn board_events_sse_deltas_config_edits_and_active_turn_older_than_50_runs
     // 3. Edit director.mode in autobuild.toml -> board_update("config").
     let cfg_path = repo.path().join("autobuild.toml");
     let raw_cfg = fs::read_to_string(&cfg_path).unwrap();
-    let updated_cfg = raw_cfg.replace("mode = \"interactive\"", "mode = \"reactive\"");
+    let updated_cfg = raw_cfg.replace("mode = \"reactive\"", "mode = \"interactive\"");
     assert_ne!(raw_cfg, updated_cfg);
     fs::write(&cfg_path, updated_cfg).unwrap();
 
@@ -1812,6 +1812,33 @@ impl Drop for ChildGuard {
     }
 }
 
+/// Returns a cached directory containing failing stubs for real CLI runners (`claude`, `codex`,
+/// `agy`) so isolated `ab` subprocess tests never silently invoke a host LLM CLI.
+fn failing_runner_stub_dir() -> &'static Path {
+    static STUB_DIR: OnceLock<TempDir> = OnceLock::new();
+    STUB_DIR
+        .get_or_init(|| {
+            let dir = TempDir::new().expect("create failing runner stub dir");
+            for name in ["claude", "codex", "agy"] {
+                let path = dir.path().join(name);
+                fs::write(
+                    &path,
+                    "#!/bin/sh\necho \"ERROR: real CLI runner '$0' invoked unexpectedly during isolated test\" >&2\nexit 97\n",
+                )
+                .expect("write failing runner stub");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut perms = fs::metadata(&path).unwrap().permissions();
+                    perms.set_mode(0o755);
+                    fs::set_permissions(&path, perms).unwrap();
+                }
+            }
+            dir
+        })
+        .path()
+}
+
 /// Builds an `ab` subprocess command fully isolated from any inherited `AB_*` environment
 /// variables (including `AB_REPO_ROOT`, `AB_BUILD`, `AB_ACTOR`, `AB_UI_DIR`, etc.),
 /// binding both `current_dir` and `AB_REPO_ROOT` explicitly to canonical `repo_root`.
@@ -1829,13 +1856,30 @@ where
     let canonical_repo = fs::canonicalize(repo_root).expect("canonicalize temp repo root");
     let mut cmd = Command::new(ab_bin());
     cmd.env_clear();
+    let mut parent_path: Option<OsString> = None;
     for (k, v) in parent_env {
-        if !k.as_ref().to_string_lossy().starts_with("AB_") {
+        let key_str = k.as_ref().to_string_lossy();
+        if key_str.starts_with("AB_") {
+            continue;
+        }
+        if key_str == "PATH" {
+            parent_path = Some(v.as_ref().to_os_string());
+        } else {
             cmd.env(k, v);
         }
     }
+    let stub_dir = failing_runner_stub_dir();
+    let guarded_path = match parent_path {
+        Some(existing) if !existing.is_empty() => {
+            let mut paths = vec![stub_dir.to_path_buf()];
+            paths.extend(std::env::split_paths(&existing));
+            std::env::join_paths(paths).expect("join guarded PATH")
+        }
+        _ => stub_dir.as_os_str().to_os_string(),
+    };
     cmd.args(args)
         .current_dir(&canonical_repo)
+        .env("PATH", guarded_path)
         .env("AB_REPO_ROOT", &canonical_repo);
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -1915,6 +1959,13 @@ where
 #[tokio::test]
 async fn binary_smoke_ab_ui_ab_up_and_env_precedence() {
     let repo = init_temp_git_repo();
+    // Pin interactive director mode so Part A's user post to `#general` does not trigger a
+    // reactive `claude` turn when Parts C & D run `ab up` against this repo.
+    fs::write(
+        repo.path().join("autobuild.toml"),
+        "[director]\nmode = \"interactive\"\n",
+    )
+    .unwrap();
     let canonical_repo = fs::canonicalize(repo.path()).unwrap();
     let canonical_repo_str = canonical_repo.to_string_lossy().into_owned();
 

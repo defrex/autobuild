@@ -864,9 +864,13 @@ impl Supervisor {
 
         let cross_channel_msgs =
             board.cross_channel_wake_messages(&claimed, &target, REPO_CHANNELS)?;
+        let general_channel = board.get_channel("general")?;
         let prompt = compose_reactive_director_prompt(
             &self.repo_root,
             &builds,
+            general_channel
+                .as_ref()
+                .and_then(|c| c.pinned_summary.as_deref()),
             &unread_blocks,
             &cross_channel_msgs,
         )?;
@@ -1357,7 +1361,7 @@ max_concurrent_turns = 9
             r#"
 base_branch = "main-v2"
 [director]
-mode = "reactive"
+mode = "interactive"
 [runtime]
 max_concurrent_turns = 6
 "#,
