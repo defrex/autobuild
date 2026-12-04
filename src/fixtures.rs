@@ -1,0 +1,1058 @@
+//! Real-Board ephemeral fixture workspace generator (`ab ui --fixture`).
+//!
+//! Populates a temporary workspace exclusively through real [`Board`] and
+//! [`Service`] APIs plus real artifact files under `.autobuild/artifacts/` so
+//! both the TUI and opt-in Web UI exercise the exact same SQLite queries,
+//! transcript file tailing, and unread/attention calculations as live repos
+//! without touching any host repository state.
+
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use clap::ValueEnum;
+use tempfile::TempDir;
+
+use crate::board::{
+    Attachment, Board, CommandResultRecord, PostOptions, TurnUsage, build_channel_id, now_rfc3339,
+    turn_transcript_rel_path,
+};
+use crate::config::{CONFIG_FILE, artifacts_dir, board_db_path, worktrees_dir};
+use crate::service::Service;
+use crate::stream::{
+    FOOTER_MARKER, STDOUT_LINE_PREFIX, STREAM_MARKER, TRANSCRIPT_FORMAT_V2,
+    TRANSCRIPT_HEADER_PREFIX,
+};
+
+const DEFAULT_SIM_INTERVAL: Duration = Duration::from_millis(1500);
+const MAX_SIM_MESSAGES: usize = 24;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FixtureScenario {
+    /// Rich multi-stage workspace with builds in planning, coding (active live turn),
+    /// blocked, ready_to_merge, and merged states, plus open tickets, threads, receipts,
+    /// and realistic unread/attention badges.
+    Showcase,
+    /// Freshly initialized Board with only the 4 default repo channels and zero builds/tickets.
+    Empty,
+}
+
+impl FixtureScenario {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Showcase => "showcase",
+            Self::Empty => "empty",
+        }
+    }
+}
+
+impl fmt::Display for FixtureScenario {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Ephemeral fixture workspace backed by a [`TempDir`] and optional live simulator thread.
+///
+/// Always bind to a named variable (`let _fixture = ...`), never `let _ = ...`, so the
+/// temporary workspace remains alive for the full lifetime of the UI session and cleans up
+/// deterministically on `Drop`.
+pub struct FixtureWorkspace {
+    _temp_dir: TempDir,
+    repo_root: PathBuf,
+    scenario: FixtureScenario,
+    sim_stop: Option<Arc<(Mutex<bool>, Condvar)>>,
+    sim_handle: Option<JoinHandle<()>>,
+}
+
+impl FixtureWorkspace {
+    pub fn create(scenario: FixtureScenario, enable_sim: bool) -> Result<Self> {
+        Self::create_with_sim_interval(scenario, enable_sim, DEFAULT_SIM_INTERVAL)
+    }
+
+    pub(crate) fn create_with_sim_interval(
+        scenario: FixtureScenario,
+        enable_sim: bool,
+        sim_interval: Duration,
+    ) -> Result<Self> {
+        let temp_dir = tempfile::Builder::new()
+            .prefix(&format!("autobuild-fixture-{}-", scenario.as_str()))
+            .tempdir()
+            .context("failed to create temporary fixture workspace")?;
+        let repo_root = temp_dir.path().to_path_buf();
+
+        let toml = r#"# Ephemeral Autobuild 2.0 fixture configuration
+
+base_branch = "main-v2"
+
+[director]
+mode = "reactive"
+runner = "agy"
+
+[runtime]
+max_concurrent_turns = 4
+default_turns_budget = 25
+turn_timeout_seconds = 1800
+
+[ui]
+tui = true
+web = false
+host = "127.0.0.1"
+port = 4242
+
+[verify]
+commands = [
+  "cargo fmt --check",
+  "cargo clippy --all-targets -- -D warnings",
+  "cargo test",
+]
+
+[roles.default]
+runner = "agy"
+
+[roles.plan-reviewer]
+runner = "codex"
+
+[roles.code-reviewer]
+runner = "codex"
+"#;
+        fs::write(repo_root.join(CONFIG_FILE), toml)
+            .context("failed to write fixture autobuild.toml")?;
+
+        let art_dir = artifacts_dir(&repo_root);
+        fs::create_dir_all(art_dir.join("runs"))
+            .context("failed to create fixture runs artifact directory")?;
+        fs::create_dir_all(art_dir.join("verify"))
+            .context("failed to create fixture verify artifact directory")?;
+        fs::create_dir_all(worktrees_dir(&repo_root))
+            .context("failed to create fixture worktrees directory")?;
+
+        let db_path = board_db_path(&repo_root);
+        let mut board = Board::open_and_init(&db_path)?;
+
+        // Construct Service with explicit literal `"user"` actor so host AB_ACTOR never leaks.
+        let svc = Service::for_repo(repo_root.clone(), "user".to_string(), None)?;
+
+        let sim_target = match scenario {
+            FixtureScenario::Empty => None,
+            FixtureScenario::Showcase => Some(populate_showcase(&repo_root, &mut board, &svc)?),
+        };
+        drop(board);
+
+        let (sim_stop, sim_handle) = if enable_sim {
+            if let Some(target) = sim_target {
+                let stop = Arc::new((Mutex::new(false), Condvar::new()));
+                let handle = spawn_simulator(
+                    db_path,
+                    target.transcript_path,
+                    target.channel_id,
+                    Arc::clone(&stop),
+                    sim_interval,
+                )?;
+                (Some(stop), Some(handle))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+        Ok(Self {
+            _temp_dir: temp_dir,
+            repo_root,
+            scenario,
+            sim_stop,
+            sim_handle,
+        })
+    }
+
+    pub fn repo_root(&self) -> &Path {
+        &self.repo_root
+    }
+
+    pub fn scenario(&self) -> FixtureScenario {
+        self.scenario
+    }
+}
+
+impl Drop for FixtureWorkspace {
+    fn drop(&mut self) {
+        if let Some(pair) = &self.sim_stop {
+            let (lock, cvar) = &**pair;
+            if let Ok(mut stop) = lock.lock() {
+                *stop = true;
+                cvar.notify_all();
+            }
+        }
+        if let Some(handle) = self.sim_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct SimulatorTarget {
+    transcript_path: PathBuf,
+    channel_id: String,
+}
+
+fn write_v2_transcript(
+    path: &Path,
+    turn_id: &str,
+    actor: &str,
+    runner: &str,
+    model: &str,
+    json_lines: &[&str],
+    footer: Option<(i32, i64)>,
+) -> Result<()> {
+    let mut out = String::new();
+    out.push_str(TRANSCRIPT_HEADER_PREFIX);
+    out.push('\n');
+    out.push_str(TRANSCRIPT_FORMAT_V2);
+    out.push('\n');
+    out.push_str(&format!("turn_id: {turn_id}\n"));
+    out.push_str(&format!("actor: {actor}\n"));
+    out.push_str(&format!("runner: {runner}\n"));
+    out.push_str(&format!("model: {model}\n"));
+    out.push_str(&format!("started: {}\n", now_rfc3339()));
+    out.push_str(STREAM_MARKER);
+    out.push('\n');
+    for line in json_lines {
+        out.push_str(STDOUT_LINE_PREFIX);
+        out.push_str(line);
+        out.push('\n');
+    }
+    if let Some((exit_code, duration_ms)) = footer {
+        out.push_str(FOOTER_MARKER);
+        out.push('\n');
+        out.push_str(&format!("exit_code: {exit_code}\n"));
+        out.push_str("timed_out: false\n");
+        out.push_str(&format!("duration_ms: {duration_ms}\n"));
+        out.push_str(&format!("ended: {}\n", now_rfc3339()));
+    }
+    fs::write(path, out).with_context(|| format!("failed to write transcript {}", path.display()))
+}
+
+fn write_verify_log(path: &Path, slug: &str, commit_sha: &str) -> Result<()> {
+    let content = format!(
+        "# Autobuild Verify Log\nbuild: {slug}\ncommit: {commit_sha}\n\n\
+         $ cargo fmt --check\n[exit 0 | 180ms]\n\n\
+         $ cargo clippy --all-targets -- -D warnings\n[exit 0 | 2410ms]\n\n\
+         $ cargo test\ntest result: ok. 142 passed; 0 failed; 0 ignored\n[exit 0 | 5120ms]\n"
+    );
+    fs::write(path, content)
+        .with_context(|| format!("failed to write verify log {}", path.display()))
+}
+
+fn populate_showcase(
+    repo_root: &Path,
+    board: &mut Board,
+    svc: &Service,
+) -> Result<SimulatorTarget> {
+    let art_dir = artifacts_dir(repo_root);
+    let wt_root = worktrees_dir(repo_root);
+
+    // Seed welcoming context in #general (marked read by `user` at the end).
+    let gen_msg_1 = board.post_message(
+        "general",
+        None,
+        "director",
+        "Autobuild 2.0 fixture workspace initialized. Five builds span the full lifecycle (`planning`, `coding`, `blocked`, `ready_to_merge`, and `merged`).",
+        &[],
+    )?;
+    let _gen_msg_2 = board.post_message(
+        "general",
+        Some(gen_msg_1.id),
+        "user",
+        "Sounds good — ping me in #escalations or #merges whenever human input is needed.",
+        &[],
+    )?;
+
+    // --- 1. Merged build: t-100-bootstrap-config-schema ---
+    let t100 = svc.ticket_create(
+        "Bootstrap configuration schema validation",
+        "Validate runtime limits and bind host addresses on config load.",
+        "ready",
+        Some("main-v2"),
+    )?;
+    let slug_merged = "t-100-bootstrap-config-schema";
+    let b_merged = board.create_build(
+        slug_merged,
+        Some(&t100.id),
+        "main-v2",
+        &format!("ab/{slug_merged}"),
+        &wt_root.join(slug_merged).display().to_string(),
+        Some("a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"),
+        25,
+    )?;
+    for _ in 0..8 {
+        board.increment_build_turns(&b_merged.id)?;
+    }
+    let ch_merged = build_channel_id(slug_merged);
+    board.set_pinned_summary(
+        &ch_merged,
+        "Merged: validated runtime bounds and bind hosts with clean verify receipt.",
+    )?;
+
+    let merged_turn_id = "trn_fix_merged_01";
+    let merged_rel = turn_transcript_rel_path(merged_turn_id);
+    write_v2_transcript(
+        &art_dir.join(&merged_rel),
+        merged_turn_id,
+        &format!("coder:{slug_merged}"),
+        "agy",
+        "gemini-2.5-pro",
+        &[
+            r#"{"event":"init","conversation_id":"conv_fix_100","init":{"model":"gemini-2.5-pro"}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":1,"step_type":"agent_response","state":"ACTIVE","text_delta":"Added Config::validate bounds and unit tests."}}"#,
+            r#"{"event":"result","result":{"status":"SUCCESS","response":"Implemented and verified config validation.","duration_ms":21400,"usage":{"input_tokens":19400,"output_tokens":2850,"cached_tokens":12100,"total_tokens":22250}}}"#,
+        ],
+        Some((0, 21400)),
+    )?;
+    board.start_turn_run(
+        Some(merged_turn_id),
+        &format!("coder:{slug_merged}"),
+        Some(&b_merged.id),
+        "agy",
+        Some("gemini-2.5-pro"),
+        Some(&merged_rel),
+    )?;
+    board.finish_turn_run(
+        merged_turn_id,
+        Some(0),
+        21400,
+        Some(&merged_rel),
+        Some(&TurnUsage {
+            input_tokens: Some(19400),
+            output_tokens: Some(2850),
+            cached_tokens: Some(12100),
+            total_tokens: Some(22250),
+        }),
+    )?;
+
+    let merged_vfy_rel = format!("verify/{slug_merged}.log");
+    write_verify_log(
+        &art_dir.join(&merged_vfy_rel),
+        slug_merged,
+        "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+    )?;
+    let merged_receipt = board.record_verify_receipt(
+        &b_merged.id,
+        "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        "1111222233334444555566667777888899990000",
+        true,
+        true,
+        &[
+            CommandResultRecord {
+                cmd: "cargo fmt --check".to_string(),
+                exit_code: 0,
+                duration_ms: 180,
+            },
+            CommandResultRecord {
+                cmd: "cargo clippy --all-targets -- -D warnings".to_string(),
+                exit_code: 0,
+                duration_ms: 2410,
+            },
+            CommandResultRecord {
+                cmd: "cargo test".to_string(),
+                exit_code: 0,
+                duration_ms: 5120,
+            },
+        ],
+        &merged_vfy_rel,
+    )?;
+    board.mark_build_merged(
+        &b_merged.id,
+        "director",
+        "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+    )?;
+    let merged_post = board.post_message(
+        &ch_merged,
+        None,
+        "director",
+        "Merged into `main-v2` with clean Verify Receipt.",
+        &[Attachment {
+            kind: "receipt".to_string(),
+            reference: merged_receipt.id.clone(),
+        }],
+    )?;
+    board.set_cursor("user", &ch_merged, merged_post.id)?;
+
+    // --- 2. Planning build: t-101-auth-session-refresh ---
+    let t101 = svc.ticket_create(
+        "Rotate auth session tokens before expiry",
+        "Add sliding refresh window and revoke stale tokens cleanly.",
+        "ready",
+        Some("main-v2"),
+    )?;
+    let slug_plan = "t-101-auth-session-refresh";
+    let b_plan = board.create_build(
+        slug_plan,
+        Some(&t101.id),
+        "main-v2",
+        &format!("ab/{slug_plan}"),
+        &wt_root.join(slug_plan).display().to_string(),
+        Some("b2c3d4e5f60718293a4b5c6d7e8f901234567890"),
+        25,
+    )?;
+    for _ in 0..2 {
+        board.increment_build_turns(&b_plan.id)?;
+    }
+    board.update_build_fields(
+        slug_plan,
+        Some("active"),
+        Some("planning"),
+        Some("Planner submitted implementation plan; awaiting plan-reviewer"),
+        None,
+        None,
+    )?;
+    let ch_plan = build_channel_id(slug_plan);
+    board.set_pinned_summary(
+        &ch_plan,
+        "Stage: planning. Planner proposed dual-token rotation window; plan-reviewer queued.",
+    )?;
+    let plan_turn_id = "trn_fix_plan_01";
+    let plan_rel = turn_transcript_rel_path(plan_turn_id);
+    write_v2_transcript(
+        &art_dir.join(&plan_rel),
+        plan_turn_id,
+        &format!("planner:{slug_plan}"),
+        "agy",
+        "gemini-2.5-pro",
+        &[
+            r#"{"event":"init","conversation_id":"conv_fix_101","init":{"model":"gemini-2.5-pro"}}"#,
+            r#"{"event":"result","result":{"status":"SUCCESS","response":"Posted concrete plan to #build-t-101-auth-session-refresh.","duration_ms":14200,"usage":{"input_tokens":11200,"output_tokens":1900,"cached_tokens":4500,"total_tokens":13100}}}"#,
+        ],
+        Some((0, 14200)),
+    )?;
+    board.start_turn_run(
+        Some(plan_turn_id),
+        &format!("planner:{slug_plan}"),
+        Some(&b_plan.id),
+        "agy",
+        Some("gemini-2.5-pro"),
+        Some(&plan_rel),
+    )?;
+    board.finish_turn_run(
+        plan_turn_id,
+        Some(0),
+        14200,
+        Some(&plan_rel),
+        Some(&TurnUsage {
+            input_tokens: Some(11200),
+            output_tokens: Some(1900),
+            cached_tokens: Some(4500),
+            total_tokens: Some(13100),
+        }),
+    )?;
+    let plan_root = board.post_message(
+        &ch_plan,
+        None,
+        &format!("planner:{slug_plan}"),
+        "## Implementation Plan\n- Add sliding refresh window (15m grace)\n- Persist rotation counter to detect replay\n- Add unit tests for clock skew & revocation",
+        &[Attachment {
+            kind: "ticket".to_string(),
+            reference: t101.id.clone(),
+        }],
+    )?;
+    let _plan_reply = board.post_message(
+        &ch_plan,
+        Some(plan_root.id),
+        &format!("lead:{slug_plan}"),
+        "Thanks — queuing `plan-reviewer` to verify edge cases around concurrent refresh calls.",
+        &[],
+    )?;
+    // Mark first message read so 1 message remains unread in #build-t-101.
+    board.set_cursor("user", &ch_plan, plan_root.id)?;
+
+    // --- 3. Coding build (with active in-flight turn & live transcript): t-102-streaming-log-tailer ---
+    let t102 = svc.ticket_create(
+        "Incremental transcript log tailer with bounded buffer",
+        "Tail live v2 framed transcripts across poll boundaries without re-parsing old JSON.",
+        "ready",
+        Some("main-v2"),
+    )?;
+    let slug_code = "t-102-streaming-log-tailer";
+    let b_code = board.create_build(
+        slug_code,
+        Some(&t102.id),
+        "main-v2",
+        &format!("ab/{slug_code}"),
+        &wt_root.join(slug_code).display().to_string(),
+        Some("c3d4e5f60718293a4b5c6d7e8f901234567890ab"),
+        25,
+    )?;
+    for _ in 0..6 {
+        board.increment_build_turns(&b_code.id)?;
+    }
+    board.update_build_fields(
+        slug_code,
+        Some("active"),
+        Some("coding"),
+        Some("Coder implementing bounded transcript tailer and offset tests"),
+        None,
+        None,
+    )?;
+    let ch_code = build_channel_id(slug_code);
+    board.set_pinned_summary(
+        &ch_code,
+        "Stage: coding. Plan approved; coder actively writing bounded offset tailer in src/stream.rs.",
+    )?;
+
+    // Prior completed planner turn for telemetry aggregation.
+    let code_prev_turn = "trn_fix_code_01";
+    let code_prev_rel = turn_transcript_rel_path(code_prev_turn);
+    write_v2_transcript(
+        &art_dir.join(&code_prev_rel),
+        code_prev_turn,
+        &format!("planner:{slug_code}"),
+        "agy",
+        "gemini-2.5-pro",
+        &[
+            r#"{"event":"init","conversation_id":"conv_fix_102_plan","init":{"model":"gemini-2.5-pro"}}"#,
+            r#"{"event":"result","result":{"status":"SUCCESS","response":"Plan approved.","duration_ms":9800,"usage":{"input_tokens":9200,"output_tokens":1400,"cached_tokens":5000,"total_tokens":10600}}}"#,
+        ],
+        Some((0, 9800)),
+    )?;
+    board.start_turn_run(
+        Some(code_prev_turn),
+        &format!("planner:{slug_code}"),
+        Some(&b_code.id),
+        "agy",
+        Some("gemini-2.5-pro"),
+        Some(&code_prev_rel),
+    )?;
+    board.finish_turn_run(
+        code_prev_turn,
+        Some(0),
+        9800,
+        Some(&code_prev_rel),
+        Some(&TurnUsage {
+            input_tokens: Some(9200),
+            output_tokens: Some(1400),
+            cached_tokens: Some(5000),
+            total_tokens: Some(10600),
+        }),
+    )?;
+
+    // Running coder specialist job + active in-flight turn_run (ended_at = None, no footer yet).
+    let coder_job = board.enqueue_specialist_job(
+        &b_code.id,
+        "coder",
+        None,
+        "Implement bounded transcript tailer with partial-line buffering and unit tests.",
+        true,
+        false,
+    )?;
+    board.mark_specialist_running(&coder_job.id)?;
+
+    let active_turn_id = "trn_fix_coding_live";
+    let active_rel = turn_transcript_rel_path(active_turn_id);
+    let active_transcript_path = art_dir.join(&active_rel);
+    write_v2_transcript(
+        &active_transcript_path,
+        active_turn_id,
+        &format!("coder:{slug_code}"),
+        "agy",
+        "gemini-2.5-pro",
+        &[
+            r#"{"event":"init","conversation_id":"conv_fix_102_live","init":{"model":"gemini-2.5-pro"}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":1,"step_type":"thinking","state":"DONE","text":"Inspecting framing state transitions in src/stream.rs before updating tailer."}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":2,"step_type":"tool","state":"ACTIVE","tool_name":"read_file","tool_info":{"summary":"Read src/stream.rs","parameters":{"path":"src/stream.rs"}}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":2,"step_type":"tool","state":"DONE","tool_name":"read_file","duration_ms":38,"tool_info":{"output":"Loaded 412 lines"}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":3,"step_type":"agent_response","state":"ACTIVE","text_delta":"Implementing incremental offset reader with partial-line deferral and ring-buffer cap..."}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":3,"step_type":"agent_response","state":"DONE","usage":{"input_tokens":14800,"output_tokens":1120,"cached_tokens":9200,"total_tokens":15920}}}"#,
+        ],
+        None,
+    )?;
+    board.start_turn_run(
+        Some(active_turn_id),
+        &format!("coder:{slug_code}"),
+        Some(&b_code.id),
+        "agy",
+        Some("gemini-2.5-pro"),
+        Some(&active_rel),
+    )?;
+
+    let code_m1 = board.post_message(
+        &ch_code,
+        None,
+        &format!("lead:{slug_code}"),
+        "Plan approved by `plan-reviewer`. Spawning `coder` to implement bounded offset tailing.",
+        &[Attachment {
+            kind: "ticket".to_string(),
+            reference: t102.id.clone(),
+        }],
+    )?;
+    let _code_m2 = board.post_message_with_options(
+        &ch_code,
+        Some(code_m1.id),
+        &format!("coder:{slug_code}"),
+        "Started implementation in `src/stream.rs`; adding partial-chunk boundary tests next.",
+        &[],
+        PostOptions {
+            suppress_lead_wake: true,
+        },
+    )?;
+
+    // --- 4. Blocked build: t-103-webhook-retry-backoff ---
+    let t103 = svc.ticket_create(
+        "Exponential backoff for outbound webhook retries",
+        "Add jittered retry schedule and dead-letter queue for failed webhooks.",
+        "ready",
+        Some("main-v2"),
+    )?;
+    let slug_blocked = "t-103-webhook-retry-backoff";
+    let b_blocked = board.create_build(
+        slug_blocked,
+        Some(&t103.id),
+        "main-v2",
+        &format!("ab/{slug_blocked}"),
+        &wt_root.join(slug_blocked).display().to_string(),
+        Some("d4e5f60718293a4b5c6d7e8f901234567890abcd"),
+        25,
+    )?;
+    for _ in 0..4 {
+        board.increment_build_turns(&b_blocked.id)?;
+    }
+    let blocked_reason =
+        "Needs user decision: max dead-letter retention window (7d vs 30d) unspecified in ticket";
+    board.update_build_fields(
+        slug_blocked,
+        Some("blocked"),
+        Some("coding"),
+        Some("Paused pending retention policy decision from user"),
+        Some(Some(blocked_reason)),
+        None,
+    )?;
+    let ch_blocked = build_channel_id(slug_blocked);
+    board.set_pinned_summary(
+        &ch_blocked,
+        "BLOCKED: awaiting @user confirmation on webhook dead-letter retention window.",
+    )?;
+    let _blocked_post = board.post_message(
+        &ch_blocked,
+        None,
+        &format!("lead:{slug_blocked}"),
+        "Escalated dead-letter retention question to `#escalations` and paused coding.",
+        &[Attachment {
+            kind: "ticket".to_string(),
+            reference: t103.id.clone(),
+        }],
+    )?;
+    let _esc_post = board.post_message(
+        "escalations",
+        None,
+        &format!("lead:{slug_blocked}"),
+        "@user Build `t-103-webhook-retry-backoff` is blocked: should dead-lettered webhook payloads expire after 7 days or 30 days?",
+        &[Attachment {
+            kind: "ticket".to_string(),
+            reference: t103.id.clone(),
+        }],
+    )?;
+
+    // --- 5. Ready-to-merge build: t-104-sqlite-wal-checkpoint ---
+    let t104 = svc.ticket_create(
+        "Periodic SQLite WAL checkpoint hygiene",
+        "Run passive WAL checkpoints after burst writes to bound -wal file growth.",
+        "ready",
+        Some("main-v2"),
+    )?;
+    let slug_ready = "t-104-sqlite-wal-checkpoint";
+    let ready_sha = "e5f60718293a4b5c6d7e8f901234567890abcdef";
+    let b_ready = board.create_build(
+        slug_ready,
+        Some(&t104.id),
+        "main-v2",
+        &format!("ab/{slug_ready}"),
+        &wt_root.join(slug_ready).display().to_string(),
+        Some(ready_sha),
+        25,
+    )?;
+    for _ in 0..9 {
+        board.increment_build_turns(&b_ready.id)?;
+    }
+    board.update_build_fields(
+        slug_ready,
+        Some("ready_to_merge"),
+        Some("merging"),
+        Some("Verified, reviewed, and acceptance-tested; awaiting merge approval in #merges"),
+        None,
+        Some(ready_sha),
+    )?;
+    let ch_ready = build_channel_id(slug_ready);
+    board.set_pinned_summary(
+        &ch_ready,
+        "READY TO MERGE: clean passing Verify Receipt + code-reviewer & tester approvals.",
+    )?;
+
+    let ready_job = board.enqueue_specialist_job(
+        &b_ready.id,
+        "code-reviewer",
+        None,
+        "Review SQLite WAL checkpoint diff and Verify Receipt.",
+        false,
+        false,
+    )?;
+    board.mark_specialist_running(&ready_job.id)?;
+    let ready_turn_id = "trn_fix_ready_rev";
+    let ready_turn_rel = turn_transcript_rel_path(ready_turn_id);
+    write_v2_transcript(
+        &art_dir.join(&ready_turn_rel),
+        ready_turn_id,
+        &format!("code-reviewer:{slug_ready}"),
+        "codex",
+        "gpt-5-codex",
+        &[
+            r#"{"type":"thread.started","thread_id":"thr_fix_104","model":"gpt-5-codex"}"#,
+            r#"{"type":"item.completed","item":{"id":"msg_1","type":"agent_message","text":"LGTM — WAL checkpoint error handling is non-fatal and verified."}}"#,
+            r#"{"type":"turn.completed","duration_ms":12600,"usage":{"input_tokens":15600,"output_tokens":1840,"cached_input_tokens":8100}}"#,
+        ],
+        Some((0, 12600)),
+    )?;
+    board.start_turn_run(
+        Some(ready_turn_id),
+        &format!("code-reviewer:{slug_ready}"),
+        Some(&b_ready.id),
+        "codex",
+        Some("gpt-5-codex"),
+        Some(&ready_turn_rel),
+    )?;
+    board.finish_turn_run(
+        ready_turn_id,
+        Some(0),
+        12600,
+        Some(&ready_turn_rel),
+        Some(&TurnUsage {
+            input_tokens: Some(15600),
+            output_tokens: Some(1840),
+            cached_tokens: Some(8100),
+            total_tokens: Some(17440),
+        }),
+    )?;
+    board.finish_specialist_job(
+        &ready_job.id,
+        true,
+        Some(0),
+        Some(&ready_turn_rel),
+        Some("Code review APPROVED with zero regressions."),
+    )?;
+
+    let ready_vfy_rel = format!("verify/{slug_ready}.log");
+    write_verify_log(&art_dir.join(&ready_vfy_rel), slug_ready, ready_sha)?;
+    let ready_receipt = board.record_verify_receipt(
+        &b_ready.id,
+        ready_sha,
+        "2222333344445555666677778888999900001111",
+        true,
+        true,
+        &[
+            CommandResultRecord {
+                cmd: "cargo fmt --check".to_string(),
+                exit_code: 0,
+                duration_ms: 170,
+            },
+            CommandResultRecord {
+                cmd: "cargo clippy --all-targets -- -D warnings".to_string(),
+                exit_code: 0,
+                duration_ms: 2290,
+            },
+            CommandResultRecord {
+                cmd: "cargo test".to_string(),
+                exit_code: 0,
+                duration_ms: 4890,
+            },
+        ],
+        &ready_vfy_rel,
+    )?;
+
+    let ready_ch_msg = board.post_message(
+        &ch_ready,
+        None,
+        &format!("lead:{slug_ready}"),
+        "Verification passed, code review approved, and acceptance testing passed. Requesting merge in `#merges`.",
+        &[
+            Attachment {
+                kind: "receipt".to_string(),
+                reference: ready_receipt.id.clone(),
+            },
+            Attachment {
+                kind: "commit".to_string(),
+                reference: ready_sha.to_string(),
+            },
+        ],
+    )?;
+    board.set_cursor("user", &ch_ready, ready_ch_msg.id)?;
+
+    let _merge_req = board.post_message(
+        "merges",
+        None,
+        &format!("lead:{slug_ready}"),
+        &format!(
+            "@director Build `{slug_ready}` is ready to merge into `main-v2` (HEAD `{}` verified clean & green).",
+            &ready_sha[..10]
+        ),
+        &[
+            Attachment {
+                kind: "receipt".to_string(),
+                reference: ready_receipt.id.clone(),
+            },
+            Attachment {
+                kind: "commit".to_string(),
+                reference: ready_sha.to_string(),
+            },
+        ],
+    )?;
+
+    // --- 6. Open ready ticket in #intake ---
+    let t105 = svc.ticket_create(
+        "Add keyboard shortcut overlay to TUI",
+        "Display a quick-help modal on `?` listing navigation and panel focus bindings.",
+        "ready",
+        Some("main-v2"),
+    )?;
+    let intake_msg = board.post_message(
+        "intake",
+        None,
+        "director",
+        &format!(
+            "Queued groomed ticket `{}`: **{}** (target `main-v2`). Ready to dispatch when capacity frees up.",
+            t105.id, t105.title
+        ),
+        &[Attachment {
+            kind: "ticket".to_string(),
+            reference: t105.id.clone(),
+        }],
+    )?;
+
+    // Calibrate `user` read cursors so `#general` and `#intake` are caught up while
+    // `#escalations` (with @user mention), `#merges` (ready build), `#build-t-102` (live coding),
+    // `#build-t-101` (1 unread), and `#build-t-103` (1 unread) surface realistic unread & attention badges.
+    let gen_latest = board.latest_message_id("general")?;
+    board.set_cursor("user", "general", gen_latest)?;
+    board.set_cursor("user", "intake", intake_msg.id)?;
+
+    Ok(SimulatorTarget {
+        transcript_path: active_transcript_path,
+        channel_id: ch_code,
+    })
+}
+
+fn spawn_simulator(
+    db_path: PathBuf,
+    transcript_path: PathBuf,
+    channel_id: String,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    interval: Duration,
+) -> Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("ab-fixture-sim".to_string())
+        .spawn(move || {
+            let mut tick: usize = 0;
+            let mut step_index: i64 = 10;
+            let mut posted_msgs: usize = 0;
+
+            loop {
+                let (lock, cvar) = &*stop;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if *guard {
+                    break;
+                }
+                let (guard, _) = cvar
+                    .wait_timeout(guard, interval)
+                    .unwrap_or_else(|e| e.into_inner());
+                if *guard {
+                    break;
+                }
+                drop(guard);
+
+                tick = tick.saturating_add(1);
+                step_index = step_index.saturating_add(1);
+
+                let json_line = match tick % 4 {
+                    1 => format!(
+                        r#"{{"event":"step_update","step_update":{{"step_index":{step_index},"step_type":"thinking","state":"DONE","text":"Checking chunk framing edge case #{tick} for trailing incomplete UTF-8 bytes."}}}}"#
+                    ),
+                    2 => format!(
+                        r#"{{"event":"step_update","step_update":{{"step_index":{step_index},"step_type":"tool","state":"ACTIVE","tool_name":"run_command","tool_info":{{"summary":"cargo test stream::tests (tick {tick})"}}}}}}"#
+                    ),
+                    3 => format!(
+                        r#"{{"event":"step_update","step_update":{{"step_index":{step_index},"step_type":"tool","state":"DONE","tool_name":"run_command","duration_ms":310,"tool_info":{{"output":"18 passed; 0 failed (tick {tick})"}}}}}}"#
+                    ),
+                    _ => format!(
+                        r#"{{"event":"step_update","step_update":{{"step_index":{step_index},"step_type":"agent_response","state":"ACTIVE","text_delta":"Verified poll boundary case #{tick}; zero duplicate events emitted."}}}}"#
+                    ),
+                };
+
+                // Write each framed transcript record with a single write_all including trailing '\n'.
+                if let Ok(mut file) = OpenOptions::new().append(true).open(&transcript_path) {
+                    let record = format!("{STDOUT_LINE_PREFIX}{json_line}\n");
+                    let _ = file.write_all(record.as_bytes());
+                    let _ = file.flush();
+                }
+
+                if tick.is_multiple_of(4) && posted_msgs < MAX_SIM_MESSAGES {
+                    posted_msgs += 1;
+                    if let Ok(mut board) = Board::open(&db_path) {
+                        let _ = board.post_message_with_options(
+                            &channel_id,
+                            None,
+                            "coder:t-102-streaming-log-tailer",
+                            &format!(
+                                "Live progress update #{posted_msgs}: stream tailer checkpoint passed."
+                            ),
+                            &[],
+                            PostOptions {
+                                suppress_lead_wake: true,
+                            },
+                        );
+                    }
+                }
+            }
+        })
+        .context("failed to spawn fixture simulator thread")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stream::{TurnStreamEvent, read_transcript_events_from_offset};
+
+    #[test]
+    fn empty_fixture_has_only_default_channels() {
+        let fixture = FixtureWorkspace::create(FixtureScenario::Empty, false).unwrap();
+        assert_eq!(fixture.scenario(), FixtureScenario::Empty);
+
+        let board = Board::open(&board_db_path(fixture.repo_root())).unwrap();
+        let channels = board.list_channels().unwrap();
+        let channel_ids: Vec<&str> = channels.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(channel_ids.len(), 4);
+        for expected in ["general", "intake", "merges", "escalations"] {
+            assert!(channel_ids.contains(&expected));
+        }
+        assert!(board.list_builds(true).unwrap().is_empty());
+        assert!(board.list_tickets(None).unwrap().is_empty());
+        assert!(
+            board
+                .read_messages(None, None, None, 100)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn showcase_fixture_populates_all_states_artifacts_and_unreads() {
+        let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
+        let board = Board::open(&board_db_path(fixture.repo_root())).unwrap();
+
+        let builds = board.list_builds(true).unwrap();
+        assert_eq!(builds.len(), 5);
+
+        let statuses: Vec<(&str, &str, &str)> = builds
+            .iter()
+            .map(|b| (b.slug.as_str(), b.status.as_str(), b.stage.as_str()))
+            .collect();
+        assert!(statuses.contains(&("t-101-auth-session-refresh", "active", "planning")));
+        assert!(statuses.contains(&("t-102-streaming-log-tailer", "active", "coding")));
+        assert!(statuses.contains(&("t-103-webhook-retry-backoff", "blocked", "coding")));
+        assert!(statuses.contains(&("t-104-sqlite-wal-checkpoint", "ready_to_merge", "merging")));
+        assert!(statuses.contains(&("t-100-bootstrap-config-schema", "merged", "merged")));
+
+        // Open ready ticket exists.
+        let ready_tickets = board.list_tickets(Some("ready")).unwrap();
+        assert_eq!(ready_tickets.len(), 1);
+
+        // Ready build has a clean passing VerifyReceipt whose log file exists on disk.
+        let ready_build = board
+            .get_build_by_slug("t-104-sqlite-wal-checkpoint")
+            .unwrap()
+            .unwrap();
+        let receipt_id = ready_build.verify_receipt_id.as_deref().unwrap();
+        let receipt = board.get_verify_receipt(receipt_id).unwrap().unwrap();
+        assert!(receipt.clean && receipt.passed);
+        let receipt_log = artifacts_dir(fixture.repo_root()).join(&receipt.log_path);
+        assert!(receipt_log.is_file());
+
+        // Active in-flight turn run exists with a valid v2 stream-json transcript on disk.
+        let active_runs = board.list_active_turn_runs().unwrap();
+        assert_eq!(active_runs.len(), 1);
+        let active = &active_runs[0];
+        assert!(active.ended_at.is_none());
+        let transcript_rel = active.transcript_path.as_deref().unwrap();
+        let transcript_full = artifacts_dir(fixture.repo_root()).join(transcript_rel);
+        let (events, next_off) =
+            read_transcript_events_from_offset(&transcript_full, &active.runner, 0).unwrap();
+        assert!(next_off > 0);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, TurnStreamEvent::Init { .. }))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, TurnStreamEvent::ToolCall { .. }))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, TurnStreamEvent::Text { .. }))
+        );
+
+        // Realistic unread and @user mention counts exist.
+        let unreads = board.list_channel_unreads("user").unwrap();
+        let esc = unreads
+            .iter()
+            .find(|u| u.channel_id == "escalations")
+            .unwrap();
+        assert!(esc.unread_count >= 1);
+        assert!(esc.mention_count >= 1);
+        let merges = unreads.iter().find(|u| u.channel_id == "merges").unwrap();
+        assert!(merges.unread_count >= 1);
+    }
+
+    #[test]
+    fn showcase_simulator_appends_parseable_events_and_stops_cleanly_on_drop() {
+        let fixture = FixtureWorkspace::create_with_sim_interval(
+            FixtureScenario::Showcase,
+            true,
+            Duration::from_millis(25),
+        )
+        .unwrap();
+
+        let board = Board::open(&board_db_path(fixture.repo_root())).unwrap();
+        let active = &board.list_active_turn_runs().unwrap()[0];
+        let transcript =
+            artifacts_dir(fixture.repo_root()).join(active.transcript_path.as_deref().unwrap());
+        let (_, initial_offset) =
+            read_transcript_events_from_offset(&transcript, &active.runner, 0).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_new_events = false;
+        while std::time::Instant::now() < deadline {
+            let (new_events, next_off) =
+                read_transcript_events_from_offset(&transcript, &active.runner, initial_offset)
+                    .unwrap();
+            if next_off > initial_offset && !new_events.is_empty() {
+                saw_new_events = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            saw_new_events,
+            "expected fixture simulator to append parseable stream events"
+        );
+
+        let root_path = fixture.repo_root().to_path_buf();
+        drop(fixture);
+        assert!(
+            !root_path.exists(),
+            "expected fixture TempDir to be cleaned up on Drop"
+        );
+    }
+}

@@ -1727,7 +1727,7 @@ async fn static_ui_dir_embedded_fallback_and_traversal_protection() {
     fb_server.shutdown_and_join().unwrap();
 }
 
-// --- 7. Binary Smoke (`ab ui --port 0`, `AB_UI_DIR` precedence, `ab up --ui-port 0` / `--no-ui`) ---
+// --- 7. Binary Smoke (`ab ui --web --port 0`, `AB_UI_DIR` precedence, `ab up --web --ui-port 0` / `--no-ui`) ---
 
 const SUBPROCESS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -1923,11 +1923,11 @@ async fn binary_smoke_ab_ui_ab_up_and_env_precedence() {
     let cli_dir = TempDir::new().unwrap();
     fs::write(cli_dir.path().join("index.html"), "FROM_CLI_UI_DIR").unwrap();
 
-    // A. `ab ui --port 0` with AB_UI_DIR and AB_ACTOR=director (posts must still be authored as `user`).
+    // A. `ab ui --web --port 0` with AB_UI_DIR and AB_ACTOR=director (posts must still be authored as `user`).
     {
         let mut child = spawn_isolated_ab(
             repo.path(),
-            &["ui", "--port", "0"],
+            &["ui", "--web", "--port", "0"],
             &[
                 ("AB_UI_DIR", env_dir.path().as_os_str()),
                 ("AB_ACTOR", OsStr::new("director")),
@@ -1990,6 +1990,7 @@ async fn binary_smoke_ab_ui_ab_up_and_env_precedence() {
             repo.path(),
             &[
                 "ui",
+                "--web",
                 "--port",
                 "0",
                 "--ui-dir",
@@ -2016,9 +2017,9 @@ async fn binary_smoke_ab_ui_ab_up_and_env_precedence() {
         let _ = stderr_handle.join();
     }
 
-    // C. `ab up --ui-port 0` starts web UI and shuts down cleanly on SIGINT.
+    // C. `ab up --web --ui-port 0` starts web UI and shuts down cleanly on SIGINT.
     {
-        let mut child = spawn_isolated_ab(repo.path(), &["up", "--ui-port", "0"], &[]);
+        let mut child = spawn_isolated_ab(repo.path(), &["up", "--web", "--ui-port", "0"], &[]);
 
         let (rx, stderr_handle) = spawn_stderr_collector(child.take_stderr());
         let addr = wait_for_stderr_match(&mut child, &rx, Duration::from_secs(10), |line| {
@@ -2099,7 +2100,7 @@ async fn binary_subprocess_isolation_strips_inherited_ab_env_and_protects_decoy_
 
     let mut cmd = build_isolated_ab_command_from_env(
         target_repo.path(),
-        &["ui", "--port", "0"],
+        &["ui", "--web", "--port", "0"],
         simulated_parent_env,
         &[],
     );

@@ -1,11 +1,13 @@
 pub mod board;
 pub mod cli;
 pub mod config;
+pub mod fixtures;
 pub mod git;
 pub mod runner;
 pub mod service;
 pub mod skills;
 pub mod stream;
 pub mod supervisor;
+pub mod tui;
 pub mod verify;
 pub mod web;

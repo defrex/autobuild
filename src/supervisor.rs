@@ -1,9 +1,9 @@
-use std::collections::HashSet;
-use std::fs;
-use std::io::ErrorKind;
+use std::collections::{HashSet, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -11,15 +11,117 @@ use anyhow::{Context, Result};
 use uuid::Uuid;
 
 use crate::board::{
-    Board, PostOptions, REPO_CHANNELS, build_channel_id, new_turn_id, turn_transcript_rel_path,
+    Board, PostOptions, REPO_CHANNELS, build_channel_id, new_turn_id, now_rfc3339,
+    turn_transcript_rel_path,
 };
-use crate::config::{CONFIG_FILE, Config, DirectorMode, board_db_path};
+use crate::config::{
+    CONFIG_FILE, Config, DirectorMode, board_db_path, deprecated_ui_enabled_warning_from_bytes,
+};
 use crate::runner::{
     TurnRequest, compose_lead_prompt, compose_reactive_director_prompt, compose_specialist_prompt,
     run_headless_turn,
 };
 
 const TURN_LEASE_GRACE_SECONDS: i64 = 60;
+
+pub const DEFAULT_LOG_BUFFER_CAPACITY: usize = 500;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupervisorLogEntry {
+    pub timestamp: String,
+    pub message: String,
+}
+
+#[derive(Debug)]
+pub struct SupervisorLogBuffer {
+    capacity: usize,
+    entries: Mutex<VecDeque<SupervisorLogEntry>>,
+}
+
+impl SupervisorLogBuffer {
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            entries: Mutex::new(VecDeque::with_capacity(
+                cap.min(DEFAULT_LOG_BUFFER_CAPACITY),
+            )),
+        }
+    }
+
+    pub fn push(&self, entry: SupervisorLogEntry) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.len() >= self.capacity {
+            guard.pop_front();
+        }
+        guard.push_back(entry);
+    }
+
+    pub fn snapshot(&self) -> Vec<SupervisorLogEntry> {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().cloned().collect()
+    }
+
+    pub fn latest(&self) -> Option<SupervisorLogEntry> {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.back().cloned()
+    }
+
+    pub fn len(&self) -> usize {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+#[derive(Clone)]
+pub enum SupervisorLogSink {
+    Stderr,
+    Buffered {
+        buffer: Arc<SupervisorLogBuffer>,
+        file_lock: Arc<Mutex<()>>,
+        log_path: PathBuf,
+    },
+}
+
+impl SupervisorLogSink {
+    pub fn buffered(buffer: Arc<SupervisorLogBuffer>, log_path: PathBuf) -> Self {
+        Self::Buffered {
+            buffer,
+            file_lock: Arc::new(Mutex::new(())),
+            log_path,
+        }
+    }
+
+    pub fn log(&self, message: impl Into<String>) {
+        let message = message.into();
+        match self {
+            Self::Stderr => {
+                eprintln!("{message}");
+            }
+            Self::Buffered {
+                buffer,
+                file_lock,
+                log_path,
+            } => {
+                let timestamp = now_rfc3339();
+                let line = format!("{timestamp} {message}\n");
+                buffer.push(SupervisorLogEntry { timestamp, message });
+                let _guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(parent) = log_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
+                    let _ = file.write_all(line.as_bytes());
+                    let _ = file.flush();
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ConfigFileState {
@@ -43,16 +145,22 @@ pub struct Supervisor {
     active_workers: Arc<AtomicUsize>,
     last_config_state: ConfigFileState,
     last_config_error: Option<String>,
+    log_sink: SupervisorLogSink,
 }
 
 impl Supervisor {
     pub fn new(repo_root: PathBuf, config: Config) -> Self {
+        Self::with_log_sink(repo_root, config, SupervisorLogSink::Stderr)
+    }
+
+    pub fn with_log_sink(repo_root: PathBuf, config: Config, log_sink: SupervisorLogSink) -> Self {
         Self {
             repo_root,
             config,
             active_workers: Arc::new(AtomicUsize::new(0)),
             last_config_state: ConfigFileState::Unobserved,
             last_config_error: None,
+            log_sink,
         }
     }
 
@@ -86,9 +194,9 @@ impl Supervisor {
     fn record_config_error(&mut self, msg: String) -> ConfigReloadOutcome {
         let logged = self.last_config_error.as_deref() != Some(msg.as_str());
         if logged {
-            eprintln!(
+            self.log_sink.log(format!(
                 "[ab up] warning: failed to reload autobuild.toml (keeping previous config): {msg}"
-            );
+            ));
             self.last_config_error = Some(msg.clone());
         }
         ConfigReloadOutcome::Error {
@@ -113,6 +221,7 @@ impl Supervisor {
                 };
                 match Config::from_toml_bytes(raw_bytes, &path) {
                     Ok(new_cfg) => {
+                        let deprecated_notice = deprecated_ui_enabled_warning_from_bytes(raw_bytes);
                         self.last_config_state = observed;
                         self.last_config_error = None;
                         if was_unobserved && new_cfg == self.config {
@@ -120,17 +229,20 @@ impl Supervisor {
                         }
                         let ui_changed = new_cfg.ui != self.config.ui;
                         self.config = new_cfg;
-                        eprintln!(
+                        self.log_sink.log(format!(
                             "[ab up] reloaded autobuild.toml (director_mode={:?}, max_concurrent_turns={}, poll_interval_ms={}, turn_timeout_seconds={}, lease_ttl_seconds={})",
                             self.config.director.mode,
                             self.config.runtime.max_concurrent_turns,
                             self.config.runtime.poll_interval_ms,
                             self.config.runtime.turn_timeout_seconds,
                             self.config.runtime.lease_ttl_seconds
-                        );
+                        ));
+                        if let Some(notice) = deprecated_notice {
+                            self.log_sink.log(format!("[ab up] warning: {notice}"));
+                        }
                         if ui_changed {
-                            eprintln!(
-                                "[ab up] note: [ui] settings changed in autobuild.toml; restart `ab up` to apply bind/enable changes"
+                            self.log_sink.log(
+                                "[ab up] note: [ui] settings changed in autobuild.toml; restart `ab up` to apply tui/web/bind changes",
                             );
                         }
                         ConfigReloadOutcome::Reloaded
@@ -153,10 +265,11 @@ impl Supervisor {
                 }
                 let ui_changed = defaults.ui != self.config.ui;
                 self.config = defaults;
-                eprintln!("[ab up] autobuild.toml removed; reloaded default config");
+                self.log_sink
+                    .log("[ab up] autobuild.toml removed; reloaded default config");
                 if ui_changed {
-                    eprintln!(
-                        "[ab up] note: [ui] settings changed in autobuild.toml; restart `ab up` to apply bind/enable changes"
+                    self.log_sink.log(
+                        "[ab up] note: [ui] settings changed in autobuild.toml; restart `ab up` to apply tui/web/bind changes",
                     );
                 }
                 ConfigReloadOutcome::ReloadedDefault
@@ -180,7 +293,8 @@ impl Supervisor {
     ) -> Result<()> {
         while !shutdown.load(Ordering::SeqCst) {
             if let Err(err) = self.tick_once() {
-                eprintln!("[ab up] supervisor tick error: {err:#}");
+                self.log_sink
+                    .log(format!("[ab up] supervisor tick error: {err:#}"));
             }
             if shutdown.load(Ordering::SeqCst) {
                 break;
@@ -214,7 +328,10 @@ impl Supervisor {
         // 1. Timer wheel
         let fired = board.fire_due_timers()?;
         for t in &fired {
-            eprintln!("[ab up] timer fired {} -> {} ({})", t.id, t.target, t.note);
+            self.log_sink.log(format!(
+                "[ab up] timer fired {} -> {} ({})",
+                t.id, t.target, t.note
+            ));
         }
 
         let mut launched = 0;
@@ -311,8 +428,9 @@ impl Supervisor {
             let job_role = job.role.clone();
             let job_thread = job.thread_id;
             let job_write = job.write_access;
+            let log_sink = self.log_sink.clone();
 
-            eprintln!("[ab up] spawning specialist `{actor}` ({job_id})");
+            log_sink.log(format!("[ab up] spawning specialist `{actor}` ({job_id})"));
             thread::spawn(move || {
                 let res = run_headless_turn(&req);
                 match Board::open_and_init(&db_path_clone) {
@@ -323,9 +441,9 @@ impl Supervisor {
                                 Some(&job_id),
                             )
                         {
-                            eprintln!(
+                            log_sink.log(format!(
                                 "[ab up] failed to release worktree-write lease for `{job_id}`: {err:#}"
-                            );
+                            ));
                         }
                         let ch = build_channel_id(&build_slug);
                         let wake_msg_id: Option<i64> = match res {
@@ -338,10 +456,10 @@ impl Supervisor {
                                     Some(&out.transcript_rel_path),
                                     Some(&out.usage),
                                 ) {
-                                    eprintln!(
+                                    log_sink.log(format!(
                                         "[ab up] failed to finish turn_run `{}`: {err:#}",
                                         turn_run.id
-                                    );
+                                    ));
                                 }
                                 if let Err(err) = b.finish_specialist_job(
                                     &job_id,
@@ -350,9 +468,9 @@ impl Supervisor {
                                     Some(&out.transcript_rel_path),
                                     Some(&out.tail_excerpt),
                                 ) {
-                                    eprintln!(
+                                    log_sink.log(format!(
                                         "[ab up] failed to finish specialist_job `{job_id}`: {err:#}"
-                                    );
+                                    ));
                                 }
                                 // Check via SQL whether the specialist posted to the build channel
                                 // since launch; if not, post a fallback summary.
@@ -393,17 +511,17 @@ impl Supervisor {
                                         ) {
                                             Ok(msg) => Some(msg.id),
                                             Err(err) => {
-                                                eprintln!(
+                                                log_sink.log(format!(
                                                     "[ab up] failed to post fallback summary for `{job_id}`: {err:#}"
-                                                );
+                                                ));
                                                 None
                                             }
                                         }
                                     }
                                     Err(err) => {
-                                        eprintln!(
+                                        log_sink.log(format!(
                                             "[ab up] failed to query specialist report for `{job_id}`: {err:#}"
-                                        );
+                                        ));
                                         None
                                     }
                                 }
@@ -412,10 +530,10 @@ impl Supervisor {
                                 if let Err(e) =
                                     b.finish_turn_run(&turn_run.id, Some(-1), 0, None, None)
                                 {
-                                    eprintln!(
+                                    log_sink.log(format!(
                                         "[ab up] failed to finish turn_run `{}`: {e:#}",
                                         turn_run.id
-                                    );
+                                    ));
                                 }
                                 if let Err(e) = b.finish_specialist_job(
                                     &job_id,
@@ -424,9 +542,9 @@ impl Supervisor {
                                     None,
                                     Some(&err.to_string()),
                                 ) {
-                                    eprintln!(
+                                    log_sink.log(format!(
                                         "[ab up] failed to finish specialist_job `{job_id}`: {e:#}"
-                                    );
+                                    ));
                                 }
                                 match b.post_message_with_options(
                                     &ch,
@@ -442,9 +560,9 @@ impl Supervisor {
                                 ) {
                                     Ok(msg) => Some(msg.id),
                                     Err(e) => {
-                                        eprintln!(
+                                        log_sink.log(format!(
                                             "[ab up] failed to post launch failure notice for `{job_id}`: {e:#}"
-                                        );
+                                        ));
                                         None
                                     }
                                 }
@@ -457,15 +575,15 @@ impl Supervisor {
                             Some(&ch),
                             wake_msg_id,
                         ) {
-                            eprintln!(
+                            log_sink.log(format!(
                                 "[ab up] failed to enqueue specialist_done wake for `lead:{build_slug}` ({job_id}): {err:#}"
-                            );
+                            ));
                         }
                     }
                     Err(err) => {
-                        eprintln!(
+                        log_sink.log(format!(
                             "[ab up] failed to open board after specialist `{job_id}` finished: {err:#}"
-                        );
+                        ));
                     }
                 }
                 counter.fetch_sub(1, Ordering::SeqCst);
@@ -628,11 +746,12 @@ impl Supervisor {
         let counter = Arc::clone(&self.active_workers);
         counter.fetch_add(1, Ordering::SeqCst);
         let db_path_clone = db_path.to_path_buf();
+        let log_sink = self.log_sink.clone();
 
-        eprintln!(
+        log_sink.log(format!(
             "[ab up] waking `{target}` ({} coalesced wake(s))",
             wake_ids.len()
-        );
+        ));
         thread::spawn(move || {
             let res = run_headless_turn(&req);
             match Board::open_and_init(&db_path_clone) {
@@ -646,31 +765,31 @@ impl Supervisor {
                                 Some(&out.transcript_rel_path),
                                 Some(&out.usage),
                             ) {
-                                eprintln!(
+                                log_sink.log(format!(
                                     "[ab up] failed to finish turn_run `{}`: {err:#}",
                                     turn_run.id
-                                );
+                                ));
                             }
                             if last_seen > cursor
                                 && let Err(err) = b.set_cursor(&target, &ch, last_seen)
                             {
-                                eprintln!(
+                                log_sink.log(format!(
                                     "[ab up] failed to advance cursor for `{target}` on `#{ch}`: {err:#}"
-                                );
+                                ));
                             }
                             if let Err(err) = b.advance_cursor_past_own_messages(&target, &ch) {
-                                eprintln!(
+                                log_sink.log(format!(
                                     "[ab up] failed to advance cursor past own messages for `{target}` on `#{ch}`: {err:#}"
-                                );
+                                ));
                             }
                         }
                         Err(err) => {
                             if let Err(e) = b.finish_turn_run(&turn_run.id, Some(-1), 0, None, None)
                             {
-                                eprintln!(
+                                log_sink.log(format!(
                                     "[ab up] failed to finish turn_run `{}`: {e:#}",
                                     turn_run.id
-                                );
+                                ));
                             }
                             if let Err(e) = b.post_message(
                                 "escalations",
@@ -679,23 +798,27 @@ impl Supervisor {
                                 &format!("Failed to run turn for `{target}`: {err}"),
                                 &[],
                             ) {
-                                eprintln!(
+                                log_sink.log(format!(
                                     "[ab up] failed to post escalation for `{target}`: {e:#}"
-                                );
+                                ));
                             }
                         }
                     }
                     if let Err(err) = b.complete_wakes(&wake_ids) {
-                        eprintln!("[ab up] failed to complete wakes for `{target}`: {err:#}");
+                        log_sink.log(format!(
+                            "[ab up] failed to complete wakes for `{target}`: {err:#}"
+                        ));
                     }
                     if let Err(err) = b.release_lease(&lease_key, Some(&lease_holder)) {
-                        eprintln!("[ab up] failed to release lease `{lease_key}`: {err:#}");
+                        log_sink.log(format!(
+                            "[ab up] failed to release lease `{lease_key}`: {err:#}"
+                        ));
                     }
                 }
                 Err(err) => {
-                    eprintln!(
+                    log_sink.log(format!(
                         "[ab up] failed to open board after `{target}` turn finished: {err:#}"
-                    );
+                    ));
                 }
             }
             counter.fetch_sub(1, Ordering::SeqCst);
@@ -774,11 +897,12 @@ impl Supervisor {
         let counter = Arc::clone(&self.active_workers);
         counter.fetch_add(1, Ordering::SeqCst);
         let db_path_clone = db_path.to_path_buf();
+        let log_sink = self.log_sink.clone();
 
-        eprintln!(
+        log_sink.log(format!(
             "[ab up] waking reactive `director` ({} coalesced wake(s))",
             wake_ids.len()
-        );
+        ));
         thread::spawn(move || {
             let res = run_headless_turn(&req);
             match Board::open_and_init(&db_path_clone) {
@@ -792,48 +916,52 @@ impl Supervisor {
                                 Some(&out.transcript_rel_path),
                                 Some(&out.usage),
                             ) {
-                                eprintln!(
+                                log_sink.log(format!(
                                     "[ab up] failed to finish turn_run `{}`: {err:#}",
                                     turn_run.id
-                                );
+                                ));
                             }
                             for (ch, id) in new_cursors {
                                 if let Err(err) = b.set_cursor(&target, &ch, id) {
-                                    eprintln!(
+                                    log_sink.log(format!(
                                         "[ab up] failed to advance cursor for `{target}` on `#{ch}`: {err:#}"
-                                    );
+                                    ));
                                 }
                             }
                             for &ch in REPO_CHANNELS {
                                 if let Err(err) = b.advance_cursor_past_own_messages(&target, ch) {
-                                    eprintln!(
+                                    log_sink.log(format!(
                                         "[ab up] failed to advance cursor past own messages for `{target}` on `#{ch}`: {err:#}"
-                                    );
+                                    ));
                                 }
                             }
                         }
                         Err(err) => {
                             if let Err(e) = b.finish_turn_run(&turn_run.id, Some(-1), 0, None, None)
                             {
-                                eprintln!(
+                                log_sink.log(format!(
                                     "[ab up] failed to finish turn_run `{}`: {e:#}",
                                     turn_run.id
-                                );
+                                ));
                             }
-                            eprintln!("[ab up] reactive director failed: {err}");
+                            log_sink.log(format!("[ab up] reactive director failed: {err}"));
                         }
                     }
                     if let Err(err) = b.complete_wakes(&wake_ids) {
-                        eprintln!("[ab up] failed to complete wakes for `{target}`: {err:#}");
+                        log_sink.log(format!(
+                            "[ab up] failed to complete wakes for `{target}`: {err:#}"
+                        ));
                     }
                     if let Err(err) = b.release_lease(&lease_key, Some(&lease_holder)) {
-                        eprintln!("[ab up] failed to release lease `{lease_key}`: {err:#}");
+                        log_sink.log(format!(
+                            "[ab up] failed to release lease `{lease_key}`: {err:#}"
+                        ));
                     }
                 }
                 Err(err) => {
-                    eprintln!(
+                    log_sink.log(format!(
                         "[ab up] failed to open board after reactive `director` turn finished: {err:#}"
-                    );
+                    ));
                 }
             }
             counter.fetch_sub(1, Ordering::SeqCst);
@@ -1352,7 +1480,8 @@ poll_interval_ms = 10
             r#"
 base_branch = "main-v2"
 [ui]
-enabled = true
+tui = true
+web = false
 host = "127.0.0.1"
 port = 4242
 "#,
@@ -1370,7 +1499,8 @@ port = 4242
             r#"
 base_branch = "main-v2"
 [ui]
-enabled = false
+tui = false
+web = true
 host = "::1"
 port = 5050
 "#,
@@ -1379,7 +1509,8 @@ port = 5050
             sup.reload_config_if_changed(),
             ConfigReloadOutcome::Reloaded
         );
-        assert!(!sup.config.ui.enabled);
+        assert!(!sup.config.ui.tui);
+        assert!(sup.config.ui.web);
         assert_eq!(sup.config.ui.host, "::1");
         assert_eq!(sup.config.ui.port, 5050);
 
@@ -1391,7 +1522,8 @@ port = 5050
             r#"
 base_branch = "main-v2"
 [ui]
-enabled = true
+tui = true
+web = true
 host = "not-a-valid-host"
 port = 4242
 "#,
@@ -1404,5 +1536,56 @@ port = 4242
             other => panic!("expected Error(logged=true), got {other:?}"),
         }
         assert_eq!(sup.config, valid_before_error);
+    }
+
+    #[test]
+    fn buffered_log_sink_bounds_ring_buffer_and_appends_to_file() {
+        let tmp = TempDir::new().unwrap();
+        let log_path = crate::config::supervisor_log_path(tmp.path());
+        let buffer = Arc::new(SupervisorLogBuffer::new(3));
+        let sink = SupervisorLogSink::buffered(Arc::clone(&buffer), log_path.clone());
+
+        for i in 1..=5 {
+            sink.log(format!("[ab up] event {i}"));
+        }
+
+        // Ring buffer retains only the most recent 3 entries.
+        assert_eq!(buffer.len(), 3);
+        let msgs: Vec<String> = buffer.snapshot().into_iter().map(|e| e.message).collect();
+        assert_eq!(
+            msgs,
+            vec!["[ab up] event 3", "[ab up] event 4", "[ab up] event 5"]
+        );
+        assert_eq!(
+            buffer.latest().map(|e| e.message),
+            Some("[ab up] event 5".to_string())
+        );
+
+        // Log file contains all 5 entries with RFC3339 timestamps.
+        let contents = fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 5);
+        for (idx, line) in lines.iter().enumerate() {
+            let expected = format!("[ab up] event {}", idx + 1);
+            assert!(
+                line.ends_with(&expected),
+                "expected line `{line}` to end with `{expected}`"
+            );
+        }
+
+        // Supervisor wired with buffered sink logs reload notes into the buffer + file.
+        write_toml(
+            tmp.path(),
+            "base_branch = \"main-v2\"\n[ui]\nenabled = true\nweb = true\n",
+        );
+        let mut sup = Supervisor::with_log_sink(tmp.path().to_path_buf(), Config::default(), sink);
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        let log_after = fs::read_to_string(&log_path).unwrap();
+        assert!(log_after.contains("reloaded autobuild.toml"));
+        assert!(log_after.contains("[ui].enabled is deprecated"));
+        assert!(log_after.contains("tui/web/bind changes"));
     }
 }

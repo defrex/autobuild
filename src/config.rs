@@ -123,7 +123,8 @@ impl Default for RuntimeConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
-    pub enabled: bool,
+    pub tui: bool,
+    pub web: bool,
     pub host: String,
     pub port: u16,
 }
@@ -131,11 +132,30 @@ pub struct UiConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            tui: true,
+            web: false,
             host: "127.0.0.1".to_string(),
             port: 4242,
         }
     }
+}
+
+pub const DEPRECATED_UI_ENABLED_NOTICE: &str =
+    "[ui].enabled is deprecated and ignored; use `web = true` to enable the Web UI";
+
+/// Returns a deprecation notice if raw `autobuild.toml` bytes define the legacy `[ui].enabled` key.
+pub fn deprecated_ui_enabled_warning_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+    let raw = std::str::from_utf8(bytes).ok()?;
+    let val: toml::Value = toml::from_str(raw).ok()?;
+    val.get("ui")
+        .and_then(|u| u.get("enabled"))
+        .map(|_| DEPRECATED_UI_ENABLED_NOTICE)
+}
+
+/// Returns a deprecation notice if `<repo_root>/autobuild.toml` defines the legacy `[ui].enabled` key.
+pub fn deprecated_ui_enabled_warning(repo_root: &Path) -> Option<&'static str> {
+    let bytes = fs::read(repo_root.join(CONFIG_FILE)).ok()?;
+    deprecated_ui_enabled_warning_from_bytes(&bytes)
 }
 
 /// Parses a bind host string into an [`IpAddr`] without performing blocking DNS lookups.
@@ -303,7 +323,8 @@ default_turns_budget = 25
 turn_timeout_seconds = 1800
 
 [ui]
-enabled = true
+tui = true
+web = false
 host = "127.0.0.1"
 port = 4242
 
@@ -337,6 +358,10 @@ pub fn artifacts_dir(repo_root: &Path) -> PathBuf {
 
 pub fn worktrees_dir(repo_root: &Path) -> PathBuf {
     state_dir(repo_root).join("worktrees")
+}
+
+pub fn supervisor_log_path(repo_root: &Path) -> PathBuf {
+    state_dir(repo_root).join("supervisor.log")
 }
 
 #[cfg(test)]
@@ -386,10 +411,11 @@ mod tests {
 
     #[test]
     fn ui_config_defaults_parsing_and_validation() {
-        // Omitting [ui] preserves defaults.
+        // Omitting [ui] preserves defaults: TUI on, Web UI off.
         let cfg = Config::from_toml_bytes(b"base_branch = \"main\"\n", Path::new("autobuild.toml"))
             .unwrap();
-        assert!(cfg.ui.enabled);
+        assert!(cfg.ui.tui);
+        assert!(!cfg.ui.web);
         assert_eq!(cfg.ui.host, "127.0.0.1");
         assert_eq!(cfg.ui.port, 4242);
 
@@ -398,8 +424,19 @@ mod tests {
         let parsed_default =
             Config::from_toml_bytes(default_raw.as_bytes(), Path::new("autobuild.toml")).unwrap();
         assert_eq!(parsed_default.ui, UiConfig::default());
+        assert!(deprecated_ui_enabled_warning_from_bytes(default_raw.as_bytes()).is_none());
 
-        // Custom valid hosts and ephemeral port 0.
+        // Legacy `[ui].enabled` is ignored cleanly while producing a deprecation warning.
+        let legacy_raw = b"base_branch = \"main\"\n[ui]\nenabled = true\n";
+        let parsed_legacy =
+            Config::from_toml_bytes(legacy_raw, Path::new("autobuild.toml")).unwrap();
+        assert_eq!(parsed_legacy.ui, UiConfig::default());
+        assert_eq!(
+            deprecated_ui_enabled_warning_from_bytes(legacy_raw),
+            Some(DEPRECATED_UI_ENABLED_NOTICE)
+        );
+
+        // Explicit tui/web overrides, custom valid hosts, and ephemeral port 0.
         for (host, expected_ip) in [
             ("127.0.0.1", IpAddr::V4(Ipv4Addr::LOCALHOST)),
             ("localhost", IpAddr::V4(Ipv4Addr::LOCALHOST)),
@@ -408,10 +445,11 @@ mod tests {
             ("0.0.0.0", "0.0.0.0".parse::<IpAddr>().unwrap()),
         ] {
             let raw = format!(
-                "base_branch = \"main\"\n[ui]\nenabled = false\nhost = \"{host}\"\nport = 0\n"
+                "base_branch = \"main\"\n[ui]\ntui = false\nweb = true\nhost = \"{host}\"\nport = 0\n"
             );
             let cfg = Config::from_toml_bytes(raw.as_bytes(), Path::new("autobuild.toml")).unwrap();
-            assert!(!cfg.ui.enabled);
+            assert!(!cfg.ui.tui);
+            assert!(cfg.ui.web);
             assert_eq!(cfg.ui.port, 0);
             assert_eq!(parse_bind_host(&cfg.ui.host).unwrap(), expected_ip);
         }

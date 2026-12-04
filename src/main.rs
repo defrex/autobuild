@@ -1,18 +1,37 @@
+use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use serde::Serialize;
 
 use autobuild::board::Attachment;
-use autobuild::cli::{BuildCmd, Cli, Commands, MergeCmd, MsgCmd, TicketCmd, TimerCmd};
+use autobuild::cli::{
+    BuildCmd, Cli, Commands, MergeCmd, MsgCmd, TicketCmd, TimerCmd, UpUiFlags, resolve_up_ui,
+};
+use autobuild::config::{Config, deprecated_ui_enabled_warning, supervisor_log_path};
+use autobuild::fixtures::FixtureWorkspace;
 use autobuild::runner::launch_interactive_director;
 use autobuild::service::{Service, parse_duration_seconds};
-use autobuild::supervisor::Supervisor;
+use autobuild::supervisor::{
+    DEFAULT_LOG_BUFFER_CAPACITY, Supervisor, SupervisorLogBuffer, SupervisorLogSink,
+};
+use autobuild::tui::{
+    DEFAULT_POLL_INTERVAL, TuiOptions, parse_frame_size, parse_key_sequence,
+    render_frame_to_string, run_live,
+};
 use autobuild::web::{WebServerConfig, spawn_web_server};
+
+struct FinishFlag(Arc<AtomicBool>);
+
+impl Drop for FinishFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
 
 fn print_json<T: Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
@@ -36,12 +55,122 @@ fn parse_attachments(raw: &[String]) -> Result<Vec<Attachment>> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let cwd = std::env::current_dir()?;
-    let svc = Service::from_env(&cwd)?;
 
     match cli.command {
+        Commands::Ui {
+            tui: _,
+            web,
+            host,
+            port,
+            ui_dir,
+            fixture,
+            no_sim,
+            dump_frame,
+            keys,
+        } => {
+            // Keep `_fixture` bound for the entire command lifetime (never `let _ = ...`
+            // and never `std::process::exit`) so Drop stops the simulator and deletes TempDir.
+            let (_fixture, repo_root, config, fixture_label) = if let Some(scenario) = fixture {
+                let start_sim = !no_sim && dump_frame.is_none();
+                let ws = FixtureWorkspace::create(scenario, start_sim)?;
+                let root = ws.repo_root().to_path_buf();
+                let cfg = Config::load(&root)?;
+                let label = Some(scenario.as_str().to_string());
+                (Some(ws), root, cfg, label)
+            } else {
+                let svc = Service::from_env(&cwd)?;
+                let _ = svc.open_board()?;
+                if dump_frame.is_none()
+                    && let Some(notice) = deprecated_ui_enabled_warning(&svc.repo_root)
+                {
+                    eprintln!("[ab ui] warning: {notice}");
+                }
+                (None, svc.repo_root, svc.config, None)
+            };
+
+            let res = if web {
+                let host = host.unwrap_or_else(|| config.ui.host.clone());
+                let port = port.unwrap_or(config.ui.port);
+                let server = spawn_web_server(WebServerConfig {
+                    repo_root,
+                    host,
+                    port,
+                    ui_dir,
+                })?;
+                eprintln!("[ab ui] web UI listening on {}", server.url);
+                if !server.addr.ip().is_loopback() {
+                    eprintln!(
+                        "[ab ui] warning: web UI is bound to non-loopback address {} without authentication",
+                        server.addr
+                    );
+                }
+
+                let pair = Arc::new((Mutex::new(false), Condvar::new()));
+                let pair_clone = Arc::clone(&pair);
+                let web_shutdown = server.shutdown_trigger();
+                ctrlc::set_handler(move || {
+                    eprintln!("\n[ab ui] shutting down...");
+                    let _ = web_shutdown.send(true);
+                    let (lock, cvar) = &*pair_clone;
+                    if let Ok(mut stopped) = lock.lock() {
+                        *stopped = true;
+                        cvar.notify_all();
+                    }
+                })?;
+
+                let (lock, cvar) = &*pair;
+                let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*stopped {
+                    stopped = cvar.wait(stopped).unwrap_or_else(|e| e.into_inner());
+                }
+                drop(stopped);
+                server.shutdown_and_join()
+            } else if let Some(size_spec) = dump_frame {
+                let (width, height) = parse_frame_size(&size_spec)?;
+                let key_events = match keys.as_deref() {
+                    Some(seq) => parse_key_sequence(seq)?,
+                    None => Vec::new(),
+                };
+                let frame = render_frame_to_string(
+                    &repo_root,
+                    width,
+                    height,
+                    &key_events,
+                    fixture_label.as_deref(),
+                )?;
+                println!("{frame}");
+                Ok(())
+            } else {
+                let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+                if !is_tty {
+                    bail!(
+                        "`ab ui` TUI requires an interactive TTY (stdin and stdout must be terminals); use `--dump-frame <WxH>` for headless rendering or `--web` for the local HTTP server"
+                    );
+                }
+                run_live(TuiOptions::standalone(repo_root, fixture_label))
+            };
+
+            drop(_fixture);
+            res?;
+            return Ok(());
+        }
+        other => {
+            let svc = Service::from_env(&cwd)?;
+            run_repo_command(other, cli.json, svc)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
+    let cli_json = json;
+    match command {
+        Commands::Ui { .. } => unreachable!("Commands::Ui handled before Service::from_env"),
+
         Commands::Init { overwrite_skills } => {
             let res = svc.init(overwrite_skills)?;
-            if cli.json {
+            if cli_json {
                 print_json(&res)?;
             } else {
                 println!("Initialized Autobuild 2.0 in {}", res.repo_root);
@@ -56,98 +185,196 @@ fn main() -> Result<()> {
         }
 
         Commands::Up {
+            tui,
+            no_tui,
+            web,
+            no_web,
             no_ui,
             ui_host,
             ui_port,
         } => {
             let _ = svc.open_board()?;
-            let ui_enabled = !no_ui && svc.config.ui.enabled;
-            let web_server = if ui_enabled {
-                let host = ui_host.unwrap_or_else(|| svc.config.ui.host.clone());
-                let port = ui_port.unwrap_or(svc.config.ui.port);
-                let server = spawn_web_server(WebServerConfig {
-                    repo_root: svc.repo_root.clone(),
-                    host,
-                    port,
-                    ui_dir: None,
-                })?;
-                eprintln!("[ab up] web UI listening on {}", server.url);
-                if !server.addr.ip().is_loopback() {
-                    eprintln!(
-                        "[ab up] warning: web UI is bound to non-loopback address {} without authentication",
-                        server.addr
-                    );
-                }
-                Some(server)
-            } else {
-                None
-            };
+            let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+            let resolved = resolve_up_ui(
+                &svc.config.ui,
+                &UpUiFlags {
+                    tui,
+                    no_tui,
+                    web,
+                    no_web,
+                    no_ui,
+                },
+                is_tty,
+            )?;
 
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let s_clone = Arc::clone(&shutdown);
-            let web_shutdown = web_server.as_ref().map(|s| s.shutdown_trigger());
-            ctrlc::set_handler(move || {
-                eprintln!("\n[ab up] shutting down...");
-                s_clone.store(true, Ordering::SeqCst);
-                if let Some(tx) = &web_shutdown {
-                    let _ = tx.send(true);
-                }
-            })?;
-            eprintln!(
-                "[ab up] supervising {} (base_branch={}, director_mode={:?}, max_concurrent_turns={})",
-                svc.repo_root.display(),
-                svc.config.base_branch,
-                svc.config.director.mode,
-                svc.config.runtime.max_concurrent_turns
+            let deprecated_notice = deprecated_ui_enabled_warning(&svc.repo_root);
+            let unused_web_bind_warning = (!resolved.run_web
+                && (ui_host.is_some() || ui_port.is_some()))
+            .then_some(
+                "[ab up] warning: --ui-host/--ui-port ignored because Web UI is disabled (pass --web or set [ui].web = true)",
             );
-            let mut sup = Supervisor::new(svc.repo_root.clone(), svc.config.clone());
-            let sup_res = sup.run_until_shutdown(shutdown);
-            let web_res = match web_server {
-                Some(server) => server.shutdown_and_join(),
-                None => Ok(()),
-            };
-            sup_res?;
-            web_res?;
-        }
 
-        Commands::Ui { host, port, ui_dir } => {
-            let _ = svc.open_board()?;
-            let host = host.unwrap_or_else(|| svc.config.ui.host.clone());
-            let port = port.unwrap_or(svc.config.ui.port);
-            let server = spawn_web_server(WebServerConfig {
-                repo_root: svc.repo_root.clone(),
-                host,
-                port,
-                ui_dir,
-            })?;
-            eprintln!("[ab ui] web UI listening on {}", server.url);
-            if !server.addr.ip().is_loopback() {
-                eprintln!(
-                    "[ab ui] warning: web UI is bound to non-loopback address {} without authentication",
-                    server.addr
-                );
-            }
-
-            let pair = Arc::new((Mutex::new(false), Condvar::new()));
-            let pair_clone = Arc::clone(&pair);
-            let web_shutdown = server.shutdown_trigger();
-            ctrlc::set_handler(move || {
-                eprintln!("\n[ab ui] shutting down...");
-                let _ = web_shutdown.send(true);
-                let (lock, cvar) = &*pair_clone;
-                if let Ok(mut stopped) = lock.lock() {
-                    *stopped = true;
-                    cvar.notify_all();
+            if !resolved.run_tui {
+                if let Some(notice) = resolved.non_tty_fallback_notice {
+                    eprintln!("{notice}");
                 }
-            })?;
+                if let Some(notice) = deprecated_notice {
+                    eprintln!("[ab up] warning: {notice}");
+                }
+                if let Some(warn) = unused_web_bind_warning {
+                    eprintln!("{warn}");
+                }
 
-            let (lock, cvar) = &*pair;
-            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while !*stopped {
-                stopped = cvar.wait(stopped).unwrap_or_else(|e| e.into_inner());
+                let web_server = if resolved.run_web {
+                    let host = ui_host.unwrap_or_else(|| svc.config.ui.host.clone());
+                    let port = ui_port.unwrap_or(svc.config.ui.port);
+                    let server = spawn_web_server(WebServerConfig {
+                        repo_root: svc.repo_root.clone(),
+                        host,
+                        port,
+                        ui_dir: None,
+                    })?;
+                    eprintln!("[ab up] web UI listening on {}", server.url);
+                    if !server.addr.ip().is_loopback() {
+                        eprintln!(
+                            "[ab up] warning: web UI is bound to non-loopback address {} without authentication",
+                            server.addr
+                        );
+                    }
+                    Some(server)
+                } else {
+                    None
+                };
+
+                let shutdown = Arc::new(AtomicBool::new(false));
+                let s_clone = Arc::clone(&shutdown);
+                let web_shutdown = web_server.as_ref().map(|s| s.shutdown_trigger());
+                ctrlc::set_handler(move || {
+                    eprintln!("\n[ab up] shutting down...");
+                    s_clone.store(true, Ordering::SeqCst);
+                    if let Some(tx) = &web_shutdown {
+                        let _ = tx.send(true);
+                    }
+                })?;
+                eprintln!(
+                    "[ab up] supervising {} (base_branch={}, director_mode={:?}, max_concurrent_turns={})",
+                    svc.repo_root.display(),
+                    svc.config.base_branch,
+                    svc.config.director.mode,
+                    svc.config.runtime.max_concurrent_turns
+                );
+                let mut sup = Supervisor::new(svc.repo_root.clone(), svc.config.clone());
+                let sup_res = sup.run_until_shutdown(shutdown);
+                let web_res = match web_server {
+                    Some(server) => server.shutdown_and_join(),
+                    None => Ok(()),
+                };
+                sup_res?;
+                web_res?;
+            } else {
+                let log_buffer = Arc::new(SupervisorLogBuffer::new(DEFAULT_LOG_BUFFER_CAPACITY));
+                let log_sink = SupervisorLogSink::buffered(
+                    Arc::clone(&log_buffer),
+                    supervisor_log_path(&svc.repo_root),
+                );
+                if let Some(notice) = deprecated_notice {
+                    log_sink.log(format!("[ab up] warning: {notice}"));
+                }
+                if let Some(warn) = unused_web_bind_warning {
+                    log_sink.log(warn);
+                }
+
+                // Bind the optional web server BEFORE entering raw mode / alternate screen
+                // so bind failures exit cleanly without flashing the terminal.
+                let web_server = if resolved.run_web {
+                    let host = ui_host.unwrap_or_else(|| svc.config.ui.host.clone());
+                    let port = ui_port.unwrap_or(svc.config.ui.port);
+                    let server = spawn_web_server(WebServerConfig {
+                        repo_root: svc.repo_root.clone(),
+                        host,
+                        port,
+                        ui_dir: None,
+                    })?;
+                    log_sink.log(format!("[ab up] web UI listening on {}", server.url));
+                    if !server.addr.ip().is_loopback() {
+                        log_sink.log(format!(
+                            "[ab up] warning: web UI is bound to non-loopback address {} without authentication",
+                            server.addr
+                        ));
+                    }
+                    Some(server)
+                } else {
+                    None
+                };
+                let web_url = web_server.as_ref().map(|s| s.url.clone());
+
+                log_sink.log(format!(
+                    "[ab up] supervising {} (base_branch={}, director_mode={:?}, max_concurrent_turns={})",
+                    svc.repo_root.display(),
+                    svc.config.base_branch,
+                    svc.config.director.mode,
+                    svc.config.runtime.max_concurrent_turns
+                ));
+
+                let shutdown = Arc::new(AtomicBool::new(false));
+                let s_clone = Arc::clone(&shutdown);
+                let web_shutdown = web_server.as_ref().map(|s| s.shutdown_trigger());
+                // Silent ctrlc handler in TUI mode: never write raw stderr over alt screen.
+                ctrlc::set_handler(move || {
+                    s_clone.store(true, Ordering::SeqCst);
+                    if let Some(tx) = &web_shutdown {
+                        let _ = tx.send(true);
+                    }
+                })?;
+
+                let sup_finished = Arc::new(AtomicBool::new(false));
+                let sup_finished_clone = Arc::clone(&sup_finished);
+                let sup_shutdown = Arc::clone(&shutdown);
+                let sup_repo_root = svc.repo_root.clone();
+                let sup_config = svc.config.clone();
+                let sup_sink = log_sink.clone();
+
+                let sup_handle = thread::Builder::new()
+                    .name("ab-supervisor".to_string())
+                    .spawn(move || -> Result<()> {
+                        let _finish_guard = FinishFlag(sup_finished_clone);
+                        let mut sup =
+                            Supervisor::with_log_sink(sup_repo_root, sup_config, sup_sink);
+                        sup.run_until_shutdown(sup_shutdown)
+                    })
+                    .context("failed to spawn ab-supervisor thread")?;
+
+                let tui_res = run_live(TuiOptions {
+                    repo_root: svc.repo_root.clone(),
+                    web_url,
+                    fixture_label: None,
+                    supervisor_logs: Some(log_buffer),
+                    log_sink: Some(log_sink),
+                    external_shutdown: Some(Arc::clone(&shutdown)),
+                    supervisor_finished: Some(sup_finished),
+                    poll_interval: DEFAULT_POLL_INTERVAL,
+                });
+
+                // TerminalGuard has already dropped and restored the terminal here.
+                eprintln!("[ab up] shutting down...");
+                shutdown.store(true, Ordering::SeqCst);
+                if let Some(server) = &web_server {
+                    let _ = server.shutdown_trigger().send(true);
+                }
+
+                let sup_res = match sup_handle.join() {
+                    Ok(res) => res,
+                    Err(_) => Err(anyhow::anyhow!("supervisor thread panicked")),
+                };
+                let web_res = match web_server {
+                    Some(server) => server.shutdown_and_join(),
+                    None => Ok(()),
+                };
+
+                tui_res?;
+                sup_res?;
+                web_res?;
             }
-            drop(stopped);
-            server.shutdown_and_join()?;
         }
 
         Commands::Director => {
@@ -160,7 +387,7 @@ fn main() -> Result<()> {
 
         Commands::Status { all } => {
             let res = svc.status(all)?;
-            if cli.json {
+            if cli_json {
                 print_json(&res)?;
             } else {
                 println!(
@@ -200,7 +427,7 @@ fn main() -> Result<()> {
 
         Commands::Inbox { actor, ack } => {
             let res = svc.inbox(actor.as_deref(), ack)?;
-            if cli.json {
+            if cli_json {
                 print_json(&res)?;
             } else {
                 println!(
@@ -222,7 +449,7 @@ fn main() -> Result<()> {
 
         Commands::Wait { target, timeout } => {
             let res = svc.wait_for(&target, timeout)?;
-            if cli.json {
+            if cli_json {
                 print_json(&res)?;
             } else if res.timed_out {
                 println!("Timed out waiting for `{}` after {timeout}s.", res.actor);
@@ -250,7 +477,7 @@ fn main() -> Result<()> {
                 target,
             } => {
                 let t = svc.ticket_create(&title, &body, &status, target.as_deref())?;
-                if cli.json {
+                if cli_json {
                     print_json(&t)?;
                 } else {
                     println!(
@@ -261,7 +488,7 @@ fn main() -> Result<()> {
             }
             TicketCmd::List { status } => {
                 let list = svc.ticket_list(status.as_deref())?;
-                if cli.json {
+                if cli_json {
                     print_json(&list)?;
                 } else if list.is_empty() {
                     println!("(no tickets)");
@@ -273,7 +500,7 @@ fn main() -> Result<()> {
             }
             TicketCmd::Show { id } => {
                 let t = svc.ticket_show(&id)?;
-                if cli.json {
+                if cli_json {
                     print_json(&t)?;
                 } else {
                     println!(
@@ -296,7 +523,7 @@ fn main() -> Result<()> {
                     status.as_deref(),
                     target.as_deref(),
                 )?;
-                if cli.json {
+                if cli_json {
                     print_json(&t)?;
                 } else {
                     println!(
@@ -314,7 +541,7 @@ fn main() -> Result<()> {
                 target,
             } => {
                 let b = svc.build_start(&ticket_id, slug.as_deref(), target.as_deref())?;
-                if cli.json {
+                if cli_json {
                     print_json(&b)?;
                 } else {
                     println!(
@@ -326,7 +553,7 @@ fn main() -> Result<()> {
             }
             BuildCmd::List { all } => {
                 let list = svc.build_list(all)?;
-                if cli.json {
+                if cli_json {
                     print_json(&list)?;
                 } else if list.is_empty() {
                     println!("(no builds)");
@@ -347,7 +574,7 @@ fn main() -> Result<()> {
             }
             BuildCmd::Show { slug } => {
                 let detail = svc.build_show(slug.as_deref())?;
-                if cli.json {
+                if cli_json {
                     print_json(&detail)?;
                 } else {
                     let b = &detail.build;
@@ -400,7 +627,7 @@ fn main() -> Result<()> {
                     summary.as_deref(),
                     blocked_arg,
                 )?;
-                if cli.json {
+                if cli_json {
                     print_json(&b)?;
                 } else {
                     println!(
@@ -411,7 +638,7 @@ fn main() -> Result<()> {
             }
             BuildCmd::Budget { slug, add } => {
                 let b = svc.build_budget(&slug, add)?;
-                if cli.json {
+                if cli_json {
                     print_json(&b)?;
                 } else {
                     println!(
@@ -422,7 +649,7 @@ fn main() -> Result<()> {
             }
             BuildCmd::Abort { slug, reason } => {
                 let res = svc.build_abort(&slug, reason.as_deref())?;
-                if cli.json {
+                if cli_json {
                     print_json(&res)?;
                 } else {
                     println!(
@@ -455,7 +682,7 @@ fn main() -> Result<()> {
             } => {
                 let atts = parse_attachments(&attachments)?;
                 let m = svc.msg_post(&channel, &body, thread, &atts)?;
-                if cli.json {
+                if cli_json {
                     print_json(&m)?;
                 } else {
                     println!("Posted [#{}] to #{} as {}", m.id, m.channel_id, m.author);
@@ -468,7 +695,7 @@ fn main() -> Result<()> {
                 limit,
             } => {
                 let msgs = svc.msg_read(&channel, thread, since, limit)?;
-                if cli.json {
+                if cli_json {
                     print_json(&msgs)?;
                 } else if msgs.is_empty() {
                     println!("(no messages)");
@@ -487,7 +714,7 @@ fn main() -> Result<()> {
             }
             MsgCmd::PinSummary { channel, summary } => {
                 svc.msg_pin_summary(&channel, &summary)?;
-                if cli.json {
+                if cli_json {
                     print_json(&serde_json::json!({"ok": true, "channel": channel}))?;
                 } else {
                     println!("Updated pinned summary for #{channel}.");
@@ -503,7 +730,7 @@ fn main() -> Result<()> {
             force,
         } => {
             let job = svc.spawn_specialist(&role, &prompt, thread, build.as_deref(), force)?;
-            if cli.json {
+            if cli_json {
                 print_json(&job)?;
             } else {
                 println!(
@@ -522,7 +749,7 @@ fn main() -> Result<()> {
             } => {
                 let secs = parse_duration_seconds(&delay)?;
                 let t = svc.timer_set(secs, &note, channel.as_deref(), target.as_deref())?;
-                if cli.json {
+                if cli_json {
                     print_json(&t)?;
                 } else {
                     println!(
@@ -533,7 +760,7 @@ fn main() -> Result<()> {
             }
             TimerCmd::Cancel { id } => {
                 let cancelled = svc.timer_cancel(&id)?;
-                if cli.json {
+                if cli_json {
                     print_json(&serde_json::json!({"id": id, "cancelled": cancelled}))?;
                 } else if cancelled {
                     println!("Cancelled timer {id}.");
@@ -545,7 +772,7 @@ fn main() -> Result<()> {
 
         Commands::Verify { build } => {
             let receipt = svc.verify_build(build.as_deref())?;
-            if cli.json {
+            if cli_json {
                 print_json(&receipt)?;
             } else {
                 let status = if !receipt.clean {
@@ -572,7 +799,7 @@ fn main() -> Result<()> {
         Commands::Merge { cmd } => match cmd {
             MergeCmd::Approve { slug, waive_verify } => {
                 let res = svc.merge_approve(&slug, waive_verify.as_deref())?;
-                if cli.json {
+                if cli_json {
                     print_json(&res)?;
                 } else {
                     println!(

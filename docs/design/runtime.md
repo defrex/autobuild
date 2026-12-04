@@ -19,7 +19,7 @@ Running `ab up` in a repository starts the local supervisor daemon over `.autobu
 4. **Live `autobuild.toml` hot-reload:** At the start of each tick, the supervisor checks `<repo_root>/autobuild.toml` for changes and reloads it without restarting `ab up`.
    - Valid updates apply immediately to the current and subsequent ticks (`roles.*`, `director.*`, `runtime.max_concurrent_turns`, `runtime.turn_timeout_seconds`, `runtime.poll_interval_ms`, and `runtime.lease_ttl_seconds`).
    - In-flight turns retain the runner, model, arguments, and timeout they were launched with. Existing builds retain their persisted `turns_budget` (`default_turns_budget` is applied only when starting new builds).
-   - If `autobuild.toml` cannot be read, fails TOML parsing, or fails validation (including out-of-range timeouts or lease TTLs), the supervisor emits a deduplicated warning to stderr and continues running with the last known good `Config`.
+   - If `autobuild.toml` cannot be read, fails TOML parsing, or fails validation (including out-of-range timeouts or lease TTLs), the supervisor emits a deduplicated warning and continues running with the last known good `Config`. While the foreground TUI owns the terminal, all supervisor status and warning logs route to the in-memory ring buffer and `.autobuild/supervisor.log` (see [`design/interface.md`](interface.md) §3); in headless mode they are written to `stderr`.
    - If `autobuild.toml` is deleted, the supervisor falls back to `Config::default()`, and re-reloads if the file is later recreated.
 
 When no builds are active and no wakes are pending, `ab up` consumes negligible CPU and zero model tokens.
