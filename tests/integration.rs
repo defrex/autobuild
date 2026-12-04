@@ -5199,3 +5199,126 @@ fn init_warns_on_leftover_1x_skills_without_deleting_or_breaking_json() {
     assert!(agents_skills.join("ab-operate").join("SKILL.md").exists());
     assert!(fs::symlink_metadata(claude_skills.join("ab-tickets")).is_ok());
 }
+
+#[test]
+fn ticket_update_transition_to_ready_posts_intake_and_wakes_reactive_director() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    user.init(false).unwrap();
+
+    // 1. Creating a triage ticket must NOT post to #intake or wake director.
+    let t1 = user
+        .ticket_create("Promoted from triage", "Spec", "triage", None)
+        .unwrap();
+    let board = user.open_board().unwrap();
+    assert!(
+        board
+            .read_messages(Some("intake"), None, None, 20)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        board
+            .list_pending_wakes(Some("director"))
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. Promoting triage -> ready via CLI posts to #intake and enqueues a director wake.
+    let update_out = isolated_ab_cmd(&root)
+        .args(["ticket", "update", &t1.id, "--status", "ready"])
+        .output()
+        .expect("ab ticket update --status ready");
+    assert!(
+        update_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&update_out.stderr)
+    );
+    let intake_msgs = board.read_messages(Some("intake"), None, None, 20).unwrap();
+    assert_eq!(intake_msgs.len(), 1);
+    assert!(intake_msgs[0].body.contains(&t1.id));
+    assert!(intake_msgs[0].body.contains("Promoted from triage"));
+    assert_eq!(intake_msgs[0].attachments.len(), 1);
+    assert_eq!(intake_msgs[0].attachments[0].kind, "ticket");
+    assert_eq!(intake_msgs[0].attachments[0].reference, t1.id);
+    assert_eq!(board.list_pending_wakes(Some("director")).unwrap().len(), 1);
+
+    // 3. Updating an already-ready ticket (title edit or redundant --status ready) must NOT
+    //    duplicate the #intake announcement or enqueue another wake.
+    user.ticket_update(
+        &t1.id,
+        Some("Promoted from triage (edited)"),
+        None,
+        Some("ready"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        board
+            .read_messages(Some("intake"), None, None, 20)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(board.list_pending_wakes(Some("director")).unwrap().len(), 1);
+
+    // 4. Transitioning closed -> ready also posts to #intake and wakes director.
+    let t2 = user
+        .ticket_create("Reopened ticket", "Spec 2", "closed", None)
+        .unwrap();
+    user.ticket_update(&t2.id, None, None, Some("ready"), None)
+        .unwrap();
+    let intake_msgs = board.read_messages(Some("intake"), None, None, 20).unwrap();
+    assert_eq!(intake_msgs.len(), 2);
+    assert!(intake_msgs[1].body.contains(&t2.id));
+    assert_eq!(board.list_pending_wakes(Some("director")).unwrap().len(), 2);
+
+    // 5. Director-authored triage -> ready posts to #intake for auditability without self-waking.
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let t3 = director
+        .ticket_create("Director groomed", "Spec 3", "triage", None)
+        .unwrap();
+    let wakes_before = board.list_pending_wakes(Some("director")).unwrap().len();
+    director
+        .ticket_update(&t3.id, None, None, Some("ready"), None)
+        .unwrap();
+    assert_eq!(
+        board
+            .read_messages(Some("intake"), None, None, 20)
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        board.list_pending_wakes(Some("director")).unwrap().len(),
+        wakes_before
+    );
+
+    // 6. Reactive Supervisor dispatches a director turn on the wake and includes the unstarted
+    //    ready tickets section in the composed prompt.
+    let prompt_capture = root.join(".autobuild/director_prompt.txt");
+    let cfg = format!(
+        "base_branch = \"main-v2\"\n\
+         [director]\n\
+         mode = \"reactive\"\n\
+         runner = \"sh:cat > '{}'\"\n\
+         [runtime]\n\
+         max_concurrent_turns = 2\n",
+        prompt_capture.display()
+    );
+    fs::write(root.join("autobuild.toml"), cfg).unwrap();
+
+    let config = Config::load(&root).unwrap();
+    let mut sup = Supervisor::new(root.clone(), config);
+    let work = sup.tick_once().unwrap();
+    assert!(work > 0, "expected reactive director turn to launch");
+    wait_until_idle(&mut sup, 40);
+
+    let captured = fs::read_to_string(&prompt_capture).unwrap();
+    assert!(captured.contains("## Ready Tickets (Unstarted)"));
+    assert!(captured.contains(&t1.id));
+    assert!(captured.contains(&t2.id));
+    assert!(captured.contains(&t3.id));
+    assert!(captured.contains("Promoted from triage"));
+}

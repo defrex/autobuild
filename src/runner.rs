@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::board::{
-    Board, Build, Message, SpecialistJob, TurnUsage, build_channel_id, now_rfc3339,
+    Board, Build, Message, SpecialistJob, Ticket, TurnUsage, build_channel_id, now_rfc3339,
     turn_transcript_rel_path,
 };
 use crate::config::{Config, ResolvedRoleRunner, artifacts_dir};
@@ -1210,9 +1210,30 @@ fn format_bounded_briefing(current_briefing: Option<&str>, max_bytes: usize) -> 
     }
 }
 
+const READY_TICKETS_PROMPT_MAX_ITEMS: usize = 50;
+
+fn format_ready_tickets_section(ready_tickets: &[Ticket]) -> String {
+    if ready_tickets.is_empty() {
+        return String::new();
+    }
+    let mut lines: Vec<String> = ready_tickets
+        .iter()
+        .take(READY_TICKETS_PROMPT_MAX_ITEMS)
+        .map(|t| format!("- `{}` [target: `{}`] — {}", t.id, t.target_branch, t.title))
+        .collect();
+    if ready_tickets.len() > READY_TICKETS_PROMPT_MAX_ITEMS {
+        let omitted = ready_tickets.len() - READY_TICKETS_PROMPT_MAX_ITEMS;
+        lines.push(format!(
+            "- (... {omitted} more; run `ab ticket list --status ready` to view all)"
+        ));
+    }
+    format!("\n\n## Ready Tickets (Unstarted)\n{}", lines.join("\n"))
+}
+
 pub fn compose_reactive_director_prompt(
     repo_root: &Path,
     builds: &[Build],
+    ready_tickets: &[Ticket],
     current_briefing: Option<&str>,
     unread_blocks: &[(String, Vec<Message>)],
     cross_channel_messages: &[Message],
@@ -1239,6 +1260,7 @@ pub fn compose_reactive_director_prompt(
             .join("\n")
     };
 
+    let ready_tickets_section = format_ready_tickets_section(ready_tickets);
     let briefing_block = format_bounded_briefing(current_briefing, PROMPT_BRIEFING_MAX_BYTES);
     let msgs = format_bounded_channel_blocks(unread_blocks, PROMPT_MESSAGES_MAX_BYTES);
     let msgs_rendered = if msgs.is_empty() {
@@ -1249,7 +1271,7 @@ pub fn compose_reactive_director_prompt(
     let cross_channel_section = format_cross_channel_section(cross_channel_messages);
 
     Ok(format!(
-        "{skill}\n\n---\n\n## Active Builds\n{builds_block}\n\n## Current Briefing\n{briefing_block}\n\n## Unread Messages\n{msgs_rendered}{cross_channel_section}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab briefing set`, `ab build budget`, `ab timer set`), then exit cleanly. Maintain the `#general` Briefing via `ab briefing set` strictly for `NEEDS YOUR INPUT` items and non-obvious, high-signal `FYI`s not already visible in the Builds pane (such as autonomous decisions like merge holds, budget top-ups, or restarts; non-obvious risks, regressions, or scope discoveries; or surprising completion caveats). Do NOT repeat basic ongoing build status (active builds, stages, turn counts, or routine merges) in `FYI`; omit `FYI` by default when builds are progressing normally, and clear with `ab briefing set --clear` when there are neither open `NEEDS YOUR INPUT` items nor non-obvious `FYI` items. Only call `ab briefing set` when the Briefing content actually changes — do not rewrite the Briefing if its content is unchanged.\n"
+        "{skill}\n\n---\n\n## Active Builds\n{builds_block}{ready_tickets_section}\n\n## Current Briefing\n{briefing_block}\n\n## Unread Messages\n{msgs_rendered}{cross_channel_section}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab briefing set`, `ab build budget`, `ab timer set`), then exit cleanly. Maintain the `#general` Briefing via `ab briefing set` strictly for `NEEDS YOUR INPUT` items and non-obvious, high-signal `FYI`s not already visible in the Builds pane (such as autonomous decisions like merge holds, budget top-ups, or restarts; non-obvious risks, regressions, or scope discoveries; or surprising completion caveats). Do NOT repeat basic ongoing build status (active builds, stages, turn counts, or routine merges) in `FYI`; omit `FYI` by default when builds are progressing normally, and clear with `ab briefing set --clear` when there are neither open `NEEDS YOUR INPUT` items nor non-obvious `FYI` items. Only call `ab briefing set` when the Briefing content actually changes — do not rewrite the Briefing if its content is unchanged.\n"
     ))
 }
 
@@ -1861,7 +1883,7 @@ mod tests {
         )];
 
         let without =
-            compose_reactive_director_prompt(tmp.path(), &builds, None, &unread_blocks, &[])
+            compose_reactive_director_prompt(tmp.path(), &builds, &[], None, &unread_blocks, &[])
                 .unwrap();
         assert!(!without.contains("## Cross-Channel Mentions / Directives"));
 
@@ -1872,9 +1894,15 @@ mod tests {
             "lead:demo",
             "@director need approval on scope",
         )];
-        let with =
-            compose_reactive_director_prompt(tmp.path(), &builds, None, &unread_blocks, &cross)
-                .unwrap();
+        let with = compose_reactive_director_prompt(
+            tmp.path(),
+            &builds,
+            &[],
+            None,
+            &unread_blocks,
+            &cross,
+        )
+        .unwrap();
         assert!(with.contains("## Cross-Channel Mentions / Directives"));
         assert!(with.contains(
             "[#55] #build-demo (thread #9) `lead:demo` (2026-01-02T03:04:05Z):\n@director need approval on scope"
@@ -2348,7 +2376,7 @@ mod tests {
         ];
 
         let prompt =
-            compose_reactive_director_prompt(tmp.path(), &builds, None, &unread_blocks, &[])
+            compose_reactive_director_prompt(tmp.path(), &builds, &[], None, &unread_blocks, &[])
                 .unwrap();
 
         let skill = skills::load_skill(tmp.path(), "director").unwrap();
@@ -2391,9 +2419,15 @@ mod tests {
         // Empty (`None`) and whitespace-only briefings render the placeholder between
         // `## Active Builds` and `## Unread Messages`, plus the no-churn closing reminder.
         for empty in [None, Some("   \n\t  ")] {
-            let prompt =
-                compose_reactive_director_prompt(tmp.path(), &builds, empty, &unread_blocks, &[])
-                    .unwrap();
+            let prompt = compose_reactive_director_prompt(
+                tmp.path(),
+                &builds,
+                &[],
+                empty,
+                &unread_blocks,
+                &[],
+            )
+            .unwrap();
             let active_idx = prompt.find("## Active Builds\n").unwrap();
             let briefing_idx = prompt.find("## Current Briefing\n").unwrap();
             let unread_idx = prompt.find("## Unread Messages\n").unwrap();
@@ -2421,6 +2455,7 @@ mod tests {
         let with_briefing = compose_reactive_director_prompt(
             tmp.path(),
             &builds,
+            &[],
             Some(populated),
             &unread_blocks,
             &[],
@@ -2440,6 +2475,7 @@ mod tests {
         let bounded_prompt = compose_reactive_director_prompt(
             tmp.path(),
             &builds,
+            &[],
             Some(&huge_briefing),
             &unread_blocks,
             &[],
@@ -2951,5 +2987,49 @@ echo "OK:${{#p_arg}}"
                 repo_root.display()
             )
         );
+    }
+
+    #[test]
+    fn compose_reactive_director_prompt_renders_bounded_ready_tickets_only_when_present() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let builds = vec![sample_build()];
+        let unread_blocks = vec![(
+            "general".to_string(),
+            vec![sample_message(1, "general", None, "user", "status?")],
+        )];
+
+        let without =
+            compose_reactive_director_prompt(tmp.path(), &builds, &[], None, &unread_blocks, &[])
+                .unwrap();
+        assert!(!without.contains("## Ready Tickets (Unstarted)"));
+
+        let tickets: Vec<Ticket> = (1..=53)
+            .map(|i| Ticket {
+                id: format!("T-{i}"),
+                title: format!("Ticket {i}"),
+                body: String::new(),
+                status: "ready".to_string(),
+                target_branch: "main-v2".to_string(),
+                created_at: "2026-01-02T03:04:05Z".to_string(),
+                updated_at: "2026-01-02T03:04:05Z".to_string(),
+            })
+            .collect();
+        let with = compose_reactive_director_prompt(
+            tmp.path(),
+            &builds,
+            &tickets,
+            None,
+            &unread_blocks,
+            &[],
+        )
+        .unwrap();
+        let active_idx = with.find("## Active Builds\n").unwrap();
+        let ready_idx = with.find("## Ready Tickets (Unstarted)\n").unwrap();
+        let briefing_idx = with.find("## Current Briefing\n").unwrap();
+        assert!(active_idx < ready_idx && ready_idx < briefing_idx);
+        assert!(with.contains("- `T-1` [target: `main-v2`] — Ticket 1"));
+        assert!(with.contains("- `T-50` [target: `main-v2`] — Ticket 50"));
+        assert!(!with.contains("- `T-51`"));
+        assert!(with.contains("... 3 more; run `ab ticket list --status ready` to view all"));
     }
 }

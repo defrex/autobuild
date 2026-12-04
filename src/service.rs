@@ -337,6 +337,23 @@ impl Service {
 
     // --- Tickets ---
 
+    fn announce_ticket_ready(&self, board: &mut Board, ticket: &Ticket) {
+        let msg = format!(
+            "Ticket {} is ready: {} (target: `{}`)",
+            ticket.id, ticket.title, ticket.target_branch
+        );
+        let _ = board.post_message(
+            "intake",
+            None,
+            &self.actor,
+            &msg,
+            &[Attachment {
+                kind: "ticket".to_string(),
+                reference: ticket.id.clone(),
+            }],
+        );
+    }
+
     pub fn ticket_create(
         &self,
         title: &str,
@@ -347,21 +364,8 @@ impl Service {
         let mut board = self.open_board()?;
         let target = target_branch.unwrap_or(&self.config.base_branch);
         let ticket = board.create_ticket(title, body, status, target)?;
-        if status == "ready" {
-            let msg = format!(
-                "Ticket {} is ready: {} (target: `{}`)",
-                ticket.id, ticket.title, ticket.target_branch
-            );
-            let _ = board.post_message(
-                "intake",
-                None,
-                &self.actor,
-                &msg,
-                &[Attachment {
-                    kind: "ticket".to_string(),
-                    reference: ticket.id.clone(),
-                }],
-            );
+        if ticket.status == "ready" {
+            self.announce_ticket_ready(&mut board, &ticket);
         }
         Ok(ticket)
     }
@@ -387,7 +391,12 @@ impl Service {
         target_branch: Option<&str>,
     ) -> Result<Ticket> {
         let mut board = self.open_board()?;
-        board.update_ticket(id, title, body, status, target_branch)
+        let (ticket, previous_status) =
+            board.update_ticket_returning_previous(id, title, body, status, target_branch)?;
+        if previous_status != "ready" && ticket.status == "ready" {
+            self.announce_ticket_ready(&mut board, &ticket);
+        }
+        Ok(ticket)
     }
 
     // --- Builds ---

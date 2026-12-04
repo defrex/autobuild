@@ -859,6 +859,15 @@ impl Supervisor {
         let wake_ids: Vec<i64> = claimed.iter().map(|w| w.id).collect();
 
         let builds = board.list_builds(false)?;
+        let active_ticket_ids: HashSet<&str> = builds
+            .iter()
+            .filter_map(|b| b.ticket_id.as_deref())
+            .collect();
+        let ready_tickets: Vec<_> = board
+            .list_tickets(Some("ready"))?
+            .into_iter()
+            .filter(|t| !active_ticket_ids.contains(t.id.as_str()))
+            .collect();
         let mut unread_blocks = Vec::new();
         let mut new_cursors = Vec::new();
         for &ch in REPO_CHANNELS {
@@ -882,6 +891,7 @@ impl Supervisor {
         let prompt = compose_reactive_director_prompt(
             &self.repo_root,
             &builds,
+            &ready_tickets,
             general_channel
                 .as_ref()
                 .and_then(|c| c.pinned_summary.as_deref()),

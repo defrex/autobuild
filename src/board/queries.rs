@@ -753,11 +753,33 @@ impl Board {
         status: Option<&str>,
         target_branch: Option<&str>,
     ) -> Result<Ticket> {
-        let existing = self
-            .get_ticket(id)?
-            .with_context(|| format!("ticket not found: {id}"))?;
+        let (ticket, _previous_status) =
+            self.update_ticket_returning_previous(id, title, body, status, target_branch)?;
+        Ok(ticket)
+    }
+
+    /// Atomically updates a ticket inside a `BEGIN IMMEDIATE` transaction and returns
+    /// `(updated_ticket, previous_status)` so callers can reliably detect status transitions
+    /// (such as `triage` -> `ready`) without TOCTOU races.
+    pub fn update_ticket_returning_previous(
+        &mut self,
+        id: &str,
+        title: Option<&str>,
+        body: Option<&str>,
+        status: Option<&str>,
+        target_branch: Option<&str>,
+    ) -> Result<(Ticket, String)> {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
+        let existing = tx
+            .query_row(
+                "SELECT * FROM tickets WHERE id = ?1",
+                params![id],
+                row_to_ticket,
+            )
+            .optional()?
+            .with_context(|| format!("ticket not found: {id}"))?;
+        let previous_status = existing.status.clone();
         tx.execute(
             "UPDATE tickets SET title = ?2, body = ?3, status = ?4, target_branch = ?5, updated_at = ?6 WHERE id = ?1",
             params![
@@ -769,8 +791,15 @@ impl Board {
                 now
             ],
         )?;
+        let updated = tx
+            .query_row(
+                "SELECT * FROM tickets WHERE id = ?1",
+                params![id],
+                row_to_ticket,
+            )
+            .context("ticket missing after update")?;
         tx.commit()?;
-        self.get_ticket(id)?.context("ticket missing after update")
+        Ok((updated, previous_status))
     }
 
     // --- Leases ---
