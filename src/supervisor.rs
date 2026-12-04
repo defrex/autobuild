@@ -14,9 +14,7 @@ use crate::board::{
     Board, PostOptions, REPO_CHANNELS, build_channel_id, new_turn_id, now_rfc3339,
     turn_transcript_rel_path,
 };
-use crate::config::{
-    CONFIG_FILE, Config, DirectorMode, board_db_path, deprecated_ui_enabled_warning_from_bytes,
-};
+use crate::config::{CONFIG_FILE, Config, DirectorMode, board_db_path, config_warnings_from_bytes};
 use crate::runner::{
     TurnRequest, compose_lead_prompt, compose_reactive_director_prompt, compose_specialist_prompt,
     run_headless_turn,
@@ -145,6 +143,7 @@ pub struct Supervisor {
     active_workers: Arc<AtomicUsize>,
     last_config_state: ConfigFileState,
     last_config_error: Option<String>,
+    last_config_warnings: Vec<String>,
     log_sink: SupervisorLogSink,
 }
 
@@ -160,6 +159,7 @@ impl Supervisor {
             active_workers: Arc::new(AtomicUsize::new(0)),
             last_config_state: ConfigFileState::Unobserved,
             last_config_error: None,
+            last_config_warnings: Vec::new(),
             log_sink,
         }
     }
@@ -205,6 +205,16 @@ impl Supervisor {
         }
     }
 
+    fn log_config_warnings_if_changed(&mut self, warnings: Vec<String>) {
+        if warnings == self.last_config_warnings {
+            return;
+        }
+        for warning in &warnings {
+            self.log_sink.log(format!("[ab up] warning: {warning}"));
+        }
+        self.last_config_warnings = warnings;
+    }
+
     fn reload_config_if_changed(&mut self) -> ConfigReloadOutcome {
         let path = self.repo_root.join(CONFIG_FILE);
         let was_unobserved = self.last_config_state == ConfigFileState::Unobserved;
@@ -221,10 +231,11 @@ impl Supervisor {
                 };
                 match Config::from_toml_bytes(raw_bytes, &path) {
                     Ok(new_cfg) => {
-                        let deprecated_notice = deprecated_ui_enabled_warning_from_bytes(raw_bytes);
+                        let warnings = config_warnings_from_bytes(raw_bytes);
                         self.last_config_state = observed;
                         self.last_config_error = None;
                         if was_unobserved && new_cfg == self.config {
+                            self.log_config_warnings_if_changed(warnings);
                             return ConfigReloadOutcome::Unchanged;
                         }
                         let ui_changed = new_cfg.ui != self.config.ui;
@@ -237,9 +248,7 @@ impl Supervisor {
                             self.config.runtime.turn_timeout_seconds,
                             self.config.runtime.lease_ttl_seconds
                         ));
-                        if let Some(notice) = deprecated_notice {
-                            self.log_sink.log(format!("[ab up] warning: {notice}"));
-                        }
+                        self.log_config_warnings_if_changed(warnings);
                         if ui_changed {
                             self.log_sink.log(
                                 "[ab up] note: [ui] settings changed in autobuild.toml; restart `ab up` to apply tui/web/bind changes",
@@ -259,6 +268,7 @@ impl Supervisor {
                 }
                 self.last_config_state = ConfigFileState::Missing;
                 self.last_config_error = None;
+                self.last_config_warnings.clear();
                 let defaults = Config::default();
                 if was_unobserved && self.config == defaults {
                     return ConfigReloadOutcome::Unchanged;
@@ -1597,5 +1607,186 @@ port = 4242
         assert!(log_after.contains("reloaded autobuild.toml"));
         assert!(log_after.contains("[ui].enabled is deprecated"));
         assert!(log_after.contains("tui/web/bind changes"));
+    }
+
+    #[test]
+    fn supervisor_logs_config_warnings_on_startup_and_deduplicates_hot_reload() {
+        let tmp = TempDir::new().unwrap();
+        let log_path = crate::config::supervisor_log_path(tmp.path());
+        let buffer = Arc::new(SupervisorLogBuffer::new(100));
+        let sink = SupervisorLogSink::buffered(Arc::clone(&buffer), log_path);
+
+        let take_new_messages = |buf: &SupervisorLogBuffer, cursor: &mut usize| -> Vec<String> {
+            let all: Vec<String> = buf.snapshot().into_iter().map(|e| e.message).collect();
+            let slice = all[*cursor..].to_vec();
+            *cursor = all.len();
+            slice
+        };
+
+        let mut cursor = 0usize;
+
+        // Startup with 1.x key + [ui].enabled matching initial Config -> tick 1 returns Unchanged
+        // and logs each warning once.
+        let initial_toml = r#"
+base_branch = "main-v2"
+baseBranch = "main"
+
+[runtime]
+max_concurrent_turns = 2
+
+[ui]
+enabled = true
+"#;
+        write_toml(tmp.path(), initial_toml);
+        let initial_cfg = Config::load(tmp.path()).unwrap();
+        let mut sup = Supervisor::with_log_sink(tmp.path().to_path_buf(), initial_cfg, sink);
+
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+        let startup_msgs = take_new_messages(&buffer, &mut cursor);
+        assert_eq!(startup_msgs.len(), 2, "startup msgs: {startup_msgs:?}");
+        assert!(
+            startup_msgs
+                .iter()
+                .any(|m| m.contains("`baseBranch`") && m.contains("`base_branch`"))
+        );
+        assert!(
+            startup_msgs
+                .iter()
+                .any(|m| m.contains(crate::config::DEPRECATED_UI_ENABLED_NOTICE))
+        );
+
+        // Tick 2 with unchanged file -> Unchanged and zero new log entries.
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+        assert!(take_new_messages(&buffer, &mut cursor).is_empty());
+
+        // Edit unrelated runtime field keeping identical warnings -> Reloaded without re-logging warnings.
+        let unrelated_edit = r#"
+base_branch = "main-v2"
+baseBranch = "main"
+
+[runtime]
+max_concurrent_turns = 4
+
+[ui]
+enabled = true
+"#;
+        write_toml(tmp.path(), unrelated_edit);
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        let unrelated_msgs = take_new_messages(&buffer, &mut cursor);
+        assert_eq!(
+            unrelated_msgs.len(),
+            1,
+            "unrelated msgs: {unrelated_msgs:?}"
+        );
+        assert!(unrelated_msgs[0].contains("reloaded autobuild.toml"));
+
+        // Parse-error round trip: broken TOML -> error logged, last_config_warnings preserved;
+        // fixing back to the same warning set must NOT re-log unchanged warnings.
+        write_toml(tmp.path(), "base_branch = [broken");
+        match sup.reload_config_if_changed() {
+            ConfigReloadOutcome::Error { logged, .. } => assert!(logged),
+            other => panic!("expected Error(logged=true), got {other:?}"),
+        }
+        let err_msgs = take_new_messages(&buffer, &mut cursor);
+        assert_eq!(err_msgs.len(), 1, "err msgs: {err_msgs:?}");
+        assert!(err_msgs[0].contains("failed to reload autobuild.toml"));
+
+        write_toml(tmp.path(), unrelated_edit);
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        let recovered_msgs = take_new_messages(&buffer, &mut cursor);
+        assert_eq!(
+            recovered_msgs.len(),
+            1,
+            "recovered msgs should only log reload, not unchanged warnings: {recovered_msgs:?}"
+        );
+        assert!(recovered_msgs[0].contains("reloaded autobuild.toml"));
+
+        // Add another unknown key (`capacity = 5`) -> Reloaded and logs updated warning set.
+        let added_warning = r#"
+base_branch = "main-v2"
+baseBranch = "main"
+capacity = 5
+
+[runtime]
+max_concurrent_turns = 4
+
+[ui]
+enabled = true
+"#;
+        write_toml(tmp.path(), added_warning);
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        let added_msgs = take_new_messages(&buffer, &mut cursor);
+        assert!(added_msgs.iter().any(|m| m.contains("`capacity`")));
+        assert!(added_msgs.iter().any(|m| m.contains("`baseBranch`")));
+        assert!(
+            added_msgs
+                .iter()
+                .any(|m| m.contains(crate::config::DEPRECATED_UI_ENABLED_NOTICE))
+        );
+
+        // Remove all unknown keys -> Reloaded with no warning logged.
+        let clean_toml = r#"
+base_branch = "main-v2"
+
+[runtime]
+max_concurrent_turns = 4
+"#;
+        write_toml(tmp.path(), clean_toml);
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        let clean_msgs = take_new_messages(&buffer, &mut cursor);
+        assert_eq!(clean_msgs.len(), 1, "clean msgs: {clean_msgs:?}");
+        assert!(clean_msgs[0].contains("reloaded autobuild.toml"));
+
+        // Re-adding an unknown key logs it again.
+        write_toml(
+            tmp.path(),
+            "base_branch = \"main-v2\"\ncapacity = 3\n[runtime]\nmax_concurrent_turns = 4\n",
+        );
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        let readded_msgs = take_new_messages(&buffer, &mut cursor);
+        assert!(readded_msgs.iter().any(|m| m.contains("`capacity`")));
+
+        // Deleting autobuild.toml clears tracked warnings; recreating with the same key logs it again.
+        fs::remove_file(tmp.path().join(CONFIG_FILE)).unwrap();
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::ReloadedDefault
+        );
+        let _ = take_new_messages(&buffer, &mut cursor);
+
+        write_toml(
+            tmp.path(),
+            "base_branch = \"main-v2\"\ncapacity = 3\n[runtime]\nmax_concurrent_turns = 4\n",
+        );
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        let recreated_msgs = take_new_messages(&buffer, &mut cursor);
+        assert!(
+            recreated_msgs.iter().any(|m| m.contains("`capacity`")),
+            "expected recreated config to log warning again: {recreated_msgs:?}"
+        );
     }
 }

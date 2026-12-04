@@ -4495,3 +4495,239 @@ runner = "cmd:{script}"
     );
     assert_actor_env("director", "director", "<unset>", "<unset>", "<unset>");
 }
+
+#[test]
+fn cli_config_warnings_human_stderr_and_clean_json_stdout() {
+    use std::process::Stdio;
+
+    // 1.x fixture omits `base_branch` (uses `baseBranch`), so 2.0 defaults `base_branch` to "main".
+    let tmp = init_temp_repo("main");
+    let root = tmp.path().to_path_buf();
+    let ab_bin = env!("CARGO_BIN_EXE_ab");
+
+    let run_ab = |args: &[&str], actor: Option<&str>| {
+        let mut cmd = Command::new(ab_bin);
+        cmd.current_dir(&root)
+            .args(args)
+            .env_remove("AB_REPO_ROOT")
+            .env_remove("AB_ACTOR")
+            .env_remove("AB_BUILD")
+            .env_remove("AB_ROLE")
+            .env_remove("AB_TURN_ID")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(a) = actor {
+            cmd.env("AB_ACTOR", a);
+        }
+        cmd.output().expect("run ab")
+    };
+
+    let legacy_1x = r#"
+baseBranch = "main"
+capacity = 5
+
+[ui]
+enabled = true
+
+[roles.default]
+runtime = "antigravity"
+alternates = [{ runtime = "claude" }]
+
+[roles.plan-review]
+runtime = "claude"
+
+[verify]
+steps = [["unit"]]
+
+[verify.unit]
+kind = "check"
+command = "true"
+
+[policy]
+stallRounds = 3
+
+[[merge]]
+from = "leaf"
+mode = "auto"
+"#;
+    write_config(&root, legacy_1x);
+
+    // 1. `ab init` (human): succeeds, emits migration hints to stderr, [ui].enabled appears once.
+    let init_human = run_ab(&["init"], None);
+    let init_stderr = String::from_utf8_lossy(&init_human.stderr);
+    assert!(init_human.status.success(), "ab init failed: {init_stderr}");
+    assert!(init_stderr.contains("`baseBranch`") && init_stderr.contains("`base_branch`"));
+    assert!(
+        init_stderr.contains("`capacity`")
+            && init_stderr.contains("`[runtime].max_concurrent_turns`")
+    );
+    assert!(
+        init_stderr.contains("`roles.default.runtime`")
+            && init_stderr.contains("\"agy\" instead of \"antigravity\"")
+    );
+    assert!(init_stderr.contains("`roles.default.alternates`"));
+    assert!(
+        init_stderr.contains("`roles.plan-review`")
+            && init_stderr.contains("`[roles.plan-reviewer]`")
+    );
+    assert!(init_stderr.contains("`verify.steps`") && init_stderr.contains("`[verify].commands`"));
+    assert!(init_stderr.contains("`[verify.unit]`"));
+    assert!(init_stderr.contains("`[policy]`"));
+    assert!(init_stderr.contains("`[[merge]]`"));
+    assert_eq!(
+        init_stderr
+            .matches(autobuild::config::DEPRECATED_UI_ENABLED_NOTICE)
+            .count(),
+        1,
+        "expected [ui].enabled notice exactly once, got:\n{init_stderr}"
+    );
+    assert!(
+        !init_stderr.contains("unknown key `ui.enabled`"),
+        "must not duplicate [ui].enabled as generic unknown key:\n{init_stderr}"
+    );
+
+    // 2. `ab init --json`: stdout is strictly valid JSON and stderr has no config warnings.
+    let init_json = run_ab(&["init", "--json"], None);
+    assert!(init_json.status.success());
+    let init_val: serde_json::Value =
+        serde_json::from_slice(&init_json.stdout).unwrap_or_else(|e| {
+            panic!(
+                "ab init --json produced invalid JSON ({e}): {}",
+                String::from_utf8_lossy(&init_json.stdout)
+            )
+        });
+    assert!(init_val["db_path"].is_string());
+    assert!(
+        String::from_utf8_lossy(&init_json.stderr).trim().is_empty(),
+        "expected clean stderr on ab init --json, got: {}",
+        String::from_utf8_lossy(&init_json.stderr)
+    );
+
+    // 3. `ab status` (human) emits warnings to stderr; `ab status --json` keeps stdout pure JSON.
+    let status_human = run_ab(&["status"], None);
+    let status_stderr = String::from_utf8_lossy(&status_human.stderr);
+    assert!(status_human.status.success());
+    assert!(status_stderr.contains("`baseBranch`"));
+    assert!(status_stderr.contains("`verify.steps`"));
+
+    let status_json = run_ab(&["status", "--json"], None);
+    assert!(status_json.status.success());
+    let status_val: serde_json::Value =
+        serde_json::from_slice(&status_json.stdout).unwrap_or_else(|e| {
+            panic!(
+                "ab status --json produced invalid JSON ({e}): {}",
+                String::from_utf8_lossy(&status_json.stdout)
+            )
+        });
+    assert_eq!(status_val["base_branch"], "main");
+    assert!(
+        String::from_utf8_lossy(&status_json.stderr)
+            .trim()
+            .is_empty(),
+        "expected clean stderr on ab status --json, got: {}",
+        String::from_utf8_lossy(&status_json.stderr)
+    );
+
+    // 4. `ab build start` (human & `--json`): human prints warnings to stderr; --json stays pure JSON.
+    let t1 = run_ab(
+        &[
+            "ticket",
+            "create",
+            "Human build test",
+            "--body",
+            "Test build start warnings",
+            "--status",
+            "ready",
+        ],
+        Some("director"),
+    );
+    assert!(t1.status.success());
+    let t2 = run_ab(
+        &[
+            "ticket",
+            "create",
+            "JSON build test",
+            "--body",
+            "Test build start json",
+            "--status",
+            "ready",
+        ],
+        Some("director"),
+    );
+    assert!(t2.status.success());
+
+    let start_human = run_ab(
+        &["build", "start", "T-1", "--slug", "warn-human"],
+        Some("director"),
+    );
+    let start_human_stderr = String::from_utf8_lossy(&start_human.stderr);
+    assert!(
+        start_human.status.success(),
+        "ab build start failed: {start_human_stderr}"
+    );
+    assert!(start_human_stderr.contains("`baseBranch`"));
+
+    let start_json = run_ab(
+        &["build", "start", "T-2", "--slug", "warn-json", "--json"],
+        Some("director"),
+    );
+    assert!(
+        start_json.status.success(),
+        "ab build start --json failed: {}",
+        String::from_utf8_lossy(&start_json.stderr)
+    );
+    let start_val: serde_json::Value =
+        serde_json::from_slice(&start_json.stdout).unwrap_or_else(|e| {
+            panic!(
+                "ab build start --json produced invalid JSON ({e}): {}",
+                String::from_utf8_lossy(&start_json.stdout)
+            )
+        });
+    assert_eq!(start_val["slug"], "warn-json");
+    assert!(
+        String::from_utf8_lossy(&start_json.stderr)
+            .trim()
+            .is_empty(),
+        "expected clean stderr on ab build start --json, got: {}",
+        String::from_utf8_lossy(&start_json.stderr)
+    );
+
+    // 5. `ab verify` (human): even though 1.x config has no `[verify].commands` and fails,
+    // stderr surfaces the `verify.steps` and `[verify.unit]` migration hints first.
+    let verify_human = run_ab(&["verify", "--build", "warn-human"], None);
+    let verify_stderr = String::from_utf8_lossy(&verify_human.stderr);
+    assert!(
+        !verify_human.status.success(),
+        "expected ab verify to fail when no 2.0 [verify].commands are set"
+    );
+    assert!(
+        verify_stderr.contains("`verify.steps`")
+            && verify_stderr.contains("`[verify].commands`")
+            && verify_stderr.contains("`[verify.unit]`"),
+        "expected verify migration hints on stderr, got:\n{verify_stderr}"
+    );
+
+    // 6. Clean 2.0 config produces zero warnings on stderr for `ab init` and `ab status`.
+    write_config(&root, &Config::default_toml("main", &["true"]));
+
+    let clean_init = run_ab(&["init"], None);
+    assert!(clean_init.status.success());
+    assert!(
+        String::from_utf8_lossy(&clean_init.stderr)
+            .trim()
+            .is_empty(),
+        "expected zero warnings on clean ab init, got: {}",
+        String::from_utf8_lossy(&clean_init.stderr)
+    );
+
+    let clean_status = run_ab(&["status"], None);
+    assert!(clean_status.status.success());
+    assert!(
+        String::from_utf8_lossy(&clean_status.stderr)
+            .trim()
+            .is_empty(),
+        "expected zero warnings on clean ab status, got: {}",
+        String::from_utf8_lossy(&clean_status.stderr)
+    );
+}

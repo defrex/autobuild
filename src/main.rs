@@ -1,4 +1,5 @@
 use std::io::IsTerminal;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -13,7 +14,7 @@ use autobuild::cli::{
     BriefingCmd, BuildCmd, Cli, Commands, MergeCmd, MsgCmd, TicketCmd, TimerCmd, UpUiFlags,
     resolve_up_ui,
 };
-use autobuild::config::{Config, deprecated_ui_enabled_warning, supervisor_log_path};
+use autobuild::config::{Config, config_warnings, supervisor_log_path};
 use autobuild::fixtures::FixtureWorkspace;
 use autobuild::runner::launch_interactive_director;
 use autobuild::service::{Service, parse_duration_seconds};
@@ -37,6 +38,15 @@ impl Drop for FinishFlag {
 fn print_json<T: Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
+}
+
+fn emit_config_warnings(repo_root: &Path, cli_json: bool) {
+    if cli_json {
+        return;
+    }
+    for warning in config_warnings(repo_root) {
+        eprintln!("warning: {warning}");
+    }
 }
 
 fn parse_attachments(raw: &[String]) -> Result<Vec<Attachment>> {
@@ -81,10 +91,10 @@ fn main() -> Result<()> {
             } else {
                 let svc = Service::from_env(&cwd)?;
                 let _ = svc.open_board()?;
-                if dump_frame.is_none()
-                    && let Some(notice) = deprecated_ui_enabled_warning(&svc.repo_root)
-                {
-                    eprintln!("[ab ui] warning: {notice}");
+                if dump_frame.is_none() {
+                    for warning in config_warnings(&svc.repo_root) {
+                        eprintln!("[ab ui] warning: {warning}");
+                    }
                 }
                 (None, svc.repo_root, svc.config, None)
             };
@@ -171,6 +181,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
 
         Commands::Init { overwrite_skills } => {
             let res = svc.init(overwrite_skills)?;
+            emit_config_warnings(&svc.repo_root, cli_json);
             if cli_json {
                 print_json(&res)?;
             } else {
@@ -208,7 +219,6 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 is_tty,
             )?;
 
-            let deprecated_notice = deprecated_ui_enabled_warning(&svc.repo_root);
             let unused_web_bind_warning = (!resolved.run_web
                 && (ui_host.is_some() || ui_port.is_some()))
             .then_some(
@@ -218,9 +228,6 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             if !resolved.run_tui {
                 if let Some(notice) = resolved.non_tty_fallback_notice {
                     eprintln!("{notice}");
-                }
-                if let Some(notice) = deprecated_notice {
-                    eprintln!("[ab up] warning: {notice}");
                 }
                 if let Some(warn) = unused_web_bind_warning {
                     eprintln!("{warn}");
@@ -278,9 +285,6 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     Arc::clone(&log_buffer),
                     supervisor_log_path(&svc.repo_root),
                 );
-                if let Some(notice) = deprecated_notice {
-                    log_sink.log(format!("[ab up] warning: {notice}"));
-                }
                 if let Some(warn) = unused_web_bind_warning {
                     log_sink.log(warn);
                 }
@@ -387,6 +391,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
         }
 
         Commands::Status { all } => {
+            emit_config_warnings(&svc.repo_root, cli_json);
             let res = svc.status(all)?;
             if cli_json {
                 print_json(&res)?;
@@ -541,6 +546,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 slug,
                 target,
             } => {
+                emit_config_warnings(&svc.repo_root, cli_json);
                 let b = svc.build_start(&ticket_id, slug.as_deref(), target.as_deref())?;
                 if cli_json {
                     print_json(&b)?;
@@ -810,6 +816,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
         },
 
         Commands::Verify { build } => {
+            emit_config_warnings(&svc.repo_root, cli_json);
             let receipt = svc.verify_build(build.as_deref())?;
             if cli_json {
                 print_json(&receipt)?;

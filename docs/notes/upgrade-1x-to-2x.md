@@ -8,7 +8,7 @@ Living field notes collected from real repository migrations (starting with Wren
 
 ## 1. Config Mapping (`autobuild.toml`)
 
-Autobuild 2.0 parses `autobuild.toml` with `#[serde(default)]`. Unknown 1.x keys are ignored unless explicitly warned on, so stale 1.x config must be replaced cleanly rather than patched piecemeal.
+Autobuild 2.0 parses `autobuild.toml` with `#[serde(default)]` so unknown keys remain non-fatal, and emits actionable unknown-key warnings with targeted 1.x → 2.0 migration hints on key CLI commands (human mode) and supervisor startup/hot-reload. Stale 1.x config should still be replaced cleanly rather than patched piecemeal.
 
 | Autobuild 1.x | Autobuild 2.0 | Notes / Caveats |
 |---|---|---|
@@ -55,7 +55,7 @@ Autobuild 2.0 parses `autobuild.toml` with `#[serde(default)]`. Unknown 1.x keys
 ## 3. Product & Ergonomics Gaps Identified
 
 ### Quick wins (tracked as tickets)
-- **Unknown-key warnings in `autobuild.toml`:** Warn when unknown keys are present, with specific 1.x → 2.0 rename suggestions so silent misconfiguration cannot happen.
+- **Unknown-key warnings in `autobuild.toml`:** *(Implemented)* Warns on unknown keys and legacy 1.x sections with targeted 1.x → 2.0 migration hints on key CLI entry points and supervisor startup/hot-reload.
 - **Inject `AB_TARGET_BRANCH` (and `AB_BUILD_BRANCH`) in `ab verify` & agent turns:** Lets path-guarded verify scripts diff against integration branches cleanly rather than hardcoding `main`.
 - **`.claude/skills/ab-*` symlink sync & 1.x skill detection in `ab init`:** Keep `.claude/skills/` in sync when `.claude/` is present, and warn when deprecated 1.x `ab-*` skills or `.ab-pristine/` are detected.
 
