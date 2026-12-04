@@ -317,12 +317,16 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
     let frame_120 = String::from_utf8(out_120.stdout).unwrap();
     assert!(frame_120.contains("Autobuild 2.0"));
     assert!(frame_120.contains("[FIXTURE: showcase]"));
-    assert!(frame_120.contains("Builds (5)"));
+    assert!(frame_120.contains("Builds (12/13"));
+    assert!(frame_120.contains("t-105-observability-v2"));
+    assert!(frame_120.contains("COLLECTING"));
     assert!(frame_120.contains("t-102-streaming-log-tailer"));
-    assert!(frame_120.contains("#escalations"));
+    assert!(frame_120.contains("Briefing"));
+    assert!(frame_120.contains("NEEDS YOUR INPUT"));
+    assert!(frame_120.contains("@director"));
     assert!(frame_120.contains("[*] Builds"));
 
-    // Scripted keys at 80x24: `j,Tab` changes build selection and moves focus to Channels.
+    // Scripted keys at 80x24: `j,Tab` changes build selection and moves focus to Briefing (stacked vertically on narrow width).
     let out_80 = build_isolated_ab_command_from_env(
         non_git.path(),
         &[
@@ -344,7 +348,7 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
         String::from_utf8_lossy(&out_80.stderr)
     );
     let frame_80 = String::from_utf8(out_80.stdout).unwrap();
-    assert!(frame_80.contains("[*] Channels"));
+    assert!(frame_80.contains("[*] Briefing"));
     assert_ne!(frame_120, frame_80);
 
     // Empty fixture scenario at 100x30
@@ -363,9 +367,9 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
     );
     let frame_empty = String::from_utf8(out_empty.stdout).unwrap();
     assert!(frame_empty.contains("[FIXTURE: empty]"));
-    assert!(frame_empty.contains("Builds (0)"));
-    assert!(frame_empty.contains("(no builds)"));
-    assert!(frame_empty.contains("#general"));
+    assert!(frame_empty.contains("Builds (0/0"));
+    assert!(frame_empty.contains("(no active builds"));
+    assert!(frame_empty.contains("Nothing needs your input"));
 
     // Neither cwd nor decoy repo's `.autobuild/` was created or touched.
     assert!(
@@ -448,7 +452,7 @@ fn dump_frame_against_real_initialized_board_renders_and_stays_read_only() {
 
     let out = build_isolated_ab_command_from_env(
         &canonical,
-        &["ui", "--dump-frame", "110x32"],
+        &["ui", "--dump-frame", "110x32", "--keys", "Enter"],
         std::env::vars_os(),
         &[("AB_REPO_ROOT", canonical.as_os_str())],
     )
@@ -461,7 +465,7 @@ fn dump_frame_against_real_initialized_board_renders_and_stays_read_only() {
     );
     let frame = String::from_utf8(out.stdout).unwrap();
     assert!(frame.contains("t-77-real-board-check"));
-    assert!(frame.contains("Awaiting code review"));
+    assert!(frame.contains("#build-t-77-real-board-check"));
     assert!(frame.contains("Real board message for dump-frame"));
     assert!(!frame.contains("[FIXTURE:"));
 
@@ -502,8 +506,8 @@ async fn web_ui_with_fixture_serves_all_endpoints_and_isolates_decoy_repo() {
     let ov_resp = http_get(addr, "/api/overview").await;
     assert_eq!(ov_resp.status, 200);
     let ov = ov_resp.json();
-    assert_eq!(ov["builds"].as_array().unwrap().len(), 5);
-    assert_eq!(ov["active_turn_runs"].as_array().unwrap().len(), 1);
+    assert_eq!(ov["builds"].as_array().unwrap().len(), 13);
+    assert_eq!(ov["active_turn_runs"].as_array().unwrap().len(), 8);
     let active_turn_id = ov["active_turn_runs"][0]["id"]
         .as_str()
         .unwrap()

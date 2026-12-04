@@ -1,6 +1,6 @@
-//! Read-only Board snapshot loader and live transcript file tailer for the TUI.
+//! Board snapshot loader, per-agent live transcript tailer, and Director messaging for the TUI.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -8,78 +8,79 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use crate::board::{
-    Board, BoardChangeSnapshot, Build, BuildTelemetry, Channel, ChannelUnread, Message,
-    REPO_CHANNELS, SpecialistJob, Ticket, TurnRun, VerifyReceipt, build_channel_id,
+    Board, BoardChangeSnapshot, Build, Channel, Message, REPO_CHANNELS, Ticket, TurnRun,
 };
-use crate::config::{Config, DirectorMode, board_db_path};
+use crate::config::board_db_path;
+use crate::service::Service;
 use crate::stream::{TurnStreamEvent, read_transcript_events_from_offset};
 
-const MAX_LIVE_EVENTS: usize = 200;
-const MAX_CHANNEL_MESSAGES: i64 = 100;
+const MAX_LIVE_EVENTS: usize = 300;
+const MAX_RAW_LINES: usize = 300;
+const MAX_CHANNEL_MESSAGES: i64 = 120;
+const MAX_GANTT_TURN_RUNS: i64 = 500;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedLoadTarget {
+    Channel(String),
+    Agent(String), // turn_id
+}
 
 #[derive(Debug, Clone)]
 pub struct TuiChannelSummary {
     pub id: String,
     pub kind: String,
-    pub build_id: Option<String>,
     pub pinned_summary: Option<String>,
-    pub unread_count: i64,
-    pub mention_count: i64,
-    pub attention: bool,
-    pub attention_reasons: Vec<&'static str>,
-}
-
-#[derive(Debug, Clone)]
-pub struct TuiBuildDetail {
-    pub build: Build,
-    pub ticket: Option<Ticket>,
-    pub latest_receipt: Option<VerifyReceipt>,
-    pub specialist_jobs: Vec<SpecialistJob>,
-    pub turn_runs: Vec<TurnRun>,
 }
 
 #[derive(Debug, Clone)]
 pub struct TuiDataSnapshot {
-    pub repo_name: String,
-    pub base_branch: String,
-    pub director_mode: String,
     pub builds: Vec<Build>,
-    pub build_telemetry: BTreeMap<String, BuildTelemetry>,
+    /// Chronologically ascending `turn_runs` keyed by `build.id`, driving the Gantt chart.
+    pub build_turn_runs: BTreeMap<String, Vec<TurnRun>>,
+    /// Build IDs that currently have a queued specialist job or pending wake waiting for a turn slot.
+    pub queued_build_ids: HashSet<String>,
     pub tickets: Vec<Ticket>,
     pub channels: Vec<TuiChannelSummary>,
     pub active_turn_runs: Vec<TurnRun>,
-    pub pending_wake_count: usize,
-    pub selected_channel_id: Option<String>,
-    pub selected_channel_pinned_summary: Option<String>,
-    pub selected_channel_messages: Vec<Message>,
-    pub selected_build_detail: Option<TuiBuildDetail>,
-    pub tailed_turn: Option<TurnRun>,
-    pub live_events: Vec<TurnStreamEvent>,
+
+    // Always-available Director Briefing & `#general` conversation for Build mode
+    pub director_briefing: Option<String>,
+    pub director_messages: Vec<Message>,
+    pub director_active: bool,
+    pub director_last_seen_at: Option<String>,
+
+    // Loaded Feed-mode content (either channel messages OR agent stream)
+    pub loaded_channel_id: Option<String>,
+    pub loaded_channel_pinned_summary: Option<String>,
+    pub loaded_channel_messages: Vec<Message>,
+    pub loaded_agent_turn: Option<TurnRun>,
+    pub loaded_agent_events: Vec<TurnStreamEvent>,
+    pub loaded_agent_raw_lines: Vec<String>,
 }
 
 pub enum TuiPollUpdate {
     Unchanged,
     Full(Box<TuiDataSnapshot>),
-    LiveEventsOnly {
-        tailed_turn: Option<Box<TurnRun>>,
-        live_events: Vec<TurnStreamEvent>,
+    AgentStreamOnly {
+        agent_turn: Option<Box<TurnRun>>,
+        events: Vec<TurnStreamEvent>,
+        raw_lines: Vec<String>,
     },
 }
 
-/// Strictly read-only loader that polls SQLite [`BoardChangeSnapshot`] and tails the
-/// active in-flight turn's transcript file incrementally.
+/// Polls SQLite [`BoardChangeSnapshot`] and incrementally tails the focused `@agent`'s
+/// transcript file.
 ///
-/// Never advances `user` read cursors or acknowledges wakes.
+/// Read operations never advance `user` read cursors or acknowledge wakes.
 pub struct TuiDataLoader {
     repo_root: PathBuf,
     db_path: PathBuf,
     last_snapshot: Option<BoardChangeSnapshot>,
-    last_config_token: Option<(String, String)>,
-    last_selected_build: Option<String>,
-    last_selected_channel: Option<String>,
+    last_feed_target: Option<FeedLoadTarget>,
     tailed_turn: Option<TurnRun>,
     transcript_offset: u64,
     live_events: VecDeque<TurnStreamEvent>,
+    raw_lines: Vec<String>,
 }
 
 impl TuiDataLoader {
@@ -89,27 +90,27 @@ impl TuiDataLoader {
             repo_root,
             db_path,
             last_snapshot: None,
-            last_config_token: None,
-            last_selected_build: None,
-            last_selected_channel: None,
+            last_feed_target: None,
             tailed_turn: None,
             transcript_offset: 0,
             live_events: VecDeque::new(),
+            raw_lines: Vec::new(),
         }
     }
 
-    pub fn load_full(
-        &mut self,
-        selected_build: Option<&str>,
-        selected_channel: Option<&str>,
-    ) -> Result<TuiDataSnapshot> {
+    /// Posts a message as `user` to `#general` (automatically waking `director`).
+    pub fn post_director_message(&self, body: &str) -> Result<Message> {
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            bail!("message cannot be empty");
+        }
+        let svc = Service::for_repo(self.repo_root.clone(), "user".to_string(), None)?;
+        svc.msg_post("general", trimmed, None, &[])
+    }
+
+    pub fn load_full(&mut self, feed_target: Option<&FeedLoadTarget>) -> Result<TuiDataSnapshot> {
         let board = Board::open(&self.db_path)?;
         let snapshot_token = board.change_snapshot("user")?;
-        let cfg = Config::load(&self.repo_root).unwrap_or_default();
-        let config_token = (
-            cfg.base_branch.clone(),
-            director_mode_str(&cfg.director.mode).to_string(),
-        );
 
         let all_builds = board.list_builds(true)?;
         let mut finished_seen = 0usize;
@@ -125,180 +126,153 @@ impl TuiDataLoader {
             }
         }
 
-        let build_telemetry = board.list_build_telemetry()?;
+        // Single query for all recent turn_runs across builds, grouped and ordered chronologically.
+        let recent_turns = board.list_turn_runs(None, MAX_GANTT_TURN_RUNS)?;
+        let mut latest_director_turn_at: Option<String> = None;
+        let mut build_turn_runs: BTreeMap<String, Vec<TurnRun>> = BTreeMap::new();
+        for turn in recent_turns.into_iter().rev() {
+            if turn.actor == "director" {
+                let ts = turn.ended_at.as_ref().unwrap_or(&turn.started_at);
+                if latest_director_turn_at
+                    .as_deref()
+                    .is_none_or(|prev| ts.as_str() > prev)
+                {
+                    latest_director_turn_at = Some(ts.clone());
+                }
+            }
+            if let Some(bid) = turn.build_id.clone() {
+                build_turn_runs.entry(bid).or_default().push(turn);
+            }
+        }
+        for turns in build_turn_runs.values_mut() {
+            turns.sort_by(|a, b| a.started_at.cmp(&b.started_at).then(a.id.cmp(&b.id)));
+        }
+
         let tickets = board.list_tickets(None)?;
 
         let mut raw_channels = board.list_channels()?;
         raw_channels.sort_by(|a, b| channel_sort_key(a).cmp(&channel_sort_key(b)));
-        let unread_map: HashMap<String, ChannelUnread> = board
-            .list_channel_unreads("user")?
-            .into_iter()
-            .map(|u| (u.channel_id.clone(), u))
-            .collect();
-
         let channels: Vec<TuiChannelSummary> = raw_channels
             .into_iter()
-            .map(|ch| {
-                let (unread_count, mention_count) = unread_map
-                    .get(&ch.id)
-                    .map(|u| (u.unread_count, u.mention_count))
-                    .unwrap_or((0, 0));
-                let attention_reasons =
-                    channel_attention_reasons(&ch.id, unread_count, mention_count);
-                let attention = !attention_reasons.is_empty();
-                TuiChannelSummary {
-                    id: ch.id,
-                    kind: ch.kind,
-                    build_id: ch.build_id,
-                    pinned_summary: ch.pinned_summary,
-                    unread_count,
-                    mention_count,
-                    attention,
-                    attention_reasons,
-                }
+            .map(|ch| TuiChannelSummary {
+                id: ch.id,
+                kind: ch.kind,
+                pinned_summary: ch.pinned_summary,
             })
             .collect();
 
         let active_turn_runs = board.list_active_turn_runs()?;
-        let pending_wake_count = board.list_pending_wakes(None)?.len();
+        let pending_wakes = board.list_pending_wakes(None)?;
 
-        // Determine effective selected build & channel for detail view.
-        let effective_build_slug: Option<String> = selected_build
-            .and_then(|slug| {
-                builds
-                    .iter()
-                    .find(|b| b.slug == slug)
-                    .map(|b| b.slug.clone())
-            })
-            .or_else(|| {
-                if selected_channel.is_none() {
-                    builds.first().map(|b| b.slug.clone())
-                } else {
-                    None
-                }
-            });
-
-        let selected_build_detail = if let Some(slug) = effective_build_slug.as_deref() {
-            if let Some(build) = builds.iter().find(|b| b.slug == slug).cloned() {
-                let ticket = match build.ticket_id.as_deref() {
-                    Some(tid) => board.get_ticket(tid)?,
-                    None => None,
-                };
-                let latest_receipt = board.list_verify_receipts(&build.id, 1)?.into_iter().next();
-                let specialist_jobs = board.list_specialist_jobs(Some(&build.id), None)?;
-                let turn_runs = board.list_turn_runs(Some(&build.id), 10)?;
-                Some(TuiBuildDetail {
-                    build,
-                    ticket,
-                    latest_receipt,
-                    specialist_jobs,
-                    turn_runs,
-                })
-            } else {
-                None
+        let mut queued_build_ids: HashSet<String> = HashSet::new();
+        for job in board.list_specialist_jobs(None, Some("queued"))? {
+            queued_build_ids.insert(job.build_id);
+        }
+        let slug_to_id: HashMap<&str, &str> = builds
+            .iter()
+            .map(|b| (b.slug.as_str(), b.id.as_str()))
+            .collect();
+        for wake in &pending_wakes {
+            if let Some((_, slug)) = wake.target.split_once(':')
+                && let Some(&bid) = slug_to_id.get(slug)
+            {
+                queued_build_ids.insert(bid.to_string());
             }
-        } else {
-            None
+        }
+
+        let director_briefing = channels
+            .iter()
+            .find(|c| c.id == "general")
+            .and_then(|c| c.pinned_summary.clone());
+        let director_messages =
+            board.read_messages(Some("general"), None, None, MAX_CHANNEL_MESSAGES)?;
+        let director_active = active_turn_runs.iter().any(|t| t.actor == "director");
+        let latest_director_msg_at = director_messages
+            .iter()
+            .rev()
+            .find(|m| m.author == "director")
+            .map(|m| m.created_at.clone());
+        let director_last_seen_at = match (latest_director_turn_at, latest_director_msg_at) {
+            (Some(a), Some(b)) => Some(if a >= b { a } else { b }),
+            (a, b) => a.or(b),
         };
 
-        let effective_channel_id: Option<String> = selected_channel
-            .and_then(|cid| channels.iter().find(|c| c.id == cid).map(|c| c.id.clone()))
-            .or_else(|| {
-                effective_build_slug
-                    .as_deref()
-                    .map(build_channel_id)
-                    .filter(|cid| channels.iter().any(|c| c.id == *cid))
-            })
-            .or_else(|| channels.first().map(|c| c.id.clone()));
+        let mut loaded_channel_id = None;
+        let mut loaded_channel_pinned_summary = None;
+        let mut loaded_channel_messages = Vec::new();
+        let mut target_agent_turn: Option<TurnRun> = None;
 
-        let (selected_channel_pinned_summary, selected_channel_messages) =
-            if let Some(cid) = effective_channel_id.as_deref() {
-                let pinned = channels
-                    .iter()
-                    .find(|c| c.id == cid)
-                    .and_then(|c| c.pinned_summary.clone());
-                let msgs = board.read_messages(Some(cid), None, None, MAX_CHANNEL_MESSAGES)?;
-                (pinned, msgs)
-            } else {
-                (None, Vec::new())
-            };
-
-        // Pick which active turn to tail: prefer an active turn belonging to the selected build,
-        // otherwise fall back to the first active turn run overall.
-        let target_active_turn = selected_build_detail
-            .as_ref()
-            .and_then(|detail| {
-                active_turn_runs
-                    .iter()
-                    .find(|t| t.build_id.as_deref() == Some(detail.build.id.as_str()))
-            })
-            .or_else(|| active_turn_runs.first())
-            .cloned();
-
-        self.sync_tailed_turn(target_active_turn);
-        let _ = self.poll_tailed_transcript();
+        if let Some(target) = feed_target {
+            match target {
+                FeedLoadTarget::Channel(cid) => {
+                    if let Some(ch) = channels.iter().find(|c| c.id == *cid) {
+                        loaded_channel_id = Some(ch.id.clone());
+                        loaded_channel_pinned_summary = ch.pinned_summary.clone();
+                        loaded_channel_messages = if ch.id == "general" {
+                            director_messages.clone()
+                        } else {
+                            board.read_messages(Some(&ch.id), None, None, MAX_CHANNEL_MESSAGES)?
+                        };
+                    }
+                    self.sync_tailed_turn(None);
+                }
+                FeedLoadTarget::Agent(turn_id) => {
+                    target_agent_turn = active_turn_runs
+                        .iter()
+                        .find(|t| t.id == *turn_id)
+                        .cloned()
+                        .or_else(|| board.get_turn_run(turn_id).ok().flatten());
+                    self.sync_tailed_turn(target_agent_turn.clone());
+                    let _ = self.poll_tailed_transcript();
+                }
+            }
+        } else {
+            self.sync_tailed_turn(None);
+        }
 
         self.last_snapshot = Some(snapshot_token);
-        self.last_config_token = Some(config_token);
-        self.last_selected_build = selected_build.map(str::to_string);
-        self.last_selected_channel = selected_channel.map(str::to_string);
-
-        let repo_name = self
-            .repo_root
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("repo")
-            .to_string();
+        self.last_feed_target = feed_target.cloned();
 
         Ok(TuiDataSnapshot {
-            repo_name,
-            base_branch: cfg.base_branch,
-            director_mode: director_mode_str(&cfg.director.mode).to_string(),
             builds,
-            build_telemetry,
+            build_turn_runs,
+            queued_build_ids,
             tickets,
             channels,
             active_turn_runs,
-            pending_wake_count,
-            selected_channel_id: effective_channel_id,
-            selected_channel_pinned_summary,
-            selected_channel_messages,
-            selected_build_detail,
-            tailed_turn: self.tailed_turn.clone(),
-            live_events: self.live_events.iter().cloned().collect(),
+            director_briefing,
+            director_messages,
+            director_active,
+            director_last_seen_at,
+            loaded_channel_id,
+            loaded_channel_pinned_summary,
+            loaded_channel_messages,
+            loaded_agent_turn: self.tailed_turn.clone().or(target_agent_turn),
+            loaded_agent_events: self.live_events.iter().cloned().collect(),
+            loaded_agent_raw_lines: self.raw_lines.clone(),
         })
     }
 
-    pub fn poll_updates(
-        &mut self,
-        selected_build: Option<&str>,
-        selected_channel: Option<&str>,
-    ) -> Result<TuiPollUpdate> {
+    pub fn poll_updates(&mut self, feed_target: Option<&FeedLoadTarget>) -> Result<TuiPollUpdate> {
         let board = Board::open(&self.db_path)?;
         let curr_snapshot = board.change_snapshot("user")?;
-        let cfg = Config::load(&self.repo_root).unwrap_or_default();
-        let curr_cfg = (
-            cfg.base_branch,
-            director_mode_str(&cfg.director.mode).to_string(),
-        );
 
-        let selection_changed = self.last_selected_build.as_deref() != selected_build
-            || self.last_selected_channel.as_deref() != selected_channel;
-        let board_changed = self.last_snapshot.as_ref() != Some(&curr_snapshot)
-            || self.last_config_token.as_ref() != Some(&curr_cfg);
+        let target_changed = self.last_feed_target.as_ref() != feed_target;
+        let board_changed = self.last_snapshot.as_ref() != Some(&curr_snapshot);
 
-        if board_changed || selection_changed {
+        if board_changed || target_changed {
             drop(board);
-            let full = self.load_full(selected_build, selected_channel)?;
+            let full = self.load_full(feed_target)?;
             return Ok(TuiPollUpdate::Full(Box::new(full)));
         }
 
-        // Board & selection unchanged: still tail the active turn transcript file
+        // Board & selection unchanged: still tail the focused `@agent`'s transcript file
         // so live streamed output appears immediately between SQLite writes.
         if self.poll_tailed_transcript() {
-            return Ok(TuiPollUpdate::LiveEventsOnly {
-                tailed_turn: self.tailed_turn.clone().map(Box::new),
-                live_events: self.live_events.iter().cloned().collect(),
+            return Ok(TuiPollUpdate::AgentStreamOnly {
+                agent_turn: self.tailed_turn.clone().map(Box::new),
+                events: self.live_events.iter().cloned().collect(),
+                raw_lines: self.raw_lines.clone(),
             });
         }
 
@@ -315,6 +289,7 @@ impl TuiDataLoader {
             self.tailed_turn = next_turn;
             self.transcript_offset = 0;
             self.live_events.clear();
+            self.raw_lines.clear();
         } else if let Some(next) = next_turn {
             self.tailed_turn = Some(next);
         }
@@ -337,6 +312,7 @@ impl TuiDataLoader {
         if file_len < self.transcript_offset {
             self.transcript_offset = 0;
             self.live_events.clear();
+            self.raw_lines.clear();
         }
         if file_len == self.transcript_offset {
             return false;
@@ -347,6 +323,17 @@ impl TuiDataLoader {
             return false;
         };
         self.transcript_offset = next_offset;
+
+        // Refresh bounded raw log tail for raw-view toggle (`r`).
+        if let Ok(content) = fs::read_to_string(&full_path) {
+            let all_lines: Vec<&str> = content.lines().collect();
+            let start = all_lines.len().saturating_sub(MAX_RAW_LINES);
+            self.raw_lines = all_lines[start..]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+        }
+
         if events.is_empty() {
             return false;
         }
@@ -358,31 +345,6 @@ impl TuiDataLoader {
         }
         true
     }
-}
-
-fn director_mode_str(mode: &DirectorMode) -> &'static str {
-    match mode {
-        DirectorMode::Interactive => "interactive",
-        DirectorMode::Reactive => "reactive",
-    }
-}
-
-fn channel_attention_reasons(
-    channel_id: &str,
-    unread_count: i64,
-    mention_count: i64,
-) -> Vec<&'static str> {
-    let mut reasons = Vec::new();
-    if channel_id == "escalations" && unread_count > 0 {
-        reasons.push("escalation");
-    }
-    if channel_id == "merges" && unread_count > 0 {
-        reasons.push("merge");
-    }
-    if mention_count > 0 {
-        reasons.push("mention");
-    }
-    reasons
 }
 
 fn channel_sort_key(ch: &Channel) -> (u8, usize, &str) {

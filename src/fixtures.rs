@@ -15,7 +15,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
 use clap::ValueEnum;
+use rusqlite::params;
 use tempfile::TempDir;
 
 use crate::board::{
@@ -95,7 +97,7 @@ mode = "reactive"
 runner = "agy"
 
 [runtime]
-max_concurrent_turns = 4
+max_concurrent_turns = 8
 default_turns_budget = 25
 turn_timeout_seconds = 1800
 
@@ -256,34 +258,98 @@ fn populate_showcase(
     let art_dir = artifacts_dir(repo_root);
     let wt_root = worktrees_dir(repo_root);
 
-    // Seed welcoming context in #general (marked read by `user` at the end).
+    // Seed a realistic Director Briefing (`pinned_summary` on `#general`) and a short
+    // user <-> director conversation so both the Briefing and @director chat panes shine.
+    board.set_pinned_summary(
+        "general",
+        "NEEDS YOUR INPUT\n\
+         1. t-103-webhook-retry-backoff — Should dead-lettered webhook payloads expire after 7d or 30d?\n\
+         \n\
+         FYI\n\
+         • t-100-bootstrap-config-schema landed cleanly on integration branch t-105-observability-v2 (1/3).\n\
+         • t-104-sqlite-wal-checkpoint passed verify, code review & acceptance; waiting on merge window.\n\
+         • All 8/8 worker slots are full; t-101-auth-session-refresh is queued next for plan review.",
+    )?;
     let gen_msg_1 = board.post_message(
         "general",
         None,
         "director",
-        "Autobuild 2.0 fixture workspace initialized. Five builds span the full lifecycle (`planning`, `coding`, `blocked`, `ready_to_merge`, and `merged`).",
+        "All 8 worker slots are active across `t-105-observability-v2` and standalone builds. `t-103-webhook-retry-backoff` is paused on a retention window decision (7d vs 30d) — details in the Briefing.",
         &[],
     )?;
     let _gen_msg_2 = board.post_message(
         "general",
         Some(gen_msg_1.id),
         "user",
-        "Sounds good — ping me in #escalations or #merges whenever human input is needed.",
+        "Probably 30d unless dead-letter storage blows up SQLite size. How big are typical payloads?",
+        &[],
+    )?;
+    let _gen_msg_3 = board.post_message(
+        "general",
+        Some(gen_msg_1.id),
+        "director",
+        "Roughly 2 KB average, ~200 failures/day worst case (<12 MB over 30d). Want me to tell `lead:t-103` to proceed with 30d?",
         &[],
     )?;
 
-    // --- 1. Merged build: t-100-bootstrap-config-schema ---
+    // --- 0. Integration branch: t-105-observability-v2 (collects t-100, t-101, t-102) ---
+    let t_integ = svc.ticket_create(
+        "Observability v2 integration branch",
+        "Collect config validation, streaming log tailer, and session refresh before landing on main-v2.",
+        "ready",
+        Some("main-v2"),
+    )?;
+    let slug_integ = "t-105-observability-v2";
+    let integ_branch = format!("ab/{slug_integ}");
+    let b_integ = board.create_build(
+        slug_integ,
+        Some(&t_integ.id),
+        "main-v2",
+        &integ_branch,
+        &wt_root.join(slug_integ).display().to_string(),
+        Some("99aabbccddeeff00112233445566778899aabbcc"),
+        25,
+    )?;
+    for _ in 0..2 {
+        board.increment_build_turns(&b_integ.id)?;
+    }
+    board.update_build_fields(
+        slug_integ,
+        Some("active"),
+        Some("collecting"),
+        Some("Collecting child branches (1/3 landed) before integration verify"),
+        None,
+        None,
+    )?;
+    let ch_integ = build_channel_id(slug_integ);
+    board.set_pinned_summary(
+        &ch_integ,
+        "Integration branch collecting t-100 (merged), t-102 (coding), and t-101 (queued).",
+    )?;
+    let integ_msg = board.post_message(
+        &ch_integ,
+        None,
+        &format!("lead:{slug_integ}"),
+        "Opened integration branch `ab/t-105-observability-v2`. `t-100-bootstrap-config-schema` landed cleanly; waiting on `t-102` and `t-101`.",
+        &[Attachment {
+            kind: "ticket".to_string(),
+            reference: t_integ.id.clone(),
+        }],
+    )?;
+    board.set_cursor("user", &ch_integ, integ_msg.id)?;
+
+    // --- 1. Merged build (landed on integration branch): t-100-bootstrap-config-schema ---
     let t100 = svc.ticket_create(
         "Bootstrap configuration schema validation",
         "Validate runtime limits and bind host addresses on config load.",
         "ready",
-        Some("main-v2"),
+        Some(&integ_branch),
     )?;
     let slug_merged = "t-100-bootstrap-config-schema";
     let b_merged = board.create_build(
         slug_merged,
         Some(&t100.id),
-        "main-v2",
+        &integ_branch,
         &format!("ab/{slug_merged}"),
         &wt_root.join(slug_merged).display().to_string(),
         Some("a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"),
@@ -382,18 +448,18 @@ fn populate_showcase(
     )?;
     board.set_cursor("user", &ch_merged, merged_post.id)?;
 
-    // --- 2. Planning build: t-101-auth-session-refresh ---
+    // --- 2. Planning build (queued for plan-reviewer, targeting integration branch): t-101-auth-session-refresh ---
     let t101 = svc.ticket_create(
         "Rotate auth session tokens before expiry",
         "Add sliding refresh window and revoke stale tokens cleanly.",
         "ready",
-        Some("main-v2"),
+        Some(&integ_branch),
     )?;
     let slug_plan = "t-101-auth-session-refresh";
     let b_plan = board.create_build(
         slug_plan,
         Some(&t101.id),
-        "main-v2",
+        &integ_branch,
         &format!("ab/{slug_plan}"),
         &wt_root.join(slug_plan).display().to_string(),
         Some("b2c3d4e5f60718293a4b5c6d7e8f901234567890"),
@@ -466,21 +532,30 @@ fn populate_showcase(
         "Thanks — queuing `plan-reviewer` to verify edge cases around concurrent refresh calls.",
         &[],
     )?;
+    // Enqueue a queued plan-reviewer specialist job so `t-101` surfaces as QUEUED (waiting for a slot).
+    let _plan_rev_job = board.enqueue_specialist_job(
+        &b_plan.id,
+        "plan-reviewer",
+        Some(plan_root.id),
+        "Review dual-token rotation plan for concurrency edge cases.",
+        false,
+        false,
+    )?;
     // Mark first message read so 1 message remains unread in #build-t-101.
     board.set_cursor("user", &ch_plan, plan_root.id)?;
 
-    // --- 3. Coding build (with active in-flight turn & live transcript): t-102-streaming-log-tailer ---
+    // --- 3. Coding build (with active in-flight turn & live transcript, targeting integration branch): t-102-streaming-log-tailer ---
     let t102 = svc.ticket_create(
         "Incremental transcript log tailer with bounded buffer",
         "Tail live v2 framed transcripts across poll boundaries without re-parsing old JSON.",
         "ready",
-        Some("main-v2"),
+        Some(&integ_branch),
     )?;
     let slug_code = "t-102-streaming-log-tailer";
     let b_code = board.create_build(
         slug_code,
         Some(&t102.id),
-        "main-v2",
+        &integ_branch,
         &format!("ab/{slug_code}"),
         &wt_root.join(slug_code).display().to_string(),
         Some("c3d4e5f60718293a4b5c6d7e8f901234567890ab"),
@@ -808,11 +883,26 @@ fn populate_showcase(
         ],
     )?;
 
-    // --- 6. Open ready ticket in #intake ---
+    // --- 6. Seven additional actively running builds (8/8 concurrent slots full) ---
+    populate_extra_running_builds(board, svc, &wt_root, &art_dir)?;
+
+    // --- 7. Open ready ticket + triage tickets in #intake ---
     let t105 = svc.ticket_create(
         "Add keyboard shortcut overlay to TUI",
         "Display a quick-help modal on `?` listing navigation and panel focus bindings.",
         "ready",
+        Some("main-v2"),
+    )?;
+    let _t_triage_1 = svc.ticket_create(
+        "Investigate slow SQLite WAL checkpoint on large diffs",
+        "Profile busy_timeout spikes when 8+ builds finish simultaneously.",
+        "triage",
+        Some("main-v2"),
+    )?;
+    let _t_triage_2 = svc.ticket_create(
+        "Support custom status themes in autobuild.toml",
+        "Allow high-contrast and light-terminal color palettes.",
+        "triage",
         Some("main-v2"),
     )?;
     let intake_msg = board.post_message(
@@ -836,10 +926,513 @@ fn populate_showcase(
     board.set_cursor("user", "general", gen_latest)?;
     board.set_cursor("user", "intake", intake_msg.id)?;
 
+    // Add realistic multi-phase historical turns and backdated timestamps across the last ~15 minutes
+    // so the Gantt chart renders distinct phase segments, parallelism, waiting tails, and blocked spans.
+    populate_showcase_timeline(
+        board,
+        &b_integ.id,
+        &b_merged.id,
+        &b_plan.id,
+        &b_code.id,
+        &b_blocked.id,
+        &b_ready.id,
+    )?;
+
     Ok(SimulatorTarget {
         transcript_path: active_transcript_path,
         channel_id: ch_code,
     })
+}
+
+fn rfc3339_ago(secs: i64) -> String {
+    (Utc::now() - ChronoDuration::seconds(secs)).to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn set_build_times(
+    board: &Board,
+    build_id: &str,
+    created_ago_s: i64,
+    updated_ago_s: i64,
+) -> Result<()> {
+    board.conn().execute(
+        "UPDATE builds SET created_at = ?1, updated_at = ?2 WHERE id = ?3",
+        params![
+            rfc3339_ago(created_ago_s),
+            rfc3339_ago(updated_ago_s),
+            build_id
+        ],
+    )?;
+    Ok(())
+}
+
+fn set_turn_times(
+    board: &Board,
+    turn_id: &str,
+    started_ago_s: i64,
+    ended_ago_s: Option<i64>,
+) -> Result<()> {
+    let started = rfc3339_ago(started_ago_s);
+    let ended = ended_ago_s.map(rfc3339_ago);
+    let dur_ms = ended_ago_s.map(|e| (started_ago_s - e).max(1) * 1000);
+    board.conn().execute(
+        "UPDATE turn_runs SET started_at = ?1, ended_at = ?2, duration_ms = COALESCE(?3, duration_ms) WHERE id = ?4",
+        params![started, ended, dur_ms, turn_id],
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_backdated_phase_turn(
+    board: &mut Board,
+    turn_id: &str,
+    actor: &str,
+    build_id: &str,
+    runner: &str,
+    model: &str,
+    started_ago_s: i64,
+    ended_ago_s: i64,
+    total_tokens: i64,
+) -> Result<()> {
+    let duration_ms = (started_ago_s - ended_ago_s).max(1) * 1000;
+    board.start_turn_run(
+        Some(turn_id),
+        actor,
+        Some(build_id),
+        runner,
+        Some(model),
+        None,
+    )?;
+    board.finish_turn_run(
+        turn_id,
+        Some(0),
+        duration_ms,
+        None,
+        Some(&TurnUsage {
+            input_tokens: Some((total_tokens * 8) / 10),
+            output_tokens: Some((total_tokens * 2) / 10),
+            cached_tokens: Some(total_tokens / 3),
+            total_tokens: Some(total_tokens),
+        }),
+    )?;
+    set_turn_times(board, turn_id, started_ago_s, Some(ended_ago_s))?;
+    Ok(())
+}
+
+fn populate_showcase_timeline(
+    board: &mut Board,
+    b_integ_id: &str,
+    b_merged_id: &str,
+    b_plan_id: &str,
+    b_code_id: &str,
+    b_blocked_id: &str,
+    b_ready_id: &str,
+) -> Result<()> {
+    // 0. Integration branch (t-105): opened 14m30s ago, collecting children
+    set_build_times(board, b_integ_id, 14 * 60 + 30, 30)?;
+
+    // 1. Merged build (t-100): landed on integration branch 10m30s ago (inside the 15m window -> shows ◆)
+    set_build_times(board, b_merged_id, 14 * 60 + 15, 10 * 60 + 30)?;
+    record_backdated_phase_turn(
+        board,
+        "trn_fix_merged_plan",
+        "planner:t-100-bootstrap-config-schema",
+        b_merged_id,
+        "agy",
+        "gemini-2.5-pro",
+        14 * 60 + 15,
+        13 * 60 + 15,
+        9400,
+    )?;
+    set_turn_times(board, "trn_fix_merged_01", 13 * 60, Some(11 * 60 + 30))?;
+    record_backdated_phase_turn(
+        board,
+        "trn_fix_merged_test",
+        "tester:t-100-bootstrap-config-schema",
+        b_merged_id,
+        "agy",
+        "gemini-2.5-pro",
+        11 * 60 + 20,
+        10 * 60 + 35,
+        7200,
+    )?;
+
+    // 2. Ready-to-merge build (t-104): 14m ago -> full plan/review/code/review/test, waiting in #merges for 2m
+    set_build_times(board, b_ready_id, 14 * 60, 2 * 60 + 10)?;
+    record_backdated_phase_turn(
+        board,
+        "trn_fix_ready_plan",
+        "planner:t-104-sqlite-wal-checkpoint",
+        b_ready_id,
+        "agy",
+        "gemini-2.5-pro",
+        14 * 60,
+        12 * 60 + 10,
+        11200,
+    )?;
+    record_backdated_phase_turn(
+        board,
+        "trn_fix_ready_prev",
+        "plan-reviewer:t-104-sqlite-wal-checkpoint",
+        b_ready_id,
+        "codex",
+        "gpt-5-codex",
+        11 * 60 + 50,
+        10 * 60 + 40,
+        8900,
+    )?;
+    record_backdated_phase_turn(
+        board,
+        "trn_fix_ready_code",
+        "coder:t-104-sqlite-wal-checkpoint",
+        b_ready_id,
+        "agy",
+        "gemini-2.5-pro",
+        10 * 60 + 20,
+        6 * 60 + 10,
+        24600,
+    )?;
+    set_turn_times(board, "trn_fix_ready_rev", 5 * 60 + 50, Some(4 * 60 + 20))?;
+    record_backdated_phase_turn(
+        board,
+        "trn_fix_ready_test",
+        "tester:t-104-sqlite-wal-checkpoint",
+        b_ready_id,
+        "agy",
+        "gemini-2.5-pro",
+        4 * 60,
+        2 * 60 + 20,
+        12400,
+    )?;
+
+    // 3. Blocked build (t-103): 13m ago -> plan/review/code, then blocked for the last 6m30s
+    set_build_times(board, b_blocked_id, 13 * 60, 6 * 60 + 25)?;
+    record_backdated_phase_turn(
+        board,
+        "trn_fix_blocked_plan",
+        "planner:t-103-webhook-retry-backoff",
+        b_blocked_id,
+        "agy",
+        "gemini-2.5-pro",
+        13 * 60,
+        11 * 60 + 15,
+        10100,
+    )?;
+    record_backdated_phase_turn(
+        board,
+        "trn_fix_blocked_prev",
+        "plan-reviewer:t-103-webhook-retry-backoff",
+        b_blocked_id,
+        "codex",
+        "gpt-5-codex",
+        11 * 60,
+        9 * 60 + 45,
+        8200,
+    )?;
+    record_backdated_phase_turn(
+        board,
+        "trn_fix_blocked_code",
+        "coder:t-103-webhook-retry-backoff",
+        b_blocked_id,
+        "agy",
+        "gemini-2.5-pro",
+        9 * 60 + 30,
+        6 * 60 + 30,
+        16800,
+    )?;
+
+    // 4. Coding build (t-102): 9m30s ago -> plan/plan-review -> currently coding live up to NOW!
+    set_build_times(board, b_code_id, 9 * 60 + 30, 5)?;
+    set_turn_times(board, "trn_fix_code_01", 9 * 60 + 30, Some(7 * 60 + 20))?;
+    record_backdated_phase_turn(
+        board,
+        "trn_fix_code_prev",
+        "plan-reviewer:t-102-streaming-log-tailer",
+        b_code_id,
+        "codex",
+        "gpt-5-codex",
+        7 * 60 + 5,
+        5 * 60 + 45,
+        7900,
+    )?;
+    set_turn_times(board, "trn_fix_coding_live", 5 * 60 + 30, None)?;
+
+    // 5. Planning build (t-101): 3m20s ago -> planner finished 1m10s ago, waiting for plan-reviewer
+    set_build_times(board, b_plan_id, 3 * 60 + 20, 65)?;
+    set_turn_times(board, "trn_fix_plan_01", 3 * 60 + 20, Some(70))?;
+
+    // Space message timestamps naturally across the last 14 minutes so feed timestamps look authentic.
+    let mut stmt = board
+        .conn()
+        .prepare("SELECT id FROM messages ORDER BY id ASC")?;
+    let msg_ids: Vec<i64> = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+    let total = msg_ids.len().max(1) as i64;
+    for (idx, msg_id) in msg_ids.into_iter().enumerate() {
+        let frac_remaining = (total - idx as i64).max(1);
+        let ago_secs = (frac_remaining * 14 * 60) / (total + 1);
+        board.conn().execute(
+            "UPDATE messages SET created_at = ?1 WHERE id = ?2",
+            params![rfc3339_ago(ago_secs), msg_id],
+        )?;
+    }
+
+    Ok(())
+}
+
+struct ExtraRunningSpec<'a> {
+    slug: &'a str,
+    title: &'a str,
+    stage: &'a str,
+    summary: &'a str,
+    turns_used: usize,
+    created_ago_s: i64,
+    prior_phases: &'a [(&'a str, i64, i64)],
+    active_role: &'a str,
+    active_runner: &'a str,
+    active_model: &'a str,
+    active_started_ago_s: i64,
+    active_note: &'a str,
+}
+
+fn populate_extra_running_builds(
+    board: &mut Board,
+    svc: &Service,
+    wt_root: &Path,
+    art_dir: &Path,
+) -> Result<()> {
+    let specs: &[ExtraRunningSpec<'_>] = &[
+        ExtraRunningSpec {
+            slug: "t-106-rate-limit-token-bucket",
+            title: "Per-route token bucket rate limiter",
+            stage: "code_review",
+            summary: "Code reviewer checking burst refill and lock contention",
+            turns_used: 7,
+            created_ago_s: 12 * 60 + 20,
+            prior_phases: &[
+                ("planner", 12 * 60 + 20, 10 * 60 + 40),
+                ("plan-reviewer", 10 * 60 + 25, 9 * 60 + 15),
+                ("coder", 8 * 60 + 55, 3 * 60 + 40),
+            ],
+            active_role: "code-reviewer",
+            active_runner: "codex",
+            active_model: "gpt-5-codex",
+            active_started_ago_s: 3 * 60 + 10,
+            active_note: "Reviewing atomic refill math and clock monotonicity in rate_limit.rs",
+        },
+        ExtraRunningSpec {
+            slug: "t-107-oauth-pkce-callback",
+            title: "OAuth PKCE callback state verification",
+            stage: "testing",
+            summary: "Acceptance tester exercising PKCE happy path and replay rejection",
+            turns_used: 8,
+            created_ago_s: 11 * 60 + 45,
+            prior_phases: &[
+                ("planner", 11 * 60 + 45, 10 * 60 + 10),
+                ("plan-reviewer", 9 * 60 + 55, 8 * 60 + 50),
+                ("coder", 8 * 60 + 30, 4 * 60 + 40),
+                ("code-reviewer", 4 * 60 + 20, 2 * 60 + 55),
+            ],
+            active_role: "tester",
+            active_runner: "agy",
+            active_model: "gemini-2.5-pro",
+            active_started_ago_s: 2 * 60 + 40,
+            active_note: "Running end-to-end PKCE callback & state-mismatch tests against local mock IdP",
+        },
+        ExtraRunningSpec {
+            slug: "t-108-diff-viewer-virtualize",
+            title: "Virtualize large diff viewport rows",
+            stage: "planning",
+            summary: "Planner scoping virtual scroll window and line-cache invalidation",
+            turns_used: 1,
+            created_ago_s: 2 * 60 + 15,
+            prior_phases: &[],
+            active_role: "planner",
+            active_runner: "agy",
+            active_model: "gemini-2.5-pro",
+            active_started_ago_s: 2 * 60 + 10,
+            active_note: "Inspecting diff viewport layout and measuring hunk render hot paths",
+        },
+        ExtraRunningSpec {
+            slug: "t-109-worktree-gc-sweep",
+            title: "Prune orphaned build worktrees on startup",
+            stage: "coding",
+            summary: "Coder implementing stale worktree sweep with active-lease protection",
+            turns_used: 5,
+            created_ago_s: 8 * 60 + 50,
+            prior_phases: &[
+                ("planner", 8 * 60 + 50, 7 * 60 + 10),
+                ("plan-reviewer", 6 * 60 + 55, 5 * 60 + 40),
+            ],
+            active_role: "coder",
+            active_runner: "agy",
+            active_model: "gemini-2.5-pro",
+            active_started_ago_s: 4 * 60 + 50,
+            active_note: "Writing lease-aware worktree pruning helper and git worktree prune tests",
+        },
+        ExtraRunningSpec {
+            slug: "t-110-cli-json-schema-export",
+            title: "Export JSON schema for autobuild.toml",
+            stage: "plan_review",
+            summary: "Plan reviewer auditing schema coverage for role overrides",
+            turns_used: 3,
+            created_ago_s: 5 * 60 + 10,
+            prior_phases: &[("planner", 5 * 60 + 10, 3 * 60)],
+            active_role: "plan-reviewer",
+            active_runner: "codex",
+            active_model: "gpt-5-codex",
+            active_started_ago_s: 2 * 60 + 45,
+            active_note: "Checking Config::validate constraints against proposed JSON schema definitions",
+        },
+        ExtraRunningSpec {
+            slug: "t-111-merge-lease-heartbeat",
+            title: "Extend merge lease heartbeat during slow merges",
+            stage: "coding",
+            summary: "Coder wiring lease renewal into local merge verification loop",
+            turns_used: 4,
+            created_ago_s: 7 * 60 + 20,
+            prior_phases: &[
+                ("planner", 7 * 60 + 20, 5 * 60 + 45),
+                ("plan-reviewer", 5 * 60 + 30, 4 * 60 + 25),
+            ],
+            active_role: "coder",
+            active_runner: "agy",
+            active_model: "gemini-2.5-pro",
+            active_started_ago_s: 4 * 60 + 5,
+            active_note: "Adding periodic lease TTL renewal during merge preflight checks",
+        },
+        ExtraRunningSpec {
+            slug: "t-112-artifact-gzip-retention",
+            title: "Compress archived run logs older than 7 days",
+            stage: "testing",
+            summary: "Acceptance tester verifying transparent gzip decompression on tail",
+            turns_used: 7,
+            created_ago_s: 10 * 60 + 30,
+            prior_phases: &[
+                ("planner", 10 * 60 + 30, 9 * 60),
+                ("plan-reviewer", 8 * 60 + 45, 7 * 60 + 40),
+                ("coder", 7 * 60 + 20, 4 * 60 + 10),
+                ("code-reviewer", 3 * 60 + 50, 2 * 60 + 15),
+            ],
+            active_role: "tester",
+            active_runner: "agy",
+            active_model: "gemini-2.5-pro",
+            active_started_ago_s: 60 + 55,
+            active_note: "Testing retention sweep and verifying old compressed transcripts read cleanly",
+        },
+    ];
+
+    for (idx, spec) in specs.iter().enumerate() {
+        let ticket = svc.ticket_create(spec.title, spec.summary, "ready", Some("main-v2"))?;
+        let build = board.create_build(
+            spec.slug,
+            Some(&ticket.id),
+            "main-v2",
+            &format!("ab/{}", spec.slug),
+            &wt_root.join(spec.slug).display().to_string(),
+            Some(&format!("f{idx:039x}")),
+            25,
+        )?;
+        for _ in 0..spec.turns_used {
+            board.increment_build_turns(&build.id)?;
+        }
+        board.update_build_fields(
+            spec.slug,
+            Some("active"),
+            Some(spec.stage),
+            Some(spec.summary),
+            None,
+            None,
+        )?;
+        set_build_times(board, &build.id, spec.created_ago_s, 10)?;
+
+        let ch_id = build_channel_id(spec.slug);
+        board.set_pinned_summary(&ch_id, &format!("Stage: {}. {}", spec.stage, spec.summary))?;
+        let msg = board.post_message(
+            &ch_id,
+            None,
+            &format!("lead:{}", spec.slug),
+            &format!("Spawning `{}`: {}", spec.active_role, spec.active_note),
+            &[Attachment {
+                kind: "ticket".to_string(),
+                reference: ticket.id.clone(),
+            }],
+        )?;
+        board.set_cursor("user", &ch_id, msg.id)?;
+
+        // Completed prior phases for realistic multi-colored Gantt bars
+        for (p_idx, &(role, start_ago, end_ago)) in spec.prior_phases.iter().enumerate() {
+            let tid = format!("trn_fix_ex_{idx}_{p_idx}");
+            let runner = if role.contains("reviewer") {
+                "codex"
+            } else {
+                "agy"
+            };
+            let model = if runner == "codex" {
+                "gpt-5-codex"
+            } else {
+                "gemini-2.5-pro"
+            };
+            record_backdated_phase_turn(
+                board,
+                &tid,
+                &format!("{role}:{}", spec.slug),
+                &build.id,
+                runner,
+                model,
+                start_ago,
+                end_ago,
+                11500,
+            )?;
+        }
+
+        // Active running specialist job + in-flight turn_run + live transcript file
+        let job = board.enqueue_specialist_job(
+            &build.id,
+            spec.active_role,
+            None,
+            spec.active_note,
+            spec.active_role == "coder",
+            false,
+        )?;
+        board.mark_specialist_running(&job.id)?;
+
+        let active_tid = format!("trn_fix_ex_{idx}_live");
+        let active_rel = turn_transcript_rel_path(&active_tid);
+        let init_line = format!(
+            r#"{{"event":"init","conversation_id":"conv_ex_{idx}","init":{{"model":"{}"}}}}"#,
+            spec.active_model
+        );
+        let think_line = format!(
+            r#"{{"event":"step_update","step_update":{{"step_index":1,"step_type":"thinking","state":"DONE","text":"{}"}}}}"#,
+            spec.active_note
+        );
+        let text_line = format!(
+            r#"{{"event":"step_update","step_update":{{"step_index":2,"step_type":"agent_response","state":"ACTIVE","text_delta":"In progress: {}..."}}}}"#,
+            spec.active_note
+        );
+        write_v2_transcript(
+            &art_dir.join(&active_rel),
+            &active_tid,
+            &format!("{}:{}", spec.active_role, spec.slug),
+            spec.active_runner,
+            spec.active_model,
+            &[&init_line, &think_line, &text_line],
+            None,
+        )?;
+        board.start_turn_run(
+            Some(&active_tid),
+            &format!("{}:{}", spec.active_role, spec.slug),
+            Some(&build.id),
+            spec.active_runner,
+            Some(spec.active_model),
+            Some(&active_rel),
+        )?;
+        set_turn_times(board, &active_tid, spec.active_started_ago_s, None)?;
+    }
+
+    Ok(())
 }
 
 fn spawn_simulator(
@@ -950,17 +1543,20 @@ mod tests {
         let board = Board::open(&board_db_path(fixture.repo_root())).unwrap();
 
         let builds = board.list_builds(true).unwrap();
-        assert_eq!(builds.len(), 5);
+        assert_eq!(builds.len(), 13);
 
         let statuses: Vec<(&str, &str, &str)> = builds
             .iter()
             .map(|b| (b.slug.as_str(), b.status.as_str(), b.stage.as_str()))
             .collect();
+        assert!(statuses.contains(&("t-105-observability-v2", "active", "collecting")));
         assert!(statuses.contains(&("t-101-auth-session-refresh", "active", "planning")));
         assert!(statuses.contains(&("t-102-streaming-log-tailer", "active", "coding")));
         assert!(statuses.contains(&("t-103-webhook-retry-backoff", "blocked", "coding")));
         assert!(statuses.contains(&("t-104-sqlite-wal-checkpoint", "ready_to_merge", "merging")));
         assert!(statuses.contains(&("t-100-bootstrap-config-schema", "merged", "merged")));
+        assert!(statuses.contains(&("t-106-rate-limit-token-bucket", "active", "code_review")));
+        assert!(statuses.contains(&("t-112-artifact-gzip-retention", "active", "testing")));
 
         // Open ready ticket exists.
         let ready_tickets = board.list_tickets(Some("ready")).unwrap();
@@ -977,10 +1573,11 @@ mod tests {
         let receipt_log = artifacts_dir(fixture.repo_root()).join(&receipt.log_path);
         assert!(receipt_log.is_file());
 
-        // Active in-flight turn run exists with a valid v2 stream-json transcript on disk.
+        // Active in-flight turn runs exist (8/8 slots filled) with valid v2 stream-json transcripts on disk.
         let active_runs = board.list_active_turn_runs().unwrap();
-        assert_eq!(active_runs.len(), 1);
+        assert_eq!(active_runs.len(), 8);
         let active = &active_runs[0];
+        assert_eq!(active.id, "trn_fix_coding_live");
         assert!(active.ended_at.is_none());
         let transcript_rel = active.transcript_path.as_deref().unwrap();
         let transcript_full = artifacts_dir(fixture.repo_root()).join(transcript_rel);

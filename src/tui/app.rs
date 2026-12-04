@@ -1,61 +1,226 @@
-//! Pure TUI application state, key-event handling, and headless flag parsers.
+//! Pure TUI application state: Builds Gantt tree, Director Briefing + Chat,
+//! full-screen Feed mode (`#channels` + `@agents`), and `@director` composer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
+use ratatui::layout::{Position, Rect};
 
-use crate::board::{Build, BuildTelemetry, Message, Ticket, TurnRun};
+use crate::board::{Build, Message, Ticket, TurnRun, build_channel_id};
 use crate::stream::TurnStreamEvent;
 use crate::supervisor::SupervisorLogEntry;
 
-use super::data::{TuiBuildDetail, TuiChannelSummary, TuiDataSnapshot};
+use super::composer::{Composer, ComposerEvent, ComposerGeometry};
+use super::data::{FeedLoadTarget, TuiChannelSummary, TuiDataSnapshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusPane {
     Builds,
-    Channels,
-    Detail,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DetailTarget {
-    Build(String),
-    Channel(String),
+    Briefing,
+    DirectorChat,
+    DirectorInput,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedModalFocus {
+    List,
+    View,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoomPane {
+    None,
+    Builds,
+    Briefing,
+    DirectorChat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GanttWindow {
+    Auto,
+    Minutes(i64),
+}
+
+impl GanttWindow {
+    const STEPS: &'static [GanttWindow] = &[
+        GanttWindow::Minutes(5),
+        GanttWindow::Minutes(15),
+        GanttWindow::Minutes(30),
+        GanttWindow::Minutes(60),
+        GanttWindow::Minutes(240),
+        GanttWindow::Auto,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GanttWindow::Auto => "auto",
+            GanttWindow::Minutes(5) => "5m",
+            GanttWindow::Minutes(15) => "15m",
+            GanttWindow::Minutes(30) => "30m",
+            GanttWindow::Minutes(60) => "1h",
+            GanttWindow::Minutes(240) => "4h",
+            GanttWindow::Minutes(_) => "custom",
+        }
+    }
+
+    pub fn zoom_in(self) -> Self {
+        let idx = Self::STEPS.iter().position(|&w| w == self).unwrap_or(1);
+        if idx == 0 {
+            Self::STEPS[0]
+        } else {
+            Self::STEPS[idx - 1]
+        }
+    }
+
+    pub fn zoom_out(self) -> Self {
+        let idx = Self::STEPS.iter().position(|&w| w == self).unwrap_or(1);
+        Self::STEPS[(idx + 1).min(Self::STEPS.len() - 1)]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusTone {
+    /// Holds an active turn slot right now (green).
+    Held,
+    /// Queued for a turn slot (cyan/teal).
+    Requested,
+    /// Idle / waiting on merge, children, timer, or budget (amber/yellow).
+    Waiting,
+    /// Needs human / Director decision (red).
+    Blocked,
+    /// Merged or aborted (dim).
+    Terminal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildStatusInfo {
+    pub label: String,
+    pub tone: StatusTone,
+    /// When `tone == StatusTone::Held`, holds the active agent actor so the UI can color the
+    /// leading `●` dot with the agent's phase color while keeping the text green (slot held).
+    pub active_actor: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BuildTreeRow<'a> {
+    pub build: &'a Build,
+    pub depth: usize,
+    pub is_last_sibling: bool,
+    /// Ancestor continuation flags: `true` if ancestor at that depth still has following siblings.
+    pub ancestor_has_more: Vec<bool>,
+    pub is_integration_branch: bool,
+    pub collapsed: bool,
+    pub landed_children: usize,
+    pub total_children: usize,
+    /// Timestamps when merged child builds landed on this integration branch.
+    pub landed_timestamps: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedItem {
+    Channel(String),
+    Agent {
+        turn_id: String,
+        actor: String,
+        running: bool,
+    },
+}
+
+/// Exact rendered geometry from the last frame, used for zero-drift mouse hit-testing
+/// and smooth scroll-wheel clamping.
+#[derive(Debug, Clone, Default)]
+pub struct HitRegions {
+    pub builds_pane: Option<Rect>,
+    pub build_rows: Vec<(u16, String)>,
+    pub briefing_pane: Option<Rect>,
+    pub briefing_max_scroll: u16,
+    pub director_chat_pane: Option<Rect>,
+    pub director_chat_max_scroll: u16,
+    pub director_input_pane: Option<Rect>,
+    pub composer_geometry: Option<ComposerGeometry>,
+    pub back_to_builds: Option<Rect>,
+    pub modal_sidebar: Option<Rect>,
+    pub modal_feed_rows: Vec<(u16, FeedItem)>,
+    pub modal_view: Option<Rect>,
+    pub modal_view_max_scroll: u16,
+}
+
+const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppAction {
     None,
     SelectionChanged,
+    SendDirectorMessage(String),
     Quit,
 }
 
 #[derive(Debug, Clone)]
 pub struct App {
-    pub repo_name: String,
-    pub base_branch: String,
-    pub director_mode: String,
     pub builds: Vec<Build>,
-    pub build_telemetry: BTreeMap<String, BuildTelemetry>,
+    pub build_turn_runs: BTreeMap<String, Vec<TurnRun>>,
+    pub queued_build_ids: HashSet<String>,
     pub tickets: Vec<Ticket>,
     pub channels: Vec<TuiChannelSummary>,
     pub active_turn_runs: Vec<TurnRun>,
-    pub pending_wake_count: usize,
-    pub selected_channel_id: Option<String>,
-    pub selected_channel_pinned_summary: Option<String>,
-    pub selected_channel_messages: Vec<Message>,
-    pub selected_build_detail: Option<TuiBuildDetail>,
-    pub tailed_turn: Option<TurnRun>,
-    pub live_events: Vec<TurnStreamEvent>,
 
+    // Always-available Director Briefing + Chat (`#general`)
+    pub director_briefing: Option<String>,
+    pub director_messages: Vec<Message>,
+    pub director_active: bool,
+    pub director_last_seen_at: Option<String>,
+
+    // Loaded modal feed content (when `feeds_open` is true)
+    pub loaded_channel_id: Option<String>,
+    pub loaded_channel_pinned_summary: Option<String>,
+    pub loaded_channel_messages: Vec<Message>,
+    pub loaded_agent_turn: Option<TurnRun>,
+    pub loaded_agent_events: Vec<TurnStreamEvent>,
+    pub loaded_agent_raw_lines: Vec<String>,
+
+    // Main screen navigation & layout state
     pub focus: FocusPane,
-    pub detail_target: Option<DetailTarget>,
-    pub selected_build: usize,
-    pub selected_channel: usize,
-    pub detail_scroll: u16,
-    pub should_quit: bool,
+    pub previous_focus: FocusPane,
+    pub zoom: ZoomPane,
+    pub show_all_builds: bool,
+    pub gantt_window: GanttWindow,
+    pub collapsed_branches: HashSet<String>,
+    pub selected_build_slug: Option<String>,
 
+    pub briefing_scroll: u16,
+    pub briefing_max_scroll: u16,
+    pub director_chat_scroll: u16,
+    pub director_chat_max_scroll: u16,
+    pub director_chat_follow_bottom: bool,
+
+    // Modal Feeds inspector state (`f` or `Enter` on a build)
+    pub feeds_open: bool,
+    pub feed_modal_focus: FeedModalFocus,
+    pub selected_feed: FeedLoadTarget,
+    /// Sticky agent turn kept visible in the Feeds sidebar if a focused running agent finishes,
+    /// cleared automatically as soon as the user navigates to another feed.
+    pub pinned_agent_turn: Option<TurnRun>,
+    pub feed_scroll: u16,
+    pub feed_max_scroll: u16,
+    pub feed_follow_bottom: bool,
+    pub agent_raw_mode: bool,
+
+    // Single @director composer input
+    pub composer: Composer,
+    pub last_composer_width: usize,
+    pub status_notice: Option<String>,
+
+    // Mouse hover & double-click tracking
+    pub hovered_build_slug: Option<String>,
+    pub hovered_feed_item: Option<FeedItem>,
+    pub last_build_click: Option<(String, Instant)>,
+
+    pub should_quit: bool,
     pub web_url: Option<String>,
     pub fixture_label: Option<String>,
     pub supervisor_logs: Vec<SupervisorLogEntry>,
@@ -66,26 +231,48 @@ pub struct App {
 impl App {
     pub fn new(web_url: Option<String>, fixture_label: Option<String>) -> Self {
         Self {
-            repo_name: String::new(),
-            base_branch: String::new(),
-            director_mode: String::new(),
             builds: Vec::new(),
-            build_telemetry: BTreeMap::new(),
+            build_turn_runs: BTreeMap::new(),
+            queued_build_ids: HashSet::new(),
             tickets: Vec::new(),
             channels: Vec::new(),
             active_turn_runs: Vec::new(),
-            pending_wake_count: 0,
-            selected_channel_id: None,
-            selected_channel_pinned_summary: None,
-            selected_channel_messages: Vec::new(),
-            selected_build_detail: None,
-            tailed_turn: None,
-            live_events: Vec::new(),
+            director_briefing: None,
+            director_messages: Vec::new(),
+            director_active: false,
+            director_last_seen_at: None,
+            loaded_channel_id: None,
+            loaded_channel_pinned_summary: None,
+            loaded_channel_messages: Vec::new(),
+            loaded_agent_turn: None,
+            loaded_agent_events: Vec::new(),
+            loaded_agent_raw_lines: Vec::new(),
             focus: FocusPane::Builds,
-            detail_target: None,
-            selected_build: 0,
-            selected_channel: 0,
-            detail_scroll: 0,
+            previous_focus: FocusPane::Builds,
+            zoom: ZoomPane::None,
+            show_all_builds: false,
+            gantt_window: GanttWindow::Auto,
+            collapsed_branches: HashSet::new(),
+            selected_build_slug: None,
+            briefing_scroll: 0,
+            briefing_max_scroll: 0,
+            director_chat_scroll: 0,
+            director_chat_max_scroll: 0,
+            director_chat_follow_bottom: true,
+            feeds_open: false,
+            feed_modal_focus: FeedModalFocus::List,
+            selected_feed: FeedLoadTarget::Channel("general".to_string()),
+            pinned_agent_turn: None,
+            feed_scroll: 0,
+            feed_max_scroll: 0,
+            feed_follow_bottom: true,
+            agent_raw_mode: false,
+            composer: Composer::new(),
+            last_composer_width: 60,
+            status_notice: None,
+            hovered_build_slug: None,
+            hovered_feed_item: None,
+            last_build_click: None,
             should_quit: false,
             web_url,
             fixture_label,
@@ -96,81 +283,447 @@ impl App {
     }
 
     pub fn apply_snapshot(&mut self, snap: TuiDataSnapshot) {
-        self.repo_name = snap.repo_name;
-        self.base_branch = snap.base_branch;
-        self.director_mode = snap.director_mode;
         self.builds = snap.builds;
-        self.build_telemetry = snap.build_telemetry;
+        self.build_turn_runs = snap.build_turn_runs;
+        self.queued_build_ids = snap.queued_build_ids;
         self.tickets = snap.tickets;
         self.channels = snap.channels;
         self.active_turn_runs = snap.active_turn_runs;
-        self.pending_wake_count = snap.pending_wake_count;
-        self.selected_channel_id = snap.selected_channel_id;
-        self.selected_channel_pinned_summary = snap.selected_channel_pinned_summary;
-        self.selected_channel_messages = snap.selected_channel_messages;
-        self.selected_build_detail = snap.selected_build_detail;
-        self.tailed_turn = snap.tailed_turn;
-        self.live_events = snap.live_events;
+        self.director_briefing = snap.director_briefing;
+        self.director_messages = snap.director_messages;
+        self.director_active = snap.director_active;
+        self.director_last_seen_at = snap.director_last_seen_at;
+        self.loaded_channel_id = snap.loaded_channel_id;
+        self.loaded_channel_pinned_summary = snap.loaded_channel_pinned_summary;
+        self.loaded_channel_messages = snap.loaded_channel_messages;
+        self.loaded_agent_turn = snap.loaded_agent_turn.clone();
+        self.loaded_agent_events = snap.loaded_agent_events;
+        self.loaded_agent_raw_lines = snap.loaded_agent_raw_lines;
 
-        // Safely clamp selection indices whenever list lengths shrink.
-        if self.builds.is_empty() {
-            self.selected_build = 0;
-        } else if self.selected_build >= self.builds.len() {
-            self.selected_build = self.builds.len() - 1;
-        }
-
-        if self.channels.is_empty() {
-            self.selected_channel = 0;
-        } else if self.selected_channel >= self.channels.len() {
-            self.selected_channel = self.channels.len() - 1;
-        }
-
-        // Maintain a sensible default detail target.
-        let target_valid = match &self.detail_target {
-            Some(DetailTarget::Build(slug)) => self.builds.iter().any(|b| b.slug == *slug),
-            Some(DetailTarget::Channel(id)) => self.channels.iter().any(|c| c.id == *id),
-            None => false,
-        };
-        if !target_valid {
-            if let Some(b) = self.builds.get(self.selected_build) {
-                self.detail_target = Some(DetailTarget::Build(b.slug.clone()));
-            } else if let Some(c) = self.channels.get(self.selected_channel) {
-                self.detail_target = Some(DetailTarget::Channel(c.id.clone()));
-            } else {
-                self.detail_target = None;
+        // Sticky focused agent handling: if the currently selected `@agent` stopped running,
+        // keep it pinned until the user switches feeds.
+        match &self.selected_feed {
+            FeedLoadTarget::Agent(turn_id) => {
+                let still_running = self.active_turn_runs.iter().any(|t| t.id == *turn_id);
+                if still_running {
+                    self.pinned_agent_turn = None;
+                } else if let Some(turn) = &snap.loaded_agent_turn
+                    && turn.id == *turn_id
+                {
+                    self.pinned_agent_turn = Some(turn.clone());
+                }
+            }
+            FeedLoadTarget::Channel(_) => {
+                self.pinned_agent_turn = None;
             }
         }
+
+        // Maintain valid selected_build_slug (sticky if focused build finished, reset if deleted).
+        let slug_exists = self
+            .selected_build_slug
+            .as_deref()
+            .is_some_and(|s| self.builds.iter().any(|b| b.slug == s));
+        if !slug_exists {
+            self.selected_build_slug = self
+                .visible_build_rows()
+                .first()
+                .map(|r| r.build.slug.clone());
+        }
+
+        // Maintain valid selected_feed.
+        if let FeedLoadTarget::Channel(cid) = &self.selected_feed
+            && !self.channels.iter().any(|c| c.id == *cid)
+            && let Some(first_ch) = self.channels.first()
+        {
+            self.selected_feed = FeedLoadTarget::Channel(first_ch.id.clone());
+        }
     }
 
-    pub fn apply_live_events(
+    /// Syncs layout-dependent bounds computed during the latest frame render so keyboard
+    /// scrolling and composer cursor movement match the exact rendered viewport.
+    pub fn sync_layout_metrics(&mut self, hits: &HitRegions) {
+        if let Some(geom) = &hits.composer_geometry {
+            self.last_composer_width = geom.text_width;
+        }
+        self.briefing_max_scroll = hits.briefing_max_scroll;
+        self.briefing_scroll = self.briefing_scroll.min(self.briefing_max_scroll);
+
+        self.director_chat_max_scroll = hits.director_chat_max_scroll;
+        if self.director_chat_follow_bottom {
+            self.director_chat_scroll = self.director_chat_max_scroll;
+        } else {
+            self.director_chat_scroll =
+                self.director_chat_scroll.min(self.director_chat_max_scroll);
+        }
+
+        self.feed_max_scroll = hits.modal_view_max_scroll;
+        if self.feed_follow_bottom {
+            self.feed_scroll = self.feed_max_scroll;
+        } else {
+            self.feed_scroll = self.feed_scroll.min(self.feed_max_scroll);
+        }
+    }
+
+    pub fn apply_agent_stream(
         &mut self,
-        tailed_turn: Option<TurnRun>,
-        live_events: Vec<TurnStreamEvent>,
+        agent_turn: Option<TurnRun>,
+        events: Vec<TurnStreamEvent>,
+        raw_lines: Vec<String>,
     ) {
-        self.tailed_turn = tailed_turn;
-        self.live_events = live_events;
+        self.loaded_agent_turn = agent_turn;
+        self.loaded_agent_events = events;
+        self.loaded_agent_raw_lines = raw_lines;
     }
 
-    pub fn selected_build_slug(&self) -> Option<&str> {
-        match &self.detail_target {
-            Some(DetailTarget::Build(slug)) => Some(slug.as_str()),
-            Some(DetailTarget::Channel(_)) => None,
-            None => self
-                .builds
-                .get(self.selected_build)
-                .map(|b| b.slug.as_str()),
+    /// Returns the feed target to load/tail when the Feeds modal is open, or `None` when closed.
+    pub fn active_feed_load_target(&self) -> Option<&FeedLoadTarget> {
+        if self.feeds_open {
+            Some(&self.selected_feed)
+        } else {
+            None
         }
     }
 
-    pub fn selected_channel_for_load(&self) -> Option<&str> {
-        match &self.detail_target {
-            Some(DetailTarget::Channel(cid)) => Some(cid.as_str()),
-            Some(DetailTarget::Build(_)) => None,
-            None => None,
+    /// Builds shown in the top Gantt pane: active (non-merged, non-aborted) builds by default,
+    /// plus the currently focused build if it transitioned to merged/aborted while selected,
+    /// or all builds when `show_all_builds` is enabled (`a`).
+    pub fn visible_builds(&self) -> Vec<&Build> {
+        self.builds
+            .iter()
+            .filter(|b| {
+                if self.show_all_builds {
+                    return true;
+                }
+                let is_done = matches!(b.status.as_str(), "merged" | "aborted");
+                if !is_done {
+                    return true;
+                }
+                self.selected_build_slug.as_deref() == Some(b.slug.as_str())
+            })
+            .collect()
+    }
+
+    /// Returns whether `build` acts as an integration branch (targeted by at least one child build).
+    pub fn is_integration_branch(&self, build: &Build) -> bool {
+        self.builds
+            .iter()
+            .any(|other| other.id != build.id && other.target_branch == build.branch)
+    }
+
+    /// Builds arranged into a display tree grouping child builds underneath their parent
+    /// integration branch (`child.target_branch == parent.branch`).
+    pub fn visible_build_rows(&self) -> Vec<BuildTreeRow<'_>> {
+        let visible = self.visible_builds();
+        let visible_ids: HashSet<&str> = visible.iter().map(|b| b.id.as_str()).collect();
+        let branch_to_visible_parent: HashMap<&str, &str> = visible
+            .iter()
+            .map(|b| (b.branch.as_str(), b.id.as_str()))
+            .collect();
+
+        let mut all_children_by_branch: HashMap<&str, Vec<&Build>> = HashMap::new();
+        for b in &self.builds {
+            all_children_by_branch
+                .entry(b.target_branch.as_str())
+                .or_default()
+                .push(b);
         }
+
+        let mut visible_children: HashMap<&str, Vec<&Build>> = HashMap::new();
+        let mut roots: Vec<&Build> = Vec::new();
+        for b in &visible {
+            if let Some(&parent_id) = branch_to_visible_parent.get(b.target_branch.as_str())
+                && parent_id != b.id
+            {
+                visible_children.entry(parent_id).or_default().push(b);
+            } else {
+                roots.push(b);
+            }
+        }
+
+        roots.sort_by_key(|b| !all_children_by_branch.contains_key(b.branch.as_str()));
+
+        let mut rows = Vec::with_capacity(visible.len());
+        let mut visited: HashSet<&str> = HashSet::new();
+
+        #[allow(clippy::too_many_arguments)]
+        fn push_subtree<'a>(
+            app: &'a App,
+            node: &'a Build,
+            depth: usize,
+            is_last_sibling: bool,
+            ancestor_has_more: &[bool],
+            visible_children: &HashMap<&str, Vec<&'a Build>>,
+            all_children_by_branch: &HashMap<&str, Vec<&'a Build>>,
+            visited: &mut HashSet<&'a str>,
+            rows: &mut Vec<BuildTreeRow<'a>>,
+        ) {
+            if !visited.insert(node.id.as_str()) {
+                return;
+            }
+            let all_kids = all_children_by_branch
+                .get(node.branch.as_str())
+                .map(|v| {
+                    v.iter()
+                        .copied()
+                        .filter(|c| c.id != node.id)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let is_integration = !all_kids.is_empty();
+            let total_children = all_kids.len();
+            let mut landed_timestamps = Vec::new();
+            for c in &all_kids {
+                if c.status == "merged" {
+                    landed_timestamps.push(c.updated_at.clone());
+                }
+            }
+            let landed_children = landed_timestamps.len();
+            let collapsed = is_integration && app.collapsed_branches.contains(&node.slug);
+
+            rows.push(BuildTreeRow {
+                build: node,
+                depth,
+                is_last_sibling,
+                ancestor_has_more: ancestor_has_more.to_vec(),
+                is_integration_branch: is_integration,
+                collapsed,
+                landed_children,
+                total_children,
+                landed_timestamps,
+            });
+
+            if collapsed {
+                fn mark_hidden<'a>(
+                    node_id: &'a str,
+                    visible_children: &HashMap<&str, Vec<&'a Build>>,
+                    visited: &mut HashSet<&'a str>,
+                ) {
+                    if let Some(kids) = visible_children.get(node_id) {
+                        for kid in kids {
+                            if visited.insert(kid.id.as_str()) {
+                                mark_hidden(kid.id.as_str(), visible_children, visited);
+                            }
+                        }
+                    }
+                }
+                mark_hidden(node.id.as_str(), visible_children, visited);
+                return;
+            }
+            if let Some(kids) = visible_children.get(node.id.as_str()) {
+                let len = kids.len();
+                let mut next_ancestors = ancestor_has_more.to_vec();
+                if depth > 0 {
+                    next_ancestors.push(!is_last_sibling);
+                }
+                for (idx, kid) in kids.iter().enumerate() {
+                    push_subtree(
+                        app,
+                        kid,
+                        depth + 1,
+                        idx + 1 == len,
+                        &next_ancestors,
+                        visible_children,
+                        all_children_by_branch,
+                        visited,
+                        rows,
+                    );
+                }
+            }
+        }
+
+        let root_len = roots.len();
+        for (idx, root) in roots.into_iter().enumerate() {
+            push_subtree(
+                self,
+                root,
+                0,
+                idx + 1 == root_len,
+                &[],
+                &visible_children,
+                &all_children_by_branch,
+                &mut visited,
+                &mut rows,
+            );
+        }
+
+        for b in visible {
+            if !visited.contains(b.id.as_str()) && visible_ids.contains(b.id.as_str()) {
+                rows.push(BuildTreeRow {
+                    build: b,
+                    depth: 0,
+                    is_last_sibling: true,
+                    ancestor_has_more: Vec::new(),
+                    is_integration_branch: false,
+                    collapsed: false,
+                    landed_children: 0,
+                    total_children: 0,
+                    landed_timestamps: Vec::new(),
+                });
+            }
+        }
+
+        rows
+    }
+
+    /// Closed slot-ownership status vocabulary adapted from Autobuild 1.0:
+    /// color encodes who owes the next move; text says why (or which active agent holds the slot).
+    pub fn build_status_info(&self, b: &Build, is_integration_branch: bool) -> BuildStatusInfo {
+        if b.status == "merged" {
+            return BuildStatusInfo {
+                label: "MERGED".to_string(),
+                tone: StatusTone::Terminal,
+                active_actor: None,
+            };
+        }
+        if b.status == "aborted" {
+            return BuildStatusInfo {
+                label: "ABORTED".to_string(),
+                tone: StatusTone::Terminal,
+                active_actor: None,
+            };
+        }
+
+        if let Some(turn) = self.active_turn_for_build(&b.id) {
+            let role = turn.actor.split(':').next().unwrap_or("agent");
+            let short_role = match role {
+                "plan-reviewer" | "code-reviewer" => "review",
+                "reconciler" => "reconcile",
+                other => other,
+            };
+            return BuildStatusInfo {
+                label: short_role.to_string(),
+                tone: StatusTone::Held,
+                active_actor: Some(turn.actor.clone()),
+            };
+        }
+
+        if b.status == "blocked" {
+            return BuildStatusInfo {
+                label: "BLOCKED".to_string(),
+                tone: StatusTone::Blocked,
+                active_actor: None,
+            };
+        }
+
+        if b.turns_used >= b.turns_budget && b.status != "ready_to_merge" {
+            return BuildStatusInfo {
+                label: "PAUSED".to_string(),
+                tone: StatusTone::Waiting,
+                active_actor: None,
+            };
+        }
+
+        if b.status != "ready_to_merge" && self.queued_build_ids.contains(&b.id) {
+            return BuildStatusInfo {
+                label: "QUEUED".to_string(),
+                tone: StatusTone::Requested,
+                active_actor: None,
+            };
+        }
+
+        if is_integration_branch && b.status != "ready_to_merge" {
+            return BuildStatusInfo {
+                label: "COLLECTING".to_string(),
+                tone: StatusTone::Waiting,
+                active_actor: None,
+            };
+        }
+
+        BuildStatusInfo {
+            label: "WAITING".to_string(),
+            tone: StatusTone::Waiting,
+            active_actor: None,
+        }
+    }
+
+    pub fn selected_build_index(&self) -> Option<usize> {
+        let rows = self.visible_build_rows();
+        let slug = self.selected_build_slug.as_deref()?;
+        rows.iter().position(|r| r.build.slug == slug)
+    }
+
+    /// Channels shown in the Feeds modal sidebar: repo channels first, then build channels
+    /// for visible builds (or currently selected).
+    pub fn visible_channels(&self) -> Vec<&TuiChannelSummary> {
+        let visible_build_channels: Vec<String> = self
+            .visible_builds()
+            .into_iter()
+            .map(|b| build_channel_id(&b.slug))
+            .collect();
+
+        self.channels
+            .iter()
+            .filter(|c| {
+                if c.kind == "repo" || self.show_all_builds {
+                    return true;
+                }
+                if matches!(&self.selected_feed, FeedLoadTarget::Channel(sel) if *sel == c.id) {
+                    return true;
+                }
+                visible_build_channels.iter().any(|bc| bc == &c.id)
+            })
+            .collect()
+    }
+
+    /// Running agents shown under `AGENTS` in the Feeds modal sidebar, plus a sticky finished
+    /// agent while it remains focused.
+    pub fn visible_agents(&self) -> Vec<(&TurnRun, bool)> {
+        let mut out: Vec<(&TurnRun, bool)> =
+            self.active_turn_runs.iter().map(|t| (t, true)).collect();
+
+        if let Some(pinned) = &self.pinned_agent_turn
+            && !out.iter().any(|(t, _)| t.id == pinned.id)
+        {
+            out.push((pinned, false));
+        }
+
+        out
+    }
+
+    /// Flattened navigable items in the Feeds modal sidebar (`CHANNELS` followed by `AGENTS`).
+    pub fn feed_items(&self) -> Vec<FeedItem> {
+        let mut items: Vec<FeedItem> = self
+            .visible_channels()
+            .into_iter()
+            .map(|c| FeedItem::Channel(c.id.clone()))
+            .collect();
+
+        for (turn, running) in self.visible_agents() {
+            items.push(FeedItem::Agent {
+                turn_id: turn.id.clone(),
+                actor: turn.actor.clone(),
+                running,
+            });
+        }
+        items
+    }
+
+    pub fn selected_feed_index(&self) -> Option<usize> {
+        let items = self.feed_items();
+        items
+            .iter()
+            .position(|item| match (item, &self.selected_feed) {
+                (FeedItem::Channel(cid), FeedLoadTarget::Channel(sel)) => cid == sel,
+                (FeedItem::Agent { turn_id, .. }, FeedLoadTarget::Agent(sel)) => turn_id == sel,
+                _ => false,
+            })
+    }
+
+    pub fn active_turn_for_build(&self, build_id: &str) -> Option<&TurnRun> {
+        self.active_turn_runs
+            .iter()
+            .find(|t| t.build_id.as_deref() == Some(build_id))
+    }
+
+    pub fn select_channel(&mut self, channel_id: String) {
+        self.selected_feed = FeedLoadTarget::Channel(channel_id);
+        self.pinned_agent_turn = None;
+        self.feed_scroll = 0;
+        self.feed_follow_bottom = true;
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> AppAction {
+        // Ctrl-C always quits cleanly, even while typing or inside modals.
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
         {
@@ -178,135 +731,662 @@ impl App {
             return AppAction::Quit;
         }
 
-        if key.modifiers.is_empty() && key.code == KeyCode::Char('q') {
-            self.should_quit = true;
-            return AppAction::Quit;
+        if self.feeds_open {
+            return self.handle_feeds_modal_key(key);
+        }
+
+        if self.focus == FocusPane::DirectorInput {
+            return self.handle_director_input_key(key);
+        }
+
+        // Main screen global controls
+        if key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::Char('q') => {
+                    self.should_quit = true;
+                    return AppAction::Quit;
+                }
+                KeyCode::Char('i') | KeyCode::Char('/') => {
+                    self.previous_focus = self.focus;
+                    self.focus = FocusPane::DirectorInput;
+                    if matches!(self.zoom, ZoomPane::Builds | ZoomPane::Briefing) {
+                        self.zoom = ZoomPane::None;
+                    }
+                    self.status_notice = None;
+                    return AppAction::None;
+                }
+                KeyCode::Char('f') => {
+                    self.feeds_open = true;
+                    self.feed_modal_focus = FeedModalFocus::List;
+                    return AppAction::SelectionChanged;
+                }
+                KeyCode::Char('1') => {
+                    self.focus = FocusPane::Builds;
+                    if !matches!(self.zoom, ZoomPane::None | ZoomPane::Builds) {
+                        self.zoom = ZoomPane::None;
+                    }
+                    return AppAction::None;
+                }
+                KeyCode::Char('2') => {
+                    self.focus = FocusPane::Briefing;
+                    if !matches!(self.zoom, ZoomPane::None | ZoomPane::Briefing) {
+                        self.zoom = ZoomPane::None;
+                    }
+                    return AppAction::None;
+                }
+                KeyCode::Char('3') => {
+                    self.focus = FocusPane::DirectorChat;
+                    if !matches!(self.zoom, ZoomPane::None | ZoomPane::DirectorChat) {
+                        self.zoom = ZoomPane::None;
+                    }
+                    return AppAction::None;
+                }
+                KeyCode::Char('z') => {
+                    self.toggle_zoom();
+                    return AppAction::None;
+                }
+                KeyCode::Char('a') => {
+                    if self.focus == FocusPane::Builds {
+                        self.show_all_builds = !self.show_all_builds;
+                        if self.selected_build_index().is_none() {
+                            self.selected_build_slug = self
+                                .visible_build_rows()
+                                .first()
+                                .map(|r| r.build.slug.clone());
+                        }
+                    }
+                    return AppAction::None;
+                }
+                KeyCode::Char(' ') => {
+                    if self.focus == FocusPane::Builds
+                        && let Some(slug) = self.selected_build_slug.clone()
+                        && let Some(b) = self.builds.iter().find(|b| b.slug == slug)
+                        && self.is_integration_branch(b)
+                        && !self.collapsed_branches.remove(&slug)
+                    {
+                        self.collapsed_branches.insert(slug);
+                    }
+                    return AppAction::None;
+                }
+                KeyCode::Char('[') => {
+                    if self.focus == FocusPane::Builds {
+                        self.gantt_window = self.gantt_window.zoom_in();
+                    }
+                    return AppAction::None;
+                }
+                KeyCode::Char(']') => {
+                    if self.focus == FocusPane::Builds {
+                        self.gantt_window = self.gantt_window.zoom_out();
+                    }
+                    return AppAction::None;
+                }
+                KeyCode::Char('g') => {
+                    match self.focus {
+                        FocusPane::Briefing => self.briefing_scroll = 0,
+                        FocusPane::DirectorChat => {
+                            self.director_chat_follow_bottom = false;
+                            self.director_chat_scroll = 0;
+                        }
+                        _ => {}
+                    }
+                    return AppAction::None;
+                }
+                KeyCode::Char('G') => {
+                    match self.focus {
+                        FocusPane::Briefing => self.briefing_scroll = self.briefing_max_scroll,
+                        FocusPane::DirectorChat => {
+                            self.director_chat_follow_bottom = true;
+                            self.director_chat_scroll = self.director_chat_max_scroll;
+                        }
+                        _ => {}
+                    }
+                    return AppAction::None;
+                }
+                _ => {}
+            }
         }
 
         match key.code {
             KeyCode::Tab => {
                 self.focus = match self.focus {
-                    FocusPane::Builds => FocusPane::Channels,
-                    FocusPane::Channels => FocusPane::Detail,
-                    FocusPane::Detail => FocusPane::Builds,
+                    FocusPane::Builds => FocusPane::Briefing,
+                    FocusPane::Briefing => FocusPane::DirectorChat,
+                    FocusPane::DirectorChat | FocusPane::DirectorInput => FocusPane::Builds,
                 };
+                if self.zoom != ZoomPane::None {
+                    self.zoom = match self.focus {
+                        FocusPane::Builds => ZoomPane::Builds,
+                        FocusPane::Briefing => ZoomPane::Briefing,
+                        FocusPane::DirectorChat => ZoomPane::DirectorChat,
+                        FocusPane::DirectorInput => ZoomPane::None,
+                    };
+                }
                 AppAction::None
             }
             KeyCode::BackTab => {
                 self.focus = match self.focus {
-                    FocusPane::Builds => FocusPane::Detail,
-                    FocusPane::Channels => FocusPane::Builds,
-                    FocusPane::Detail => FocusPane::Channels,
+                    FocusPane::Builds => FocusPane::DirectorChat,
+                    FocusPane::Briefing => FocusPane::Builds,
+                    FocusPane::DirectorChat => FocusPane::Briefing,
+                    FocusPane::DirectorInput => FocusPane::Builds,
                 };
-                AppAction::None
-            }
-            KeyCode::Down | KeyCode::Char('j') => self.move_down(),
-            KeyCode::Up | KeyCode::Char('k') => self.move_up(),
-            KeyCode::PageDown => {
-                if self.focus == FocusPane::Detail {
-                    self.detail_scroll = self.detail_scroll.saturating_add(10);
+                if self.zoom != ZoomPane::None {
+                    self.zoom = match self.focus {
+                        FocusPane::Builds => ZoomPane::Builds,
+                        FocusPane::Briefing => ZoomPane::Briefing,
+                        FocusPane::DirectorChat => ZoomPane::DirectorChat,
+                        FocusPane::DirectorInput => ZoomPane::None,
+                    };
                 }
                 AppAction::None
             }
-            KeyCode::PageUp => {
-                if self.focus == FocusPane::Detail {
-                    self.detail_scroll = self.detail_scroll.saturating_sub(10);
+            KeyCode::Esc => {
+                if self.zoom != ZoomPane::None {
+                    self.zoom = ZoomPane::None;
                 }
                 AppAction::None
             }
-            KeyCode::Enter => self.activate_selection(),
+            KeyCode::Down | KeyCode::Char('j') => self.move_down_main(1),
+            KeyCode::Up | KeyCode::Char('k') => self.move_up_main(1),
+            KeyCode::PageDown => self.move_down_main(8),
+            KeyCode::PageUp => self.move_up_main(8),
+            KeyCode::Enter => {
+                if self.focus == FocusPane::Builds
+                    && let Some(slug) = self.selected_build_slug.clone()
+                {
+                    let ch_id = build_channel_id(&slug);
+                    if self.channels.iter().any(|c| c.id == ch_id) {
+                        self.select_channel(ch_id);
+                        self.feeds_open = true;
+                        self.feed_modal_focus = FeedModalFocus::View;
+                        return AppAction::SelectionChanged;
+                    }
+                }
+                AppAction::None
+            }
             _ => AppAction::None,
         }
     }
 
-    fn move_down(&mut self) -> AppAction {
-        match self.focus {
-            FocusPane::Builds => {
-                if self.builds.is_empty() {
+    fn handle_feeds_modal_key(&mut self, key: KeyEvent) -> AppAction {
+        if key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::Char('q') => {
+                    self.should_quit = true;
+                    return AppAction::Quit;
+                }
+                KeyCode::Esc | KeyCode::Char('f') => {
+                    self.feeds_open = false;
+                    return AppAction::SelectionChanged;
+                }
+                KeyCode::Char('r') => {
+                    if matches!(self.selected_feed, FeedLoadTarget::Agent(_)) {
+                        self.agent_raw_mode = !self.agent_raw_mode;
+                        self.feed_follow_bottom = true;
+                    }
                     return AppAction::None;
                 }
-                let next = (self.selected_build + 1).min(self.builds.len() - 1);
-                if next != self.selected_build {
-                    self.selected_build = next;
-                    self.detail_scroll = 0;
-                    self.detail_target = Some(DetailTarget::Build(self.builds[next].slug.clone()));
-                    return AppAction::SelectionChanged;
+                KeyCode::Char('g') => {
+                    if self.feed_modal_focus == FeedModalFocus::View {
+                        self.feed_follow_bottom = false;
+                        self.feed_scroll = 0;
+                    }
+                    return AppAction::None;
+                }
+                KeyCode::Char('G') => {
+                    if self.feed_modal_focus == FeedModalFocus::View {
+                        self.feed_follow_bottom = true;
+                    }
+                    return AppAction::None;
+                }
+                KeyCode::Char('h') | KeyCode::Left => {
+                    self.feed_modal_focus = FeedModalFocus::List;
+                    return AppAction::None;
+                }
+                KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => {
+                    self.feed_modal_focus = FeedModalFocus::View;
+                    return AppAction::None;
+                }
+                _ => {}
+            }
+        }
+
+        match key.code {
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.feed_modal_focus = match self.feed_modal_focus {
+                    FeedModalFocus::List => FeedModalFocus::View,
+                    FeedModalFocus::View => FeedModalFocus::List,
+                };
+                AppAction::None
+            }
+            KeyCode::Down | KeyCode::Char('j') => match self.feed_modal_focus {
+                FeedModalFocus::List => {
+                    let items = self.feed_items();
+                    if items.is_empty() {
+                        return AppAction::None;
+                    }
+                    let curr = self.selected_feed_index().unwrap_or(0);
+                    let next = (curr + 1).min(items.len() - 1);
+                    self.select_feed_item(&items[next])
+                }
+                FeedModalFocus::View => {
+                    self.scroll_feed_view_down(1);
+                    AppAction::None
+                }
+            },
+            KeyCode::Up | KeyCode::Char('k') => match self.feed_modal_focus {
+                FeedModalFocus::List => {
+                    let items = self.feed_items();
+                    if items.is_empty() {
+                        return AppAction::None;
+                    }
+                    let curr = self.selected_feed_index().unwrap_or(0);
+                    let prev = curr.saturating_sub(1);
+                    self.select_feed_item(&items[prev])
+                }
+                FeedModalFocus::View => {
+                    self.scroll_feed_view_up(1);
+                    AppAction::None
+                }
+            },
+            KeyCode::PageDown => {
+                if self.feed_modal_focus == FeedModalFocus::View {
+                    self.scroll_feed_view_down(10);
                 }
                 AppAction::None
             }
-            FocusPane::Channels => {
-                if self.channels.is_empty() {
-                    return AppAction::None;
-                }
-                let next = (self.selected_channel + 1).min(self.channels.len() - 1);
-                if next != self.selected_channel {
-                    self.selected_channel = next;
-                    self.detail_scroll = 0;
-                    self.detail_target =
-                        Some(DetailTarget::Channel(self.channels[next].id.clone()));
-                    return AppAction::SelectionChanged;
+            KeyCode::PageUp => {
+                if self.feed_modal_focus == FeedModalFocus::View {
+                    self.scroll_feed_view_up(10);
                 }
                 AppAction::None
             }
-            FocusPane::Detail => {
-                self.detail_scroll = self.detail_scroll.saturating_add(1);
+            _ => AppAction::None,
+        }
+    }
+
+    fn toggle_zoom(&mut self) {
+        let target = match self.focus {
+            FocusPane::Builds => ZoomPane::Builds,
+            FocusPane::Briefing => ZoomPane::Briefing,
+            FocusPane::DirectorChat => ZoomPane::DirectorChat,
+            FocusPane::DirectorInput => ZoomPane::None,
+        };
+        if self.zoom == target {
+            self.zoom = ZoomPane::None;
+        } else {
+            self.zoom = target;
+        }
+    }
+
+    fn handle_director_input_key(&mut self, key: KeyEvent) -> AppAction {
+        match self.composer.handle_key(key, self.last_composer_width) {
+            ComposerEvent::None => AppAction::None,
+            ComposerEvent::Cancel => {
+                self.focus = self.previous_focus;
                 AppAction::None
+            }
+            ComposerEvent::Submit(text) => {
+                self.focus = FocusPane::DirectorChat;
+                if matches!(self.zoom, ZoomPane::Builds | ZoomPane::Briefing) {
+                    self.zoom = ZoomPane::None;
+                }
+                self.director_chat_follow_bottom = true;
+                self.status_notice = Some("Sent to @director".to_string());
+                AppAction::SendDirectorMessage(text)
             }
         }
     }
 
-    fn move_up(&mut self) -> AppAction {
-        match self.focus {
-            FocusPane::Builds => {
-                if self.builds.is_empty() || self.selected_build == 0 {
-                    return AppAction::None;
-                }
-                self.selected_build -= 1;
-                self.detail_scroll = 0;
-                self.detail_target = Some(DetailTarget::Build(
-                    self.builds[self.selected_build].slug.clone(),
-                ));
-                AppAction::SelectionChanged
-            }
-            FocusPane::Channels => {
-                if self.channels.is_empty() || self.selected_channel == 0 {
-                    return AppAction::None;
-                }
-                self.selected_channel -= 1;
-                self.detail_scroll = 0;
-                self.detail_target = Some(DetailTarget::Channel(
-                    self.channels[self.selected_channel].id.clone(),
-                ));
-                AppAction::SelectionChanged
-            }
-            FocusPane::Detail => {
-                self.detail_scroll = self.detail_scroll.saturating_sub(1);
-                AppAction::None
-            }
+    pub fn handle_paste(&mut self, text: &str) {
+        if !self.feeds_open && self.focus == FocusPane::DirectorInput {
+            self.composer.insert_str(text);
         }
     }
 
-    fn activate_selection(&mut self) -> AppAction {
+    fn scroll_feed_view_up(&mut self, lines: u16) {
+        let base = if self.feed_follow_bottom {
+            self.feed_max_scroll
+        } else {
+            self.feed_scroll.min(self.feed_max_scroll)
+        };
+        self.feed_follow_bottom = false;
+        self.feed_scroll = base.saturating_sub(lines);
+    }
+
+    fn scroll_feed_view_down(&mut self, lines: u16) {
+        if self.feed_follow_bottom {
+            return;
+        }
+        let next = self.feed_scroll.saturating_add(lines);
+        if next >= self.feed_max_scroll {
+            self.feed_scroll = self.feed_max_scroll;
+            self.feed_follow_bottom = true;
+        } else {
+            self.feed_scroll = next;
+        }
+    }
+
+    fn move_down_main(&mut self, scroll_lines: u16) -> AppAction {
         match self.focus {
             FocusPane::Builds => {
-                if let Some(b) = self.builds.get(self.selected_build) {
-                    self.detail_target = Some(DetailTarget::Build(b.slug.clone()));
-                    self.detail_scroll = 0;
-                    self.focus = FocusPane::Detail;
-                    return AppAction::SelectionChanged;
+                let visible: Vec<String> = self
+                    .visible_build_rows()
+                    .into_iter()
+                    .map(|r| r.build.slug.clone())
+                    .collect();
+                if visible.is_empty() {
+                    return AppAction::None;
+                }
+                let curr = self
+                    .selected_build_slug
+                    .as_deref()
+                    .and_then(|s| visible.iter().position(|v| v == s))
+                    .unwrap_or(0);
+                let step = if scroll_lines > 1 {
+                    scroll_lines as usize
+                } else {
+                    1
+                };
+                let next = (curr + step).min(visible.len() - 1);
+                if self.selected_build_slug.as_deref() != Some(visible[next].as_str()) {
+                    self.selected_build_slug = Some(visible[next].clone());
                 }
                 AppAction::None
             }
-            FocusPane::Channels => {
-                if let Some(c) = self.channels.get(self.selected_channel) {
-                    self.detail_target = Some(DetailTarget::Channel(c.id.clone()));
-                    self.detail_scroll = 0;
-                    self.focus = FocusPane::Detail;
-                    return AppAction::SelectionChanged;
+            FocusPane::Briefing => {
+                self.briefing_scroll = self
+                    .briefing_scroll
+                    .saturating_add(scroll_lines)
+                    .min(self.briefing_max_scroll);
+                AppAction::None
+            }
+            FocusPane::DirectorChat => {
+                if !self.director_chat_follow_bottom {
+                    let next = self.director_chat_scroll.saturating_add(scroll_lines);
+                    if next >= self.director_chat_max_scroll {
+                        self.director_chat_scroll = self.director_chat_max_scroll;
+                        self.director_chat_follow_bottom = true;
+                    } else {
+                        self.director_chat_scroll = next;
+                    }
                 }
                 AppAction::None
             }
-            FocusPane::Detail => AppAction::None,
+            FocusPane::DirectorInput => AppAction::None,
+        }
+    }
+
+    fn move_up_main(&mut self, scroll_lines: u16) -> AppAction {
+        match self.focus {
+            FocusPane::Builds => {
+                let visible: Vec<String> = self
+                    .visible_build_rows()
+                    .into_iter()
+                    .map(|r| r.build.slug.clone())
+                    .collect();
+                if visible.is_empty() {
+                    return AppAction::None;
+                }
+                let curr = self
+                    .selected_build_slug
+                    .as_deref()
+                    .and_then(|s| visible.iter().position(|v| v == s))
+                    .unwrap_or(0);
+                let step = if scroll_lines > 1 {
+                    scroll_lines as usize
+                } else {
+                    1
+                };
+                let prev = curr.saturating_sub(step);
+                if self.selected_build_slug.as_deref() != Some(visible[prev].as_str()) {
+                    self.selected_build_slug = Some(visible[prev].clone());
+                }
+                AppAction::None
+            }
+            FocusPane::Briefing => {
+                self.briefing_scroll = self
+                    .briefing_scroll
+                    .min(self.briefing_max_scroll)
+                    .saturating_sub(scroll_lines);
+                AppAction::None
+            }
+            FocusPane::DirectorChat => {
+                let base = if self.director_chat_follow_bottom {
+                    self.director_chat_max_scroll
+                } else {
+                    self.director_chat_scroll.min(self.director_chat_max_scroll)
+                };
+                self.director_chat_follow_bottom = false;
+                self.director_chat_scroll = base.saturating_sub(scroll_lines);
+                AppAction::None
+            }
+            FocusPane::DirectorInput => AppAction::None,
+        }
+    }
+
+    fn select_feed_item(&mut self, item: &FeedItem) -> AppAction {
+        let next_target = match item {
+            FeedItem::Channel(cid) => FeedLoadTarget::Channel(cid.clone()),
+            FeedItem::Agent { turn_id, .. } => FeedLoadTarget::Agent(turn_id.clone()),
+        };
+        if self.selected_feed != next_target {
+            self.selected_feed = next_target;
+            if !matches!(&self.selected_feed, FeedLoadTarget::Agent(tid)
+                if self.pinned_agent_turn.as_ref().is_some_and(|p| p.id == *tid))
+            {
+                self.pinned_agent_turn = None;
+            }
+            self.feed_scroll = 0;
+            self.feed_follow_bottom = true;
+            return AppAction::SelectionChanged;
+        }
+        AppAction::None
+    }
+
+    /// Handles mouse hover, click-to-focus/select, double-click build open, and scroll wheel.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent, hits: &HitRegions) -> AppAction {
+        let pos = Position::new(mouse.column, mouse.row);
+
+        if self.feeds_open {
+            return self.handle_feeds_modal_mouse(mouse, pos, hits);
+        }
+
+        match mouse.kind {
+            MouseEventKind::Moved => {
+                self.hovered_feed_item = None;
+                self.hovered_build_slug =
+                    hits.builds_pane.filter(|r| r.contains(pos)).and_then(|_| {
+                        hits.build_rows
+                            .iter()
+                            .find(|(y, _)| *y == mouse.row)
+                            .map(|(_, slug)| slug.clone())
+                    });
+                AppAction::None
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if hits.director_input_pane.is_some_and(|r| r.contains(pos)) {
+                    if self.focus != FocusPane::DirectorInput {
+                        self.previous_focus = self.focus;
+                        self.focus = FocusPane::DirectorInput;
+                        self.status_notice = None;
+                    }
+                    if let Some(geom) = &hits.composer_geometry {
+                        self.composer.set_cursor_from_click(pos, geom);
+                    }
+                    return AppAction::None;
+                }
+                if hits.briefing_pane.is_some_and(|r| r.contains(pos)) {
+                    self.focus = FocusPane::Briefing;
+                    return AppAction::None;
+                }
+                if hits.director_chat_pane.is_some_and(|r| r.contains(pos)) {
+                    self.focus = FocusPane::DirectorChat;
+                    return AppAction::None;
+                }
+                if hits.builds_pane.is_some_and(|r| r.contains(pos)) {
+                    self.focus = FocusPane::Builds;
+                    if let Some((_, slug)) = hits.build_rows.iter().find(|(y, _)| *y == mouse.row) {
+                        let slug = slug.clone();
+                        let now = Instant::now();
+                        let is_double_click =
+                            self.last_build_click
+                                .as_ref()
+                                .is_some_and(|(prev_slug, prev_at)| {
+                                    prev_slug == &slug
+                                        && now.duration_since(*prev_at) <= DOUBLE_CLICK_WINDOW
+                                });
+                        self.selected_build_slug = Some(slug.clone());
+                        if is_double_click {
+                            self.last_build_click = None;
+                            let ch_id = build_channel_id(&slug);
+                            if self.channels.iter().any(|c| c.id == ch_id) {
+                                self.select_channel(ch_id);
+                                self.feeds_open = true;
+                                self.feed_modal_focus = FeedModalFocus::View;
+                                return AppAction::SelectionChanged;
+                            }
+                        } else {
+                            self.last_build_click = Some((slug, now));
+                        }
+                    }
+                    return AppAction::None;
+                }
+                AppAction::None
+            }
+            MouseEventKind::ScrollUp => {
+                if hits.briefing_pane.is_some_and(|r| r.contains(pos)) {
+                    self.briefing_scroll = self
+                        .briefing_scroll
+                        .min(hits.briefing_max_scroll)
+                        .saturating_sub(3);
+                } else if hits.director_chat_pane.is_some_and(|r| r.contains(pos)) {
+                    let base = if self.director_chat_follow_bottom {
+                        hits.director_chat_max_scroll
+                    } else {
+                        self.director_chat_scroll.min(hits.director_chat_max_scroll)
+                    };
+                    self.director_chat_follow_bottom = false;
+                    self.director_chat_scroll = base.saturating_sub(3);
+                } else if hits.builds_pane.is_some_and(|r| r.contains(pos)) {
+                    let prev_focus = self.focus;
+                    self.focus = FocusPane::Builds;
+                    self.move_up_main(1);
+                    self.focus = prev_focus;
+                }
+                AppAction::None
+            }
+            MouseEventKind::ScrollDown => {
+                if hits.briefing_pane.is_some_and(|r| r.contains(pos)) {
+                    self.briefing_scroll = self
+                        .briefing_scroll
+                        .saturating_add(3)
+                        .min(hits.briefing_max_scroll);
+                } else if hits.director_chat_pane.is_some_and(|r| r.contains(pos)) {
+                    if !self.director_chat_follow_bottom {
+                        let next = self.director_chat_scroll.saturating_add(3);
+                        if next >= hits.director_chat_max_scroll {
+                            self.director_chat_scroll = hits.director_chat_max_scroll;
+                            self.director_chat_follow_bottom = true;
+                        } else {
+                            self.director_chat_scroll = next;
+                        }
+                    }
+                } else if hits.builds_pane.is_some_and(|r| r.contains(pos)) {
+                    let prev_focus = self.focus;
+                    self.focus = FocusPane::Builds;
+                    self.move_down_main(1);
+                    self.focus = prev_focus;
+                }
+                AppAction::None
+            }
+            _ => AppAction::None,
+        }
+    }
+
+    fn handle_feeds_modal_mouse(
+        &mut self,
+        mouse: MouseEvent,
+        pos: Position,
+        hits: &HitRegions,
+    ) -> AppAction {
+        match mouse.kind {
+            MouseEventKind::Moved => {
+                self.hovered_build_slug = None;
+                self.hovered_feed_item =
+                    hits.modal_sidebar
+                        .filter(|r| r.contains(pos))
+                        .and_then(|_| {
+                            hits.modal_feed_rows
+                                .iter()
+                                .find(|(y, _)| *y == mouse.row)
+                                .map(|(_, item)| item.clone())
+                        });
+                AppAction::None
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                // Clicking the `← Builds` pill in the top bar returns to Build mode.
+                if hits.back_to_builds.is_some_and(|r| r.contains(pos)) {
+                    self.feeds_open = false;
+                    self.hovered_feed_item = None;
+                    return AppAction::SelectionChanged;
+                }
+                if hits.modal_sidebar.is_some_and(|r| r.contains(pos)) {
+                    self.feed_modal_focus = FeedModalFocus::List;
+                    if let Some((_, item)) =
+                        hits.modal_feed_rows.iter().find(|(y, _)| *y == mouse.row)
+                    {
+                        return self.select_feed_item(&item.clone());
+                    }
+                    return AppAction::None;
+                }
+                if hits.modal_view.is_some_and(|r| r.contains(pos)) {
+                    self.feed_modal_focus = FeedModalFocus::View;
+                    return AppAction::None;
+                }
+                AppAction::None
+            }
+            MouseEventKind::ScrollUp => {
+                if hits.modal_sidebar.is_some_and(|r| r.contains(pos)) {
+                    let items = self.feed_items();
+                    if !items.is_empty() {
+                        let curr = self.selected_feed_index().unwrap_or(0);
+                        let prev = curr.saturating_sub(1);
+                        return self.select_feed_item(&items[prev]);
+                    }
+                } else if hits.modal_view.is_some_and(|r| r.contains(pos)) {
+                    let base = if self.feed_follow_bottom {
+                        hits.modal_view_max_scroll
+                    } else {
+                        self.feed_scroll.min(hits.modal_view_max_scroll)
+                    };
+                    self.feed_follow_bottom = false;
+                    self.feed_scroll = base.saturating_sub(3);
+                }
+                AppAction::None
+            }
+            MouseEventKind::ScrollDown => {
+                if hits.modal_sidebar.is_some_and(|r| r.contains(pos)) {
+                    let items = self.feed_items();
+                    if !items.is_empty() {
+                        let curr = self.selected_feed_index().unwrap_or(0);
+                        let next = (curr + 1).min(items.len() - 1);
+                        return self.select_feed_item(&items[next]);
+                    }
+                } else if hits.modal_view.is_some_and(|r| r.contains(pos))
+                    && !self.feed_follow_bottom
+                {
+                    let next = self.feed_scroll.saturating_add(3);
+                    if next >= hits.modal_view_max_scroll {
+                        self.feed_scroll = hits.modal_view_max_scroll;
+                        self.feed_follow_bottom = true;
+                    } else {
+                        self.feed_scroll = next;
+                    }
+                }
+                AppAction::None
+            }
+            _ => AppAction::None,
         }
     }
 }
@@ -389,6 +1469,7 @@ fn parse_single_key(token: &str) -> Result<KeyEvent> {
         "esc" | "escape" => Ok(make_key(KeyCode::Esc, KeyModifiers::NONE)),
         "space" => Ok(make_key(KeyCode::Char(' '), KeyModifiers::NONE)),
         "backspace" => Ok(make_key(KeyCode::Backspace, KeyModifiers::NONE)),
+        "delete" | "del" => Ok(make_key(KeyCode::Delete, KeyModifiers::NONE)),
         "up" => Ok(make_key(KeyCode::Up, KeyModifiers::NONE)),
         "down" => Ok(make_key(KeyCode::Down, KeyModifiers::NONE)),
         "left" => Ok(make_key(KeyCode::Left, KeyModifiers::NONE)),

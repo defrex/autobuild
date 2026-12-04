@@ -14,7 +14,8 @@ The repository owner or engineer driving Autobuild.
 The single repository-wide coordinating agent and primary interface for the user.
 - **Scope:** Across the whole repository and all active builds.
 - **Owns:**
-  - Conversing with the user to decide what to build next, groom work, and report progress.
+  - Conversing with the user in `#general` to decide what to build next, groom work, and report progress.
+  - Maintaining the user-facing **Briefing** (`NEEDS YOUR INPUT` and `FYI` summary pinned on `#general`) so the human always has an up-to-date control summary without scanning internal build channels.
   - Dispatching tickets to new builds (either on user instruction or in response to intake triggers).
   - Cross-build awareness: spotting contention, shared breakages, or priority shifts across parallel builds.
   - **Merge authority:** Coordinating landing order onto the target branch, holding fast builds so slow or conflict-prone builds can rebase, re-verify, and land without merge thrash.
@@ -58,6 +59,9 @@ Ephemeral, task-focused agents spawned by a Build Lead inside a build's worktree
 | **Thread** | A scoped sub-conversation under a message in a channel (e.g., a plan-review round, a code-review discussion, or an acceptance investigation). |
 | **Ticket** | A unit of work tracked in the repository's ticket source (e.g., GitHub Issues, local files, Linear — adapter-defined). |
 | **Build** | One active attempt to deliver a Ticket onto a target branch. A Build combines a structured **Build record** (`status`, `stage`, `summary`, `ticket`, `target_branch`, `branch`, `pr`, `verify_sha`, `verify_status`, `blocked_reason`, `budget`), a Git branch + worktree, a `#build-<slug>` channel, and a Build Lead. Structured fields on the Build record power ticket-centric UIs directly without event-sourced reducers. |
+| **Integration Branch** | A parent Build whose Git branch serves as the `target_branch` for one or more related child Builds, collecting their landed changes before verifying and merging the combined effort onto the repository's base branch. |
+| **Optimization Branch** | *(Planned)* A specialized Build branch running iterative benchmark/metric-driven improvement loops against a target branch before landing. |
+| **Briefing** | The structured, Director-maintained summary pinned to `#general` (`NEEDS YOUR INPUT` and `FYI` sections) that serves as the human's primary at-a-glance status and decision surface. |
 | **Receipt** | A tamper-evident **Verify Receipt** emitted by the deterministic `ab verify` wrapper, recording the exact commands executed, exit codes, timestamps, log references, and the exact Git commit/tree SHA verified. |
 | **Lease** | A deterministic, time-bounded lock enforced by the Board to prevent races — e.g., claiming a Ticket so two builds cannot start for it, or holding the merge lock on a target branch. |
 | **Wake** | A durable trigger queued by the Board that starts or resumes an agent turn. Wakes come from `@mentions`/messages, specialist completions, ticket triggers, or **Timers**. |

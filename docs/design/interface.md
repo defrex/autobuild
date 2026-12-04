@@ -25,34 +25,35 @@ This gives instant, O(active builds) dashboard rendering alongside live turn str
 
 ---
 
-## 2. Two Views, One Surface (Message-First Control)
+## 2. Native TUI Layout & Interaction Model (Mission Control)
 
-### Ticket-Centric Overview
-- Lists active, waiting, blocked, ready-to-merge, and recently completed builds from **Build records**, plus open local tickets.
-- Surfaces key signals at a glance:
-  - Build slug & ticket link
-  - Current stage & one-line Lead summary
-  - Active running agents (live presence indicator: e.g., `code-reviewer running · 1m 20s`, clickable to open its live stream)
-  - Verify status badge (green only when `verify_sha == head_sha`)
-  - Turn budget progress (`turns_used / turns_budget`) and token/duration totals
-  - Merge queue status & pending escalations
-- Selecting any build opens its `#build-<slug>` channel alongside its Build metadata, Verify Receipts, Specialist jobs, and Turn Runs inspector.
+The default native TUI (`src/tui/`) treats the **Director** as the primary human interface and keeps internal agent channels out of the user's face unless explicitly inspected.
 
-### Channel / Slack-Like View
-- Left sidebar: repo-wide channels (`#general`, `#intake`, `#merges`, `#escalations`) and active/recent `#build-<slug>` channels with unread and attention badges.
-- Main pane: threaded conversation showing human and agent messages, markdown rendering, inline structured pills/cards for attachments (`receipt`, `artifact`, `commit`, `ticket`), and live activity cards for currently executing turns in that build.
-- **Message-first control surface (v1):** Both the TUI and Web UI intentionally keep mutations minimal and agent-led. Posting a message or thread reply as `user` in any channel is the primary control surface — writing directly to the Board and enqueuing the appropriate Wake (`@director`, `@lead`, etc.). Operational actions (creating tickets, starting builds, approving merges, topping up budgets, aborting builds) remain delegated to the **Director** agent via conversation (or the `ab` CLI) rather than bespoke UI action buttons.
+### Build Mode (Home Screen)
+- **Top bar:** `Autobuild 2.0` (plus `[FIXTURE: <scenario>]` in fixture mode and `[Web: <url>]` when `--web` is active) on the left; ticket pipeline summary (`<N> active · <M> queued · <K> triage`) on the right.
+- **Builds Gantt pane (top, full-width):**
+  - Displays active builds (plus a focused build if it just finished; `a` toggles completed/merged builds) in a clean `BUILD | STATUS | <timeline>` layout.
+  - **Integration branches (`◈`):** Child builds whose `target_branch` matches a parent build's `branch` group underneath the parent with `(landed/total)` counts, collapsible via `Space`, and green `◆` child-landing markers on the parent's timeline.
+  - **Closed slot-ownership `STATUS` vocabulary:** Active running agents show green text (slot held) with a phase-colored `●` dot (`● planner`, `● review`, `● coder`, `● tester`, `● lead`, `● reconcile`); other states encode who owes the next move: cyan `QUEUED`, amber `COLLECTING` / `WAITING` / `PAUSED`, red `BLOCKED`, dim `MERGED` / `ABORTED`.
+  - **Wall-clock Gantt timeline (`right = NOW`):** Phase-colored bars from real `turn_runs` (`● plan`, `● review`, `● code`, `● test`), blocked/wait tails (`▒` / `░`), and `[` / `]` timeline window zoom (`5m`..`4h` / `auto`).
+- **Responsive Director surface (bottom):** Renders side-by-side when terminal width `>= 96` (`46%` Briefing | `54%` `@director` chat + composer) and stacks vertically on narrower terminals.
+  - **Briefing pane:** Renders `#general`'s `pinned_summary`, highlighting `NEEDS YOUR INPUT` (numbered action items) and `FYI` sections maintained by the Director so the user sees what needs attention without scanning chat logs.
+  - **`@director` chat & inline composer:** Shows live `#general` conversation alongside Director presence (`● working` or `○ idle · last seen HH:MM`) and an auto-expanding, word-wrapping multi-line composer (`Message @director`) directly below the chat column. This is the single human message input in the TUI; sending posts as `user` to `#general` and wakes `director`.
 
-### Live Turn Stream & Artifact Inspector
-- Selecting any active turn (or historical `turn_run`) opens the **Turn Inspector**:
-  - Streams live output (direct file tailing in the TUI; SSE in the Web UI) while the turn is running, with automatic scroll-follow and elapsed timer.
-  - Parses runner JSON streams (`agy` `stream-json`, `codex` `--json`, `claude` stream JSON) into readable activity entries (assistant text deltas, tool invocations/results, thinking/status updates, final token usage) with a **Raw Log** toggle showing exact stdout/stderr.
-- Selecting any Verify Receipt badge opens the **Receipt Inspector** displaying commit/tree SHA, per-command exit codes/durations, and the full verification log.
+### Full-Screen Feed Mode (Read-Only Inspector)
+- Toggled via `f`, `Enter`, or double-clicking a build row (returning via `Esc`, `f`, or clicking `[← Builds]`).
+- Lists `CHANNELS` (`#general`, `#intake`, `#merges`, `#escalations`, active `#build-<slug>`) followed by currently running `AGENTS` (`@role:slug` with elapsed timers; a focused running agent stays pinned as `○ … done` until the user switches feeds).
+- **Zero passive unread/attention badges:** Internal channels carry no unread numbers or `!` indicators in the TUI — the Director owns triaging channel activity and surfacing anything that genuinely needs human input in the **Briefing**.
+- Selecting an `@agent` tails its live transcript file directly (parsed activity events with `r` toggling raw stdout/stderr).
 
-### Unread & Notification Ergonomics
-- Unread counts per channel are computed from `actor_cursors` for `user` and advanced when the user views/acknowledges a channel (`Service` / `Board` cursor update directly in the TUI; `POST /api/channels/:id/ack` in the Web UI).
-- `#escalations`, `#merges`, and direct `@user` mentions receive high-priority attention badges in the sidebar.
-- In the opt-in Web UI, browser `Notification` API alerts notify the user when the browser tab is unfocused and a new `#escalations` message or `@user` mention arrives.
+### Controls, Mouse & Focus Ergonomics
+- **Global vs. pane-specific controls:** The bottom footer shows only keys that work everywhere in the current mode (`Tab: pane  i: @director  f: feeds  z: zoom  q: quit` in Build mode; `Tab: pane  Esc/f: builds  q: quit` in Feed mode). Pane-specific controls (`↑/↓ select`, `Enter feed`, `Space fold`, `a completed`, `[/] window`, `↑/↓ scroll`, `r raw/parsed`) are rendered muted on each pane's own bottom border only where applicable.
+- **Per-pane zoom (`z`):** Zooms whichever pane is focused (`Builds`, `Briefing`, or `@director` chat + composer) to fill the screen (`z` or `Esc` restores).
+- **Mouse & paste:** Full mouse support (row hover, click-to-focus, click-to-place composer cursor, double-click build to open its feed, scroll wheel over any pane) plus bracketed paste in the composer.
+
+### Opt-In Web UI (`--web`)
+- Retains the dual Ticket Overview + Slack-like Channel view over `/api/*` + SSE, including per-channel `user` unread/attention badges (`POST /api/channels/:id/ack`), Verify Receipt inspector, and optional browser notifications.
+- **Message-first control surface:** Both TUI and Web UI keep operational mutations agent-led — the human steers work by messaging agents rather than clicking bespoke merge/abort buttons.
 
 ---
 
@@ -139,4 +140,4 @@ All endpoints live under `/api/` and are backed by the internal Rust `Service` /
 ## 5. Deferred (`[OPEN]`)
 
 - **External chat bridges (e.g., Slack):** Deferred until local TUI / Web UI usage proves whether an external bridge is still needed.
-- **Interactive Director bridge vs. Reactive Director:** With `#general` live in the TUI and Web UI, switching `[director].mode = "reactive"` lets users direct builds entirely through the UI; whether to also mirror an interactive CLI Director session into `#general` remains `[OPEN]`.
+- **Interactive Director deprecation:** External interactive Director mode was a temporary bootstrap bridge; once the reactive Director reliably maintains the Briefing and handles user conversation directly in `#general`, external interactive Director mode can be deprecated (while still allowing external agents to post messages to the Board to coordinate with the Director).
