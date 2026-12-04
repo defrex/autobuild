@@ -91,4 +91,55 @@ describe('dispatchTriggerFromEnv', () => {
     expect(message).toBe('dispatch trigger answered 503')
     expect(message).not.toContain(secret)
   })
+
+  test('timeout timer is cleared on settlement and aborts the signal when it fires', async () => {
+    const active = new Map<number, { handler: () => void; ms: number }>()
+    let nextId = 1
+    const timers = {
+      setTimeout(handler: () => void, ms: number): unknown {
+        const id = nextId++
+        active.set(id, { handler, ms })
+        return id
+      },
+      clearTimeout(handle: unknown): void {
+        active.delete(handle as number)
+      },
+    }
+
+    const okTrigger = dispatchTriggerFromEnv(
+      { CRON_SECRET: 'cron-secret', AB_DISPATCHER_ORIGIN: 'https://hosted.example' },
+      {
+        timers,
+        fetch: (async () =>
+          Response.json({ ok: true }, { status: 202 })) as unknown as typeof fetch,
+      },
+    )
+    await okTrigger!.start(REPO)
+    expect(active.size).toBe(0)
+
+    let capturedSignal: AbortSignal | undefined
+    const stalledTrigger = dispatchTriggerFromEnv(
+      { CRON_SECRET: 'cron-secret', AB_DISPATCHER_ORIGIN: 'https://hosted.example' },
+      {
+        timers,
+        timeoutMs: 1234,
+        fetch: ((_input: RequestInfo | URL, init?: RequestInit) => {
+          capturedSignal = init?.signal ?? undefined
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(init.signal!.reason), {
+              once: true,
+            })
+          })
+        }) as typeof fetch,
+      },
+    )
+    const pending = stalledTrigger!.start(REPO)
+    expect(active.size).toBe(1)
+    const [entry] = [...active.values()]
+    expect(entry!.ms).toBe(1234)
+    entry!.handler()
+    await expect(pending).rejects.toMatchObject({ name: 'TimeoutError' })
+    expect(capturedSignal?.aborted).toBe(true)
+    expect(active.size).toBe(0)
+  })
 })

@@ -25,11 +25,28 @@ export interface DispatchTrigger {
   start(repo: string): Promise<void>
 }
 
+export interface DispatchTriggerTimers {
+  setTimeout(handler: () => void, ms: number): unknown
+  clearTimeout(handle: unknown): void
+}
+
+const DEFAULT_TIMERS: DispatchTriggerTimers = {
+  setTimeout(handler, ms) {
+    const timer = setTimeout(handler, ms)
+    ;(timer as { unref?: () => void }).unref?.()
+    return timer
+  },
+  clearTimeout(handle) {
+    clearTimeout(handle as ReturnType<typeof setTimeout>)
+  },
+}
+
 export function dispatchTriggerFromEnv(
   env: HostedStoreEnv,
   deps?: {
     fetch?: typeof fetch
     timeoutMs?: number
+    timers?: DispatchTriggerTimers
     report?: (error: unknown) => void
   },
 ): DispatchTrigger | undefined {
@@ -37,6 +54,7 @@ export function dispatchTriggerFromEnv(
   const cronSecret = env.CRON_SECRET!.trim()
   const fetchImpl = deps?.fetch ?? fetch
   const timeoutMs = deps?.timeoutMs ?? DEFAULT_TRIGGER_TIMEOUT_MS
+  const timers = deps?.timers ?? DEFAULT_TIMERS
 
   type Resolved = { selection: ReturnType<typeof dispatcherSelection>; origin: string }
   let resolved: Resolved | null | undefined
@@ -73,20 +91,29 @@ export function dispatchTriggerFromEnv(
       if (config === null) {
         throw new Error('hosted dispatcher trigger configuration is invalid')
       }
-      const response = await fetchImpl(
-        `${config.origin}/api/dispatch?repository=${encodeURIComponent(repo)}`,
-        {
-          method: 'GET',
-          headers: {
-            authorization: `Bearer ${cronSecret}`,
-            'user-agent': 'autobuild-webhook-trigger',
-          },
-          signal: AbortSignal.timeout(timeoutMs),
-        },
+      const controller = new AbortController()
+      const timer = timers.setTimeout(
+        () => controller.abort(new DOMException('dispatch trigger timed out', 'TimeoutError')),
+        timeoutMs,
       )
-      await response.body?.cancel().catch(() => {})
-      if (!response.ok) {
-        throw new Error(`dispatch trigger answered ${response.status}`)
+      try {
+        const response = await fetchImpl(
+          `${config.origin}/api/dispatch?repository=${encodeURIComponent(repo)}`,
+          {
+            method: 'GET',
+            headers: {
+              authorization: `Bearer ${cronSecret}`,
+              'user-agent': 'autobuild-webhook-trigger',
+            },
+            signal: controller.signal,
+          },
+        )
+        await response.body?.cancel().catch(() => {})
+        if (!response.ok) {
+          throw new Error(`dispatch trigger answered ${response.status}`)
+        }
+      } finally {
+        timers.clearTimeout(timer)
       }
     },
   }
