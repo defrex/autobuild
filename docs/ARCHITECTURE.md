@@ -114,6 +114,7 @@ Moving coordination into agents trades deterministic rigidity for adaptability. 
 
 ## 5. Post-Bootstrap Roadmap (`[OPEN]`)
 
-The local-first core (SQLite Board, reactive Director + Briefing workflow, opt-in interactive Director, reactive Build Leads, local Git merges, native TUI, and opt-in local Web UI) is self-hosting. Post-bootstrap extensions:
-- **External forge & ticket adapters:** GitHub PR creation/merge and GitHub Issues / Linear via out-of-process stdio/HTTP/MCP boundaries.
+The local-first core (SQLite Board, reactive Director + Briefing workflow, opt-in interactive Director, reactive Build Leads, local Git merges, native TUI, and opt-in local Web UI) is self-hosting. The out-of-process stdio NDJSON ticket adapter protocol and first-party GitHub Issues adapter (`ab-tickets-github`) are decided in [`design/tickets.md`](design/tickets.md) and [`decisions/008-ticket-adapters.md`](decisions/008-ticket-adapters.md). Remaining post-bootstrap extensions:
+- **External forge adapters:** GitHub PR creation/merge via out-of-process boundaries.
+- **Additional ticket adapters:** Linear, webhook-backed server adapters, and custom tracker adapters over the same stdio NDJSON protocol.
 - **MCP server facade:** Exposing the Board's internal Rust service layer over MCP for non-shell agent environments.

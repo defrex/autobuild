@@ -30,7 +30,7 @@ This gives instant, O(active builds) dashboard rendering alongside live turn str
 The default native TUI (`src/tui/`) treats the **Director** as the primary human interface and keeps internal agent channels out of the user's face unless explicitly inspected.
 
 ### Build Mode (Home Screen)
-- **Top bar:** `Autobuild 2.0` (plus `[FIXTURE: <scenario>]` in fixture mode and `[Web: <url>]` when `--web` is active) on the left; ticket pipeline summary (`<N> active · <M> queued · <K> triage`) on the right.
+- **Top bar:** `Autobuild 2.0` (plus `[FIXTURE: <scenario>]` in fixture mode and `[Web: <url>]` when `--web` is active) on the left; ticket pipeline summary (`<N> active · <M> queued · <K> triage`, excluding `icebox` parked items from `triage` and `queued`) on the right.
 - **Builds Gantt pane (top, full-width):**
   - Displays active builds (`a` toggles completed/merged builds) in a clean `BUILD | STATUS | <timeline>` layout. A selected build that finishes while the Builds pane is focused stays sticky until selection moves or focus leaves the Builds pane, at which point it disappears and selection falls back to the first active build.
   - **Integration branches (`◈`):** Child builds whose `target_branch` matches a parent build's `branch` group underneath the parent with `(landed/total)` counts, collapsible via `Space`, and green `◆` child-landing markers on the parent's timeline.

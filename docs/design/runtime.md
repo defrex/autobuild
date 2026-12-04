@@ -162,5 +162,6 @@ runner = "codex"
 
 ## 7. `[OPEN]` Post-Bootstrap Extensions
 
-- **Out-of-process extension protocol:** Define the stdio JSON / HTTP contract for external ticket sources (GitHub Issues, Linear), custom runners, and forge adapters once the local bootstrap is self-hosting.
-- **Native CLI session resume:** Evaluate opt-in session resumption for prompt-cache savings once fresh-turn baselines are measured.
+- **Out-of-process ticket adapters (decided):** Specified in [`design/tickets.md`](tickets.md) and [`decisions/008-ticket-adapters.md`](../decisions/008-ticket-adapters.md) (stdio JSON-RPC 2.0 NDJSON bridge with adapter-owned ingestion pushing events to the `ab up` supervisor, starting with `ab-tickets-github`).
+- **Out-of-process custom runners & forge adapters (`[OPEN]`):** Define analogous out-of-process contracts for custom agent runners and GitHub PR creation/merge once ticket adapters stabilize.
+- **Native CLI session resume (`[OPEN]`):** Evaluate opt-in session resumption for prompt-cache savings once fresh-turn baselines are measured.

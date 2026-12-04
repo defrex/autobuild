@@ -1,0 +1,304 @@
+# Design: Ticket Primitives, Stdio Adapter Protocol & GitHub Issues Adapter
+
+Autobuild 2.0 treats **Ticket** concepts (lifecycle states, labels, priority, assignees, blockers, and integration trees) as first-class, storage-agnostic primitives in core, while delegating external tracker persistence and ingestion to out-of-process adapters over a line-delimited JSON-RPC 2.0 (`stdin`/`stdout`) bridge (see [ADR 008](../decisions/008-ticket-adapters.md) and [ADR 004](../decisions/004-implementation-stack.md)).
+
+---
+
+## 1. Canonical Ticket Primitives
+
+Every ticket in Autobuild — whether stored locally in `.autobuild/board.db` (`source = "local"`) or backed by an external adapter (`source = "github"` or `source = "command"`) — uses the same canonical model:
+
+| Field | Type | Default / Semantics |
+|---|---|---|
+| `id` | `string` | Source-assigned canonical ID (e.g. `T-1` for `local`, `#42` for `github`). Adapters normalize user inputs (e.g. `42`, `#42`, `gh#42` → `#42`). |
+| `title` | `string` | Short human-readable summary. |
+| `body` | `string` | Markdown spec (context, requirements, acceptance criteria, out of scope). |
+| `status` | `enum` | One of `triage`, `icebox`, `ready`, `in_progress`, `done`, `closed`. |
+| `target_branch` | `string` | Target Git branch (defaults to repository `base_branch` when not overridden by the source/ticket). |
+| `labels` | `string[]` | Ordinary user-visible labels (excludes adapter-internal managed labels such as state/priority/kind markers). |
+| `priority` | `enum` | One of `urgent`, `high`, `normal`, `low` (default `normal`). |
+| `assignees` | `string[]` | Deduplicated list of assigned user handles (empty by default). |
+| `blocked_by` | `string[]` | Canonical IDs of prerequisite tickets blocking this ticket. |
+| `blockers_resolved` | `bool` | `true` when every entry in `blocked_by` is resolved (`done`), `false` otherwise. |
+| `unresolved_blockers` | `string[]` | Subset of `blocked_by` not yet resolved (may include foreign/cross-repo IDs on adapters that support them). |
+| `kind` | `enum` | `work` (default — individual deliverable ticket) or `node` (integration-branch parent ticket). |
+| `parent_id` | `string \| null` | Optional canonical ID of the `node` ticket this ticket targets for integration. |
+| `external_url` | `string \| null` | Optional canonical web URL for external tracker tickets (e.g. GitHub issue HTML URL). |
+| `created_at` | `string` (RFC 3339) | Creation timestamp. |
+| `updated_at` | `string` (RFC 3339) | Last modification timestamp. |
+
+### Lifecycle Status Semantics
+
+- **`triage`**: Newly filed or reopened work awaiting grooming by the User / Director.
+- **`icebox`**: Explicitly parked or deferred ideas kept out of active `triage` and `ready` queues until intentionally revived. `icebox` tickets do not inflate `triage`, `queued`, or `open` active-pipeline counts, and never trigger `#intake` Director wakes.
+- **`ready`**: Groomed, buildable spec eligible for intake and dispatch (subject to `ready_labels`, `ready_assignee`, and resolved blockers).
+- **`in_progress`**: Claimed by an active Build (`ab build start` transitions `ready` → `in_progress`; `ab build abort` resets `in_progress` → `ready`).
+- **`done`**: Delivered and merged (`ab merge approve` transitions the linked ticket → `done`). Resolves downstream blockers.
+- **`closed`**: Cancelled, duplicate, or not planned. Never eligible for dispatch and never resolves a blocker.
+
+### Auto-Applied Creation Labels (`create_labels`)
+
+Repositories sharing a tracker between human-filed reports and Autobuild-filed tickets can configure `[tickets].create_labels` (e.g. `create_labels = ["autobuild"]`):
+
+- **Where applied:** Every ticket created through Autobuild (`ab ticket create` / `Service::ticket_create`).
+- **Union semantics:** Explicit `--labels` passed to `ab ticket create` are preserved and unioned with `create_labels` (deduplicated case-insensitively); neither replaces the other.
+- **Not a ready gate by itself:** `create_labels` are ordinary labels and only satisfy `ready_labels` if listed in both. When pairing `create_labels = ["autobuild"]` with `github`, teams should set `ready_labels` explicitly (`[]` to remove the label gate, or a distinct readiness label such as `["autobuild-ready"]`) if they do not want every Autobuild-created ticket to pass `ready_labels` automatically.
+- **Validation:** Blank or whitespace-padded entries fail config validation. Adapters additionally refuse reserved managed label names (e.g., `autobuild:*`, `priority:*`, `node` on `github`).
+
+---
+
+## 2. Configuration (`[tickets]` in `autobuild.toml`)
+
+```toml
+[tickets]
+source = "local"                 # "local" (default) | "github" | "command"
+# command = ["my-adapter"]       # required when source = "command"; optional override for "github"
+create_labels = []               # labels auto-applied to every ticket created by Autobuild
+ready_labels = []                # optional readiness gate (all listed labels required for intake)
+# create_assignee = "me"         # optional default assignee on Autobuild-created tickets
+# ready_assignee = "me"          # optional assignee filter for ready intake
+intake_wake = true               # whether newly ready intake events auto-wake reactive Director
+poll_interval_seconds = 30       # hint passed to polling adapters (e.g. github)
+
+[tickets.github]
+# repo = "owner/name"            # optional; defaults to parsing git remote `origin`
+# state_labels = { icebox = "icebox", ready = "ready", in_progress = "in-progress" }
+```
+
+### Configuration Rules & Validation
+- Omitting `[tickets]` defaults to `source = "local"`, zero subprocesses, and exact backward compatibility with existing 2.0 repos.
+- `source = "command"` requires a non-empty `command` array (`command[0]` executable + args).
+- `source = "github"` resolves the companion `ab-tickets-github` binary in the same directory as the running `ab` binary first, then on `PATH` (unless `command` overrides it).
+- `poll_interval_seconds` must be `>= 5` (validated in `Config::validate`).
+- `create_labels` and `ready_labels` entries must be non-empty and trimmed (`entry == entry.trim()`).
+- Unknown-key warnings (`config_warnings_from_bytes`) recognize `[tickets]` and `[tickets.github]` and emit targeted 1.x → 2.0 migration hints for camelCase 1.x keys (`createLabels` → `create_labels`, `readyLabels` → `ready_labels`, `readyAssignee` → `ready_assignee`, `createAssignee` → `create_assignee`, `readyState` / `claimedState` / `doneState` → canonical 2.0 statuses or `[tickets.github].state_labels`).
+
+---
+
+## 3. Out-of-Process Stdio NDJSON Adapter Protocol
+
+Autobuild core communicates with external ticket adapters over **line-delimited JSON-RPC 2.0 (NDJSON)** on `stdin` (core → adapter) and `stdout` (adapter → core). Each JSON message is a single UTF-8 line terminated by `\n`. `stderr` is reserved for human-readable adapter logs captured by the supervisor log sink or surfaced on CLI errors.
+
+### 3.1 Handshake & Capabilities (`initialize`)
+
+Immediately after spawning the adapter, core sends:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "initialize",
+  "params": {
+    "protocol_version": 1,
+    "repo_root": "/path/to/repo",
+    "base_branch": "main-v2",
+    "config": {
+      "create_labels": ["autobuild"],
+      "ready_labels": [],
+      "create_assignee": null,
+      "ready_assignee": null,
+      "poll_interval_seconds": 30,
+      "adapter": { "repo": "owner/name" }
+    }
+  }
+}
+```
+
+The adapter validates its config and replies:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "protocol_version": 1,
+    "name": "github",
+    "version": "0.1.0",
+    "capabilities": {
+      "watch": true,
+      "priority": true,
+      "assignees": true,
+      "blockers": true,
+      "integration_tree": true,
+      "validate": true
+    },
+    "warnings": []
+  }
+}
+```
+
+- **Capability enforcement:** If a caller requests an operation requiring an unsupported capability (e.g., setting `--assignees` or `--parent` on an adapter that declares `assignees: false` or `integration_tree: false`), Autobuild core rejects the request cleanly with an error naming the adapter before mutating anything.
+
+### 3.2 Request / Response RPC Methods (Core → Adapter)
+
+| Method | Params | Result |
+|---|---|---|
+| `initialize` | `{ protocol_version, repo_root, base_branch, config }` | `{ protocol_version, name, version, capabilities, warnings }` |
+| `ticket.list` | `{ status?: string, include_closed?: bool }` | `{ tickets: Ticket[], diagnostics: string[] }` |
+| `ticket.get` | `{ id: string }` | `{ ticket: Ticket \| null, diagnostics: string[] }` |
+| `ticket.create` | `{ title, body, status, target_branch?, labels?, priority?, assignees?, blocked_by?, kind?, parent_id? }` | `{ ticket: Ticket, diagnostics: string[] }` |
+| `ticket.update` | `{ id, title?, body?, status?, target_branch?, labels?, priority?, assignees?, kind?, parent_id? }` (explicit `null` clears nullable fields such as `parent_id`) | `{ ticket: Ticket, diagnostics: string[] }` |
+| `ticket.add_blocker` | `{ id: string, blocker_id: string }` | `{ ticket: Ticket }` |
+| `ticket.remove_blocker` | `{ id: string, blocker_id: string }` | `{ ticket: Ticket }` |
+| `ticket.validate` | `{}` | `{ ok: bool, errors: string[], warnings: string[] }` |
+| `watch.start` | `{}` | `{ watching: true }` |
+| `watch.stop` | `{}` | `{ watching: false }` |
+| `shutdown` | `{}` | `{ ok: true }` |
+
+**Standard Error Codes:**
+- `-32001`: `not_found` (unknown ticket ID)
+- `-32002`: `invalid_input` (malformed ID, reserved label, cycle in integration tree, unknown assignee)
+- `-32003`: `unsupported_capability` (adapter does not implement requested primitive)
+- `-32004`: `auth_or_permission` (missing credential, insufficient repo role, silently dropped labels/assignees)
+- `-32005`: `rate_limited` (includes `data.retry_after_seconds` when known)
+- `-32006`: `upstream_error` (transient network / 5xx error)
+
+### 3.3 Streaming Push Notifications (Adapter → Core)
+
+While watching (`watch.start` active), the adapter pushes JSON-RPC notifications (no `id` field) on `stdout`:
+
+- **`event.snapshot`**: `{ tickets: Ticket[], diagnostics?: string[] }`
+  - Emitted after initial sync (and optionally on periodic reconciliation) so core can reconcile its local mirror cleanly, including removing tickets no longer present upstream.
+- **`event.ticket_upserted`**: `{ ticket: Ticket }`
+  - Emitted whenever a ticket is created or changed upstream.
+- **`event.ticket_removed`**: `{ id: string, reason?: string }`
+  - Emitted when a ticket is deleted, transferred out of scope, or quarantined (e.g., malformed multi-state labels).
+- **`event.diagnostic`**: `{ level: "info" | "warn" | "error", code: string, message: string }`
+  - Emitted for operational issues (malformed labels, stale reopen past timeline window, unassigned ready issues under `ready_assignee`, rate-limit cooldown entered/cleared).
+
+Because push delivery is strictly decoupled from how events are discovered, a polling adapter (GitHub Issues today) and a future webhook/server-pushed adapter use the exact same protocol.
+
+### 3.4 Process Lifecycle Modes
+
+1. **Daemon watch mode (`ab up` Supervisor):**
+   - When `[tickets].source != "local"`, `Supervisor` spawns a dedicated background thread supervising the adapter process: `initialize` → `watch.start` → read `stdout` notifications continuously.
+   - On unexpected exit, logs stderr tail to the supervisor log sink and restarts with exponential backoff (`2s`, `4s`, `8s`, ..., capped at `60s`).
+   - On `autobuild.toml` `[tickets]` hot-reload or clean shutdown, sends `watch.stop` + `shutdown` (graceful timeout, then kill).
+2. **CLI / Service command mode (`ab ticket ...`, `ab build start`, `ab merge approve`, `ab build abort`, `ab init --validate`):**
+   - Spawns a short-lived adapter invocation (`initialize` → single RPC → `shutdown`), applies a bounded request timeout, and writes the returned canonical `Ticket` through to the local `.autobuild/board.db` mirror immediately so TUI/Web UI reflect CLI mutations without waiting for the next watch event.
+
+---
+
+## 4. Local Board Mirror, `#intake` Routing & Lifecycle Sync
+
+### 4.1 SQLite Mirror Schema (`.autobuild/board.db`)
+
+The `tickets` table is migrated online (in a `BEGIN IMMEDIATE` transaction preserving existing rows and `builds.ticket_id` foreign keys) to support `icebox` and canonical primitive columns:
+
+- `status CHECK (status IN ('triage', 'icebox', 'ready', 'in_progress', 'done', 'closed'))`
+- Additive columns with backward-compatible defaults:
+  - `labels_json TEXT NOT NULL DEFAULT '[]'`
+  - `priority TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('urgent', 'high', 'normal', 'low'))`
+  - `assignees_json TEXT NOT NULL DEFAULT '[]'`
+  - `blocked_by_json TEXT NOT NULL DEFAULT '[]'`
+  - `blockers_resolved INTEGER NOT NULL DEFAULT 1`
+  - `unresolved_blockers_json TEXT NOT NULL DEFAULT '[]'`
+  - `kind TEXT NOT NULL DEFAULT 'work' CHECK (kind IN ('work', 'node'))`
+  - `parent_id TEXT`
+  - `external_url TEXT`
+  - `source TEXT NOT NULL DEFAULT 'local'`
+
+For `source = "local"`, `Board` computes `blockers_resolved` / `unresolved_blockers` directly from referenced `tickets` rows and validates cycles/node rules inside SQLite transactions. For external adapters, `Board::upsert_mirrored_ticket` stores the adapter's authoritative projection verbatim.
+
+### 4.2 Build Lifecycle Synchronization
+
+| Autobuild Action | Ticket Transition |
+|---|---|
+| `ab build start <id>` | Fetches fresh ticket from adapter (validating it exists and isn't leased), transitions ticket status → `in_progress`, mirrors into `board.db`, and pins the spec in `#build-<slug>`. |
+| `ab merge approve <slug>` | After Git merge commits and Build is marked `merged`, transitions linked ticket → `done` via the adapter (recording any adapter error as a non-fatal post-merge warning rather than rolling back a landed Git merge). |
+| `ab build abort <slug>` | After Build is marked `aborted`, resets an `in_progress` linked ticket → `ready` via the adapter (recording any adapter failure as a warning). |
+
+### 4.3 `#intake` Notifications & Reactive Director Wakes
+
+When a ticket transitions into eligible **`ready`** state (either via `ab ticket create/update` or via an adapter-pushed `event.snapshot` / `event.ticket_upserted` where the previous mirrored state was absent or not eligible-ready):
+
+- **Eligibility check:** `status == "ready"`, carries every label in `[tickets].ready_labels` (case-insensitive), matches `[tickets].ready_assignee` if configured, has `blockers_resolved == true`, and does not already hold an active `ticket:<id>` build lease.
+- **Deduplication:** Core diffs incoming adapter events against the mirrored `tickets` table (and tracks whether an intake notice was already posted for the ticket's current `ready` cycle) so restarts, snapshots, and repeated polls never spam `#intake`.
+- **Routing:** Core posts a concise intake notice to `#intake` (authored by `system` for adapter-pushed events, or the calling actor for CLI writes) with a `ticket:<id>` attachment.
+  - When `[tickets].intake_wake = true` (default), the `#intake` post enqueues a `ticket_ready` Wake for `director` (respecting `[director].mode`).
+  - When `[tickets].intake_wake = false`, the notice is recorded in `#intake` without waking `director`.
+  - Tickets in **`triage`** or **`icebox`** are mirrored silently into `.autobuild/board.db` (immediately visible in `ab ticket list`, TUI, and Web UI) without posting to `#intake` or waking `director`.
+
+---
+
+## 5. First-Party GitHub Issues Adapter (`ab-tickets-github`)
+
+`ab-tickets-github` is a standalone Rust binary in this workspace implementing the §3 stdio NDJSON protocol against GitHub's REST (`2022-11-28`) and GraphQL APIs, adapting proven semantics from Autobuild 1.0's GitHub ticket source.
+
+### 5.1 Repository Resolution & Authentication
+- **Repository:** `[tickets.github].repo` (`owner/name`) if set; otherwise inferred from `git remote get-url origin` (supporting HTTPS and SSH GitHub URLs). Non-GitHub remotes fail clearly during `initialize` / `ticket.validate`.
+- **Credential precedence:** `GITHUB_TOKEN` → `GH_TOKEN` → `gh auth token` (invoked lazily with a 60s miss TTL and refreshed once on `401 Unauthorized`). Tokens are never stored in `autobuild.toml`.
+- **Fail-closed permission checks:**
+  - `ticket.validate` verifies: valid GitHub repo, issues enabled, readable/writable token, authenticated user holds `triage`/`push`/`maintain`/`admin` role (required to modify labels/assignees), `create_labels` / `ready_labels` contain no reserved names, and `ready_assignee` / `create_assignee` resolve to assignable repository users.
+  - Because GitHub silently ignores label or assignee writes from under-privileged tokens, `ticket.create` and `ticket.update` verify that written labels and assignees actually appear on the returned issue, failing with `-32004` (`auth_or_permission`) if GitHub dropped them.
+
+### 5.2 IDs, Filtering & State Mapping
+- **IDs:** Canonical `#<number>` (e.g. `#42`). Inputs accept `42`, `#42`, and `gh#42`. Pull requests (`issue.pull_request != null`) are always excluded.
+- **State labels (`autobuild:<state>`):**
+  - Default mapping (configurable via `[tickets.github].state_labels`):
+    - `triage`: open issue with **no** `autobuild:<state>` label (issues filed directly on GitHub land in `triage` automatically).
+    - `icebox`: open issue with `autobuild:icebox`.
+    - `ready`: open issue with `autobuild:ready`.
+    - `in_progress`: open issue with `autobuild:in-progress` (configurable).
+    - `done`: closed issue with `state_reason == "completed"` or `null` (legacy closures before GitHub close reasons).
+    - `closed`: closed issue with `state_reason == "not_planned"` or `"duplicate"`.
+  - **Closing strips state labels:** Transitioning to `done` or `closed` strips all `autobuild:<state>` labels so manually reopening an issue in GitHub's UI returns it cleanly to `triage`. Changing `state_reason` on an already-closed issue reopens and re-closes with the target reason (GitHub ignores `state_reason` unless `state` changes).
+  - **Multi-state-label quarantine:** An open issue carrying 2+ `autobuild:<state>` labels is omitted from listings (or emitted as `event.ticket_removed` if previously mirrored) alongside an `event.diagnostic` naming the issue and conflicting labels.
+  - **Reopened-issue stale-label check:** If an open issue has `state_reason == "reopened"` and still holds an `autobuild:<state>` label (e.g., closed outside Autobuild before reopening), the adapter runs a bounded GraphQL `timelineItems(last: 100, itemTypes: [REOPENED_EVENT, LABELED_EVENT])` check:
+    - Most recent decisive event is `LabeledEvent` for that label → **fresh** (keep state).
+    - Most recent decisive event is `ReopenedEvent` → **stale** (strip the stale state label via PATCH and read as `triage`).
+    - Neither found in last 100 events → **undecidable** (fail closed: omit from listings and emit diagnostic).
+
+### 5.3 Labels & `create_labels`
+- Visible `labels` exclude managed labels (`autobuild:<state>`, `priority:urgent|high|low`, and `node` when managed by `kind`).
+- On `ticket.create`, `[tickets].create_labels` are unioned with explicit `labels` (deduplicated case-insensitively).
+- Missing labels (state labels, priority labels, `node`, and user/`create_labels`) are created on demand via `POST /repos/{owner}/{repo}/labels`.
+- Reserved prefixes (`autobuild:*`, `priority:*`, and conflicting `node` label writes) are refused with `-32002` (`invalid_input`) before any write.
+
+### 5.4 Priority, Assignees, Blockers & Integration Tree Storage
+- **Priority (`priority: true`):**
+  - Stored as at most one case-insensitive label: `priority:urgent`, `priority:high`, or `priority:low`; `normal` has no priority label.
+  - If multiple hand-added priority labels exist on an issue, the highest wins on read and the next priority write collapses them to one.
+  - Priority labels are stripped from visible `labels`; raw label writes, `create_labels`, or `ready_labels` naming a priority label are refused.
+- **Assignees (`assignees: true`):**
+  - Mapped directly to GitHub issue `assignees` logins.
+  - `"me"` resolves once per adapter process via memoized `GET /user`.
+  - Written logins are validated via memoized `GET /repos/{owner}/{repo}/assignees/{login}` and verified post-write.
+  - On `ticket.create`, if no explicit `assignees` are supplied and `create_assignee` is configured, it is applied automatically.
+  - When `ready_assignee` is configured, ready eligibility filters to issues assigned to that user, and watch polls emit a bounded `event.diagnostic` naming up to 10 unassigned `ready` issues carrying `ready_labels`.
+- **Blockers (`blockers: true`):**
+  - Stored via GitHub's native issue dependencies endpoints:
+    - Read: `GET /repos/{owner}/{repo}/issues/{number}/dependencies/blocked_by`
+    - Add: `POST /repos/{owner}/{repo}/issues/{number}/dependencies/blocked_by` with `{ "issue_id": <blocker_db_id> }`
+    - Remove: `DELETE /repos/{owner}/{repo}/issues/{number}/dependencies/blocked_by/{blocker_db_id}`
+  - Same-repo blockers use canonical `#<number>` and resolve when closed as `completed`/null; cross-repo blockers format as `owner/repo#<number>` and stay unresolved unless closed completed in-repo (per 1.0 fail-closed semantics).
+  - **Staged create:** Creating a `ready` issue that already has `blocked_by` opens it without `autobuild:ready` first, attaches every blocker dependency, and only then applies `autobuild:ready` so no concurrent watcher can observe it as unblocked.
+- **Integration Tree (`integration_tree: true`):**
+  - `kind = "node"` maps to the exact `node` label; `parent_id` maps to GitHub's native sub-issues relation (`parent_issue_url` on read; `POST /repos/{owner}/{repo}/issues/{parent}/sub_issues` with `{ "sub_issue_id": <child_db_id>, "replace_parent": true }` and `DELETE /repos/{owner}/{repo}/issues/{parent}/sub_issue` on write).
+  - A parent issue is treated as an Autobuild integration `parent_id` only when it is in the same repository and carries the `node` label (ordinary non-node parent issues are ignored as plain GitHub grouping).
+  - Writes validate before mutating: target parent must exist and be `kind == "node"`, no self or ancestor cycles, and a `node` with existing sub-issues cannot be demoted to `work`.
+
+### 5.5 Conditional ETag Polling & Rate Limits (`watch.start`)
+- Inside `ab-tickets-github`, `watch.start` runs a background polling loop at `poll_interval_seconds`:
+  - Sends `If-None-Match` with stored ETags on issue list, issue detail, blocker list, and label registry GETs. `304 Not Modified` responses consume **zero** GitHub primary rate-limit points and short-circuit hydration.
+  - Emits `event.snapshot` after the first complete poll, then diffs subsequent polls against its last-emitted projection to emit targeted `event.ticket_upserted` / `event.ticket_removed` notifications.
+  - Tracks `X-RateLimit-Remaining`, `X-RateLimit-Reset`, and `Retry-After` (both primary and secondary rate limits), pausing polling until reset and emitting an `event.diagnostic` warning instead of tight-looping.
+
+### 5.6 Distribution
+- `ab-tickets-github` is built as a companion binary in the Rust workspace alongside `ab`, packaged into every GitHub Release archive (`autobuild-v<version>-<target>.tar.gz` containing `ab` and `ab-tickets-github`) and every `@defrex/autobuild-<platform>` npm package (`bin/ab` and `bin/ab-tickets-github`).
+
+---
+
+## 6. CLI, TUI & Web UI Surface
+
+- **CLI (`ab ticket`):**
+  - `ab ticket create <title> [--body <text>] [--status triage|icebox|ready|...] [--target <branch>] [--label <l>...] [--priority urgent|high|normal|low] [--assignee <u>...] [--kind work|node] [--parent <id>] [--blocked-by <id>...]`
+  - `ab ticket list [--status <status>] [--all]` (default omits `done`/`closed`; `--status icebox` lists parked items cleanly)
+  - `ab ticket show <id>` (displays status, priority, labels, assignees, blockers, kind/parent, external URL, and body)
+  - `ab ticket update <id> [--title ...] [--body ...] [--status ...] [--target ...] [--labels <csv>] [--priority ...] [--assignees <csv>] [--kind work|node] [--parent <id> | --clear-parent]`
+  - `ab ticket block <id> --by <blocker_id>` / `ab ticket unblock <id> --by <blocker_id>`
+  - `ab ticket validate` (and `ab init --validate`): invokes `ticket.validate` on the configured adapter and prints actionable errors/warnings.
+- **Native TUI (`src/tui/`):**
+  - Top header pipeline counts remain `<N> active · <M> queued · <K> triage` (excluding `icebox` from `triage` and `queued` so parked work never looks urgent).
+- **Opt-in Web UI (`web/`):**
+  - Displays `icebox` with distinct muted styling (toggleable alongside closed or clearly badged), plus priority badges, labels, assignees, blocker indicators, and clickable `external_url` links when present.

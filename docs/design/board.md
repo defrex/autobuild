@@ -43,12 +43,13 @@ Append-only prose + structured attachments.
 - `created_at TEXT NOT NULL`
 
 ### `tickets`
-Minimal local-first ticket store for bootstrap (external adapters like GitHub Issues mirror or plug in behind the same `ticket_ref` later).
-- `id TEXT PRIMARY KEY` (e.g., `T-1`, `T-2` or external ref `gh#42`)
+Local ticket store (when `[tickets].source = "local"`) and local mirror (when backed by an external stdio adapter such as `ab-tickets-github`). See [`design/tickets.md`](tickets.md) for the full canonical ticket primitives, `[tickets]` config, and stdio NDJSON adapter protocol.
+- `id TEXT PRIMARY KEY` (e.g., `T-1`, `T-2` for `local`, or `#42` for `github`)
 - `title TEXT NOT NULL`
 - `body TEXT NOT NULL` (spec, acceptance criteria, out-of-scope)
-- `status TEXT NOT NULL` (`triage` | `ready` | `in_progress` | `done` | `closed`)
+- `status TEXT NOT NULL` (`triage` | `icebox` | `ready` | `in_progress` | `done` | `closed`)
 - `target_branch TEXT NOT NULL` (defaults to repo config `base_branch`, e.g., `main-v2`)
+- Canonical metadata columns (migrated online with backward-compatible defaults): `labels_json`, `priority` (`urgent` | `high` | `normal` | `low`), `assignees_json`, `blocked_by_json`, `blockers_resolved`, `unresolved_blockers_json`, `kind` (`work` | `node`), `parent_id`, `external_url`, `source`
 - `created_at TEXT NOT NULL`, `updated_at TEXT NOT NULL`
 
 ### `builds`
@@ -162,7 +163,7 @@ Every command below is implemented over a clean internal Rust service layer (`au
 | `ab status` | `user`, `director` | Renders concise overview of all active/recent Builds, running turns, pending merges, and escalations. |
 | `ab inbox` | `director`, `user` | Shows unread messages across `#merges`, `#escalations`, `#intake`, and `#general`, plus any non-repo messages referenced by pending wakes (e.g., `@director` mentions in `#build-<slug>`). With `--ack`, advances repo-channel read cursors and completes pending wakes without mutating non-repo cursors. |
 | `ab wait --for <actor> [--timeout <s>]` | `director`, `user` | Blocks until a new Wake or unread message arrives for `<actor>` (or timeout expires), printing the trigger so an interactive Director can monitor live builds without polling loops. |
-| `ab ticket create\|list\|show\|update` | `user`, `director` | Manages local bootstrap tickets in the Board. |
+| `ab ticket create\|list\|show\|update\|block\|unblock\|validate` | `user`, `director` | Manages tickets via the configured source (`local` SQLite Board or out-of-process stdio adapter such as `ab-tickets-github`), supporting `icebox`, `create_labels`, priority, assignees, blockers, and integration trees (see [`design/tickets.md`](tickets.md)). |
 | `ab build start <ticket_id> [--slug <slug>] [--target <branch>]` | `director`, `user` | Acquires ticket lease, creates Git worktree + `ab/<slug>` branch + `#build-<slug>` channel + `builds` row, and enqueues initial Wake for `lead:<slug>`. |
 | `ab build list\|show [slug]` | Any | Inspects Build record(s), latest Verify Receipt, and active Specialists. |
 | `ab build update --stage <s> --status <s> --summary <text> [--blocked <reason>]` | `lead`, `director` | Updates Build status/stage/summary. |

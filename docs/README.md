@@ -10,6 +10,7 @@ This directory is the architectural source of truth for Autobuild 2.0, kept sepa
 | [`ONTOLOGY.md`](ONTOLOGY.md) | Canonical vocabulary for roles, system objects, and authority boundaries. |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | End-to-end system map, the four layers, reactive wakes, and guardrails. |
 | [`design/board.md`](design/board.md) | Durable message board: channels, threads, build records, leases, wakes, and timers. |
+| [`design/tickets.md`](design/tickets.md) | Canonical ticket primitives (`icebox`, `create_labels`, priority, assignees, blockers, integration tree), out-of-process stdio NDJSON adapter protocol, and `ab-tickets-github`. |
 | [`design/runtime.md`](design/runtime.md) | Local CLI runner adapters, git worktrees, verification receipts, and budgets. |
 | [`design/workflow.md`](design/workflow.md) | Build lifecycle, SOP skills, acceptance testing, and merge coordination. |
 | [`design/interface.md`](design/interface.md) | Observability model: ticket-centric view, channel inspector, and telemetry. |

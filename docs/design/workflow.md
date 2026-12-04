@@ -107,5 +107,5 @@ When something unexpected happens (e.g., a broken external dependency on `main`,
 
 ## 8. `[OPEN]` Post-Bootstrap Questions
 
-- **External ticket adapters:** First external ticket source once self-hosting (likely GitHub Issues via an out-of-process stdio/HTTP adapter) and whether `#intake` auto-wakes a reactive Director or stays opt-in.
-- **Dedicated spec-grooming skill:** Whether `director` handles grooming directly or delegates to a reusable `spec` skill.
+- **External ticket adapters & `#intake` wakes (decided):** Settled in [`design/tickets.md`](tickets.md) and [`decisions/008-ticket-adapters.md`](../decisions/008-ticket-adapters.md): external adapters attach over stdio NDJSON and push ticket events to `ab up`; newly eligible `ready` tickets post to `#intake` and wake reactive `director` by default (`[tickets].intake_wake = true`), while `triage` and `icebox` tickets sync silently into the local mirror.
+- **Dedicated spec-grooming skill (`[OPEN]`):** Whether `director` handles grooming directly or delegates to a reusable `spec` skill.
