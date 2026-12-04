@@ -3,7 +3,8 @@
  * that reveals a project's signing key once per generation, and the GitHub
  * delivery route, authenticated only by `X-Hub-Signature-256`. A delivery
  * does no forge, git or provider work: it verifies, maps through the
- * work-build index and appends wake facts.
+ * work-build index, appends wake facts, and when eligible starts the project's
+ * single-repository hosted dispatcher pass in the background.
  */
 import { AccessError } from '@defrex/autobuild-postgres-store/organizations'
 import type { WebhookKeys } from '@defrex/autobuild-postgres-store/webhook-keys'
@@ -23,6 +24,7 @@ import {
   REMOTE_STORE_PROTOCOL_VERSION_HEADER,
 } from '@defrex/autobuild/remote-store'
 import type { BuildStore } from '@defrex/autobuild/store-adapter'
+import { DISPATCH_TRIGGER_INTERVAL_MS, type DispatchTrigger } from './dispatch-trigger'
 import { MachineAuthError, requireProjectOwner, type MachineAuth } from './machine-auth'
 import { isPostgresSaturationError, saturatedResponse } from './saturation'
 
@@ -128,14 +130,21 @@ export function webhookKeyHandler(options: {
 }
 
 /** `POST /webhooks/v1/github/{endpoint}`: verify one delivery and signal the
- * builds it concerns. Refused deliveries are counted, never journaled. */
+ * builds it concerns, then start a single-repository dispatcher pass when
+ * eligible. Refused deliveries are counted, never journaled. */
 export function githubWebhookHandler(options: {
   keys: () => Promise<WebhookKeys>
-  store: () => Promise<Pick<BuildStore, 'listWorkBuilds' | 'append' | 'ensureRepo' | 'appendRepo'>>
+  store: () => Promise<
+    Pick<BuildStore, 'listWorkBuilds' | 'append' | 'ensureRepo' | 'appendRepo' | 'getRepo'>
+  >
   maxBytes?: number
+  trigger?: DispatchTrigger
+  background?: (work: Promise<unknown>) => void
+  now?: () => number
   onInternalError?: (error: unknown, request: Request) => unknown | Promise<unknown>
 }) {
   const maxBytes = options.maxBytes ?? GITHUB_WEBHOOK_MAX_BYTES
+  const now = options.now ?? Date.now
   return async (request: Request): Promise<Response> => {
     try {
       const endpoint = new URL(request.url).pathname.slice(GITHUB_WEBHOOK_PATH.length)
@@ -163,12 +172,40 @@ export function githubWebhookHandler(options: {
       } catch {
         return json({ error: 'invalid delivery body' }, 400)
       }
-      const { signaled } = await signalGitHubDelivery(await options.store(), resolved.repo, {
+      const store = await options.store()
+      const { signaled } = await signalGitHubDelivery(store, resolved.repo, {
         event,
         deliveryId,
         payload,
       })
-      return json({ signaled: signaled.length })
+      let triggered = false
+      if (signaled.length > 0 && options.trigger?.serves(resolved.repo)) {
+        try {
+          const lease = (await store.getRepo(resolved.repo))?.lease
+          const leaseLive = lease !== undefined && Date.parse(lease.expiresAt) > now()
+          if (!leaseLive) {
+            triggered = await keys.claimDispatchTrigger(resolved.repo, DISPATCH_TRIGGER_INTERVAL_MS)
+          }
+        } catch (error) {
+          try {
+            await options.onInternalError?.(error, request)
+          } catch {
+            // Diagnostics must never alter the public response.
+          }
+        }
+        if (triggered) {
+          const started = options.trigger.start(resolved.repo).catch(async (error) => {
+            try {
+              await options.onInternalError?.(error, request)
+            } catch {
+              // Diagnostics must never alter the public response.
+            }
+          })
+          if (options.background) options.background(started)
+          else void started
+        }
+      }
+      return json({ signaled: signaled.length, triggered })
     } catch (error) {
       if (error instanceof ProjectSecretError)
         return json({ error: 'webhook keys unavailable', kind: error.code }, 503)
