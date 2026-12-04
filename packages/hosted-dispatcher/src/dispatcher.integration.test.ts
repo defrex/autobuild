@@ -1657,6 +1657,194 @@ describe('single-repository mode (webhook fast path)', () => {
     expect([...secretsFailTimers.pending.values()].filter((t) => t.ms === 20_000)).toHaveLength(0)
   })
 
+  test('work deadline during pre-claim open, ensureRepo, or in-flight claim leaves no orphan lease', async () => {
+    const WORK_MS = 210_000
+    const FINAL_MS = 240_000
+    function later<T>() {
+      let resolve!: (value: T) => void
+      const promise = new Promise<T>((done) => {
+        resolve = done
+      })
+      return { promise, resolve }
+    }
+
+    // 1. Deadline hits while repoLease opener is pending: releasing opener later never claims a lease.
+    {
+      const leaseStore = new MemoryBuildStore({ clock })
+      const timers = new ManualTimers()
+      const opening = later<MemoryBuildStore>()
+      let opened = false
+      let dispatched = 0
+      const dispatcher = createHostedDispatcher({
+        env: { ...baseEnv, AB_DISPATCHER_REPOSITORIES: ONE },
+        clock,
+        timers,
+        log: () => {},
+        logError: () => {},
+        openProjectRegistry: async () => testProjects([ONE]),
+        repoLease: () => {
+          opened = true
+          return opening.promise
+        },
+        dispatch: async () => {
+          dispatched += 1
+        },
+      })
+      const pending = dispatcher.tick('inv_open_timeout', {}, { repository: ONE })
+      await pumpUntil(() => opened)
+      timers.fire(WORK_MS)
+      const summary = await pending
+      expect(summary.repositories).toEqual([
+        { repository: ONE, outcome: 'skipped', runId: expect.any(String) },
+      ])
+      opening.resolve(leaseStore)
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      expect(await leaseStore.getRepo(ONE)).toBeNull()
+      expect(dispatched).toBe(0)
+    }
+
+    // 2. Deadline hits while ensureRepo is pending: releasing ensureRepo later never starts claimRepoLease.
+    {
+      const leaseStore = new MemoryBuildStore({ clock })
+      const timers = new ManualTimers()
+      const ensuring = later<void>()
+      let ensureStarted = false
+      let claimCalls = 0
+      const wrapped = {
+        ensureRepo: async (repo: string) => {
+          ensureStarted = true
+          await ensuring.promise
+          return leaseStore.ensureRepo(repo)
+        },
+        claimRepoLease: async (repo: string, holder: string, ttlMs: number) => {
+          claimCalls += 1
+          return leaseStore.claimRepoLease(repo, holder, ttlMs)
+        },
+        heartbeatRepo: leaseStore.heartbeatRepo.bind(leaseStore),
+        releaseRepoLease: leaseStore.releaseRepoLease.bind(leaseStore),
+      }
+      const dispatcher = createHostedDispatcher({
+        env: { ...baseEnv, AB_DISPATCHER_REPOSITORIES: ONE },
+        clock,
+        timers,
+        log: () => {},
+        logError: () => {},
+        openProjectRegistry: async () => testProjects([ONE]),
+        repoLease: async () => wrapped,
+        dispatch: async () => {},
+      })
+      const pending = dispatcher.tick('inv_ensure_timeout', {}, { repository: ONE })
+      await pumpUntil(() => ensureStarted)
+      timers.fire(WORK_MS)
+      const summary = await pending
+      expect(summary.repositories).toEqual([
+        { repository: ONE, outcome: 'skipped', runId: expect.any(String) },
+      ])
+      ensuring.resolve()
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      expect(claimCalls).toBe(0)
+      expect((await leaseStore.getRepo(ONE))?.lease).toBeUndefined()
+    }
+
+    // 3. Deadline hits while claimRepoLease is in flight and resolves true within cleanup grace:
+    // cleanup waits for the claim to settle and then releases the exact holder.
+    {
+      const leaseStore = new MemoryBuildStore({ clock })
+      const timers = new ManualTimers()
+      const claiming = later<void>()
+      let claimStarted = false
+      let releaseCalls = 0
+      const wrapped = {
+        ensureRepo: leaseStore.ensureRepo.bind(leaseStore),
+        claimRepoLease: async (repo: string, holder: string, ttlMs: number) => {
+          claimStarted = true
+          await claiming.promise
+          return leaseStore.claimRepoLease(repo, holder, ttlMs)
+        },
+        heartbeatRepo: leaseStore.heartbeatRepo.bind(leaseStore),
+        releaseRepoLease: async (repo: string, holder: string) => {
+          releaseCalls += 1
+          return leaseStore.releaseRepoLease(repo, holder)
+        },
+      }
+      const dispatcher = createHostedDispatcher({
+        env: { ...baseEnv, AB_DISPATCHER_REPOSITORIES: ONE },
+        clock,
+        timers,
+        log: () => {},
+        logError: () => {},
+        openProjectRegistry: async () => testProjects([ONE]),
+        repoLease: async () => wrapped,
+        dispatch: async () => {},
+      })
+      const pending = dispatcher.tick('inv_claim_late', {}, { repository: ONE })
+      await pumpUntil(() => claimStarted)
+      timers.fire(WORK_MS)
+      // Cleanup waits for the pending claim; release has not raced ahead of it.
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      expect(releaseCalls).toBe(0)
+      claiming.resolve()
+      const summary = await pending
+      expect(summary.repositories).toEqual([
+        { repository: ONE, outcome: 'skipped', runId: expect.any(String) },
+      ])
+      expect(releaseCalls).toBe(1)
+      expect((await leaseStore.getRepo(ONE))?.lease).toBeUndefined()
+    }
+
+    // 4. Deadline hits and claimRepoLease outlives cleanup grace: reports the error
+    // and still compensates by releasing the exact holder if it resolves later.
+    {
+      const leaseStore = new MemoryBuildStore({ clock })
+      const timers = new ManualTimers()
+      const claiming = later<void>()
+      let claimStarted = false
+      let releaseCalls = 0
+      const wrapped = {
+        ensureRepo: leaseStore.ensureRepo.bind(leaseStore),
+        claimRepoLease: async (repo: string, holder: string, ttlMs: number) => {
+          claimStarted = true
+          await claiming.promise
+          return leaseStore.claimRepoLease(repo, holder, ttlMs)
+        },
+        heartbeatRepo: leaseStore.heartbeatRepo.bind(leaseStore),
+        releaseRepoLease: async (repo: string, holder: string) => {
+          releaseCalls += 1
+          return leaseStore.releaseRepoLease(repo, holder)
+        },
+      }
+      const dispatcher = createHostedDispatcher({
+        env: { ...baseEnv, AB_DISPATCHER_REPOSITORIES: ONE },
+        clock,
+        timers,
+        log: () => {},
+        logError: () => {},
+        openProjectRegistry: async () => testProjects([ONE]),
+        repoLease: async () => wrapped,
+        dispatch: async () => {},
+      })
+      const pending = dispatcher.tick('inv_claim_grace_timeout', {}, { repository: ONE })
+      await pumpUntil(() => claimStarted)
+      timers.fire(WORK_MS)
+      await pumpUntil(
+        () => [...timers.pending.values()].filter((timer) => timer.ms === FINAL_MS).length === 2,
+      )
+      timers.fire(FINAL_MS)
+      const summary = await pending
+      expect(summary.repositories).toEqual([
+        {
+          repository: ONE,
+          outcome: 'skipped',
+          runId: expect.any(String),
+          error: 'repository lease claim did not settle before the invocation deadline',
+        },
+      ])
+      claiming.resolve()
+      await pumpUntil(() => releaseCalls === 1)
+      expect((await leaseStore.getRepo(ONE))?.lease).toBeUndefined()
+    }
+  })
+
   test('endpoint handles ?repository= auth, validation, 202 background seam, 200 inline, and logged background errors', async () => {
     const leaseStore = new MemoryBuildStore({ clock })
     let registryOpened = 0

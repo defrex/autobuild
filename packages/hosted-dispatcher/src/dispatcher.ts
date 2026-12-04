@@ -902,34 +902,72 @@ export function createHostedDispatcher(options: HostedDispatcherOptions = {}): {
       }
       const runId = `hosted-dispatcher-${randomUUID()}`
       let leaseStore: HostedDispatcherRepoLeaseStore | undefined
+      let claimAttempted = false
       let claimed: boolean
+      const preClaimSkipped = (releaseError?: string) => {
+        if (releaseError) logError(`${LOG_PREFIX} ${invocation}: ${repository} ${releaseError}`)
+        repositories.push({
+          repository,
+          outcome: 'skipped',
+          runId,
+          ...(releaseError ? { error: releaseError } : {}),
+        })
+        log(
+          `${LOG_PREFIX} ${invocation}: ${repository} skipped (invocation budget exhausted before repository lease claim)`,
+        )
+        logTickComplete(invocation, repositories)
+        return { deadlineAt, workDeadlineAt, repositories }
+      }
       try {
-        const claimWork = (async () => {
-          leaseStore = await openLeaseStore()
-          await leaseStore.ensureRepo(repository)
-          return leaseStore.claimRepoLease(repository, runId, BOOTSTRAP_LEASE_TTL_MS)
-        })()
-        const preClaim = await untilAborted(claimWork, budget.work)
+        if (budget.work.aborted) return preClaimSkipped()
+        const opened = await untilAborted(openLeaseStore(), budget.work)
+        if (!opened.settled || budget.work.aborted) return preClaimSkipped()
+        leaseStore = opened.value
+
+        const ensurePromise = leaseStore.ensureRepo(repository)
+        const ensured = await untilAborted(ensurePromise, budget.work)
+        if (!ensured.settled || budget.work.aborted) {
+          void ensurePromise.catch(() => {})
+          return preClaimSkipped()
+        }
+
+        claimAttempted = true
+        const claimPromise = leaseStore.claimRepoLease(repository, runId, BOOTSTRAP_LEASE_TTL_MS)
+        const preClaim = await untilAborted(claimPromise, budget.work)
         if (!preClaim.settled) {
-          void claimWork.catch(() => {})
-          const releaseError = await releaseBootstrapLease(
-            leaseStore,
-            repository,
-            runId,
-            deadlineAt,
-          )
-          if (releaseError) logError(`${LOG_PREFIX} ${invocation}: ${repository} ${releaseError}`)
-          repositories.push({
-            repository,
-            outcome: 'skipped',
-            runId,
-            ...(releaseError ? { error: releaseError } : {}),
-          })
-          log(
-            `${LOG_PREFIX} ${invocation}: ${repository} skipped (invocation budget exhausted before repository lease claim)`,
-          )
-          logTickComplete(invocation, repositories)
-          return { deadlineAt, workDeadlineAt, repositories }
+          // Retain ownership of the in-flight claim through bounded grace so
+          // any late commit is released by exact holder after it settles.
+          const store = leaseStore
+          const grace = graceSignal(Math.max(CLEANUP_GRACE_MS, deadlineAt - clock().getTime()))
+          let releaseError: string | undefined
+          try {
+            const late = await untilAborted(claimPromise, grace.signal).catch(() => undefined)
+            if (late === undefined || (late.settled && late.value)) {
+              try {
+                const released = await untilAborted(
+                  store.releaseRepoLease(repository, runId),
+                  grace.signal,
+                )
+                if (!released.settled) {
+                  releaseError =
+                    'repository lease release did not finish before the invocation deadline'
+                }
+              } catch {
+                releaseError = 'repository lease release failed'
+              }
+            } else if (!late.settled) {
+              releaseError = 'repository lease claim did not settle before the invocation deadline'
+              void claimPromise.then(
+                (won) => {
+                  if (won) return store.releaseRepoLease(repository, runId).catch(() => {})
+                },
+                () => store.releaseRepoLease(repository, runId).catch(() => {}),
+              )
+            }
+          } finally {
+            grace.dispose()
+          }
+          return preClaimSkipped(releaseError)
         }
         claimed = preClaim.value
       } catch (error) {
@@ -937,7 +975,9 @@ export function createHostedDispatcher(options: HostedDispatcherOptions = {}): {
         logError(
           `${LOG_PREFIX} ${invocation}: ${repository} repository lease claim failed run=${runId}: ${errorDetail(error)}`,
         )
-        const releaseError = await releaseBootstrapLease(leaseStore, repository, runId, deadlineAt)
+        const releaseError = claimAttempted
+          ? await releaseBootstrapLease(leaseStore, repository, runId, deadlineAt)
+          : undefined
         if (releaseError) logError(`${LOG_PREFIX} ${invocation}: ${repository} ${releaseError}`)
         repositories.push({
           repository,
