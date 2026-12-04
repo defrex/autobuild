@@ -48,6 +48,13 @@ fn write_config(repo: &Path, body: &str) {
     run_git(repo, &["commit", "-m", "add autobuild.toml"]);
 }
 
+fn stage_init_skills(repo: &Path) {
+    run_git(repo, &["add", ".agents"]);
+    if fs::symlink_metadata(repo.join(".claude")).is_ok() {
+        run_git(repo, &["add", ".claude"]);
+    }
+}
+
 fn write_executable(path: &Path, body: &str) {
     fs::write(path, body).unwrap();
     let mut perms = fs::metadata(path).unwrap().permissions();
@@ -100,7 +107,7 @@ poll_interval_ms = 50
 
     let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
-    run_git(&root, &["add", ".agents"]);
+    stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit skills"]);
 
     let ticket = director
@@ -310,7 +317,7 @@ runner = "codex"
 
     let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
-    run_git(&root, &["add", ".agents"]);
+    stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit skills"]);
 
     let ticket = director

@@ -88,7 +88,7 @@ pub struct Cli {
 pub enum Commands {
     /// Initialize `.autobuild/board.db`, starter `autobuild.toml`, and vendored role skills
     Init {
-        /// Overwrite existing vendored skills in `.agents/skills/ab-*`
+        /// Overwrite existing vendored skills in `.agents/skills/ab-*` and replace existing non-symlink entries in `.claude/skills/ab-*`
         #[arg(long)]
         overwrite_skills: bool,
     },

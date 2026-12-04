@@ -1,7 +1,33 @@
 use std::fs;
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+
+pub const LEGACY_1X_PRISTINE_DIR: &str = ".ab-pristine";
+
+pub const LEGACY_1X_SKILL_NAMES: &[&str] = &[
+    "ab-code-review",
+    "ab-finalize",
+    "ab-guide",
+    "ab-harvest",
+    "ab-harvest-review",
+    "ab-implement",
+    "ab-judge",
+    "ab-operate",
+    "ab-plan",
+    "ab-plan-review",
+    "ab-propose",
+    "ab-reconcile",
+    "ab-spec",
+    "ab-tickets",
+];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClaudeSkillSyncResult {
+    pub synced: Vec<String>,
+    pub warnings: Vec<String>,
+}
 
 pub const ALL_ROLES: &[&str] = &[
     "director",
@@ -86,8 +112,282 @@ pub fn install_default_skills(repo_root: &Path, overwrite: bool) -> Result<Vec<S
     Ok(installed)
 }
 
+/// Returns `true` if `.claude` exists in `repo_root` (detected via `symlink_metadata`,
+/// including dangling symlinks) or if any canonical role in `config` uses `runner = "claude"`.
+pub fn should_sync_claude_skills(repo_root: &Path, config: &crate::config::Config) -> bool {
+    let claude_present = match fs::symlink_metadata(repo_root.join(".claude")) {
+        Ok(_) => true,
+        Err(err) if err.kind() == ErrorKind::NotFound => false,
+        Err(_) => true, // surface unexpected I/O errors in sync_claude_skills
+    };
+    claude_present || config.uses_claude_runner()
+}
+
+fn claude_skills_aliases_agents_skills(repo_root: &Path) -> bool {
+    let agents_skills = repo_root.join(".agents").join("skills");
+    let claude_skills = repo_root.join(".claude").join("skills");
+    match (
+        fs::canonicalize(&agents_skills),
+        fs::canonicalize(&claude_skills),
+    ) {
+        (Ok(a), Ok(c)) => a == c,
+        _ => false,
+    }
+}
+
+fn removal_guard_warning(
+    link_path: &Path,
+    skill_name: &str,
+    link_is_symlink: bool,
+    agents_skills_dir: &Path,
+    canon_agents_skills: Option<&Path>,
+) -> Option<String> {
+    if let (Some(agents_canon), Some(parent)) = (canon_agents_skills, link_path.parent())
+        && let Ok(parent_canon) = fs::canonicalize(parent)
+        && parent_canon == agents_canon
+    {
+        return Some(format!(
+            "skipped .claude/skills/{skill_name} because its canonical parent resolves to .agents/skills"
+        ));
+    }
+
+    let agents_entry = agents_skills_dir.join(skill_name);
+    let agents_entry_is_symlink = fs::symlink_metadata(&agents_entry)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+
+    if (!link_is_symlink || agents_entry_is_symlink)
+        && let (Ok(link_canon), Ok(agents_entry_canon)) =
+            (fs::canonicalize(link_path), fs::canonicalize(&agents_entry))
+        && link_canon == agents_entry_canon
+    {
+        return Some(format!(
+            "skipped .claude/skills/{skill_name} because it resolves to the same target as .agents/skills/{skill_name}"
+        ));
+    }
+
+    None
+}
+
+fn create_dir_symlink(target: &Path, link: &Path) -> Result<()> {
+    #[cfg(unix)]
+    let res = std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    let res = std::os::windows::fs::symlink_dir(target, link);
+    #[cfg(not(any(unix, windows)))]
+    let res: std::io::Result<()> = Err(std::io::Error::new(
+        ErrorKind::Unsupported,
+        "symlinks are unsupported on this platform",
+    ));
+
+    res.with_context(|| {
+        format!(
+            "failed to create symlink {} -> {}",
+            link.display(),
+            target.display()
+        )
+    })
+}
+
+fn remove_symlink(link: &Path) -> Result<()> {
+    #[cfg(unix)]
+    let res = fs::remove_file(link);
+    #[cfg(windows)]
+    let res = fs::remove_dir(link).or_else(|_| fs::remove_file(link));
+    #[cfg(not(any(unix, windows)))]
+    let res = fs::remove_file(link);
+
+    res.with_context(|| format!("failed to remove symlink {}", link.display()))
+}
+
+/// Ensures `.claude/skills/ab-<role>` symlinks point to `../../.agents/skills/ab-<role>`
+/// for all 8 canonical roles in `ALL_ROLES`, safely handling symlinked `.claude` / `.claude/skills`.
+pub fn sync_claude_skills(repo_root: &Path, overwrite: bool) -> Result<ClaudeSkillSyncResult> {
+    let claude_dir = repo_root.join(".claude");
+    let claude_skills_dir = claude_dir.join("skills");
+
+    match fs::symlink_metadata(&claude_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if claude_skills_aliases_agents_skills(repo_root) {
+                return Ok(ClaudeSkillSyncResult::default());
+            }
+            return Ok(ClaudeSkillSyncResult {
+                synced: Vec::new(),
+                warnings: vec![
+                    "skipped syncing .claude/skills/ab-* because .claude is a symlink not aliasing .agents/skills"
+                        .to_string(),
+                ],
+            });
+        }
+        Ok(meta) if meta.is_dir() => match fs::symlink_metadata(&claude_skills_dir) {
+            Ok(smeta) if smeta.file_type().is_symlink() => {
+                if claude_skills_aliases_agents_skills(repo_root) {
+                    return Ok(ClaudeSkillSyncResult::default());
+                }
+                return Ok(ClaudeSkillSyncResult {
+                    synced: Vec::new(),
+                    warnings: vec![
+                        "skipped syncing .claude/skills/ab-* because .claude/skills is a symlink not aliasing .agents/skills"
+                            .to_string(),
+                    ],
+                });
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to inspect {}", claude_skills_dir.display()));
+            }
+        },
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect {}", claude_dir.display()));
+        }
+    }
+
+    // Handle reverse directory-level alias (e.g., `.agents/skills -> ../.claude/skills`).
+    if claude_skills_aliases_agents_skills(repo_root) {
+        return Ok(ClaudeSkillSyncResult::default());
+    }
+
+    fs::create_dir_all(&claude_skills_dir)
+        .with_context(|| format!("failed to create {}", claude_skills_dir.display()))?;
+
+    let agents_skills_dir = repo_root.join(".agents").join("skills");
+    let canon_agents_skills = fs::canonicalize(&agents_skills_dir).ok();
+
+    let mut result = ClaudeSkillSyncResult::default();
+    for &role in ALL_ROLES {
+        let skill_name = format!("ab-{role}");
+        let link_path = claude_skills_dir.join(&skill_name);
+        let expected_target = PathBuf::from("..")
+            .join("..")
+            .join(".agents")
+            .join("skills")
+            .join(&skill_name);
+
+        match fs::symlink_metadata(&link_path) {
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                create_dir_symlink(&expected_target, &link_path)?;
+                result.synced.push(skill_name);
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to inspect {}", link_path.display()));
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let current_target = fs::read_link(&link_path)
+                    .with_context(|| format!("failed to read symlink {}", link_path.display()))?;
+                if current_target == expected_target {
+                    continue;
+                }
+                if let Some(warning) = removal_guard_warning(
+                    &link_path,
+                    &skill_name,
+                    true,
+                    &agents_skills_dir,
+                    canon_agents_skills.as_deref(),
+                ) {
+                    result.warnings.push(warning);
+                    continue;
+                }
+                remove_symlink(&link_path)?;
+                create_dir_symlink(&expected_target, &link_path)?;
+                result.synced.push(skill_name);
+            }
+            Ok(meta) => {
+                if let Some(warning) = removal_guard_warning(
+                    &link_path,
+                    &skill_name,
+                    false,
+                    &agents_skills_dir,
+                    canon_agents_skills.as_deref(),
+                ) {
+                    result.warnings.push(warning);
+                    continue;
+                }
+                if !overwrite {
+                    result.warnings.push(format!(
+                        "preserved existing non-symlink .claude/skills/{skill_name} (re-run with --overwrite-skills to replace with symlink)"
+                    ));
+                    continue;
+                }
+                if meta.is_dir() {
+                    fs::remove_dir_all(&link_path).with_context(|| {
+                        format!("failed to remove directory {}", link_path.display())
+                    })?;
+                } else {
+                    fs::remove_file(&link_path).with_context(|| {
+                        format!("failed to remove file {}", link_path.display())
+                    })?;
+                }
+                create_dir_symlink(&expected_target, &link_path)?;
+                result.synced.push(skill_name);
+            }
+        }
+    }
+
+    Ok(result)
+}
+
+fn path_entry_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(false)
+        }
+        Err(err) => Err(err).with_context(|| format!("failed to inspect {}", path.display())),
+    }
+}
+
+/// Detects leftover Autobuild 1.x skill artifacts in `.agents/skills/` and `.claude/skills/`
+/// (skipping `.claude/skills/` when it aliases `.agents/skills/`).
+/// Returns deterministic repo-relative forward-slash paths (e.g. `.agents/skills/.ab-pristine`).
+pub fn detect_legacy_1x_skills(repo_root: &Path) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    let agents_skills = repo_root.join(".agents").join("skills");
+
+    let pristine_path = agents_skills.join(LEGACY_1X_PRISTINE_DIR);
+    if path_entry_exists(&pristine_path)? {
+        found.push(format!(".agents/skills/{LEGACY_1X_PRISTINE_DIR}"));
+    }
+
+    for &name in LEGACY_1X_SKILL_NAMES {
+        if path_entry_exists(&agents_skills.join(name))? {
+            found.push(format!(".agents/skills/{name}"));
+        }
+    }
+
+    if !claude_skills_aliases_agents_skills(repo_root) {
+        let claude_skills = repo_root.join(".claude").join("skills");
+        for &name in LEGACY_1X_SKILL_NAMES {
+            if path_entry_exists(&claude_skills.join(name))? {
+                found.push(format!(".claude/skills/{name}"));
+            }
+        }
+    }
+
+    Ok(found)
+}
+
+/// Formats a human-readable non-fatal warning when legacy 1.x artifacts are present.
+pub fn format_legacy_1x_skills_warning(legacy_entries: &[String]) -> Option<String> {
+    if legacy_entries.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "detected leftover Autobuild 1.x skill artifact(s) (not deleted automatically; inspect for local customizations and remove manually): {}",
+        legacy_entries.join(", ")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::config::Config;
+    use tempfile::TempDir;
+
     #[test]
     fn director_skill_copies_match_and_document_briefing_repo_agnostically() {
         let canonical = include_str!("../skills/director/SKILL.md");
@@ -117,5 +417,396 @@ mod tests {
                 "director skill must remain repo-agnostic; found `{repo_specific}`"
             );
         }
+    }
+
+    #[test]
+    fn legacy_1x_skill_names_do_not_overlap_canonical_2x_roles() {
+        assert_eq!(LEGACY_1X_SKILL_NAMES.len(), 14);
+        let canonical_2x: Vec<String> = ALL_ROLES.iter().map(|r| format!("ab-{r}")).collect();
+        for &legacy in LEGACY_1X_SKILL_NAMES {
+            assert!(
+                !canonical_2x.iter().any(|c| c == legacy),
+                "legacy 1.x skill `{legacy}` must not overlap canonical 2.0 roles"
+            );
+        }
+    }
+
+    #[test]
+    fn sync_claude_skills_creates_relative_symlinks_and_is_idempotent() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        install_default_skills(root, false).unwrap();
+
+        let first = sync_claude_skills(root, false).unwrap();
+        assert_eq!(first.synced.len(), ALL_ROLES.len());
+        assert!(first.warnings.is_empty());
+
+        for &role in ALL_ROLES {
+            let skill_name = format!("ab-{role}");
+            assert!(first.synced.contains(&skill_name));
+            let link = root.join(".claude").join("skills").join(&skill_name);
+            let meta = fs::symlink_metadata(&link).unwrap();
+            assert!(meta.file_type().is_symlink());
+            let expected_target = PathBuf::from("..")
+                .join("..")
+                .join(".agents")
+                .join("skills")
+                .join(&skill_name);
+            assert_eq!(fs::read_link(&link).unwrap(), expected_target);
+            let content = fs::read_to_string(link.join("SKILL.md")).unwrap();
+            assert_eq!(content, default_skill_content(role).unwrap());
+        }
+
+        // Re-running is idempotent: nothing synced, no warnings.
+        let second = sync_claude_skills(root, false).unwrap();
+        assert!(second.synced.is_empty());
+        assert!(second.warnings.is_empty());
+    }
+
+    #[test]
+    fn sync_claude_skills_updates_dangling_and_outdated_symlinks_without_overwrite() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        install_default_skills(root, false).unwrap();
+
+        let claude_skills = root.join(".claude").join("skills");
+        fs::create_dir_all(&claude_skills).unwrap();
+
+        // Broken / dangling symlink at ab-coder.
+        create_dir_symlink(
+            Path::new("../../.agents/skills/does-not-exist"),
+            &claude_skills.join("ab-coder"),
+        )
+        .unwrap();
+
+        // Outdated absolute symlink pointing to .agents/skills/ab-lead.
+        let abs_lead = root.join(".agents").join("skills").join("ab-lead");
+        create_dir_symlink(&abs_lead, &claude_skills.join("ab-lead")).unwrap();
+
+        let res = sync_claude_skills(root, false).unwrap();
+        assert!(res.warnings.is_empty());
+        assert!(res.synced.contains(&"ab-coder".to_string()));
+        assert!(res.synced.contains(&"ab-lead".to_string()));
+
+        assert_eq!(
+            fs::read_link(claude_skills.join("ab-coder")).unwrap(),
+            PathBuf::from("../../.agents/skills/ab-coder")
+        );
+        assert_eq!(
+            fs::read_link(claude_skills.join("ab-lead")).unwrap(),
+            PathBuf::from("../../.agents/skills/ab-lead")
+        );
+        assert!(abs_lead.join("SKILL.md").exists());
+    }
+
+    #[test]
+    fn sync_claude_skills_preserves_non_symlink_file_and_dir_until_overwrite() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        install_default_skills(root, false).unwrap();
+
+        let claude_skills = root.join(".claude").join("skills");
+        fs::create_dir_all(&claude_skills).unwrap();
+
+        // Regular file at ab-director.
+        let custom_file = claude_skills.join("ab-director");
+        fs::write(&custom_file, "custom director file").unwrap();
+
+        // Real directory at ab-tester with custom SKILL.md.
+        let custom_dir = claude_skills.join("ab-tester");
+        fs::create_dir_all(&custom_dir).unwrap();
+        fs::write(custom_dir.join("SKILL.md"), "custom tester skill").unwrap();
+
+        // Without overwrite: both preserved, other 6 synced, 2 warnings.
+        let res = sync_claude_skills(root, false).unwrap();
+        assert_eq!(res.synced.len(), ALL_ROLES.len() - 2);
+        assert!(!res.synced.contains(&"ab-director".to_string()));
+        assert!(!res.synced.contains(&"ab-tester".to_string()));
+        assert_eq!(res.warnings.len(), 2);
+        assert!(res.warnings.iter().any(|w| w.contains("ab-director")));
+        assert!(res.warnings.iter().any(|w| w.contains("ab-tester")));
+        assert!(
+            !fs::symlink_metadata(&custom_file)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(&custom_file).unwrap(),
+            "custom director file"
+        );
+        assert!(
+            !fs::symlink_metadata(&custom_dir)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(custom_dir.join("SKILL.md")).unwrap(),
+            "custom tester skill"
+        );
+
+        // With overwrite: both replaced by valid relative symlinks, no warnings.
+        let res_ow = sync_claude_skills(root, true).unwrap();
+        assert_eq!(res_ow.synced, vec!["ab-director", "ab-tester"]);
+        assert!(res_ow.warnings.is_empty());
+        assert_eq!(
+            fs::read_link(&custom_file).unwrap(),
+            PathBuf::from("../../.agents/skills/ab-director")
+        );
+        assert_eq!(
+            fs::read_link(&custom_dir).unwrap(),
+            PathBuf::from("../../.agents/skills/ab-tester")
+        );
+        assert_eq!(
+            fs::read_to_string(custom_dir.join("SKILL.md")).unwrap(),
+            default_skill_content("tester").unwrap()
+        );
+    }
+
+    #[test]
+    fn sync_claude_skills_treats_directory_symlink_alias_as_satisfied_even_with_overwrite() {
+        // Case 1: `.claude/skills -> ../.agents/skills`
+        {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            install_default_skills(root, false).unwrap();
+            fs::create_dir_all(root.join(".claude")).unwrap();
+            create_dir_symlink(
+                Path::new("../.agents/skills"),
+                &root.join(".claude").join("skills"),
+            )
+            .unwrap();
+
+            for overwrite in [false, true] {
+                let res = sync_claude_skills(root, overwrite).unwrap();
+                assert!(res.synced.is_empty(), "overwrite={overwrite}");
+                assert!(res.warnings.is_empty(), "overwrite={overwrite}");
+                assert_eq!(
+                    fs::read_link(root.join(".claude").join("skills")).unwrap(),
+                    PathBuf::from("../.agents/skills")
+                );
+                for &role in ALL_ROLES {
+                    let skill_dir = root
+                        .join(".agents")
+                        .join("skills")
+                        .join(format!("ab-{role}"));
+                    assert!(
+                        !fs::symlink_metadata(&skill_dir)
+                            .unwrap()
+                            .file_type()
+                            .is_symlink()
+                    );
+                    assert_eq!(
+                        fs::read_to_string(skill_dir.join("SKILL.md")).unwrap(),
+                        default_skill_content(role).unwrap()
+                    );
+                }
+            }
+
+            // Legacy detection does not double-report through the alias.
+            fs::create_dir_all(root.join(".agents").join("skills").join("ab-plan")).unwrap();
+            let legacy = detect_legacy_1x_skills(root).unwrap();
+            assert_eq!(legacy, vec![".agents/skills/ab-plan"]);
+        }
+
+        // Case 2: `.claude -> .agents`
+        {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            install_default_skills(root, false).unwrap();
+            create_dir_symlink(Path::new(".agents"), &root.join(".claude")).unwrap();
+
+            for overwrite in [false, true] {
+                let res = sync_claude_skills(root, overwrite).unwrap();
+                assert!(res.synced.is_empty(), "overwrite={overwrite}");
+                assert!(res.warnings.is_empty(), "overwrite={overwrite}");
+                for &role in ALL_ROLES {
+                    let skill_md = root
+                        .join(".agents")
+                        .join("skills")
+                        .join(format!("ab-{role}"))
+                        .join("SKILL.md");
+                    assert_eq!(
+                        fs::read_to_string(&skill_md).unwrap(),
+                        default_skill_content(role).unwrap()
+                    );
+                }
+            }
+        }
+
+        // Case 3: Reverse alias `.agents/skills -> ../.claude/skills`
+        {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            fs::create_dir_all(root.join(".claude").join("skills")).unwrap();
+            fs::create_dir_all(root.join(".agents")).unwrap();
+            create_dir_symlink(
+                Path::new("../.claude/skills"),
+                &root.join(".agents").join("skills"),
+            )
+            .unwrap();
+            install_default_skills(root, false).unwrap();
+
+            let res = sync_claude_skills(root, true).unwrap();
+            assert!(res.synced.is_empty());
+            assert!(res.warnings.is_empty());
+            for &role in ALL_ROLES {
+                let skill_md = root
+                    .join(".claude")
+                    .join("skills")
+                    .join(format!("ab-{role}"))
+                    .join("SKILL.md");
+                assert_eq!(
+                    fs::read_to_string(&skill_md).unwrap(),
+                    default_skill_content(role).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sync_claude_skills_warns_and_skips_external_and_dangling_claude_symlinks() {
+        let non_claude_cfg = Config::from_toml_bytes(
+            b"base_branch = \"main\"\n[director]\nrunner = \"agy\"\n[roles.default]\nrunner = \"agy\"\n",
+            Path::new("autobuild.toml"),
+        )
+        .unwrap();
+
+        // Case A: `.claude` symlinked to an external temp directory outside the repo.
+        {
+            let tmp = TempDir::new().unwrap();
+            let ext = TempDir::new().unwrap();
+            let root = tmp.path();
+            install_default_skills(root, false).unwrap();
+            create_dir_symlink(ext.path(), &root.join(".claude")).unwrap();
+
+            assert!(should_sync_claude_skills(root, &non_claude_cfg));
+            let res = sync_claude_skills(root, true).unwrap();
+            assert!(res.synced.is_empty());
+            assert_eq!(res.warnings.len(), 1);
+            assert!(res.warnings[0].contains(".claude"));
+            assert!(
+                fs::read_dir(ext.path()).unwrap().next().is_none(),
+                "must not write anything inside external symlink target"
+            );
+        }
+
+        // Case B: `.claude` is a dangling symlink (even with non-claude config).
+        {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            install_default_skills(root, false).unwrap();
+            create_dir_symlink(Path::new("does-not-exist"), &root.join(".claude")).unwrap();
+
+            assert!(should_sync_claude_skills(root, &non_claude_cfg));
+            let res = sync_claude_skills(root, false).unwrap();
+            assert!(res.synced.is_empty());
+            assert_eq!(res.warnings.len(), 1);
+            assert!(res.warnings[0].contains(".claude"));
+        }
+
+        // Case C: `.claude` is a real dir and `.claude/skills` is a dangling symlink.
+        {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            install_default_skills(root, false).unwrap();
+            fs::create_dir_all(root.join(".claude")).unwrap();
+            create_dir_symlink(
+                Path::new("../nonexistent-skills"),
+                &root.join(".claude").join("skills"),
+            )
+            .unwrap();
+
+            let res = sync_claude_skills(root, true).unwrap();
+            assert!(res.synced.is_empty());
+            assert_eq!(res.warnings.len(), 1);
+            assert!(res.warnings[0].contains(".claude/skills"));
+        }
+    }
+
+    #[test]
+    fn sync_claude_skills_preserves_per_entry_reverse_symlink_under_overwrite() {
+        // H1: `.agents/skills/ab-director -> ../../.claude/skills/ab-director` with a real
+        // directory at `.claude/skills/ab-director`. Under overwrite=true, must NOT remove
+        // `.claude/skills/ab-director` or create a self-referential symlink loop.
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        let claude_director = root.join(".claude").join("skills").join("ab-director");
+        fs::create_dir_all(&claude_director).unwrap();
+        fs::write(
+            claude_director.join("SKILL.md"),
+            "hand-migrated director skill",
+        )
+        .unwrap();
+
+        let agents_skills = root.join(".agents").join("skills");
+        fs::create_dir_all(&agents_skills).unwrap();
+        create_dir_symlink(
+            Path::new("../../.claude/skills/ab-director"),
+            &agents_skills.join("ab-director"),
+        )
+        .unwrap();
+
+        install_default_skills(root, false).unwrap();
+
+        let res = sync_claude_skills(root, true).unwrap();
+        assert!(!res.synced.contains(&"ab-director".to_string()));
+        assert_eq!(res.synced.len(), ALL_ROLES.len() - 1);
+        assert_eq!(res.warnings.len(), 1);
+        assert!(res.warnings[0].contains("ab-director"));
+
+        // Real directory and SKILL.md survive untouched.
+        let meta = fs::symlink_metadata(&claude_director).unwrap();
+        assert!(meta.is_dir() && !meta.file_type().is_symlink());
+        assert_eq!(
+            fs::read_to_string(claude_director.join("SKILL.md")).unwrap(),
+            "hand-migrated director skill"
+        );
+    }
+
+    #[test]
+    fn detect_legacy_1x_skills_finds_pristine_dirs_files_and_dangling_symlinks_only() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        install_default_skills(root, false).unwrap();
+
+        let agents_skills = root.join(".agents").join("skills");
+        let claude_skills = root.join(".claude").join("skills");
+        fs::create_dir_all(agents_skills.join(".ab-pristine")).unwrap();
+        fs::create_dir_all(agents_skills.join("ab-plan")).unwrap();
+        fs::create_dir_all(agents_skills.join("verify-acceptance")).unwrap();
+        fs::create_dir_all(&claude_skills).unwrap();
+        create_dir_symlink(
+            Path::new("../../.agents/skills/ab-tickets"),
+            &claude_skills.join("ab-tickets"),
+        )
+        .unwrap();
+
+        let detected = detect_legacy_1x_skills(root).unwrap();
+        assert_eq!(
+            detected,
+            vec![
+                ".agents/skills/.ab-pristine",
+                ".agents/skills/ab-plan",
+                ".claude/skills/ab-tickets",
+            ]
+        );
+
+        let warning = format_legacy_1x_skills_warning(&detected).unwrap();
+        assert!(warning.contains(".agents/skills/.ab-pristine"));
+        assert!(warning.contains(".agents/skills/ab-plan"));
+        assert!(warning.contains(".claude/skills/ab-tickets"));
+        assert!(warning.contains("not deleted automatically"));
+
+        // Verify nothing was deleted.
+        assert!(agents_skills.join(".ab-pristine").exists());
+        assert!(agents_skills.join("ab-plan").exists());
+        assert!(fs::symlink_metadata(claude_skills.join("ab-tickets")).is_ok());
+        assert!(agents_skills.join("verify-acceptance").exists());
+        assert!(agents_skills.join("ab-director").exists());
+
+        assert!(format_legacy_1x_skills_warning(&[]).is_none());
     }
 }

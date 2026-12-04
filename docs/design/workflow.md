@@ -97,7 +97,10 @@ When something unexpected happens (e.g., a broken external dependency on `main`,
 
 ## 7. Skills & Packaging
 
-- Product default skills ship with Autobuild (`director`, `lead`, `planner`, `plan-reviewer`, `coder`, `code-reviewer`, `tester`, `reconciler`) and are installed/vendored into a consuming repository via `ab init` so teams can inspect and customize them for their own codebase.
+- Product default skills ship with Autobuild (`director`, `lead`, `planner`, `plan-reviewer`, `coder`, `code-reviewer`, `tester`, `reconciler`) and are installed/vendored into `.agents/skills/ab-*` via `ab init` so teams can inspect and customize them for their own codebase.
+- Whenever `.claude` already exists in the repository OR any configured canonical role (including `director`) resolves to `runner = "claude"`, `ab init` also syncs relative symlinks at `.claude/skills/ab-<role> -> ../../.agents/skills/ab-<role>` for all 8 roles. Because the starter `autobuild.toml` sets `[director].runner = "claude"`, fresh `ab init` creates `.claude/skills/ab-*` symlinks by default; teams should commit `.claude/` alongside `.agents/`.
+- Symlink syncing is safety-bounded: whole-directory aliases (such as `.claude/skills -> ../.agents/skills`, `.claude -> .agents`, or the reverse `.agents/skills -> ../.claude/skills`) are treated as already satisfied with zero mutations, other symlinked `.claude`/`.claude/skills` directories (external or dangling) are warned on and skipped without writing through them, and existing non-symlink files/directories at `.claude/skills/ab-*` (as well as per-entry reverse symlinks aliasing `.agents/skills/ab-*`) are preserved with a warning (regular non-symlink entries can be replaced via `--overwrite-skills`).
+- `ab init` also checks for leftover Autobuild 1.x skill artifacts (`.agents/skills/.ab-pristine` and the 14 legacy 1.x-only `ab-*` skill names in `.agents/skills/` and `.claude/skills/`) and emits a clear non-fatal warning listing them without ever auto-deleting user files.
 - Repository-specific instructions (how to run the app for acceptance testing, local coding conventions, domain rules) stay in the consuming repository's own docs/skills — never hardcoded in Autobuild's product skills.
 
 ---

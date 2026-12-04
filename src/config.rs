@@ -506,6 +506,14 @@ impl Config {
         }
     }
 
+    /// Returns `true` if any canonical Autobuild 2.0 role (including `director`)
+    /// resolves to the `"claude"` runner.
+    pub fn uses_claude_runner(&self) -> bool {
+        crate::skills::ALL_ROLES
+            .iter()
+            .any(|&role| self.resolve_role(role).runner == "claude")
+    }
+
     pub fn default_toml(base_branch: &str, verify_commands: &[&str]) -> String {
         let verify_block = if verify_commands.is_empty() {
             "commands = []".to_string()
@@ -883,5 +891,62 @@ runer = "claude"
         // Non-existent path returns empty Vec.
         let missing = Path::new("/nonexistent/autobuild-config-warnings-test-dir");
         assert!(config_warnings(missing).is_empty());
+    }
+
+    #[test]
+    fn uses_claude_runner_checks_director_default_and_role_overrides() {
+        // Default config sets director and roles.default to "claude".
+        assert!(Config::default().uses_claude_runner());
+
+        // Explicit non-claude everywhere -> false.
+        let non_claude = Config::from_toml_bytes(
+            br#"
+base_branch = "main"
+
+[director]
+runner = "agy"
+
+[roles.default]
+runner = "agy"
+
+[roles.plan-reviewer]
+runner = "codex"
+"#,
+            Path::new("autobuild.toml"),
+        )
+        .unwrap();
+        assert!(!non_claude.uses_claude_runner());
+
+        // Explicit non-claude roles.default with omitted [director] -> director defaults to "claude".
+        let default_director = Config::from_toml_bytes(
+            br#"
+base_branch = "main"
+
+[roles.default]
+runner = "agy"
+"#,
+            Path::new("autobuild.toml"),
+        )
+        .unwrap();
+        assert!(default_director.uses_claude_runner());
+
+        // Explicit non-claude director + roles.default, single specialist override = "claude" -> true.
+        let role_override = Config::from_toml_bytes(
+            br#"
+base_branch = "main"
+
+[director]
+runner = "agy"
+
+[roles.default]
+runner = "agy"
+
+[roles.code-reviewer]
+runner = "claude"
+"#,
+            Path::new("autobuild.toml"),
+        )
+        .unwrap();
+        assert!(role_override.uses_claude_runner());
     }
 }

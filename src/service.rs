@@ -31,6 +31,9 @@ pub struct InitResponse {
     pub db_path: String,
     pub config_created: bool,
     pub skills_installed: Vec<String>,
+    pub claude_skills_synced: Vec<String>,
+    pub legacy_skills_detected: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -202,13 +205,30 @@ impl Service {
             false
         };
 
+        let effective_config = Config::load(&self.repo_root)?;
         let skills_installed = skills::install_default_skills(&self.repo_root, overwrite_skills)?;
+
+        let mut claude_skills_synced = Vec::new();
+        let mut warnings = Vec::new();
+        if skills::should_sync_claude_skills(&self.repo_root, &effective_config) {
+            let sync = skills::sync_claude_skills(&self.repo_root, overwrite_skills)?;
+            claude_skills_synced = sync.synced;
+            warnings.extend(sync.warnings);
+        }
+
+        let legacy_skills_detected = skills::detect_legacy_1x_skills(&self.repo_root)?;
+        if let Some(warning) = skills::format_legacy_1x_skills_warning(&legacy_skills_detected) {
+            warnings.push(warning);
+        }
 
         Ok(InitResponse {
             repo_root: self.repo_root.display().to_string(),
             db_path: db_path.display().to_string(),
             config_created,
             skills_installed,
+            claude_skills_synced,
+            legacy_skills_detected,
+            warnings,
         })
     }
 

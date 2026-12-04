@@ -37,9 +37,8 @@ Autobuild 2.0 parses `autobuild.toml` with `#[serde(default)]` so unknown keys r
    - Check E2E/test harnesses for `AB_BUILD` and `.ab/` assumptions (both work in 2.0 out of the box!).
 3. **Rewrite `autobuild.toml`** cleanly using the 2.0 schema.
 4. **Swap 1.x skills for 2.0 skills:**
-   - Check `.agents/skills/.ab-pristine/` to see if any 1.x `ab-*` skills had local customizations before deleting the 14 1.x `ab-*` skills, `.agents/skills/.ab-pristine/`, and `.claude/skills/ab-*` symlinks.
-   - Run `./node_modules/.bin/ab init` (creates `.autobuild/board.db` and installs the 8 Autobuild 2.0 skills in `.agents/skills/ab-*` without touching existing 1.x `.autobuild/` files).
-   - Ensure `.claude/skills/ab-*` symlinks match if Claude Code is used for any role.
+   - Run `./node_modules/.bin/ab init` (creates `.autobuild/board.db`, installs the 8 Autobuild 2.0 skills in `.agents/skills/ab-*` without touching existing 1.x `.autobuild/` files, automatically syncs relative `.claude/skills/ab-*` symlinks whenever `.claude` exists or any role uses `runner = "claude"`, and emits a non-fatal warning listing any leftover 1.x `ab-*` skills or `.agents/skills/.ab-pristine/` without deleting them).
+   - Inspect `.agents/skills/.ab-pristine/` to see if any warned 1.x `ab-*` skills had local customizations before manually removing the leftover 1.x `ab-*` entries and `.agents/skills/.ab-pristine/`.
    - Migrate custom acceptance skills and update `AGENTS.md`.
 5. **Migrate local file tickets (if using `source = "file"`):**
    - Inspect `.autobuild/tickets/triage/*.md` (and `ready/*.md` if any).
@@ -57,7 +56,7 @@ Autobuild 2.0 parses `autobuild.toml` with `#[serde(default)]` so unknown keys r
 ### Quick wins (tracked as tickets)
 - **Unknown-key warnings in `autobuild.toml`:** *(Implemented)* Warns on unknown keys and legacy 1.x sections with targeted 1.x → 2.0 migration hints on key CLI entry points and supervisor startup/hot-reload.
 - **Inject `AB_TARGET_BRANCH` (and `AB_BUILD_BRANCH`) in `ab verify` & agent turns:** Lets path-guarded verify scripts diff against integration branches cleanly rather than hardcoding `main`.
-- **`.claude/skills/ab-*` symlink sync & 1.x skill detection in `ab init`:** Keep `.claude/skills/` in sync when `.claude/` is present, and warn when deprecated 1.x `ab-*` skills or `.ab-pristine/` are detected.
+- **`.claude/skills/ab-*` symlink sync & 1.x skill detection in `ab init` *(shipped)*:** `ab init` now syncs relative `.claude/skills/ab-*` symlinks whenever `.claude` exists or any configured role uses `runner = "claude"`, and emits non-fatal warnings when leftover 1.x `ab-*` skills or `.ab-pristine/` are detected.
 
 ### Larger design items (`[OPEN]`)
 - **Repo-specific skill customization vs. `ab init --overwrite-skills`:** Editing `.agents/skills/ab-director/SKILL.md` or `ab-tester/SKILL.md` directly puts repo policies at risk of being overwritten on future `ab init --overwrite-skills` upgrades. Need a clean pattern (either keeping repo policies in `AGENTS.md` / repo-local skills loaded alongside product skills, or supporting an append/override convention in `src/skills.rs`).

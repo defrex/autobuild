@@ -156,7 +156,7 @@ Every command below is implemented over a clean internal Rust service layer (`au
 
 | Command | Who Calls It | Behavior |
 |---|---|---|
-| `ab init` | `user` | Initializes `.autobuild/board.db`, default channels, and starter `autobuild.toml` + vendored skills. |
+| `ab init` | `user` | Initializes `.autobuild/board.db`, default channels, starter `autobuild.toml`, and vendored skills in `.agents/skills/ab-*`; syncs relative `.claude/skills/ab-*` symlinks when `.claude` exists or any role uses `runner = "claude"`; and emits non-fatal warnings if leftover 1.x skill artifacts are detected. |
 | `ab up` | `user` | Starts the local supervisor daemon (runs reactive `lead` wakes, `specialist_jobs`, `timers`; respects `director` mode). |
 | `ab director` | `user` | Launches the configured native interactive CLI (`claude`, `codex`, `agy`) with `AB_ACTOR=director` and the `director` skill loaded. |
 | `ab status` | `user`, `director` | Renders concise overview of all active/recent Builds, running turns, pending merges, and escalations. |

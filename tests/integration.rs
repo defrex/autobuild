@@ -48,6 +48,13 @@ fn write_config(repo: &Path, body: &str) {
     run_git(repo, &["commit", "-m", "add autobuild.toml"]);
 }
 
+fn stage_init_skills(repo: &Path) {
+    run_git(repo, &["add", ".agents"]);
+    if fs::symlink_metadata(repo.join(".claude")).is_ok() {
+        run_git(repo, &["add", ".claude"]);
+    }
+}
+
 fn wait_until_idle(sup: &mut Supervisor, max_ticks: usize) {
     let mut idle_streak = 0;
     for _ in 0..max_ticks {
@@ -84,7 +91,7 @@ commands = ["test -f hello.txt"]
     assert!(Path::new(&init.db_path).exists());
     assert!(init.skills_installed.contains(&"ab-director".to_string()));
     assert!(init.skills_installed.contains(&"ab-tester".to_string()));
-    run_git(&root, &["add", ".agents"]);
+    stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
 
     let ticket = director
@@ -226,7 +233,7 @@ runner = "cmd:{}"
 
     let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
-    run_git(&root, &["add", ".agents"]);
+    stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
     let ticket = director
         .ticket_create("Add feature file", "Create feature.txt", "ready", None)
@@ -396,7 +403,7 @@ commands = ["true"]
 
     let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
-    run_git(&root, &["add", ".agents"]);
+    stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
     let t1 = director
         .ticket_create("Edit A", "Change README", "ready", None)
@@ -463,7 +470,7 @@ runner = "sh:cat >/dev/null"
 
     let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
-    run_git(&root, &["add", ".agents"]);
+    stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
 
     let t1 = director
@@ -703,7 +710,7 @@ commands = ["true"]
 
     let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
-    run_git(&root, &["add", ".agents"]);
+    stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
 
     let t1 = director
@@ -824,7 +831,7 @@ commands = ["true"]
 
     let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
-    run_git(&root, &["add", ".agents"]);
+    stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
 
     // 1. Locked worktree: DB teardown commits and audit messages post, while Git cleanup
@@ -1004,7 +1011,7 @@ commands = ["true"]
     let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
     let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
     director.init(false).unwrap();
-    run_git(&root, &["add", ".agents"]);
+    stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
 
     let t_active = director
@@ -1295,7 +1302,7 @@ commands = ["true"]
 
     let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
-    run_git(&root, &["add", ".agents"]);
+    stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
 
     let t = director
@@ -1513,7 +1520,7 @@ runner = "cmd:{}"
 
     let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
-    run_git(&root, &["add", ".agents"]);
+    stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
 
     let ticket = director
@@ -3246,7 +3253,7 @@ commands = ["true"]
 
     let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
-    run_git(&root, &["add", ".agents"]);
+    stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
 
     // 1. Start parent integration branch build, commit an initial scaffold, verify cleanly, and mark ready_to_merge.
@@ -3446,7 +3453,7 @@ commands = ["true"]
 
     let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
-    run_git(&root, &["add", ".agents"]);
+    stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
 
     // Subcase A: Aborting child-2 unblocks parent merge without `--allow-active-children`.
@@ -3546,7 +3553,7 @@ commands = ["true"]
 
     let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
-    run_git(&root, &["add", ".agents"]);
+    stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
 
     let t_parent = director
@@ -3716,7 +3723,7 @@ commands = ["true"]
 
     let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
-    run_git(&root, &["add", ".agents"]);
+    stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
 
     let t_parent = director
@@ -4211,7 +4218,7 @@ commands = [
 
     let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
-    run_git(&root, &["add", ".agents"]);
+    stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
 
     // 1. Create parent integration build targeting `main-v2` and commit `parent-only.txt` on `ab/parent`
@@ -4383,7 +4390,7 @@ runner = "cmd:{script}"
 
     let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
     director.init(false).unwrap();
-    run_git(&root, &["add", ".agents"]);
+    stage_init_skills(&root);
     run_git(&root, &["commit", "-m", "commit vendored skills"]);
 
     // 1. Start parent integration build (`ab/parent` -> `main-v2`) and commit a file on `ab/parent`.
@@ -4730,4 +4737,465 @@ mode = "auto"
         "expected zero warnings on clean ab status, got: {}",
         String::from_utf8_lossy(&clean_status.stderr)
     );
+}
+
+fn create_test_dir_symlink(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("create symlink");
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(target, link).expect("create symlink");
+}
+
+fn isolated_ab_cmd(root: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ab"));
+    cmd.current_dir(root);
+    for (k, _) in std::env::vars() {
+        if k.starts_with("AB_") {
+            cmd.env_remove(k);
+        }
+    }
+    cmd.env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE");
+    cmd
+}
+
+#[test]
+fn init_syncs_claude_symlinks_for_claude_runner_and_existing_claude_dir() {
+    // 1. Fresh default repo (`ab init --json`): starter autobuild.toml sets director runner = "claude"
+    //    and creates all 8 valid relative `.claude/skills/ab-*` symlinks.
+    {
+        let tmp = init_temp_repo("main-v2");
+        let root = tmp.path();
+
+        let out = isolated_ab_cmd(root)
+            .args(["init", "--json"])
+            .output()
+            .expect("ab init --json");
+        assert!(
+            out.status.success(),
+            "ab init --json failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("valid JSON stdout");
+        assert_eq!(parsed["config_created"], true);
+        assert!(parsed["repo_root"].is_string());
+        assert!(parsed["db_path"].is_string());
+        assert_eq!(
+            parsed["skills_installed"].as_array().unwrap().len(),
+            autobuild::skills::ALL_ROLES.len()
+        );
+        assert_eq!(
+            parsed["claude_skills_synced"].as_array().unwrap().len(),
+            autobuild::skills::ALL_ROLES.len()
+        );
+        assert_eq!(
+            parsed["legacy_skills_detected"].as_array().unwrap().len(),
+            0
+        );
+        assert_eq!(parsed["warnings"].as_array().unwrap().len(), 0);
+
+        for &role in autobuild::skills::ALL_ROLES {
+            let link = root
+                .join(".claude")
+                .join("skills")
+                .join(format!("ab-{role}"));
+            assert!(
+                fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(
+                fs::read_link(&link).unwrap(),
+                PathBuf::from(format!("../../.agents/skills/ab-{role}"))
+            );
+            assert!(link.join("SKILL.md").exists());
+        }
+    }
+
+    // 2. Non-claude config without `.claude/` does NOT create `.claude/`.
+    {
+        let tmp = init_temp_repo("main-v2");
+        let root = tmp.path();
+        write_config(
+            root,
+            r#"
+base_branch = "main-v2"
+
+[director]
+runner = "agy"
+
+[roles.default]
+runner = "agy"
+"#,
+        );
+
+        let out = isolated_ab_cmd(root)
+            .args(["init", "--json"])
+            .output()
+            .expect("ab init --json");
+        assert!(out.status.success());
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["claude_skills_synced"].as_array().unwrap().len(), 0);
+        assert!(
+            fs::symlink_metadata(root.join(".claude")).is_err(),
+            ".claude/ must not be created when no claude runner is configured and .claude/ does not exist"
+        );
+    }
+
+    // 3. Non-claude config WITH pre-existing `.claude/` directory creates all 8 symlinks.
+    {
+        let tmp = init_temp_repo("main-v2");
+        let root = tmp.path();
+        write_config(
+            root,
+            r#"
+base_branch = "main-v2"
+
+[director]
+runner = "agy"
+
+[roles.default]
+runner = "agy"
+"#,
+        );
+        fs::create_dir_all(root.join(".claude")).unwrap();
+
+        let out = isolated_ab_cmd(root)
+            .args(["init", "--json"])
+            .output()
+            .expect("ab init --json");
+        assert!(out.status.success());
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            parsed["claude_skills_synced"].as_array().unwrap().len(),
+            autobuild::skills::ALL_ROLES.len()
+        );
+        for &role in autobuild::skills::ALL_ROLES {
+            let link = root
+                .join(".claude")
+                .join("skills")
+                .join(format!("ab-{role}"));
+            assert_eq!(
+                fs::read_link(&link).unwrap(),
+                PathBuf::from(format!("../../.agents/skills/ab-{role}"))
+            );
+        }
+    }
+
+    // 4. Non-claude default + single role override (`plan-reviewer = "claude"`) without `.claude/`
+    //    creates all 8 `.claude/skills/ab-*` symlinks.
+    {
+        let tmp = init_temp_repo("main-v2");
+        let root = tmp.path();
+        write_config(
+            root,
+            r#"
+base_branch = "main-v2"
+
+[director]
+runner = "agy"
+
+[roles.default]
+runner = "agy"
+
+[roles.plan-reviewer]
+runner = "claude"
+"#,
+        );
+
+        let out = isolated_ab_cmd(root)
+            .args(["init", "--json"])
+            .output()
+            .expect("ab init --json");
+        assert!(out.status.success());
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            parsed["claude_skills_synced"].as_array().unwrap().len(),
+            autobuild::skills::ALL_ROLES.len()
+        );
+        for &role in autobuild::skills::ALL_ROLES {
+            let link = root
+                .join(".claude")
+                .join("skills")
+                .join(format!("ab-{role}"));
+            assert_eq!(
+                fs::read_link(&link).unwrap(),
+                PathBuf::from(format!("../../.agents/skills/ab-{role}"))
+            );
+        }
+    }
+}
+
+#[test]
+fn init_preserves_custom_non_symlink_claude_skill_until_overwrite_skills() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path();
+
+    let claude_skills = root.join(".claude").join("skills");
+    fs::create_dir_all(&claude_skills).unwrap();
+    let custom_file = claude_skills.join("ab-director");
+    fs::write(&custom_file, "my custom director file").unwrap();
+    let custom_dir = claude_skills.join("ab-coder");
+    fs::create_dir_all(&custom_dir).unwrap();
+    fs::write(custom_dir.join("SKILL.md"), "my custom coder skill").unwrap();
+
+    // First run (human mode, without --overwrite-skills): preserves custom entries and warns on stderr.
+    let first = isolated_ab_cmd(root)
+        .args(["init"])
+        .output()
+        .expect("ab init");
+    assert!(first.status.success());
+    let stdout = String::from_utf8_lossy(&first.stdout);
+    let stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(stdout.contains("claude skills:"));
+    assert!(stderr.contains("warning:"));
+    assert!(stderr.contains("ab-director"));
+    assert!(stderr.contains("ab-coder"));
+    assert!(
+        !fs::symlink_metadata(&custom_file)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(&custom_file).unwrap(),
+        "my custom director file"
+    );
+    assert!(
+        !fs::symlink_metadata(&custom_dir)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(custom_dir.join("SKILL.md")).unwrap(),
+        "my custom coder skill"
+    );
+    for &role in autobuild::skills::ALL_ROLES {
+        if matches!(role, "director" | "coder") {
+            continue;
+        }
+        let link = claude_skills.join(format!("ab-{role}"));
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            PathBuf::from(format!("../../.agents/skills/ab-{role}"))
+        );
+    }
+
+    // Second run with --overwrite-skills replaces both custom entries with relative symlinks.
+    let second = isolated_ab_cmd(root)
+        .args(["init", "--overwrite-skills"])
+        .output()
+        .expect("ab init --overwrite-skills");
+    assert!(second.status.success());
+    let stderr2 = String::from_utf8_lossy(&second.stderr);
+    assert!(stderr2.trim().is_empty(), "unexpected stderr: {stderr2}");
+    assert_eq!(
+        fs::read_link(&custom_file).unwrap(),
+        PathBuf::from("../../.agents/skills/ab-director")
+    );
+    assert_eq!(
+        fs::read_link(&custom_dir).unwrap(),
+        PathBuf::from("../../.agents/skills/ab-coder")
+    );
+}
+
+#[test]
+fn init_handles_symlinked_claude_dirs_safely_with_and_without_overwrite() {
+    // Case A: `.claude/skills -> ../.agents/skills` + leftover `.agents/skills/ab-plan/`
+    {
+        let tmp = init_temp_repo("main-v2");
+        let root = tmp.path();
+
+        fs::create_dir_all(root.join(".agents").join("skills").join("ab-plan")).unwrap();
+        fs::write(
+            root.join(".agents")
+                .join("skills")
+                .join("ab-plan")
+                .join("SKILL.md"),
+            "legacy 1.x plan skill",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join(".claude")).unwrap();
+        create_test_dir_symlink(
+            Path::new("../.agents/skills"),
+            &root.join(".claude").join("skills"),
+        );
+
+        for args in [
+            &["init", "--json"][..],
+            &["init", "--overwrite-skills", "--json"][..],
+        ] {
+            let out = isolated_ab_cmd(root).args(args).output().expect("ab init");
+            assert!(
+                out.status.success(),
+                "ab {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(parsed["claude_skills_synced"].as_array().unwrap().len(), 0);
+            assert_eq!(
+                parsed["legacy_skills_detected"],
+                serde_json::json!([".agents/skills/ab-plan"])
+            );
+            // Only the single legacy-skills warning should exist (no skip/preservation warning).
+            let warnings = parsed["warnings"].as_array().unwrap();
+            assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+            assert!(
+                warnings[0]
+                    .as_str()
+                    .unwrap()
+                    .contains(".agents/skills/ab-plan")
+            );
+
+            for &role in autobuild::skills::ALL_ROLES {
+                let skill_md = root
+                    .join(".agents")
+                    .join("skills")
+                    .join(format!("ab-{role}"))
+                    .join("SKILL.md");
+                assert!(
+                    skill_md.exists(),
+                    "missing {} after {:?}",
+                    skill_md.display(),
+                    args
+                );
+            }
+        }
+    }
+
+    // Case B: `.claude` symlinked to an external temp directory + non-claude config.
+    {
+        let tmp = init_temp_repo("main-v2");
+        let ext = TempDir::new().unwrap();
+        let root = tmp.path();
+        write_config(
+            root,
+            r#"
+base_branch = "main-v2"
+
+[director]
+runner = "agy"
+
+[roles.default]
+runner = "agy"
+"#,
+        );
+        create_test_dir_symlink(ext.path(), &root.join(".claude"));
+
+        let out = isolated_ab_cmd(root)
+            .args(["init", "--overwrite-skills", "--json"])
+            .output()
+            .expect("ab init --overwrite-skills --json");
+        assert!(out.status.success());
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["claude_skills_synced"].as_array().unwrap().len(), 0);
+        let warnings = parsed["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].as_str().unwrap().contains(".claude"));
+        assert!(
+            fs::read_dir(ext.path()).unwrap().next().is_none(),
+            "external .claude target must remain completely untouched"
+        );
+    }
+}
+
+#[test]
+fn init_warns_on_leftover_1x_skills_without_deleting_or_breaking_json() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path();
+
+    let agents_skills = root.join(".agents").join("skills");
+    let claude_skills = root.join(".claude").join("skills");
+    fs::create_dir_all(agents_skills.join(".ab-pristine")).unwrap();
+    fs::create_dir_all(agents_skills.join("ab-plan")).unwrap();
+    fs::write(agents_skills.join("ab-plan").join("SKILL.md"), "1.x plan").unwrap();
+    fs::create_dir_all(agents_skills.join("ab-operate")).unwrap();
+    fs::write(
+        agents_skills.join("ab-operate").join("SKILL.md"),
+        "1.x operate",
+    )
+    .unwrap();
+    fs::create_dir_all(agents_skills.join("verify-acceptance")).unwrap();
+    fs::write(
+        agents_skills.join("verify-acceptance").join("SKILL.md"),
+        "custom repo acceptance skill",
+    )
+    .unwrap();
+    fs::create_dir_all(&claude_skills).unwrap();
+    create_test_dir_symlink(
+        Path::new("../../.agents/skills/ab-tickets"),
+        &claude_skills.join("ab-tickets"),
+    );
+
+    // JSON mode: valid JSON on stdout, all 4 leftover paths reported, nothing deleted.
+    let json_out = isolated_ab_cmd(root)
+        .args(["init", "--json"])
+        .output()
+        .expect("ab init --json");
+    assert!(
+        json_out.status.success(),
+        "ab init --json failed: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    assert!(
+        json_out.stderr.is_empty(),
+        "ab init --json should not leak warnings to stderr: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("valid JSON output");
+    assert_eq!(
+        parsed["legacy_skills_detected"],
+        serde_json::json!([
+            ".agents/skills/.ab-pristine",
+            ".agents/skills/ab-operate",
+            ".agents/skills/ab-plan",
+            ".claude/skills/ab-tickets",
+        ])
+    );
+    let warnings = parsed["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| {
+            let s = w.as_str().unwrap();
+            s.contains(".agents/skills/.ab-pristine")
+                && s.contains(".agents/skills/ab-operate")
+                && s.contains(".agents/skills/ab-plan")
+                && s.contains(".claude/skills/ab-tickets")
+        }),
+        "expected descriptive legacy warning, got: {warnings:?}"
+    );
+    assert!(agents_skills.join(".ab-pristine").exists());
+    assert!(agents_skills.join("ab-plan").join("SKILL.md").exists());
+    assert!(agents_skills.join("ab-operate").join("SKILL.md").exists());
+    assert!(fs::symlink_metadata(claude_skills.join("ab-tickets")).is_ok());
+    assert!(
+        agents_skills
+            .join("verify-acceptance")
+            .join("SKILL.md")
+            .exists()
+    );
+
+    // Human mode with --overwrite-skills: warning printed on stderr, leftover 1.x files still untouched.
+    let human_out = isolated_ab_cmd(root)
+        .args(["init", "--overwrite-skills"])
+        .output()
+        .expect("ab init --overwrite-skills");
+    assert!(human_out.status.success());
+    let stderr = String::from_utf8_lossy(&human_out.stderr);
+    assert!(stderr.contains("warning:"));
+    assert!(stderr.contains(".agents/skills/.ab-pristine"));
+    assert!(stderr.contains(".agents/skills/ab-plan"));
+    assert!(stderr.contains(".agents/skills/ab-operate"));
+    assert!(stderr.contains(".claude/skills/ab-tickets"));
+    assert!(!stderr.contains("verify-acceptance"));
+
+    assert!(agents_skills.join(".ab-pristine").exists());
+    assert!(agents_skills.join("ab-plan").join("SKILL.md").exists());
+    assert!(agents_skills.join("ab-operate").join("SKILL.md").exists());
+    assert!(fs::symlink_metadata(claude_skills.join("ab-tickets")).is_ok());
 }

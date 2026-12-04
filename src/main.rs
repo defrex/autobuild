@@ -193,6 +193,12 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 if !res.skills_installed.is_empty() {
                     println!("  skills: {}", res.skills_installed.join(", "));
                 }
+                if !res.claude_skills_synced.is_empty() {
+                    println!("  claude skills: {}", res.claude_skills_synced.join(", "));
+                }
+                for warning in &res.warnings {
+                    eprintln!("warning: {warning}");
+                }
             }
         }
 
