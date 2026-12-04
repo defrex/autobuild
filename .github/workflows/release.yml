@@ -325,7 +325,7 @@ jobs:
 
           ### Install via cargo-binstall
           \`\`\`bash
-          cargo binstall autobuild@${VERSION}
+          cargo binstall --git https://github.com/defrex/autobuild autobuild@${VERSION}
           \`\`\`
 
           ### Verify standalone tarball checksums

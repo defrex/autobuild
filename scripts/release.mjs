@@ -224,7 +224,16 @@ function runCargoUpdateWorkspace(repoDir) {
       )
         .toString()
         .trim();
-      fail(`cargo update --workspace failed: ${detail}`);
+      const restore = runGit(
+        repoDir,
+        ["checkout", "--", "Cargo.toml", "Cargo.lock", "npm/autobuild/package.json"],
+        { allowFailure: true }
+      );
+      const restoreNote =
+        restore.status === 0
+          ? "Restored Cargo.toml, Cargo.lock, and npm/autobuild/package.json."
+          : "Run `git checkout -- Cargo.toml Cargo.lock npm/autobuild/package.json` to restore modified manifests.";
+      fail(`cargo update --workspace failed: ${detail}\n${restoreNote}`);
     }
   }
 }

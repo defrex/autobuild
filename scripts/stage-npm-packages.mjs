@@ -249,6 +249,11 @@ function main() {
   }
 
   const outDir = path.resolve(opts.outDir);
+  if (fs.existsSync(path.join(outDir, "package.json"))) {
+    fail(
+      `Refusing to stage into ${outDir}: directory contains a package.json (pass a dedicated staging directory via --out-dir).`
+    );
+  }
   fs.mkdirSync(outDir, { recursive: true });
 
   // Clean any previously staged package directories or dry-run node_modules links.

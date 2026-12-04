@@ -453,6 +453,16 @@ fn static_manifests_adr_and_workflow_contract() {
         !wf.contains("--generate-notes"),
         "release.yml must use explicit release notes rather than --generate-notes"
     );
+    assert!(
+        wf.contains(
+            "cargo binstall --git https://github.com/defrex/autobuild autobuild@${VERSION}"
+        ),
+        "release.yml binstall command must pass --git https://github.com/defrex/autobuild"
+    );
+    assert!(
+        !wf.contains("cargo binstall autobuild@"),
+        "release.yml must not use bare `cargo binstall autobuild@` (resolves to unrelated crates.io crate)"
+    );
     assert!(wf.contains("registry-url: \"https://registry.npmjs.org\""));
     assert!(wf.contains("NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}"));
     assert!(wf.contains("npm view"));
