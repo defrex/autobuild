@@ -22,9 +22,9 @@ commands = [
 runner = "agy"
 
 [roles.plan-reviewer]
-runner = "codex"
-model = "gpt-6.1-sol"
+runner = "claude"
+model = "claude-opus-5-5"
 
 [roles.code-reviewer]
-runner = "codex"
-model = "gpt-6.1-sol"
+runner = "claude"
+model = "claude-opus-5-5"
