@@ -16,6 +16,7 @@ import {
   webhookKeyHandler,
   WEBHOOK_KEY_PATH,
 } from './webhooks'
+import { dispatchTriggerFromEnv, type DispatchTrigger } from './dispatch-trigger'
 import {
   openPostgresWebhookKeysFromEnv,
   type WebhookKeys,
@@ -134,6 +135,9 @@ export interface HostedStoreServiceOptions {
   openSecrets?: (env: HostedStoreEnv) => Promise<ProjectSecretsManagement>
   /** Opens the webhook signing-key store; tests inject one. */
   openWebhookKeys?: (env: HostedStoreEnv) => Promise<WebhookKeys>
+  /** Test seam for webhook-triggered single-repository dispatch (`null`
+   * disables triggering even when `CRON_SECRET` is configured). */
+  dispatchTrigger?: DispatchTrigger | null
   secretMembership?: (user: string, repo: string) => Promise<boolean>
   diagnostic?: (message: string) => void
   issueDispatcherCredential?: (repo: string, creator: string, expiresAt: Date) => Promise<string>
@@ -1047,9 +1051,20 @@ export function createHostedStoreService(options: HostedStoreServiceOptions = {}
     origin: (req) => hostedPublicOrigin(env) ?? new URL(req.url).origin,
     onInternalError: (error, req) => report(error, req, 'webhooks'),
   })
+  const dispatchTrigger =
+    options.dispatchTrigger !== undefined
+      ? (options.dispatchTrigger ?? undefined)
+      : dispatchTriggerFromEnv(env, {
+          report: (error) => {
+            void report(error, new Request('ab://dispatch-trigger'), 'webhooks')
+          },
+        })
   const deliveryHandler = githubWebhookHandler({
     keys: openWebhookKeys,
     store: authorityStore,
+    ...(dispatchTrigger !== undefined ? { trigger: dispatchTrigger } : {}),
+    ...(options.background !== undefined ? { background: options.background } : {}),
+    now: () => (options.clock ?? systemClock)().getTime(),
     onInternalError: (error, req) => report(error, req, 'webhooks'),
   })
 

@@ -2,7 +2,11 @@
 
 The optional package that lets a hosted deployment own the dispatch kernel: a
 cron-authenticated endpoint — `GET /api/dispatch` — runs one bounded dispatcher
-tick per configured repository per invocation. It drives the same core
+tick per configured repository per invocation, and
+`GET /api/dispatch?repository=REPO` runs a single-repository pass for the
+webhook fast path under the same authorization, budget, lease, and teardown
+rules (quietly skipping with nothing written when the repository lease is
+already held). It drives the same core
 `abDispatch` entry point a local `ab dispatch --once --repository <origin>`
 pass runs — claim, provision, launch, observe, settle, merge PRs, janitor,
 lease sweep — and reuses `@defrex/autobuild-hosted-store-service`'s validated
