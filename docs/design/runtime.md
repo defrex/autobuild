@@ -39,7 +39,18 @@ Autobuild 2.0 invokes native local CLIs on the host machine so users leverage th
 ### Adapter Contract
 Every headless turn receives:
 - Working directory: the Build's worktree path (or repo root for `director`)
-- Environment: `AB_ACTOR`, `AB_BUILD` (when build-scoped), `AB_REPO_ROOT`, and `PATH` ensuring the running `ab` binary is first
+- Environment contract (set explicitly on the child process, overriding any stale values inherited from parent shells):
+
+  | Variable | Build-scoped headless turn (`lead` & specialists) | Repo-scoped headless turn (reactive `director`) | Interactive Director (`ab director`) |
+  |---|---|---|---|
+  | `AB_ACTOR` | `<role>:<slug>` (e.g., `lead:auth`, `coder:auth`) | `director` | `director` |
+  | `AB_ROLE` | Role name (`lead`, `planner`, `coder`, etc.) | `director` | `director` |
+  | `AB_REPO_ROOT` | Main repository root path | Main repository root path | Main repository root path |
+  | `AB_BUILD` | `build.slug` | Explicitly unset | Explicitly unset |
+  | `AB_BUILD_BRANCH` | `build.branch` (e.g., `ab/<slug>`) | Explicitly unset | Explicitly unset |
+  | `AB_TARGET_BRANCH` | `build.target_branch` (base branch or parent integration branch) | Explicitly unset | Explicitly unset |
+  | `AB_TURN_ID` | Current `turn_runs.id` | Current `turn_runs.id` | Explicitly unset |
+  | `PATH` | Prepends the directory of the running `ab` binary | Prepends the directory of the running `ab` binary | Prepends the directory of the running `ab` binary |
 - Prompt payload: role skill + Build state / active builds + pinned summary (for `lead`/specialists) or `## Current Briefing` (for reactive `director`, loaded from `#general`'s `pinned_summary` and bounded to `8 KiB` via `PROMPT_BRIEFING_MAX_BYTES` on UTF-8 character boundaries with an empty placeholder when unset and a truncation notice pointing to `ab briefing show`) + recent specialist jobs + specialist assignment (always preserved in full), plus byte-bounded channel message windows:
   - Primary recent/unread channel message blocks are capped at `32 KiB` (`PROMPT_MESSAGES_MAX_BYTES`; multi-channel director blocks use water-filling fair allocation across channels) and cross-channel mention blocks are capped at `16 KiB` (`PROMPT_CROSS_CHANNEL_MAX_BYTES`). Within the supplied message slice, the newest messages are retained verbatim in chronological order; omitted older messages and oversized individual messages are bounded on UTF-8 character boundaries with notices pointing to `ab msg read <channel>` (plus `--thread <id>` when thread-scoped).
   - `agy` receives the prompt inline as a single final bound `-p=<prompt>` argument up to `64 KiB` (`AGY_PROMPT_INLINE_MAX_BYTES`) and reads EOF from null stdin. If the assembled `agy` prompt exceeds `64 KiB`, the runner writes the full prompt verbatim to `.autobuild/artifacts/prompts/<turn_id>.md` (after timeout validation) and passes a compact `-p=...` instruction referencing that absolute path so `agy` never hits Linux `execve()` `MAX_ARG_STRLEN` (`E2BIG`) even from a build worktree. `claude`, `codex`, `sh:`, and `cmd:` receive the prompt unchanged through piped stdin.
@@ -95,7 +106,7 @@ The repository declares deterministic verification command(s) in `autobuild.toml
 
 1. Checks `git status --porcelain` before running (`clean_before`).
 2. Records `HEAD` `commit_sha` and `tree_sha` (`git rev-parse HEAD` and `git rev-parse HEAD^{tree}`).
-3. Executes each configured command in order inside the worktree, streaming combined output to `.autobuild/artifacts/verify/<receipt_id>.log`.
+3. Executes each configured command in order inside the worktree, explicitly setting `AB_BUILD` (`build.slug`), `AB_BUILD_BRANCH` (`build.branch`), `AB_TARGET_BRANCH` (`build.target_branch` — matching the build's target branch even for integration-branch child builds), and `AB_REPO_ROOT` (main repository root path) on every command subprocess to override any stale inherited shell values, while streaming combined output to `.autobuild/artifacts/verify/<receipt_id>.log`.
 4. Checks `git status --porcelain` and `HEAD` again after running (`clean_after`, ensuring verification neither started dirty nor mutated tracked files).
 5. Writes an immutable `verify_receipts` row (`clean = clean_before && clean_after && head_unchanged`, `passed = all exit codes 0`) and atomically updates `builds.head_sha`, `builds.verify_receipt_id`, `builds.verify_sha`, and `builds.verify_status`.
 

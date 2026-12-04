@@ -189,6 +189,8 @@ poll_interval_ms = 50
         actor: "coder:lib-bounds".into(),
         role: "coder".into(),
         build_slug: Some(build.slug.clone()),
+        build_branch: Some(build.branch.clone()),
+        target_branch: Some(build.target_branch.clone()),
         workdir: PathBuf::from(&build.worktree_path),
         repo_root: root.clone(),
         prompt: huge_prompt.clone(),

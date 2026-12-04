@@ -148,7 +148,7 @@ To keep fresh reactive turns fast and bounded on long builds:
 Every command below is implemented over a clean internal Rust service layer (`autobuild_core::service`) taking typed request structs and returning typed `Serialize` responses. Every `ab` subcommand supports `--json` for machine-readable output. This makes exposing an **MCP server facade** over the exact same operations straightforward later without duplicating Board logic.
 
 ### Actor Identity & Scoping
-- Spawned agents receive `AB_ACTOR` (e.g., `lead:sqlite-board`, `coder:sqlite-board`) and `AB_BUILD` in their environment.
+- Spawned agents receive `AB_ACTOR` (e.g., `lead:sqlite-board`, `coder:sqlite-board`), `AB_ROLE`, `AB_REPO_ROOT`, `AB_TURN_ID`, and — for build-scoped turns (`lead` and specialists) — `AB_BUILD`, `AB_BUILD_BRANCH`, and `AB_TARGET_BRANCH` in their environment (see [`docs/design/runtime.md`](runtime.md) §2 for the full environment contract across headless turns, `ab director`, and `ab verify`).
 - Human invocations default to `user`; an interactive Director session runs with `AB_ACTOR=director` (e.g., via `ab director` or shell env).
 - Commands enforce role authority deterministically (e.g., only `director` or `user` may call `ab merge approve`, `ab build budget`, `ab build abort`, or `ab briefing set`).
 

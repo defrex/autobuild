@@ -41,6 +41,8 @@ pub struct TurnRequest {
     pub actor: String,
     pub role: String,
     pub build_slug: Option<String>,
+    pub build_branch: Option<String>,
+    pub target_branch: Option<String>,
     pub workdir: PathBuf,
     pub repo_root: PathBuf,
     pub prompt: String,
@@ -184,6 +186,38 @@ fn build_transcript_header(req: &TurnRequest) -> String {
     header
 }
 
+fn apply_turn_env(cmd: &mut Command, req: &TurnRequest) {
+    cmd.env("AB_ACTOR", &req.actor)
+        .env("AB_ROLE", &req.role)
+        .env("AB_REPO_ROOT", &req.repo_root)
+        .env("AB_TURN_ID", &req.turn_id)
+        .env("PATH", prepend_self_to_path());
+
+    match &req.build_slug {
+        Some(slug) => cmd.env("AB_BUILD", slug),
+        None => cmd.env_remove("AB_BUILD"),
+    };
+    match &req.build_branch {
+        Some(branch) => cmd.env("AB_BUILD_BRANCH", branch),
+        None => cmd.env_remove("AB_BUILD_BRANCH"),
+    };
+    match &req.target_branch {
+        Some(target) => cmd.env("AB_TARGET_BRANCH", target),
+        None => cmd.env_remove("AB_TARGET_BRANCH"),
+    };
+}
+
+fn apply_interactive_director_env(cmd: &mut Command, repo_root: &Path) {
+    cmd.env("AB_ACTOR", "director")
+        .env("AB_ROLE", "director")
+        .env("AB_REPO_ROOT", repo_root)
+        .env("PATH", prepend_self_to_path())
+        .env_remove("AB_BUILD")
+        .env_remove("AB_BUILD_BRANCH")
+        .env_remove("AB_TARGET_BRANCH")
+        .env_remove("AB_TURN_ID");
+}
+
 /// Runs a single non-interactive agent turn using the configured local CLI adapter.
 pub fn run_headless_turn(req: &TurnRequest) -> Result<TurnOutput> {
     // Validate monotonic deadline BEFORE preparing prompt artifacts or creating a transcript file.
@@ -199,18 +233,10 @@ pub fn run_headless_turn(req: &TurnRequest) -> Result<TurnOutput> {
     let mut cmd = prepare_headless_command(req)?;
 
     cmd.current_dir(&req.workdir)
-        .env("AB_ACTOR", &req.actor)
-        .env("AB_ROLE", &req.role)
-        .env("AB_REPO_ROOT", &req.repo_root)
-        .env("AB_TURN_ID", &req.turn_id)
-        .env("PATH", prepend_self_to_path())
         .stdin(headless_stdin(&req.runner.runner))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-
-    if let Some(slug) = &req.build_slug {
-        cmd.env("AB_BUILD", slug);
-    }
+    apply_turn_env(&mut cmd, req);
 
     let rel_log = turn_transcript_rel_path(&req.turn_id);
     let full_log = artifacts_dir(&req.repo_root).join(&rel_log);
@@ -754,12 +780,9 @@ pub fn launch_interactive_director(
         }
     };
 
+    cmd.current_dir(repo_root);
+    apply_interactive_director_env(&mut cmd, repo_root);
     let status = cmd
-        .current_dir(repo_root)
-        .env("AB_ACTOR", "director")
-        .env("AB_ROLE", "director")
-        .env("AB_REPO_ROOT", repo_root)
-        .env("PATH", prepend_self_to_path())
         .status()
         .with_context(|| format!("failed to launch interactive director `{}`", runner.runner));
 
@@ -1431,6 +1454,8 @@ mod tests {
             actor: "lead:test".into(),
             role: "lead".into(),
             build_slug: Some("test".into()),
+            build_branch: Some("ab/test".into()),
+            target_branch: Some("main-v2".into()),
             workdir: tmp.path().to_path_buf(),
             repo_root: tmp.path().to_path_buf(),
             prompt: "hello".into(),
@@ -1493,6 +1518,8 @@ mod tests {
             actor: "coder:test".into(),
             role: "coder".into(),
             build_slug: Some("test".into()),
+            build_branch: Some("ab/test".into()),
+            target_branch: Some("main-v2".into()),
             workdir: tmp.path().to_path_buf(),
             repo_root: tmp.path().to_path_buf(),
             prompt: String::new(),
@@ -1570,6 +1597,8 @@ mod tests {
             actor: "coder:test".into(),
             role: "coder".into(),
             build_slug: None,
+            build_branch: None,
+            target_branch: None,
             workdir: tmp.path().to_path_buf(),
             repo_root: tmp.path().to_path_buf(),
             prompt: prompt_256k.clone(),
@@ -1591,6 +1620,8 @@ mod tests {
             actor: "coder:test".into(),
             role: "coder".into(),
             build_slug: None,
+            build_branch: None,
+            target_branch: None,
             workdir: tmp.path().to_path_buf(),
             repo_root: tmp.path().to_path_buf(),
             prompt: prompt_512k,
@@ -1645,6 +1676,8 @@ mod tests {
             actor: "coder:test".into(),
             role: "coder".into(),
             build_slug: None,
+            build_branch: None,
+            target_branch: None,
             workdir: tmp.path().to_path_buf(),
             repo_root: tmp.path().to_path_buf(),
             prompt: String::new(),
@@ -1697,6 +1730,8 @@ mod tests {
             actor: "coder:test".into(),
             role: "coder".into(),
             build_slug: None,
+            build_branch: None,
+            target_branch: None,
             workdir: tmp.path().to_path_buf(),
             repo_root: tmp.path().to_path_buf(),
             prompt: String::new(),
@@ -1717,6 +1752,8 @@ mod tests {
             actor: "coder:test".into(),
             role: "coder".into(),
             build_slug: None,
+            build_branch: None,
+            target_branch: None,
             workdir: tmp.path().to_path_buf(),
             repo_root: tmp.path().to_path_buf(),
             prompt: String::new(),
@@ -2435,6 +2472,8 @@ mod tests {
             actor: "coder:demo".into(),
             role: "coder".into(),
             build_slug: Some("demo".into()),
+            build_branch: Some("ab/demo".into()),
+            target_branch: Some("main-v2".into()),
             workdir: repo_root.join(".autobuild/worktrees/demo"),
             repo_root: repo_root.clone(),
             prompt,
@@ -2540,6 +2579,8 @@ mod tests {
             actor: "coder:demo".into(),
             role: "coder".into(),
             build_slug: Some("demo".into()),
+            build_branch: Some("ab/demo".into()),
+            target_branch: Some("main-v2".into()),
             workdir: blocked_root.clone(),
             repo_root: blocked_root.clone(),
             prompt: "x".repeat(AGY_PROMPT_INLINE_MAX_BYTES + 10),
@@ -2570,6 +2611,8 @@ mod tests {
             actor: "coder:demo".into(),
             role: "coder".into(),
             build_slug: Some("demo".into()),
+            build_branch: Some("ab/demo".into()),
+            target_branch: Some("main-v2".into()),
             workdir: tmp.path().to_path_buf(),
             repo_root: tmp.path().to_path_buf(),
             prompt: "x".repeat(200 * 1024),
@@ -2615,6 +2658,8 @@ mod tests {
             actor: "coder:demo".into(),
             role: "coder".into(),
             build_slug: Some("demo".into()),
+            build_branch: Some("ab/demo".into()),
+            target_branch: Some("main-v2".into()),
             workdir: worktree.clone(),
             repo_root: repo_root.clone(),
             prompt: prompt_200k.clone(),
@@ -2692,5 +2737,219 @@ echo "OK:${{#p_arg}}"
         assert!(out.tail_excerpt.starts_with("OK:"));
         let captured_bytes = fs::read_to_string(&captured).unwrap();
         assert_eq!(captured_bytes, prompt_200k);
+    }
+
+    #[test]
+    fn apply_turn_env_sets_overrides_and_clears_build_vars() {
+        use std::collections::BTreeMap;
+        use std::ffi::OsStr;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_root = tmp.path().join("repo with spaces");
+        let workdir = repo_root.join(".autobuild/worktrees/child-1");
+
+        // 1. Build-scoped turn (child build targeting integration branch `ab/parent`) overrides all stale AB_* vars.
+        let build_req = TurnRequest {
+            turn_id: "trn_child_01".into(),
+            actor: "coder:child-1".into(),
+            role: "coder".into(),
+            build_slug: Some("child-1".into()),
+            build_branch: Some("ab/child-1".into()),
+            target_branch: Some("ab/parent".into()),
+            workdir: workdir.clone(),
+            repo_root: repo_root.clone(),
+            prompt: String::new(),
+            runner: ResolvedRoleRunner {
+                runner: "sh:true".into(),
+                model: None,
+                args: Vec::new(),
+            },
+            timeout_seconds: 15,
+        };
+        let mut build_cmd = Command::new("sh");
+        build_cmd
+            .env("AB_ACTOR", "stale-actor")
+            .env("AB_ROLE", "stale-role")
+            .env("AB_REPO_ROOT", "/stale/repo")
+            .env("AB_TURN_ID", "trn_stale")
+            .env("AB_BUILD", "stale-build")
+            .env("AB_BUILD_BRANCH", "ab/stale")
+            .env("AB_TARGET_BRANCH", "stale-target");
+        apply_turn_env(&mut build_cmd, &build_req);
+
+        let build_envs: BTreeMap<&OsStr, Option<&OsStr>> = build_cmd.get_envs().collect();
+        assert_eq!(
+            build_envs.get(OsStr::new("AB_ACTOR")),
+            Some(&Some(OsStr::new("coder:child-1")))
+        );
+        assert_eq!(
+            build_envs.get(OsStr::new("AB_ROLE")),
+            Some(&Some(OsStr::new("coder")))
+        );
+        assert_eq!(
+            build_envs.get(OsStr::new("AB_REPO_ROOT")),
+            Some(&Some(repo_root.as_os_str()))
+        );
+        assert_eq!(
+            build_envs.get(OsStr::new("AB_TURN_ID")),
+            Some(&Some(OsStr::new("trn_child_01")))
+        );
+        assert_eq!(
+            build_envs.get(OsStr::new("AB_BUILD")),
+            Some(&Some(OsStr::new("child-1")))
+        );
+        assert_eq!(
+            build_envs.get(OsStr::new("AB_BUILD_BRANCH")),
+            Some(&Some(OsStr::new("ab/child-1")))
+        );
+        assert_eq!(
+            build_envs.get(OsStr::new("AB_TARGET_BRANCH")),
+            Some(&Some(OsStr::new("ab/parent")))
+        );
+        assert!(matches!(build_envs.get(OsStr::new("PATH")), Some(Some(_))));
+
+        // 2. Repo-scoped headless turn (reactive `director`) overrides core vars and explicitly removes build vars.
+        let director_req = TurnRequest {
+            turn_id: "trn_director_01".into(),
+            actor: "director".into(),
+            role: "director".into(),
+            build_slug: None,
+            build_branch: None,
+            target_branch: None,
+            workdir: repo_root.clone(),
+            repo_root: repo_root.clone(),
+            prompt: String::new(),
+            runner: ResolvedRoleRunner {
+                runner: "sh:true".into(),
+                model: None,
+                args: Vec::new(),
+            },
+            timeout_seconds: 15,
+        };
+        let mut director_cmd = Command::new("sh");
+        director_cmd
+            .env("AB_ACTOR", "stale-actor")
+            .env("AB_ROLE", "stale-role")
+            .env("AB_REPO_ROOT", "/stale/repo")
+            .env("AB_TURN_ID", "trn_stale")
+            .env("AB_BUILD", "stale-build")
+            .env("AB_BUILD_BRANCH", "ab/stale")
+            .env("AB_TARGET_BRANCH", "stale-target");
+        apply_turn_env(&mut director_cmd, &director_req);
+
+        let dir_envs: BTreeMap<&OsStr, Option<&OsStr>> = director_cmd.get_envs().collect();
+        assert_eq!(
+            dir_envs.get(OsStr::new("AB_ACTOR")),
+            Some(&Some(OsStr::new("director")))
+        );
+        assert_eq!(
+            dir_envs.get(OsStr::new("AB_ROLE")),
+            Some(&Some(OsStr::new("director")))
+        );
+        assert_eq!(
+            dir_envs.get(OsStr::new("AB_REPO_ROOT")),
+            Some(&Some(repo_root.as_os_str()))
+        );
+        assert_eq!(
+            dir_envs.get(OsStr::new("AB_TURN_ID")),
+            Some(&Some(OsStr::new("trn_director_01")))
+        );
+        assert_eq!(dir_envs.get(OsStr::new("AB_BUILD")), Some(&None));
+        assert_eq!(dir_envs.get(OsStr::new("AB_BUILD_BRANCH")), Some(&None));
+        assert_eq!(dir_envs.get(OsStr::new("AB_TARGET_BRANCH")), Some(&None));
+
+        // 3. Interactive Director sets director identity and explicitly removes build vars + AB_TURN_ID.
+        let mut interactive_cmd = Command::new("claude");
+        interactive_cmd
+            .env("AB_ACTOR", "coder:child-1")
+            .env("AB_ROLE", "coder")
+            .env("AB_REPO_ROOT", "/stale/repo")
+            .env("AB_TURN_ID", "trn_stale")
+            .env("AB_BUILD", "child-1")
+            .env("AB_BUILD_BRANCH", "ab/child-1")
+            .env("AB_TARGET_BRANCH", "ab/parent");
+        apply_interactive_director_env(&mut interactive_cmd, &repo_root);
+
+        let int_envs: BTreeMap<&OsStr, Option<&OsStr>> = interactive_cmd.get_envs().collect();
+        assert_eq!(
+            int_envs.get(OsStr::new("AB_ACTOR")),
+            Some(&Some(OsStr::new("director")))
+        );
+        assert_eq!(
+            int_envs.get(OsStr::new("AB_ROLE")),
+            Some(&Some(OsStr::new("director")))
+        );
+        assert_eq!(
+            int_envs.get(OsStr::new("AB_REPO_ROOT")),
+            Some(&Some(repo_root.as_os_str()))
+        );
+        assert_eq!(int_envs.get(OsStr::new("AB_BUILD")), Some(&None));
+        assert_eq!(int_envs.get(OsStr::new("AB_BUILD_BRANCH")), Some(&None));
+        assert_eq!(int_envs.get(OsStr::new("AB_TARGET_BRANCH")), Some(&None));
+        assert_eq!(int_envs.get(OsStr::new("AB_TURN_ID")), Some(&None));
+        assert!(matches!(int_envs.get(OsStr::new("PATH")), Some(Some(_))));
+    }
+
+    #[test]
+    fn run_headless_turn_passes_build_and_target_branch_env() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_root = tmp.path().to_path_buf();
+        let print_env = "printf 'AB_ACTOR=%s\\nAB_ROLE=%s\\nAB_REPO_ROOT=%s\\nAB_TURN_ID=%s\\nAB_BUILD=%s\\nAB_BUILD_BRANCH=%s\\nAB_TARGET_BRANCH=%s\\n' \"${AB_ACTOR-<unset>}\" \"${AB_ROLE-<unset>}\" \"${AB_REPO_ROOT-<unset>}\" \"${AB_TURN_ID-<unset>}\" \"${AB_BUILD-<unset>}\" \"${AB_BUILD_BRANCH-<unset>}\" \"${AB_TARGET_BRANCH-<unset>}\"";
+
+        // 1. Build-scoped child integration turn.
+        let build_req = TurnRequest {
+            turn_id: "trn_env_child".into(),
+            actor: "lead:child-1".into(),
+            role: "lead".into(),
+            build_slug: Some("child-1".into()),
+            build_branch: Some("ab/child-1".into()),
+            target_branch: Some("ab/parent".into()),
+            workdir: repo_root.clone(),
+            repo_root: repo_root.clone(),
+            prompt: String::new(),
+            runner: ResolvedRoleRunner {
+                runner: format!("sh:{print_env}"),
+                model: None,
+                args: Vec::new(),
+            },
+            timeout_seconds: 15,
+        };
+        let build_out = run_headless_turn(&build_req).unwrap();
+        assert_eq!(build_out.exit_code, 0);
+        assert_eq!(
+            build_out.tail_excerpt,
+            format!(
+                "AB_ACTOR=lead:child-1\nAB_ROLE=lead\nAB_REPO_ROOT={}\nAB_TURN_ID=trn_env_child\nAB_BUILD=child-1\nAB_BUILD_BRANCH=ab/child-1\nAB_TARGET_BRANCH=ab/parent",
+                repo_root.display()
+            )
+        );
+
+        // 2. Repo-scoped reactive director turn (build vars explicitly unset even if parent process has them).
+        let director_req = TurnRequest {
+            turn_id: "trn_env_director".into(),
+            actor: "director".into(),
+            role: "director".into(),
+            build_slug: None,
+            build_branch: None,
+            target_branch: None,
+            workdir: repo_root.clone(),
+            repo_root: repo_root.clone(),
+            prompt: String::new(),
+            runner: ResolvedRoleRunner {
+                runner: format!("sh:{print_env}"),
+                model: None,
+                args: Vec::new(),
+            },
+            timeout_seconds: 15,
+        };
+        let director_out = run_headless_turn(&director_req).unwrap();
+        assert_eq!(director_out.exit_code, 0);
+        assert_eq!(
+            director_out.tail_excerpt,
+            format!(
+                "AB_ACTOR=director\nAB_ROLE=director\nAB_REPO_ROOT={}\nAB_TURN_ID=trn_env_director\nAB_BUILD=<unset>\nAB_BUILD_BRANCH=<unset>\nAB_TARGET_BRANCH=<unset>",
+                repo_root.display()
+            )
+        );
     }
 }

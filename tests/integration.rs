@@ -4167,3 +4167,331 @@ runner = "sh:cat >/dev/null"
     );
     assert!(briefing_section.contains("ab briefing show"));
 }
+
+struct ProcessChildGuard(Option<std::process::Child>);
+
+impl ProcessChildGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+}
+
+impl Drop for ProcessChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[test]
+fn verify_command_injects_branch_env_and_overrides_stale_parent_env() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let canonical_root = root.canonicalize().unwrap();
+    let capture_tmp = TempDir::new().unwrap();
+    let capture_dir = capture_tmp.path();
+
+    write_config(
+        &root,
+        &format!(
+            r#"
+base_branch = "main-v2"
+
+[verify]
+commands = [
+  "printf 'AB_BUILD=%s\\nAB_BUILD_BRANCH=%s\\nAB_TARGET_BRANCH=%s\\nAB_REPO_ROOT=%s\\n' \"$AB_BUILD\" \"$AB_BUILD_BRANCH\" \"$AB_TARGET_BRANCH\" \"$AB_REPO_ROOT\" > '{cap}/cmd1-'\"$AB_BUILD\"'.env'",
+  "printf 'AB_BUILD=%s\\nAB_BUILD_BRANCH=%s\\nAB_TARGET_BRANCH=%s\\nAB_REPO_ROOT=%s\\nDIFF=%s\\n' \"$AB_BUILD\" \"$AB_BUILD_BRANCH\" \"$AB_TARGET_BRANCH\" \"$AB_REPO_ROOT\" \"$(git diff --name-only \"$AB_TARGET_BRANCH\"...HEAD | tr '\\n' ',')\" > '{cap}/cmd2-'\"$AB_BUILD\"'.env'"
+]
+"#,
+            cap = capture_dir.display()
+        ),
+    );
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    run_git(&root, &["add", ".agents"]);
+    run_git(&root, &["commit", "-m", "commit vendored skills"]);
+
+    // 1. Create parent integration build targeting `main-v2` and commit `parent-only.txt` on `ab/parent`
+    // BEFORE spawning the child build from `ab/parent`.
+    let t_parent = director
+        .ticket_create("Parent integration", "Parent spec", "ready", None)
+        .unwrap();
+    let parent = director
+        .build_start(&t_parent.id, Some("parent"), None)
+        .unwrap();
+    assert_eq!(parent.branch, "ab/parent");
+    assert_eq!(parent.target_branch, "main-v2");
+
+    let parent_wt = PathBuf::from(&parent.worktree_path);
+    fs::write(parent_wt.join("parent-only.txt"), "parent change\n").unwrap();
+    run_git(&parent_wt, &["add", "parent-only.txt"]);
+    run_git(&parent_wt, &["commit", "-m", "add parent-only.txt"]);
+
+    // 2. Create child build targeting `ab/parent` and commit `child-only.txt` on `ab/child-1`.
+    let t_child = director
+        .ticket_create("Child feature", "Child spec", "ready", None)
+        .unwrap();
+    let child = director
+        .build_start(&t_child.id, Some("child-1"), Some("ab/parent"))
+        .unwrap();
+    assert_eq!(child.branch, "ab/child-1");
+    assert_eq!(child.target_branch, "ab/parent");
+
+    let child_wt = PathBuf::from(&child.worktree_path);
+    fs::write(child_wt.join("child-only.txt"), "child change\n").unwrap();
+    run_git(&child_wt, &["add", "child-only.txt"]);
+    run_git(&child_wt, &["commit", "-m", "add child-only.txt"]);
+
+    // 3. Run compiled `ab verify --build child-1` from child worktree with poisoned parent env.
+    let ab_bin = env!("CARGO_BIN_EXE_ab");
+    let child_out = Command::new(ab_bin)
+        .current_dir(&child_wt)
+        .args(["verify", "--build", "child-1"])
+        .env("AB_ACTOR", "coder:child-1")
+        .env("AB_BUILD", "stale-build")
+        .env("AB_BUILD_BRANCH", "ab/stale")
+        .env("AB_TARGET_BRANCH", "stale-target")
+        .env("AB_REPO_ROOT", "/nonexistent/stale-repo")
+        .output()
+        .expect("spawn ab verify child-1");
+    assert!(
+        child_out.status.success(),
+        "ab verify child-1 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&child_out.stdout),
+        String::from_utf8_lossy(&child_out.stderr)
+    );
+
+    let expected_child_cmd1 = format!(
+        "AB_BUILD=child-1\nAB_BUILD_BRANCH=ab/child-1\nAB_TARGET_BRANCH=ab/parent\nAB_REPO_ROOT={}\n",
+        canonical_root.display()
+    );
+    let expected_child_cmd2 = format!(
+        "AB_BUILD=child-1\nAB_BUILD_BRANCH=ab/child-1\nAB_TARGET_BRANCH=ab/parent\nAB_REPO_ROOT={}\nDIFF=child-only.txt,\n",
+        canonical_root.display()
+    );
+    assert_eq!(
+        fs::read_to_string(capture_dir.join("cmd1-child-1.env")).unwrap(),
+        expected_child_cmd1
+    );
+    assert_eq!(
+        fs::read_to_string(capture_dir.join("cmd2-child-1.env")).unwrap(),
+        expected_child_cmd2
+    );
+
+    let child_detail = director.build_show(Some("child-1")).unwrap();
+    let child_receipt = child_detail
+        .latest_receipt
+        .expect("child-1 verify receipt must exist");
+    assert!(child_receipt.clean && child_receipt.passed);
+
+    // 4. Run compiled `ab verify --build parent` from repo root with poisoned parent env.
+    let parent_out = Command::new(ab_bin)
+        .current_dir(&root)
+        .args(["verify", "--build", "parent"])
+        .env("AB_ACTOR", "coder:parent")
+        .env("AB_BUILD", "stale-build")
+        .env("AB_BUILD_BRANCH", "ab/stale")
+        .env("AB_TARGET_BRANCH", "stale-target")
+        .env("AB_REPO_ROOT", "/nonexistent/stale-repo")
+        .output()
+        .expect("spawn ab verify parent");
+    assert!(
+        parent_out.status.success(),
+        "ab verify parent failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&parent_out.stdout),
+        String::from_utf8_lossy(&parent_out.stderr)
+    );
+
+    let expected_parent_cmd1 = format!(
+        "AB_BUILD=parent\nAB_BUILD_BRANCH=ab/parent\nAB_TARGET_BRANCH=main-v2\nAB_REPO_ROOT={}\n",
+        canonical_root.display()
+    );
+    let expected_parent_cmd2 = format!(
+        "AB_BUILD=parent\nAB_BUILD_BRANCH=ab/parent\nAB_TARGET_BRANCH=main-v2\nAB_REPO_ROOT={}\nDIFF=parent-only.txt,\n",
+        canonical_root.display()
+    );
+    assert_eq!(
+        fs::read_to_string(capture_dir.join("cmd1-parent.env")).unwrap(),
+        expected_parent_cmd1
+    );
+    assert_eq!(
+        fs::read_to_string(capture_dir.join("cmd2-parent.env")).unwrap(),
+        expected_parent_cmd2
+    );
+
+    let parent_detail = director.build_show(Some("parent")).unwrap();
+    let parent_receipt = parent_detail
+        .latest_receipt
+        .expect("parent verify receipt must exist");
+    assert!(parent_receipt.clean && parent_receipt.passed);
+}
+
+#[test]
+fn supervisor_turns_inject_branch_env_for_lead_and_specialist_and_clear_for_director() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let canonical_root = root.canonicalize().unwrap();
+    let capture_tmp = TempDir::new().unwrap();
+    let capture_dir = capture_tmp.path();
+
+    let runner_script = capture_dir.join("record-env-runner.sh");
+    write_executable_script(
+        &runner_script,
+        &format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+cat >/dev/null
+cat > "{cap}/${{AB_TURN_ID}}.env" <<EOF
+AB_ACTOR=${{AB_ACTOR-<unset>}}
+AB_ROLE=${{AB_ROLE-<unset>}}
+AB_REPO_ROOT=${{AB_REPO_ROOT-<unset>}}
+AB_TURN_ID=${{AB_TURN_ID-<unset>}}
+AB_BUILD=${{AB_BUILD-<unset>}}
+AB_BUILD_BRANCH=${{AB_BUILD_BRANCH-<unset>}}
+AB_TARGET_BRANCH=${{AB_TARGET_BRANCH-<unset>}}
+EOF
+"#,
+            cap = capture_dir.display()
+        ),
+    );
+
+    write_config(
+        &root,
+        &format!(
+            r#"
+base_branch = "main-v2"
+
+[director]
+mode = "reactive"
+runner = "cmd:{script}"
+
+[runtime]
+max_concurrent_turns = 4
+default_turns_budget = 10
+turn_timeout_seconds = 30
+poll_interval_ms = 50
+
+[roles.default]
+runner = "cmd:{script}"
+"#,
+            script = runner_script.display()
+        ),
+    );
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    run_git(&root, &["add", ".agents"]);
+    run_git(&root, &["commit", "-m", "commit vendored skills"]);
+
+    // 1. Start parent integration build (`ab/parent` -> `main-v2`) and commit a file on `ab/parent`.
+    let t_parent = director
+        .ticket_create("Parent env", "Parent env spec", "ready", None)
+        .unwrap();
+    let parent = director
+        .build_start(&t_parent.id, Some("parent"), None)
+        .unwrap();
+    let parent_wt = PathBuf::from(&parent.worktree_path);
+    fs::write(parent_wt.join("parent.txt"), "parent\n").unwrap();
+    run_git(&parent_wt, &["add", "parent.txt"]);
+    run_git(&parent_wt, &["commit", "-m", "parent commit"]);
+
+    // 2. Start child build (`ab/child-1` -> `ab/parent`) and queue a `coder` specialist job on it.
+    let t_child = director
+        .ticket_create("Child env", "Child env spec", "ready", None)
+        .unwrap();
+    let _child = director
+        .build_start(&t_child.id, Some("child-1"), Some("ab/parent"))
+        .unwrap();
+    let child_lead =
+        Service::for_repo(root.clone(), "lead:child-1".into(), Some("child-1".into())).unwrap();
+    child_lead
+        .spawn_specialist(
+            "coder",
+            "Record turn environment",
+            None,
+            Some("child-1"),
+            false,
+        )
+        .unwrap();
+
+    // 3. Trigger a reactive `director` wake via a user post in `#general`.
+    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    user.msg_post("general", "check director turn environment", None, &[])
+        .unwrap();
+
+    // 4. Launch `ab up --no-ui` with poisoned parent env vars to verify override + removal end-to-end.
+    let ab_bin = env!("CARGO_BIN_EXE_ab");
+    let up_child = Command::new(ab_bin)
+        .current_dir(&root)
+        .args(["up", "--no-ui"])
+        .env("AB_ACTOR", "stale-actor")
+        .env("AB_ROLE", "stale-role")
+        .env("AB_TURN_ID", "trn_stale")
+        .env("AB_BUILD", "stale-build")
+        .env("AB_BUILD_BRANCH", "ab/stale")
+        .env("AB_TARGET_BRANCH", "stale-target")
+        .env("AB_REPO_ROOT", "/nonexistent/stale-repo")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn ab up --no-ui");
+    let _up_guard = ProcessChildGuard::new(up_child);
+
+    let db_path = board_db_path(&root);
+    let expected_actors = ["lead:parent", "lead:child-1", "coder:child-1", "director"];
+    wait_until(
+        Duration::from_secs(15),
+        || {
+            let Ok(board) = Board::open_and_init(&db_path) else {
+                return false;
+            };
+            let Ok(runs) = board.list_turn_runs(None, 50) else {
+                return false;
+            };
+            expected_actors.iter().all(|actor| {
+                runs.iter()
+                    .any(|r| r.actor == *actor && r.ended_at.is_some())
+            })
+        },
+        "lead:parent, lead:child-1, coder:child-1, and reactive director turns to finish",
+    );
+
+    drop(_up_guard);
+
+    let board = Board::open_and_init(&db_path).unwrap();
+    let runs = board.list_turn_runs(None, 50).unwrap();
+
+    let assert_actor_env = |actor: &str,
+                            role: &str,
+                            build: &str,
+                            build_branch: &str,
+                            target_branch: &str| {
+        let run = runs
+            .iter()
+            .find(|r| r.actor == actor && r.ended_at.is_some())
+            .unwrap_or_else(|| panic!("missing finished turn_run for actor {actor}"));
+        assert_eq!(run.exit_code, Some(0), "turn failed for actor {actor}");
+        let recorded = fs::read_to_string(capture_dir.join(format!("{}.env", run.id)))
+            .unwrap_or_else(|e| panic!("missing env capture for {actor} ({}): {e}", run.id));
+        let expected = format!(
+            "AB_ACTOR={actor}\nAB_ROLE={role}\nAB_REPO_ROOT={}\nAB_TURN_ID={}\nAB_BUILD={build}\nAB_BUILD_BRANCH={build_branch}\nAB_TARGET_BRANCH={target_branch}\n",
+            canonical_root.display(),
+            run.id
+        );
+        assert_eq!(recorded, expected, "env mismatch for actor {actor}");
+    };
+
+    assert_actor_env("lead:parent", "lead", "parent", "ab/parent", "main-v2");
+    assert_actor_env("lead:child-1", "lead", "child-1", "ab/child-1", "ab/parent");
+    assert_actor_env(
+        "coder:child-1",
+        "coder",
+        "child-1",
+        "ab/child-1",
+        "ab/parent",
+    );
+    assert_actor_env("director", "director", "<unset>", "<unset>", "<unset>");
+}

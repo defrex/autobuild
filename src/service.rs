@@ -816,8 +816,7 @@ impl Service {
         if !wt.exists() {
             bail!("build worktree does not exist: {}", wt.display());
         }
-        let receipt =
-            verify::run_verify(&self.repo_root, &self.config, &mut board, &build.id, &wt)?;
+        let receipt = verify::run_verify(&self.repo_root, &self.config, &mut board, &build, &wt)?;
         let ch = build_channel_id(&build.slug);
         let status_label = if !receipt.clean {
             "DIRTY"
