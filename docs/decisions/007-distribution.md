@@ -66,3 +66,4 @@ We keep the existing `@defrex/autobuild` package name and `ab` bin entry, shippi
 - **Homebrew tap & `install.sh` automation:** Follow-up ticket once npm + GitHub Releases are live.
 - **`crates.io` & AUR (`autobuild-bin`):** Deferred until post-alpha stabilization.
 - **Skill version drift warning:** Detecting when a consuming repo's vendored `.agents/skills/ab-*` lag behind the installed `ab` binary version and prompting `ab init --overwrite-skills`.
+- **npm trusted publishing (OIDC):** Initial alpha publishing uses a granular `NPM_TOKEN` (max 90-day expiry) because npm trusted publishers can only be configured after the 5 package names exist; switch to OIDC trusted publishing once the first release establishes the packages.

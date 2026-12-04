@@ -1,0 +1,459 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v2.*"
+    branches:
+      - "main-v2"
+    paths:
+      - ".github/workflows/release.yml"
+      - "scripts/**"
+      - "npm/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build*.rs"
+  pull_request:
+    branches:
+      - "main-v2"
+    paths:
+      - ".github/workflows/release.yml"
+      - "scripts/**"
+      - "npm/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build*.rs"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run build and packaging without publishing (non-tag refs only allow dry runs)"
+        type: boolean
+        default: true
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      npm_tag: ${{ steps.meta.outputs.npm_tag }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Resolve release version and mode
+        id: meta
+        env:
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          VERSION="$(node scripts/release.mjs --print-version)"
+          TAG="v${VERSION}"
+          node scripts/release.mjs --verify-tag "${TAG}"
+
+          if [[ "${EVENT_NAME}" == "push" && "${REF_TYPE}" == "tag" ]]; then
+            if [[ "${REF_NAME}" != "${TAG}" ]]; then
+              echo "Error: pushed tag '${REF_NAME}' does not match Cargo.toml version '${TAG}'." >&2
+              exit 1
+            fi
+            node scripts/release.mjs --verify-tag "${REF_NAME}"
+            DRY_RUN="false"
+          elif [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            if [[ "${INPUT_DRY_RUN}" == "false" ]]; then
+              if [[ "${REF_TYPE}" != "tag" || "${REF_NAME}" != "${TAG}" ]]; then
+                echo "Error: publishing via workflow_dispatch requires ref_type=='tag' and ref_name=='${TAG}' (got ref_type='${REF_TYPE}', ref_name='${REF_NAME}')." >&2
+                exit 1
+              fi
+              node scripts/release.mjs --verify-tag "${REF_NAME}"
+              DRY_RUN="false"
+            else
+              DRY_RUN="true"
+            fi
+          else
+            DRY_RUN="true"
+          fi
+
+          if [[ "${VERSION}" == *-* ]]; then
+            IS_PRERELEASE="true"
+            NPM_TAG="next"
+          else
+            IS_PRERELEASE="false"
+            NPM_TAG="latest"
+          fi
+
+          {
+            echo "version=${VERSION}"
+            echo "tag=${TAG}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "npm_tag=${NPM_TAG}"
+            echo "dry_run=${DRY_RUN}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Resolved release metadata: version=${VERSION}, tag=${TAG}, is_prerelease=${IS_PRERELEASE}, npm_tag=${NPM_TAG}, dry_run=${DRY_RUN}"
+
+  build-web:
+    name: Build embedded Web UI
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build web/dist bundle
+        run: |
+          set -euo pipefail
+          cd web
+          npm ci
+          npm run build
+          test -f dist/index.html
+
+      - name: Upload web-dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+
+  build-binary:
+    name: Build binary (${{ matrix.target }})
+    needs: [prepare, build-web]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-14
+            kind: darwin-arm64
+          - target: x86_64-apple-darwin
+            os: macos-14
+            kind: darwin-x64
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            kind: linux-musl
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            kind: linux-musl
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Restore Rust cache (dry-run only)
+        if: ${{ needs.prepare.outputs.dry_run == 'true' }}
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install musl-tools
+        if: ${{ matrix.kind == 'linux-musl' }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Download web-dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Verify embedded Web UI bundle
+        run: |
+          set -euo pipefail
+          test -f web/dist/index.html
+
+      - name: Build release binary
+        env:
+          TARGET: ${{ matrix.target }}
+          KIND: ${{ matrix.kind }}
+        run: |
+          set -euo pipefail
+          case "${TARGET}" in
+            aarch64-apple-darwin|x86_64-apple-darwin)
+              export MACOSX_DEPLOYMENT_TARGET=11.0
+              ;;
+            x86_64-unknown-linux-musl)
+              export CC_x86_64_unknown_linux_musl=musl-gcc
+              ;;
+            aarch64-unknown-linux-musl)
+              export CC_aarch64_unknown_linux_musl=musl-gcc
+              ;;
+          esac
+          cargo build --release --locked --target "${TARGET}"
+
+      - name: Verify built binary
+        env:
+          TARGET: ${{ matrix.target }}
+          KIND: ${{ matrix.kind }}
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/ab"
+          test -x "${BIN}"
+
+          if [[ "${KIND}" == "darwin-arm64" ]]; then
+            "${BIN}" --version
+          elif [[ "${KIND}" == "darwin-x64" ]]; then
+            ARCHS="$(lipo -archs "${BIN}")"
+            echo "Built macOS architectures: ${ARCHS}"
+            printf '%s\n' "${ARCHS}" | grep -qw x86_64
+          elif [[ "${KIND}" == "linux-musl" ]]; then
+            READELF_OUT="$(mktemp)"
+            trap 'rm -f "${READELF_OUT}"' EXIT
+            readelf -l "${BIN}" > "${READELF_OUT}"
+            if grep -q INTERP "${READELF_OUT}"; then
+              echo "Error: expected static musl binary without PT_INTERP" >&2
+              cat "${READELF_OUT}" >&2
+              exit 1
+            fi
+            "${BIN}" --version
+          fi
+
+      - name: Package release tarball
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$(mktemp -d)"
+          trap 'rm -rf "${STAGE_DIR}"' EXIT
+          mkdir -p dist
+          cp "target/${TARGET}/release/ab" "${STAGE_DIR}/ab"
+          chmod 0755 "${STAGE_DIR}/ab"
+          tar -C "${STAGE_DIR}" -czf "dist/autobuild-v${VERSION}-${TARGET}.tar.gz" ab
+
+      - name: Upload release tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-tarball-${{ matrix.target }}
+          path: dist/autobuild-v${{ needs.prepare.outputs.version }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs: [prepare, build-binary]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download release tarballs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-tarball-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify tarballs and generate SHA256SUMS.txt
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          for target in \
+            aarch64-apple-darwin \
+            x86_64-apple-darwin \
+            x86_64-unknown-linux-musl \
+            aarch64-unknown-linux-musl; do
+            tarball="autobuild-v${VERSION}-${target}.tar.gz"
+            if [[ ! -f "${tarball}" ]]; then
+              echo "Error: missing expected tarball ${tarball}" >&2
+              exit 1
+            fi
+          done
+          LC_ALL=C sha256sum autobuild-v"${VERSION}"-*.tar.gz | sort -k2 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload release-assets artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: ${{ needs.prepare.outputs.dry_run == 'false' && github.ref_type == 'tag' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          NPM_TAG: ${{ needs.prepare.outputs.npm_tag }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "${NOTES_FILE}"' EXIT
+          cat > "${NOTES_FILE}" <<EOF
+          ## Autobuild ${TAG}
+
+          ### Install via npm / Bun / pnpm (zero postinstall scripts)
+          \`\`\`bash
+          bun add -D @defrex/autobuild@${NPM_TAG}
+          # or pin this exact release:
+          npm i -D @defrex/autobuild@${VERSION}
+          \`\`\`
+
+          ### Install via cargo-binstall
+          \`\`\`bash
+          cargo binstall autobuild@${VERSION}
+          \`\`\`
+
+          ### Verify standalone tarball checksums
+          \`\`\`bash
+          sha256sum -c SHA256SUMS.txt
+          \`\`\`
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; uploading assets with --clobber..."
+            gh release upload "${TAG}" --clobber \
+              release-assets/autobuild-v"${VERSION}"-*.tar.gz \
+              release-assets/SHA256SUMS.txt
+          else
+            EXTRA_FLAGS=()
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              EXTRA_FLAGS+=(--prerelease)
+            fi
+            gh release create "${TAG}" \
+              release-assets/autobuild-v"${VERSION}"-*.tar.gz \
+              release-assets/SHA256SUMS.txt \
+              --title "${TAG}" \
+              --verify-tag \
+              --notes-file "${NOTES_FILE}" \
+              "${EXTRA_FLAGS[@]}"
+          fi
+
+  publish-npm:
+    name: Stage and publish npm packages
+    needs: [prepare, build-binary, release]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Download release tarballs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-tarball-*
+          path: release-tarballs
+          merge-multiple: true
+
+      - name: Extract binaries and stage npm packages
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p staged-binaries
+          for target in \
+            aarch64-apple-darwin \
+            x86_64-apple-darwin \
+            x86_64-unknown-linux-musl \
+            aarch64-unknown-linux-musl; do
+            mkdir -p "staged-binaries/${target}"
+            tar -xzf "release-tarballs/autobuild-v${VERSION}-${target}.tar.gz" -C "staged-binaries/${target}" ab
+            chmod 0755 "staged-binaries/${target}/ab"
+          done
+
+          node scripts/stage-npm-packages.mjs \
+            --version "${VERSION}" \
+            --artifacts-dir staged-binaries \
+            --out-dir dist/npm
+
+      - name: Verify staged npm packages
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          for dir in \
+            dist/npm/autobuild-darwin-arm64 \
+            dist/npm/autobuild-darwin-x64 \
+            dist/npm/autobuild-linux-x64 \
+            dist/npm/autobuild-linux-arm64 \
+            dist/npm/autobuild; do
+            echo "Checking npm pack --dry-run for ${dir}..."
+            npm pack --dry-run "${dir}"
+          done
+
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "${SMOKE_DIR}"' EXIT
+          mkdir -p "${SMOKE_DIR}/node_modules/@defrex"
+          cp -R dist/npm/autobuild "${SMOKE_DIR}/node_modules/@defrex/autobuild"
+          cp -R dist/npm/autobuild-linux-x64 "${SMOKE_DIR}/node_modules/@defrex/autobuild-linux-x64"
+          OUTPUT="$(NODE_PATH="" node "${SMOKE_DIR}/node_modules/@defrex/autobuild/bin/ab.js" --version)"
+          echo "Smoke test output: ${OUTPUT}"
+          test "${OUTPUT}" = "ab ${VERSION}"
+
+      - name: Publish npm packages
+        if: ${{ needs.prepare.outputs.dry_run == 'false' && github.ref_type == 'tag' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        # Follow-up (ADR 007): migrate from granular NPM_TOKEN to npm OIDC trusted
+        # publishing once the first release establishes the 5 package names.
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          NPM_TAG: ${{ needs.prepare.outputs.npm_tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${NODE_AUTH_TOKEN:-}" ]]; then
+            echo "Error: NPM_TOKEN secret is not configured." >&2
+            exit 1
+          fi
+
+          publish_if_missing() {
+            local dir="$1"
+            local pkg="$2"
+            if npm view "${pkg}@${VERSION}" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
+              echo "Skipping ${pkg}@${VERSION}: already published on npm."
+              return 0
+            fi
+            echo "Publishing ${pkg}@${VERSION} (dist-tag: ${NPM_TAG})..."
+            npm publish "${dir}" --access public --tag "${NPM_TAG}" --provenance
+          }
+
+          # Publish the 4 platform binary packages first so @defrex/autobuild
+          # never points at unpublished optionalDependencies.
+          publish_if_missing "dist/npm/autobuild-darwin-arm64" "@defrex/autobuild-darwin-arm64"
+          publish_if_missing "dist/npm/autobuild-darwin-x64" "@defrex/autobuild-darwin-x64"
+          publish_if_missing "dist/npm/autobuild-linux-x64" "@defrex/autobuild-linux-x64"
+          publish_if_missing "dist/npm/autobuild-linux-arm64" "@defrex/autobuild-linux-arm64"
+
+          # Publish wrapper package last.
+          publish_if_missing "dist/npm/autobuild" "@defrex/autobuild"

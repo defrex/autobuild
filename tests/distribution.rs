@@ -1,0 +1,1206 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::Value as JsonValue;
+use tempfile::TempDir;
+
+const PLATFORM_TARGETS: [(&str, &str, &str, &str, &str); 4] = [
+    (
+        "aarch64-apple-darwin",
+        "@defrex/autobuild-darwin-arm64",
+        "autobuild-darwin-arm64",
+        "darwin",
+        "arm64",
+    ),
+    (
+        "x86_64-apple-darwin",
+        "@defrex/autobuild-darwin-x64",
+        "autobuild-darwin-x64",
+        "darwin",
+        "x64",
+    ),
+    (
+        "x86_64-unknown-linux-musl",
+        "@defrex/autobuild-linux-x64",
+        "autobuild-linux-x64",
+        "linux",
+        "x64",
+    ),
+    (
+        "aarch64-unknown-linux-musl",
+        "@defrex/autobuild-linux-arm64",
+        "autobuild-linux-arm64",
+        "linux",
+        "arm64",
+    ),
+];
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn ab_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_ab"))
+}
+
+fn cargo_package_version() -> String {
+    let raw = fs::read_to_string(repo_root().join("Cargo.toml")).expect("read Cargo.toml");
+    let parsed: toml::Value = toml::from_str(&raw).expect("parse Cargo.toml");
+    parsed["package"]["version"]
+        .as_str()
+        .expect("[package].version")
+        .to_string()
+}
+
+fn host_platform_entry() -> (&'static str, &'static str, &'static str) {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => (
+            "aarch64-apple-darwin",
+            "@defrex/autobuild-darwin-arm64",
+            "autobuild-darwin-arm64",
+        ),
+        ("macos", "x86_64") => (
+            "x86_64-apple-darwin",
+            "@defrex/autobuild-darwin-x64",
+            "autobuild-darwin-x64",
+        ),
+        ("linux", "x86_64") => (
+            "x86_64-unknown-linux-musl",
+            "@defrex/autobuild-linux-x64",
+            "autobuild-linux-x64",
+        ),
+        ("linux", "aarch64") => (
+            "aarch64-unknown-linux-musl",
+            "@defrex/autobuild-linux-arm64",
+            "autobuild-linux-arm64",
+        ),
+        (os, arch) => panic!("unsupported test host platform: {os}/{arch}"),
+    }
+}
+
+fn require_node() {
+    let output = Command::new("node").arg("--version").output();
+    match output {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => panic!(
+            "node is required for distribution tests but failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ),
+        Err(err) => panic!("node is required on PATH for distribution tests (error: {err})"),
+    }
+}
+
+fn has_npm() -> bool {
+    Command::new("npm")
+        .arg("--version")
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
+fn node_cmd() -> Command {
+    require_node();
+    let mut cmd = Command::new("node");
+    cmd.env_remove("NODE_PATH");
+    cmd
+}
+
+fn isolated_git(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Autobuild Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Autobuild Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE");
+    cmd
+}
+
+fn isolated_node_for_git(dir: &Path) -> Command {
+    let mut cmd = node_cmd();
+    cmd.current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Autobuild Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Autobuild Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE");
+    cmd
+}
+
+fn assert_ok(out: &Output, context: &str) {
+    assert!(
+        out.status.success(),
+        "{context} failed (status: {:?})\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn assert_executable(path: &Path) {
+    let mode = fs::metadata(path)
+        .unwrap_or_else(|e| panic!("stat {}: {e}", path.display()))
+        .permissions()
+        .mode();
+    assert!(
+        mode & 0o111 != 0,
+        "expected executable bit on {}, got mode {:o}",
+        path.display(),
+        mode
+    );
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).expect("create dst dir");
+    for entry in fs::read_dir(src).expect("read src dir") {
+        let entry = entry.expect("dir entry");
+        let file_type = entry.file_type().expect("file type");
+        let target = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), &target).expect("copy file");
+            let perms = fs::metadata(entry.path()).expect("meta").permissions();
+            fs::set_permissions(&target, perms).expect("set perms");
+        }
+    }
+}
+
+fn create_isolated_release_repo(initial_version: &str) -> TempDir {
+    let tmp = TempDir::new().expect("create temp git repo");
+    let root = tmp.path();
+
+    assert_ok(
+        &isolated_git(root)
+            .args(["init", "-b", "main-v2"])
+            .output()
+            .expect("git init"),
+        "git init",
+    );
+    assert_ok(
+        &isolated_git(root)
+            .args(["config", "commit.gpgsign", "false"])
+            .output()
+            .expect("git config commit.gpgsign"),
+        "git config commit.gpgsign",
+    );
+    assert_ok(
+        &isolated_git(root)
+            .args(["config", "tag.gpgsign", "false"])
+            .output()
+            .expect("git config tag.gpgsign"),
+        "git config tag.gpgsign",
+    );
+    assert_ok(
+        &isolated_git(root)
+            .args(["config", "user.name", "Autobuild Test"])
+            .output()
+            .expect("git config user.name"),
+        "git config user.name",
+    );
+    assert_ok(
+        &isolated_git(root)
+            .args(["config", "user.email", "test@example.com"])
+            .output()
+            .expect("git config user.email"),
+        "git config user.email",
+    );
+
+    fs::create_dir_all(root.join("src")).expect("create src");
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").expect("write src/main.rs");
+
+    let cargo_toml = format!(
+        "[package]\nname = \"autobuild\"\nversion = \"{initial_version}\"\nedition = \"2024\"\nlicense = \"Apache-2.0\"\n\n[package.metadata.sentinel]\nversion = \"9.9.9\"\n"
+    );
+    fs::write(root.join("Cargo.toml"), cargo_toml).expect("write Cargo.toml");
+
+    let lockfile = format!(
+        "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n\n[[package]]\nname = \"autobuild\"\nversion = \"{initial_version}\"\n"
+    );
+    fs::write(root.join("Cargo.lock"), lockfile).expect("write Cargo.lock");
+
+    fs::create_dir_all(root.join("npm/autobuild")).expect("create npm/autobuild");
+    let pkg_json = serde_json::json!({
+        "name": "@defrex/autobuild",
+        "version": initial_version,
+        "type": "commonjs",
+        "license": "Apache-2.0",
+        "bin": { "ab": "./bin/ab.js" },
+        "publishConfig": { "access": "public" },
+        "optionalDependencies": {
+            "@defrex/autobuild-darwin-arm64": initial_version,
+            "@defrex/autobuild-darwin-x64": initial_version,
+            "@defrex/autobuild-linux-x64": initial_version,
+            "@defrex/autobuild-linux-arm64": initial_version,
+        }
+    });
+    fs::write(
+        root.join("npm/autobuild/package.json"),
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&pkg_json).expect("serialize package.json")
+        ),
+    )
+    .expect("write npm/autobuild/package.json");
+
+    assert_ok(
+        &isolated_git(root)
+            .args(["add", "."])
+            .output()
+            .expect("git add"),
+        "git add",
+    );
+    assert_ok(
+        &isolated_git(root)
+            .args(["commit", "-m", "initial commit"])
+            .output()
+            .expect("git commit"),
+        "git commit",
+    );
+
+    tmp
+}
+
+#[test]
+fn static_manifests_adr_and_workflow_contract() {
+    let root = repo_root();
+    let version = cargo_package_version();
+
+    // 1. Cargo.toml metadata, release profile, and cargo-binstall config
+    let cargo_raw = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
+    let cargo: toml::Value = toml::from_str(&cargo_raw).expect("parse Cargo.toml");
+    assert_eq!(cargo["package"]["license"].as_str(), Some("Apache-2.0"));
+    assert_eq!(
+        cargo["package"]["repository"].as_str(),
+        Some("https://github.com/defrex/autobuild")
+    );
+    assert_eq!(
+        cargo["package"]["homepage"].as_str(),
+        Some("https://github.com/defrex/autobuild")
+    );
+
+    let release_profile = &cargo["profile"]["release"];
+    assert_eq!(release_profile["lto"].as_str(), Some("thin"));
+    assert_eq!(release_profile["strip"].as_bool(), Some(true));
+    assert_eq!(release_profile["codegen-units"].as_integer(), Some(1));
+
+    let binstall = &cargo["package"]["metadata"]["binstall"];
+    assert_eq!(
+        binstall["pkg-url"].as_str(),
+        Some("{ repo }/releases/download/v{ version }/autobuild-v{ version }-{ target }.tar.gz")
+    );
+    assert_eq!(binstall["bin-dir"].as_str(), Some("{ bin }{ binary-ext }"));
+    assert_eq!(binstall["pkg-fmt"].as_str(), Some("tgz"));
+
+    // 2. ADR 007 OIDC trusted publishing follow-up note
+    let adr =
+        fs::read_to_string(root.join("docs/decisions/007-distribution.md")).expect("read ADR 007");
+    assert!(
+        adr.contains("OIDC") && adr.contains("NPM_TOKEN"),
+        "ADR 007 should document the NPM_TOKEN -> OIDC trusted publishing follow-up"
+    );
+
+    // 3. npm/autobuild/package.json contract
+    let pkg_raw = fs::read_to_string(root.join("npm/autobuild/package.json"))
+        .expect("read npm/autobuild/package.json");
+    let pkg: JsonValue = serde_json::from_str(&pkg_raw).expect("parse npm/autobuild/package.json");
+    assert_eq!(pkg["name"].as_str(), Some("@defrex/autobuild"));
+    assert_eq!(pkg["version"].as_str(), Some(version.as_str()));
+    assert_eq!(pkg["type"].as_str(), Some("commonjs"));
+    assert_eq!(pkg["license"].as_str(), Some("Apache-2.0"));
+    assert_eq!(pkg["bin"]["ab"].as_str(), Some("./bin/ab.js"));
+    assert_eq!(pkg["publishConfig"]["access"].as_str(), Some("public"));
+    assert!(
+        pkg.get("scripts").is_none()
+            || pkg["scripts"]
+                .as_object()
+                .map(|m| m.is_empty())
+                .unwrap_or(false),
+        "npm/autobuild/package.json must have zero scripts/postinstall"
+    );
+    let opt_deps = pkg["optionalDependencies"]
+        .as_object()
+        .expect("optionalDependencies object");
+    assert_eq!(opt_deps.len(), 4);
+    for (_, npm_pkg, _, _, _) in PLATFORM_TARGETS {
+        assert_eq!(
+            opt_deps.get(npm_pkg).and_then(JsonValue::as_str),
+            Some(version.as_str()),
+            "optionalDependencies[{npm_pkg}] must exact-pin Cargo.toml version"
+        );
+    }
+
+    // 4. Executable bits on wrapper and scripts
+    assert_executable(&root.join("npm/autobuild/bin/ab.js"));
+    assert_executable(&root.join("scripts/stage-npm-packages.mjs"));
+    assert_executable(&root.join("scripts/release.mjs"));
+
+    // 5. .github/workflows/release.yml contract
+    let wf = fs::read_to_string(root.join(".github/workflows/release.yml"))
+        .expect("read .github/workflows/release.yml");
+
+    assert!(wf.contains("group: release-${{ github.ref }}"));
+    assert!(wf.contains("cancel-in-progress: ${{ github.ref_type != 'tag' }}"));
+    assert!(wf.contains("\"v2.*\""));
+    assert!(wf.contains("pull_request:"));
+    assert!(wf.contains("\"main-v2\""));
+    for required_path in [
+        ".github/workflows/release.yml",
+        "scripts/**",
+        "npm/**",
+        "Cargo.toml",
+        "Cargo.lock",
+        "build*.rs",
+    ] {
+        assert!(
+            wf.contains(required_path),
+            "release.yml missing path filter {required_path}"
+        );
+    }
+
+    // workflow_dispatch must have dry_run (default: true) and NO version input
+    let dispatch_idx = wf.find("workflow_dispatch:").expect("workflow_dispatch");
+    let perms_idx = wf[dispatch_idx..]
+        .find("\npermissions:")
+        .map(|i| dispatch_idx + i)
+        .expect("permissions after workflow_dispatch");
+    let dispatch_section = &wf[dispatch_idx..perms_idx];
+    assert!(dispatch_section.contains("dry_run:"));
+    assert!(dispatch_section.contains("default: true"));
+    assert!(
+        !dispatch_section.contains("version:"),
+        "workflow_dispatch must NOT accept a version input"
+    );
+
+    // Ensure no ${{ inputs.* }} interpolation inside any `run:` block
+    let mut in_run_block = false;
+    let mut run_indent = 0usize;
+    for line in wf.lines() {
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        if in_run_block {
+            if !trimmed.is_empty() && indent <= run_indent {
+                in_run_block = false;
+            } else {
+                assert!(
+                    !line.contains("${{ inputs."),
+                    "release.yml must not interpolate inputs directly in run: block: {line}"
+                );
+            }
+        }
+        if trimmed.starts_with("run:") {
+            assert!(
+                !trimmed.contains("${{ inputs."),
+                "release.yml must not interpolate inputs directly in run: line: {line}"
+            );
+            if trimmed.ends_with('|') || trimmed.ends_with("|+") || trimmed.ends_with("|-") {
+                in_run_block = true;
+                run_indent = indent;
+            }
+        }
+    }
+
+    // Prepare safety and publish gates
+    assert!(wf.contains("INPUT_DRY_RUN: ${{ inputs.dry_run }}"));
+    assert!(wf.contains("REF_TYPE: ${{ github.ref_type }}"));
+    assert!(wf.contains("REF_NAME: ${{ github.ref_name }}"));
+    assert!(
+        wf.matches("needs.prepare.outputs.dry_run == 'false' && github.ref_type == 'tag'")
+            .count()
+            >= 2,
+        "both GitHub Release and npm publish steps must gate on dry_run == 'false' && github.ref_type == 'tag'"
+    );
+
+    // Build web once + 4 targets + toolchain + cache gate + musl env + checks
+    assert!(wf.contains("build-web:"));
+    assert!(wf.contains("test -f dist/index.html"));
+    assert!(wf.contains("test -f web/dist/index.html"));
+    for (target, _, _, _, _) in PLATFORM_TARGETS {
+        assert!(wf.contains(target), "release.yml missing target {target}");
+    }
+    assert!(wf.contains("dtolnay/rust-toolchain@stable"));
+    assert!(wf.contains("targets: ${{ matrix.target }}"));
+    assert!(wf.contains("Swatinem/rust-cache@v2"));
+    assert!(wf.contains("if: ${{ needs.prepare.outputs.dry_run == 'true' }}"));
+    assert!(wf.contains("CC_x86_64_unknown_linux_musl=musl-gcc"));
+    assert!(wf.contains("CC_aarch64_unknown_linux_musl=musl-gcc"));
+    assert!(
+        !wf.contains("CARGO_TARGET_") || !wf.contains("_LINKER"),
+        "release.yml must not override CARGO_TARGET_*_LINKER"
+    );
+    assert!(wf.contains("readelf -l"));
+    assert!(wf.contains("INTERP"));
+    assert!(wf.contains("lipo -archs"));
+
+    // Release and npm publish contracts
+    assert!(wf.contains("GH_TOKEN: ${{ github.token }}"));
+    assert!(wf.contains("--clobber"));
+    assert!(
+        !wf.contains("--generate-notes"),
+        "release.yml must use explicit release notes rather than --generate-notes"
+    );
+    assert!(wf.contains("registry-url: \"https://registry.npmjs.org\""));
+    assert!(wf.contains("NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}"));
+    assert!(wf.contains("npm view"));
+    assert!(wf.contains("--provenance"));
+    assert!(wf.contains("id-token: write"));
+    assert!(wf.contains("NPM_TAG=\"next\""));
+    assert!(wf.contains("NPM_TAG=\"latest\""));
+
+    // Platform packages must be published BEFORE wrapper package
+    let wrapper_publish_pos = wf
+        .find("publish_if_missing \"dist/npm/autobuild\" \"@defrex/autobuild\"")
+        .expect("wrapper publish call");
+    for (_, npm_pkg, subdir, _, _) in PLATFORM_TARGETS {
+        let needle = format!("publish_if_missing \"dist/npm/{subdir}\" \"{npm_pkg}\"");
+        let pos = wf
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing publish call for {npm_pkg}"));
+        assert!(
+            pos < wrapper_publish_pos,
+            "{npm_pkg} must be published before @defrex/autobuild"
+        );
+    }
+}
+
+#[test]
+fn stage_npm_packages_and_wrapper_end_to_end() {
+    let root = repo_root();
+    let version = cargo_package_version();
+    let stage_script = root.join("scripts/stage-npm-packages.mjs");
+    let (host_target, host_pkg, host_subdir) = host_platform_entry();
+
+    // Run staging from an unrelated temp cwd to prove import.meta.url asset resolution
+    let work_tmp = TempDir::new().expect("work tempdir");
+    let staged_dir = work_tmp.path().join("staged");
+
+    let stage_out = node_cmd()
+        .current_dir(work_tmp.path())
+        .arg(&stage_script)
+        .args(["--version", &version])
+        .arg("--host-binary")
+        .arg(ab_bin())
+        .arg("--dry-run")
+        .arg("--out-dir")
+        .arg(&staged_dir)
+        .output()
+        .expect("run stage-npm-packages.mjs");
+    assert_ok(&stage_out, "stage-npm-packages.mjs --dry-run");
+
+    // Verify wrapper package
+    let wrapper_dir = staged_dir.join("autobuild");
+    let wrapper_pkg: JsonValue = serde_json::from_str(
+        &fs::read_to_string(wrapper_dir.join("package.json")).expect("read staged wrapper pkg"),
+    )
+    .expect("parse staged wrapper pkg");
+    assert_eq!(wrapper_pkg["name"].as_str(), Some("@defrex/autobuild"));
+    assert_eq!(wrapper_pkg["version"].as_str(), Some(version.as_str()));
+    assert_eq!(wrapper_pkg["license"].as_str(), Some("Apache-2.0"));
+    assert_eq!(
+        wrapper_pkg["repository"]["url"].as_str(),
+        Some("https://github.com/defrex/autobuild.git")
+    );
+    assert!(wrapper_pkg.get("scripts").is_none());
+    assert!(wrapper_pkg.get("private").is_none());
+    assert!(wrapper_dir.join("LICENSE").is_file());
+    assert!(wrapper_dir.join("README.md").is_file());
+    assert_executable(&wrapper_dir.join("bin/ab.js"));
+
+    // Verify all 4 platform packages
+    for (target, npm_pkg, subdir, os_name, cpu_name) in PLATFORM_TARGETS {
+        let pkg_dir = staged_dir.join(subdir);
+        let pkg: JsonValue = serde_json::from_str(
+            &fs::read_to_string(pkg_dir.join("package.json")).expect("read platform pkg"),
+        )
+        .expect("parse platform pkg");
+        assert_eq!(pkg["name"].as_str(), Some(npm_pkg));
+        assert_eq!(pkg["version"].as_str(), Some(version.as_str()));
+        assert_eq!(pkg["license"].as_str(), Some("Apache-2.0"));
+        assert_eq!(
+            pkg["repository"]["url"].as_str(),
+            Some("https://github.com/defrex/autobuild.git")
+        );
+        assert_eq!(pkg["os"], serde_json::json!([os_name]));
+        assert_eq!(pkg["cpu"], serde_json::json!([cpu_name]));
+        assert_eq!(pkg["preferUnplugged"].as_bool(), Some(true));
+        assert!(pkg.get("scripts").is_none());
+        assert!(pkg.get("bin").is_none());
+        assert!(pkg_dir.join("LICENSE").is_file());
+        assert!(pkg_dir.join("README.md").is_file());
+        assert_executable(&pkg_dir.join("bin/ab"));
+
+        if target == host_target {
+            assert!(
+                pkg.get("private").is_none(),
+                "host package {npm_pkg} with real binary must NOT set private: true"
+            );
+        } else {
+            assert_eq!(
+                pkg["private"].as_bool(),
+                Some(true),
+                "dry-run placeholder package {npm_pkg} must set private: true"
+            );
+        }
+
+        assert_eq!(
+            wrapper_pkg["optionalDependencies"][npm_pkg].as_str(),
+            Some(version.as_str())
+        );
+    }
+
+    // Direct dry-run execution via sibling staged/node_modules/@defrex/* symlinks
+    let version_out = node_cmd()
+        .arg(wrapper_dir.join("bin/ab.js"))
+        .arg("--version")
+        .output()
+        .expect("run staged ab.js --version");
+    assert_ok(&version_out, "staged ab.js --version");
+    assert_eq!(
+        String::from_utf8_lossy(&version_out.stdout).trim(),
+        format!("ab {version}")
+    );
+
+    // Realistic isolated node_modules/@defrex/{autobuild,autobuild-<host>} layout
+    let isolated_tmp = TempDir::new().expect("isolated node_modules tempdir");
+    let scope_dir = isolated_tmp.path().join("node_modules/@defrex");
+    copy_dir_recursive(&wrapper_dir, &scope_dir.join("autobuild"));
+    copy_dir_recursive(&staged_dir.join(host_subdir), &scope_dir.join(host_subdir));
+
+    let iso_ver = node_cmd()
+        .arg(scope_dir.join("autobuild/bin/ab.js"))
+        .arg("--version")
+        .output()
+        .expect("run isolated ab.js --version");
+    assert_ok(&iso_ver, "isolated ab.js --version");
+    assert_eq!(
+        String::from_utf8_lossy(&iso_ver.stdout).trim(),
+        format!("ab {version}")
+    );
+
+    // Non-zero exit code forwarding matches direct `ab` exit code
+    let direct_err = Command::new(ab_bin())
+        .arg("--definitely-invalid-flag")
+        .output()
+        .expect("direct invalid flag");
+    assert!(!direct_err.status.success());
+
+    let wrapped_err = node_cmd()
+        .arg(scope_dir.join("autobuild/bin/ab.js"))
+        .arg("--definitely-invalid-flag")
+        .output()
+        .expect("wrapped invalid flag");
+    assert_eq!(
+        wrapped_err.status.code(),
+        direct_err.status.code(),
+        "wrapper must forward exact non-zero exit code"
+    );
+
+    // Strict CI mode: fails when only 1 target is provided
+    let strict_fail_dir = work_tmp.path().join("strict-fail");
+    let strict_fail = node_cmd()
+        .current_dir(work_tmp.path())
+        .arg(&stage_script)
+        .args(["--version", &version])
+        .arg("--host-binary")
+        .arg(ab_bin())
+        .arg("--out-dir")
+        .arg(&strict_fail_dir)
+        .output()
+        .expect("strict mode missing targets");
+    assert!(!strict_fail.status.success());
+    let fail_stderr = String::from_utf8_lossy(&strict_fail.stderr);
+    for (target, _, _, _, _) in PLATFORM_TARGETS {
+        if target != host_target {
+            assert!(
+                fail_stderr.contains(target),
+                "strict mode error should list missing target {target}; stderr: {fail_stderr}"
+            );
+        }
+    }
+
+    // Strict CI mode: succeeds when all 4 targets are provided via --artifacts-dir
+    let artifacts_dir = work_tmp.path().join("artifacts");
+    for (target, _, _, _, _) in PLATFORM_TARGETS {
+        let dir = artifacts_dir.join(target);
+        fs::create_dir_all(&dir).expect("create artifact target dir");
+        fs::copy(ab_bin(), dir.join("ab")).expect("copy binary to artifacts dir");
+    }
+    let strict_ok_dir = work_tmp.path().join("strict-ok");
+    let strict_ok = node_cmd()
+        .current_dir(work_tmp.path())
+        .arg(&stage_script)
+        .args(["--version", &version])
+        .arg("--artifacts-dir")
+        .arg(&artifacts_dir)
+        .arg("--out-dir")
+        .arg(&strict_ok_dir)
+        .output()
+        .expect("strict mode all 4 targets");
+    assert_ok(&strict_ok, "strict mode all 4 targets");
+    assert!(
+        !strict_ok_dir.join("node_modules").exists(),
+        "strict mode must NOT create <out-dir>/node_modules"
+    );
+    for (_, _, subdir, _, _) in PLATFORM_TARGETS {
+        let pkg: JsonValue = serde_json::from_str(
+            &fs::read_to_string(strict_ok_dir.join(subdir).join("package.json"))
+                .expect("read strict platform pkg"),
+        )
+        .expect("parse strict platform pkg");
+        assert!(
+            pkg.get("private").is_none(),
+            "strict mode must NOT set private: true on {subdir}"
+        );
+    }
+
+    // Invalid semver rejection
+    for bad_ver in [
+        "v2.0.0-alpha.1",
+        "2.0",
+        "2.0.0-",
+        "2.0.0+build.1",
+        "invalid",
+    ] {
+        let bad = node_cmd()
+            .arg(&stage_script)
+            .args(["--version", bad_ver, "--dry-run", "--out-dir"])
+            .arg(work_tmp.path().join("bad-ver"))
+            .output()
+            .expect("run stage with invalid semver");
+        assert!(
+            !bad.status.success(),
+            "stage-npm-packages.mjs should reject invalid semver '{bad_ver}'"
+        );
+    }
+
+    // npm pack --dry-run checks (only skipped if npm is absent from PATH)
+    if has_npm() {
+        let npm_cache = work_tmp.path().join("npm-cache");
+        for (pkg_path, expected_files) in [
+            (
+                strict_ok_dir.join("autobuild"),
+                vec!["bin/ab.js", "LICENSE", "README.md", "package.json"],
+            ),
+            (
+                strict_ok_dir.join(host_subdir),
+                vec!["bin/ab", "LICENSE", "README.md", "package.json"],
+            ),
+            (
+                staged_dir.join("autobuild"),
+                vec!["bin/ab.js", "LICENSE", "README.md", "package.json"],
+            ),
+        ] {
+            let pack = Command::new("npm")
+                .args(["pack", "--dry-run", "--cache"])
+                .arg(&npm_cache)
+                .arg(&pkg_path)
+                .env("npm_config_update_notifier", "false")
+                .env("npm_config_fund", "false")
+                .output()
+                .expect("npm pack --dry-run");
+            assert_ok(&pack, &format!("npm pack --dry-run {}", pkg_path.display()));
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&pack.stdout),
+                String::from_utf8_lossy(&pack.stderr)
+            );
+            for expected in expected_files {
+                assert!(
+                    combined.contains(expected),
+                    "npm pack output for {} missing {expected}:\n{combined}",
+                    pkg_path.display()
+                );
+            }
+            assert!(
+                !combined.contains("node_modules"),
+                "npm pack output for {} must never include node_modules:\n{combined}",
+                pkg_path.display()
+            );
+        }
+    }
+
+    // Confirm host package name was exercised
+    let _ = host_pkg;
+}
+
+#[test]
+fn wrapper_forwards_sigterm_deterministically() {
+    let root = repo_root();
+    let (_, _, host_subdir) = host_platform_entry();
+
+    let tmp = TempDir::new().expect("signal test tempdir");
+    let scope_dir = tmp.path().join("node_modules/@defrex");
+    let wrapper_bin_dir = scope_dir.join("autobuild/bin");
+    let host_bin_dir = scope_dir.join(host_subdir).join("bin");
+    fs::create_dir_all(&wrapper_bin_dir).expect("create wrapper bin dir");
+    fs::create_dir_all(&host_bin_dir).expect("create host bin dir");
+
+    fs::copy(
+        root.join("npm/autobuild/bin/ab.js"),
+        wrapper_bin_dir.join("ab.js"),
+    )
+    .expect("copy ab.js");
+    fs::set_permissions(
+        wrapper_bin_dir.join("ab.js"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod ab.js");
+
+    let stub_path = host_bin_dir.join("ab");
+    fs::write(
+        &stub_path,
+        "#!/bin/sh\ntrap 'echo forwarded; exit 42' TERM\necho ready\nwhile :; do sleep 0.1; done\n",
+    )
+    .expect("write signal stub");
+    fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o755)).expect("chmod stub");
+
+    let mut child = node_cmd()
+        .arg(wrapper_bin_dir.join("ab.js"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn wrapper");
+
+    let child_pid = child.id();
+    let stdout = child.stdout.take().expect("take stdout");
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (rest_tx, rest_rx) = mpsc::channel();
+
+    let reader_handle = thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut first_line = String::new();
+        let _ = reader.read_line(&mut first_line);
+        let _ = ready_tx.send(first_line);
+        let mut rest = String::new();
+        let _ = reader.read_to_string(&mut rest);
+        let _ = rest_tx.send(rest);
+    });
+
+    let first_line = match ready_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(line) => line,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("timed out waiting for signal stub to print 'ready'");
+        }
+    };
+    assert_eq!(first_line.trim(), "ready");
+
+    // Send SIGTERM to the Node wrapper process
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &child_pid.to_string()])
+        .status()
+        .expect("invoke kill -TERM");
+    assert!(kill_status.success(), "kill -TERM failed");
+
+    // Hard timeout waiting for wrapper to forward SIGTERM and exit with 42
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("timed out waiting for wrapper to exit after SIGTERM");
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+
+    let rest_stdout = rest_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("receive remaining stdout");
+    let _ = reader_handle.join();
+
+    assert!(
+        rest_stdout.contains("forwarded"),
+        "expected stub to receive forwarded SIGTERM; got stdout: {rest_stdout:?}"
+    );
+    assert_eq!(
+        status.code(),
+        Some(42),
+        "expected wrapper to exit with child trap exit code 42"
+    );
+}
+
+#[test]
+fn wrapper_reports_missing_package_and_unsupported_platform() {
+    let root = repo_root();
+    let (_, host_pkg, _) = host_platform_entry();
+
+    // Missing platform package in completely isolated tempdir with no node_modules
+    let missing_tmp = TempDir::new().expect("missing pkg tempdir");
+    let isolated_ab = missing_tmp.path().join("ab.js");
+    fs::copy(root.join("npm/autobuild/bin/ab.js"), &isolated_ab).expect("copy ab.js");
+
+    let missing_out = node_cmd()
+        .current_dir(missing_tmp.path())
+        .arg(&isolated_ab)
+        .arg("--version")
+        .output()
+        .expect("run ab.js without platform package");
+    assert!(!missing_out.status.success());
+    let missing_stderr = String::from_utf8_lossy(&missing_out.stderr);
+    assert!(
+        missing_stderr.contains(host_pkg),
+        "stderr should name missing package {host_pkg}: {missing_stderr}"
+    );
+    assert!(
+        missing_stderr.contains("--no-optional"),
+        "stderr should explain --no-optional cause: {missing_stderr}"
+    );
+
+    // Unsupported platform via require() override in fresh tempdir
+    let unsup_tmp = TempDir::new().expect("unsupported platform tempdir");
+    let unsup_ab = unsup_tmp.path().join("ab.js");
+    fs::copy(root.join("npm/autobuild/bin/ab.js"), &unsup_ab).expect("copy ab.js");
+
+    let unsup_out = node_cmd()
+        .current_dir(unsup_tmp.path())
+        .args([
+            "-e",
+            "Object.defineProperty(process,'platform',{value:'win32'}); \
+             Object.defineProperty(process,'arch',{value:'x64'}); \
+             require(process.argv[1]);",
+        ])
+        .arg(&unsup_ab)
+        .output()
+        .expect("run ab.js on simulated win32/x64");
+    assert!(!unsup_out.status.success());
+    let unsup_stderr = String::from_utf8_lossy(&unsup_out.stderr);
+    for supported in ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"] {
+        assert!(
+            unsup_stderr.contains(supported),
+            "unsupported platform stderr should list {supported}: {unsup_stderr}"
+        );
+    }
+    assert!(
+        unsup_stderr.contains("https://github.com/defrex/autobuild/releases"),
+        "unsupported platform stderr should include GitHub Releases URL: {unsup_stderr}"
+    );
+}
+
+#[test]
+fn release_script_verify_tag_and_print_version() {
+    let root = repo_root();
+    let release_script = root.join("scripts/release.mjs");
+    let version = cargo_package_version();
+    let tag = format!("v{version}");
+
+    // --print-version matches Cargo.toml
+    let print_out = node_cmd()
+        .arg(&release_script)
+        .arg("--print-version")
+        .arg("--repo-dir")
+        .arg(&root)
+        .output()
+        .expect("release.mjs --print-version");
+    assert_ok(&print_out, "release.mjs --print-version");
+    assert_eq!(String::from_utf8_lossy(&print_out.stdout).trim(), version);
+
+    // --verify-tag passes on real repo for dynamic Cargo.toml version
+    let ok_out = node_cmd()
+        .arg(&release_script)
+        .args(["--verify-tag", &tag, "--repo-dir"])
+        .arg(&root)
+        .output()
+        .expect("release.mjs --verify-tag valid");
+    assert_ok(&ok_out, "release.mjs --verify-tag valid");
+
+    // Fails on mismatched tag
+    let mismatch_out = node_cmd()
+        .arg(&release_script)
+        .args(["--verify-tag", "v9.9.9", "--repo-dir"])
+        .arg(&root)
+        .output()
+        .expect("release.mjs --verify-tag mismatch");
+    assert!(!mismatch_out.status.success());
+
+    // Fails on missing leading 'v'
+    let no_v_out = node_cmd()
+        .arg(&release_script)
+        .args(["--verify-tag", &version, "--repo-dir"])
+        .arg(&root)
+        .output()
+        .expect("release.mjs --verify-tag missing v");
+    assert!(!no_v_out.status.success());
+
+    // Fails when npm/autobuild/package.json drifts from Cargo.toml
+    let drift_repo = create_isolated_release_repo("2.0.0-alpha.1");
+    let pkg_path = drift_repo.path().join("npm/autobuild/package.json");
+    let mut pkg: JsonValue =
+        serde_json::from_str(&fs::read_to_string(&pkg_path).expect("read pkg")).expect("parse pkg");
+    pkg["optionalDependencies"]["@defrex/autobuild-linux-x64"] = JsonValue::from("2.0.0-alpha.99");
+    fs::write(
+        &pkg_path,
+        format!("{}\n", serde_json::to_string_pretty(&pkg).unwrap()),
+    )
+    .expect("write drifted pkg");
+
+    let drift_out = node_cmd()
+        .arg(&release_script)
+        .args(["--verify-tag", "v2.0.0-alpha.1", "--repo-dir"])
+        .arg(drift_repo.path())
+        .output()
+        .expect("release.mjs --verify-tag drift");
+    assert!(!drift_out.status.success());
+    let drift_stderr = String::from_utf8_lossy(&drift_out.stderr);
+    assert!(
+        drift_stderr.contains("@defrex/autobuild-linux-x64"),
+        "drift error should name drifted dependency: {drift_stderr}"
+    );
+}
+
+#[test]
+fn release_script_dry_run_guards_and_full_cut() {
+    let release_script = repo_root().join("scripts/release.mjs");
+    let tmp = create_isolated_release_repo("2.0.0-alpha.1");
+    let repo = tmp.path();
+
+    let head_before = String::from_utf8_lossy(
+        &isolated_git(repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("rev-parse HEAD")
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    // 1. --dry-run succeeds without mutating repo
+    let dry_out = isolated_node_for_git(repo)
+        .arg(&release_script)
+        .args(["2.0.0-alpha.2", "--dry-run", "--repo-dir"])
+        .arg(repo)
+        .output()
+        .expect("release.mjs --dry-run");
+    assert_ok(&dry_out, "release.mjs --dry-run");
+    let dry_stdout = String::from_utf8_lossy(&dry_out.stdout);
+    assert!(
+        dry_stdout.contains("git push --atomic origin main-v2 v2.0.0-alpha.2"),
+        "dry-run output should show exact atomic push command: {dry_stdout}"
+    );
+    let head_after_dry = String::from_utf8_lossy(
+        &isolated_git(repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("rev-parse HEAD")
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(head_before, head_after_dry);
+    let tags_after_dry = String::from_utf8_lossy(
+        &isolated_git(repo)
+            .args(["tag", "--list"])
+            .output()
+            .expect("git tag --list")
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    assert!(tags_after_dry.is_empty());
+
+    // 2. Rejects invalid semver
+    for bad in ["v2.0.0-alpha.2", "2.0", "2.0.0-", "2.0.0+build.1", "abc"] {
+        let out = isolated_node_for_git(repo)
+            .arg(&release_script)
+            .args([bad, "--dry-run", "--repo-dir"])
+            .arg(repo)
+            .output()
+            .expect("release.mjs invalid semver");
+        assert!(
+            !out.status.success(),
+            "release.mjs must reject invalid semver '{bad}'"
+        );
+    }
+
+    // 3. Rejects dirty working tree
+    fs::write(repo.join("untracked.txt"), "dirty\n").expect("write dirty file");
+    let dirty_out = isolated_node_for_git(repo)
+        .arg(&release_script)
+        .args(["2.0.0-alpha.2", "--dry-run", "--repo-dir"])
+        .arg(repo)
+        .output()
+        .expect("release.mjs dirty tree");
+    assert!(!dirty_out.status.success());
+    fs::remove_file(repo.join("untracked.txt")).expect("remove dirty file");
+
+    // 4. Rejects wrong branch
+    assert_ok(
+        &isolated_git(repo)
+            .args(["checkout", "-b", "ab/other"])
+            .output()
+            .expect("checkout ab/other"),
+        "checkout ab/other",
+    );
+    let branch_out = isolated_node_for_git(repo)
+        .arg(&release_script)
+        .args(["2.0.0-alpha.2", "--dry-run", "--repo-dir"])
+        .arg(repo)
+        .output()
+        .expect("release.mjs wrong branch");
+    assert!(!branch_out.status.success());
+    assert_ok(
+        &isolated_git(repo)
+            .args(["checkout", "main-v2"])
+            .output()
+            .expect("checkout main-v2"),
+        "checkout main-v2",
+    );
+
+    // 5. Full non-dry-run cut (no --push)
+    let cut_out = isolated_node_for_git(repo)
+        .arg(&release_script)
+        .args(["2.0.0-alpha.2", "--repo-dir"])
+        .arg(repo)
+        .output()
+        .expect("release.mjs cut 2.0.0-alpha.2");
+    assert_ok(&cut_out, "release.mjs cut 2.0.0-alpha.2");
+    let cut_stdout = String::from_utf8_lossy(&cut_out.stdout);
+    assert!(
+        cut_stdout.contains("git push --atomic origin main-v2 v2.0.0-alpha.2"),
+        "cut output should show atomic push command: {cut_stdout}"
+    );
+
+    // Verify Cargo.toml [package].version updated while non-[package] sentinel stayed untouched
+    let cargo: toml::Value =
+        toml::from_str(&fs::read_to_string(repo.join("Cargo.toml")).expect("read Cargo.toml"))
+            .expect("parse Cargo.toml");
+    assert_eq!(cargo["package"]["version"].as_str(), Some("2.0.0-alpha.2"));
+    assert_eq!(
+        cargo["package"]["metadata"]["sentinel"]["version"].as_str(),
+        Some("9.9.9"),
+        "section-aware Cargo.toml edit must not modify non-[package] version fields"
+    );
+
+    // Verify Cargo.lock updated
+    let lock_raw = fs::read_to_string(repo.join("Cargo.lock")).expect("read Cargo.lock");
+    assert!(
+        lock_raw.contains("version = \"2.0.0-alpha.2\""),
+        "Cargo.lock should be updated to 2.0.0-alpha.2"
+    );
+
+    // Verify npm/autobuild/package.json synced
+    let pkg: JsonValue = serde_json::from_str(
+        &fs::read_to_string(repo.join("npm/autobuild/package.json")).expect("read pkg"),
+    )
+    .expect("parse pkg");
+    assert_eq!(pkg["version"].as_str(), Some("2.0.0-alpha.2"));
+    for (_, npm_pkg, _, _, _) in PLATFORM_TARGETS {
+        assert_eq!(
+            pkg["optionalDependencies"][npm_pkg].as_str(),
+            Some("2.0.0-alpha.2")
+        );
+    }
+
+    // Verify commit message, annotated tag, clean tree, and --verify-tag
+    let commit_msg = String::from_utf8_lossy(
+        &isolated_git(repo)
+            .args(["log", "-1", "--pretty=%s"])
+            .output()
+            .expect("git log")
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(commit_msg, "release: v2.0.0-alpha.2");
+
+    let tag_type = String::from_utf8_lossy(
+        &isolated_git(repo)
+            .args(["cat-file", "-t", "v2.0.0-alpha.2"])
+            .output()
+            .expect("git cat-file -t")
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(tag_type, "tag", "expected annotated git tag");
+
+    let status_clean = String::from_utf8_lossy(
+        &isolated_git(repo)
+            .args(["status", "--porcelain"])
+            .output()
+            .expect("git status")
+            .stdout,
+    )
+    .to_string();
+    assert!(
+        status_clean.trim().is_empty(),
+        "repo should be clean after cut: {status_clean}"
+    );
+
+    let verify_after = isolated_node_for_git(repo)
+        .arg(&release_script)
+        .args(["--verify-tag", "v2.0.0-alpha.2", "--repo-dir"])
+        .arg(repo)
+        .output()
+        .expect("verify-tag after cut");
+    assert_ok(&verify_after, "verify-tag after cut");
+
+    // 6. Rejects existing tag collision
+    let dup_tag = isolated_node_for_git(repo)
+        .arg(&release_script)
+        .args(["2.0.0-alpha.2", "--dry-run", "--repo-dir"])
+        .arg(repo)
+        .output()
+        .expect("release.mjs duplicate tag");
+    assert!(!dup_tag.status.success());
+
+    // 7. No-diff initial cut skips empty commit and still creates annotated tag
+    let nodiff_tmp = create_isolated_release_repo("2.0.0-alpha.1");
+    let nodiff_repo = nodiff_tmp.path();
+    let nodiff_head_before = String::from_utf8_lossy(
+        &isolated_git(nodiff_repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("rev-parse HEAD")
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    let nodiff_out = isolated_node_for_git(nodiff_repo)
+        .arg(&release_script)
+        .args(["2.0.0-alpha.1", "--repo-dir"])
+        .arg(nodiff_repo)
+        .output()
+        .expect("no-diff cut");
+    assert_ok(&nodiff_out, "no-diff cut");
+    let nodiff_head_after = String::from_utf8_lossy(
+        &isolated_git(nodiff_repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("rev-parse HEAD")
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(
+        nodiff_head_before, nodiff_head_after,
+        "no-diff cut should skip empty commit"
+    );
+    let nodiff_tag_type = String::from_utf8_lossy(
+        &isolated_git(nodiff_repo)
+            .args(["cat-file", "-t", "v2.0.0-alpha.1"])
+            .output()
+            .expect("cat-file -t")
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(nodiff_tag_type, "tag");
+}

@@ -3,7 +3,19 @@ name = "autobuild"
 version = "2.0.0-alpha.1"
 edition = "2024"
 description = "Autobuild 2.0 — agent-led software development over a durable local message board"
-license = "MIT"
+license = "Apache-2.0"
+repository = "https://github.com/defrex/autobuild"
+homepage = "https://github.com/defrex/autobuild"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/autobuild-v{ version }-{ target }.tar.gz"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
 
 [[bin]]
 name = "ab"
