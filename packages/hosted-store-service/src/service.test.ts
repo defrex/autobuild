@@ -299,6 +299,7 @@ test('GitHub deliveries reach the webhook handler without Autobuild identity hea
         return { repo: A, keys: ['signing'] }
       },
       refuse: async () => {},
+      claimDispatchTrigger: async () => false,
       close: async () => {},
     }),
   })
