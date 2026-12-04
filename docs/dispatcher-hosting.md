@@ -307,6 +307,28 @@ for 24 hours while you update the hook. If you lose a key, rotate.
 - One quiet `forge.webhook-received` repository event per verified delivery,
   pings included.
 
+**Starting a pass.**
+
+- **When it fires:** the delivery signaled at least one build, this deployment
+  hosts dispatch for the project (`CRON_SECRET` set and project selected), and
+  no pass currently holds the repository lease.
+- **Single-repository pass:** starts within seconds via
+  `GET /api/dispatch?repository=REPO` and runs with the same authorization,
+  budget, lease, credential, and teardown rules as a cron pass.
+- **Rate limit:** at most one trigger per project per 10 seconds, enforced
+  durably in PostgreSQL across service instances.
+- **Quiet skips:** a skipped trigger writes nothing (not even a rate-limit
+  stamp when skipped on a live lease).
+- **Running pass:** a delivery that arrives while a pass holds the lease starts
+  nothing; the running pass serves the signal mid-pass.
+- **Competing pass:** a triggered pass that loses the repository lease pre-claim
+  writes nothing and records no `dispatcher.tick-yielded`.
+- **Cron unchanged:** the once-a-minute cron continues running every selected
+  repository as the heartbeat for due times, safety polls, and repositories
+  without webhooks.
+- **Response:** `{signaled, triggered}` reports how many builds were signaled
+  and whether a pass was triggered.
+
 **Limits.**
 
 - The handler does no forge, git or provider work. Each visit re-reads

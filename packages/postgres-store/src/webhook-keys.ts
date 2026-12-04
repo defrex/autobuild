@@ -42,6 +42,11 @@ export interface WebhookKeys {
   resolve(endpoint: string): Promise<{ repo: string; keys: string[] } | null>
   /** Count one refused delivery. */
   refuse(endpoint: string): Promise<void>
+  /** Claim a durable dispatch trigger slot for `repo` if at least `intervalMs`
+   * has elapsed since the previous trigger (or none was recorded yet). Returns
+   * true only for the one caller whose update moved `triggered_at`; false when
+   * inside the window or when no key row exists. */
+  claimDispatchTrigger(repo: string, intervalMs: number): Promise<boolean>
   close(): Promise<void>
 }
 
@@ -164,6 +169,25 @@ export class PostgresWebhookKeys implements WebhookKeys {
       await admitHostedRequest(tx as SQL)
       await tx`UPDATE project_webhook_keys SET refused = refused + 1,
         refused_at = ${new Date(this.now()).toISOString()} WHERE endpoint = ${endpoint}`
+    })
+  }
+
+  async claimDispatchTrigger(raw: string, intervalMs: number): Promise<boolean> {
+    if (!Number.isFinite(intervalMs) || intervalMs < 0)
+      throw new RangeError('intervalMs must be a finite non-negative number')
+    const repo = normalizeProjectRepository(raw)
+    return projectTransaction(this.sql, async (tx) => {
+      await admitHostedRequest(tx as SQL)
+      // Use the database clock (`now()`) so concurrent instances with drifted
+      // wall clocks still agree on the rate-limit window, and rely on row
+      // locking under READ COMMITTED so concurrent claims serialize into at
+      // most one winner per window.
+      const rows: Pick<Row, 'repo'>[] = await tx`UPDATE project_webhook_keys
+        SET triggered_at = now()
+        WHERE repo = ${repo}
+          AND (triggered_at IS NULL OR triggered_at <= now() - make_interval(secs => ${intervalMs / 1000}::double precision))
+        RETURNING repo`
+      return rows.length > 0
     })
   }
 
