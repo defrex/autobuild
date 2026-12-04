@@ -1380,41 +1380,59 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                 inner
             };
 
-            let lines: Vec<Line<'static>> = if show_receipt && let Some(loaded) = active_receipt {
-                render_receipt_lines(loaded)
+            if show_receipt && let Some(loaded) = active_receipt {
+                let lines = render_receipt_lines(loaded);
+                hits.modal_view_max_scroll = render_scrollable_lines(
+                    frame,
+                    content_area,
+                    lines,
+                    app.feed_scroll,
+                    app.feed_follow_bottom,
+                );
             } else {
-                let mut lines: Vec<Line<'static>> = Vec::new();
-                if app.loaded_channel_id.as_deref() == Some(cid.as_str())
-                    && let Some(pinned) = &app.loaded_channel_pinned_summary
-                    && cid != "general"
-                {
-                    let mut pinned_spans = vec![Span::styled(
-                        "Pinned: ",
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    )];
-                    pinned_spans.extend(parse_inline_markdown(
-                        pinned,
-                        Style::default().fg(Color::Gray),
-                    ));
-                    lines.push(Line::from(pinned_spans));
-                    lines.push(Line::from(Span::styled(
-                        "─".repeat(content_area.width as usize),
-                        Style::default().fg(Color::DarkGray),
-                    )));
-                }
-                lines.extend(render_message_lines(&app.loaded_channel_messages));
-                lines
-            };
+                let pinned_text =
+                    if app.loaded_channel_id.as_deref() == Some(cid.as_str()) && cid != "general" {
+                        app.loaded_channel_pinned_summary
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    } else {
+                        None
+                    };
 
-            hits.modal_view_max_scroll = render_scrollable_lines(
-                frame,
-                content_area,
-                lines,
-                app.feed_scroll,
-                app.feed_follow_bottom,
-            );
+                let messages_area = if let Some(pinned) = pinned_text
+                    && let Some(max_text_rows) =
+                        compute_pinned_banner_max_text_rows(content_area.height)
+                {
+                    let pinned_lines = build_pinned_summary_lines(
+                        pinned,
+                        content_area.width as usize,
+                        max_text_rows,
+                    );
+                    let split = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([
+                            Constraint::Length(pinned_lines.len() as u16),
+                            Constraint::Min(3),
+                        ])
+                        .split(content_area);
+                    // Render pre-wrapped pinned summary with NO wrap so an overflowing row
+                    // can never push the bottom `─` divider out of its fixed slot.
+                    frame.render_widget(Paragraph::new(pinned_lines), split[0]);
+                    split[1]
+                } else {
+                    content_area
+                };
+
+                let lines = render_message_lines(&app.loaded_channel_messages);
+                hits.modal_view_max_scroll = render_scrollable_lines(
+                    frame,
+                    messages_area,
+                    lines,
+                    app.feed_scroll,
+                    app.feed_follow_bottom,
+                );
+            }
         }
         FeedLoadTarget::Agent(turn_id) => {
             let now = Utc::now();
@@ -1875,6 +1893,255 @@ fn truncate_one_line(input: &str, max_chars: usize) -> String {
 
 fn display_width(input: &str) -> usize {
     Span::raw(input).width()
+}
+
+fn char_display_width(ch: char) -> usize {
+    let mut buf = [0u8; 4];
+    display_width(ch.encode_utf8(&mut buf))
+}
+
+fn compute_pinned_banner_max_text_rows(content_height: u16) -> Option<usize> {
+    if content_height < 5 {
+        return None;
+    }
+    let max_pinned_h = (content_height / 3)
+        .max(2)
+        .min(content_height.saturating_sub(3));
+    Some((max_pinned_h - 1) as usize)
+}
+
+struct StyledToken {
+    is_whitespace: bool,
+    segments: Vec<(String, Style)>,
+    width: usize,
+}
+
+fn push_token_char(token: &mut StyledToken, ch: char, style: Style) {
+    if let Some((last_text, last_style)) = token.segments.last_mut()
+        && *last_style == style
+    {
+        last_text.push(ch);
+    } else {
+        token.segments.push((ch.to_string(), style));
+    }
+    token.width += char_display_width(ch);
+}
+
+fn wrap_styled_spans(spans: Vec<Span<'static>>, max_width: usize) -> Vec<Line<'static>> {
+    if max_width == 0 {
+        return vec![Line::default()];
+    }
+
+    // Tokenize across span boundaries into alternating whitespace and non-whitespace runs,
+    // normalizing `\t` -> `' '` and stripping other control characters.
+    let mut tokens: Vec<StyledToken> = Vec::new();
+    for span in spans {
+        let style = span.style;
+        for raw_ch in span.content.chars() {
+            let ch = if raw_ch == '\t' {
+                ' '
+            } else if raw_ch.is_control() {
+                continue;
+            } else {
+                raw_ch
+            };
+            let is_ws = ch.is_whitespace();
+            if let Some(last) = tokens.last_mut()
+                && last.is_whitespace == is_ws
+            {
+                push_token_char(last, ch, style);
+            } else {
+                let mut tok = StyledToken {
+                    is_whitespace: is_ws,
+                    segments: Vec::new(),
+                    width: 0,
+                };
+                push_token_char(&mut tok, ch, style);
+                tokens.push(tok);
+            }
+        }
+    }
+
+    if tokens.is_empty() {
+        return vec![Line::default()];
+    }
+
+    let push_segments = |out: &mut Vec<Span<'static>>, segs: &[(String, Style)]| {
+        for (text, style) in segs {
+            push_merged_span(out, text, *style);
+        }
+    };
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut cur_spans: Vec<Span<'static>> = Vec::new();
+    let mut cur_w = 0usize;
+    let mut pending_ws: Option<StyledToken> = None;
+
+    for tok in tokens {
+        if tok.is_whitespace {
+            // Preserve leading indentation at start of logical line and inter-word whitespace;
+            // soft-wrap points discard pending_ws when wrapping to a new visual line.
+            pending_ws = Some(tok);
+            continue;
+        }
+
+        let ws_w = pending_ws.as_ref().map_or(0, |ws| ws.width);
+        if cur_w + ws_w + tok.width <= max_width {
+            if let Some(ws) = pending_ws.take() {
+                push_segments(&mut cur_spans, &ws.segments);
+                cur_w += ws.width;
+            }
+            push_segments(&mut cur_spans, &tok.segments);
+            cur_w += tok.width;
+        } else if tok.width <= max_width {
+            // Word fits on a fresh line: soft-wrap (discarding pending_ws).
+            pending_ws = None;
+            if !cur_spans.is_empty() {
+                lines.push(Line::from(std::mem::take(&mut cur_spans)));
+            }
+            push_segments(&mut cur_spans, &tok.segments);
+            cur_w = tok.width;
+        } else {
+            // Oversized unbreakable token: hard-break inline when at least its first char
+            // fits on the current line (avoiding an orphan "Pinned:" row), otherwise wrap
+            // cleanly to a fresh line first.
+            let first_ch_w = tok
+                .segments
+                .iter()
+                .find_map(|(s, _)| s.chars().next())
+                .map_or(0, char_display_width);
+            if cur_w + ws_w < max_width && cur_w + ws_w + first_ch_w <= max_width {
+                if let Some(ws) = pending_ws.take() {
+                    push_segments(&mut cur_spans, &ws.segments);
+                    cur_w += ws.width;
+                }
+            } else {
+                pending_ws = None;
+                if !cur_spans.is_empty() {
+                    lines.push(Line::from(std::mem::take(&mut cur_spans)));
+                    cur_w = 0;
+                }
+            }
+
+            for (seg_text, style) in tok.segments {
+                let mut buf = String::new();
+                for ch in seg_text.chars() {
+                    let ch_w = char_display_width(ch);
+                    if (!cur_spans.is_empty() || !buf.is_empty()) && cur_w + ch_w > max_width {
+                        if !buf.is_empty() {
+                            push_merged_span(&mut cur_spans, &buf, style);
+                            buf.clear();
+                        }
+                        lines.push(Line::from(std::mem::take(&mut cur_spans)));
+                        cur_w = 0;
+                    }
+                    buf.push(ch);
+                    cur_w += ch_w;
+                }
+                if !buf.is_empty() {
+                    push_merged_span(&mut cur_spans, &buf, style);
+                }
+            }
+        }
+    }
+
+    if !cur_spans.is_empty() {
+        lines.push(Line::from(cur_spans));
+    }
+    if lines.is_empty() {
+        lines.push(Line::default());
+    }
+    lines
+}
+
+fn truncate_line_with_ellipsis(
+    line: Line<'static>,
+    max_width: usize,
+    ellipsis_style: Style,
+) -> Line<'static> {
+    if max_width == 0 {
+        return Line::default();
+    }
+    if max_width == 1 {
+        return Line::from(Span::styled("…", ellipsis_style));
+    }
+
+    let limit = max_width - 1;
+    let mut kept: Vec<Span<'static>> = Vec::new();
+    let mut cur_w = 0usize;
+
+    'outer: for span in line.spans {
+        let style = span.style;
+        let mut acc = String::new();
+        for ch in span.content.chars() {
+            let ch_w = char_display_width(ch);
+            if cur_w + ch_w > limit {
+                if !acc.is_empty() {
+                    push_merged_span(&mut kept, &acc, style);
+                }
+                break 'outer;
+            }
+            acc.push(ch);
+            cur_w += ch_w;
+        }
+        if !acc.is_empty() {
+            push_merged_span(&mut kept, &acc, style);
+        }
+    }
+
+    while let Some(last) = kept.last_mut() {
+        let trimmed = last.content.trim_end();
+        if trimmed.is_empty() {
+            kept.pop();
+        } else {
+            if trimmed.len() != last.content.len() {
+                last.content = trimmed.to_string().into();
+            }
+            break;
+        }
+    }
+
+    push_merged_span(&mut kept, "…", ellipsis_style);
+    Line::from(kept)
+}
+
+fn build_pinned_summary_lines(
+    summary: &str,
+    max_width: usize,
+    max_text_rows: usize,
+) -> Vec<Line<'static>> {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() || max_width == 0 {
+        return Vec::new();
+    }
+
+    let base_style = Style::default().fg(Color::Gray);
+    let label_style = Style::default()
+        .fg(Color::Yellow)
+        .add_modifier(Modifier::BOLD);
+
+    let mut wrapped: Vec<Line<'static>> = Vec::new();
+    for (idx, raw_line) in trimmed.lines().enumerate() {
+        let mut spans = Vec::new();
+        if idx == 0 {
+            spans.push(Span::styled("Pinned: ", label_style));
+        }
+        spans.extend(parse_inline_markdown(raw_line, base_style));
+        wrapped.extend(wrap_styled_spans(spans, max_width));
+    }
+
+    if wrapped.len() > max_text_rows {
+        wrapped.truncate(max_text_rows);
+        if let Some(last) = wrapped.pop() {
+            wrapped.push(truncate_line_with_ellipsis(last, max_width, base_style));
+        }
+    }
+
+    wrapped.push(Line::from(Span::styled(
+        "─".repeat(max_width),
+        Style::default().fg(Color::DarkGray),
+    )));
+    wrapped
 }
 
 fn truncate_display_width(input: &str, max_width: usize) -> String {
@@ -3449,5 +3716,221 @@ mod tests {
         let txt_missing = buffer_to_string(&render_app_buffer(&app, 120, 32));
         assert!(txt_missing.contains(" @agent (turn_1) "));
         assert!(!txt_missing.contains("[*] "));
+    }
+
+    #[test]
+    fn compute_pinned_banner_max_text_rows_bounds() {
+        for h in 0..=4 {
+            assert_eq!(
+                compute_pinned_banner_max_text_rows(h),
+                None,
+                "height {h} must omit pinned banner"
+            );
+        }
+        assert_eq!(compute_pinned_banner_max_text_rows(5), Some(1));
+        assert_eq!(compute_pinned_banner_max_text_rows(6), Some(1));
+        assert_eq!(compute_pinned_banner_max_text_rows(9), Some(2));
+        assert_eq!(compute_pinned_banner_max_text_rows(17), Some(4));
+        assert_eq!(compute_pinned_banner_max_text_rows(33), Some(10));
+
+        for h in 5..=100 {
+            let max_text = compute_pinned_banner_max_text_rows(h).unwrap();
+            let banner_h = max_text as u16 + 1;
+            assert!(max_text >= 1, "height {h} must allow >= 1 text row");
+            assert!(
+                h - banner_h >= 3,
+                "height {h} must preserve >= 3 message rows (banner_h={banner_h})"
+            );
+            if h >= 6 {
+                assert!(
+                    banner_h <= h / 3,
+                    "height {h} must cap banner_h ({banner_h}) at <= h/3 ({})",
+                    h / 3
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wrap_styled_spans_preserves_styles_word_boundaries_and_unicode_width() {
+        let base = Style::default().fg(Color::Gray);
+
+        // Cross-span word `(@lead),` stays intact across style transitions and wraps cleanly.
+        let spans = parse_inline_markdown("Ask (@lead), about **sticky** `pinned_summary`", base);
+        let wrapped = wrap_styled_spans(spans, 14);
+        let texts: Vec<String> = wrapped.iter().map(|l| spans_text(&l.spans)).collect();
+        assert_eq!(
+            texts,
+            vec!["Ask (@lead),", "about sticky", "pinned_summary"]
+        );
+        for line in &wrapped {
+            assert!(line.width() <= 14, "line overflowed 14 cols: {line:?}");
+        }
+        assert!(wrapped[0].spans.iter().any(|s| {
+            s.content == "@lead"
+                && s.style.fg == Some(Color::Cyan)
+                && s.style.add_modifier.contains(Modifier::BOLD)
+        }));
+        assert!(wrapped[1].spans.iter().any(|s| {
+            s.content == "sticky"
+                && s.style.fg == Some(Color::White)
+                && s.style.add_modifier.contains(Modifier::BOLD)
+        }));
+        assert!(
+            wrapped[2]
+                .spans
+                .iter()
+                .any(|s| s.content == "pinned_summary" && s.style.fg == Some(Color::Yellow))
+        );
+
+        // Leading indentation at start of a logical line is preserved while soft-wrap drops spaces.
+        let indented = wrap_styled_spans(parse_inline_markdown("  - item one two", base), 10);
+        let indented_texts: Vec<String> = indented.iter().map(|l| spans_text(&l.spans)).collect();
+        assert_eq!(indented_texts, vec!["  - item", "one two"]);
+
+        // Oversized unbreakable token hard-breaks inline after `"Pinned: "` instead of orphaning it.
+        let mut url_spans = vec![Span::styled(
+            "Pinned: ",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )];
+        url_spans.extend(parse_inline_markdown(
+            "https://example.com/very/long/path/without/spaces",
+            base,
+        ));
+        let url_wrapped = wrap_styled_spans(url_spans, 20);
+        assert!(url_wrapped.len() >= 3);
+        assert_eq!(spans_text(&url_wrapped[0].spans), "Pinned: https://exam");
+        for line in &url_wrapped {
+            assert!(line.width() <= 20, "oversized word overflowed: {line:?}");
+        }
+
+        // Wide CJK/emoji, tabs -> spaces, control chars stripped, and combining marks stay attached.
+        let unicode_spans = vec![Span::styled("A\t日本語🚀\x07 e\u{0301}e\u{0301}", base)];
+        let unicode_wrapped = wrap_styled_spans(unicode_spans, 6);
+        for line in &unicode_wrapped {
+            assert!(line.width() <= 6, "unicode line overflowed: {line:?}");
+            let text = spans_text(&line.spans);
+            assert!(!text.contains('\t'));
+            assert!(!text.contains('\x07'));
+        }
+        let combining =
+            wrap_styled_spans(vec![Span::styled("e\u{0301}e\u{0301}e\u{0301}", base)], 2);
+        let comb_texts: Vec<String> = combining.iter().map(|l| spans_text(&l.spans)).collect();
+        assert_eq!(comb_texts, vec!["e\u{0301}e\u{0301}", "e\u{0301}"]);
+
+        // Blank input emits a single empty line.
+        let blank = wrap_styled_spans(vec![Span::styled("   ", base)], 10);
+        assert_eq!(blank.len(), 1);
+        assert_eq!(spans_text(&blank[0].spans), "");
+    }
+
+    #[test]
+    fn truncate_line_with_ellipsis_preserves_styles_and_wide_char_bounds() {
+        let base = Style::default().fg(Color::Gray);
+        let bold = Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD);
+
+        // Multi-span full-width truncation preserves per-span styles.
+        let line = Line::from(vec![
+            Span::styled("Pinned: ", Style::default().fg(Color::Yellow)),
+            Span::styled("important", bold),
+            Span::styled(" details", base),
+        ]);
+        let truncated = truncate_line_with_ellipsis(line, 15, base);
+        assert_eq!(spans_text(&truncated.spans), "Pinned: import…");
+        assert!(truncated.width() <= 15);
+        assert!(
+            truncated
+                .spans
+                .iter()
+                .any(|s| s.content == "Pinned: " && s.style.fg == Some(Color::Yellow))
+        );
+        assert!(
+            truncated
+                .spans
+                .iter()
+                .any(|s| s.content == "import" && s.style == bold)
+        );
+
+        // Wide CJK boundary must break cleanly without overflowing `max_width`.
+        let cjk = truncate_line_with_ellipsis(Line::from(Span::styled("ab日本語", base)), 4, base);
+        assert_eq!(spans_text(&cjk.spans), "ab…");
+        assert!(cjk.width() <= 4);
+
+        // Combining mark on rejected base char must NOT orphan onto preceding char.
+        let rejected_comb =
+            truncate_line_with_ellipsis(Line::from(Span::styled("abe\u{0301}z", base)), 3, base);
+        assert_eq!(spans_text(&rejected_comb.spans), "ab…");
+        assert!(rejected_comb.width() <= 3);
+
+        // Combining mark on kept base char stays attached.
+        let kept_comb =
+            truncate_line_with_ellipsis(Line::from(Span::styled("a\u{0301}bc", base)), 2, base);
+        assert_eq!(spans_text(&kept_comb.spans), "a\u{0301}…");
+        assert!(kept_comb.width() <= 2);
+
+        // Shorter-than-width line still receives `…` (multi-line cap truncation) and trims trailing spaces.
+        let short =
+            truncate_line_with_ellipsis(Line::from(Span::styled("Short line   ", base)), 20, base);
+        assert_eq!(spans_text(&short.spans), "Short line…");
+        assert!(short.width() <= 20);
+
+        // Narrow widths (4, 1, 0).
+        let w4 = truncate_line_with_ellipsis(Line::from(Span::styled("abcdef", base)), 4, base);
+        assert_eq!(spans_text(&w4.spans), "abc…");
+        assert_eq!(w4.width(), 4);
+        let w1 = truncate_line_with_ellipsis(Line::from(Span::styled("abcdef", base)), 1, base);
+        assert_eq!(spans_text(&w1.spans), "…");
+        assert_eq!(w1.width(), 1);
+        let w0 = truncate_line_with_ellipsis(Line::from(Span::styled("abcdef", base)), 0, base);
+        assert_eq!(spans_text(&w0.spans), "");
+    }
+
+    #[test]
+    fn build_pinned_summary_lines_caps_height_truncates_with_ellipsis_and_preserves_divider() {
+        // 1. Short summary: no ellipsis, Yellow+BOLD `Pinned: `, divider at end.
+        let short = build_pinned_summary_lines("Plan **approved** by @lead", 40, 4);
+        assert_eq!(short.len(), 2);
+        assert_eq!(
+            spans_text(&short[0].spans),
+            "Pinned: Plan approved by @lead"
+        );
+        assert!(!spans_text(&short[0].spans).ends_with('…'));
+        assert_eq!(short[0].spans[0].content, "Pinned: ");
+        assert_eq!(short[0].spans[0].style.fg, Some(Color::Yellow));
+        assert!(
+            short[0].spans[0]
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+        assert_eq!(spans_text(&short[1].spans), "─".repeat(40));
+
+        // 2. Exact-fit multi-line summary (2 lines == max_text_rows 2): verbatim, no ellipsis.
+        let exact = build_pinned_summary_lines("Line one\n  - Line two", 30, 2);
+        assert_eq!(exact.len(), 3);
+        assert_eq!(spans_text(&exact[0].spans), "Pinned: Line one");
+        assert_eq!(spans_text(&exact[1].spans), "  - Line two");
+        assert!(!spans_text(&exact[1].spans).ends_with('…'));
+        assert_eq!(spans_text(&exact[2].spans), "─".repeat(30));
+
+        // 3. Long multi-line overflow with Markdown: capped at max_text_rows + 1, ends with `…`,
+        //    preserves divider, and never leaves raw `**` or `` ` `` delimiters.
+        let long_summary = "T-22 **sticky** `pinned_summary` banner\n  - First bullet item\n  - Second bullet item\n  - Third bullet item";
+        let capped = build_pinned_summary_lines(long_summary, 32, 2);
+        assert_eq!(capped.len(), 3);
+        assert!(capped[0].width() <= 32);
+        assert!(capped[1].width() <= 32);
+        let row1_text = spans_text(&capped[1].spans);
+        assert!(
+            row1_text.ends_with('…'),
+            "expected ellipsis on capped last row, got: {row1_text:?}"
+        );
+        assert!(!spans_text(&capped[0].spans).contains("**"));
+        assert!(!spans_text(&capped[0].spans).contains('`'));
+        assert_eq!(spans_text(&capped[2].spans), "─".repeat(32));
     }
 }
