@@ -14,6 +14,7 @@ This directory is the architectural source of truth for Autobuild 2.0, kept sepa
 | [`design/workflow.md`](design/workflow.md) | Build lifecycle, SOP skills, acceptance testing, and merge coordination. |
 | [`design/interface.md`](design/interface.md) | Observability model: ticket-centric view, channel inspector, and telemetry. |
 | [`decisions/`](decisions/README.md) | Numbered Architectural Decision Records (ADRs) for major choices and trade-offs. |
+| [`notes/upgrade-1x-to-2x.md`](notes/upgrade-1x-to-2x.md) | Living field notes from real 1.x → 2.0 repo upgrades (input for future upgrade skill). |
 
 ## Conventions
 

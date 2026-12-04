@@ -1,0 +1,80 @@
+# Notes: Upgrading Repositories from Autobuild 1.x to 2.0
+
+Living field notes collected from real repository migrations (starting with Wren). The goal is to accumulate concrete config mappings, edge cases, and ergonomics gaps here so we can later ship a built-in Autobuild 2.0 **upgrade skill** that reliably guides agents through converting any 1.x repository.
+
+> **Status:** `[OPEN]` Living notes — append findings from each upgraded repo before distilling into a shipped skill.
+
+---
+
+## 1. Config Mapping (`autobuild.toml`)
+
+Autobuild 2.0 parses `autobuild.toml` with `#[serde(default)]`. Unknown 1.x keys are ignored unless explicitly warned on, so stale 1.x config must be replaced cleanly rather than patched piecemeal.
+
+| Autobuild 1.x | Autobuild 2.0 | Notes / Caveats |
+|---|---|---|
+| `baseBranch = "main"` | `base_branch = "main"` | `camelCase` → `snake_case`. |
+| `capacity = 5` | `[runtime]` `max_concurrent_turns = 5` | 1.x capped concurrent builds/jobs; 2.0 caps concurrent agent turns across all builds. |
+| `[commands]` `setup = "..."` | `[commands]` `setup = "..."` | Identical — executed automatically on `ab build start` inside the new worktree. |
+| `[commands]` `lint`, `type-check`, `unit`, `integration`, ... + `[verify]` `steps = [[...], ...]` + `[verify.<name>]` (`kind = "check"`) | `[verify]` `commands = ["...", "..."]` | 2.0 runs a flat sequential command list. No named `[commands].*` indirection, no parallel groups, and no built-in `paths = [...]` globs yet. |
+| `[verify.<name>]` `paths = [...]` | Repo-local path-guarded wrapper script in `[verify].commands` | Until 2.0 adds native path filters, monorepos with slow secondary stacks (e.g. Rust/Tauri beside JS) should wrap those checks in a script checking `git diff` against `AB_TARGET_BRANCH` / `base_branch`. |
+| `[verify.acceptance]` (`kind = "agent"`, `skill = "..."`) | First-class **`tester`** role (`ab-tester`) + repo acceptance skill | Acceptance testing is no longer a verify hook; the Build Lead spawns `tester` after code review. Migrate custom verifier skills off 1.x CLI commands (`ab context`, `$AB_CONTEXT_DIR`, `ab verdict`, `ab artifact put`, `ab observe`, `ab escalate`) onto 2.0 (`ab build show "$AB_BUILD"`, `ab msg read/post "build-$AB_BUILD"`, `ab ticket create --status triage`, `.ab/` scratch). |
+| `[roles.default]` `runtime = "antigravity"`, `model = "..."` | `[roles.default]` `runner = "agy"`, `model = "..."` + `[director]` `mode = "reactive"`, `runner = "agy"`, `model = "..."` | `runtime` → `runner`; `"antigravity"` → `"agy"`. Configure `[director]` explicitly too (its default runner is `"claude"`, independent of `[roles.default]`). |
+| `[roles.plan-review]`, `[roles.code-review]` | `[roles.plan-reviewer]`, `[roles.code-reviewer]` | Role names use `-reviewer` in 2.0. |
+| `[roles.*]` `alternates = [...]` | *(Not yet in 2.0)* | Drop for now; track quota/5xx fallback support as a future 2.0 enhancement. |
+| `[policy]` (`stallRounds`, `maxVerifyAttempts`, `maxReconcileAttempts`, `maxReviewRounds`, `harvestThreshold`) | `[runtime]` `default_turns_budget = 25` + Lead SOP judgment | Replaced by per-build turn budgets and agent-led Lead judgment (no harvest daemon in 2.0). |
+| `[[merge]]` (`from = "leaf" mode = "auto"`, `from = "node" mode = "consent"`) | Director SOP policy (and `AGENTS.md`) | Merge authority belongs to the Director. Document repo-specific consent rules (e.g., ask user via Briefing `NEEDS YOUR INPUT` before merging integration branches) where `ab init --overwrite-skills` won't clobber them (see §3). |
+| `[tickets]` (`source = "file"`, `readyState`, `createState`) | Built-in SQLite Board tickets (`.autobuild/board.db`) | 2.0 stores local tickets in SQLite via `ab ticket ...` rather than markdown files in `.autobuild/tickets/`. |
+| `[finalize]` `steps = []` | *(Dropped)* | No separate finalize phase in 2.0. |
+
+---
+
+## 2. Step-by-Step Upgrade Checklist (Observed Pattern)
+
+1. **Upgrade package:** `bun add -D @defrex/autobuild@<2.0-version>` (or `npm i -D ...`) and verify `./node_modules/.bin/ab --version`.
+2. **Audit repo coupling before editing `autobuild.toml`:**
+   - Search the repo for imports/reads of `autobuild.toml` (tests or scripts may assert 1.x TOML structure!).
+   - Search for 1.x CLI invocations (`ab context`, `ab verdict`, `ab artifact put`, `ab observe`, `ab escalate`, `ab-operate`, `verify:acceptance`).
+   - Check E2E/test harnesses for `AB_BUILD` and `.ab/` assumptions (both work in 2.0 out of the box!).
+3. **Rewrite `autobuild.toml`** cleanly using the 2.0 schema.
+4. **Swap 1.x skills for 2.0 skills:**
+   - Check `.agents/skills/.ab-pristine/` to see if any 1.x `ab-*` skills had local customizations before deleting the 14 1.x `ab-*` skills, `.agents/skills/.ab-pristine/`, and `.claude/skills/ab-*` symlinks.
+   - Run `./node_modules/.bin/ab init` (creates `.autobuild/board.db` and installs the 8 Autobuild 2.0 skills in `.agents/skills/ab-*` without touching existing 1.x `.autobuild/` files).
+   - Ensure `.claude/skills/ab-*` symlinks match if Claude Code is used for any role.
+   - Migrate custom acceptance skills and update `AGENTS.md`.
+5. **Migrate local file tickets (if using `source = "file"`):**
+   - Inspect `.autobuild/tickets/triage/*.md` (and `ready/*.md` if any).
+   - **Gotcha:** In 1.x's file tracker, rejected proposals stay inside `triage/` with `"rejected"` in their TOML `labels` array — map those to `--status closed` instead of `--status triage`!
+   - Import via `ab ticket create "<title>" --body "<body>" --status <triage|ready|closed>`, preserving original ID/labels/dependencies in the body footer. Leave `.autobuild/tickets/` and `.autobuild/autobuild.sqlite` intact as backups until the team is confident on 2.0.
+6. **Clean stale `.ab/` scratch:** Remove leftover 1.x harvest/context JSON files in `.ab/`, keeping `.ab/.gitignore`.
+7. **Verify end-to-end:**
+   - Run `ab status` and `ab ui --dump-frame 120x34` against the live `.autobuild/board.db`.
+   - Run all commands in `[verify].commands` to confirm nothing broke.
+
+---
+
+## 3. Product & Ergonomics Gaps Identified
+
+### Quick wins (tracked as tickets)
+- **Unknown-key warnings in `autobuild.toml`:** Warn when unknown keys are present, with specific 1.x → 2.0 rename suggestions so silent misconfiguration cannot happen.
+- **Inject `AB_TARGET_BRANCH` (and `AB_BUILD_BRANCH`) in `ab verify` & agent turns:** Lets path-guarded verify scripts diff against integration branches cleanly rather than hardcoding `main`.
+- **`.claude/skills/ab-*` symlink sync & 1.x skill detection in `ab init`:** Keep `.claude/skills/` in sync when `.claude/` is present, and warn when deprecated 1.x `ab-*` skills or `.ab-pristine/` are detected.
+
+### Larger design items (`[OPEN]`)
+- **Repo-specific skill customization vs. `ab init --overwrite-skills`:** Editing `.agents/skills/ab-director/SKILL.md` or `ab-tester/SKILL.md` directly puts repo policies at risk of being overwritten on future `ab init --overwrite-skills` upgrades. Need a clean pattern (either keeping repo policies in `AGENTS.md` / repo-local skills loaded alongside product skills, or supporting an append/override convention in `src/skills.rs`).
+- **Native path-scoped & parallel `[verify]` steps:** Multi-language monorepos benefit from path filters and parallel check groups without hand-rolling wrapper scripts.
+- **Runner fallback / `alternates`:** Graceful fallback to an alternate runner/model on quota/rate-limit/5xx errors.
+- **Built-in 1.x → 2.0 upgrade skill (and optional ticket importer):** Ship a dedicated skill once we have data from 2–3 real repo upgrades.
+
+---
+
+## 4. Repo Migration Log
+
+### Wren (`~/code/wren`) — 2026-12-04 (`1.13.0` → `2.0.0-alpha.1`)
+- **Stack:** Bun 1.4.0 monorepo (Next.js web app + Playwright E2E harness + Rust/Tauri/QML desktop app).
+- **Package install:** `bun add -D @defrex/autobuild@2.0.0-alpha.1` resolved `@defrex/autobuild-linux-x64` in 528ms with zero lockfile or script issues.
+- **Surprises caught:**
+  - `apps/desktop/scripts/tests/verifier-paths.test.ts` directly imported `autobuild.toml` to assert `config.verify.desktop.paths` — replaced with a path-guarded wrapper (`apps/desktop/scripts/verify-if-changed.ts`) plus updated test asserting both the wrapper wiring and globs.
+  - 4 of 84 `.autobuild/tickets/triage/*.md` files had `"rejected"` in `labels` — imported as `--status closed`, remaining 80 as `--status triage`.
+  - Cold `desktop:check && desktop:test` takes ~36s even warm (and much longer cold in fresh worktrees), confirming path-guarded verification is essential for multi-language monorepos.
+  - Wren's Playwright E2E harness (`apps/web/e2e/state.ts` reading `AB_BUILD` and writing `.ab/`) worked with zero changes.
+  - All 14 1.x skills were pristine (100% identical to `.ab-pristine/`); custom repo rules lived in `verify-acceptance/SKILL.md` (202 lines) and `AGENTS.md`.
