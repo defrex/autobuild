@@ -1175,8 +1175,7 @@ pub fn compose_specialist_prompt(
     ))
 }
 
-const EMPTY_BRIEFING_PLACEHOLDER: &str =
-    "(none yet — run `ab briefing set` when open questions or notable FYIs arise)";
+const EMPTY_BRIEFING_PLACEHOLDER: &str = "(empty — leave empty during normal build progress; run `ab briefing set` only when user input is needed or a non-obvious, high-signal FYI arises)";
 const BRIEFING_TRUNCATION_NOTICE: &str = "\n\n[... briefing truncated to fit prompt budget; run `ab briefing show` to inspect full briefing ...]";
 
 fn format_bounded_briefing(current_briefing: Option<&str>, max_bytes: usize) -> String {
@@ -1227,7 +1226,7 @@ pub fn compose_reactive_director_prompt(
     let cross_channel_section = format_cross_channel_section(cross_channel_messages);
 
     Ok(format!(
-        "{skill}\n\n---\n\n## Active Builds\n{builds_block}\n\n## Current Briefing\n{briefing_block}\n\n## Unread Messages\n{msgs_rendered}{cross_channel_section}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab briefing set`, `ab build budget`, `ab timer set`), then exit cleanly. Update the `#general` Briefing via `ab briefing set` (or `ab briefing set --clear` when nothing needs attention) only when open user questions, resolutions, or notable FYIs actually change — do not rewrite the Briefing if its content is unchanged.\n"
+        "{skill}\n\n---\n\n## Active Builds\n{builds_block}\n\n## Current Briefing\n{briefing_block}\n\n## Unread Messages\n{msgs_rendered}{cross_channel_section}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab briefing set`, `ab build budget`, `ab timer set`), then exit cleanly. Maintain the `#general` Briefing via `ab briefing set` strictly for `NEEDS YOUR INPUT` items and non-obvious, high-signal `FYI`s not already visible in the Builds pane (such as autonomous decisions like merge holds, budget top-ups, or restarts; non-obvious risks, regressions, or scope discoveries; or surprising completion caveats). Do NOT repeat basic ongoing build status (active builds, stages, turn counts, or routine merges) in `FYI`; omit `FYI` by default when builds are progressing normally, and clear with `ab briefing set --clear` when there are neither open `NEEDS YOUR INPUT` items nor non-obvious `FYI` items. Only call `ab briefing set` when the Briefing content actually changes — do not rewrite the Briefing if its content is unchanged.\n"
     ))
 }
 
@@ -2367,19 +2366,21 @@ mod tests {
                 extract_between(&prompt, "## Current Briefing\n", "\n\n## Unread Messages\n");
             assert_eq!(briefing_section, EMPTY_BRIEFING_PLACEHOLDER);
             assert!(prompt.contains("ab briefing set"));
-            assert!(prompt.contains(
-                "only when open user questions, resolutions, or notable FYIs actually change"
-            ));
+            assert!(prompt.contains("Do NOT repeat basic ongoing build status"));
+            assert!(prompt.contains("non-obvious, high-signal `FYI`s"));
+            assert!(prompt.contains("omit `FYI` by default when builds are progressing normally"));
+            assert!(prompt.contains("ab briefing set --clear"));
+            assert!(prompt.contains("do not rewrite the Briefing if its content is unchanged"));
         }
 
         // Tiny max_bytes truncates placeholder cleanly on UTF-8 boundary (contains multi-byte `—`).
-        for tiny in [0usize, 1, 10, 12, 13, 14, 15, 20] {
+        for tiny in [0usize, 1, 7, 8, 9, 10, 12, 13, 14, 15, 20] {
             let bounded = format_bounded_briefing(None, tiny);
             assert!(bounded.len() <= tiny);
         }
 
         // Populated briefing renders verbatim.
-        let populated = "NEEDS YOUR INPUT\n1. auth — pick OAuth vs PAT\n\nFYI\n- T-10 landed";
+        let populated = "NEEDS YOUR INPUT\n1. auth — pick OAuth vs PAT\n\nFYI\n- Held sibling merges while auth rebases";
         let with_briefing = compose_reactive_director_prompt(
             tmp.path(),
             &builds,

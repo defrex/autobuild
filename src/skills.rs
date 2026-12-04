@@ -101,10 +101,15 @@ mod tests {
         assert!(canonical.contains("FYI"));
         assert!(canonical.contains("ab briefing show"));
         assert!(canonical.contains("ab briefing set"));
+        assert!(canonical.contains("ab briefing set --clear"));
         assert!(
             canonical
                 .contains("Only call `ab briefing set` when the Briefing content actually changes")
         );
+        assert!(canonical.contains("Do NOT use `FYI` to repeat basic ongoing build status"));
+        assert!(canonical.contains("strictly for non-obvious, high-signal information"));
+        assert!(canonical.contains("Default to empty / omit `FYI` entirely"));
+        assert!(!canonical.contains("<notable landed merge, bottleneck, or milestone shift>"));
 
         for repo_specific in ["main-v2", "autobuild-v2", "cargo test", "cargo clippy"] {
             assert!(

@@ -4128,16 +4128,17 @@ runner = "sh:cat >/dev/null"
         .unwrap();
     wait_until_idle(&mut sup, 60);
     let turn1 = fs::read_to_string(capture_dir.join("turn-1.txt")).unwrap();
-    assert!(turn1.contains("## Current Briefing\n(none yet — run `ab briefing set`"));
     assert!(
-        turn1.contains(
-            "only when open user questions, resolutions, or notable FYIs actually change"
-        )
+        turn1.contains("## Current Briefing\n(empty — leave empty during normal build progress")
     );
+    assert!(turn1.contains("Do NOT use `FYI` to repeat basic ongoing build status"));
+    assert!(turn1.contains("Do NOT repeat basic ongoing build status"));
+    assert!(turn1.contains("non-obvious, high-signal `FYI`s"));
+    assert!(turn1.contains("omit `FYI` by default when builds are progressing normally"));
+    assert!(turn1.contains("do not rewrite the Briefing if its content is unchanged"));
 
     // Turn 2: Set Briefing via Service (`ab briefing set` path) -> injected verbatim.
-    let updated_briefing =
-        "NEEDS YOUR INPUT\n1. api-auth — choose OAuth vs API key\n\nFYI\n- T-10 merged cleanly";
+    let updated_briefing = "NEEDS YOUR INPUT\n1. api-auth — choose OAuth vs API key\n\nFYI\n- Held sibling merges while api-auth rebases";
     director.briefing_set(Some(updated_briefing)).unwrap();
     user.msg_post("general", "checking in after briefing update", None, &[])
         .unwrap();
