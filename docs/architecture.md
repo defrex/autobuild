@@ -1888,7 +1888,12 @@ holds the encrypted per-project signing keys (`project_webhook_keys`, created by
 `webhook-keys-schema.ts` in the migration) with the reveal-once and rotation
 contract. `packages/hosted-store-service/src/webhooks.ts` serves the
 owner-authenticated key route and the signature-authenticated delivery route,
-both routed ahead of the client-identity gate in `service.ts`.
+both routed ahead of the client-identity gate in `service.ts`; when a verified
+delivery signals at least one build for a hosted project whose lease is free,
+it claims the durable 10-second `triggered_at` window on `project_webhook_keys`
+and uses `packages/hosted-store-service/src/dispatch-trigger.ts` inside
+`after()` to start that project's single-repository pass at
+`GET /api/dispatch?repository=…`.
 Delivery health (SPEC §12) lives in `packages/core/src/kernel/webhook-delivery.ts`
 (pure): `webhookDeliveryReducer`, a part of `repositoryReadFacts`, folds the
 latest `forge.webhook-received`, the unannounced changes and the degraded
