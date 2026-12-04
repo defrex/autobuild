@@ -554,6 +554,7 @@ test('the cron endpoint drives the real kernel: claim, launch, observe, settle, 
 
   const endpoint = createDispatcherEndpoint({
     syncPlacement: async () => {},
+    repoLease: async () => backing,
     openSecrets: emptySecrets,
     openDispatcherCredentials,
     openProjectRegistry: async () => credentialRegistry,
@@ -826,6 +827,64 @@ test('the cron endpoint drives the real kernel: claim, launch, observe, settle, 
     expect(yieldEvent).toBeDefined()
     expect(yieldEvent!.payload).toMatchObject({ holder: 'foreign-operator' })
     expect(runPayload(yieldEvent!).run).toMatch(/^hosted-dispatcher-/)
+
+    // Single-repository mode skips quietly when held (zero journal events appended).
+    const journalLengthBeforeTriggerSkip = (await journal()).length
+    const triggerSkipped = await endpoint.fetch(
+      new Request(`${serviceUrl}/api/dispatch?repository=${encodeURIComponent(REPO)}`, {
+        headers: {
+          authorization: 'Bearer cron-secret',
+          'user-agent': 'autobuild-webhook-trigger',
+        },
+      }),
+    )
+    expect(triggerSkipped.status).toBe(200)
+    expect(await triggerSkipped.json()).toEqual({
+      ok: true,
+      repositories: [
+        {
+          repository: REPO,
+          outcome: 'skipped',
+          reason: 'lease-held',
+          runId: expect.stringMatching(/^hosted-dispatcher-/),
+        },
+      ],
+    })
+    expect((await journal()).length).toBe(journalLengthBeforeTriggerSkip)
+
+    // After the peer releases, a triggered single-repository pass drives the
+    // real kernel on its pre-claimed lease with no tick-yielded.
+    await backing.releaseRepoLease(REPO, 'foreign-operator')
+    const triggerRan = await endpoint.fetch(
+      new Request(`${serviceUrl}/api/dispatch?repository=${encodeURIComponent(REPO)}`, {
+        headers: {
+          authorization: 'Bearer cron-secret',
+          'user-agent': 'autobuild-webhook-trigger',
+        },
+      }),
+    )
+    expect(triggerRan.status).toBe(200)
+    const triggerRanBody = (await triggerRan.json()) as Body
+    expect(triggerRanBody.repositories).toEqual([
+      {
+        repository: REPO,
+        outcome: 'ticked',
+        runId: expect.stringMatching(/^hosted-dispatcher-/),
+      },
+    ])
+    const triggerRunId = triggerRanBody.repositories[0]!.runId!
+    const triggerJournal = (await journal()).slice(journalLengthBeforeTriggerSkip)
+    expect(triggerJournal.filter((event) => event.type === 'dispatcher.tick-yielded')).toEqual([])
+    for (const type of [
+      'dispatcher.run-started',
+      'dispatcher.tick-completed',
+      'dispatcher.run-stopped',
+    ]) {
+      const event = triggerJournal.find((candidate) => candidate.type === type)
+      expect(event, type).toBeDefined()
+      expect(runPayload(event!)).toMatchObject({ run: triggerRunId })
+    }
+    expect((await backing.getRepo(REPO))?.lease).toBeUndefined()
 
     // ── Bounded invocation: an expired budget skips further repositories. ──
     const boundedDispatched: string[] = []

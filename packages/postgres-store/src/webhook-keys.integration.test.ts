@@ -12,7 +12,9 @@ const live = testURL ? test : test.skip
 const repo = 'https://github.com/example/hooked'
 const key = Buffer.alloc(32, 1).toString('base64')
 
-async function fixture(work: (sql: SQL, projects: PostgresProjectRegistry) => Promise<void>) {
+async function fixture(
+  work: (sql: SQL, projects: PostgresProjectRegistry, url: URL) => Promise<void>,
+) {
   const admin = new SQL(testURL!)
   const schema = `webhooks_${crypto.randomUUID().replaceAll('-', '')}`
   await admin.unsafe(`CREATE SCHEMA ${schema}`)
@@ -24,7 +26,7 @@ async function fixture(work: (sql: SQL, projects: PostgresProjectRegistry) => Pr
     sql = new SQL(url.href)
     const projects = new PostgresProjectRegistry(sql)
     await projects.add(repo, 'owner')
-    await work(sql, projects)
+    await work(sql, projects, url)
   } finally {
     await sql?.close()
     await admin.unsafe(`DROP SCHEMA ${schema} CASCADE`)
@@ -152,5 +154,50 @@ live('a delivery held across project deletion recreates nothing, even after re-r
       () => key,
     )
     expect(await withHostedProjectContext(() => racing.resolve(renewed))).toBeNull()
+  }),
+)
+
+live('claimDispatchTrigger enforces a durable 10 s window across concurrent connections', () =>
+  fixture(async (sql, projects, url) => {
+    // Re-running migratePostgres is idempotent and keeps triggered_at.
+    await migratePostgres(url.href)
+    const cols: Array<{ column_name: string }> = await sql`
+      SELECT column_name FROM information_schema.columns
+      WHERE table_name = 'project_webhook_keys' AND column_name = 'triggered_at'`
+    expect(cols.map((c) => c.column_name)).toContain('triggered_at')
+
+    const keys = new PostgresWebhookKeys(sql, projects, () => key)
+    // A project with no key row cannot claim a trigger.
+    expect(await keys.claimDispatchTrigger(repo, 10_000)).toBe(false)
+
+    await keys.fetch(repo)
+    expect(await keys.claimDispatchTrigger(repo, 10_000)).toBe(true)
+    expect(await keys.claimDispatchTrigger(repo, 10_000)).toBe(false)
+
+    // Backdating triggered_at past the 10 s window lets a new claim win.
+    await sql`UPDATE project_webhook_keys
+      SET triggered_at = now() - interval '11 seconds'
+      WHERE repo = ${repo}`
+    expect(await keys.claimDispatchTrigger(repo, 10_000)).toBe(true)
+
+    // 20 concurrent claims over separate connections yield exactly one winner.
+    await sql`UPDATE project_webhook_keys
+      SET triggered_at = now() - interval '11 seconds'
+      WHERE repo = ${repo}`
+    const clients = Array.from({ length: 20 }, () => new SQL({ url: url.href, max: 1 }))
+    try {
+      const results = await Promise.all(
+        clients.map((client) =>
+          new PostgresWebhookKeys(
+            client,
+            new PostgresProjectRegistry(client),
+            () => key,
+          ).claimDispatchTrigger(repo, 10_000),
+        ),
+      )
+      expect(results.filter(Boolean)).toHaveLength(1)
+    } finally {
+      await Promise.all(clients.map((client) => client.close()))
+    }
   }),
 )
