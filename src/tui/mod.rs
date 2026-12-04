@@ -238,20 +238,25 @@ mod tests {
             render_frame_to_string(fixture.repo_root(), 120, 40, &[], Some("showcase")).unwrap();
         assert!(frame_120.contains("Autobuild 2.0"));
         assert!(frame_120.contains("[FIXTURE: showcase]"));
-        assert!(frame_120.contains("Builds (12/13"));
+        assert!(frame_120.contains(" Builds "));
+        assert!(!frame_120.contains("Builds ("));
+        assert!(!frame_120.contains("window:"));
+        assert!(!frame_120.contains("[*] "));
         assert!(frame_120.contains("t-105-observability-v2"));
         assert!(frame_120.contains("COLLECTING"));
         assert!(frame_120.contains("QUEUED"));
         assert!(frame_120.contains("t-102-streaming-log-tailer"));
         assert!(frame_120.contains("Briefing"));
         assert!(frame_120.contains("NEEDS YOUR INPUT"));
-        assert!(frame_120.contains("@director"));
+        assert!(frame_120.contains("@director · "));
+        assert!(!frame_120.contains("@director ("));
 
         // Scripted keys: `j,Tab` changes build selection and focuses Briefing; `f` opens Feeds modal.
         let keys = parse_key_sequence("j,Tab").unwrap();
         let frame_80 =
             render_frame_to_string(fixture.repo_root(), 80, 24, &keys, Some("showcase")).unwrap();
-        assert!(frame_80.contains("[*] Briefing"));
+        assert!(frame_80.contains(" Briefing"));
+        assert!(!frame_80.contains("[*] "));
         assert_ne!(frame_120, frame_80);
 
         let modal_keys = parse_key_sequence("f").unwrap();
@@ -259,6 +264,7 @@ mod tests {
             render_frame_to_string(fixture.repo_root(), 120, 40, &modal_keys, Some("showcase"))
                 .unwrap();
         assert!(frame_modal.contains("Feeds"));
+        assert!(!frame_modal.contains("[*] "));
         assert!(frame_modal.contains("#escalations"));
         assert!(frame_modal.contains("#merges"));
 
@@ -277,7 +283,9 @@ mod tests {
             render_frame_to_string(fixture.repo_root(), 100, 30, &[], Some("empty")).unwrap();
         assert!(frame.contains("Autobuild 2.0"));
         assert!(frame.contains("[FIXTURE: empty]"));
-        assert!(frame.contains("Builds (0"));
+        assert!(frame.contains(" Builds "));
+        assert!(!frame.contains("Builds ("));
+        assert!(!frame.contains("[*] "));
         assert!(frame.contains("(no active builds"));
         assert!(frame.contains("Briefing"));
         assert!(frame.contains("Nothing needs your input"));
@@ -329,6 +337,176 @@ mod tests {
         app.select_channel("general".to_string());
         assert_eq!(app.visible_agents().len(), initial_running - 1);
         assert!(!app.visible_agents().iter().any(|(t, _)| t.id == active_id));
+    }
+
+    #[test]
+    fn sticky_finished_agent_clears_when_feeds_close_and_does_not_resurrect() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        enum CloseMethod {
+            Esc,
+            KeyF,
+            ClickBackPill,
+        }
+
+        for method in [
+            CloseMethod::Esc,
+            CloseMethod::KeyF,
+            CloseMethod::ClickBackPill,
+        ] {
+            let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
+            let mut loader = TuiDataLoader::new(fixture.repo_root().to_path_buf());
+            let mut app = App::new(None, Some("showcase".to_string()));
+            let snap = loader.load_full(app.active_feed_load_target()).unwrap();
+            app.apply_snapshot(snap);
+
+            let initial_running = app.active_turn_runs.len();
+            let active_id = app.active_turn_runs[0].id.clone();
+
+            // Open Feed mode and focus the running agent.
+            app.handle_key(parse_key_sequence("f").unwrap()[0]);
+            app.selected_feed = data::FeedLoadTarget::Agent(active_id.clone());
+            let snap = loader.load_full(app.active_feed_load_target()).unwrap();
+            app.apply_snapshot(snap);
+
+            // Finish that turn on the Board and reload while Feed mode is open.
+            let mut board = Board::open(&board_db_path(fixture.repo_root())).unwrap();
+            board
+                .finish_turn_run(&active_id, Some(0), 9000, None, None)
+                .unwrap();
+            drop(board);
+
+            let snap = loader.load_full(app.active_feed_load_target()).unwrap();
+            app.apply_snapshot(snap);
+            assert!(
+                app.visible_agents()
+                    .iter()
+                    .any(|(t, running)| t.id == active_id && !*running)
+            );
+
+            // Switching List <-> View inside Feed mode keeps the finished agent pinned.
+            app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
+            assert_eq!(app.feed_modal_focus, FeedModalFocus::View);
+            assert!(
+                app.visible_agents()
+                    .iter()
+                    .any(|(t, running)| t.id == active_id && !*running)
+            );
+
+            // Close Feed mode using each supported exit path.
+            match method {
+                CloseMethod::Esc => {
+                    app.handle_key(parse_key_sequence("Esc").unwrap()[0]);
+                }
+                CloseMethod::KeyF => {
+                    app.handle_key(parse_key_sequence("f").unwrap()[0]);
+                }
+                CloseMethod::ClickBackPill => {
+                    let backend = TestBackend::new(120, 32);
+                    let mut terminal = Terminal::new(backend).unwrap();
+                    let mut hits = HitRegions::default();
+                    terminal
+                        .draw(|frame| {
+                            hits = ui::render(frame, &app);
+                        })
+                        .unwrap();
+                    let back = hits.back_to_builds.expect("back_to_builds pill");
+                    app.handle_mouse(
+                        MouseEvent {
+                            kind: MouseEventKind::Down(MouseButton::Left),
+                            column: back.x + 1,
+                            row: back.y,
+                            modifiers: KeyModifiers::NONE,
+                        },
+                        &hits,
+                    );
+                }
+            }
+
+            assert!(!app.feeds_open);
+            assert!(app.pinned_agent_turn.is_none());
+            assert_eq!(app.visible_agents().len(), initial_running - 1);
+            assert!(!app.visible_agents().iter().any(|(t, _)| t.id == active_id));
+            assert!(matches!(
+                app.selected_feed,
+                data::FeedLoadTarget::Channel(_)
+            ));
+
+            // Re-opening Feeds (`f`) + snapshot reload must NOT resurrect the finished agent.
+            app.handle_key(parse_key_sequence("f").unwrap()[0]);
+            let snap = loader.load_full(app.active_feed_load_target()).unwrap();
+            app.apply_snapshot(snap);
+            assert!(app.pinned_agent_turn.is_none());
+            assert_eq!(app.visible_agents().len(), initial_running - 1);
+            assert!(!app.visible_agents().iter().any(|(t, _)| t.id == active_id));
+        }
+    }
+
+    #[test]
+    fn sticky_finished_channel_clears_when_feeds_close_and_unfocused_snapshot_clears_stale_feed() {
+        let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
+        let mut loader = TuiDataLoader::new(fixture.repo_root().to_path_buf());
+        let mut app = App::new(None, Some("showcase".to_string()));
+        let snap = loader.load_full(app.active_feed_load_target()).unwrap();
+        app.apply_snapshot(snap);
+
+        // Open `#build-t-102-streaming-log-tailer` in Feed mode.
+        let target_slug = "t-102-streaming-log-tailer";
+        let target_ch = crate::board::build_channel_id(target_slug);
+        app.handle_key(parse_key_sequence("f").unwrap()[0]);
+        app.select_channel(target_ch.clone());
+        let snap = loader.load_full(app.active_feed_load_target()).unwrap();
+        app.apply_snapshot(snap);
+        assert!(app.visible_channels().iter().any(|c| c.id == target_ch));
+
+        // Merge the build on the Board while Feed mode is inspecting its channel.
+        let mut board = Board::open(&board_db_path(fixture.repo_root())).unwrap();
+        board
+            .update_build_fields(target_slug, Some("merged"), None, None, None, None)
+            .unwrap();
+        drop(board);
+
+        let snap = loader.load_full(app.active_feed_load_target()).unwrap();
+        app.apply_snapshot(snap);
+        // Channel stays pinned while Feed mode remains open.
+        assert!(app.visible_channels().iter().any(|c| c.id == target_ch));
+        assert_eq!(
+            app.selected_feed,
+            data::FeedLoadTarget::Channel(target_ch.clone())
+        );
+
+        // Close Feed mode (`Esc`): finished build channel drops and `selected_feed` falls back.
+        app.handle_key(parse_key_sequence("Esc").unwrap()[0]);
+        assert!(!app.feeds_open);
+        assert!(!app.visible_channels().iter().any(|c| c.id == target_ch));
+        assert_ne!(
+            app.selected_feed,
+            data::FeedLoadTarget::Channel(target_ch.clone())
+        );
+
+        // Re-opening Feeds (`f`) + reload does NOT resurrect the finished channel.
+        app.handle_key(parse_key_sequence("f").unwrap()[0]);
+        let snap = loader.load_full(app.active_feed_load_target()).unwrap();
+        app.apply_snapshot(snap);
+        assert!(!app.visible_channels().iter().any(|c| c.id == target_ch));
+
+        // Close Feeds and verify an agent finishing while `feeds_open == false` clears stale state.
+        app.handle_key(parse_key_sequence("Esc").unwrap()[0]);
+        let agent_id = app.active_turn_runs[0].id.clone();
+        app.selected_feed = data::FeedLoadTarget::Agent(agent_id.clone());
+        let mut board = Board::open(&board_db_path(fixture.repo_root())).unwrap();
+        board
+            .finish_turn_run(&agent_id, Some(0), 4000, None, None)
+            .unwrap();
+        drop(board);
+
+        let snap = loader.load_full(app.active_feed_load_target()).unwrap();
+        app.apply_snapshot(snap);
+        assert!(app.pinned_agent_turn.is_none());
+        assert!(matches!(
+            app.selected_feed,
+            data::FeedLoadTarget::Channel(_)
+        ));
     }
 
     #[test]

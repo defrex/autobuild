@@ -362,14 +362,17 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
     let frame_120 = String::from_utf8(out_120.stdout).unwrap();
     assert!(frame_120.contains("Autobuild 2.0"));
     assert!(frame_120.contains("[FIXTURE: showcase]"));
-    assert!(frame_120.contains("Builds (12/13"));
+    assert!(frame_120.contains(" Builds "));
+    assert!(!frame_120.contains("Builds ("));
+    assert!(!frame_120.contains("window:"));
+    assert!(!frame_120.contains("[*] "));
     assert!(frame_120.contains("t-105-observability-v2"));
     assert!(frame_120.contains("COLLECTING"));
     assert!(frame_120.contains("t-102-streaming-log-tailer"));
     assert!(frame_120.contains("Briefing"));
     assert!(frame_120.contains("NEEDS YOUR INPUT"));
-    assert!(frame_120.contains("@director"));
-    assert!(frame_120.contains("[*] Builds"));
+    assert!(frame_120.contains("@director · "));
+    assert!(!frame_120.contains("@director ("));
 
     // Scripted keys at 80x24: `j,Tab` changes build selection and moves focus to Briefing (stacked vertically on narrow width).
     let out_80 = build_isolated_ab_command_from_env(
@@ -393,7 +396,8 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
         String::from_utf8_lossy(&out_80.stderr)
     );
     let frame_80 = String::from_utf8(out_80.stdout).unwrap();
-    assert!(frame_80.contains("[*] Briefing"));
+    assert!(frame_80.contains(" Briefing"));
+    assert!(!frame_80.contains("[*] "));
     assert_ne!(frame_120, frame_80);
 
     // Empty fixture scenario at 100x30
@@ -412,7 +416,9 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
     );
     let frame_empty = String::from_utf8(out_empty.stdout).unwrap();
     assert!(frame_empty.contains("[FIXTURE: empty]"));
-    assert!(frame_empty.contains("Builds (0/0"));
+    assert!(frame_empty.contains(" Builds "));
+    assert!(!frame_empty.contains("Builds ("));
+    assert!(!frame_empty.contains("[*] "));
     assert!(frame_empty.contains("(no active builds"));
     assert!(frame_empty.contains("Nothing needs your input"));
 

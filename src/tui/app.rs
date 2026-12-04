@@ -204,8 +204,8 @@ pub struct App {
     pub feeds_open: bool,
     pub feed_modal_focus: FeedModalFocus,
     pub selected_feed: FeedLoadTarget,
-    /// Sticky agent turn kept visible in the Feeds sidebar if a focused running agent finishes,
-    /// cleared automatically as soon as the user navigates to another feed.
+    /// Sticky agent turn kept visible in the Feeds sidebar if a focused running agent finishes
+    /// while Feed mode is open, cleared automatically when switching feeds or closing Feed mode.
     pub pinned_agent_turn: Option<TurnRun>,
     pub feed_scroll: u16,
     pub feed_max_scroll: u16,
@@ -308,43 +308,40 @@ impl App {
         self.loaded_agent_events = snap.loaded_agent_events;
         self.loaded_agent_raw_lines = snap.loaded_agent_raw_lines;
 
-        // Sticky focused agent handling: if the currently selected `@agent` stopped running,
-        // keep it pinned until the user switches feeds.
-        match &self.selected_feed {
-            FeedLoadTarget::Agent(turn_id) => {
-                let still_running = self.active_turn_runs.iter().any(|t| t.id == *turn_id);
-                if still_running {
+        // Sticky focused agent handling: if the currently selected `@agent` stopped running
+        // while Feed mode is open, keep it pinned until the user switches feeds or closes
+        // Feed mode.
+        if !self.feeds_open {
+            self.pinned_agent_turn = None;
+        } else {
+            match &self.selected_feed {
+                FeedLoadTarget::Agent(turn_id) => {
+                    let still_running = self.active_turn_runs.iter().any(|t| t.id == *turn_id);
+                    if still_running {
+                        self.pinned_agent_turn = None;
+                    } else if let Some(turn) = &snap.loaded_agent_turn {
+                        if turn.id == *turn_id {
+                            self.pinned_agent_turn = Some(turn.clone());
+                        } else {
+                            self.pinned_agent_turn = None;
+                        }
+                    } else if self
+                        .pinned_agent_turn
+                        .as_ref()
+                        .is_some_and(|p| p.id != *turn_id)
+                    {
+                        self.pinned_agent_turn = None;
+                    }
+                }
+                FeedLoadTarget::Channel(_) => {
                     self.pinned_agent_turn = None;
-                } else if let Some(turn) = &snap.loaded_agent_turn
-                    && turn.id == *turn_id
-                {
-                    self.pinned_agent_turn = Some(turn.clone());
                 }
             }
-            FeedLoadTarget::Channel(_) => {
-                self.pinned_agent_turn = None;
-            }
         }
 
-        // Maintain valid selected_build_slug (sticky if focused build finished, reset if deleted).
-        let slug_exists = self
-            .selected_build_slug
-            .as_deref()
-            .is_some_and(|s| self.builds.iter().any(|b| b.slug == s));
-        if !slug_exists {
-            self.selected_build_slug = self
-                .visible_build_rows()
-                .first()
-                .map(|r| r.build.slug.clone());
-        }
-
-        // Maintain valid selected_feed.
-        if let FeedLoadTarget::Channel(cid) = &self.selected_feed
-            && !self.channels.iter().any(|c| c.id == *cid)
-            && let Some(first_ch) = self.channels.first()
-        {
-            self.selected_feed = FeedLoadTarget::Channel(first_ch.id.clone());
-        }
+        // Maintain valid selections for Builds and Feeds.
+        self.reconcile_selected_build();
+        self.reconcile_selected_feed();
 
         if self.active_channel_receipt().is_none() {
             self.feed_receipt_view = false;
@@ -423,9 +420,10 @@ impl App {
     }
 
     /// Builds shown in the top Gantt pane: active (non-merged, non-aborted) builds by default,
-    /// plus the currently focused build if it transitioned to merged/aborted while selected,
-    /// or all builds when `show_all_builds` is enabled (`a`).
+    /// plus the currently selected build if it transitioned to merged/aborted while the Builds
+    /// pane is focused, or all builds when `show_all_builds` is enabled (`a`).
     pub fn visible_builds(&self) -> Vec<&Build> {
+        let sticky_selected = !self.feeds_open && self.focus == FocusPane::Builds;
         self.builds
             .iter()
             .filter(|b| {
@@ -436,7 +434,7 @@ impl App {
                 if !is_done {
                     return true;
                 }
-                self.selected_build_slug.as_deref() == Some(b.slug.as_str())
+                sticky_selected && self.selected_build_slug.as_deref() == Some(b.slug.as_str())
             })
             .collect()
     }
@@ -692,11 +690,13 @@ impl App {
     }
 
     /// Channels shown in the Feeds modal sidebar: repo channels first, then build channels
-    /// for visible builds (or currently selected).
+    /// for active builds (or all builds when `show_all_builds` is enabled, or the currently
+    /// selected build channel while Feed mode is open).
     pub fn visible_channels(&self) -> Vec<&TuiChannelSummary> {
-        let visible_build_channels: Vec<String> = self
-            .visible_builds()
-            .into_iter()
+        let active_build_channels: Vec<String> = self
+            .builds
+            .iter()
+            .filter(|b| !matches!(b.status.as_str(), "merged" | "aborted"))
             .map(|b| build_channel_id(&b.slug))
             .collect();
 
@@ -706,27 +706,114 @@ impl App {
                 if c.kind == "repo" || self.show_all_builds {
                     return true;
                 }
-                if matches!(&self.selected_feed, FeedLoadTarget::Channel(sel) if *sel == c.id) {
+                if self.feeds_open
+                    && matches!(&self.selected_feed, FeedLoadTarget::Channel(sel) if *sel == c.id)
+                {
                     return true;
                 }
-                visible_build_channels.iter().any(|bc| bc == &c.id)
+                active_build_channels.iter().any(|bc| bc == &c.id)
             })
             .collect()
     }
 
     /// Running agents shown under `AGENTS` in the Feeds modal sidebar, plus a sticky finished
-    /// agent while it remains focused.
+    /// agent while Feed mode is open and it remains selected.
     pub fn visible_agents(&self) -> Vec<(&TurnRun, bool)> {
         let mut out: Vec<(&TurnRun, bool)> =
             self.active_turn_runs.iter().map(|t| (t, true)).collect();
 
-        if let Some(pinned) = &self.pinned_agent_turn
+        if self.feeds_open
+            && let Some(pinned) = &self.pinned_agent_turn
             && !out.iter().any(|(t, _)| t.id == pinned.id)
         {
             out.push((pinned, false));
         }
 
         out
+    }
+
+    fn reconcile_selected_build(&mut self) {
+        if self.selected_build_index().is_none() {
+            self.selected_build_slug = self
+                .visible_build_rows()
+                .first()
+                .map(|r| r.build.slug.clone());
+        }
+    }
+
+    fn reconcile_selected_feed(&mut self) {
+        if !self.feeds_open {
+            self.pinned_agent_turn = None;
+        }
+
+        let target_visible = match &self.selected_feed {
+            FeedLoadTarget::Channel(cid) => self.visible_channels().iter().any(|c| c.id == *cid),
+            FeedLoadTarget::Agent(tid) => self.visible_agents().iter().any(|(t, _)| t.id == *tid),
+        };
+
+        if !target_visible {
+            let fallback_id = self
+                .visible_channels()
+                .first()
+                .copied()
+                .or_else(|| self.channels.first())
+                .map(|c| c.id.clone())
+                .unwrap_or_else(|| "general".to_string());
+            let next_target = FeedLoadTarget::Channel(fallback_id);
+
+            if self.selected_feed != next_target {
+                self.selected_feed = next_target;
+                self.pinned_agent_turn = None;
+                self.loaded_channel_id = None;
+                self.loaded_channel_pinned_summary = None;
+                self.loaded_channel_messages.clear();
+                self.loaded_channel_build = None;
+                self.loaded_channel_receipt = None;
+                self.loaded_agent_turn = None;
+                self.loaded_agent_events.clear();
+                self.loaded_agent_raw_lines.clear();
+                self.feed_receipt_view = false;
+                self.feed_scroll = 0;
+                self.feed_follow_bottom = true;
+            }
+        }
+    }
+
+    fn set_focus(&mut self, next: FocusPane) {
+        self.focus = next;
+        self.reconcile_selected_build();
+    }
+
+    fn open_feeds_list(&mut self) {
+        self.reconcile_selected_feed();
+        self.feeds_open = true;
+        self.feed_receipt_view = false;
+        self.feed_modal_focus = FeedModalFocus::List;
+        self.reconcile_selected_build();
+    }
+
+    fn open_build_feed(&mut self, slug: &str) -> bool {
+        let ch_id = build_channel_id(slug);
+        if self.channels.iter().any(|c| c.id == ch_id) {
+            self.select_channel(ch_id);
+            self.feeds_open = true;
+            self.feed_modal_focus = FeedModalFocus::View;
+            self.reconcile_selected_build();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn close_feeds(&mut self) {
+        // Reconcile while `feeds_open` is still true so a build that finished during Feed
+        // inspection cannot become sticky on return to Build mode.
+        self.reconcile_selected_build();
+        self.feeds_open = false;
+        self.feed_receipt_view = false;
+        self.hovered_feed_item = None;
+        self.pinned_agent_turn = None;
+        self.reconcile_selected_feed();
     }
 
     /// Flattened navigable items in the Feeds modal sidebar (`CHANNELS` followed by `AGENTS`).
@@ -802,7 +889,7 @@ impl App {
                 }
                 KeyCode::Char('i') | KeyCode::Char('/') => {
                     self.previous_focus = self.focus;
-                    self.focus = FocusPane::DirectorInput;
+                    self.set_focus(FocusPane::DirectorInput);
                     if matches!(self.zoom, ZoomPane::Builds | ZoomPane::Briefing) {
                         self.zoom = ZoomPane::None;
                     }
@@ -810,27 +897,25 @@ impl App {
                     return AppAction::None;
                 }
                 KeyCode::Char('f') => {
-                    self.feeds_open = true;
-                    self.feed_receipt_view = false;
-                    self.feed_modal_focus = FeedModalFocus::List;
+                    self.open_feeds_list();
                     return AppAction::SelectionChanged;
                 }
                 KeyCode::Char('1') => {
-                    self.focus = FocusPane::Builds;
+                    self.set_focus(FocusPane::Builds);
                     if !matches!(self.zoom, ZoomPane::None | ZoomPane::Builds) {
                         self.zoom = ZoomPane::None;
                     }
                     return AppAction::None;
                 }
                 KeyCode::Char('2') => {
-                    self.focus = FocusPane::Briefing;
+                    self.set_focus(FocusPane::Briefing);
                     if !matches!(self.zoom, ZoomPane::None | ZoomPane::Briefing) {
                         self.zoom = ZoomPane::None;
                     }
                     return AppAction::None;
                 }
                 KeyCode::Char('3') => {
-                    self.focus = FocusPane::DirectorChat;
+                    self.set_focus(FocusPane::DirectorChat);
                     if !matches!(self.zoom, ZoomPane::None | ZoomPane::DirectorChat) {
                         self.zoom = ZoomPane::None;
                     }
@@ -843,12 +928,7 @@ impl App {
                 KeyCode::Char('a') => {
                     if self.focus == FocusPane::Builds {
                         self.show_all_builds = !self.show_all_builds;
-                        if self.selected_build_index().is_none() {
-                            self.selected_build_slug = self
-                                .visible_build_rows()
-                                .first()
-                                .map(|r| r.build.slug.clone());
-                        }
+                        self.reconcile_selected_build();
                     }
                     return AppAction::None;
                 }
@@ -903,11 +983,12 @@ impl App {
 
         match key.code {
             KeyCode::Tab => {
-                self.focus = match self.focus {
+                let next_focus = match self.focus {
                     FocusPane::Builds => FocusPane::Briefing,
                     FocusPane::Briefing => FocusPane::DirectorChat,
                     FocusPane::DirectorChat | FocusPane::DirectorInput => FocusPane::Builds,
                 };
+                self.set_focus(next_focus);
                 if self.zoom != ZoomPane::None {
                     self.zoom = match self.focus {
                         FocusPane::Builds => ZoomPane::Builds,
@@ -919,12 +1000,13 @@ impl App {
                 AppAction::None
             }
             KeyCode::BackTab => {
-                self.focus = match self.focus {
+                let next_focus = match self.focus {
                     FocusPane::Builds => FocusPane::DirectorChat,
                     FocusPane::Briefing => FocusPane::Builds,
                     FocusPane::DirectorChat => FocusPane::Briefing,
                     FocusPane::DirectorInput => FocusPane::Builds,
                 };
+                self.set_focus(next_focus);
                 if self.zoom != ZoomPane::None {
                     self.zoom = match self.focus {
                         FocusPane::Builds => ZoomPane::Builds,
@@ -948,14 +1030,9 @@ impl App {
             KeyCode::Enter => {
                 if self.focus == FocusPane::Builds
                     && let Some(slug) = self.selected_build_slug.clone()
+                    && self.open_build_feed(&slug)
                 {
-                    let ch_id = build_channel_id(&slug);
-                    if self.channels.iter().any(|c| c.id == ch_id) {
-                        self.select_channel(ch_id);
-                        self.feeds_open = true;
-                        self.feed_modal_focus = FeedModalFocus::View;
-                        return AppAction::SelectionChanged;
-                    }
+                    return AppAction::SelectionChanged;
                 }
                 AppAction::None
             }
@@ -971,8 +1048,7 @@ impl App {
                     return AppAction::Quit;
                 }
                 KeyCode::Esc | KeyCode::Char('f') => {
-                    self.feeds_open = false;
-                    self.feed_receipt_view = false;
+                    self.close_feeds();
                     return AppAction::SelectionChanged;
                 }
                 KeyCode::Char('v') => {
@@ -1087,11 +1163,12 @@ impl App {
         match self.composer.handle_key(key, self.last_composer_width) {
             ComposerEvent::None => AppAction::None,
             ComposerEvent::Cancel => {
-                self.focus = self.previous_focus;
+                let prev = self.previous_focus;
+                self.set_focus(prev);
                 AppAction::None
             }
             ComposerEvent::Submit(text) => {
-                self.focus = FocusPane::DirectorChat;
+                self.set_focus(FocusPane::DirectorChat);
                 if matches!(self.zoom, ZoomPane::Builds | ZoomPane::Briefing) {
                     self.zoom = ZoomPane::None;
                 }
@@ -1275,7 +1352,7 @@ impl App {
                 if hits.director_input_pane.is_some_and(|r| r.contains(pos)) {
                     if self.focus != FocusPane::DirectorInput {
                         self.previous_focus = self.focus;
-                        self.focus = FocusPane::DirectorInput;
+                        self.set_focus(FocusPane::DirectorInput);
                         self.status_notice = None;
                     }
                     if let Some(geom) = &hits.composer_geometry {
@@ -1284,15 +1361,15 @@ impl App {
                     return AppAction::None;
                 }
                 if hits.briefing_pane.is_some_and(|r| r.contains(pos)) {
-                    self.focus = FocusPane::Briefing;
+                    self.set_focus(FocusPane::Briefing);
                     return AppAction::None;
                 }
                 if hits.director_chat_pane.is_some_and(|r| r.contains(pos)) {
-                    self.focus = FocusPane::DirectorChat;
+                    self.set_focus(FocusPane::DirectorChat);
                     return AppAction::None;
                 }
                 if hits.builds_pane.is_some_and(|r| r.contains(pos)) {
-                    self.focus = FocusPane::Builds;
+                    self.set_focus(FocusPane::Builds);
                     if let Some((_, slug)) = hits.build_rows.iter().find(|(y, _)| *y == mouse.row) {
                         let slug = slug.clone();
                         let now = Instant::now();
@@ -1306,11 +1383,7 @@ impl App {
                         self.selected_build_slug = Some(slug.clone());
                         if is_double_click {
                             self.last_build_click = None;
-                            let ch_id = build_channel_id(&slug);
-                            if self.channels.iter().any(|c| c.id == ch_id) {
-                                self.select_channel(ch_id);
-                                self.feeds_open = true;
-                                self.feed_modal_focus = FeedModalFocus::View;
+                            if self.open_build_feed(&slug) {
                                 return AppAction::SelectionChanged;
                             }
                         } else {
@@ -1394,9 +1467,7 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 // Clicking the `← Builds` pill in the top bar returns to Build mode.
                 if hits.back_to_builds.is_some_and(|r| r.contains(pos)) {
-                    self.feeds_open = false;
-                    self.feed_receipt_view = false;
-                    self.hovered_feed_item = None;
+                    self.close_feeds();
                     return AppAction::SelectionChanged;
                 }
                 if hits.modal_sidebar.is_some_and(|r| r.contains(pos)) {
@@ -1641,5 +1712,358 @@ mod tests {
         assert!(parent_row.is_integration_branch);
         assert_eq!(parent_row.landed_children, 1);
         assert_eq!(parent_row.total_children, 1);
+    }
+
+    fn make_test_build(slug: &str, status: &str) -> Build {
+        Build {
+            id: format!("bld_{slug}"),
+            slug: slug.to_string(),
+            ticket_id: None,
+            target_branch: "main-v2".to_string(),
+            branch: format!("ab/{slug}"),
+            worktree_path: format!("/tmp/{slug}"),
+            status: status.to_string(),
+            stage: "coding".to_string(),
+            summary: String::new(),
+            head_sha: None,
+            verify_receipt_id: None,
+            verify_sha: None,
+            verify_status: "none".to_string(),
+            blocked_reason: None,
+            turns_used: 0,
+            turns_budget: 25,
+            merge_approved_by: None,
+            merge_approved_sha: None,
+            merge_approved_at: None,
+            created_at: "2026-12-04T00:00:00Z".to_string(),
+            updated_at: "2026-12-04T00:00:00Z".to_string(),
+        }
+    }
+
+    fn make_test_channels(build_slugs: &[&str]) -> Vec<TuiChannelSummary> {
+        let mut chs = vec![TuiChannelSummary {
+            id: "general".to_string(),
+            kind: "repo".to_string(),
+            build_id: None,
+            pinned_summary: None,
+        }];
+        for slug in build_slugs {
+            chs.push(TuiChannelSummary {
+                id: build_channel_id(slug),
+                kind: "build".to_string(),
+                build_id: Some(format!("bld_{slug}")),
+                pinned_summary: None,
+            });
+        }
+        chs
+    }
+
+    fn make_test_snapshot(builds: Vec<Build>, channels: Vec<TuiChannelSummary>) -> TuiDataSnapshot {
+        TuiDataSnapshot {
+            builds,
+            build_turn_runs: BTreeMap::new(),
+            queued_build_ids: HashSet::new(),
+            tickets: Vec::new(),
+            channels,
+            active_turn_runs: Vec::new(),
+            director_briefing: None,
+            director_messages: Vec::new(),
+            director_active: false,
+            director_last_seen_at: None,
+            loaded_channel_id: None,
+            loaded_channel_pinned_summary: None,
+            loaded_channel_messages: Vec::new(),
+            loaded_channel_build: None,
+            loaded_channel_receipt: None,
+            loaded_agent_turn: None,
+            loaded_agent_events: Vec::new(),
+            loaded_agent_raw_lines: Vec::new(),
+        }
+    }
+
+    fn make_test_turn(id: &str, actor: &str, ended: bool) -> TurnRun {
+        TurnRun {
+            id: id.to_string(),
+            actor: actor.to_string(),
+            build_id: Some("bld_alpha".to_string()),
+            runner: "codex".to_string(),
+            model: Some("gpt-5".to_string()),
+            started_at: "2026-12-04T00:00:00Z".to_string(),
+            ended_at: ended.then(|| "2026-12-04T00:01:00Z".to_string()),
+            duration_ms: ended.then_some(60_000),
+            exit_code: ended.then_some(0),
+            transcript_path: Some(format!("/tmp/{id}.log")),
+            input_tokens: None,
+            output_tokens: None,
+            cached_tokens: None,
+            total_tokens: None,
+        }
+    }
+
+    #[test]
+    fn sticky_finished_build_only_retained_while_builds_pane_focused() {
+        let setup_sticky = || {
+            let mut app = App::new(None, None);
+            app.apply_snapshot(make_test_snapshot(
+                vec![
+                    make_test_build("alpha", "active"),
+                    make_test_build("beta", "active"),
+                ],
+                make_test_channels(&["alpha", "beta"]),
+            ));
+            assert_eq!(app.focus, FocusPane::Builds);
+            assert_eq!(app.selected_build_slug.as_deref(), Some("alpha"));
+
+            // `alpha` merges while Builds pane is focused: stays sticky and selected.
+            app.apply_snapshot(make_test_snapshot(
+                vec![
+                    make_test_build("alpha", "merged"),
+                    make_test_build("beta", "active"),
+                ],
+                make_test_channels(&["alpha", "beta"]),
+            ));
+            assert_eq!(app.selected_build_slug.as_deref(), Some("alpha"));
+            assert_eq!(
+                app.visible_builds()
+                    .iter()
+                    .map(|b| b.slug.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["alpha", "beta"]
+            );
+            // Sticky build in Builds must NOT leak into visible_channels when Feeds is closed.
+            assert!(!app.visible_channels().iter().any(|c| c.id == "build-alpha"));
+            app
+        };
+
+        // 1. Leaving Builds via Tab (Briefing), 3 (DirectorChat), i (DirectorInput), or f (Feeds)
+        //    drops the finished build immediately and returning focus does not resurrect it.
+        for key_seq in ["Tab", "3", "i", "f"] {
+            let mut app = setup_sticky();
+            let key = parse_key_sequence(key_seq).unwrap()[0];
+            app.handle_key(key);
+            assert_eq!(
+                app.selected_build_slug.as_deref(),
+                Some("beta"),
+                "leaving Builds via `{key_seq}` should fall back to beta"
+            );
+            assert_eq!(
+                app.visible_builds()
+                    .iter()
+                    .map(|b| b.slug.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["beta"],
+                "leaving Builds via `{key_seq}` should drop merged alpha"
+            );
+
+            // Return focus to Builds; merged alpha must stay gone.
+            if app.feeds_open || app.focus == FocusPane::DirectorInput {
+                app.handle_key(parse_key_sequence("Esc").unwrap()[0]);
+            } else {
+                app.handle_key(parse_key_sequence("1").unwrap()[0]);
+            }
+            assert_eq!(app.focus, FocusPane::Builds);
+            assert_eq!(app.selected_build_slug.as_deref(), Some("beta"));
+            assert_eq!(
+                app.visible_builds()
+                    .iter()
+                    .map(|b| b.slug.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["beta"]
+            );
+        }
+
+        // 2. Leaving Builds via mouse click on Briefing drops the finished build immediately.
+        let mut app = setup_sticky();
+        let hits = HitRegions {
+            briefing_pane: Some(Rect::new(0, 10, 40, 10)),
+            ..HitRegions::default()
+        };
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 5,
+                row: 12,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hits,
+        );
+        assert_eq!(app.focus, FocusPane::Briefing);
+        assert_eq!(app.selected_build_slug.as_deref(), Some("beta"));
+        assert_eq!(
+            app.visible_builds()
+                .iter()
+                .map(|b| b.slug.as_str())
+                .collect::<Vec<_>>(),
+            vec!["beta"]
+        );
+    }
+
+    #[test]
+    fn build_finishing_while_unfocused_drops_immediately_and_handles_empty_fallback() {
+        for unfocused in [
+            FocusPane::Briefing,
+            FocusPane::DirectorChat,
+            FocusPane::DirectorInput,
+        ] {
+            let mut app = App::new(None, None);
+            app.apply_snapshot(make_test_snapshot(
+                vec![
+                    make_test_build("alpha", "active"),
+                    make_test_build("beta", "active"),
+                ],
+                make_test_channels(&["alpha", "beta"]),
+            ));
+            app.focus = unfocused;
+
+            // `alpha` merges while Builds is unfocused -> drops immediately, selects `beta`.
+            app.apply_snapshot(make_test_snapshot(
+                vec![
+                    make_test_build("alpha", "merged"),
+                    make_test_build("beta", "active"),
+                ],
+                make_test_channels(&["alpha", "beta"]),
+            ));
+            assert_eq!(app.selected_build_slug.as_deref(), Some("beta"));
+            assert_eq!(
+                app.visible_builds()
+                    .iter()
+                    .map(|b| b.slug.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["beta"]
+            );
+
+            // Last remaining build (`beta`) aborts while unfocused -> drops to empty / None.
+            app.apply_snapshot(make_test_snapshot(
+                vec![
+                    make_test_build("alpha", "merged"),
+                    make_test_build("beta", "aborted"),
+                ],
+                make_test_channels(&["alpha", "beta"]),
+            ));
+            assert!(app.visible_builds().is_empty());
+            assert_eq!(app.selected_build_slug, None);
+
+            // `show_all_builds` retains finished builds regardless of focus.
+            app.show_all_builds = true;
+            assert_eq!(app.visible_builds().len(), 2);
+        }
+    }
+
+    #[test]
+    fn sticky_finished_build_enter_esc_round_trip_and_build_finishing_in_feeds() {
+        let mut app = App::new(None, None);
+        app.apply_snapshot(make_test_snapshot(
+            vec![
+                make_test_build("alpha", "active"),
+                make_test_build("beta", "active"),
+            ],
+            make_test_channels(&["alpha", "beta"]),
+        ));
+
+        // `alpha` merges while Builds is focused -> sticky in Builds.
+        app.apply_snapshot(make_test_snapshot(
+            vec![
+                make_test_build("alpha", "merged"),
+                make_test_build("beta", "active"),
+            ],
+            make_test_channels(&["alpha", "beta"]),
+        ));
+        assert_eq!(app.selected_build_slug.as_deref(), Some("alpha"));
+
+        // Press Enter on sticky finished build -> opens `#build-alpha` in Feed mode.
+        let act = app.handle_key(parse_key_sequence("Enter").unwrap()[0]);
+        assert_eq!(act, AppAction::SelectionChanged);
+        assert!(app.feeds_open);
+        assert_eq!(
+            app.selected_feed,
+            FeedLoadTarget::Channel("build-alpha".to_string())
+        );
+        // Channel stays visible in `visible_channels()` while Feed mode is open.
+        assert!(app.visible_channels().iter().any(|c| c.id == "build-alpha"));
+
+        // Press Esc -> returns to Build mode; both finished build and its channel disappear,
+        // and `selected_feed` falls back to repo channel `#general`.
+        let act = app.handle_key(parse_key_sequence("Esc").unwrap()[0]);
+        assert_eq!(act, AppAction::SelectionChanged);
+        assert!(!app.feeds_open);
+        assert_eq!(app.selected_build_slug.as_deref(), Some("beta"));
+        assert!(!app.visible_builds().iter().any(|b| b.slug == "alpha"));
+        assert!(!app.visible_channels().iter().any(|c| c.id == "build-alpha"));
+        assert_eq!(
+            app.selected_feed,
+            FeedLoadTarget::Channel("general".to_string())
+        );
+
+        // Now open Feeds (`f`) while `beta` is selected, then `beta` merges while Feed mode is open.
+        app.handle_key(parse_key_sequence("f").unwrap()[0]);
+        assert!(app.feeds_open);
+        app.apply_snapshot(make_test_snapshot(
+            vec![
+                make_test_build("alpha", "merged"),
+                make_test_build("beta", "merged"),
+            ],
+            make_test_channels(&["alpha", "beta"]),
+        ));
+        // Closing Feeds must NOT make `beta` sticky on return to Build mode.
+        app.handle_key(parse_key_sequence("Esc").unwrap()[0]);
+        assert!(!app.feeds_open);
+        assert!(app.visible_builds().is_empty());
+        assert_eq!(app.selected_build_slug, None);
+    }
+
+    #[test]
+    fn apply_snapshot_keeps_agent_pin_on_transient_none_and_preserves_loaded_data() {
+        let mut app = App::new(None, None);
+        let turn = make_test_turn("turn_1", "coder:alpha", true);
+
+        // Open Feed mode inspecting a finished pinned agent.
+        app.feeds_open = true;
+        app.selected_feed = FeedLoadTarget::Agent("turn_1".to_string());
+        let mut snap = make_test_snapshot(
+            vec![make_test_build("alpha", "active")],
+            make_test_channels(&["alpha"]),
+        );
+        snap.loaded_agent_turn = Some(turn.clone());
+        snap.loaded_agent_raw_lines = vec!["line 1".to_string()];
+        app.apply_snapshot(snap);
+        assert_eq!(
+            app.pinned_agent_turn.as_ref().map(|t| t.id.as_str()),
+            Some("turn_1")
+        );
+        assert_eq!(
+            app.selected_feed,
+            FeedLoadTarget::Agent("turn_1".to_string())
+        );
+        assert_eq!(app.loaded_agent_raw_lines, vec!["line 1".to_string()]);
+
+        // Transient `loaded_agent_turn: None` while Feeds is open must NOT drop the pin or kick
+        // `selected_feed` back to `#general`.
+        let transient_snap = make_test_snapshot(
+            vec![make_test_build("alpha", "active")],
+            make_test_channels(&["alpha"]),
+        );
+        app.apply_snapshot(transient_snap);
+        assert_eq!(
+            app.pinned_agent_turn.as_ref().map(|t| t.id.as_str()),
+            Some("turn_1")
+        );
+        assert_eq!(
+            app.selected_feed,
+            FeedLoadTarget::Agent("turn_1".to_string())
+        );
+        assert_eq!(app.visible_agents().len(), 1);
+
+        // When `loaded_agent_turn` is `Some` with a different turn ID, clear the pin and reconcile.
+        let mut mismatched_snap = make_test_snapshot(
+            vec![make_test_build("alpha", "active")],
+            make_test_channels(&["alpha"]),
+        );
+        mismatched_snap.loaded_agent_turn = Some(make_test_turn("turn_other", "coder:beta", true));
+        app.apply_snapshot(mismatched_snap);
+        assert!(app.pinned_agent_turn.is_none());
+        assert_eq!(
+            app.selected_feed,
+            FeedLoadTarget::Channel("general".to_string())
+        );
     }
 }

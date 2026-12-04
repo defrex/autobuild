@@ -355,13 +355,7 @@ fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
     } else {
         ""
     };
-    let focus_marker = if focused { "[*] " } else { "" };
-    let visible_total = app.visible_builds().len();
-    let title = format!(
-        "{focus_marker}Builds ({visible_total}/{} · window:{}{all_tag}{zoom_tag})",
-        app.builds.len(),
-        format_axis_duration(window_secs),
-    );
+    let title = format!("Builds{all_tag}{zoom_tag}");
 
     let has_integration = rows.iter().any(|r| r.is_integration_branch);
     let fold_hint = if has_integration {
@@ -868,7 +862,6 @@ fn render_director_chat_column(frame: &mut Frame, area: Rect, app: &App, hits: &
 fn render_briefing_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
     hits.briefing_pane = Some(area);
     let focused = !app.feeds_open && app.focus == FocusPane::Briefing;
-    let focus_marker = if focused { "[*] " } else { "" };
     let zoom_tag = if app.zoom == ZoomPane::Briefing {
         " · ZOOM"
     } else {
@@ -879,7 +872,7 @@ fn render_briefing_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hit
         .as_deref()
         .map(|ts| format!(" · updated {}", format_hhmm(ts)))
         .unwrap_or_default();
-    let title = format!("{focus_marker}Briefing{updated_tag}{zoom_tag}");
+    let title = format!("Briefing{updated_tag}{zoom_tag}");
     let pad = if area.height >= 10 {
         Padding::new(1, 1, 1, 0)
     } else {
@@ -989,7 +982,6 @@ fn split_numbered_item(line: &str) -> Option<(&str, &str)> {
 fn render_director_chat_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
     hits.director_chat_pane = Some(area);
     let focused = !app.feeds_open && app.focus == FocusPane::DirectorChat;
-    let focus_marker = if focused { "[*] " } else { "" };
     let presence = if app.director_active {
         "● working".to_string()
     } else if let Some(ts) = &app.director_last_seen_at {
@@ -1002,7 +994,7 @@ fn render_director_chat_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mu
     } else {
         ""
     };
-    let title = format!("{focus_marker}@director ({presence}){zoom_tag}");
+    let title = format!("@director · {presence}{zoom_tag}");
     let pad = if area.height >= 10 {
         Padding::new(1, 1, 1, 0)
     } else {
@@ -1134,12 +1126,7 @@ fn render_feed_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
     let focused = app.feed_modal_focus == FeedModalFocus::List;
     let channels = app.visible_channels();
     let agents = app.visible_agents();
-    let focus_marker = if focused { "[*] " } else { "" };
-    let title = format!(
-        "{focus_marker}Feeds ({}# · {}@)",
-        channels.len(),
-        agents.len()
-    );
+    let title = format!("Feeds ({}# · {}@)", channels.len(), agents.len());
     let pane_hints = if focused { "↑/↓ select" } else { "" };
     let block = with_pane_hints(pane_block(title, focused), pane_hints);
     let inner = block.inner(area);
@@ -1334,7 +1321,6 @@ fn render_feed_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
 fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
     hits.modal_view = Some(area);
     let focused = app.feed_modal_focus == FeedModalFocus::View;
-    let focus_marker = if focused { "[*] " } else { "" };
 
     match &app.selected_feed {
         FeedLoadTarget::Channel(cid) => {
@@ -1345,7 +1331,7 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
             let title_budget = (area.width as usize).saturating_sub(4);
             let label = if show_receipt {
                 let suffix = " [Verify Receipt]";
-                let prefix = format!("{focus_marker}#{cid}");
+                let prefix = format!("#{cid}");
                 if display_width(&prefix) + display_width(suffix) <= title_budget {
                     format!("{prefix}{suffix}")
                 } else {
@@ -1353,7 +1339,7 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                     format!("{}{suffix}", truncate_display_width(&prefix, prefix_budget))
                 }
             } else {
-                format!("{focus_marker}#{cid}")
+                format!("#{cid}")
             };
 
             let mut hint_parts: Vec<&str> = Vec::new();
@@ -1443,7 +1429,7 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                     )
                 };
                 let mode_str = if app.agent_raw_mode { "raw" } else { "parsed" };
-                let title = format!("{focus_marker}@{} [{state} · {mode_str}]", turn.actor);
+                let title = format!("@{} [{state} · {mode_str}]", turn.actor);
                 let tok = turn
                     .total_tokens
                     .map(|t| format!(" · tokens: {t}"))
@@ -1456,7 +1442,7 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                 (title, meta)
             } else {
                 (
-                    format!("{focus_marker}@agent ({turn_id})"),
+                    format!("@agent ({turn_id})"),
                     "turn transcript unavailable".to_string(),
                 )
             };
@@ -1605,9 +1591,7 @@ fn render_director_input(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hi
         return;
     }
 
-    let title = if focused {
-        "[*] Message @director".to_string()
-    } else if !app.composer.is_empty() {
+    let title = if !focused && !app.composer.is_empty() {
         "Message @director (draft)".to_string()
     } else {
         "Message @director".to_string()
@@ -3138,5 +3122,332 @@ mod tests {
             !l2_dirty.contains("(stale)"),
             "(stale) must not appear when head_sha is None: {l2_dirty}"
         );
+    }
+
+    fn render_app_buffer(app: &App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                let _ = render(frame, app);
+            })
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn buffer_to_string(buf: &ratatui::buffer::Buffer) -> String {
+        let area = buf.area;
+        let mut lines = Vec::with_capacity(area.height as usize);
+        for y in 0..area.height {
+            let mut row = String::with_capacity(area.width as usize);
+            for x in 0..area.width {
+                if let Some(cell) = buf.cell((x, y)) {
+                    row.push_str(cell.symbol());
+                }
+            }
+            lines.push(row.trim_end().to_string());
+        }
+        lines.join("\n")
+    }
+
+    fn find_substring_pos(buf: &ratatui::buffer::Buffer, needle: &str) -> Option<(u16, u16)> {
+        let area = buf.area;
+        for y in 0..area.height {
+            let mut row = String::with_capacity(area.width as usize);
+            let mut col_starts: Vec<usize> = Vec::with_capacity(area.width as usize);
+            for x in 0..area.width {
+                col_starts.push(row.len());
+                if let Some(cell) = buf.cell((x, y)) {
+                    row.push_str(cell.symbol());
+                }
+            }
+            if let Some(byte_idx) = row.find(needle)
+                && let Some(col) = col_starts.iter().position(|&b| b == byte_idx)
+            {
+                return Some((col as u16, y));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn builds_pane_title_omits_counts_and_window_and_shows_all_and_zoom_tags() {
+        let mut app = App::new(None, None);
+        app.builds.push(sample_build(
+            "t-1-active",
+            "active",
+            "coding",
+            None,
+            None,
+            "none",
+        ));
+        app.builds.push(sample_build(
+            "t-2-merged",
+            "merged",
+            "merging",
+            None,
+            None,
+            "passed",
+        ));
+        app.selected_build_slug = Some("t-1-active".to_string());
+
+        let base = buffer_to_string(&render_app_buffer(&app, 120, 30));
+        assert!(
+            base.contains(" Builds "),
+            "missing clean Builds title:\n{base}"
+        );
+        assert!(
+            !base.contains("Builds ("),
+            "unexpected counts in Builds title:\n{base}"
+        );
+        assert!(
+            !base.contains("window:"),
+            "unexpected window: in Builds title:\n{base}"
+        );
+        assert!(
+            !base.contains("[*] "),
+            "unexpected [*] focus marker:\n{base}"
+        );
+
+        app.show_all_builds = true;
+        let all = buffer_to_string(&render_app_buffer(&app, 120, 30));
+        assert!(
+            all.contains(" Builds · all "),
+            "missing Builds · all:\n{all}"
+        );
+        assert!(!all.contains("Builds ("));
+
+        app.show_all_builds = false;
+        app.zoom = ZoomPane::Builds;
+        let zoomed = buffer_to_string(&render_app_buffer(&app, 120, 30));
+        assert!(
+            zoomed.contains(" Builds · ZOOM "),
+            "missing Builds · ZOOM:\n{zoomed}"
+        );
+
+        app.show_all_builds = true;
+        let all_zoomed = buffer_to_string(&render_app_buffer(&app, 120, 30));
+        assert!(
+            all_zoomed.contains(" Builds · all · ZOOM "),
+            "missing Builds · all · ZOOM:\n{all_zoomed}"
+        );
+    }
+
+    #[test]
+    fn director_and_input_titles_use_dot_separators_and_no_focus_marker() {
+        let mut app = App::new(None, None);
+
+        // Idle without last_seen
+        app.director_active = false;
+        app.director_last_seen_at = None;
+        let idle = buffer_to_string(&render_app_buffer(&app, 120, 30));
+        assert!(
+            idle.contains(" @director · ○ idle "),
+            "unexpected idle title:\n{idle}"
+        );
+        assert!(
+            !idle.contains("@director ("),
+            "unexpected parens on @director:\n{idle}"
+        );
+        assert!(idle.contains(" Message @director "));
+        assert!(!idle.contains("[*] "));
+
+        // Idle with last_seen
+        let ts = "2026-01-01T12:00:00Z";
+        app.director_last_seen_at = Some(ts.to_string());
+        let expected_hhmm = format_hhmm(ts);
+        let idle_seen = buffer_to_string(&render_app_buffer(&app, 120, 30));
+        assert!(
+            idle_seen.contains(&format!(" @director · ○ idle · last seen {expected_hhmm} ")),
+            "missing dot-separated last seen:\n{idle_seen}"
+        );
+        assert!(!idle_seen.contains("@director ("));
+
+        // Working + ZOOM
+        app.director_active = true;
+        app.zoom = ZoomPane::DirectorChat;
+        let working_zoom = buffer_to_string(&render_app_buffer(&app, 120, 30));
+        assert!(
+            working_zoom.contains(" @director · ● working · ZOOM "),
+            "missing working + ZOOM title:\n{working_zoom}"
+        );
+        assert!(!working_zoom.contains("@director ("));
+        assert!(!working_zoom.contains("[*] "));
+
+        // Composer focused vs unfocused draft
+        app.zoom = ZoomPane::None;
+        app.composer.insert_str("hello director");
+        app.focus = FocusPane::Builds;
+        let draft = buffer_to_string(&render_app_buffer(&app, 120, 30));
+        assert!(draft.contains(" Message @director (draft) "));
+        assert!(!draft.contains("[*] "));
+
+        app.focus = FocusPane::DirectorInput;
+        let focused_input = buffer_to_string(&render_app_buffer(&app, 120, 30));
+        assert!(focused_input.contains(" Message @director "));
+        assert!(!focused_input.contains("(draft)"));
+        assert!(!focused_input.contains("[*] "));
+    }
+
+    #[test]
+    fn focus_changes_omit_star_prefix_preserve_alignment_and_keep_cyan_bold_style() {
+        use super::super::data::TuiChannelSummary;
+        use crate::board::TurnRun;
+
+        let mut app = App::new(None, None);
+        app.builds.push(sample_build(
+            "t-10-focus",
+            "active",
+            "coding",
+            Some("1111111"),
+            Some("1111111"),
+            "passed",
+        ));
+        app.selected_build_slug = Some("t-10-focus".to_string());
+        app.channels = vec![
+            TuiChannelSummary {
+                id: "general".to_string(),
+                kind: "repo".to_string(),
+                build_id: None,
+                pinned_summary: None,
+            },
+            TuiChannelSummary {
+                id: "build-t-10-focus".to_string(),
+                kind: "build".to_string(),
+                build_id: Some("bld_t-10-focus".to_string()),
+                pinned_summary: None,
+            },
+        ];
+
+        // Build mode: capture baseline title coordinates with focus on Builds.
+        app.focus = FocusPane::Builds;
+        let buf_builds = render_app_buffer(&app, 120, 32);
+        let builds_pos = find_substring_pos(&buf_builds, " Builds ").unwrap();
+        let briefing_pos = find_substring_pos(&buf_builds, " Briefing ").unwrap();
+        let director_pos = find_substring_pos(&buf_builds, " @director · ").unwrap();
+        let input_pos = find_substring_pos(&buf_builds, " Message @director ").unwrap();
+
+        // Focused Builds title cell is Cyan + BOLD; unfocused Briefing is Gray + not BOLD.
+        let builds_cell = buf_builds.cell((builds_pos.0 + 1, builds_pos.1)).unwrap();
+        assert_eq!(builds_cell.fg, Color::Cyan);
+        assert!(builds_cell.modifier.contains(Modifier::BOLD));
+        let briefing_cell = buf_builds
+            .cell((briefing_pos.0 + 1, briefing_pos.1))
+            .unwrap();
+        assert_eq!(briefing_cell.fg, Color::Gray);
+        assert!(!briefing_cell.modifier.contains(Modifier::BOLD));
+
+        for focus in [
+            FocusPane::Builds,
+            FocusPane::Briefing,
+            FocusPane::DirectorChat,
+            FocusPane::DirectorInput,
+        ] {
+            app.focus = focus;
+            let buf = render_app_buffer(&app, 120, 32);
+            let txt = buffer_to_string(&buf);
+            assert!(
+                !txt.contains("[*] "),
+                "unexpected [*] marker for focus {focus:?}:\n{txt}"
+            );
+            assert_eq!(find_substring_pos(&buf, " Builds "), Some(builds_pos));
+            assert_eq!(find_substring_pos(&buf, " Briefing "), Some(briefing_pos));
+            assert_eq!(
+                find_substring_pos(&buf, " @director · "),
+                Some(director_pos)
+            );
+            assert_eq!(
+                find_substring_pos(&buf, " Message @director "),
+                Some(input_pos)
+            );
+        }
+
+        // Focused Briefing gets Cyan + BOLD styling while Builds reverts to Gray.
+        app.focus = FocusPane::Briefing;
+        let buf_briefing = render_app_buffer(&app, 120, 32);
+        let focused_briefing_cell = buf_briefing
+            .cell((briefing_pos.0 + 1, briefing_pos.1))
+            .unwrap();
+        assert_eq!(focused_briefing_cell.fg, Color::Cyan);
+        assert!(focused_briefing_cell.modifier.contains(Modifier::BOLD));
+
+        // Feed mode: channel view, receipt view, running agent, done agent, missing agent.
+        app.feeds_open = true;
+        app.selected_feed = FeedLoadTarget::Channel("build-t-10-focus".to_string());
+        app.loaded_channel_id = Some("build-t-10-focus".to_string());
+        app.loaded_channel_receipt = Some(LoadedVerifyReceipt {
+            receipt: VerifyReceipt {
+                id: "vfy_1".to_string(),
+                build_id: "bld_t-10-focus".to_string(),
+                commit_sha: "1111111".to_string(),
+                tree_sha: "2222222".to_string(),
+                clean: true,
+                passed: true,
+                commands: Vec::new(),
+                log_path: "verify/vfy_1.log".to_string(),
+                created_at: "2026-01-01T12:00:00Z".to_string(),
+            },
+            log_lines: Vec::new(),
+            log_truncated: false,
+            log_error: None,
+        });
+
+        app.feed_modal_focus = FeedModalFocus::List;
+        let buf_list = render_app_buffer(&app, 120, 32);
+        let feeds_pos = find_substring_pos(&buf_list, " Feeds (").unwrap();
+        let ch_pos = find_substring_pos(&buf_list, " #build-t-10-focus ").unwrap();
+        assert!(!buffer_to_string(&buf_list).contains("[*] "));
+
+        app.feed_modal_focus = FeedModalFocus::View;
+        let buf_view = render_app_buffer(&app, 120, 32);
+        assert!(!buffer_to_string(&buf_view).contains("[*] "));
+        assert_eq!(find_substring_pos(&buf_view, " Feeds ("), Some(feeds_pos));
+        assert_eq!(
+            find_substring_pos(&buf_view, " #build-t-10-focus "),
+            Some(ch_pos)
+        );
+        let view_title_cell = buf_view.cell((ch_pos.0 + 1, ch_pos.1)).unwrap();
+        assert_eq!(view_title_cell.fg, Color::Cyan);
+        assert!(view_title_cell.modifier.contains(Modifier::BOLD));
+
+        // Receipt title
+        app.feed_receipt_view = true;
+        let txt_rcpt = buffer_to_string(&render_app_buffer(&app, 120, 32));
+        assert!(txt_rcpt.contains(" #build-t-10-focus [Verify Receipt] "));
+        assert!(!txt_rcpt.contains("[*] "));
+
+        // Running agent, done agent, and missing agent
+        app.feed_receipt_view = false;
+        app.selected_feed = FeedLoadTarget::Agent("turn_1".to_string());
+        app.loaded_agent_turn = Some(TurnRun {
+            id: "turn_1".to_string(),
+            actor: "coder:t-10-focus".to_string(),
+            build_id: Some("bld_t-10-focus".to_string()),
+            runner: "codex".to_string(),
+            model: Some("gpt-5".to_string()),
+            started_at: "2026-01-01T12:00:00Z".to_string(),
+            ended_at: None,
+            duration_ms: None,
+            exit_code: None,
+            transcript_path: Some("/tmp/turn_1.log".to_string()),
+            input_tokens: None,
+            output_tokens: None,
+            cached_tokens: None,
+            total_tokens: None,
+        });
+        let txt_running = buffer_to_string(&render_app_buffer(&app, 120, 32));
+        assert!(txt_running.contains(" @coder:t-10-focus [RUNNING · "));
+        assert!(!txt_running.contains("[*] "));
+
+        app.loaded_agent_turn.as_mut().unwrap().ended_at = Some("2026-01-01T12:00:10Z".to_string());
+        app.loaded_agent_turn.as_mut().unwrap().duration_ms = Some(10_000);
+        let txt_done = buffer_to_string(&render_app_buffer(&app, 120, 32));
+        assert!(txt_done.contains(" @coder:t-10-focus [DONE · 10.0s · parsed] "));
+        assert!(!txt_done.contains("[*] "));
+
+        app.loaded_agent_turn = None;
+        let txt_missing = buffer_to_string(&render_app_buffer(&app, 120, 32));
+        assert!(txt_missing.contains(" @agent (turn_1) "));
+        assert!(!txt_missing.contains("[*] "));
     }
 }

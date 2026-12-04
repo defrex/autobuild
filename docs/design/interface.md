@@ -32,7 +32,7 @@ The default native TUI (`src/tui/`) treats the **Director** as the primary human
 ### Build Mode (Home Screen)
 - **Top bar:** `Autobuild 2.0` (plus `[FIXTURE: <scenario>]` in fixture mode and `[Web: <url>]` when `--web` is active) on the left; ticket pipeline summary (`<N> active · <M> queued · <K> triage`) on the right.
 - **Builds Gantt pane (top, full-width):**
-  - Displays active builds (plus a focused build if it just finished; `a` toggles completed/merged builds) in a clean `BUILD | STATUS | <timeline>` layout.
+  - Displays active builds (`a` toggles completed/merged builds) in a clean `BUILD | STATUS | <timeline>` layout. A selected build that finishes while the Builds pane is focused stays sticky until selection moves or focus leaves the Builds pane, at which point it disappears and selection falls back to the first active build.
   - **Integration branches (`◈`):** Child builds whose `target_branch` matches a parent build's `branch` group underneath the parent with `(landed/total)` counts, collapsible via `Space`, and green `◆` child-landing markers on the parent's timeline.
   - **Closed slot-ownership `STATUS` vocabulary:** Active running agents show green text (slot held) with a phase-colored `●` dot (`● planner`, `● review`, `● coder`, `● tester`, `● lead`, `● reconcile`); other states encode who owes the next move: cyan `QUEUED`, amber `COLLECTING` / `WAITING` / `PAUSED`, red `BLOCKED`, dim `MERGED` / `ABORTED`.
   - **Wall-clock Gantt timeline (`right = NOW`):** Phase-colored bars from real `turn_runs` (`● plan`, `● review`, `● code`, `● test`), blocked/wait tails (`▒` / `░`), and `[` / `]` timeline window zoom (`5m`..`4h` / `auto`).
@@ -42,7 +42,7 @@ The default native TUI (`src/tui/`) treats the **Director** as the primary human
 
 ### Full-Screen Feed Mode (Read-Only Inspector)
 - Toggled via `f`, `Enter`, or double-clicking a build row (returning via `Esc`, `f`, or clicking `[← Builds]`).
-- Lists `CHANNELS` (`#general`, `#intake`, `#merges`, `#escalations`, active `#build-<slug>`) followed by currently running `AGENTS` (`@role:slug` with elapsed timers; a focused running agent stays pinned as `○ … done` until the user switches feeds).
+- Lists `CHANNELS` (`#general`, `#intake`, `#merges`, `#escalations`, active `#build-<slug>`) followed by currently running `AGENTS` (`@role:slug` with elapsed timers). A finished build channel or finished `@agent` (shown as `○ … done`) stays pinned only while Feed mode is open and that feed remains selected; switching feeds or closing Feed mode clears it.
 - **Zero passive unread/attention badges:** Internal channels carry no unread numbers or `!` indicators in the TUI — the Director owns triaging channel activity and surfacing anything that genuinely needs human input in the **Briefing**.
 - Channel feeds render lightweight inline Markdown (`**bold**`, `` `code` ``, fenced code blocks, and Board-routed `@mentions`).
 - **Build metadata header & Verify Receipt inspector (`#build-<slug>`):** Opening a build channel pins a compact read-only header strip above the feed showing `<branch> → <target_branch>`, `stage` (plus non-active status badge), `turns_used/turns_budget`, `verify_status + short SHA` (with `(stale)` if `head_sha` moved past `verify_sha`), and latest Verify Receipt outcome/command count. When a Verify Receipt exists, pressing `v` toggles between channel messages and the Verify Receipt inspector (showing receipt metadata, per-command exit codes & durations, and a bounded sanitized log excerpt).
