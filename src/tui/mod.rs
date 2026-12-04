@@ -907,4 +907,580 @@ mod tests {
             wakes_before
         );
     }
+
+    fn render_test_frame(
+        app: &mut App,
+        width: u16,
+        height: u16,
+    ) -> (ratatui::buffer::Buffer, HitRegions) {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut hits = HitRegions::default();
+        terminal
+            .draw(|frame| {
+                hits = ui::render(frame, app);
+            })
+            .unwrap();
+        app.sync_layout_metrics(&hits);
+        (terminal.backend().buffer().clone(), hits)
+    }
+
+    fn pane_inner_rows(
+        buf: &ratatui::buffer::Buffer,
+        pane: ratatui::layout::Rect,
+    ) -> Vec<(u16, String)> {
+        // Feed view uses `Borders::ALL` + `Padding::horizontal(1)`.
+        let x0 = pane.x.saturating_add(2);
+        let x1 = pane.x.saturating_add(pane.width).saturating_sub(2);
+        let y0 = pane.y.saturating_add(1);
+        let y1 = pane.y.saturating_add(pane.height).saturating_sub(1);
+        let mut rows = Vec::new();
+        for y in y0..y1 {
+            let mut text = String::new();
+            for x in x0..x1 {
+                if let Some(cell) = buf.cell((x, y)) {
+                    text.push_str(cell.symbol());
+                }
+            }
+            rows.push((y, text.trim_end().to_string()));
+        }
+        rows
+    }
+
+    fn is_full_divider_row(row: &str, expected_width: usize) -> bool {
+        expected_width > 0 && row.chars().count() == expected_width && row.chars().all(|c| c == '─')
+    }
+
+    #[test]
+    fn feed_mode_pins_channel_summary_above_scrollable_messages_across_scroll_positions() {
+        use crate::board::CommandResultRecord;
+        use ratatui::crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let mut board = Board::open_and_init(&board_db_path(dir.path())).unwrap();
+        let build = board
+            .create_build(
+                "t-22-sticky-pin",
+                None,
+                "main-v2",
+                "ab/t-22-sticky-pin",
+                "/tmp/wt/t-22",
+                Some("1111222233334444"),
+                20,
+            )
+            .unwrap();
+        let build_ch = crate::board::build_channel_id(&build.slug);
+        board
+            .set_pinned_summary(
+                &build_ch,
+                "T-22: **Sticky** `pinned_summary` approved by @lead",
+            )
+            .unwrap();
+        board
+            .set_pinned_summary("general", "Director briefing that must not show Pinned:")
+            .unwrap();
+        board.set_pinned_summary("merges", "   \n\t  ").unwrap();
+        board
+            .record_verify_receipt(
+                &build.id,
+                "1111222233334444",
+                "5555666677778888",
+                true,
+                true,
+                &[CommandResultRecord {
+                    cmd: "cargo test".to_string(),
+                    exit_code: 0,
+                    duration_ms: 420,
+                }],
+                "verify/vfy_sticky.log",
+            )
+            .unwrap();
+        for i in 1..=24 {
+            board
+                .post_message(
+                    &build_ch,
+                    None,
+                    "coder:t-22-sticky-pin",
+                    &format!("MSG-{i:02} scrollable channel update line"),
+                    &[],
+                )
+                .unwrap();
+        }
+        drop(board);
+
+        let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
+        let mut app = App::new(None, None);
+        app.feeds_open = true;
+        app.select_channel(build_ch.clone());
+        let snap = loader.load_full(app.active_feed_load_target()).unwrap();
+        app.apply_snapshot(snap);
+
+        // 1. Initial follow-bottom render: `Pinned:` + divider stay pinned at top of content_area,
+        //    latest message (`MSG-24`) is visible below, oldest (`MSG-01`) is scrolled off.
+        let (buf_bottom, hits_bottom) = render_test_frame(&mut app, 100, 28);
+        assert!(app.feed_follow_bottom);
+        assert!(
+            hits_bottom.modal_view_max_scroll > 0,
+            "expected scrollable messages viewport"
+        );
+        let view_rect = hits_bottom.modal_view.expect("modal_view hit rect");
+        let inner_w = view_rect.width.saturating_sub(4) as usize;
+        let rows_bottom = pane_inner_rows(&buf_bottom, view_rect);
+
+        let pinned_y = rows_bottom
+            .iter()
+            .find(|(_, r)| r.contains("Pinned:") && r.contains("Sticky"))
+            .map(|(y, _)| *y)
+            .expect("Pinned: row missing at bottom scroll");
+        let pinned_div_y = rows_bottom
+            .iter()
+            .find(|(y, r)| *y > pinned_y && is_full_divider_row(r, inner_w))
+            .map(|(y, _)| *y)
+            .expect("Pinned divider row missing below Pinned:");
+        assert_eq!(
+            pinned_div_y,
+            pinned_y + 1,
+            "divider must immediately follow single-line pinned summary"
+        );
+        let msg_rows_bottom: Vec<&str> = rows_bottom
+            .iter()
+            .filter(|(y, _)| *y > pinned_div_y)
+            .map(|(_, r)| r.as_str())
+            .collect();
+        assert!(
+            msg_rows_bottom.len() >= 3,
+            "expected >= 3 message rows, got {}",
+            msg_rows_bottom.len()
+        );
+        assert!(
+            msg_rows_bottom.iter().any(|r| r.contains("MSG-24")),
+            "latest message missing at follow_bottom:\n{msg_rows_bottom:?}"
+        );
+        assert!(
+            !msg_rows_bottom.iter().any(|r| r.contains("MSG-01")),
+            "oldest message should be scrolled off at follow_bottom"
+        );
+
+        // 2. Focus Feed View pane via `Tab`, then scroll partway up via `PageUp` + `k`.
+        app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
+        assert_eq!(app.feed_modal_focus, FeedModalFocus::View);
+        app.handle_key(parse_key_sequence("PageUp").unwrap()[0]);
+        app.handle_key(parse_key_sequence("k").unwrap()[0]);
+        assert!(!app.feed_follow_bottom);
+        assert!(
+            app.feed_scroll < app.feed_max_scroll,
+            "expected feed_scroll ({}) < feed_max_scroll ({})",
+            app.feed_scroll,
+            app.feed_max_scroll
+        );
+        assert!(app.feed_scroll > 0, "expected partial scroll position > 0");
+
+        let (buf_mid, hits_mid) = render_test_frame(&mut app, 100, 28);
+        let rows_mid = pane_inner_rows(&buf_mid, hits_mid.modal_view.unwrap());
+        let pinned_y_mid = rows_mid
+            .iter()
+            .find(|(_, r)| r.contains("Pinned:") && r.contains("Sticky"))
+            .map(|(y, _)| *y)
+            .expect("Pinned: missing when scrolled partway up");
+        let pinned_div_y_mid = rows_mid
+            .iter()
+            .find(|(y, r)| *y > pinned_y_mid && is_full_divider_row(r, inner_w))
+            .map(|(y, _)| *y)
+            .expect("Pinned divider missing when scrolled partway up");
+        assert_eq!(pinned_y_mid, pinned_y);
+        assert_eq!(pinned_div_y_mid, pinned_div_y);
+        let msg_rows_mid: Vec<&str> = rows_mid
+            .iter()
+            .filter(|(y, _)| *y > pinned_div_y_mid)
+            .map(|(_, r)| r.as_str())
+            .collect();
+        assert!(
+            !msg_rows_mid.iter().any(|r| r.contains("MSG-24")),
+            "MSG-24 should scroll off after PageUp + k"
+        );
+
+        // 3. Mouse wheel ScrollUp over the pinned banner itself scrolls messages while keeping
+        //    the banner pinned in place.
+        let scroll_before_wheel = app.feed_scroll;
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: view_rect.x + 4,
+                row: pinned_y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hits_mid,
+        );
+        assert!(
+            app.feed_scroll < scroll_before_wheel,
+            "mouse ScrollUp over pinned banner must scroll messages up"
+        );
+        let (buf_wheel, _) = render_test_frame(&mut app, 100, 28);
+        let rows_wheel = pane_inner_rows(&buf_wheel, view_rect);
+        assert!(
+            rows_wheel
+                .iter()
+                .any(|(y, r)| *y == pinned_y && r.contains("Pinned:"))
+        );
+
+        // 4. `g` jumps to top: `MSG-01` appears right below pinned divider while `Pinned:` stays fixed.
+        app.handle_key(parse_key_sequence("g").unwrap()[0]);
+        assert_eq!(app.feed_scroll, 0);
+        assert!(!app.feed_follow_bottom);
+        let (buf_top, _) = render_test_frame(&mut app, 100, 28);
+        let rows_top = pane_inner_rows(&buf_top, view_rect);
+        assert!(
+            rows_top
+                .iter()
+                .any(|(y, r)| *y == pinned_y && r.contains("Pinned:"))
+        );
+        assert!(
+            rows_top
+                .iter()
+                .any(|(y, r)| *y == pinned_div_y && is_full_divider_row(r, inner_w))
+        );
+        let msg_rows_top: Vec<&str> = rows_top
+            .iter()
+            .filter(|(y, _)| *y > pinned_div_y)
+            .map(|(_, r)| r.as_str())
+            .collect();
+        assert!(
+            msg_rows_top.iter().any(|r| r.contains("MSG-01")),
+            "MSG-01 missing after `g`:\n{msg_rows_top:?}"
+        );
+
+        // 5. `G` jumps back to bottom, and mouse ScrollDown from near-bottom re-enables follow_bottom.
+        app.handle_key(parse_key_sequence("G").unwrap()[0]);
+        assert!(app.feed_follow_bottom);
+        let (buf_back, hits_back) = render_test_frame(&mut app, 100, 28);
+        let rows_back = pane_inner_rows(&buf_back, view_rect);
+        assert!(
+            rows_back
+                .iter()
+                .any(|(y, r)| *y == pinned_y && r.contains("Pinned:"))
+        );
+        assert!(
+            rows_back
+                .iter()
+                .any(|(y, r)| *y > pinned_div_y && r.contains("MSG-24"))
+        );
+
+        app.handle_key(parse_key_sequence("k").unwrap()[0]);
+        assert!(!app.feed_follow_bottom);
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: view_rect.x + 4,
+                row: pinned_y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hits_back,
+        );
+        assert!(app.feed_follow_bottom);
+
+        // 6. Verify Receipt toggle (`v`) hides pinned banner and restores it on toggle back.
+        app.handle_key(parse_key_sequence("v").unwrap()[0]);
+        assert!(app.feed_receipt_view);
+        let (buf_rcpt, _) = render_test_frame(&mut app, 100, 28);
+        let rows_rcpt = pane_inner_rows(&buf_rcpt, view_rect);
+        assert!(
+            !rows_rcpt.iter().any(|(_, r)| r.contains("Pinned:")),
+            "Pinned banner must hide in Verify Receipt view"
+        );
+        app.handle_key(parse_key_sequence("v").unwrap()[0]);
+        assert!(!app.feed_receipt_view);
+        let (buf_restored, _) = render_test_frame(&mut app, 100, 28);
+        let rows_restored = pane_inner_rows(&buf_restored, view_rect);
+        assert!(
+            rows_restored
+                .iter()
+                .any(|(y, r)| *y == pinned_y && r.contains("Pinned:"))
+        );
+
+        // 7. Stale `loaded_channel_id` guard prevents leaking pinned_summary across channels.
+        app.selected_feed = data::FeedLoadTarget::Channel("intake".to_string());
+        let (buf_stale, _) = render_test_frame(&mut app, 100, 28);
+        let rows_stale = pane_inner_rows(&buf_stale, view_rect);
+        assert!(
+            !rows_stale.iter().any(|(_, r)| r.contains("Pinned:")),
+            "stale loaded_channel_id must not leak pinned_summary"
+        );
+
+        // 8. `#general` never renders the `Pinned:` banner in Feed mode.
+        app.select_channel("general".to_string());
+        let snap = loader.load_full(app.active_feed_load_target()).unwrap();
+        app.apply_snapshot(snap);
+        let (buf_gen, hits_gen) = render_test_frame(&mut app, 100, 28);
+        let rows_gen = pane_inner_rows(&buf_gen, hits_gen.modal_view.unwrap());
+        assert!(
+            !rows_gen.iter().any(|(_, r)| r.contains("Pinned:")),
+            "#general must not render Pinned: banner"
+        );
+
+        // 9. Whitespace-only `pinned_summary` (`#merges`) renders neither banner nor orphan divider.
+        app.select_channel("merges".to_string());
+        let snap = loader.load_full(app.active_feed_load_target()).unwrap();
+        app.apply_snapshot(snap);
+        let (buf_ws, hits_ws) = render_test_frame(&mut app, 100, 28);
+        let ws_rect = hits_ws.modal_view.unwrap();
+        let ws_inner_w = ws_rect.width.saturating_sub(4) as usize;
+        let rows_ws = pane_inner_rows(&buf_ws, ws_rect);
+        assert!(!rows_ws.iter().any(|(_, r)| r.contains("Pinned:")));
+        assert!(
+            !rows_ws
+                .iter()
+                .any(|(_, r)| is_full_divider_row(r, ws_inner_w))
+        );
+    }
+
+    #[test]
+    fn feed_mode_caps_long_multiline_pinned_summary_and_preserves_divider_and_messages() {
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let mut board = Board::open_and_init(&board_db_path(dir.path())).unwrap();
+        let build = board
+            .create_build(
+                "t-22-long-pin",
+                None,
+                "main-v2",
+                "ab/t-22-long-pin",
+                "/tmp/wt/t-22-long",
+                Some("aaaa1111bbbb2222"),
+                20,
+            )
+            .unwrap();
+        let build_ch = crate::board::build_channel_id(&build.slug);
+        let long_summary = [
+            "T-22: **Long** `pinned_summary` for @lead with wide Unicode 日本語 🚀 and lots of context that wraps cleanly across multiple terminal rows.",
+            "  - Bullet 1: verify height cap keeps message viewport healthy.",
+            "  - Bullet 2: confirm ellipsis truncation preserves the bottom divider.",
+            "  - Bullet 3: additional line that forces overflow truncation.",
+            "  - Bullet 4: extra line beyond cap.",
+            "  - Bullet 5: extra line beyond cap.",
+            "  - Bullet 6: extra line beyond cap.",
+            "  - Bullet 7: extra line beyond cap.",
+            "  - Bullet 8: extra line beyond cap.",
+            "  - Bullet 9: extra line beyond cap.",
+            "  - Bullet 10: extra line beyond cap.",
+        ]
+        .join("\n");
+        board.set_pinned_summary(&build_ch, &long_summary).unwrap();
+        for i in 1..=15 {
+            board
+                .post_message(
+                    &build_ch,
+                    None,
+                    "coder:t-22-long-pin",
+                    &format!("LONG-MSG-{i:02} body text"),
+                    &[],
+                )
+                .unwrap();
+        }
+        drop(board);
+
+        let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
+        let mut app = App::new(None, None);
+        app.feeds_open = true;
+        app.select_channel(build_ch);
+        let snap = loader.load_full(app.active_feed_load_target()).unwrap();
+        app.apply_snapshot(snap);
+
+        for (w, h) in [(100, 28), (80, 24)] {
+            let (buf, hits) = render_test_frame(&mut app, w, h);
+            let view_rect = hits.modal_view.expect("modal_view rect");
+            let inner_w = view_rect.width.saturating_sub(4) as usize;
+            let rows = pane_inner_rows(&buf, view_rect);
+
+            // Locate the pinned summary start and its bottom divider dynamically.
+            let pinned_start_idx = rows
+                .iter()
+                .position(|(_, r)| r.contains("Pinned:"))
+                .unwrap_or_else(|| panic!("Pinned: missing at {w}x{h}:\n{rows:?}"));
+            let pinned_div_idx = rows
+                .iter()
+                .enumerate()
+                .skip(pinned_start_idx + 1)
+                .find(|(_, (_, r))| is_full_divider_row(r, inner_w))
+                .map(|(idx, _)| idx)
+                .unwrap_or_else(|| panic!("pinned divider missing at {w}x{h}:\n{rows:?}"));
+
+            let content_h = rows.len() - pinned_start_idx;
+            let banner_h = pinned_div_idx - pinned_start_idx + 1;
+            assert!(
+                banner_h >= 2 && banner_h <= content_h / 3,
+                "at {w}x{h} expected banner_h ({banner_h}) in 2..={} (content_h={content_h})",
+                content_h / 3
+            );
+
+            // Row immediately above divider must end with `…`.
+            let last_pinned_text = &rows[pinned_div_idx - 1].1;
+            assert!(
+                last_pinned_text.ends_with('…'),
+                "at {w}x{h} expected last capped pinned row to end with `…`, got: {last_pinned_text:?}"
+            );
+
+            // Messages below divider must have >= 3 rows and show the latest message.
+            let msg_rows: Vec<&str> = rows[pinned_div_idx + 1..]
+                .iter()
+                .map(|(_, r)| r.as_str())
+                .collect();
+            assert!(
+                msg_rows.len() >= 3,
+                "at {w}x{h} expected >= 3 message rows, got {}",
+                msg_rows.len()
+            );
+            assert!(
+                msg_rows.iter().any(|r| r.contains("LONG-MSG-15")),
+                "at {w}x{h} latest message missing below pinned banner:\n{msg_rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn feed_mode_pinned_summary_narrow_and_tiny_terminals_render_cleanly() {
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let mut board = Board::open_and_init(&board_db_path(dir.path())).unwrap();
+        let build = board
+            .create_build(
+                "t-22-bounds",
+                None,
+                "main-v2",
+                "ab/t-22-bounds",
+                "/tmp/wt/t-22-bounds",
+                Some("cccc3333dddd4444"),
+                20,
+            )
+            .unwrap();
+        let build_ch = crate::board::build_channel_id(&build.slug);
+        board
+            .set_pinned_summary(
+                &build_ch,
+                "Build channel pinned summary with enough words to wrap on narrow widths",
+            )
+            .unwrap();
+        board
+            .post_message(
+                &build_ch,
+                None,
+                "lead:t-22-bounds",
+                "BUILD-MSG-LATEST visible in viewport",
+                &[],
+            )
+            .unwrap();
+        board
+            .set_pinned_summary(
+                "merges",
+                "Merge queue pinned summary with enough words to wrap on narrow widths",
+            )
+            .unwrap();
+        board
+            .post_message(
+                "merges",
+                None,
+                "director",
+                "MERGE-MSG-LATEST visible in viewport",
+                &[],
+            )
+            .unwrap();
+        drop(board);
+
+        let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
+        let mut app = App::new(None, None);
+        app.feeds_open = true;
+
+        // 1. Build channel: 80x24 and exact height-omission boundary (`content_area.height == 5` vs `4`).
+        app.select_channel(build_ch);
+        let snap = loader.load_full(app.active_feed_load_target()).unwrap();
+        app.apply_snapshot(snap);
+
+        // At 80x12, Feed view inner height is 8 -> 3-row Build header leaves content_area.height == 5:
+        // pinned banner renders (1 text row + 1 divider) with 3 message rows below.
+        let (buf_b12, hits_b12) = render_test_frame(&mut app, 80, 12);
+        let rect_b12 = hits_b12.modal_view.expect("modal_view at 80x12");
+        let inner_w_b12 = rect_b12.width.saturating_sub(4) as usize;
+        let rows_b12 = pane_inner_rows(&buf_b12, rect_b12);
+        let pin_idx_b12 = rows_b12
+            .iter()
+            .position(|(_, r)| r.contains("Pinned:"))
+            .unwrap_or_else(|| panic!("expected Pinned: at 80x12 (content_h=5):\n{rows_b12:?}"));
+        let div_idx_b12 = rows_b12
+            .iter()
+            .enumerate()
+            .skip(pin_idx_b12 + 1)
+            .find(|(_, (_, r))| is_full_divider_row(r, inner_w_b12))
+            .map(|(i, _)| i)
+            .expect("expected pinned divider at 80x12");
+        assert_eq!(div_idx_b12, pin_idx_b12 + 1);
+        assert!(rows_b12[pin_idx_b12].1.ends_with('…'));
+        assert!(
+            rows_b12.len() - (div_idx_b12 + 1) >= 3,
+            "expected >= 3 message rows at 80x12"
+        );
+        assert!(
+            rows_b12[div_idx_b12 + 1..]
+                .iter()
+                .any(|(_, r)| r.contains("BUILD-MSG-LATEST"))
+        );
+
+        // At 80x11, content_area.height drops to 4 (< 5): pinned banner omits gracefully, messages remain visible.
+        let (buf_b11, hits_b11) = render_test_frame(&mut app, 80, 11);
+        let rows_b11 = pane_inner_rows(&buf_b11, hits_b11.modal_view.unwrap());
+        assert!(
+            !rows_b11.iter().any(|(_, r)| r.contains("Pinned:")),
+            "expected pinned banner omitted at 80x11 (content_h=4):\n{rows_b11:?}"
+        );
+        assert!(
+            rows_b11.iter().any(|(_, r)| r.contains("BUILD-MSG-LATEST")),
+            "messages must stay visible at 80x11:\n{rows_b11:?}"
+        );
+
+        // 2. Non-build channel (`#merges`): exact boundary at 80x9 (content_h=5) vs 80x8 (content_h=4).
+        app.select_channel("merges".to_string());
+        let snap = loader.load_full(app.active_feed_load_target()).unwrap();
+        app.apply_snapshot(snap);
+
+        let (buf_m9, hits_m9) = render_test_frame(&mut app, 80, 9);
+        let rect_m9 = hits_m9.modal_view.expect("modal_view at 80x9");
+        let inner_w_m9 = rect_m9.width.saturating_sub(4) as usize;
+        let rows_m9 = pane_inner_rows(&buf_m9, rect_m9);
+        let pin_idx_m9 = rows_m9
+            .iter()
+            .position(|(_, r)| r.contains("Pinned:"))
+            .unwrap_or_else(|| panic!("expected Pinned: on #merges at 80x9:\n{rows_m9:?}"));
+        let div_idx_m9 = rows_m9
+            .iter()
+            .enumerate()
+            .skip(pin_idx_m9 + 1)
+            .find(|(_, (_, r))| is_full_divider_row(r, inner_w_m9))
+            .map(|(i, _)| i)
+            .expect("expected pinned divider on #merges at 80x9");
+        assert_eq!(div_idx_m9, pin_idx_m9 + 1);
+        assert!(rows_m9.len() - (div_idx_m9 + 1) >= 3);
+        assert!(
+            rows_m9[div_idx_m9 + 1..]
+                .iter()
+                .any(|(_, r)| r.contains("MERGE-MSG-LATEST"))
+        );
+
+        let (buf_m8, hits_m8) = render_test_frame(&mut app, 80, 8);
+        let rows_m8 = pane_inner_rows(&buf_m8, hits_m8.modal_view.unwrap());
+        assert!(
+            !rows_m8.iter().any(|(_, r)| r.contains("Pinned:")),
+            "expected pinned banner omitted on #merges at 80x8 (content_h=4):\n{rows_m8:?}"
+        );
+        assert!(
+            rows_m8.iter().any(|(_, r)| r.contains("MERGE-MSG-LATEST")),
+            "messages must stay visible on #merges at 80x8:\n{rows_m8:?}"
+        );
+
+        // 3. Narrow & extreme tiny terminals: no-panic smoke tests (note: widths < 20 return early
+        //    from `render_feeds_screen` / `render`, verifying graceful no-panic handling).
+        for (w, h) in [(80, 24), (40, 8), (20, 8), (12, 8), (10, 6)] {
+            let _ = render_test_frame(&mut app, w, h);
+        }
+    }
 }
