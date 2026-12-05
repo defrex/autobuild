@@ -372,8 +372,22 @@ pub fn finalize_merged_build(
         .get_build_by_slug(slug)?
         .with_context(|| format!("build not found: {slug}"))?;
     fire(ctx.hooks.as_ref(), FinalizePoint::BeforeCommit)?;
-    let commit = FinalizeCommit {
-        build_id: build.id.clone(),
+    let commit = finalize_commit_for(env, &build.id, req);
+    let outcome = match board.commit_build_finalization(ctx.guard(), &commit)? {
+        Guarded::Fenced => return Ok(Guarded::Fenced),
+        Guarded::Done(o) => o,
+    };
+    finish_after_commit(board, env, slug, ctx, outcome)
+}
+
+/// The journal commit inputs for `req` under `env`'s configuration.
+pub fn finalize_commit_for(
+    env: FinalizeEnv<'_>,
+    build_id: &str,
+    req: &FinalizeRequest,
+) -> FinalizeCommit {
+    FinalizeCommit {
+        build_id: build_id.to_string(),
         source: req.source,
         actor: req.actor.clone(),
         summary: req.summary.clone(),
@@ -386,11 +400,16 @@ pub fn finalize_merged_build(
         ticket_external: env.config.tickets.source != "local",
         refresh_eligible: env.config.forge.is_enabled(),
         approval: req.approval.clone(),
-    };
-    let outcome = match board.commit_build_finalization(ctx.guard(), &commit)? {
-        Guarded::Fenced => return Ok(Guarded::Fenced),
-        Guarded::Done(o) => o,
-    };
+    }
+}
+
+fn finish_after_commit(
+    board: &mut Board,
+    env: FinalizeEnv<'_>,
+    slug: &str,
+    ctx: &FinalizeCtx<'_>,
+    outcome: CommitOutcome,
+) -> Result<Guarded<FinalizeOutcome>> {
     match outcome {
         CommitOutcome::Committed { .. } => {
             fire(ctx.hooks.as_ref(), FinalizePoint::AfterCommit)?;
@@ -971,7 +990,7 @@ impl Run<'_, '_> {
                 (NOTICES_DEFERRED_POSTED, true) => (
                     vec![StepPost {
                         channel: build_channel_id(&build.slug),
-                        author: j.actor.clone(),
+                        author: notice_author(&j),
                         body: format!(
                             "Cleanup for `{}`: {}",
                             build.slug,
@@ -1012,7 +1031,16 @@ pub(crate) fn short(sha: &str) -> &str {
 fn notice_options() -> PostOptions {
     PostOptions {
         suppress_lead_wake: true,
+        suppress_director_wake: true,
         ..PostOptions::default()
+    }
+}
+
+/// Notices for Supervisor-observed landings are posted by `system`; CLI landings by the actor.
+fn notice_author(j: &BuildFinalization) -> String {
+    match j.source_kind() {
+        Some(FinalizeSource::ForgeEvent) => "system".to_string(),
+        _ => j.actor.clone(),
     }
 }
 
@@ -1134,14 +1162,14 @@ fn main_notices(build: &Build, j: &BuildFinalization, cleanup: &str) -> Vec<Step
     vec![
         StepPost {
             channel: "merges".to_string(),
-            author: j.actor.clone(),
+            author: notice_author(j),
             body: body.clone(),
             attachments: attachments.clone(),
             options: notice_options(),
         },
         StepPost {
             channel: build_channel_id(&build.slug),
-            author: j.actor.clone(),
+            author: notice_author(j),
             body,
             attachments,
             options: notice_options(),

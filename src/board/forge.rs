@@ -251,6 +251,33 @@ impl Board {
         Ok(Guarded::Done(true))
     }
 
+    /// Posts one `system` message under the supervisor ownership guard (forge diagnostics).
+    pub fn post_guarded(
+        &mut self,
+        guard: Option<&str>,
+        channel: &str,
+        body: &str,
+        options: PostOptions,
+    ) -> Result<Guarded<i64>> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        if !supervisor_guard_tx(&tx, guard)? {
+            return Ok(Guarded::Fenced);
+        }
+        let id = Self::post_message_with_options_tx(
+            &tx,
+            channel,
+            None,
+            "system",
+            body,
+            &[],
+            options,
+            &now,
+        )?;
+        tx.commit()?;
+        Ok(Guarded::Done(id))
+    }
+
     /// Sets `pr_state = 'closed'` for a non-finished build (guarded).
     pub fn mark_forge_pr_closed(
         &mut self,

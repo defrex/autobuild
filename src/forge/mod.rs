@@ -2,7 +2,7 @@
 //! adapter host (short-lived client + Supervisor watch), event routing and untrusted-text handling.
 
 pub mod client;
-// pub mod router;
+pub mod router;
 pub mod watch;
 
 use std::fmt;
