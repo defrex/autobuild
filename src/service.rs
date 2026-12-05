@@ -4,7 +4,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::board::lifecycle::RetryMode;
+use crate::board::lifecycle::{HoldScope, RetryMode};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +31,9 @@ use crate::tickets::intake::{
 use crate::tickets::protocol::{ERR_NOT_FOUND, TicketCreateParams, TicketUpdateParams};
 use crate::tickets::wire_ticket_to_board;
 use crate::verify;
+
+/// Number of recent turns `ab build show` lists.
+const BUILD_SHOW_RECENT_TURNS: i64 = 20;
 
 /// Structured, transport-neutral service layer.
 /// Both the `ab` CLI and any future MCP server facade delegate to `Service`.
@@ -71,6 +74,9 @@ pub struct StatusResponse {
     pub director_mode: String,
     pub builds: Vec<Build>,
     pub running_turns: Vec<TurnRun>,
+    /// Open turns that reconciliation could not prove dead (`reconcile_hold` set).
+    /// A held `director` turn is a repo-wide Director hold.
+    pub held_turns: Vec<TurnRun>,
     pub pending_wakes: Vec<Wake>,
     pub open_tickets: Vec<Ticket>,
     /// Active runner overrides (ADR 009), including a pending Director failover row.
@@ -106,6 +112,10 @@ pub struct BuildDetailResponse {
     pub channel: Option<Channel>,
     pub latest_receipt: Option<VerifyReceipt>,
     pub specialist_jobs: Vec<SpecialistJob>,
+    /// The build's most recent turns (newest first, at most 20).
+    pub recent_turns: Vec<TurnRun>,
+    /// The build's held turns (see [`StatusResponse::held_turns`]).
+    pub held_turns: Vec<TurnRun>,
 }
 
 /// One held turn as printed by the `ab build reconcile` preflight.
@@ -360,6 +370,7 @@ impl Service {
         let board = self.open_board()?;
         let builds = board.list_builds(include_finished)?;
         let running_turns = board.list_running_turns()?;
+        let held_turns = board.held_turns(HoldScope::All)?;
         let pending_wakes = board.list_pending_wakes(None)?;
         let open_tickets = board
             .list_tickets(None)?
@@ -384,6 +395,7 @@ impl Service {
             director_mode,
             builds,
             running_turns,
+            held_turns,
             pending_wakes,
             open_tickets,
             runner_overrides,
@@ -1105,11 +1117,15 @@ impl Service {
             None => None,
         };
         let specialist_jobs = board.list_specialist_jobs(Some(&build.id), None)?;
+        let recent_turns = board.list_turn_runs(Some(&build.id), BUILD_SHOW_RECENT_TURNS)?;
+        let held_turns = board.held_turns(HoldScope::Build(&build.id))?;
         Ok(BuildDetailResponse {
             build,
             channel,
             latest_receipt,
             specialist_jobs,
+            recent_turns,
+            held_turns,
         })
     }
 
@@ -1166,7 +1182,6 @@ impl Service {
         reason: &str,
         poll: std::time::Duration,
     ) -> Result<ReconcileResponse> {
-        use crate::board::lifecycle::HoldScope;
         use crate::supervisor::orphan::{ProcClassifier, RealProcFs, TurnClass, TurnIdentity};
         self.require_director_or_user("reconcile held turns")?;
         let reason = reason.trim();

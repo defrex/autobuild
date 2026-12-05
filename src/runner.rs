@@ -1792,14 +1792,10 @@ pub fn compose_lead_prompt(
                 } else {
                     j.status.clone()
                 };
-                let lineage = match (j.retry_mode.as_deref(), j.retry_of_job_id.as_deref()) {
-                    (Some("resume"), Some(prev)) => format!(" ↻ resumes {prev}"),
-                    (Some("fresh_retry"), Some(prev)) => {
-                        format!(" ⟲ fresh retry of {prev} (resume failed)")
-                    }
-                    (Some(_), Some(prev)) => format!(" → fresh continuation of {prev}"),
-                    _ => String::new(),
-                };
+                let lineage = j
+                    .lineage_marker()
+                    .map(|m| format!(" {m}"))
+                    .unwrap_or_default();
                 format!(
                     "- {} role=`{}` status=`{status}` exit={:?}{lineage}",
                     j.id, j.role, j.exit_code

@@ -10,7 +10,8 @@ use clap::Parser;
 use serde::Serialize;
 
 use autobuild::board::{
-    Attachment, CreateTicketOptions, Ticket, UpdateTicketOptions, format_attachments_inline,
+    Attachment, CreateTicketOptions, SpecialistJob, Ticket, TurnRun, UpdateTicketOptions,
+    format_attachments_inline,
 };
 use autobuild::cli::{
     BriefingCmd, BuildCmd, Cli, Commands, MergeCmd, MsgCmd, RunnerCmd, TicketCmd, TimerCmd,
@@ -80,6 +81,42 @@ fn format_ticket_list_line(t: &Ticket) -> String {
         line.push_str(&format!(" [blocked: {}]", t.unresolved_blockers.join(", ")));
     }
     line
+}
+
+/// `<id> <actor> <outcome>[ ↻ resumed from X]` for `ab status` / `ab build show`.
+fn format_turn_line(t: &TurnRun) -> String {
+    let marker = t
+        .resume_marker()
+        .map(|m| format!(" {m}"))
+        .unwrap_or_default();
+    format!("{} {} {}{marker}", t.id, t.actor, t.outcome_label())
+}
+
+/// A held turn with its hold reason; a held `director` turn is a repo-wide Director hold.
+fn format_held_turn_line(t: &TurnRun) -> String {
+    let scope = if t.actor == "director" {
+        " [Director hold: reactive Director dispatch blocked]"
+    } else {
+        ""
+    };
+    format!(
+        "{} {}{scope} reason: {}",
+        t.id,
+        t.actor,
+        t.reconcile_hold.as_deref().unwrap_or("")
+    )
+}
+
+/// `<id> <role> [<status>] exit=..[ <lineage marker>]` for `ab build show`.
+fn format_job_line(j: &SpecialistJob) -> String {
+    let lineage = j
+        .lineage_marker()
+        .map(|m| format!(" {m}"))
+        .unwrap_or_default();
+    format!(
+        "{} {} [{}] exit={:?}{lineage}",
+        j.id, j.role, j.status, j.exit_code
+    )
 }
 
 fn print_ticket_show(t: &Ticket) {
@@ -531,6 +568,22 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     res.pending_wakes.len(),
                     res.open_tickets.len()
                 );
+                for t in res
+                    .running_turns
+                    .iter()
+                    .filter(|t| t.reconcile_hold.is_none())
+                {
+                    println!("  - {}", format_turn_line(t));
+                }
+                if !res.held_turns.is_empty() {
+                    println!("\nHeld turns ({}):", res.held_turns.len());
+                    for t in &res.held_turns {
+                        println!("  - {}", format_held_turn_line(t));
+                    }
+                    println!(
+                        "  (resolve with `ab build reconcile <slug>|--director --assume-dead --reason <text>` once no member is alive)"
+                    );
+                }
                 let now = chrono::Utc::now();
                 println!("\nRunner overrides ({}):", res.runner_overrides.len());
                 if res.runner_overrides.is_empty() {
@@ -783,13 +836,19 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     if let Some(reason) = &b.blocked_reason {
                         println!("  blocked: {reason}");
                     }
+                    for t in &detail.held_turns {
+                        println!("  HELD: {}", format_held_turn_line(t));
+                    }
                     if !detail.specialist_jobs.is_empty() {
                         println!("  specialists:");
                         for j in &detail.specialist_jobs {
-                            println!(
-                                "    - {} {} [{}] exit={:?}",
-                                j.id, j.role, j.status, j.exit_code
-                            );
+                            println!("    - {}", format_job_line(j));
+                        }
+                    }
+                    if !detail.recent_turns.is_empty() {
+                        println!("  recent turns:");
+                        for t in &detail.recent_turns {
+                            println!("    - {}", format_turn_line(t));
                         }
                     }
                 }

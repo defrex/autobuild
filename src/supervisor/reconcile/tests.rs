@@ -912,6 +912,7 @@ fn footer(interrupted: Option<&str>, timed_out: bool, exit_code: i32) -> String 
         timed_out,
         duration_ms: 7,
         ended: now_rfc3339(),
+        ..TurnFooter::default()
     }
     .render()
 }

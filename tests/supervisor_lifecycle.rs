@@ -1768,3 +1768,128 @@ fn assume_dead_cli_preflight_refuses_live_child_with_exit_3() {
         .unwrap();
     assert!(!out.status.success(), "--assume-dead is required");
 }
+
+/// Runs the real `ab` binary as `director` in `root` with a clean `AB_*` environment.
+fn ab_cli(root: &Path, args: &[&str]) -> String {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ab"));
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AB_")) {
+        cmd.env_remove(k);
+    }
+    let out = cmd
+        .current_dir(root)
+        .env("AB_REPO_ROOT", root)
+        .env("AB_ACTOR", "director")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "ab {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// T-41 CP7: `ab status` and `ab build show` surface resume markers, lineage modes, outcomes
+/// with causes, held turns with reasons and the repo-wide Director hold (human + JSON).
+#[test]
+fn status_and_build_show_render_resume_lineage_and_holds() {
+    let (_repo, root, build_id) = reconcile_repo();
+    seed_held_turn(&root, &build_id, "trn_held", "other-host", 4242, Some(1));
+    {
+        let b = Board::open_and_init(&board_db_path(&root)).unwrap();
+        let c = b.conn();
+        c.execute_batch(&format!(
+            "INSERT INTO turn_runs (id, actor, build_id, runner, started_at, ended_at, outcome, outcome_cause)
+               VALUES ('trn_v1', 'lead:held', '{build_id}', 'cmd:/bin/true', '2026-01-01T00:00:01Z',
+                       '2026-01-01T00:00:02Z', 'interrupted', 'shutdown');
+             INSERT INTO turn_runs (id, actor, build_id, runner, started_at, resumed_from_turn_id, session_source)
+               VALUES ('trn_v2', 'lead:held', '{build_id}', 'cmd:/bin/true', '2026-01-01T00:00:03Z', 'trn_v1', 'resumed');
+             INSERT INTO specialist_jobs (id, build_id, role, prompt, write_access, status, created_at)
+               VALUES ('job_a', '{build_id}', 'coder', 'p', 1, 'interrupted', '2026-01-01T00:00:00Z');
+             INSERT INTO specialist_jobs (id, build_id, role, prompt, write_access, status, created_at, retry_of_job_id, retry_mode, resume_of_job_id)
+               VALUES ('job_b', '{build_id}', 'coder', 'p', 1, 'failed', '2026-01-01T00:00:01Z', 'job_a', 'resume', 'job_a');
+             INSERT INTO specialist_jobs (id, build_id, role, prompt, write_access, status, created_at, retry_of_job_id, retry_mode)
+               VALUES ('job_c', '{build_id}', 'coder', 'p', 1, 'completed', '2026-01-01T00:00:02Z', 'job_b', 'fresh_retry');
+             INSERT INTO specialist_jobs (id, build_id, role, prompt, write_access, status, created_at, retry_of_job_id, retry_mode)
+               VALUES ('job_d', '{build_id}', 'reviewer', 'p', 0, 'queued', '2026-01-01T00:00:03Z', 'job_c', 'fresh_continuation');
+             INSERT INTO turn_runs (id, actor, runner, started_at)
+               VALUES ('trn_dir', 'director', 'cmd:/bin/true', '2026-01-01T00:00:04Z');"
+        ))
+        .unwrap();
+    }
+    {
+        let mut b = Board::open_and_init(&board_db_path(&root)).unwrap();
+        assert!(
+            b.place_hold("trn_dir", "pid 9: environ: Input/output error", None)
+                .unwrap()
+        );
+    }
+
+    let status = ab_cli(&root, &["status"]);
+    assert!(
+        status.contains("trn_v2 lead:held running ↻ resumed from trn_v1"),
+        "{status}"
+    );
+    assert!(status.contains("Held turns (2):"), "{status}");
+    assert!(
+        status.contains("trn_held lead:held reason: seeded unverifiable"),
+        "{status}"
+    );
+    assert!(
+        status.contains("trn_dir director [Director hold: reactive Director dispatch blocked] reason: pid 9: environ: Input/output error"),
+        "{status}"
+    );
+    assert!(
+        !status.contains("  - trn_held lead:held held"),
+        "held turns are listed once: {status}"
+    );
+
+    let show = ab_cli(&root, &["build", "show", "held"]);
+    assert!(
+        show.contains("HELD: trn_held lead:held reason: seeded unverifiable"),
+        "{show}"
+    );
+    assert!(show.contains("job_a coder [interrupted]"), "{show}");
+    assert!(
+        show.contains("job_b coder [failed] exit=None ↻ resumes job_a"),
+        "{show}"
+    );
+    assert!(
+        show.contains("job_c coder [completed] exit=None ⟲ fresh retry of job_b (resume failed)"),
+        "{show}"
+    );
+    assert!(
+        show.contains("job_d reviewer [queued] exit=None → fresh continuation of job_c"),
+        "{show}"
+    );
+    assert!(show.contains("recent turns:"), "{show}");
+    assert!(
+        show.contains("trn_v1 lead:held interrupted/shutdown"),
+        "{show}"
+    );
+    assert!(show.contains("trn_held lead:held held"), "{show}");
+    assert!(
+        !show.contains("trn_dir"),
+        "the Director turn is not a build turn: {show}"
+    );
+
+    let js: serde_json::Value =
+        serde_json::from_str(&ab_cli(&root, &["--json", "build", "show", "held"])).unwrap();
+    let turns = js["recent_turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 3);
+    assert_eq!(turns[0]["id"], "trn_v2", "newest first");
+    let v1 = turns.iter().find(|t| t["id"] == "trn_v1").unwrap();
+    assert_eq!(v1["outcome_cause"], "shutdown");
+    assert_eq!(js["held_turns"][0]["reconcile_hold"], "seeded unverifiable");
+    let job_b = js["specialist_jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["id"] == "job_b")
+        .unwrap();
+    assert_eq!(job_b["resume_of_job_id"], "job_a");
+    let st: serde_json::Value =
+        serde_json::from_str(&ab_cli(&root, &["--json", "status"])).unwrap();
+    assert_eq!(st["held_turns"].as_array().unwrap().len(), 2);
+}

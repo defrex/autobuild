@@ -1249,6 +1249,41 @@ impl RunnerOverride {
     }
 }
 
+impl TurnRun {
+    /// `↻ resumed from <turn>` when this turn resumed an interrupted turn's native session.
+    pub fn resume_marker(&self) -> Option<String> {
+        self.resumed_from_turn_id
+            .as_deref()
+            .map(|prev| format!("↻ resumed from {prev}"))
+    }
+
+    /// `<outcome>` or `<outcome>/<cause>`; `running`/`held` while the turn is open.
+    pub fn outcome_label(&self) -> String {
+        match (self.ended_at.as_deref(), self.outcome.as_deref()) {
+            (None, _) if self.reconcile_hold.is_some() => "held".to_string(),
+            (None, _) => "running".to_string(),
+            (Some(_), None) => "ended".to_string(),
+            (Some(_), Some(o)) => match self.outcome_cause.as_deref() {
+                Some(c) => format!("{o}/{c}"),
+                None => o.to_string(),
+            },
+        }
+    }
+}
+
+impl SpecialistJob {
+    /// The lineage marker for a successor job: `↻ resumes job_x`,
+    /// `⟲ fresh retry of job_x (resume failed)` or `→ fresh continuation of job_x`.
+    pub fn lineage_marker(&self) -> Option<String> {
+        let prev = self.retry_of_job_id.as_deref()?;
+        Some(match self.retry_mode.as_deref() {
+            Some("resume") => format!("↻ resumes {prev}"),
+            Some("fresh_retry") => format!("⟲ fresh retry of {prev} (resume failed)"),
+            _ => format!("→ fresh continuation of {prev}"),
+        })
+    }
+}
+
 /// Compact per-table digests of retained Board rows used by `/api/events`
 /// polling to detect UI-visible changes.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1773,3 +1773,50 @@ fn job_txn_merged_build_queued_resume_is_cancelled_without_wake() {
     assert!(j.turn_id.is_none());
     assert_eq!(specialist_done_count(&f.board), 0);
 }
+
+#[test]
+fn visibility_markers_cover_every_lineage_mode_and_turn_state() {
+    let job = |mode: Option<&str>, prev: Option<&str>| SpecialistJob {
+        id: "job_b".into(),
+        retry_mode: mode.map(str::to_string),
+        retry_of_job_id: prev.map(str::to_string),
+        resume_of_job_id: (mode == Some("resume")).then(|| "job_a".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(job(None, None).lineage_marker(), None);
+    assert_eq!(
+        job(Some("resume"), Some("job_a"))
+            .lineage_marker()
+            .as_deref(),
+        Some("↻ resumes job_a")
+    );
+    assert_eq!(
+        job(Some("fresh_retry"), Some("job_a"))
+            .lineage_marker()
+            .as_deref(),
+        Some("⟲ fresh retry of job_a (resume failed)")
+    );
+    assert_eq!(
+        job(Some("fresh_continuation"), Some("job_a"))
+            .lineage_marker()
+            .as_deref(),
+        Some("→ fresh continuation of job_a")
+    );
+
+    let mut t = TurnRun {
+        id: "trn_b".into(),
+        ..Default::default()
+    };
+    assert_eq!(t.resume_marker(), None);
+    assert_eq!(t.outcome_label(), "running");
+    t.resumed_from_turn_id = Some("trn_a".into());
+    assert_eq!(t.resume_marker().as_deref(), Some("↻ resumed from trn_a"));
+    t.reconcile_hold = Some("pid 9: environ: Input/output error".into());
+    assert_eq!(t.outcome_label(), "held");
+    t.ended_at = Some("2026-12-05T00:00:00Z".into());
+    assert_eq!(t.outcome_label(), "ended");
+    t.outcome = Some("interrupted".into());
+    assert_eq!(t.outcome_label(), "interrupted");
+    t.outcome_cause = Some("assumed-dead".into());
+    assert_eq!(t.outcome_label(), "interrupted/assumed-dead");
+}
