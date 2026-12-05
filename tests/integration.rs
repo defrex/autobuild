@@ -470,6 +470,141 @@ runner = "sh:cat >/dev/null"
     assert_eq!(resumed.turns_budget, 3);
 }
 
+fn review_notice_config(interval: i64) -> String {
+    format!(
+        r#"
+base_branch = "main-v2"
+
+[director]
+mode = "interactive"
+
+[runtime]
+default_turns_budget = 8
+review_turns_interval = {interval}
+turn_timeout_seconds = 30
+
+[verify]
+commands = ["true"]
+
+[roles.default]
+runner = "sh:cat >/dev/null"
+"#
+    )
+}
+
+/// `(id, body)` of every ADR 013 review notice in `#escalations`.
+fn review_notices(root: &Path) -> Vec<(i64, String)> {
+    let board = Board::open_and_init(&board_db_path(root)).unwrap();
+    board
+        .conn()
+        .prepare(
+            "SELECT id, body FROM messages WHERE channel_id = 'escalations'
+             AND body LIKE '%Review whether it is making progress%' ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+}
+
+#[test]
+fn review_mark_notifies_director_without_pausing_and_survives_restart() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    write_config(&root, &review_notice_config(2));
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let t = director
+        .ticket_create("Review mark test", "Spec", "ready", None)
+        .unwrap();
+    let b = director
+        .build_start(&t.id, Some("review-mark"), None)
+        .unwrap();
+    let show = |director: &Service| director.build_show(Some(&b.slug)).unwrap().build;
+    let lead_turn = |sup: &mut Supervisor, director: &Service, n: i64| {
+        director
+            .msg_post("build-review-mark", &format!("@lead turn {n}"), None, &[])
+            .unwrap();
+        wait_until_idle(sup, 40);
+        let build = director.build_show(Some("review-mark")).unwrap().build;
+        assert_eq!(build.turns_used, n);
+        assert_eq!(
+            build.status, "active",
+            "a review mark never pauses the build"
+        );
+    };
+
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    wait_until_idle(&mut sup, 40);
+    assert_eq!(show(&director).turns_used, 1);
+    assert!(review_notices(&root).is_empty());
+
+    // Turn 2 reaches the 2/8 mark: one @director notice, the build keeps running.
+    lead_turn(&mut sup, &director, 2);
+    let notices = review_notices(&root);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0]
+            .1
+            .contains("Build `review-mark` has used 2/8 turns")
+    );
+    assert!(show(&director).blocked_reason.is_none());
+    let board = Board::open_and_init(&board_db_path(&root)).unwrap();
+    let wake_targets: Vec<String> = board
+        .conn()
+        .prepare("SELECT target FROM wakes WHERE message_id = ?1")
+        .unwrap()
+        .query_map([notices[0].0], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(wake_targets, vec!["director".to_string()]);
+    drop(board);
+
+    // Restart the daemon: the mark is not re-posted.
+    drop(sup);
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    wait_until_idle(&mut sup, 40);
+    assert_eq!(show(&director).turns_used, 2);
+    assert_eq!(review_notices(&root).len(), 1);
+
+    // Hot reload: disabling the interval suppresses the below-cap mark at 4.
+    fs::write(root.join(CONFIG_FILE), review_notice_config(0)).unwrap();
+    lead_turn(&mut sup, &director, 3);
+    lead_turn(&mut sup, &director, 4);
+    assert_eq!(review_notices(&root).len(), 1);
+
+    // Hot reload to a new interval: its next below-cap mark (6) fires; the cap (8) never does.
+    fs::write(root.join(CONFIG_FILE), review_notice_config(3)).unwrap();
+    lead_turn(&mut sup, &director, 5);
+    lead_turn(&mut sup, &director, 6);
+    fs::write(root.join(CONFIG_FILE), review_notice_config(2)).unwrap();
+    lead_turn(&mut sup, &director, 7);
+    lead_turn(&mut sup, &director, 8);
+    let notices = review_notices(&root);
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    assert!(notices[1].1.contains("used 6/8 turns"));
+
+    // The next wake hits the unchanged hard backstop.
+    director
+        .msg_post("build-review-mark", "@lead one more", None, &[])
+        .unwrap();
+    wait_until_idle(&mut sup, 40);
+    let blocked = show(&director);
+    assert_eq!(blocked.status, "blocked");
+    assert_eq!(blocked.turns_used, 8);
+    assert!(
+        blocked
+            .blocked_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("budget")
+    );
+    assert_eq!(review_notices(&root).len(), 2);
+}
+
 #[test]
 fn timer_wheel_fires_due_timer_into_wake_and_message() {
     let tmp = init_temp_repo("main-v2");

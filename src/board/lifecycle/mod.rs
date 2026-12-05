@@ -1084,6 +1084,23 @@ pub struct LaunchSpec<'a> {
     /// ADR 009 launch capture. Every supervisor dispatch sets it; `None` inserts `runner` /
     /// `model` as given (Board-level tests and tools that launch no process).
     pub capture: Option<RunnerCapture<'a>>,
+    /// ADR 013 soft review mark (`[runtime].review_turns_interval`, read per launch so it
+    /// hot-reloads); `<= 0` disables. Only consulted when `build_id` is set.
+    pub review_turns_interval: i64,
+}
+
+/// ADR 013: whether a launch that brought a Build to `used` turns reaches a soft review mark — a
+/// positive multiple of `interval` strictly below the hard `budget`.
+pub fn is_review_mark(used: i64, budget: i64, interval: i64) -> bool {
+    interval > 0 && used > 0 && used < budget && used % interval == 0
+}
+
+/// ADR 013 soft review notice posted to `#escalations` at a review mark. It mentions only
+/// `@director` (never the Lead) and does not pause the Build.
+pub fn review_notice_body(slug: &str, used: i64, budget: i64) -> String {
+    format!(
+        "@director Build `{slug}` has used {used}/{budget} turns. Review whether it is making progress; it keeps running. Check `#build-{slug}`."
+    )
 }
 
 /// ADR 009 runner capture inside the launch transaction: resolve the effective runner (override
@@ -1202,10 +1219,51 @@ pub(crate) fn acquire_lease_tx(
     }
 }
 
+/// ADR 013: posts the soft `@director` review notice when the launch just counted brought the
+/// Build to a review mark. Runs inside the launch transaction after every refusal check, so the
+/// notice commits exactly when the counted turn does: `turns_used` only grows by one per committed
+/// launch, so each mark is reached (and noticed) once across restarts, requeued or resumed turns,
+/// and budget top-ups. Insert errors propagate and roll the launch back; a missing
+/// `#escalations` channel (never the case on an initialized Board) skips the notice.
+fn post_review_notice_tx(tx: &Transaction<'_>, build_id: &str, interval: i64) -> Result<()> {
+    let Some((slug, used, budget)) = tx
+        .query_row(
+            "SELECT slug, turns_used, turns_budget FROM builds WHERE id = ?1",
+            params![build_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    if !is_review_mark(used, budget, interval)
+        || Board::get_channel_tx(tx, "escalations")?.is_none()
+    {
+        return Ok(());
+    }
+    Board::insert_message_tx(
+        tx,
+        "escalations",
+        None,
+        "system",
+        &review_notice_body(&slug, used, budget),
+        &[],
+        PostOptions::default(),
+    )?;
+    Ok(())
+}
+
 impl Board {
     /// The atomic launch transaction (runtime.md §2): guard, hold check, turn insert with resume,
-    /// session, delivery and holder fields, build turn accounting, exact wake stamping, and (for
-    /// specialists) job linkage plus the write lease. Any refusal rolls everything back.
+    /// session, delivery and holder fields, build turn accounting, exact wake stamping, (for
+    /// specialists) job linkage plus the write lease, and the soft review notice (ADR 013) when
+    /// the counted turn reaches a review mark. Any refusal rolls everything back.
     pub fn launch_turn(
         &mut self,
         spec: &LaunchSpec<'_>,
@@ -1321,6 +1379,11 @@ impl Board {
             {
                 return Ok(Err(LaunchRefusal::WriteLeaseBusy));
             }
+        }
+        if let Some(bid) = spec.build_id
+            && spec.review_turns_interval > 0
+        {
+            post_review_notice_tx(&tx, bid, spec.review_turns_interval)?;
         }
         let turn = tx.query_row(
             "SELECT * FROM turn_runs WHERE id = ?1",
