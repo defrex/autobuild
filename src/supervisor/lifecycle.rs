@@ -145,11 +145,21 @@ impl ShutdownSignal {
 
 // --- Worker registry ---------------------------------------------------------------------------
 
+/// Which concurrency class a worker turn belongs to (ADR 016 §1): only specialist turns count
+/// against `runtime.max_concurrent_turns`; coordinator (Lead / Director) turns are uncapped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerKind {
+    Specialist,
+    Coordinator,
+}
+
 /// Running worker turns keyed by turn ID. Critical sections are O(1): the lock is never held
 /// across I/O, sleeps or SQL.
+type WorkerMap = HashMap<String, (TurnCancel, WorkerKind)>;
+
 #[derive(Debug, Clone, Default)]
 pub struct WorkerRegistry {
-    inner: Arc<(Mutex<HashMap<String, TurnCancel>>, Condvar)>,
+    inner: Arc<(Mutex<WorkerMap>, Condvar)>,
 }
 
 /// Removes its turn from the registry when dropped (including on worker panic).
@@ -176,11 +186,11 @@ impl WorkerRegistry {
 
     /// Registers a turn. A turn registered after a drain started is cancelled immediately by
     /// the caller via [`WorkerRegistry::cancel_all`] semantics (see `Supervisor`).
-    pub fn register(&self, turn_id: &str, cancel: TurnCancel) -> WorkerGuard {
+    pub fn register(&self, turn_id: &str, cancel: TurnCancel, kind: WorkerKind) -> WorkerGuard {
         let (lock, cvar) = &*self.inner;
         lock.lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(turn_id.to_string(), cancel);
+            .insert(turn_id.to_string(), (cancel, kind));
         cvar.notify_all();
         WorkerGuard {
             registry: self.clone(),
@@ -188,8 +198,20 @@ impl WorkerRegistry {
         }
     }
 
+    /// Every registered worker (specialists and coordinators); used by drain.
     pub fn active_count(&self) -> usize {
         self.inner.0.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Registered specialist workers only: the set capped by `max_concurrent_turns`.
+    pub fn specialist_count(&self) -> usize {
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|(_, kind)| *kind == WorkerKind::Specialist)
+            .count()
     }
 
     /// IDs of the turns with a live worker in this process.
@@ -211,7 +233,7 @@ impl WorkerRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(turn_id)
-            .cloned();
+            .map(|(c, _)| c.clone());
         match handle {
             Some(c) => {
                 c.cancel(reason, deadline);
@@ -229,7 +251,7 @@ impl WorkerRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .cloned()
+            .map(|(c, _)| c.clone())
             .collect();
         for h in &handles {
             h.cancel(reason, deadline);

@@ -426,6 +426,122 @@ fn interrupted_lead_resumes_native_session_on_next_startup() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn resumed_director_turn_gets_health_check_section() {
+    let repo = TempDir::new().unwrap();
+    let side = TempDir::new().unwrap();
+    let root = repo.path().to_path_buf();
+    let d = side.path().display().to_string();
+    let script = side.path().join("fake-director.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ntrap 'exit 143' TERM\n\
+             if [ -n \"$AB_RESUME_SESSION_ID\" ]; then\n\
+               cat > {d}/resumed.prompt\n\
+               echo \"$AB_RESUME_SESSION_ID $AB_RESUME_FROM_TURN_ID $AB_TURN_ID\" > {d}/resumed.tmp && mv {d}/resumed.tmp {d}/resumed.env\n\
+               exit 0\n\
+             fi\n\
+             cat >/dev/null\n\
+             echo 'ab-session-id: D1'\n\
+             echo \"$$\" > {d}/director.tmp && mv {d}/director.tmp {d}/director.ready\n\
+             sleep 1000 &\nwait\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    init_repo(
+        &root,
+        &format!(
+            "base_branch = \"main-v2\"\n\n[director]\nrunner = \"cmd+resume:{}\"\nhealth_check_interval_seconds = 0\n\n[runtime]\nturn_timeout_seconds = 300\npoll_interval_ms = 50\n\n[roles.default]\nrunner = \"sh:cat >/dev/null\"\n",
+            script.display()
+        ),
+    );
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let user = Service::for_repo(root.clone(), "user".into(), None).unwrap();
+    user.msg_post("general", "hello director", None, &[])
+        .unwrap();
+
+    let run_supervisor = |root: std::path::PathBuf| {
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+            tx.send(sup.shutdown_signal()).unwrap();
+            sup.run()
+        });
+        (rx.recv().unwrap(), handle)
+    };
+
+    // First supervisor: the Director captures session D1, then shutdown interrupts it.
+    let (signal, handle) = run_supervisor(root.clone());
+    wait_for(&side.path().join("director.ready"), Duration::from_secs(30));
+    let db = board_db_path(&root);
+    let t0 = Instant::now();
+    let first_turn: String = loop {
+        let b = Board::open_and_init(&db).unwrap();
+        let row: Option<(String, Option<String>)> = b
+            .conn()
+            .query_row(
+                "SELECT id, runner_session_id FROM turn_runs WHERE actor = 'director'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        if let Some((id, Some(s))) = row {
+            assert_eq!(s, "D1");
+            break id;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "session never captured"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    signal.trigger(CancelReason::Shutdown);
+    handle.join().unwrap().unwrap();
+
+    // A health-check wake arrives while no supervisor runs.
+    Board::open_and_init(&db)
+        .unwrap()
+        .enqueue_wake("director", "health_check", None, None)
+        .unwrap();
+
+    // Second supervisor: the resumed Director turn's continuation prompt carries the section.
+    let (signal, handle) = run_supervisor(root.clone());
+    let env = wait_for(&side.path().join("resumed.env"), Duration::from_secs(30));
+    let parts: Vec<&str> = env.split_whitespace().collect();
+    assert_eq!(parts[0], "D1");
+    assert_eq!(parts[1], first_turn);
+    let prompt = fs::read_to_string(side.path().join("resumed.prompt")).unwrap();
+    assert!(prompt.contains("session resumed"), "{prompt}");
+    assert!(
+        prompt.contains("## Health Check\nPeriodic health check"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("Periodic health check coalesced with other wakes this turn."),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("Capacity: 0 non-terminal builds / "),
+        "{prompt}"
+    );
+    let resumed_from: Option<String> = Board::open_and_init(&db)
+        .unwrap()
+        .conn()
+        .query_row(
+            "SELECT resumed_from_turn_id FROM turn_runs WHERE id = ?1",
+            [parts[2]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(resumed_from.as_deref(), Some(first_turn.as_str()));
+    signal.trigger(CancelReason::Shutdown);
+    handle.join().unwrap().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn interrupted_specialist_resume_successor_resumes_its_session() {
     let repo = TempDir::new().unwrap();
     let side = TempDir::new().unwrap();

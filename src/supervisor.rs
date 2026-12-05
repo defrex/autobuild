@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use uuid::Uuid;
 
+use crate::board::health::{HEALTH_CHECK_REASON, TicketSourceScope};
 use crate::board::lifecycle::{
     Classified, CompletionInput, CompletionResult, CoordinatorFailure, DirectorFailureContext,
     LaunchRefusal, LaunchSpec, OutcomeCause, ProcessIdentity, PromptDelivery, ResumeChoice,
@@ -37,13 +38,14 @@ use crate::tickets::adapter::{
 use crate::tickets::protocol::AdapterEvent;
 use crate::tickets::{convert_snapshot_tickets, wire_ticket_to_board};
 
+pub mod health_check;
 pub mod lifecycle;
 pub mod orphan;
 pub mod reconcile;
 
 use lifecycle::{
     Acquired, Deadline, LEASE_RENEW_INTERVAL, LeaseKeeper, SHUTDOWN_DRAIN, ShutdownSignal,
-    SupervisorHolder, WorkerGuard, WorkerRegistry, acquire_supervisor_lease,
+    SupervisorHolder, WorkerGuard, WorkerKind, WorkerRegistry, acquire_supervisor_lease,
 };
 
 const TURN_LEASE_GRACE_SECONDS: i64 = 60;
@@ -382,8 +384,15 @@ impl Supervisor {
         Arc::clone(&self.process_registry)
     }
 
+    /// Every running worker turn (specialists and coordinators).
     pub fn active_count(&self) -> usize {
         self.workers.active_count()
+    }
+
+    /// Running specialist turns: the only turns capped by `runtime.max_concurrent_turns`
+    /// (ADR 016 §1). Lead and Director turns are not counted.
+    pub fn active_specialist_count(&self) -> usize {
+        self.workers.specialist_count()
     }
 
     fn current_poll_interval(&self) -> Duration {
@@ -459,8 +468,9 @@ impl Supervisor {
                         let ui_changed = new_cfg.ui != self.config.ui;
                         self.config = new_cfg;
                         self.log_sink.log(format!(
-                            "[ab up] reloaded autobuild.toml (director_mode={:?}, max_concurrent_turns={}, poll_interval_ms={}, turn_timeout_seconds={}, lease_ttl_seconds={}, review_turns_interval={})",
+                            "[ab up] reloaded autobuild.toml (director_mode={:?}, health_check_interval_seconds={}, max_concurrent_turns={}, poll_interval_ms={}, turn_timeout_seconds={}, lease_ttl_seconds={}, review_turns_interval={})",
                             self.config.director.mode,
+                            self.config.director.health_check_interval_seconds,
                             self.config.runtime.max_concurrent_turns,
                             self.config.runtime.poll_interval_ms,
                             self.config.runtime.turn_timeout_seconds,
@@ -643,9 +653,13 @@ impl Supervisor {
     }
 
     /// Registers a worker turn. A worker started after shutdown began is cancelled at once.
-    fn begin_worker(&self, turn_id: &str) -> (WorkerGuard, TurnControl, Arc<AtomicBool>) {
+    fn begin_worker(
+        &self,
+        turn_id: &str,
+        kind: WorkerKind,
+    ) -> (WorkerGuard, TurnControl, Arc<AtomicBool>) {
         let ctl = TurnControl::default();
-        let guard = self.workers.register(turn_id, ctl.cancel.clone());
+        let guard = self.workers.register(turn_id, ctl.cancel.clone(), kind);
         if let Some(reason) = self.shutdown.reason() {
             ctl.cancel
                 .cancel(reason, Some(Instant::now() + SHUTDOWN_DRAIN));
@@ -762,6 +776,7 @@ impl Supervisor {
     /// Executes one non-blocking supervisor pass:
     /// 0. Hot-reloads `autobuild.toml` if changed on disk and reconciles the ticket watch worker.
     /// 1. Fires due Timers into Wakes.
+    ///    Then (1c) enqueues the periodic Director `health_check` wake when due (ADR 016 §2).
     /// 2. Spawns runnable Specialist jobs (up to concurrency limit).
     /// 3. Dispatches runnable Wakes for `lead:<slug>` (and `director` if reactive).
     ///
@@ -805,12 +820,32 @@ impl Supervisor {
                 .log(format!("[ab up] failed to prune runner overrides: {err:#}")),
         }
 
+        // 1c. Director health check. Every input is a Board row, so restarts neither reset nor
+        // double it; a pending health wake blocks re-enqueue (interactive mode, fallback hold).
+        if !self.is_fenced() {
+            let scope = TicketSourceScope::from_source(&self.config.tickets.source);
+            match board.enqueue_director_health_check_if_due(
+                chrono::Utc::now(),
+                self.config.director.health_check_interval_seconds,
+                scope,
+            ) {
+                Ok(Some(w)) => self.log_sink.log(format!(
+                    "[ab up] director health check enqueued (wake {})",
+                    w.id
+                )),
+                Ok(None) => {}
+                Err(err) => self
+                    .log_sink
+                    .log(format!("[ab up] director health check skipped: {err:#}")),
+            }
+        }
+
         let mut launched = 0;
 
         // 2. Queued specialist jobs
         let queued_jobs = board.list_specialist_jobs(None, Some("queued"))?;
         for job in queued_jobs {
-            if self.active_count() >= self.config.runtime.max_concurrent_turns {
+            if self.active_specialist_count() >= self.config.runtime.max_concurrent_turns {
                 break;
             }
             let Some(build) = board.get_build_by_slug(&job.build_id)? else {
@@ -1026,7 +1061,8 @@ impl Supervisor {
                 process_registry: Some(Arc::clone(&self.process_registry)),
             };
 
-            let (worker_guard, mut ctl, fenced) = self.begin_worker(&turn_run.id);
+            let (worker_guard, mut ctl, fenced) =
+                self.begin_worker(&turn_run.id, WorkerKind::Specialist);
             ctl.mode = mode;
             self.install_turn_hooks(&mut ctl, &db_path, &turn_run.id);
             let db_path_clone = db_path.clone();
@@ -1062,10 +1098,8 @@ impl Supervisor {
         // 3. Pending wakes for reactive coordinators (`lead:<slug>` and reactive `director`)
         let pending_wakes = board.list_pending_wakes(None)?;
         let mut seen_targets = HashSet::new();
+        // Coordinator turns are not capped by `max_concurrent_turns` (ADR 016 §1).
         for w in pending_wakes {
-            if self.active_count() >= self.config.runtime.max_concurrent_turns {
-                break;
-            }
             if !seen_targets.insert(w.target.clone()) {
                 continue;
             }
@@ -1413,7 +1447,8 @@ impl Supervisor {
             process_registry: Some(Arc::clone(&self.process_registry)),
         };
 
-        let (worker_guard, mut ctl, fenced) = self.begin_worker(&turn_run.id);
+        let (worker_guard, mut ctl, fenced) =
+            self.begin_worker(&turn_run.id, WorkerKind::Coordinator);
         ctl.mode = mode;
         self.install_turn_hooks(&mut ctl, db_path, &turn_run.id);
         let db_path_clone = db_path.to_path_buf();
@@ -1477,6 +1512,23 @@ impl Supervisor {
         }
         let wake_ids: Vec<i64> = claimed.iter().map(|w| w.id).collect();
 
+        // `## Health Check` section for both prompt variants when a health wake was claimed.
+        let health_section = if claimed.iter().any(|w| w.reason == HEALTH_CHECK_REASON) {
+            match health_check::build_health_check_snapshot(board, &self.config, &claimed) {
+                Ok(snap) => Some(health_check::format_health_check_section(
+                    &snap,
+                    chrono::Utc::now(),
+                )),
+                Err(err) => {
+                    let _ = board.requeue_unstamped_wakes(&wake_ids);
+                    let _ = board.release_lease(&lease_key, Some(&lease_holder));
+                    return Err(err.context("failed to build the Director health-check snapshot"));
+                }
+            }
+        } else {
+            None
+        };
+
         let config_runner = self.config.resolve_role("director");
         let runner_cfg = board
             .preview_effective_runner("director", &config_runner)?
@@ -1523,7 +1575,7 @@ impl Supervisor {
                     .partition(|m| plan.prev_delivery.cross.contains(&m.id));
                 delivery.add_cross(new_cross.iter().map(|m| m.id));
                 let already_ids: Vec<i64> = already.iter().map(|m| m.id).collect();
-                let prompt =
+                let mut prompt =
                     crate::resume::compose_continuation_prompt(&crate::resume::ContinuationInput {
                         prev_turn_id: &plan.candidate.id,
                         cause: plan.candidate.outcome_cause.as_deref(),
@@ -1534,6 +1586,11 @@ impl Supervisor {
                         cross_new: &new_cross,
                         cross_already_delivered: &already_ids,
                     });
+                if let Some(section) = &health_section {
+                    prompt.push('\n');
+                    prompt.push_str(section.trim());
+                    prompt.push('\n');
+                }
                 Some((prompt, delivery, plan))
             }
             _ => None,
@@ -1567,6 +1624,7 @@ impl Supervisor {
                     .and_then(|c| c.pinned_summary.as_deref()),
                 &unread_blocks,
                 &cross_channel_msgs,
+                health_section.as_deref(),
             )?;
             prompt.push_str(&fresh_notices);
             Ok::<_, anyhow::Error>(prompt)
@@ -1662,7 +1720,8 @@ impl Supervisor {
             process_registry: Some(Arc::clone(&self.process_registry)),
         };
 
-        let (worker_guard, mut ctl, fenced) = self.begin_worker(&turn_run.id);
+        let (worker_guard, mut ctl, fenced) =
+            self.begin_worker(&turn_run.id, WorkerKind::Coordinator);
         ctl.mode = mode;
         self.install_turn_hooks(&mut ctl, db_path, &turn_run.id);
         let db_path_clone = db_path.to_path_buf();
@@ -2738,6 +2797,46 @@ poll_interval_ms = 10
                 Duration::from_millis(300),
             ]
         );
+    }
+
+    #[test]
+    fn health_snapshot_failure_requeues_wake_releases_lease_and_launches_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let sup = Supervisor::new(tmp.path().to_path_buf(), Config::default());
+        let db_path = board_db_path(tmp.path());
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let mut board = Board::open_and_init(&db_path).unwrap();
+        let wake = board
+            .enqueue_wake("director", HEALTH_CHECK_REASON, None, None)
+            .unwrap();
+
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                health_check::FAIL_HEALTH_SNAPSHOT.with(|f| f.set(false));
+            }
+        }
+        let _reset = Reset;
+        health_check::FAIL_HEALTH_SNAPSHOT.with(|f| f.set(true));
+
+        let err = sup
+            .dispatch_reactive_director(&mut board, &db_path)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("injected health snapshot failure"),
+            "{err:#}"
+        );
+        let pending = board.list_pending_wakes(Some("director")).unwrap();
+        assert_eq!(
+            pending.iter().map(|w| w.id).collect::<Vec<_>>(),
+            vec![wake.id]
+        );
+        assert!(board.get_active_lease("turn:director").unwrap().is_none());
+        let turns: i64 = board
+            .conn()
+            .query_row("SELECT COUNT(*) FROM turn_runs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(turns, 0);
     }
 
     #[test]

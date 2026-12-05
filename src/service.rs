@@ -111,6 +111,13 @@ pub struct WaitResponse {
     pub unread: Vec<InboxChannel>,
 }
 
+/// Options for [`Service::build_start_with_options`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BuildStartOptions {
+    /// Start even when the ticket has unresolved blockers (`ab build start --ignore-blockers`).
+    pub ignore_blockers: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BuildDetailResponse {
     pub build: Build,
@@ -857,11 +864,30 @@ impl Service {
 
     // --- Builds ---
 
+    /// [`Service::build_start_with_options`] with default options (blocker guard enforced).
     pub fn build_start(
         &self,
         ticket_id: &str,
         slug: Option<&str>,
         target_branch: Option<&str>,
+    ) -> Result<Build> {
+        self.build_start_with_options(
+            ticket_id,
+            slug,
+            target_branch,
+            &BuildStartOptions::default(),
+        )
+    }
+
+    /// Starts a build for `ticket_id`. Refuses a ticket whose freshly fetched projection has
+    /// unresolved blockers unless `opts.ignore_blockers` is set (ADR 016 §3); the override is
+    /// recorded in the build's start post.
+    pub fn build_start_with_options(
+        &self,
+        ticket_id: &str,
+        slug: Option<&str>,
+        target_branch: Option<&str>,
+        opts: &BuildStartOptions,
     ) -> Result<Build> {
         self.require_director_or_user("start a build")?;
         let mut board = self.open_board()?;
@@ -902,6 +928,21 @@ impl Service {
                 .get_ticket(ticket_id)?
                 .with_context(|| format!("ticket not found: {ticket_id}"))?
         };
+        // Blocker guard on the fresh projection, before any lease, worktree or build row.
+        let unresolved_blockers = if ticket.blockers_resolved {
+            Vec::new()
+        } else if ticket.unresolved_blockers.is_empty() {
+            ticket.blocked_by.clone()
+        } else {
+            ticket.unresolved_blockers.clone()
+        };
+        if !ticket.blockers_resolved && !opts.ignore_blockers {
+            bail!(
+                "ticket `{}` has unresolved blocker(s): {}; resolve them first, or pass --ignore-blockers and log your rationale",
+                ticket.id,
+                unresolved_blockers.join(", ")
+            );
+        }
         let pre_start_status = ticket.status.clone();
 
         let derived_slug = if let Some(explicit) = slug {
@@ -1092,9 +1133,9 @@ impl Service {
         }
         if !ticket.blockers_resolved {
             warning_notes.push(format!(
-                "ticket `{}` has unresolved blocker(s): {}",
+                "ticket `{}` was started with `--ignore-blockers` despite unresolved blocker(s): {}",
                 ticket.id,
-                ticket.unresolved_blockers.join(", ")
+                unresolved_blockers.join(", ")
             ));
         }
         let warning_block = if warning_notes.is_empty() {

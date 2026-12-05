@@ -21,7 +21,7 @@ use autobuild::config::{Config, config_warnings, supervisor_log_path};
 use autobuild::fixtures::FixtureWorkspace;
 use autobuild::runner::launch_interactive_director;
 use autobuild::runner_overrides::{format_hold_line, format_override_line};
-use autobuild::service::{Service, parse_duration_seconds};
+use autobuild::service::{BuildStartOptions, Service, parse_duration_seconds};
 use autobuild::supervisor::{
     DEFAULT_LOG_BUFFER_CAPACITY, Supervisor, SupervisorLogBuffer, SupervisorLogSink,
 };
@@ -42,6 +42,14 @@ impl Drop for FinishFlag {
 fn print_json<T: Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
+}
+
+/// One line per wake that carries no message (e.g. a Director `health_check`), so it is visible
+/// in `ab inbox` / `ab wait` text output.
+fn print_messageless_wakes(wakes: &[autobuild::board::Wake]) {
+    for w in wakes.iter().filter(|w| w.message_id.is_none()) {
+        println!("  wake #{}: {} (no message)", w.id, w.reason);
+    }
 }
 
 fn emit_config_warnings(repo_root: &Path, cli_json: bool) {
@@ -611,6 +619,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     res.actor,
                     res.pending_wakes.len()
                 );
+                print_messageless_wakes(&res.pending_wakes);
                 if res.unread.is_empty() {
                     println!("  (no unread messages)");
                 }
@@ -637,6 +646,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     res.wakes.len(),
                     res.unread.len()
                 );
+                print_messageless_wakes(&res.wakes);
                 for ch in &res.unread {
                     println!("\n#{}", ch.channel_id);
                     for m in &ch.messages {
@@ -781,9 +791,15 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 ticket_id,
                 slug,
                 target,
+                ignore_blockers,
             } => {
                 emit_config_warnings(&svc.repo_root, cli_json);
-                let b = svc.build_start(&ticket_id, slug.as_deref(), target.as_deref())?;
+                let b = svc.build_start_with_options(
+                    &ticket_id,
+                    slug.as_deref(),
+                    target.as_deref(),
+                    &BuildStartOptions { ignore_blockers },
+                )?;
                 if cli_json {
                     print_json(&b)?;
                 } else {

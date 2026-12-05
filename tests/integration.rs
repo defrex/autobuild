@@ -12,7 +12,7 @@ use tempfile::TempDir;
 use autobuild::board::Board;
 use autobuild::config::{CONFIG_FILE, Config, DirectorMode, board_db_path};
 use autobuild::git;
-use autobuild::service::Service;
+use autobuild::service::{BuildStartOptions, Service};
 use autobuild::supervisor::Supervisor;
 
 mod support;
@@ -2788,14 +2788,28 @@ runner = "cmd:{}"
         "slot 1 worker to exit",
     );
 
-    // Tick 3 (cap = 1, active = 1): still launches 0 because lowered cap blocks job 3.
-    assert_eq!(sup.tick_once().unwrap(), 0);
-    assert_eq!(sup.active_count(), 1);
+    // Tick 3 (cap = 1, 1 specialist running): the lowered cap still blocks job 3. The Lead's
+    // `specialist_done` wake is a coordinator turn and dispatches regardless (ADR 016 §1).
+    sup.tick_once().unwrap();
+    assert_eq!(sup.active_specialist_count(), 1);
+    let queued = |d: &autobuild::service::BuildDetailResponse| {
+        d.specialist_jobs
+            .iter()
+            .filter(|j| j.status == "queued")
+            .count()
+    };
+    assert_eq!(queued(&director.build_show(Some(&build.slug)).unwrap()), 1);
+    wait_until(
+        Duration::from_secs(5),
+        || sup.active_count() == 1,
+        "lead turn to exit",
+    );
 
     // Raise cap back to 2: Tick 4 immediately launches job 3.
     fs::write(root.join(CONFIG_FILE), make_config(2)).unwrap();
     assert_eq!(sup.tick_once().unwrap(), 1);
-    assert_eq!(sup.active_count(), 2);
+    assert_eq!(sup.active_specialist_count(), 2);
+    assert_eq!(queued(&director.build_show(Some(&build.slug)).unwrap()), 0);
 
     // Release remaining workers and wait until idle; verify all 3 planner jobs completed.
     fs::write(&release_2, "go\n").unwrap();
@@ -5978,9 +5992,23 @@ fn build_start_warns_on_icebox_and_blocked_tickets_and_status_excludes_icebox() 
     let open_ids: Vec<&str> = st.open_tickets.iter().map(|t| t.id.as_str()).collect();
     assert_eq!(open_ids, vec![blocker.id.as_str()]);
 
-    // Starting build on icebox + blocked ticket succeeds and includes warning in #build-<slug> (NB9).
-    let b = svc
+    // A blocked ticket is refused by default (ADR 016 §3).
+    let err = svc
         .build_start(&icebox_blocked.id, Some("parked-blocked"), None)
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("--ignore-blockers"), "{err:#}");
+
+    // With the override, starting a build on an icebox + blocked ticket succeeds and records both
+    // in a warning in #build-<slug> (NB9).
+    let b = svc
+        .build_start_with_options(
+            &icebox_blocked.id,
+            Some("parked-blocked"),
+            None,
+            &BuildStartOptions {
+                ignore_blockers: true,
+            },
+        )
         .unwrap();
     let board = svc.open_board().unwrap();
     let msgs = board
@@ -5989,7 +6017,109 @@ fn build_start_warns_on_icebox_and_blocked_tickets_and_status_excludes_icebox() 
     assert_eq!(msgs.len(), 1);
     assert!(msgs[0].body.contains("> **Warning:**"));
     assert!(msgs[0].body.contains("icebox"));
-    assert!(msgs[0].body.contains(&blocker.id));
+    assert!(msgs[0].body.contains(&format!(
+        "ticket `{}` was started with `--ignore-blockers` despite unresolved blocker(s): {}",
+        icebox_blocked.id, blocker.id
+    )));
+}
+
+#[test]
+fn build_start_refuses_unresolved_blockers_without_side_effects() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    write_config(&root, "base_branch = \"main-v2\"\n");
+    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    svc.init(false).unwrap();
+
+    let t1 = svc
+        .ticket_create("Prerequisite", "Spec", "ready", None)
+        .unwrap();
+    let t3 = svc
+        .ticket_create("Other prerequisite", "Spec", "triage", None)
+        .unwrap();
+    let t2 = svc
+        .ticket_create_with_options(
+            "Dependent",
+            "Spec",
+            "ready",
+            None,
+            autobuild::board::CreateTicketOptions {
+                blocked_by: vec![t1.id.clone(), t3.id.clone()],
+                ..autobuild::board::CreateTicketOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(!t2.blockers_resolved);
+
+    let err = svc
+        .build_start(&t2.id, Some("dependent"), None)
+        .unwrap_err();
+    assert_eq!(
+        format!("{err:#}"),
+        format!(
+            "ticket `{}` has unresolved blocker(s): {}, {}; resolve them first, or pass --ignore-blockers and log your rationale",
+            t2.id, t1.id, t3.id
+        )
+    );
+
+    // No worktree, branch, lease, build row or channel; the ticket stays `ready`.
+    assert!(!root.join(".autobuild/worktrees/dependent").exists());
+    let branches = Command::new("git")
+        .current_dir(&root)
+        .args(["branch", "--list", "ab/dependent"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&branches.stdout).trim().is_empty());
+    let board = svc.open_board().unwrap();
+    assert!(
+        board
+            .get_active_lease(&format!("ticket:{}", t2.id))
+            .unwrap()
+            .is_none()
+    );
+    assert!(board.get_build_by_slug("dependent").unwrap().is_none());
+    assert!(board.get_channel("build-dependent").unwrap().is_none());
+    assert_eq!(board.get_ticket(&t2.id).unwrap().unwrap().status, "ready");
+    drop(board);
+
+    // The CLI refuses too, naming the blockers and the override.
+    let out = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), &root)
+        .env("AB_ACTOR", "director")
+        .args(["build", "start", &t2.id, "--slug", "dependent"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&t1.id) && stderr.contains("--ignore-blockers"),
+        "{stderr}"
+    );
+
+    // With the override it starts, and the kickoff post records it.
+    let out = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), &root)
+        .env("AB_ACTOR", "director")
+        .args([
+            "build",
+            "start",
+            &t2.id,
+            "--slug",
+            "dependent",
+            "--ignore-blockers",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let board = svc.open_board().unwrap();
+    let msgs = board
+        .read_messages(Some("build-dependent"), None, None, 10)
+        .unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert!(msgs[0].body.contains("--ignore-blockers"));
+    assert!(msgs[0].body.contains(&t1.id) && msgs[0].body.contains(&t3.id));
 }
 
 #[test]

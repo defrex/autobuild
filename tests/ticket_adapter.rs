@@ -790,6 +790,64 @@ fn external_build_lifecycle_sync_and_failure_modes() {
 }
 
 #[test]
+fn build_start_refuses_blocked_external_ticket_using_fresh_fetch() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let state_file = root.join("adapter-state.json");
+    let cmd = adapter_cmd_args(&state_file, &[]);
+    write_config(
+        &root,
+        &format!(
+            "base_branch = \"main-v2\"\n\n[tickets]\nsource = \"command\"\ncommand = {}\n",
+            toml_string_array(&cmd)
+        ),
+    );
+    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    svc.init(false).unwrap();
+
+    let t1 = svc.ticket_create("Prereq", "Spec", "ready", None).unwrap();
+    let t2 = svc
+        .ticket_create("Dependent", "Spec", "ready", None)
+        .unwrap();
+    let blocked = svc.ticket_block(&t2.id, &t1.id).unwrap();
+    assert!(!blocked.blockers_resolved);
+
+    // Make the Board mirror stale: it claims the blockers are resolved.
+    svc.open_board()
+        .unwrap()
+        .conn()
+        .execute(
+            "UPDATE tickets SET blockers_resolved = 1, unresolved_blockers_json = '[]' WHERE id = ?1",
+            [&t2.id],
+        )
+        .unwrap();
+
+    // The fresh adapter projection wins: still blocked, so the start is refused.
+    let err = svc
+        .build_start(&t2.id, Some("ext-dependent"), None)
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains(&format!(
+            "ticket `{}` has unresolved blocker(s): {}",
+            t2.id, t1.id
+        )) && msg.contains("--ignore-blockers"),
+        "{msg}"
+    );
+    let board = svc.open_board().unwrap();
+    assert!(board.get_build_by_slug("ext-dependent").unwrap().is_none());
+    assert!(
+        board
+            .get_active_lease(&format!("ticket:{}", t2.id))
+            .unwrap()
+            .is_none()
+    );
+    // The mirror was refreshed from the fetch.
+    assert!(!board.get_ticket(&t2.id).unwrap().unwrap().blockers_resolved);
+    assert!(!root.join(".autobuild/worktrees/ext-dependent").exists());
+}
+
+#[test]
 fn stale_watch_event_protection_after_cli_write_through() {
     let tmp = init_temp_repo("main-v2");
     let root = tmp.path().to_path_buf();

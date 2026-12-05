@@ -16,7 +16,7 @@ use tokio::net::TcpStream;
 
 use autobuild::board::{Board, CommandResultRecord, TurnUsage};
 use autobuild::config::{artifacts_dir, board_db_path};
-use autobuild::service::Service;
+use autobuild::service::{BuildStartOptions, Service};
 use autobuild::stream::{STREAM_MARKER, TRANSCRIPT_FORMAT_V2, TRANSCRIPT_HEADER_PREFIX};
 use autobuild::web::{
     RunningWebServer, UiAssetSource, WebServerConfig, spawn_web_server,
@@ -2437,8 +2437,17 @@ async fn ticket_primitives_exposed_in_overview_build_detail_and_sse_events() {
         )
         .unwrap();
 
+    // The child is deliberately still blocked (its blocker fields are asserted below), so it is
+    // started with the explicit override (ADR 016 §3).
     let build = svc
-        .build_start(&child.id, Some("child-work"), None)
+        .build_start_with_options(
+            &child.id,
+            Some("child-work"),
+            None,
+            &BuildStartOptions {
+                ignore_blockers: true,
+            },
+        )
         .unwrap();
 
     let server = start_test_server(repo.path());

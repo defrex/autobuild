@@ -268,8 +268,8 @@ fn shutdown_signal_first_reason_wins_and_wakes_waiters() {
 fn worker_registry_cancels_and_drains() {
     let reg = WorkerRegistry::new();
     let c1 = TurnCancel::new();
-    let g1 = reg.register("t1", c1.clone());
-    let g2 = reg.register("t2", TurnCancel::new());
+    let g1 = reg.register("t1", c1.clone(), WorkerKind::Specialist);
+    let g2 = reg.register("t2", TurnCancel::new(), WorkerKind::Coordinator);
     assert_eq!(reg.active_count(), 2);
     assert!(reg.cancel("t1", CancelReason::Timeout, None));
     assert!(!reg.cancel("nope", CancelReason::Timeout, None));
@@ -293,6 +293,27 @@ fn worker_registry_cancels_and_drains() {
     assert!(reg.wait_empty(Deadline::after(Duration::from_secs(5))));
     h.join().unwrap();
     assert_eq!(reg.active_count(), 0);
+}
+
+#[test]
+fn registry_counts_specialists_separately() {
+    let reg = WorkerRegistry::new();
+    let s1 = reg.register("s1", TurnCancel::new(), WorkerKind::Specialist);
+    let lead = reg.register("lead", TurnCancel::new(), WorkerKind::Coordinator);
+    let dir = reg.register("dir", TurnCancel::new(), WorkerKind::Coordinator);
+    assert_eq!(reg.active_count(), 3);
+    assert_eq!(reg.specialist_count(), 1);
+    let s2 = reg.register("s2", TurnCancel::new(), WorkerKind::Specialist);
+    assert_eq!(reg.specialist_count(), 2);
+    drop(lead);
+    drop(dir);
+    assert_eq!((reg.active_count(), reg.specialist_count()), (2, 2));
+    drop(s1);
+    assert_eq!((reg.active_count(), reg.specialist_count()), (1, 1));
+    // Cancel still reaches every kind.
+    assert_eq!(reg.cancel_all(CancelReason::Shutdown, None), 1);
+    drop(s2);
+    assert_eq!((reg.active_count(), reg.specialist_count()), (0, 0));
 }
 
 #[test]
