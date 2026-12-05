@@ -888,3 +888,135 @@ fn ab_spawn_cli_resumes_timed_out_specialist_with_updated_assignment() {
     assert!(prompt.contains("NEW-AFTER-INTERRUPT"), "{prompt}");
     assert!(!prompt.contains("OLD-BEFORE-LAUNCH"), "{prompt}");
 }
+
+/// Acceptance (f), subprocess: a real `ab up --no-ui` receives SIGTERM while a lead and a
+/// coder are running. It drains and exits; every runner PID is dead; the coder job is
+/// `interrupted` with a successor and no `specialist_done`; coordinator cursors are unchanged.
+#[cfg(target_os = "linux")]
+#[test]
+fn ab_up_subprocess_sigterm_drains_and_exits() {
+    let repo = TempDir::new().unwrap();
+    let side = TempDir::new().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let dir = side.path();
+    let script = dir.join("fake.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ntrap 'exit 143' TERM\ncat >/dev/null\nsleep 1000 &\necho \"$$ $!\" > {d}/$AB_ROLE.tmp && mv {d}/$AB_ROLE.tmp {d}/$AB_ROLE.ready\nwait\n",
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    init_repo(
+        &root,
+        &format!(
+            "base_branch = \"main-v2\"\n\n[director]\nmode = \"interactive\"\n\n[runtime]\nturn_timeout_seconds = 300\npoll_interval_ms = 50\n\n[roles.default]\nrunner = \"cmd:{}\"\n",
+            script.display()
+        ),
+    );
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let ticket = director.ticket_create("F", "f", "ready", None).unwrap();
+    director
+        .build_start(&ticket.id, Some("fsub"), None)
+        .unwrap();
+    let job = director
+        .spawn_specialist("coder", "work", None, Some("fsub"), false)
+        .unwrap();
+    let db = board_db_path(&root);
+    let cursors = |db: &Path| -> Vec<(String, String, i64)> {
+        let b = Board::open_and_init(db).unwrap();
+        let mut st = b
+            .conn()
+            .prepare(
+                "SELECT actor, channel_id, last_read_message_id FROM actor_cursors
+                 WHERE actor = 'director' OR actor LIKE 'lead:%' ORDER BY 1, 2",
+            )
+            .unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let before = cursors(&db);
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ab"));
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AB_")) {
+        cmd.env_remove(k);
+    }
+    let mut child = cmd
+        .current_dir(&root)
+        .env("AB_REPO_ROOT", &root)
+        .args(["up", "--no-ui"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let coder = wait_for(&dir.join("coder.ready"), Duration::from_secs(30));
+    let lead = wait_for(&dir.join("lead.ready"), Duration::from_secs(30));
+    let pids: Vec<i32> = coder
+        .split_whitespace()
+        .chain(lead.split_whitespace())
+        .map(|p| p.parse().unwrap())
+        .collect();
+
+    let kill = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(kill.success());
+    let t0 = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if t0.elapsed() > Duration::from_secs(30) {
+            let _ = child.kill();
+            panic!("ab up did not exit after SIGTERM");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(child.stderr.as_mut().unwrap(), &mut stderr).unwrap();
+    assert!(status.success(), "ab up exit {status:?}: {stderr}");
+    assert!(stderr.contains("supervisor ready"), "{stderr}");
+    for pid in &pids {
+        assert!(proc_dead(*pid), "runner pid {pid} survived the drain");
+    }
+
+    let b = Board::open_and_init(&db).unwrap();
+    let st = b.get_specialist_job(&job.id).unwrap().unwrap();
+    assert_eq!(st.status, "interrupted");
+    let successors: i64 = b
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM specialist_jobs WHERE retry_of_job_id = ?1",
+            [&job.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(successors, 1);
+    let done: i64 = b
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM wakes WHERE reason = 'specialist_done'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(done, 0, "no specialist_done on operator interruption");
+    let open: i64 = b
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM turn_runs WHERE ended_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(open, 0, "every turn finalized by the drain");
+    drop(b);
+    assert_eq!(cursors(&db), before, "coordinator cursors unchanged");
+}
