@@ -23,7 +23,7 @@ use crate::stream::TurnStreamEvent;
 
 use super::app::{
     App, BuildTreeRow, FeedItem, FeedModalFocus, FocusPane, HitRegions, IssuesFocus, LinkOwner,
-    ScreenTab, StatusTone, TicketLinkHit, ZoomPane,
+    ScreenTab, StatusTone, TicketLinkHit,
 };
 use super::attachments::layout_chips;
 use super::composer::{Composer, ComposerGeometry};
@@ -197,39 +197,26 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions
 }
 
 fn render_body(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
-    match app.zoom {
-        ZoomPane::Builds => {
-            render_builds_gantt(frame, area, app, hits);
-        }
-        ZoomPane::Briefing => {
-            render_briefing_pane(frame, area, app, hits);
-        }
-        ZoomPane::DirectorChat => {
-            render_director_chat_column(frame, area, app, hits);
-        }
-        ZoomPane::None => {
-            let visible_count = app.visible_build_rows().len().max(1);
-            // borders (2) + ruler (1) + builds
-            let ideal_builds_h = (2 + 1 + visible_count) as u16;
-            let pct = if area.width >= SIDE_BY_SIDE_MIN_WIDTH {
-                50
-            } else {
-                42
-            };
-            let max_builds_h = ((area.height as u32 * pct) / 100).max(6) as u16;
-            let builds_h = ideal_builds_h
-                .clamp(6, max_builds_h)
-                .min(area.height.saturating_sub(8).max(5));
+    let visible_count = app.visible_build_rows().len().max(1);
+    // borders (2) + ruler (1) + builds
+    let ideal_builds_h = (2 + 1 + visible_count) as u16;
+    let pct = if area.width >= SIDE_BY_SIDE_MIN_WIDTH {
+        50
+    } else {
+        42
+    };
+    let max_builds_h = ((area.height as u32 * pct) / 100).max(6) as u16;
+    let builds_h = ideal_builds_h
+        .clamp(6, max_builds_h)
+        .min(area.height.saturating_sub(8).max(5));
 
-            let split = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Length(builds_h), Constraint::Min(6)])
-                .split(area);
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(builds_h), Constraint::Min(6)])
+        .split(area);
 
-            render_builds_gantt(frame, split[0], app, hits);
-            render_director_section(frame, split[1], app, hits);
-        }
-    }
+    render_builds_gantt(frame, split[0], app, hits);
+    render_director_section(frame, split[1], app, hits);
 }
 
 fn pane_border_style(focused: bool) -> Style {
@@ -1071,12 +1058,8 @@ fn render_gantt_bar_spans(
 }
 
 fn render_director_section(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
-    let section_focused = !app.tabs_focused
-        && !app.feeds_open
-        && matches!(
-            app.focus,
-            FocusPane::DirectorChat | FocusPane::DirectorInput | FocusPane::Briefing
-        );
+    let section_focused =
+        !app.tabs_focused && !app.feeds_open && app.focus == FocusPane::DirectorInput;
     let pane_hints = if section_focused && app.director_chat_max_scroll > 0 {
         "PgUp/PgDn scroll"
     } else {
@@ -1169,49 +1152,6 @@ fn render_director_section(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
     }
 }
 
-fn render_director_chat_column(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
-    let focused = !app.feeds_open
-        && matches!(
-            app.focus,
-            FocusPane::DirectorChat | FocusPane::DirectorInput
-        );
-    let pane_hints = if !app.feeds_open
-        && app.focus == FocusPane::DirectorChat
-        && app.director_chat_max_scroll > 0
-    {
-        "↑/↓ scroll · G bottom"
-    } else {
-        ""
-    };
-    let zoom_tag = if app.zoom == ZoomPane::DirectorChat {
-        " · ZOOM"
-    } else {
-        ""
-    };
-    let outer_border_style = pane_border_style(focused);
-    let block = with_pane_hints(
-        pane_block(format!("#general{zoom_tag}"), focused),
-        pane_hints,
-    );
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    if inner.width < 4 || inner.height < 2 {
-        return;
-    }
-    let right_border_x = area.x.saturating_add(area.width.saturating_sub(1));
-    render_general_feed_column(
-        frame,
-        inner,
-        app,
-        hits,
-        area.x,
-        outer_border_style,
-        right_border_x,
-        outer_border_style,
-    );
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_general_feed_column(
     frame: &mut Frame,
@@ -1240,26 +1180,6 @@ fn render_general_feed_column(
         right_border_x,
         right_junction_style,
     );
-}
-
-fn render_briefing_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
-    let focused = !app.feeds_open && app.focus == FocusPane::Briefing;
-    let zoom_tag = if app.zoom == ZoomPane::Briefing {
-        " · ZOOM"
-    } else {
-        ""
-    };
-    let title = format!("#general · Pinned{zoom_tag}");
-    let pane_hints = if focused && app.briefing_max_scroll > 0 {
-        "↑/↓ scroll"
-    } else {
-        ""
-    };
-    let block = with_pane_hints(pane_block(title, focused), pane_hints);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    render_general_pinned_content(frame, inner, app, hits, false);
 }
 
 fn render_general_pinned_content(
@@ -5596,7 +5516,7 @@ mod tests {
         assert_eq!(title_cell.bg, Color::Reset);
 
         // Unfocused Builds hides the `▸` caret completely.
-        app.focus = FocusPane::Briefing;
+        app.focus = FocusPane::DirectorInput;
         let unfocused = buffer_to_string(&render_app_buffer(&app, 120, 30));
         assert!(
             !unfocused.contains("▸ T-31"),

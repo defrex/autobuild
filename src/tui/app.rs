@@ -44,8 +44,6 @@ pub enum IssuesFocus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusPane {
     Builds,
-    Briefing,
-    DirectorChat,
     DirectorInput,
 }
 
@@ -53,14 +51,6 @@ pub enum FocusPane {
 pub enum FeedModalFocus {
     List,
     View,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ZoomPane {
-    None,
-    Builds,
-    Briefing,
-    DirectorChat,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,8 +303,6 @@ pub struct App {
     // Main screen navigation & layout state
     pub tabs_focused: bool,
     pub focus: FocusPane,
-    pub previous_focus: FocusPane,
-    pub zoom: ZoomPane,
     pub gantt_window: GanttWindow,
     pub gantt_scroll_offset_secs: i64,
     pub collapsed_branches: HashSet<String>,
@@ -435,8 +423,6 @@ impl App {
             loaded_agent_raw_lines: Vec::new(),
             tabs_focused: false,
             focus: FocusPane::Builds,
-            previous_focus: FocusPane::Builds,
-            zoom: ZoomPane::None,
             gantt_window: GanttWindow::Auto,
             gantt_scroll_offset_secs: 0,
             collapsed_branches: HashSet::new(),
@@ -1540,11 +1526,7 @@ impl App {
                     return AppAction::Quit;
                 }
                 KeyCode::Char('i') | KeyCode::Char('/') => {
-                    self.previous_focus = self.focus;
                     self.set_focus(FocusPane::DirectorInput);
-                    if matches!(self.zoom, ZoomPane::Builds | ZoomPane::Briefing) {
-                        self.zoom = ZoomPane::None;
-                    }
                     self.status_notice = None;
                     return AppAction::None;
                 }
@@ -1595,28 +1577,13 @@ impl App {
                     }
                     return AppAction::None;
                 }
-                KeyCode::Char('g') => {
-                    match self.focus {
-                        FocusPane::Briefing => self.briefing_scroll = 0,
-                        FocusPane::DirectorChat => {
-                            self.director_chat_follow_bottom = false;
-                            self.director_chat_scroll = 0;
-                        }
-                        _ => {}
-                    }
-                    return AppAction::None;
-                }
                 _ => {}
             }
         }
 
         match key.code {
             KeyCode::Tab | KeyCode::BackTab => {
-                self.previous_focus = FocusPane::Builds;
                 self.set_focus(FocusPane::DirectorInput);
-                if self.zoom == ZoomPane::Builds {
-                    self.zoom = ZoomPane::None;
-                }
                 self.status_notice = None;
                 AppAction::None
             }
@@ -1991,7 +1958,6 @@ impl App {
                 KeyCode::Char('i') | KeyCode::Char('/') => {
                     if self.active_tab() == ScreenTab::Dashboard {
                         self.tabs_focused = false;
-                        self.previous_focus = FocusPane::Builds;
                         self.set_focus(FocusPane::DirectorInput);
                         self.status_notice = None;
                     } else if self.active_tab() == ScreenTab::Feeds
@@ -2035,7 +2001,6 @@ impl App {
             KeyCode::BackTab => {
                 self.tabs_focused = false;
                 if self.active_tab() == ScreenTab::Dashboard {
-                    self.previous_focus = FocusPane::Builds;
                     self.set_focus(FocusPane::DirectorInput);
                     self.status_notice = None;
                 }
@@ -2043,21 +2008,6 @@ impl App {
             }
             KeyCode::Esc => AppAction::None,
             _ => AppAction::None,
-        }
-    }
-
-    #[allow(dead_code)]
-    fn toggle_zoom(&mut self) {
-        let target = match self.focus {
-            FocusPane::Builds => ZoomPane::Builds,
-            FocusPane::Briefing => ZoomPane::Briefing,
-            FocusPane::DirectorChat => ZoomPane::DirectorChat,
-            FocusPane::DirectorInput => ZoomPane::None,
-        };
-        if self.zoom == target {
-            self.zoom = ZoomPane::None;
-        } else {
-            self.zoom = target;
         }
     }
 
@@ -2139,9 +2089,6 @@ impl App {
             Ok(images) => {
                 self.composer.clear();
                 self.set_focus(FocusPane::DirectorInput);
-                if matches!(self.zoom, ZoomPane::Builds | ZoomPane::Briefing) {
-                    self.zoom = ZoomPane::None;
-                }
                 self.director_chat_follow_bottom = true;
                 let msg = match images {
                     0 => "Sent to #general".to_string(),
@@ -2341,25 +2288,6 @@ impl App {
                 }
                 AppAction::None
             }
-            FocusPane::Briefing => {
-                self.briefing_scroll = self
-                    .briefing_scroll
-                    .saturating_add(scroll_lines)
-                    .min(self.briefing_max_scroll);
-                AppAction::None
-            }
-            FocusPane::DirectorChat => {
-                if !self.director_chat_follow_bottom {
-                    let next = self.director_chat_scroll.saturating_add(scroll_lines);
-                    if next >= self.director_chat_max_scroll {
-                        self.director_chat_scroll = self.director_chat_max_scroll;
-                        self.director_chat_follow_bottom = true;
-                    } else {
-                        self.director_chat_scroll = next;
-                    }
-                }
-                AppAction::None
-            }
             FocusPane::DirectorInput => AppAction::None,
         }
     }
@@ -2389,23 +2317,6 @@ impl App {
                 if self.selected_build_slug.as_deref() != Some(visible[prev].as_str()) {
                     self.selected_build_slug = Some(visible[prev].clone());
                 }
-                AppAction::None
-            }
-            FocusPane::Briefing => {
-                self.briefing_scroll = self
-                    .briefing_scroll
-                    .min(self.briefing_max_scroll)
-                    .saturating_sub(scroll_lines);
-                AppAction::None
-            }
-            FocusPane::DirectorChat => {
-                let base = if self.director_chat_follow_bottom {
-                    self.director_chat_max_scroll
-                } else {
-                    self.director_chat_scroll.min(self.director_chat_max_scroll)
-                };
-                self.director_chat_follow_bottom = false;
-                self.director_chat_scroll = base.saturating_sub(scroll_lines);
                 AppAction::None
             }
             FocusPane::DirectorInput => AppAction::None,
@@ -2509,14 +2420,12 @@ impl App {
                     // `×` removes that attachment, keeping text and cursor, focusing the composer.
                     self.composer.remove_attachment(idx);
                     if self.focus != FocusPane::DirectorInput {
-                        self.previous_focus = self.focus;
                         self.set_focus(FocusPane::DirectorInput);
                     }
                     return AppAction::None;
                 }
                 if hits.director_input_pane.is_some_and(|r| r.contains(pos)) {
                     if self.focus != FocusPane::DirectorInput {
-                        self.previous_focus = self.focus;
                         self.set_focus(FocusPane::DirectorInput);
                         self.status_notice = None;
                     }
@@ -2531,7 +2440,6 @@ impl App {
                     || hits.director_chat_pane.is_some_and(|r| r.contains(pos))
                 {
                     if self.focus != FocusPane::DirectorInput {
-                        self.previous_focus = FocusPane::Builds;
                         self.set_focus(FocusPane::DirectorInput);
                         self.status_notice = None;
                     }
@@ -3009,35 +2917,44 @@ mod tests {
         make_key(code, modifiers)
     }
 
-    /// T-32: `G` (headless) and Shift+G (real terminals) no longer jump to bottom in the
-    /// Briefing or `@director` chat panes; both fall through as no-ops.
+    /// T-32/T-75: `g`, `G` (headless) and Shift+G (real terminals) are unbound on the
+    /// Dashboard's Builds focus: they fall through as no-ops and leave focus, selection
+    /// and the `#general` Pinned/message scroll offsets untouched.
     #[test]
-    fn shift_g_is_not_bound_in_main_scroll_panes() {
+    fn g_and_shift_g_are_noops_on_builds_focus() {
         let g_keys = [
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
             KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE),
             KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT),
         ];
 
         let mut app = App::new(None);
-        app.focus = FocusPane::Briefing;
+        app.apply_snapshot(make_test_snapshot(
+            vec![
+                make_test_build("alpha", "active"),
+                make_test_build("beta", "active"),
+            ],
+            make_test_channels(&["alpha", "beta"]),
+        ));
+        app.focus = FocusPane::Builds;
+        app.selected_build_slug = Some("beta".to_string());
         app.briefing_max_scroll = 20;
         app.briefing_scroll = 3;
-        for g in g_keys {
-            assert_eq!(app.handle_key(g), AppAction::None);
-            assert_eq!(app.briefing_scroll, 3, "{g:?} must not scroll Briefing");
-            assert_eq!(app.focus, FocusPane::Briefing);
-        }
-
-        let mut app = App::new(None);
-        app.focus = FocusPane::DirectorChat;
         app.director_chat_max_scroll = 20;
         app.director_chat_follow_bottom = false;
         app.director_chat_scroll = 3;
         for g in g_keys {
             assert_eq!(app.handle_key(g), AppAction::None);
+            assert_eq!(app.focus, FocusPane::Builds, "{g:?} must not move focus");
+            assert!(!app.tabs_focused, "{g:?} must not focus the tab bar");
+            assert_eq!(
+                app.selected_build_slug.as_deref(),
+                Some("beta"),
+                "{g:?} must not move the build selection"
+            );
+            assert_eq!(app.briefing_scroll, 3, "{g:?} must not scroll Pinned");
             assert_eq!(app.director_chat_scroll, 3, "{g:?} must not scroll chat");
             assert!(!app.director_chat_follow_bottom, "{g:?} must not follow");
-            assert_eq!(app.focus, FocusPane::DirectorChat);
         }
     }
 
@@ -3368,49 +3285,43 @@ mod tests {
 
     #[test]
     fn build_finishing_while_unfocused_drops_immediately_and_handles_empty_fallback() {
-        for unfocused in [
-            FocusPane::Briefing,
-            FocusPane::DirectorChat,
-            FocusPane::DirectorInput,
-        ] {
-            let mut app = App::new(None);
-            app.apply_snapshot(make_test_snapshot(
-                vec![
-                    make_test_build("alpha", "active"),
-                    make_test_build("beta", "active"),
-                ],
-                make_test_channels(&["alpha", "beta"]),
-            ));
-            app.focus = unfocused;
+        let mut app = App::new(None);
+        app.apply_snapshot(make_test_snapshot(
+            vec![
+                make_test_build("alpha", "active"),
+                make_test_build("beta", "active"),
+            ],
+            make_test_channels(&["alpha", "beta"]),
+        ));
+        app.focus = FocusPane::DirectorInput;
 
-            // `alpha` merges while Builds is unfocused -> drops immediately, selects `beta`.
-            app.apply_snapshot(make_test_snapshot(
-                vec![
-                    make_test_build("alpha", "merged"),
-                    make_test_build("beta", "active"),
-                ],
-                make_test_channels(&["alpha", "beta"]),
-            ));
-            assert_eq!(app.selected_build_slug.as_deref(), Some("beta"));
-            assert_eq!(
-                app.visible_builds()
-                    .iter()
-                    .map(|b| b.slug.as_str())
-                    .collect::<Vec<_>>(),
-                vec!["beta"]
-            );
+        // `alpha` merges while Builds is unfocused -> drops immediately, selects `beta`.
+        app.apply_snapshot(make_test_snapshot(
+            vec![
+                make_test_build("alpha", "merged"),
+                make_test_build("beta", "active"),
+            ],
+            make_test_channels(&["alpha", "beta"]),
+        ));
+        assert_eq!(app.selected_build_slug.as_deref(), Some("beta"));
+        assert_eq!(
+            app.visible_builds()
+                .iter()
+                .map(|b| b.slug.as_str())
+                .collect::<Vec<_>>(),
+            vec!["beta"]
+        );
 
-            // Last remaining build (`beta`) aborts while unfocused -> drops to empty / None.
-            app.apply_snapshot(make_test_snapshot(
-                vec![
-                    make_test_build("alpha", "merged"),
-                    make_test_build("beta", "aborted"),
-                ],
-                make_test_channels(&["alpha", "beta"]),
-            ));
-            assert!(app.visible_builds().is_empty());
-            assert_eq!(app.selected_build_slug, None);
-        }
+        // Last remaining build (`beta`) aborts while unfocused -> drops to empty / None.
+        app.apply_snapshot(make_test_snapshot(
+            vec![
+                make_test_build("alpha", "merged"),
+                make_test_build("beta", "aborted"),
+            ],
+            make_test_channels(&["alpha", "beta"]),
+        ));
+        assert!(app.visible_builds().is_empty());
+        assert_eq!(app.selected_build_slug, None);
     }
 
     #[test]
