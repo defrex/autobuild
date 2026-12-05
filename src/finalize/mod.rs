@@ -93,6 +93,14 @@ fn fire(hooks: Option<&FinalizeHooks>, point: FinalizePoint) -> Result<()> {
 ///
 /// Rule: test-induced crashes must use SIGKILL, never abort/SIGABRT/SIGSEGV (those dump core and
 /// trigger desktop crash reporters).
+/// Fires only the debug env hooks at `point` (commit paths that take no [`FinalizeHooks`]).
+pub(crate) fn fire_env_point(point: &FinalizePoint) {
+    #[cfg(debug_assertions)]
+    debug_env_hooks(point);
+    #[cfg(not(debug_assertions))]
+    let _ = point;
+}
+
 #[cfg(debug_assertions)]
 fn debug_env_hooks(point: &FinalizePoint) {
     let name = point.name();

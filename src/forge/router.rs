@@ -487,6 +487,8 @@ fn route_pr_merged(
         config: ctx.config,
     };
     let commit = finalize_commit_for(env, &build.id, &req);
+    // The same commit point as `finalize_merged_build` (debug env hooks only on this path).
+    crate::finalize::fire_env_point(&crate::finalize::FinalizePoint::BeforeCommit);
     match board.commit_build_finalization(ctx.guard, &commit)? {
         Guarded::Fenced => Ok(RouteOutcome::Fenced),
         Guarded::Done(CommitOutcome::Committed { .. }) => {
