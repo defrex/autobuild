@@ -8,8 +8,8 @@ pub fn parse_id(raw: &str) -> Result<u64, AdapterError> {
     let trimmed = raw.trim();
     let digits = if let Some(rest) = trimmed.strip_prefix('#') {
         rest
-    } else if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("gh#") {
-        &trimmed[3..]
+    } else if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "gh#") {
+        rest
     } else {
         trimmed
     };
@@ -24,6 +24,19 @@ pub fn parse_id(raw: &str) -> Result<u64, AdapterError> {
     match digits.parse::<u64>() {
         Ok(n) if n > 0 => Ok(n),
         _ => Err(invalid()),
+    }
+}
+
+/// Strips an ASCII `prefix` matched case-insensitively. Compares bytes and
+/// only slices after a match (which is then on a char boundary), so arbitrary
+/// caller-supplied UTF-8 can never panic here.
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    debug_assert!(prefix.is_ascii());
+    let head = s.as_bytes().get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix.as_bytes()) {
+        s.get(prefix.len()..)
+    } else {
+        None
     }
 }
 
@@ -73,6 +86,20 @@ mod tests {
             "T-25",
             "18446744073709551616",
             "gh42",
+            // Multibyte input must be rejected, never sliced mid-character.
+            "💥",
+            "éé",
+            "é",
+            "ééé",
+            "g💥",
+            "gh💥",
+            "💥42",
+            "gh#💥",
+            "#💥",
+            "#４２",
+            "gh#４２",
+            "ｇｈ#42",
+            "ģh#42",
         ] {
             let err = parse_id(raw).unwrap_err();
             assert_eq!(err.code, ab_ticket_protocol::ERR_INVALID_INPUT, "{raw}");

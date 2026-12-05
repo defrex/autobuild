@@ -295,6 +295,23 @@ mod tests {
     }
 
     #[test]
+    fn multibyte_state_labels_never_split_characters() {
+        let (cfg, report) = with_adapter(json!({"state_labels": {
+            "icebox": "💥",
+            "ready": "AUTOBUILD:éé",
+            "in_progress": "é",
+        }}));
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(cfg.state_labels.icebox, "autobuild:💥");
+        assert_eq!(cfg.state_labels.ready, "AUTOBUILD:éé");
+        assert_eq!(cfg.state_labels.in_progress, "autobuild:é");
+        // A near-miss multibyte prefix is a suffix, not a reserved name.
+        let (cfg, report) = with_adapter(json!({"state_labels": {"ready": "autobuilé:x"}}));
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(cfg.state_labels.ready, "autobuild:autobuilé:x");
+    }
+
+    #[test]
     fn rejects_bad_state_labels() {
         for (labels, needle) in [
             (json!({"ready": ""}), "nonempty"),

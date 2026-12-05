@@ -542,6 +542,62 @@ fn get_pr_and_missing_issue() {
 }
 
 #[test]
+fn multibyte_ids_are_invalid_input_without_http_and_session_survives() {
+    let mut mock = MockRepo::new();
+    mock.add_open("one", &["bug"]);
+    let mut t = harness(mock);
+    t.init(json!({}));
+    // Each of these once panicked by slicing the id at byte 3 mid-character.
+    for raw in ["💥", "éé", "ééé", "gh💥", "g💥", "gh#💥", "#💥", "#４２"] {
+        let (code, msg, _) = t.err("ticket.get", json!({"id": raw}));
+        assert_eq!(code, ERR_INVALID_INPUT, "get {raw}: {msg}");
+        assert!(msg.contains("invalid GitHub ticket id"), "{msg}");
+        let (code, msg, _) = t.err("ticket.update", json!({"id": raw, "title": "x"}));
+        assert_eq!(code, ERR_INVALID_INPUT, "update {raw}: {msg}");
+    }
+    assert_eq!(t.requests(), 0, "invalid ids never reach GitHub");
+    assert!(lock(&t.mock).writes().is_empty());
+
+    // The same session keeps serving requests.
+    let r = t.ok("ticket.get", json!({"id": "#1"}));
+    assert_eq!(r["ticket"]["id"], "#1");
+    let r = t.ok("ticket.update", json!({"id": "gh#1", "title": "renamed"}));
+    assert_eq!(r["ticket"]["title"], "renamed");
+}
+
+#[test]
+fn loop_survives_multibyte_ids() {
+    let line = |id: i64, method: &str, params: Value| {
+        let mut l =
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
+        l.push('\n');
+        l
+    };
+    let input = [
+        line(1, "initialize", init_params(json!({}))),
+        line(2, "ticket.get", json!({"id": "💥"})),
+        line(3, "ticket.update", json!({"id": "éé", "title": "x"})),
+        line(4, "shutdown", json!({})),
+    ]
+    .concat();
+    let out = run_lines(input.as_bytes(), 1024 * 1024);
+    let codes: Vec<(Value, Option<i64>)> = out
+        .iter()
+        .map(|r| (r["id"].clone(), r["error"]["code"].as_i64()))
+        .collect();
+    assert_eq!(
+        codes,
+        vec![
+            (json!(1), None),
+            (json!(2), Some(ERR_INVALID_INPUT)),
+            (json!(3), Some(ERR_INVALID_INPUT)),
+            (json!(4), None),
+        ],
+        "{out:#?}"
+    );
+}
+
+#[test]
 fn list_paginates_past_one_page() {
     let mut mock = MockRepo::new();
     for i in 0..230 {

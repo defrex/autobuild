@@ -344,7 +344,7 @@ When a ticket transitions into eligible **`ready`** state (either via `ab ticket
 ### 5.6 Distribution
 - `ab-tickets-github` is built as a companion binary in the Rust workspace alongside `ab` (a `default-members` entry, so `cargo build --release` produces both), packaged into every GitHub Release archive (`autobuild-v<version>-<target>.tar.gz` containing `ab` and `ab-tickets-github`, both mode `0755`) and every `@defrex/autobuild-<platform>` npm package (`bin/ab` and `bin/ab-tickets-github`). `ab` finds it as a sibling of its own executable first, then on `PATH`.
 - `cargo install --git` and `cargo binstall` currently install only `ab`; GitHub ticket users installing that way must also build or download `ab-tickets-github` (see [ADR 007](../decisions/007-distribution.md)).
-- `ab-tickets-github --version` prints `ab-tickets-github <version>`; any other argument prints usage and exits `2`. The binary is otherwise only meant to be spawned by `ab`.
+- `ab-tickets-github --version` (or `-V`) prints `ab-tickets-github <version>` and `--help` (or `-h`) prints usage to stdout, both exiting `0`; any other argument (or more than one) prints usage to stderr and exits `2`. With no arguments it serves the protocol on stdio; the binary is otherwise only meant to be spawned by `ab`.
 
 ---
 
