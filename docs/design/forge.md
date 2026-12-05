@@ -334,7 +334,17 @@ When a remote PR landing targets an active parent Integration Branch (`ab/<paren
 
 Because the Git child inherits the lock, a Git child that outlives a SIGKILLed or SIGSTOPped executor still excludes writers until it exits. The lock never depends on executor liveness or a TTL. `WorktreeLock` drop closes the fd and never calls `LOCK_UN`, and the lock file is never unlinked. Pid, pgid and start time are written to the lock file only as diagnostics; contention is decided by `flock` alone.
 
+**Fork-window grace (T-76).** Between a sibling thread's `fork` and its child's `exec`, the child briefly holds a copy of every fd of the process, including a `WorktreeLock` that process just dropped. Until the child execs, the old open file description keeps the `flock`, so the process can be refused by its own released lock:
+- the finalizer (step 3) and the local merge retry `flock` on the **same** freshly opened descriptor for a ~100ms grace (`FORK_WINDOW_GRACE`) before treating it as contention;
+- Supervisor admission is single-attempt (no grace, no sleep in the tick). A refused job stays queued for the next tick, and admission escalates only after refusals in two different ticks with no successful acquisition in between.
+
+Contention is still decided by `flock` alone: there is no `LOCK_UN`, no unlink or reopen during the grace, and no diagnostic-based authorization.
+
 **Documented limits:**
+- The fork-window grace is a mitigation, not a guarantee. A child descheduled between `fork` and `exec` for longer than the grace still causes a spurious refusal:
+  - the finalizer retries in 5s, and if the previous holder's diagnostic `started_at` is older than the threshold it can post a false (deduplicated) stale-lock notice;
+  - the local merge fails that call with an error (it does not escalate);
+  - Supervisor admission can still escalate falsely if such a child spans two ticks.
 - A descendant of the Git child that closes its inherited fds and outlives Git is not excluded. Disabling hooks, auto-gc, maintenance and fsmonitor removes the known sources of such descendants.
 - The pre-existing local-merge CLI path holds the lock in-process, so its own Git children do not inherit it. If that CLI process dies, the lock is released even if a Git child survives. This was not widened here and is tracked as a follow-up.
 - The lock serializes Autobuild writers only; it does not stop a human editing the worktree. It makes no claim of process-tree-wide exclusion.

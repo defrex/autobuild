@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -224,6 +224,54 @@ impl TicketWatchWorker {
     }
 }
 
+/// Supervisor admission's worktree-lock grace: none. Admission makes a single attempt (one call to
+/// the nonblocking `flock` helper, no sleep) so N contended queued write jobs never delay a tick; a
+/// spurious refusal (a sibling thread's fork-to-exec window, see `worktree_lock`) costs one tick.
+const ADMISSION_LOCK_GRACE: Duration = Duration::ZERO;
+
+/// T-76: Supervisor admission escalates a worktree-lock refusal only if the same build was already
+/// refused in an EARLIER tick, with no successful acquisition since. A single short fork-to-exec
+/// window normally overlaps one tick, so it no longer yields a stale-lock notice by itself. This is
+/// a mitigation, not a guarantee: a child descheduled between fork and exec for longer than a tick
+/// can still cause refusals in two ticks.
+#[derive(Debug, Default)]
+#[cfg_attr(not(unix), allow(dead_code))] // only Unix admission takes the lock
+struct LockRefusalStrikes {
+    tick: u64,
+    /// Build key → tick of the first refusal of the current streak.
+    first_refused: HashMap<String, u64>,
+}
+
+impl LockRefusalStrikes {
+    /// Start of the admission loop: advances the tick and drops entries whose build has no queued
+    /// write job in this tick's snapshot (a streak needs a continuously queued writer).
+    fn begin_tick<'a>(&mut self, queued_write_builds: impl IntoIterator<Item = &'a str>) {
+        self.tick += 1;
+        if self.first_refused.is_empty() {
+            return;
+        }
+        let live: HashSet<&str> = queued_write_builds.into_iter().collect();
+        self.first_refused.retain(|k, _| live.contains(k.as_str()));
+    }
+
+    /// Records a refusal. `true` (escalation allowed) only if the streak began in an earlier tick;
+    /// same-tick repeats never authorize escalation.
+    fn refused(&mut self, build_key: &str) -> bool {
+        match self.first_refused.get(build_key) {
+            Some(&first) => first < self.tick,
+            None => {
+                self.first_refused.insert(build_key.to_string(), self.tick);
+                false
+            }
+        }
+    }
+
+    /// A successful `flock` resets the streak.
+    fn acquired(&mut self, build_key: &str) {
+        self.first_refused.remove(build_key);
+    }
+}
+
 struct BoundedDedupSet {
     set: HashSet<String>,
     order: VecDeque<String>,
@@ -278,6 +326,8 @@ pub struct Supervisor {
     process_registry: Arc<TurnProcessRegistry>,
     /// Deduplicates "worktree lock held" launch refusals (slug + holder).
     lock_refusals_logged: BoundedDedupSet,
+    /// Cross-tick gate for admission stale-lock escalations (T-76).
+    lock_strikes: LockRefusalStrikes,
 }
 
 impl Supervisor {
@@ -307,6 +357,7 @@ impl Supervisor {
             watch_startup_failures: Arc::new(AtomicUsize::new(0)),
             process_registry: TurnProcessRegistry::new(),
             lock_refusals_logged: BoundedDedupSet::new(256),
+            lock_strikes: LockRefusalStrikes::default(),
         }
     }
 
@@ -1016,6 +1067,13 @@ impl Supervisor {
 
         // 2. Queued specialist jobs
         let queued_jobs = board.list_specialist_jobs(None, Some("queued"))?;
+        // Before the loop, so its early `break`s cannot skip the tick boundary.
+        self.lock_strikes.begin_tick(
+            queued_jobs
+                .iter()
+                .filter(|j| j.write_access)
+                .map(|j| j.build_id.as_str()),
+        );
         for job in queued_jobs {
             if self.active_specialist_count() >= self.config.runtime.max_concurrent_turns {
                 break;
@@ -1193,11 +1251,17 @@ impl Supervisor {
             // treated like `WriteLeaseBusy`: the job stays queued and is retried next tick. The
             // lock is held across the launch tx only; the running turn is then excluded by its
             // `worktree-write` Board lease. Unix only (no lock elsewhere: unchanged behaviour).
+            // A single attempt (`ADMISSION_LOCK_GRACE`); a stale-lock escalation needs refusals
+            // in two different ticks with no success in between (`LockRefusalStrikes`, T-76).
             #[cfg(unix)]
             let _admission_lock = if job.write_access {
-                match crate::worktree_lock::WorktreeLock::try_acquire(&self.repo_root, &build.slug)
-                {
+                match crate::worktree_lock::WorktreeLock::try_acquire_within(
+                    &self.repo_root,
+                    &build.slug,
+                    ADMISSION_LOCK_GRACE,
+                ) {
                     Ok(Some(lock)) => {
+                        self.lock_strikes.acquired(&job.build_id);
                         lock.mark_in_process("specialist-launch");
                         Some(lock)
                     }
@@ -1215,12 +1279,14 @@ impl Supervisor {
                                 job.id, build.slug
                             ));
                         }
-                        crate::finalize::parent::maybe_escalate_stale_lock(
-                            &mut board,
-                            &self.repo_root,
-                            &build.slug,
-                            self.holder.as_deref(),
-                        );
+                        if self.lock_strikes.refused(&job.build_id) {
+                            crate::finalize::parent::maybe_escalate_stale_lock(
+                                &mut board,
+                                &self.repo_root,
+                                &build.slug,
+                                self.holder.as_deref(),
+                            );
+                        }
                         continue;
                     }
                     Err(err) => {
@@ -2614,6 +2680,76 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn admission_lock_grace_is_zero() {
+        // Structural: admission never sleeps on the worktree lock.
+        assert_eq!(ADMISSION_LOCK_GRACE, Duration::ZERO);
+    }
+
+    #[test]
+    fn lock_strikes_same_tick_repeats_never_escalate() {
+        let mut s = LockRefusalStrikes::default();
+        s.begin_tick(["b1", "b1"]);
+        assert!(!s.refused("b1"));
+        assert!(!s.refused("b1"));
+        s.begin_tick(["b1", "b1"]);
+        assert!(s.refused("b1"));
+        assert!(s.refused("b1"));
+    }
+
+    #[test]
+    fn lock_strikes_success_resets_the_streak() {
+        let mut s = LockRefusalStrikes::default();
+        s.begin_tick(["b1"]);
+        assert!(!s.refused("b1"));
+        s.acquired("b1");
+        s.begin_tick(["b1"]);
+        assert!(!s.refused("b1"));
+        s.begin_tick(["b1"]);
+        assert!(s.refused("b1"));
+    }
+
+    #[test]
+    fn lock_strikes_success_then_refusal_in_one_tick_starts_a_new_streak() {
+        let mut s = LockRefusalStrikes::default();
+        s.begin_tick(["b1"]);
+        assert!(!s.refused("b1"));
+        s.begin_tick(["b1", "b1"]);
+        s.acquired("b1");
+        assert!(!s.refused("b1"));
+        s.begin_tick(["b1"]);
+        assert!(s.refused("b1"));
+    }
+
+    #[test]
+    fn lock_strikes_prune_builds_without_a_queued_writer() {
+        let mut s = LockRefusalStrikes::default();
+        s.begin_tick(["b1"]);
+        assert!(!s.refused("b1"));
+        s.begin_tick(["b2"]);
+        s.begin_tick(["b1"]);
+        assert!(
+            !s.refused("b1"),
+            "a pruned streak must not pre-authorize escalation"
+        );
+        s.begin_tick(["b1"]);
+        assert!(s.refused("b1"));
+    }
+
+    #[test]
+    fn lock_strikes_builds_are_independent() {
+        let mut s = LockRefusalStrikes::default();
+        s.begin_tick(["b1", "b2"]);
+        assert!(!s.refused("b1"));
+        s.begin_tick(["b1", "b2"]);
+        assert!(!s.refused("b2"));
+        assert!(s.refused("b1"));
+        s.acquired("b1");
+        s.begin_tick(["b1", "b2"]);
+        assert!(s.refused("b2"));
+        assert!(!s.refused("b1"));
+    }
 
     fn write_toml(dir: &Path, contents: &str) {
         fs::write(dir.join(CONFIG_FILE), contents).unwrap();

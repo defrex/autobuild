@@ -1095,3 +1095,135 @@ fn executor_sigkill_during_parent_git_keeps_writers_out() {
 fn executor_sigstop_during_parent_git_keeps_writers_out() {
     executor_death_during_parent_git(Death::Stop);
 }
+
+/// T-76 fixture for Supervisor admission escalation tests: the child's parent step is completed
+/// first (lock free), so no finalizer pass contends for the lock and only admission can escalate.
+fn admission_fixture() -> Fx {
+    let fx = fixture_with(SUPERVISED_TOML, true);
+    let out = run_exec(&fx.root, None).unwrap();
+    assert_eq!(out.status, RunStatus::Completed, "{out:?}");
+    fx
+}
+
+/// Holds `parent`'s worktree lock from this test process with a diagnostic record that is stale by
+/// construction (no env var or sleep needed). Returns the lock and the pid named in notices.
+fn hold_parent_lock_stale(root: &Path) -> (WorktreeLock, i32) {
+    let lock = WorktreeLock::try_acquire(root, "parent")
+        .unwrap()
+        .expect("the parent lock is free");
+    let pid = std::process::id();
+    // SAFETY: `getpgrp` has no preconditions.
+    let pgid = u32::try_from(unsafe { libc::getpgrp() }).unwrap();
+    lock.write_diag(&autobuild::worktree_lock::LockDiag {
+        pid,
+        pgid,
+        started_at: "2000-01-01T00:00:00Z".into(),
+        holder: "t76-test".into(),
+    })
+    .unwrap();
+    (lock, pid as i32)
+}
+
+/// A second queued parent coder (duplicate writer; `force` bypasses the duplicate-job check).
+fn enqueue_parent_coder_forced(root: &Path) -> String {
+    let mut b = board(root);
+    let parent = b.get_build_by_slug("parent").unwrap().unwrap();
+    b.enqueue_specialist_job(&parent.id, "coder", None, "implement", true, true)
+        .unwrap()
+        .id
+}
+
+fn supervisor(root: &Path) -> autobuild::supervisor::Supervisor {
+    let buffer = Arc::new(autobuild::supervisor::SupervisorLogBuffer::new(1000));
+    let log_path = root.join(".autobuild").join("t76-supervisor.log");
+    let mut sup = autobuild::supervisor::Supervisor::with_log_sink(
+        root.to_path_buf(),
+        autobuild::config::Config::load(root).unwrap(),
+        autobuild::supervisor::SupervisorLogSink::buffered(buffer, log_path),
+    );
+    sup.startup().unwrap();
+    sup
+}
+
+/// T-76: a single admission refusal (possibly a sibling thread's fork-to-exec window) never
+/// escalates, even when two queued writers of one build are both refused in the same tick; only a
+/// refusal in a later tick does, and then exactly once.
+#[test]
+fn admission_lock_escalation_needs_refusals_in_two_ticks() {
+    let fx = admission_fixture();
+    let root = fx.root.clone();
+    let job_a = enqueue_parent_coder(&root);
+    let job_b = enqueue_parent_coder_forced(&root);
+    assert_ne!(job_a, job_b, "two distinct writer jobs");
+    assert_eq!(job_status(&root, &job_a), "queued");
+    assert_eq!(job_status(&root, &job_b), "queued");
+    let (_lock, pid) = hold_parent_lock_stale(&root);
+
+    let mut sup = supervisor(&root);
+    assert_eq!(escalations(&root, pid), 0, "startup does not escalate");
+    sup.tick_once().unwrap();
+    assert_eq!(
+        escalations(&root, pid),
+        0,
+        "tick 1: two same-tick refusals never escalate"
+    );
+    assert_eq!(job_status(&root, &job_a), "queued");
+    assert_eq!(job_status(&root, &job_b), "queued");
+    assert_eq!(coder_turns(&root), 0);
+
+    sup.tick_once().unwrap();
+    assert_eq!(
+        escalations(&root, pid),
+        1,
+        "tick 2: refused again ⇒ one notice"
+    );
+    for tick in 3..=4 {
+        sup.tick_once().unwrap();
+        assert_eq!(escalations(&root, pid), 1, "tick {tick}: deduplicated");
+    }
+    assert_eq!(coder_turns(&root), 0, "no writer launched while held");
+}
+
+/// T-76: a successful admission acquisition resets the escalation streak, so the next refusal is
+/// again a first strike.
+#[test]
+fn admission_lock_success_resets_escalation_gate() {
+    let fx = admission_fixture();
+    let root = fx.root.clone();
+    let job_a = enqueue_parent_coder(&root);
+    let (lock, pid) = hold_parent_lock_stale(&root);
+
+    let mut sup = supervisor(&root);
+    sup.tick_once().unwrap();
+    assert_eq!(escalations(&root, pid), 0, "tick 1: first strike");
+    assert_eq!(job_status(&root, &job_a), "queued");
+
+    drop(lock);
+    sup.tick_once().unwrap();
+    assert_ne!(
+        job_status(&root, &job_a),
+        "queued",
+        "tick 2 acquires the lock and launches"
+    );
+    // Enqueued before any later admission tick, so `begin_tick` pruning (no queued writer) cannot
+    // reset the streak by itself: only the tick-2 acquisition may.
+    let job_b = enqueue_parent_coder_forced(&root);
+    assert!(
+        wait_until(Duration::from_secs(10), || job_status(&root, &job_a)
+            != "running"),
+        "the launched no-op turn finishes"
+    );
+    assert_eq!(job_status(&root, &job_b), "queued");
+    let (_lock, pid2) = hold_parent_lock_stale(&root);
+    assert_eq!(pid2, pid);
+
+    sup.tick_once().unwrap();
+    assert_eq!(
+        escalations(&root, pid),
+        0,
+        "tick 3: first strike after the reset"
+    );
+    assert_eq!(job_status(&root, &job_b), "queued");
+    sup.tick_once().unwrap();
+    assert_eq!(escalations(&root, pid), 1, "tick 4: second-tick refusal");
+}

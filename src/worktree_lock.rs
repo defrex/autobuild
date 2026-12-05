@@ -21,15 +21,47 @@
 //! parent fast-forwards run with hooks, auto-gc, maintenance and fsmonitor disabled so a plain
 //! `--ff-only` has no such descendant.
 //!
+//! ## Fork-window self-refusals (T-76)
+//!
+//! `std` opens the lock file with `O_CLOEXEC`, but between a sibling thread's `fork` and its
+//! child's `exec` the child still holds a copy of *every* fd of this process, including a
+//! `WorktreeLock` this process just dropped. Until that child execs (closing the copy), the old
+//! description keeps the `flock`, and a fresh acquisition by this same process is refused.
+//! [`WorktreeLock::try_acquire`] therefore retries `flock` on the **same** freshly opened `File`
+//! for [`FORK_WINDOW_GRACE`] before reporting contention ([`WorktreeLock::try_acquire_within`]
+//! takes an explicit grace; Supervisor admission passes `Duration::ZERO`). Contention is still
+//! decided by `flock` alone: no `LOCK_UN`, no unlink or reopen, no diagnostic-based authorization.
+//!
+//! The grace **mitigates, and does not eliminate,** these transient self-refusals: a child stuck
+//! between `fork` and `exec` for longer than the grace still causes one. A residual spurious
+//! refusal has these consequences:
+//! - the parent **finalizer** step retries with backoff; if the previous holder's diagnostic
+//!   record is older than the escalation threshold it can post a (deduplicated) false stale-lock
+//!   notice, because it calls `maybe_escalate_stale_lock` on every refusal;
+//! - the **local merge** (`ab merge` into a parent) fails that call with an error (it does not
+//!   escalate);
+//! - **Supervisor admission** (zero grace, a single attempt) leaves the job queued for the next
+//!   tick and escalates only after refusals in two different ticks with no successful
+//!   acquisition in between (see `LockRefusalStrikes` in `supervisor.rs`).
+//!
 //! Unix only: on other platforms [`WorktreeLock::try_acquire`] returns an `Unsupported` error and
 //! callers keep their pre-lock behaviour (see [`supported`]).
 
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+
+/// How long [`WorktreeLock::try_acquire`] keeps retrying a refused `flock` on the same open file
+/// before reporting contention: long enough to ride out a sibling thread's fork-to-exec window
+/// (see the module docs), short enough to be negligible for the finalizer and local merge.
+pub const FORK_WINDOW_GRACE: Duration = Duration::from_millis(100);
+
+/// Sleep between grace retries (capped at the remaining grace).
+const GRACE_POLL: Duration = Duration::from_millis(2);
 
 /// Whether this platform provides the lock (`flock(2)`).
 pub const fn supported() -> bool {
@@ -72,14 +104,46 @@ impl WorktreeLock {
             .join(format!("worktree-{slug}.lock"))
     }
 
-    /// Non-blocking exclusive acquisition. `Ok(None)` ⇒ another open file description (in this
-    /// or any process) holds it.
+    /// Exclusive acquisition with the [`FORK_WINDOW_GRACE`]. `Ok(None)` ⇒ another open file
+    /// description (in this or any process) still held it after the grace. Blocks for up to about
+    /// the grace under genuine contention.
     pub fn try_acquire(repo_root: &Path, slug: &str) -> Result<Option<Self>> {
-        Self::try_acquire_path(&Self::lock_path(repo_root, slug))
+        Self::try_acquire_within(repo_root, slug, FORK_WINDOW_GRACE)
     }
 
     /// [`Self::try_acquire`] for an explicit path.
     pub fn try_acquire_path(path: &Path) -> Result<Option<Self>> {
+        Self::try_acquire_path_within(path, FORK_WINDOW_GRACE)
+    }
+
+    /// Exclusive acquisition that retries a refused `flock` on the same open file until `grace`
+    /// has elapsed. `grace == Duration::ZERO` is a single attempt with no sleep (one call to the
+    /// nonblocking `flock` helper, which itself only retries `EINTR`). `Ok(None)` ⇒ still held by
+    /// another open file description when the grace ran out; errors are never retried.
+    pub fn try_acquire_within(
+        repo_root: &Path,
+        slug: &str,
+        grace: Duration,
+    ) -> Result<Option<Self>> {
+        Self::try_acquire_path_within(&Self::lock_path(repo_root, slug), grace)
+    }
+
+    /// [`Self::try_acquire_within`] for an explicit path.
+    pub fn try_acquire_path_within(path: &Path, grace: Duration) -> Result<Option<Self>> {
+        Self::try_acquire_path_observed(path, grace, &mut |_| {})
+    }
+
+    /// The acquisition loop. Opens the file **once**, then attempts `flock(LOCK_EX | LOCK_NB)`;
+    /// after every refused attempt it calls `on_refused(attempt)` (0-based) and then either
+    /// returns `Ok(None)` (the grace has elapsed) or sleeps `min(GRACE_POLL, remaining)` and
+    /// attempts again on the same `File`. A refused call therefore always takes at least `grace`.
+    /// `Err` (open or `flock` failure) returns immediately without calling `on_refused`.
+    /// `on_refused` is a test seam: it lets tests order events after an observed refusal.
+    fn try_acquire_path_observed(
+        path: &Path,
+        grace: Duration,
+        on_refused: &mut dyn FnMut(u32),
+    ) -> Result<Option<Self>> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("failed to create {}", dir.display()))?;
@@ -92,15 +156,29 @@ impl WorktreeLock {
             .truncate(false)
             .open(path)
             .with_context(|| format!("failed to open lock file {}", path.display()))?;
-        if !flock_exclusive_nonblocking(&file)
-            .with_context(|| format!("flock({}) failed", path.display()))?
-        {
-            return Ok(None);
+        let deadline = Instant::now().checked_add(grace);
+        let mut attempt: u32 = 0;
+        loop {
+            if flock_exclusive_nonblocking(&file)
+                .with_context(|| format!("flock({}) failed", path.display()))?
+            {
+                return Ok(Some(Self {
+                    file,
+                    path: path.to_path_buf(),
+                }));
+            }
+            on_refused(attempt);
+            let now = Instant::now();
+            let remaining = match deadline {
+                Some(deadline) => deadline.saturating_duration_since(now),
+                None => GRACE_POLL, // an unrepresentable deadline: retry indefinitely
+            };
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            std::thread::sleep(GRACE_POLL.min(remaining));
+            attempt = attempt.saturating_add(1);
         }
-        Ok(Some(Self {
-            file,
-            path: path.to_path_buf(),
-        }))
     }
 
     pub fn path(&self) -> &Path {
@@ -202,16 +280,66 @@ fn current_pgid() -> Option<u32> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::process::{Child, Command, ExitStatus, Stdio};
+
+    /// Generous watchdog for steps that only wait on the kernel / a child we already released.
+    /// Not a scheduler-independent bound (no finite timeout is).
+    const WATCHDOG: Duration = Duration::from_secs(30);
+
+    /// Owns a spawned child from the moment `spawn` returns: `Drop` SIGKILLs and reaps it, so no
+    /// panic path leaks a process.
+    struct ChildGuard(Option<Child>);
+
+    impl ChildGuard {
+        fn child(&mut self) -> &mut Child {
+            self.0.as_mut().expect("child already reaped")
+        }
+
+        /// Polls `try_wait` until the child exits or the watchdog expires (then panics; `Drop`
+        /// kills and reaps).
+        fn wait_bounded(&mut self, limit: Duration) -> ExitStatus {
+            let start = Instant::now();
+            loop {
+                if let Some(status) = self.child().try_wait().expect("try_wait") {
+                    self.0 = None;
+                    return status;
+                }
+                assert!(
+                    start.elapsed() < limit,
+                    "child did not exit within {limit:?}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
 
     #[test]
     fn second_open_in_same_process_conflicts_and_drop_releases() {
         let dir = tempfile::tempdir().unwrap();
         let a = WorktreeLock::try_acquire(dir.path(), "p").unwrap().unwrap();
+        let start = Instant::now();
         assert!(
             WorktreeLock::try_acquire(dir.path(), "p")
                 .unwrap()
                 .is_none()
         );
+        let elapsed = start.elapsed();
+        // Deterministic lower bound: the production entry point applies the grace.
+        assert!(
+            elapsed >= FORK_WINDOW_GRACE,
+            "a refused try_acquire must retry for the grace (took {elapsed:?})"
+        );
+        // Watchdog only (not a scheduler-independent bound): the refusal does not hang.
+        assert!(elapsed < WATCHDOG, "refusal took {elapsed:?}");
         a.mark_in_process("test");
         let diag = WorktreeLock::read_diag(dir.path(), "p").unwrap();
         assert_eq!(diag.pid, std::process::id());
@@ -228,5 +356,148 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    /// Structural guarantee Supervisor admission relies on: zero grace is one attempt (one call to
+    /// the nonblocking `flock` helper) and no sleep.
+    #[test]
+    fn zero_grace_is_a_single_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = WorktreeLock::try_acquire(dir.path(), "p").unwrap().unwrap();
+        let mut attempts = Vec::new();
+        let got = WorktreeLock::try_acquire_path_observed(a.path(), Duration::ZERO, &mut |n| {
+            attempts.push(n)
+        })
+        .unwrap();
+        assert!(got.is_none(), "a live holder must refuse");
+        assert_eq!(
+            attempts,
+            vec![0],
+            "zero grace must make exactly one attempt"
+        );
+    }
+
+    /// T-76 regression: our own dropped lock can stay held through a child that inherited the open
+    /// file description (as a sibling thread's fork-to-exec window does). The grace must acquire
+    /// once that reference goes away.
+    ///
+    /// Ordering: the child exits only on stdin EOF, and EOF is delivered from inside the
+    /// `on_refused` callback for attempt 0, i.e. only after that attempt has returned
+    /// `EWOULDBLOCK` against the live inherited reference. A single-attempt implementation
+    /// therefore returns `None` regardless of scheduling. The passing path only needs the child to
+    /// exit and the kernel to close its fd within the (watchdog) grace.
+    #[test]
+    fn grace_reacquires_after_inherited_ofd_reference_is_released() {
+        use std::os::unix::process::CommandExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let a = WorktreeLock::try_acquire(dir.path(), "p").unwrap().unwrap();
+        let path = a.path().to_owned();
+        let fd = a.raw_fd();
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "read _; exit 0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: runs in the forked child before `exec` and only calls the async-signal-safe,
+        // allocation-free `fcntl`; `a` (and so `fd`) stays open in the parent across `spawn`.
+        unsafe {
+            cmd.pre_exec(move || {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        // `spawn` returns only after the child's `exec` succeeded: it now holds our description.
+        let mut guard = ChildGuard(Some(cmd.spawn().expect("spawn /bin/sh")));
+        // Declared after `guard`, so unwinding drops it first (EOF), then kills and reaps.
+        let mut stdin = guard.child().stdin.take();
+        assert!(stdin.is_some(), "piped stdin");
+
+        // Our fd is closed; the lock is now held only through the child's inherited fd.
+        drop(a);
+
+        let mut released = false;
+        let mut later_refusals = 0u32;
+        let got = WorktreeLock::try_acquire_path_observed(&path, WATCHDOG, &mut |attempt| {
+            if attempt == 0 {
+                assert!(
+                    guard.child().try_wait().unwrap().is_none(),
+                    "child alive at first refusal"
+                );
+                released = true;
+                drop(stdin.take()); // EOF: the shell exits and the kernel closes its fd.
+            } else {
+                later_refusals += 1;
+            }
+        })
+        .unwrap();
+        assert!(
+            released,
+            "attempt 0 must be refused by the inherited reference"
+        );
+        assert!(
+            got.is_some(),
+            "grace must acquire once the inherited reference is released \
+             ({later_refusals} refusals after the release)"
+        );
+        let status = guard.wait_bounded(WATCHDOG);
+        assert!(
+            status.success(),
+            "child must exit from our EOF, got {status:?}"
+        );
+    }
+
+    /// Supplemental, probabilistic: re-acquire right after drop while sibling threads fork/exec
+    /// continuously (the real-world window). It can pass on unfixed code; the deterministic proof
+    /// is `grace_reacquires_after_inherited_ofd_reference_is_released`.
+    #[test]
+    fn reacquire_after_drop_survives_concurrent_fork_exec() {
+        use std::os::unix::process::CommandExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// Sets the stop flag on every exit path, before the scope joins the spawners.
+        struct StopOnDrop<'a>(&'a AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let _stop_guard = StopOnDrop(&stop);
+            for _ in 0..4 {
+                let stop = &stop;
+                scope.spawn(move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        let mut cmd = Command::new("true");
+                        cmd.stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null());
+                        // SAFETY: a no-op pre_exec (forces the fork + exec path).
+                        unsafe {
+                            cmd.pre_exec(|| Ok(()));
+                        }
+                        if let Ok(mut child) = cmd.spawn() {
+                            let _ = child.wait();
+                        }
+                    }
+                });
+            }
+            for i in 0..300 {
+                let lock = WorktreeLock::try_acquire(dir.path(), "p")
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("iteration {i}: acquire refused"));
+                drop(lock);
+            }
+        });
     }
 }
