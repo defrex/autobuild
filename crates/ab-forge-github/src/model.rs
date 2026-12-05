@@ -231,6 +231,17 @@ pub enum Item {
     Pending,
 }
 
+/// Whether a PR comment/review body carries the Autobuild agent attribution
+/// (`docs/design/forge.md` §7.1): after trimming leading whitespace (blank
+/// lines included), only the first line counts, and it must start with the
+/// visible tag `🤖 Autobuild` or contain the hidden `<!-- autobuild -->`
+/// marker. Both literals match exactly (case-sensitive). Callers pass the
+/// full body, never the truncated excerpt.
+pub fn is_agent_authored(body: &str) -> bool {
+    let first = body.trim_start().lines().next().unwrap_or("");
+    first.starts_with("🤖 Autobuild") || first.contains("<!-- autobuild -->")
+}
+
 fn excerpt(body: &str) -> String {
     body.trim().chars().take(EXCERPT_CAP).collect()
 }
@@ -277,6 +288,7 @@ pub fn review_item(kind: ListKind, v: &Value, cx: &ItemCtx<'_>) -> Option<Item> 
             .unwrap_or_default()
             .to_owned(),
         author_is_bot: is_bot(user),
+        agent_authored: is_agent_authored(&body),
         body_excerpt: excerpt(&body),
         url: s(v, "html_url"),
     };
@@ -505,5 +517,79 @@ mod tests {
         };
         assert_eq!(id, "review_comment:6");
         assert!(review_item(ListKind::Reviews, &json!({"state": "APPROVED"}), &cx).is_none());
+    }
+
+    #[test]
+    fn agent_attribution_detection() {
+        for body in [
+            "🤖 Autobuild · lead · t-1\nbody",
+            "  \n\t🤖 Autobuild · coder · x",
+            "<!-- autobuild -->\nFixed in abc",
+            "Fixed <!-- autobuild -->",
+            "🤖 Autobuild · lead · t-1\r\nbody",
+            "<!-- autobuild -->\r\nFixed",
+        ] {
+            assert!(is_agent_authored(body), "expected tagged: {body:?}");
+        }
+        for body in [
+            "please fix",
+            "> 🤖 Autobuild · lead · x\n\nI disagree",
+            "LGTM\n🤖 Autobuild · lead · x",
+            "hi\n<!-- autobuild -->",
+            "",
+            "   \n  ",
+            "🤖 autobuild · lead · x",
+            "<!-- Autobuild -->",
+        ] {
+            assert!(!is_agent_authored(body), "expected untagged: {body:?}");
+        }
+    }
+
+    #[test]
+    fn review_items_flag_agent_authored_same_login() {
+        let cx = ItemCtx {
+            build_id: "b1",
+            branch: "ab/x",
+            pr_number: 7,
+            pr_url: "https://github.com/o/r/pull/7",
+        };
+        let alice = json!({"login": "alice", "type": "User"});
+        let emit = |kind, v: Value| match review_item(kind, &v, &cx).unwrap() {
+            Item::Emit { event, .. } => event,
+            other => panic!("expected emit, got {other:?}"),
+        };
+        let visible = emit(
+            ListKind::Reviews,
+            json!({"id": 10, "state": "COMMENTED", "user": alice,
+                   "body": "🤖 Autobuild · lead · x\nAddressed"}),
+        );
+        assert!(visible.agent_authored);
+        assert!(!visible.author_is_bot);
+        assert_eq!(visible.author, "alice");
+        let hidden = emit(
+            ListKind::IssueComments,
+            json!({"id": 11, "user": alice, "body": "<!-- autobuild -->\nFixed in abc"}),
+        );
+        assert!(hidden.agent_authored);
+        let human = emit(
+            ListKind::ReviewComments,
+            json!({"id": 12, "user": alice, "body": "please rename this"}),
+        );
+        assert!(!human.agent_authored);
+        let quote = emit(
+            ListKind::IssueComments,
+            json!({"id": 13, "user": alice,
+                   "body": "> 🤖 Autobuild · lead · x\n\nI disagree"}),
+        );
+        assert!(!quote.agent_authored);
+        // Detection runs on the full body, before excerpt truncation.
+        let long = emit(
+            ListKind::IssueComments,
+            json!({"id": 14, "user": alice,
+                   "body": format!("{} <!-- autobuild -->\nrest", "x".repeat(1500))}),
+        );
+        assert!(long.agent_authored);
+        assert_eq!(long.body_excerpt.chars().count(), EXCERPT_CAP);
+        assert!(!long.body_excerpt.contains("<!-- autobuild -->"));
     }
 }

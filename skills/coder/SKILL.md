@@ -30,6 +30,7 @@ If none holds, use the local flow (commit + `ab verify`; never push or open a PR
 - **Open the PR only if assigned:** `gh pr create --base <target> --head ab/<slug>` with a clear summary, verification evidence (`HEAD` SHA and Verify Receipt ID), and a ticket reference (e.g. `Closes #N`). Then record it with `ab build update --pr <url>`.
 - **CI fix loop:** inspect with `gh run view <run-id> --log-failed`, fix, commit, re-run `ab verify`, and push.
 - **Review feedback:** after addressing a comment (`gh pr view <url> --comments`), reply on the PR saying what changed.
+- **Tag every PR comment and review.** You post with the same `gh` identity as the human, so the first line of every comment, reply, or review body you post on a PR (`gh pr comment`, `gh pr review`, `gh api` replies) must be `🤖 Autobuild · coder · <slug>` (`<slug>` is the build slug). If the repository's instructions (e.g. `AGENTS.md` / `CLAUDE.md`) turn off visible agent identification, make the first line `<!-- autobuild -->` instead. Never post untagged, and never submit an empty-body review (always pass `--body`): Autobuild records tagged posts without relaying them to the Board, so your own comments never come back as new reviews that wake the Lead.
 - Include the pushed SHA and PR URL in your `#build-<slug>` report.
 
 ## Scratch Experiments with `ab`

@@ -763,15 +763,71 @@ mod tests {
         // pins the prompt-side assumption this gate rests on.
     }
 
+    /// Every role's repo-vendored copy (`.agents/skills/ab-<role>`) stays byte-for-byte equal to
+    /// the shipped canonical skill (`skills/<role>`), which is what `default_skill_content` embeds.
     #[test]
-    fn reconciler_skill_copies_match() {
-        let canonical = include_str!("../skills/reconciler/SKILL.md");
-        let vendored = include_str!("../.agents/skills/ab-reconciler/SKILL.md");
-        assert_eq!(
-            canonical, vendored,
-            "skills/reconciler/SKILL.md and .agents/skills/ab-reconciler/SKILL.md must stay byte-for-byte identical"
-        );
-        assert_eq!(Some(canonical), default_skill_content("reconciler"));
+    fn all_skill_copies_match_canonical() {
+        let vendored = [
+            (
+                "director",
+                include_str!("../.agents/skills/ab-director/SKILL.md"),
+            ),
+            ("lead", include_str!("../.agents/skills/ab-lead/SKILL.md")),
+            (
+                "planner",
+                include_str!("../.agents/skills/ab-planner/SKILL.md"),
+            ),
+            (
+                "plan-reviewer",
+                include_str!("../.agents/skills/ab-plan-reviewer/SKILL.md"),
+            ),
+            ("coder", include_str!("../.agents/skills/ab-coder/SKILL.md")),
+            (
+                "code-reviewer",
+                include_str!("../.agents/skills/ab-code-reviewer/SKILL.md"),
+            ),
+            (
+                "tester",
+                include_str!("../.agents/skills/ab-tester/SKILL.md"),
+            ),
+            (
+                "reconciler",
+                include_str!("../.agents/skills/ab-reconciler/SKILL.md"),
+            ),
+        ];
+        let roles: Vec<&str> = vendored.iter().map(|(r, _)| *r).collect();
+        assert_eq!(roles, ALL_ROLES, "cover every role");
+        for (role, copy) in vendored {
+            assert_eq!(
+                Some(copy),
+                default_skill_content(role),
+                "skills/{role}/SKILL.md and .agents/skills/ab-{role}/SKILL.md must stay byte-for-byte identical"
+            );
+        }
+    }
+
+    /// forge.md §7.1: every role that posts on PRs tags its posts so the host can drop them.
+    #[test]
+    fn forge_skills_require_agent_attribution() {
+        for role in ["lead", "coder", "reconciler", "director"] {
+            let skill = default_skill_content(role).unwrap();
+            for phrase in [
+                "**Tag every PR comment and review.**",
+                &format!("`🤖 Autobuild · {role} · <slug>`"),
+                "`<!-- autobuild -->`",
+                "turn off visible agent identification",
+                "Never post untagged",
+                "always pass `--body`",
+            ] {
+                assert!(skill.contains(phrase), "{role} skill missing `{phrase}`");
+            }
+            assert_forge_sop_repo_agnostic(role, skill);
+        }
+        // The literals must be the ones the adapter matches on.
+        let model = include_str!("../crates/ab-forge-github/src/model.rs");
+        assert!(model.contains(r#"first.starts_with("🤖 Autobuild")"#));
+        assert!(model.contains(r#"first.contains("<!-- autobuild -->")"#));
+        assert!(include_str!("forge/router.rs").contains("ev.agent_authored"));
     }
 
     #[test]

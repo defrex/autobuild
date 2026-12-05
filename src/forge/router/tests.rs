@@ -115,6 +115,67 @@ fn review_neutralizes_mentions_dedupes_and_suppresses_bots() {
     assert!(board.forge_event_seen("review:42:bot1").unwrap());
 }
 
+/// forge.md §7.1: agent-tagged posts share the human's login and are always
+/// recorded silently, independent of `ignore_bot_comments`.
+#[test]
+fn review_agent_authored_is_recorded_silently_even_without_bot_filter() {
+    let (_d, mut board, _b) = setup();
+    let mut h = Harness::new();
+    h.config.forge.github.ignore_bot_comments = false;
+    let mut diag = DiagState::default();
+    let by_alice = |id: &str, agent: bool, text: &str| {
+        ForgeEvent::PrReview(EventPrReview {
+            branch: "ab/feat".into(),
+            pr_number: Some(42),
+            event_id: id.into(),
+            kind: ReviewKind::Comment,
+            author: "alice".into(),
+            agent_authored: agent,
+            body_excerpt: text.into(),
+            ..Default::default()
+        })
+    };
+    assert_eq!(
+        route(
+            &mut board,
+            &h,
+            None,
+            &mut diag,
+            by_alice("a1", true, "🤖 Autobuild · lead · feat Addressed")
+        ),
+        RouteOutcome::Routed
+    );
+    assert!(bodies(&board, "build-feat").is_empty());
+    assert!(bodies(&board, "director").is_empty());
+    assert_eq!(wake_count(&board, "lead:feat"), 0);
+    assert_eq!(wake_count(&board, "director"), 0);
+    assert!(board.forge_event_seen("review:42:a1").unwrap());
+
+    // A human comment from the same login still wakes the Lead.
+    route(
+        &mut board,
+        &h,
+        None,
+        &mut diag,
+        by_alice("h1", false, "please rename this"),
+    );
+    let posts = bodies(&board, "build-feat");
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert!(posts[0].contains("please rename this"));
+    assert_eq!(wake_count(&board, "lead:feat"), 1);
+
+    // Replaying the agent event stays silent.
+    route(
+        &mut board,
+        &h,
+        None,
+        &mut diag,
+        by_alice("a1", true, "🤖 Autobuild · lead · feat Addressed"),
+    );
+    assert_eq!(bodies(&board, "build-feat").len(), 1);
+    assert_eq!(wake_count(&board, "lead:feat"), 1);
+}
+
 #[test]
 fn ci_status_posts_once_per_key_and_merges_when_ready() {
     let (_d, mut board, b) = setup();

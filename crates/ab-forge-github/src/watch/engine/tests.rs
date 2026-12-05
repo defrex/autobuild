@@ -530,6 +530,72 @@ fn reviews_comments_bot_tagging_and_order() {
     assert!(h.events().is_empty());
 }
 
+/// forge.md §7.1: agent posts share the human's login; the adapter still
+/// emits them, flagged `agent_authored` from the full body's first line.
+#[test]
+fn agent_authored_flag_on_wire() {
+    let m = MockForge::new();
+    m.state().pulls.insert(1, pull(1, "ab/b", "h1"));
+    let mut h = harness(m, vec![]);
+    h.mock.state().issue_comments.insert(
+        1,
+        vec![
+            comment(
+                40,
+                "🤖 Autobuild · lead · b\nAddressed in abc1234",
+                "alice",
+                "User",
+                "2026-01-01T00:00:01Z",
+            ),
+            comment(
+                41,
+                "<!-- autobuild -->\nFixed",
+                "alice",
+                "User",
+                "2026-01-01T00:00:02Z",
+            ),
+            comment(42, "please fix", "alice", "User", "2026-01-01T00:00:03Z"),
+            comment(
+                43,
+                "> 🤖 Autobuild · lead · b\n\nI disagree",
+                "alice",
+                "User",
+                "2026-01-01T00:00:04Z",
+            ),
+        ],
+    );
+    h.set_tracked(vec![tb("b", "ab/b", Some(1))]);
+    h.cycle();
+    let ev = h.events();
+    let reviews: Vec<&Value> = ev
+        .iter()
+        .filter(|e| e["method"] == "event.pr_review")
+        .collect();
+    let ids: Vec<&str> = reviews
+        .iter()
+        .map(|e| e["params"]["event_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "issue_comment:40",
+            "issue_comment:41",
+            "issue_comment:42",
+            "issue_comment:43"
+        ]
+    );
+    let flags: Vec<bool> = reviews
+        .iter()
+        .map(|e| e["params"]["agent_authored"].as_bool().unwrap())
+        .collect();
+    assert_eq!(flags, vec![true, true, false, false]);
+    assert!(
+        reviews
+            .iter()
+            .all(|e| e["params"]["author_is_bot"] == false && e["params"]["author"] == "alice")
+    );
+}
+
 /// Live mode: dismissed reviews and empty `COMMENTED` wrappers are marked
 /// seen, so a wrapper later edited to gain text is never surfaced as new.
 #[test]
