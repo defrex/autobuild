@@ -230,6 +230,11 @@ impl fmt::Debug for HttpTransport {
     }
 }
 
+/// Connect timeout of every [`HttpTransport`] request.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Whole-request timeout of every [`HttpTransport`] request (connect, send and body read).
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
 impl HttpTransport {
     // ring is chosen deliberately over ureq's default aws-lc-rs: it needs no
     // cmake/C toolchain beyond `cc`, so static musl and macOS release builds
@@ -245,8 +250,8 @@ impl HttpTransport {
         let mut builder = Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_global(Some(Duration::from_secs(60)))
+            .timeout_connect(Some(CONNECT_TIMEOUT))
+            .timeout_global(Some(REQUEST_TIMEOUT))
             .tls_config(tls);
         if !config.use_env_proxy {
             builder = builder.proxy(None);

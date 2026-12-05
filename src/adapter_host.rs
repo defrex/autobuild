@@ -112,6 +112,53 @@ impl fmt::Display for SessionStopped {
 
 impl std::error::Error for SessionStopped {}
 
+/// Which half of a JSON-RPC exchange ran out of time (see [`RpcTimedOut`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RpcTimeoutPhase {
+    /// Writing the request to the adapter's stdin did not complete before the deadline.
+    Write,
+    /// The request was written but no response arrived before the deadline.
+    Response,
+}
+
+/// A request timed out before the host saw its outcome.
+///
+/// Neither phase proves the adapter did not act: [`StdinWriter::write`] waits for the writer
+/// thread's acknowledgement, and `write_all`/`flush` can complete (and the adapter read and act
+/// on the request) before the waiting thread observes it. Callers for which "maybe applied"
+/// matters (`pr.merge`) detect it with `err.downcast_ref::<RpcTimedOut>()`; the Display text is
+/// unchanged from the untyped errors it replaced.
+#[derive(Debug)]
+pub(crate) struct RpcTimedOut {
+    pub method: String,
+    /// Diagnostic only today: both phases are "maybe applied" for every caller.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub phase: RpcTimeoutPhase,
+    message: String,
+}
+
+impl RpcTimedOut {
+    pub(crate) fn new(
+        method: impl Into<String>,
+        phase: RpcTimeoutPhase,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            method: method.into(),
+            phase,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for RpcTimedOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RpcTimedOut {}
+
 /// Minimal view of an adapter's `initialize` result needed by the host.
 pub(crate) trait InitInfo {
     fn protocol_version(&self) -> u32;
@@ -503,10 +550,16 @@ fn send_request_line<P: Serialize>(
     let bytes = encode_request(id, method, params)?;
     match stdin.write(bytes, deadline, stop) {
         Ok(()) => Ok(()),
-        Err(StdinWriteError::TimedOut) => Err(anyhow!(
-            "timed out writing JSON-RPC `{method}` request to {} stdin (adapter is not reading its input)",
-            label.kind
-        )),
+        // Typed so `pr.merge` callers can tell "maybe delivered" apart (see [`RpcTimedOut`]).
+        Err(StdinWriteError::TimedOut) => Err(RpcTimedOut::new(
+            method,
+            RpcTimeoutPhase::Write,
+            format!(
+                "timed out writing JSON-RPC `{method}` request to {} stdin (adapter is not reading its input)",
+                label.kind
+            ),
+        )
+        .into()),
         Err(StdinWriteError::Stopped) => Err(SessionStopped {
             method: method.to_string(),
         }
@@ -561,6 +614,20 @@ struct WaitCtx<'a> {
     stop: Option<&'a AtomicBool>,
 }
 
+fn response_timed_out(ctx: &WaitCtx<'_>, method: &str) -> anyhow::Error {
+    RpcTimedOut::new(
+        method,
+        RpcTimeoutPhase::Response,
+        format!(
+            "timed out waiting for {} `{}` response to `{method}`{}",
+            ctx.label.kind,
+            ctx.adapter_label,
+            format_stderr_suffix(ctx.stderr_ring)
+        ),
+    )
+    .into()
+}
+
 fn wait_for_rpc_response<R: DeserializeOwned, E>(
     ctx: &WaitCtx<'_>,
     expected_id: u64,
@@ -572,10 +639,7 @@ fn wait_for_rpc_response<R: DeserializeOwned, E>(
     loop {
         let now = Instant::now();
         if now >= ctx.deadline {
-            bail!(
-                "timed out waiting for {kind} `{adapter_label}` response to `{method}`{}",
-                format_stderr_suffix(ctx.stderr_ring)
-            );
+            return Err(response_timed_out(ctx, method));
         }
         let remaining = ctx.deadline.saturating_duration_since(now);
         let slice = match ctx.stop {
@@ -594,10 +658,7 @@ fn wait_for_rpc_response<R: DeserializeOwned, E>(
                 if Instant::now() < ctx.deadline {
                     continue;
                 }
-                bail!(
-                    "timed out waiting for {kind} `{adapter_label}` response to `{method}`{}",
-                    format_stderr_suffix(ctx.stderr_ring)
-                );
+                return Err(response_timed_out(ctx, method));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(AdapterExited(format!(
@@ -699,22 +760,38 @@ impl SessionIo<'_> {
         params: &P,
         adapter_name: &str,
     ) -> Result<R> {
+        self.rpc_until(method, params, adapter_name, self.deadline)
+    }
+
+    /// Like [`Self::rpc`], but bounded by its own deadline instead of the session's: one fresh
+    /// `Instant::now() + timeout`, taken when this is called (so it covers request serialization
+    /// and write as well as the response wait). Stop-awareness is unchanged.
+    pub(crate) fn rpc_within<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &P,
+        adapter_name: &str,
+        timeout: Duration,
+    ) -> Result<R> {
+        self.rpc_until(method, params, adapter_name, Instant::now() + timeout)
+    }
+
+    fn rpc_until<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &P,
+        adapter_name: &str,
+        deadline: Instant,
+    ) -> Result<R> {
         send_request_line(
-            self.label,
-            self.stdin,
-            2,
-            method,
-            params,
-            false,
-            self.deadline,
-            self.stop,
+            self.label, self.stdin, 2, method, params, false, deadline, self.stop,
         )?;
         wait_for_rpc_response::<R, ()>(
             &WaitCtx {
                 label: self.label,
                 rx: self.rx,
                 adapter_label: adapter_name,
-                deadline: self.deadline,
+                deadline,
                 stderr_ring: self.stderr_ring,
                 stop: self.stop,
             },
@@ -739,7 +816,10 @@ pub(crate) struct SessionSpec<'a, P> {
 /// Runs a short-lived adapter session: spawn → `initialize` (protocol-version check) → `op` →
 /// `shutdown`, then reaps the process group.
 ///
-/// Every step is deadline-bound. With `spec.stop`, both RPC waits and every stdin write are
+/// Every step is deadline-bound. `spec.timeout` is one shared deadline that starts once the
+/// adapter is spawned and its I/O threads are set up, and covers `initialize` plus every
+/// [`SessionIo::rpc`] (not a fresh budget per RPC); [`SessionIo::rpc_within`] replaces it with a
+/// per-call deadline. With `spec.stop`, both RPC waits and every stdin write are
 /// stop-aware (100ms slices): a stop returns [`SessionStopped`] after taking the bounded failure
 /// teardown (250ms `shutdown` write, `stdin` close, group kill + reap, 1s joins).
 pub(crate) fn execute_session<P, I, R, F>(spec: SessionSpec<'_, P>, op: F) -> Result<(I, R)>
@@ -1763,5 +1843,106 @@ for line in sys.stdin:
             "{:?}",
             started.elapsed()
         );
+    }
+
+    const SH_INIT_REPLY: &str = r#"printf '{"jsonrpc":"2.0","id":1,"result":{"protocol_version":1,"name":"sh","version":"0","capabilities":{},"warnings":[]}}\n'"#;
+
+    fn sh_session<R>(
+        tmp: &TempDir,
+        script: String,
+        timeout: Duration,
+        op: impl FnOnce(&InitializeResult, &SessionIo<'_>) -> Result<R>,
+    ) -> Result<R> {
+        let cmd = AdapterCommand {
+            program: PathBuf::from("sh"),
+            args: vec!["-c".to_string(), script],
+        };
+        execute_session::<_, InitializeResult, R, _>(
+            SessionSpec {
+                label: &TEST_HOST,
+                cmd: &cmd,
+                repo_root: tmp.path(),
+                init_params: &serde_json::json!({}),
+                protocol_version: 1,
+                timeout,
+                stop: None,
+            },
+            op,
+        )
+        .map(|(_, r)| r)
+    }
+
+    #[test]
+    fn rpc_response_timeout_is_typed_and_message_unchanged() {
+        let tmp = TempDir::new().unwrap();
+        // Answers `initialize`, then keeps reading but never replies.
+        let script = format!("read l; {SH_INIT_REPLY}; while read l; do :; done");
+        let err = sh_session(&tmp, script, Duration::from_secs(10), |init, io| {
+            io.rpc_within::<_, serde_json::Value>(
+                "pr.merge",
+                &serde_json::json!({}),
+                &init.name,
+                Duration::from_millis(300),
+            )
+        })
+        .unwrap_err();
+        let timed_out = err.downcast_ref::<RpcTimedOut>().expect("RpcTimedOut");
+        assert_eq!(timed_out.method, "pr.merge");
+        assert_eq!(timed_out.phase, RpcTimeoutPhase::Response);
+        assert!(
+            err.to_string()
+                .starts_with("timed out waiting for test adapter `sh` response to `pr.merge`"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn rpc_write_timeout_is_typed_and_message_unchanged() {
+        let tmp = TempDir::new().unwrap();
+        // Answers `initialize`, then never reads stdin again: a 4 MiB request fills the pipe.
+        let script = format!("read l; {SH_INIT_REPLY}; exec sleep 300");
+        let huge = serde_json::json!({"blob": "x".repeat(4 * 1024 * 1024)});
+        let started = Instant::now();
+        let err = sh_session(&tmp, script, Duration::from_secs(30), |init, io| {
+            io.rpc_within::<_, serde_json::Value>(
+                "pr.merge",
+                &huge,
+                &init.name,
+                Duration::from_millis(300),
+            )
+        })
+        .unwrap_err();
+        let timed_out = err.downcast_ref::<RpcTimedOut>().expect("RpcTimedOut");
+        assert_eq!(timed_out.method, "pr.merge");
+        assert_eq!(timed_out.phase, RpcTimeoutPhase::Write);
+        assert!(
+            err.to_string()
+                .starts_with("timed out writing JSON-RPC `pr.merge` request"),
+            "{err:#}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn rpc_within_ignores_session_deadline() {
+        let tmp = TempDir::new().unwrap();
+        // Answers the op 800ms after reading it: past the 300ms session deadline.
+        let script = format!(
+            r#"read l; {SH_INIT_REPLY}; read l; sleep 0.8; printf '{{"jsonrpc":"2.0","id":2,"result":{{"ok":true}}}}\n'; while read l; do :; done"#
+        );
+        let got = sh_session(&tmp, script, Duration::from_millis(300), |init, io| {
+            io.rpc_within::<_, serde_json::Value>(
+                "t.slow",
+                &serde_json::json!({}),
+                &init.name,
+                Duration::from_secs(5),
+            )
+        })
+        .expect("per-call deadline replaces the session deadline");
+        assert_eq!(got, serde_json::json!({"ok": true}));
     }
 }

@@ -17,7 +17,11 @@ use super::{ForgeRpcError, ForgeText, build_forge_init_config, resolve_forge_com
 use crate::adapter_host::{self, AdapterCommand, HostLabel, InitInfo, SessionSpec};
 use crate::config::Config;
 
+/// Shared deadline of a short-lived session: `initialize` plus the operation (forge.md §4.5).
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// Per-call bound on the `pr.merge` RPC itself, separate from the handshake's
+/// [`DEFAULT_RPC_TIMEOUT`] (forge.md §4.5).
+pub const PR_MERGE_RPC_TIMEOUT: Duration = ab_forge_protocol::PR_MERGE_TIMEOUT;
 
 pub(crate) static FORGE_HOST: HostLabel = HostLabel {
     kind: "forge adapter",
@@ -57,6 +61,7 @@ pub struct ForgeAdapterClient {
     config: Config,
     cmd: AdapterCommand,
     timeout: Duration,
+    merge_timeout: Duration,
     stop: Option<Arc<AtomicBool>>,
 }
 
@@ -71,13 +76,26 @@ impl ForgeAdapterClient {
             config: config.clone(),
             cmd,
             timeout: DEFAULT_RPC_TIMEOUT,
+            merge_timeout: PR_MERGE_RPC_TIMEOUT,
             stop: None,
         })
     }
 
+    /// Session deadline: `initialize` plus the operation (`pr.get`, `forge.validate`), or only
+    /// `initialize` for `pr.merge`.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    /// Bound on the `pr.merge` RPC alone, measured from the start of the call.
+    pub fn with_merge_timeout(mut self, timeout: Duration) -> Self {
+        self.merge_timeout = timeout;
+        self
+    }
+
+    pub fn merge_timeout(&self) -> Duration {
+        self.merge_timeout
     }
 
     /// Makes the session stop-aware (see [`adapter_host::SessionStopped`]).
@@ -112,7 +130,9 @@ impl ForgeAdapterClient {
         Ok(res)
     }
 
-    /// `pr.merge`; requires `capabilities.merge`.
+    /// `pr.merge`; requires `capabilities.merge`. The handshake uses the session deadline; the
+    /// merge RPC gets its own [`Self::merge_timeout`]. A timeout of either phase of the merge RPC
+    /// is an [`adapter_host::RpcTimedOut`] for `pr.merge`: the merge may have landed.
     pub fn pr_merge(&self, params: &PrMergeParams) -> Result<PrMergeResult> {
         let (_, res) = self.execute_session(|init, io| {
             if !init.capabilities.merge {
@@ -124,7 +144,7 @@ impl ForgeAdapterClient {
                 }
                 .into());
             }
-            io.rpc(METHOD_PR_MERGE, params, &init.name)
+            io.rpc_within(METHOD_PR_MERGE, params, &init.name, self.merge_timeout)
         })?;
         Ok(res)
     }

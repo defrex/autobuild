@@ -603,6 +603,70 @@ fn merged_first_on_every_path() {
     }
 }
 
+/// Pins [`MAX_PR_MERGE_API_CALLS`] to the real longest `pr.merge` path, so adding a GitHub call
+/// to it fails here and forces the host's `PR_MERGE_TIMEOUT` budget to be revisited.
+#[test]
+fn pr_merge_longest_path_stays_within_api_call_budget() {
+    use ab_forge_github::pr::MAX_PR_MERGE_API_CALLS;
+    let api_calls = |m: &MockForge| m.log().len() as u32;
+
+    // Longest: method `auto` (fresh adapter, so repository metadata is not cached) → PUT 405 →
+    // GraphQL error → re-fetch. With no 401 injected, every log entry is one API call.
+    let m = MockForge::new();
+    m.state().pulls.insert(1, pull(1, "ab/x", "h1"));
+    m.state()
+        .merge_queue
+        .push_back(json_resp(405, json!({"message": "gated"})));
+    m.state().graphql_queue.push_back(json_resp(
+        200,
+        json!({"errors": [{"message": "Pull request is in clean status"}]}),
+    ));
+    let mut a = adapter(m);
+    a.mock.clear_log();
+    let e = a.error(
+        "pr.merge",
+        json!({"pr_number": 1, "head_sha": "h1", "method": "auto", "auto_merge": true,
+               "delete_branch": true}),
+    );
+    assert_eq!(code(&e), -32008, "{e}");
+    let routes: Vec<String> = a
+        .mock
+        .log()
+        .iter()
+        .map(|e| format!("{} {}", e.method, e.route()))
+        .collect();
+    assert_eq!(
+        routes,
+        vec![
+            "GET /repos/o/r/pulls/1",
+            "GET /repos/o/r",
+            "PUT /repos/o/r/pulls/1/merge",
+            "GET /repos/o/r/pulls/1",
+            "POST /graphql",
+            "GET /repos/o/r/pulls/1",
+        ]
+    );
+    assert_eq!(api_calls(&a.mock), MAX_PR_MERGE_API_CALLS);
+
+    // 200 + delete (same-repository head, so the DELETE is really sent).
+    let m = MockForge::new();
+    m.state().pulls.insert(1, pull(1, "ab/x", "h1"));
+    let mut a = adapter(m);
+    a.mock.clear_log();
+    let r = a.result(
+        "pr.merge",
+        json!({"pr_number": 1, "head_sha": "h1", "method": "auto", "delete_branch": true}),
+    );
+    assert_eq!(r["status"], "merged", "{r}");
+    assert!(
+        mutations(&a.mock).contains(&"DELETE /repos/o/r/git/refs/heads/ab/x".to_owned()),
+        "{:?}",
+        mutations(&a.mock)
+    );
+    assert_eq!(api_calls(&a.mock), 4);
+    assert!(api_calls(&a.mock) <= MAX_PR_MERGE_API_CALLS);
+}
+
 #[test]
 fn refetch_failure_maps_upstream() {
     let m = MockForge::new();

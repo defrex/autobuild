@@ -44,7 +44,20 @@ pub struct Service {
     pub config: Config,
     pub actor: String,
     pub build_context: Option<String>,
+    /// Test-only override of the forge merge client's `(session, pr.merge)` timeouts; see
+    /// [`Service::with_forge_rpc_timeouts`]. Never set from the CLI or the environment.
+    forge_rpc_timeouts: Option<(Duration, Duration)>,
 }
+
+/// TTL of the forge path's `merge:<target>` lease: the `pr.merge` RPC bound plus 300s for the
+/// handshake, teardown and finalization, so another build's `acquire_lease` does not treat a
+/// live merge's lease as expired mid-RPC. This is not strict fencing: the same holder renews,
+/// and `event.pr_merged` finalization may release the lease while the RPC is still outstanding.
+const FORGE_MERGE_LEASE_TTL_SECS: i64 =
+    crate::forge::client::PR_MERGE_RPC_TIMEOUT.as_secs() as i64 + 300;
+const _: () = assert!(
+    FORGE_MERGE_LEASE_TTL_SECS > crate::forge::client::PR_MERGE_RPC_TIMEOUT.as_secs() as i64
+);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TicketValidateResponse {
@@ -354,6 +367,7 @@ impl Service {
             config,
             actor,
             build_context,
+            forge_rpc_timeouts: None,
         })
     }
 
@@ -368,6 +382,27 @@ impl Service {
             config,
             actor,
             build_context,
+            forge_rpc_timeouts: None,
+        })
+    }
+
+    /// Test seam: overrides the forge merge client's session (`initialize`) and `pr.merge`
+    /// timeouts so tests can exercise the merge bound in seconds. Production never calls it.
+    #[doc(hidden)]
+    pub fn with_forge_rpc_timeouts(mut self, session: Duration, merge: Duration) -> Self {
+        self.forge_rpc_timeouts = Some((session, merge));
+        self
+    }
+
+    /// The forge client `ab merge approve` uses for `pr.merge`: production defaults unless
+    /// [`Self::with_forge_rpc_timeouts`] overrode them.
+    #[doc(hidden)]
+    pub fn forge_merge_client(&self) -> Result<crate::forge::client::ForgeAdapterClient> {
+        let client =
+            crate::forge::client::ForgeAdapterClient::for_config(&self.repo_root, &self.config)?;
+        Ok(match self.forge_rpc_timeouts {
+            Some((session, merge)) => client.with_timeout(session).with_merge_timeout(merge),
+            None => client,
         })
     }
 
@@ -2502,7 +2537,7 @@ impl Service {
         use ab_forge_protocol::{PrMergeParams, PrMergeStatus};
         let lease_holder = format!("merge:{}", build.slug);
         let merge_lease = format!("merge:{}", build.target_branch);
-        if !board.acquire_lease(&merge_lease, &lease_holder, 300)? {
+        if !board.acquire_lease(&merge_lease, &lease_holder, FORGE_MERGE_LEASE_TTL_SECS)? {
             bail!("merge lock `{merge_lease}` is currently held by another merge in progress");
         }
         let gh = &self.config.forge.github;
@@ -2522,39 +2557,21 @@ impl Service {
         // record is refused as stale if the build is relinked while `pr.merge` is in flight.
         let requested = crate::board::forge::PrIdentity::of(build);
         let pr_label = requested.label();
-        let res =
-            crate::forge::client::ForgeAdapterClient::for_config(&self.repo_root, &self.config)
-                .and_then(|c| c.pr_merge(&params));
+        let (res, merge_timeout) = match self.forge_merge_client() {
+            Ok(client) => (client.pr_merge(&params), client.merge_timeout()),
+            Err(err) => (Err(err), crate::forge::client::PR_MERGE_RPC_TIMEOUT),
+        };
         let res = match res {
             Ok(r) => r,
             Err(err) => {
                 let _ = board.release_lease(&merge_lease, Some(&lease_holder));
-                if let Some(rpc) = err.downcast_ref::<crate::forge::ForgeRpcError>() {
-                    if rpc.is_sha_mismatch() {
-                        bail!(
-                            "refusing to merge `{}`: {pr_label} {} does not match verified HEAD {}. Push the verified commit (`git push --force-with-lease origin {}` from the build worktree) or pull remote changes and re-run `ab verify`. Adapter: {}",
-                            build.slug,
-                            sha_mismatch_head(rpc.remote_head_sha(), build.pr_head_sha.as_deref()),
-                            crate::forge::short_sha(head_sha, 7),
-                            build.branch,
-                            crate::forge::ForgeText(&crate::git::bounded::bound_chars(
-                                &rpc.message,
-                                300
-                            ))
-                        );
-                    }
-                    if rpc.is_not_mergeable() {
-                        bail!(
-                            "refusing to merge `{}`: {pr_label} is not mergeable: {}; fix conflicts/checks or wait for reviews",
-                            build.slug,
-                            crate::forge::ForgeText(&rpc.message)
-                        );
-                    }
-                }
-                return Err(err.context(format!(
-                    "forge merge of `{}` failed; use `ab merge approve {} --local` to land locally during a forge outage",
-                    build.slug, build.slug
-                )));
+                return Err(forge_merge_failure(
+                    build,
+                    head_sha,
+                    &pr_label,
+                    merge_timeout,
+                    err,
+                ));
             }
         };
         match res.status {
@@ -2970,6 +2987,55 @@ impl Service {
     }
 }
 
+/// Maps a failed forge `pr.merge` call to the `ab merge approve` error (forge.md §5.2). The
+/// caller has already released the merge lease.
+///
+/// Order: a timeout of the `pr.merge` RPC itself (either phase) means the merge *may have
+/// landed*, so it is refused without the `--local` fallback; then the definitive adapter refusals
+/// (sha mismatch, not mergeable); everything else (including an `initialize` timeout, where
+/// `pr.merge` was never sent) gets the generic forge-outage context.
+fn forge_merge_failure(
+    build: &Build,
+    head_sha: &str,
+    pr_label: &str,
+    merge_timeout: Duration,
+    err: anyhow::Error,
+) -> anyhow::Error {
+    if err
+        .downcast_ref::<crate::adapter_host::RpcTimedOut>()
+        .is_some_and(|t| t.method == ab_forge_protocol::METHOD_PR_MERGE)
+    {
+        return anyhow!(
+            "forge `pr.merge` for `{slug}` ({pr_label}) did not return a confirmed result within {secs}s; the merge may have landed on the forge. This attempt did not finalize the build or change its stage (a concurrent `event.pr_merged` may already have). If the PR merged, `event.pr_merged` finalizes the build automatically while `ab up` runs, or run `ab merge complete {slug}` (it confirms via `pr.get`). Re-running `ab merge approve {slug}` is also safe (the adapter reports `already_merged`). Do not land this build locally until you have confirmed on the forge that the PR did not merge. ({err:#})",
+            slug = build.slug,
+            secs = merge_timeout.as_secs_f64(),
+        );
+    }
+    if let Some(rpc) = err.downcast_ref::<crate::forge::ForgeRpcError>() {
+        if rpc.is_sha_mismatch() {
+            return anyhow!(
+                "refusing to merge `{}`: {pr_label} {} does not match verified HEAD {}. Push the verified commit (`git push --force-with-lease origin {}` from the build worktree) or pull remote changes and re-run `ab verify`. Adapter: {}",
+                build.slug,
+                sha_mismatch_head(rpc.remote_head_sha(), build.pr_head_sha.as_deref()),
+                crate::forge::short_sha(head_sha, 7),
+                build.branch,
+                crate::forge::ForgeText(&crate::git::bounded::bound_chars(&rpc.message, 300))
+            );
+        }
+        if rpc.is_not_mergeable() {
+            return anyhow!(
+                "refusing to merge `{}`: {pr_label} is not mergeable: {}; fix conflicts/checks or wait for reviews",
+                build.slug,
+                crate::forge::ForgeText(&rpc.message)
+            );
+        }
+    }
+    err.context(format!(
+        "forge merge of `{}` failed; use `ab merge approve {} --local` to land locally during a forge outage",
+        build.slug, build.slug
+    ))
+}
+
 /// `head <sha7>` for a `sha_mismatch` refusal (forge.md §5.2): the adapter's
 /// `data.remote_head_sha`, else the cached last-observed PR head, else `head unknown`. Only
 /// ASCII-hex values of 7..=64 chars are trusted, so adapter text is never sliced or echoed.
@@ -3079,5 +3145,109 @@ mod tests {
     fn resolve_actor_refuses_explicit_user_inside_turn() {
         assert!(resolve_actor(Some("user"), None, Some("coder")).is_err());
         assert!(resolve_actor(Some("user"), Some("trn_1"), None).is_err());
+    }
+
+    mod forge_merge_failure {
+        use super::super::{Build, forge_merge_failure};
+        use crate::adapter_host::{RpcTimedOut, RpcTimeoutPhase};
+        use crate::forge::ForgeRpcError;
+        use anyhow::anyhow;
+        use std::time::Duration;
+
+        fn build() -> Build {
+            Build {
+                id: "b1".into(),
+                slug: "feat".into(),
+                ticket_id: None,
+                target_branch: "main".into(),
+                branch: "ab/feat".into(),
+                worktree_path: "/wt".into(),
+                status: "active".into(),
+                stage: "verifying".into(),
+                summary: String::new(),
+                head_sha: None,
+                verify_receipt_id: None,
+                verify_sha: None,
+                verify_status: "passed".into(),
+                blocked_reason: None,
+                turns_used: 0,
+                turns_budget: 0,
+                merge_approved_by: None,
+                merge_approved_sha: None,
+                merge_approved_at: None,
+                pr_url: None,
+                pr_number: Some(42),
+                pr_state: None,
+                pr_head_sha: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            }
+        }
+
+        fn map(err: anyhow::Error) -> String {
+            format!(
+                "{:#}",
+                forge_merge_failure(
+                    &build(),
+                    "0123456789abcdef",
+                    "PR #42",
+                    Duration::from_secs(420),
+                    err
+                )
+            )
+        }
+
+        #[test]
+        fn pr_merge_timeout_maps_to_may_have_landed_for_both_phases() {
+            for phase in [RpcTimeoutPhase::Write, RpcTimeoutPhase::Response] {
+                let bare = || anyhow::Error::new(RpcTimedOut::new("pr.merge", phase, "timed out"));
+                for err in [bare(), bare().context("x")] {
+                    let text = map(err);
+                    assert!(text.contains("may have landed"), "{phase:?}: {text}");
+                    assert!(text.contains("within 420s"), "{phase:?}: {text}");
+                    assert!(text.contains("ab merge complete feat"), "{phase:?}: {text}");
+                    assert!(
+                        text.contains("This attempt did not finalize"),
+                        "{phase:?}: {text}"
+                    );
+                    assert!(text.contains("timed out"), "{phase:?}: {text}");
+                    assert!(!text.contains("--local"), "{phase:?}: {text}");
+                    assert!(!text.contains("forge outage"), "{phase:?}: {text}");
+                }
+            }
+        }
+
+        #[test]
+        fn non_merge_timeout_keeps_generic_forge_outage_context() {
+            for err in [
+                anyhow::Error::new(RpcTimedOut::new(
+                    "initialize",
+                    RpcTimeoutPhase::Response,
+                    "timed out waiting",
+                )),
+                anyhow!("adapter exited"),
+            ] {
+                let text = map(err);
+                assert!(!text.contains("may have landed"), "{text}");
+                assert!(
+                    text.contains(
+                        "use `ab merge approve feat --local` to land locally during a forge outage"
+                    ),
+                    "{text}"
+                );
+            }
+            let mismatch = ForgeRpcError {
+                adapter: "fake".into(),
+                code: ab_forge_protocol::ERR_SHA_MISMATCH,
+                message: "head moved".into(),
+                data: Some(serde_json::json!({"remote_head_sha": "abcdef0123456"})),
+            };
+            let text = map(mismatch.into());
+            assert!(
+                text.starts_with("refusing to merge `feat`: PR #42 head abcdef0 does not match verified HEAD 0123456"),
+                "{text}"
+            );
+            assert!(!text.contains("forge outage"), "{text}");
+        }
     }
 }
