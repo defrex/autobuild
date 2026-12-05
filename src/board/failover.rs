@@ -95,6 +95,23 @@ pub enum DirectorFailureOutcome {
     AlreadyHandled,
 }
 
+/// The `#escalations` body for a failed `lead:<slug>` turn (posted with mentions suppressed).
+pub fn lead_failure_body(
+    slug: &str,
+    turn_id: &str,
+    status: &str,
+    transcript_rel: &str,
+    snippet: &str,
+) -> String {
+    let mut body = format!(
+        "@director Lead turn failed for build `{slug}` (turn `{turn_id}`): {status}. Transcript: `.autobuild/artifacts/{transcript_rel}`"
+    );
+    if !snippet.is_empty() {
+        body.push_str(&format!("\n\n{}", fenced_block(snippet)));
+    }
+    body
+}
+
 impl Board {
     /// Finishes `turn_runs` only if it is still open. Returns `false` if it was already finished.
     pub(crate) fn finish_turn_run_if_open_tx(
@@ -168,35 +185,46 @@ impl Board {
         if !Self::finish_turn_run_if_open_tx(&tx, &f.completion, &now)? {
             return Ok(LeadFailureOutcome::AlreadyHandled);
         }
-        let status: Option<String> = tx
-            .query_row(
-                "SELECT status FROM builds WHERE slug = ?1",
-                params![f.slug],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let outcome = if matches!(status.as_deref(), Some("merged" | "aborted")) {
-            LeadFailureOutcome::BuildFinished
-        } else {
-            let msg = Self::insert_message_tx(
-                &tx,
-                "escalations",
-                None,
-                "system",
-                f.body,
-                &[],
-                PostOptions {
-                    suppress_mentions: true,
-                    director_wake_reason: Some("lead_turn_failed"),
-                    ..PostOptions::default()
-                },
-            )?;
-            LeadFailureOutcome::Escalated { message_id: msg.id }
-        };
+        let outcome = Self::lead_failure_escalation_tx(&tx, f.slug, f.body)?;
         Self::complete_wakes_tx(&tx, f.wake_ids, &now)?;
         Self::release_lease_tx(&tx, f.lease_key, Some(f.lease_holder))?;
         tx.commit()?;
         Ok(outcome)
+    }
+
+    /// The failed-`lead` escalation inside `tx`: posts the `#escalations` message (mentions
+    /// suppressed; default routing wakes `director` with reason `lead_turn_failed`) unless the
+    /// build already finished. Shared by [`Board::lead_turn_failed`] and the T-41 completion
+    /// transaction.
+    pub(crate) fn lead_failure_escalation_tx(
+        tx: &Transaction<'_>,
+        slug: &str,
+        body: &str,
+    ) -> Result<LeadFailureOutcome> {
+        let status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM builds WHERE slug = ?1",
+                params![slug],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if matches!(status.as_deref(), Some("merged" | "aborted")) {
+            return Ok(LeadFailureOutcome::BuildFinished);
+        }
+        let msg = Self::insert_message_tx(
+            tx,
+            "escalations",
+            None,
+            "system",
+            body,
+            &[],
+            PostOptions {
+                suppress_mentions: true,
+                director_wake_reason: Some("lead_turn_failed"),
+                ..PostOptions::default()
+            },
+        )?;
+        Ok(LeadFailureOutcome::Escalated { message_id: msg.id })
     }
 
     /// Atomic failed reactive-Director outcome (`Superseded` / `FailedOver` / `GaveUp`). See
@@ -214,6 +242,20 @@ impl Board {
         if !Self::finish_turn_run_if_open_tx(&tx, &f.completion, &now)? {
             return Ok(DirectorFailureOutcome::AlreadyHandled);
         }
+        let outcome = Self::director_failure_tx(&tx, f, now_dt)?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// Steps 2–4 of [`Board::director_turn_failed`] inside `tx`, for a turn run the caller has
+    /// already finished (its ownership check passed). Shared with the T-41 completion
+    /// transaction. Requeues or completes `f.wake_ids` and releases the turn lease.
+    pub(crate) fn director_failure_tx(
+        tx: &Transaction<'_>,
+        f: &DirectorFailure<'_>,
+        now_dt: chrono::DateTime<Utc>,
+    ) -> Result<DirectorFailureOutcome> {
+        let now = now_dt.to_rfc3339();
         let turn_id = f.completion.turn_id;
         let launched_on = describe_runner(
             &f.launch.runner.runner,
@@ -222,9 +264,9 @@ impl Board {
         );
 
         // 2. Serialization: a human/Director set/clear of `director` during the turn wins.
-        let rev = Self::runner_override_rev_tx(&tx, DIRECTOR_SCOPE)?;
+        let rev = Self::runner_override_rev_tx(tx, DIRECTOR_SCOPE)?;
         if rev != f.launch.scope_rev {
-            let current = Self::get_runner_override_tx(&tx, DIRECTOR_SCOPE)?;
+            let current = Self::get_runner_override_tx(tx, DIRECTOR_SCOPE)?;
             let now_sel = match &current {
                 Some(o) => format!(
                     "now {} set by `{}`",
@@ -233,14 +275,13 @@ impl Board {
                 ),
                 None => "now cleared".to_string(),
             };
-            Self::requeue_running_wakes_tx(&tx, f.wake_ids)?;
-            Self::release_lease_tx(&tx, f.lease_key, Some(f.lease_holder))?;
+            Self::requeue_running_wakes_tx(tx, f.wake_ids)?;
+            Self::release_lease_tx(tx, f.lease_key, Some(f.lease_holder))?;
             let body = format!(
                 "Director turn `{turn_id}` on {launched_on} failed ({}); the `director` runner override changed during the turn ({now_sel}) — retrying on the current selection.",
                 f.status
             );
-            Self::post_override_notice_tx(&tx, &body)?;
-            tx.commit()?;
+            Self::post_override_notice_tx(tx, &body)?;
             return Ok(DirectorFailureOutcome::Superseded);
         }
 
@@ -250,7 +291,7 @@ impl Board {
         {
             // 3. FailedOver: write the fallback as a PENDING system override whose TTL starts at
             //    the first fallback launch.
-            let replaced = Self::get_runner_override_tx(&tx, DIRECTOR_SCOPE)?;
+            let replaced = Self::get_runner_override_tx(tx, DIRECTOR_SCOPE)?;
             let ttl = i64::try_from(f.cooldown_seconds).context("cooldown out of range")?;
             let args_json = if fb.args.is_empty() {
                 None
@@ -280,9 +321,9 @@ impl Board {
                     ttl
                 ],
             )?;
-            Self::bump_runner_override_rev_tx(&tx, DIRECTOR_SCOPE)?;
-            Self::requeue_running_wakes_tx(&tx, f.wake_ids)?;
-            Self::release_lease_tx(&tx, f.lease_key, Some(f.lease_holder))?;
+            Self::bump_runner_override_rev_tx(tx, DIRECTOR_SCOPE)?;
+            Self::requeue_running_wakes_tx(tx, f.wake_ids)?;
+            Self::release_lease_tx(tx, f.lease_key, Some(f.lease_holder))?;
             let mut body = format!(
                 "Director turn `{turn_id}` on {launched_on} failed ({}). Director failing over to {}; cooldown {} starts when the fallback turn launches.",
                 f.status,
@@ -299,8 +340,7 @@ impl Board {
             if !f.snippet.is_empty() {
                 body.push_str(&format!("\n\n{}", fenced_block(f.snippet)));
             }
-            Self::post_override_notice_tx(&tx, &body)?;
-            tx.commit()?;
+            Self::post_override_notice_tx(tx, &body)?;
             return Ok(DirectorFailureOutcome::FailedOver {
                 replaced: replaced.map(Box::new),
             });
@@ -311,7 +351,7 @@ impl Board {
         let ttl = i64::try_from(f.cooldown_seconds).context("cooldown out of range")?;
         let retry_at = rfc3339_plus_seconds(now_dt, ttl)?;
         let timer_id = Self::set_timer_tx(
-            &tx,
+            tx,
             DIRECTOR_SCOPE,
             "general",
             DIRECTOR_COOLDOWN_TIMER_NOTE,
@@ -319,7 +359,7 @@ impl Board {
             &now,
         )?;
         Self::put_lease_tx(
-            &tx,
+            tx,
             DIRECTOR_FALLBACK_HOLD_LEASE,
             &format!("timer:{timer_id}"),
             &retry_at,
@@ -347,8 +387,8 @@ impl Board {
                 ],
             )?;
         }
-        Self::complete_wakes_tx(&tx, f.wake_ids, &now)?;
-        Self::release_lease_tx(&tx, f.lease_key, Some(f.lease_holder))?;
+        Self::complete_wakes_tx(tx, f.wake_ids, &now)?;
+        Self::release_lease_tx(tx, f.lease_key, Some(f.lease_holder))?;
 
         let mut body = format!(
             "Director is down: turn `{turn_id}` on {launched_on} failed ({}).",
@@ -381,7 +421,7 @@ impl Board {
             "\n\nNo automatic retry until {retry_at} (cooldown timer `{timer_id}`). Run `ab runner override director --runner <runner>` or `ab runner clear director` to recover early."
         ));
         Self::insert_message_tx(
-            &tx,
+            tx,
             "general",
             None,
             "system",
@@ -389,7 +429,6 @@ impl Board {
             &[],
             override_notice_options(),
         )?;
-        tx.commit()?;
         Ok(DirectorFailureOutcome::GaveUp { retry_at, timer_id })
     }
 }

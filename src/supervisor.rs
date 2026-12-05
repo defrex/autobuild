@@ -2,7 +2,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,30 +10,41 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use uuid::Uuid;
 
-use crate::board::failover::{DirectorFailure, LeadFailure, TurnCompletion};
-use crate::board::overrides::LaunchRequest;
+use crate::board::lifecycle::{
+    Classified, CompletionInput, CompletionResult, CoordinatorFailure, DirectorFailureContext,
+    LaunchRefusal, LaunchSpec, OutcomeCause, ProcessIdentity, PromptDelivery, ResumeChoice,
+    ResumeContext, RunnerCapture, SessionSource, SpecialistLaunch, TurnOutcome,
+};
 use crate::board::{
     Board, Build, MirroredRemoveOutcome, PostOptions, REPO_CHANNELS, SpecialistJob,
     build_channel_id, new_turn_id, now_rfc3339, turn_transcript_rel_path,
 };
 use crate::config::{
-    CONFIG_FILE, Config, DirectorMode, TicketsConfig, artifacts_dir, board_db_path,
-    config_warnings_from_bytes,
+    CONFIG_FILE, Config, DirectorMode, ResolvedRoleRunner, TicketsConfig, artifacts_dir,
+    board_db_path, config_warnings_from_bytes,
 };
 use crate::process::TurnProcessRegistry;
 use crate::runner::{
-    TurnOutput, TurnRequest, compose_lead_prompt, compose_reactive_director_prompt,
-    compose_specialist_prompt, is_shutdown_interruption, run_headless_turn,
+    CancelReason, LaunchMode, TurnControl, TurnOutput, TurnRequest, compose_lead_prompt,
+    compose_reactive_director_prompt, compose_specialist_prompt, fresh_launch_mode,
+    is_shutdown_interruption, run_headless_turn_with,
 };
 use crate::runner_overrides::EffectiveRunner;
-use crate::stream::{
-    FAILURE_TAIL_MAX_BYTES, failure_snippet, fenced_block, str_head, transcript_failure_tail,
-};
+use crate::stream::{FAILURE_TAIL_MAX_BYTES, failure_snippet, str_head, transcript_failure_tail};
 use crate::tickets::adapter::{
     DEFAULT_RPC_TIMEOUT, TicketAdapterWatchHandle, WatchStreamItem, WatchUnsupportedError,
 };
 use crate::tickets::protocol::AdapterEvent;
 use crate::tickets::{convert_snapshot_tickets, wire_ticket_to_board};
+
+pub mod lifecycle;
+pub mod orphan;
+pub mod reconcile;
+
+use lifecycle::{
+    Acquired, Deadline, LEASE_RENEW_INTERVAL, LeaseKeeper, SHUTDOWN_DRAIN, ShutdownSignal,
+    SupervisorHolder, WorkerGuard, WorkerRegistry, acquire_supervisor_lease,
+};
 
 const TURN_LEASE_GRACE_SECONDS: i64 = 60;
 const DEFAULT_WATCH_MIN_BACKOFF: Duration = Duration::from_secs(2);
@@ -42,6 +53,34 @@ const DEFAULT_WATCH_BACKOFF_RESET_AFTER: Duration = Duration::from_secs(30);
 const WATCH_DIAGNOSTIC_DEDUP_CAP: usize = 512;
 
 pub const DEFAULT_LOG_BUFFER_CAPACITY: usize = 500;
+
+/// The fresh prompt's "N more unread" notice (empty when nothing remains unread).
+fn more_unread_notice(channel: &str, through: i64, more: usize) -> String {
+    if more == 0 {
+        return String::new();
+    }
+    format!("\n({more} more unread in #{channel} after #{through}; run `ab inbox`)\n")
+}
+
+/// The [`ResumeChoice`] of a resume launch mode (`None` for fresh modes).
+fn resume_choice_for<'a>(
+    mode: &'a LaunchMode,
+    delivery: &'a PromptDelivery,
+    require_latest: bool,
+) -> Option<ResumeChoice<'a>> {
+    match mode {
+        LaunchMode::Resume {
+            session_id,
+            from_turn_id,
+        } => Some(ResumeChoice {
+            from_turn_id,
+            session_id,
+            delivery,
+            require_latest,
+        }),
+        LaunchMode::Fresh { .. } => None,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupervisorLogEntry {
@@ -213,7 +252,13 @@ impl BoundedDedupSet {
 pub struct Supervisor {
     pub repo_root: PathBuf,
     pub config: Config,
-    active_workers: Arc<AtomicUsize>,
+    workers: WorkerRegistry,
+    shutdown: ShutdownSignal,
+    /// Our encoded supervisor lease holder once [`Supervisor::startup`] succeeded.
+    holder: Option<String>,
+    fenced: Arc<AtomicBool>,
+    keeper: Option<LeaseKeeper>,
+    ready: bool,
     last_config_state: ConfigFileState,
     last_config_error: Option<String>,
     last_config_warnings: Vec<String>,
@@ -233,7 +278,12 @@ impl Supervisor {
         Self {
             repo_root,
             config,
-            active_workers: Arc::new(AtomicUsize::new(0)),
+            workers: WorkerRegistry::new(),
+            shutdown: ShutdownSignal::new(),
+            holder: None,
+            fenced: Arc::new(AtomicBool::new(false)),
+            keeper: None,
+            ready: false,
             last_config_state: ConfigFileState::Unobserved,
             last_config_error: None,
             last_config_warnings: Vec::new(),
@@ -333,7 +383,7 @@ impl Supervisor {
     }
 
     pub fn active_count(&self) -> usize {
-        self.active_workers.load(Ordering::SeqCst)
+        self.workers.active_count()
     }
 
     fn current_poll_interval(&self) -> Duration {
@@ -459,60 +509,253 @@ impl Supervisor {
         }
     }
 
-    /// Runs the reactive supervisor loop until `shutdown` becomes true (e.g. via Ctrl-C).
-    pub fn run_until_shutdown(&mut self, shutdown: Arc<AtomicBool>) -> Result<()> {
-        self.run_until_shutdown_with_sleep(shutdown, thread::sleep)
+    /// Handle that stops [`Supervisor::run`] (ctrlc handlers, TUI quit).
+    pub fn shutdown_signal(&self) -> ShutdownSignal {
+        self.shutdown.clone()
     }
 
-    fn run_until_shutdown_with_sleep<F: FnMut(Duration)>(
+    /// Our supervisor lease holder string, once [`Supervisor::startup`] succeeded.
+    pub fn lease_holder(&self) -> Option<&str> {
+        self.holder.as_deref()
+    }
+
+    /// Whether this supervisor lost its lease (all Board writes are then skipped).
+    pub fn is_fenced(&self) -> bool {
+        self.fenced.load(Ordering::SeqCst)
+    }
+
+    /// Fenced startup: acquires the `supervisor` lease with the runtime.md §1 precedence (a live
+    /// owner always refuses, even with an expired lease) and starts the [`LeaseKeeper`].
+    /// Idempotent.
+    pub fn startup(&mut self) -> Result<()> {
+        if self.holder.is_some() {
+            return Ok(());
+        }
+        let db_path = board_db_path(&self.repo_root);
+        let mut board = Board::open_and_init(&db_path)?;
+        let ours = SupervisorHolder::current();
+        match acquire_supervisor_lease(&mut board, &ours)? {
+            Acquired::Fresh => {}
+            Acquired::TookOver {
+                previous,
+                cross_host: false,
+            } => self.log_sink.log(format!(
+                "[ab up] took over supervisor lease from dead holder `{previous}`"
+            )),
+            Acquired::TookOver {
+                previous,
+                cross_host: true,
+            } => {
+                let msg = format!(
+                    "Supervisor lease taken over from expired cross-host holder `{previous}`. Cross-host supervisors are NOT fenced; make sure the other `ab up` is stopped."
+                );
+                self.log_sink.log(format!("[ab up] WARNING: {msg}"));
+                if let Err(err) = board.post_message_with_options(
+                    "escalations",
+                    None,
+                    "system",
+                    &msg,
+                    &[],
+                    PostOptions::default(),
+                ) {
+                    self.log_sink.log(format!(
+                        "[ab up] failed to post cross-host warning: {err:#}"
+                    ));
+                }
+            }
+        }
+        let encoded = ours.encode();
+        // Reconcile what a crashed predecessor left behind, before the first dispatch.
+        self.reconcile(&mut board, Some(&encoded), true)?;
+        let log_sink = self.log_sink.clone();
+        self.keeper = Some(LeaseKeeper::spawn(
+            db_path,
+            encoded.clone(),
+            self.shutdown.clone(),
+            Arc::clone(&self.fenced),
+            LEASE_RENEW_INTERVAL,
+            move |line| log_sink.log(line),
+        ));
+        self.holder = Some(encoded);
+        Ok(())
+    }
+
+    /// Resume pre-check inputs for the next turn on `runner` in `workdir`.
+    fn resume_context(&self, runner: &ResolvedRoleRunner, workdir: &Path) -> ResumeContext {
+        reconcile::resume_context_for(&self.config, runner, workdir)
+    }
+
+    /// Startup (`startup = true`: R1, R2 over every open turn, job/wake/lease repair) or
+    /// per-tick (R1, R2 over held turns) reconciliation with the real `/proc` and pidfd signals.
+    fn reconcile(
+        &self,
+        board: &mut Board,
+        guard: Option<&str>,
+        startup: bool,
+    ) -> Result<reconcile::ReconcileReport> {
+        let log_sink = self.log_sink.clone();
+        let log = move |line: String| log_sink.log(line);
+        let rec = reconcile::Reconciler {
+            repo_root: &self.repo_root,
+            config: &self.config,
+            guard,
+            procfs: &orphan::RealProcFs,
+            signaller: &orphan::PidfdSignaller,
+            log: &log,
+            own_live_turns: self.workers.turn_ids(),
+            reaper_timing: None,
+        };
+        if startup {
+            rec.startup(board)
+        } else {
+            rec.tick(board)
+        }
+    }
+
+    /// Wires the guarded `on_spawn` (process identity) and `session_sink` (mid-turn session
+    /// capture) hooks for a turn. Hook failures are logged; reconciliation backfills.
+    fn install_turn_hooks(&self, ctl: &mut TurnControl, db_path: &Path, turn_id: &str) {
+        let holder = self.holder.clone();
+        let path = db_path.to_path_buf();
+        let tid = turn_id.to_string();
+        let log_sink = self.log_sink.clone();
+        ctl.on_spawn = Some(Arc::new(move |identity: &ProcessIdentity| {
+            let mut b = Board::open_and_init(&path)?;
+            if !b.record_turn_process(&tid, identity, holder.as_deref())? {
+                anyhow::bail!("fenced or finalized before the process identity was recorded");
+            }
+            Ok(())
+        }));
+        let holder = self.holder.clone();
+        let path = db_path.to_path_buf();
+        let tid = turn_id.to_string();
+        ctl.session_sink = Some(Arc::new(move |session: &str| {
+            let res = Board::open_and_init(&path).and_then(|mut b| {
+                b.set_turn_session_id(&tid, session, SessionSource::Observed, holder.as_deref())
+            });
+            if let Err(err) = res {
+                log_sink.log(format!(
+                    "[ab up] failed to persist session for turn `{tid}` (reconciliation will backfill): {err:#}"
+                ));
+            }
+        }));
+    }
+
+    /// Registers a worker turn. A worker started after shutdown began is cancelled at once.
+    fn begin_worker(&self, turn_id: &str) -> (WorkerGuard, TurnControl, Arc<AtomicBool>) {
+        let ctl = TurnControl::default();
+        let guard = self.workers.register(turn_id, ctl.cancel.clone());
+        if let Some(reason) = self.shutdown.reason() {
+            ctl.cancel
+                .cancel(reason, Some(Instant::now() + SHUTDOWN_DRAIN));
+        }
+        (guard, ctl, Arc::clone(&self.fenced))
+    }
+
+    /// Cancels one running turn (same path as deadline expiry or a liveness kill).
+    #[doc(hidden)]
+    pub fn cancel_turn(&self, turn_id: &str, reason: CancelReason) -> bool {
+        self.workers.cancel(turn_id, reason, None)
+    }
+
+    /// Runs the reactive supervisor loop until `shutdown` becomes true (e.g. via Ctrl-C).
+    pub fn run_until_shutdown(&mut self, shutdown: Arc<AtomicBool>) -> Result<()> {
+        self.shutdown.bridge_flag(shutdown);
+        self.run()
+    }
+
+    /// Fenced startup, then the reactive loop until the [`ShutdownSignal`] fires, then a drain
+    /// bounded by [`SHUTDOWN_DRAIN`]. Returns `Err` when the supervisor lease was lost.
+    pub fn run(&mut self) -> Result<()> {
+        self.run_with_wait(|signal, poll| signal.wait_timeout(poll))
+    }
+
+    /// [`Supervisor::run`] with an injectable between-tick wait (returns `true` to stop).
+    fn run_with_wait<F: FnMut(&ShutdownSignal, Duration) -> bool>(
         &mut self,
-        shutdown: Arc<AtomicBool>,
-        mut sleep_fn: F,
+        mut wait: F,
     ) -> Result<()> {
-        while !shutdown.load(Ordering::SeqCst) {
+        self.startup()?;
+        if !self.ready {
+            self.ready = true;
+            self.log_sink.log(format!(
+                "[ab up] supervisor ready (pid {})",
+                std::process::id()
+            ));
+        }
+        while !self.shutdown.is_set() {
             if let Err(err) = self.tick_once() {
                 self.log_sink
                     .log(format!("[ab up] supervisor tick error: {err:#}"));
             }
-            if shutdown.load(Ordering::SeqCst) {
-                break;
-            }
             let poll = self.current_poll_interval();
-            sleep_fn(poll);
-        }
-        // Children run in their own process groups (no longer receiving the terminal's Ctrl-C),
-        // so terminate live turn groups explicitly: SIGTERM now (and refuse new registrations),
-        // wait briefly for workers, then SIGKILL stragglers and let their workers deregister.
-        // Workers observe the registry closing and cut any pipe drain (e.g. a `setsid`
-        // descendant still holding stdout) to `shutdown start + PIPE_DRAIN_GRACE`, so each
-        // finishes — sink closed, leader deregistered and reaped, Board bookkeeping done —
-        // within SHUTDOWN_WORKER_GRACE of its leader's exit.
-        // Turn groups are signalled before the ticket watch is joined so adapter teardown
-        // latency never delays turn termination.
-        self.process_registry.begin_shutdown();
-        // Stop ticket adapter watch worker cleanly on shutdown.
-        self.stop_ticket_watch();
-        for _ in 0..50 {
-            if self.active_count() == 0 {
+            if wait(&self.shutdown, poll) {
                 break;
             }
-            thread::sleep(Duration::from_millis(100));
         }
-        if self.active_count() > 0 {
-            self.process_registry.kill_remaining();
-            let start = std::time::Instant::now();
-            while self.active_count() > 0 && start.elapsed() < crate::runner::SHUTDOWN_WORKER_GRACE
-            {
-                thread::sleep(Duration::from_millis(50));
-            }
-        }
-        if self.active_count() > 0 {
+        self.drain()
+    }
+
+    /// Stops dispatch and cancels every worker (TERM, grace, KILL of each process group) within
+    /// one drain deadline. The supervisor lease is released only when every worker finished and
+    /// we still own it; otherwise it is kept for the next startup to take over.
+    fn drain(&mut self) -> Result<()> {
+        let reason = self.shutdown.reason().unwrap_or(CancelReason::Shutdown);
+        let deadline = Deadline::after(SHUTDOWN_DRAIN);
+        // Cancel every worker first, so each turn's reason is set before any signal reaches it.
+        // Then mark the process registry closing: it SIGTERMs every registered turn group and
+        // kills any turn spawned from now on at registration (T-29). Workers cut a pipe drain held
+        // by an escaped descendant to `shutdown start + PIPE_DRAIN_GRACE`. Turn groups are
+        // signalled before the ticket watch is joined so adapter teardown never delays them.
+        let cancelled = self.workers.cancel_all(reason, Some(deadline.at));
+        self.process_registry.begin_shutdown();
+        if cancelled > 0 {
             self.log_sink.log(format!(
-                "[ab up] shutdown: {} turn worker(s) still running after the grace period",
-                self.active_count()
+                "[ab up] draining {cancelled} running turn(s) ({reason:?})"
             ));
         }
+        self.stop_ticket_watch();
+        // SIGKILL any group still registered after the TERM grace; its worker then finishes.
+        let term_wait = Deadline {
+            at: deadline
+                .at
+                .min(Instant::now() + crate::runner::TERM_GRACE_MAX),
+        };
+        if !self.workers.wait_empty(term_wait) {
+            self.process_registry.kill_remaining();
+        }
+        let drained = self.workers.wait_empty(deadline);
+        if let Some(keeper) = self.keeper.take() {
+            keeper.stop(deadline);
+        }
+        let fenced = self.is_fenced() || reason == CancelReason::LeaseLost;
+        if !drained {
+            self.log_sink.log(format!(
+                "[ab up] drain deadline passed with {} turn(s) still running; keeping the supervisor lease for the next startup",
+                self.workers.active_count()
+            ));
+        } else if !fenced && let Some(holder) = self.holder.take() {
+            self.release_lease_within(&holder, deadline);
+        }
+        if fenced {
+            anyhow::bail!(LeaseLost);
+        }
         Ok(())
+    }
+
+    fn release_lease_within(&self, holder: &str, deadline: Deadline) {
+        let Ok(left) = deadline.remaining() else {
+            return;
+        };
+        let res = Board::open(&board_db_path(&self.repo_root)).and_then(|mut b| {
+            b.conn().busy_timeout(left)?;
+            b.release_supervisor_lease(holder)
+        });
+        if let Err(err) = res {
+            self.log_sink.log(format!(
+                "[ab up] failed to release supervisor lease: {err:#}"
+            ));
+        }
     }
 
     /// Executes one non-blocking supervisor pass:
@@ -528,6 +771,14 @@ impl Supervisor {
 
         let db_path = board_db_path(&self.repo_root);
         let mut board = Board::open_and_init(&db_path)?;
+
+        // 0b. R1 (pending reconcile requests) then R2 (re-scan held turns).
+        if !self.is_fenced()
+            && let Err(err) = self.reconcile(&mut board, self.holder.as_deref(), false)
+        {
+            self.log_sink
+                .log(format!("[ab up] reconcile error: {err:#}"));
+        }
 
         // 1. Timer wheel
         let fired = board.fire_due_timers()?;
@@ -565,13 +816,19 @@ impl Supervisor {
                 continue;
             };
             if matches!(build.status.as_str(), "merged" | "aborted") {
-                board.finish_specialist_job(
-                    &job.id,
-                    false,
-                    None,
-                    None,
-                    Some("build already finished"),
-                )?;
+                if job.retry_of_job_id.is_some() {
+                    // A queued successor (resume or retry) of a finished build is cancelled:
+                    // the lineage ends with no turn and no `specialist_done` wake.
+                    board.cancel_queued_job(&job.id, "build already finished")?;
+                } else {
+                    board.finish_specialist_job(
+                        &job.id,
+                        false,
+                        None,
+                        None,
+                        Some("build already finished"),
+                    )?;
+                }
                 continue;
             }
             if build.turns_used >= build.turns_budget {
@@ -585,56 +842,171 @@ impl Supervisor {
             }
 
             let write_lease_key = format!("worktree-write:{}", build.slug);
-            if job.write_access {
-                let lease_ttl = self.turn_lease_ttl_seconds()?;
-                let got = board.acquire_lease(&write_lease_key, &job.id, lease_ttl)?;
-                if !got {
-                    continue;
-                }
-            }
-
-            if !board.mark_specialist_running(&job.id)? {
-                if job.write_access {
-                    let _ = board.release_lease(&write_lease_key, Some(&job.id));
-                }
-                continue;
-            }
-
-            let _ = board.increment_build_turns(&build.id)?;
             let ch_id = build_channel_id(&build.slug);
             let channel = board.get_channel(&ch_id)?;
             let recent = board.read_messages(Some(&ch_id), job.thread_id, None, 25)?;
             let last_msg_before = board.latest_message_id(&ch_id)?;
 
-            let prompt = compose_specialist_prompt(
+            let actor = format!("{}:{}", job.role, build.slug);
+            // ADR 009: compose for the *effective* runner (overrides included); the launch tx
+            // re-captures it and refuses if the selection changed in between.
+            let config_runner = self.config.resolve_role(&job.role);
+            let runner_cfg = board
+                .preview_effective_runner(&job.role, &config_runner)?
+                .runner;
+            let turn_id = new_turn_id();
+            let transcript_rel = turn_transcript_rel_path(&turn_id);
+            let resume_ctx = self.resume_context(&runner_cfg, Path::new(&build.worktree_path));
+
+            // A `resume` successor resumes the turn linked to its predecessor job; eligibility is
+            // re-checked here and a failing pre-check falls back to a fresh turn.
+            let mut resume_plan = None;
+            let mut fallback_note = None;
+            if job.retry_mode.as_deref() == Some("resume")
+                && let Some(prev_job_id) = job.resume_of_job_id.as_deref()
+            {
+                let prev_turn = match board.get_specialist_job(prev_job_id)? {
+                    Some(prev) => match prev.turn_id.as_deref() {
+                        Some(tid) => board.get_turn_run(tid)?,
+                        None => None,
+                    },
+                    None => None,
+                };
+                match prev_turn {
+                    Some(turn) => {
+                        match crate::resume::turn_resume_plan(&board, turn, &resume_ctx, false)? {
+                            Ok(plan) => resume_plan = Some(plan),
+                            Err(reason) => {
+                                fallback_note = Some(format!(
+                                    "previous attempt {prev_job_id} was interrupted ({reason}); check `git status` before continuing"
+                                ))
+                            }
+                        }
+                    }
+                    None => {
+                        fallback_note = Some(format!(
+                            "previous attempt {prev_job_id} was interrupted; check `git status` before continuing"
+                        ))
+                    }
+                }
+            }
+
+            // Both prompts are composed before the launch tx; the tx re-validates the resume
+            // candidate and picks one.
+            let resume_variant = match &resume_plan {
+                Some(plan) => {
+                    let since = plan
+                        .prev_delivery
+                        .launch_hwm
+                        .unwrap_or(last_msg_before)
+                        .min(last_msg_before);
+                    let delta = crate::resume::read_specialist_delta(
+                        &board,
+                        &actor,
+                        &ch_id,
+                        job.thread_id,
+                        since,
+                    )?;
+                    let prompt = crate::resume::compose_continuation_prompt(
+                        &crate::resume::ContinuationInput {
+                            prev_turn_id: &plan.candidate.id,
+                            cause: plan.candidate.outcome_cause.as_deref(),
+                            ended_at: plan.candidate.ended_at.as_deref(),
+                            new_turn_id: &turn_id,
+                            updated_assignment: job
+                                .assignment_updated
+                                .then_some(job.prompt.as_str()),
+                            deltas: &[delta],
+                            cross_new: &[],
+                            cross_already_delivered: &[],
+                        },
+                    );
+                    Some((prompt, plan.mode.clone()))
+                }
+                None => None,
+            };
+            let mut fresh_prompt = compose_specialist_prompt(
                 &self.repo_root,
                 &build,
                 &job,
                 channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
                 &recent,
             )?;
-
-            let actor = format!("{}:{}", job.role, build.slug);
-            let config_runner = self.config.resolve_role(&job.role);
-            let turn_id = new_turn_id();
-            let transcript_rel = turn_transcript_rel_path(&turn_id);
-            let capture = match board.begin_turn_launch(&LaunchRequest {
+            if fallback_note.is_none()
+                && let Some(prev_job_id) = job.resume_of_job_id.as_deref()
+            {
+                // Used only when the tx rejects the resume candidate.
+                fallback_note = Some(format!(
+                    "previous attempt {prev_job_id} was interrupted; check `git status` before continuing"
+                ));
+            }
+            if let Some(note) = &fallback_note {
+                fresh_prompt.push_str(&format!("\n\nNote: {note}.\n"));
+            }
+            let fresh_mode = fresh_launch_mode(&runner_cfg);
+            let mut delivery = PromptDelivery::new();
+            delivery.launch_hwm = Some(last_msg_before);
+            let lease_ttl = self.turn_lease_ttl_seconds()?;
+            let fresh_session = fresh_mode.launch_session_id().map(str::to_string);
+            let resume_choice = resume_variant
+                .as_ref()
+                .and_then(|(_, mode)| resume_choice_for(mode, &delivery, false));
+            let spec = LaunchSpec {
                 turn_id: &turn_id,
                 actor: &actor,
                 build_id: Some(&build.id),
-                role: &job.role,
-                transcript_rel: &transcript_rel,
-                config_runner: &config_runner,
-            }) {
-                Ok(c) => c,
+                runner: &runner_cfg.runner,
+                model: runner_cfg.model.as_deref(),
+                transcript_path: &transcript_rel,
+                supervisor_holder: self.holder.as_deref(),
+                lease_holder: None,
+                resumed_from_turn_id: None,
+                runner_session_id: fresh_session.as_deref(),
+                session_source: fresh_session.as_ref().map(|_| SessionSource::Preassigned),
+                prompt_delivery: Some(&delivery),
+                claimed_wake_ids: &[],
+                specialist: Some(SpecialistLaunch {
+                    job_id: &job.id,
+                    write_lease: job
+                        .write_access
+                        .then_some((write_lease_key.as_str(), lease_ttl)),
+                }),
+                resume: resume_choice,
+                capture: Some(RunnerCapture {
+                    role: &job.role,
+                    config_runner: &config_runner,
+                    expected: &runner_cfg,
+                }),
+            };
+            let attempt = match board.launch_turn_captured(&spec) {
+                Ok(attempt) => attempt,
                 Err(err) => {
+                    // The launch tx rolled back (nothing written); fail the job visibly.
                     self.abandon_specialist_launch(&mut board, &build, &job, &err);
                     continue;
                 }
             };
-            let turn_run = capture.turn_run;
-            let override_scope = capture.effective.override_scope().map(str::to_string);
-            let runner_cfg = capture.effective.runner;
+            let turn_run = match attempt {
+                Ok(l) => l.turn,
+                Err(LaunchRefusal::Fenced) => {
+                    self.log_sink
+                        .log("[ab up] fenced: skipped specialist launch (supervisor lease lost)");
+                    break;
+                }
+                Err(LaunchRefusal::Held(hold)) => {
+                    self.log_sink.log(format!(
+                        "[ab up] specialist `{actor}` ({}) waits: held orphaned turn {} ({})",
+                        job.id, hold.turn_id, hold.reason
+                    ));
+                    continue;
+                }
+                Err(_) => continue,
+            };
+
+            let (prompt, mode) = match resume_variant {
+                Some((prompt, mode)) if turn_run.resumed_from_turn_id.is_some() => (prompt, mode),
+                _ => (fresh_prompt, fresh_mode),
+            };
 
             let req = TurnRequest {
                 turn_id: turn_run.id.clone(),
@@ -648,179 +1020,38 @@ impl Supervisor {
                 prompt,
                 runner: runner_cfg,
                 timeout_seconds: self.config.runtime.turn_timeout_seconds,
-                override_scope,
+                override_scope: turn_run.override_scope.clone(),
                 process_registry: Some(Arc::clone(&self.process_registry)),
             };
 
-            let counter = Arc::clone(&self.active_workers);
-            counter.fetch_add(1, Ordering::SeqCst);
+            let (worker_guard, mut ctl, fenced) = self.begin_worker(&turn_run.id);
+            ctl.mode = mode;
+            self.install_turn_hooks(&mut ctl, &db_path, &turn_run.id);
             let db_path_clone = db_path.clone();
-            let build_slug = build.slug.clone();
             let job_id = job.id.clone();
-            let job_role = job.role.clone();
-            let job_thread = job.thread_id;
-            let job_write = job.write_access;
+            let holder = self.holder.clone();
             let log_sink = self.log_sink.clone();
 
             log_sink.log(format!("[ab up] spawning specialist `{actor}` ({job_id})"));
             thread::spawn(move || {
-                let res = run_headless_turn(&req);
-                match Board::open_and_init(&db_path_clone) {
-                    Ok(mut b) => {
-                        if job_write
-                            && let Err(err) = b.release_lease(
-                                &format!("worktree-write:{build_slug}"),
-                                Some(&job_id),
-                            )
-                        {
-                            log_sink.log(format!(
-                                "[ab up] failed to release worktree-write lease for `{job_id}`: {err:#}"
-                            ));
-                        }
-                        let ch = build_channel_id(&build_slug);
-                        let wake_msg_id: Option<i64> = match res {
-                            Ok(out) => {
-                                let ok = out.exit_code == 0 && !out.timed_out;
-                                if let Err(err) = b.finish_turn_run(
-                                    &turn_run.id,
-                                    Some(out.exit_code),
-                                    out.duration_ms,
-                                    Some(&out.transcript_rel_path),
-                                    Some(&out.usage),
-                                ) {
-                                    log_sink.log(format!(
-                                        "[ab up] failed to finish turn_run `{}`: {err:#}",
-                                        turn_run.id
-                                    ));
-                                }
-                                if let Err(err) = b.finish_specialist_job(
-                                    &job_id,
-                                    ok,
-                                    Some(out.exit_code),
-                                    Some(&out.transcript_rel_path),
-                                    Some(&out.tail_excerpt),
-                                ) {
-                                    log_sink.log(format!(
-                                        "[ab up] failed to finish specialist_job `{job_id}`: {err:#}"
-                                    ));
-                                }
-                                // Check via SQL whether the specialist posted to the build channel
-                                // since launch; if not, post a fallback summary.
-                                // Note: actor identity is `role:slug`, so overlapping `--force`
-                                // jobs of the same role share an author and cannot be attributed
-                                // per-job by author alone.
-                                match b.latest_message_id_by_author_since(
-                                    &ch,
-                                    &actor,
-                                    last_msg_before,
-                                ) {
-                                    Ok(Some(msg_id)) => Some(msg_id),
-                                    Ok(None) => {
-                                        let status_str = if out.timed_out {
-                                            "TIMED OUT".to_string()
-                                        } else if ok {
-                                            "completed".to_string()
-                                        } else {
-                                            format!("failed (exit {})", out.exit_code)
-                                        };
-                                        let excerpt = if out.tail_excerpt.is_empty() {
-                                            String::new()
-                                        } else {
-                                            format!("\n\n```\n{}\n```", out.tail_excerpt)
-                                        };
-                                        match b.post_message_with_options(
-                                            &ch,
-                                            job_thread,
-                                            "system",
-                                            &format!(
-                                                "Specialist `{job_role}` ({job_id}) {status_str}. Transcript: `.autobuild/artifacts/{}`{excerpt}",
-                                                out.transcript_rel_path
-                                            ),
-                                            &[],
-                                            PostOptions {
-                                                suppress_lead_wake: true,
-                                                ..PostOptions::default()
-                                            },
-                                        ) {
-                                            Ok(msg) => Some(msg.id),
-                                            Err(err) => {
-                                                log_sink.log(format!(
-                                                    "[ab up] failed to post fallback summary for `{job_id}`: {err:#}"
-                                                ));
-                                                None
-                                            }
-                                        }
-                                    }
-                                    Err(err) => {
-                                        log_sink.log(format!(
-                                            "[ab up] failed to query specialist report for `{job_id}`: {err:#}"
-                                        ));
-                                        None
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                if let Err(e) =
-                                    b.finish_turn_run(&turn_run.id, Some(-1), 0, None, None)
-                                {
-                                    log_sink.log(format!(
-                                        "[ab up] failed to finish turn_run `{}`: {e:#}",
-                                        turn_run.id
-                                    ));
-                                }
-                                if let Err(e) = b.finish_specialist_job(
-                                    &job_id,
-                                    false,
-                                    Some(-1),
-                                    None,
-                                    Some(&err.to_string()),
-                                ) {
-                                    log_sink.log(format!(
-                                        "[ab up] failed to finish specialist_job `{job_id}`: {e:#}"
-                                    ));
-                                }
-                                match b.post_message_with_options(
-                                    &ch,
-                                    job_thread,
-                                    "system",
-                                    &format!(
-                                        "Specialist `{job_role}` ({job_id}) failed to launch: {err}"
-                                    ),
-                                    &[],
-                                    PostOptions {
-                                        suppress_lead_wake: true,
-                                        ..PostOptions::default()
-                                    },
-                                ) {
-                                    Ok(msg) => Some(msg.id),
-                                    Err(e) => {
-                                        log_sink.log(format!(
-                                            "[ab up] failed to post launch failure notice for `{job_id}`: {e:#}"
-                                        ));
-                                        None
-                                    }
-                                }
-                            }
-                        };
-
-                        if let Err(err) = b.enqueue_wake(
-                            &format!("lead:{build_slug}"),
-                            "specialist_done",
-                            Some(&ch),
-                            wake_msg_id,
-                        ) {
-                            log_sink.log(format!(
-                                "[ab up] failed to enqueue specialist_done wake for `lead:{build_slug}` ({job_id}): {err:#}"
-                            ));
-                        }
-                    }
-                    Err(err) => {
-                        log_sink.log(format!(
-                            "[ab up] failed to open board after specialist `{job_id}` finished: {err:#}"
-                        ));
-                    }
+                let res = run_headless_turn_with(&req, &ctl);
+                if fenced.load(Ordering::SeqCst) {
+                    log_sink.log(format!(
+                        "[ab up] fenced: skipped completion of turn `{}` (supervisor lease lost)",
+                        req.turn_id
+                    ));
+                    drop(worker_guard);
+                    return;
                 }
-                counter.fetch_sub(1, Ordering::SeqCst);
+                let input = completion_input(&req.turn_id, res, holder, Some(resume_ctx), None);
+                finish_turn(
+                    ctl.cancel.requested().and_then(|r| r.deadline),
+                    &db_path_clone,
+                    &input,
+                    &log_sink,
+                    &format!("specialist `{job_id}`"),
+                );
+                drop(worker_guard);
             });
 
             launched += 1;
@@ -1028,39 +1259,116 @@ impl Supervisor {
         }
         let wake_ids: Vec<i64> = claimed.iter().map(|w| w.id).collect();
 
-        let _ = board.increment_build_turns(&build.id)?;
         let ch = build_channel_id(slug);
         let cursor = board.get_cursor(&target, &ch)?;
-        let raw_unread = board.read_messages(Some(&ch), None, Some(cursor), 100)?;
-        let last_seen = raw_unread.last().map(|m| m.id).unwrap_or(cursor);
-        let unread: Vec<_> = raw_unread
-            .into_iter()
-            .filter(|m| m.author != target)
-            .collect();
         let cross_channel_msgs = board.cross_channel_wake_messages(&claimed, &target, &[&ch])?;
+        let config_runner = self.config.resolve_role("lead");
+        let runner_cfg = board
+            .preview_effective_runner("lead", &config_runner)?
+            .runner;
+        let resume_ctx = self.resume_context(&runner_cfg, Path::new(&build.worktree_path));
+        let resume_plan = crate::resume::coordinator_resume_plan(board, &target, &resume_ctx)?;
+        let turn_id = new_turn_id();
+        let transcript_rel = turn_transcript_rel_path(&turn_id);
+
+        // Both prompts are composed before the launch tx; the tx re-validates the resume
+        // candidate and picks one. A compose error changes no state.
+        let fresh_read = crate::resume::read_channel(board, &target, &ch, cursor)?;
+        let last_seen = fresh_read.through;
+        let fresh_more = fresh_read.delta.more_unread;
+        let unread = fresh_read.delta.messages;
         let channel = board.get_channel(&ch)?;
         let jobs = board.list_specialist_jobs(Some(&build.id), None)?;
-        let prompt = compose_lead_prompt(
+        let fresh_composed = compose_lead_prompt(
             &self.repo_root,
             &build,
             channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
             &unread,
             &cross_channel_msgs,
             &jobs,
-        )?;
+        )
+        .map(|mut p| {
+            p.push_str(&more_unread_notice(&ch, last_seen, fresh_more));
+            p
+        });
+        let mut fresh_delivery = PromptDelivery::new();
+        fresh_delivery.set_through(&ch, last_seen);
+        fresh_delivery.add_cross(cross_channel_msgs.iter().map(|m| m.id));
 
-        let config_runner = self.config.resolve_role("lead");
-        let turn_id = new_turn_id();
-        let transcript_rel = turn_transcript_rel_path(&turn_id);
-        let capture = match board.begin_turn_launch(&LaunchRequest {
+        let resume_variant = match resume_plan {
+            Ok(plan) => {
+                let since = crate::resume::delta_since(cursor, &plan.prev_delivery, &ch);
+                let read = crate::resume::read_channel(board, &target, &ch, since)?;
+                let mut delivery = plan.prev_delivery.clone();
+                delivery.set_through(&ch, read.through);
+                let (already, new_cross): (Vec<_>, Vec<_>) = cross_channel_msgs
+                    .iter()
+                    .cloned()
+                    .partition(|m| plan.prev_delivery.cross.contains(&m.id));
+                delivery.add_cross(new_cross.iter().map(|m| m.id));
+                let already_ids: Vec<i64> = already.iter().map(|m| m.id).collect();
+                let prompt =
+                    crate::resume::compose_continuation_prompt(&crate::resume::ContinuationInput {
+                        prev_turn_id: &plan.candidate.id,
+                        cause: plan.candidate.outcome_cause.as_deref(),
+                        ended_at: plan.candidate.ended_at.as_deref(),
+                        new_turn_id: &turn_id,
+                        updated_assignment: None,
+                        deltas: &[read.delta],
+                        cross_new: &new_cross,
+                        cross_already_delivered: &already_ids,
+                    });
+                Some((prompt, delivery, plan))
+            }
+            Err(_) => None,
+        };
+        let fresh_prompt = match fresh_composed {
+            Ok(p) => p,
+            Err(err) => {
+                // A compose error changes no state: give the wakes and the lease back.
+                let _ = board.requeue_unstamped_wakes(&wake_ids);
+                let _ = board.release_lease(&lease_key, Some(&lease_holder));
+                return Err(err);
+            }
+        };
+        let fresh_mode = fresh_launch_mode(&runner_cfg);
+        let fresh_session = fresh_mode.launch_session_id().map(str::to_string);
+        let resume_choice = resume_variant
+            .as_ref()
+            .and_then(|(_, d, plan)| resume_choice_for(&plan.mode, d, true));
+        let spec = LaunchSpec {
             turn_id: &turn_id,
             actor: &target,
             build_id: Some(&build.id),
-            role: "lead",
-            transcript_rel: &transcript_rel,
-            config_runner: &config_runner,
-        }) {
-            Ok(c) => c,
+            runner: &runner_cfg.runner,
+            model: runner_cfg.model.as_deref(),
+            transcript_path: &transcript_rel,
+            supervisor_holder: self.holder.as_deref(),
+            lease_holder: Some(&lease_holder),
+            resumed_from_turn_id: None,
+            runner_session_id: fresh_session.as_deref(),
+            session_source: fresh_session.as_ref().map(|_| SessionSource::Preassigned),
+            prompt_delivery: Some(&fresh_delivery),
+            claimed_wake_ids: &wake_ids,
+            specialist: None,
+            resume: resume_choice,
+            capture: Some(RunnerCapture {
+                role: "lead",
+                config_runner: &config_runner,
+                expected: &runner_cfg,
+            }),
+        };
+        let turn_run = match board.launch_turn_captured(&spec) {
+            Ok(Ok(l)) => l.turn,
+            Ok(Err(refusal)) => {
+                let _ = board.requeue_unstamped_wakes(&wake_ids);
+                let _ = board.release_lease(&lease_key, Some(&lease_holder));
+                if !matches!(refusal, LaunchRefusal::StampMismatch { .. }) {
+                    self.log_sink
+                        .log(format!("[ab up] `{target}` not launched: {refusal}"));
+                }
+                return Ok(false);
+            }
             Err(err) => {
                 self.abandon_coordinator_launch(
                     board,
@@ -1073,9 +1381,18 @@ impl Supervisor {
                 return Ok(false);
             }
         };
-        let turn_run = capture.turn_run;
-        let override_scope = capture.effective.override_scope().map(str::to_string);
-        let runner_cfg = capture.effective.runner;
+
+        let (prompt, mode) = match resume_variant {
+            Some((prompt, _, plan)) if turn_run.resumed_from_turn_id.is_some() => {
+                (prompt, plan.mode)
+            }
+            _ => (fresh_prompt, fresh_mode),
+        };
+        if let Some(from) = mode.resumed_from() {
+            self.log_sink.log(format!(
+                "[ab up] resuming `{target}` session from turn `{from}`"
+            ));
+        }
 
         let req = TurnRequest {
             turn_id: turn_run.id.clone(),
@@ -1089,13 +1406,15 @@ impl Supervisor {
             prompt,
             runner: runner_cfg,
             timeout_seconds: self.config.runtime.turn_timeout_seconds,
-            override_scope,
+            override_scope: turn_run.override_scope.clone(),
             process_registry: Some(Arc::clone(&self.process_registry)),
         };
 
-        let counter = Arc::clone(&self.active_workers);
-        counter.fetch_add(1, Ordering::SeqCst);
+        let (worker_guard, mut ctl, fenced) = self.begin_worker(&turn_run.id);
+        ctl.mode = mode;
+        self.install_turn_hooks(&mut ctl, db_path, &turn_run.id);
         let db_path_clone = db_path.to_path_buf();
+        let holder = self.holder.clone();
         let log_sink = self.log_sink.clone();
 
         log_sink.log(format!(
@@ -1104,102 +1423,35 @@ impl Supervisor {
         ));
         let repo_root = self.repo_root.clone();
         let timeout_seconds = req.timeout_seconds;
-        let slug = build.slug.clone();
+        let transcript_rel = turn_run
+            .transcript_path
+            .clone()
+            .unwrap_or_else(|| transcript_rel.clone());
         thread::spawn(move || {
-            let res = run_headless_turn(&req);
-            let interrupted = shutdown_interrupted(&res);
-            match Board::open_and_init(&db_path_clone) {
-                Ok(mut b) if interrupted => record_shutdown_interruption(
-                    &mut b,
-                    &log_sink,
-                    &target,
-                    &turn_run.id,
-                    &res,
-                    &wake_ids,
-                    &lease_key,
-                    &lease_holder,
-                ),
-                Ok(mut b) => {
-                    // Lead cursor behaviour is unchanged: any turn that ran advances it (before
-                    // the turn lease is released, so the next Lead turn never re-reads).
-                    if res.is_ok() {
-                        if last_seen > cursor
-                            && let Err(err) = b.set_cursor(&target, &ch, last_seen)
-                        {
-                            log_sink.log(format!(
-                                "[ab up] failed to advance cursor for `{target}` on `#{ch}`: {err:#}"
-                            ));
-                        }
-                        if let Err(err) = b.advance_cursor_past_own_messages(&target, &ch) {
-                            log_sink.log(format!(
-                                "[ab up] failed to advance cursor past own messages for `{target}` on `#{ch}`: {err:#}"
-                            ));
-                        }
-                    }
-                    match turn_failure(&res, timeout_seconds, &repo_root, &transcript_rel) {
-                        None => {
-                            let out = res.as_ref().expect("success implies Ok");
-                            if let Err(err) = b.finish_turn_run(
-                                &turn_run.id,
-                                Some(out.exit_code),
-                                out.duration_ms,
-                                Some(&out.transcript_rel_path),
-                                Some(&out.usage),
-                            ) {
-                                log_sink.log(format!(
-                                    "[ab up] failed to finish turn_run `{}`: {err:#}",
-                                    turn_run.id
-                                ));
-                            }
-                            if let Err(err) = b.complete_wakes(&wake_ids) {
-                                log_sink.log(format!(
-                                    "[ab up] failed to complete wakes for `{target}`: {err:#}"
-                                ));
-                            }
-                            if let Err(err) = b.release_lease(&lease_key, Some(&lease_holder)) {
-                                log_sink.log(format!(
-                                    "[ab up] failed to release lease `{lease_key}`: {err:#}"
-                                ));
-                            }
-                        }
-                        Some(fail) => {
-                            let mut body = format!(
-                                "@director Lead turn failed for build `{slug}` (turn `{}`): {}. Transcript: `.autobuild/artifacts/{transcript_rel}`",
-                                turn_run.id, fail.status
-                            );
-                            if !fail.snippet.is_empty() {
-                                body.push_str(&format!("\n\n{}", fenced_block(&fail.snippet)));
-                            }
-                            let completion = fail.completion(&turn_run.id, &res);
-                            let outcome = with_retries(|| {
-                                b.lead_turn_failed(&LeadFailure {
-                                    completion,
-                                    slug: &slug,
-                                    wake_ids: &wake_ids,
-                                    lease_key: &lease_key,
-                                    lease_holder: &lease_holder,
-                                    body: &body,
-                                })
-                            });
-                            match outcome {
-                                Ok(o) => log_sink.log(format!(
-                                    "[ab up] `{target}` turn `{}` failed ({}): {o:?}",
-                                    turn_run.id, fail.status
-                                )),
-                                Err(err) => log_sink.log(format!(
-                                    "[ab up] failed to record lead failure for `{target}`: {err:#}"
-                                )),
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    log_sink.log(format!(
-                        "[ab up] failed to open board after `{target}` turn finished: {err:#}"
-                    ));
-                }
+            let res = run_headless_turn_with(&req, &ctl);
+            if fenced.load(Ordering::SeqCst) {
+                log_sink.log(format!(
+                    "[ab up] fenced: skipped completion of turn `{}` (supervisor lease lost)",
+                    req.turn_id
+                ));
+                drop(worker_guard);
+                return;
             }
-            counter.fetch_sub(1, Ordering::SeqCst);
+            let failure = coordinator_failure(&res, timeout_seconds, &repo_root, &transcript_rel)
+                .map(|f| CoordinatorFailure {
+                    status: f.status,
+                    snippet: f.snippet,
+                    director: None,
+                });
+            let input = completion_input(&req.turn_id, res, holder, Some(resume_ctx), failure);
+            finish_turn(
+                ctl.cancel.requested().and_then(|r| r.deadline),
+                &db_path_clone,
+                &input,
+                &log_sink,
+                &format!("`{target}` turn"),
+            );
+            drop(worker_guard);
         });
 
         Ok(true)
@@ -1222,66 +1474,153 @@ impl Supervisor {
         }
         let wake_ids: Vec<i64> = claimed.iter().map(|w| w.id).collect();
 
-        let builds = board.list_builds(false)?;
-        let active_ticket_ids: HashSet<&str> = builds
-            .iter()
-            .filter_map(|b| b.ticket_id.as_deref())
-            .collect();
-        let expect_local = self.config.tickets.source == "local";
-        let ready_tickets: Vec<_> = board
-            .list_tickets(Some("ready"))?
-            .into_iter()
-            .filter(|t| {
-                !active_ticket_ids.contains(t.id.as_str())
-                    && if expect_local {
-                        t.source == "local"
-                    } else {
-                        t.source != "local"
-                    }
-            })
-            .collect();
+        let config_runner = self.config.resolve_role("director");
+        let runner_cfg = board
+            .preview_effective_runner("director", &config_runner)?
+            .runner;
+        let resume_ctx = self.resume_context(&runner_cfg, &self.repo_root);
+        let resume_plan = crate::resume::coordinator_resume_plan(board, &target, &resume_ctx)?.ok();
+        let turn_id = new_turn_id();
+        let transcript_rel = turn_transcript_rel_path(&turn_id);
+        let cross_channel_msgs =
+            board.cross_channel_wake_messages(&claimed, &target, REPO_CHANNELS)?;
+
+        // Both prompts are composed before the launch tx; the tx re-validates the resume
+        // candidate and picks one.
         let mut unread_blocks = Vec::new();
-        let mut new_cursors = Vec::new();
+        let mut fresh_delivery = PromptDelivery::new();
+        let mut fresh_notices = String::new();
+        let mut deltas = Vec::new();
+        let mut resume_delivery = resume_plan.as_ref().map(|p| p.prev_delivery.clone());
         for &ch in REPO_CHANNELS {
             let cur = board.get_cursor(&target, ch)?;
-            let raw_msgs = board.read_messages(Some(ch), None, Some(cur), 100)?;
-            if let Some(last) = raw_msgs.last() {
-                new_cursors.push((ch.to_string(), last.id));
+            let fresh = crate::resume::read_channel(board, &target, ch, cur)?;
+            fresh_delivery.set_through(ch, fresh.through);
+            fresh_notices.push_str(&more_unread_notice(
+                ch,
+                fresh.through,
+                fresh.delta.more_unread,
+            ));
+            if !fresh.delta.messages.is_empty() {
+                unread_blocks.push((ch.to_string(), fresh.delta.messages));
             }
-            let msgs: Vec<_> = raw_msgs
-                .into_iter()
-                .filter(|m| m.author != target)
-                .collect();
-            if !msgs.is_empty() {
-                unread_blocks.push((ch.to_string(), msgs));
+            if let (Some(plan), Some(delivery)) = (&resume_plan, resume_delivery.as_mut()) {
+                let since = crate::resume::delta_since(cur, &plan.prev_delivery, ch);
+                let read = crate::resume::read_channel(board, &target, ch, since)?;
+                delivery.set_through(ch, read.through);
+                deltas.push(read.delta);
             }
         }
 
-        let cross_channel_msgs =
-            board.cross_channel_wake_messages(&claimed, &target, REPO_CHANNELS)?;
-        let general_channel = board.get_channel("general")?;
-        let prompt = compose_reactive_director_prompt(
-            &self.repo_root,
-            &builds,
-            &ready_tickets,
-            general_channel
-                .as_ref()
-                .and_then(|c| c.pinned_summary.as_deref()),
-            &unread_blocks,
-            &cross_channel_msgs,
-        )?;
-        let config_runner = self.config.resolve_role("director");
-        let turn_id = new_turn_id();
-        let transcript_rel = turn_transcript_rel_path(&turn_id);
-        let capture = match board.begin_turn_launch(&LaunchRequest {
+        let resume_variant = match (resume_plan, resume_delivery) {
+            (Some(plan), Some(mut delivery)) => {
+                let (already, new_cross): (Vec<_>, Vec<_>) = cross_channel_msgs
+                    .iter()
+                    .cloned()
+                    .partition(|m| plan.prev_delivery.cross.contains(&m.id));
+                delivery.add_cross(new_cross.iter().map(|m| m.id));
+                let already_ids: Vec<i64> = already.iter().map(|m| m.id).collect();
+                let prompt =
+                    crate::resume::compose_continuation_prompt(&crate::resume::ContinuationInput {
+                        prev_turn_id: &plan.candidate.id,
+                        cause: plan.candidate.outcome_cause.as_deref(),
+                        ended_at: plan.candidate.ended_at.as_deref(),
+                        new_turn_id: &turn_id,
+                        updated_assignment: None,
+                        deltas: &deltas,
+                        cross_new: &new_cross,
+                        cross_already_delivered: &already_ids,
+                    });
+                Some((prompt, delivery, plan))
+            }
+            _ => None,
+        };
+        let fresh_composed = (|| {
+            let builds = board.list_builds(false)?;
+            let active_ticket_ids: HashSet<&str> = builds
+                .iter()
+                .filter_map(|b| b.ticket_id.as_deref())
+                .collect();
+            let expect_local = self.config.tickets.source == "local";
+            let ready_tickets: Vec<_> = board
+                .list_tickets(Some("ready"))?
+                .into_iter()
+                .filter(|t| {
+                    !active_ticket_ids.contains(t.id.as_str())
+                        && if expect_local {
+                            t.source == "local"
+                        } else {
+                            t.source != "local"
+                        }
+                })
+                .collect();
+            let general_channel = board.get_channel("general")?;
+            let mut prompt = compose_reactive_director_prompt(
+                &self.repo_root,
+                &builds,
+                &ready_tickets,
+                general_channel
+                    .as_ref()
+                    .and_then(|c| c.pinned_summary.as_deref()),
+                &unread_blocks,
+                &cross_channel_msgs,
+            )?;
+            prompt.push_str(&fresh_notices);
+            Ok::<_, anyhow::Error>(prompt)
+        })();
+        fresh_delivery.add_cross(cross_channel_msgs.iter().map(|m| m.id));
+        let fresh_prompt = match fresh_composed {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = board.requeue_unstamped_wakes(&wake_ids);
+                let _ = board.release_lease(&lease_key, Some(&lease_holder));
+                return Err(err);
+            }
+        };
+        let fresh_mode = fresh_launch_mode(&runner_cfg);
+        let fresh_session = fresh_mode.launch_session_id().map(str::to_string);
+        let resume_choice = resume_variant
+            .as_ref()
+            .and_then(|(_, d, plan)| resume_choice_for(&plan.mode, d, true));
+        let spec = LaunchSpec {
             turn_id: &turn_id,
             actor: &target,
             build_id: None,
-            role: "director",
-            transcript_rel: &transcript_rel,
-            config_runner: &config_runner,
-        }) {
-            Ok(c) => c,
+            runner: &runner_cfg.runner,
+            model: runner_cfg.model.as_deref(),
+            transcript_path: &transcript_rel,
+            supervisor_holder: self.holder.as_deref(),
+            lease_holder: Some(&lease_holder),
+            resumed_from_turn_id: None,
+            runner_session_id: fresh_session.as_deref(),
+            session_source: fresh_session.as_ref().map(|_| SessionSource::Preassigned),
+            prompt_delivery: Some(&fresh_delivery),
+            claimed_wake_ids: &wake_ids,
+            specialist: None,
+            resume: resume_choice,
+            capture: Some(RunnerCapture {
+                role: "director",
+                config_runner: &config_runner,
+                expected: &runner_cfg,
+            }),
+        };
+        let (turn_run, effective) = match board.launch_turn_captured(&spec) {
+            Ok(Ok(l)) => {
+                let effective = l
+                    .effective
+                    .expect("a captured launch returns its effective runner");
+                (l.turn, effective)
+            }
+            Ok(Err(refusal)) => {
+                let _ = board.requeue_unstamped_wakes(&wake_ids);
+                let _ = board.release_lease(&lease_key, Some(&lease_holder));
+                if !matches!(refusal, LaunchRefusal::StampMismatch { .. }) {
+                    self.log_sink.log(format!(
+                        "[ab up] reactive `director` not launched: {refusal}"
+                    ));
+                }
+                return Ok(false);
+            }
             Err(err) => {
                 self.abandon_coordinator_launch(
                     board,
@@ -1294,10 +1633,13 @@ impl Supervisor {
                 return Ok(false);
             }
         };
-        let turn_run = capture.turn_run;
-        let effective = capture.effective;
-        let override_scope = effective.override_scope().map(str::to_string);
-        let runner_cfg = effective.runner.clone();
+
+        let (prompt, mode) = match resume_variant {
+            Some((prompt, _, plan)) if turn_run.resumed_from_turn_id.is_some() => {
+                (prompt, plan.mode)
+            }
+            _ => (fresh_prompt, fresh_mode),
+        };
 
         let req = TurnRequest {
             turn_id: turn_run.id.clone(),
@@ -1312,13 +1654,15 @@ impl Supervisor {
             runner: runner_cfg,
             // [D4] The liveness deadline applies to EVERY reactive headless Director turn.
             timeout_seconds: self.config.reactive_director_timeout_seconds(),
-            override_scope,
+            override_scope: turn_run.override_scope.clone(),
             process_registry: Some(Arc::clone(&self.process_registry)),
         };
 
-        let counter = Arc::clone(&self.active_workers);
-        counter.fetch_add(1, Ordering::SeqCst);
+        let (worker_guard, mut ctl, fenced) = self.begin_worker(&turn_run.id);
+        ctl.mode = mode;
+        self.install_turn_hooks(&mut ctl, db_path, &turn_run.id);
         let db_path_clone = db_path.to_path_buf();
+        let holder = self.holder.clone();
         let log_sink = self.log_sink.clone();
 
         log_sink.log(format!(
@@ -1336,103 +1680,138 @@ impl Supervisor {
         // [D6] In-flight turns keep the fallback/cooldown they launched with.
         let fallback = self.config.director.fallback.clone();
         let cooldown_seconds = self.config.director.fallback_cooldown_seconds;
+        let transcript_rel = turn_run
+            .transcript_path
+            .clone()
+            .unwrap_or_else(|| transcript_rel.clone());
         thread::spawn(move || {
-            let res = run_headless_turn(&req);
-            let interrupted = shutdown_interrupted(&res);
-            match Board::open_and_init(&db_path_clone) {
-                Ok(mut b) if interrupted => record_shutdown_interruption(
-                    &mut b,
-                    &log_sink,
-                    &target,
-                    &turn_run.id,
-                    &res,
-                    &wake_ids,
-                    &lease_key,
-                    &lease_holder,
-                ),
-                Ok(mut b) => match turn_failure(&res, timeout_seconds, &repo_root, &transcript_rel)
-                {
-                    None => {
-                        let out = res.as_ref().expect("success implies Ok");
-                        if let Err(err) = b.finish_turn_run(
-                            &turn_run.id,
-                            Some(out.exit_code),
-                            out.duration_ms,
-                            Some(&out.transcript_rel_path),
-                            Some(&out.usage),
-                        ) {
-                            log_sink.log(format!(
-                                "[ab up] failed to finish turn_run `{}`: {err:#}",
-                                turn_run.id
-                            ));
-                        }
-                        for (ch, id) in new_cursors {
-                            if let Err(err) = b.set_cursor(&target, &ch, id) {
-                                log_sink.log(format!(
-                                    "[ab up] failed to advance cursor for `{target}` on `#{ch}`: {err:#}"
-                                ));
-                            }
-                        }
-                        for &ch in REPO_CHANNELS {
-                            if let Err(err) = b.advance_cursor_past_own_messages(&target, ch) {
-                                log_sink.log(format!(
-                                    "[ab up] failed to advance cursor past own messages for `{target}` on `#{ch}`: {err:#}"
-                                ));
-                            }
-                        }
-                        if let Err(err) = b.complete_wakes(&wake_ids) {
-                            log_sink.log(format!(
-                                "[ab up] failed to complete wakes for `{target}`: {err:#}"
-                            ));
-                        }
-                        if let Err(err) = b.release_lease(&lease_key, Some(&lease_holder)) {
-                            log_sink.log(format!(
-                                "[ab up] failed to release lease `{lease_key}`: {err:#}"
-                            ));
-                        }
-                    }
-                    Some(fail) => {
-                        // [D5] A failed Director turn never advances cursors.
-                        let primary_snippet = effective
-                            .is_director_fallback()
-                            .then(|| primary_failure_snippet(&b, &repo_root, &effective));
-                        let completion = fail.completion(&turn_run.id, &res);
-                        let outcome = with_retries(|| {
-                            b.director_turn_failed(&DirectorFailure {
-                                completion,
-                                wake_ids: &wake_ids,
-                                lease_key: &lease_key,
-                                lease_holder: &lease_holder,
-                                status: &fail.status,
-                                snippet: &fail.snippet,
-                                primary_snippet: primary_snippet.as_deref(),
-                                launch: &effective,
-                                fallback: fallback.as_ref(),
-                                cooldown_seconds,
-                            })
-                        });
-                        match outcome {
-                            Ok(o) => log_sink.log(format!(
-                                "[ab up] reactive director turn `{}` failed ({}): {o:?}",
-                                turn_run.id, fail.status
-                            )),
-                            Err(err) => log_sink.log(format!(
-                                "[ab up] failed to record director failure for turn `{}`: {err:#}",
-                                turn_run.id
-                            )),
-                        }
-                    }
-                },
-                Err(err) => {
-                    log_sink.log(format!(
-                        "[ab up] failed to open board after reactive `director` turn finished: {err:#}"
-                    ));
-                }
+            let res = run_headless_turn_with(&req, &ctl);
+            if fenced.load(Ordering::SeqCst) {
+                log_sink.log(format!(
+                    "[ab up] fenced: skipped completion of turn `{}` (supervisor lease lost)",
+                    req.turn_id
+                ));
+                drop(worker_guard);
+                return;
             }
-            counter.fetch_sub(1, Ordering::SeqCst);
+            let failure = coordinator_failure(&res, timeout_seconds, &repo_root, &transcript_rel)
+                .map(|f| {
+                    // [D6] A failed fallback attempt reports the primary failure too.
+                    let primary_snippet = effective.is_director_fallback().then(|| {
+                        Board::open_and_init(&db_path_clone)
+                            .map(|b| primary_failure_snippet(&b, &repo_root, &effective))
+                            .unwrap_or_default()
+                    });
+                    CoordinatorFailure {
+                        status: f.status,
+                        snippet: f.snippet,
+                        director: Some(DirectorFailureContext {
+                            launch: effective,
+                            fallback,
+                            cooldown_seconds,
+                            primary_snippet,
+                        }),
+                    }
+                });
+            let input = completion_input(&req.turn_id, res, holder, Some(resume_ctx), failure);
+            finish_turn(
+                ctl.cancel.requested().and_then(|r| r.deadline),
+                &db_path_clone,
+                &input,
+                &log_sink,
+                "reactive `director` turn",
+            );
+            drop(worker_guard);
         });
 
         Ok(true)
+    }
+}
+
+/// Builds the completion input from a runner result. Runner errors become `failed`, except a
+/// launch the closing process registry refused (typed [`TurnInterruptedByShutdown`]
+/// attribution, T-29), which is `interrupted` by `shutdown`: its wakes requeue (or its job gets a
+/// resume successor) with no escalation or failover.
+///
+/// [`TurnInterruptedByShutdown`]: crate::runner::TurnInterruptedByShutdown
+fn completion_input(
+    turn_id: &str,
+    res: Result<TurnOutput>,
+    supervisor_holder: Option<String>,
+    resume_ctx: Option<ResumeContext>,
+    coordinator_failure: Option<CoordinatorFailure>,
+) -> CompletionInput {
+    match res {
+        Ok(out) => CompletionInput {
+            turn_id: turn_id.to_string(),
+            classified: out.classified,
+            duration_ms: out.duration_ms,
+            transcript_path: Some(out.transcript_rel_path),
+            usage: Some(out.usage),
+            tail_excerpt: out.tail_excerpt,
+            error: None,
+            supervisor_holder,
+            resume_ctx,
+            note: None,
+            coordinator_failure,
+        },
+        Err(err) => CompletionInput {
+            turn_id: turn_id.to_string(),
+            classified: if is_shutdown_interruption(&err) {
+                Classified::new(
+                    TurnOutcome::Interrupted,
+                    Some(OutcomeCause::Shutdown),
+                    Some(-1),
+                )
+            } else {
+                Classified::new(TurnOutcome::Failed, None, Some(-1))
+            },
+            duration_ms: 0,
+            transcript_path: None,
+            usage: None,
+            tail_excerpt: String::new(),
+            error: Some(format!("{err:#}")),
+            supervisor_holder,
+            resume_ctx,
+            note: None,
+            coordinator_failure,
+        },
+    }
+}
+
+/// Runs the shared idempotent completion transaction for a finished worker turn. During a
+/// drain, `deadline` bounds the tx: `busy_timeout = remaining`, and a passed deadline skips
+/// completion (the turn stays unfinalized for the next startup to reconcile).
+fn finish_turn(
+    deadline: Option<Instant>,
+    db_path: &Path,
+    input: &CompletionInput,
+    log_sink: &SupervisorLogSink,
+    what: &str,
+) {
+    let res = match deadline.map(|at| Deadline { at }.remaining()) {
+        Some(Err(_)) => {
+            log_sink.log(format!(
+                "[ab up] drain deadline passed: left {what} (turn `{}`) for startup reconciliation",
+                input.turn_id
+            ));
+            return;
+        }
+        Some(Ok(left)) => Board::open_and_init(db_path).and_then(|mut b| {
+            b.conn().busy_timeout(left)?;
+            b.complete_turn(input)
+        }),
+        None => Board::open_and_init(db_path).and_then(|mut b| b.complete_turn(input)),
+    };
+    match res {
+        Ok(CompletionResult::Completed(_)) | Ok(CompletionResult::AlreadyFinalized) => {}
+        Ok(CompletionResult::Fenced) => log_sink.log(format!(
+            "[ab up] fenced: skipped completion of {what} (supervisor lease lost)"
+        )),
+        Err(err) => log_sink.log(format!(
+            "[ab up] failed to complete {what} (turn `{}`): {err:#}",
+            input.turn_id
+        )),
     }
 }
 
@@ -1441,6 +1820,18 @@ impl Drop for Supervisor {
         self.stop_ticket_watch();
     }
 }
+
+/// `ab up` lost its supervisor lease to another holder and drained without writing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseLost;
+
+impl std::fmt::Display for LeaseLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("supervisor lease lost")
+    }
+}
+
+impl std::error::Error for LeaseLost {}
 
 fn is_watch_stopped(stop_signal: &(Mutex<bool>, Condvar)) -> bool {
     stop_signal.0.lock().map(|g| *g).unwrap_or(true)
@@ -1804,85 +2195,16 @@ fn run_ticket_watch_loop(
     }
 }
 
-/// `true` when a coordinator turn was interrupted by supervisor shutdown rather than failing on
-/// its own. Uses only the runner's typed attribution, captured when the leader's exit (or kill)
-/// was observed or when a closing registry refused the launch: [`TurnOutput::shutdown_interrupted`]
-/// for `Ok`, [`TurnInterruptedByShutdown`](crate::runner::TurnInterruptedByShutdown) for `Err`.
-/// The registry's state after the runner returned is never consulted, so a failure observed
-/// before shutdown began (even one whose bounded cleanup outlived `begin_shutdown`) still fails
-/// over / escalates. Exit `-1` alone never qualifies.
-fn shutdown_interrupted(res: &Result<TurnOutput>) -> bool {
-    match res {
-        Ok(out) => out.shutdown_interrupted,
-        Err(err) => is_shutdown_interruption(err),
-    }
-}
-
-/// Records a shutdown-interrupted coordinator turn like `Superseded`, but silently: the turn run
-/// is closed, its claimed wakes are requeued and the turn lease is released in one transaction.
-/// No override, hold, timer, notice, or escalation is written and cursors are not advanced.
-#[allow(clippy::too_many_arguments)]
-fn record_shutdown_interruption(
-    b: &mut Board,
-    log_sink: &SupervisorLogSink,
-    target: &str,
-    turn_id: &str,
-    res: &Result<TurnOutput>,
-    wake_ids: &[i64],
-    lease_key: &str,
-    lease_holder: &str,
-) {
-    let completion = TurnFailureInfo::shutdown_completion(turn_id, res);
-    match with_retries(|| {
-        b.turn_interrupted_by_shutdown(&completion, wake_ids, lease_key, lease_holder)
-    }) {
-        Ok(_) => log_sink.log(format!(
-            "[ab up] `{target}` turn `{turn_id}` interrupted by shutdown; requeued {} wake(s)",
-            wake_ids.len()
-        )),
-        Err(err) => log_sink.log(format!(
-            "[ab up] failed to record shutdown interruption for `{target}` turn `{turn_id}`: {err:#}"
-        )),
-    }
-}
-
-/// Facts about an unsuccessful turn (any non-success: launch error, non-zero exit, timeout).
+/// Facts about an unsuccessful coordinator turn (any non-success: launch error, non-zero exit,
+/// timeout) for the ADR 009 lead escalation / Director fallback.
 struct TurnFailureInfo {
     status: String,
     snippet: String,
 }
 
-impl TurnFailureInfo {
-    fn completion<'a>(&self, turn_id: &'a str, res: &'a Result<TurnOutput>) -> TurnCompletion<'a> {
-        Self::shutdown_completion(turn_id, res)
-    }
-
-    fn shutdown_completion<'a>(
-        turn_id: &'a str,
-        res: &'a Result<TurnOutput>,
-    ) -> TurnCompletion<'a> {
-        match res {
-            Ok(out) => TurnCompletion {
-                turn_id,
-                exit_code: out.exit_code,
-                duration_ms: out.duration_ms,
-                transcript_path: Some(&out.transcript_rel_path),
-                usage: Some(&out.usage),
-            },
-            Err(_) => TurnCompletion {
-                turn_id,
-                exit_code: -1,
-                duration_ms: 0,
-                transcript_path: None,
-                usage: None,
-            },
-        }
-    }
-}
-
 /// Classifies nothing: returns `None` only for `exit 0` without timeout; every other outcome is a
 /// failure with a status line and a bounded (<= 4 KiB) snippet.
-fn turn_failure(
+fn coordinator_failure(
     res: &Result<TurnOutput>,
     timeout_seconds: u64,
     repo_root: &Path,
@@ -1938,21 +2260,6 @@ fn primary_failure_snippet(board: &Board, repo_root: &Path, effective: &Effectiv
     } else {
         failure_snippet(None, &tail)
     }
-}
-
-/// Retries a Board transition a few times (e.g. on transient SQLite busy errors).
-fn with_retries<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
-    let mut last = None;
-    for attempt in 0..3 {
-        match f() {
-            Ok(v) => return Ok(v),
-            Err(e) => {
-                last = Some(e);
-                thread::sleep(Duration::from_millis(100 * (attempt + 1)));
-            }
-        }
-    }
-    Err(last.expect("at least one attempt"))
 }
 
 #[cfg(test)]
@@ -2392,12 +2699,10 @@ poll_interval_ms = 10
         );
         let initial = Config::load(tmp.path()).unwrap();
         let mut sup = Supervisor::new(tmp.path().to_path_buf(), initial);
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_for_cb = Arc::clone(&shutdown);
         let root = tmp.path().to_path_buf();
         let mut observed = Vec::new();
 
-        sup.run_until_shutdown_with_sleep(shutdown, |dur| {
+        sup.run_with_wait(|signal, dur| {
             observed.push(dur);
             match observed.len() {
                 1 => {
@@ -2413,9 +2718,10 @@ poll_interval_ms = 10
                     fs::remove_file(root.join(CONFIG_FILE)).unwrap();
                 }
                 _ => {
-                    shutdown_for_cb.store(true, Ordering::SeqCst);
+                    signal.trigger(CancelReason::Shutdown);
                 }
             }
+            signal.is_set()
         })
         .unwrap();
 

@@ -89,11 +89,13 @@ Immutable, tamper-evident records written strictly by `ab verify`.
 
 ### `leases`
 Atomic TTL-backed locks enforced in SQLite transactions.
-- `resource TEXT PRIMARY KEY` (e.g., `ticket:T-1`, `merge:main-v2`, `turn:lead:sqlite-board`, `worktree-write:sqlite-board`, `director:interactive`, `director:fallback-hold`)
+- `resource TEXT PRIMARY KEY` (e.g., `ticket:T-1`, `merge:main-v2`, `turn:lead:sqlite-board`, `worktree-write:sqlite-board`, `director:interactive`, `director:fallback-hold`, `supervisor`)
 - `director:fallback-hold` gates reactive Director dispatch after a give-up (see [`runtime.md`](runtime.md) §2). Its `holder` is `timer:<id>` naming the cooldown timer, and its `expires_at` equals that timer's `fire_at` (`retry_at`). `ab runner override|clear director` and `ab runner clear --all` delete it, cancel the timer, and enqueue a `fallback_hold_lifted` Director wake.
 - `holder TEXT NOT NULL`
 - `expires_at TEXT NOT NULL`
 - `acquired_at TEXT NOT NULL`
+- **`supervisor`** is the fenced `ab up` ownership lease, holder `sup|<hostname>|<boot_id>|<pid>|<starttime>|<nonce>` (see [`runtime.md`](runtime.md) §1 "Supervisor lease"). It is acquired and taken over only by an exact-holder transaction. Generic `acquire_lease` and unconditional `release_lease(resource, None)` refuse it, and expiry never deletes it.
+- **`orphan-hold:<turn_id>`** holders mark the `turn:*` / `worktree-write:*` leases of a held (unverifiable) orphaned turn. They **never expire**: `acquire_lease` never reaps them, `release_lease(resource, None)` never deletes them, and `get_active_lease` reports them as active regardless of `expires_at`, which is informational only. Only the holder-checked hold release (holder = `orphan-hold:<turn_id>` exactly) removes them.
 
 ### `wakes` & `timers`
 Reactive trigger queue and self-scheduled future wakes.
@@ -105,6 +107,7 @@ Reactive trigger queue and self-scheduled future wakes.
   - `message_id INTEGER REFERENCES messages(id)`
   - `status TEXT NOT NULL` (`pending` | `running` | `done`)
   - `created_at TEXT NOT NULL`, `processed_at TEXT`
+  - `claimed_by_turn_id TEXT REFERENCES turn_runs(id) ON DELETE SET NULL` (nullable additive column, indexed). It is stamped in the turn's launch transaction for exactly the wakes the turn claimed, and the launch rolls back unless every claimed wake is stamped. Completion and crash recovery complete or requeue exactly the owned set (`WHERE claimed_by_turn_id = <turn> AND status = 'running'`). A requeue clears the owner, and a completion keeps it for audit.
 - `timers`:
   - `id TEXT PRIMARY KEY`
   - `target TEXT NOT NULL`
@@ -124,9 +127,30 @@ Execution queue for Specialists spawned by a Build Lead, plus full telemetry for
   - `prompt TEXT NOT NULL`
   - `write_access INTEGER NOT NULL` (`1` for `coder`/`reconciler`, `0` for read-only roles)
   - `status TEXT NOT NULL` (`queued` | `running` | `completed` | `failed` | `interrupted` | `cancelled`)
-  - `resume_of_job_id TEXT REFERENCES specialist_jobs(id)` (nullable; set when the job resumes an interrupted job's native session, see [`runtime.md`](runtime.md) §2)
-  - `exit_code INTEGER`, `transcript_path TEXT`, `result_summary TEXT`
+  - `turn_id TEXT REFERENCES turn_runs(id) ON DELETE SET NULL` (the job's turn, set atomically in the launch transaction; `UNIQUE` where not NULL)
+  - `retry_of_job_id TEXT REFERENCES specialist_jobs(id)` (the lineage link from a successor to its predecessor; `UNIQUE` where not NULL, so a job has at most one successor)
+  - `retry_mode TEXT` (`resume` | `fresh_retry` | `fresh_continuation`; NULL for an original job)
+  - `resume_of_job_id TEXT REFERENCES specialist_jobs(id)` (set exactly when `retry_mode = 'resume'`, equal to `retry_of_job_id`; see [`runtime.md`](runtime.md) §2)
+  - `assignment_updated INTEGER NOT NULL DEFAULT 0` (`1` when `ab spawn --prompt` replaced the predecessor's assignment, rendered as `## Updated Assignment` and carried into successors)
+  - `exit_code INTEGER`, `transcript_path TEXT`, `result_summary TEXT` (`interrupted: <cause>` for interrupted jobs)
   - `created_at TEXT NOT NULL`, `started_at TEXT`, `ended_at TEXT`
+  - **Lineage constraints.** These are NULL-safe, so every branch yields 0 or 1 and never NULL:
+    ```sql
+    CHECK ((retry_mode IS NULL) IS (retry_of_job_id IS NULL)),
+    CHECK (CASE WHEN retry_mode IS 'resume'
+                THEN retry_of_job_id IS NOT NULL
+                 AND resume_of_job_id IS NOT NULL
+                 AND resume_of_job_id IS retry_of_job_id
+                ELSE resume_of_job_id IS NULL END)
+    ```
+  - **Migration.** Adding `interrupted` and the lineage columns rebuilds the table online:
+    - `foreign_keys` is turned OFF outside the transaction and restored on every path;
+    - rows are copied into a new table (`specialist_jobs_new`) whose self-references target `specialist_jobs`;
+    - the old table is dropped and the new one renamed (it is never renamed away);
+    - `foreign_key_check` runs before commit;
+    - all four indexes are recreated: `status`, `build/role/status`, and the two unique lineage/turn indexes.
+    
+    Legacy rows get NULL lineage.
 - `turn_runs`:
   - `id TEXT PRIMARY KEY`
   - `actor TEXT NOT NULL`
@@ -135,8 +159,16 @@ Execution queue for Specialists spawned by a Build Lead, plus full telemetry for
   - `started_at TEXT NOT NULL`, `ended_at TEXT`
   - `exit_code INTEGER`, `duration_ms INTEGER`, `transcript_path TEXT` (populated immediately on turn start as `runs/<turn_id>.log` so live UI tailers can stream while `ended_at IS NULL`)
   - `input_tokens INTEGER`, `output_tokens INTEGER`, `cached_tokens INTEGER`, `total_tokens INTEGER` (nullable additive telemetry columns, migrated online via double-checked `PRAGMA table_info` + `BEGIN IMMEDIATE` `ALTER TABLE` for existing databases)
-  - `outcome TEXT` (`succeeded` | `failed` | `timed_out` | `interrupted`; nullable while running), `runner_session_id TEXT` (native CLI session/thread ID, persisted mid-turn when first observed), `resumed_from_turn_id TEXT REFERENCES turn_runs(id)` (nullable additive columns, migrated online; see [`runtime.md`](runtime.md) §2 and [ADR 010](../decisions/010-interrupted-turn-resume.md))
-  - `override_scope TEXT` (nullable, additive): the runner-override scope the turn launched with (`NULL` when it used `autobuild.toml`). Dispatch inserts the row inside the launch-capture transaction (`Board::begin_turn_launch`).
+  - Resume and reconciliation columns (nullable additive columns, migrated online; see [`runtime.md`](runtime.md) §1–§2 and [ADR 010](../decisions/010-interrupted-turn-resume.md)):
+    - `outcome TEXT` (`succeeded` | `failed` | `timed_out` | `interrupted`; NULL while running). Legacy finished rows keep a NULL outcome and are never resume-eligible.
+    - `outcome_cause TEXT` (`shutdown` | `lease-lost` | `orphaned` | `assumed-dead` | `timeout` | `liveness`, or NULL).
+    - `runner_session_id TEXT` and `session_source TEXT` (`preassigned` | `observed` | `resumed`). This is the native CLI session or thread ID: preassigned at launch for fresh `claude` turns, persisted mid-turn when first observed for other runners, and the resumed ID for resumed turns.
+    - `resumed_from_turn_id TEXT REFERENCES turn_runs(id)`.
+    - `prompt_delivery TEXT`, a JSON delivery record of exactly what the turn was shown: per-channel `through` IDs and rendered cross-channel message IDs. It is cumulative across a resume chain.
+    - `supervisor_holder TEXT` (the launching supervisor's lease holder, which includes its hostname) and `lease_holder TEXT` (the coordinator's `turn:` lease holder).
+    - `proc_pgid INTEGER`, `proc_starttime INTEGER`, `proc_boot_id TEXT`: the process identity recorded right after spawn.
+    - `reconcile_hold TEXT` (the reason a crashed turn could not be proven dead; non-NULL means **held**) and `reconcile_note TEXT` (a JSON audit of a manual `--assume-dead` resolution).
+  - `override_scope TEXT` (nullable, additive): the runner-override scope the turn launched with (`NULL` when it used `autobuild.toml`). Dispatch writes it inside the atomic launch transaction, which also captures the effective runner.
 - `actor_cursors`:
   - `actor TEXT NOT NULL`, `channel_id TEXT NOT NULL`, `last_read_message_id INTEGER NOT NULL DEFAULT 0` (`PRIMARY KEY (actor, channel_id)`)
 
@@ -154,6 +186,16 @@ Ephemeral Director-driven runner overrides; see [`runtime.md`](runtime.md) §2 f
 - **Activation** happens inside the first Director launch-capture transaction that selects the pending row: `activated_at = launch time`, `expires_at = activated_at + pending_ttl_seconds`, guarded by a compare-and-swap on the scope revision. Activation does **not** bump the revision.
 - **Revisions:** `counters` row `runner_override_rev:<scope>` is bumped exactly once by every set/clear (human or system failover) of that scope, never by pruning, activation, or give-up expiry alignment. An explicit clear bumps each named scope even when it has no row; `clear --all` bumps every cleared row's scope plus `director`.
 - **Migration:** fresh databases create the table with its `CHECK`. A table from an intermediate development build lacking `activated_at`/`pending_ttl_seconds` is rebuilt transactionally (legacy rows get `activated_at = created_at`) so the `CHECK` is installed; the backfill never runs on an already-current table.
+
+### `reconcile_requests`
+Administrative `ab build reconcile … --assume-dead` requests. The CLI writes them, and only the supervisor applies them under its own lease (see [`runtime.md`](runtime.md) §1).
+- `id TEXT PRIMARY KEY`
+- `batch_id TEXT NOT NULL` (one per CLI invocation; a live member anywhere in the batch refuses the whole batch)
+- `turn_id TEXT NOT NULL REFERENCES turn_runs(id) ON DELETE CASCADE`
+- `actor TEXT NOT NULL`, `reason TEXT NOT NULL`
+- `status TEXT NOT NULL` (`pending` | `applied` | `refused` | `superseded`)
+- `result TEXT` (JSON: live PIDs, unknown reasons, or the resolving outcome), `created_at TEXT NOT NULL`, `processed_at TEXT`
+- `UNIQUE (turn_id) WHERE status = 'pending'`; `idx_reconcile_requests_batch ON (batch_id) WHERE status = 'pending'`
 
 ---
 
@@ -183,23 +225,24 @@ Every command below is implemented over a clean internal Rust service layer (`au
 | `ab init` | `user` | Initializes `.autobuild/board.db`, default channels, starter `autobuild.toml`, and vendored skills in `.agents/skills/ab-*`; syncs relative `.claude/skills/ab-*` symlinks when `.claude` exists or any role uses `runner = "claude"`; and emits non-fatal warnings if leftover 1.x skill artifacts are detected. Refuses (writing nothing) when an inherited `AB_REPO_ROOT` does not match the current directory's repository. |
 | `ab up` | `user` | Starts the local supervisor daemon (runs reactive `lead` wakes, `specialist_jobs`, `timers`; respects `director` mode). |
 | `ab director` | `user` | Launches the configured native interactive CLI (`claude`, `codex`, `agy`) with `AB_ACTOR=director` and the `director` skill loaded. |
-| `ab status` | `user`, `director` | Renders concise overview of all active/recent Builds, running turns, pending merges, and escalations, plus active runner overrides (including a pending Director failover row) and any Director fallback hold. JSON adds `runner_overrides` and `director_fallback_hold` (`{ until, timer_id }`). |
+| `ab status` | `user`, `director` | Renders concise overview of all active/recent Builds, running turns (marking resumed turns `↻ resumed from <turn_id>`), held turns with their hold reason (`held_turns`; a held `director` turn is shown as a repo-wide Director hold), pending merges, and escalations, plus active runner overrides (including a pending Director failover row) and any Director fallback hold. JSON adds `runner_overrides` and `director_fallback_hold` (`{ until, timer_id }`). |
 | `ab runner override <scope> --runner <r> [--model <m>] [--arg <a>]... [--ttl <dur>] [--reason <text>]` / `ab runner clear <scope> \| --all` / `ab runner list` | `director`, `user` | Sets, clears, or lists ephemeral runner overrides (ADR 009) in one `IMMEDIATE` transaction with a wake-free `#general` notice. Touching `director` (or `--all`) lifts an active Director fallback hold and supersedes a pending failover row. JSON outputs include `hold_lifted` and `superseded_pending`. |
 | `ab inbox` | `director`, `user` | Shows unread messages across `#merges`, `#escalations`, `#intake`, and `#general`, plus any non-repo messages referenced by pending wakes (e.g., `@director` mentions in `#build-<slug>`). With `--ack`, advances repo-channel read cursors and completes pending wakes without mutating non-repo cursors. |
 | `ab wait --for <actor> [--timeout <s>]` | `director`, `user` | Blocks until a new Wake or unread message arrives for `<actor>` (or timeout expires), printing the trigger so an interactive Director can monitor live builds without polling loops. |
 | `ab ticket create\|list\|show\|update\|block\|unblock\|validate` | `user`, `director` | Manages tickets via the configured source (`local` SQLite Board or out-of-process stdio adapter such as `ab-tickets-github`), supporting `icebox`, `create_labels`, priority, assignees, blockers, and integration trees (see [`design/tickets.md`](tickets.md)). |
 | `ab build start <ticket_id> [--slug <slug>] [--target <branch>]` | `director`, `user` | Acquires ticket lease, creates Git worktree + `ab/<slug>` branch + `#build-<slug>` channel + `builds` row, and enqueues initial Wake for `lead:<slug>`. |
-| `ab build list\|show [slug]` | Any | Inspects Build record(s), latest Verify Receipt, and active Specialists. |
+| `ab build list\|show [slug]` | Any | Inspects Build record(s), latest Verify Receipt, Specialists (with `interrupted` status and lineage markers `↻ resumes job_x` / `⟲ fresh retry of job_x` / `→ fresh continuation of job_x`), the 20 most recent turns (`recent_turns`, newest first, with `outcome`/`outcome_cause` and `↻ resumed from <turn_id>`), and the Build's held turns (`held_turns`). |
 | `ab build update --stage <s> --status <s> --summary <text> [--blocked <reason>]` | `lead`, `director` | Updates Build status/stage/summary. |
 | `ab build budget <slug> --add <n>` | `director`, `user` | Grants additional turns to a paused/budget-capped Build and re-wakes its `lead`. |
+| `ab build reconcile <slug> \| --director --assume-dead --reason <text>` | `director`, `user` | Administrative resolution of **held** orphaned turns (unverifiable after a supervisor crash). It prints each held turn's recorded process identity and refuses (exit `3`) if a read-only scan finds any verified live member. Otherwise it queues `reconcile_requests` that the running supervisor applies authoritatively: the turn becomes `interrupted` (cause `assumed-dead`, never auto-resumed), its holds are released, the build unblocks if the block reason is ours, and audit notices are posted. A no-op (exit `0`) when nothing is held. See [`runtime.md`](runtime.md) §1. |
 | `ab build abort <slug> [--reason <text>]` | `director`, `user` | Marks an active or blocked Build `aborted`, cancels queued specialist jobs, drains pending `lead:<slug>` wakes, cancels pending build timers, releases its ticket lease, resets an `in_progress` ticket to `ready`, removes its worktree and `ab/<slug>` branch, and posts audit notices to `#build-<slug>` and `#general`. |
 | `ab msg post <channel> <body...> [--thread <id>] [--attach <kind:ref>]` | Any | Appends a message to a channel/thread, parses `@mentions`, and enqueues appropriate Wakes. |
 | `ab msg read <channel> [--thread <id>] [--since <id>] [--limit <n>]` | Any | Reads messages from a channel or thread. |
 | `ab msg pin-summary <channel> <text>` | `lead`, `director`, `user` | Updates the channel's rolling summary used to seed fresh reactive turns. Remains backward-compatible for `general` (sharing `#general`'s `pinned_summary` column with `ab briefing`; note that `lead:*` retains legacy write access via `pin-summary`, whereas `ab briefing set` strictly enforces `director`/`user` authority). |
 | `ab briefing show` | Any | Prints the current Director Briefing (`#general`'s `pinned_summary`, or `(no briefing set)` when unset/blank). |
 | `ab briefing set [<text> \| --file <path> \| --stdin \| --clear]` | `director`, `user` | Replaces or clears the Director Briefing (`#general`'s `pinned_summary`), immediately refreshing TUI/Web SSE consumers. Inline `<text>` accepts leading `-` (e.g., FYI-only bullets); empty/whitespace input clears to `NULL`. |
-| `ab spawn <role> --prompt <text> [--thread <id>] [--force]` | `lead` | Queues a Specialist job (`planner`, `plan-reviewer`, `coder`, `code-reviewer`, `tester`, `reconciler`) in the current Build's worktree. Rejects duplicates when an active (`queued`/`running`) job for the same `(build_id, role)` already exists unless `--force` is passed. |
+| `ab spawn <role> [--prompt <text>] [--thread <id>] [--force] [--fresh]` | `lead` | Queues a Specialist job (`planner`, `plan-reviewer`, `coder`, `code-reviewer`, `tester`, `reconciler`) in the current Build's worktree. Rejects duplicates when an active (`queued`/`running`) job for the same `(build_id, role)` already exists unless `--force` is passed. If the role's **latest** job is a resume-eligible `interrupted` job, the new job resumes its native session (`↻ resuming job_x`), reusing its assignment and thread unless `--prompt`/`--thread` are given. `--fresh` starts over instead, as does a latest interrupted job that is not resumable; both reuse that job's assignment and thread. Otherwise `--prompt` is required. |
 | `ab timer set --in <duration> --note <text>` / `ab timer cancel <id>` | `lead`, `director` | Schedules or cancels a future self-Wake. |
 | `ab verify` | `coder`, `lead`, `user` | Runs configured verification command(s) in the current Build worktree and writes an immutable `verify_receipts` row bound to `HEAD` SHA. |
-| `ab merge approve <slug> [--waive-verify <reason>] [--allow-active-children]` | `director`, `user` | Enforces the active-children merge guard (refusing while non-merged, non-aborted children target `ab/<slug>` unless `--allow-active-children`), checks a clean passing Verify Receipt for `HEAD`, acquires `merge:<target_branch>` (and `worktree-write:<parent>` when targeting an active parent build), merges locally (including directly into a clean checked-out linked worktree), marks the Build `merged`, cleans up worktree/branch, posts confirmation, and best-effort updates/wakes any active parent Integration Branch build (invalidating stale verification). |
+| `ab merge approve <slug> [--waive-verify <reason>] [--allow-active-children]` | `director`, `user` | Refuses while the build (or the parent whose worktree it writes) has a held orphaned turn (`unreconciled orphaned turn <id>; see #escalations`). Enforces the active-children merge guard (refusing while non-merged, non-aborted children target `ab/<slug>` unless `--allow-active-children`), checks a clean passing Verify Receipt for `HEAD`, acquires `merge:<target_branch>` (and `worktree-write:<parent>` when targeting an active parent build), merges locally (including directly into a clean checked-out linked worktree), marks the Build `merged`, cleans up worktree/branch, posts confirmation, and best-effort updates/wakes any active parent Integration Branch build (invalidating stale verification). |
 | `ab tail [channel]` | `user` | Streams new Board messages live in the terminal (simple polling tail for bootstrap observability). |

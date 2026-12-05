@@ -239,9 +239,10 @@ pub enum Commands {
         /// Specialist role: planner, plan-reviewer, coder, code-reviewer, tester, reconciler
         role: String,
 
-        /// Clear assignment prompt for the specialist
+        /// Assignment prompt for the specialist. Optional when the latest job of this role was
+        /// interrupted (its assignment is reused); required otherwise
         #[arg(long)]
-        prompt: String,
+        prompt: Option<String>,
 
         /// Optional thread root message ID
         #[arg(long)]
@@ -254,6 +255,10 @@ pub enum Commands {
         /// Override the duplicate-spawn guard when an active job for the same role already exists
         #[arg(long)]
         force: bool,
+
+        /// Continue an interrupted job in a fresh session instead of resuming its native session
+        #[arg(long)]
+        fresh: bool,
     },
 
     /// Schedule or cancel self-wake timers
@@ -420,6 +425,26 @@ pub enum BuildCmd {
         slug: String,
         #[arg(long)]
         add: i64,
+    },
+    /// Resolve held (unverifiable) orphaned turns of a build, or the Director's, as assumed dead
+    /// (Director / User). Refuses (exit 3) if any held turn has a verified live process.
+    #[command(group(
+        clap::ArgGroup::new("reconcile_target")
+            .required(true)
+            .multiple(false)
+            .args(["slug", "director"])
+    ))]
+    Reconcile {
+        slug: Option<String>,
+        /// Target the held reactive Director turn instead of a build
+        #[arg(long)]
+        director: bool,
+        /// Required: declare the held turns dead (there is no bare form)
+        #[arg(long, required = true)]
+        assume_dead: bool,
+        /// Required: why you are sure the processes are gone (recorded and posted)
+        #[arg(long, required = true)]
+        reason: String,
     },
     /// Abort an active or blocked build and clean up its worktree, branch, and queued work (Director / User)
     Abort {

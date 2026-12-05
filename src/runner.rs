@@ -1,26 +1,29 @@
 use std::collections::VecDeque;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use crate::board::lifecycle::{Classified, ProcessIdentity, TurnOutcome};
 use crate::board::{
     Board, Build, Message, SpecialistJob, Ticket, TurnUsage, build_channel_id, now_rfc3339,
     turn_transcript_rel_path,
 };
 use crate::config::{Config, ResolvedRoleRunner, artifacts_dir};
-use crate::process::{RegisteredChild, TurnProcessRegistry};
+use crate::proc_group::{self, GroupChild, LeaderState};
+use crate::process::{GroupRegistration, TurnProcessRegistry};
 use crate::skills;
 use crate::stream::{
-    FOOTER_MARKER, MAX_LINE_PARSE_BYTES, STDERR_CHUNK_PREFIX, STDERR_LINE_PREFIX,
-    STDOUT_CHUNK_PREFIX, STDOUT_LINE_PREFIX, STREAM_MARKER, TRANSCRIPT_FORMAT_V2,
-    TRANSCRIPT_HEADER_PREFIX, UsageAccumulator,
+    MAX_LINE_PARSE_BYTES, STDERR_CHUNK_PREFIX, STDERR_LINE_PREFIX, STDOUT_CHUNK_PREFIX,
+    STDOUT_LINE_PREFIX, STREAM_MARKER, TRANSCRIPT_FORMAT_V2, TRANSCRIPT_HEADER_PREFIX, TurnFooter,
+    TurnStreamEvent, UsageAccumulator, parse_stdout_line,
 };
 
 const IO_CHUNK_SIZE: usize = 8192;
@@ -68,6 +71,252 @@ pub struct TurnOutput {
     /// turn as interrupted, not failed: no failover, escalation, or notice; wakes are requeued.
     /// A leader that exited before shutdown began is never marked, so real crashes still fail.
     pub shutdown_interrupted: bool,
+    /// Outcome of the footer this turn wrote, classified with the shared precedence
+    /// (`crate::stream::TurnFooter::classify`).
+    pub classified: Classified,
+}
+
+/// How a turn's native CLI session is started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchMode {
+    /// A new session. `preassigned_session_id` is the `claude --session-id` chosen at launch.
+    Fresh {
+        preassigned_session_id: Option<String>,
+    },
+    /// Resume `session_id`, which was captured by turn `from_turn_id`.
+    Resume {
+        session_id: String,
+        from_turn_id: String,
+    },
+}
+
+impl Default for LaunchMode {
+    fn default() -> Self {
+        Self::fresh()
+    }
+}
+
+impl LaunchMode {
+    pub fn fresh() -> Self {
+        Self::Fresh {
+            preassigned_session_id: None,
+        }
+    }
+
+    /// The session ID known when the turn launches (preassigned or resumed).
+    pub fn launch_session_id(&self) -> Option<&str> {
+        match self {
+            Self::Fresh {
+                preassigned_session_id,
+            } => preassigned_session_id.as_deref(),
+            Self::Resume { session_id, .. } => Some(session_id),
+        }
+    }
+
+    pub fn resumed_from(&self) -> Option<&str> {
+        match self {
+            Self::Resume { from_turn_id, .. } => Some(from_turn_id),
+            Self::Fresh { .. } => None,
+        }
+    }
+}
+
+/// The launch mode for a fresh turn: `claude` gets a preassigned `--session-id` (UUID v4) when
+/// its args leave session handling to Autobuild (D3); every other runner starts unassigned.
+pub fn fresh_launch_mode(runner: &ResolvedRoleRunner) -> LaunchMode {
+    let preassigned_session_id = (runner.runner == "claude" && adapter_supports_resume(runner))
+        .then(|| uuid::Uuid::new_v4().to_string());
+    LaunchMode::Fresh {
+        preassigned_session_id,
+    }
+}
+
+/// Whether the runner adapter can natively resume a session with its configured args (D3).
+///
+/// `claude`, `codex` and `agy` support resume unless the user-supplied args already select a
+/// session or disable persistence; the fake `sh+resume:`/`cmd+resume:` runners always do; plain
+/// `sh:`/`cmd:` never do.
+pub fn adapter_supports_resume(runner: &ResolvedRoleRunner) -> bool {
+    let r = runner.runner.as_str();
+    if r.starts_with("sh+resume:") || r.starts_with("cmd+resume:") {
+        return true;
+    }
+    match r {
+        "claude" | "codex" | "agy" => {
+            let selects = args_select_session(r, &runner.args);
+            if selects {
+                eprintln!(
+                    "[ab] runner `{r}` args select a session or disable persistence; turns will not be resumable"
+                );
+            }
+            !selects
+        }
+        _ => false,
+    }
+}
+
+/// Session-selecting / persistence-disabling options per adapter: (long flags, short letters,
+/// bare tokens).
+fn session_arg_table(
+    runner: &str,
+) -> (
+    &'static [&'static str],
+    &'static [char],
+    &'static [&'static str],
+) {
+    match runner {
+        "claude" => (
+            &[
+                "--session-id",
+                "--resume",
+                "--continue",
+                "--fork-session",
+                "--no-session-persistence",
+            ],
+            &['r', 'c'],
+            &[],
+        ),
+        "codex" => (&["--ephemeral", "--last"], &[], &["resume"]),
+        "agy" => (&["--conversation", "--resume"], &['r'], &[]),
+        _ => (&[], &[], &[]),
+    }
+}
+
+/// D3 argument detection. Matches the exact token, `--flag=value`, and short options alone,
+/// with an attached value (`-rABC`), or inside a short-option cluster (`-pc`). Conservative: a
+/// false positive only makes the turn non-resumable.
+pub fn args_select_session(runner: &str, args: &[String]) -> bool {
+    let (longs, shorts, bare) = session_arg_table(runner);
+    args.iter().any(|arg| {
+        let arg = arg.as_str();
+        if bare.contains(&arg) {
+            return true;
+        }
+        if let Some(rest) = arg.strip_prefix("--") {
+            let name = rest.split_once('=').map_or(rest, |(n, _)| n);
+            return !name.is_empty() && longs.iter().any(|l| &l[2..] == name);
+        }
+        match arg.strip_prefix('-') {
+            Some(cluster) if !cluster.is_empty() => cluster.chars().any(|c| shorts.contains(&c)),
+            _ => false,
+        }
+    })
+}
+
+/// Why a running turn is being stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelReason {
+    /// Supervisor shutdown (`interrupted: shutdown`).
+    Shutdown,
+    /// The supervisor lost its lease (`interrupted: lease-lost`).
+    LeaseLost,
+    /// Wall-clock timeout (`timed_out=true`, `cancel: timeout`).
+    Timeout,
+    /// Director liveness kill (`timed_out=true`, `cancel: liveness`).
+    Liveness,
+}
+
+/// A cancellation request: the reason plus an optional drain deadline that bounds the
+/// `SIGTERM` grace and the reader joins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CancelRequest {
+    pub reason: CancelReason,
+    pub deadline: Option<Instant>,
+}
+
+/// Maximum `SIGTERM` → `SIGKILL` grace for a cancelled turn.
+pub const TERM_GRACE_MAX: Duration = Duration::from_secs(5);
+
+impl CancelRequest {
+    /// `min(5s, remaining − 5s)` against the drain deadline (5s without one), leaving time to
+    /// kill, join and finalize before the deadline.
+    pub fn term_grace(&self, now: Instant) -> Duration {
+        match self.deadline {
+            Some(deadline) => TERM_GRACE_MAX.min(
+                deadline
+                    .saturating_duration_since(now)
+                    .saturating_sub(TERM_GRACE_MAX),
+            ),
+            None => TERM_GRACE_MAX,
+        }
+    }
+}
+
+/// Shared cancellation handle for one running turn. The first request's reason wins; a later
+/// request can only tighten the drain deadline.
+#[derive(Debug, Clone, Default)]
+pub struct TurnCancel {
+    inner: Arc<(Mutex<Option<CancelRequest>>, Condvar)>,
+}
+
+impl TurnCancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Requests cancellation. Returns `true` when this call set the reason.
+    pub fn cancel(&self, reason: CancelReason, deadline: Option<Instant>) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let set = match state.as_mut() {
+            None => {
+                *state = Some(CancelRequest { reason, deadline });
+                true
+            }
+            Some(existing) => {
+                existing.deadline = match (existing.deadline, deadline) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                false
+            }
+        };
+        cvar.notify_all();
+        set
+    }
+
+    pub fn requested(&self) -> Option<CancelRequest> {
+        *self.inner.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits up to `timeout` for a cancellation request (returns early when one arrives).
+    pub fn wait_timeout(&self, timeout: Duration) -> Option<CancelRequest> {
+        let (lock, cvar) = &*self.inner;
+        let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.is_some() || timeout.is_zero() {
+            return *state;
+        }
+        let (state, _) = cvar
+            .wait_timeout(state, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        *state
+    }
+}
+
+/// Called right after spawn with the (unreaped) leader's identity. An error kills the group and
+/// fails the turn with a `spawn_error:` footer.
+pub type OnSpawnHook = Arc<dyn Fn(&ProcessIdentity) -> Result<()> + Send + Sync>;
+/// Called mid-turn whenever the stream reveals a new non-empty session ID.
+pub type SessionSinkHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Per-turn launch mode, cancellation handle and supervisor hooks.
+#[derive(Clone, Default)]
+pub struct TurnControl {
+    pub mode: LaunchMode,
+    pub cancel: TurnCancel,
+    pub on_spawn: Option<OnSpawnHook>,
+    pub session_sink: Option<SessionSinkHook>,
+}
+
+impl fmt::Debug for TurnControl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TurnControl")
+            .field("mode", &self.mode)
+            .field("cancel", &self.cancel.requested())
+            .field("on_spawn", &self.on_spawn.is_some())
+            .field("session_sink", &self.session_sink.is_some())
+            .finish()
+    }
 }
 
 /// Typed shutdown attribution carried on a [`run_headless_turn`] error (the `Err` counterpart of
@@ -178,34 +427,6 @@ fn frame_chunk(
     }
 }
 
-fn feed_usage_chunk(
-    runner: &str,
-    data: &[u8],
-    pending_line: &mut Vec<u8>,
-    overflowed: &mut bool,
-    acc: &mut UsageAccumulator,
-) {
-    let mut rest = data;
-    while !rest.is_empty() {
-        if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
-            append_bounded_line(pending_line, overflowed, &rest[..nl]);
-            if !*overflowed && !pending_line.is_empty() {
-                let s = String::from_utf8_lossy(pending_line);
-                acc.ingest_stdout_line(runner, &s);
-            }
-            pending_line.clear();
-            if pending_line.capacity() > 64 * 1024 {
-                pending_line.shrink_to(8192);
-            }
-            *overflowed = false;
-            rest = &rest[nl + 1..];
-        } else {
-            append_bounded_line(pending_line, overflowed, rest);
-            break;
-        }
-    }
-}
-
 fn append_bounded_line(buf: &mut Vec<u8>, overflowed: &mut bool, src: &[u8]) {
     if *overflowed {
         return;
@@ -226,7 +447,7 @@ fn record_io_error(io_error: &Mutex<Option<String>>, io_failed: &AtomicBool, msg
     io_failed.store(true, Ordering::Release);
 }
 
-fn build_transcript_header(req: &TurnRequest) -> String {
+fn build_transcript_header(req: &TurnRequest, mode: &LaunchMode) -> String {
     let mut header = format!(
         "{TRANSCRIPT_HEADER_PREFIX}\n{TRANSCRIPT_FORMAT_V2}\nturn_id: {}\nactor: {}\nrunner: {}\n",
         req.turn_id, req.actor, req.runner.runner
@@ -237,11 +458,22 @@ fn build_transcript_header(req: &TurnRequest) -> String {
     if let Some(scope) = &req.override_scope {
         header.push_str(&format!("override: {scope}\n"));
     }
+    if let Some(session) = mode.launch_session_id() {
+        header.push_str(&format!("session_id: {session}\n"));
+    }
+    if let Some(from) = mode.resumed_from() {
+        header.push_str(&format!("resumed_from: {from}\n"));
+    }
     header.push_str(&format!("started: {}\n{STREAM_MARKER}\n", now_rfc3339()));
     header
 }
 
+#[cfg(test)]
 fn apply_turn_env(cmd: &mut Command, req: &TurnRequest) {
+    apply_turn_env_for(cmd, req, &LaunchMode::fresh());
+}
+
+fn apply_turn_env_for(cmd: &mut Command, req: &TurnRequest, mode: &LaunchMode) {
     cmd.env("AB_ACTOR", &req.actor)
         .env("AB_ROLE", &req.role)
         .env("AB_REPO_ROOT", &req.repo_root)
@@ -260,6 +492,21 @@ fn apply_turn_env(cmd: &mut Command, req: &TurnRequest) {
         Some(target) => cmd.env("AB_TARGET_BRANCH", target),
         None => cmd.env_remove("AB_TARGET_BRANCH"),
     };
+    // Resume context is set only on resumed turns and always removed otherwise, so a stale value
+    // inherited from the supervisor's own environment can never reach a fresh turn.
+    match mode {
+        LaunchMode::Resume {
+            session_id,
+            from_turn_id,
+        } => {
+            cmd.env("AB_RESUME_SESSION_ID", session_id)
+                .env("AB_RESUME_FROM_TURN_ID", from_turn_id);
+        }
+        LaunchMode::Fresh { .. } => {
+            cmd.env_remove("AB_RESUME_SESSION_ID")
+                .env_remove("AB_RESUME_FROM_TURN_ID");
+        }
+    }
 }
 
 fn apply_interactive_director_env(cmd: &mut Command, repo_root: &Path) {
@@ -270,11 +517,24 @@ fn apply_interactive_director_env(cmd: &mut Command, repo_root: &Path) {
         .env_remove("AB_BUILD")
         .env_remove("AB_BUILD_BRANCH")
         .env_remove("AB_TARGET_BRANCH")
-        .env_remove("AB_TURN_ID");
+        .env_remove("AB_TURN_ID")
+        .env_remove("AB_RESUME_SESSION_ID")
+        .env_remove("AB_RESUME_FROM_TURN_ID");
 }
 
 /// Runs a single non-interactive agent turn using the configured local CLI adapter.
 pub fn run_headless_turn(req: &TurnRequest) -> Result<TurnOutput> {
+    run_headless_turn_with(req, &TurnControl::default())
+}
+
+/// Runs a single non-interactive agent turn with explicit launch mode, cancellation and hooks.
+///
+/// The turn runs in its own process group (Linux: with a parent-death `SIGKILL` on the leader).
+/// It ends when the leader exits (after a bounded pipe drain of at most [`PIPE_DRAIN_GRACE`],
+/// the leftover group is killed and the leader's status kept), when the wall-clock
+/// timeout expires, or when `ctl.cancel` is requested (`SIGTERM` → grace → `SIGKILL`). Every
+/// ending that reaches the footer writes one complete footer block (grammar v2).
+pub fn run_headless_turn_with(req: &TurnRequest, ctl: &TurnControl) -> Result<TurnOutput> {
     // Validate monotonic deadline BEFORE preparing prompt artifacts or creating a transcript file.
     let started = Instant::now();
     let deadline = started
@@ -285,13 +545,13 @@ pub fn run_headless_turn(req: &TurnRequest) -> Result<TurnOutput> {
                 req.timeout_seconds
             )
         })?;
-    let mut cmd = prepare_headless_command(req)?;
+    let mut cmd = prepare_headless_command_for(req, &ctl.mode)?;
 
     cmd.current_dir(&req.workdir)
         .stdin(headless_stdin(&req.runner.runner))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    apply_turn_env(&mut cmd, req);
+    apply_turn_env_for(&mut cmd, req, &ctl.mode);
 
     let rel_log = turn_transcript_rel_path(&req.turn_id);
     let full_log = artifacts_dir(&req.repo_root).join(&rel_log);
@@ -301,43 +561,7 @@ pub fn run_headless_turn(req: &TurnRequest) -> Result<TurnOutput> {
     let log_file = File::create(&full_log)
         .with_context(|| format!("failed to create transcript {}", full_log.display()))?;
 
-    run_headless_turn_with_writer(req, cmd, started, deadline, rel_log, log_file)
-}
-
-/// Transcript sink shared with the pipe reader threads. `closed` is set under the same lock once
-/// the turn's transcript is finalized, so readers detached after a bounded drain can never append
-/// bytes after the footer.
-struct TranscriptSink<W> {
-    writer: W,
-    closed: bool,
-}
-
-type SharedSink<W> = Arc<Mutex<TranscriptSink<W>>>;
-
-fn sink_write<W: Write>(sink: &Mutex<TranscriptSink<W>>, bytes: &[u8]) -> std::io::Result<()> {
-    let mut s = sink.lock().unwrap_or_else(|e| e.into_inner());
-    if s.closed {
-        return Ok(());
-    }
-    s.writer.write_all(bytes)?;
-    s.writer.flush()
-}
-
-fn sink_close<W: Write>(sink: &Mutex<TranscriptSink<W>>, final_bytes: Option<&[u8]>) -> Result<()> {
-    let mut s = sink.lock().unwrap_or_else(|e| e.into_inner());
-    if s.closed {
-        return Ok(());
-    }
-    s.closed = true;
-    if let Some(bytes) = final_bytes {
-        s.writer
-            .write_all(bytes)
-            .context("failed to write transcript footer")?;
-        s.writer
-            .flush()
-            .context("failed to flush transcript footer")?;
-    }
-    Ok(())
+    run_turn_process(req, ctl, cmd, started, deadline, rel_log, log_file)
 }
 
 /// Polls `handles` until all have finished or `until` passes. Returns `true` when all finished.
@@ -354,7 +578,9 @@ fn wait_threads_until(handles: &[&thread::JoinHandle<()>], until: Instant) -> bo
     }
 }
 
-/// Bounded grace for pipe reader / stdin writer threads after a process-group kill.
+/// Pipe-drain grace (ruling #1102). After the leader exits, descendants still holding
+/// stdout/stderr get until `min(leader_exit + PIPE_DRAIN_GRACE, deadline)` before the group is
+/// killed; also the bounded grace for reader / stdin writer threads after a process-group kill.
 pub const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 /// Upper bound on how long a turn worker can still run once its leader has exited (or been
@@ -400,101 +626,143 @@ fn drain_until_deadline_or_shutdown(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_pipe_reader<R: Read + Send + 'static, W: Write + Send + 'static>(
-    pipe: Option<R>,
-    sink: SharedSink<W>,
-    line_prefix: &'static str,
-    chunk_prefix: &'static str,
-    label: &'static str,
-    tail: Arc<Mutex<RollingTail>>,
-    usage: Option<(String, Arc<Mutex<UsageAccumulator>>)>,
-    io_failed: Arc<AtomicBool>,
-    io_error: Arc<Mutex<Option<String>>>,
-) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let Some(mut pipe) = pipe else {
-            return;
-        };
-        let mut chunk = [0u8; IO_CHUNK_SIZE];
-        let mut framed = Vec::with_capacity(IO_CHUNK_SIZE + 64);
-        let mut had_open_partial = false;
-        let mut pending_line = Vec::new();
-        let mut line_overflowed = false;
-        loop {
-            match pipe.read(&mut chunk) {
-                Ok(0) => {
-                    if had_open_partial && !io_failed.load(Ordering::Acquire) {
-                        let mut fin = Vec::with_capacity(line_prefix.len() + 1);
-                        fin.extend_from_slice(line_prefix.as_bytes());
-                        fin.push(b'\n');
-                        if let Err(e) = sink_write(&sink, &fin) {
-                            record_io_error(
-                                &io_error,
-                                &io_failed,
-                                format!("failed to finalize {label} transcript line: {e}"),
-                            );
-                        }
-                    }
-                    if let Some((runner, acc)) = &usage
-                        && !line_overflowed
-                        && !pending_line.is_empty()
-                    {
-                        let s = String::from_utf8_lossy(&pending_line);
-                        acc.lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .ingest_stdout_line(runner, &s);
-                    }
-                    break;
-                }
-                Ok(n) => {
-                    let data = &chunk[..n];
-                    tail.lock().unwrap_or_else(|e| e.into_inner()).push(data);
-                    if let Some((runner, acc)) = &usage {
-                        let mut acc = acc.lock().unwrap_or_else(|e| e.into_inner());
-                        feed_usage_chunk(
-                            runner,
-                            data,
-                            &mut pending_line,
-                            &mut line_overflowed,
-                            &mut acc,
-                        );
-                    }
-                    if !io_failed.load(Ordering::Acquire) {
-                        frame_chunk(
-                            data,
-                            line_prefix.as_bytes(),
-                            chunk_prefix.as_bytes(),
-                            &mut had_open_partial,
-                            &mut framed,
-                        );
-                        if let Err(e) = sink_write(&sink, &framed) {
-                            record_io_error(
-                                &io_error,
-                                &io_failed,
-                                format!("failed to write {label} transcript chunk: {e}"),
-                            );
-                            // Keep draining the pipe while shutting down so the child never
-                            // deadlocks on a full pipe.
-                        }
-                    }
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    record_io_error(
-                        &io_error,
-                        &io_failed,
-                        format!("failed to read runner {label}: {e}"),
-                    );
-                    break;
-                }
-            }
-        }
-    })
-}
-
+#[cfg(test)]
 fn run_headless_turn_with_writer<W: Write + Send + 'static>(
     req: &TurnRequest,
+    cmd: Command,
+    started: Instant,
+    deadline: Instant,
+    rel_log: String,
+    writer: W,
+) -> Result<TurnOutput> {
+    run_turn_process(
+        req,
+        &TurnControl::default(),
+        cmd,
+        started,
+        deadline,
+        rel_log,
+        writer,
+    )
+}
+
+/// Transcript writer shared by the reader threads and the footer writer. Once the footer is
+/// written the sink is closed: a reader thread that outlived its bounded join can never append
+/// bytes after the footer.
+struct TranscriptSink<W> {
+    writer: W,
+    closed: bool,
+}
+
+type SharedSink<W> = Arc<Mutex<TranscriptSink<W>>>;
+
+fn sink_write<W: Write>(sink: &SharedSink<W>, bytes: &[u8]) -> std::io::Result<()> {
+    let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.closed {
+        return Ok(());
+    }
+    guard.writer.write_all(bytes)?;
+    guard.writer.flush()
+}
+
+fn write_footer<W: Write>(sink: &SharedSink<W>, footer: &TurnFooter) -> std::io::Result<()> {
+    let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.closed {
+        return Ok(());
+    }
+    guard.closed = true;
+    guard.writer.write_all(footer.render().as_bytes())?;
+    guard.writer.flush()
+}
+
+/// Closes the sink without a footer (error paths): late reader output is dropped.
+fn sink_close<W: Write>(sink: &SharedSink<W>) -> std::io::Result<()> {
+    let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+    guard.closed = true;
+    guard.writer.flush()
+}
+
+/// Incremental stdout observer: usage extraction plus mid-turn session capture.
+struct StdoutObserver {
+    runner: String,
+    usage: UsageAccumulator,
+    known_session: Option<String>,
+    session_sink: Option<SessionSinkHook>,
+    pending_line: Vec<u8>,
+    overflowed: bool,
+}
+
+impl StdoutObserver {
+    fn new(runner: &str, known_session: Option<String>, sink: Option<SessionSinkHook>) -> Self {
+        Self {
+            runner: runner.to_string(),
+            usage: UsageAccumulator::new(),
+            known_session,
+            session_sink: sink,
+            pending_line: Vec::new(),
+            overflowed: false,
+        }
+    }
+
+    fn feed(&mut self, data: &[u8]) {
+        let mut rest = data;
+        while !rest.is_empty() {
+            if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+                append_bounded_line(&mut self.pending_line, &mut self.overflowed, &rest[..nl]);
+                self.flush_line();
+                rest = &rest[nl + 1..];
+            } else {
+                append_bounded_line(&mut self.pending_line, &mut self.overflowed, rest);
+                break;
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        self.flush_line();
+    }
+
+    fn flush_line(&mut self) {
+        if !self.overflowed && !self.pending_line.is_empty() {
+            let line = String::from_utf8_lossy(&self.pending_line).into_owned();
+            self.observe_line(&line);
+        }
+        self.pending_line.clear();
+        if self.pending_line.capacity() > 64 * 1024 {
+            self.pending_line.shrink_to(8192);
+        }
+        self.overflowed = false;
+    }
+
+    fn observe_line(&mut self, line: &str) {
+        for ev in parse_stdout_line(&self.runner, line) {
+            if let TurnStreamEvent::Init {
+                session_id: Some(id),
+                ..
+            } = &ev
+            {
+                let id = id.trim();
+                if !id.is_empty() && self.known_session.as_deref() != Some(id) {
+                    self.known_session = Some(id.to_string());
+                    if let Some(sink) = &self.session_sink {
+                        sink(id);
+                    }
+                }
+            }
+            self.usage.ingest_event(&ev);
+        }
+    }
+}
+
+#[derive(Default)]
+struct StdoutState {
+    tail: RollingTail,
+    observer: Option<StdoutObserver>,
+}
+
+fn run_turn_process<W: Write + Send + 'static>(
+    req: &TurnRequest,
+    ctl: &TurnControl,
     mut cmd: Command,
     started: Instant,
     deadline: Instant,
@@ -502,7 +770,7 @@ fn run_headless_turn_with_writer<W: Write + Send + 'static>(
     mut writer: W,
 ) -> Result<TurnOutput> {
     // Write and flush the v2 metadata header atomically BEFORE spawning the child process.
-    let header = build_transcript_header(req);
+    let header = build_transcript_header(req, &ctl.mode);
     writer
         .write_all(header.as_bytes())
         .context("failed to write transcript header")?;
@@ -510,27 +778,23 @@ fn run_headless_turn_with_writer<W: Write + Send + 'static>(
         .flush()
         .context("failed to flush transcript header")?;
 
-    // Each headless turn leads its own process group so every kill path can terminate the whole
-    // tree (including pipe-holding descendants) with one `killpg`.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-
     let sink: SharedSink<W> = Arc::new(Mutex::new(TranscriptSink {
         writer,
         closed: false,
     }));
+    let failure_footer = |error: String| TurnFooter {
+        spawn_error: Some(error),
+        exit_code: -1,
+        duration_ms: started.elapsed().as_millis() as u64,
+        ended: now_rfc3339(),
+        ..TurnFooter::default()
+    };
 
+    proc_group::configure_group(&mut cmd, true);
     let mut child = match cmd.spawn() {
-        Ok(c) => c,
+        Ok(c) => GroupChild::new(c),
         Err(spawn_err) => {
-            let err_footer = format!(
-                "{FOOTER_MARKER}\nspawn_error: {spawn_err}\nexit_code: -1 timed_out=false duration_ms=0\nended: {}\n",
-                now_rfc3339()
-            );
-            let _ = sink_close(&sink, Some(err_footer.as_bytes()));
+            let _ = write_footer(&sink, &failure_footer(spawn_err.to_string()));
             return Err(spawn_err).with_context(|| {
                 format!(
                     "failed to spawn runner `{}` for actor `{}`",
@@ -540,66 +804,212 @@ fn run_headless_turn_with_writer<W: Write + Send + 'static>(
         }
     };
 
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdin_pipe = child.stdin.take();
-
-    let mut proc = match RegisteredChild::register(
-        child,
-        &req.turn_id,
-        req.process_registry.clone(),
-    ) {
-        Ok(p) => p,
-        Err(shutdown) => {
-            let footer = format!(
-                "{FOOTER_MARKER}\nspawn_error: {shutdown}\nexit_code: -1 timed_out=false duration_ms=0\nended: {}\n",
-                now_rfc3339()
-            );
-            let _ = sink_close(&sink, Some(footer.as_bytes()));
-            // A launch refused by a closing registry is explicitly a shutdown interruption.
-            let err = anyhow!(shutdown).context(format!(
-                "failed to launch runner `{}` for actor `{}`",
-                req.runner.runner, req.actor
-            ));
-            return Err(attribute_shutdown(err, true));
+    // Register the group with the supervisor's process registry while the leader is unreaped
+    // (its PGID is pinned). A registry that is already closing SIGKILLs the group under its lock:
+    // the launch is refused and explicitly attributed to shutdown (`interrupted: shutdown`).
+    let mut registration = match &req.process_registry {
+        Some(registry) => match GroupRegistration::register(registry, &req.turn_id, child.pid()) {
+            Ok(r) => Some(r),
+            Err(shutdown) => {
+                child.terminate_and_reap(Duration::ZERO);
+                let _ = write_footer(
+                    &sink,
+                    &TurnFooter {
+                        interrupted: Some("shutdown".to_string()),
+                        ..failure_footer(shutdown.to_string())
+                    },
+                );
+                let err = anyhow!(shutdown).context(format!(
+                    "failed to launch runner `{}` for actor `{}`",
+                    req.runner.runner, req.actor
+                ));
+                return Err(attribute_shutdown(err, true));
+            }
+        },
+        None => None,
+    };
+    // Deregistration always precedes reaping, so the registry never signals a reaped PGID.
+    let mut deregister = move || {
+        if let Some(r) = registration.as_mut() {
+            r.release();
         }
     };
+
+    // Record the leader's identity while it is still unreaped (so `/proc/<pid>` is readable and
+    // the PGID is pinned). A failed write means reconciliation could not prove the group dead
+    // after a crash, so the turn must not run.
+    if let Some(on_spawn) = &ctl.on_spawn {
+        let identity = proc_group::leader_identity(child.pid());
+        if let Err(err) = on_spawn(&identity) {
+            deregister();
+            child.terminate_and_reap(Duration::ZERO);
+            let _ = write_footer(
+                &sink,
+                &failure_footer(format!("failed to record process identity: {err:#}")),
+            );
+            return Err(err.context(format!(
+                "failed to record process identity for turn `{}`",
+                req.turn_id
+            )));
+        }
+    }
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let io_failed = Arc::new(AtomicBool::new(false));
     let io_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
-    // Reader threads publish their rolling tails / usage into shared state so results can be
-    // snapshotted without joining (threads blocked on pipes held by escaped descendants are
-    // detached after a bounded grace).
-    let stdout_tail = Arc::new(Mutex::new(RollingTail::default()));
-    let stderr_tail = Arc::new(Mutex::new(RollingTail::default()));
-    let stdout_usage = Arc::new(Mutex::new(UsageAccumulator::new()));
-
     // Spawn stdout & stderr chunk-streaming reader threads BEFORE writing stdin so large
     // prompts/outputs never deadlock on pipes.
-    let out_handle = spawn_pipe_reader(
-        stdout_pipe,
-        Arc::clone(&sink),
-        STDOUT_LINE_PREFIX,
-        STDOUT_CHUNK_PREFIX,
-        "stdout",
-        Arc::clone(&stdout_tail),
-        Some((req.runner.runner.clone(), Arc::clone(&stdout_usage))),
-        Arc::clone(&io_failed),
-        Arc::clone(&io_error),
-    );
-    let err_handle = spawn_pipe_reader(
-        stderr_pipe,
-        Arc::clone(&sink),
-        STDERR_LINE_PREFIX,
-        STDERR_CHUNK_PREFIX,
-        "stderr",
-        Arc::clone(&stderr_tail),
-        None,
-        Arc::clone(&io_failed),
-        Arc::clone(&io_error),
-    );
+    let stdout_pipe = child.child.stdout.take();
+    let stderr_pipe = child.child.stderr.take();
+    let stdin_pipe = child.child.stdin.take();
+
+    let stdout_state = Arc::new(Mutex::new(StdoutState {
+        tail: RollingTail::default(),
+        observer: Some(StdoutObserver::new(
+            &req.runner.runner,
+            ctl.mode.launch_session_id().map(str::to_string),
+            ctl.session_sink.clone(),
+        )),
+    }));
+    let stderr_tail = Arc::new(Mutex::new(RollingTail::default()));
+
+    let out_sink = Arc::clone(&sink);
+    let out_io_failed = Arc::clone(&io_failed);
+    let out_io_error = Arc::clone(&io_error);
+    let out_state = Arc::clone(&stdout_state);
+    let out_handle = thread::spawn(move || {
+        let Some(mut pipe) = stdout_pipe else {
+            return;
+        };
+        let mut chunk = [0u8; IO_CHUNK_SIZE];
+        let mut framed = Vec::with_capacity(IO_CHUNK_SIZE + 64);
+        let mut had_open_partial = false;
+
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => {
+                    if had_open_partial && !out_io_failed.load(Ordering::Acquire) {
+                        let mut line_end = STDOUT_LINE_PREFIX.as_bytes().to_vec();
+                        line_end.push(b'\n');
+                        if let Err(e) = sink_write(&out_sink, &line_end) {
+                            record_io_error(
+                                &out_io_error,
+                                &out_io_failed,
+                                format!("failed to finalize stdout transcript line: {e}"),
+                            );
+                        }
+                    }
+                    let mut state = out_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(observer) = state.observer.as_mut() {
+                        observer.finish();
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    let data = &chunk[..n];
+                    {
+                        let mut state = out_state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.tail.push(data);
+                        if let Some(observer) = state.observer.as_mut() {
+                            observer.feed(data);
+                        }
+                    }
+                    if !out_io_failed.load(Ordering::Acquire) {
+                        frame_chunk(
+                            data,
+                            STDOUT_LINE_PREFIX.as_bytes(),
+                            STDOUT_CHUNK_PREFIX.as_bytes(),
+                            &mut had_open_partial,
+                            &mut framed,
+                        );
+                        if let Err(e) = sink_write(&out_sink, &framed) {
+                            record_io_error(
+                                &out_io_error,
+                                &out_io_failed,
+                                format!("failed to write stdout transcript chunk: {e}"),
+                            );
+                            // Keep draining the pipe while shutting down so the child never
+                            // deadlocks on a full stdout pipe.
+                        }
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    record_io_error(
+                        &out_io_error,
+                        &out_io_failed,
+                        format!("failed to read runner stdout: {e}"),
+                    );
+                    break;
+                }
+            }
+        }
+    });
+
+    let err_sink = Arc::clone(&sink);
+    let err_io_failed = Arc::clone(&io_failed);
+    let err_io_error = Arc::clone(&io_error);
+    let err_tail = Arc::clone(&stderr_tail);
+    let err_handle = thread::spawn(move || {
+        let Some(mut pipe) = stderr_pipe else {
+            return;
+        };
+        let mut chunk = [0u8; IO_CHUNK_SIZE];
+        let mut framed = Vec::with_capacity(IO_CHUNK_SIZE + 64);
+        let mut had_open_partial = false;
+
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => {
+                    if had_open_partial && !err_io_failed.load(Ordering::Acquire) {
+                        let mut line_end = STDERR_LINE_PREFIX.as_bytes().to_vec();
+                        line_end.push(b'\n');
+                        if let Err(e) = sink_write(&err_sink, &line_end) {
+                            record_io_error(
+                                &err_io_error,
+                                &err_io_failed,
+                                format!("failed to finalize stderr transcript line: {e}"),
+                            );
+                        }
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    let data = &chunk[..n];
+                    err_tail
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(data);
+                    if !err_io_failed.load(Ordering::Acquire) {
+                        frame_chunk(
+                            data,
+                            STDERR_LINE_PREFIX.as_bytes(),
+                            STDERR_CHUNK_PREFIX.as_bytes(),
+                            &mut had_open_partial,
+                            &mut framed,
+                        );
+                        if let Err(e) = sink_write(&err_sink, &framed) {
+                            record_io_error(
+                                &err_io_error,
+                                &err_io_failed,
+                                format!("failed to write stderr transcript chunk: {e}"),
+                            );
+                        }
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    record_io_error(
+                        &err_io_error,
+                        &err_io_failed,
+                        format!("failed to read runner stderr: {e}"),
+                    );
+                    break;
+                }
+            }
+        }
+    });
 
     // Deliver prompt concurrently on a dedicated thread so a child that never reads a large
     // prompt still hits the hard deadline instead of blocking before supervision starts.
@@ -645,100 +1055,134 @@ fn run_headless_turn_with_writer<W: Write + Send + 'static>(
         })
     });
 
-    // Hard deadline and I/O-failure supervision loop. The leader is never reaped here: exit is
-    // observed without reaping so its PGID stays reserved for every group kill below.
-    let mut timed_out = false;
-    let mut pipe_drain_timeout = false;
-    let mut shutdown_drain = false;
-    let mut killed = false;
-    let mut wait_err: Option<anyhow::Error> = None;
-
+    // Supervision loop: leader exit, wall-clock deadline, cancellation and I/O failure. Every
+    // branch kills the remaining process group while the leader is still unreaped, then reaps.
+    let mut cancelled: Option<CancelRequest> = None;
+    // Wall-clock expiry is the runner's own deadline, not a cancel request: its footer carries
+    // `timed_out=true` without a `cancel:` line (the cause defaults to `timeout`).
+    let mut wall_clock_expired = false;
+    // Set when the drain after the leader's exit was cut short (grace, deadline or supervisor
+    // shutdown) before the group kill; the footer then records `pipe_drain_timeout=true`.
+    let mut pre_kill_drain: Option<DrainOutcome> = None;
+    let leader_code: Option<i32>;
+    // Shutdown attribution (T-29 #797) is decided when the leader's exit (or its kill) is
+    // observed: supervisor shutdown had begun (the process registry is closing, or a shutdown /
+    // lease-loss cancel was requested). A leader that exited before that keeps its ordinary
+    // failure semantics even if shutdown starts during the bounded cleanup below.
+    let registry_closing_since = || {
+        req.process_registry
+            .as_ref()
+            .and_then(|r| r.closing_since())
+    };
+    let shutdown_begun = || {
+        registry_closing_since().is_some()
+            || matches!(
+                ctl.cancel.requested().map(|c| c.reason),
+                Some(CancelReason::Shutdown | CancelReason::LeaseLost)
+            )
+    };
+    let shutdown_at_exit: bool;
     loop {
         if io_failed.load(Ordering::Acquire) {
             stop_flag.store(true, Ordering::Release);
-            proc.kill_group();
-            killed = true;
+            shutdown_at_exit = shutdown_begun();
+            deregister();
+            child.terminate_and_reap(Duration::ZERO);
+            leader_code = None;
             break;
         }
-        match proc.has_exited() {
-            Ok(true) => break,
-            Ok(false) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    timed_out = true;
-                    stop_flag.store(true, Ordering::Release);
-                    proc.kill_group();
-                    killed = true;
-                    break;
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                thread::sleep(remaining.min(POLL_SLICE));
+        if let LeaderState::Exited(_) = child.peek_exit() {
+            shutdown_at_exit = shutdown_begun();
+            // Leader exit is the turn's completion signal (ruling #1102). A descendant still
+            // holding stdout/stderr gets until min(exit + PIPE_DRAIN_GRACE, deadline) to let go
+            // while the leader stays unreaped (pinning the PGID); then the group is killed.
+            // Grace first: the leader's status stands, footer `pipe_drain_timeout=true`.
+            // Deadline first: the turn really hit its deadline and ends `timed_out`.
+            let grace_end = Instant::now() + PIPE_DRAIN_GRACE;
+            let deadline_first = deadline <= grace_end;
+            let pre_kill = drain_until_deadline_or_shutdown(
+                &[&out_handle, &err_handle],
+                grace_end.min(deadline),
+                registry_closing_since,
+            );
+            if pre_kill != DrainOutcome::Drained {
+                pre_kill_drain = Some(pre_kill);
             }
-            Err(e) => {
+            if pre_kill == DrainOutcome::Deadline && deadline_first {
                 stop_flag.store(true, Ordering::Release);
-                proc.kill_group();
-                killed = true;
-                wait_err = Some(e.into());
-                break;
+                wall_clock_expired = true;
+                cancelled = Some(CancelRequest {
+                    reason: CancelReason::Timeout,
+                    deadline: None,
+                });
             }
+            deregister();
+            leader_code = child.terminate_and_reap(Duration::ZERO);
+            break;
         }
+        let now = Instant::now();
+        let request = ctl.cancel.requested().or_else(|| {
+            (now >= deadline).then(|| {
+                wall_clock_expired = true;
+                CancelRequest {
+                    reason: CancelReason::Timeout,
+                    deadline: None,
+                }
+            })
+        });
+        if let Some(request) = request {
+            stop_flag.store(true, Ordering::Release);
+            cancelled = Some(request);
+            shutdown_at_exit = shutdown_begun();
+            deregister();
+            leader_code = child.term_kill_and_reap(request.term_grace(Instant::now()));
+            break;
+        }
+        ctl.cancel
+            .wait_timeout(deadline.saturating_duration_since(now).min(POLL_SLICE));
     }
-
-    // Shutdown attribution is decided at the moment the leader's exit (or its kill) is observed:
-    // a leader that exited before `begin_shutdown` keeps its ordinary failure semantics.
-    // The same attribution is carried on every error returned below.
-    let shutdown_at_exit = proc.shutdown_since().is_some();
     #[cfg(test)]
     if let Some(hook) = AFTER_EXIT_OBSERVED.with(|h| h.borrow_mut().take()) {
         hook();
     }
 
-    // Bounded pipe drain. After a group kill, readers get a short grace. After a normal leader
-    // exit, descendants may still hold the pipes: wait for EOF only until the turn deadline (or,
-    // once supervisor shutdown has begun, until `shutdown start + PIPE_DRAIN_GRACE`), then kill
-    // the group and apply the grace. Readers still blocked on a pipe held by an escaped
-    // (e.g. `setsid`) descendant are detached; the closed sink ignores their late output.
-    let readers = [&out_handle, &err_handle];
-    if killed {
-        wait_threads_until(&readers, Instant::now() + PIPE_DRAIN_GRACE);
-    } else {
-        match drain_until_deadline_or_shutdown(&readers, deadline, || proc.shutdown_since()) {
-            DrainOutcome::Drained => {}
-            outcome => {
-                // A drain cut at the turn deadline is a timeout; one cut by shutdown keeps the
-                // leader's own exit status and is marked `shutdown=true` in the footer.
-                if outcome == DrainOutcome::Deadline {
-                    timed_out = true;
-                } else {
-                    shutdown_drain = true;
-                }
-                pipe_drain_timeout = true;
-                stop_flag.store(true, Ordering::Release);
-                proc.kill_group();
-                wait_threads_until(&readers, Instant::now() + PIPE_DRAIN_GRACE);
-            }
+    // Bounded drain: the group is gone, but a descendant that escaped it (e.g. `setsid`) may
+    // hold our pipes open indefinitely. Readers get `PIPE_DRAIN_GRACE` (capped by the drain
+    // deadline), cut to `shutdown start + PIPE_DRAIN_GRACE` once supervisor shutdown has begun;
+    // readers still blocked are detached and the sink is closed by the footer.
+    let join_deadline = {
+        let grace = Instant::now() + PIPE_DRAIN_GRACE;
+        match cancelled.and_then(|c| c.deadline) {
+            Some(drain) => grace.min(drain),
+            None => grace,
         }
-    }
+    };
+    let drain = drain_until_deadline_or_shutdown(
+        &[&out_handle, &err_handle],
+        join_deadline,
+        registry_closing_since,
+    );
+    let pipe_drain_timeout = pre_kill_drain.is_some() || drain != DrainOutcome::Drained;
+    let shutdown_drain = pipe_drain_timeout
+        && (drain == DrainOutcome::Shutdown
+            || pre_kill_drain == Some(DrainOutcome::Shutdown)
+            || shutdown_at_exit);
     stop_flag.store(true, Ordering::Release);
     if let Some(h) = &stdin_handle {
         wait_threads_until(&[h], Instant::now() + PIPE_DRAIN_GRACE);
     }
-
-    // Deregister, then reap the leader.
-    let status = proc.finish();
-
-    let stdout_finished = out_handle.is_finished();
-    let stderr_finished = err_handle.is_finished();
+    let reader_panic = (out_handle.is_finished() && out_handle.join().is_err())
+        || (err_handle.is_finished() && err_handle.join().is_err());
     let stdin_finished = stdin_handle.as_ref().is_none_or(|h| h.is_finished());
-    let reader_panic = (stdout_finished && out_handle.join().is_err())
-        || (stderr_finished && err_handle.join().is_err());
     let stdin_panic = match stdin_handle {
         Some(h) if stdin_finished => h.join().is_err(),
         _ => false,
     };
 
+    // Errors close the sink without a footer (a detached reader can never append afterwards)
+    // and carry the shutdown attribution captured above.
     let close_without_footer = |e: anyhow::Error| -> Result<TurnOutput> {
-        let _ = sink_close(&sink, None);
+        let _ = sink_close(&sink);
         Err(attribute_shutdown(e, shutdown_at_exit))
     };
     if reader_panic {
@@ -750,15 +1194,6 @@ fn run_headless_turn_with_writer<W: Write + Send + 'static>(
     if let Some(msg) = io_error.lock().unwrap_or_else(|e| e.into_inner()).take() {
         return close_without_footer(anyhow!(msg));
     }
-    if let Some(err) = wait_err {
-        return close_without_footer(err);
-    }
-    let exit_status = match status {
-        Ok(st) => Some(st),
-        Err(e) => {
-            return close_without_footer(anyhow::Error::from(e).context("failed to reap runner"));
-        }
-    };
     let stdin_res = if stdin_finished {
         std::mem::replace(
             &mut *stdin_result.lock().unwrap_or_else(|e| e.into_inner()),
@@ -768,38 +1203,58 @@ fn run_headless_turn_with_writer<W: Write + Send + 'static>(
         Ok(())
     };
     if let Err(msg) = stdin_res
-        && !timed_out
+        && cancelled.is_none()
     {
         return close_without_footer(anyhow!(msg));
     }
 
     let duration_ms = started.elapsed().as_millis() as i64;
+    let (timed_out, interrupted, cancel_line) = match cancelled.map(|c| c.reason) {
+        None => (false, None, None),
+        Some(CancelReason::Shutdown) => (false, Some("shutdown"), None),
+        Some(CancelReason::LeaseLost) => (false, Some("lease-lost"), None),
+        Some(CancelReason::Timeout) => (true, None, (!wall_clock_expired).then_some("timeout")),
+        Some(CancelReason::Liveness) => (true, None, Some("liveness")),
+    };
     let exit_code = if timed_out {
         124
     } else {
-        exit_status.and_then(|s| s.code()).unwrap_or(-1)
+        leader_code.unwrap_or(-1)
     };
+    // A turn that did not succeed while shutdown had begun at exit is a shutdown interruption,
+    // not a failure (T-29 G1): e.g. its leader died from the registry's SIGTERM before the
+    // worker's own cancel was observed.
+    let interrupted = interrupted
+        .or_else(|| (shutdown_at_exit && (timed_out || exit_code != 0)).then_some("shutdown"));
 
-    // Write and flush the atomic completion footer, closing the sink in the same critical section.
-    let drain_note = match (pipe_drain_timeout, shutdown_drain) {
-        (true, true) => " pipe_drain_timeout=true shutdown=true",
-        (true, false) => " pipe_drain_timeout=true",
-        _ => "",
+    // Write and flush the atomic completion footer (one `write_all`), closing the sink.
+    let footer = TurnFooter {
+        spawn_error: None,
+        interrupted: interrupted.map(str::to_string),
+        cancel: cancel_line.map(str::to_string),
+        exit_code,
+        timed_out,
+        duration_ms: duration_ms.max(0) as u64,
+        pipe_drain_timeout,
+        shutdown_drain,
+        ended: now_rfc3339(),
     };
-    let footer = format!(
-        "{FOOTER_MARKER}\nexit_code: {exit_code} timed_out={timed_out} duration_ms={duration_ms}{drain_note}\nended: {}\n",
-        now_rfc3339()
-    );
-    sink_close(&sink, Some(footer.as_bytes()))
+    write_footer(&sink, &footer)
+        .context("failed to write transcript footer")
         .map_err(|e| attribute_shutdown(e, shutdown_at_exit))?;
+    let classified = footer.classify();
 
-    let stdout_str = stdout_tail
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .to_lossy_string();
-    let stderr_str = stderr_tail
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    let (stdout_str, usage) = {
+        let mut state = stdout_state.lock().unwrap_or_else(|e| e.into_inner());
+        let tail = std::mem::take(&mut state.tail);
+        let usage = state
+            .observer
+            .as_ref()
+            .map(|o| o.usage.finish())
+            .unwrap_or_default();
+        (tail.to_lossy_string(), usage)
+    };
+    let stderr_str = std::mem::take(&mut *stderr_tail.lock().unwrap_or_else(|e| e.into_inner()))
         .to_lossy_string();
     let combined = if stdout_str.trim().is_empty() {
         stderr_str.trim().to_string()
@@ -807,19 +1262,16 @@ fn run_headless_turn_with_writer<W: Write + Send + 'static>(
         stdout_str.trim().to_string()
     };
     let tail_excerpt = truncate_tail(&combined, 600);
-    let usage = stdout_usage
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .finish();
 
     Ok(TurnOutput {
         exit_code,
         timed_out,
-        shutdown_interrupted: shutdown_at_exit && (timed_out || exit_code != 0),
+        shutdown_interrupted: classified.outcome == TurnOutcome::Interrupted,
         duration_ms,
         transcript_rel_path: rel_log,
         tail_excerpt,
         usage,
+        classified,
     })
 }
 
@@ -869,7 +1321,12 @@ fn prepare_agy_prompt_arg(
     ))
 }
 
+#[cfg(test)]
 fn prepare_headless_command(req: &TurnRequest) -> Result<Command> {
+    prepare_headless_command_for(req, &LaunchMode::fresh())
+}
+
+fn prepare_headless_command_for(req: &TurnRequest, mode: &LaunchMode) -> Result<Command> {
     if req.runner.runner == "agy" {
         let effective_prompt = prepare_agy_prompt_arg(
             &req.repo_root,
@@ -877,19 +1334,49 @@ fn prepare_headless_command(req: &TurnRequest) -> Result<Command> {
             &req.prompt,
             AGY_PROMPT_INLINE_MAX_BYTES,
         )?;
-        build_headless_command(&req.runner, &effective_prompt)
+        build_headless_command_for(&req.runner, &effective_prompt, mode)
     } else {
-        build_headless_command(&req.runner, &req.prompt)
+        build_headless_command_for(&req.runner, &req.prompt, mode)
     }
 }
 
+#[cfg(test)]
 fn build_headless_command(runner: &ResolvedRoleRunner, prompt: &str) -> Result<Command> {
-    if let Some(shell_cmd) = runner.runner.strip_prefix("sh:") {
+    build_headless_command_for(runner, prompt, &LaunchMode::fresh())
+}
+
+/// Builds the adapter argv for a fresh or resumed turn (see runtime.md "Resume invocation").
+fn build_headless_command_for(
+    runner: &ResolvedRoleRunner,
+    prompt: &str,
+    mode: &LaunchMode,
+) -> Result<Command> {
+    let resume_id = match mode {
+        LaunchMode::Resume { session_id, .. } => {
+            if !adapter_supports_resume(runner) {
+                bail!(
+                    "runner `{}` does not support native session resume with its configured args",
+                    runner.runner
+                );
+            }
+            Some(session_id.as_str())
+        }
+        LaunchMode::Fresh { .. } => None,
+    };
+    let shell = runner
+        .runner
+        .strip_prefix("sh:")
+        .or_else(|| runner.runner.strip_prefix("sh+resume:"));
+    if let Some(shell_cmd) = shell {
         let mut c = Command::new("sh");
         c.arg("-lc").arg(shell_cmd);
         return Ok(c);
     }
-    if let Some(exec_path) = runner.runner.strip_prefix("cmd:") {
+    let exec = runner
+        .runner
+        .strip_prefix("cmd:")
+        .or_else(|| runner.runner.strip_prefix("cmd+resume:"));
+    if let Some(exec_path) = exec {
         let mut c = Command::new(exec_path);
         c.args(&runner.args);
         return Ok(c);
@@ -899,6 +1386,20 @@ fn build_headless_command(runner: &ResolvedRoleRunner, prompt: &str) -> Result<C
         "claude" => {
             let mut c = Command::new("claude");
             c.arg("-p").arg("--dangerously-skip-permissions");
+            match (resume_id, mode) {
+                (Some(id), _) => {
+                    c.arg("--resume").arg(id);
+                }
+                (
+                    None,
+                    LaunchMode::Fresh {
+                        preassigned_session_id: Some(id),
+                    },
+                ) => {
+                    c.arg("--session-id").arg(id);
+                }
+                _ => {}
+            }
             if let Some(model) = &runner.model {
                 c.arg("--model").arg(model);
             }
@@ -907,13 +1408,20 @@ fn build_headless_command(runner: &ResolvedRoleRunner, prompt: &str) -> Result<C
         }
         "codex" => {
             let mut c = Command::new("codex");
-            c.arg("exec")
-                .arg("--dangerously-bypass-approvals-and-sandbox")
+            c.arg("exec");
+            if resume_id.is_some() {
+                c.arg("resume");
+            }
+            c.arg("--dangerously-bypass-approvals-and-sandbox")
                 .arg("--json");
             if let Some(model) = &runner.model {
                 c.arg("-m").arg(model);
             }
-            c.args(&runner.args).arg("-");
+            c.args(&runner.args);
+            if let Some(id) = resume_id {
+                c.arg(id);
+            }
+            c.arg("-");
             Ok(c)
         }
         "agy" => {
@@ -924,11 +1432,15 @@ fn build_headless_command(runner: &ResolvedRoleRunner, prompt: &str) -> Result<C
             if let Some(model) = &runner.model {
                 c.arg("--model").arg(model);
             }
-            c.args(&runner.args).arg(format!("-p={prompt}"));
+            c.args(&runner.args);
+            if let Some(id) = resume_id {
+                c.arg(format!("--conversation={id}"));
+            }
+            c.arg(format!("-p={prompt}"));
             Ok(c)
         }
         other => bail!(
-            "unknown runner `{other}` (expected `claude`, `codex`, `agy`, `sh:<cmd>`, or `cmd:<path>`)"
+            "unknown runner `{other}` (expected `claude`, `codex`, `agy`, `sh:<cmd>`, `cmd:<path>`, `sh+resume:<cmd>`, or `cmd+resume:<path>`)"
         ),
     }
 }
@@ -1303,9 +1815,21 @@ pub fn compose_lead_prompt(
             .rev()
             .take(10)
             .map(|j| {
+                let status = if j.status == "interrupted" {
+                    format!(
+                        "interrupted (resumable — ab spawn {}; --fresh to restart)",
+                        j.role
+                    )
+                } else {
+                    j.status.clone()
+                };
+                let lineage = j
+                    .lineage_marker()
+                    .map(|m| format!(" {m}"))
+                    .unwrap_or_default();
                 format!(
-                    "- {} role=`{}` status=`{}` exit={:?}",
-                    j.id, j.role, j.status, j.exit_code
+                    "- {} role=`{}` status=`{status}` exit={:?}{lineage}",
+                    j.id, j.role, j.exit_code
                 )
             })
             .collect::<Vec<_>>()
@@ -1531,6 +2055,9 @@ fn truncate_tail(s: &str, max_chars: usize) -> String {
     let tail: String = s.chars().skip(skip).collect();
     format!("...{tail}")
 }
+
+#[cfg(test)]
+mod lifecycle_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2251,6 +2778,7 @@ mod tests {
             created_at: "2026-01-02T03:04:05Z".into(),
             started_at: Some("2026-01-02T03:04:06Z".into()),
             ended_at: None,
+            ..Default::default()
         }
     }
 
@@ -3989,19 +4517,21 @@ echo "OK:${{#p_arg}}"
         assert!(is_shutdown_interruption(&err), "{err:#}");
     }
 
+    /// Ruling #1102: after the leader exits, a pipe-holding descendant gets `PIPE_DRAIN_GRACE`
+    /// (deadline well past it). Then the group is killed and the leader's status stands.
     #[cfg(unix)]
     #[test]
-    fn leader_exit_with_pipe_holding_descendant_drains_only_until_deadline() {
+    fn leader_exit_with_pipe_holder_kills_after_grace() {
         let tmp = tempfile::TempDir::new().unwrap();
         let pid_file = tmp.path().join("bg.pid");
         let req = sh_req(
             tmp.path(),
-            "trn_drain_deadline",
+            "trn_drain_grace",
             format!(
                 "{} echo leader-done; exit 0",
                 recording_descendant(&pid_file, "", "exec sleep 30")
             ),
-            2,
+            30,
         );
         let start = Instant::now();
         let out = run_headless_turn(&req).unwrap();
@@ -4009,10 +4539,54 @@ echo "OK:${{#p_arg}}"
         let desc = wait_for_pid_file(&pid_file, Duration::from_secs(5));
         let pid = desc.pid;
         let _guard = KillOnDrop::new(desc);
-        assert!(elapsed >= Duration::from_millis(1900), "{elapsed:?}");
-        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert!(
+            elapsed >= PIPE_DRAIN_GRACE - Duration::from_millis(100),
+            "the pipe holder must get the grace: {elapsed:?}"
+        );
+        assert!(
+            elapsed < PIPE_DRAIN_GRACE + Duration::from_secs(2),
+            "the drain must stop at the grace, not the deadline: {elapsed:?}"
+        );
+        assert!(!out.timed_out);
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.classified.outcome, TurnOutcome::Succeeded);
+        let raw =
+            fs::read_to_string(artifacts_dir(tmp.path()).join(&out.transcript_rel_path)).unwrap();
+        assert!(raw.contains("out| leader-done\n"), "{raw}");
+        assert!(raw.contains("timed_out=false"), "{raw}");
+        assert!(raw.contains("pipe_drain_timeout=true"), "{raw}");
+        assert_terminated(pid, Duration::from_secs(5));
+    }
+
+    /// Ruling #1102: when the turn deadline falls inside the post-exit grace, the deadline wins
+    /// and the turn really is `timed_out`.
+    #[cfg(unix)]
+    #[test]
+    fn leader_exit_with_pipe_holder_times_out_when_deadline_inside_grace() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pid_file = tmp.path().join("bg.pid");
+        // The leader exits ~1.5s into a 3s turn, so the deadline lands inside the 2s grace
+        // (with 1.5s of slack for a slow leader to still exit before the deadline).
+        let req = sh_req(
+            tmp.path(),
+            "trn_drain_deadline",
+            format!(
+                "{} sleep 1.5; echo leader-done; exit 0",
+                recording_descendant(&pid_file, "", "exec sleep 30")
+            ),
+            3,
+        );
+        let start = Instant::now();
+        let out = run_headless_turn(&req).unwrap();
+        let elapsed = start.elapsed();
+        let desc = wait_for_pid_file(&pid_file, Duration::from_secs(5));
+        let pid = desc.pid;
+        let _guard = KillOnDrop::new(desc);
+        assert!(elapsed >= Duration::from_millis(2900), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(4500), "{elapsed:?}");
         assert!(out.timed_out);
         assert_eq!(out.exit_code, 124);
+        assert_eq!(out.classified.outcome, TurnOutcome::TimedOut);
         let raw =
             fs::read_to_string(artifacts_dir(tmp.path()).join(&out.transcript_rel_path)).unwrap();
         assert!(raw.contains("out| leader-done\n"), "{raw}");

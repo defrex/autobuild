@@ -10,7 +10,8 @@ use clap::Parser;
 use serde::Serialize;
 
 use autobuild::board::{
-    Attachment, CreateTicketOptions, Ticket, UpdateTicketOptions, format_attachments_inline,
+    Attachment, CreateTicketOptions, SpecialistJob, Ticket, TurnRun, UpdateTicketOptions,
+    format_attachments_inline,
 };
 use autobuild::cli::{
     BriefingCmd, BuildCmd, Cli, Commands, MergeCmd, MsgCmd, RunnerCmd, TicketCmd, TimerCmd,
@@ -80,6 +81,42 @@ fn format_ticket_list_line(t: &Ticket) -> String {
         line.push_str(&format!(" [blocked: {}]", t.unresolved_blockers.join(", ")));
     }
     line
+}
+
+/// `<id> <actor> <outcome>[ ↻ resumed from X]` for `ab status` / `ab build show`.
+fn format_turn_line(t: &TurnRun) -> String {
+    let marker = t
+        .resume_marker()
+        .map(|m| format!(" {m}"))
+        .unwrap_or_default();
+    format!("{} {} {}{marker}", t.id, t.actor, t.outcome_label())
+}
+
+/// A held turn with its hold reason; a held `director` turn is a repo-wide Director hold.
+fn format_held_turn_line(t: &TurnRun) -> String {
+    let scope = if t.actor == "director" {
+        " [Director hold: reactive Director dispatch blocked]"
+    } else {
+        ""
+    };
+    format!(
+        "{} {}{scope} reason: {}",
+        t.id,
+        t.actor,
+        t.reconcile_hold.as_deref().unwrap_or("")
+    )
+}
+
+/// `<id> <role> [<status>] exit=..[ <lineage marker>]` for `ab build show`.
+fn format_job_line(j: &SpecialistJob) -> String {
+    let lineage = j
+        .lineage_marker()
+        .map(|m| format!(" {m}"))
+        .unwrap_or_default();
+    format!(
+        "{} {} [{}] exit={:?}{lineage}",
+        j.id, j.role, j.status, j.exit_code
+    )
 }
 
 fn print_ticket_show(t: &Ticket) {
@@ -355,9 +392,14 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 let shutdown = Arc::new(AtomicBool::new(false));
                 let s_clone = Arc::clone(&shutdown);
                 let web_shutdown = web_server.as_ref().map(|s| s.shutdown_trigger());
+                // SIGINT/SIGTERM/SIGHUP (ctrlc `termination`). A second signal exits at once;
+                // the next startup reconciles whatever was still running.
                 ctrlc::set_handler(move || {
+                    if s_clone.swap(true, Ordering::SeqCst) {
+                        eprintln!("\n[ab up] second signal; exiting immediately");
+                        std::process::exit(130);
+                    }
                     eprintln!("\n[ab up] shutting down...");
-                    s_clone.store(true, Ordering::SeqCst);
                     if let Some(tx) = &web_shutdown {
                         let _ = tx.send(true);
                     }
@@ -526,6 +568,22 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     res.pending_wakes.len(),
                     res.open_tickets.len()
                 );
+                for t in res
+                    .running_turns
+                    .iter()
+                    .filter(|t| t.reconcile_hold.is_none())
+                {
+                    println!("  - {}", format_turn_line(t));
+                }
+                if !res.held_turns.is_empty() {
+                    println!("\nHeld turns ({}):", res.held_turns.len());
+                    for t in &res.held_turns {
+                        println!("  - {}", format_held_turn_line(t));
+                    }
+                    println!(
+                        "  (resolve with `ab build reconcile <slug>|--director --assume-dead --reason <text>` once no member is alive)"
+                    );
+                }
                 let now = chrono::Utc::now();
                 println!("\nRunner overrides ({}):", res.runner_overrides.len());
                 if res.runner_overrides.is_empty() {
@@ -778,13 +836,19 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     if let Some(reason) = &b.blocked_reason {
                         println!("  blocked: {reason}");
                     }
+                    for t in &detail.held_turns {
+                        println!("  HELD: {}", format_held_turn_line(t));
+                    }
                     if !detail.specialist_jobs.is_empty() {
                         println!("  specialists:");
                         for j in &detail.specialist_jobs {
-                            println!(
-                                "    - {} {} [{}] exit={:?}",
-                                j.id, j.role, j.status, j.exit_code
-                            );
+                            println!("    - {}", format_job_line(j));
+                        }
+                    }
+                    if !detail.recent_turns.is_empty() {
+                        println!("  recent turns:");
+                        for t in &detail.recent_turns {
+                            println!("    - {}", format_turn_line(t));
                         }
                     }
                 }
@@ -827,6 +891,75 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                         "Budget for `{}` is now {}/{} (status={})",
                         b.slug, b.turns_used, b.turns_budget, b.status
                     );
+                }
+            }
+            BuildCmd::Reconcile {
+                slug,
+                director,
+                assume_dead: _,
+                reason,
+            } => {
+                use autobuild::service::ReconcileStatus;
+                let res = svc.build_reconcile_assume_dead(
+                    slug.as_deref(),
+                    director,
+                    &reason,
+                    std::time::Duration::from_secs(20),
+                )?;
+                if cli_json {
+                    print_json(&res)?;
+                } else {
+                    for t in &res.turns {
+                        println!(
+                            "held turn {} ({}): host={} pgid={} starttime={} boot_id={} hold=\"{}\" -> {}",
+                            t.turn_id,
+                            t.actor,
+                            t.host.as_deref().unwrap_or("-"),
+                            t.pgid.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                            t.starttime
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "-".into()),
+                            t.boot_id.as_deref().unwrap_or("-"),
+                            t.hold_reason,
+                            t.classification
+                        );
+                        for (pid, start) in &t.live_members {
+                            println!("  live pid {pid} (starttime {start})");
+                        }
+                    }
+                    match res.status {
+                        ReconcileStatus::NothingToDo => {
+                            println!("no held turns for {}; nothing to do", res.target)
+                        }
+                        ReconcileStatus::RefusedLive => println!(
+                            "refused: verified live process(es) still belong to the held turn(s); nothing was written"
+                        ),
+                        ReconcileStatus::Queued => {
+                            println!("queued; will apply when ab up starts")
+                        }
+                        ReconcileStatus::Applied => println!(
+                            "applied: held turn(s) of {} reconciled as assumed-dead",
+                            res.target
+                        ),
+                        ReconcileStatus::Refused => println!(
+                            "refused by the supervisor: {}",
+                            res.result.as_deref().unwrap_or("")
+                        ),
+                        ReconcileStatus::Superseded => println!(
+                            "resolved by normal reconciliation: {}",
+                            res.result.as_deref().unwrap_or("")
+                        ),
+                        ReconcileStatus::Pending => println!(
+                            "still pending after 20s (batch {}); the supervisor will process it",
+                            res.batch_id.as_deref().unwrap_or("-")
+                        ),
+                    }
+                }
+                if matches!(
+                    res.status,
+                    ReconcileStatus::RefusedLive | ReconcileStatus::Refused
+                ) {
+                    std::process::exit(3);
                 }
             }
             BuildCmd::Abort { slug, reason } => {
@@ -949,8 +1082,16 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             thread,
             build,
             force,
+            fresh,
         } => {
-            let job = svc.spawn_specialist(&role, &prompt, thread, build.as_deref(), force)?;
+            let job = svc.spawn_specialist_with(
+                &role,
+                prompt.as_deref(),
+                thread,
+                build.as_deref(),
+                force,
+                fresh,
+            )?;
             if cli_json {
                 print_json(&job)?;
             } else {

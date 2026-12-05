@@ -4,6 +4,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::board::lifecycle::{HoldScope, RetryMode};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +31,9 @@ use crate::tickets::intake::{
 use crate::tickets::protocol::{ERR_NOT_FOUND, TicketCreateParams, TicketUpdateParams};
 use crate::tickets::wire_ticket_to_board;
 use crate::verify;
+
+/// Number of recent turns `ab build show` lists.
+const BUILD_SHOW_RECENT_TURNS: i64 = 20;
 
 /// Structured, transport-neutral service layer.
 /// Both the `ab` CLI and any future MCP server facade delegate to `Service`.
@@ -70,6 +74,9 @@ pub struct StatusResponse {
     pub director_mode: String,
     pub builds: Vec<Build>,
     pub running_turns: Vec<TurnRun>,
+    /// Open turns that reconciliation could not prove dead (`reconcile_hold` set).
+    /// A held `director` turn is a repo-wide Director hold.
+    pub held_turns: Vec<TurnRun>,
     pub pending_wakes: Vec<Wake>,
     pub open_tickets: Vec<Ticket>,
     /// Active runner overrides (ADR 009), including a pending Director failover row.
@@ -105,6 +112,53 @@ pub struct BuildDetailResponse {
     pub channel: Option<Channel>,
     pub latest_receipt: Option<VerifyReceipt>,
     pub specialist_jobs: Vec<SpecialistJob>,
+    /// The build's most recent turns (newest first, at most 20).
+    pub recent_turns: Vec<TurnRun>,
+    /// The build's held turns (see [`StatusResponse::held_turns`]).
+    pub held_turns: Vec<TurnRun>,
+}
+
+/// One held turn as printed by the `ab build reconcile` preflight.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReconcileTurnView {
+    pub turn_id: String,
+    pub actor: String,
+    pub host: Option<String>,
+    pub pgid: Option<i64>,
+    pub starttime: Option<i64>,
+    pub boot_id: Option<String>,
+    pub hold_reason: String,
+    pub classification: String,
+    /// Verified live `(pid, starttime)` pairs.
+    pub live_members: Vec<(u32, i64)>,
+}
+
+/// Result of `ab build reconcile --assume-dead`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconcileStatus {
+    /// No held turn for the target: nothing written or posted (exit 0).
+    NothingToDo,
+    /// The preflight found a verified live member: no request written (exit 3).
+    RefusedLive,
+    /// No live supervisor: the requests apply when `ab up` starts (exit 0).
+    Queued,
+    Applied,
+    /// The supervisor refused the batch (exit 3).
+    Refused,
+    /// Normal reconciliation resolved the turn(s) first (exit 0).
+    Superseded,
+    /// Still pending after the poll window.
+    Pending,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReconcileResponse {
+    pub target: String,
+    pub turns: Vec<ReconcileTurnView>,
+    pub status: ReconcileStatus,
+    pub batch_id: Option<String>,
+    pub result: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -316,6 +370,7 @@ impl Service {
         let board = self.open_board()?;
         let builds = board.list_builds(include_finished)?;
         let running_turns = board.list_running_turns()?;
+        let held_turns = board.held_turns(HoldScope::All)?;
         let pending_wakes = board.list_pending_wakes(None)?;
         let open_tickets = board
             .list_tickets(None)?
@@ -340,6 +395,7 @@ impl Service {
             director_mode,
             builds,
             running_turns,
+            held_turns,
             pending_wakes,
             open_tickets,
             runner_overrides,
@@ -1061,11 +1117,15 @@ impl Service {
             None => None,
         };
         let specialist_jobs = board.list_specialist_jobs(Some(&build.id), None)?;
+        let recent_turns = board.list_turn_runs(Some(&build.id), BUILD_SHOW_RECENT_TURNS)?;
+        let held_turns = board.held_turns(HoldScope::Build(&build.id))?;
         Ok(BuildDetailResponse {
             build,
             channel,
             latest_receipt,
             specialist_jobs,
+            recent_turns,
+            held_turns,
         })
     }
 
@@ -1110,6 +1170,124 @@ impl Service {
             &[],
         )?;
         Ok(updated)
+    }
+
+    /// `ab build reconcile <slug> | --director --assume-dead --reason ...` (runtime.md §1): an
+    /// advisory read-only preflight, then one pending request per held turn for the supervisor's
+    /// authoritative R1. Polls up to `poll` for the result. Never writes reconciliation state.
+    pub fn build_reconcile_assume_dead(
+        &self,
+        slug: Option<&str>,
+        director: bool,
+        reason: &str,
+        poll: std::time::Duration,
+    ) -> Result<ReconcileResponse> {
+        use crate::supervisor::orphan::{ProcClassifier, RealProcFs, TurnClass, TurnIdentity};
+        self.require_director_or_user("reconcile held turns")?;
+        let reason = reason.trim();
+        if reason.is_empty() {
+            bail!("--reason must not be empty");
+        }
+        let mut board = self.open_board()?;
+        let (target, held) = match (slug, director) {
+            (Some(_), true) | (None, false) => {
+                bail!("pass exactly one of <slug> or --director")
+            }
+            (Some(slug), false) => {
+                let build = board
+                    .get_build_by_slug(slug)?
+                    .with_context(|| format!("build `{slug}` not found"))?;
+                let held = board.held_turns(HoldScope::Build(&build.id))?;
+                (build.slug, held)
+            }
+            (None, true) => (
+                "director".to_string(),
+                board.held_turns(HoldScope::Director)?,
+            ),
+        };
+        let mut response = ReconcileResponse {
+            target,
+            turns: Vec::new(),
+            status: ReconcileStatus::NothingToDo,
+            batch_id: None,
+            result: None,
+        };
+        if held.is_empty() {
+            return Ok(response);
+        }
+        let procfs = RealProcFs;
+        let classifier = ProcClassifier::new(&procfs);
+        let mut any_live = false;
+        for turn in &held {
+            let id = TurnIdentity::from_turn(turn);
+            let class = classifier.classify_turn(&id);
+            let (classification, live) = match &class {
+                TurnClass::AnyVerifiedAlive { members, .. } => {
+                    any_live = true;
+                    (
+                        "alive".to_string(),
+                        members.iter().map(|m| (m.pid, m.starttime)).collect(),
+                    )
+                }
+                TurnClass::Unverifiable(r) => {
+                    (format!("unverifiable: {}", r.join("; ")), Vec::new())
+                }
+                TurnClass::ProvenDead => ("proven dead".to_string(), Vec::new()),
+            };
+            response.turns.push(ReconcileTurnView {
+                turn_id: turn.id.clone(),
+                actor: turn.actor.clone(),
+                host: id.host.clone(),
+                pgid: turn.proc_pgid,
+                starttime: turn.proc_starttime,
+                boot_id: turn.proc_boot_id.clone(),
+                hold_reason: turn.reconcile_hold.clone().unwrap_or_default(),
+                classification,
+                live_members: live,
+            });
+        }
+        if any_live {
+            response.status = ReconcileStatus::RefusedLive;
+            return Ok(response);
+        }
+        let ids: Vec<String> = held.iter().map(|t| t.id.clone()).collect();
+        let (batch, reqs) = board.insert_reconcile_requests(&ids, &self.actor, reason)?;
+        response.batch_id = Some(batch.clone());
+        let supervisor_live = board
+            .observe_supervisor_lease()?
+            .and_then(|l| crate::supervisor::lifecycle::SupervisorHolder::parse(&l.holder))
+            .is_some_and(|h| {
+                h.hostname == crate::supervisor::lifecycle::hostname()
+                    && crate::supervisor::lifecycle::probe_same_host(&h)
+                        == crate::supervisor::lifecycle::HolderLiveness::Alive
+            });
+        if !supervisor_live {
+            response.status = ReconcileStatus::Queued;
+            return Ok(response);
+        }
+        let started = std::time::Instant::now();
+        loop {
+            let rows = board.list_reconcile_requests(Some(&batch))?;
+            if rows.iter().all(|r| r.status != "pending") {
+                let pick = |st: &str| rows.iter().find(|r| r.status == st);
+                if let Some(r) = pick("refused") {
+                    response.status = ReconcileStatus::Refused;
+                    response.result = r.result.clone();
+                } else if pick("applied").is_some() {
+                    response.status = ReconcileStatus::Applied;
+                } else {
+                    response.status = ReconcileStatus::Superseded;
+                    response.result = rows.first().and_then(|r| r.result.clone());
+                }
+                return Ok(response);
+            }
+            if started.elapsed() >= poll {
+                response.status = ReconcileStatus::Pending;
+                let _ = reqs;
+                return Ok(response);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 
     pub fn build_abort(&self, slug: &str, reason: Option<&str>) -> Result<BuildAbortResponse> {
@@ -1337,6 +1515,24 @@ impl Service {
         slug: Option<&str>,
         force: bool,
     ) -> Result<SpecialistJob> {
+        self.spawn_specialist_with(role, Some(prompt), thread_id, slug, force, false)
+    }
+
+    /// `ab spawn <role> [--prompt] [--thread] [--force] [--fresh]` (runtime.md §2, D2).
+    ///
+    /// Only the latest job `L` of `(build, role)` is a continuation candidate. When `L` is
+    /// `interrupted`, the new job continues it: `resume` when the pre-check passes (unless
+    /// `--fresh`), otherwise `fresh_continuation`. It reuses `L`'s assignment and thread unless
+    /// `--prompt`/`--thread` replace them. In every other case `--prompt` is required.
+    pub fn spawn_specialist_with(
+        &self,
+        role: &str,
+        prompt: Option<&str>,
+        thread_id: Option<i64>,
+        slug: Option<&str>,
+        force: bool,
+        fresh: bool,
+    ) -> Result<SpecialistJob> {
         self.require_lead_or_director_or_user("spawn a specialist")?;
         if !skills::is_valid_specialist(role) {
             bail!(
@@ -1350,20 +1546,61 @@ impl Service {
             .get_build_by_slug(&resolved)?
             .with_context(|| format!("build not found: {resolved}"))?;
         let write_access = skills::specialist_requires_write_access(role);
-        let job = board.enqueue_specialist_job(
-            &build.id,
-            role,
-            thread_id,
-            prompt,
-            write_access,
-            force,
-        )?;
+        let latest = board.latest_job_for_role(&build.id, role)?;
+        let (job, note) = match latest.filter(|l| l.status == "interrupted") {
+            Some(prev) => {
+                let assignment = prompt.unwrap_or(prev.prompt.as_str()).to_string();
+                let thread = thread_id.or(prev.thread_id);
+                let (mode, note) = if fresh {
+                    (RetryMode::FreshContinuation, String::new())
+                } else {
+                    match self.specialist_resume_precheck(&board, &build, role, &prev)? {
+                        Ok(()) => (RetryMode::Resume, String::new()),
+                        Err(reason) => (
+                            RetryMode::FreshContinuation,
+                            format!(" (not resumable: {reason})"),
+                        ),
+                    }
+                };
+                let job = board.enqueue_specialist_job_with_lineage(
+                    &build.id,
+                    role,
+                    thread,
+                    &assignment,
+                    write_access,
+                    force,
+                    Some((&prev.id, mode)),
+                    prompt.is_some(),
+                )?;
+                let verb = match mode {
+                    RetryMode::Resume => "resumes",
+                    _ => "continues",
+                };
+                (job, format!(" {verb} `{}`{note}", prev.id))
+            }
+            None => {
+                let Some(prompt) = prompt else {
+                    bail!(
+                        "--prompt is required: the latest `{role}` job is not interrupted, so there is nothing to continue"
+                    );
+                };
+                let job = board.enqueue_specialist_job(
+                    &build.id,
+                    role,
+                    thread_id,
+                    prompt,
+                    write_access,
+                    force,
+                )?;
+                (job, String::new())
+            }
+        };
         let ch = build_channel_id(&build.slug);
         let _ = board.post_message_with_options(
             &ch,
-            thread_id,
+            job.thread_id,
             &self.actor,
-            &format!("Queued specialist `{role}` ({}).", job.id),
+            &format!("Queued specialist `{role}` ({}){note}.", job.id),
             &[],
             PostOptions {
                 suppress_lead_wake: true,
@@ -1371,6 +1608,38 @@ impl Service {
             },
         );
         Ok(job)
+    }
+
+    /// Resume pre-check for continuing `prev` (linked turn, eligibility against the current
+    /// effective runner/model, worktree, chain depth and config).
+    fn specialist_resume_precheck(
+        &self,
+        board: &crate::board::Board,
+        build: &crate::board::Build,
+        role: &str,
+        prev: &SpecialistJob,
+    ) -> Result<std::result::Result<(), String>> {
+        let Some(turn_id) = prev.turn_id.as_deref() else {
+            return Ok(Err("no linked turn".into()));
+        };
+        let Some(turn) = board.get_turn_run(turn_id)? else {
+            return Ok(Err("linked turn is missing".into()));
+        };
+        // ADR 009: the effective runner/model (Board overrides included), as dispatch rechecks.
+        let runner = board
+            .preview_effective_runner(role, &self.config.resolve_role(role))?
+            .runner;
+        let ctx = crate::board::lifecycle::ResumeContext {
+            runner: runner.runner.clone(),
+            model: runner.model.clone(),
+            adapter_supports_resume: crate::runner::adapter_supports_resume(&runner),
+            workdir_exists: std::path::Path::new(&build.worktree_path).is_dir(),
+            resume_interrupted: self.config.runtime.resume_interrupted,
+            max_resume_chain: self.config.runtime.max_resume_chain,
+        };
+        Ok(crate::resume::turn_resume_plan(board, turn, &ctx, false)?
+            .map(|_| ())
+            .map_err(|r| r.to_string()))
     }
 
     pub fn timer_set(

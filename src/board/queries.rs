@@ -671,7 +671,7 @@ fn row_to_receipt(row: &Row<'_>) -> rusqlite::Result<VerifyReceipt> {
     })
 }
 
-fn row_to_wake(row: &Row<'_>) -> rusqlite::Result<Wake> {
+pub(crate) fn row_to_wake(row: &Row<'_>) -> rusqlite::Result<Wake> {
     Ok(Wake {
         id: row.get("id")?,
         target: row.get("target")?,
@@ -681,6 +681,7 @@ fn row_to_wake(row: &Row<'_>) -> rusqlite::Result<Wake> {
         status: row.get("status")?,
         created_at: row.get("created_at")?,
         processed_at: row.get("processed_at")?,
+        claimed_by_turn_id: row.get("claimed_by_turn_id")?,
     })
 }
 
@@ -696,7 +697,7 @@ fn row_to_timer(row: &Row<'_>) -> rusqlite::Result<Timer> {
     })
 }
 
-fn row_to_specialist_job(row: &Row<'_>) -> rusqlite::Result<SpecialistJob> {
+pub(crate) fn row_to_specialist_job(row: &Row<'_>) -> rusqlite::Result<SpecialistJob> {
     let write_access: i64 = row.get("write_access")?;
     Ok(SpecialistJob {
         id: row.get("id")?,
@@ -712,6 +713,11 @@ fn row_to_specialist_job(row: &Row<'_>) -> rusqlite::Result<SpecialistJob> {
         created_at: row.get("created_at")?,
         started_at: row.get("started_at")?,
         ended_at: row.get("ended_at")?,
+        turn_id: row.get("turn_id")?,
+        retry_of_job_id: row.get("retry_of_job_id")?,
+        retry_mode: row.get("retry_mode")?,
+        resume_of_job_id: row.get("resume_of_job_id")?,
+        assignment_updated: row.get::<_, i64>("assignment_updated")? != 0,
     })
 }
 
@@ -732,6 +738,19 @@ pub(crate) fn row_to_turn_run(row: &Row<'_>) -> rusqlite::Result<TurnRun> {
         cached_tokens: row.get("cached_tokens")?,
         total_tokens: row.get("total_tokens")?,
         override_scope: row.get("override_scope")?,
+        outcome: row.get("outcome")?,
+        outcome_cause: row.get("outcome_cause")?,
+        runner_session_id: row.get("runner_session_id")?,
+        session_source: row.get("session_source")?,
+        resumed_from_turn_id: row.get("resumed_from_turn_id")?,
+        prompt_delivery: row.get("prompt_delivery")?,
+        supervisor_holder: row.get("supervisor_holder")?,
+        lease_holder: row.get("lease_holder")?,
+        proc_pgid: row.get("proc_pgid")?,
+        proc_starttime: row.get("proc_starttime")?,
+        proc_boot_id: row.get("proc_boot_id")?,
+        reconcile_hold: row.get("reconcile_hold")?,
+        reconcile_note: row.get("reconcile_note")?,
     })
 }
 
@@ -1935,12 +1954,17 @@ impl Board {
 
     // --- Leases ---
 
+    /// Acquires (or renews) a TTL lease. Expired leases are reaped first, except non-expiring
+    /// `orphan-hold:` holds. The `supervisor` lease is refused (use the takeover API).
     pub fn acquire_lease(
         &mut self,
         resource: &str,
         holder: &str,
         ttl_seconds: i64,
     ) -> Result<bool> {
+        if resource == super::lifecycle::SUPERVISOR_LEASE {
+            bail!("the `supervisor` lease is only acquired through the supervisor takeover API");
+        }
         if ttl_seconds <= 0 {
             bail!("lease ttl_seconds must be >= 1, got {ttl_seconds}");
         }
@@ -1957,7 +1981,7 @@ impl Board {
         let exp_str = expires_at.to_rfc3339();
         let tx = self.write_tx()?;
         tx.execute(
-            "DELETE FROM leases WHERE resource = ?1 AND expires_at <= ?2",
+            "DELETE FROM leases WHERE resource = ?1 AND expires_at <= ?2 AND holder NOT LIKE 'orphan-hold:%'",
             params![resource, now_str],
         )?;
         let existing: Option<String> = tx
@@ -1991,7 +2015,12 @@ impl Board {
         }
     }
 
+    /// Releases a lease. With `holder = None` the release is unconditional, except that it never
+    /// deletes an `orphan-hold:` hold and refuses the `supervisor` lease.
     pub fn release_lease(&mut self, resource: &str, holder: Option<&str>) -> Result<()> {
+        if holder.is_none() && resource == super::lifecycle::SUPERVISOR_LEASE {
+            bail!("refusing an unconditional release of the `supervisor` lease");
+        }
         let tx = self.write_tx()?;
         if let Some(h) = holder {
             tx.execute(
@@ -1999,7 +2028,10 @@ impl Board {
                 params![resource, h],
             )?;
         } else {
-            tx.execute("DELETE FROM leases WHERE resource = ?1", params![resource])?;
+            tx.execute(
+                "DELETE FROM leases WHERE resource = ?1 AND holder NOT LIKE 'orphan-hold:%'",
+                params![resource],
+            )?;
         }
         tx.commit()?;
         Ok(())
@@ -2009,7 +2041,8 @@ impl Board {
         let now = now_rfc3339();
         self.conn()
             .query_row(
-                "SELECT resource, holder, expires_at, acquired_at FROM leases WHERE resource = ?1 AND expires_at > ?2",
+                "SELECT resource, holder, expires_at, acquired_at FROM leases
+                 WHERE resource = ?1 AND (expires_at > ?2 OR holder LIKE 'orphan-hold:%')",
                 params![resource, now],
                 |row| {
                     Ok(Lease {
@@ -2714,7 +2747,7 @@ impl Board {
     /// Inserts a message on the supplied transaction with a caller-supplied timestamp, returning
     /// the new message id. All reads go through `tx` (never public `Board` methods).
     #[allow(clippy::too_many_arguments)]
-    fn post_message_with_options_tx(
+    pub(crate) fn post_message_with_options_tx(
         tx: &Transaction<'_>,
         channel_id: &str,
         thread_id: Option<i64>,
@@ -2910,6 +2943,37 @@ impl Board {
         Ok(out)
     }
 
+    /// Counts a channel's messages strictly after `since_id` (the "N more unread" notice).
+    pub fn count_messages_since(&self, channel_id: &str, since_id: i64) -> Result<usize> {
+        let cid = normalize_channel_id(channel_id);
+        let n: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM messages WHERE channel_id = ?1 AND id > ?2",
+            params![cid, since_id],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
+    /// Counts the messages [`Self::read_messages`] would return for `(channel, thread)` after
+    /// `since_id`, with no row limit (thread-scoped "N more unread").
+    pub fn count_thread_messages_since(
+        &self,
+        channel_id: &str,
+        thread_id: Option<i64>,
+        since_id: i64,
+    ) -> Result<usize> {
+        let Some(tid) = thread_id else {
+            return self.count_messages_since(channel_id, since_id);
+        };
+        let cid = normalize_channel_id(channel_id);
+        let n: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM messages WHERE channel_id = ?1 AND (id = ?2 OR thread_id = ?2) AND id > ?3",
+            params![cid, tid, since_id],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
     pub fn latest_message_id(&self, channel_id: &str) -> Result<i64> {
         let cid = normalize_channel_id(channel_id);
         self.conn()
@@ -2966,7 +3030,7 @@ impl Board {
         Ok(())
     }
 
-    fn advance_cursor_past_own_messages_tx(
+    pub(crate) fn advance_cursor_past_own_messages_tx(
         tx: &rusqlite::Transaction<'_>,
         actor: &str,
         cid: &str,
@@ -3350,41 +3414,16 @@ impl Board {
         write_access: bool,
         force: bool,
     ) -> Result<SpecialistJob> {
-        let id = format!("job_{}", &Uuid::new_v4().simple().to_string()[..12]);
-        let now = now_rfc3339();
-        let tx = self.write_tx()?;
-        if !force {
-            let existing: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT id, status FROM specialist_jobs
-                     WHERE build_id = ?1 AND role = ?2 AND status IN ('queued', 'running')
-                     ORDER BY created_at ASC LIMIT 1",
-                    params![build_id, role],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            if let Some((existing_id, existing_status)) = existing {
-                bail!(
-                    "refusing to queue duplicate specialist `{role}`: active job `{existing_id}` is already `{existing_status}` (pass `--force` to override)"
-                );
-            }
-        }
-        tx.execute(
-            "INSERT INTO specialist_jobs (id, build_id, role, thread_id, prompt, write_access, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7)",
-            params![
-                id,
-                build_id,
-                role,
-                thread_id,
-                prompt,
-                if write_access { 1 } else { 0 },
-                now
-            ],
-        )?;
-        tx.commit()?;
-        self.get_specialist_job(&id)?
-            .context("specialist job missing after insert")
+        self.enqueue_specialist_job_with_lineage(
+            build_id,
+            role,
+            thread_id,
+            prompt,
+            write_access,
+            force,
+            None,
+            false,
+        )
     }
 
     pub fn has_running_specialist_job(&self, build_id: &str, role: Option<&str>) -> Result<bool> {
@@ -5014,6 +5053,7 @@ Unquoted prose @lead:recovered\r\n";
             status: "running".to_string(),
             created_at: now_rfc3339(),
             processed_at: None,
+            claimed_by_turn_id: None,
         };
 
         let wakes = vec![

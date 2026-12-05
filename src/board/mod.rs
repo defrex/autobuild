@@ -1,4 +1,5 @@
 pub mod failover;
+pub mod lifecycle;
 pub mod overrides;
 pub mod queries;
 
@@ -145,13 +146,127 @@ pub fn merge_labels_case_insensitive(
     dedup_case_insensitive(&combined, "label")
 }
 
-/// Additive `turn_runs` columns added to older databases via `ALTER TABLE ... ADD COLUMN`.
+/// Nullable additive `turn_runs` columns, migrated online with `ALTER TABLE ... ADD COLUMN`.
 const TURN_RUN_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
     ("input_tokens", "INTEGER"),
     ("output_tokens", "INTEGER"),
     ("cached_tokens", "INTEGER"),
     ("total_tokens", "INTEGER"),
     ("override_scope", "TEXT"),
+    // T-41 (ADR 010): outcome, native session capture, resume linkage, delivery record,
+    // supervisor/lease ownership, recorded process identity, and reconciliation holds.
+    ("outcome", "TEXT"),
+    ("outcome_cause", "TEXT"),
+    ("runner_session_id", "TEXT"),
+    ("session_source", "TEXT"),
+    ("resumed_from_turn_id", "TEXT REFERENCES turn_runs(id)"),
+    ("prompt_delivery", "TEXT"),
+    ("supervisor_holder", "TEXT"),
+    ("lease_holder", "TEXT"),
+    ("proc_pgid", "INTEGER"),
+    ("proc_starttime", "INTEGER"),
+    ("proc_boot_id", "TEXT"),
+    ("reconcile_hold", "TEXT"),
+    ("reconcile_note", "TEXT"),
+];
+
+/// Nullable additive `wakes` columns (T-41 durable wake ownership).
+const WAKE_ADDITIVE_COLUMNS: &[(&str, &str)] = &[(
+    "claimed_by_turn_id",
+    "TEXT REFERENCES turn_runs(id) ON DELETE SET NULL",
+)];
+
+/// Single source of truth for the `specialist_jobs` column list and constraints.
+///
+/// Lineage constraints are NULL-safe: every operand is an `IS` / `IS NOT NULL` boolean, so each
+/// `CHECK` branch yields 0 or 1 and never NULL (which SQLite would accept).
+const SPECIALIST_JOBS_TABLE_COLUMNS_SQL: &str = "    id TEXT PRIMARY KEY,
+    build_id TEXT NOT NULL REFERENCES builds(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    thread_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+    prompt TEXT NOT NULL,
+    write_access INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted')),
+    exit_code INTEGER,
+    transcript_path TEXT,
+    result_summary TEXT,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    ended_at TEXT,
+    turn_id TEXT REFERENCES turn_runs(id) ON DELETE SET NULL,
+    retry_of_job_id TEXT REFERENCES specialist_jobs(id),
+    retry_mode TEXT CHECK (retry_mode IS NULL OR retry_mode IN ('resume', 'fresh_retry', 'fresh_continuation')),
+    resume_of_job_id TEXT REFERENCES specialist_jobs(id),
+    assignment_updated INTEGER NOT NULL DEFAULT 0,
+    CHECK ((retry_mode IS NULL) IS (retry_of_job_id IS NULL)),
+    CHECK (CASE WHEN retry_mode IS 'resume'
+                THEN retry_of_job_id IS NOT NULL
+                 AND resume_of_job_id IS NOT NULL
+                 AND resume_of_job_id IS retry_of_job_id
+                ELSE resume_of_job_id IS NULL END)";
+
+/// `(column, legacy-copy expression)` pairs used by the `specialist_jobs` rebuild. Columns missing
+/// from a legacy table copy the default expression instead.
+const SPECIALIST_JOBS_COLUMNS: &[(&str, &str)] = &[
+    ("id", "id"),
+    ("build_id", "build_id"),
+    ("role", "role"),
+    ("thread_id", "NULL"),
+    ("prompt", "''"),
+    ("write_access", "0"),
+    ("status", "status"),
+    ("exit_code", "NULL"),
+    ("transcript_path", "NULL"),
+    ("result_summary", "NULL"),
+    ("created_at", "''"),
+    ("started_at", "NULL"),
+    ("ended_at", "NULL"),
+    ("turn_id", "NULL"),
+    ("retry_of_job_id", "NULL"),
+    ("retry_mode", "NULL"),
+    ("resume_of_job_id", "NULL"),
+    ("assignment_updated", "0"),
+];
+
+const SPECIALIST_JOBS_REQUIRED_COLUMNS: &[&str] = &[
+    "turn_id",
+    "retry_of_job_id",
+    "retry_mode",
+    "resume_of_job_id",
+    "assignment_updated",
+];
+
+fn specialist_jobs_table_ddl(table_name: &str, if_not_exists: bool) -> String {
+    let clause = if if_not_exists { "IF NOT EXISTS " } else { "" };
+    format!("CREATE TABLE {clause}{table_name} (\n    {SPECIALIST_JOBS_TABLE_COLUMNS_SQL}\n);")
+}
+
+/// Indexes created after every migration step, because legacy tables may lack their columns.
+const POST_MIGRATION_INDEXES: &[(&str, &str)] = &[
+    (
+        "idx_specialist_jobs_status",
+        "CREATE INDEX IF NOT EXISTS idx_specialist_jobs_status ON specialist_jobs(status, created_at)",
+    ),
+    (
+        "idx_specialist_jobs_build_role_status",
+        "CREATE INDEX IF NOT EXISTS idx_specialist_jobs_build_role_status ON specialist_jobs(build_id, role, status)",
+    ),
+    (
+        "idx_specialist_jobs_retry_of",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_specialist_jobs_retry_of ON specialist_jobs(retry_of_job_id) WHERE retry_of_job_id IS NOT NULL",
+    ),
+    (
+        "idx_specialist_jobs_turn",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_specialist_jobs_turn ON specialist_jobs(turn_id) WHERE turn_id IS NOT NULL",
+    ),
+    (
+        "idx_wakes_claimed_turn",
+        "CREATE INDEX IF NOT EXISTS idx_wakes_claimed_turn ON wakes(claimed_by_turn_id) WHERE claimed_by_turn_id IS NOT NULL",
+    ),
+    (
+        "idx_turn_runs_open",
+        "CREATE INDEX IF NOT EXISTS idx_turn_runs_open ON turn_runs(ended_at) WHERE ended_at IS NULL",
+    ),
 ];
 
 /// Single source of truth for the `runner_overrides` table (ADR 009), shared by fresh creation
@@ -272,6 +387,8 @@ impl Board {
             .context("failed to ensure tickets table")?;
         tx.execute_batch(SCHEMA_SQL)
             .context("failed to apply Board SQLite schema")?;
+        tx.execute_batch(&specialist_jobs_table_ddl("specialist_jobs", true))
+            .context("failed to ensure specialist_jobs table")?;
         if Self::tickets_needs_migration(&tx)? {
             Self::rebuild_tickets_table_tx(&tx)?;
         }
@@ -312,6 +429,17 @@ impl Board {
             .context("failed to ensure runner_overrides table")?;
         if Self::runner_overrides_needs_rebuild(&tx)? {
             Self::rebuild_runner_overrides_table_tx(&tx)?;
+        }
+        for (col, decl) in Self::missing_additive_columns(&tx, "wakes", WAKE_ADDITIVE_COLUMNS)? {
+            tx.execute(&format!("ALTER TABLE wakes ADD COLUMN {col} {decl}"), [])
+                .with_context(|| format!("failed to add column `{col}` to wakes"))?;
+        }
+        if Self::specialist_jobs_needs_rebuild(&tx)? {
+            Self::rebuild_specialist_jobs_table_tx(&tx)?;
+        }
+        for (name, sql) in POST_MIGRATION_INDEXES {
+            tx.execute(sql, [])
+                .with_context(|| format!("failed to create index `{name}`"))?;
         }
         tx.commit()?;
         Ok(())
@@ -366,12 +494,99 @@ impl Board {
             .any(|c| !existing.contains(*c)))
     }
 
+    /// Rebuilds `specialist_jobs` to add the `interrupted` status and the T-41 lineage columns.
+    ///
+    /// Copies rows into `specialist_jobs_new` (whose self-references already target
+    /// `specialist_jobs`), drops the legacy table and renames the new one. The legacy table is never
+    /// renamed away, so no other table's foreign-key DDL is rewritten. Runs with `foreign_keys`
+    /// OFF (toggled by [`Board::migrate`] outside the transaction) and checks foreign keys before
+    /// returning so the caller's commit never persists a dangling reference.
+    fn rebuild_specialist_jobs_table_tx(tx: &Transaction<'_>) -> Result<()> {
+        tx.execute("DROP TABLE IF EXISTS specialist_jobs_new", [])
+            .context("failed to drop stale specialist_jobs_new table")?;
+        tx.execute_batch(&specialist_jobs_table_ddl("specialist_jobs_new", false))
+            .context("failed to create specialist_jobs_new table")?;
+        let existing = Self::table_columns(tx, "specialist_jobs")?;
+        let col_names: Vec<&str> = SPECIALIST_JOBS_COLUMNS.iter().map(|(c, _)| *c).collect();
+        let select_exprs: Vec<&str> = SPECIALIST_JOBS_COLUMNS
+            .iter()
+            .map(|(col, default_expr)| {
+                if existing.contains(*col) {
+                    *col
+                } else {
+                    *default_expr
+                }
+            })
+            .collect();
+        let copy_sql = format!(
+            "INSERT INTO specialist_jobs_new ({}) SELECT {} FROM specialist_jobs",
+            col_names.join(", "),
+            select_exprs.join(", ")
+        );
+        tx.execute(&copy_sql, [])
+            .context("failed to copy rows into specialist_jobs_new")?;
+        tx.execute("DROP TABLE specialist_jobs", [])
+            .context("failed to drop legacy specialist_jobs table")?;
+        tx.execute(
+            "ALTER TABLE specialist_jobs_new RENAME TO specialist_jobs",
+            [],
+        )
+        .context("failed to rename specialist_jobs_new to specialist_jobs")?;
+        let mut fk_stmt = tx.prepare("PRAGMA foreign_key_check(specialist_jobs)")?;
+        let violations: Vec<(String, i64, String, i64)> = fk_stmt
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(fk_stmt);
+        if !violations.is_empty() {
+            bail!(
+                "specialist_jobs migration failed PRAGMA foreign_key_check(specialist_jobs): {} violation(s) ({violations:?})",
+                violations.len()
+            );
+        }
+        Ok(())
+    }
+
+    fn specialist_jobs_needs_rebuild(conn: &Connection) -> Result<bool> {
+        let ddl: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'specialist_jobs'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(ddl) = ddl else {
+            return Ok(false);
+        };
+        if !ddl.contains("'interrupted'") || !ddl.contains("'fresh_continuation'") {
+            return Ok(true);
+        }
+        let existing = Self::table_columns(conn, "specialist_jobs")?;
+        Ok(SPECIALIST_JOBS_REQUIRED_COLUMNS
+            .iter()
+            .any(|col| !existing.contains(*col)))
+    }
+
     fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>> {
         let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
         let cols = stmt
             .query_map([], |row| row.get::<_, String>(1))?
             .collect::<rusqlite::Result<HashSet<_>>>()?;
         Ok(cols)
+    }
+
+    fn missing_additive_columns(
+        conn: &Connection,
+        table: &str,
+        columns: &[(&'static str, &'static str)],
+    ) -> Result<Vec<(&'static str, &'static str)>> {
+        let existing = Self::table_columns(conn, table)?;
+        Ok(columns
+            .iter()
+            .copied()
+            .filter(|(col, _)| !existing.contains(*col))
+            .collect())
     }
 
     fn rebuild_tickets_table_tx(tx: &Transaction<'_>) -> Result<()> {
@@ -476,19 +691,36 @@ impl Board {
         {
             return Ok(false);
         }
+        if !Self::missing_additive_columns(conn, "wakes", WAKE_ADDITIVE_COLUMNS)?.is_empty() {
+            return Ok(false);
+        }
+        let has_reconcile_requests: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'reconcile_requests')
+                AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_reconcile_requests_batch')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_reconcile_requests {
+            return Ok(false);
+        }
+        for (name, _) in POST_MIGRATION_INDEXES {
+            let present: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+                [name],
+                |r| r.get(0),
+            )?;
+            if !present {
+                return Ok(false);
+            }
+        }
+        if Self::specialist_jobs_needs_rebuild(conn)? {
+            return Ok(false);
+        }
         Ok(!Self::tickets_needs_migration(conn)?)
     }
 
     fn missing_turn_run_columns(conn: &Connection) -> Result<Vec<(&'static str, &'static str)>> {
-        let mut stmt = conn.prepare("PRAGMA table_info(turn_runs)")?;
-        let existing: HashSet<String> = stmt
-            .query_map([], |row| row.get::<_, String>(1))?
-            .collect::<rusqlite::Result<HashSet<_>>>()?;
-        Ok(TURN_RUN_ADDITIVE_COLUMNS
-            .iter()
-            .copied()
-            .filter(|(col, _)| !existing.contains(*col))
-            .collect())
+        Self::missing_additive_columns(conn, "turn_runs", TURN_RUN_ADDITIVE_COLUMNS)
     }
 
     pub fn seed_default_channels(&mut self) -> Result<()> {
@@ -849,7 +1081,7 @@ pub struct Lease {
     pub acquired_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Wake {
     pub id: i64,
     pub target: String,
@@ -859,6 +1091,9 @@ pub struct Wake {
     pub status: String,
     pub created_at: String,
     pub processed_at: Option<String>,
+    /// Turn that claimed this wake (stamped in the launch transaction; cleared on requeue).
+    #[serde(default)]
+    pub claimed_by_turn_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -872,7 +1107,7 @@ pub struct Timer {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SpecialistJob {
     pub id: String,
     pub build_id: String,
@@ -887,6 +1122,21 @@ pub struct SpecialistJob {
     pub created_at: String,
     pub started_at: Option<String>,
     pub ended_at: Option<String>,
+    /// The job's turn (set atomically in the launch transaction).
+    #[serde(default)]
+    pub turn_id: Option<String>,
+    /// Lineage link from a successor job to its predecessor.
+    #[serde(default)]
+    pub retry_of_job_id: Option<String>,
+    /// `resume` | `fresh_retry` | `fresh_continuation` (NULL for an original job).
+    #[serde(default)]
+    pub retry_mode: Option<String>,
+    /// Set exactly when `retry_mode == "resume"` (equal to `retry_of_job_id`).
+    #[serde(default)]
+    pub resume_of_job_id: Option<String>,
+    /// Whether `ab spawn --prompt` replaced the predecessor's assignment.
+    #[serde(default)]
+    pub assignment_updated: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -916,7 +1166,7 @@ pub struct BuildTelemetry {
     pub total_tokens: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnRun {
     pub id: String,
     pub actor: String,
@@ -932,6 +1182,42 @@ pub struct TurnRun {
     pub output_tokens: Option<i64>,
     pub cached_tokens: Option<i64>,
     pub total_tokens: Option<i64>,
+    /// `succeeded` | `failed` | `timed_out` | `interrupted` (NULL while running or for legacy rows).
+    #[serde(default)]
+    pub outcome: Option<String>,
+    /// `shutdown` | `lease-lost` | `orphaned` | `assumed-dead` | `timeout` | `liveness`.
+    #[serde(default)]
+    pub outcome_cause: Option<String>,
+    /// Native CLI session/thread ID.
+    #[serde(default)]
+    pub runner_session_id: Option<String>,
+    /// `preassigned` | `observed` | `resumed`.
+    #[serde(default)]
+    pub session_source: Option<String>,
+    /// The interrupted turn whose native session this turn resumed.
+    #[serde(default)]
+    pub resumed_from_turn_id: Option<String>,
+    /// JSON delivery record (see [`lifecycle::PromptDelivery`]).
+    #[serde(default)]
+    pub prompt_delivery: Option<String>,
+    /// Lease holder of the supervisor that launched this turn.
+    #[serde(default)]
+    pub supervisor_holder: Option<String>,
+    /// Holder of the coordinator `turn:<actor>` lease for this turn.
+    #[serde(default)]
+    pub lease_holder: Option<String>,
+    #[serde(default)]
+    pub proc_pgid: Option<i64>,
+    #[serde(default)]
+    pub proc_starttime: Option<i64>,
+    #[serde(default)]
+    pub proc_boot_id: Option<String>,
+    /// Non-NULL means the orphaned turn is **held** (could not be proven dead).
+    #[serde(default)]
+    pub reconcile_hold: Option<String>,
+    /// JSON audit of a manual `--assume-dead` resolution.
+    #[serde(default)]
+    pub reconcile_note: Option<String>,
     /// Runner override scope this turn launched with (`None` when it used `autobuild.toml`).
     #[serde(default)]
     pub override_scope: Option<String>,
@@ -960,6 +1246,41 @@ pub struct RunnerOverride {
 impl RunnerOverride {
     pub fn is_pending(&self) -> bool {
         self.activated_at.is_none()
+    }
+}
+
+impl TurnRun {
+    /// `↻ resumed from <turn>` when this turn resumed an interrupted turn's native session.
+    pub fn resume_marker(&self) -> Option<String> {
+        self.resumed_from_turn_id
+            .as_deref()
+            .map(|prev| format!("↻ resumed from {prev}"))
+    }
+
+    /// `<outcome>` or `<outcome>/<cause>`; `running`/`held` while the turn is open.
+    pub fn outcome_label(&self) -> String {
+        match (self.ended_at.as_deref(), self.outcome.as_deref()) {
+            (None, _) if self.reconcile_hold.is_some() => "held".to_string(),
+            (None, _) => "running".to_string(),
+            (Some(_), None) => "ended".to_string(),
+            (Some(_), Some(o)) => match self.outcome_cause.as_deref() {
+                Some(c) => format!("{o}/{c}"),
+                None => o.to_string(),
+            },
+        }
+    }
+}
+
+impl SpecialistJob {
+    /// The lineage marker for a successor job: `↻ resumes job_x`,
+    /// `⟲ fresh retry of job_x (resume failed)` or `→ fresh continuation of job_x`.
+    pub fn lineage_marker(&self) -> Option<String> {
+        let prev = self.retry_of_job_id.as_deref()?;
+        Some(match self.retry_mode.as_deref() {
+            Some("resume") => format!("↻ resumes {prev}"),
+            Some("fresh_retry") => format!("⟲ fresh retry of {prev} (resume failed)"),
+            _ => format!("→ fresh continuation of {prev}"),
+        })
     }
 }
 

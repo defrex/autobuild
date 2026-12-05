@@ -17,7 +17,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph, Wrap};
 
-use crate::board::{Build, Message};
+use crate::board::{Build, Message, TurnRun};
 use crate::runner_overrides::{compact_overrides_summary, format_hold_line};
 use crate::stream::TurnStreamEvent;
 
@@ -1508,6 +1508,29 @@ fn render_feeds_screen(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
     render_feed_view(frame, split[1], app, hits);
 }
 
+/// `@actor`, prefixed with `↻ ` when the turn resumed an interrupted turn's native session.
+fn agent_display_name(turn: &TurnRun) -> String {
+    if turn.resumed_from_turn_id.is_some() {
+        format!("↻ @{}", turn.actor)
+    } else {
+        format!("@{}", turn.actor)
+    }
+}
+
+/// Right-hand tag of an agent row: elapsed time while running, `held` for a held
+/// turn, otherwise the turn outcome (`succeeded`, `interrupted/shutdown`, ...).
+fn agent_right_tag(turn: &TurnRun, running: bool, now: DateTime<Utc>) -> String {
+    if turn.reconcile_hold.is_some() && turn.ended_at.is_none() {
+        " held".to_string()
+    } else if running {
+        format!(" {}", format_elapsed(&turn.started_at, now))
+    } else if turn.ended_at.is_some() && turn.outcome.is_some() {
+        format!(" {}", turn.outcome_label())
+    } else {
+        " done".to_string()
+    }
+}
+
 fn render_feed_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
     hits.modal_sidebar = Some(area);
     let focused = app.feed_modal_focus == FeedModalFocus::List;
@@ -1620,14 +1643,10 @@ fn render_feed_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
             }
             row_items.push((lines.len(), item));
 
-            let right_tag = if *running {
-                format!(" {}", format_elapsed(&turn.started_at, now))
-            } else {
-                " done".to_string()
-            };
+            let right_tag = agent_right_tag(turn, *running, now);
             let right_w = right_tag.chars().count();
             let name_budget = inner_w.saturating_sub(4 + right_w).max(4);
-            let raw_actor = format!("@{}", turn.actor);
+            let raw_actor = agent_display_name(turn);
             let display_actor = truncate_ellipsis(&raw_actor, name_budget);
             let pad_len = inner_w.saturating_sub(4 + display_actor.chars().count() + right_w);
 
@@ -3209,6 +3228,34 @@ fn render_receipt_lines(loaded: &LoadedVerifyReceipt) -> Vec<Line<'static>> {
 mod tests {
     use super::*;
     use crate::board::queries::parse_mentions;
+
+    #[test]
+    fn agent_rows_mark_resumed_held_and_finished_turns() {
+        let now = Utc::now();
+        let mut t = TurnRun {
+            id: "trn_b".into(),
+            actor: "lead:x".into(),
+            started_at: now.to_rfc3339(),
+            ..Default::default()
+        };
+        assert_eq!(agent_display_name(&t), "@lead:x");
+        t.resumed_from_turn_id = Some("trn_a".into());
+        assert_eq!(agent_display_name(&t), "↻ @lead:x");
+        assert!(agent_right_tag(&t, true, now).starts_with(' '));
+        assert_ne!(agent_right_tag(&t, true, now), " held");
+
+        t.reconcile_hold = Some("pid 7: environ: Permission denied".into());
+        assert_eq!(agent_right_tag(&t, true, now), " held");
+
+        t.reconcile_hold = None;
+        t.ended_at = Some(now.to_rfc3339());
+        t.outcome = Some("interrupted".into());
+        t.outcome_cause = Some("shutdown".into());
+        assert_eq!(agent_right_tag(&t, false, now), " interrupted/shutdown");
+        t.outcome = None;
+        t.outcome_cause = None;
+        assert_eq!(agent_right_tag(&t, false, now), " done");
+    }
     use crate::board::{CommandResultRecord, VerifyReceipt};
     use crate::tui::palette::{DEFAULT_PULSE_PEAK, DEFAULT_PULSE_TROUGH};
     use chrono::Duration as ChronoDuration;
@@ -4532,7 +4579,7 @@ mod tests {
             output_tokens: None,
             cached_tokens: None,
             total_tokens: None,
-            override_scope: None,
+            ..Default::default()
         });
         let txt_running = buffer_to_string(&render_app_buffer(&app, 120, 32));
         assert!(txt_running.contains(" @coder:t-10-focus [RUNNING · "));
@@ -5147,6 +5194,7 @@ mod tests {
             cached_tokens: None,
             total_tokens: None,
             override_scope: None,
+            ..Default::default()
         };
 
         // Real-world pattern: short `lead:` heartbeats overlapping the start & middle of
@@ -5295,6 +5343,7 @@ mod tests {
             cached_tokens: None,
             total_tokens: None,
             override_scope: None,
+            ..Default::default()
         }
     }
 
