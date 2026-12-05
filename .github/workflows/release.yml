@@ -221,8 +221,8 @@ jobs:
           set -euo pipefail
           READELF_OUT="$(mktemp)"
           trap 'rm -f "${READELF_OUT}"' EXIT
-          # `ab` and its companion ticket adapter ship together in every artifact.
-          for BIN_NAME in ab ab-tickets-github; do
+          # `ab` and its companion adapters ship together in every artifact.
+          for BIN_NAME in ab ab-tickets-github ab-forge-github; do
             BIN="target/${TARGET}/release/${BIN_NAME}"
             test -x "${BIN}"
 
@@ -252,11 +252,11 @@ jobs:
           STAGE_DIR="$(mktemp -d)"
           trap 'rm -rf "${STAGE_DIR}"' EXIT
           mkdir -p dist
-          for BIN_NAME in ab ab-tickets-github; do
+          for BIN_NAME in ab ab-tickets-github ab-forge-github; do
             cp "target/${TARGET}/release/${BIN_NAME}" "${STAGE_DIR}/${BIN_NAME}"
             chmod 0755 "${STAGE_DIR}/${BIN_NAME}"
           done
-          tar -C "${STAGE_DIR}" -czf "dist/autobuild-v${VERSION}-${TARGET}.tar.gz" ab ab-tickets-github
+          tar -C "${STAGE_DIR}" -czf "dist/autobuild-v${VERSION}-${TARGET}.tar.gz" ab ab-tickets-github ab-forge-github
 
       - name: Upload release tarball
         uses: actions/upload-artifact@v4
@@ -396,8 +396,8 @@ jobs:
             x86_64-unknown-linux-musl \
             aarch64-unknown-linux-musl; do
             mkdir -p "staged-binaries/${target}"
-            tar -xzf "release-tarballs/autobuild-v${VERSION}-${target}.tar.gz" -C "staged-binaries/${target}" ab ab-tickets-github
-            chmod 0755 "staged-binaries/${target}/ab" "staged-binaries/${target}/ab-tickets-github"
+            tar -xzf "release-tarballs/autobuild-v${VERSION}-${target}.tar.gz" -C "staged-binaries/${target}" ab ab-tickets-github ab-forge-github
+            chmod 0755 "staged-binaries/${target}/ab" "staged-binaries/${target}/ab-tickets-github" "staged-binaries/${target}/ab-forge-github"
           done
 
           node scripts/stage-npm-packages.mjs \
@@ -426,6 +426,7 @@ jobs:
             dist/npm/autobuild-linux-arm64; do
             test -x "${dir}/bin/ab"
             test -x "${dir}/bin/ab-tickets-github"
+            test -x "${dir}/bin/ab-forge-github"
           done
 
           SMOKE_DIR="$(mktemp -d)"
