@@ -188,8 +188,15 @@ Adapter → Core:
 - `-32004`: `auth_or_permission` (missing credential, insufficient repo/merge permission)
 - `-32005`: `rate_limited` (`data.retry_after_seconds` when known)
 - `-32006`: `upstream_error` (transient network / 5xx error)
-- `-32007`: `sha_mismatch` (remote PR head SHA does not match the verified `head_sha`)
+- `-32007`: `sha_mismatch` (remote PR head SHA does not match the verified `head_sha`; `data.remote_head_sha` carries the remote head when known)
 - `-32008`: `not_mergeable` (merge conflict, failing required checks, or missing required reviews)
+
+**Watch session contract.** These guarantees apply to every adapter that implements `watch`:
+- `watch.start` replaces any active session. After its response, the previous session emits no further events.
+- After the `watch.stop` response, the stopped session emits no further events.
+- After a `watch.set_tracked` response, the adapter emits no events for a build that was removed, or whose binding was superseded: a branch change, a different PR, or a PR unlinked. This includes ABA re-additions, such as remove → re-add or PR 1 → PR 2 → PR 1. Edits that only touch `target_branch`, `pr_url` or `slug`, and linking a PR to a build that had none, keep the binding.
+- The guarantee covers **events**, not requests. One request per poller that was already admitted before the change may still complete on the wire. Its result is never published.
+- **Backpressure limitation:** control requests (`watch.set_tracked`, `watch.stop`, `shutdown`) never wait on HTTP. They can wait on stdout IO, because an event batch is written while the session state is locked. The host must therefore drain the adapter's stdout continuously (the Supervisor does).
 
 ### 4.3 Streaming Push Notifications (Adapter → Core)
 
@@ -213,6 +220,7 @@ While watching (`watch.start` active), the adapter pushes factual JSON-RPC notif
   - Posts an informational notice to `#merges` and `#build-<slug>` (e.g., `PR #42 for build <slug> merged on GitHub by @alice (SHA <sha>); worktree and ticket finalized.`) without requiring a mandatory Director cleanup turn. If `<target_branch>` belongs to an active parent Integration Branch, the parent Lead is woken as usual.
 - **`event.pr_closed`**: `{ build_id?, branch, pr_number, pr_url, closed_by?, closed_at }`
   - Updates `builds.pr_state = 'closed'` and posts to `#build-<slug>` mentioning `@lead:<slug>` (and `#merges` if `ready_to_merge`) so agents decide whether to reopen, open a new PR, or abort the build.
+  - Also emitted when the adapter's first observation of a tracked PR finds it already closed.
 - **`event.diagnostic`**: `{ level: "info" | "warn" | "error", code: string, message: string }`
   - Logged to the supervisor log sink.
   - Operational outage/recovery codes (`upstream_unreachable`, `upstream_recovered`, `auth_error`, `rate_limited`) are deduplicated; persistent outages or auth failures post a concise alert to `#escalations` so Director is aware and can adapt (e.g., landing work locally via `ab merge approve --local` until GitHub recovers).
@@ -362,7 +370,7 @@ A timeout or an undecidable probe (a timeout, or an exit code other than 0/1 fro
 #### 5.1.8 Forge-sourced text, outage alerts, and the tracked set
 - **`ForgeText` (A8):** every forge-sourced string interpolated into a Board post goes through the `ForgeText` newtype, which neutralizes `@` so it can never parse as a mention or enqueue a wake. This covers titles, logins, check names, URLs, excerpts, `changes`, diagnostic codes and messages, and adapter error text. Excerpts are capped at 500 chars and check lists at 10. Only core-literal mentions remain.
 - **Outage alerts (A7):** there are three independent in-memory episodes: `unreachable`, `rate_limited` and `auth`. Each alerts `#escalations` once per episode, so an ongoing outage cannot mask a new auth failure. `upstream_recovered` closes all open episodes and posts one recovery note naming them. A restart may re-alert once per condition.
-- **Tracked set (B4):** the Supervisor polls the set of PR-linked active builds and sends `watch.set_tracked`. That request is id-correlated and must be acknowledged within 10s. On failure or timeout the watch is restarted with the full set, and the applied set changes only on an acknowledged call. Three consecutive failures produce one `#escalations` notice.
+- **Tracked set (B4):** the tracked set is every build that is neither merged nor aborted. Builds without a linked PR are included so the adapter can discover their PR by branch. The Supervisor polls this set and sends `watch.set_tracked`. That request is id-correlated and must be acknowledged within 10s. On failure or timeout the watch is restarted with the full set, and the applied set changes only on an acknowledged call. Three consecutive failures produce one `#escalations` notice.
 - **Event semantics:**
   - `event.pr_updated` with `state = merged` only caches state; only `event.pr_merged` finalizes (A3).
   - Unmatched events, and events for aborted builds, are logged (deduplicated) and dropped (A4).
@@ -453,27 +461,80 @@ Implementation notes (`crates/ab-github`):
 - **Test support:** the `test-support` feature exposes `ab_github::testing` (`FakeGitHubTransport`, `ManualClock`, `FakeCommandRunner`, `GatedCommandRunner`, `Gate`, `assert_no_secret`) for adapters' dev-dependencies. It adds no dependencies.
 
 ### 6.2 Conditional ETag Polling & Event Synthesis (`ab-forge-github`)
-Inside `ab-forge-github`, `watch.start` runs a background polling loop at `poll_interval_seconds` scoped strictly to the `tracked` active builds list (consuming **zero** GitHub requests when no builds are active):
+Inside `ab-forge-github`, `watch.start` runs a background polling loop at `poll_interval_seconds`, scoped strictly to the `tracked` builds. When nothing is tracked, it makes **zero** GitHub requests. Every GET is conditional: it sends `If-None-Match` with the cached ETag, and a `304 Not Modified` costs no primary rate-limit points. Each cycle walks the tracked builds in order:
 
-1. **PR discovery & metadata:** Polls tracked PRs (`GET /repos/{owner}/{repo}/pulls/{number}` with `If-None-Match`) and, for tracked builds without a `pr_number` yet, checks open PRs for `head={owner}:{branch}` (`GET /repos/{owner}/{repo}/pulls?state=open&head=...` with `If-None-Match`). `304 Not Modified` responses consume zero primary rate-limit points.
-2. **CI status:** For open tracked PRs whose `head_sha` has pending or newly updated checks, fetches combined check runs (`GET /repos/{owner}/{repo}/commits/{sha}/check-runs`) and commit statuses (`GET /repos/{owner}/{repo}/commits/{sha}/status`) with ETags, synthesizing a single aggregate `event.ci_status` transition (`pending` / `passed` / `failed`) with failing check names & URLs.
-3. **Reviews & comments:** Fetches PR reviews (`GET /repos/{owner}/{repo}/pulls/{number}/reviews`), review comments (`GET /repos/{owner}/{repo}/pulls/{number}/comments`), and issue comments (`GET /repos/{owner}/{repo}/issues/{number}/comments`) with ETags. Marks `author_is_bot` from `user.type == "Bot"` or `[bot]` login suffix.
-   - **Startup baseline:** On the initial poll after `watch.start`, existing historical comments/reviews for already-tracked PRs are seeded into `forge_events_seen` (or only events after build creation / unseen IDs are emitted) so restarting `ab up` never replays old review noise.
-4. **External merge / close detection:** When a tracked PR transitions to `merged == true`, emits `event.pr_merged`; when closed unmerged, emits `event.pr_closed`.
-5. **Outage & recovery diagnostics:** Consecutive network/5xx errors emit a deduplicated `event.diagnostic(error, "upstream_unreachable", ...)` and back off cleanly without crashing; the first successful poll after an outage emits `event.diagnostic(info, "upstream_recovered", ...)`.
+1. **PR discovery.** A build without a known PR is looked up by branch with `GET /repos/{owner}/{repo}/pulls?state=open&head={owner}:{branch}`. A branch with no open PR is retried every cycle. When the host later links a PR, the link wins over discovery.
+2. **PR metadata.** `GET /repos/{owner}/{repo}/pulls/{number}`. The adapter emits `event.pr_updated` on the first observation and on every material change; a change to `updated_at` alone does not count. `changes` uses this stable vocabulary:
+   - first observation: `discovered`, plus `base_changed` (base differs from the build's `target_branch`), `merge_conflict_detected`, `merged` or `closed` as they apply;
+   - later observations: `head_changed`, `base_changed`, `title_changed`, `ready_for_review`, `converted_to_draft`, `merge_conflict_detected`, `merge_conflict_resolved`, `merged`, `closed` and `reopened`.
 
-### 6.3 `pr.merge` & `forge.validate` Behavior
+   A transition to merged also emits `event.pr_merged` in the same batch. A transition to closed, or a first observation that finds the PR closed, also emits `event.pr_closed`. A merged PR is never polled again. A closed PR keeps being polled, so a reopen is reported.
+3. **CI status.** For a PR that is open or a draft, the adapter fetches the head commit's check runs (`GET .../commits/{sha}/check-runs`) and commit statuses (`GET .../commits/{sha}/status`). It aggregates them into one `event.ci_status`, emitted when `(head_sha, state, failed check names)` changes.
+   - Check runs are deduplicated by `(app.id, name)`, keeping the highest id. Statuses are deduplicated by context, keeping the latest by `(updated_at, id)`.
+   - An incomplete check run, or a `stale` or unknown conclusion, is pending. `success`, `neutral` and `skipped` pass. `failure`, `timed_out`, `cancelled`, `action_required` and `startup_failure` fail. Statuses map `success` to pass, `failure`/`error` to fail, and anything else to pending.
+   - **Settle-first:** any pending check makes the aggregate `pending`, even when another check has already failed. So a failure is only reported once every check has settled, and a check that never settles keeps the build `pending` indefinitely. Otherwise any failure means `failed`, else `passed`.
+   - A commit with no check runs and no statuses produces no event. The combined status `state` field is ignored.
+   - Aggregation only runs on two **complete** chains. A page error yields a `ci_unavailable` diagnostic and no event.
+   - `failed_checks` is sorted by name and capped at 50. `summary` reads `N checks: a passed, b failed, c pending`.
+4. **Reviews & comments.** The adapter fetches PR reviews (`GET .../pulls/{number}/reviews`), review comments (`GET .../pulls/{number}/comments`) and issue comments (`GET .../issues/{number}/comments`).
+   - `event_id` is `review:<id>`, `review_comment:<id>` or `issue_comment:<id>`. Items are emitted in `(submitted_at | created_at, id)` order.
+   - Review states map `APPROVED`, `CHANGES_REQUESTED` and `COMMENTED` to `approved`, `changes_requested` and `commented`.
+   - A `PENDING` review is never emitted and never marked seen, so it is reported once submitted.
+   - `DISMISSED` reviews, and `COMMENTED` reviews with an empty body (the wrapper around inline comments), are marked seen and skipped.
+   - `author_is_bot` is set from `user.type == "Bot"` or a `[bot]` login suffix. Bot items are still emitted; the host applies `ignore_bot_comments`.
+   - `body_excerpt` is capped at 1000 chars.
+   - **Startup baseline (in memory only).** Reviews and comments that already exist when the session starts are not replayed. A PR is baselined when it was known at `watch.start`: it was linked in the start set, or the build's first successful discovery request (or a host link applied before any discovery succeeded) found it.
+     - The baseline clears in the first cycle where all three lists succeed for that PR. Every existing id except `PENDING` ones is recorded as seen, and nothing is emitted. If any list fails, nothing is recorded and the next cycle retries.
+     - A PR first known after that, any build added by `watch.set_tracked`, and any replacement or relink of a build's PR start **live**: every existing item is emitted, and the host dedupes by `event_id`.
+     - The seen set lives only inside the adapter session. There are no Board writes and no durable replay. **Trade-off:** reviews posted while the adapter or `ab up` was down, or before a failed baseline attempt succeeds, are absorbed by the next session's baseline and never emitted.
+5. **Publication & fencing.** Events are serialized before any lock is taken. Each build's events are published only if its binding is still current, checked again under the session lock (§4.2 watch contract).
+   - For each build in a cycle, lifecycle events and `ci_status` go out as **one atomic batch** of at most 4 lines, so `pr_updated(merged)` and `pr_merged` are never split.
+   - Reviews and comments follow in chunks of at most 50 lines. Each chunk is admitted and committed separately, so a fence can stop a build's remaining chunks mid-cycle. Only accepted chunks are marked seen.
+   - Engine state (last PR, seen ids, CI dedupe key) only commits after its publish is accepted. Work from a superseded binding can never seed state into its replacement.
+   - Each binding carries an incarnation. A branch change, a different PR, an unlink or a remove and re-add mints a new incarnation. The new one starts fresh: live reviews, an empty seen set, and its cached pages pruned.
+   - Every adapter-level request is admitted against the current binding first. Admission does not fence individual transport sends, so a request admitted just before a change may still complete on the wire. That includes the shared client's single credential-refresh resend. Once the poller observes cancellation or a non-matching binding, it starts no new request for that binding or session.
+   - A `watch.set_tracked` change that adds or relinks a build wakes the poller. The next cycle starts within `max(1s, active cooldown)`.
+   - The first write error on stdout is sticky and cancels the session; the poller stops without further requests. A broken pipe ends `run` cleanly.
+6. **Pagination & caching.** Every list follows `Link: rel="next"` up to 100 pages. A longer chain fails with a per-build diagnostic, so no partial result is ever used.
+   - Each page has its own ETag cache entry. A `304` with no cached body triggers one unconditional refetch.
+   - Each resource tracks the URLs it owns. A successful fetch prunes the pages that dropped out of the chain.
+   - A failed or fenced attempt keeps its touched URLs owned, so they can be pruned later. If one resource's retained URLs exceed 200, its cached pages are evicted.
+   - A head change, a binding replacement, an untrack and the session end prune everything the resource owns.
+7. **Errors, outages & diagnostics.**
+   - Transport errors, 5xx and undecodable responses count as **unreachable**. After **2** consecutive failed cycles, the adapter emits `event.diagnostic(error, "upstream_unreachable")`.
+   - Rate limits, including the shared client's local cooldown refusals and its pre-emptive zero-remaining cooldown, emit `rate_limited` (warn) with the retry seconds.
+   - 401, non-rate-limit 403 and a 404 on repository-level discovery emit `auth_error` (error) immediately.
+   - Each episode is emitted once while it stays open. Any of the three aborts the rest of the cycle.
+   - The first later cycle with at least one success and no episode-class error emits a single `upstream_recovered` (info) naming the closed episodes.
+   - Polling backs off on consecutive failed cycles by doubling the interval, capped at 300s. A rate-limit cooldown sets a floor on the delay (capped at 1h). Cycles are always spaced at least 1s apart.
+   - If the repository or client cannot be resolved, a single `config_error` (error) is emitted while builds are tracked, and no requests are made.
+   - Per-build problems are log-only `warn` diagnostics, deduplicated per build, and polling continues. They are `pr_not_found` (404/410 on the PR), `pr_unavailable` (a malformed or over-long PR response), `ci_unavailable`, and `list_unavailable` (discovery or the review/comment lists).
+
+### 6.3 `pr.merge`, `pr.get` & `forge.validate` Behavior
+- **`pr.get`:** resolves by `pr_number`, then `pr_url`, then `branch`. Branch lookup uses `GET .../pulls?state=all&head={owner}:{branch}` (most recently updated first), so `ab merge complete` finds PRs that have already merged. An unknown PR or branch returns `{ pr: null }` with a diagnostic.
 - **`pr.merge`:**
-  - Resolves `merge_method`: when `"auto"`, inspects the repository's allowed merge methods (`allow_squash_merge`, `allow_merge_commit`, `allow_rebase_merge`, preferring `squash` > `merge` > `rebase`).
-  - Attempts `PUT /repos/{owner}/{repo}/pulls/{number}/merge` with `{ "sha": head_sha, "merge_method": ... }`:
-    - `200 OK` → deletes remote branch if `delete_branch_on_merge = true` (best-effort, ignoring 404/422 if GitHub auto-deleted it) and returns `{ status: "merged", merge_commit_sha }`.
-    - `409 Conflict` on SHA mismatch → returns `-32007` (`sha_mismatch`).
-    - `405` / `409` on branch protection / merge queue when `auto_merge = true` → invokes GraphQL `enablePullRequestAutoMerge(expectedHeadOid: head_sha, mergeMethod: ...)` and returns `{ status: "queued" }`; otherwise returns `-32008` (`not_mergeable`).
-    - If `pr.get` shows the PR is already merged → returns `{ status: "already_merged", merge_commit_sha }`.
-- **`forge.validate`:** Verifies valid GitHub repository, working credentials, read access to pull requests/checks, write/push permission (for merging when `merge_policy = "director"`), and warns clearly if `gh` CLI is missing from `PATH` (since agents rely on `gh` for PR creation and CI log inspection).
+  - Resolves `merge_method`. When it is `"auto"`, the adapter reads the repository's allowed methods once per process and prefers `squash` > `merge` > `rebase`. If the token cannot see those settings, it uses `merge` and adds a diagnostic. If every method is disabled, the result is `-32008`.
+  - **Reconciliation.** The adapter fetches the PR, then applies one fixed-order check: **merged** → `{ status: "already_merged", merge_commit_sha }`, with a diagnostic and `message` when the PR landed at a head other than the verified `head_sha`. Then **closed** → `-32008`. Then **head mismatch** → `-32007` with `data.remote_head_sha`. The pre-check alone also refuses a **draft** or a known **merge conflict** (`-32008`).
+  - The same merged-first reconciliation runs on **every** re-fetch after a refused PUT or a GraphQL error. So a PR that landed concurrently (for example through a merge queue) always reports `already_merged` and is never refused.
+  - Then `PUT /repos/{owner}/{repo}/pulls/{number}/merge` with `{ "sha": head_sha, "merge_method": ... }`:
+
+    | Response | Outcome |
+    |---|---|
+    | `200 OK` | `{ status: "merged", merge_commit_sha }`, then best-effort branch deletion (below) |
+    | `409` | re-fetch and reconcile, otherwise `-32007` with the re-fetched head |
+    | `422` | re-fetch and reconcile, otherwise `-32008` with GitHub's message |
+    | `405` (branch protection / merge queue) | re-fetch and reconcile. Then, with `auto_merge` off, `-32008` telling the operator to enable it. With `auto_merge` on, GraphQL `enablePullRequestAutoMerge(expectedHeadOid: head_sha, mergeMethod)` → `{ status: "queued" }`. A GraphQL error re-fetches and reconciles, otherwise `-32008` |
+    | rate limit / auth / 404 / other | the standard error mapping (`-32005`, `-32004`, `-32001`, `-32006`) |
+
+  - **Branch deletion** (when `delete_branch` / `delete_branch_on_merge` is set) only follows a `200` merge by this call. It is never attempted for `queued` or `already_merged`.
+    - A fork head, or a head whose repository is gone, is skipped with a diagnostic.
+    - `404`/`422` are ignored, since GitHub may already have auto-deleted the branch. Any other failure becomes a diagnostic, and the merge still succeeds.
+- **`forge.validate`:** reports `errors` and `warnings` without failing the RPC.
+  - **Errors:** invalid configuration; an unresolvable repository; missing credentials; a repository that returns 401/404 or that the token cannot read; no `pull` permission; no `push` permission under `merge_policy = "director"`; pull requests not readable; and check runs or commit statuses refused with a 403, naming the missing fine-grained permission.
+  - **Warnings:** no `push` under `"human"`; permissions not reported; checks/statuses returning 404/409/422 (for example on an empty repository); a `merge_method` the repository disallows; `auto_merge` enabled while the repository disallows auto-merge; and a missing `gh` CLI on `PATH`, since agents rely on `gh` for PR creation and CI log inspection.
 
 ### 6.4 Distribution
-`ab-forge-github` is built as a companion binary in the Cargo workspace alongside `ab` and `ab-tickets-github`, and bundled into every GitHub Release tarball (`autobuild-v<version>-<target>.tar.gz`) and `@defrex/autobuild-<platform>` npm package ([ADR 007](../decisions/007-distribution.md)).
+`ab-forge-github` is built as a companion binary in the Cargo workspace (`crates/ab-forge-github`, never linked into core `ab`). It is bundled with `ab` and `ab-tickets-github` into every GitHub Release tarball (`autobuild-v<version>-<target>.tar.gz`) and every `@defrex/autobuild-<platform>` npm package ([ADR 007](../decisions/007-distribution.md)). `cargo install --git` and `cargo binstall` deliver only `ab`; see ADR 007's known gap.
 
 ---
 
