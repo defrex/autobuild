@@ -1,17 +1,18 @@
 //! The per-session context and `ticket.list/get/validate` against one
 //! repository. Writes live in [`crate::writes`] and [`crate::blockers`].
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ab_github::{
-    Clock, CommandRunner, EnvSource, GitHubApiError, GitHubClient, GitHubTransport, RepoError,
-    RepoSlug, resolve_repo,
+    Clock, CommandRunner, EnvSource, EtagCache, GitHubApiError, GitHubClient, GitHubTransport,
+    RepoError, RepoSlug, resolve_repo,
 };
 use ab_ticket_protocol::{
-    ERR_RATE_LIMITED, InitializeParams, TicketGetParams, TicketGetResult, TicketListParams,
-    TicketListResult, TicketValidateResult,
+    DiagnosticLevel, ERR_RATE_LIMITED, InitializeParams, TicketGetParams, TicketGetResult,
+    TicketListParams, TicketListResult, TicketValidateResult, WireTicket,
 };
 use serde_json::json;
 
@@ -25,6 +26,22 @@ use crate::mapping::{
     labels_eq_ci, reopen_verdict, to_wire,
 };
 use crate::relations::RelCache;
+
+/// Test-only override of the watch poll interval, in milliseconds (clamped
+/// to at least [`MIN_TEST_POLL_INTERVAL`]). Core strips `AB_*` from adapter
+/// children, so only an explicit `env` wrapper in `[tickets].command` sets it.
+pub const POLL_INTERVAL_ENV: &str = "AB_GITHUB_POLL_INTERVAL_MS";
+pub const MIN_TEST_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+fn poll_interval(params: &InitializeParams, env: &dyn EnvSource) -> Duration {
+    if let Some(ms) = env
+        .var(POLL_INTERVAL_ENV)
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms).max(MIN_TEST_POLL_INTERVAL);
+    }
+    Duration::from_secs(params.config.poll_interval_seconds.max(1))
+}
 
 /// Per-session state built at `initialize`. Repository and client failures
 /// are kept and surfaced per call (and by `ticket.validate`).
@@ -41,6 +58,86 @@ pub struct Ctx {
     pub assignable: Mutex<HashSet<String>>,
     /// The exact `node` label is known to exist.
     pub node_label_ok: Mutex<bool>,
+    /// The watch poll interval (`poll_interval_seconds`).
+    pub poll_interval: Duration,
+}
+
+/// One structured read-path diagnostic (also rendered as a `ticket.list`
+/// diagnostic string).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diag {
+    pub level: DiagnosticLevel,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl Diag {
+    fn warn(code: &'static str, message: String) -> Self {
+        Self {
+            level: DiagnosticLevel::Warn,
+            code,
+            message,
+        }
+    }
+}
+
+/// Diagnostic codes of the read path and the watch (tickets.md §3.3/§5.5).
+pub mod diag_code {
+    pub const QUARANTINED: &str = "quarantined";
+    pub const REOPEN_UNDECIDABLE: &str = "reopen_undecidable";
+    pub const OMITTED: &str = "omitted";
+    pub const READY_UNASSIGNED: &str = "ready_unassigned";
+    pub const CLOSED_STATE: &str = "closed_state";
+}
+
+/// A classified, hydrated listing.
+#[derive(Debug, Default)]
+pub struct Projection {
+    /// Kept tickets in issue-number order.
+    pub tickets: Vec<WireTicket>,
+    /// Open issues omitted as conflicting or undecidable, with the message.
+    pub quarantined: BTreeMap<u64, String>,
+    /// Issues omitted by a transient failure (a failed reopen check, heal or
+    /// relation read): their last-known projection must be carried forward.
+    pub transient: BTreeSet<u64>,
+    /// Diagnostics in `ticket.list` order.
+    pub diags: Vec<Diag>,
+}
+
+/// The watch's reopen-verdict memo for one poll: the committed memo (issue →
+/// detail ETag of a `Fresh` verdict) plus this poll's staged changes, applied
+/// only when the poll commits.
+#[derive(Debug)]
+pub struct ReopenMemo<'m> {
+    committed: &'m HashMap<u64, String>,
+    staged: HashMap<u64, Option<String>>,
+}
+
+impl<'m> ReopenMemo<'m> {
+    pub fn new(committed: &'m HashMap<u64, String>) -> Self {
+        Self {
+            committed,
+            staged: HashMap::new(),
+        }
+    }
+
+    /// Whether `n`'s verdict for detail validator `tag` is a memoized Fresh.
+    pub fn is_fresh(&self, n: u64, tag: &str) -> bool {
+        match self.staged.get(&n) {
+            Some(staged) => staged.as_deref() == Some(tag),
+            None => self.committed.get(&n).map(String::as_str) == Some(tag),
+        }
+    }
+
+    /// Stages `Some(tag)` (Fresh for that validator) or `None` (forget).
+    fn record(&mut self, n: u64, fresh_tag: Option<String>) {
+        self.staged.insert(n, fresh_tag);
+    }
+
+    /// The staged changes, for the caller's commit.
+    pub fn into_updates(self) -> HashMap<u64, Option<String>> {
+        self.staged
+    }
 }
 
 /// The outcome of classifying one issue on the read path (relations are
@@ -89,10 +186,12 @@ impl Ctx {
             Path::new(&params.repo_root),
             runner.as_ref(),
         );
+        let poll_interval = poll_interval(params, env.as_ref());
         let client = GitHubClient::from_env(env, runner, clock.clone(), transport)
             .user_agent(format!("ab-tickets-github/{}", crate::VERSION))
             .build();
         Self {
+            poll_interval,
             cfg,
             report,
             slug,
@@ -118,8 +217,19 @@ impl Ctx {
     }
 
     /// The common pre-request gate: config errors (B1), then repository and
-    /// credential resolution. Never performs HTTP.
+    /// credential resolution. Never performs HTTP. One-shot requests are
+    /// unconditional and never cancelled.
     pub(crate) fn gate(&self) -> Result<GitHubRepo<'_>, AdapterError> {
+        self.gate_with(None, None)
+    }
+
+    /// [`Self::gate`] for the watch: requests go through `etags` and every
+    /// HTTP exchange first consults `proceed`.
+    pub fn gate_with<'a>(
+        &'a self,
+        etags: Option<&'a EtagCache>,
+        proceed: Option<&'a dyn Fn() -> bool>,
+    ) -> Result<GitHubRepo<'a>, AdapterError> {
         if !self.report.errors.is_empty() {
             return Err(AdapterError::invalid_input(format!(
                 "github adapter configuration is invalid (run `ab ticket validate`): {}",
@@ -143,6 +253,8 @@ impl Ctx {
             slug,
             clock: self.clock.as_ref(),
             known_labels: &self.known_labels,
+            etags,
+            proceed,
         })
     }
 
@@ -160,8 +272,37 @@ impl Ctx {
         Ok(healed)
     }
 
-    pub(crate) fn read_one(&self, gh: &GitHubRepo<'_>, issue: Issue) -> Result<Read, AdapterError> {
+    /// Classifies one issue on the read path. With `memo` (the watch), a
+    /// reopened candidate is first re-read through a conditional detail GET;
+    /// the detail is authoritative (re-classified) and the timeline check is
+    /// skipped when its validator carries a memoized `Fresh` verdict. Only
+    /// `Fresh` with a validator is ever memoized.
+    pub(crate) fn read_one(
+        &self,
+        gh: &GitHubRepo<'_>,
+        issue: Issue,
+        memo: Option<&mut ReopenMemo<'_>>,
+    ) -> Result<Read, AdapterError> {
         let sl = &self.cfg.state_labels;
+        let mut issue = issue;
+        let mut tag: Option<String> = None;
+        if memo.is_some() && matches!(classify(&issue, sl), Classified::NeedsReopenCheck { .. }) {
+            let n = issue.number;
+            match gh.get_issue_tagged(n) {
+                Ok(Some((detail, t))) => {
+                    issue = detail;
+                    tag = t;
+                }
+                Ok(None) => {
+                    return Ok(Read::Failed(AdapterError::upstream(format!(
+                        "{} disappeared during the reopen check",
+                        fmt_id(n)
+                    ))));
+                }
+                Err(e) if e.is_fatal_for_reads() => return Err(e),
+                Err(e) => return Ok(Read::Failed(e.context("could not read issue detail: "))),
+            }
+        }
         Ok(match classify(&issue, sl) {
             Classified::Pr => Read::Pr,
             Classified::Conflict { labels } => {
@@ -172,23 +313,113 @@ impl Ctx {
                 Read::Ticket(Box::new(issue), state, diagnostic)
             }
             Classified::NeedsReopenCheck { label, state } => {
-                match gh.reopen_timeline(issue.number) {
+                let n = issue.number;
+                if let (Some(m), Some(t)) = (memo.as_deref(), tag.as_deref())
+                    && m.is_fresh(n, t)
+                {
+                    return Ok(Read::Ticket(Box::new(issue), state, None));
+                }
+                let verdict = match gh.reopen_timeline(n) {
                     Err(e) if e.code == ERR_RATE_LIMITED => return Err(e),
-                    Err(e) => Read::Failed(e.context("could not check reopen history: ")),
-                    Ok(nodes) => match reopen_verdict(&nodes, &label) {
-                        ReopenVerdict::Fresh => Read::Ticket(Box::new(issue), state, None),
-                        ReopenVerdict::Undecidable => {
-                            Read::Undecidable(undecidable_list_message(issue.number, &label))
-                        }
-                        ReopenVerdict::Stale => match self.heal(gh, &issue, &label) {
-                            Ok(healed) => Read::Ticket(Box::new(healed), Status::Triage, None),
-                            Err(e) if e.is_fatal_for_reads() => return Err(e),
-                            Err(e) => Read::Failed(e.context("stale label heal failed: ")),
-                        },
+                    Err(e) => {
+                        return Ok(Read::Failed(e.context("could not check reopen history: ")));
+                    }
+                    Ok(nodes) => reopen_verdict(&nodes, &label),
+                };
+                if let Some(m) = memo {
+                    m.record(n, tag.filter(|_| verdict == ReopenVerdict::Fresh));
+                }
+                match verdict {
+                    ReopenVerdict::Fresh => Read::Ticket(Box::new(issue), state, None),
+                    ReopenVerdict::Undecidable => {
+                        Read::Undecidable(undecidable_list_message(n, &label))
+                    }
+                    ReopenVerdict::Stale => match self.heal(gh, &issue, &label) {
+                        Ok(healed) => Read::Ticket(Box::new(healed), Status::Triage, None),
+                        Err(e) if e.is_fatal_for_reads() => return Err(e),
+                        Err(e) => Read::Failed(e.context("stale label heal failed: ")),
                     },
                 }
             }
         })
+    }
+
+    /// Classifies and hydrates `issues` (sorted by number here). `keep`
+    /// selects tickets to hydrate and return; `ready_diags` adds the
+    /// `ready_assignee` unassigned diagnostics. A rate limit or auth failure
+    /// aborts the whole projection; anything else omits only that issue.
+    pub(crate) fn project(
+        &self,
+        gh: &GitHubRepo<'_>,
+        mut issues: Vec<Issue>,
+        keep: &dyn Fn(&Issue, Status) -> bool,
+        ready_diags: bool,
+        mut memo: Option<&mut ReopenMemo<'_>>,
+    ) -> Result<Projection, AdapterError> {
+        use diag_code::*;
+        issues.sort_by_key(|i| i.number);
+        let mut cache: RelCache = issues.iter().map(|i| (i.number, Some(i.clone()))).collect();
+        let mut out = Projection::default();
+        let mut ready_open: Vec<Issue> = Vec::new();
+        let mut kept: Vec<(Issue, Status)> = Vec::new();
+        for issue in issues {
+            let n = issue.number;
+            match self.read_one(gh, issue, memo.as_deref_mut())? {
+                Read::Ticket(i, st, diag) => {
+                    out.diags.extend(diag.map(|d| Diag::warn(CLOSED_STATE, d)));
+                    if st == Status::Ready && i.is_open() {
+                        ready_open.push((*i).clone());
+                    }
+                    if keep(&i, st) {
+                        kept.push((*i, st));
+                    }
+                }
+                Read::Pr => {}
+                Read::Conflict(msg) => {
+                    out.quarantined.insert(n, msg.clone());
+                    out.diags.push(Diag::warn(QUARANTINED, msg));
+                }
+                Read::Undecidable(msg) => {
+                    out.quarantined.insert(n, msg.clone());
+                    out.diags.push(Diag::warn(REOPEN_UNDECIDABLE, msg));
+                }
+                Read::Failed(e) => {
+                    out.transient.insert(n);
+                    out.diags.push(Diag::warn(
+                        OMITTED,
+                        format!("github {}: {}; omitted", fmt_id(n), e.message),
+                    ));
+                }
+            }
+        }
+        if ready_diags && let Some(ra) = &self.cfg.ready_assignee {
+            let refs: Vec<&Issue> = ready_open.iter().collect();
+            out.diags.extend(
+                unassigned_ready_diagnostics(ra, &self.cfg.ready_labels, &refs)
+                    .into_iter()
+                    .map(|d| Diag::warn(READY_UNASSIGNED, d)),
+            );
+        }
+        for (issue, st) in kept {
+            let n = issue.number;
+            cache.insert(n, Some(issue.clone()));
+            match self.hydrate(gh, &issue, &mut cache, None) {
+                Ok(rel) => out.tickets.push(to_wire(&issue, st, &rel)),
+                Err(e) if e.is_fatal_for_reads() => return Err(e),
+                Err(e) => {
+                    out.transient.insert(n);
+                    out.diags.push(Diag::warn(
+                        OMITTED,
+                        format!(
+                            "github {}: could not read relations: {}; omitted",
+                            fmt_id(n),
+                            e.message
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn list(&self, params: TicketListParams) -> Result<TicketListResult, AdapterError> {
@@ -203,9 +434,7 @@ impl Ctx {
             None if params.include_closed => "all",
             _ => "open",
         };
-        let mut issues = gh.list_issues(state)?;
-        issues.sort_by_key(|i| i.number);
-        let mut cache: RelCache = issues.iter().map(|i| (i.number, Some(i.clone()))).collect();
+        let issues = gh.list_issues(state)?;
         // `ready_assignee` filters only ready listings; unfiltered listings
         // stay complete because they feed the mirror.
         let ready_login = match (status, &self.cfg.ready_assignee) {
@@ -214,62 +443,24 @@ impl Ctx {
             }
             _ => None,
         };
-        let mut out = TicketListResult::default();
-        let mut ready_open: Vec<Issue> = Vec::new();
-        let mut kept: Vec<(Issue, Status)> = Vec::new();
-        for issue in issues {
-            let n = issue.number;
-            match self.read_one(&gh, issue)? {
-                Read::Ticket(i, st, diag) => {
-                    out.diagnostics.extend(diag);
-                    if st == Status::Ready && i.is_open() {
-                        ready_open.push((*i).clone());
-                    }
-                    let keep = match status {
-                        Some(s) => st == s,
-                        None => params.include_closed || !st.is_closed(),
-                    };
-                    let assigned = ready_login.as_ref().is_none_or(|login| {
-                        i.assignee_logins()
-                            .iter()
-                            .any(|a| a.eq_ignore_ascii_case(login))
-                    });
-                    if keep && assigned {
-                        kept.push((*i, st));
-                    }
-                }
-                Read::Pr => {}
-                Read::Conflict(msg) | Read::Undecidable(msg) => out.diagnostics.push(msg),
-                Read::Failed(e) => {
-                    out.diagnostics
-                        .push(format!("github {}: {}; omitted", fmt_id(n), e.message))
-                }
-            }
-        }
-        if matches!(status, None | Some(Status::Ready))
-            && let Some(ra) = &self.cfg.ready_assignee
-        {
-            let refs: Vec<&Issue> = ready_open.iter().collect();
-            out.diagnostics.extend(unassigned_ready_diagnostics(
-                ra,
-                &self.cfg.ready_labels,
-                &refs,
-            ));
-        }
-        for (issue, st) in kept {
-            let n = issue.number;
-            cache.insert(n, Some(issue.clone()));
-            match self.hydrate(&gh, &issue, &mut cache, None) {
-                Ok(rel) => out.tickets.push(to_wire(&issue, st, &rel)),
-                Err(e) if e.is_fatal_for_reads() => return Err(e),
-                Err(e) => out.diagnostics.push(format!(
-                    "github {}: could not read relations: {}; omitted",
-                    fmt_id(n),
-                    e.message
-                )),
-            }
-        }
-        Ok(out)
+        let keep = |i: &Issue, st: Status| {
+            let keep = match status {
+                Some(s) => st == s,
+                None => params.include_closed || !st.is_closed(),
+            };
+            let assigned = ready_login.as_ref().is_none_or(|login| {
+                i.assignee_logins()
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(login))
+            });
+            keep && assigned
+        };
+        let ready_diags = matches!(status, None | Some(Status::Ready));
+        let p = self.project(&gh, issues, &keep, ready_diags, None)?;
+        Ok(TicketListResult {
+            tickets: p.tickets,
+            diagnostics: p.diags.into_iter().map(|d| d.message).collect(),
+        })
     }
 
     pub fn get(&self, params: TicketGetParams) -> Result<TicketGetResult, AdapterError> {
@@ -282,7 +473,7 @@ impl Ctx {
                 resolved_id: Some(fmt_id(n)),
             });
         };
-        match self.read_one(&gh, issue)? {
+        match self.read_one(&gh, issue, None)? {
             Read::Ticket(i, st, diag) => {
                 let mut cache = RelCache::from([(i.number, Some((*i).clone()))]);
                 let rel = self.hydrate(&gh, &i, &mut cache, None)?;
@@ -377,6 +568,8 @@ impl Ctx {
             slug,
             clock: self.clock.as_ref(),
             known_labels: &self.known_labels,
+            etags: None,
+            proceed: None,
         };
 
         match gh.get_repo() {

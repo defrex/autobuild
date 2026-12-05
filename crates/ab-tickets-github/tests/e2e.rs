@@ -219,7 +219,7 @@ fn e2e_handshake_caps() {
     assert_eq!(init.name, "github");
     assert_eq!(init.version, env!("CARGO_PKG_VERSION"));
     let c = &init.capabilities;
-    assert!(c.validate && !c.watch && c.priority && c.assignees && c.blockers);
+    assert!(c.validate && c.watch && c.priority && c.assignees && c.blockers);
     assert!(c.integration_tree);
     assert!(init.warnings.is_empty(), "{:?}", init.warnings);
     assert!(v.ok, "{v:?}");

@@ -6,6 +6,7 @@
 //!
 //! - [`server`]—the bounded NDJSON read loop and method dispatch.
 //! - [`ops`]—the session context and `ticket.list/get/validate`.
+//! - [`watch`]—the conditional-polling watch engine (`watch.start`).
 //! - [`writes`]—`ticket.create/update` (validation phase, then write phase).
 //! - [`blockers`]—`ticket.add_blocker/remove_blocker`.
 //! - [`relations`]—blocker/parent hydration and integration-tree checks.
@@ -30,6 +31,7 @@ pub mod refs;
 pub mod relations;
 pub mod server;
 pub mod tree;
+pub mod watch;
 pub mod writes;
 
 pub use server::{Deps, Session, run, run_with_limit};

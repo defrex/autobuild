@@ -4,7 +4,8 @@ use std::collections::HashSet;
 use std::sync::{Mutex, PoisonError};
 
 use ab_github::{
-    Clock, GitHubApiError, GitHubClient, Method, RepoSlug, RestRequest, encode_path_segment,
+    Clock, EtagCache, GitHubApiError, GitHubClient, Guarded, Method, RepoSlug, RestRequest,
+    encode_path_segment,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -56,11 +57,32 @@ fn default_true() -> bool {
 
 /// One repository on one client. `known_labels` memoizes (lowercased) labels
 /// known to exist for the session.
+///
+/// One-shot RPCs use `etags: None, proceed: None` (unconditional requests,
+/// never cancelled). The watch engine passes its own generation-private
+/// [`EtagCache`], which makes the recurring GETs (listing pages, issue
+/// details, blocker lists, label lookups) conditional, and a guard that
+/// cancels the poll before any further HTTP exchange once its generation is
+/// stopped.
+#[derive(Clone, Copy)]
 pub struct GitHubRepo<'a> {
     pub client: &'a GitHubClient,
     pub slug: &'a RepoSlug,
     pub clock: &'a dyn Clock,
     pub known_labels: &'a Mutex<HashSet<String>>,
+    pub etags: Option<&'a EtagCache>,
+    pub proceed: Option<&'a dyn Fn() -> bool>,
+}
+
+/// An issue detail read by [`GitHubRepo::get_issue_detail`].
+#[derive(Clone, Debug)]
+pub enum IssueDetail {
+    /// The issue and the detail response's validator (when cached).
+    Found(Box<Issue>, Option<String>),
+    /// 404/410: deleted (or never visible to this token).
+    Gone,
+    /// 301: transferred to another repository.
+    Moved,
 }
 
 fn is_gone(e: &GitHubApiError) -> bool {
@@ -72,7 +94,12 @@ pub fn is_http(e: &GitHubApiError, status: u16) -> bool {
     matches!(e, GitHubApiError::Http(h) if h.status() == status)
 }
 
-impl GitHubRepo<'_> {
+impl<'a> GitHubRepo<'a> {
+    /// The client view every request goes through.
+    fn api(&self) -> Guarded<'a> {
+        self.client.guarded(self.proceed)
+    }
+
     pub fn map(&self, e: &GitHubApiError) -> AdapterError {
         AdapterError::from_github(e, self.clock.now())
     }
@@ -86,14 +113,42 @@ impl GitHubRepo<'_> {
             .map_err(|e| AdapterError::upstream(format!("unexpected GitHub issue shape: {e}")))
     }
 
+    /// `GET path` (conditional through the cache when present) with the
+    /// validator now cached for it.
+    fn get_value(&self, path: &str) -> Result<(Value, Option<String>), GitHubApiError> {
+        match self.etags {
+            Some(cache) => self
+                .api()
+                .get_json_cached(path, cache)
+                .map(|got| (got.body, got.etag)),
+            None => self.api().get_json::<Value>(path).map(|v| (v, None)),
+        }
+    }
+
+    /// `GET /issues/{n}` with its detail validator; `None` on 404/410.
+    pub fn get_issue_tagged(
+        &self,
+        n: u64,
+    ) -> Result<Option<(Issue, Option<String>)>, AdapterError> {
+        match self.get_value(&format!("{}/issues/{n}", self.base())) {
+            Ok((v, tag)) => self.decode_issue(v).map(|i| Some((i, tag))),
+            Err(e) if is_gone(&e) => Ok(None),
+            Err(e) => Err(self.map(&e)),
+        }
+    }
+
     /// `GET /issues/{n}`; `None` on 404/410.
     pub fn get_issue(&self, n: u64) -> Result<Option<Issue>, AdapterError> {
-        match self
-            .client
-            .get_json::<Value>(&format!("{}/issues/{n}", self.base()))
-        {
-            Ok(v) => self.decode_issue(v).map(Some),
-            Err(e) if is_gone(&e) => Ok(None),
+        Ok(self.get_issue_tagged(n)?.map(|(i, _)| i))
+    }
+
+    /// `GET /issues/{n}` distinguishing deletion (404/410) from a transfer
+    /// (301; the transport never follows redirects).
+    pub fn get_issue_detail(&self, n: u64) -> Result<IssueDetail, AdapterError> {
+        match self.get_value(&format!("{}/issues/{n}", self.base())) {
+            Ok((v, tag)) => Ok(IssueDetail::Found(Box::new(self.decode_issue(v)?), tag)),
+            Err(e) if is_gone(&e) => Ok(IssueDetail::Gone),
+            Err(e) if is_http(&e, 301) => Ok(IssueDetail::Moved),
             Err(e) => Err(self.map(&e)),
         }
     }
@@ -105,8 +160,8 @@ impl GitHubRepo<'_> {
             self.base()
         );
         let page = self
-            .client
-            .paginate(&path, None)
+            .api()
+            .paginate(&path, self.etags)
             .map_err(|e| self.map(&e))?;
         page.items
             .into_iter()
@@ -116,7 +171,7 @@ impl GitHubRepo<'_> {
 
     pub fn create_issue(&self, body: Value) -> Result<Issue, AdapterError> {
         let v: Value = self
-            .client
+            .api()
             .send_json(Method::Post, &format!("{}/issues", self.base()), body)
             .map_err(|e| self.map(&e))?;
         self.decode_issue(v)
@@ -124,7 +179,7 @@ impl GitHubRepo<'_> {
 
     /// `PATCH /issues/{n}`; 404/410 → `-32001`.
     pub fn patch_issue(&self, n: u64, body: Value) -> Result<Issue, AdapterError> {
-        match self.client.send_json::<Value>(
+        match self.api().send_json::<Value>(
             Method::Patch,
             &format!("{}/issues/{n}", self.base()),
             body,
@@ -144,7 +199,7 @@ impl GitHubRepo<'_> {
 
     /// Whether a label exists (raw error for callers that classify it).
     pub fn label_exists_raw(&self, name: &str) -> Result<bool, GitHubApiError> {
-        match self.client.get_json::<Value>(&self.label_path(name)) {
+        match self.get_value(&self.label_path(name)) {
             Ok(_) => Ok(true),
             Err(e) if is_gone(&e) => Ok(false),
             Err(e) => Err(e),
@@ -161,7 +216,7 @@ impl GitHubRepo<'_> {
     ) -> Result<(), AdapterError> {
         let body = json!({ "name": name, "color": color, "description": description });
         match self
-            .client
+            .api()
             .send_json::<Value>(Method::Post, &format!("{}/labels", self.base()), body)
         {
             Ok(_) => Ok(()),
@@ -213,7 +268,7 @@ impl GitHubRepo<'_> {
 
     /// `GET /repos/{o}/{r}` (raw error for validate to classify).
     pub fn get_repo(&self) -> Result<RepoInfo, GitHubApiError> {
-        self.client.get_json(&self.base())
+        self.api().get_json(&self.base())
     }
 
     /// The last 100 reopen/label events, in chronological order.
@@ -224,7 +279,7 @@ impl GitHubRepo<'_> {
             "number": n,
         });
         let data = self
-            .client
+            .api()
             .graphql(REOPEN_TIMELINE_QUERY, vars)
             .map_err(|e| self.map(&e))?;
         let nodes = data
@@ -243,13 +298,13 @@ impl GitHubRepo<'_> {
 
     /// `GET /user` (raw error for the caller to classify).
     pub fn get_user_raw(&self) -> Result<Value, GitHubApiError> {
-        self.client.get_json("/user")
+        self.api().get_json("/user")
     }
 
     /// `GET /assignees/{login}`: 204 → assignable, 404 → not.
     pub fn is_assignable(&self, login: &str) -> Result<bool, AdapterError> {
         let path = format!("{}/assignees/{}", self.base(), encode_path_segment(login));
-        match self.client.get_json::<Value>(&path) {
+        match self.api().get_json::<Value>(&path) {
             Ok(_) => Ok(true),
             Err(e) if is_http(&e, 404) => Ok(false),
             Err(e) => Err(self.map(&e)),
@@ -263,8 +318,11 @@ impl GitHubRepo<'_> {
     /// Every issue blocking `n` (paginated).
     pub fn blocked_by(&self, n: u64) -> Result<Vec<Issue>, AdapterError> {
         let page = self
-            .client
-            .paginate(&format!("{}?per_page=100", self.blocked_by_path(n)), None)
+            .api()
+            .paginate(
+                &format!("{}?per_page=100", self.blocked_by_path(n)),
+                self.etags,
+            )
             .map_err(|e| self.map(&e))?;
         page.items
             .into_iter()
@@ -274,7 +332,7 @@ impl GitHubRepo<'_> {
 
     /// `POST …/dependencies/blocked_by {"issue_id": blocker_db_id}`.
     pub fn add_blocked_by_raw(&self, n: u64, blocker_db_id: u64) -> Result<(), GitHubApiError> {
-        self.client
+        self.api()
             .send_json::<Value>(
                 Method::Post,
                 &self.blocked_by_path(n),
@@ -285,7 +343,7 @@ impl GitHubRepo<'_> {
 
     /// `DELETE …/dependencies/blocked_by/{blocker_db_id}`.
     pub fn remove_blocked_by_raw(&self, n: u64, blocker_db_id: u64) -> Result<(), GitHubApiError> {
-        self.client
+        self.api()
             .rest(RestRequest::new(
                 Method::Delete,
                 format!("{}/{blocker_db_id}", self.blocked_by_path(n)),
@@ -297,7 +355,7 @@ impl GitHubRepo<'_> {
     /// that do not decode as issues are kept as `None` (still children).
     pub fn sub_issues_first_page(&self, n: u64) -> Result<Vec<Option<Issue>>, AdapterError> {
         let v: Value = self
-            .client
+            .api()
             .get_json(&format!(
                 "{}/issues/{n}/sub_issues?per_page=100",
                 self.base()
@@ -317,7 +375,7 @@ impl GitHubRepo<'_> {
 
     /// `POST /issues/{parent}/sub_issues {"sub_issue_id", "replace_parent": true}`.
     pub fn add_sub_issue_raw(&self, parent: u64, child_db_id: u64) -> Result<(), GitHubApiError> {
-        self.client
+        self.api()
             .send_json::<Value>(
                 Method::Post,
                 &format!("{}/issues/{parent}/sub_issues", self.base()),
@@ -332,7 +390,7 @@ impl GitHubRepo<'_> {
         parent: u64,
         child_db_id: u64,
     ) -> Result<(), GitHubApiError> {
-        self.client
+        self.api()
             .rest(
                 RestRequest::new(
                     Method::Delete,
@@ -346,8 +404,8 @@ impl GitHubRepo<'_> {
     /// The repository's spelling of label `name` (GitHub matches label
     /// names case-insensitively); `None` if absent.
     pub fn label_name_raw(&self, name: &str) -> Result<Option<String>, GitHubApiError> {
-        match self.client.get_json::<Value>(&self.label_path(name)) {
-            Ok(v) => Ok(Some(
+        match self.get_value(&self.label_path(name)) {
+            Ok((v, _)) => Ok(Some(
                 v.get("name")
                     .and_then(Value::as_str)
                     .unwrap_or_default()
@@ -366,7 +424,7 @@ impl GitHubRepo<'_> {
         description: &str,
     ) -> Result<(), GitHubApiError> {
         let body = json!({ "name": name, "color": color, "description": description });
-        self.client
+        self.api()
             .send_json::<Value>(Method::Post, &format!("{}/labels", self.base()), body)
             .map(drop)
     }
