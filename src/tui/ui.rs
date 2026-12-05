@@ -10,7 +10,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
+use chrono::{DateTime, Local, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -326,14 +326,6 @@ fn earliest_build_time(app: &App, b: &Build) -> Option<DateTime<Utc>> {
     earliest
 }
 
-fn build_end_time(b: &Build, now: DateTime<Utc>) -> DateTime<Utc> {
-    if matches!(b.status.as_str(), "merged" | "aborted") {
-        parse_rfc3339_utc(&b.updated_at).unwrap_or(now)
-    } else {
-        now
-    }
-}
-
 fn format_axis_duration(secs: i64) -> String {
     if secs <= 0 {
         "0m".to_string()
@@ -642,6 +634,55 @@ struct GanttCell {
     bg: Option<Color>,
 }
 
+/// Epoch-anchored integer column grid for the Gantt timeline.
+///
+/// Absolute column `k` covers the Unix-epoch millisecond interval
+/// `[k·window/bar_w, (k+1)·window/bar_w)`, computed exactly in integers, so every row and every
+/// frame shares one grid. NOW occupies the last visible cell (snapped *up* to its column end),
+/// and the pan offset is rounded (half up) to whole columns. A completed endpoint's screen
+/// column `abs_col(t) - left_col` therefore only changes when `now` crosses a column boundary,
+/// and then by exactly one cell for every row at once: widths and gaps never jitter.
+#[derive(Clone, Copy, Debug)]
+struct GanttAxis {
+    bar_w: i128,
+    window_ms: i128,
+    /// Absolute column drawn at screen column 0.
+    left_col: i128,
+    offset_cols: i128,
+}
+
+impl GanttAxis {
+    fn new(now: DateTime<Utc>, window_secs: i64, offset_secs: i64, bar_w: usize) -> Self {
+        let bar_w = bar_w as i128;
+        let window_ms = i128::from(window_secs.max(1)) * 1000;
+        let offset_ms = i128::from(offset_secs) * 1000;
+        let offset_cols = (2 * offset_ms * bar_w + window_ms).div_euclid(2 * window_ms);
+        let mut axis = Self {
+            bar_w,
+            window_ms,
+            left_col: 0,
+            offset_cols,
+        };
+        axis.left_col = axis.abs_col(now) + 1 - offset_cols - bar_w;
+        axis
+    }
+
+    /// Absolute (epoch-anchored) column containing `dt`; floor semantics, also pre-epoch.
+    fn abs_col(&self, dt: DateTime<Utc>) -> i128 {
+        (i128::from(dt.timestamp_millis()) * self.bar_w).div_euclid(self.window_ms)
+    }
+
+    /// Raw, unclipped screen column of `dt`.
+    fn col(&self, dt: DateTime<Utc>) -> i128 {
+        self.abs_col(dt) - self.left_col
+    }
+
+    /// Exclusive screen column of NOW (`bar_w` when unpanned).
+    fn live_end(&self) -> i128 {
+        self.bar_w + self.offset_cols
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_gantt_bar_spans(
     app: &App,
@@ -657,16 +698,19 @@ fn render_gantt_bar_spans(
     }
 
     let b = row.build;
-    let window_f = (window_secs.max(1)) as f64;
+    let w = bar_w as i128;
+    let axis = GanttAxis::new(now, window_secs, offset_secs, bar_w);
+    // Raw i128 screen columns are clipped only at paint time.
+    let clip = |c: i128, hi: i128| c.clamp(0, hi) as usize;
+    // An endpoint with no usable parsed time is live: anchored to NOW (`live_end`).
+    let end_col = |end: Option<DateTime<Utc>>| end.map_or(axis.live_end(), |dt| axis.col(dt));
+
+    // If the start can't be parsed it falls back to `now`, i.e. `col(now) = bar_w-1+offset_cols`.
     let build_start = earliest_build_time(app, b).unwrap_or(now);
-    let build_end = build_end_time(b, now);
-
-    let axis_end = now - ChronoDuration::seconds(offset_secs);
-    let axis_start = axis_end - ChronoDuration::seconds(window_secs);
-
-    let map_col = |dt: DateTime<Utc>| -> isize {
-        let secs = (dt - axis_start).num_milliseconds() as f64 / 1000.0;
-        ((secs / window_f) * bar_w as f64).floor() as isize
+    let build_end = if matches!(b.status.as_str(), "merged" | "aborted") {
+        parse_rfc3339_utc(&b.updated_at)
+    } else {
+        None
     };
 
     let grid_cols = if bar_w >= 36 {
@@ -686,15 +730,11 @@ fn render_gantt_bar_spans(
         })
         .collect();
 
-    // 1. Base span for the build's lifecycle (thin `─` track between phases)
-    let b_start_col = map_col(build_start).clamp(0, bar_w as isize) as usize;
-    let b_end_col = map_col(build_end).clamp(0, bar_w as isize) as usize;
-    let b_end_col =
-        if b_end_col <= b_start_col && build_end >= axis_start && build_start <= axis_end {
-            (b_start_col + 1).min(bar_w)
-        } else {
-            b_end_col
-        };
+    // 1. Base span for the build's lifecycle (thin `─` track between phases), min 1 column
+    let bs = axis.col(build_start);
+    let be = end_col(build_end).max(bs + 1);
+    let b_start_col = clip(bs, w);
+    let b_end_col = clip(be, w);
 
     let base_color = if row.is_integration_branch {
         Color::Yellow
@@ -716,7 +756,7 @@ fn render_gantt_bar_spans(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
-    let mut latest_specialist_end: Option<DateTime<Utc>> = None;
+    let mut latest_specialist_end: Option<i128> = None;
     let mut has_any_specialist = false;
     let mut cards: Vec<(usize, usize, GanttPhase, bool)> = Vec::new();
     for turn in turns {
@@ -728,24 +768,15 @@ fn render_gantt_bar_spans(
         let Some(t_start) = parse_rfc3339_utc(&turn.started_at) else {
             continue;
         };
-        let t_end = turn
-            .ended_at
-            .as_deref()
-            .and_then(parse_rfc3339_utc)
-            .unwrap_or(now);
-        latest_specialist_end = Some(match latest_specialist_end {
-            Some(prev) => prev.max(t_end),
-            None => t_end,
-        });
+        // Floor start, exclusive floor end (adjacent turns tile exactly), min width 1.
+        let s = axis.col(t_start);
+        let e = end_col(turn.ended_at.as_deref().and_then(parse_rfc3339_utc)).max(s + 1);
+        latest_specialist_end = Some(latest_specialist_end.map_or(e, |prev| prev.max(e)));
 
-        if t_end < axis_start || t_start > axis_end {
+        if e <= 0 || s >= w {
             continue;
         }
-
-        let c0 = map_col(t_start).clamp(0, (bar_w - 1) as isize) as usize;
-        let c1 = map_col(t_end).clamp(0, bar_w as isize) as usize;
-        let c1 = c1.max((c0 + 1).min(bar_w));
-        cards.push((c0, c1, phase, t_start < axis_start));
+        cards.push((clip(s, w - 1), clip(e, w), phase, s < 0));
     }
 
     // 3. If a non-integration build has no specialist turns yet, show its stage card
@@ -758,7 +789,7 @@ fn render_gantt_bar_spans(
             _ => None,
         };
         if let Some(phase) = fallback_phase {
-            cards.push((b_start_col, b_end_col, phase, build_start < axis_start));
+            cards.push((b_start_col, b_end_col, phase, bs < 0));
         }
     }
 
@@ -807,14 +838,14 @@ fn render_gantt_bar_spans(
     }
 
     // 4. Tail styling after last specialist turn (1-dash left-aligned dashed rails)
-    let tail_start_dt = latest_specialist_end.unwrap_or(build_start);
+    let tail_s = latest_specialist_end.unwrap_or(bs);
     if !row.is_integration_branch
         && app.active_turn_for_build(&b.id).is_none()
-        && tail_start_dt < build_end
-        && build_end >= axis_start
-        && tail_start_dt < axis_end
+        && tail_s < be
+        && be > 0
+        && tail_s < w
     {
-        let tail_start_col = map_col(tail_start_dt).clamp(0, bar_w as isize) as usize;
+        let tail_start_col = clip(tail_s, w);
         if b_end_col > tail_start_col {
             let (dash, tail_color, full_word, short_word) = match b.status.as_str() {
                 "blocked" => ('╍', Color::Red, Some("blocked"), Some("blk")),
@@ -854,10 +885,10 @@ fn render_gantt_bar_spans(
     if row.is_integration_branch {
         for ts in &row.landed_timestamps {
             if let Some(dt) = parse_rfc3339_utc(ts)
-                && dt >= axis_start
-                && dt <= axis_end
+                && let col = axis.col(dt)
+                && (0..w).contains(&col)
             {
-                let col = map_col(dt).clamp(0, (bar_w - 1) as isize) as usize;
+                let col = col as usize;
                 cells[col].ch = '◆';
                 cells[col].fg = Color::Green;
                 cells[col].bg = row_bg;
@@ -866,12 +897,12 @@ fn render_gantt_bar_spans(
     }
 
     // 6. Left/right overflow markers when a build extends beyond the visible window
-    if build_start < axis_start && !cells.is_empty() {
+    if bs < 0 && !cells.is_empty() {
         cells[0].ch = '◀';
         cells[0].fg = Color::DarkGray;
         cells[0].bg = row_bg;
     }
-    if build_end > axis_end && !cells.is_empty() {
+    if be > w && !cells.is_empty() {
         cells[bar_w - 1].ch = '▶';
         cells[bar_w - 1].fg = Color::DarkGray;
         cells[bar_w - 1].bg = row_bg;
@@ -2963,6 +2994,7 @@ mod tests {
     use super::*;
     use crate::board::queries::parse_mentions;
     use crate::board::{CommandResultRecord, VerifyReceipt};
+    use chrono::Duration as ChronoDuration;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -4868,5 +4900,841 @@ mod tests {
         assert!(row.contains("▎plan"), "plan label mangled by lead:\n{row}");
         assert!(row.contains("▎code"), "code label mangled by lead:\n{row}");
         assert!(!row.contains("|lan") && !row.contains("c▎de"), "{row}");
+    }
+
+    // ---------------------------------------------------------------------
+    // T-52: lockstep Gantt timeline (epoch-anchored integer column grid)
+    // ---------------------------------------------------------------------
+
+    type GCell = (char, Option<Color>, Option<Color>);
+
+    /// Pure-integer mirror of the production grid, used to build exact test instants.
+    #[derive(Clone, Copy, Debug)]
+    struct TestGrid {
+        window_secs: i64,
+        bar_w: usize,
+    }
+
+    const GANTT_GRIDS: [TestGrid; 3] = [
+        TestGrid {
+            window_secs: 600,
+            bar_w: 60,
+        },
+        TestGrid {
+            window_secs: 900,
+            bar_w: 73,
+        },
+        TestGrid {
+            window_secs: 3600,
+            bar_w: 97,
+        },
+    ];
+
+    fn g_ceil_div(a: i128, b: i128) -> i128 {
+        -((-a).div_euclid(b))
+    }
+
+    fn g_at(ms: i128) -> DateTime<Utc> {
+        DateTime::from_timestamp_millis(ms as i64).expect("valid ms")
+    }
+
+    fn g_ts(ms: i128) -> String {
+        g_at(ms).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    }
+
+    impl TestGrid {
+        fn w(self) -> i128 {
+            self.bar_w as i128
+        }
+
+        fn window_ms(self) -> i128 {
+            i128::from(self.window_secs) * 1000
+        }
+
+        fn abs_col(self, ms: i128) -> i128 {
+            (ms * self.w()).div_euclid(self.window_ms())
+        }
+
+        /// First representable millisecond of absolute column `k`.
+        fn col_start(self, k: i128) -> i128 {
+            let ms = g_ceil_div(k * self.window_ms(), self.w());
+            assert_eq!(self.abs_col(ms), k, "{self:?} col_start({k})");
+            assert_eq!(self.abs_col(ms - 1), k - 1, "{self:?} col_start({k})-1");
+            ms
+        }
+
+        /// Last representable millisecond of absolute column `k`.
+        fn col_last(self, k: i128) -> i128 {
+            let ms = self.col_start(k + 1) - 1;
+            assert_eq!(self.abs_col(ms), k);
+            ms
+        }
+
+        fn col_mid(self, k: i128) -> i128 {
+            self.frac(k, 50)
+        }
+
+        /// Instant `pct`% of the way through absolute column `k`.
+        fn frac(self, k: i128, pct: i128) -> i128 {
+            let s = self.col_start(k);
+            let ms = s + pct * (self.col_start(k + 1) - s) / 100;
+            assert_eq!(self.abs_col(ms), k, "{self:?} frac({k}, {pct})");
+            ms
+        }
+
+        /// Timestamp `pct`% into absolute column `k`.
+        fn ts_in(self, k: i128, pct: i128) -> String {
+            g_ts(self.frac(k, pct))
+        }
+
+        /// Absolute column containing 2026-01-01T00:00:00Z.
+        fn k0(self) -> i128 {
+            let base = parse_rfc3339_utc("2026-01-01T00:00:00Z").unwrap();
+            self.abs_col(i128::from(base.timestamp_millis()))
+        }
+
+        /// Timestamp `pct`% into the column `j` columns left of K0.
+        fn back(self, j: i128, pct: i128) -> String {
+            g_ts(self.frac(self.k0() - j, pct))
+        }
+    }
+
+    fn g_turn(
+        id: &str,
+        actor: &str,
+        build_id: &str,
+        start: String,
+        end: Option<String>,
+    ) -> crate::board::TurnRun {
+        crate::board::TurnRun {
+            id: id.to_string(),
+            actor: actor.to_string(),
+            build_id: Some(build_id.to_string()),
+            runner: "claude".to_string(),
+            model: None,
+            started_at: start,
+            ended_at: end,
+            duration_ms: None,
+            exit_code: None,
+            transcript_path: None,
+            input_tokens: None,
+            output_tokens: None,
+            cached_tokens: None,
+            total_tokens: None,
+            override_scope: None,
+        }
+    }
+
+    fn g_row(build: &Build, integration: bool, landed: Vec<String>) -> BuildTreeRow<'_> {
+        BuildTreeRow {
+            build,
+            depth: 0,
+            is_last_sibling: true,
+            ancestor_has_more: Vec::new(),
+            is_integration_branch: integration,
+            collapsed: false,
+            landed_children: 0,
+            total_children: 0,
+            landed_timestamps: landed,
+        }
+    }
+
+    struct GanttFixture {
+        app: App,
+        /// (build, is_integration, landed timestamps)
+        rows: Vec<(Build, bool, Vec<String>)>,
+    }
+
+    const ROW_ALPHA: usize = 0; // active, idle (no active turn): 3 completed cards + `╌` tail
+    const ROW_BRAVO: usize = 1; // active: 2 completed cards + live (in-flight) coder card
+    const ROW_CHARLIE: usize = 2; // blocked: 2 completed cards + `╍ blocked ╍` tail
+    const ROW_DELTA: usize = 3; // integration branch: yellow `─` + `◆` diamonds
+    const ROW_ECHO: usize = 4; // active: live card whose `ended_at` is unparseable
+
+    /// Builds whose endpoints sit at deliberately different sub-column fractions, all
+    /// `bar_w/4 ..= bar_w-12` columns left of K0 so asserted extents stay clear of clipping
+    /// and the `◀`/`▶` marker cells for several column shifts and a whole-column pan.
+    fn gantt_fixture(g: TestGrid) -> GanttFixture {
+        let w = g.w();
+        let q = w / 4;
+        let mut app = App::new(None, None);
+        let mut rows = Vec::new();
+
+        let mut alpha = sample_build("alpha", "active", "coding", None, None, "none");
+        alpha.created_at = g.back(w - 12, 10);
+        app.build_turn_runs.insert(
+            alpha.id.clone(),
+            vec![
+                g_turn(
+                    "a1",
+                    "planner:alpha",
+                    &alpha.id,
+                    g.back(w - 13, 37),
+                    Some(g.back(w - 20, 62)),
+                ),
+                g_turn(
+                    "a2",
+                    "plan-reviewer:alpha",
+                    &alpha.id,
+                    g.back(w - 23, 90),
+                    Some(g.back(w - 30, 10)),
+                ),
+                g_turn(
+                    "a3",
+                    "coder:alpha",
+                    &alpha.id,
+                    g.back(w - 33, 62),
+                    Some(g.back(q + 1, 37)),
+                ),
+            ],
+        );
+        rows.push((alpha, false, Vec::new()));
+
+        let mut bravo = sample_build("bravo", "active", "coding", None, None, "none");
+        bravo.created_at = g.back(w - 14, 50);
+        let live = g_turn("b3", "coder:bravo", &bravo.id, g.back(q, 37), None);
+        app.active_turn_runs.push(live.clone());
+        app.build_turn_runs.insert(
+            bravo.id.clone(),
+            vec![
+                g_turn(
+                    "b1",
+                    "tester:bravo",
+                    &bravo.id,
+                    g.back(w - 16, 37),
+                    Some(g.back(w - 25, 90)),
+                ),
+                g_turn(
+                    "b2",
+                    "code-reviewer:bravo",
+                    &bravo.id,
+                    g.back(w - 28, 10),
+                    Some(g.back(q + 3, 62)),
+                ),
+                live,
+            ],
+        );
+        rows.push((bravo, false, Vec::new()));
+
+        let mut charlie = sample_build("charlie", "blocked", "coding", None, None, "none");
+        charlie.created_at = g.back(w - 15, 90);
+        app.build_turn_runs.insert(
+            charlie.id.clone(),
+            vec![
+                g_turn(
+                    "c1",
+                    "planner:charlie",
+                    &charlie.id,
+                    g.back(w - 18, 62),
+                    Some(g.back(w - 24, 37)),
+                ),
+                g_turn(
+                    "c2",
+                    "coder:charlie",
+                    &charlie.id,
+                    g.back(w - 27, 10),
+                    Some(g.back(q + 2, 90)),
+                ),
+            ],
+        );
+        rows.push((charlie, false, Vec::new()));
+
+        let mut delta = sample_build("delta", "active", "integrating", None, None, "none");
+        delta.created_at = g.back(w - 12, 62);
+        rows.push((delta, true, vec![g.back(w - 20, 37), g.back(q + 4, 10)]));
+
+        let mut echo = sample_build("echo", "active", "review", None, None, "none");
+        echo.created_at = g.back(w - 19, 25);
+        let garbage = g_turn(
+            "e1",
+            "code-reviewer:echo",
+            &echo.id,
+            g.back(q + 5, 37),
+            Some("not-a-timestamp".to_string()),
+        );
+        app.active_turn_runs.push(garbage.clone());
+        app.build_turn_runs.insert(echo.id.clone(), vec![garbage]);
+        rows.push((echo, false, Vec::new()));
+
+        GanttFixture { app, rows }
+    }
+
+    fn gantt_cells(spans: &[Span<'static>]) -> Vec<GCell> {
+        spans
+            .iter()
+            .flat_map(|s| {
+                s.content
+                    .chars()
+                    .map(move |ch| (ch, s.style.fg, s.style.bg))
+            })
+            .collect()
+    }
+
+    fn render_fixture(
+        fx: &GanttFixture,
+        g: TestGrid,
+        offset_secs: i64,
+        now_ms: i128,
+    ) -> Vec<Vec<GCell>> {
+        fx.rows
+            .iter()
+            .map(|(b, integration, landed)| {
+                let row = g_row(b, *integration, landed.clone());
+                let spans = render_gantt_bar_spans(
+                    &fx.app,
+                    &row,
+                    g.bar_w,
+                    g.window_secs,
+                    offset_secs,
+                    g_at(now_ms),
+                    None,
+                );
+                let cells = gantt_cells(&spans);
+                assert_eq!(cells.len(), g.bar_w);
+                cells
+            })
+            .collect()
+    }
+
+    /// Maximal runs of cells sharing the same card tint: `(c0, c1_exclusive, tint)`.
+    fn card_extents(cells: &[GCell]) -> Vec<(usize, usize, Color)> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < cells.len() {
+            if let Some(bg) = cells[i].2 {
+                let start = i;
+                while i < cells.len() && cells[i].2 == Some(bg) {
+                    i += 1;
+                }
+                out.push((start, i, bg));
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn diamond_cols(cells: &[GCell]) -> Vec<usize> {
+        cells
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.0 == '◆')
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Completed (non-live) card extents per row: everything except cards reaching the
+    /// right-edge cell (live cards end at `bar_w`, or under the `▶` marker when panned).
+    fn completed_extents(frame: &[Vec<GCell>], bar_w: usize) -> Vec<Vec<(usize, usize, Color)>> {
+        frame
+            .iter()
+            .map(|cells| {
+                card_extents(cells)
+                    .into_iter()
+                    .filter(|&(_, c1, _)| c1 + 1 < bar_w)
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn shifted(
+        extents: &[Vec<(usize, usize, Color)>],
+        by: isize,
+    ) -> Vec<Vec<(usize, usize, Color)>> {
+        extents
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|&(a, b, c)| ((a as isize + by) as usize, (b as isize + by) as usize, c))
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn frame_debug(frame: &[Vec<GCell>]) -> String {
+        frame
+            .iter()
+            .map(|r| r.iter().map(|c| c.0).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Every `now` sample inside absolute column `k`: first ms, +1, every 250 ms, mid, last ms.
+    fn samples_within_column(g: TestGrid, k: i128) -> Vec<i128> {
+        let start = g.col_start(k);
+        let last = g.col_last(k);
+        let mut out = vec![start, start + 1, g.col_mid(k), last];
+        let mut t = start;
+        while t <= last {
+            out.push(t);
+            t += 250;
+        }
+        out
+    }
+
+    #[test]
+    fn gantt_completed_segments_invariant_within_column() {
+        for g in GANTT_GRIDS {
+            let fx = gantt_fixture(g);
+            let k0 = g.k0();
+            for offset_secs in [0, 60] {
+                let base = render_fixture(&fx, g, offset_secs, g.col_start(k0));
+                // Sanity: the fixture really has the cards we expect to be checking.
+                let ext = completed_extents(&base, g.bar_w);
+                assert_eq!(ext[ROW_ALPHA].len(), 3, "{g:?}\n{}", frame_debug(&base));
+                assert_eq!(ext[ROW_BRAVO].len(), 2, "{g:?}\n{}", frame_debug(&base));
+                assert_eq!(ext[ROW_CHARLIE].len(), 2, "{g:?}\n{}", frame_debug(&base));
+                assert_eq!(
+                    diamond_cols(&base[ROW_DELTA]).len(),
+                    2,
+                    "{g:?}\n{}",
+                    frame_debug(&base)
+                );
+                for now_ms in samples_within_column(g, k0) {
+                    let frame = render_fixture(&fx, g, offset_secs, now_ms);
+                    assert!(
+                        frame == base,
+                        "{g:?} offset={offset_secs}s now={}: frame changed within one column\nnow0:\n{}\nnow:\n{}",
+                        g_ts(now_ms),
+                        frame_debug(&base),
+                        frame_debug(&frame)
+                    );
+                }
+                // Boundary sanity: crossing into the next column does change the frame.
+                let next = render_fixture(&fx, g, offset_secs, g.col_start(k0 + 1));
+                assert_ne!(
+                    next, base,
+                    "{g:?} offset={offset_secs}s: next column identical"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gantt_completed_segments_shift_in_lockstep_per_column() {
+        for g in GANTT_GRIDS {
+            let fx = gantt_fixture(g);
+            let k0 = g.k0();
+            for offset_secs in [0, 60] {
+                let base = render_fixture(&fx, g, offset_secs, g.col_start(k0));
+                let base_ext = completed_extents(&base, g.bar_w);
+                let base_diamonds = diamond_cols(&base[ROW_DELTA]);
+                for n in 1..=5i128 {
+                    let k = k0 + n;
+                    let samples = [
+                        (g.col_start(k) - 1, n - 1),
+                        (g.col_start(k), n),
+                        (g.col_start(k) + 1, n),
+                        (g.col_mid(k), n),
+                        (g.col_last(k), n),
+                    ];
+                    for (now_ms, shift) in samples {
+                        let frame = render_fixture(&fx, g, offset_secs, now_ms);
+                        let by = -(shift as isize);
+                        assert_eq!(
+                            completed_extents(&frame, g.bar_w),
+                            shifted(&base_ext, by),
+                            "{g:?} offset={offset_secs}s now={} (expect shift {shift})\nnow0:\n{}\nnow:\n{}",
+                            g_ts(now_ms),
+                            frame_debug(&base),
+                            frame_debug(&frame)
+                        );
+                        let expect_d: Vec<usize> = base_diamonds
+                            .iter()
+                            .map(|&c| (c as isize + by) as usize)
+                            .collect();
+                        assert_eq!(
+                            diamond_cols(&frame[ROW_DELTA]),
+                            expect_d,
+                            "{g:?} offset={offset_secs}s now={} diamonds",
+                            g_ts(now_ms)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Representative `now` samples at offset 0: within K0 plus before/at/after each of the
+    /// next five column boundaries.
+    fn lockstep_samples(g: TestGrid) -> Vec<i128> {
+        let k0 = g.k0();
+        let mut out = samples_within_column(g, k0);
+        for n in 1..=5 {
+            let k = k0 + n;
+            out.extend([
+                g.col_start(k) - 1,
+                g.col_start(k),
+                g.col_start(k) + 1,
+                g.col_mid(k),
+                g.col_last(k),
+            ]);
+        }
+        out
+    }
+
+    fn render_one(
+        app: &App,
+        build: &Build,
+        integration: bool,
+        landed: Vec<String>,
+        g: TestGrid,
+        offset_secs: i64,
+        now_ms: i128,
+    ) -> Vec<GCell> {
+        let row = g_row(build, integration, landed);
+        let spans = render_gantt_bar_spans(
+            app,
+            &row,
+            g.bar_w,
+            g.window_secs,
+            offset_secs,
+            g_at(now_ms),
+            None,
+        );
+        gantt_cells(&spans)
+    }
+
+    fn row_debug(cells: &[GCell]) -> String {
+        cells.iter().map(|c| c.0).collect()
+    }
+
+    #[test]
+    fn gantt_live_segments_flush_with_now() {
+        for g in GANTT_GRIDS {
+            let fx = gantt_fixture(g);
+            let last = g.bar_w - 1;
+            for now_ms in lockstep_samples(g) {
+                let axis = GanttAxis::new(g_at(now_ms), g.window_secs, 0, g.bar_w);
+                assert_eq!(axis.live_end(), g.w());
+                assert_eq!(axis.col(g_at(now_ms)), g.w() - 1, "NOW is the last cell");
+
+                let frame = render_fixture(&fx, g, 0, now_ms);
+                let ctx = format!("{g:?} now={}\n{}", g_ts(now_ms), frame_debug(&frame));
+
+                // In-flight turn (`ended_at: None`) ends at exclusive `bar_w`.
+                let code = GanttPhase::Code.dark_tint();
+                let bravo = card_extents(&frame[ROW_BRAVO]);
+                assert_eq!(
+                    bravo.last().map(|e| (e.1, e.2)),
+                    Some((g.bar_w, code)),
+                    "{ctx}"
+                );
+                assert_eq!(frame[ROW_BRAVO][last].2, Some(code), "{ctx}");
+
+                // Unparseable `ended_at` is treated as live too.
+                let review = GanttPhase::Review.dark_tint();
+                let echo = card_extents(&frame[ROW_ECHO]);
+                assert_eq!(
+                    echo.last().map(|e| (e.1, e.2)),
+                    Some((g.bar_w, review)),
+                    "{ctx}"
+                );
+
+                // Blocked tail runs through the NOW cell, starting right after the last card.
+                let charlie = card_extents(&frame[ROW_CHARLIE]);
+                let tail_from = charlie.last().unwrap().1;
+                assert_eq!(frame[ROW_CHARLIE][tail_from].0, '╍', "{ctx}");
+                assert_eq!(
+                    (frame[ROW_CHARLIE][last].0, frame[ROW_CHARLIE][last].1),
+                    ('╍', Some(Color::Red)),
+                    "{ctx}"
+                );
+                assert!(
+                    row_debug(&frame[ROW_CHARLIE]).contains("╍ blocked ╍"),
+                    "{ctx}"
+                );
+
+                // Idle active build's `╌` tail also reaches the NOW cell.
+                assert_eq!(frame[ROW_ALPHA][last].0, '╌', "{ctx}");
+
+                // Live integration track reaches the NOW cell.
+                assert_eq!(
+                    (frame[ROW_DELTA][last].0, frame[ROW_DELTA][last].1),
+                    ('─', Some(Color::Yellow)),
+                    "{ctx}"
+                );
+
+                // No right-overflow marker on any unpanned live row.
+                assert!(frame.iter().all(|r| r[last].0 != '▶'), "{ctx}");
+            }
+        }
+    }
+
+    #[test]
+    fn gantt_pan_offset_is_whole_columns_and_lockstep() {
+        // Half-up rounding of the pan offset to whole columns.
+        let at0 = g_at(GANTT_GRIDS[0].col_start(GANTT_GRIDS[0].k0()));
+        let cols = |window: i64, offset: i64, bar_w: usize| {
+            GanttAxis::new(at0, window, offset, bar_w).offset_cols
+        };
+        assert_eq!(cols(600, 0, 60), 0);
+        assert_eq!(cols(600, 60, 60), 6);
+        assert_eq!(cols(600, 14, 60), 1); // 1.4 cols
+        assert_eq!(cols(600, 15, 60), 2); // 1.5 cols, half up
+        assert_eq!(cols(900, 60, 73), 5); // 4.87 cols
+        assert_eq!(cols(3600, 60, 97), 2); // 1.62 cols
+
+        let g = GANTT_GRIDS[0];
+        let fx = gantt_fixture(g);
+        let last = g.bar_w - 1;
+        let unpanned = render_fixture(&fx, g, 0, g.col_start(g.k0()));
+        let unpanned_ext = completed_extents(&unpanned, g.bar_w);
+        let unpanned_d = diamond_cols(&unpanned[ROW_DELTA]);
+        for now_ms in lockstep_samples(g) {
+            let shift = (g.abs_col(now_ms) - g.k0()) as isize;
+            let axis = GanttAxis::new(g_at(now_ms), g.window_secs, 60, g.bar_w);
+            assert_eq!(axis.live_end(), g.w() + 6);
+
+            let frame = render_fixture(&fx, g, 60, now_ms);
+            let ctx = format!("now={}\n{}", g_ts(now_ms), frame_debug(&frame));
+            assert_eq!(
+                completed_extents(&frame, g.bar_w),
+                shifted(&unpanned_ext, 6 - shift),
+                "{ctx}"
+            );
+            let expect_d: Vec<usize> = unpanned_d
+                .iter()
+                .map(|&c| (c as isize + 6 - shift) as usize)
+                .collect();
+            assert_eq!(diamond_cols(&frame[ROW_DELTA]), expect_d, "{ctx}");
+
+            // Every live row overflows right; the marker wins over the live card's tint.
+            for r in [ROW_ALPHA, ROW_BRAVO, ROW_CHARLIE, ROW_DELTA, ROW_ECHO] {
+                assert_eq!(
+                    frame[r][last],
+                    ('▶', Some(Color::DarkGray), None),
+                    "row {r}: {ctx}"
+                );
+                assert_ne!(frame[r][0].0, '◀', "row {r} starts inside window: {ctx}");
+            }
+            // The live card runs right up to the marker.
+            assert_eq!(
+                frame[ROW_BRAVO][last - 1].2,
+                Some(GanttPhase::Code.dark_tint()),
+                "{ctx}"
+            );
+        }
+
+        // `◀` appears iff the build started left of the window.
+        let mut app = App::new(None, None);
+        let w = g.w();
+        let mut old = sample_build("foxtrot", "active", "coding", None, None, "none");
+        old.created_at = g.back(w + 10, 37); // beyond the 6-col pan too
+        let mut fresh = sample_build("golf", "active", "coding", None, None, "none");
+        fresh.created_at = g.back(w - 2, 37);
+        let now_ms = g.col_start(g.k0());
+        for offset in [0, 60] {
+            let a = render_one(&app, &old, false, Vec::new(), g, offset, now_ms);
+            assert_eq!(a[0].0, '◀', "{}", row_debug(&a));
+            let b = render_one(&app, &fresh, false, Vec::new(), g, offset, now_ms);
+            assert_ne!(b[0].0, '◀', "{}", row_debug(&b));
+        }
+        // A left-clipped turn on a build that started left of the window keeps `◀` too.
+        app.build_turn_runs.insert(
+            old.id.clone(),
+            vec![g_turn(
+                "f1",
+                "coder:foxtrot",
+                &old.id,
+                g.back(w + 8, 37),
+                Some(g.back(w / 2, 50)),
+            )],
+        );
+        let a = render_one(&app, &old, false, Vec::new(), g, 60, now_ms);
+        assert_eq!(a[0].0, '◀', "{}", row_debug(&a));
+    }
+
+    #[test]
+    fn gantt_axis_columns_and_edge_rules() {
+        // `abs_col` around boundaries, including pre-epoch instants (floor semantics).
+        for g in GANTT_GRIDS {
+            let axis = GanttAxis::new(g_at(g.col_start(g.k0())), g.window_secs, 0, g.bar_w);
+            for k in [g.k0() - 1, g.k0(), g.k0() + 1, 1, 0, -1, -2, -g.w() - 3] {
+                assert_eq!(axis.abs_col(g_at(g.col_start(k))), k, "{g:?} k={k}");
+                assert_eq!(axis.abs_col(g_at(g.col_start(k) - 1)), k - 1, "{g:?} k={k}");
+                assert_eq!(axis.abs_col(g_at(g.col_last(k))), k, "{g:?} k={k}");
+            }
+            assert_eq!(axis.abs_col(g_at(-1)), -1, "{g:?}");
+        }
+
+        let g = GANTT_GRIDS[0];
+        let w = g.w();
+        let k0 = g.k0();
+        let last = g.bar_w - 1;
+        let plan = GanttPhase::Plan.dark_tint();
+        let code = GanttPhase::Code.dark_tint();
+        let test = GanttPhase::Test.dark_tint();
+        let mut app = App::new(None, None);
+
+        // Zero-length completed final turn: exactly 1 cell at its floor column, and the tail
+        // that follows doesn't overpaint it.
+        let mut zero = sample_build("zero", "active", "coding", None, None, "none");
+        zero.created_at = g.back(40, 10);
+        let t = g.back(30, 37);
+        app.build_turn_runs.insert(
+            zero.id.clone(),
+            vec![g_turn("z1", "planner:zero", &zero.id, t.clone(), Some(t))],
+        );
+        let cells = render_one(&app, &zero, false, Vec::new(), g, 0, g.col_start(k0));
+        assert_eq!(
+            card_extents(&cells),
+            vec![(last - 30, last - 29, plan)],
+            "{}",
+            row_debug(&cells)
+        );
+        assert_eq!(cells[last - 30].0, '▎');
+        assert_eq!(cells[last - 29].0, '╌', "{}", row_debug(&cells));
+        assert_eq!(cells[last].0, '╌', "{}", row_debug(&cells));
+
+        // A completed turn ending in the NOW column ends at exclusive `bar_w-1`; the tail
+        // covers the NOW cell.
+        let mut ended = sample_build("ended", "active", "coding", None, None, "none");
+        ended.created_at = g.back(20, 10);
+        app.build_turn_runs.insert(
+            ended.id.clone(),
+            vec![g_turn(
+                "n1",
+                "coder:ended",
+                &ended.id,
+                g.back(15, 37),
+                Some(g.ts_in(k0, 20)),
+            )],
+        );
+        let cells = render_one(&app, &ended, false, Vec::new(), g, 0, g.col_last(k0));
+        assert_eq!(
+            card_extents(&cells),
+            vec![(last - 15, last, code)],
+            "{}",
+            row_debug(&cells)
+        );
+        assert_eq!(cells[last].0, '╌', "{}", row_debug(&cells));
+
+        // A live turn that started in the NOW column is a 1-cell card at `bar_w-1`.
+        let mut started = sample_build("started", "active", "testing", None, None, "none");
+        started.created_at = g.back(20, 10);
+        let live = g_turn("s1", "tester:started", &started.id, g.ts_in(k0, 0), None);
+        app.active_turn_runs.push(live.clone());
+        app.build_turn_runs.insert(started.id.clone(), vec![live]);
+        let cells = render_one(&app, &started, false, Vec::new(), g, 0, g.col_last(k0));
+        assert_eq!(
+            card_extents(&cells),
+            vec![(last, g.bar_w, test)],
+            "{}",
+            row_debug(&cells)
+        );
+
+        // Landed diamonds: one at NOW is drawn in the NOW cell; one just before the left edge
+        // is dropped, one at the first ms of the left edge lands in column 0.
+        let left_col = k0 + 1 - w;
+        let mut integ = sample_build("integ", "active", "integrating", None, None, "none");
+        integ.created_at = g_ts(g.col_start(left_col));
+        let landed = vec![
+            g_ts(g.col_start(k0)),
+            g_ts(g.col_start(left_col) - 1),
+            g_ts(g.col_start(left_col)),
+        ];
+        let cells = render_one(&app, &integ, true, landed, g, 0, g.col_start(k0));
+        assert_eq!(diamond_cols(&cells), vec![0, last], "{}", row_debug(&cells));
+
+        // A card starting left of the window clips to c0 = 0 with no `▎`; `◀` takes cell 0.
+        let mut clipped = sample_build("clipped", "active", "coding", None, None, "none");
+        clipped.created_at = g.back(w + 5, 10);
+        app.build_turn_runs.insert(
+            clipped.id.clone(),
+            vec![g_turn(
+                "k1",
+                "coder:clipped",
+                &clipped.id,
+                g.back(w + 2, 37),
+                Some(g.back(20, 62)),
+            )],
+        );
+        let cells = render_one(&app, &clipped, false, Vec::new(), g, 0, g.col_start(k0));
+        assert_eq!(cells[0], ('◀', Some(Color::DarkGray), None));
+        assert_eq!(
+            card_extents(&cells),
+            vec![(1, last - 20, code)],
+            "{}",
+            row_debug(&cells)
+        );
+        assert!(!row_debug(&cells).contains('▎'), "{}", row_debug(&cells));
+        assert!(
+            row_debug(&cells).starts_with("◀ code"),
+            "{}",
+            row_debug(&cells)
+        );
+
+        // Merged build with a parseable `updated_at` ends at `col(updated_at)` with no `▶`.
+        let mut merged = sample_build("merged", "merged", "merged", None, None, "none");
+        merged.created_at = g.back(40, 10);
+        merged.updated_at = g.back(20, 50);
+        app.build_turn_runs.insert(
+            merged.id.clone(),
+            vec![g_turn(
+                "m1",
+                "coder:merged",
+                &merged.id,
+                g.back(38, 37),
+                Some(g.back(22, 62)),
+            )],
+        );
+        let cells = render_one(&app, &merged, false, Vec::new(), g, 0, g.col_start(k0));
+        assert_eq!(card_extents(&cells), vec![(last - 38, last - 22, code)]);
+        assert_eq!(cells[last - 22].0, '─', "{}", row_debug(&cells));
+        assert_eq!(cells[last - 21].0, '─', "{}", row_debug(&cells));
+        assert!(
+            cells[last - 20..].iter().all(|c| c.0 == ' ' || c.0 == '┆'),
+            "{}",
+            row_debug(&cells)
+        );
+
+        // ... and with an unparseable `updated_at` it is treated as live (reaches NOW).
+        merged.updated_at = "garbage".to_string();
+        let cells = render_one(&app, &merged, false, Vec::new(), g, 0, g.col_start(k0));
+        assert_eq!(cells[last].0, '─', "{}", row_debug(&cells));
+        assert!(cells.iter().all(|c| c.0 != '▶'), "{}", row_debug(&cells));
+
+        // A future-dated turn (clock skew) beyond the right edge is not drawn, and doesn't
+        // produce a tail past NOW either.
+        let mut skew = sample_build("skew", "active", "testing", None, None, "none");
+        skew.created_at = g.back(30, 10);
+        app.build_turn_runs.insert(
+            skew.id.clone(),
+            vec![
+                g_turn(
+                    "x1",
+                    "planner:skew",
+                    &skew.id,
+                    g.back(25, 37),
+                    Some(g.back(20, 62)),
+                ),
+                g_turn("x2", "tester:skew", &skew.id, g.ts_in(k0 + 5, 37), None),
+            ],
+        );
+        let cells = render_one(&app, &skew, false, Vec::new(), g, 0, g.col_start(k0));
+        assert_eq!(
+            card_extents(&cells),
+            vec![(last - 25, last - 20, plan)],
+            "{}",
+            row_debug(&cells)
+        );
+        assert!(cells.iter().all(|c| c.0 != '╌'), "{}", row_debug(&cells));
+
+        // Unparseable `created_at` with no turns falls back to `now`: the build starts at
+        // `col(now) = bar_w-1` unpanned (its 1-col idle tail), and at `bar_w-1+offset_cols`
+        // when panned (off-screen right, so only `▶`).
+        let mut nostart = sample_build("nostart", "active", "coding", None, None, "none");
+        nostart.created_at = "garbage".to_string();
+        let cells = render_one(&app, &nostart, false, Vec::new(), g, 0, g.col_mid(k0));
+        assert_eq!(cells[last].0, '╌', "{}", row_debug(&cells));
+        assert!(
+            cells[..last].iter().all(|c| c.0 == ' ' || c.0 == '┆'),
+            "{}",
+            row_debug(&cells)
+        );
+        let cells = render_one(&app, &nostart, false, Vec::new(), g, 60, g.col_mid(k0));
+        assert!(card_extents(&cells).is_empty(), "{}", row_debug(&cells));
+        assert_eq!(cells[last].0, '▶', "{}", row_debug(&cells));
     }
 }
