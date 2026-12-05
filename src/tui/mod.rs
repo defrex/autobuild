@@ -272,6 +272,13 @@ fn handle_output(
     ControlFlow::Continue(())
 }
 
+/// True when the OSC 11 / OSC 4;6 color probe should be sent: truecolor terminals without
+/// `NO_COLOR` (set and non-empty). Mirrors crossterm 0.28, where a non-Unicode `NO_COLOR` value
+/// counts as absent (callers pass `std::env::var("NO_COLOR").ok()`).
+fn color_probe_enabled(truecolor: bool, no_color: Option<&str>) -> bool {
+    truecolor && no_color.is_none_or(str::is_empty)
+}
+
 /// Sends the OSC 11 / OSC 4;6 color probe (unix truecolor terminals only) and returns the
 /// matching reply filter plus `sent_at`.
 #[cfg(unix)]
@@ -311,12 +318,17 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
     let mut guard = TerminalGuard::enter(opts.log_sink)?;
     // Probe before the first draw; replies are consumed by the input filter whenever they
     // arrive (see `probe`), so startup never waits on the terminal.
-    let (mut filter, sent_at) = start_color_probe(&mut guard, app.truecolor);
+    let (mut filter, sent_at) = start_color_probe(
+        &mut guard,
+        color_probe_enabled(app.truecolor, std::env::var("NO_COLOR").ok().as_deref()),
+    );
     let mut probed = ProbedColors::default();
     let mut src = CrosstermSource;
     let mut last_poll = Instant::now();
     let anim_start = Instant::now();
     // Clipboard/dropped-path ingestion lives only here: headless rendering never creates it.
+    // Declared after `guard`, so on `?` error exits and panic unwinds its `Drop` (which kills
+    // in-flight clipboard tool groups) runs before the terminal is restored.
     let mut ingest = IngestWorker::new();
 
     loop {
@@ -393,6 +405,9 @@ pub fn run_live(opts: TuiOptions) -> Result<()> {
             }
         }
     }
+
+    // Kill in-flight clipboard tools before the exit drain so quit never waits on them.
+    ingest.shutdown();
 
     // Normal exits only: error exits (`?` on draw/poll/read above) skip this drain, so a
     // reply still in flight at that moment may reach the shell.
@@ -482,6 +497,16 @@ pub fn render_frame_to_string(
 mod tests {
     use super::*;
     use crate::board::Board;
+
+    #[test]
+    fn color_probe_disabled_under_no_color() {
+        assert!(color_probe_enabled(true, None));
+        assert!(!color_probe_enabled(true, Some("1")));
+        // crossterm treats a set-but-empty NO_COLOR as unset.
+        assert!(color_probe_enabled(true, Some("")));
+        assert!(!color_probe_enabled(false, None));
+        assert!(!color_probe_enabled(false, Some("1")));
+    }
     use crate::config::board_db_path;
     use crate::fixtures::{FixtureScenario, FixtureWorkspace};
 
