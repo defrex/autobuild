@@ -129,6 +129,11 @@ struct Fx {
 /// marked merged (`ab merge complete --force`) and finalization stopped right before the parent
 /// step, with its claim expired.
 fn fixture() -> Fx {
+    fixture_with(VERIFY_TOML, false)
+}
+
+/// [`fixture`] with an explicit config, optionally with a second verified child (`child2`).
+fn fixture_with(config: &str, second_child: bool) -> Fx {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().to_path_buf();
     git(&root, &["init", "-q", "-b", "main"]);
@@ -142,7 +147,7 @@ fn fixture() -> Fx {
     fs::write(root.join("README.md"), "# test\n").unwrap();
     git(&root, &["add", "."]);
     git(&root, &["commit", "-q", "-m", "initial"]);
-    fs::write(root.join("autobuild.toml"), VERIFY_TOML).unwrap();
+    fs::write(root.join("autobuild.toml"), config).unwrap();
 
     let origin_tmp = TempDir::new().unwrap();
     let bare = origin_tmp.path().join("origin.git");
@@ -183,6 +188,21 @@ fn fixture() -> Fx {
             &format!("{tip}:refs/heads/ab/parent"),
         ],
     );
+
+    if second_child {
+        let tc2 = d
+            .ticket_create("Child 2", "Body", "ready", Some(&parent.branch))
+            .unwrap();
+        let c2 = d
+            .build_start(&tc2.id, Some("child2"), Some(&parent.branch))
+            .unwrap();
+        let wt2 = PathBuf::from(&c2.worktree_path);
+        fs::write(wt2.join("child2.txt"), "feature 2\n").unwrap();
+        git(&wt2, &["add", "."]);
+        git(&wt2, &["commit", "-q", "-m", "child 2"]);
+        let r = d.verify_build(Some("child2")).unwrap();
+        assert!(r.clean && r.passed);
+    }
 
     let res = d.merge_complete_with_hooks(
         "child",
@@ -716,4 +736,248 @@ fn parent_fence_two_executors_never_share_a_holder() {
     assert_eq!(out.status, RunStatus::Completed, "{out:?}");
     assert_eq!(parent_wakes(&fx.root).len(), 1);
     assert_eq!(parent_head(&fx.root).as_deref(), Some(fx.tip.as_str()));
+}
+
+// --- Executor death during the parent Git child (R4-2) --------------------------------------------
+
+fn pid_dead(pid: i32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat
+            .rsplit_once(')')
+            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+        // SAFETY: signal 0 only probes existence.
+        Err(_) => unsafe { libc::kill(pid, 0) != 0 },
+    }
+}
+
+fn wait_until(within: Duration, mut f: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        if f() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    f()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Death {
+    Kill,
+    Stop,
+}
+
+/// Interactive Director and a no-op `cmd:true` runner, so `tick_once` launches nothing real.
+const SUPERVISED_TOML: &str = "base_branch = \"main\"\n[director]\nmode = \"interactive\"\n[runtime]\npoll_interval_ms = 50\n[roles.default]\nrunner = \"cmd:true\"\n[verify]\ncommands = [\"true\"]\n";
+
+fn coder_turns(root: &Path) -> i64 {
+    board(root)
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM turn_runs WHERE actor = 'coder:parent'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn job_status(root: &Path, job: &str) -> String {
+    board(root)
+        .conn()
+        .query_row(
+            "SELECT status FROM specialist_jobs WHERE id = ?1",
+            [job],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn escalations(root: &Path, pid: i32) -> usize {
+    svc(root)
+        .msg_read("escalations", None, None, 500)
+        .unwrap()
+        .iter()
+        .filter(|m| m.body.contains(&format!("pid {pid}")) && m.body.contains("pgid"))
+        .count()
+}
+
+fn executor_death_during_parent_git(death: Death) {
+    // Escalation threshold of 1s for this process (only lock-contention paths read it).
+    // SAFETY: set once before any thread of this test reads it; other tests never contend.
+    unsafe { std::env::set_var("AB_TEST_PARENT_LOCK_ESCALATE_SECS", "1") };
+    let cfg_tmp = TempDir::new().unwrap();
+    let fx = fixture_with(SUPERVISED_TOML, true);
+    let root = fx.root.clone();
+    let job = enqueue_parent_coder(&root);
+    let head_before = parent_head(&root);
+
+    // The stand-in for `git merge --ff-only`: inherits the lock fd, records pid/pgid and a
+    // `sleep 300` descendant, then waits.
+    let marker_dir = cfg_tmp.path().join("markers");
+    fs::create_dir_all(&marker_dir).unwrap();
+    let pids_file = marker_dir.join("parent-git.pids");
+    let script = cfg_tmp.path().join("parent-git.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nsleep 300 &\necho \"$$ $(ps -o pgid= -p $$ | tr -d ' ') $!\" > {f}.tmp\nmv {f}.tmp {f}\nwait\n",
+            f = pids_file.display()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // 1. The CLI executor resumes the journal and reaches the parent Git child.
+    let mut cli = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), &root)
+        .args(["merge", "complete", "child", "--force"])
+        .env("AB_ACTOR", "director")
+        .env("AB_TEST_PARENT_GIT_CMD", &script)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(30), || pids_file.exists()),
+        "stand-in never started"
+    );
+    let ids: Vec<i32> = fs::read_to_string(&pids_file)
+        .unwrap()
+        .split_whitespace()
+        .map(|p| p.parse().unwrap())
+        .collect();
+    let (standin, pgid, sleeper) = (ids[0], ids[1], ids[2]);
+    assert_eq!(standin, pgid, "the stand-in leads its own process group");
+
+    // 2. Executor death (no Drop, no bounded loop), then the TTLs "elapse".
+    let cli_pid = cli.id() as i32;
+    match death {
+        Death::Kill => {
+            cli.kill().unwrap();
+            cli.wait().unwrap();
+        }
+        // SAFETY: plain signal to our own child.
+        Death::Stop => unsafe {
+            libc::kill(cli_pid, libc::SIGSTOP);
+        },
+    }
+    let mut b = board(&root);
+    b.expire_lease_for_tests("finalize:child").unwrap();
+    b.expire_lease_for_tests("worktree-write:parent").unwrap();
+    drop(b);
+    thread::sleep(Duration::from_millis(1100)); // age the lock past the escalation threshold
+
+    // 3. With the stand-in alive, every parent writer is refused.
+    let log_path = cfg_tmp.path().join("supervisor.log");
+    let buffer = Arc::new(autobuild::supervisor::SupervisorLogBuffer::new(1000));
+    let mut sup = autobuild::supervisor::Supervisor::with_log_sink(
+        root.clone(),
+        autobuild::config::Config::load(&root).unwrap(),
+        autobuild::supervisor::SupervisorLogSink::buffered(buffer, log_path.clone()),
+    );
+    sup.startup().unwrap();
+    for _ in 0..3 {
+        sup.tick_once().unwrap();
+    }
+    assert_eq!(coder_turns(&root), 0, "{death:?}: no parent coder turn");
+    assert_eq!(job_status(&root, &job), "queued");
+    let log = fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        log.contains(&format!("pid {standin}")),
+        "{death:?}: the log names the lock holder: {log}"
+    );
+
+    let out = run_exec(&root, None).unwrap();
+    assert_eq!(out.status, RunStatus::Pending, "{death:?}: {out:?}");
+    let j = journal(&root);
+    assert_eq!(j.parent_state, "pending");
+    assert!(
+        j.last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("parent worktree lock"),
+        "{:?}",
+        j.last_error
+    );
+    assert!(parent_wakes(&root).is_empty());
+    assert_eq!(parent_head(&root), head_before);
+    assert!(
+        lease_row(&root, "worktree-write:parent")
+            .is_none_or(|(h, e, _)| !h.starts_with("finalize-parent|") || e.starts_with("1970")),
+        "B released the Board lease it took"
+    );
+
+    let err = svc(&root)
+        .merge_approve_with(
+            "child2",
+            &autobuild::service::MergeApproveOptions {
+                local: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("write lease"), "{err:#}");
+    assert_eq!(
+        lease_row(&root, "merge:ab/parent"),
+        None,
+        "merge lease released"
+    );
+    assert!(
+        lease_row(&root, "worktree-write:parent").is_none_or(|(h, _, _)| h != "merge:child2"),
+        "parent lease released"
+    );
+    assert_eq!(escalations(&root, standin), 1, "{death:?}: one escalation");
+    sup.tick_once().unwrap();
+    let _ = run_exec(&root, None).unwrap();
+    assert_eq!(escalations(&root, standin), 1, "{death:?}: never reposted");
+
+    // 4. Kill the stand-in's process group.
+    // SAFETY: plain signal to a process group the test created.
+    unsafe {
+        libc::killpg(pgid, libc::SIGKILL);
+    }
+    assert!(wait_until(Duration::from_secs(5), || pid_dead(standin)
+        && pid_dead(sleeper)));
+    assert!(lock_free_eventually(&root));
+
+    if death == Death::Stop {
+        // The CLI resumes: its bounded call returns (GitFailed) and its fence fails.
+        // SAFETY: plain signal to our own child.
+        unsafe {
+            libc::kill(cli_pid, libc::SIGCONT);
+        }
+        let _ = cli.wait().unwrap();
+        assert!(
+            parent_wakes(&root).is_empty(),
+            "the stopped executor publishes nothing"
+        );
+        assert_eq!(journal(&root).parent_state, "pending");
+    }
+
+    // 5. The next pass publishes exactly once from a fresh fetch and HEAD read.
+    board(&root)
+        .conn()
+        .execute("UPDATE build_finalizations SET next_attempt_at = NULL", [])
+        .unwrap();
+    let out = run_exec(&root, None).unwrap();
+    assert_eq!(out.status, RunStatus::Completed, "{death:?}: {out:?}");
+    assert_eq!(parent_wakes(&root).len(), 1);
+    assert_eq!(parent_head(&root).as_deref(), Some(fx.tip.as_str()));
+    sup.tick_once().unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || coder_turns(&root) == 1),
+        "the parent coder launches once the lock is free"
+    );
+}
+
+#[test]
+fn executor_sigkill_during_parent_git_keeps_writers_out() {
+    executor_death_during_parent_git(Death::Kill);
+}
+
+#[test]
+fn executor_sigstop_during_parent_git_keeps_writers_out() {
+    executor_death_during_parent_git(Death::Stop);
 }
