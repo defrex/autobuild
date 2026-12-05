@@ -21,15 +21,26 @@ pub(super) fn refresh_target(run: &mut Run<'_, '_>) -> Result<RefreshStep> {
     }
     let repo_root = run.env.repo_root.to_path_buf();
     let target = run.build.target_branch.clone();
-    if !git::branch_exists(&repo_root, &target)? {
-        return Ok(RefreshStep::Done {
-            warning: Some(format!(
-                "local target `{target}` does not exist; nothing to refresh"
-            )),
-        });
-    }
     let stop = run.ctx.stop.clone();
     let opts = BoundedGit::new(TARGET_SYNC_TIMEOUT).with_stop(stop.as_deref());
+    match git::branch_exists_bounded(
+        &repo_root,
+        &target,
+        opts.with_timeout(git::LOCAL_GIT_TIMEOUT),
+    ) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Ok(RefreshStep::Done {
+                warning: Some(format!(
+                    "local target `{target}` does not exist; nothing to refresh"
+                )),
+            });
+        }
+        Err(e) if git::is_git_stopped(&e) => {
+            return Ok(RefreshStep::Interrupted(RunStatus::Interrupted));
+        }
+        Err(e) => return Err(e),
+    }
     let hooks = run.ctx.hooks.clone();
     let guard = run.ctx.guard.clone();
     let mut lost: Option<RunStatus> = None;
@@ -54,13 +65,19 @@ pub(super) fn refresh_target(run: &mut Run<'_, '_>) -> Result<RefreshStep> {
                 }
             }
         };
-        git::sync_target_from_origin(
+        match git::sync_target_from_origin(
             &repo_root,
             &target,
             SyncMode::RefreshOnly,
             opts,
             &mut authorize,
-        )?
+        ) {
+            Ok(sync) => sync,
+            Err(e) if git::is_git_stopped(&e) => {
+                return Ok(RefreshStep::Interrupted(RunStatus::Interrupted));
+            }
+            Err(e) => return Err(e),
+        }
     };
     if let Some(s) = lost {
         return Ok(RefreshStep::Interrupted(s));

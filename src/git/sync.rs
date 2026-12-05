@@ -7,7 +7,6 @@ use std::time::Duration;
 use anyhow::Result;
 
 use super::bounded::{BoundedGit, run_git_bounded};
-use super::{find_worktree_for_branch, is_clean};
 
 /// Hooks, auto-gc, maintenance and fsmonitor disabled: no detached or hook descendants.
 pub const QUIET_GIT_CONFIG: &[&str] = &[
@@ -225,7 +224,11 @@ pub fn sync_target_from_origin(
         ));
         out.local_ff = FfResult::LeftBehind(reason);
     };
-    match find_worktree_for_branch(repo_root, branch)? {
+    match super::find_worktree_for_branch_bounded(
+        repo_root,
+        branch,
+        opts.with_timeout(LOCAL_TIMEOUT),
+    )? {
         None => {
             let o = run_git_bounded(
                 repo_root,
@@ -242,7 +245,7 @@ pub fn sync_target_from_origin(
             }
         }
         Some(wt) => {
-            if !is_clean(&wt)? {
+            if !super::is_clean_bounded(&wt, opts.with_timeout(LOCAL_TIMEOUT))? {
                 left_behind(
                     format!(
                         "`{branch}` is checked out at {} with local changes",

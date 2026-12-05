@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -342,8 +343,15 @@ fn parent_sync(
         }
     };
 
-    // 4. Under the lock: clean, and HEAD is an ancestor of the fetched tip.
+    // 4. Under the lock: clean, and HEAD is an ancestor of the fetched tip. Every probe is
+    //    bounded and stop-aware; a stop releases our lease (and lock) and leaves the step pending.
     let wt = PathBuf::from(&parent.worktree_path);
+    let local = BoundedGit::new(git::LOCAL_GIT_TIMEOUT).with_stop(stop.as_deref());
+    let stopped = |run: &mut Run<'_, '_>, lock: WorktreeLock| {
+        drop(lock);
+        release_parent_lease(run.board, resource, holder);
+        Ok(ParentSync::Stopped)
+    };
     let tip = match git::run_git_bounded(
         &repo_root,
         &[
@@ -351,8 +359,9 @@ fn parent_sync(
             "--verify",
             &format!("refs/remotes/origin/{}^{{commit}}", parent.branch),
         ],
-        BoundedGit::new(Duration::from_secs(10)),
+        local,
     ) {
+        Ok(o) if o.stopped => return stopped(run, lock),
         Ok(o) if o.success() => o.stdout.trim().to_string(),
         Ok(o) => {
             return Ok(ParentSync::Skipped {
@@ -376,7 +385,7 @@ fn parent_sync(
             lock: Some(lock),
         });
     }
-    match git::is_clean(&wt) {
+    match git::is_clean_bounded(&wt, local) {
         Ok(true) => {}
         Ok(false) => {
             return Ok(ParentSync::Skipped {
@@ -384,6 +393,7 @@ fn parent_sync(
                 lock: Some(lock),
             });
         }
+        Err(e) if git::is_git_stopped(&e) => return stopped(run, lock),
         Err(e) => {
             return Ok(ParentSync::Skipped {
                 reason: SkipReason::GitFailed(format!("{e:#}")),
@@ -391,11 +401,11 @@ fn parent_sync(
             });
         }
     }
-    let ancestor = git::run_git_bounded(
-        &wt,
-        &["merge-base", "--is-ancestor", "HEAD", &tip],
-        BoundedGit::new(Duration::from_secs(10)),
-    )?;
+    let ancestor =
+        git::run_git_bounded(&wt, &["merge-base", "--is-ancestor", "HEAD", &tip], local)?;
+    if ancestor.stopped {
+        return stopped(run, lock);
+    }
     if !ancestor.success() {
         return Ok(ParentSync::Skipped {
             reason: SkipReason::Diverged,
@@ -422,7 +432,7 @@ fn parent_sync(
             return Ok(ParentSync::OwnershipLost(s));
         }
     }
-    let cmd = parent_git_command(&wt, &tip);
+    let cmd = parent_git_command(&wt, &tip, stop.as_deref());
     let git_opts = BoundedGit::new(PARENT_GIT_TIMEOUT).with_stop(stop.as_deref());
     let out = git::run_bounded(
         cmd,
@@ -446,7 +456,15 @@ fn parent_sync(
         release_parent_lease(run.board, resource, holder);
         return Ok(ParentSync::Stopped);
     }
-    let head = git::head_sha(&wt).unwrap_or_else(|e| format!("unreadable ({e:#})"));
+    let head = match git::head_sha_bounded(&wt, local) {
+        Ok(h) => h,
+        Err(e) if git::is_git_stopped(&e) => {
+            // The ff child already exited (lock released with it); re-read HEAD next run.
+            release_parent_lease(run.board, resource, holder);
+            return Ok(ParentSync::Stopped);
+        }
+        Err(e) => format!("unreadable ({e:#})"),
+    };
     if !out.success() || head != tip {
         let why = if out.success() {
             "HEAD did not reach the fetched tip".to_string()
@@ -467,7 +485,7 @@ fn parent_sync(
 
 /// The parent fast-forward command. Debug builds honour `AB_TEST_PARENT_GIT_CMD=<script>` (a
 /// stand-in that still inherits the lock fd).
-fn parent_git_command(wt: &Path, tip: &str) -> Command {
+fn parent_git_command(wt: &Path, tip: &str, stop: Option<&AtomicBool>) -> Command {
     if cfg!(debug_assertions)
         && let Some(script) = std::env::var_os("AB_TEST_PARENT_GIT_CMD")
     {
@@ -477,7 +495,7 @@ fn parent_git_command(wt: &Path, tip: &str) -> Command {
     }
     let mut args: Vec<&str> = QUIET_GIT_CONFIG.to_vec();
     args.extend(["merge", "--ff-only", "--quiet", tip]);
-    git::git_command(wt, &args)
+    git::git_command_with_stop(wt, &args, stop)
 }
 
 /// Posts one deduplicated `#escalations` notice when `slug`'s worktree lock has been held longer

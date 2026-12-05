@@ -9,7 +9,10 @@ pub mod bounded;
 pub mod sync;
 
 pub use bounded::{
-    BoundedGit, BoundedOutput, InheritLock, git_command, run_bounded, run_git_bounded,
+    BoundedGit, BoundedOutput, GitStopped, InheritLock, LOCAL_GIT_TIMEOUT, branch_exists_bounded,
+    delete_branch_bounded, find_worktree_for_branch_bounded, git_command, git_command_with_stop,
+    head_sha_bounded, is_clean_bounded, is_git_stopped, list_worktrees_bounded,
+    remove_worktree_bounded, run_bounded, run_git_bounded,
 };
 pub use sync::{
     FetchOutcome, FfResult, SyncMode, TargetSync, fetch_origin_branch, sync_target_from_origin,

@@ -3140,6 +3140,85 @@ fn hung_ticket_adapter_in_finalizer_does_not_stall_supervisor_exit() {
     }
 }
 
+/// Review #1508 finding 2: Supervisor shutdown while finalization cleanup is inside the
+/// repository's `reference-transaction` hook (`branch -D`). The bounded, stop-aware cleanup Git
+/// child is killed with its process group (hook + descendant), the Supervisor exits promptly,
+/// and the cleanup step stays pending; the next start completes it.
+#[test]
+fn shutdown_during_cleanup_ref_hook_is_bounded() {
+    use autobuild::board::finalize::FinalizeStep;
+    use autobuild::finalize::FinalizePoint;
+    let (_tmp, root) = repo_with_build("feat");
+    let d = svc(&root, "director", None);
+    commit_and_verify(&d, "feat");
+    merge_with_hooks(
+        &root,
+        "feat",
+        Some(crash_at(FinalizePoint::BeforeStep(FinalizeStep::Cleanup))),
+    )
+    .unwrap_err();
+    board(&root)
+        .expire_lease_for_tests("finalize:feat")
+        .unwrap();
+    assert_eq!(journal(&root, "feat").cleanup_state, "pending");
+
+    let runner = root.join("noop.sh");
+    fs::write(&runner, "#!/bin/sh\nexit 0\n").unwrap();
+    run_cmd_chmod(&runner);
+    write_config(
+        &root,
+        &format!(
+            "base_branch = \"main\"\n[director]\nmode = \"interactive\"\n[runtime]\npoll_interval_ms = 50\n[roles.default]\nrunner = \"cmd:{}\"\n[verify]\ncommands = [\"true\"]\n",
+            runner.display()
+        ),
+    );
+    // A hook that hangs (with a descendant) only for the deletion of `ab/feat`.
+    let pids = root.join("hook.pids");
+    let hook = root.join(".git/hooks/reference-transaction");
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\ninput=$(cat)\ncase \"$input\" in *refs/heads/ab/feat*) ;; *) exit 0 ;; esac\necho $$ >> {p}\nsleep 60 &\necho $! >> {p}\nwait\n",
+            p = pids.display()
+        ),
+    )
+    .unwrap();
+    run_cmd_chmod(&hook);
+
+    let sup = RunningSupervisor::start(&root);
+    assert!(
+        wait_until(Duration::from_secs(30), || read_pids(&pids).len() >= 2),
+        "barrier: cleanup entered the ref hook"
+    );
+    let hook_pids = read_pids(&pids);
+    assert_prompt_exit(sup, &hook_pids, "cleanup-ref-hook");
+    let j = journal(&root, "feat");
+    assert_eq!(
+        j.cleanup_state, "pending",
+        "an interrupted cleanup stays pending"
+    );
+    assert!(!j.is_complete());
+    assert!(
+        !run_git(&root, &["branch", "--list", "ab/feat"]).is_empty(),
+        "the killed hook aborted the ref transaction"
+    );
+
+    // Without the hang, the next start completes cleanup.
+    fs::remove_file(&hook).unwrap();
+    let _sup = RunningSupervisor::start(&root);
+    assert!(
+        wait_until(Duration::from_secs(30), || journal(&root, "feat")
+            .is_complete()),
+        "{:?}",
+        journal(&root, "feat")
+    );
+    assert_eq!(
+        journal(&root, "feat").cleanup_result.as_deref(),
+        Some("removed")
+    );
+    assert!(run_git(&root, &["branch", "--list", "ab/feat"]).is_empty());
+}
+
 /// F14 (a) through a real `ab up` subprocess: SIGTERM ⇒ exit within 15s, adapter and its
 /// descendant dead.
 #[test]

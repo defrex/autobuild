@@ -39,6 +39,8 @@ pub const TICKET_MAX_ATTEMPTS: i64 = 3;
 pub const TICKET_BACKOFF_BASE_SECS: i64 = 30;
 /// Backoff of the parent step while an earlier executor's Git child holds the parent lock.
 pub const PARENT_LOCK_BACKOFF_SECS: i64 = 5;
+/// Bound for each cleanup Git child (`worktree remove`, `branch -D` incl. its hooks).
+pub const CLEANUP_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 // --- Hooks -------------------------------------------------------------------------------------
 
@@ -701,12 +703,28 @@ impl Run<'_, '_> {
             return self.defer_cleanup(&open, reason);
         }
         let wt = PathBuf::from(&self.build.worktree_path);
+        let stop = self.ctx.stop.clone();
+        let opts = git::BoundedGit::new(CLEANUP_GIT_TIMEOUT).with_stop(stop.as_deref());
         let mut errors = Vec::new();
-        if let Err(e) = git::remove_worktree(self.env.repo_root, &wt) {
-            errors.push(format!("{e:#}"));
-        }
-        if let Err(e) = git::delete_branch(self.env.repo_root, &self.build.branch) {
-            errors.push(format!("{e:#}"));
+        // Both operations are idempotent (missing targets are tolerated), so a stop leaves the
+        // step pending and the next executor simply re-runs them.
+        let repo_root = self.env.repo_root;
+        let branch = self.build.branch.clone();
+        let ops: [&dyn Fn() -> Result<()>; 2] = [
+            &|| git::remove_worktree_bounded(repo_root, &wt, opts),
+            &|| git::delete_branch_bounded(repo_root, &branch, opts),
+        ];
+        for op in ops {
+            if self.ctx.stopped() {
+                return Ok(StepResult::Stop(RunStatus::Interrupted));
+            }
+            let res = op();
+            if self.ctx.stopped() || res.as_ref().is_err_and(git::is_git_stopped) {
+                return Ok(StepResult::Stop(RunStatus::Interrupted));
+            }
+            if let Err(e) = res {
+                errors.push(format!("{e:#}"));
+            }
         }
         let result = if errors.is_empty() {
             "removed".to_string()

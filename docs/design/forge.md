@@ -340,11 +340,15 @@ Because the Git child inherits the lock, a Git child that outlives a SIGKILLed o
 - The lock serializes Autobuild writers only; it does not stop a human editing the worktree. It makes no claim of process-tree-wide exclusion.
 
 #### 5.1.7 Bounded Git
-Every network-capable or worktree-moving Git call in finalization and target sync uses `run_git_bounded`:
-- its own process group, with a non-interactive environment: `GIT_TERMINAL_PROMPT=0`, a `/bin/false` askpass, `credential.interactive=never`, and `ssh -o BatchMode=yes` unless the user configured an SSH command;
-- a hard timeout (20s for fetch, 30s for the parent ff) and stop-awareness, with group TERM, then KILL after 1s, then reap;
-- capture of the head and tail of each stream, capped at 64 KiB;
+**Every** Git child the finalizer runs, including local probes, goes through `run_git_bounded` (or `run_bounded` for the lock-inheriting parent ff): cleanup's `worktree remove` / `worktree prune` / `show-ref` / `branch -D`, the refresh step's branch/worktree/cleanliness probes and ref update, the parent step's `rev-parse`, cleanliness probe, `merge-base`, ff and HEAD read, and the `core.sshCommand` probe that builds each command's environment:
+- its own process group, with a non-interactive environment: `GIT_TERMINAL_PROMPT=0`, a `/bin/false` askpass, `credential.interactive=never`, and `ssh -o BatchMode=yes` unless the user configured an SSH command (that `git config` probe is itself bounded to 5s and stop-aware);
+- a hard timeout (10s for local probes, 20s for fetch, 30s for the parent ff, 60s for each cleanup operation) and stop-awareness, with group TERM, then KILL after 1s, then reap, so hooks, filters and other descendants die with the Git child;
+- capture of the head and tail of each stream, capped at 64 KiB (8 MiB for `worktree list`);
 - drain joins bounded to 1s.
+
+Hook and fsmonitor policy: the parent ff and the target refresh's worktree ff run with `QUIET_GIT_CONFIG` (hooks, auto-gc, maintenance and fsmonitor disabled). Read-only cleanliness probes and `worktree remove` disable fsmonitor. Cleanup's `branch -D` keeps the repository's `reference-transaction` hook (it observes a real ref deletion) but bounded: a hung hook is killed with its group.
+
+A stop observed during any of these children returns the typed `GitStopped`; the step is `Interrupted` and stays `pending` (not a failure, no `cleanup_result`), and the next executor re-runs it (cleanup and refresh are idempotent; parent sync re-reads HEAD). A timeout is an ordinary Git failure (a cleanup warning, a refresh warning, or a parent `git_failed` skip).
 
 #### 5.1.8 Forge-sourced text, outage alerts, and the tracked set
 - **`ForgeText` (A8):** every forge-sourced string interpolated into a Board post goes through the `ForgeText` newtype, which neutralizes `@` so it can never parse as a mention or enqueue a wake. This covers titles, logins, check names, URLs, excerpts, `changes`, diagnostic codes and messages, and adapter error text. Excerpts are capped at 500 chars and check lists at 10. Only core-literal mentions remain.

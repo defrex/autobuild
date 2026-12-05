@@ -738,6 +738,120 @@ fn parent_fence_two_executors_never_share_a_holder() {
     assert_eq!(parent_head(&fx.root).as_deref(), Some(fx.tip.as_str()));
 }
 
+// --- Stop-aware parent probes (review #1508 finding 2) --------------------------------------------
+
+/// A stop while the parent cleanliness probe (`git status`) is stuck in a clean filter: the probe
+/// is bounded and stop-aware, its process group (filter + descendant) dies, the executor returns
+/// promptly with the step pending, our lease is released and the worktree lock is free. The
+/// configured fsmonitor hook is never invoked by the probe.
+#[test]
+fn parent_cleanliness_probe_is_stop_aware() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fx = fixture();
+    let root = fx.root.clone();
+    let pids = root.join("filter.pids");
+    let fsmon_marker = root.join("fsmonitor.ran");
+    let filter = root.join("slow-clean.sh");
+    fs::write(
+        &filter,
+        format!(
+            "#!/bin/sh\necho $$ >> {p}\nsleep 60 &\necho $! >> {p}\nwait\ncat\n",
+            p = pids.display()
+        ),
+    )
+    .unwrap();
+    let fsmon = root.join("fsmonitor.sh");
+    fs::write(
+        &fsmon,
+        format!("#!/bin/sh\ntouch {}\nexit 1\n", fsmon_marker.display()),
+    )
+    .unwrap();
+    for f in [&filter, &fsmon] {
+        fs::set_permissions(f, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    git(
+        &root,
+        &["config", "filter.slow.clean", filter.to_str().unwrap()],
+    );
+    let common = PathBuf::from(git(&root, &["rev-parse", "--git-common-dir"]));
+    let common = if common.is_absolute() {
+        common
+    } else {
+        root.join(common)
+    };
+    fs::create_dir_all(common.join("info")).unwrap();
+    fs::write(common.join("info/attributes"), "* filter=slow\n").unwrap();
+    // Make a tracked file stat-dirty (same content) so `status` must re-run the clean filter.
+    let tracked = git(&fx.parent_wt, &["ls-files"]);
+    let tracked = tracked.lines().next().expect("a tracked file").to_string();
+    let path = fx.parent_wt.join(&tracked);
+    let body = fs::read(&path).unwrap();
+    thread::sleep(Duration::from_millis(1100));
+    fs::write(&path, &body).unwrap();
+    git(
+        &root,
+        &["config", "core.fsmonitor", fsmon.to_str().unwrap()],
+    );
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    let r = root.clone();
+    let exec = thread::spawn(move || {
+        let cfg = autobuild::config::Config::load(&r).unwrap();
+        let gate = CliGate;
+        let mut ctx = FinalizeCtx::cli(&gate);
+        ctx.stop = Some(flag);
+        run_finalization(
+            &mut board(&r),
+            FinalizeEnv {
+                repo_root: &r,
+                config: &cfg,
+            },
+            "child",
+            &ctx,
+        )
+        .unwrap()
+    });
+    assert!(
+        wait_until(Duration::from_secs(30), || fs::read_to_string(&pids)
+            .unwrap_or_default()
+            .split_whitespace()
+            .count()
+            >= 2),
+        "barrier: the cleanliness probe entered the clean filter"
+    );
+    let filter_pids: Vec<i32> = fs::read_to_string(&pids)
+        .unwrap()
+        .split_whitespace()
+        .filter_map(|p| p.parse().ok())
+        .collect();
+    let started = Instant::now();
+    stop.store(true, Ordering::SeqCst);
+    let out = exec.join().unwrap();
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_secs(4),
+        "executor took {took:?} after stop"
+    );
+    assert_eq!(out.status, RunStatus::Interrupted, "{out:?}");
+    for p in filter_pids {
+        assert!(
+            wait_until(Duration::from_secs(5), || pid_dead(p)),
+            "filter pid {p} survived"
+        );
+    }
+    let j = journal(&root);
+    assert_eq!(j.parent_state, "pending");
+    assert!(parent_wakes(&root).is_empty());
+    assert_eq!(lease_row(&root, "worktree-write:parent"), None);
+    assert!(lock_free_eventually(&root));
+    assert!(
+        !fsmon_marker.exists(),
+        "fsmonitor is disabled for the probe"
+    );
+}
+
 // --- Executor death during the parent Git child (R4-2) --------------------------------------------
 
 fn pid_dead(pid: i32) -> bool {

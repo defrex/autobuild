@@ -113,6 +113,11 @@ pub struct InheritLock {
 
 /// A non-interactive `git` command in `dir` (see the module docs for the environment).
 pub fn git_command(dir: &Path, args: &[&str]) -> Command {
+    git_command_with_stop(dir, args, None)
+}
+
+/// [`git_command`] whose `core.sshCommand` probe is itself bounded and stop-aware.
+pub fn git_command_with_stop(dir: &Path, args: &[&str], stop: Option<&AtomicBool>) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir);
     cmd.args(["-c", "credential.interactive=never"]);
@@ -124,25 +129,236 @@ pub fn git_command(dir: &Path, args: &[&str]) -> Command {
     } else {
         cmd.env_remove("GIT_ASKPASS");
     }
-    if std::env::var_os("GIT_SSH_COMMAND").is_none() && !has_core_ssh_command(dir) {
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() && !has_core_ssh_command(dir, stop) {
         cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
     }
     cmd
 }
 
-fn has_core_ssh_command(dir: &Path) -> bool {
-    Command::new("git")
-        .current_dir(dir)
-        .args(["config", "--get", "core.sshCommand"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .is_ok_and(|o| o.status.success() && !o.stdout.trim_ascii().is_empty())
+/// Bound for the `core.sshCommand` probe (a local config read).
+const SSH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether the user configured `core.sshCommand` (then we must not override it with
+/// `GIT_SSH_COMMAND`). Bounded and stop-aware like every other finalizer Git child; a timeout,
+/// stop or failure counts as "not configured".
+fn has_core_ssh_command(dir: &Path, stop: Option<&AtomicBool>) -> bool {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir)
+        .args(["config", "--get", "core.sshCommand"]);
+    run_bounded(
+        cmd,
+        BoundedGit::new(SSH_PROBE_TIMEOUT).with_stop(stop),
+        None,
+    )
+    .is_ok_and(|o| o.success() && !o.stdout.trim().is_empty())
 }
 
 /// Runs `git <args>` in `dir` within `opts`.
 pub fn run_git_bounded(dir: &Path, args: &[&str], opts: BoundedGit<'_>) -> Result<BoundedOutput> {
-    run_bounded(git_command(dir, args), opts, None)
+    run_bounded(git_command_with_stop(dir, args, opts.stop), opts, None)
+}
+
+// --- Bounded local helpers (finalizer cleanup, refresh and parent probes) ----------------------
+
+/// Marker error: a bounded Git operation was interrupted by its `stop` flag. Callers downcast it
+/// to leave the step pending (`Interrupted`) rather than recording a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GitStopped;
+
+impl std::fmt::Display for GitStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("git operation stopped")
+    }
+}
+
+impl std::error::Error for GitStopped {}
+
+/// Whether `err` (anywhere in its chain) is a [`GitStopped`].
+pub fn is_git_stopped(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|e| e.downcast_ref::<GitStopped>().is_some())
+}
+
+/// Default bound for short local probes (`rev-parse`, `show-ref`, `status`, `worktree list`).
+pub const LOCAL_GIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Disables fsmonitor (which may spawn a configured daemon/hook) for read-only probes.
+const NO_FSMONITOR: &[&str] = &["-c", "core.fsmonitor=false"];
+
+fn checked(o: BoundedOutput, what: &str) -> Result<BoundedOutput> {
+    if o.stopped {
+        return Err(GitStopped.into());
+    }
+    if o.timed_out {
+        anyhow::bail!("`git {what}` timed out");
+    }
+    Ok(o)
+}
+
+fn with_quiet<'a>(pre: &[&'a str], args: &[&'a str]) -> Vec<&'a str> {
+    let mut v = pre.to_vec();
+    v.extend_from_slice(args);
+    v
+}
+
+/// Bounded `git status --porcelain` emptiness check (fsmonitor disabled).
+pub fn is_clean_bounded(dir: &Path, opts: BoundedGit<'_>) -> Result<bool> {
+    let o = checked(
+        run_git_bounded(
+            dir,
+            &with_quiet(NO_FSMONITOR, &["status", "--porcelain"]),
+            opts,
+        )?,
+        "status",
+    )?;
+    if !o.success() {
+        anyhow::bail!(
+            "`git status` failed in {}: {}",
+            dir.display(),
+            o.failure_text()
+        );
+    }
+    Ok(o.stdout.trim().is_empty())
+}
+
+/// Bounded `git rev-parse HEAD`.
+pub fn head_sha_bounded(dir: &Path, opts: BoundedGit<'_>) -> Result<String> {
+    let o = checked(
+        run_git_bounded(dir, &["rev-parse", "HEAD"], opts)?,
+        "rev-parse",
+    )?;
+    if !o.success() {
+        anyhow::bail!(
+            "`git rev-parse HEAD` failed in {}: {}",
+            dir.display(),
+            o.failure_text()
+        );
+    }
+    Ok(o.stdout.trim().to_string())
+}
+
+/// Bounded `refs/heads/<branch>` existence check.
+pub fn branch_exists_bounded(repo_root: &Path, branch: &str, opts: BoundedGit<'_>) -> Result<bool> {
+    let o = checked(
+        run_git_bounded(
+            repo_root,
+            &[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ],
+            opts,
+        )?,
+        "show-ref",
+    )?;
+    match o.code {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => anyhow::bail!("`git show-ref` failed for `{branch}`: {}", o.failure_text()),
+    }
+}
+
+/// Bounded `git worktree list --porcelain` (capture sized for many worktrees).
+pub fn list_worktrees_bounded(
+    repo_root: &Path,
+    opts: BoundedGit<'_>,
+) -> Result<Vec<super::WorktreeInfo>> {
+    let mut opts = opts;
+    opts.capture_limit = opts.capture_limit.max(8 * 1024 * 1024);
+    let o = checked(
+        run_git_bounded(repo_root, &["worktree", "list", "--porcelain"], opts)?,
+        "worktree list",
+    )?;
+    if !o.success() {
+        anyhow::bail!(
+            "`git worktree list --porcelain` failed in {}: {}",
+            repo_root.display(),
+            o.failure_text()
+        );
+    }
+    Ok(super::parse_worktree_list_porcelain(&o.stdout))
+}
+
+/// Bounded `git worktree prune`; only a stop is reported (prune is best effort).
+fn prune_worktrees_bounded(repo_root: &Path, opts: BoundedGit<'_>) -> Result<()> {
+    checked(
+        run_git_bounded(repo_root, &["worktree", "prune"], opts)?,
+        "worktree prune",
+    )?;
+    Ok(())
+}
+
+/// Bounded [`super::find_worktree_for_branch`].
+pub fn find_worktree_for_branch_bounded(
+    repo_root: &Path,
+    branch: &str,
+    opts: BoundedGit<'_>,
+) -> Result<Option<std::path::PathBuf>> {
+    for entry in list_worktrees_bounded(repo_root, opts)? {
+        if entry.branch.as_deref() != Some(branch) {
+            continue;
+        }
+        if !entry.path.exists() || entry.prunable {
+            if entry.locked {
+                anyhow::bail!(
+                    "worktree at {} for `{branch}` is locked and missing/prunable on disk",
+                    entry.path.display()
+                );
+            }
+            let _ = prune_worktrees_bounded(repo_root, opts.with_timeout(LOCAL_GIT_TIMEOUT));
+            return Ok(None);
+        }
+        return Ok(Some(entry.path));
+    }
+    Ok(None)
+}
+
+/// Bounded, stop-aware [`super::remove_worktree`] (fsmonitor disabled). A missing worktree is
+/// pruned and tolerated.
+pub fn remove_worktree_bounded(
+    repo_root: &Path,
+    worktree_path: &Path,
+    opts: BoundedGit<'_>,
+) -> Result<()> {
+    let local = opts.with_timeout(opts.timeout.min(LOCAL_GIT_TIMEOUT));
+    if !worktree_path.exists() {
+        return prune_worktrees_bounded(repo_root, local);
+    }
+    let wt_str = worktree_path.to_str().context("non-UTF8 worktree path")?;
+    let o = checked(
+        run_git_bounded(
+            repo_root,
+            &with_quiet(NO_FSMONITOR, &["worktree", "remove", "--force", wt_str]),
+            opts,
+        )?,
+        "worktree remove",
+    )?;
+    if !o.success() {
+        anyhow::bail!("failed to remove worktree `{wt_str}`: {}", o.failure_text());
+    }
+    prune_worktrees_bounded(repo_root, local)
+}
+
+/// Bounded, stop-aware [`super::delete_branch`]. The repository's `reference-transaction` hook
+/// still runs (it observes a real ref deletion), but within the bound: a hung hook is killed
+/// with its process group.
+pub fn delete_branch_bounded(repo_root: &Path, branch: &str, opts: BoundedGit<'_>) -> Result<()> {
+    if !branch_exists_bounded(
+        repo_root,
+        branch,
+        opts.with_timeout(opts.timeout.min(LOCAL_GIT_TIMEOUT)),
+    )? {
+        return Ok(());
+    }
+    let o = checked(
+        run_git_bounded(repo_root, &["branch", "-D", branch], opts)?,
+        "branch -D",
+    )?;
+    if !o.success() {
+        anyhow::bail!("failed to delete branch `{branch}`: {}", o.failure_text());
+    }
+    Ok(())
 }
 
 /// Runs an arbitrary prepared command with the bounded wait/capture/kill loop. With
