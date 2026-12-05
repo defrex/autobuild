@@ -680,7 +680,7 @@ pub const LOCAL_MERGE_GIT_TIMEOUT: Duration = Duration::from_secs(600);
 pub const LOCAL_MERGE_STDOUT_LIMIT: usize = 64 * 1024 * 1024;
 
 /// Lock diagnostics holder for the local merge CLI and its Git children.
-const LOCAL_MERGE_HOLDER: &str = "merge-local";
+pub(crate) const LOCAL_MERGE_HOLDER: &str = "merge-local";
 
 /// Config for every locked local-merge child: no detached auto-gc, no background maintenance and
 /// no fsmonitor daemon, the known long-lived descendants that would otherwise inherit the lock.

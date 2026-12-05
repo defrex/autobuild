@@ -18,7 +18,7 @@ use crate::board::finalize::{
 use crate::board::lifecycle::acquire_lease_tx;
 use crate::board::{Attachment, Board, Build, PostOptions, build_channel_id};
 use crate::git::{self, BoundedGit, FetchOutcome, InheritLock, sync::QUIET_GIT_CONFIG};
-use crate::worktree_lock::WorktreeLock;
+use crate::worktree_lock::{LockDiag, WorktreeLock, describe_holder};
 
 /// What the parent step publishes.
 #[derive(Debug)]
@@ -132,7 +132,8 @@ enum ParentSync {
         lock: Option<WorktreeLock>,
     },
     LockHeld {
-        holder_info: String,
+        /// The lock file's diagnostics at refusal time (informational only).
+        diag: Option<LockDiag>,
     },
     Stopped,
     OwnershipLost(RunStatus),
@@ -171,9 +172,33 @@ fn lock_escalate_secs() -> i64 {
     LOCK_ESCALATE_SECS
 }
 
+/// Holder prefix of a finalizer run's parent lease (and of its lock diag after the hand-off).
+const PARENT_LEASE_HOLDER_PREFIX: &str = "finalize-parent|";
+
 /// The holder of this run's parent lease: unique per executor run, never shared.
 pub fn parent_lease_holder(finalize_token: &str) -> String {
-    format!("finalize-parent|{finalize_token}")
+    format!("{PARENT_LEASE_HOLDER_PREFIX}{finalize_token}")
+}
+
+/// Retry note for a parent worktree lock held by someone else. The trailing parenthetical names
+/// the holder kind from the lock diag; an unknown kind (or no diag) gets none (message only).
+fn lock_held_note(parent_slug: &str, diag: Option<&LockDiag>) -> String {
+    let kind = diag.and_then(|d| {
+        if d.holder.starts_with(PARENT_LEASE_HOLDER_PREFIX) {
+            Some("previous finalizer git child")
+        } else if d.holder == git::LOCAL_MERGE_HOLDER {
+            Some("local merge CLI or its git child")
+        } else if d.holder == "specialist-launch" {
+            Some("specialist launch")
+        } else {
+            None
+        }
+    });
+    let suffix = kind.map(|k| format!(" ({k})")).unwrap_or_default();
+    format!(
+        "parent worktree lock for `{parent_slug}` held by {}{suffix}",
+        describe_holder(diag)
+    )
 }
 
 pub fn parent_lease_resource(parent_slug: &str) -> String {
@@ -238,12 +263,9 @@ pub(super) fn sync_parent(
     Ok(match result {
         ParentSync::Stopped => ParentSyncStep::Stop(RunStatus::Interrupted),
         ParentSync::OwnershipLost(s) => ParentSyncStep::Stop(s),
-        ParentSync::LockHeld { holder_info } => ParentSyncStep::Retry {
+        ParentSync::LockHeld { diag } => ParentSyncStep::Retry {
             backoff_secs: super::PARENT_LOCK_BACKOFF_SECS,
-            note: format!(
-                "parent worktree lock for `{}` held by {holder_info} (previous finalizer git child)",
-                parent.slug
-            ),
+            note: lock_held_note(&parent.slug, diag.as_ref()),
         },
         ParentSync::Synced { new_head } => ParentSyncStep::Publish(ParentPublish {
             headline: Some(format!(
@@ -348,7 +370,7 @@ fn parent_sync(
             release_parent_lease(run.board, resource, holder);
             maybe_escalate_stale_lock(run.board, &repo_root, &parent.slug, run.ctx.guard());
             return Ok(ParentSync::LockHeld {
-                holder_info: WorktreeLock::holder_description(&repo_root, &parent.slug),
+                diag: WorktreeLock::read_diag(&repo_root, &parent.slug),
             });
         }
         Err(e) => {
@@ -732,4 +754,69 @@ fn finish_parent_tx(
     post_all_tx(tx, &posts, now)?;
     complete_if_settled_tx(tx, build_id, now)?;
     Ok(Some(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn diag(holder: &str) -> LockDiag {
+        LockDiag {
+            pid: 42,
+            pgid: 42,
+            started_at: "2026-01-01T00:00:00+00:00".into(),
+            holder: holder.into(),
+        }
+    }
+
+    #[test]
+    fn lock_held_note_finalizer_holder() {
+        let d = diag(&parent_lease_holder("tok"));
+        assert_eq!(
+            lock_held_note("p", Some(&d)),
+            "parent worktree lock for `p` held by pid 42 (pgid 42, finalize-parent|tok, since \
+             2026-01-01T00:00:00+00:00) (previous finalizer git child)"
+        );
+    }
+
+    #[test]
+    fn lock_held_note_merge_local_holder() {
+        let d = diag(git::LOCAL_MERGE_HOLDER);
+        let note = lock_held_note("p", Some(&d));
+        assert_eq!(
+            note,
+            "parent worktree lock for `p` held by pid 42 (pgid 42, merge-local, since \
+             2026-01-01T00:00:00+00:00) (local merge CLI or its git child)"
+        );
+        assert!(!note.contains("finalizer"), "{note}");
+    }
+
+    #[test]
+    fn lock_held_note_specialist_launch_holder() {
+        let d = diag("specialist-launch");
+        let note = lock_held_note("p", Some(&d));
+        assert_eq!(
+            note,
+            "parent worktree lock for `p` held by pid 42 (pgid 42, specialist-launch, since \
+             2026-01-01T00:00:00+00:00) (specialist launch)"
+        );
+        assert!(!note.contains("finalizer"), "{note}");
+    }
+
+    #[test]
+    fn lock_held_note_unknown_or_missing_holder() {
+        let d = diag("something-else");
+        assert_eq!(
+            lock_held_note("p", Some(&d)),
+            "parent worktree lock for `p` held by pid 42 (pgid 42, something-else, since \
+             2026-01-01T00:00:00+00:00)"
+        );
+        // Exact-match kinds: a near miss is not attributed.
+        let d = diag("merge-local-ish");
+        assert!(lock_held_note("p", Some(&d)).ends_with("since 2026-01-01T00:00:00+00:00)"));
+        assert_eq!(
+            lock_held_note("p", None),
+            "parent worktree lock for `p` held by an unknown process"
+        );
+    }
 }

@@ -2413,7 +2413,7 @@ impl Service {
                 match crate::worktree_lock::WorktreeLock::try_acquire(&self.repo_root, &parent.slug)
                 {
                     Ok(Some(lock)) => {
-                        lock.mark_in_process("merge-local");
+                        lock.mark_in_process(git::LOCAL_MERGE_HOLDER);
                         Some(lock)
                     }
                     Ok(None) => {

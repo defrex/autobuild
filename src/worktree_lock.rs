@@ -265,10 +265,14 @@ impl WorktreeLock {
 
     /// Human description of the current holder for refusal messages.
     pub fn holder_description(repo_root: &Path, slug: &str) -> String {
-        Self::read_diag(repo_root, slug)
-            .map(|d| d.describe())
-            .unwrap_or_else(|| "an unknown process".to_string())
+        describe_holder(Self::read_diag(repo_root, slug).as_ref())
     }
+}
+
+/// [`LockDiag::describe`], or `an unknown process` when there is no (parseable) diag.
+pub(crate) fn describe_holder(diag: Option<&LockDiag>) -> String {
+    diag.map(LockDiag::describe)
+        .unwrap_or_else(|| "an unknown process".to_string())
 }
 
 // No `Drop` impl on purpose: dropping the `File` closes this process's fd only. It never calls
@@ -533,5 +537,17 @@ mod tests {
                 drop(lock);
             }
         });
+    }
+
+    #[test]
+    fn describe_holder_falls_back_to_unknown_process() {
+        assert_eq!(describe_holder(None), "an unknown process");
+        let d = LockDiag {
+            pid: 7,
+            pgid: 7,
+            started_at: "t".into(),
+            holder: "merge-local".into(),
+        };
+        assert_eq!(describe_holder(Some(&d)), d.describe());
     }
 }
