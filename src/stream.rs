@@ -1716,6 +1716,15 @@ pub fn parse_transcript_header_session(transcript: &str) -> (Option<String>, Opt
 /// The last non-empty session ID a transcript reveals: the latest stream `Init` record, else
 /// the header's `session_id:` (used by reconciliation to backfill `turn_runs.runner_session_id`).
 pub fn read_transcript_session_id(path: &Path, runner: &str) -> Result<Option<String>> {
+    let (observed, header) = read_transcript_sessions(path, runner)?;
+    Ok(observed.or(header))
+}
+
+/// `(latest Init-record session, header session_id:)` of a transcript, each non-empty or `None`.
+pub fn read_transcript_sessions(
+    path: &Path,
+    runner: &str,
+) -> Result<(Option<String>, Option<String>)> {
     let mut head = String::new();
     File::open(path)
         .with_context(|| format!("failed to open transcript {}", path.display()))?
@@ -1731,7 +1740,7 @@ pub fn read_transcript_session_id(path: &Path, runner: &str) -> Result<Option<St
         } if !id.trim().is_empty() => Some(id.trim().to_string()),
         _ => None,
     });
-    Ok(observed.or(header_session.filter(|s| !s.is_empty())))
+    Ok((observed, header_session.filter(|s| !s.is_empty())))
 }
 
 #[cfg(test)]

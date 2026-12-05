@@ -24,7 +24,7 @@ use crate::board::lifecycle::{
 use crate::board::{Board, TurnRun, now_rfc3339};
 use crate::config::{Config, artifacts_dir};
 use crate::runner::adapter_supports_resume;
-use crate::stream::{TurnFooter, read_authoritative_footer, read_transcript_session_id};
+use crate::stream::{TurnFooter, read_authoritative_footer, read_transcript_sessions};
 
 use super::orphan::{
     LiveMember, OrphanReaper, ProcClassifier, ProcFs, ScanOutcome, Signaller, TurnClass,
@@ -345,9 +345,18 @@ impl Reconciler<'_> {
                 )
             }
         };
-        if turn.runner_session_id.is_none()
-            && let Some(p) = path.as_deref()
-            && let Ok(Some(session)) = read_transcript_session_id(p, &turn.runner)
+        let (observed, header) = match path.as_deref() {
+            Some(p) if p.exists() => {
+                read_transcript_sessions(p, &turn.runner).unwrap_or((None, None))
+            }
+            _ => (None, None),
+        };
+        if turn.proc_pgid.is_none() && observed.is_none() {
+            // Crash before the identity write and no Init record: the CLI never started a
+            // session, so a preassigned ID must not make the turn resumable.
+            board.clear_turn_session_id(&turn.id, self.guard)?;
+        } else if turn.runner_session_id.is_none()
+            && let Some(session) = observed.or(header)
         {
             board.set_turn_session_id(&turn.id, &session, SessionSource::Observed, self.guard)?;
         }

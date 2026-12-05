@@ -576,6 +576,22 @@ impl Board {
         Ok(changed == 1)
     }
 
+    /// Guarded clear of an open turn's session (reconciliation: a turn whose process identity
+    /// was never recorded and whose transcript has no `Init` record never started a session).
+    pub fn clear_turn_session_id(&mut self, turn_id: &str, guard: Option<&str>) -> Result<bool> {
+        let tx = self.write_tx()?;
+        if !supervisor_guard_tx(&tx, guard)? {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "UPDATE turn_runs SET runner_session_id = NULL, session_source = NULL
+             WHERE id = ?1 AND ended_at IS NULL AND runner_session_id IS NOT NULL",
+            params![turn_id],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
     /// Resume-chain depth of `turn_id`: the number of consecutive `resumed_from_turn_id` links
     /// behind it, capped at `cap` (a value of `cap` means "at least `cap`"). `None` means a link
     /// points at a missing turn (never eligible). The recursive query is bounded by `cap`, so it

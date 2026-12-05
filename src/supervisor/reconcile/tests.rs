@@ -788,3 +788,180 @@ fn assume_dead_superseded_by_tick() {
     assert_eq!(e.turn(TURN).outcome_cause.as_deref(), Some("orphaned"));
     let _ = ME;
 }
+
+// --- job_txn crash boundaries (#724 §4) ------------------------------------------------------
+
+fn no_stuck_rows(e: &Env) {
+    assert_eq!(
+        e.count("SELECT COUNT(*) FROM specialist_jobs WHERE status = 'running'"),
+        0,
+        "no stuck running job"
+    );
+    assert_eq!(
+        e.count("SELECT COUNT(*) FROM wakes WHERE status = 'running'"),
+        0,
+        "no stuck running wake"
+    );
+    assert_eq!(
+        e.count("SELECT COUNT(*) FROM turn_runs WHERE ended_at IS NULL AND reconcile_hold IS NULL"),
+        0,
+        "no phantom running turn"
+    );
+}
+
+fn successor_mode(e: &Env, job: &str) -> Option<String> {
+    e.board
+        .conn()
+        .query_row(
+            "SELECT retry_mode FROM specialist_jobs WHERE retry_of_job_id = ?1",
+            [job],
+            |r| r.get(0),
+        )
+        .ok()
+}
+
+#[test]
+fn job_txn_crash_after_claim_before_launch_requeues_the_wake() {
+    let mut e = env();
+    e.board
+        .enqueue_wake("lead:alpha", "timer", Some("build-alpha"), None)
+        .unwrap();
+    e.board
+        .conn()
+        .execute("UPDATE wakes SET status = 'running'", [])
+        .unwrap();
+    e.startup(&Fixture::new(), &RecordingSignaller::new());
+    assert_eq!(
+        e.count(
+            "SELECT COUNT(*) FROM wakes WHERE status = 'pending' AND claimed_by_turn_id IS NULL"
+        ),
+        1
+    );
+    assert_eq!(e.count("SELECT COUNT(*) FROM turn_runs"), 0);
+    no_stuck_rows(&e);
+}
+
+#[test]
+fn job_txn_crash_after_launch_before_spawn_is_orphaned_and_not_resumable() {
+    let mut e = env();
+    let job = e.coder_turn(TURN, 500, Some("11111111-2222-4333-8444-555555555555"));
+    // Undo the identity write and the transcript: the crash happened before spawn.
+    e.board
+        .conn()
+        .execute(
+            "UPDATE turn_runs SET proc_pgid = NULL, proc_starttime = NULL, proc_boot_id = NULL",
+            [],
+        )
+        .unwrap();
+    fs::remove_file(e.transcript(TURN)).unwrap();
+    e.startup(&Fixture::new(), &RecordingSignaller::new());
+    let t = e.turn(TURN);
+    assert_eq!(t.outcome_cause.as_deref(), Some("orphaned"));
+    assert!(t.runner_session_id.is_none(), "preassigned ID cleared");
+    assert_eq!(e.job_status(&job), "interrupted");
+    assert_eq!(
+        successor_mode(&e, &job).as_deref(),
+        Some("fresh_continuation"),
+        "no session was ever started, so no resume"
+    );
+    no_stuck_rows(&e);
+}
+
+#[test]
+fn job_txn_crash_after_spawn_before_identity_write_kills_by_tag_and_backfills_init() {
+    let mut e = env();
+    let job = e.coder_turn(TURN, 500, None);
+    e.board
+        .conn()
+        .execute(
+            "UPDATE turn_runs SET proc_pgid = NULL, proc_starttime = NULL",
+            [],
+        )
+        .unwrap();
+    fs::write(
+        e.transcript(TURN),
+        "# Autobuild Turn Transcript\n=== STREAM ===\nout| {\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cl_init\",\"model\":\"m\"}\n",
+    )
+    .unwrap();
+    e.board
+        .conn()
+        .execute("UPDATE turn_runs SET runner = 'claude'", [])
+        .unwrap();
+    let fx = Fixture::new().with(900, p(900, 1500, true));
+    let fx2 = Arc::clone(&fx);
+    let sig = RecordingSignaller::with_effect(move |m, _| fx2.remove(m.pid));
+    let report = e.startup(&fx, &sig);
+    assert_eq!(report.killed.len(), 1, "tag-only scan found the orphan");
+    let t = e.turn(TURN);
+    assert_eq!(t.outcome_cause.as_deref(), Some("orphaned"));
+    assert_eq!(
+        t.runner_session_id.as_deref(),
+        Some("cl_init"),
+        "Init backfill"
+    );
+    assert_eq!(e.job_status(&job), "interrupted");
+    no_stuck_rows(&e);
+}
+
+fn footer(interrupted: Option<&str>, timed_out: bool, exit_code: i32) -> String {
+    TurnFooter {
+        spawn_error: None,
+        interrupted: interrupted.map(str::to_string),
+        cancel: None,
+        exit_code,
+        timed_out,
+        duration_ms: 7,
+        ended: now_rfc3339(),
+    }
+    .render()
+}
+
+#[test]
+fn job_txn_crash_after_shutdown_footer_before_completion_keeps_interrupted_semantics() {
+    let mut e = env();
+    let job = e.coder_turn(TURN, 500, Some("sess-1"));
+    fs::write(
+        e.transcript(TURN),
+        format!(
+            "# Autobuild Turn Transcript\n=== STREAM ===\nout| x\n{}",
+            footer(Some("shutdown"), true, 143)
+        ),
+    )
+    .unwrap();
+    e.startup(&Fixture::new(), &RecordingSignaller::new());
+    let t = e.turn(TURN);
+    assert_eq!(t.outcome.as_deref(), Some("interrupted"));
+    assert_eq!(t.outcome_cause.as_deref(), Some("shutdown"));
+    assert_eq!(e.job_status(&job), "interrupted");
+    assert!(successor_mode(&e, &job).is_some(), "automatic successor");
+    assert_eq!(
+        e.count("SELECT COUNT(*) FROM wakes WHERE reason = 'specialist_done'"),
+        0
+    );
+    no_stuck_rows(&e);
+}
+
+#[test]
+fn job_txn_completion_never_committed_after_timeout_footer_keeps_completion_semantics() {
+    let mut e = env();
+    let job = e.coder_turn(TURN, 500, Some("sess-1"));
+    fs::write(
+        e.transcript(TURN),
+        format!(
+            "# Autobuild Turn Transcript\n=== STREAM ===\nout| x\n{}",
+            footer(None, true, 124)
+        ),
+    )
+    .unwrap();
+    e.startup(&Fixture::new(), &RecordingSignaller::new());
+    e.startup(&Fixture::new(), &RecordingSignaller::new());
+    let t = e.turn(TURN);
+    assert_eq!(t.outcome.as_deref(), Some("timed_out"));
+    assert_ne!(e.job_status(&job), "running");
+    assert_eq!(
+        e.count("SELECT COUNT(*) FROM wakes WHERE reason = 'specialist_done'"),
+        1,
+        "exactly one wake, even after repeated reconciliation"
+    );
+    no_stuck_rows(&e);
+}
