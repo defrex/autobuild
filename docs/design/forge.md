@@ -227,20 +227,131 @@ While watching (`watch.start` active), the adapter pushes factual JSON-RPC notif
 
 ## 5. Consistent Landing Surface, Auto-Finalization & Remote Ref Sync
 
-### 5.1 Shared Idempotent Finalization (`finalize_merged_build`)
-Both local merges, immediate `pr.merge` landings, `event.pr_merged` auto-finalizations, and `ab merge complete` share one idempotent finalization path:
+### 5.1 Shared Durable Finalization (`finalize_merged_build`)
+Local merges, immediate `pr.merge` landings, `event.pr_merged` auto-finalizations, and `ab merge complete` all share one durable, resumable finalization path (`src/finalize/`):
 
-1. **Idempotency:** If the Build is already `merged`, return cleanly without duplicate posts or errors.
-2. **Drain pending work:** Cancel queued `specialist_jobs`, drain pending `lead:<slug>` wakes, and cancel pending build timers.
-3. **Commit Board state:** Mark Build `merged` (recording `merge_approved_by` / `merge_approved_sha` / `merge_approved_at` if not already recorded, and `pr_state = 'merged'` if PR-backed), and release `ticket:<id>` (and `merge:<target_branch>` if held).
-4. **Active-turn-safe worktree & branch cleanup:**
-   - If a specialist or lead turn is actively running in `.autobuild/worktrees/<slug>` when an external `event.pr_merged` arrives, signal the active turn to terminate cleanly (bounded grace, same process-group teardown as abort/shutdown) before removing the worktree so an in-flight process is never left writing into a deleted directory.
-   - Remove `.autobuild/worktrees/<slug>` and local branch `ab/<slug>` (recording any cleanup error as a non-fatal warning rather than rolling back `merged` status).
-5. **Ticket transition:** Mark the linked ticket `done` (via local Board or external ticket adapter; adapter failure never rolls back a landed merge, per [`design/tickets.md`](tickets.md) §4.2).
-6. **Best-effort local target ref refresh & parent bookkeeping:**
-   - For remote PR merges targeting a remote-tracked branch (not a local-only parent branch), best-effort run `git fetch origin <target_branch>` and fast-forward local `<target_branch>` if it is clean and not checked out dirty (non-fatal warning if skipped or offline).
-   - If `<target_branch>` belongs to an active parent Integration Branch build, run parent integration bookkeeping (updating parent `head_sha`, invalidating stale verification, waking `@lead:<parent>`).
-7. **Post notices:** Post confirmation to `#merges` and `#build-<slug>`.
+`finalize_merged_build` = **commit** (one atomic Board transaction) + **executor** (`run_finalization`) over a durable journal row.
+
+#### 5.1.1 Commit and journal
+One `BEGIN IMMEDIATE` transaction does all of the following:
+- CAS-marks the Build `merged` (`status NOT IN ('merged','aborted')` picks exactly one committer when a CLI and an event race);
+- records `merge_approved_by/sha/at` with `COALESCE`, so a queued approver and its verified SHA survive `event.pr_merged`. External merges record `forge:<merged_by|external>` only when no approver was recorded;
+- sets `pr_state = 'merged'` when PR-backed;
+- releases `ticket:<id>` and `merge:<target_branch>`;
+- drains pending work: queued specialist jobs are cancelled, `lead:<slug>` wakes (including running-unstamped ones) are retired, and build timers are cancelled;
+- inserts the `build_finalizations` journal row.
+
+The journal row records the **durable inputs**, so a resumed executor never re-derives them from mutable state:
+- `source` (`local_merge` | `forge_merge` | `forge_event` | `merge_complete`), `actor`, `target_branch`, `parent_build_id`, `pr_number`, `merged_by`;
+- `merged_sha` + `sha_kind` (below);
+- `approval_context_json` (the approval that authorized the landing);
+- `owed_intake_json` (tickets whose `#intake` announcement this landing owes).
+
+It also holds one `*_state` column per post-commit step (`pending` → `done` | `skipped` | `failed`), plus `cleanup_result`, `parent_result`, `ticket_attempts`, `next_attempt_at`, `last_error` and `completed_at`. Builds merged before the table existed have no row and count as completely finalized.
+
+**`merged_sha` / `sha_kind` (A5):**
+
+| `sha_kind` | When | `builds.head_sha` overwritten? |
+| :--- | :--- | :--- |
+| `local_merge_commit` | Local Git merge | Yes |
+| `forge_merge_commit` | Forge reported `merge_commit_sha` | Yes |
+| `pr_head_fallback` | No merge commit; `pr_head_sha` or verified HEAD used | No |
+| `build_head_fallback` | Only the build's recorded `head_sha` is known | No |
+| `forced` | `merge complete --force` with nothing known (`merged_sha = NULL`) | No |
+
+Notices for the fallback kinds say "landed (head `<sha10>`; the forge did not report a merge commit, so a squash/rebase landing SHA may differ)". Certainty is never invented.
+
+#### 5.1.2 Steps
+After the commit, the executor runs each owed step **once**, in order. Each step is idempotent, and its Board side is a compare-and-set on its `*_state` column inside the same guarded, claim-checked transaction as any message it posts. So posts are exactly-once, and a crash leaves either nothing (rollback) or a resumable row.
+
+1. **`cleanup`:** removes `.autobuild/worktrees/<slug>` and local `ab/<slug>`, gated by the fail-closed cleanup gate (§5.1.4). Missing targets are tolerated. Git errors are recorded in `cleanup_result` as warnings; they never roll back `merged`.
+2. **`ticket`:** marks the linked ticket `done`, via the local Board or the external ticket adapter ([`design/tickets.md`](tickets.md) §4.2).
+   - Adapter failures retry up to 3 attempts with `30s·2^(n-1)` backoff (`next_attempt_at`), then mark the step `failed` with a notice. They never roll back the landing.
+   - CLI runs exhaust the remaining attempts inline.
+3. **`refresh`:** best-effort local target ref refresh (§5.4 machinery, `RefreshOnly`) for remote landings on a remote-tracked target. Any ref move happens only after a guarded authorization tx (§5.1.5).
+4. **`parent`:** A6 parent integration sync (§5.1.6) when the target is an active parent Integration Branch.
+5. **`intake`:** announces each owed ticket that is still eligible against the **current** row and config. Once-only comes from the CAS.
+6. **`notices`:** posts confirmation to `#merges` and `#build-<slug>`, rendering the actual `cleanup_result` (removed, or finished with warnings). If cleanup was deferred, the notice says so and names the turns. A follow-up notice is posted when deferred cleanup completes.
+
+When every step is settled, `completed_at` is set. A duplicate trigger on a **complete** (or absent) journal is a silent no-op (`already_finalized`). On an **incomplete** journal it resumes the executor, so a duplicate never suppresses pending effects (A4).
+
+#### 5.1.3 Executors, claims, and recovery
+- **Per-run claim:** an executor first takes the `finalize:<slug>` claim lease (TTL 120s, renewed by every step tx) under a per-run token:
+  - `finalize|<supervisor-holder>|<nonce>` for the Supervisor finalizer;
+  - `finalize-cli|<pid>|<nonce>` for CLI processes.
+
+  A second executor finds the claim held and reports the finalization as in progress.
+- **Interruption:** on `stop` (shutdown, adapter reload) or loss of the claim or Supervisor ownership, a step returns `Interrupted`. It stays `pending` and is not counted as a failure.
+- **Recovery:** every incomplete row is resumed by:
+  - Supervisor startup reconciliation (after R1/R2, synchronously, and shutdown-aware);
+  - the Supervisor **finalizer thread** (1s poll; honours `next_attempt_at` backoff);
+  - any CLI retry (`ab merge complete`, `ab merge approve` on a merged build) or a duplicate `event.pr_merged`.
+- **Ownership-guarded writes (B3):** every Supervisor-originated forge-routing or finalization write verifies the Supervisor holder **inside** its transaction. A fenced Supervisor writes nothing. Destructive Git runs only after a guarded authorization tx that also renews the claim.
+  - **Residual window:** between the authorization tx and the Git child for the merged build's own worktree and branch. It is harmless: the build is merged, launches are refused (`BuildFinished`), and the effects are idempotent.
+  - Parent writes are fenced differently (§5.1.6).
+
+#### 5.1.4 Fail-closed cleanup gate (A2, B2)
+Cleanup never removes a worktree an open turn might still be writing into:
+
+| Executor | Open turn rows for the build | Action |
+| :--- | :--- | :--- |
+| Any | None | Cleanup runs (after a guarded tx that sees zero open rows) |
+| CLI (`CliGate`) | Any (active, held, or unowned) | Defer; the notice names the turns; the Supervisor finalizer resumes |
+| Supervisor | Ours, registered worker | Cancel (`build-merged` cause, bounded TERM→KILL grace); defer this pass |
+| Supervisor | Ours, launch committed but worker not registered | `WorkerRegistry::preempt` tombstone (bounded, never evicted); defer |
+| Supervisor | Held for reconciliation, or another holder / unowned | Left to reconciliation; defer |
+
+Termination is asynchronous: the tick, the forge loop and shutdown never wait on it. The launch tx refuses merged and aborted builds (`BuildFinished`), which closes the dispatch race. `merge complete` and `event.pr_merged` never refuse because of held turns; they defer cleanup instead (A12).
+
+#### 5.1.5 Destructive Git authorization
+Every ref- or worktree-moving Git operation in a step (`cleanup`, `refresh`, `parent`) first fires `BeforeDestructiveGit(<step>)` and commits a guarded authorization tx (Supervisor holder + claim). If authorization fails, the step is `Interrupted`; it never proceeds on stale ownership.
+
+#### 5.1.6 Parent integration sync (A6, R3-3, R4-1, R4-2)
+When a remote PR landing targets an active parent Integration Branch (`ab/<parent>`), the `parent` step fast-forwards the parent's local worktree to the landed remote branch, but only when that is provably safe:
+
+1. **Fetch** `origin/<parent-branch>` (bounded Git, §5.1.7).
+2. **Fence tx A:** checks the claim and that no held parent turn exists, then acquires `worktree-write:<parent>` under the per-run holder `finalize-parent|<token>` (TTL 120s).
+3. **Worktree `flock`:** takes `.autobuild/locks/worktree-<parent>.lock` (`flock(LOCK_EX|LOCK_NB)`).
+   - If it is held, the step releases the lease and retries in 5s.
+   - A lock held for longer than 120s produces one deduplicated `@director` notice in `#escalations` naming the recorded holder. Autobuild never signals that pid itself.
+4. **Checks:** the parent worktree must be clean (otherwise `dirty`) and fast-forwardable (otherwise `diverged`).
+5. **Fence tx B:** renews the lease, then runs a bounded `git merge --ff-only` with hooks, auto-gc, maintenance and fsmonitor disabled. The `flock` fd is **inherited by the Git child**, and the executor closes its own copy after spawn. Then HEAD is read and verified.
+6. **Publish**, in one fence tx:
+   - **P-held:** used for `synced`, and for `dirty`, `diverged` and `git_failed`, which are reached after the lease was acquired. It re-verifies the Supervisor holder, the claim and the parent lease, records the result, and deletes the lease (holder-checked) in the same tx.
+   - **P-free:** used for `busy`, `held`, `fetch_failed`, `missing_remote` and `unsupported`, which are reached before acquisition. It verifies only the Supervisor holder and the claim, and never touches another holder's parent lease.
+   - On ownership loss it publishes nothing and the step stays pending.
+
+**Outcomes:**
+- **`synced`:** the parent `head_sha` is set to the verified local HEAD, verification is invalidated, and `@lead:<parent>` is woken with "Child build … merged into `<branch>` at `<sha>` (parent worktree fast-forwarded)."
+- **Any skip:** verification is still invalidated, and the parent Lead is woken with the skip reason plus "Run `git pull --ff-only origin <branch>` in the parent worktree, then re-run `ab verify`." The parent `head_sha` is **not** touched, and nothing claims that the remote SHA is the local HEAD.
+- Non-Unix hosts take the P-free `unsupported` path.
+
+**The worktree `flock` (R4-2)** is the kernel-level exclusion between the parent sync's Git child and every other parent-worktree writer:
+- the Supervisor takes it at write-specialist launch ([runtime.md](runtime.md) §2), holding it only across the launch tx;
+- the local merge CLI takes it while merging into a parent.
+
+Because the Git child inherits the lock, a Git child that outlives a SIGKILLed or SIGSTOPped executor still excludes writers until it exits. The lock never depends on executor liveness or a TTL. `WorktreeLock` drop closes the fd and never calls `LOCK_UN`, and the lock file is never unlinked. Pid, pgid and start time are written to the lock file only as diagnostics; contention is decided by `flock` alone.
+
+**Documented limits:**
+- A descendant of the Git child that closes its inherited fds and outlives Git is not excluded. Disabling hooks, auto-gc, maintenance and fsmonitor removes the known sources of such descendants.
+- The pre-existing local-merge CLI path holds the lock in-process, so its own Git children do not inherit it. If that CLI process dies, the lock is released even if a Git child survives. This was not widened here and is tracked as a follow-up.
+- The lock serializes Autobuild writers only; it does not stop a human editing the worktree. It makes no claim of process-tree-wide exclusion.
+
+#### 5.1.7 Bounded Git
+Every network-capable or worktree-moving Git call in finalization and target sync uses `run_git_bounded`:
+- its own process group, with a non-interactive environment: `GIT_TERMINAL_PROMPT=0`, a `/bin/false` askpass, `credential.interactive=never`, and `ssh -o BatchMode=yes` unless the user configured an SSH command;
+- a hard timeout (20s for fetch, 30s for the parent ff) and stop-awareness, with group TERM, then KILL after 1s, then reap;
+- capture of the head and tail of each stream, capped at 64 KiB;
+- drain joins bounded to 1s.
+
+#### 5.1.8 Forge-sourced text, outage alerts, and the tracked set
+- **`ForgeText` (A8):** every forge-sourced string interpolated into a Board post goes through the `ForgeText` newtype, which neutralizes `@` so it can never parse as a mention or enqueue a wake. This covers titles, logins, check names, URLs, excerpts, `changes`, diagnostic codes and messages, and adapter error text. Excerpts are capped at 500 chars and check lists at 10. Only core-literal mentions remain.
+- **Outage alerts (A7):** there are three independent in-memory episodes: `unreachable`, `rate_limited` and `auth`. Each alerts `#escalations` once per episode, so an ongoing outage cannot mask a new auth failure. `upstream_recovered` closes all open episodes and posts one recovery note naming them. A restart may re-alert once per condition.
+- **Tracked set (B4):** the Supervisor polls the set of PR-linked active builds and sends `watch.set_tracked`. That request is id-correlated and must be acknowledged within 10s. On failure or timeout the watch is restarted with the full set, and the applied set changes only on an acknowledged call. Three consecutive failures produce one `#escalations` notice.
+- **Event semantics:**
+  - `event.pr_updated` with `state = merged` only caches state; only `event.pr_merged` finalizes (A3).
+  - Unmatched events, and events for aborted builds, are logged (deduplicated) and dropped (A4).
+  - Forge-event notices are authored by `system` and do not wake the Director or Leads.
 
 ### 5.2 `ab merge approve <slug>`
 ```text
@@ -256,16 +367,31 @@ Always enforces Director/User identity, no held orphaned turns, active-children 
   - If `pr.merge` returns `merged` or `already_merged`: runs `finalize_merged_build` immediately.
   - If `pr.merge` returns `queued` (GitHub auto-merge / Merge Queue): records `merge_approved_by`, `merge_approved_sha`, `merge_approved_at`, sets stage `merging`, releases `merge:<target_branch>`, and posts to `#merges`; finalization runs automatically when `event.pr_merged` arrives.
 
+Additional rules:
+- **Held-turn guard (A12):** `merge_preflight` refuses when a turn on the build is held for reconciliation. It also refuses when the target is an active parent's branch and that parent has a held turn, since the local merge or the A6 sync writes the parent.
+- **`--method` / `--auto` on the local path (A10):** `--local` combined with either flag is a CLI conflict. When the local path is chosen implicitly (local provider, or no linked PR), the flags are ignored with a warning.
+- **Already merged:** on a build that is already `merged`, `approve` resumes an incomplete journal (`outcome = already_merged`, `resumed = true`) or reports the completed one. It never merges twice.
+- **JSON response (A9):** `merged_sha` is `null` for `queued` and for a forge landing with no known SHA. The response also carries `outcome` (`merged` | `queued` | `already_merged`), `path` (`local` | `forge`), `pr_number`, `merged_sha_kind`, `cleanup_deferred`, `resumed` and `warnings`.
+- **Local merge into a parent:** the local merge path takes the parent's `worktree-write:<parent>` lease and then the parent worktree `flock` (Unix). If the lock is held, it releases both the `merge:` and the parent lease and fails with an error naming the lock holder. The merge itself then delegates to `finalize_merged_build` ([runtime.md](runtime.md) §3).
+
 ### 5.3 `ab merge complete <slug> [--force]`
 Manual Director/User fallback for a PR that merged externally while `ab up` was offline (or after a direct `gh pr merge`):
 - Queries `pr.get` on the forge adapter to confirm the PR is `merged` (unless `--force` is passed for offline/manual reconciliation).
 - Runs `finalize_merged_build` and posts confirmation to `#merges` and `#build-<slug>`.
+- Never refuses because of held or active turns; it defers cleanup instead (§5.1.4).
+- On an already-merged build with an incomplete journal, it **resumes** the executor (`resumed = true`). On a complete journal it is a no-op that reports `already_merged`. If another executor holds the `finalize:<slug>` claim, it fails with "finalization of `<slug>` is in progress".
 
 ### 5.4 Best-Effort Remote Target Sync on `ab build start`
 When `[forge].provider != "local"` and `<target_branch>` is not an active local integration branch (`ab/<parent>`):
 - `ab build start` performs a bounded, best-effort `git fetch origin <target_branch>`.
 - If `origin/<target_branch>` is strictly ahead of local `<target_branch>` (fast-forwardable), the new worktree roots from `origin/<target_branch>` (and local `<target_branch>` is fast-forwarded if not checked out dirty).
 - If `origin` is unreachable (offline / GitHub outage) or `<target_branch>` does not exist on `origin`, `ab build start` records a non-fatal warning and roots cleanly from local `<target_branch>`.
+- Implementation details:
+  - The fetch is bounded (§5.1.7, 20s) and writes only `refs/remotes/origin/<target_branch>`.
+  - When `origin` is strictly ahead, a target that is not checked out is fast-forwarded with a CAS `update-ref`, and a clean checked-out target uses `merge --ff-only`. A dirty checkout is left behind, with a warning, and the worktree still roots from `origin/<target_branch>`.
+  - A locally-ahead target roots from local silently. A diverged target roots from local, with a warning.
+- Warnings are printed to stderr by `ab build start` and quoted in the build kickoff as `> **Warning:**`.
+- The finalizer `refresh` step (§5.1.2) reuses the same machinery in refresh-only mode, gated by destructive-Git authorization.
 
 ---
 

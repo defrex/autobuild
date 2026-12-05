@@ -249,7 +249,7 @@ pub struct MergeApproveResponse {
     pub parent_build_slug: Option<String>,
     pub parent_verify_invalidated: bool,
     pub parent_update_error: Option<String>,
-    /// Cleanup was deferred because a turn for the build is still open (forge.md §5.3).
+    /// Cleanup was deferred because a turn for the build is still open (forge.md §5.1.4).
     #[serde(default)]
     pub cleanup_deferred: bool,
     /// This call resumed an incomplete finalization journal.

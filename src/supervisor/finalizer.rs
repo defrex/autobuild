@@ -1,4 +1,4 @@
-//! Supervisor finalizer (T-63, `docs/design/forge.md` §5.5): resumes every incomplete
+//! Supervisor finalizer (T-63, `docs/design/forge.md` §5.1.3): resumes every incomplete
 //! `build_finalizations` journal row at startup and continuously afterwards, with the
 //! Supervisor's cleanup gate (cancel/tombstone our own turns, never touch held or foreign ones).
 
