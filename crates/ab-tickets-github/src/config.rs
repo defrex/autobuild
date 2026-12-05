@@ -171,11 +171,6 @@ impl AdapterConfig {
                     .push(format!("[tickets].{key}: {}", e.message));
             }
         }
-        if cfg.ready_assignee.as_deref() == Some("me") {
-            report.warnings.push(
-                "[tickets].ready_assignee = \"me\": core `#intake` compares ready_assignee literally against assignee logins, so no ticket becomes eligible; set a literal GitHub login (tickets.md §5.4 [OPEN])".to_string(),
-            );
-        }
 
         (
             Self {
@@ -395,13 +390,14 @@ mod tests {
         assert_eq!(cfg.create_assignee.as_deref(), Some("me"));
         assert_eq!(cfg.ready_assignee.as_deref(), Some("octocat"));
 
-        let (_, report) = AdapterConfig::from_init(&params(AdapterInitConfig {
+        // `me` is resolved at `initialize` (InitializeResult.authenticated_user), so it is
+        // neither an error nor a warning.
+        let (cfg, report) = AdapterConfig::from_init(&params(AdapterInitConfig {
             ready_assignee: Some("me".into()),
             ..Default::default()
         }));
-        assert!(report.errors.is_empty());
-        assert_eq!(report.warnings.len(), 1);
-        assert!(report.warnings[0].contains("literally"), "{report:?}");
+        assert_eq!(report, ConfigReport::default());
+        assert_eq!(cfg.ready_assignee.as_deref(), Some("me"));
 
         let (_, report) = AdapterConfig::from_init(&params(AdapterInitConfig {
             create_assignee: Some("-bad".into()),

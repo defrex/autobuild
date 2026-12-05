@@ -160,9 +160,91 @@ fn initialize_reports_config_problems_as_warnings() {
         "ready_assignee": "me",
     }));
     let warnings: Vec<String> = serde_json::from_value(r["warnings"].clone()).unwrap();
-    assert_eq!(warnings.len(), 2, "{warnings:?}");
-    assert!(warnings[0].contains("compares ready_assignee literally"));
-    assert!(warnings[1].contains("ready_labels entry `autobuild:ready`"));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("ready_labels entry `autobuild:ready`"));
+    // An invalid configuration never resolves `me` (no HTTP).
+    assert!(r.get("authenticated_user").is_none(), "{r}");
+    assert_eq!(t.requests(), 0);
+}
+
+#[test]
+fn initialize_resolves_ready_assignee_me_to_authenticated_user() {
+    let mut t = harness(MockRepo::new()); // viewer = octocat
+    let r = t.init(json!({"ready_assignee": "me"}));
+    assert_eq!(r["authenticated_user"], "octocat", "{r}");
+    assert_eq!(r["warnings"], json!([]));
+    assert_eq!(lock(&t.mock).requests("GET", "/user").len(), 1);
+    assert_eq!(t.requests(), 1, "only GET /user");
+}
+
+#[test]
+fn initialize_omits_authenticated_user_unless_ready_assignee_is_me() {
+    for config in [
+        json!({"ready_assignee": "alice"}),
+        json!({"create_assignee": "me"}),
+        json!({}),
+    ] {
+        let mut t = harness(MockRepo::new());
+        let r = t.init(config.clone());
+        assert!(r.get("authenticated_user").is_none(), "{config}: {r}");
+        assert_eq!(r["warnings"], json!([]), "{config}");
+        assert_eq!(t.requests(), 0, "{config}: initialize performs no HTTP");
+    }
+}
+
+#[test]
+fn initialize_warns_when_me_cannot_be_resolved() {
+    let mut mock = MockRepo::new();
+    mock.viewer = None; // GET /user -> 404 (e.g. a GitHub App token)
+    let mut t = harness(mock);
+    let r = t.init(json!({"ready_assignee": "me"}));
+    assert!(r.get("authenticated_user").is_none(), "{r}");
+    let warnings: Vec<String> = serde_json::from_value(r["warnings"].clone()).unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("ready_assignee = \"me\" could not be resolved"),
+        "{warnings:?}"
+    );
+    assert!(warnings[0].contains("literal login"), "{warnings:?}");
+
+    // Missing credentials: the gate fails without HTTP; still only a warning.
+    let mut t = harness_env(MockRepo::new(), &[]);
+    let r = t.init(json!({"ready_assignee": "me"}));
+    assert!(r.get("authenticated_user").is_none(), "{r}");
+    assert_eq!(r["warnings"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(t.requests(), 0);
+}
+
+#[test]
+fn ready_list_after_initialize_uses_memoized_identity() {
+    let mut mock = MockRepo::new();
+    mock.viewer = Some("alice".into());
+    let a = mock.add_open("a", &["autobuild:ready", "groomed"]);
+    mock.assign(a, &["alice"]);
+    let b = mock.add_open("b", &["autobuild:ready", "groomed"]);
+    mock.assign(b, &["ALICE"]);
+    let c = mock.add_open("c", &["autobuild:ready", "groomed"]);
+    mock.assign(c, &["bob"]);
+    let d = mock.add_open("d", &["autobuild:ready", "groomed"]);
+    mock.assign(d, &["me"]);
+    let mut t = harness(mock);
+    let r = t.init(json!({"ready_assignee": "me", "ready_labels": ["groomed"]}));
+    assert_eq!(r["authenticated_user"], "alice", "{r}");
+
+    let list = t.ok("ticket.list", json!({"status": "ready"}));
+    let mut ids: Vec<String> = list["tickets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap().to_string())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, [format!("#{a}"), format!("#{b}")]);
+    assert_eq!(
+        lock(&t.mock).requests("GET", "/user").len(),
+        1,
+        "initialize's GET /user is memoized and reused by the ready listing"
+    );
 }
 
 #[test]

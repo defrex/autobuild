@@ -84,7 +84,7 @@ impl E {
     }
 
     fn list(&self, status: Option<&str>, include_closed: bool) -> TicketListResult {
-        self.client().list(status, include_closed).unwrap()
+        self.client().list(status, include_closed).unwrap().value
     }
 
     fn statuses(&self, include_closed: bool) -> Vec<(String, String)> {
@@ -96,7 +96,7 @@ impl E {
     }
 
     fn get(&self, id: &str) -> Option<WireTicket> {
-        self.client().get(id).unwrap().ticket
+        self.client().get(id).unwrap().value.ticket
     }
 
     fn get_status(&self, id: &str) -> String {
@@ -104,11 +104,11 @@ impl E {
     }
 
     fn update(&self, p: TicketUpdateParams) -> anyhow::Result<WireTicket> {
-        self.client().update(&p).map(|r| r.ticket)
+        self.client().update(&p).map(|r| r.value.ticket)
     }
 
     fn create(&self, p: TicketCreateParams) -> anyhow::Result<WireTicket> {
-        self.client().create(&p).map(|r| r.ticket)
+        self.client().create(&p).map(|r| r.value.ticket)
     }
 
     fn writes(&self) -> usize {
@@ -385,11 +385,11 @@ fn e2e_prs_excluded() {
         r.tickets.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
         ["#2"]
     );
-    let g = e.client().get("#1").unwrap();
+    let g = e.client().get("#1").unwrap().value;
     assert!(g.ticket.is_none());
     assert_eq!(g.diagnostics, s(&["#1 is a pull request"]));
     assert_eq!(g.resolved_id.as_deref(), Some("#1"));
-    let g = e.client().get("2").unwrap();
+    let g = e.client().get("2").unwrap().value;
     assert_eq!(g.ticket.unwrap().id, "#2");
     assert_eq!(g.resolved_id.as_deref(), Some("#2"));
 }
@@ -1153,9 +1153,9 @@ fn e2e_primitives_through_the_stdio_bridge() {
     }
 
     let c = e.client();
-    let r = c.add_blocker("#3", "#2").unwrap();
+    let r = c.add_blocker("#3", "#2").unwrap().value;
     assert_eq!(r.ticket.blocked_by, s(&["#1", "#2"]));
-    let r = c.remove_blocker("#3", "#1").unwrap();
+    let r = c.remove_blocker("#3", "#1").unwrap().value;
     assert_eq!(r.ticket.blocked_by, s(&["#2"]));
     assert!(
         e.mock()

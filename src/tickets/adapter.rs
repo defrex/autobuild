@@ -27,7 +27,6 @@ pub(crate) use crate::adapter_host::{StdoutMsg, read_bounded_line, strip_inherit
 use crate::config::{Config, TicketsConfig};
 #[cfg(test)]
 use crate::proc_group::{GroupChild as AdapterProcess, LeaderState};
-use crate::tickets::build_init_config;
 use crate::tickets::protocol::{
     AdapterEvent, Capabilities, EmptyParams, InitializeParams, InitializeResult, JsonRpcError,
     METHOD_TICKET_ADD_BLOCKER, METHOD_TICKET_CREATE, METHOD_TICKET_GET, METHOD_TICKET_LIST,
@@ -36,6 +35,7 @@ use crate::tickets::protocol::{
     TicketGetParams, TicketGetResult, TicketListParams, TicketListResult, TicketUpdateParams,
     TicketUpdateResult, TicketValidateParams, TicketValidateResult, error_code_name,
 };
+use crate::tickets::{build_init_config, effective_tickets_config};
 
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -212,6 +212,16 @@ fn enforce_update_capabilities(
     Ok(())
 }
 
+/// An operation result paired with the session's **effective** [`TicketsConfig`]
+/// ([`effective_tickets_config`]): `ready_assignee = "me"` resolved from this session's
+/// `initialize`. Callers that evaluate ready eligibility (mirror write-throughs) must use
+/// `tickets`, never the raw `[tickets]` config.
+#[derive(Debug, Clone)]
+pub struct Resolved<T> {
+    pub value: T,
+    pub tickets: TicketsConfig,
+}
+
 /// Short-lived JSON-RPC 2.0 client for CLI / `Service` ticket operations.
 ///
 /// Each RPC spawns an adapter child process (`initialize` -> capability check -> single RPC ->
@@ -251,7 +261,10 @@ impl TicketAdapterClient {
         self
     }
 
-    fn execute_session<R, F>(&self, op: F) -> Result<(InitializeResult, R)>
+    /// Runs one session. The effective config is computed from `initialize` **before** `op`, so
+    /// an unresolved `ready_assignee = "me"` fails the session (and kills the adapter's process
+    /// group) before any operation RPC — in particular before any write — is sent.
+    fn execute_session<R, F>(&self, op: F) -> Result<(InitializeResult, Resolved<R>)>
     where
         F: FnOnce(&InitializeResult, &adapter_host::SessionIo<'_>) -> Result<R>,
     {
@@ -271,11 +284,19 @@ impl TicketAdapterClient {
                 timeout: self.timeout,
                 stop: self.stop.as_deref(),
             },
-            op,
+            |init, io| {
+                let tickets = effective_tickets_config(&self.config.tickets, init)?;
+                let value = op(init, io)?;
+                Ok(Resolved { value, tickets })
+            },
         )
     }
 
-    pub fn list(&self, status: Option<&str>, include_closed: bool) -> Result<TicketListResult> {
+    pub fn list(
+        &self,
+        status: Option<&str>,
+        include_closed: bool,
+    ) -> Result<Resolved<TicketListResult>> {
         let params = TicketListParams {
             status: status.map(ToString::to_string),
             include_closed,
@@ -285,14 +306,14 @@ impl TicketAdapterClient {
         Ok(res)
     }
 
-    pub fn get(&self, id: &str) -> Result<TicketGetResult> {
+    pub fn get(&self, id: &str) -> Result<Resolved<TicketGetResult>> {
         let params = TicketGetParams { id: id.to_string() };
         let (_, res) =
             self.execute_session(|init, io| io.rpc(METHOD_TICKET_GET, &params, &init.name))?;
         Ok(res)
     }
 
-    pub fn create(&self, params: &TicketCreateParams) -> Result<TicketCreateResult> {
+    pub fn create(&self, params: &TicketCreateParams) -> Result<Resolved<TicketCreateResult>> {
         let (_, res) = self.execute_session(|init, io| {
             enforce_create_capabilities(&init.name, &init.capabilities, params)?;
             io.rpc(METHOD_TICKET_CREATE, params, &init.name)
@@ -300,7 +321,7 @@ impl TicketAdapterClient {
         Ok(res)
     }
 
-    pub fn update(&self, params: &TicketUpdateParams) -> Result<TicketUpdateResult> {
+    pub fn update(&self, params: &TicketUpdateParams) -> Result<Resolved<TicketUpdateResult>> {
         let (_, res) = self.execute_session(|init, io| {
             enforce_update_capabilities(&init.name, &init.capabilities, params)?;
             io.rpc(METHOD_TICKET_UPDATE, params, &init.name)
@@ -308,7 +329,7 @@ impl TicketAdapterClient {
         Ok(res)
     }
 
-    pub fn add_blocker(&self, id: &str, blocker_id: &str) -> Result<TicketBlockerResult> {
+    pub fn add_blocker(&self, id: &str, blocker_id: &str) -> Result<Resolved<TicketBlockerResult>> {
         let params = TicketBlockerParams {
             id: id.to_string(),
             blocker_id: blocker_id.to_string(),
@@ -320,7 +341,11 @@ impl TicketAdapterClient {
         Ok(res)
     }
 
-    pub fn remove_blocker(&self, id: &str, blocker_id: &str) -> Result<TicketBlockerResult> {
+    pub fn remove_blocker(
+        &self,
+        id: &str,
+        blocker_id: &str,
+    ) -> Result<Resolved<TicketBlockerResult>> {
         let params = TicketBlockerParams {
             id: id.to_string(),
             blocker_id: blocker_id.to_string(),
@@ -336,8 +361,10 @@ impl TicketAdapterClient {
     ///
     /// When an adapter declares `capabilities.validate = false`, degrades gracefully to
     /// `ok: true` with an actionable warning rather than failing with a capability error.
+    /// An unresolved `ready_assignee = "me"` fails before `ticket.validate` (see
+    /// [`effective_tickets_config`]).
     pub fn validate(&self) -> Result<(InitializeResult, TicketValidateResult)> {
-        self.execute_session(|init, io| {
+        let (init, res) = self.execute_session(|init, io| {
             if !init.capabilities.validate {
                 return Ok(TicketValidateResult {
                     ok: true,
@@ -349,7 +376,8 @@ impl TicketAdapterClient {
                 });
             }
             io.rpc(METHOD_TICKET_VALIDATE, &TicketValidateParams {}, &init.name)
-        })
+        })?;
+        Ok((init, res.value))
     }
 }
 
@@ -363,6 +391,7 @@ fn watch_unsupported(adapter_name: String) -> anyhow::Error {
 /// Long-lived streaming watch handle for `ab up` Supervisor push-sync.
 pub struct TicketAdapterWatchHandle {
     init: InitializeResult,
+    effective_tickets: TicketsConfig,
     inner: WatchHandle<AdapterEvent>,
 }
 
@@ -394,6 +423,13 @@ impl TicketAdapterWatchHandle {
             base_branch: config.base_branch.clone(),
             config: build_init_config(config),
         };
+        // Resolve the effective config synchronously during startup, before `watch.start`, so
+        // no poll (or read-triggered upstream heal) ever runs on an unresolved identity.
+        let effective = std::cell::RefCell::new(None::<TicketsConfig>);
+        let validate_init = |init: &InitializeResult| -> Result<()> {
+            *effective.borrow_mut() = Some(effective_tickets_config(&config.tickets, init)?);
+            Ok(())
+        };
         let (inner, init) = WatchHandle::start(
             WatchSpec {
                 cmd: &cmd,
@@ -405,15 +441,29 @@ impl TicketAdapterWatchHandle {
                 stderr_cb,
                 stop,
                 unsupported: watch_unsupported,
+                validate_init: Some(&validate_init),
             },
             &TICKET_HOST,
             AdapterEvent::from_notification,
         )?;
-        Ok(Self { init, inner })
+        let Some(effective_tickets) = effective.into_inner() else {
+            bail!("ticket adapter watch started without resolving the effective [tickets] config");
+        };
+        Ok(Self {
+            init,
+            effective_tickets,
+            inner,
+        })
     }
 
     pub fn init_info(&self) -> &InitializeResult {
         &self.init
+    }
+
+    /// The effective [`TicketsConfig`] resolved from this watch session's `initialize`
+    /// (`ready_assignee = "me"` substituted with the authenticated login).
+    pub fn effective_tickets(&self) -> &TicketsConfig {
+        &self.effective_tickets
     }
 
     pub fn events(&self) -> &mpsc::Receiver<WatchStreamItem> {
@@ -726,7 +776,7 @@ printf '{"jsonrpc":"2.0","id":99,"result":{"ok":true}}\n'
             .with_timeout(Duration::from_secs(5))
             .list(None, false)
             .unwrap();
-        assert!(res.tickets.is_empty());
+        assert!(res.value.tickets.is_empty());
 
         // 4. Crash after reading `initialize` and writing stderr reports the stderr tail. The
         //    fixture reads the request first so the failure is always the stdout-EOF path (the
@@ -949,6 +999,147 @@ exit 0
 
     #[cfg(unix)]
     const SH_INIT_OK: &str = r#"printf '{"jsonrpc":"2.0","id":1,"result":{"protocol_version":1,"name":"sh","version":"0.1","capabilities":{"watch":true},"warnings":[]}}\n'"#;
+
+    /// Generic Python adapter for `ready_assignee = "me"` tests: records every method in
+    /// `argv[1]`, answers `initialize` with `authenticated_user = argv[2]` when non-empty.
+    const PY_IDENTITY_ADAPTER: &str = r##"
+import json, sys
+trace, user = sys.argv[1], sys.argv[2]
+def out(i, r):
+    sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":i,"result":r}) + "\n"); sys.stdout.flush()
+T = {"id":"#1","title":"t","status":"ready","assignees":["octocat"],
+     "created_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-01T00:00:00Z"}
+for line in sys.stdin:
+    req = json.loads(line); m, i = req.get("method"), req.get("id")
+    with open(trace, "a") as f: f.write(m + "\n")
+    if m == "initialize":
+        r = {"protocol_version":1,"name":"py","version":"0","warnings":["token lacks a user"],
+             "capabilities":{"watch":True,"validate":True,"assignees":True}}
+        if user: r["authenticated_user"] = user
+        out(i, r)
+    elif m == "ticket.list": out(i, {"tickets":[T],"diagnostics":[]})
+    elif m == "ticket.get": out(i, {"ticket":T,"diagnostics":[]})
+    elif m == "ticket.update": out(i, {"ticket":T,"diagnostics":[]})
+    elif m == "ticket.validate": out(i, {"ok":True,"errors":[],"warnings":[]})
+    elif m == "watch.start": out(i, {"watching":True})
+    elif m == "watch.stop": out(i, {"watching":False})
+    elif m == "shutdown":
+        out(i, {"ok":True}); break
+"##;
+
+    fn identity_cfg(trace: &Path, user: &str, ready_assignee: Option<&str>) -> Config {
+        let mut cfg = Config::default();
+        cfg.tickets.source = "command".to_string();
+        cfg.tickets.ready_assignee = ready_assignee.map(ToString::to_string);
+        cfg.tickets.command = Some(vec![
+            "python3".to_string(),
+            "-c".to_string(),
+            PY_IDENTITY_ADAPTER.to_string(),
+            trace.display().to_string(),
+            user.to_string(),
+        ]);
+        cfg
+    }
+
+    fn traced(trace: &Path) -> Vec<String> {
+        fs::read_to_string(trace)
+            .unwrap_or_default()
+            .lines()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    fn assert_identity_error(err: &anyhow::Error) {
+        let msg = format!("{err:#}");
+        assert!(msg.contains("ticket adapter `py`"), "{msg}");
+        assert!(msg.contains("ready_assignee"), "{msg}");
+        assert!(msg.contains("literal login"), "{msg}");
+        assert!(msg.contains("token lacks a user"), "{msg}");
+    }
+
+    #[test]
+    fn unresolved_ready_assignee_me_fails_before_any_operation_rpc() {
+        let tmp = TempDir::new().unwrap();
+        let trace = tmp.path().join("trace");
+        let client =
+            TicketAdapterClient::for_config(tmp.path(), &identity_cfg(&trace, "", Some("me")))
+                .unwrap()
+                .with_timeout(Duration::from_secs(10));
+
+        assert_identity_error(&client.list(Some("ready"), false).unwrap_err());
+        assert_identity_error(&client.get("#1").unwrap_err());
+        let update = TicketUpdateParams {
+            id: "#1".to_string(),
+            status: Some("in_progress".to_string()),
+            ..TicketUpdateParams::default()
+        };
+        assert_identity_error(&client.update(&update).unwrap_err());
+        assert_identity_error(&client.validate().unwrap_err());
+        let seen = traced(&trace);
+        assert!(
+            seen.iter().all(|m| m == "initialize" || m == "shutdown"),
+            "no operation RPC may be sent: {seen:?}"
+        );
+        assert_eq!(seen.iter().filter(|m| *m == "initialize").count(), 4);
+
+        fs::remove_file(&trace).unwrap();
+        let err = match TicketAdapterWatchHandle::start(
+            tmp.path(),
+            &identity_cfg(&trace, "", Some("me")),
+            Duration::from_secs(10),
+            None,
+        ) {
+            Ok(_) => panic!("watch must not start with an unresolved ready_assignee"),
+            Err(err) => err,
+        };
+        assert_identity_error(&err);
+        let seen = traced(&trace);
+        assert!(!seen.iter().any(|m| m == "watch.start"), "{seen:?}");
+    }
+
+    #[test]
+    fn resolved_ready_assignee_me_is_carried_with_each_result() {
+        let tmp = TempDir::new().unwrap();
+        let trace = tmp.path().join("trace");
+        let cfg = identity_cfg(&trace, "octocat", Some("me"));
+        let client = TicketAdapterClient::for_config(tmp.path(), &cfg)
+            .unwrap()
+            .with_timeout(Duration::from_secs(10));
+
+        let list = client.list(Some("ready"), false).unwrap();
+        assert_eq!(list.value.tickets.len(), 1);
+        assert_eq!(list.tickets.ready_assignee.as_deref(), Some("octocat"));
+        let mut expected = cfg.tickets.clone();
+        expected.ready_assignee = Some("octocat".to_string());
+        assert_eq!(list.tickets, expected);
+
+        let got = client.get("#1").unwrap();
+        assert_eq!(got.tickets, expected);
+        let update = TicketUpdateParams {
+            id: "#1".to_string(),
+            ..TicketUpdateParams::default()
+        };
+        let updated = client.update(&update).unwrap();
+        assert_eq!(updated.tickets, expected);
+        let (init, validated) = client.validate().unwrap();
+        assert_eq!(init.authenticated_user.as_deref(), Some("octocat"));
+        assert!(validated.ok);
+
+        let handle =
+            TicketAdapterWatchHandle::start(tmp.path(), &cfg, Duration::from_secs(10), None)
+                .unwrap();
+        assert_eq!(handle.effective_tickets(), &expected);
+        handle.stop();
+        assert!(traced(&trace).iter().any(|m| m == "watch.start"));
+
+        // A literal value ignores any authenticated_user.
+        let literal = identity_cfg(&trace, "octocat", Some("alice"));
+        let res = TicketAdapterClient::for_config(tmp.path(), &literal)
+            .unwrap()
+            .list(None, false)
+            .unwrap();
+        assert_eq!(res.tickets, literal.tickets);
+    }
 
     #[cfg(unix)]
     #[test]

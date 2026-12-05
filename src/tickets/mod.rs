@@ -8,8 +8,51 @@ use anyhow::{Result, bail};
 use crate::board::{
     Ticket, validate_ticket_kind, validate_ticket_priority, validate_ticket_status,
 };
-use crate::config::Config;
-use crate::tickets::protocol::{AdapterInitConfig, WireTicket};
+use crate::config::{Config, TicketsConfig};
+use crate::tickets::protocol::{AdapterInitConfig, InitializeResult, WireTicket};
+
+/// The `[tickets].ready_assignee` value an external adapter resolves to its credential's login.
+pub const READY_ASSIGNEE_ME: &str = "me";
+
+/// Computes the **effective** [`TicketsConfig`] for one external adapter session (tickets.md
+/// §2 / §3.1): the single point where `ready_assignee = "me"` is substituted with the
+/// adapter's `InitializeResult.authenticated_user`.
+///
+/// Applies to external sources only — `source = "local"` has no adapter handshake, so callers
+/// never invoke this for it (local `ready_assignee`, including `me`, is matched literally).
+///
+/// - `ready_assignee` other than exactly `"me"` (unset or a literal login): returned unchanged;
+///   any `authenticated_user` is ignored.
+/// - `"me"` with a non-blank `authenticated_user`: a clone whose `ready_assignee` is that login.
+/// - `"me"` without one: an actionable error asking for a literal login (including the
+///   adapter's initialize warnings, which usually name the real cause).
+pub fn effective_tickets_config(
+    cfg: &TicketsConfig,
+    init: &InitializeResult,
+) -> Result<TicketsConfig> {
+    if cfg.ready_assignee.as_deref() != Some(READY_ASSIGNEE_ME) {
+        return Ok(cfg.clone());
+    }
+    let login = init
+        .authenticated_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(login) = login else {
+        let mut msg = format!(
+            "ticket adapter `{}` did not resolve [tickets].ready_assignee = \"me\" (initialize returned no authenticated_user); set [tickets].ready_assignee to a literal login in autobuild.toml",
+            init.name
+        );
+        if !init.warnings.is_empty() {
+            msg.push_str("; adapter warnings: ");
+            msg.push_str(&init.warnings.join("; "));
+        }
+        bail!(msg);
+    };
+    let mut effective = cfg.clone();
+    effective.ready_assignee = Some(login.to_string());
+    Ok(effective)
+}
 
 /// Builds the `initialize.params.config` payload sent to an external ticket adapter.
 pub fn build_init_config(config: &Config) -> AdapterInitConfig {
@@ -124,6 +167,82 @@ pub fn convert_snapshot_tickets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn init_with(user: Option<&str>, warnings: &[&str]) -> InitializeResult {
+        InitializeResult {
+            protocol_version: crate::tickets::protocol::PROTOCOL_VERSION,
+            name: "fake".to_string(),
+            version: "0".to_string(),
+            capabilities: Default::default(),
+            warnings: warnings.iter().map(|w| w.to_string()).collect(),
+            authenticated_user: user.map(ToString::to_string),
+        }
+    }
+
+    fn external(ready_assignee: Option<&str>) -> TicketsConfig {
+        TicketsConfig {
+            source: "github".to_string(),
+            ready_labels: vec!["groomed".to_string()],
+            ready_assignee: ready_assignee.map(ToString::to_string),
+            ..TicketsConfig::default()
+        }
+    }
+
+    #[test]
+    fn effective_tickets_config_matrix() {
+        // Unset: unchanged, any authenticated_user ignored.
+        let cfg = external(None);
+        assert_eq!(
+            effective_tickets_config(&cfg, &init_with(Some("bob"), &[])).unwrap(),
+            cfg
+        );
+
+        // Literal: used as-is even when the adapter (unexpectedly) sends a login.
+        let cfg = external(Some("alice"));
+        assert_eq!(
+            effective_tickets_config(&cfg, &init_with(Some("bob"), &[])).unwrap(),
+            cfg
+        );
+
+        // `me` + login: substituted, every other field untouched.
+        let cfg = external(Some("me"));
+        let eff = effective_tickets_config(&cfg, &init_with(Some(" octocat "), &[])).unwrap();
+        assert_eq!(eff.ready_assignee.as_deref(), Some("octocat"));
+        let mut expected = cfg.clone();
+        expected.ready_assignee = Some("octocat".to_string());
+        assert_eq!(eff, expected);
+
+        // Only the exact spelling `me` is resolved (matches the GitHub adapter's config).
+        let cfg = external(Some("Me"));
+        assert_eq!(
+            effective_tickets_config(&cfg, &init_with(None, &[])).unwrap(),
+            cfg
+        );
+    }
+
+    #[test]
+    fn effective_tickets_config_errors_without_identity() {
+        let cfg = external(Some("me"));
+        for user in [None, Some(""), Some("   ")] {
+            let err = effective_tickets_config(&cfg, &init_with(user, &[]))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("ticket adapter `fake`"), "{err}");
+            assert!(err.contains("ready_assignee"), "{err}");
+            assert!(err.contains("literal login"), "{err}");
+            assert!(!err.contains("adapter warnings"), "{err}");
+        }
+        let err = effective_tickets_config(
+            &cfg,
+            &init_with(None, &["bad token", "GET /user returned 403"]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.ends_with("; adapter warnings: bad token; GET /user returned 403"),
+            "{err}"
+        );
+    }
 
     fn sample_wire() -> WireTicket {
         WireTicket {

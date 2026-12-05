@@ -312,6 +312,11 @@ pub struct InitializeResult {
     pub capabilities: Capabilities,
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Login the adapter resolved for its credential. Filled only when
+    /// `config.ready_assignee == "me"`; core substitutes it for `"me"` in its effective
+    /// ready-eligibility config. Additive: absent (older adapters) decodes as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authenticated_user: Option<String>,
 }
 
 // --- Canonical WireTicket ---
@@ -910,6 +915,7 @@ mod tests {
                     validate: true,
                 },
                 warnings: vec!["heads up".to_string()],
+                authenticated_user: Some("octocat".to_string()),
             },
         )
         .unwrap();
@@ -919,6 +925,7 @@ mod tests {
                 let res: InitializeResult = serde_json::from_value(resp.result.unwrap()).unwrap();
                 assert_eq!(res.name, "github");
                 assert!(res.capabilities.watch);
+                assert_eq!(res.authenticated_user.as_deref(), Some("octocat"));
             }
             other => panic!("expected response, got {other:?}"),
         }
@@ -1354,5 +1361,27 @@ mod tests {
         assert_eq!(encoded["resolved_id"], "#9");
         let back: TicketGetResult = serde_json::from_value(encoded).unwrap();
         assert_eq!(back, with);
+    }
+
+    #[test]
+    fn initialize_result_authenticated_user_is_additive() {
+        let base = json!({ "protocol_version": 1, "name": "x", "version": "0" });
+        let absent: InitializeResult = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(absent.authenticated_user, None);
+
+        let mut null = base.clone();
+        null["authenticated_user"] = serde_json::Value::Null;
+        let null: InitializeResult = serde_json::from_value(null).unwrap();
+        assert_eq!(null.authenticated_user, None);
+
+        let mut present = base;
+        present["authenticated_user"] = json!("octocat");
+        let present: InitializeResult = serde_json::from_value(present).unwrap();
+        assert_eq!(present.authenticated_user.as_deref(), Some("octocat"));
+
+        let encoded = serde_json::to_value(&absent).unwrap();
+        assert!(encoded.get("authenticated_user").is_none(), "{encoded}");
+        let encoded = serde_json::to_value(&present).unwrap();
+        assert_eq!(encoded["authenticated_user"], "octocat");
     }
 }

@@ -38,7 +38,7 @@ use crate::tickets::adapter::{
     WatchUnsupportedError,
 };
 use crate::tickets::protocol::AdapterEvent;
-use crate::tickets::{convert_snapshot_tickets, wire_ticket_to_board};
+use crate::tickets::{READY_ASSIGNEE_ME, convert_snapshot_tickets, wire_ticket_to_board};
 
 pub mod finalizer;
 pub mod forge_watch;
@@ -2427,6 +2427,17 @@ fn run_ticket_watch_loop(params: TicketWatchParams) {
                 "[ab up] [tickets:{adapter_name}] init warning: {warning}"
             ));
         }
+        // The session's effective config (`ready_assignee = "me"` resolved from `initialize`,
+        // tickets.md §3.1): every `#intake` eligibility evaluation below uses it, never the raw
+        // `[tickets]` config. `config.tickets.source` is still used for wire conversion.
+        let tickets_cfg = handle.effective_tickets().clone();
+        if config.tickets.ready_assignee.as_deref() == Some(READY_ASSIGNEE_ME)
+            && let Some(login) = &tickets_cfg.ready_assignee
+        {
+            log_sink.log(format!(
+                "[ab up] [tickets:{adapter_name}] ready_assignee \"me\" resolved to {login}"
+            ));
+        }
 
         let mut seen_diagnostics = BoundedDedupSet::new(WATCH_DIAGNOSTIC_DEDUP_CAP);
         let connected_at = Instant::now();
@@ -2562,7 +2573,7 @@ fn run_ticket_watch_loop(params: TicketWatchParams) {
                                 match board.reconcile_mirrored_snapshot(
                                     &conversion.tickets,
                                     &conversion.unapplied_ids,
-                                    &config.tickets,
+                                    &tickets_cfg,
                                 ) {
                                     Ok(stats) => {
                                         for id in stats.local_collision_ids {
@@ -2602,7 +2613,7 @@ fn run_ticket_watch_loop(params: TicketWatchParams) {
                                     Ok(ticket) => {
                                         if let Err(err) = board.apply_mirrored_ticket_upsert(
                                             &ticket,
-                                            &config.tickets,
+                                            &tickets_cfg,
                                             "system",
                                         ) {
                                             let msg = format!("{err:#}");

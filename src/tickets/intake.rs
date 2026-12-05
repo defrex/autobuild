@@ -2,15 +2,23 @@ use anyhow::Result;
 
 use crate::board::{Board, Ticket};
 use crate::config::TicketsConfig;
+use crate::tickets::READY_ASSIGNEE_ME;
 
 /// Evaluates the pure field-level `#intake` readiness gate for a ticket (`status == "ready"`,
 /// `blockers_resolved == true`, all `[tickets].ready_labels` present case-insensitively, and
 /// `[tickets].ready_assignee` matched case-insensitively when configured).
 ///
-/// Note: For external sources, `ready_assignee` is compared literally (case-insensitively)
-/// against mirrored `assignees` handles.
+/// For external sources, `cfg` must be the session's **effective** config
+/// ([`crate::tickets::effective_tickets_config`]), in which `ready_assignee = "me"` has already
+/// been resolved to the adapter's authenticated login. As defense in depth, an external config
+/// that still carries the unresolved `"me"` is never eligible (core never compares the literal
+/// `"me"` against external assignees). For `source = "local"` the value — including `me` — is
+/// matched literally.
 pub fn is_ticket_ready_eligible_fields(ticket: &Ticket, cfg: &TicketsConfig) -> bool {
     if ticket.status != "ready" || !ticket.blockers_resolved {
+        return false;
+    }
+    if cfg.source != "local" && cfg.ready_assignee.as_deref() == Some(READY_ASSIGNEE_ME) {
         return false;
     }
     for required_label in &cfg.ready_labels {
@@ -131,6 +139,36 @@ mod tests {
         }
     }
 
+    fn ready_ticket(assignee: &str) -> Ticket {
+        Ticket {
+            id: "#1".to_string(),
+            title: "t".to_string(),
+            body: String::new(),
+            status: "ready".to_string(),
+            target_branch: "main".to_string(),
+            labels: Vec::new(),
+            priority: "normal".to_string(),
+            assignees: vec![assignee.to_string()],
+            blocked_by: Vec::new(),
+            blockers_resolved: true,
+            unresolved_blockers: Vec::new(),
+            kind: "work".to_string(),
+            parent_id: None,
+            external_url: None,
+            source: "github".to_string(),
+            created_at: "2026-12-01T00:00:00Z".to_string(),
+            updated_at: "2026-12-01T00:00:00Z".to_string(),
+        }
+    }
+
+    fn cfg(source: &str, ready_assignee: &str) -> TicketsConfig {
+        TicketsConfig {
+            source: source.to_string(),
+            ready_assignee: Some(ready_assignee.to_string()),
+            ..TicketsConfig::default()
+        }
+    }
+
     #[test]
     fn intake_ready_body_links_safe_ids_and_keeps_unsafe_ids_plain() {
         assert_eq!(
@@ -148,5 +186,42 @@ mod tests {
                 "{unsafe_id:?}"
             );
         }
+    }
+
+    #[test]
+    fn external_unresolved_me_is_never_eligible() {
+        assert!(!is_ticket_ready_eligible_fields(
+            &ready_ticket("me"),
+            &cfg("github", "me")
+        ));
+        assert!(!is_ticket_ready_eligible_fields(
+            &ready_ticket("me"),
+            &cfg("command", "me")
+        ));
+    }
+
+    #[test]
+    fn local_me_is_matched_literally() {
+        let mut t = ready_ticket("me");
+        t.source = "local".to_string();
+        assert!(is_ticket_ready_eligible_fields(&t, &cfg("local", "me")));
+        let mut other = ready_ticket("alice");
+        other.source = "local".to_string();
+        assert!(!is_ticket_ready_eligible_fields(
+            &other,
+            &cfg("local", "me")
+        ));
+    }
+
+    #[test]
+    fn resolved_external_assignee_matches_case_insensitively() {
+        assert!(is_ticket_ready_eligible_fields(
+            &ready_ticket("ALICE"),
+            &cfg("github", "alice")
+        ));
+        assert!(!is_ticket_ready_eligible_fields(
+            &ready_ticket("me"),
+            &cfg("github", "alice")
+        ));
     }
 }

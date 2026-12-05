@@ -90,6 +90,7 @@ impl ForgeWatchHandle {
                 stderr_cb,
                 stop,
                 unsupported: watch_unsupported,
+                validate_init: None,
             },
             &FORGE_HOST,
             ForgeEvent::from_notification,

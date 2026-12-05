@@ -218,6 +218,30 @@ impl Ctx {
         out
     }
 
+    /// `initialize` identity resolution (tickets.md §3.1): returns
+    /// `(authenticated_user, extra_warning)`.
+    ///
+    /// Only `ready_assignee = "me"` resolves anything (via the memoized `GET /user`, which later
+    /// ready listings and watch polls reuse). Initialize stays lenient: an invalid configuration
+    /// makes no HTTP request (its problems are already `initialize` warnings), and a gate or
+    /// `GET /user` failure becomes a warning — core turns the missing identity into an actionable
+    /// error.
+    pub fn init_identity(&self) -> (Option<String>, Option<String>) {
+        if self.cfg.ready_assignee.as_deref() != Some("me") || !self.report.errors.is_empty() {
+            return (None, None);
+        }
+        match self.gate().and_then(|gh| self.viewer(&gh)) {
+            Ok(login) => (Some(login), None),
+            Err(e) => (
+                None,
+                Some(format!(
+                    "[tickets].ready_assignee = \"me\" could not be resolved: {}",
+                    e.message
+                )),
+            ),
+        }
+    }
+
     /// The common pre-request gate: config errors (B1), then repository and
     /// credential resolution. Never performs HTTP. One-shot requests are
     /// unconditional and never cancelled.

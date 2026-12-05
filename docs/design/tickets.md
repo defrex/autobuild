@@ -79,7 +79,7 @@ poll_interval_seconds = 30       # hint passed to polling adapters (e.g. github)
   - Defaults: `autobuild:icebox`, `autobuild:ready`, `autobuild:in-progress`.
 - With `source = "github"`, `create_labels` / `ready_labels` entries carrying the reserved `autobuild:` prefix or a `priority:` prefix (both case-insensitive), or naming `node` in any case, are configuration errors.
 - With `source = "github"`, `create_assignee` / `ready_assignee` must be `me` or a syntactically valid GitHub login (1–39 ASCII letters, digits or hyphens, not starting with a hyphen); anything else is a configuration error.
-- `ready_assignee` is compared case-insensitively against mirrored `assignees` handles during core ready-eligibility checks. `ready_assignee = "me"` is resolved to the adapter's `InitializeResult.authenticated_user` (§3.1) into a single **effective `TicketsConfig`** that both the Service adapter path (CLI `ticket list` / `show`) and the Supervisor watch loop (`#intake` eligibility) use, so the CLI and the watch always agree on what is ready. A literal handle is used as-is.
+- `ready_assignee` is compared case-insensitively against mirrored `assignees` handles during core ready-eligibility checks. `ready_assignee = "me"` is resolved to the adapter's `InitializeResult.authenticated_user` (§3.1) into a single **effective `TicketsConfig`** that both the Service adapter path (CLI `ticket list` / `show`) and the Supervisor watch loop (`#intake` eligibility) use, so the CLI and the watch always agree on what is ready. A literal handle is used as-is. With `source = "local"` there is no adapter identity: `ready_assignee` (including `me`) is matched literally against local assignee handles.
 - Unknown-key warnings (`config_warnings_from_bytes`) recognize `[tickets]` and `[tickets.github]` and emit targeted 1.x → 2.0 migration hints for camelCase 1.x keys (`createLabels` → `create_labels`, `readyLabels` → `ready_labels`, `readyAssignee` → `ready_assignee`, `createAssignee` → `create_assignee`, `readyState` / `claimedState` / `doneState` → canonical 2.0 statuses or `[tickets.github].state_labels`).
 
 ---
@@ -137,20 +137,23 @@ The adapter validates its config and replies:
       "integration_tree": true,
       "validate": true
     },
-    "warnings": []
+    "warnings": [],
+    "authenticated_user": "octocat"
   }
 }
 ```
 
+`authenticated_user` is present only when `config.ready_assignee` is `"me"` (see *Handshake identity resolution* below).
+
 - **Capability enforcement:** If a caller requests a mutating operation requiring an unsupported capability (e.g., setting `--assignees` or `--parent` on an adapter that declares `assignees: false` or `integration_tree: false`), Autobuild core rejects the request cleanly with an error naming the adapter before mutating anything.
 - **Graceful validation degradation (`validate: false`):** If an adapter declares `capabilities.validate = false`, `ab ticket validate` and `ab init --validate` skip the `ticket.validate` RPC after a successful `initialize` handshake and return `ok: true` alongside an actionable warning noting that deep validation is unsupported.
-- **Handshake identity resolution:** `InitializeResult` carries an optional, additive `authenticated_user: Option<String>` (absent decodes as `None` under lenient additive decoding, so older adapters stay compatible). An adapter fills it only when `ready_assignee` is `"me"`, with the login it resolved for its credential (the GitHub adapter uses its memoized `GET /user`). Core substitutes it for `"me"` in the effective `TicketsConfig` (§2). If `ready_assignee = "me"` and the adapter returns no `authenticated_user`, `initialize` fails with an actionable error asking for a literal login. Core never compares the literal string `"me"` against assignees.
+- **Handshake identity resolution (external adapters):** `InitializeResult` carries an optional, additive `authenticated_user: Option<String>` (absent decodes as `None` under lenient additive decoding, so older adapters stay compatible). An adapter fills it only when `ready_assignee` is `"me"`, with the login it resolved for its credential (the GitHub adapter uses its memoized `GET /user`). Core substitutes it for `"me"` in the effective `TicketsConfig` (§2). If `ready_assignee = "me"` and the adapter returns no `authenticated_user`, `initialize` fails with an actionable error asking for a literal login. Core never compares the literal string `"me"` against assignees. The check runs right after `initialize`, before any operation RPC (so an unresolved `me` never reaches a write) and before `watch.start` (the watch logs the failure and retries with backoff). With `source = "local"` there is no adapter identity; `ready_assignee` (including `me`) is matched literally.
 
 ### 3.2 Request / Response RPC Methods (Core → Adapter)
 
 | Method | Params | Result |
 |---|---|---|
-| `initialize` | `{ protocol_version, repo_root, base_branch, config }` | `{ protocol_version, name, version, capabilities, warnings }` |
+| `initialize` | `{ protocol_version, repo_root, base_branch, config }` | `{ protocol_version, name, version, capabilities, warnings, authenticated_user? }` |
 | `ticket.list` | `{ status?: string, include_closed?: bool }` | `{ tickets: Ticket[], diagnostics: string[] }` |
 | `ticket.get` | `{ id: string }` | `{ ticket: Ticket \| null, diagnostics: string[], resolved_id?: string }` |
 | `ticket.create` | `{ title, body, status, target_branch?, labels?, priority?, assignees?, blocked_by?, kind?, parent_id? }` | `{ ticket: Ticket, diagnostics: string[] }` |
@@ -239,7 +242,7 @@ When an external source is active, `Supervisor`'s reactive Director ready-ticket
 
 When a ticket transitions into eligible **`ready`** state (either via `ab ticket create/update/unblock`, `ab merge approve` unblocking a downstream local ticket, or via an adapter-pushed `event.snapshot` / `event.ticket_upserted`):
 
-- **Eligibility check:** `status == "ready"`, carries every label in `[tickets].ready_labels` (case-insensitive), matches `[tickets].ready_assignee` literally (case-insensitive) if configured, has `blockers_resolved == true`, and does not already hold an active `ticket:<id>` build lease.
+- **Eligibility check:** `status == "ready"`, carries every label in `[tickets].ready_labels` (case-insensitive), matches the effective `ready_assignee` (case-insensitive; for external sources `me` is resolved per §3.1) if configured, has `blockers_resolved == true`, and does not already hold an active `ticket:<id>` build lease.
 - **Deduplication & ready-cycle rules:** Core atomically reconciles `ticket_intake_announcements` inside the same `BEGIN IMMEDIATE` transaction as the `#intake` post so restarts, snapshots, and edits to already-eligible `ready` tickets never spam `#intake`:
   - Becoming ineligible (leaving `ready`, losing required labels/assignee, becoming blocked, or acquiring a `ticket:<id>` lease) deletes the announcement row so the next eligible `ready` cycle announces once.
   - Transitioning from an ineligible field state to an eligible field state always clears any stale backfill or abort-suppression row before `INSERT OR IGNORE`, ensuring tickets that later gain required `ready_labels`/`ready_assignee` still announce once.
@@ -377,7 +380,7 @@ When a ticket transitions into eligible **`ready`** state (either via `ab ticket
 - **Diagnostics are deduplicated** against the previous committed poll by `(code, message)`; one that clears and later reappears is sent again.
 - A Stale reopened label is healed (label PATCH) during a poll exactly as on `ticket.list` (§5.2).
 
-**Conditional requests.** Each watch generation owns an in-memory ETag cache (URL → validator, body, next link). Listing pages, issue details (`GET /issues/{n}` for reopen candidates, departed issues and out-of-listing parents), blocker lists and label lookups (`GET /labels/{name}`) send `If-None-Match`, and a `304 Not Modified` is served from the cache. An idle poll is therefore all `304`s: zero primary rate-limit points and no GraphQL. Entries not touched by a committed poll are dropped, bounding the cache. Other reads (`GET /user`, `/assignees/{login}`, sub-issues) only occur on write/validation paths. One-shot RPCs (`ticket.list` / `get` / writes) never use the cache and stay unconditional.
+**Conditional requests.** Each watch generation owns an in-memory ETag cache (URL → validator, body, next link). Listing pages, issue details (`GET /issues/{n}` for reopen candidates, departed issues and out-of-listing parents), blocker lists and label lookups (`GET /labels/{name}`) send `If-None-Match`, and a `304 Not Modified` is served from the cache. An idle poll is therefore all `304`s: zero primary rate-limit points and no GraphQL. Entries not touched by a committed poll are dropped, bounding the cache. `GET /user` occurs once per adapter process at `initialize` when `ready_assignee = "me"` (memoized; reused by ready listings and polls) and on write/validation paths that resolve `me`; `/assignees/{login}` and sub-issues only occur on write/validation paths. One-shot RPCs (`ticket.list` / `get` / writes) never use the cache and stay unconditional.
 
 **Reopen-check memo.** A listed issue that needs a reopen check (§5.2) is first re-read through its conditional detail GET; the detail is authoritative and is re-classified. The GraphQL timeline check is skipped when the memo holds a `Fresh` verdict for that issue's current detail ETag. Only `Fresh` with a validator is memoized: no validator, `Stale` (healed anyway) and `Undecidable` are re-checked every poll, so a repaired issue never stays quarantined. A changed detail ETag (any issue revision, even one invisible in the listed fields) forces a new check; a timeline change without a new issue revision is not re-checked. Memo changes are staged with the poll and applied on commit.
 

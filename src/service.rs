@@ -26,10 +26,8 @@ use crate::forge::parse_pr_number;
 use crate::git;
 use crate::runner_overrides::{DirectorFallbackHold, validate_override_scope};
 use crate::skills;
-use crate::tickets::adapter::{AdapterRpcError, TicketAdapterClient};
-use crate::tickets::intake::{
-    is_ticket_ready_eligible as eval_ticket_ready_eligible, is_ticket_ready_eligible_fields,
-};
+use crate::tickets::adapter::{AdapterRpcError, Resolved, TicketAdapterClient};
+use crate::tickets::intake::is_ticket_ready_eligible_fields;
 use crate::tickets::protocol::{ERR_NOT_FOUND, TicketCreateParams, TicketUpdateParams};
 use crate::tickets::wire_ticket_to_board;
 use crate::verify;
@@ -661,10 +659,9 @@ impl Service {
         TicketAdapterClient::for_config(&self.repo_root, &self.config)
     }
 
-    pub fn is_ticket_ready_eligible(&self, board: &Board, ticket: &Ticket) -> Result<bool> {
-        eval_ticket_ready_eligible(board, ticket, &self.config.tickets)
-    }
-
+    /// Local-source only (callers sit behind `!uses_external_ticket_source()`): evaluates the raw
+    /// `[tickets]` config, where `ready_assignee` (including `me`) is a literal local handle.
+    /// External sources must evaluate a session's effective config (`Resolved.tickets`).
     fn sync_intake_announcement(
         &self,
         board: &mut Board,
@@ -853,11 +850,12 @@ impl Service {
         };
         let res = client.create(&params)?;
         let ticket = wire_ticket_to_board(
-            res.ticket,
+            res.value.ticket,
             &self.config.tickets.source,
             &self.config.base_branch,
         )?;
-        let _ = board.apply_mirrored_ticket_upsert(&ticket, &self.config.tickets, &self.actor)?;
+        // `res.tickets` is the session's effective config (`ready_assignee = "me"` resolved).
+        let _ = board.apply_mirrored_ticket_upsert(&ticket, &res.tickets, &self.actor)?;
         Ok(ticket)
     }
 
@@ -889,14 +887,19 @@ impl Service {
         }
 
         let client = self.ticket_adapter_client()?;
-        let res = client.list(status, include_closed)?;
+        let Resolved {
+            value: res,
+            tickets: effective,
+        } = client.list(status, include_closed)?;
         let mut tickets = Vec::with_capacity(res.tickets.len());
         for wire in res.tickets {
             let t =
                 wire_ticket_to_board(wire, &self.config.tickets.source, &self.config.base_branch)?;
             // Mirror write-through skips individual local-ID collisions with a warning rather
             // than failing the whole listing (NB9).
-            if let Err(err) = board.upsert_mirrored_ticket_if_fresh(&t, &self.config.tickets) {
+            // Read write-throughs never post to `#intake`; they only apply ready-cycle state
+            // transitions, evaluated with the effective config like the watch.
+            if let Err(err) = board.upsert_mirrored_ticket_if_fresh(&t, &effective) {
                 eprintln!(
                     "warning: skipped mirroring external ticket `{}` during ticket list: {err:#}",
                     t.id
@@ -941,7 +944,10 @@ impl Service {
         }
         let client = self.ticket_adapter_client()?;
         match client.get(id) {
-            Ok(res) => {
+            Ok(Resolved {
+                value: res,
+                tickets: effective,
+            }) => {
                 let lookup_id = res.resolved_id.unwrap_or_else(|| id.to_string());
                 let Some(wire) = res.ticket else {
                     return Ok(TicketShowReport {
@@ -955,7 +961,7 @@ impl Service {
                     &self.config.tickets.source,
                     &self.config.base_branch,
                 )?;
-                if let Err(err) = board.upsert_mirrored_ticket_if_fresh(&t, &self.config.tickets) {
+                if let Err(err) = board.upsert_mirrored_ticket_if_fresh(&t, &effective) {
                     eprintln!(
                         "warning: skipped mirroring external ticket `{}` during ticket show: {err:#}",
                         t.id
@@ -1048,11 +1054,11 @@ impl Service {
         };
         let res = client.update(&params)?;
         let ticket = wire_ticket_to_board(
-            res.ticket,
+            res.value.ticket,
             &self.config.tickets.source,
             &self.config.base_branch,
         )?;
-        let _ = board.apply_mirrored_ticket_upsert(&ticket, &self.config.tickets, &self.actor)?;
+        let _ = board.apply_mirrored_ticket_upsert(&ticket, &res.tickets, &self.actor)?;
         Ok(ticket)
     }
 
@@ -1066,11 +1072,11 @@ impl Service {
         let client = self.ticket_adapter_client()?;
         let res = client.add_blocker(id, blocker_id)?;
         let ticket = wire_ticket_to_board(
-            res.ticket,
+            res.value.ticket,
             &self.config.tickets.source,
             &self.config.base_branch,
         )?;
-        let _ = board.apply_mirrored_ticket_upsert(&ticket, &self.config.tickets, &self.actor)?;
+        let _ = board.apply_mirrored_ticket_upsert(&ticket, &res.tickets, &self.actor)?;
         Ok(ticket)
     }
 
@@ -1086,11 +1092,11 @@ impl Service {
         let client = self.ticket_adapter_client()?;
         let res = client.remove_blocker(id, blocker_id)?;
         let ticket = wire_ticket_to_board(
-            res.ticket,
+            res.value.ticket,
             &self.config.tickets.source,
             &self.config.base_branch,
         )?;
-        let _ = board.apply_mirrored_ticket_upsert(&ticket, &self.config.tickets, &self.actor)?;
+        let _ = board.apply_mirrored_ticket_upsert(&ticket, &res.tickets, &self.actor)?;
         Ok(ticket)
     }
 
@@ -1147,7 +1153,7 @@ impl Service {
             // The adapter's canonical id (e.g. `#5` for `5`) names a missing ticket; core
             // treats it as opaque display text (tickets.md §3.2).
             let (fetched, lookup_id) = match client.get(ticket_id) {
-                Ok(res) => (
+                Ok(Resolved { value: res, .. }) => (
                     res.ticket,
                     res.resolved_id.unwrap_or_else(|| ticket_id.to_string()),
                 ),
@@ -1308,7 +1314,7 @@ impl Service {
             match client.update(&update_params) {
                 Ok(res) => {
                     if let Ok(in_prog) = wire_ticket_to_board(
-                        res.ticket,
+                        res.value.ticket,
                         &self.config.tickets.source,
                         &self.config.base_branch,
                     ) {
@@ -1333,7 +1339,7 @@ impl Service {
                         }) {
                             Ok(rev) => {
                                 if let Ok(rev_t) = wire_ticket_to_board(
-                                    rev.ticket,
+                                    rev.value.ticket,
                                     &self.config.tickets.source,
                                     &self.config.base_branch,
                                 ) {
@@ -1392,7 +1398,7 @@ impl Service {
                     }) {
                         Ok(rev) => {
                             if let Ok(rev_t) = wire_ticket_to_board(
-                                rev.ticket,
+                                rev.value.ticket,
                                 &self.config.tickets.source,
                                 &self.config.base_branch,
                             ) {
@@ -1812,7 +1818,7 @@ impl Service {
             {
                 Ok(res) => {
                     if let Ok(reset_ticket) = wire_ticket_to_board(
-                        res.ticket,
+                        res.value.ticket,
                         &self.config.tickets.source,
                         &self.config.base_branch,
                     ) {

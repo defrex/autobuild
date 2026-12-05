@@ -1005,8 +1005,11 @@ fn fail_all_pending(pending: &PendingMap, err: WatchCallError) {
     }
 }
 
+/// Synchronous startup check of an adapter's `initialize` result (see [`WatchSpec::validate_init`]).
+pub(crate) type InitValidator<'a, I> = dyn Fn(&I) -> Result<()> + 'a;
+
 /// Startup parameters for [`WatchHandle::start`].
-pub(crate) struct WatchSpec<'a, P, S> {
+pub(crate) struct WatchSpec<'a, P, S, I> {
     pub cmd: &'a AdapterCommand,
     pub repo_root: &'a Path,
     pub init_params: &'a P,
@@ -1018,6 +1021,11 @@ pub(crate) struct WatchSpec<'a, P, S> {
     pub stop: Option<&'a AtomicBool>,
     /// Builds the error returned when the adapter does not declare `capabilities.watch`.
     pub unsupported: fn(String) -> anyhow::Error,
+    /// Optional synchronous check of the `initialize` result, run right after the protocol
+    /// version check and before the watch capability check / `watch.start`. An error takes the
+    /// ordinary startup-failure teardown (process group killed and reaped), so no watch ever
+    /// starts on a session the caller rejected.
+    pub validate_init: Option<&'a InitValidator<'a, I>>,
 }
 
 /// Long-lived streaming watch handle (Supervisor push-sync), generic over the event type.
@@ -1036,7 +1044,7 @@ pub(crate) struct WatchHandle<E> {
 
 impl<E: Send + 'static> WatchHandle<E> {
     pub(crate) fn start<P, S, I>(
-        spec: WatchSpec<'_, P, S>,
+        spec: WatchSpec<'_, P, S, I>,
         label: &'static HostLabel,
         decode: EventDecoder<E>,
     ) -> Result<(Self, I)>
@@ -1105,6 +1113,9 @@ impl<E: Send + 'static> WatchHandle<E> {
                     init.protocol_version(),
                     spec.protocol_version
                 );
+            }
+            if let Some(validate_init) = spec.validate_init {
+                validate_init(&init)?;
             }
             if !init.supports_watch() {
                 return Err((spec.unsupported)(init.adapter_name().to_string()));
@@ -1572,6 +1583,7 @@ for line in sys.stdin:
                 stderr_cb: None,
                 stop: None,
                 unsupported: |name| anyhow!("{name} unsupported"),
+                validate_init: None,
             },
             &TEST_HOST,
             decode_method,
@@ -1741,6 +1753,68 @@ for line in sys.stdin:
             other => panic!("expected event after oversized line, got {other:?}"),
         }
         handle.stop();
+    }
+
+    #[test]
+    fn watch_validate_init_failure_tears_down_group_before_watch_start() {
+        let tmp = TempDir::new().unwrap();
+        let pid_file = tmp.path().join("pids");
+        let trace = tmp.path().join("trace");
+        // Answers `initialize`, keeps a background descendant in its group, and records every
+        // later request line.
+        let cmd = AdapterCommand {
+            program: PathBuf::from("sh"),
+            args: vec![
+                "-c".to_string(),
+                format!(
+                    r#"sleep 300 </dev/null >/dev/null 2>&1 & echo "$$ $!" > '{pids}'; read l; printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocol_version":1,"name":"sh","version":"0","capabilities":{{"watch":true}},"warnings":[]}}}}\n'; while read l; do echo "$l" >> '{trace}'; done; sleep 300"#,
+                    pids = pid_file.display(),
+                    trace = trace.display()
+                ),
+            ],
+        };
+        let seen = std::sync::Mutex::new(None::<String>);
+        let validate = |init: &InitializeResult| -> Result<()> {
+            *seen.lock().unwrap() = Some(init.name.clone());
+            Err(anyhow!("identity unresolved"))
+        };
+        let res = WatchHandle::<String>::start::<_, _, InitializeResult>(
+            WatchSpec {
+                cmd: &cmd,
+                repo_root: tmp.path(),
+                init_params: &serde_json::json!({"protocol_version": 1}),
+                watch_start_params: &serde_json::json!({}),
+                protocol_version: 1,
+                rpc_timeout: Duration::from_secs(10),
+                stderr_cb: None,
+                stop: None,
+                unsupported: |name| anyhow!("{name} unsupported"),
+                validate_init: Some(&validate),
+            },
+            &TEST_HOST,
+            decode_method,
+        );
+        let err = match res {
+            Ok(_) => panic!("validate_init failure must fail startup"),
+            Err(err) => err,
+        };
+        assert!(
+            format!("{err:#}").contains("identity unresolved"),
+            "{err:#}"
+        );
+        assert_eq!(seen.lock().unwrap().as_deref(), Some("sh"));
+        let raw = std::fs::read_to_string(&pid_file).unwrap();
+        for pid in raw.split_whitespace() {
+            let pid: i32 = pid.parse().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            // SAFETY: signal 0 only probes for existence.
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                assert!(Instant::now() < deadline, "pid {pid} survived teardown");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let traced = std::fs::read_to_string(&trace).unwrap_or_default();
+        assert!(!traced.contains("watch.start"), "{traced}");
     }
 
     #[test]

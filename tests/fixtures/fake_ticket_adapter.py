@@ -259,6 +259,13 @@ def main():
         action="store_true",
         help="`ticket.get` on a missing id returns a not_found RPC error.",
     )
+    parser.add_argument(
+        "--authenticated-user",
+        default=None,
+        help="Login returned as `InitializeResult.authenticated_user`, only when "
+        "`config.ready_assignee == \"me\"` (the contract). Omitted otherwise. NB: `ticket.list` "
+        "never filters by assignee, so its output is not evidence of ready_assignee filtering.",
+    )
     args = parser.parse_args()
 
     if args.pid_file or args.spawn_descendant or args.pid_log:
@@ -449,16 +456,16 @@ def main():
                 base_branch = params.get("base_branch") or "main"
                 init_config = params.get("config") or {}
                 store = StateStore(args.state_file, base_branch)
-                send_result(
-                    req_id,
-                    {
-                        "protocol_version": args.protocol_version,
-                        "name": args.name,
-                        "version": args.version,
-                        "capabilities": caps,
-                        "warnings": list(args.init_warning),
-                    },
-                )
+                init_result = {
+                    "protocol_version": args.protocol_version,
+                    "name": args.name,
+                    "version": args.version,
+                    "capabilities": caps,
+                    "warnings": list(args.init_warning),
+                }
+                if args.authenticated_user is not None and init_config.get("ready_assignee") == "me":
+                    init_result["authenticated_user"] = args.authenticated_user
+                send_result(req_id, init_result)
             elif method == "ticket.list":
                 status_filter = params.get("status")
                 include_closed = bool(params.get("include_closed", False))

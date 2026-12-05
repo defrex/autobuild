@@ -805,7 +805,7 @@ impl Run<'_, '_> {
                     // (supervisor + claim) transaction as the ticket CAS, freshness-checked so
                     // a delayed response never overwrites a newer ticket-watch projection.
                     let done = wire_ticket_to_board(
-                        res.ticket,
+                        res.value.ticket,
                         &self.env.config.tickets.source,
                         &self.env.config.base_branch,
                     )
@@ -1016,6 +1016,10 @@ impl Run<'_, '_> {
     fn step_intake(&mut self, j: &BuildFinalization) -> Result<StepResult> {
         let build_id = self.build.id.clone();
         let owed = j.owed_intake.clone();
+        // Raw config is correct here: `owed_intake` only comes from
+        // `recompute_local_dependents_tx` (source = 'local' dependents), where `ready_assignee`
+        // is a literal local handle. External tickets are announced by the watch with the
+        // session's effective config (tickets.md §3.1).
         let cfg = self.env.config.tickets.clone();
         let r = self.guarded(|tx, now| {
             run_intake_step_tx(tx, &build_id, &owed, &cfg, now)?;

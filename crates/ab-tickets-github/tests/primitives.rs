@@ -529,10 +529,13 @@ fn a8_validate_assignee_settings() {
         "{v}"
     );
 
+    // `ready_assignee = "me"` is resolved at initialize (InitializeResult.authenticated_user,
+    // tickets.md §3.1): validation no longer warns that it is compared literally.
     let mut t = started(MockRepo::new(), json!({"ready_assignee": "me"}));
     let v = t.ok("ticket.validate", json!({}));
     assert_eq!(v["ok"], true, "{v}");
-    assert!(v["warnings"].to_string().contains("literally"), "{v}");
+    assert!(!v["warnings"].to_string().contains("literally"), "{v}");
+    assert!(!v["warnings"].to_string().contains("ready_assignee"), "{v}");
 
     let mut t = started(MockRepo::new(), json!({"create_assignee": "bad login"}));
     let v = t.ok("ticket.validate", json!({}));

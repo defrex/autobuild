@@ -2013,3 +2013,279 @@ fn supervisor_shutdown_during_hung_watch_initialize_is_bounded() {
         "stop logged as a startup failure:\n{log}"
     );
 }
+
+// --- T-81: `ready_assignee = "me"` resolution (tickets.md §2 / §3.1) ---
+
+fn me_ticket(id: &str, assignee: &str, updated_at: &str) -> Value {
+    json!({
+        "id": id, "title": format!("Ticket {id}"), "body": "", "status": "ready",
+        "target_branch": "main-v2", "labels": ["autobuild-ready"], "priority": "normal",
+        "assignees": [assignee], "blocked_by": [], "blockers_resolved": true,
+        "unresolved_blockers": [], "kind": "work", "parent_id": null,
+        "external_url": null,
+        "created_at": "2026-12-01T00:01:00Z", "updated_at": updated_at
+    })
+}
+
+/// Seeds #10 (alice), #15 (bob) and #16 (literal `me`), all otherwise ready-eligible.
+fn seed_me_state(state_file: &Path) {
+    let ts = "2026-12-01T00:01:00Z";
+    fs::write(
+        state_file,
+        serde_json::to_string_pretty(&json!({
+            "next_id": 20,
+            "ts_seq": 500,
+            "tickets": {
+                "#10": me_ticket("#10", "alice", ts),
+                "#15": me_ticket("#15", "bob", ts),
+                "#16": me_ticket("#16", "me", ts),
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+fn write_me_config(root: &Path, cmd: &[String], ready_assignee: &str) {
+    write_config(
+        root,
+        &format!(
+            "base_branch = \"main-v2\"\n\n[tickets]\nsource = \"command\"\ncommand = {}\nready_labels = [\"autobuild-ready\"]\nready_assignee = \"{ready_assignee}\"\n",
+            toml_string_array(cmd)
+        ),
+    );
+}
+
+fn trace_lines(trace: &Path) -> Vec<String> {
+    fs::read_to_string(trace)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+fn intake_refs(svc: &Service) -> Vec<String> {
+    let mut refs: Vec<String> = svc
+        .msg_read("intake", None, None, 50)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.attachments[0].reference.clone())
+        .collect();
+    refs.sort();
+    refs
+}
+
+/// The CLI (Service adapter path) and the Supervisor watch evaluate the same effective
+/// `ready_assignee` resolved from `InitializeResult.authenticated_user`. The fake adapter does no
+/// assignee filtering, so the CLI half only proves the CLI succeeds and never posts; filtering
+/// itself is proven by the GitHub adapter's `ready_list_after_initialize_uses_memoized_identity`.
+#[test]
+fn ready_assignee_me_resolves_identically_for_cli_and_watch() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let state_file = root.join("adapter-state.json");
+    let events_file = root.join("watch-events.jsonl");
+    let trace = root.join("trace.log");
+    seed_me_state(&state_file);
+    let cmd = adapter_cmd_args(
+        &state_file,
+        &[
+            "--authenticated-user",
+            "alice",
+            "--events-file",
+            events_file.to_str().unwrap(),
+            "--trace-file",
+            trace.to_str().unwrap(),
+        ],
+    );
+    write_me_config(&root, &cmd, "me");
+    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    svc.init(false).unwrap();
+
+    // (a) CLI ready list: succeeds, passes the adapter's result through, posts nothing.
+    let out = ab_cmd(&ab_bin(), &root)
+        .args(["--json", "ticket", "list", "--status", "ready"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let mut ids: Vec<&str> = v["tickets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["#10", "#15", "#16"]);
+    assert!(
+        intake_refs(&svc).is_empty(),
+        "CLI reads never post to #intake"
+    );
+    assert_eq!(trace_lines(&trace)[..2], ["initialize", "ticket.list"]);
+
+    // (b) Watch snapshot: exactly one announcement, for #10 (alice). #15 (bob) and #16 (literal
+    // `me`) are not eligible, and the CLI's write-through left no suppression for #10.
+    let log_buf = Arc::new(SupervisorLogBuffer::new(200));
+    let log_sink = SupervisorLogSink::buffered(Arc::clone(&log_buf), supervisor_log_path(&root));
+    let mut sup = Supervisor::with_log_sink(root.clone(), svc.config.clone(), log_sink);
+    let _ = sup.tick_once().unwrap();
+    assert!(
+        wait_until(Duration::from_secs(10), || intake_refs(&svc).len() == 1),
+        "expected one #intake announcement; logs: {:?}",
+        log_buf.snapshot()
+    );
+    // Give the rest of the snapshot time to (not) announce anything else.
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(intake_refs(&svc), ["#10"]);
+    assert!(
+        log_buf.snapshot().iter().any(|e| e
+            .message
+            .contains("ready_assignee \"me\" resolved to alice")),
+        "{:?}",
+        log_buf.snapshot()
+    );
+
+    // (c) Push: #17 assigned `ALICE` announces; #18 assigned literal `me` does not.
+    for (id, who) in [("#17", "ALICE"), ("#18", "me")] {
+        append_jsonl(
+            &events_file,
+            &json!({
+                "method": "event.ticket_upserted",
+                "params": { "ticket": me_ticket(id, who, "2026-12-01T00:02:00Z") }
+            }),
+        );
+    }
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            svc.open_board()
+                .unwrap()
+                .get_ticket("#18")
+                .unwrap()
+                .is_some()
+        }),
+        "push events never mirrored"
+    );
+    assert!(wait_until(Duration::from_secs(5), || intake_refs(&svc)
+        .len()
+        == 2));
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(intake_refs(&svc), ["#10", "#17"]);
+    sup.stop_ticket_watch();
+}
+
+#[test]
+fn ready_assignee_me_without_authenticated_user_fails_initialize() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let state_file = root.join("adapter-state.json");
+    let trace = root.join("trace.log");
+    seed_me_state(&state_file);
+    // No `--authenticated-user`: an older adapter that never fills the field.
+    let cmd = adapter_cmd_args(&state_file, &["--trace-file", trace.to_str().unwrap()]);
+    write_me_config(&root, &cmd, "me");
+    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    svc.init(false).unwrap();
+    let state_before = fs::read_to_string(&state_file).unwrap();
+    let run = |args: &[&str]| ab_cmd(&ab_bin(), &root).args(args).output().unwrap();
+    let assert_actionable = |stderr: &str| {
+        assert!(stderr.contains("ready_assignee"), "{stderr}");
+        assert!(stderr.contains("literal login"), "{stderr}");
+    };
+
+    let out = run(&["ticket", "list", "--status", "ready"]);
+    assert!(!out.status.success());
+    assert_actionable(&String::from_utf8_lossy(&out.stderr));
+
+    let out = run(&["ticket", "show", "10"]);
+    assert!(!out.status.success());
+    assert_actionable(&String::from_utf8_lossy(&out.stderr));
+
+    let out = run(&["--json", "ticket", "validate"]);
+    assert_eq!(out.status.code(), Some(1));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false, "{v}");
+    assert_actionable(&v["errors"].to_string());
+
+    let out = run(&["ticket", "create", "Never written"]);
+    assert!(!out.status.success());
+    assert_actionable(&String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        fs::read_to_string(&state_file).unwrap(),
+        state_before,
+        "a refused session must not mutate the ticket source"
+    );
+
+    let seen = trace_lines(&trace);
+    for op in [
+        "ticket.list",
+        "ticket.get",
+        "ticket.validate",
+        "ticket.create",
+    ] {
+        assert!(!seen.iter().any(|m| m == op), "{op} was sent: {seen:?}");
+    }
+
+    // Supervisor watch: fails to start with the same message; nothing mirrored or announced.
+    let log_buf = Arc::new(SupervisorLogBuffer::new(200));
+    let log_sink = SupervisorLogSink::buffered(Arc::clone(&log_buf), supervisor_log_path(&root));
+    let mut sup = Supervisor::with_log_sink(root.clone(), svc.config.clone(), log_sink);
+    sup.set_watch_backoff_for_tests(
+        Duration::from_millis(50),
+        Duration::from_millis(200),
+        Duration::from_secs(10),
+    );
+    let _ = sup.tick_once().unwrap();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            log_buf.snapshot().iter().any(|e| {
+                e.message.contains("ticket adapter watch failed to start")
+                    && e.message.contains("literal login")
+            })
+        }),
+        "{:?}",
+        log_buf.snapshot()
+    );
+    sup.stop_ticket_watch();
+    let seen = trace_lines(&trace);
+    assert!(!seen.iter().any(|m| m == "watch.start"), "{seen:?}");
+    assert!(
+        svc.open_board()
+            .unwrap()
+            .get_ticket("#10")
+            .unwrap()
+            .is_none()
+    );
+    assert!(intake_refs(&svc).is_empty());
+}
+
+/// A literal `ready_assignee` is used as-is (old adapters omit `authenticated_user`).
+#[test]
+fn literal_ready_assignee_ignores_authenticated_user() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let state_file = root.join("adapter-state.json");
+    seed_me_state(&state_file);
+    // The fake only sends `authenticated_user` under `me`, so under a literal value it is absent.
+    let cmd = adapter_cmd_args(&state_file, &["--authenticated-user", "bob"]);
+    write_me_config(&root, &cmd, "alice");
+    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    svc.init(false).unwrap();
+
+    let mut sup = Supervisor::new(root.clone(), svc.config.clone());
+    let _ = sup.tick_once().unwrap();
+    assert!(wait_until(Duration::from_secs(10), || {
+        svc.open_board()
+            .unwrap()
+            .get_ticket("#16")
+            .unwrap()
+            .is_some()
+            && !intake_refs(&svc).is_empty()
+    }));
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(intake_refs(&svc), ["#10"]);
+    sup.stop_ticket_watch();
+}

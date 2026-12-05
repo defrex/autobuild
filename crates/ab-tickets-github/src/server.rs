@@ -440,6 +440,9 @@ impl Session {
                     d.clock.clone(),
                     d.transport.clone(),
                 );
+                let (authenticated_user, identity_warning) = ctx.init_identity();
+                let mut warnings = ctx.init_warnings();
+                warnings.extend(identity_warning);
                 let result = InitializeResult {
                     protocol_version: PROTOCOL_VERSION,
                     name: crate::ADAPTER_NAME.into(),
@@ -452,7 +455,8 @@ impl Session {
                         blockers: true,
                         integration_tree: true,
                     },
-                    warnings: ctx.init_warnings(),
+                    warnings,
+                    authenticated_user,
                 };
                 self.ctx = Some(Arc::new(ctx));
                 to_value(&result)
