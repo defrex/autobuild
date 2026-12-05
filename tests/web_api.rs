@@ -23,6 +23,8 @@ use autobuild::web::{
     spawn_web_server_with_options,
 };
 
+mod support;
+
 // --- Minimal Self-Contained Async HTTP/1.1 + Chunked + SSE Test Client ---
 
 #[derive(Debug)]
@@ -1854,20 +1856,11 @@ where
     V: AsRef<OsStr>,
 {
     let canonical_repo = fs::canonicalize(repo_root).expect("canonicalize temp repo root");
-    let mut cmd = Command::new(ab_bin());
-    cmd.env_clear();
-    let mut parent_path: Option<OsString> = None;
-    for (k, v) in parent_env {
-        let key_str = k.as_ref().to_string_lossy();
-        if key_str.starts_with("AB_") {
-            continue;
-        }
-        if key_str == "PATH" {
-            parent_path = Some(v.as_ref().to_os_string());
-        } else {
-            cmd.env(k, v);
-        }
-    }
+    let mut cmd = support::sanitized_command_from_env(ab_bin(), parent_env);
+    let parent_path: Option<OsString> = cmd
+        .get_envs()
+        .find(|(k, _)| *k == OsStr::new("PATH"))
+        .and_then(|(_, v)| v.map(OsStr::to_os_string));
     let stub_dir = failing_runner_stub_dir();
     let guarded_path = match parent_path {
         Some(existing) if !existing.is_empty() => {

@@ -7,8 +7,10 @@
 //! it can resolve and write to the live board.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Builds a `Command` for `program` whose environment is `parent_env` minus every `AB_*` key.
@@ -71,4 +73,125 @@ pub fn env_with_overrides(overrides: &[(&str, &OsStr)]) -> Vec<(OsString, OsStri
         env.push((OsString::from(k), v.to_os_string()));
     }
     env
+}
+
+/// A fake Autobuild turn environment rooted at `live_root`, as a specialist turn would export it.
+/// Regression tests apply it on top of a sanitized baseline to reproduce an inherited-env leak.
+pub fn turn_env(live_root: &Path, slug: &str) -> Vec<(OsString, OsString)> {
+    [
+        ("AB_REPO_ROOT", live_root.as_os_str().to_os_string()),
+        ("AB_ACTOR", OsString::from(format!("planner:{slug}"))),
+        ("AB_ROLE", OsString::from("planner")),
+        ("AB_TURN_ID", OsString::from(format!("trn_{slug}"))),
+        ("AB_BUILD", OsString::from(slug)),
+        ("AB_BUILD_BRANCH", OsString::from(format!("ab/{slug}"))),
+        ("AB_TARGET_BRANCH", OsString::from("main")),
+        ("AB_SOME_FUTURE_VAR", OsString::from("leak")),
+    ]
+    .into_iter()
+    .map(|(k, v)| (OsString::from(k), v))
+    .collect()
+}
+
+/// Builds an `ab` command that deliberately reproduces an inherited-env leak: a sanitized baseline
+/// with `inherited` re-applied and `cwd` set, **without** pinning `AB_REPO_ROOT` to `cwd`.
+pub fn leaky_ab_command(bin: &Path, cwd: &Path, inherited: &[(OsString, OsString)]) -> Command {
+    let mut cmd = sanitized_command(bin);
+    cmd.current_dir(cwd);
+    for (k, v) in inherited {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+/// One filesystem entry recorded by [`snapshot_tree`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entry {
+    Dir,
+    File(Vec<u8>),
+    Symlink(PathBuf),
+    Other,
+}
+
+/// Records every entry beneath `root` (relative paths, `root` itself excluded): directories
+/// (including empty ones), regular-file bytes, and symlink targets. Symlinks are never followed.
+/// Covers `.git` and `.autobuild` like any other directory.
+pub fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Entry> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Entry>) {
+        let entries =
+            fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()));
+        for entry in entries {
+            let path = entry.expect("dir entry").path();
+            let rel = path.strip_prefix(root).unwrap().to_path_buf();
+            let meta = fs::symlink_metadata(&path)
+                .unwrap_or_else(|e| panic!("symlink_metadata {}: {e}", path.display()));
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                let target = fs::read_link(&path).expect("read_link");
+                out.insert(rel, Entry::Symlink(target));
+            } else if ft.is_dir() {
+                out.insert(rel, Entry::Dir);
+                walk(root, &path, out);
+            } else if ft.is_file() {
+                let bytes =
+                    fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+                out.insert(rel, Entry::File(bytes));
+            } else {
+                out.insert(rel, Entry::Other);
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// Human-readable differences between two [`snapshot_tree`] results (empty when identical).
+pub fn snapshot_diff(
+    before: &BTreeMap<PathBuf, Entry>,
+    after: &BTreeMap<PathBuf, Entry>,
+) -> Vec<String> {
+    let mut diffs = Vec::new();
+    for (path, entry) in before {
+        match after.get(path) {
+            None => diffs.push(format!("removed: {}", path.display())),
+            Some(other) if other != entry => diffs.push(format!(
+                "changed: {} ({} -> {})",
+                path.display(),
+                describe_entry(entry),
+                describe_entry(other)
+            )),
+            Some(_) => {}
+        }
+    }
+    for (path, entry) in after {
+        if !before.contains_key(path) {
+            diffs.push(format!(
+                "added: {} ({})",
+                path.display(),
+                describe_entry(entry)
+            ));
+        }
+    }
+    diffs
+}
+
+fn describe_entry(entry: &Entry) -> String {
+    match entry {
+        Entry::Dir => "dir".to_string(),
+        Entry::File(bytes) => format!("file, {} bytes", bytes.len()),
+        Entry::Symlink(target) => format!("symlink -> {}", target.display()),
+        Entry::Other => "other".to_string(),
+    }
+}
+
+/// Panics with a readable added/removed/changed listing unless `root` still matches `baseline`.
+pub fn assert_tree_unchanged(root: &Path, baseline: &BTreeMap<PathBuf, Entry>, context: &str) {
+    let diffs = snapshot_diff(baseline, &snapshot_tree(root));
+    assert!(
+        diffs.is_empty(),
+        "{context}: {} changed:\n  {}",
+        root.display(),
+        diffs.join("\n  ")
+    );
 }

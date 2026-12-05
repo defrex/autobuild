@@ -577,6 +577,7 @@ fn stage_npm_packages_and_wrapper_end_to_end() {
 
     // Direct dry-run execution via sibling staged/node_modules/@defrex/* symlinks
     let version_out = node_cmd()
+        .current_dir(work_tmp.path())
         .arg(wrapper_dir.join("bin/ab.js"))
         .arg("--version")
         .output()
@@ -594,6 +595,7 @@ fn stage_npm_packages_and_wrapper_end_to_end() {
     copy_dir_recursive(&staged_dir.join(host_subdir), &scope_dir.join(host_subdir));
 
     let iso_ver = node_cmd()
+        .current_dir(isolated_tmp.path())
         .arg(scope_dir.join("autobuild/bin/ab.js"))
         .arg("--version")
         .output()
@@ -606,12 +608,14 @@ fn stage_npm_packages_and_wrapper_end_to_end() {
 
     // Non-zero exit code forwarding matches direct `ab` exit code
     let direct_err = support::sanitized_command(ab_bin())
+        .current_dir(isolated_tmp.path())
         .arg("--definitely-invalid-flag")
         .output()
         .expect("direct invalid flag");
     assert!(!direct_err.status.success());
 
     let wrapped_err = node_cmd()
+        .current_dir(isolated_tmp.path())
         .arg(scope_dir.join("autobuild/bin/ab.js"))
         .arg("--definitely-invalid-flag")
         .output()
@@ -782,6 +786,7 @@ fn wrapper_forwards_sigterm_deterministically() {
     fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o755)).expect("chmod stub");
 
     let mut child = node_cmd()
+        .current_dir(tmp.path())
         .arg(wrapper_bin_dir.join("ab.js"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

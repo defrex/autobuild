@@ -15,6 +15,8 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+mod support;
+
 const SUBPROCESS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn ab_bin() -> PathBuf {
@@ -91,20 +93,11 @@ where
     V: AsRef<OsStr>,
 {
     let canonical_dir = fs::canonicalize(workdir).expect("canonicalize workdir");
-    let mut cmd = Command::new(ab_bin());
-    cmd.env_clear();
-    let mut parent_path: Option<OsString> = None;
-    for (k, v) in parent_env {
-        let key_str = k.as_ref().to_string_lossy();
-        if key_str.starts_with("AB_") {
-            continue;
-        }
-        if key_str == "PATH" {
-            parent_path = Some(v.as_ref().to_os_string());
-        } else {
-            cmd.env(k, v);
-        }
-    }
+    let mut cmd = support::sanitized_command_from_env(ab_bin(), parent_env);
+    let parent_path: Option<OsString> = cmd
+        .get_envs()
+        .find(|(k, _)| *k == OsStr::new("PATH"))
+        .and_then(|(_, v)| v.map(OsStr::to_os_string));
     let stub_dir = failing_runner_stub_dir();
     let guarded_path = match parent_path {
         Some(existing) if !existing.is_empty() => {
