@@ -462,9 +462,9 @@ pub fn run_bounded(
 }
 
 /// Result of [`run_bounded_sharing_lock`]: stdout is the **complete** raw byte stream (never
-/// rendered, never head/tail-truncated), or a prefix of it with `stdout_overflow` set when the
-/// child wrote more than the capture limit. stderr is the usual lossy head/tail capture, for
-/// diagnostics only.
+/// rendered, never head/tail-truncated) only when neither `stdout_overflow` nor
+/// `stdout_incomplete` is set; otherwise it is a prefix that must not be parsed. stderr is the
+/// usual lossy head/tail capture, for diagnostics only.
 #[derive(Debug, Clone)]
 pub struct RawBoundedOutput {
     /// Exit code; `None` when killed by a signal (including our own timeout/stop kill).
@@ -472,6 +472,11 @@ pub struct RawBoundedOutput {
     pub stdout: Vec<u8>,
     /// The child wrote more than the capture limit: `stdout` is incomplete and must not be parsed.
     pub stdout_overflow: bool,
+    /// stdout was not read to a clean end of file: a read error, a panicked drain, or the pipe
+    /// still open when the bounded drain join expired after the child was reaped (e.g. held by a
+    /// detached descendant that escaped the group kill). `stdout` is a prefix of unknown
+    /// completeness and must not be parsed. Independent of `stdout_overflow`.
+    pub stdout_incomplete: bool,
     pub stderr: String,
     pub timed_out: bool,
     pub stopped: bool,
@@ -495,7 +500,9 @@ impl RawBoundedOutput {
 /// mid-child, the child (and every descendant that keeps the fd) keeps the lock until it exits.
 ///
 /// stdout is captured completely up to `opts.capture_limit` bytes; beyond that the rest is drained
-/// and discarded and `stdout_overflow` is set. stderr uses the default head/tail capture.
+/// and discarded and `stdout_overflow` is set. The drain join stays bounded (`DRAIN_JOIN` after
+/// the reap); if stdout was not read to a clean EOF by then, `stdout_incomplete` is set. stderr
+/// uses the default head/tail capture.
 pub fn run_bounded_sharing_lock(
     cmd: Command,
     opts: BoundedGit<'_>,
@@ -512,14 +519,20 @@ pub fn run_bounded_sharing_lock(
     // in-process holder again.
     lock.mark_in_process(holder);
     let run = run?;
-    let (stdout, stdout_overflow) = match run.stdout {
-        StdoutOut::Raw { bytes, overflow } => (bytes, overflow),
-        StdoutOut::Text(s) => (s.into_bytes(), false),
+    let (stdout, stdout_overflow, stdout_incomplete) = match run.stdout {
+        StdoutOut::Raw {
+            bytes,
+            overflow,
+            eof,
+        } => (bytes, overflow, !eof),
+        // Unreachable for `StdoutMode::Complete`; a rendered capture is never parseable.
+        StdoutOut::Text(s) => (s.into_bytes(), false, true),
     };
     Ok(RawBoundedOutput {
         code: run.code,
         stdout,
         stdout_overflow,
+        stdout_incomplete,
         stderr: run.stderr,
         timed_out: run.timed_out,
         stopped: run.stopped,
@@ -547,7 +560,12 @@ enum StdoutMode {
 
 enum StdoutOut {
     Text(String),
-    Raw { bytes: Vec<u8>, overflow: bool },
+    /// `eof`: the drain read the pipe to a clean EOF and was joined within `DRAIN_JOIN`.
+    Raw {
+        bytes: Vec<u8>,
+        overflow: bool,
+        eof: bool,
+    },
 }
 
 struct InnerRun {
@@ -573,9 +591,11 @@ fn run_bounded_inner(
             code: None,
             stdout: match mode {
                 StdoutMode::HeadTail => StdoutOut::Text(String::new()),
+                // Nothing was spawned or read: never a complete capture.
                 StdoutMode::Complete => StdoutOut::Raw {
                     bytes: Vec::new(),
                     overflow: false,
+                    eof: false,
                 },
             },
             stderr: String::new(),
@@ -637,8 +657,12 @@ fn run_bounded_inner(
         group.terminate_and_reap(Duration::ZERO)
     };
     let join_deadline = Instant::now() + DRAIN_JOIN;
-    for h in [out_h, err_h].into_iter().flatten() {
-        // A timed-out join detaches the thread; its partial buffer is still readable below.
+    // A timed-out join detaches the thread; its partial buffer is still readable below. Only a
+    // joined drain that reported a clean EOF proves stdout is complete (a missing pipe, a read
+    // error, a panic or an unfinished join all leave it of unknown completeness).
+    let out_eof =
+        out_h.is_some_and(|h| matches!(proc_group::join_until(h, join_deadline), Some(Ok(true))));
+    if let Some(h) = err_h {
         let _ = proc_group::join_until(h, join_deadline);
     }
     Ok(InnerRun {
@@ -647,7 +671,11 @@ fn run_bounded_inner(
             OutCap::HeadTail(c) => StdoutOut::Text(c.render()),
             OutCap::Complete(c) => {
                 let (bytes, overflow) = c.take();
-                StdoutOut::Raw { bytes, overflow }
+                StdoutOut::Raw {
+                    bytes,
+                    overflow,
+                    eof: out_eof,
+                }
             }
         },
         stderr: err_cap.render(),
@@ -817,18 +845,20 @@ impl Capture {
     }
 }
 
+/// Drains `r` into `push` on a thread. The thread's result is `true` only for a clean EOF; a read
+/// error ends the drain with `false` (the stream is then of unknown completeness).
 fn spawn_drain<R: Read + Send + 'static>(
     mut r: R,
     push: impl Fn(&[u8]) + Send + 'static,
-) -> thread::JoinHandle<()> {
+) -> thread::JoinHandle<bool> {
     thread::spawn(move || {
         let mut buf = [0u8; 8192];
         loop {
             match r.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => return true,
                 Ok(n) => push(&buf[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(_) => return false,
             }
         }
     })
@@ -853,6 +883,36 @@ mod tests {
         let small = Capture::new(1024);
         small.push(b"hello");
         assert_eq!(small.render(), "hello");
+    }
+
+    /// Only a clean EOF reports the drained stream as complete; a read error does not.
+    #[test]
+    fn drain_reports_clean_eof_only() {
+        struct FailAfter(bool);
+        impl Read for FailAfter {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::replace(&mut self.0, true) {
+                    Err(std::io::Error::other("boom"))
+                } else {
+                    buf[..3].copy_from_slice(b"abc");
+                    Ok(3)
+                }
+            }
+        }
+        let cap = CompleteCapture::new(1024);
+        let c = cap.clone();
+        assert!(
+            !spawn_drain(FailAfter(false), move |b| c.push(b))
+                .join()
+                .unwrap()
+        );
+        assert_eq!(cap.take(), (b"abc".to_vec(), false));
+
+        let cap = CompleteCapture::new(1024);
+        let c = cap.clone();
+        let eof = spawn_drain(std::io::Cursor::new(b"abc".to_vec()), move |b| c.push(b));
+        assert!(eof.join().unwrap());
+        assert_eq!(cap.take(), (b"abc".to_vec(), false));
     }
 
     fn failed(stderr: &str) -> BoundedOutput {

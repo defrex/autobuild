@@ -765,6 +765,7 @@ impl<'a> LocalGit<'a> {
                 status: out.status.to_string(),
                 stdout: out.stdout,
                 stdout_overflow: false,
+                stdout_incomplete: false,
                 stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
                 timed_out: false,
                 stopped: false,
@@ -788,6 +789,7 @@ impl<'a> LocalGit<'a> {
             code: o.code,
             stdout: o.stdout,
             stdout_overflow: o.stdout_overflow,
+            stdout_incomplete: o.stdout_incomplete,
             stderr: o.stderr,
             timed_out: o.timed_out,
             stopped: o.stopped,
@@ -806,6 +808,8 @@ struct GitOut {
     status: String,
     stdout: Vec<u8>,
     stdout_overflow: bool,
+    /// stdout was not read to a clean EOF (see [`RawBoundedOutput::stdout_incomplete`]).
+    stdout_incomplete: bool,
     stderr: String,
     timed_out: bool,
     stopped: bool,
@@ -837,7 +841,8 @@ impl GitOut {
         Ok(self)
     }
 
-    /// The complete stdout, or an explicit error when it exceeded the capture limit.
+    /// The complete stdout, or an explicit error when it exceeded the capture limit or was not
+    /// read to a clean end of file.
     fn complete_stdout(&self) -> Result<&[u8]> {
         if self.stdout_overflow {
             bail!(
@@ -845,6 +850,14 @@ impl GitOut {
                 self.what,
                 self.dir.display(),
                 self.limit
+            );
+        }
+        if self.stdout_incomplete {
+            bail!(
+                "`git {}` output in {} was not read to end of file (read error, or the pipe was \
+                 still held open after the child exited); refusing to parse incomplete output",
+                self.what,
+                self.dir.display()
             );
         }
         Ok(&self.stdout)
@@ -855,6 +868,8 @@ impl GitOut {
         let mut text = String::from_utf8_lossy(&self.stdout).trim().to_string();
         if self.stdout_overflow {
             text.push_str(" [output truncated]");
+        } else if self.stdout_incomplete {
+            text.push_str(" [output incomplete]");
         }
         text
     }
@@ -2449,6 +2464,84 @@ bare
             assert_eq!(head_sha(&repo.parent_wt).unwrap(), sha);
         }
 
+        /// A status probe whose stdout is still held open by a detached descendant when the
+        /// bounded drain join expires: the prefix seen so far (nothing) would parse as a clean
+        /// worktree, and the blocker arrives only later. The merge must refuse as incomplete,
+        /// not merge into what it read as clean.
+        #[test]
+        fn locked_status_held_open_refuses_instead_of_parsing_a_prefix() {
+            let repo = repo_with_children(&["a"]);
+            let root = repo.root();
+            let aux = TempDir::new().unwrap();
+            let (lock, _) = test_lock(aux.path());
+            let started = aux.path().join("writer-started");
+            let release = aux.path().join("writer-release");
+            // Releases the writer on every exit path (before `aux` is removed) and waits for it,
+            // SIGKILLing it (pid-specific) only if it is somehow still alive after 5s.
+            struct Release(PathBuf, PathBuf);
+            impl Drop for Release {
+                fn drop(&mut self) {
+                    let _ = fs::write(&self.1, "");
+                    let Some(pid) = fs::read_to_string(&self.0)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i32>().ok())
+                        .filter(|p| *p > 1)
+                    else {
+                        return;
+                    };
+                    // Gone or a zombie (an orphan is reaped by its new parent shortly).
+                    let dead = || {
+                        fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |st| {
+                            st.rsplit_once(')')
+                                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+                        })
+                    };
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !dead() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    if !dead() {
+                        // SAFETY: a pid-specific SIGKILL of the writer this test started.
+                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                    }
+                }
+            }
+            let _release = Release(started.clone(), release.clone());
+            let (program, log) = shim(
+                aux.path(),
+                &format!(
+                    "status*) setsid sh -c 'echo $$ > \"{s}.tmp\"; mv \"{s}.tmp\" \"{s}\"; i=0; \
+                       until [ -e \"{r}\" ] || [ $i -ge 500 ]; do sleep 0.02; i=$((i+1)); done; \
+                       printf \"?? .b-blocker.txt\\000\"' & \
+                     i=0; until [ -e \"{s}\" ] || [ $i -ge 500 ]; do sleep 0.02; i=$((i+1)); done; \
+                     exit 0;;",
+                    s = started.display(),
+                    r = release.display()
+                ),
+            );
+            let pre = head_sha(&repo.parent_wt).unwrap();
+            let git = LocalGit {
+                program: Some(program.as_os_str()),
+                ..LocalGit::new(Some(&lock))
+            };
+            let err = merge_branch_locally_with(git, root, "ab/parent", "ab/child-a", "Merge a")
+                .unwrap_err();
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("not read to end of file")
+                    && text.contains("refusing to parse incomplete output"),
+                "{text}"
+            );
+            assert!(fs::read_to_string(&started).is_ok(), "the writer ran");
+            let log = log_text(&log);
+            assert!(
+                !log.lines().any(|l| l.starts_with("merge")),
+                "no merge after an incomplete status: {log}"
+            );
+            assert_eq!(head_sha(&repo.parent_wt).unwrap(), pre);
+            assert!(!git_ref_exists(&repo.parent_wt, "MERGE_HEAD").unwrap());
+        }
+
         #[test]
         fn git_out_success_requires_an_undisturbed_zero_exit() {
             let out = |code, timed_out, stopped| GitOut {
@@ -2456,6 +2549,7 @@ bare
                 status: String::new(),
                 stdout: Vec::new(),
                 stdout_overflow: false,
+                stdout_incomplete: false,
                 stderr: String::new(),
                 timed_out,
                 stopped,
@@ -2472,6 +2566,18 @@ bare
             assert!(out(Some(0), true, false).decided().is_err());
             let stopped = out(Some(0), false, true).decided().err().unwrap();
             assert!(crate::git::is_git_stopped(&stopped));
+
+            // Only a capture read to a clean EOF within the limit may be parsed.
+            let mut o = out(Some(0), false, false);
+            o.stdout = b"x".to_vec();
+            assert_eq!(o.complete_stdout().unwrap(), b"x");
+            o.stdout_incomplete = true;
+            let err = o.complete_stdout().unwrap_err();
+            assert!(format!("{err:#}").contains("refusing to parse incomplete output"));
+            assert!(o.diag_stdout().ends_with("[output incomplete]"));
+            o.stdout_overflow = true;
+            let err = o.complete_stdout().unwrap_err();
+            assert!(format!("{err:#}").contains("refusing to parse truncated output"));
         }
     }
 }

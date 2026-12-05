@@ -310,7 +310,7 @@ fn sharing_lock_child_inherits_and_executor_keeps_it() {
         git::run_bounded_sharing_lock(cmd, BoundedGit::new(Duration::from_secs(10)), &lock, "test")
             .unwrap();
     assert!(out.success(), "{out:?}");
-    assert!(!out.stdout_overflow);
+    assert!(!out.stdout_overflow && !out.stdout_incomplete);
     let text = String::from_utf8(out.stdout.clone()).unwrap();
     let mut lines = text.lines();
     assert_eq!(lines.next(), Some("inherited"), "{text}");
@@ -382,6 +382,10 @@ fn complete_capture_overflow_is_flagged_not_rendered() {
     let out = git::run_bounded_sharing_lock(cmd, opts, &lock, "test").unwrap();
     assert!(out.success(), "{out:?}");
     assert!(out.stdout_overflow);
+    assert!(
+        !out.stdout_incomplete,
+        "read to EOF: the flags are independent"
+    );
     assert!(out.stdout.len() <= limit);
     assert!(out.stdout.iter().all(|b| *b == b'a'), "a plain prefix");
     let text = String::from_utf8_lossy(&out.stdout);
@@ -390,8 +394,88 @@ fn complete_capture_overflow_is_flagged_not_rendered() {
     let mut cmd = Command::new("sh");
     cmd.arg("-c").arg("printf 'a\\377b\\000c'");
     let out = git::run_bounded_sharing_lock(cmd, opts, &lock, "test").unwrap();
-    assert!(!out.stdout_overflow);
+    assert!(!out.stdout_overflow && !out.stdout_incomplete);
     assert_eq!(out.stdout, b"a\xffb\0c");
+}
+
+/// Releases a detached test writer on every exit path (before its directory is removed), waits
+/// for it to exit, and SIGKILLs it (pid-specific) only if it is somehow still alive.
+struct DetachedWriter {
+    started: PathBuf,
+    release: PathBuf,
+}
+
+impl DetachedWriter {
+    fn pid(&self) -> Option<i32> {
+        fs::read_to_string(&self.started).ok()?.trim().parse().ok()
+    }
+}
+
+impl Drop for DetachedWriter {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.release, "");
+        if let Some(pid) = self.pid()
+            && pid > 1
+            && !wait_dead(pid, Duration::from_secs(5))
+        {
+            // SAFETY: a pid-specific SIGKILL of the writer this test started.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+}
+
+/// Complete-capture stdout held open past the bounded drain join (a detached descendant that
+/// escaped the group kill keeps the pipe): the child exits 0 and its prefix ends at a clean
+/// boundary, yet the result is flagged incomplete (independent of overflow) and never offered as
+/// complete. The writer is synchronized (running before the child exits) and bounded (released
+/// by the test, with its own watchdog).
+#[test]
+fn complete_capture_held_open_past_drain_join_is_incomplete() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let started = root.join("writer-started");
+    let release = root.join("writer-release");
+    let writer = DetachedWriter {
+        started: started.clone(),
+        release: release.clone(),
+    };
+    let lock = WorktreeLock::try_acquire(root, "parent").unwrap().unwrap();
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(
+            "printf prefix; \
+             setsid sh -c 'echo $$ > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; i=0; \
+               until [ -e \"$2\" ] || [ $i -ge 500 ]; do sleep 0.02; i=$((i+1)); done; \
+               printf suffix' sh \"$1\" \"$2\" & \
+             i=0; until [ -e \"$1\" ] || [ $i -ge 500 ]; do sleep 0.02; i=$((i+1)); done; exit 0",
+        )
+        .arg("sh")
+        .arg(&started)
+        .arg(&release);
+    let begun = Instant::now();
+    let out =
+        git::run_bounded_sharing_lock(cmd, BoundedGit::new(Duration::from_secs(10)), &lock, "test")
+            .unwrap();
+    let elapsed = begun.elapsed();
+    let writer_pid: i32 = wait_for_file(&started, Duration::from_secs(1))
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(out.success(), "the child itself exited 0: {out:?}");
+    assert!(!out.stdout_overflow, "not a size overflow: {out:?}");
+    assert!(
+        out.stdout_incomplete,
+        "a held-open pipe is never complete: {out:?}"
+    );
+    assert_eq!(out.stdout, b"prefix");
+    // The join stays bounded: it did not wait for the writer (released only below).
+    assert!(elapsed < Duration::from_secs(8), "{elapsed:?}");
+    // The writer was still holding the pipe after the run returned.
+    assert!(!pid_dead(writer_pid));
+    drop(writer);
+    assert!(pid_dead(writer_pid), "the released writer exited");
+    drop(lock);
+    assert!(eventually_free(root), "lock never released");
 }
 
 // --- sync_target_from_origin -------------------------------------------------------------------
