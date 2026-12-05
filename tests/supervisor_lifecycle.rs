@@ -1136,3 +1136,69 @@ fn renewal_failure_kills_active_writer_and_keeps_its_rows() {
         .unwrap();
     assert_eq!(holder, job.id, "the write lease stays with the job");
 }
+
+/// CP4 §6 stale env: an `ab up` started with stale `AB_RESUME_*` variables never leaks them to
+/// a fresh runner.
+#[cfg(target_os = "linux")]
+#[test]
+fn ab_up_subprocess_never_leaks_stale_resume_env() {
+    let repo = TempDir::new().unwrap();
+    let side = TempDir::new().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let dir = side.path();
+    let script = dir.join("env.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\n\
+             echo \"${{AB_RESUME_SESSION_ID-unset}} ${{AB_RESUME_FROM_TURN_ID-unset}}\" > {d}/$AB_ROLE.tmp && mv {d}/$AB_ROLE.tmp {d}/$AB_ROLE.env\n\
+             exit 0\n",
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    init_repo(
+        &root,
+        &format!(
+            "base_branch = \"main-v2\"\n\n[director]\nmode = \"interactive\"\n\n[runtime]\nturn_timeout_seconds = 300\npoll_interval_ms = 50\n\n[roles.default]\nrunner = \"cmd+resume:{}\"\n",
+            script.display()
+        ),
+    );
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let ticket = director.ticket_create("E", "e", "ready", None).unwrap();
+    director.build_start(&ticket.id, Some("env"), None).unwrap();
+    director
+        .spawn_specialist("coder", "work", None, Some("env"), false)
+        .unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ab"));
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AB_")) {
+        cmd.env_remove(k);
+    }
+    let mut child = cmd
+        .current_dir(&root)
+        .env("AB_REPO_ROOT", &root)
+        .env("AB_RESUME_SESSION_ID", "stale")
+        .env("AB_RESUME_FROM_TURN_ID", "stale")
+        .args(["up", "--no-ui"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let seen = wait_for(&dir.join("coder.env"), Duration::from_secs(30));
+    let _ = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status();
+    let t0 = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if t0.elapsed() > Duration::from_secs(30) {
+            let _ = child.kill();
+            panic!("ab up did not exit");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(seen.trim(), "unset unset");
+}
