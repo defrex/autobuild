@@ -527,6 +527,47 @@ mod tests {
         assert_eq!(a, b);
     }
 
+    /// T-56: a Showcase build with no turns yet (queued for its planner) keeps its fallback
+    /// `▎plan` stage card; the queued idle tail must not paint over it.
+    #[test]
+    fn headless_dump_zero_turn_build_shows_fallback_stage_card() {
+        let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
+        let board = Board::open(&board_db_path(fixture.repo_root())).unwrap();
+        let build = board
+            .get_build_by_slug("t-113-verify-retry-budget")
+            .unwrap()
+            .expect("zero-turn showcase build");
+        assert!(
+            board
+                .list_turn_runs(Some(&build.id), 100)
+                .unwrap()
+                .is_empty(),
+            "fixture build must have no turns"
+        );
+        let ticket = board
+            .get_ticket(build.ticket_id.as_deref().expect("linked ticket"))
+            .unwrap()
+            .expect("ticket");
+        assert_eq!(ticket.title, "Retry budget for flaky verify commands");
+        drop(board);
+
+        let frame =
+            render_frame_to_string(fixture.repo_root(), 160, 60, &[], Some("showcase")).unwrap();
+        let needle = format!("{} Retry budget", ticket.id);
+        let line = frame
+            .lines()
+            .find(|l| l.contains(&needle))
+            .unwrap_or_else(|| panic!("no row for {needle:?} in frame:\n{frame}"));
+        assert!(line.contains("QUEUED"), "{line}");
+        assert!(line.contains("▎plan"), "{line}");
+        assert!(!line.contains('╌') && !line.contains('╍'), "{line}");
+        assert!(!line.contains("queue"), "{line}");
+
+        // Neighbouring rows still render as before in the same frame.
+        assert!(frame.contains("├─T-4 Incremental transcript"), "{frame}");
+        assert!(frame.contains("╍ blocked ╍"), "{frame}");
+    }
+
     #[test]
     fn test_backend_renders_showcase_and_responds_to_keys_without_mutating_cursors() {
         let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
@@ -934,6 +975,25 @@ mod tests {
         assert!(!app.feeds_open);
     }
 
+    /// `j` presses (comma-terminated, ready for a trailing key) that move the Builds
+    /// selection from row 0 to `slug`, derived from the real visible row order so fixture
+    /// additions don't silently shift hardcoded key counts.
+    fn keys_to_select_build(repo_root: &Path, slug: &str) -> String {
+        let mut loader = TuiDataLoader::new(repo_root.to_path_buf());
+        let mut app = App::new(None, Some("showcase".to_string()));
+        let snap = loader.load_full(None).unwrap();
+        app.apply_snapshot(snap);
+        let rows = app.visible_build_rows();
+        let idx = rows
+            .iter()
+            .position(|r| r.build.slug == slug)
+            .unwrap_or_else(|| {
+                let slugs: Vec<&str> = rows.iter().map(|r| r.build.slug.as_str()).collect();
+                panic!("build {slug} not in visible rows: {slugs:?}")
+            });
+        "j,".repeat(idx)
+    }
+
     #[test]
     fn feed_mode_build_header_and_receipt_inspector_toggle_and_noop_without_receipt() {
         let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
@@ -943,8 +1003,9 @@ mod tests {
         let wakes_before = board_before.list_pending_wakes(None).unwrap().len();
         drop(board_before);
 
-        // 1. Open `#build-t-104-sqlite-wal-checkpoint` (row 11 in Showcase) -> build header + `v receipt`
-        let open_t104 = parse_key_sequence("j,j,j,j,j,j,j,j,j,j,Enter").unwrap();
+        // 1. Open `#build-t-104-sqlite-wal-checkpoint` -> build header + `v receipt`
+        let to_t104 = keys_to_select_build(fixture.repo_root(), "t-104-sqlite-wal-checkpoint");
+        let open_t104 = parse_key_sequence(&format!("{to_t104}Enter")).unwrap();
         let frame_msgs =
             render_frame_to_string(fixture.repo_root(), 120, 40, &open_t104, Some("showcase"))
                 .unwrap();
@@ -963,7 +1024,7 @@ mod tests {
         assert!(!footer.contains("receipt"));
 
         // 2. Press `v` -> Verify Receipt inspector with commands, durations, and matching log excerpt.
-        let open_receipt = parse_key_sequence("j,j,j,j,j,j,j,j,j,j,Enter,v").unwrap();
+        let open_receipt = parse_key_sequence(&format!("{to_t104}Enter,v")).unwrap();
         let frame_rcpt = render_frame_to_string(
             fixture.repo_root(),
             120,
@@ -989,7 +1050,7 @@ mod tests {
         assert!(frame_rcpt.contains("test result: ok. 142 passed"));
 
         // 3. Press `v` again -> cleanly toggles back to channel messages.
-        let toggle_back = parse_key_sequence("j,j,j,j,j,j,j,j,j,j,Enter,v,v").unwrap();
+        let toggle_back = parse_key_sequence(&format!("{to_t104}Enter,v,v")).unwrap();
         let frame_back =
             render_frame_to_string(fixture.repo_root(), 120, 40, &toggle_back, Some("showcase"))
                 .unwrap();
@@ -997,7 +1058,12 @@ mod tests {
         assert!(frame_back.contains("v receipt"));
         assert!(frame_back.contains("Verification passed, code review approved"));
 
-        // 4. Build without receipt (`t-102-streaming-log-tailer`, row 2) -> no `v receipt`, `v` is no-op.
+        // 4. Build without receipt (`t-102-streaming-log-tailer`, row 2: the first child of the
+        //    promoted integration root) -> no `v receipt`, `v` is no-op.
+        assert_eq!(
+            keys_to_select_build(fixture.repo_root(), "t-102-streaming-log-tailer"),
+            "j,"
+        );
         let no_rcpt_keys = parse_key_sequence("j,Enter,v").unwrap();
         let frame_no_rcpt = render_frame_to_string(
             fixture.repo_root(),
