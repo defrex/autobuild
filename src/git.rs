@@ -608,6 +608,23 @@ pub fn find_worktree_for_branch(repo_root: &Path, branch: &str) -> Result<Option
     Ok(None)
 }
 
+/// Whether `git_ref` resolves in `dir`. `Ok(false)` only for Git's ordinary "no such ref" status
+/// (`rev-parse -q --verify` exits 1); failing to run Git or any other exit status is an error, so
+/// callers can tell a probe failure apart from a missing ref.
+fn git_ref_exists(dir: &Path, git_ref: &str) -> Result<bool> {
+    let out = run_git(dir, &["rev-parse", "-q", "--verify", git_ref])?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "`git rev-parse -q --verify {git_ref}` in {} failed ({}): {}",
+            dir.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+}
+
 fn in_progress_git_op(dir: &Path) -> Option<&'static str> {
     for (git_ref, label) in [
         ("MERGE_HEAD", "has an in-progress git merge"),
@@ -615,9 +632,7 @@ fn in_progress_git_op(dir: &Path) -> Option<&'static str> {
         ("CHERRY_PICK_HEAD", "has an in-progress git cherry-pick"),
         ("REVERT_HEAD", "has an in-progress git revert"),
     ] {
-        if let Ok(out) = run_git(dir, &["rev-parse", "-q", "--verify", git_ref])
-            && out.status.success()
-        {
+        if matches!(git_ref_exists(dir, git_ref), Ok(true)) {
             return Some(label);
         }
     }
@@ -660,18 +675,29 @@ fn merge_in_existing_worktree(
         &["merge", "--no-edit", "-m", commit_message, source_branch],
     )?;
     if !out.status.success() {
-        let abort_out = run_git(wt_path, &["merge", "--abort"]);
+        // Probe MERGE_HEAD *before* aborting: when Git refuses up front (e.g. untracked files
+        // would be overwritten) no merge exists and `merge --abort` would itself fail. Never parse
+        // `merge --abort` stderr (locale-dependent). A probe failure still attempts the abort.
+        let merge_started = git_ref_exists(wt_path, "MERGE_HEAD");
+        let abort_ok = matches!(merge_started, Ok(false))
+            || run_git(wt_path, &["merge", "--abort"]).is_ok_and(|o| o.status.success());
+        // Always verify, whichever path was taken (fail closed).
         let restored_clean = merge_blocking_changes(wt_path).is_ok_and(|b| b.is_empty());
         let restored_head = head_sha(wt_path).ok().as_deref() == Some(pre_merge_head.as_str());
-        let abort_status = if abort_out.as_ref().is_ok_and(|o| o.status.success())
-            && restored_clean
-            && restored_head
-        {
-            "aborted cleanly; worktree verified clean at pre-merge HEAD".to_string()
-        } else {
-            format!(
-                "merge --abort did not cleanly restore worktree (clean={restored_clean}, head_restored={restored_head})"
-            )
+        let restored = abort_ok && restored_clean && restored_head;
+        let state = format!("clean={restored_clean}, head_restored={restored_head}");
+        let abort_status = match (&merge_started, restored) {
+            (Ok(false), true) => "git refused the merge before starting it; worktree verified clean at pre-merge HEAD".to_string(),
+            (Ok(false), false) => format!(
+                "git refused the merge before starting it, but worktree is not clean at pre-merge HEAD ({state})"
+            ),
+            (_, true) => "aborted cleanly; worktree verified clean at pre-merge HEAD".to_string(),
+            (Ok(true), false) => {
+                format!("merge --abort did not cleanly restore worktree ({state})")
+            }
+            (Err(probe_err), false) => format!(
+                "merge --abort did not cleanly restore worktree ({state}; MERGE_HEAD probe failed: {probe_err:#})"
+            ),
         };
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1311,6 +1337,16 @@ bare
         assert!(!ensure_info_exclude(root, "/.autobuild/").unwrap());
     }
 
+    #[test]
+    fn git_ref_exists_distinguishes_missing_refs_from_probe_failures() {
+        let repo = init_repo();
+        let root = repo.path();
+        assert!(git_ref_exists(root, "HEAD").unwrap());
+        assert!(!git_ref_exists(root, "MERGE_HEAD").unwrap());
+        // Git cannot even run here: an error, not "missing".
+        assert!(git_ref_exists(&root.join("does-not-exist"), "HEAD").is_err());
+    }
+
     /// Root checks out `main-v2` with Autobuild's install output present but untracked, and a
     /// `feat` branch (in a nested `.autobuild/worktrees/feat` worktree) adds `feat.txt`.
     fn repo_with_installed_artifacts() -> TempDir {
@@ -1380,6 +1416,22 @@ bare
         assert_dirty_refusal(root, "?? .claude/skills/ab-tester");
         fs::remove_file(&link).unwrap();
         symlink("../../.agents/skills/ab-tester", &link).unwrap();
+
+        // Lexically equivalent but non-identical targets are retargets too (exact match only).
+        let exact = crate::skills::claude_skill_link_target("ab-tester");
+        for spelling in [
+            "../../.agents/skills/./ab-tester",
+            "../../.agents//skills/ab-tester",
+            "../../.agents/skills/ab-tester/",
+            ".././../.agents/skills/ab-tester",
+        ] {
+            assert_eq!(Path::new(spelling), exact.as_path(), "{spelling}");
+            fs::remove_file(&link).unwrap();
+            symlink(spelling, &link).unwrap();
+            assert_dirty_refusal(root, "?? .claude/skills/ab-tester");
+        }
+        fs::remove_file(&link).unwrap();
+        symlink(&exact, &link).unwrap();
 
         // Staged managed symlink and staged reserved state are user changes.
         git_ok(root, &["add", ".claude/skills/ab-coder"]);
@@ -1512,6 +1564,17 @@ bare
         assert!(err.downcast_ref::<DirtyTargetWorktreeError>().is_none());
         let text = format!("{err:#}");
         assert!(text.contains("would be overwritten"), "{text}");
+        // Git refused before starting a merge: report that, not a failed abort.
+        assert!(
+            text.contains("refused the merge before starting it"),
+            "{text}"
+        );
+        assert!(
+            text.contains("worktree verified clean at pre-merge HEAD"),
+            "{text}"
+        );
+        assert!(!text.contains("did not cleanly restore"), "{text}");
+        assert!(!git_ref_exists(root, "MERGE_HEAD").unwrap());
         assert_eq!(head_sha(root).unwrap(), pre);
         // The untracked artifacts are untouched.
         assert_eq!(fs::read(&skill).unwrap(), pristine);

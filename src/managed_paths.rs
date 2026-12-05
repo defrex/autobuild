@@ -25,7 +25,7 @@ pub const RESERVED_STATE_PREFIX: &str = ".autobuild/";
 ///
 /// 1. anything under `.autobuild/` (reserved local state; contents not inspected);
 /// 2. `.claude/skills/ab-<role>` for a canonical role, when it is a symlink whose target is
-///    exactly `../../.agents/skills/ab-<role>`;
+///    byte-for-byte exactly `../../.agents/skills/ab-<role>`;
 /// 3. `.agents/skills/ab-<role>/SKILL.md` for a canonical role, when it is a regular file whose
 ///    bytes equal the embedded default skill.
 ///
@@ -73,8 +73,12 @@ fn real_dirs(root: &Path, rels: &[&str]) -> bool {
 fn is_pristine_claude_link(root: &Path, skill_name: &str) -> bool {
     let link = root.join(".claude/skills").join(skill_name);
     let is_symlink = fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink());
+    // Byte-exact on purpose (ADR 014): `Path ==` compares components, so it would accept
+    // lexically equivalent spellings such as `skills/./ab-x`, `.agents//skills` or a trailing `/`.
     is_symlink
-        && fs::read_link(&link).is_ok_and(|target| target == claude_skill_link_target(skill_name))
+        && fs::read_link(&link).is_ok_and(|target| {
+            target.as_os_str() == claude_skill_link_target(skill_name).as_os_str()
+        })
 }
 
 fn is_pristine_vendored_skill(root: &Path, rel: &str, role: &str) -> bool {
@@ -201,6 +205,40 @@ mod tests {
         fs::remove_file(&skill).unwrap();
         symlink(&real, &skill).unwrap();
         assert!(!check(root, ".agents/skills/ab-tester/SKILL.md"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_skill_links_reject_lexically_equivalent_targets() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = installed();
+        let root = tmp.path();
+        let link = root.join(".claude/skills/ab-coder");
+        let exact = claude_skill_link_target("ab-coder");
+        let relink = |target: &Path| {
+            fs::remove_file(&link).unwrap();
+            symlink(target, &link).unwrap();
+        };
+
+        for spelling in [
+            "../../.agents/skills/./ab-coder",
+            "../../.agents//skills/ab-coder",
+            "../../.agents/skills/ab-coder/",
+            ".././../.agents/skills/ab-coder",
+        ] {
+            // Guard against a vacuous pass: `Path ==` treats each spelling as the exact target.
+            assert_eq!(Path::new(spelling), exact.as_path(), "{spelling}");
+            relink(Path::new(spelling));
+            assert!(!check(root, ".claude/skills/ab-coder"), "{spelling}");
+        }
+
+        // A leading `./` is a distinct component (not lexically equivalent); still refused.
+        relink(Path::new("./../../.agents/skills/ab-coder"));
+        assert!(!check(root, ".claude/skills/ab-coder"));
+
+        relink(&exact);
+        assert!(check(root, ".claude/skills/ab-coder"));
     }
 
     #[cfg(unix)]
