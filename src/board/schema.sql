@@ -102,25 +102,10 @@ CREATE TABLE IF NOT EXISTS timers (
 
 CREATE INDEX IF NOT EXISTS idx_timers_pending ON timers(status, fire_at);
 
-CREATE TABLE IF NOT EXISTS specialist_jobs (
-    id TEXT PRIMARY KEY,
-    build_id TEXT NOT NULL REFERENCES builds(id) ON DELETE CASCADE,
-    role TEXT NOT NULL,
-    thread_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
-    prompt TEXT NOT NULL,
-    write_access INTEGER NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled')),
-    exit_code INTEGER,
-    transcript_path TEXT,
-    result_summary TEXT,
-    created_at TEXT NOT NULL,
-    started_at TEXT,
-    ended_at TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_specialist_jobs_status ON specialist_jobs(status, created_at);
-CREATE INDEX IF NOT EXISTS idx_specialist_jobs_build_role_status
-    ON specialist_jobs(build_id, role, status);
+-- The `specialist_jobs` table DDL lives in a single source of truth in `src/board/mod.rs`
+-- (`SPECIALIST_JOBS_TABLE_COLUMNS_SQL` / `specialist_jobs_table_ddl`) so fresh DB creation and the
+-- online lineage/`interrupted` rebuild cannot drift. Its indexes are created post-migration in
+-- `Board::migrate` because legacy tables may lack the indexed columns.
 
 CREATE TABLE IF NOT EXISTS turn_runs (
     id TEXT PRIMARY KEY,
@@ -159,3 +144,21 @@ CREATE TABLE IF NOT EXISTS counters (
 -- (`RUNNER_OVERRIDES_TABLE_COLUMNS_SQL`) so fresh creation and the transactional rebuild of
 -- intermediate development tables share a single definition. Scope revisions are stored in
 -- `counters` as `runner_override_rev:<scope>`.
+-- Administrative `ab build reconcile ... --assume-dead` requests (written by the CLI, applied only by
+-- the supervisor under its own lease; see docs/design/runtime.md section 1).
+CREATE TABLE IF NOT EXISTS reconcile_requests (
+    id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL REFERENCES turn_runs(id) ON DELETE CASCADE,
+    actor TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'applied', 'refused', 'superseded')),
+    result TEXT,
+    created_at TEXT NOT NULL,
+    processed_at TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_reconcile_requests_pending_turn
+    ON reconcile_requests(turn_id) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_reconcile_requests_batch
+    ON reconcile_requests(batch_id) WHERE status = 'pending';

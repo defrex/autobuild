@@ -1,0 +1,2312 @@
+//! Turn lifecycle on the Board (T-41, ADR 010).
+//!
+//! Holds the Board primitives behind native session resume and crash reconciliation:
+//! - turn outcomes and causes, and the per-turn delivery record;
+//! - pure resume eligibility;
+//! - the fenced `supervisor` lease;
+//! - the atomic launch transaction (turn row, wake ownership, job linkage, write lease) and the
+//!   idempotent completion transaction (outcome tables for specialists and coordinators);
+//! - orphan holds, startup repair helpers and `reconcile_requests`.
+//!
+//! Every write that a live supervisor performs on behalf of a turn is *guarded*: it first checks
+//! that the `supervisor` lease row still carries the caller's holder, and rolls back otherwise.
+//! Semantics: `docs/design/runtime.md` §1–§2 and `docs/design/board.md`.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc};
+use rusqlite::{OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::queries::{row_to_specialist_job, row_to_turn_run};
+use super::{
+    Board, Lease, PostOptions, SpecialistJob, TurnRun, TurnUsage, build_channel_id, now_rfc3339,
+};
+
+#[cfg(test)]
+mod tests;
+
+/// Board lease resource owned by the running `ab up` supervisor.
+pub const SUPERVISOR_LEASE: &str = "supervisor";
+/// Holder prefix of the non-expiring leases that pin a held orphaned turn's slots.
+pub const ORPHAN_HOLD_PREFIX: &str = "orphan-hold:";
+/// Supervisor lease time-to-live.
+pub const SUPERVISOR_LEASE_TTL_SECONDS: i64 = 30;
+/// Prefix of the build `blocked_reason` written for a held turn ("ours" for unblocking).
+pub const HOLD_BLOCK_REASON_PREFIX: &str = "orphaned turn ";
+
+/// Final outcome of a turn (`turn_runs.outcome`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    Succeeded,
+    Failed,
+    TimedOut,
+    Interrupted,
+}
+
+impl TurnOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::TimedOut => "timed_out",
+            Self::Interrupted => "interrupted",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "succeeded" => Some(Self::Succeeded),
+            "failed" => Some(Self::Failed),
+            "timed_out" => Some(Self::TimedOut),
+            "interrupted" => Some(Self::Interrupted),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for TurnOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Why a turn was interrupted or timed out (`turn_runs.outcome_cause`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OutcomeCause {
+    Shutdown,
+    LeaseLost,
+    Orphaned,
+    AssumedDead,
+    Timeout,
+    Liveness,
+}
+
+impl OutcomeCause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shutdown => "shutdown",
+            Self::LeaseLost => "lease-lost",
+            Self::Orphaned => "orphaned",
+            Self::AssumedDead => "assumed-dead",
+            Self::Timeout => "timeout",
+            Self::Liveness => "liveness",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "shutdown" => Some(Self::Shutdown),
+            "lease-lost" => Some(Self::LeaseLost),
+            "orphaned" => Some(Self::Orphaned),
+            "assumed-dead" => Some(Self::AssumedDead),
+            "timeout" => Some(Self::Timeout),
+            "liveness" => Some(Self::Liveness),
+            _ => None,
+        }
+    }
+
+    /// Operator-caused interruptions get an automatic successor (no Lead decision needed).
+    pub fn is_operator_interruption(self) -> bool {
+        matches!(self, Self::Shutdown | Self::LeaseLost | Self::Orphaned)
+    }
+}
+
+impl fmt::Display for OutcomeCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Outcome classification shared by live workers and reconciliation (see
+/// `crate::stream::parse_footer_outcome`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Classified {
+    pub outcome: TurnOutcome,
+    pub cause: Option<OutcomeCause>,
+    pub exit_code: Option<i32>,
+}
+
+impl Classified {
+    pub fn new(outcome: TurnOutcome, cause: Option<OutcomeCause>, exit_code: Option<i32>) -> Self {
+        Self {
+            outcome,
+            cause,
+            exit_code,
+        }
+    }
+}
+
+/// Session ID provenance (`turn_runs.session_source`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionSource {
+    Preassigned,
+    Observed,
+    Resumed,
+}
+
+impl SessionSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Preassigned => "preassigned",
+            Self::Observed => "observed",
+            Self::Resumed => "resumed",
+        }
+    }
+}
+
+/// Successor job modes (`specialist_jobs.retry_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryMode {
+    Resume,
+    FreshRetry,
+    FreshContinuation,
+}
+
+impl RetryMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Resume => "resume",
+            Self::FreshRetry => "fresh_retry",
+            Self::FreshContinuation => "fresh_continuation",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "resume" => Some(Self::Resume),
+            "fresh_retry" => Some(Self::FreshRetry),
+            "fresh_continuation" => Some(Self::FreshContinuation),
+            _ => None,
+        }
+    }
+}
+
+// --- Delivery record -------------------------------------------------------------------------
+
+/// Per-channel delivery: the last message row actually shown (never a high-water mark).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelDelivery {
+    pub channel: String,
+    pub through: i64,
+}
+
+/// Exactly what a turn's prompt delivered (`turn_runs.prompt_delivery`, JSON).
+///
+/// Cumulative across a resume chain: a continuation record carries forward every channel's
+/// `through` and every rendered cross-channel message ID of its predecessor.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptDelivery {
+    pub v: u32,
+    #[serde(default)]
+    pub channels: Vec<ChannelDelivery>,
+    #[serde(default)]
+    pub cross: Vec<i64>,
+    /// Specialists: latest `#build-<slug>` message ID at launch (fallback-summary detection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_hwm: Option<i64>,
+}
+
+impl PromptDelivery {
+    pub const VERSION: u32 = 1;
+
+    pub fn new() -> Self {
+        Self {
+            v: Self::VERSION,
+            ..Self::default()
+        }
+    }
+
+    /// Parses a stored record; unknown versions or malformed JSON yield `None` (never eligible).
+    pub fn parse(raw: &str) -> Option<Self> {
+        let parsed: Self = serde_json::from_str(raw).ok()?;
+        (parsed.v == Self::VERSION).then_some(parsed)
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("PromptDelivery serializes")
+    }
+
+    pub fn through(&self, channel: &str) -> Option<i64> {
+        self.channels
+            .iter()
+            .find(|c| c.channel == channel)
+            .map(|c| c.through)
+    }
+
+    /// Records `through` for `channel`, keeping the maximum of any existing value.
+    pub fn set_through(&mut self, channel: &str, through: i64) {
+        if let Some(existing) = self.channels.iter_mut().find(|c| c.channel == channel) {
+            existing.through = existing.through.max(through);
+        } else {
+            self.channels.push(ChannelDelivery {
+                channel: channel.to_string(),
+                through,
+            });
+        }
+    }
+
+    pub fn add_cross(&mut self, ids: impl IntoIterator<Item = i64>) {
+        let mut set: BTreeSet<i64> = self.cross.iter().copied().collect();
+        set.extend(ids);
+        self.cross = set.into_iter().collect();
+    }
+}
+
+// --- Resume eligibility ------------------------------------------------------------------------
+
+/// Inputs to eligibility points 3–7 resolved for the *next* turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeContext {
+    /// Effective runner resolved for the next turn (after overrides).
+    pub runner: String,
+    /// Effective model resolved for the next turn (after overrides).
+    pub model: Option<String>,
+    /// Whether the effective adapter declares resume support (including D3 arg exclusions).
+    pub adapter_supports_resume: bool,
+    /// Whether the working directory (worktree or repo root) still exists.
+    pub workdir_exists: bool,
+    pub resume_interrupted: bool,
+    pub max_resume_chain: u32,
+}
+
+/// Why a candidate turn cannot be resumed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ineligible {
+    Outcome(Option<String>),
+    AssumedDead,
+    NoSession,
+    AdapterUnsupported,
+    RunnerChanged {
+        from: String,
+        to: String,
+    },
+    ModelChanged {
+        from: Option<String>,
+        to: Option<String>,
+    },
+    WorkdirMissing,
+    ChainCap {
+        cap: u32,
+    },
+    BrokenChain,
+    Disabled,
+}
+
+impl fmt::Display for Ineligible {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Outcome(o) => write!(
+                f,
+                "outcome `{}` is not resumable",
+                o.as_deref().unwrap_or("unknown")
+            ),
+            Self::AssumedDead => f.write_str("the turn was reconciled as assumed-dead"),
+            Self::NoSession => f.write_str("no native session ID was captured"),
+            Self::AdapterUnsupported => f.write_str("the runner adapter does not support resume"),
+            Self::RunnerChanged { from, to } => {
+                write!(f, "the effective runner changed (`{from}` -> `{to}`)")
+            }
+            Self::ModelChanged { from, to } => write!(
+                f,
+                "the effective model changed (`{}` -> `{}`)",
+                from.as_deref().unwrap_or("default"),
+                to.as_deref().unwrap_or("default")
+            ),
+            Self::WorkdirMissing => f.write_str("the working directory no longer exists"),
+            Self::ChainCap { cap } => write!(f, "the resume chain reached max_resume_chain={cap}"),
+            Self::BrokenChain => f.write_str("the resume chain has a missing link"),
+            Self::Disabled => f.write_str("runtime.resume_interrupted is false"),
+        }
+    }
+}
+
+/// Pure resume eligibility (runtime.md §2 points 1–7). `depth` is the candidate's resume-chain
+/// depth as returned by [`Board::resume_chain_depth`] (`None` = broken link).
+pub fn eligible(
+    candidate: &TurnRun,
+    depth: Option<u32>,
+    ctx: &ResumeContext,
+) -> std::result::Result<(), Ineligible> {
+    if !ctx.resume_interrupted {
+        return Err(Ineligible::Disabled);
+    }
+    match candidate.outcome.as_deref().and_then(TurnOutcome::parse) {
+        Some(TurnOutcome::TimedOut | TurnOutcome::Interrupted) => {}
+        _ => return Err(Ineligible::Outcome(candidate.outcome.clone())),
+    }
+    if candidate.outcome_cause.as_deref() == Some(OutcomeCause::AssumedDead.as_str()) {
+        return Err(Ineligible::AssumedDead);
+    }
+    if candidate
+        .runner_session_id
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(Ineligible::NoSession);
+    }
+    if !ctx.adapter_supports_resume {
+        return Err(Ineligible::AdapterUnsupported);
+    }
+    if ctx.runner != candidate.runner {
+        return Err(Ineligible::RunnerChanged {
+            from: candidate.runner.clone(),
+            to: ctx.runner.clone(),
+        });
+    }
+    if ctx.model != candidate.model {
+        return Err(Ineligible::ModelChanged {
+            from: candidate.model.clone(),
+            to: ctx.model.clone(),
+        });
+    }
+    if !ctx.workdir_exists {
+        return Err(Ineligible::WorkdirMissing);
+    }
+    match depth {
+        None => return Err(Ineligible::BrokenChain),
+        Some(d) if d >= ctx.max_resume_chain => {
+            return Err(Ineligible::ChainCap {
+                cap: ctx.max_resume_chain,
+            });
+        }
+        Some(_) => {}
+    }
+    Ok(())
+}
+
+// --- Supervisor lease --------------------------------------------------------------------------
+
+/// Result of an exact-holder supervisor lease takeover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TakeOver {
+    Acquired,
+    /// The lease row no longer matched the observed holder; re-observe.
+    Raced {
+        current: Option<String>,
+    },
+}
+
+/// Checks the caller still owns the supervisor lease (`None` = unguarded, Board-level callers).
+pub fn supervisor_guard_tx(tx: &Transaction<'_>, holder: Option<&str>) -> Result<bool> {
+    let Some(holder) = holder else {
+        return Ok(true);
+    };
+    let owned: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM leases WHERE resource = ?1 AND holder = ?2)",
+        params![SUPERVISOR_LEASE, holder],
+        |r| r.get(0),
+    )?;
+    Ok(owned)
+}
+
+fn checked_expiry(ttl_seconds: i64) -> Result<(String, String)> {
+    if ttl_seconds <= 0 {
+        bail!("lease ttl_seconds must be >= 1, got {ttl_seconds}");
+    }
+    let now = Utc::now();
+    let delta = ChronoDuration::try_seconds(ttl_seconds)
+        .with_context(|| format!("lease ttl_seconds out of range: {ttl_seconds}"))?;
+    let expires = now
+        .checked_add_signed(delta)
+        .filter(|dt| dt.year() <= 9999)
+        .with_context(|| {
+            format!("lease expiration timestamp out of range for ttl_seconds={ttl_seconds}")
+        })?;
+    Ok((now.to_rfc3339(), expires.to_rfc3339()))
+}
+
+/// Whether an RFC 3339 `expires_at` is in the past (unparsable values count as expired).
+pub fn lease_expired(expires_at: &str) -> bool {
+    DateTime::parse_from_rfc3339(expires_at)
+        .map(|dt| dt.with_timezone(&Utc) <= Utc::now())
+        .unwrap_or(true)
+}
+
+impl Board {
+    /// Reads the raw `supervisor` lease row regardless of expiry.
+    pub fn observe_supervisor_lease(&self) -> Result<Option<Lease>> {
+        self.conn()
+            .query_row(
+                "SELECT resource, holder, expires_at, acquired_at FROM leases WHERE resource = ?1",
+                params![SUPERVISOR_LEASE],
+                |row| {
+                    Ok(Lease {
+                        resource: row.get(0)?,
+                        holder: row.get(1)?,
+                        expires_at: row.get(2)?,
+                        acquired_at: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Atomically replaces exactly the `observed` holder (or an empty slot) with `ours`.
+    pub fn take_over_supervisor_lease(
+        &mut self,
+        observed: Option<&str>,
+        ours: &str,
+        ttl_seconds: i64,
+    ) -> Result<TakeOver> {
+        let (now, expires) = checked_expiry(ttl_seconds)?;
+        let tx = self.write_tx()?;
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT holder FROM leases WHERE resource = ?1",
+                params![SUPERVISOR_LEASE],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if current.as_deref() != observed {
+            return Ok(TakeOver::Raced { current });
+        }
+        if let Some(old) = observed {
+            let deleted = tx.execute(
+                "DELETE FROM leases WHERE resource = ?1 AND holder = ?2",
+                params![SUPERVISOR_LEASE, old],
+            )?;
+            if deleted != 1 {
+                return Ok(TakeOver::Raced { current });
+            }
+        }
+        tx.execute(
+            "INSERT INTO leases (resource, holder, expires_at, acquired_at) VALUES (?1, ?2, ?3, ?4)",
+            params![SUPERVISOR_LEASE, ours, expires, now],
+        )?;
+        tx.commit()?;
+        Ok(TakeOver::Acquired)
+    }
+
+    /// Extends our supervisor lease. `false` means the lease is lost (holder no longer ours).
+    pub fn renew_supervisor_lease(&mut self, ours: &str, ttl_seconds: i64) -> Result<bool> {
+        let (_, expires) = checked_expiry(ttl_seconds)?;
+        let tx = self.write_tx()?;
+        let changed = tx.execute(
+            "UPDATE leases SET expires_at = ?3 WHERE resource = ?1 AND holder = ?2",
+            params![SUPERVISOR_LEASE, ours, expires],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Deletes our supervisor lease (holder-checked).
+    pub fn release_supervisor_lease(&mut self, ours: &str) -> Result<bool> {
+        let tx = self.write_tx()?;
+        let changed = tx.execute(
+            "DELETE FROM leases WHERE resource = ?1 AND holder = ?2",
+            params![SUPERVISOR_LEASE, ours],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Whether `holder` currently owns the supervisor lease.
+    pub fn owns_supervisor_lease(&self, holder: &str) -> Result<bool> {
+        let owned: bool = self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM leases WHERE resource = ?1 AND holder = ?2)",
+            params![SUPERVISOR_LEASE, holder],
+            |r| r.get(0),
+        )?;
+        Ok(owned)
+    }
+}
+
+// --- Process identity & session capture --------------------------------------------------------
+
+/// Process identity recorded right after spawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pgid: i64,
+    pub starttime: Option<i64>,
+    pub boot_id: Option<String>,
+}
+
+impl Board {
+    /// Guarded write of the turn's recorded process identity (`ended_at IS NULL` required).
+    pub fn record_turn_process(
+        &mut self,
+        turn_id: &str,
+        identity: &ProcessIdentity,
+        guard: Option<&str>,
+    ) -> Result<bool> {
+        let tx = self.write_tx()?;
+        if !supervisor_guard_tx(&tx, guard)? {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "UPDATE turn_runs SET proc_pgid = ?2, proc_starttime = ?3, proc_boot_id = ?4
+             WHERE id = ?1 AND ended_at IS NULL",
+            params![turn_id, identity.pgid, identity.starttime, identity.boot_id],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Guarded mid-turn session capture. Ignores empty IDs and repeats of the stored ID.
+    pub fn set_turn_session_id(
+        &mut self,
+        turn_id: &str,
+        session_id: &str,
+        source: SessionSource,
+        guard: Option<&str>,
+    ) -> Result<bool> {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return Ok(false);
+        }
+        let tx = self.write_tx()?;
+        if !supervisor_guard_tx(&tx, guard)? {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "UPDATE turn_runs SET runner_session_id = ?2, session_source = ?3
+             WHERE id = ?1 AND ended_at IS NULL AND runner_session_id IS NOT ?2",
+            params![turn_id, session_id, source.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Resume-chain depth of `turn_id`: the number of consecutive `resumed_from_turn_id` links
+    /// behind it, capped at `cap` (a value of `cap` means "at least `cap`"). `None` means a link
+    /// points at a missing turn (never eligible). The recursive query is bounded by `cap`, so it
+    /// never truncates below the cap.
+    pub fn resume_chain_depth(&self, turn_id: &str, cap: u32) -> Result<Option<u32>> {
+        let row: Option<(i64, Option<String>)> = self
+            .conn()
+            .query_row(
+                "WITH RECURSIVE chain(id, prev, depth) AS (
+                     SELECT id, resumed_from_turn_id, 0 FROM turn_runs WHERE id = ?1
+                     UNION ALL
+                     SELECT t.id, t.resumed_from_turn_id, chain.depth + 1
+                     FROM turn_runs t JOIN chain ON t.id = chain.prev
+                     WHERE chain.depth < ?2
+                 )
+                 SELECT depth, prev FROM chain ORDER BY depth DESC LIMIT 1",
+                params![turn_id, cap],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((depth, prev)) = row else {
+            return Ok(None);
+        };
+        let depth = u32::try_from(depth).unwrap_or(u32::MAX);
+        if depth >= cap {
+            return Ok(Some(cap));
+        }
+        if prev.is_some() {
+            // The deepest reachable row still points somewhere, but the join found no row.
+            return Ok(None);
+        }
+        Ok(Some(depth))
+    }
+
+    /// The actor's latest finished turn (the coordinator resume candidate).
+    pub fn latest_finished_turn_for_actor(&self, actor: &str) -> Result<Option<TurnRun>> {
+        self.conn()
+            .query_row(
+                "SELECT * FROM turn_runs WHERE actor = ?1 AND ended_at IS NOT NULL
+                 ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                params![actor],
+                row_to_turn_run,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Latest job of `(build, role)` by creation order (D2: the only resume candidate).
+    pub fn latest_job_for_role(&self, build_id: &str, role: &str) -> Result<Option<SpecialistJob>> {
+        self.conn()
+            .query_row(
+                "SELECT * FROM specialist_jobs WHERE build_id = ?1 AND role = ?2
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![build_id, role],
+                row_to_specialist_job,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// The job linked to `turn_id`, if any.
+    pub fn job_for_turn(&self, turn_id: &str) -> Result<Option<SpecialistJob>> {
+        self.conn()
+            .query_row(
+                "SELECT * FROM specialist_jobs WHERE turn_id = ?1",
+                params![turn_id],
+                row_to_specialist_job,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Queues a specialist job, optionally as the successor of `retry_of` in `mode`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_specialist_job_with_lineage(
+        &mut self,
+        build_id: &str,
+        role: &str,
+        thread_id: Option<i64>,
+        prompt: &str,
+        write_access: bool,
+        force: bool,
+        lineage: Option<(&str, RetryMode)>,
+        assignment_updated: bool,
+    ) -> Result<SpecialistJob> {
+        let id = new_job_id();
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        if !force {
+            let existing: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT id, status FROM specialist_jobs
+                     WHERE build_id = ?1 AND role = ?2 AND status IN ('queued', 'running')
+                     ORDER BY created_at ASC LIMIT 1",
+                    params![build_id, role],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((existing_id, existing_status)) = existing {
+                bail!(
+                    "refusing to queue duplicate specialist `{role}`: active job `{existing_id}` is already `{existing_status}` (pass `--force` to override)"
+                );
+            }
+        }
+        let (retry_of, mode) = match lineage {
+            Some((job, mode)) => (Some(job), Some(mode)),
+            None => (None, None),
+        };
+        let resume_of = match mode {
+            Some(RetryMode::Resume) => retry_of,
+            _ => None,
+        };
+        tx.execute(
+            "INSERT INTO specialist_jobs
+                 (id, build_id, role, thread_id, prompt, write_access, status, created_at,
+                  retry_of_job_id, retry_mode, resume_of_job_id, assignment_updated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?10, ?11)",
+            params![
+                id,
+                build_id,
+                role,
+                thread_id,
+                prompt,
+                write_access as i64,
+                now,
+                retry_of,
+                mode.map(RetryMode::as_str),
+                resume_of,
+                assignment_updated as i64
+            ],
+        )
+        .map_err(|e| {
+            if is_unique_violation(&e) {
+                anyhow::anyhow!(
+                    "job `{}` already has a successor (concurrent resume or spawn); refusing a second one",
+                    retry_of.unwrap_or("?")
+                )
+            } else {
+                e.into()
+            }
+        })?;
+        tx.commit()?;
+        self.get_specialist_job(&id)?
+            .context("specialist job missing after insert")
+    }
+}
+
+pub(crate) fn new_job_id() -> String {
+    format!("job_{}", &Uuid::new_v4().simple().to_string()[..12])
+}
+
+fn is_unique_violation(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(err, _)
+            if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+    )
+}
+
+// --- Holds ----------------------------------------------------------------------------------
+
+/// A held (unverifiable) orphaned turn that blocks launches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoldRef {
+    pub turn_id: String,
+    pub actor: String,
+    pub reason: String,
+}
+
+/// Durable, TTL-independent launch exclusion (runtime.md §1 "Held turns"). Build-scoped holds
+/// block every launch for the build (lead, write and read-only specialists); repo-scoped
+/// Director holds block every reactive Director launch.
+pub fn hold_blocks_launch_tx(
+    conn: &rusqlite::Connection,
+    actor: &str,
+    build_id: Option<&str>,
+) -> Result<Option<HoldRef>> {
+    let row = if let Some(bid) = build_id {
+        conn.query_row(
+            "SELECT id, actor, reconcile_hold FROM turn_runs
+             WHERE build_id = ?1 AND ended_at IS NULL AND reconcile_hold IS NOT NULL
+             ORDER BY started_at ASC LIMIT 1",
+            params![bid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+    } else if actor == "director" {
+        conn.query_row(
+            "SELECT id, actor, reconcile_hold FROM turn_runs
+             WHERE actor = 'director' AND ended_at IS NULL AND reconcile_hold IS NOT NULL
+             ORDER BY started_at ASC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    Ok(row.map(|(turn_id, actor, reason)| HoldRef {
+        turn_id,
+        actor,
+        reason,
+    }))
+}
+
+impl Board {
+    /// Non-transactional pre-check of [`hold_blocks_launch_tx`] (used before claiming wakes).
+    pub fn launch_hold(&self, actor: &str, build_id: Option<&str>) -> Result<Option<HoldRef>> {
+        hold_blocks_launch_tx(self.conn(), actor, build_id)
+    }
+
+    /// All held turns, optionally scoped to a build ID or to the Director.
+    pub fn held_turns(&self, scope: HoldScope<'_>) -> Result<Vec<TurnRun>> {
+        let (sql, arg): (&str, Option<&str>) = match scope {
+            HoldScope::All => (
+                "SELECT * FROM turn_runs WHERE ended_at IS NULL AND reconcile_hold IS NOT NULL
+                 ORDER BY started_at ASC, rowid ASC",
+                None,
+            ),
+            HoldScope::Build(bid) => (
+                "SELECT * FROM turn_runs WHERE ended_at IS NULL AND reconcile_hold IS NOT NULL
+                 AND build_id = ?1 ORDER BY started_at ASC, rowid ASC",
+                Some(bid),
+            ),
+            HoldScope::Director => (
+                "SELECT * FROM turn_runs WHERE ended_at IS NULL AND reconcile_hold IS NOT NULL
+                 AND actor = 'director' ORDER BY started_at ASC, rowid ASC",
+                None,
+            ),
+        };
+        let mut stmt = self.conn().prepare(sql)?;
+        let rows = match arg {
+            Some(a) => stmt
+                .query_map(params![a], row_to_turn_run)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            None => stmt
+                .query_map([], row_to_turn_run)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        };
+        Ok(rows)
+    }
+
+    /// Open turns (`ended_at IS NULL`) that are not held.
+    pub fn open_unheld_turns(&self) -> Result<Vec<TurnRun>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT * FROM turn_runs WHERE ended_at IS NULL AND reconcile_hold IS NULL
+             ORDER BY started_at ASC, rowid ASC",
+        )?;
+        let rows = stmt
+            .query_map([], row_to_turn_run)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Marks an unverifiable orphaned turn held, converts its slots to `orphan-hold:` leases,
+    /// blocks its build and posts one deduplicated escalation. Idempotent (re-running only
+    /// retries pending lease conversions). Returns `false` when fenced or the turn already ended.
+    pub fn place_hold(&mut self, turn_id: &str, reason: &str, guard: Option<&str>) -> Result<bool> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        if !supervisor_guard_tx(&tx, guard)? {
+            return Ok(false);
+        }
+        let Some(turn) = tx
+            .query_row(
+                "SELECT * FROM turn_runs WHERE id = ?1",
+                params![turn_id],
+                row_to_turn_run,
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        if turn.ended_at.is_some() {
+            return Ok(false);
+        }
+        let newly_held = turn.reconcile_hold.is_none();
+        if newly_held {
+            tx.execute(
+                "UPDATE turn_runs SET reconcile_hold = ?2 WHERE id = ?1 AND ended_at IS NULL",
+                params![turn_id, reason],
+            )?;
+        }
+        ensure_hold_leases_tx(&tx, &turn, &now)?;
+        if newly_held {
+            let hold_reason = turn.reconcile_hold.as_deref().unwrap_or(reason);
+            if let Some(build_id) = turn.build_id.as_deref() {
+                let slug: Option<String> = tx
+                    .query_row(
+                        "SELECT slug FROM builds WHERE id = ?1",
+                        params![build_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let block =
+                    format!("{HOLD_BLOCK_REASON_PREFIX}{turn_id} unverifiable: {hold_reason}");
+                tx.execute(
+                    "UPDATE builds SET status = 'blocked', blocked_reason = ?2, updated_at = ?3
+                     WHERE id = ?1 AND status NOT IN ('merged', 'aborted')",
+                    params![build_id, block, now],
+                )?;
+                let slug = slug.unwrap_or_else(|| build_id.to_string());
+                Board::post_message_with_options_tx(
+                    &tx,
+                    "escalations",
+                    None,
+                    "system",
+                    &format!(
+                        "@director Orphaned turn `{turn_id}` (`{}`) of build `{slug}` could not be proven dead after a supervisor restart: {hold_reason}. Its leases are held and the build is blocked. Kill the leftover processes (the next tick re-scans), or run `ab build reconcile {slug} --assume-dead --reason \"...\"` once you are sure they are gone.",
+                        turn.actor
+                    ),
+                    &[],
+                    PostOptions::default(),
+                    &now,
+                )?;
+            } else {
+                let body = format!(
+                    "Reactive Director turn `{turn_id}` could not be proven dead after a supervisor restart: {hold_reason}. Reactive Director dispatch is held until it is resolved: kill the leftover processes (the next tick re-scans), or run `ab build reconcile --director --assume-dead --reason \"...\"`."
+                );
+                for ch in ["escalations", "general"] {
+                    Board::post_message_with_options_tx(
+                        &tx,
+                        ch,
+                        None,
+                        "system",
+                        &body,
+                        &[],
+                        PostOptions {
+                            suppress_director_wake: true,
+                            suppress_mentions: true,
+                            ..PostOptions::default()
+                        },
+                        &now,
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Re-attempts `orphan-hold:` conversions for every held turn (slots that had a foreign live
+    /// holder at hold time). Guarded.
+    pub fn retry_hold_leases(&mut self, guard: Option<&str>) -> Result<()> {
+        let held = self.held_turns(HoldScope::All)?;
+        if held.is_empty() {
+            return Ok(());
+        }
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        if !supervisor_guard_tx(&tx, guard)? {
+            return Ok(());
+        }
+        for turn in &held {
+            ensure_hold_leases_tx(&tx, turn, &now)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+/// Scope for [`Board::held_turns`].
+#[derive(Debug, Clone, Copy)]
+pub enum HoldScope<'a> {
+    All,
+    Build(&'a str),
+    Director,
+}
+
+/// The lease slots a turn may own: its coordinator `turn:` lease and/or the build write lease.
+fn turn_lease_slots(tx: &Transaction<'_>, turn: &TurnRun) -> Result<Vec<(String, Option<String>)>> {
+    let mut slots = Vec::new();
+    if turn.actor == "director" || turn.actor.starts_with("lead:") {
+        slots.push((format!("turn:{}", turn.actor), turn.lease_holder.clone()));
+    }
+    let job: Option<(String, bool, String)> = tx
+        .query_row(
+            "SELECT j.id, j.write_access, b.slug FROM specialist_jobs j JOIN builds b ON b.id = j.build_id
+             WHERE j.turn_id = ?1",
+            params![turn.id],
+            |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((job_id, true, slug)) = job {
+        slots.push((format!("worktree-write:{slug}"), Some(job_id)));
+    }
+    Ok(slots)
+}
+
+fn ensure_hold_leases_tx(tx: &Transaction<'_>, turn: &TurnRun, now: &str) -> Result<()> {
+    let hold_holder = format!("{ORPHAN_HOLD_PREFIX}{}", turn.id);
+    for (resource, recorded) in turn_lease_slots(tx, turn)? {
+        let current: Option<(String, String)> = tx
+            .query_row(
+                "SELECT holder, expires_at FROM leases WHERE resource = ?1",
+                params![resource],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match current {
+            Some((holder, _)) if holder == hold_holder => {}
+            Some((holder, _)) if Some(holder.as_str()) == recorded.as_deref() => {
+                tx.execute(
+                    "UPDATE leases SET holder = ?2 WHERE resource = ?1 AND holder = ?3",
+                    params![resource, hold_holder, holder],
+                )?;
+            }
+            Some((holder, expires_at)) => {
+                // A foreign holder: take the slot only once its lease has expired and it is not
+                // another hold; otherwise retry next tick (the durable hold still blocks dispatch).
+                if lease_expired(&expires_at) && !holder.starts_with(ORPHAN_HOLD_PREFIX) {
+                    tx.execute(
+                        "UPDATE leases SET holder = ?2, acquired_at = ?3 WHERE resource = ?1 AND holder = ?4",
+                        params![resource, hold_holder, now, holder],
+                    )?;
+                }
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO leases (resource, holder, expires_at, acquired_at) VALUES (?1, ?2, ?3, ?3)",
+                    params![resource, hold_holder, now],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deletes exactly the `orphan-hold:<turn_id>` leases (the only path that may remove them).
+pub fn release_orphan_holds_tx(tx: &Transaction<'_>, turn_id: &str) -> Result<usize> {
+    Ok(tx.execute(
+        "DELETE FROM leases WHERE holder = ?1",
+        params![format!("{ORPHAN_HOLD_PREFIX}{turn_id}")],
+    )?)
+}
+
+/// Unblocks a build whose `blocked_reason` is ours, once no held turn remains for it.
+fn unblock_build_if_ours_tx(tx: &Transaction<'_>, build_id: &str, now: &str) -> Result<bool> {
+    let still_held: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turn_runs WHERE build_id = ?1 AND ended_at IS NULL AND reconcile_hold IS NOT NULL)",
+        params![build_id],
+        |r| r.get(0),
+    )?;
+    if still_held {
+        return Ok(false);
+    }
+    let changed = tx.execute(
+        "UPDATE builds SET status = 'active', blocked_reason = NULL, updated_at = ?2
+         WHERE id = ?1 AND status = 'blocked' AND blocked_reason LIKE ?3",
+        params![build_id, now, format!("{HOLD_BLOCK_REASON_PREFIX}%")],
+    )?;
+    Ok(changed > 0)
+}
+
+// --- Launch transaction ------------------------------------------------------------------------
+
+/// Specialist-only launch linkage.
+#[derive(Debug, Clone)]
+pub struct SpecialistLaunch<'a> {
+    pub job_id: &'a str,
+    /// `(worktree-write:<slug>, ttl_seconds)` for write-access jobs.
+    pub write_lease: Option<(&'a str, i64)>,
+}
+
+/// Everything the launch transaction writes.
+#[derive(Debug, Clone)]
+pub struct LaunchSpec<'a> {
+    pub turn_id: &'a str,
+    pub actor: &'a str,
+    pub build_id: Option<&'a str>,
+    pub runner: &'a str,
+    pub model: Option<&'a str>,
+    pub transcript_path: &'a str,
+    pub supervisor_holder: Option<&'a str>,
+    pub lease_holder: Option<&'a str>,
+    pub resumed_from_turn_id: Option<&'a str>,
+    pub runner_session_id: Option<&'a str>,
+    pub session_source: Option<SessionSource>,
+    pub prompt_delivery: Option<&'a PromptDelivery>,
+    pub claimed_wake_ids: &'a [i64],
+    pub specialist: Option<SpecialistLaunch<'a>>,
+}
+
+/// Why a launch transaction rolled back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchRefusal {
+    Fenced,
+    Held(HoldRef),
+    JobNotQueued,
+    WriteLeaseBusy,
+    StampMismatch { expected: usize, stamped: usize },
+}
+
+impl fmt::Display for LaunchRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fenced => f.write_str("fenced: supervisor lease lost"),
+            Self::Held(h) => write!(f, "held orphaned turn {} ({})", h.turn_id, h.reason),
+            Self::JobNotQueued => f.write_str("job is no longer queued"),
+            Self::WriteLeaseBusy => f.write_str("worktree write lease is busy"),
+            Self::StampMismatch { expected, stamped } => write!(
+                f,
+                "claimed wakes changed before launch (stamped {stamped} of {expected})"
+            ),
+        }
+    }
+}
+
+/// Acquires a TTL lease inside a transaction, honouring `orphan-hold:` and `supervisor` rules.
+pub(crate) fn acquire_lease_tx(
+    tx: &Transaction<'_>,
+    resource: &str,
+    holder: &str,
+    ttl_seconds: i64,
+) -> Result<bool> {
+    if resource == SUPERVISOR_LEASE {
+        bail!("the `supervisor` lease is only acquired through the supervisor takeover API");
+    }
+    let (now, expires) = checked_expiry(ttl_seconds)?;
+    tx.execute(
+        "DELETE FROM leases WHERE resource = ?1 AND expires_at <= ?2 AND holder NOT LIKE 'orphan-hold:%'",
+        params![resource, now],
+    )?;
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT holder FROM leases WHERE resource = ?1",
+            params![resource],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match existing {
+        None => {
+            tx.execute(
+                "INSERT INTO leases (resource, holder, expires_at, acquired_at) VALUES (?1, ?2, ?3, ?4)",
+                params![resource, holder, expires, now],
+            )?;
+            Ok(true)
+        }
+        Some(current) if current == holder => {
+            tx.execute(
+                "UPDATE leases SET expires_at = ?2 WHERE resource = ?1",
+                params![resource, expires],
+            )?;
+            Ok(true)
+        }
+        Some(_) => Ok(false),
+    }
+}
+
+impl Board {
+    /// The atomic launch transaction (runtime.md §2): guard, hold check, turn insert with resume,
+    /// session, delivery and holder fields, build turn accounting, exact wake stamping, and (for
+    /// specialists) job linkage plus the write lease. Any refusal rolls everything back.
+    pub fn launch_turn(
+        &mut self,
+        spec: &LaunchSpec<'_>,
+    ) -> Result<std::result::Result<TurnRun, LaunchRefusal>> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        if !supervisor_guard_tx(&tx, spec.supervisor_holder)? {
+            return Ok(Err(LaunchRefusal::Fenced));
+        }
+        if let Some(hold) = hold_blocks_launch_tx(&tx, spec.actor, spec.build_id)? {
+            return Ok(Err(LaunchRefusal::Held(hold)));
+        }
+        tx.execute(
+            "INSERT INTO turn_runs (id, actor, build_id, runner, model, started_at, transcript_path,
+                                   runner_session_id, session_source, resumed_from_turn_id,
+                                   prompt_delivery, supervisor_holder, lease_holder)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                spec.turn_id,
+                spec.actor,
+                spec.build_id,
+                spec.runner,
+                spec.model,
+                now,
+                spec.transcript_path,
+                spec.runner_session_id,
+                spec.session_source.map(SessionSource::as_str),
+                spec.resumed_from_turn_id,
+                spec.prompt_delivery.map(PromptDelivery::to_json),
+                spec.supervisor_holder,
+                spec.lease_holder
+            ],
+        )?;
+        if let Some(bid) = spec.build_id {
+            tx.execute(
+                "UPDATE builds SET turns_used = turns_used + 1, updated_at = ?2 WHERE id = ?1",
+                params![bid, now],
+            )?;
+        }
+        if !spec.claimed_wake_ids.is_empty() {
+            let mut stamped = 0usize;
+            for id in spec.claimed_wake_ids {
+                stamped += tx.execute(
+                    "UPDATE wakes SET claimed_by_turn_id = ?2
+                     WHERE id = ?1 AND status = 'running' AND claimed_by_turn_id IS NULL",
+                    params![id, spec.turn_id],
+                )?;
+            }
+            if stamped != spec.claimed_wake_ids.len() {
+                return Ok(Err(LaunchRefusal::StampMismatch {
+                    expected: spec.claimed_wake_ids.len(),
+                    stamped,
+                }));
+            }
+        }
+        if let Some(sp) = &spec.specialist {
+            let changed = tx.execute(
+                "UPDATE specialist_jobs SET status = 'running', started_at = ?2, turn_id = ?3
+                 WHERE id = ?1 AND status = 'queued'",
+                params![sp.job_id, now, spec.turn_id],
+            )?;
+            if changed != 1 {
+                return Ok(Err(LaunchRefusal::JobNotQueued));
+            }
+            if let Some((resource, ttl)) = sp.write_lease
+                && !acquire_lease_tx(&tx, resource, sp.job_id, ttl)?
+            {
+                return Ok(Err(LaunchRefusal::WriteLeaseBusy));
+            }
+        }
+        let turn = tx.query_row(
+            "SELECT * FROM turn_runs WHERE id = ?1",
+            params![spec.turn_id],
+            row_to_turn_run,
+        )?;
+        tx.commit()?;
+        Ok(Ok(turn))
+    }
+
+    /// Returns claimed-but-unlaunched wakes to `pending` (back-out after a refused launch).
+    pub fn requeue_unstamped_wakes(&mut self, ids: &[i64]) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.write_tx()?;
+        let mut n = 0;
+        for id in ids {
+            n += tx.execute(
+                "UPDATE wakes SET status = 'pending', claimed_by_turn_id = NULL
+                 WHERE id = ?1 AND status = 'running' AND claimed_by_turn_id IS NULL",
+                params![id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+}
+
+// --- Completion transaction --------------------------------------------------------------------
+
+/// Everything completion needs beyond what is on the Board.
+#[derive(Debug, Clone)]
+pub struct CompletionInput {
+    pub turn_id: String,
+    pub classified: Classified,
+    pub duration_ms: i64,
+    pub transcript_path: Option<String>,
+    pub usage: Option<TurnUsage>,
+    /// Bounded transcript tail used in fallback notices.
+    pub tail_excerpt: String,
+    /// Launch/runner error text (spawn errors and runner I/O failures).
+    pub error: Option<String>,
+    pub supervisor_holder: Option<String>,
+    /// Resume pre-check inputs for a specialist successor (and timeout notices).
+    pub resume_ctx: Option<ResumeContext>,
+    /// Footer text to note in an orphaned/assumed-dead fallback notice (informational).
+    pub note: Option<String>,
+}
+
+/// Board state loaded inside the completion transaction (workers and recovery share it).
+#[derive(Debug, Clone)]
+pub struct CompletionPlan {
+    pub turn: TurnRun,
+    pub job: Option<SpecialistJob>,
+    pub owned_wake_ids: Vec<i64>,
+    pub delivery: Option<PromptDelivery>,
+    pub build_slug: Option<String>,
+    pub build_status: Option<String>,
+}
+
+impl CompletionPlan {
+    /// Loads actor, build, lease holder, delivery, resume linkage, the linked job and the exact
+    /// set of `running` wakes owned by the turn.
+    pub fn from_board(tx: &Transaction<'_>, turn_id: &str) -> Result<Self> {
+        let turn = tx.query_row(
+            "SELECT * FROM turn_runs WHERE id = ?1",
+            params![turn_id],
+            row_to_turn_run,
+        )?;
+        let job = tx
+            .query_row(
+                "SELECT * FROM specialist_jobs WHERE turn_id = ?1",
+                params![turn_id],
+                row_to_specialist_job,
+            )
+            .optional()?;
+        let mut stmt = tx.prepare(
+            "SELECT id FROM wakes WHERE claimed_by_turn_id = ?1 AND status = 'running' ORDER BY id ASC",
+        )?;
+        let owned_wake_ids = stmt
+            .query_map(params![turn_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        drop(stmt);
+        let delivery = turn
+            .prompt_delivery
+            .as_deref()
+            .and_then(PromptDelivery::parse);
+        let (build_slug, build_status) = match turn.build_id.as_deref() {
+            Some(bid) => tx
+                .query_row(
+                    "SELECT slug, status FROM builds WHERE id = ?1",
+                    params![bid],
+                    |r| Ok((Some(r.get(0)?), Some(r.get(1)?))),
+                )
+                .optional()?
+                .unwrap_or((None, None)),
+            None => (None, None),
+        };
+        Ok(Self {
+            turn,
+            job,
+            owned_wake_ids,
+            delivery,
+            build_slug,
+            build_status,
+        })
+    }
+
+    pub fn is_coordinator(&self) -> bool {
+        self.turn.actor == "director" || self.turn.actor.starts_with("lead:")
+    }
+}
+
+/// What the completion transaction did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompletionSummary {
+    pub outcome: Option<TurnOutcome>,
+    pub cause: Option<OutcomeCause>,
+    pub resume_failure: bool,
+    pub job_status: Option<String>,
+    pub successor_job_id: Option<String>,
+    pub successor_mode: Option<&'static str>,
+    pub specialist_done: bool,
+    pub wakes_completed: usize,
+    pub wakes_requeued: usize,
+    pub cursors_acked: bool,
+}
+
+/// Result of [`Board::complete_turn`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompletionResult {
+    Completed(CompletionSummary),
+    /// The turn already had `ended_at` (idempotent no-op).
+    AlreadyFinalized,
+    /// The supervisor guard failed; nothing was written.
+    Fenced,
+}
+
+impl Board {
+    /// The idempotent completion transaction (runtime.md §2 outcome tables).
+    pub fn complete_turn(&mut self, input: &CompletionInput) -> Result<CompletionResult> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        if !supervisor_guard_tx(&tx, input.supervisor_holder.as_deref())? {
+            return Ok(CompletionResult::Fenced);
+        }
+        let (i, o, c, t) = input
+            .usage
+            .as_ref()
+            .map(|u| {
+                (
+                    u.input_tokens,
+                    u.output_tokens,
+                    u.cached_tokens,
+                    u.total_tokens,
+                )
+            })
+            .unwrap_or((None, None, None, None));
+        let changed = tx.execute(
+            "UPDATE turn_runs
+             SET ended_at = ?2, exit_code = ?3, duration_ms = ?4,
+                 transcript_path = COALESCE(?5, transcript_path),
+                 input_tokens = ?6, output_tokens = ?7, cached_tokens = ?8, total_tokens = ?9,
+                 outcome = ?10, outcome_cause = ?11
+             WHERE id = ?1 AND ended_at IS NULL",
+            params![
+                input.turn_id,
+                now,
+                input.classified.exit_code,
+                input.duration_ms,
+                input.transcript_path,
+                i,
+                o,
+                c,
+                t,
+                input.classified.outcome.as_str(),
+                input.classified.cause.map(OutcomeCause::as_str)
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(CompletionResult::AlreadyFinalized);
+        }
+        let plan = CompletionPlan::from_board(&tx, &input.turn_id)?;
+        let summary = apply_completion_tx(&tx, &plan, input, &now)?;
+        tx.commit()?;
+        Ok(CompletionResult::Completed(summary))
+    }
+}
+
+fn apply_completion_tx(
+    tx: &Transaction<'_>,
+    plan: &CompletionPlan,
+    input: &CompletionInput,
+    now: &str,
+) -> Result<CompletionSummary> {
+    let outcome = input.classified.outcome;
+    let resume_failure = plan.turn.resumed_from_turn_id.is_some() && outcome == TurnOutcome::Failed;
+    let mut summary = CompletionSummary {
+        outcome: Some(outcome),
+        cause: input.classified.cause,
+        resume_failure,
+        ..CompletionSummary::default()
+    };
+    // A completed turn never stays held.
+    tx.execute(
+        "UPDATE turn_runs SET reconcile_hold = NULL WHERE id = ?1",
+        params![plan.turn.id],
+    )?;
+    if let Some(job) = &plan.job {
+        apply_specialist_outcome_tx(tx, plan, job, input, now, &mut summary)?;
+    }
+    if plan.is_coordinator() {
+        apply_coordinator_outcome_tx(tx, plan, input, now, &mut summary)?;
+    }
+    release_orphan_holds_tx(tx, &plan.turn.id)?;
+    if let Some(bid) = plan.turn.build_id.as_deref() {
+        unblock_build_if_ours_tx(tx, bid, now)?;
+    }
+    Ok(summary)
+}
+
+fn apply_coordinator_outcome_tx(
+    tx: &Transaction<'_>,
+    plan: &CompletionPlan,
+    input: &CompletionInput,
+    now: &str,
+    summary: &mut CompletionSummary,
+) -> Result<()> {
+    let outcome = input.classified.outcome;
+    let requeue = outcome == TurnOutcome::Interrupted || summary.resume_failure;
+    if requeue {
+        summary.wakes_requeued = tx.execute(
+            "UPDATE wakes SET status = 'pending', claimed_by_turn_id = NULL
+             WHERE claimed_by_turn_id = ?1 AND status = 'running'",
+            params![plan.turn.id],
+        )?;
+    } else {
+        summary.wakes_completed = tx.execute(
+            "UPDATE wakes SET status = 'done', processed_at = ?2
+             WHERE claimed_by_turn_id = ?1 AND status = 'running'",
+            params![plan.turn.id, now],
+        )?;
+        if let Some(delivery) = &plan.delivery {
+            for entry in &delivery.channels {
+                tx.execute(
+                    "INSERT INTO actor_cursors (actor, channel_id, last_read_message_id)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(actor, channel_id) DO UPDATE SET last_read_message_id = MAX(last_read_message_id, excluded.last_read_message_id)",
+                    params![plan.turn.actor, entry.channel, entry.through],
+                )?;
+                Board::advance_cursor_past_own_messages_tx(tx, &plan.turn.actor, &entry.channel)?;
+            }
+            summary.cursors_acked = true;
+        }
+        // Existing behaviour: a lead turn that could not run at all escalates (ADR 009 lead
+        // escalation for every failure lands with T-29). A resume failure never escalates (D1).
+        if plan.turn.actor.starts_with("lead:")
+            && outcome == TurnOutcome::Failed
+            && let Some(err) = &input.error
+        {
+            Board::post_message_with_options_tx(
+                tx,
+                "escalations",
+                None,
+                "system",
+                &format!("Failed to run turn for `{}`: {err}", plan.turn.actor),
+                &[],
+                PostOptions::default(),
+                now,
+            )?;
+        }
+    }
+    if let Some(holder) = plan.turn.lease_holder.as_deref() {
+        tx.execute(
+            "DELETE FROM leases WHERE resource = ?1 AND holder = ?2",
+            params![format!("turn:{}", plan.turn.actor), holder],
+        )?;
+    }
+    Ok(())
+}
+
+/// Applies the specialist outcome table to `job` (shared by completion and ended-turn repair).
+fn apply_specialist_outcome_tx(
+    tx: &Transaction<'_>,
+    plan: &CompletionPlan,
+    job: &SpecialistJob,
+    input: &CompletionInput,
+    now: &str,
+    summary: &mut CompletionSummary,
+) -> Result<()> {
+    let outcome = input.classified.outcome;
+    let cause = input.classified.cause;
+    let slug = plan
+        .build_slug
+        .clone()
+        .unwrap_or_else(|| job.build_id.clone());
+    let ch = build_channel_id(&slug);
+    let build_finished = matches!(plan.build_status.as_deref(), Some("merged" | "aborted"));
+    let actor = format!("{}:{}", job.role, slug);
+    let transcript = input
+        .transcript_path
+        .clone()
+        .or_else(|| plan.turn.transcript_path.clone());
+    let transcript_note = transcript
+        .as_deref()
+        .map(|t| format!(" Transcript: `.autobuild/artifacts/{t}`"))
+        .unwrap_or_default();
+
+    // Exactly one of: successor, terminal (`specialist_done`), or cancelled.
+    enum Plan {
+        Terminal {
+            status: &'static str,
+            notice: Option<String>,
+        },
+        /// Terminal attempt whose visible record is posted by the caller (assumed-dead audit).
+        TerminalSilent { status: &'static str },
+        Successor {
+            status: &'static str,
+            mode: RetryMode,
+            notice: String,
+        },
+    }
+
+    let resume_check = |turn: &TurnRun| -> std::result::Result<(), String> {
+        let Some(ctx) = &input.resume_ctx else {
+            return Err("resume context unavailable".to_string());
+        };
+        let depth = resume_chain_depth_tx(tx, &turn.id, ctx.max_resume_chain)?;
+        eligible(turn, depth, ctx).map_err(|e| e.to_string())
+    };
+    // The turn row as finalized by this transaction (outcome/cause already written).
+    let finalized = tx.query_row(
+        "SELECT * FROM turn_runs WHERE id = ?1",
+        params![plan.turn.id],
+        row_to_turn_run,
+    )?;
+
+    let decided = match outcome {
+        TurnOutcome::Interrupted if cause == Some(OutcomeCause::AssumedDead) => {
+            Plan::TerminalSilent {
+                status: "interrupted",
+            }
+        }
+        TurnOutcome::Interrupted => {
+            let cause_s = cause.map(OutcomeCause::as_str).unwrap_or("interrupted");
+            match resume_check(&finalized) {
+                Ok(()) => Plan::Successor {
+                    status: "interrupted",
+                    mode: RetryMode::Resume,
+                    notice: format!(
+                        "Specialist `{}` ({}) was interrupted ({cause_s}); its native session resumes automatically as a new job.",
+                        job.role, job.id
+                    ),
+                },
+                Err(reason) => Plan::Successor {
+                    status: "interrupted",
+                    mode: RetryMode::FreshContinuation,
+                    notice: format!(
+                        "Specialist `{}` ({}) was interrupted ({cause_s}); not resumable ({reason}), so it restarts fresh with the same assignment.",
+                        job.role, job.id
+                    ),
+                },
+            }
+        }
+        TurnOutcome::Failed if summary.resume_failure => Plan::Successor {
+            status: "failed",
+            mode: RetryMode::FreshRetry,
+            notice: format!(
+                "Specialist `{}` ({}) failed to resume its native session (exit {}); retrying once as a fresh job with the same assignment.{transcript_note}",
+                job.role,
+                job.id,
+                input.classified.exit_code.unwrap_or(-1)
+            ),
+        },
+        TurnOutcome::TimedOut => {
+            let mins = (input.duration_ms.max(0) / 60_000).max(1);
+            let resumable = match resume_check(&finalized) {
+                Ok(()) => format!(
+                    "native session resumable: `ab spawn {role}` resumes it, `ab spawn {role} --fresh` starts over",
+                    role = job.role
+                ),
+                Err(reason) => format!(
+                    "not resumable ({reason}): `ab spawn {role}` starts a fresh attempt with the same assignment",
+                    role = job.role
+                ),
+            };
+            Plan::Terminal {
+                status: "interrupted",
+                notice: Some(format!(
+                    "Specialist `{}` ({}) TIMED OUT after {mins}m — {resumable}.{transcript_note}",
+                    job.role, job.id
+                )),
+            }
+        }
+        TurnOutcome::Succeeded => Plan::Terminal {
+            status: "completed",
+            notice: None,
+        },
+        TurnOutcome::Failed => Plan::Terminal {
+            status: "failed",
+            notice: input.error.as_ref().map(|err| {
+                format!(
+                    "Specialist `{}` ({}) failed to launch: {err}",
+                    job.role, job.id
+                )
+            }),
+        },
+    };
+
+    let result_summary = match (outcome, cause) {
+        (TurnOutcome::Interrupted, Some(c)) => Some(format!("interrupted: {c}")),
+        (TurnOutcome::Interrupted, None) => Some("interrupted".to_string()),
+        (TurnOutcome::TimedOut, _) => Some(format!(
+            "interrupted: {}",
+            cause.unwrap_or(OutcomeCause::Timeout)
+        )),
+        _ => input
+            .error
+            .clone()
+            .or_else(|| (!input.tail_excerpt.is_empty()).then(|| input.tail_excerpt.clone())),
+    };
+
+    let silent = matches!(decided, Plan::TerminalSilent { .. });
+    let notice_for_terminal = match &decided {
+        Plan::Terminal { notice, .. } => notice.clone(),
+        _ => None,
+    };
+    let (status, successor) = match decided {
+        Plan::Successor { .. } if build_finished => ("cancelled", None),
+        Plan::Successor {
+            status,
+            mode,
+            notice,
+        } => (status, Some((mode, notice))),
+        Plan::Terminal { status, .. } | Plan::TerminalSilent { status } => (status, None),
+    };
+
+    let changed = tx.execute(
+        "UPDATE specialist_jobs
+         SET status = ?2, exit_code = ?3, transcript_path = COALESCE(?4, transcript_path),
+             result_summary = ?5, ended_at = ?6
+         WHERE id = ?1 AND status = 'running' AND turn_id IS ?7",
+        params![
+            job.id,
+            status,
+            input.classified.exit_code,
+            transcript,
+            result_summary,
+            now,
+            job.turn_id
+        ],
+    )?;
+    summary.job_status = Some(status.to_string());
+    if changed == 1 {
+        if let Some((mode, notice)) = successor {
+            let successor_id = insert_successor_tx(tx, job, mode, now)?;
+            Board::post_message_with_options_tx(
+                tx,
+                &ch,
+                job.thread_id,
+                "system",
+                &format!("{notice} (`{successor_id}`)"),
+                &[],
+                PostOptions {
+                    suppress_lead_wake: true,
+                    ..PostOptions::default()
+                },
+                now,
+            )?;
+            summary.successor_job_id = Some(successor_id);
+            summary.successor_mode = Some(mode.as_str());
+        } else if status != "cancelled" {
+            // Terminal attempt: fallback summary if the specialist did not report, then exactly
+            // one `specialist_done` wake.
+            let since = plan
+                .delivery
+                .as_ref()
+                .and_then(|d| d.launch_hwm)
+                .unwrap_or(0);
+            let reported: Option<i64> = tx.query_row(
+                "SELECT MAX(id) FROM messages WHERE channel_id = ?1 AND author = ?2 AND id > ?3",
+                params![ch, actor, since],
+                |r| r.get(0),
+            )?;
+            let wake_msg = if silent {
+                None
+            } else if let Some(notice) = notice_for_terminal {
+                Some(Board::post_message_with_options_tx(
+                    tx,
+                    &ch,
+                    job.thread_id,
+                    "system",
+                    &notice,
+                    &[],
+                    PostOptions {
+                        suppress_lead_wake: true,
+                        ..PostOptions::default()
+                    },
+                    now,
+                )?)
+            } else if reported.is_some() {
+                reported
+            } else {
+                let status_str = match outcome {
+                    TurnOutcome::Succeeded => "completed".to_string(),
+                    _ => format!("failed (exit {})", input.classified.exit_code.unwrap_or(-1)),
+                };
+                let excerpt = if input.tail_excerpt.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n\n```\n{}\n```", input.tail_excerpt)
+                };
+                let transcript_rel = transcript.as_deref().unwrap_or("");
+                Some(Board::post_message_with_options_tx(
+                    tx,
+                    &ch,
+                    job.thread_id,
+                    "system",
+                    &format!(
+                        "Specialist `{}` ({}) {status_str}. Transcript: `.autobuild/artifacts/{transcript_rel}`{excerpt}",
+                        job.role, job.id
+                    ),
+                    &[],
+                    PostOptions {
+                        suppress_lead_wake: true,
+                        ..PostOptions::default()
+                    },
+                    now,
+                )?)
+            };
+            tx.execute(
+                "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at)
+                 VALUES (?1, 'specialist_done', ?2, ?3, 'pending', ?4)",
+                params![
+                    format!("lead:{slug}"),
+                    ch,
+                    if silent { None } else { wake_msg.or(reported) },
+                    now
+                ],
+            )?;
+            summary.specialist_done = true;
+        }
+    }
+    if job.write_access {
+        tx.execute(
+            "DELETE FROM leases WHERE resource = ?1 AND holder = ?2",
+            params![format!("worktree-write:{slug}"), job.id],
+        )?;
+    }
+    Ok(())
+}
+
+/// Inserts the single successor of `job` (the unique index rejects a second one).
+fn insert_successor_tx(
+    tx: &Transaction<'_>,
+    job: &SpecialistJob,
+    mode: RetryMode,
+    now: &str,
+) -> Result<String> {
+    let id = new_job_id();
+    let resume_of = (mode == RetryMode::Resume).then_some(job.id.as_str());
+    tx.execute(
+        "INSERT INTO specialist_jobs
+             (id, build_id, role, thread_id, prompt, write_access, status, created_at,
+              retry_of_job_id, retry_mode, resume_of_job_id, assignment_updated)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?10, ?11)",
+        params![
+            id,
+            job.build_id,
+            job.role,
+            job.thread_id,
+            job.prompt,
+            job.write_access as i64,
+            now,
+            job.id,
+            mode.as_str(),
+            resume_of,
+            job.assignment_updated as i64
+        ],
+    )?;
+    Ok(id)
+}
+
+fn resume_chain_depth_tx(
+    tx: &Transaction<'_>,
+    turn_id: &str,
+    cap: u32,
+) -> std::result::Result<Option<u32>, String> {
+    let row: Option<(i64, Option<String>)> = tx
+        .query_row(
+            "WITH RECURSIVE chain(id, prev, depth) AS (
+                 SELECT id, resumed_from_turn_id, 0 FROM turn_runs WHERE id = ?1
+                 UNION ALL
+                 SELECT t.id, t.resumed_from_turn_id, chain.depth + 1
+                 FROM turn_runs t JOIN chain ON t.id = chain.prev
+                 WHERE chain.depth < ?2
+             )
+             SELECT depth, prev FROM chain ORDER BY depth DESC LIMIT 1",
+            params![turn_id, cap],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((depth, prev)) = row else {
+        return Ok(None);
+    };
+    let depth = u32::try_from(depth).unwrap_or(u32::MAX);
+    if depth >= cap {
+        return Ok(Some(cap));
+    }
+    Ok(prev.is_none().then_some(depth))
+}
+
+// --- Startup repair -------------------------------------------------------------------------
+
+/// Result of [`Board::repair_job_for_ended_turn`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepairResult {
+    Repaired(CompletionSummary),
+    AlreadyRepaired,
+    Fenced,
+}
+
+impl Board {
+    /// Running jobs whose linked turn has ended, or that have no linked turn (legacy).
+    pub fn running_jobs_needing_repair(&self) -> Result<Vec<SpecialistJob>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT j.* FROM specialist_jobs j LEFT JOIN turn_runs t ON t.id = j.turn_id
+             WHERE j.status = 'running' AND (j.turn_id IS NULL OR t.id IS NULL OR t.ended_at IS NOT NULL)
+             ORDER BY j.created_at ASC, j.rowid ASC",
+        )?;
+        let rows = stmt
+            .query_map([], row_to_specialist_job)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Idempotent repair of a `running` job whose turn already ended (legacy two-step completion)
+    /// or that has no linked turn. Never calls `complete_turn` for ended turns.
+    pub fn repair_job_for_ended_turn(
+        &mut self,
+        job_id: &str,
+        resume_ctx: Option<ResumeContext>,
+        guard: Option<&str>,
+    ) -> Result<RepairResult> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        if !supervisor_guard_tx(&tx, guard)? {
+            return Ok(RepairResult::Fenced);
+        }
+        let Some(job) = tx
+            .query_row(
+                "SELECT * FROM specialist_jobs WHERE id = ?1",
+                params![job_id],
+                row_to_specialist_job,
+            )
+            .optional()?
+        else {
+            return Ok(RepairResult::AlreadyRepaired);
+        };
+        if job.status != "running" {
+            return Ok(RepairResult::AlreadyRepaired);
+        }
+        let turn: Option<TurnRun> = match job.turn_id.as_deref() {
+            Some(tid) => tx
+                .query_row(
+                    "SELECT * FROM turn_runs WHERE id = ?1",
+                    params![tid],
+                    row_to_turn_run,
+                )
+                .optional()?,
+            None => None,
+        };
+        let known = turn.as_ref().and_then(|t| {
+            t.ended_at.as_ref()?;
+            let outcome = TurnOutcome::parse(t.outcome.as_deref()?)?;
+            Some(Classified::new(
+                outcome,
+                t.outcome_cause.as_deref().and_then(OutcomeCause::parse),
+                t.exit_code,
+            ))
+        });
+        if let Some(t) = &turn
+            && t.ended_at.is_none()
+        {
+            // Still open: belongs to the normal orphan path.
+            return Ok(RepairResult::AlreadyRepaired);
+        }
+        let mut summary = CompletionSummary::default();
+        match (known, turn) {
+            (Some(classified), Some(turn)) => {
+                let plan = CompletionPlan::from_board(&tx, &turn.id)?;
+                summary.outcome = Some(classified.outcome);
+                summary.cause = classified.cause;
+                summary.resume_failure = turn.resumed_from_turn_id.is_some()
+                    && classified.outcome == TurnOutcome::Failed;
+                let input = CompletionInput {
+                    turn_id: turn.id.clone(),
+                    classified,
+                    duration_ms: turn.duration_ms.unwrap_or(0),
+                    transcript_path: turn.transcript_path.clone(),
+                    usage: None,
+                    tail_excerpt: String::new(),
+                    error: None,
+                    supervisor_holder: guard.map(str::to_string),
+                    resume_ctx,
+                    note: None,
+                };
+                apply_specialist_outcome_tx(&tx, &plan, &job, &input, &now, &mut summary)?;
+            }
+            _ => {
+                // Legacy: no linked turn or unknown outcome. Interrupted, no successor, one wake.
+                let changed = tx.execute(
+                    "UPDATE specialist_jobs SET status = 'interrupted', ended_at = ?2,
+                         result_summary = 'interrupted: orphaned (legacy, no linked turn outcome)'
+                     WHERE id = ?1 AND status = 'running' AND turn_id IS ?3",
+                    params![job.id, now, job.turn_id],
+                )?;
+                if changed == 0 {
+                    return Ok(RepairResult::AlreadyRepaired);
+                }
+                let slug: String = tx
+                    .query_row(
+                        "SELECT slug FROM builds WHERE id = ?1",
+                        params![job.build_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or_else(|| job.build_id.clone());
+                let ch = build_channel_id(&slug);
+                let msg = Board::post_message_with_options_tx(
+                    &tx,
+                    &ch,
+                    job.thread_id,
+                    "system",
+                    &format!(
+                        "Specialist `{}` ({}) was still running when a previous supervisor stopped, and its outcome is unknown. Marked interrupted; `ab spawn {}` starts a fresh attempt with the same assignment.",
+                        job.role, job.id, job.role
+                    ),
+                    &[],
+                    PostOptions {
+                        suppress_lead_wake: true,
+                        ..PostOptions::default()
+                    },
+                    &now,
+                )?;
+                tx.execute(
+                    "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at)
+                     VALUES (?1, 'specialist_done', ?2, ?3, 'pending', ?4)",
+                    params![format!("lead:{slug}"), ch, msg, now],
+                )?;
+                if job.write_access {
+                    tx.execute(
+                        "DELETE FROM leases WHERE resource = ?1 AND holder = ?2",
+                        params![format!("worktree-write:{slug}"), job.id],
+                    )?;
+                }
+                summary.job_status = Some("interrupted".to_string());
+                summary.specialist_done = true;
+            }
+        }
+        tx.commit()?;
+        Ok(RepairResult::Repaired(summary))
+    }
+
+    /// Startup step 4: requeues `running` wakes with no owner (crash between claim and launch)
+    /// and repairs wakes owned by an already-ended turn (requeue if interrupted, else done).
+    /// Wakes owned by a held or open turn are untouched. Guarded.
+    pub fn repair_running_wakes(&mut self, guard: Option<&str>) -> Result<(usize, usize)> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        if !supervisor_guard_tx(&tx, guard)? {
+            return Ok((0, 0));
+        }
+        let mut requeued = tx.execute(
+            "UPDATE wakes SET status = 'pending' WHERE status = 'running' AND claimed_by_turn_id IS NULL",
+            [],
+        )?;
+        requeued += tx.execute(
+            "UPDATE wakes SET status = 'pending', claimed_by_turn_id = NULL
+             WHERE status = 'running' AND claimed_by_turn_id IN (
+                 SELECT id FROM turn_runs WHERE ended_at IS NOT NULL AND outcome = 'interrupted')",
+            [],
+        )?;
+        let completed = tx.execute(
+            "UPDATE wakes SET status = 'done', processed_at = ?1
+             WHERE status = 'running' AND claimed_by_turn_id IN (
+                 SELECT id FROM turn_runs WHERE ended_at IS NOT NULL AND (outcome IS NULL OR outcome <> 'interrupted'))",
+            params![now],
+        )?;
+        tx.commit()?;
+        Ok((requeued, completed))
+    }
+
+    /// Startup step 5: deletes stale `turn:*` and `worktree-write:*` leases (never holds,
+    /// unknown holders, `merge:*`, `ticket:*`, `director:interactive`, or `supervisor`). Guarded.
+    pub fn cleanup_stale_turn_leases(&mut self, guard: Option<&str>) -> Result<usize> {
+        let tx = self.write_tx()?;
+        if !supervisor_guard_tx(&tx, guard)? {
+            return Ok(0);
+        }
+        let mut n = tx.execute(
+            "DELETE FROM leases
+             WHERE resource LIKE 'turn:%' AND holder LIKE 'supervisor:%'
+               AND NOT EXISTS (SELECT 1 FROM turn_runs t WHERE t.ended_at IS NULL AND t.lease_holder = leases.holder)",
+            [],
+        )?;
+        n += tx.execute(
+            "DELETE FROM leases
+             WHERE resource LIKE 'worktree-write:%'
+               AND EXISTS (SELECT 1 FROM specialist_jobs j WHERE j.id = leases.holder AND j.status <> 'running')",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(n)
+    }
+}
+
+// --- Reconcile requests --------------------------------------------------------------------
+
+/// A `reconcile_requests` row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileRequest {
+    pub id: String,
+    pub batch_id: String,
+    pub turn_id: String,
+    pub actor: String,
+    pub reason: String,
+    pub status: String,
+    pub result: Option<String>,
+    pub created_at: String,
+    pub processed_at: Option<String>,
+}
+
+fn row_to_reconcile_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReconcileRequest> {
+    Ok(ReconcileRequest {
+        id: row.get("id")?,
+        batch_id: row.get("batch_id")?,
+        turn_id: row.get("turn_id")?,
+        actor: row.get("actor")?,
+        reason: row.get("reason")?,
+        status: row.get("status")?,
+        result: row.get("result")?,
+        created_at: row.get("created_at")?,
+        processed_at: row.get("processed_at")?,
+    })
+}
+
+/// Result of applying one assume-dead request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplyResult {
+    Applied(CompletionSummary),
+    /// A CAS matched no row; the transaction rolled back.
+    Superseded,
+    Fenced,
+}
+
+impl Board {
+    /// Inserts one pending request per held turn, sharing a fresh `batch_id`.
+    pub fn insert_reconcile_requests(
+        &mut self,
+        turn_ids: &[String],
+        actor: &str,
+        reason: &str,
+    ) -> Result<(String, Vec<ReconcileRequest>)> {
+        let batch_id = format!("rcb_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        let mut ids = Vec::new();
+        for turn_id in turn_ids {
+            let id = format!("rcq_{}", &Uuid::new_v4().simple().to_string()[..12]);
+            tx.execute(
+                "INSERT INTO reconcile_requests (id, batch_id, turn_id, actor, reason, status, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
+                params![id, batch_id, turn_id, actor, reason, now],
+            )
+            .map_err(|e| {
+                if is_unique_violation(&e) {
+                    anyhow::anyhow!("a reconcile request for turn `{turn_id}` is already pending")
+                } else {
+                    e.into()
+                }
+            })?;
+            ids.push(id);
+        }
+        tx.commit()?;
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(r) = self.get_reconcile_request(&id)? {
+                out.push(r);
+            }
+        }
+        Ok((batch_id, out))
+    }
+
+    pub fn get_reconcile_request(&self, id: &str) -> Result<Option<ReconcileRequest>> {
+        self.conn()
+            .query_row(
+                "SELECT * FROM reconcile_requests WHERE id = ?1",
+                params![id],
+                row_to_reconcile_request,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_reconcile_requests(&self, batch_id: Option<&str>) -> Result<Vec<ReconcileRequest>> {
+        let mut stmt = match batch_id {
+            Some(_) => self.conn().prepare(
+                "SELECT * FROM reconcile_requests WHERE batch_id = ?1 ORDER BY created_at ASC, rowid ASC",
+            )?,
+            None => self
+                .conn()
+                .prepare("SELECT * FROM reconcile_requests ORDER BY created_at ASC, rowid ASC")?,
+        };
+        let rows = match batch_id {
+            Some(b) => stmt
+                .query_map(params![b], row_to_reconcile_request)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            None => stmt
+                .query_map([], row_to_reconcile_request)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        };
+        Ok(rows)
+    }
+
+    /// Pending batch IDs in creation order.
+    pub fn pending_reconcile_batches(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT batch_id FROM reconcile_requests WHERE status = 'pending'
+             GROUP BY batch_id ORDER BY MIN(created_at) ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(rows)
+    }
+
+    /// Supersede sweep: pending requests whose turn has ended or is no longer held. One guarded
+    /// transaction per request (`WHERE status = 'pending'`).
+    pub fn supersede_resolved_requests(&mut self, guard: Option<&str>) -> Result<usize> {
+        let candidates: Vec<(String, Option<String>, Option<String>)> = {
+            let mut stmt = self.conn().prepare(
+                "SELECT r.id, t.outcome, t.outcome_cause FROM reconcile_requests r JOIN turn_runs t ON t.id = r.turn_id
+                 WHERE r.status = 'pending' AND (t.ended_at IS NOT NULL OR t.reconcile_hold IS NULL)",
+            )?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut n = 0;
+        for (id, outcome, cause) in candidates {
+            let now = now_rfc3339();
+            let result = serde_json::json!({
+                "resolved_by": "normal reconciliation",
+                "outcome": outcome,
+                "cause": cause,
+            })
+            .to_string();
+            let tx = self.write_tx()?;
+            if !supervisor_guard_tx(&tx, guard)? {
+                return Ok(n);
+            }
+            n += tx.execute(
+                "UPDATE reconcile_requests SET status = 'superseded', result = ?2, processed_at = ?3
+                 WHERE id = ?1 AND status = 'pending'",
+                params![id, result, now],
+            )?;
+            tx.commit()?;
+        }
+        Ok(n)
+    }
+
+    /// Refuses a whole pending batch: writes only the request rows and one `#escalations` notice
+    /// (no @-mentions). Nothing else changes.
+    pub fn refuse_reconcile_batch(
+        &mut self,
+        batch_id: &str,
+        result_json: &str,
+        notice: &str,
+        guard: Option<&str>,
+    ) -> Result<usize> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        if !supervisor_guard_tx(&tx, guard)? {
+            return Ok(0);
+        }
+        let n = tx.execute(
+            "UPDATE reconcile_requests SET status = 'refused', result = ?2, processed_at = ?3
+             WHERE batch_id = ?1 AND status = 'pending'",
+            params![batch_id, result_json, now],
+        )?;
+        if n > 0 {
+            Board::post_message_with_options_tx(
+                &tx,
+                "escalations",
+                None,
+                "system",
+                notice,
+                &[],
+                PostOptions {
+                    suppress_mentions: true,
+                    suppress_director_wake: true,
+                    ..PostOptions::default()
+                },
+                &now,
+            )?;
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Applies one assume-dead request to an unverifiable held turn in one guarded transaction:
+    /// request CAS, turn CAS (`interrupted` / `assumed-dead`), completion by owner, hold release,
+    /// conditional unblock and audit posts. Either CAS missing rolls back (superseded).
+    pub fn apply_assume_dead(
+        &mut self,
+        request_id: &str,
+        unknown_reasons: &[String],
+        resume_ctx: Option<ResumeContext>,
+        guard: Option<&str>,
+    ) -> Result<ApplyResult> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        if !supervisor_guard_tx(&tx, guard)? {
+            return Ok(ApplyResult::Fenced);
+        }
+        let Some(req) = tx
+            .query_row(
+                "SELECT * FROM reconcile_requests WHERE id = ?1",
+                params![request_id],
+                row_to_reconcile_request,
+            )
+            .optional()?
+        else {
+            return Ok(ApplyResult::Superseded);
+        };
+        let changed = tx.execute(
+            "UPDATE reconcile_requests SET status = 'applied', processed_at = ?2,
+                 result = ?3
+             WHERE id = ?1 AND status = 'pending'",
+            params![
+                request_id,
+                now,
+                serde_json::json!({"applied": true, "unknown_reasons": unknown_reasons})
+                    .to_string()
+            ],
+        )?;
+        if changed != 1 {
+            return Ok(ApplyResult::Superseded);
+        }
+        let note = serde_json::json!({
+            "actor": req.actor,
+            "reason": req.reason,
+            "request_id": req.id,
+            "unknown_reasons": unknown_reasons,
+        })
+        .to_string();
+        let changed = tx.execute(
+            "UPDATE turn_runs SET ended_at = ?2, outcome = 'interrupted', outcome_cause = 'assumed-dead',
+                 exit_code = -1, reconcile_note = ?3, reconcile_hold = NULL
+             WHERE id = ?1 AND ended_at IS NULL AND reconcile_hold IS NOT NULL",
+            params![req.turn_id, now, note],
+        )?;
+        if changed != 1 {
+            // Dropping `tx` rolls back the request CAS too.
+            return Ok(ApplyResult::Superseded);
+        }
+        let plan = CompletionPlan::from_board(&tx, &req.turn_id)?;
+        let input = CompletionInput {
+            turn_id: req.turn_id.clone(),
+            classified: Classified::new(
+                TurnOutcome::Interrupted,
+                Some(OutcomeCause::AssumedDead),
+                Some(-1),
+            ),
+            duration_ms: 0,
+            transcript_path: None,
+            usage: None,
+            tail_excerpt: String::new(),
+            error: None,
+            supervisor_holder: guard.map(str::to_string),
+            resume_ctx,
+            note: None,
+        };
+        let summary = apply_completion_tx(&tx, &plan, &input, &now)?;
+        let audit = format!(
+            "`{}` reconciled held orphaned turn `{}` (`{}`) as assumed-dead: {}. Its holds were released; it will not be auto-resumed.",
+            req.actor, req.turn_id, plan.turn.actor, req.reason
+        );
+        let channels: Vec<String> = match plan.build_slug.as_deref() {
+            Some(slug) => vec![build_channel_id(slug), "escalations".to_string()],
+            None => vec!["escalations".to_string(), "general".to_string()],
+        };
+        for ch in channels {
+            Board::post_message_with_options_tx(
+                &tx,
+                &ch,
+                None,
+                "system",
+                &audit,
+                &[],
+                PostOptions {
+                    suppress_lead_wake: true,
+                    suppress_director_wake: plan.build_slug.is_none(),
+                    suppress_mentions: true,
+                    ..PostOptions::default()
+                },
+                &now,
+            )?;
+        }
+        tx.commit()?;
+        Ok(ApplyResult::Applied(summary))
+    }
+}

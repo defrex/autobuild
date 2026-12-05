@@ -4407,7 +4407,7 @@ mod tests {
             output_tokens: None,
             cached_tokens: None,
             total_tokens: None,
-            override_scope: None,
+            ..Default::default()
         });
         let txt_running = buffer_to_string(&render_app_buffer(&app, 120, 32));
         assert!(txt_running.contains(" @coder:t-10-focus [RUNNING · "));
@@ -5022,6 +5022,7 @@ mod tests {
             cached_tokens: None,
             total_tokens: None,
             override_scope: None,
+            ..Default::default()
         };
 
         // Real-world pattern: short `lead:` heartbeats overlapping the start & middle of
@@ -5170,6 +5171,7 @@ mod tests {
             cached_tokens: None,
             total_tokens: None,
             override_scope: None,
+            ..Default::default()
         }
     }
 

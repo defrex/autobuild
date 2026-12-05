@@ -1,0 +1,1390 @@
+#![allow(clippy::type_complexity)]
+
+use std::path::Path;
+
+use rusqlite::Connection;
+use tempfile::TempDir;
+
+use super::*;
+use crate::board::tickets_table_ddl;
+
+const LEGACY_SCHEMA: &str = include_str!("legacy_schema_pre_t41.sql");
+
+fn temp_board() -> (TempDir, Board) {
+    let dir = TempDir::new().expect("tempdir");
+    let db = dir.path().join("board.db");
+    let board = Board::open_and_init(&db).expect("open_and_init");
+    (dir, board)
+}
+
+fn ctx(runner: &str, model: Option<&str>) -> ResumeContext {
+    ResumeContext {
+        runner: runner.to_string(),
+        model: model.map(str::to_string),
+        adapter_supports_resume: true,
+        workdir_exists: true,
+        resume_interrupted: true,
+        max_resume_chain: 3,
+    }
+}
+
+/// Creates a legacy (pre-T-41) Board populated with jobs in every legacy status.
+fn legacy_db(path: &Path) {
+    let conn = Connection::open(path).unwrap();
+    conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+    conn.execute_batch(&tickets_table_ddl("tickets", true))
+        .unwrap();
+    conn.execute_batch(LEGACY_SCHEMA).unwrap();
+    let now = now_rfc3339();
+    conn.execute(
+        "INSERT INTO builds (id, slug, target_branch, branch, worktree_path, status, stage, turns_budget, created_at, updated_at)
+         VALUES ('bld_legacy', 'legacy', 'main', 'ab/legacy', '/tmp/legacy', 'active', 'coding', 10, ?1, ?1)",
+        params![now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO channels (id, kind, build_id, created_at) VALUES ('build-legacy', 'build', 'bld_legacy', ?1)",
+        params![now],
+    )
+    .unwrap();
+    for (i, status) in ["queued", "running", "completed", "failed", "cancelled"]
+        .iter()
+        .enumerate()
+    {
+        conn.execute(
+            "INSERT INTO specialist_jobs (id, build_id, role, prompt, write_access, status, created_at)
+             VALUES (?1, 'bld_legacy', 'coder', 'p', 1, ?2, ?3)",
+            params![format!("job_legacy_{i}"), status, now],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO turn_runs (id, actor, build_id, runner, started_at, ended_at, exit_code)
+         VALUES ('trn_legacy', 'lead:legacy', 'bld_legacy', 'claude', ?1, ?1, 0)",
+        params![now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO wakes (target, reason, status, created_at) VALUES ('lead:legacy', 'timer', 'running', ?1)",
+        params![now],
+    )
+    .unwrap();
+}
+
+#[test]
+fn migrates_legacy_db_preserving_rows_and_adding_lineage() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("board.db");
+    legacy_db(&db);
+    let board = Board::open_and_init(&db).unwrap();
+    let jobs = board.list_specialist_jobs(None, None).unwrap();
+    assert_eq!(jobs.len(), 5, "every legacy row survives");
+    assert!(jobs.iter().all(|j| j.retry_of_job_id.is_none()
+        && j.retry_mode.is_none()
+        && j.resume_of_job_id.is_none()
+        && j.turn_id.is_none()
+        && !j.assignment_updated));
+    let statuses: BTreeSet<String> = jobs.iter().map(|j| j.status.clone()).collect();
+    assert_eq!(statuses.len(), 5);
+    // The CHECK now accepts `interrupted`.
+    board
+        .conn()
+        .execute(
+            "UPDATE specialist_jobs SET status = 'interrupted' WHERE id = 'job_legacy_1'",
+            [],
+        )
+        .unwrap();
+    // Legacy turn and wake columns are NULL.
+    let t = board.get_turn_run("trn_legacy").unwrap().unwrap();
+    assert!(t.outcome.is_none() && t.runner_session_id.is_none());
+    let w: Option<String> = board
+        .conn()
+        .query_row("SELECT claimed_by_turn_id FROM wakes LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(w.is_none());
+    // All post-migration indexes exist and the schema is current.
+    for (name, _) in crate::board::POST_MIGRATION_INDEXES {
+        let present: bool = board
+            .conn()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                [name],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(present, "missing index {name}");
+    }
+    assert!(Board::schema_is_current(board.conn()).unwrap());
+    let fk: Vec<String> = board
+        .conn()
+        .prepare("PRAGMA foreign_key_check")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert!(fk.is_empty(), "foreign_key_check: {fk:?}");
+    let fk_on: i64 = board
+        .conn()
+        .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(fk_on, 1);
+    // The self-reference targets `specialist_jobs`, never a temporary name.
+    let ddl: String = board
+        .conn()
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name = 'specialist_jobs'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!ddl.contains("specialist_jobs_new"));
+    assert!(ddl.contains("REFERENCES specialist_jobs(id)"));
+}
+
+#[test]
+fn migration_is_idempotent_and_keeps_self_linked_rows() {
+    let (dir, mut board) = temp_board();
+    let b = board
+        .create_build("alpha", None, "main", "ab/alpha", "/tmp/alpha", None, 10)
+        .unwrap();
+    let j1 = board
+        .enqueue_specialist_job(&b.id, "coder", Some(1), "do it", true, false)
+        .ok();
+    // thread_id 1 may not exist; fall back to no thread.
+    let j1 = match j1 {
+        Some(j) => j,
+        None => board
+            .enqueue_specialist_job(&b.id, "coder", None, "do it", true, false)
+            .unwrap(),
+    };
+    board
+        .conn()
+        .execute(
+            "UPDATE specialist_jobs SET status = 'interrupted' WHERE id = ?1",
+            [&j1.id],
+        )
+        .unwrap();
+    let j2 = board
+        .enqueue_specialist_job_with_lineage(
+            &b.id,
+            "coder",
+            None,
+            "do it",
+            true,
+            false,
+            Some((&j1.id, RetryMode::Resume)),
+            false,
+        )
+        .unwrap();
+    let path = dir.path().join("board.db");
+    drop(board);
+    for _ in 0..2 {
+        let reopened = Board::open_and_init(&path).unwrap();
+        let again = reopened.get_specialist_job(&j2.id).unwrap().unwrap();
+        assert_eq!(again.retry_of_job_id.as_deref(), Some(j1.id.as_str()));
+        assert_eq!(again.resume_of_job_id.as_deref(), Some(j1.id.as_str()));
+        assert_eq!(again.retry_mode.as_deref(), Some("resume"));
+    }
+    // Forcing a rebuild on an already-upgraded DB keeps the self-linked rows.
+    let mut b2 = Board::open(&path).unwrap();
+    b2.conn()
+        .pragma_update(None, "foreign_keys", "OFF")
+        .unwrap();
+    {
+        let tx = b2.write_tx().unwrap();
+        Board::rebuild_specialist_jobs_table_tx(&tx).unwrap();
+        tx.commit().unwrap();
+    }
+    b2.conn().pragma_update(None, "foreign_keys", "ON").unwrap();
+    let again = b2.get_specialist_job(&j2.id).unwrap().unwrap();
+    assert_eq!(again.retry_of_job_id.as_deref(), Some(j1.id.as_str()));
+}
+
+#[test]
+fn migration_failure_rolls_back_and_restores_foreign_keys() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("board.db");
+    legacy_db(&db);
+    {
+        // A dangling build reference makes the rebuild's foreign_key_check fail.
+        let conn = Connection::open(&db).unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        conn.execute(
+            "INSERT INTO specialist_jobs (id, build_id, role, prompt, write_access, status, created_at)
+             VALUES ('job_dangling', 'bld_missing', 'coder', 'p', 1, 'queued', 'x')",
+            [],
+        )
+        .unwrap();
+    }
+    let err = Board::open_and_init(&db).unwrap_err();
+    assert!(format!("{err:#}").contains("foreign_key_check"), "{err:#}");
+    let board = Board::open(&db).unwrap();
+    let fk_on: i64 = board
+        .conn()
+        .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(fk_on, 1);
+    let ddl: String = board
+        .conn()
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name = 'specialist_jobs'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        !ddl.contains("'interrupted'"),
+        "legacy table must be untouched"
+    );
+    let n: i64 = board
+        .conn()
+        .query_row("SELECT COUNT(*) FROM specialist_jobs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 6);
+}
+
+/// §N′.1: the NULL-safe lineage CHECK accept/reject matrix, on a fresh and a migrated DB.
+#[test]
+fn lineage_check_matrix_is_null_safe() {
+    fn run(board: &Board, build_id: &str) {
+        let conn = board.conn();
+        let now = now_rfc3339();
+        conn.execute(
+            "INSERT INTO specialist_jobs (id, build_id, role, prompt, write_access, status, created_at)
+             VALUES ('job_parent', ?1, 'coder', 'p', 1, 'interrupted', ?2)",
+            params![build_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO specialist_jobs (id, build_id, role, prompt, write_access, status, created_at)
+             VALUES ('job_other', ?1, 'coder', 'p', 1, 'completed', ?2)",
+            params![build_id, now],
+        )
+        .unwrap();
+        let insert = |id: &str,
+                      retry_of: Option<&str>,
+                      mode: Option<&str>,
+                      resume_of: Option<&str>|
+         -> rusqlite::Result<usize> {
+            conn.execute(
+                "INSERT INTO specialist_jobs (id, build_id, role, prompt, write_access, status, created_at,
+                                              retry_of_job_id, retry_mode, resume_of_job_id)
+                 VALUES (?1, ?2, 'coder', 'p', 1, 'queued', ?3, ?4, ?5, ?6)",
+                params![id, build_id, now, retry_of, mode, resume_of],
+            )
+        };
+        let rejected: &[(&str, Option<&str>, Option<&str>, Option<&str>)] = &[
+            ("r1", Some("job_parent"), None, Some("job_parent")), // resume_of with mode NULL
+            ("r2", None, Some("resume"), Some("job_parent")),     // resume_of with retry_of NULL
+            ("r3", Some("job_parent"), Some("resume"), None),     // resume with resume_of NULL
+            ("r4", None, Some("resume"), None),                   // resume with retry_of NULL
+            ("r5", Some("job_parent"), Some("resume"), Some("job_other")), // mismatch
+            (
+                "r6",
+                Some("job_parent"),
+                Some("fresh_retry"),
+                Some("job_parent"),
+            ),
+            ("r7", None, Some("fresh_retry"), None), // mode without retry_of
+            ("r8", Some("job_parent"), None, None),  // retry_of without mode
+            ("r9", Some("job_parent"), Some("bogus"), None),
+        ];
+        for (id, retry_of, mode, resume_of) in rejected {
+            assert!(
+                insert(id, *retry_of, *mode, *resume_of).is_err(),
+                "expected CHECK rejection for {id}"
+            );
+        }
+        insert("a1", Some("job_parent"), Some("resume"), Some("job_parent")).unwrap();
+        conn.execute("DELETE FROM specialist_jobs WHERE id = 'a1'", [])
+            .unwrap();
+        insert("a2", Some("job_parent"), Some("fresh_retry"), None).unwrap();
+        conn.execute("DELETE FROM specialist_jobs WHERE id = 'a2'", [])
+            .unwrap();
+        insert("a3", Some("job_parent"), Some("fresh_continuation"), None).unwrap();
+        insert("a4", None, None, None).unwrap();
+        // At most one successor per job.
+        assert!(insert("a5", Some("job_parent"), Some("fresh_retry"), None).is_err());
+    }
+
+    let (_dir, mut board) = temp_board();
+    let b = board
+        .create_build("alpha", None, "main", "ab/alpha", "/tmp/alpha", None, 10)
+        .unwrap();
+    run(&board, &b.id);
+
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("board.db");
+    legacy_db(&db);
+    let migrated = Board::open_and_init(&db).unwrap();
+    run(&migrated, "bld_legacy");
+}
+
+#[test]
+fn lease_semantics_for_supervisor_and_orphan_holds() {
+    let (_dir, mut board) = temp_board();
+    assert!(board.acquire_lease(SUPERVISOR_LEASE, "x", 30).is_err());
+    assert!(board.release_lease(SUPERVISOR_LEASE, None).is_err());
+
+    // An expired orphan hold is never reaped by acquisition and is always reported active.
+    board
+        .conn()
+        .execute(
+            "INSERT INTO leases (resource, holder, expires_at, acquired_at)
+             VALUES ('worktree-write:x', 'orphan-hold:trn_a', '2000-01-01T00:00:00+00:00', '2000-01-01T00:00:00+00:00')",
+            [],
+        )
+        .unwrap();
+    assert!(
+        !board
+            .acquire_lease("worktree-write:x", "job_1", 60)
+            .unwrap()
+    );
+    let active = board.get_active_lease("worktree-write:x").unwrap().unwrap();
+    assert_eq!(active.holder, "orphan-hold:trn_a");
+    board.release_lease("worktree-write:x", None).unwrap();
+    assert!(
+        board
+            .get_active_lease("worktree-write:x")
+            .unwrap()
+            .is_some()
+    );
+    {
+        let tx = board.write_tx().unwrap();
+        assert_eq!(release_orphan_holds_tx(&tx, "trn_other").unwrap(), 0);
+        assert_eq!(release_orphan_holds_tx(&tx, "trn_a").unwrap(), 1);
+        tx.commit().unwrap();
+    }
+    assert!(
+        board
+            .acquire_lease("worktree-write:x", "job_1", 60)
+            .unwrap()
+    );
+}
+
+#[test]
+fn supervisor_takeover_is_exact_holder_and_renewal_detects_loss() {
+    let (_dir, mut board) = temp_board();
+    assert_eq!(
+        board.take_over_supervisor_lease(None, "sup|a", 30).unwrap(),
+        TakeOver::Acquired
+    );
+    // A contender that observed the empty slot loses the race.
+    assert_eq!(
+        board.take_over_supervisor_lease(None, "sup|b", 30).unwrap(),
+        TakeOver::Raced {
+            current: Some("sup|a".into())
+        }
+    );
+    // Two contenders observing the same dead holder: exactly one wins.
+    assert_eq!(
+        board
+            .take_over_supervisor_lease(Some("sup|a"), "sup|b", 30)
+            .unwrap(),
+        TakeOver::Acquired
+    );
+    assert!(matches!(
+        board
+            .take_over_supervisor_lease(Some("sup|a"), "sup|c", 30)
+            .unwrap(),
+        TakeOver::Raced { .. }
+    ));
+    assert!(board.renew_supervisor_lease("sup|b", 30).unwrap());
+    assert!(!board.renew_supervisor_lease("sup|a", 30).unwrap());
+    assert!(board.take_over_supervisor_lease(None, "x", 0).is_err());
+    assert!(
+        board
+            .take_over_supervisor_lease(Some("sup|b"), "x", i64::MAX)
+            .is_err()
+    );
+    assert!(board.release_supervisor_lease("sup|b").unwrap());
+    assert!(board.observe_supervisor_lease().unwrap().is_none());
+}
+
+fn insert_turn(board: &Board, id: &str, resumed_from: Option<&str>) {
+    board
+        .conn()
+        .execute(
+            "INSERT INTO turn_runs (id, actor, runner, started_at, ended_at, outcome, runner_session_id, resumed_from_turn_id)
+             VALUES (?1, 'lead:x', 'claude', ?2, ?2, 'interrupted', 'sess', ?3)",
+            params![id, now_rfc3339(), resumed_from],
+        )
+        .unwrap();
+}
+
+#[test]
+fn resume_chain_depth_is_bounded_and_detects_broken_links() {
+    let (_dir, board) = temp_board();
+    insert_turn(&board, "t0", None);
+    insert_turn(&board, "t1", Some("t0"));
+    insert_turn(&board, "t2", Some("t1"));
+    insert_turn(&board, "t3", Some("t2"));
+    assert_eq!(board.resume_chain_depth("t0", 3).unwrap(), Some(0));
+    assert_eq!(board.resume_chain_depth("t2", 3).unwrap(), Some(2));
+    assert_eq!(board.resume_chain_depth("t3", 3).unwrap(), Some(3));
+    assert_eq!(board.resume_chain_depth("t3", 2).unwrap(), Some(2));
+    assert_eq!(board.resume_chain_depth("t3", 0).unwrap(), Some(0));
+    assert_eq!(board.resume_chain_depth("t3", 64).unwrap(), Some(3));
+    assert_eq!(board.resume_chain_depth("missing", 3).unwrap(), None);
+    board
+        .conn()
+        .execute("PRAGMA foreign_keys = OFF", [])
+        .unwrap();
+    insert_turn(&board, "tb", Some("gone"));
+    assert_eq!(board.resume_chain_depth("tb", 3).unwrap(), None);
+    assert_eq!(board.resume_chain_depth("tb", 1).unwrap(), None);
+    // A cap of zero is reached immediately (never resumable).
+    assert_eq!(board.resume_chain_depth("tb", 0).unwrap(), Some(0));
+}
+
+#[test]
+fn eligibility_table() {
+    let base = TurnRun {
+        id: "t".into(),
+        actor: "coder:x".into(),
+        runner: "claude".into(),
+        model: Some("m".into()),
+        outcome: Some("interrupted".into()),
+        runner_session_id: Some("s".into()),
+        ..Default::default()
+    };
+    let c = ctx("claude", Some("m"));
+    assert_eq!(eligible(&base, Some(0), &c), Ok(()));
+    let timed = TurnRun {
+        outcome: Some("timed_out".into()),
+        ..base.clone()
+    };
+    assert_eq!(eligible(&timed, Some(2), &c), Ok(()));
+    for bad in [None, Some("succeeded"), Some("failed")] {
+        let t = TurnRun {
+            outcome: bad.map(str::to_string),
+            ..base.clone()
+        };
+        assert!(matches!(
+            eligible(&t, Some(0), &c),
+            Err(Ineligible::Outcome(_))
+        ));
+    }
+    let ad = TurnRun {
+        outcome_cause: Some("assumed-dead".into()),
+        ..base.clone()
+    };
+    assert_eq!(eligible(&ad, Some(0), &c), Err(Ineligible::AssumedDead));
+    for sid in [None, Some("  ")] {
+        let t = TurnRun {
+            runner_session_id: sid.map(str::to_string),
+            ..base.clone()
+        };
+        assert_eq!(eligible(&t, Some(0), &c), Err(Ineligible::NoSession));
+    }
+    let unsupported = ResumeContext {
+        adapter_supports_resume: false,
+        ..c.clone()
+    };
+    assert_eq!(
+        eligible(&base, Some(0), &unsupported),
+        Err(Ineligible::AdapterUnsupported)
+    );
+    assert!(matches!(
+        eligible(&base, Some(0), &ctx("codex", Some("m"))),
+        Err(Ineligible::RunnerChanged { .. })
+    ));
+    assert!(matches!(
+        eligible(&base, Some(0), &ctx("claude", Some("other"))),
+        Err(Ineligible::ModelChanged { .. })
+    ));
+    assert!(matches!(
+        eligible(&base, Some(0), &ctx("claude", None)),
+        Err(Ineligible::ModelChanged { .. })
+    ));
+    let nodir = ResumeContext {
+        workdir_exists: false,
+        ..c.clone()
+    };
+    assert_eq!(
+        eligible(&base, Some(0), &nodir),
+        Err(Ineligible::WorkdirMissing)
+    );
+    assert_eq!(
+        eligible(&base, Some(3), &c),
+        Err(Ineligible::ChainCap { cap: 3 })
+    );
+    assert_eq!(eligible(&base, None, &c), Err(Ineligible::BrokenChain));
+    let zero = ResumeContext {
+        max_resume_chain: 0,
+        ..c.clone()
+    };
+    assert_eq!(
+        eligible(&base, Some(0), &zero),
+        Err(Ineligible::ChainCap { cap: 0 })
+    );
+    let disabled = ResumeContext {
+        resume_interrupted: false,
+        ..c
+    };
+    assert_eq!(
+        eligible(&base, Some(0), &disabled),
+        Err(Ineligible::Disabled)
+    );
+}
+
+struct Fixture {
+    _dir: TempDir,
+    board: Board,
+    build_id: String,
+}
+
+fn fixture() -> Fixture {
+    let (dir, mut board) = temp_board();
+    let b = board
+        .create_build("alpha", None, "main", "ab/alpha", "/tmp/alpha", None, 10)
+        .unwrap();
+    board
+        .take_over_supervisor_lease(None, "sup|me", 30)
+        .unwrap();
+    Fixture {
+        _dir: dir,
+        board,
+        build_id: b.id,
+    }
+}
+
+const GUARD: Option<&str> = Some("sup|me");
+
+fn launch_job(f: &mut Fixture, job: &SpecialistJob, turn_id: &str, resumed_from: Option<&str>) {
+    let delivery = PromptDelivery {
+        launch_hwm: Some(f.board.latest_message_id("build-alpha").unwrap()),
+        ..PromptDelivery::new()
+    };
+    let spec = LaunchSpec {
+        turn_id,
+        actor: "coder:alpha",
+        build_id: Some(&f.build_id),
+        runner: "claude",
+        model: None,
+        transcript_path: "runs/x.log",
+        supervisor_holder: GUARD,
+        lease_holder: None,
+        resumed_from_turn_id: resumed_from,
+        runner_session_id: Some("sess-1"),
+        session_source: Some(SessionSource::Preassigned),
+        prompt_delivery: Some(&delivery),
+        claimed_wake_ids: &[],
+        specialist: Some(SpecialistLaunch {
+            job_id: &job.id,
+            write_lease: Some(("worktree-write:alpha", 120)),
+        }),
+    };
+    f.board.launch_turn(&spec).unwrap().unwrap();
+}
+
+fn complete(
+    f: &mut Fixture,
+    turn_id: &str,
+    outcome: TurnOutcome,
+    cause: Option<OutcomeCause>,
+) -> CompletionResult {
+    f.board
+        .complete_turn(&CompletionInput {
+            turn_id: turn_id.into(),
+            classified: Classified::new(outcome, cause, Some(0)),
+            duration_ms: 1000,
+            transcript_path: None,
+            usage: None,
+            tail_excerpt: String::new(),
+            error: None,
+            supervisor_holder: GUARD.map(str::to_string),
+            resume_ctx: Some(ctx("claude", None)),
+            note: None,
+        })
+        .unwrap()
+}
+
+fn specialist_done_count(board: &Board) -> i64 {
+    board
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM wakes WHERE reason = 'specialist_done'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn specialist_outcome_table() {
+    // (outcome, cause, resumed, expected job status, successor mode, specialist_done)
+    let rows: &[(
+        TurnOutcome,
+        Option<OutcomeCause>,
+        bool,
+        &str,
+        Option<&str>,
+        bool,
+    )] = &[
+        (TurnOutcome::Succeeded, None, false, "completed", None, true),
+        (TurnOutcome::Failed, None, false, "failed", None, true),
+        (
+            TurnOutcome::TimedOut,
+            Some(OutcomeCause::Timeout),
+            false,
+            "interrupted",
+            None,
+            true,
+        ),
+        (
+            TurnOutcome::TimedOut,
+            Some(OutcomeCause::Timeout),
+            true,
+            "interrupted",
+            None,
+            true,
+        ),
+        (
+            TurnOutcome::Interrupted,
+            Some(OutcomeCause::Shutdown),
+            false,
+            "interrupted",
+            Some("resume"),
+            false,
+        ),
+        (
+            TurnOutcome::Interrupted,
+            Some(OutcomeCause::Orphaned),
+            true,
+            "interrupted",
+            Some("resume"),
+            false,
+        ),
+        (
+            TurnOutcome::Interrupted,
+            Some(OutcomeCause::AssumedDead),
+            false,
+            "interrupted",
+            None,
+            true,
+        ),
+        (
+            TurnOutcome::Failed,
+            None,
+            true,
+            "failed",
+            Some("fresh_retry"),
+            false,
+        ),
+    ];
+    for (outcome, cause, resumed, status, mode, done) in rows {
+        let mut f = fixture();
+        let job = f
+            .board
+            .enqueue_specialist_job(&f.build_id, "coder", None, "assignment", true, false)
+            .unwrap();
+        if *resumed {
+            insert_turn(&f.board, "t_prev", None);
+        }
+        launch_job(&mut f, &job, "t_now", resumed.then_some("t_prev"));
+        assert!(
+            f.board
+                .get_active_lease("worktree-write:alpha")
+                .unwrap()
+                .is_some()
+        );
+        let res = complete(&mut f, "t_now", *outcome, *cause);
+        let CompletionResult::Completed(summary) = res else {
+            panic!("expected completion, got {res:?}");
+        };
+        let job_after = f.board.get_specialist_job(&job.id).unwrap().unwrap();
+        assert_eq!(
+            job_after.status, *status,
+            "row {outcome:?}/{cause:?}/{resumed}"
+        );
+        assert_eq!(
+            summary.successor_mode, *mode,
+            "row {outcome:?}/{cause:?}/{resumed}"
+        );
+        assert_eq!(specialist_done_count(&f.board), *done as i64);
+        assert!(
+            f.board
+                .get_active_lease("worktree-write:alpha")
+                .unwrap()
+                .is_none()
+        );
+        if let Some(succ) = &summary.successor_job_id {
+            let s = f.board.get_specialist_job(succ).unwrap().unwrap();
+            assert_eq!(s.prompt, "assignment");
+            assert_eq!(s.retry_of_job_id.as_deref(), Some(job.id.as_str()));
+            assert_eq!(s.status, "queued");
+        }
+        // Idempotent: a second completion is a no-op.
+        assert_eq!(
+            complete(&mut f, "t_now", *outcome, *cause),
+            CompletionResult::AlreadyFinalized
+        );
+        assert_eq!(specialist_done_count(&f.board), *done as i64);
+    }
+}
+
+#[test]
+fn interrupted_job_on_aborted_build_is_cancelled_without_successor_or_wake() {
+    let mut f = fixture();
+    let job = f
+        .board
+        .enqueue_specialist_job(&f.build_id, "coder", None, "a", true, false)
+        .unwrap();
+    launch_job(&mut f, &job, "t1", None);
+    f.board
+        .conn()
+        .execute(
+            "UPDATE builds SET status = 'aborted' WHERE id = ?1",
+            [&f.build_id],
+        )
+        .unwrap();
+    let CompletionResult::Completed(s) = complete(
+        &mut f,
+        "t1",
+        TurnOutcome::Interrupted,
+        Some(OutcomeCause::Shutdown),
+    ) else {
+        panic!()
+    };
+    assert_eq!(s.job_status.as_deref(), Some("cancelled"));
+    assert!(s.successor_job_id.is_none());
+    assert_eq!(specialist_done_count(&f.board), 0);
+}
+
+#[test]
+fn completion_is_fenced_without_supervisor_lease() {
+    let mut f = fixture();
+    let job = f
+        .board
+        .enqueue_specialist_job(&f.build_id, "coder", None, "a", true, false)
+        .unwrap();
+    launch_job(&mut f, &job, "t1", None);
+    assert!(f.board.release_supervisor_lease("sup|me").unwrap());
+    assert_eq!(
+        complete(&mut f, "t1", TurnOutcome::Succeeded, None),
+        CompletionResult::Fenced
+    );
+    let t = f.board.get_turn_run("t1").unwrap().unwrap();
+    assert!(t.ended_at.is_none());
+    assert_eq!(
+        f.board
+            .get_active_lease("worktree-write:alpha")
+            .unwrap()
+            .unwrap()
+            .holder,
+        job.id
+    );
+}
+
+fn claim(board: &mut Board, target: &str) -> Vec<i64> {
+    board
+        .claim_wakes_for_target(target)
+        .unwrap()
+        .iter()
+        .map(|w| w.id)
+        .collect()
+}
+
+fn launch_lead(
+    f: &mut Fixture,
+    turn_id: &str,
+    wakes: &[i64],
+    resumed_from: Option<&str>,
+    through: i64,
+) -> std::result::Result<TurnRun, LaunchRefusal> {
+    let mut delivery = PromptDelivery::new();
+    delivery.set_through("build-alpha", through);
+    let spec = LaunchSpec {
+        turn_id,
+        actor: "lead:alpha",
+        build_id: Some(&f.build_id),
+        runner: "claude",
+        model: None,
+        transcript_path: "runs/l.log",
+        supervisor_holder: GUARD,
+        lease_holder: Some("supervisor:abc"),
+        resumed_from_turn_id: resumed_from,
+        runner_session_id: None,
+        session_source: None,
+        prompt_delivery: Some(&delivery),
+        claimed_wake_ids: wakes,
+        specialist: None,
+    };
+    f.board.launch_turn(&spec).unwrap()
+}
+
+fn wake_states(board: &Board) -> Vec<(i64, String, Option<String>)> {
+    board
+        .conn()
+        .prepare("SELECT id, status, claimed_by_turn_id FROM wakes WHERE target = 'lead:alpha' ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+}
+
+#[test]
+fn coordinator_outcome_table_and_owned_wakes() {
+    for (outcome, resumed, requeue, ack) in [
+        (TurnOutcome::Succeeded, false, false, true),
+        (TurnOutcome::Failed, false, false, true),
+        (TurnOutcome::TimedOut, true, false, true),
+        (TurnOutcome::Interrupted, false, true, false),
+        (TurnOutcome::Failed, true, true, false),
+    ] {
+        let mut f = fixture();
+        f.board
+            .post_message("build-alpha", None, "user", "hello", &[])
+            .unwrap();
+        // The user post enqueued a mention/user_message wake; add a timer wake (no message).
+        f.board
+            .enqueue_wake("lead:alpha", "timer", Some("build-alpha"), None)
+            .unwrap();
+        let claimed = claim(&mut f.board, "lead:alpha");
+        assert_eq!(claimed.len(), 2);
+        let through = f.board.latest_message_id("build-alpha").unwrap();
+        if resumed {
+            insert_turn(&f.board, "t_prev", None);
+        }
+        f.board
+            .acquire_lease("turn:lead:alpha", "supervisor:abc", 120)
+            .unwrap();
+        launch_lead(
+            &mut f,
+            "t_lead",
+            &claimed,
+            resumed.then_some("t_prev"),
+            through,
+        )
+        .unwrap();
+        // A wake arriving after launch is never owned by the older turn.
+        let late = f
+            .board
+            .enqueue_wake("lead:alpha", "mention", Some("build-alpha"), None)
+            .unwrap();
+        let CompletionResult::Completed(s) = complete(&mut f, "t_lead", outcome, None) else {
+            panic!()
+        };
+        let states = wake_states(&f.board);
+        for (id, status, owner) in &states {
+            if *id == late.id {
+                assert_eq!(status, "pending");
+                assert!(owner.is_none());
+            } else if requeue {
+                assert_eq!(status, "pending", "{outcome:?}");
+                assert!(owner.is_none());
+            } else {
+                assert_eq!(status, "done", "{outcome:?}");
+                assert_eq!(owner.as_deref(), Some("t_lead"));
+            }
+        }
+        assert_eq!(s.cursors_acked, ack, "{outcome:?}");
+        let cursor = f.board.get_cursor("lead:alpha", "build-alpha").unwrap();
+        assert_eq!(cursor == through, ack, "{outcome:?}");
+        assert!(
+            f.board
+                .get_active_lease("turn:lead:alpha")
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn launch_rolls_back_on_stamp_mismatch_hold_or_fence() {
+    let mut f = fixture();
+    f.board
+        .post_message("build-alpha", None, "user", "a", &[])
+        .unwrap();
+    f.board
+        .enqueue_wake("lead:alpha", "timer", Some("build-alpha"), None)
+        .unwrap();
+    let claimed = claim(&mut f.board, "lead:alpha");
+    // A claimed ID is externally completed before launch.
+    f.board.complete_wakes(&claimed[..1]).unwrap();
+    let res = launch_lead(&mut f, "t_bad", &claimed, None, 0);
+    assert!(matches!(
+        res,
+        Err(LaunchRefusal::StampMismatch {
+            expected: 2,
+            stamped: 1
+        })
+    ));
+    assert!(
+        f.board.get_turn_run("t_bad").unwrap().is_none(),
+        "no turn row"
+    );
+    assert_eq!(f.board.requeue_unstamped_wakes(&claimed).unwrap(), 1);
+    let states = wake_states(&f.board);
+    assert_eq!(states[1].1, "pending");
+    assert!(states.iter().all(|(_, _, o)| o.is_none()));
+
+    // A held turn of the build blocks every launch, including read-only specialists.
+    f.board
+        .conn()
+        .execute(
+            "INSERT INTO turn_runs (id, actor, build_id, runner, started_at, reconcile_hold)
+             VALUES ('t_held', 'coder:alpha', ?1, 'claude', ?2, 'unverifiable')",
+            params![f.build_id, now_rfc3339()],
+        )
+        .unwrap();
+    let res = launch_lead(&mut f, "t_l2", &[], None, 0);
+    assert!(matches!(res, Err(LaunchRefusal::Held(h)) if h.turn_id == "t_held"));
+    let reviewer = f
+        .board
+        .enqueue_specialist_job(&f.build_id, "code-reviewer", None, "r", false, false)
+        .unwrap();
+    let spec = LaunchSpec {
+        turn_id: "t_rev",
+        actor: "code-reviewer:alpha",
+        build_id: Some(&f.build_id),
+        runner: "claude",
+        model: None,
+        transcript_path: "runs/r.log",
+        supervisor_holder: GUARD,
+        lease_holder: None,
+        resumed_from_turn_id: None,
+        runner_session_id: None,
+        session_source: None,
+        prompt_delivery: None,
+        claimed_wake_ids: &[],
+        specialist: Some(SpecialistLaunch {
+            job_id: &reviewer.id,
+            write_lease: None,
+        }),
+    };
+    assert!(matches!(
+        f.board.launch_turn(&spec).unwrap(),
+        Err(LaunchRefusal::Held(_))
+    ));
+    assert_eq!(
+        f.board
+            .get_specialist_job(&reviewer.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        "queued"
+    );
+    // Fenced.
+    f.board.release_supervisor_lease("sup|me").unwrap();
+    assert!(matches!(
+        f.board.launch_turn(&spec).unwrap(),
+        Err(LaunchRefusal::Fenced)
+    ));
+}
+
+fn snapshot(board: &Board) -> String {
+    let mut out = String::new();
+    for table in ["turn_runs", "specialist_jobs", "wakes", "leases", "builds"] {
+        let mut stmt = board
+            .conn()
+            .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+            .unwrap();
+        let cols = stmt.column_count();
+        let rows = stmt
+            .query_map([], |r| {
+                let mut v = Vec::new();
+                for i in 0..cols {
+                    let val: rusqlite::types::Value = r.get(i)?;
+                    v.push(format!("{val:?}"));
+                }
+                Ok(v.join("|"))
+            })
+            .unwrap();
+        for r in rows {
+            out.push_str(table);
+            out.push_str(": ");
+            out.push_str(&r.unwrap());
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[test]
+fn legacy_and_ended_turn_repair_is_idempotent() {
+    let mut f = fixture();
+    // Legacy running job with no linked turn.
+    let legacy = f
+        .board
+        .enqueue_specialist_job(&f.build_id, "coder", None, "legacy", true, true)
+        .unwrap();
+    f.board
+        .conn()
+        .execute(
+            "UPDATE specialist_jobs SET status = 'running' WHERE id = ?1",
+            [&legacy.id],
+        )
+        .unwrap();
+    f.board
+        .acquire_lease("worktree-write:alpha", &legacy.id, 120)
+        .unwrap();
+    // Running job whose linked turn already ended `succeeded`.
+    let ended = f
+        .board
+        .enqueue_specialist_job(&f.build_id, "tester", None, "test", false, true)
+        .unwrap();
+    f.board
+        .conn()
+        .execute(
+            "INSERT INTO turn_runs (id, actor, build_id, runner, started_at, ended_at, outcome, exit_code)
+             VALUES ('t_ended', 'tester:alpha', ?1, 'claude', ?2, ?2, 'succeeded', 0)",
+            params![f.build_id, now_rfc3339()],
+        )
+        .unwrap();
+    f.board
+        .conn()
+        .execute(
+            "UPDATE specialist_jobs SET status = 'running', turn_id = 't_ended' WHERE id = ?1",
+            [&ended.id],
+        )
+        .unwrap();
+    // Running job whose linked turn ended `interrupted` (gets exactly one resume successor).
+    let intr = f
+        .board
+        .enqueue_specialist_job(&f.build_id, "planner", None, "plan", false, true)
+        .unwrap();
+    f.board
+        .conn()
+        .execute(
+            "INSERT INTO turn_runs (id, actor, build_id, runner, started_at, ended_at, outcome, outcome_cause, runner_session_id)
+             VALUES ('t_intr', 'planner:alpha', ?1, 'claude', ?2, ?2, 'interrupted', 'shutdown', 'sess')",
+            params![f.build_id, now_rfc3339()],
+        )
+        .unwrap();
+    f.board
+        .conn()
+        .execute(
+            "UPDATE specialist_jobs SET status = 'running', turn_id = 't_intr' WHERE id = ?1",
+            [&intr.id],
+        )
+        .unwrap();
+
+    let mut snaps = Vec::new();
+    for _ in 0..3 {
+        for job in f.board.running_jobs_needing_repair().unwrap() {
+            f.board
+                .repair_job_for_ended_turn(&job.id, Some(ctx("claude", None)), GUARD)
+                .unwrap();
+        }
+        snaps.push(snapshot(&f.board));
+    }
+    assert_eq!(
+        snaps[0], snaps[2],
+        "state after run 1 equals state after run 3"
+    );
+    let l = f.board.get_specialist_job(&legacy.id).unwrap().unwrap();
+    assert_eq!(l.status, "interrupted");
+    let e = f.board.get_specialist_job(&ended.id).unwrap().unwrap();
+    assert_eq!(e.status, "completed");
+    let i = f.board.get_specialist_job(&intr.id).unwrap().unwrap();
+    assert_eq!(i.status, "interrupted");
+    let successors: i64 = f
+        .board
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM specialist_jobs WHERE retry_of_job_id = ?1 AND retry_mode = 'resume'",
+            [&intr.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(successors, 1);
+    // Legacy: 1 wake, ended-succeeded: 1 wake, interrupted: 0.
+    assert_eq!(specialist_done_count(&f.board), 2);
+    assert!(
+        f.board
+            .get_active_lease("worktree-write:alpha")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn running_wake_repair_and_stale_lease_cleanup() {
+    let mut f = fixture();
+    // Unowned running wake (claim then crash before launch).
+    f.board
+        .enqueue_wake("lead:alpha", "timer", Some("build-alpha"), None)
+        .unwrap();
+    claim(&mut f.board, "lead:alpha");
+    // Owned by an ended interrupted turn, and by a held open turn.
+    for (turn, ended, outcome, hold) in [
+        ("t_int", true, Some("interrupted"), None),
+        ("t_ok", true, Some("succeeded"), None),
+        ("t_held", false, None, Some("x")),
+    ] {
+        f.board
+            .conn()
+            .execute(
+                "INSERT INTO turn_runs (id, actor, build_id, runner, started_at, ended_at, outcome, reconcile_hold)
+                 VALUES (?1, 'lead:alpha', ?2, 'claude', ?3, CASE WHEN ?4 THEN ?3 END, ?5, ?6)",
+                params![turn, f.build_id, now_rfc3339(), ended, outcome, hold],
+            )
+            .unwrap();
+        let w = f
+            .board
+            .enqueue_wake("lead:alpha", "timer", Some("build-alpha"), None)
+            .unwrap();
+        f.board
+            .conn()
+            .execute(
+                "UPDATE wakes SET status = 'running', claimed_by_turn_id = ?2 WHERE id = ?1",
+                params![w.id, turn],
+            )
+            .unwrap();
+    }
+    let (requeued, completed) = f.board.repair_running_wakes(GUARD).unwrap();
+    assert_eq!((requeued, completed), (2, 1));
+    let states = wake_states(&f.board);
+    assert_eq!(states[0].1, "pending");
+    assert_eq!(states[1].1, "pending");
+    assert_eq!(states[2].1, "done");
+    assert_eq!(states[3].1, "running", "held owner untouched");
+
+    // Lease cleanup.
+    let job = f
+        .board
+        .enqueue_specialist_job(&f.build_id, "coder", None, "a", true, false)
+        .unwrap();
+    for (res, holder) in [
+        ("turn:lead:alpha", "supervisor:dead"),
+        ("turn:director", "supervisor:live"),
+        ("worktree-write:alpha", job.id.as_str()),
+        ("worktree-write:beta", "merge:other"),
+        ("merge:main", "merge:x"),
+        ("ticket:T-1", "build:y"),
+        ("worktree-write:gamma", "orphan-hold:t_held"),
+    ] {
+        f.board
+            .conn()
+            .execute(
+                "INSERT INTO leases (resource, holder, expires_at, acquired_at) VALUES (?1, ?2, '2999-01-01T00:00:00+00:00', 'x')",
+                params![res, holder],
+            )
+            .unwrap();
+    }
+    f.board
+        .conn()
+        .execute(
+            "UPDATE turn_runs SET lease_holder = 'supervisor:live', actor = 'director', build_id = NULL WHERE id = 't_held'",
+            [],
+        )
+        .unwrap();
+    let removed = f.board.cleanup_stale_turn_leases(GUARD).unwrap();
+    assert_eq!(
+        removed, 2,
+        "dead supervisor turn lease and the queued job's write lease"
+    );
+    for (res, present) in [
+        ("turn:lead:alpha", false),
+        ("turn:director", true),
+        ("worktree-write:alpha", false),
+        ("worktree-write:beta", true),
+        ("merge:main", true),
+        ("ticket:T-1", true),
+        ("worktree-write:gamma", true),
+    ] {
+        assert_eq!(
+            f.board.get_active_lease(res).unwrap().is_some(),
+            present,
+            "{res}"
+        );
+    }
+}
+
+#[test]
+fn hold_placement_converts_leases_blocks_build_and_dedupes_escalation() {
+    let mut f = fixture();
+    let job = f
+        .board
+        .enqueue_specialist_job(&f.build_id, "coder", None, "a", true, false)
+        .unwrap();
+    launch_job(&mut f, &job, "t1", None);
+    for _ in 0..3 {
+        assert!(
+            f.board
+                .place_hold("t1", "proc enumeration: EACCES", GUARD)
+                .unwrap()
+        );
+    }
+    let lease = f
+        .board
+        .get_active_lease("worktree-write:alpha")
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.holder, "orphan-hold:t1");
+    let build = f.board.get_build_by_slug("alpha").unwrap().unwrap();
+    assert_eq!(build.status, "blocked");
+    assert!(
+        build
+            .blocked_reason
+            .unwrap()
+            .starts_with("orphaned turn t1")
+    );
+    let posts: i64 = f
+        .board
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE channel_id = 'escalations' AND body LIKE '%t1%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(posts, 1);
+    assert!(
+        f.board
+            .launch_hold("lead:alpha", Some(&f.build_id))
+            .unwrap()
+            .is_some()
+    );
+
+    // Proven dead later: normal completion releases the hold and unblocks.
+    let CompletionResult::Completed(s) = complete(
+        &mut f,
+        "t1",
+        TurnOutcome::Interrupted,
+        Some(OutcomeCause::Orphaned),
+    ) else {
+        panic!()
+    };
+    assert_eq!(s.successor_mode, Some("resume"));
+    assert!(
+        f.board
+            .get_active_lease("worktree-write:alpha")
+            .unwrap()
+            .is_none()
+    );
+    let build = f.board.get_build_by_slug("alpha").unwrap().unwrap();
+    assert_eq!(build.status, "active");
+    assert!(build.blocked_reason.is_none());
+}
+
+fn held_lead(f: &mut Fixture, turn: &str) {
+    f.board
+        .enqueue_wake("lead:alpha", "timer", Some("build-alpha"), None)
+        .unwrap();
+    let claimed = claim(&mut f.board, "lead:alpha");
+    f.board
+        .acquire_lease("turn:lead:alpha", "supervisor:abc", 120)
+        .unwrap();
+    launch_lead(f, turn, &claimed, None, 0).unwrap();
+    f.board
+        .place_hold(turn, "unverifiable pgid member", GUARD)
+        .unwrap();
+}
+
+#[test]
+fn reconcile_requests_refuse_apply_and_supersede() {
+    // Refusal writes only the request rows and one notice.
+    let mut f = fixture();
+    held_lead(&mut f, "t_a");
+    let (batch, reqs) = f
+        .board
+        .insert_reconcile_requests(&["t_a".to_string()], "user", "box rebooted")
+        .unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert!(
+        f.board
+            .insert_reconcile_requests(&["t_a".to_string()], "user", "dup")
+            .is_err(),
+        "one pending request per turn"
+    );
+    let before = snapshot(&f.board);
+    let n = f
+        .board
+        .refuse_reconcile_batch(&batch, "{\"live\":[1]}", "refused: live", GUARD)
+        .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(
+        snapshot(&f.board),
+        before,
+        "nothing but requests and the notice changes"
+    );
+    assert_eq!(
+        f.board.list_reconcile_requests(Some(&batch)).unwrap()[0].status,
+        "refused"
+    );
+
+    // Apply on an unverifiable turn.
+    let (_, reqs) = f
+        .board
+        .insert_reconcile_requests(&["t_a".to_string()], "user", "box rebooted")
+        .unwrap();
+    let res = f
+        .board
+        .apply_assume_dead(&reqs[0].id, &["EACCES".into()], None, GUARD)
+        .unwrap();
+    let ApplyResult::Applied(summary) = res else {
+        panic!("{res:?}")
+    };
+    assert_eq!(summary.wakes_requeued, 1);
+    let t = f.board.get_turn_run("t_a").unwrap().unwrap();
+    assert_eq!(t.outcome.as_deref(), Some("interrupted"));
+    assert_eq!(t.outcome_cause.as_deref(), Some("assumed-dead"));
+    assert!(t.reconcile_hold.is_none());
+    assert!(t.reconcile_note.unwrap().contains("box rebooted"));
+    assert!(
+        f.board
+            .get_active_lease("turn:lead:alpha")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        f.board.get_build_by_slug("alpha").unwrap().unwrap().status,
+        "active"
+    );
+
+    // CAS race: the turn resolved before apply rolls back and the request is superseded.
+    let mut g = fixture();
+    held_lead(&mut g, "t_b");
+    let (_, reqs) = g
+        .board
+        .insert_reconcile_requests(&["t_b".to_string()], "user", "r")
+        .unwrap();
+    complete(
+        &mut g,
+        "t_b",
+        TurnOutcome::Interrupted,
+        Some(OutcomeCause::Orphaned),
+    );
+    let before = snapshot(&g.board);
+    assert_eq!(
+        g.board
+            .apply_assume_dead(&reqs[0].id, &[], None, GUARD)
+            .unwrap(),
+        ApplyResult::Superseded
+    );
+    assert_eq!(snapshot(&g.board), before);
+    assert_eq!(
+        g.board
+            .get_reconcile_request(&reqs[0].id)
+            .unwrap()
+            .unwrap()
+            .status,
+        "pending"
+    );
+    assert_eq!(g.board.supersede_resolved_requests(GUARD).unwrap(), 1);
+    let r = g.board.get_reconcile_request(&reqs[0].id).unwrap().unwrap();
+    assert_eq!(r.status, "superseded");
+    assert!(r.result.unwrap().contains("orphaned"));
+}
+
+#[test]
+fn delivery_record_roundtrip_and_cumulative_merge() {
+    let mut d = PromptDelivery::new();
+    d.set_through("build-x", 10);
+    d.set_through("build-x", 7);
+    d.add_cross([5, 3]);
+    d.add_cross([3, 9]);
+    assert_eq!(d.through("build-x"), Some(10));
+    assert_eq!(d.cross, vec![3, 5, 9]);
+    let parsed = PromptDelivery::parse(&d.to_json()).unwrap();
+    assert_eq!(parsed, d);
+    assert!(PromptDelivery::parse("{\"v\":2}").is_none());
+    assert!(PromptDelivery::parse("not json").is_none());
+}

@@ -2251,6 +2251,7 @@ mod tests {
             created_at: "2026-01-02T03:04:05Z".into(),
             started_at: Some("2026-01-02T03:04:06Z".into()),
             ended_at: None,
+            ..Default::default()
         }
     }
 
