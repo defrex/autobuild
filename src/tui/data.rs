@@ -1043,7 +1043,7 @@ mod tests {
         assert!(svc.msg_read("general", None, None, 50).unwrap().is_empty());
 
         // Through the app-level dispatch, the same failing post keeps text and attachments.
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.handle_key(crate::tui::parse_key_sequence("i").unwrap()[0]);
         app.composer.insert_str("hi");
         app.composer.add_attachment(pending_png(1)).unwrap();

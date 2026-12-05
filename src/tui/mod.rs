@@ -65,7 +65,6 @@ const EXIT_DRAIN_WINDOW: Duration = Duration::from_millis(200);
 
 pub struct TuiOptions {
     pub repo_root: PathBuf,
-    pub web_url: Option<String>,
     pub fixture_label: Option<String>,
     pub supervisor_logs: Option<Arc<SupervisorLogBuffer>>,
     pub log_sink: Option<SupervisorLogSink>,
@@ -78,7 +77,6 @@ impl TuiOptions {
     pub fn standalone(repo_root: PathBuf, fixture_label: Option<String>) -> Self {
         Self {
             repo_root,
-            web_url: None,
             fixture_label,
             supervisor_logs: None,
             log_sink: None,
@@ -319,7 +317,7 @@ fn start_color_probe(
 /// `external_shutdown` becomes true.
 pub fn run_live(opts: TuiOptions) -> Result<()> {
     let mut loader = TuiDataLoader::new(opts.repo_root.clone());
-    let mut app = App::new(opts.web_url, opts.fixture_label);
+    let mut app = App::new(opts.fixture_label);
     app.truecolor = app::colorterm_supports_truecolor(std::env::var("COLORTERM").ok().as_deref());
 
     let initial = loader.load_full(app.active_feed_load_target())?;
@@ -477,7 +475,7 @@ pub fn render_frame_to_string_at(
     now: Option<DateTime<Utc>>,
 ) -> Result<String> {
     let mut loader = TuiDataLoader::new(repo_root.to_path_buf());
-    let mut app = App::new(None, fixture_label.map(str::to_string));
+    let mut app = App::new(fixture_label.map(str::to_string));
     // Set before the initial load and key replay: some keys (zoom/scroll) read the clock.
     app.set_fixed_now(now);
 
@@ -720,7 +718,7 @@ mod tests {
     fn sticky_agent_stays_pinned_after_finishing_until_defocused() {
         let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
         let mut loader = TuiDataLoader::new(fixture.repo_root().to_path_buf());
-        let mut app = App::new(None, Some("showcase".to_string()));
+        let mut app = App::new(Some("showcase".to_string()));
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
 
@@ -780,7 +778,7 @@ mod tests {
         ] {
             let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
             let mut loader = TuiDataLoader::new(fixture.repo_root().to_path_buf());
-            let mut app = App::new(None, Some("showcase".to_string()));
+            let mut app = App::new(Some("showcase".to_string()));
             let snap = loader.load_full(app.active_feed_load_target()).unwrap();
             app.apply_snapshot(snap);
 
@@ -874,7 +872,7 @@ mod tests {
     fn sticky_finished_channel_clears_when_feeds_close_and_unfocused_snapshot_clears_stale_feed() {
         let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
         let mut loader = TuiDataLoader::new(fixture.repo_root().to_path_buf());
-        let mut app = App::new(None, Some("showcase".to_string()));
+        let mut app = App::new(Some("showcase".to_string()));
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
 
@@ -947,7 +945,7 @@ mod tests {
 
         let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
         let mut loader = TuiDataLoader::new(fixture.repo_root().to_path_buf());
-        let mut app = App::new(None, Some("showcase".to_string()));
+        let mut app = App::new(Some("showcase".to_string()));
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
 
@@ -1056,7 +1054,7 @@ mod tests {
     /// additions don't silently shift hardcoded key counts.
     fn keys_to_select_build(repo_root: &Path, slug: &str) -> String {
         let mut loader = TuiDataLoader::new(repo_root.to_path_buf());
-        let mut app = App::new(None, Some("showcase".to_string()));
+        let mut app = App::new(Some("showcase".to_string()));
         let snap = loader.load_full(None).unwrap();
         app.apply_snapshot(snap);
         let rows = app.visible_build_rows();
@@ -1184,7 +1182,7 @@ mod tests {
     fn stale_target_guard_prevents_leaking_build_header_or_receipt_on_failed_reload() {
         let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
         let mut loader = TuiDataLoader::new(fixture.repo_root().to_path_buf());
-        let mut app = App::new(None, Some("showcase".to_string()));
+        let mut app = App::new(Some("showcase".to_string()));
         let snap = loader.load_full(None).unwrap();
         app.apply_snapshot(snap);
 
@@ -1463,7 +1461,7 @@ mod tests {
         drop(board);
 
         let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.feeds_open = true;
         app.select_channel(build_ch.clone());
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
@@ -1667,7 +1665,7 @@ mod tests {
         drop(board);
 
         let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.feeds_open = true;
         app.select_channel(build_ch);
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
@@ -1751,7 +1749,7 @@ mod tests {
         drop(board);
 
         let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.feeds_open = true;
 
         // 1. Build channel: stacked at 80x24 shows Pinned + messages; tiny height omits Pinned gracefully.
@@ -1922,7 +1920,7 @@ mod tests {
 
         for (w, h) in [(120, 40), (80, 24)] {
             let mut loader = TuiDataLoader::new(dir.path().to_path_buf());
-            let mut app = App::new(None, None);
+            let mut app = App::new(None);
             let snap = loader.load_full(app.active_feed_load_target()).unwrap();
             app.apply_snapshot(snap);
 
@@ -2148,7 +2146,7 @@ mod tests {
         use crate::tui::composer::PendingAttachment;
         use std::cell::Cell;
 
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.handle_key(parse_key_sequence("i").unwrap()[0]);
         app.composer.insert_str("hello");
         app.composer

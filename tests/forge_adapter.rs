@@ -221,7 +221,7 @@ fn pr_only_updates_are_allowed_for_own_write_specialists() {
             .build_update_detailed(None, None, None, None, None, Some(set(1)))
             .is_err()
     );
-    // Non-http URLs are rejected (they are rendered as Web UI hrefs).
+    // Non-http URLs are rejected: only http(s) PR links are accepted.
     let lead = svc(&root, "lead:feat", Some("feat"));
     let err = lead
         .build_update_detailed(

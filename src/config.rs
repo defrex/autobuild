@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -199,20 +198,13 @@ impl Default for RuntimeConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
+    /// Run the foreground Terminal UI under `ab up` (default `true`).
     pub tui: bool,
-    pub web: bool,
-    pub host: String,
-    pub port: u16,
 }
 
 impl Default for UiConfig {
     fn default() -> Self {
-        Self {
-            tui: true,
-            web: false,
-            host: "127.0.0.1".to_string(),
-            port: 4242,
-        }
+        Self { tui: true }
     }
 }
 
@@ -311,8 +303,15 @@ impl Default for GitHubForgeConfig {
     }
 }
 
-pub const DEPRECATED_UI_ENABLED_NOTICE: &str =
-    "[ui].enabled is deprecated and ignored; use `web = true` to enable the Web UI";
+pub const DEPRECATED_UI_ENABLED_NOTICE: &str = "[ui].enabled is deprecated and ignored: the Web UI is not included in Autobuild 2.0 (deferred to a future release); use [ui].tui to toggle the Terminal UI";
+
+/// Warning for a removed Web UI `[ui]` key (`web`, `host`, `port`). The Web UI is not part of
+/// Autobuild 2.0, so these keys are accepted (any value) and ignored.
+pub fn removed_web_ui_key_notice(key: &str) -> String {
+    format!(
+        "[ui].{key} is no longer supported and ignored: the Web UI is not included in Autobuild 2.0 (deferred to a future release); remove it from autobuild.toml"
+    )
+}
 
 const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "base_branch",
@@ -346,7 +345,8 @@ const KNOWN_RUNTIME_KEYS: &[&str] = &[
     "resume_interrupted",
     "max_resume_chain",
 ];
-const KNOWN_UI_KEYS: &[&str] = &["tui", "web", "host", "port"];
+const KNOWN_UI_KEYS: &[&str] = &["tui"];
+const REMOVED_WEB_UI_KEYS: &[&str] = &["web", "host", "port"];
 const KNOWN_TICKETS_KEYS: &[&str] = &[
     "source",
     "command",
@@ -499,6 +499,12 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
                             &mut warnings,
                             &mut seen,
                             DEPRECATED_UI_ENABLED_NOTICE.to_string(),
+                        );
+                    } else if REMOVED_WEB_UI_KEYS.contains(&subkey) {
+                        push_unique_warning(
+                            &mut warnings,
+                            &mut seen,
+                            removed_web_ui_key_notice(subkey),
                         );
                     } else if !KNOWN_UI_KEYS.contains(&subkey) {
                         push_unique_warning(
@@ -668,22 +674,6 @@ pub fn config_warnings(repo_root: &Path) -> Vec<String> {
     config_warnings_from_bytes(&bytes)
 }
 
-/// Parses a bind host string into an [`IpAddr`] without performing blocking DNS lookups.
-///
-/// Accepts `"localhost"` (case-insensitive, resolving to `127.0.0.1`) or any valid IPv4/IPv6
-/// address literal. Rejects empty strings, whitespace, URLs, `host:port`, and arbitrary hostnames.
-pub fn parse_bind_host(host: &str) -> Result<IpAddr> {
-    if host.is_empty() || host.chars().any(char::is_whitespace) {
-        bail!("bind host must not be empty or contain whitespace");
-    }
-    if host.eq_ignore_ascii_case("localhost") {
-        return Ok(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    }
-    host.parse::<IpAddr>().map_err(|_| {
-        anyhow::anyhow!("invalid bind host `{host}` (expected an IP address or `localhost`)")
-    })
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CommandsConfig {
@@ -773,7 +763,6 @@ impl Config {
         if self.runtime.lease_ttl_seconds > MAX_LEASE_TTL_SECONDS {
             bail!("autobuild.toml: runtime.lease_ttl_seconds must be <= {MAX_LEASE_TTL_SECONDS}");
         }
-        parse_bind_host(&self.ui.host).context("autobuild.toml: ui.host is invalid")?;
 
         if self.tickets.source == "file" {
             bail!(
@@ -1006,9 +995,6 @@ turn_timeout_seconds = 1800
 
 [ui]
 tui = true
-web = false
-host = "127.0.0.1"
-port = 4242
 
 [verify]
 {verify_block}
@@ -1154,23 +1140,32 @@ mod tests {
     }
 
     #[test]
-    fn ui_config_defaults_parsing_and_validation() {
-        // Omitting [ui] preserves defaults: TUI on, Web UI off.
+    fn ui_config_defaults_and_removed_web_keys() {
+        // Omitting [ui] preserves defaults: TUI on.
         let cfg = Config::from_toml_bytes(b"base_branch = \"main\"\n", Path::new("autobuild.toml"))
             .unwrap();
         assert!(cfg.ui.tui);
-        assert!(!cfg.ui.web);
-        assert_eq!(cfg.ui.host, "127.0.0.1");
-        assert_eq!(cfg.ui.port, 4242);
+        assert_eq!(cfg.ui, UiConfig::default());
 
-        // default_toml includes [ui] and parses cleanly.
+        // default_toml includes a TUI-only [ui] section and parses cleanly.
         let default_raw = Config::default_toml("main-v2", &["cargo test"]);
         let parsed_default =
             Config::from_toml_bytes(default_raw.as_bytes(), Path::new("autobuild.toml")).unwrap();
         assert_eq!(parsed_default.ui, UiConfig::default());
         assert!(config_warnings_from_bytes(default_raw.as_bytes()).is_empty());
+        let ui_section: &str = default_raw
+            .split("[ui]")
+            .nth(1)
+            .and_then(|rest| rest.split("\n[").next())
+            .expect("default_toml has a [ui] section");
+        for removed in ["web", "host", "port"] {
+            assert!(
+                !ui_section.contains(removed),
+                "default [ui] must not mention `{removed}`: {ui_section}"
+            );
+        }
 
-        // Legacy `[ui].enabled` is ignored cleanly while producing a deprecation warning.
+        // Legacy `[ui].enabled` alone is ignored with exactly one deprecation warning.
         let legacy_raw = b"base_branch = \"main\"\n[ui]\nenabled = true\n";
         let parsed_legacy =
             Config::from_toml_bytes(legacy_raw, Path::new("autobuild.toml")).unwrap();
@@ -1180,42 +1175,48 @@ mod tests {
             vec![DEPRECATED_UI_ENABLED_NOTICE.to_string()]
         );
 
-        // Explicit tui/web overrides, custom valid hosts, and ephemeral port 0.
-        for (host, expected_ip) in [
-            ("127.0.0.1", IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            ("localhost", IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            ("LocalHost", IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            ("::1", "::1".parse::<IpAddr>().unwrap()),
-            ("0.0.0.0", "0.0.0.0".parse::<IpAddr>().unwrap()),
-        ] {
-            let raw = format!(
-                "base_branch = \"main\"\n[ui]\ntui = false\nweb = true\nhost = \"{host}\"\nport = 0\n"
-            );
-            let cfg = Config::from_toml_bytes(raw.as_bytes(), Path::new("autobuild.toml")).unwrap();
-            assert!(!cfg.ui.tui);
-            assert!(cfg.ui.web);
-            assert_eq!(cfg.ui.port, 0);
-            assert_eq!(parse_bind_host(&cfg.ui.host).unwrap(), expected_ip);
+        // Every removed Web UI key parses cleanly and warns, in deterministic order.
+        let all_legacy = b"base_branch = \"main\"\n[ui]\ntui = false\nweb = true\nhost = \"0.0.0.0\"\nport = 4242\nenabled = true\n";
+        let cfg = Config::from_toml_bytes(all_legacy, Path::new("autobuild.toml")).unwrap();
+        assert!(!cfg.ui.tui);
+        let warnings = config_warnings_from_bytes(all_legacy);
+        assert_eq!(
+            warnings,
+            vec![
+                DEPRECATED_UI_ENABLED_NOTICE.to_string(),
+                removed_web_ui_key_notice("host"),
+                removed_web_ui_key_notice("port"),
+                removed_web_ui_key_notice("web"),
+            ]
+        );
+        for w in &warnings {
+            assert!(w.contains("not included in Autobuild 2.0"), "{w}");
         }
 
-        // Invalid hosts are rejected with autobuild.toml: ui.host context.
-        for bad_host in [
-            "",
-            "   ",
-            "127.0.0.1:4242",
-            "http://127.0.0.1",
-            "example.com",
-            "127.0.0.1 ",
+        // Values that used to fail validation (or have the wrong type) are now ignored.
+        for (key, value) in [
+            ("host", "\"example.com\""),
+            ("host", "\"127.0.0.1:4242\""),
+            ("host", "\"\""),
+            ("port", "\"abc\""),
+            ("port", "-1"),
+            ("web", "\"yes\""),
         ] {
-            let raw = format!("base_branch = \"main\"\n[ui]\nhost = \"{bad_host}\"\n");
-            let err =
-                Config::from_toml_bytes(raw.as_bytes(), Path::new("autobuild.toml")).unwrap_err();
-            let msg = format!("{err:#}");
-            assert!(
-                msg.contains("ui.host"),
-                "expected ui.host context for `{bad_host}`, got: {msg}"
+            let raw = format!("base_branch = \"main\"\n[ui]\n{key} = {value}\n");
+            let cfg = Config::from_toml_bytes(raw.as_bytes(), Path::new("autobuild.toml"))
+                .unwrap_or_else(|e| panic!("`{key} = {value}` should parse: {e:#}"));
+            assert_eq!(cfg.ui, UiConfig::default());
+            assert_eq!(
+                config_warnings_from_bytes(raw.as_bytes()),
+                vec![removed_web_ui_key_notice(key)]
             );
         }
+
+        // Genuinely unknown keys still get the generic warning.
+        assert_eq!(
+            config_warnings_from_bytes(b"base_branch = \"main\"\n[ui]\nfoo = 1\n"),
+            vec!["unknown key `ui.foo` in autobuild.toml".to_string()]
+        );
     }
 
     #[test]
@@ -1547,7 +1548,7 @@ runer = "claude"
 
     #[test]
     fn ui_enabled_deprecation_is_unified_and_not_duplicated() {
-        let raw = b"base_branch = \"main\"\n[ui]\nenabled = true\nweb = false\n";
+        let raw = b"base_branch = \"main\"\n[ui]\nenabled = true\ntui = false\n";
         let warnings = config_warnings_from_bytes(raw);
         assert_eq!(warnings, vec![DEPRECATED_UI_ENABLED_NOTICE.to_string()]);
     }

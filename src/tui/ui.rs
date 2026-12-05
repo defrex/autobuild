@@ -93,12 +93,6 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions
                 .add_modifier(Modifier::BOLD),
         ));
     }
-    if let Some(url) = &app.web_url {
-        left_spans.push(Span::styled(
-            format!(" [Web: {url}]"),
-            Style::default().fg(Color::Cyan),
-        ));
-    }
 
     // Top-right navigation tabs: `Dashboard` | `Feeds` (no key numbers on the pills; 1/2 still jump)
     let active_tab = app.active_tab();
@@ -3839,7 +3833,7 @@ mod tests {
 
     #[test]
     fn briefing_pane_keeps_structured_headers_and_renders_gfm_inline_markdown() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.director_briefing = Some(
             "NEEDS YOUR INPUT\n1. Review *italic* and ~~old~~ [spec](https://example.com) with @user\n\nFYI\n- **Done** `cargo test` in build-<slug>".to_string(),
         );
@@ -3887,7 +3881,7 @@ mod tests {
 
     #[test]
     fn briefing_shows_runner_overrides_and_fallback_hold_only_when_present() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.director_briefing = Some("FYI\n- all quiet".to_string());
         let text = buffer_to_string(&render_app_buffer(&app, 140, 32));
         assert!(!text.contains("overrides:"), "hidden when empty:\n{text}");
@@ -3937,7 +3931,7 @@ mod tests {
     fn feed_view_renders_single_line_and_multiline_markdown_pinned_summaries() {
         use super::super::data::TuiChannelSummary;
 
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.feeds_open = true;
         app.channels = vec![TuiChannelSummary {
             id: "build-demo".to_string(),
@@ -4277,7 +4271,7 @@ mod tests {
 
     #[test]
     fn builds_pane_title_omits_window_and_shows_ticket_counts() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.builds.push(sample_build(
             "t-1-active",
             "active",
@@ -4321,7 +4315,7 @@ mod tests {
 
     #[test]
     fn general_reply_indicator_is_detached_from_background_director_turns() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.director_messages = vec![make_message("Hello")];
 
         // Background Director work without a `#general` reply wake leaves `#general` quiet.
@@ -4417,7 +4411,7 @@ mod tests {
             assert_eq!(style.fg, Some(Color::Cyan));
         }
 
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.general_reply_state = GeneralReplyState::Replying;
         app.anim_elapsed = Duration::from_millis(half);
         let txt = buffer_to_string(&render_app_buffer(&app, 120, 30));
@@ -4429,7 +4423,7 @@ mod tests {
 
     #[test]
     fn truecolor_working_indicator_pulses_only_dot_while_word_stays_steady() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.general_reply_state = GeneralReplyState::Replying;
         app.truecolor = true;
         let pal = PulsePalette::default();
@@ -4474,7 +4468,7 @@ mod tests {
         assert_eq!(pulse_rgb(Duration::ZERO, pal), Color::Rgb(30, 100, 200));
         assert_eq!(pulse_rgb(PULSE_PERIOD / 2, pal), Color::Rgb(23, 58, 108));
 
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.general_reply_state = GeneralReplyState::Replying;
         app.pulse_palette = pal;
         for (elapsed, expected) in [
@@ -4504,7 +4498,7 @@ mod tests {
 
     #[test]
     fn director_and_input_titles_use_dot_separators_and_no_focus_marker() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
 
         // Unified `#general` frame with inner `Pinned` header and no `@director` chrome.
         app.director_last_seen_at = None;
@@ -4543,7 +4537,7 @@ mod tests {
         use super::super::data::TuiChannelSummary;
         use crate::board::TurnRun;
 
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.builds.push(sample_build(
             "t-10-focus",
             "active",
@@ -4713,7 +4707,7 @@ mod tests {
 
     #[test]
     fn render_header_excludes_icebox_tickets_from_pipeline_counts() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         let mk_ticket = |id: &str, status: &str| crate::board::Ticket {
             id: id.to_string(),
             title: format!("Ticket {id}"),
@@ -4838,7 +4832,7 @@ mod tests {
 
     #[test]
     fn build_label_source_resolves_titles_and_falls_back_to_slug() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.tickets = vec![
             mk_ticket("T-31", "Add dark mode"),
             mk_ticket("T-32", "   "),
@@ -4904,7 +4898,7 @@ mod tests {
 
     #[test]
     fn builds_column_renders_ticket_id_and_title_across_tracker_formats() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.tickets = vec![
             mk_ticket("T-31", "Add dark mode"),
             mk_ticket("#42", "Fix login redirect"),
@@ -4976,7 +4970,7 @@ mod tests {
 
     #[test]
     fn builds_column_falls_back_to_ticket_id_and_slug_or_slug() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.builds
             .push(linked_build("t-99-missing-row", "active", Some("T-99")));
         app.builds.push(linked_build("adhoc-fix", "active", None));
@@ -5004,7 +4998,7 @@ mod tests {
 
     #[test]
     fn builds_column_truncation_preserves_status_and_gantt_alignment() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.tickets = vec![
             mk_ticket(
                 "T-10",
@@ -5055,7 +5049,7 @@ mod tests {
         use crate::board::TurnRun;
 
         let now = Utc::now();
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         let mut build = linked_build("t-41-overlap", "active", Some("T-41"));
         build.created_at = (now - ChronoDuration::minutes(20)).to_rfc3339();
         let bid = build.id.clone();
@@ -5263,7 +5257,7 @@ mod tests {
     fn gantt_fixture(g: TestGrid) -> GanttFixture {
         let w = g.w();
         let q = w / 4;
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         let mut rows = Vec::new();
 
         let mut alpha = sample_build("alpha", "active", "coding", None, None, "none");
@@ -5723,7 +5717,7 @@ mod tests {
         }
 
         // `◀` appears iff the build started left of the window.
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         let w = g.w();
         let mut old = sample_build("foxtrot", "active", "coding", None, None, "none");
         old.created_at = g.back(w + 10, 37); // beyond the 6-col pan too
@@ -5771,7 +5765,7 @@ mod tests {
         let plan = GanttPhase::Plan.dark_tint();
         let code = GanttPhase::Code.dark_tint();
         let test = GanttPhase::Test.dark_tint();
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
 
         // Zero-length completed final turn: exactly 1 cell at its floor column, and the tail
         // that follows doesn't overpaint it.
@@ -5980,7 +5974,7 @@ mod tests {
                     for with_lead_turn in [false, true] {
                         let mut build = sample_build("zt", status, stage, None, None, "none");
                         build.created_at = g.back(20, 10);
-                        let mut app = App::new(None, None);
+                        let mut app = App::new(None);
                         if queued {
                             app.queued_build_ids.insert(build.id.clone());
                         }
@@ -6020,7 +6014,7 @@ mod tests {
             // Control: an unmapped stage pushes no fallback card, so the blocked rail stays.
             let mut merging = sample_build("zm", "blocked", "merging", None, None, "none");
             merging.created_at = g.back(20, 10);
-            let app = App::new(None, None);
+            let app = App::new(None);
             let cells = render_one(&app, &merging, false, Vec::new(), g, 0, now_ms);
             let row = row_debug(&cells);
             assert!(card_extents(&cells).is_empty(), "{g:?}\n{row}");
@@ -6076,7 +6070,7 @@ mod tests {
 
     #[test]
     fn attachment_strip_adds_one_row_and_keeps_cursor_on_text_rows() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.focus = FocusPane::DirectorInput;
         app.composer.insert_str("hello");
         let (_, base_hits, _) = render_with_hits(&app, 120, 30);
@@ -6121,7 +6115,7 @@ mod tests {
 
     #[test]
     fn attachment_strip_overflows_on_narrow_terminals_and_shows_draft_title() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         for i in 1..=4 {
             app.composer
                 .add_attachment(pending_png(&format!("image-{i}.png")))
@@ -6139,7 +6133,7 @@ mod tests {
 
     #[test]
     fn short_and_compact_composers_fall_back_to_image_counts() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.composer.insert_str("hi");
         app.composer.add_attachment(pending_png("a.png")).unwrap();
         app.composer.add_attachment(pending_png("b.png")).unwrap();
@@ -6154,7 +6148,7 @@ mod tests {
         let (txt, _) = render_input_only(&app, Rect::new(0, 0, 60, 1));
         assert!(txt.contains("hi [+2 img]"), "{txt}");
 
-        let mut only_images = App::new(None, None);
+        let mut only_images = App::new(None);
         only_images
             .composer
             .add_attachment(pending_png("a.png"))
@@ -6166,7 +6160,7 @@ mod tests {
 
     #[test]
     fn transcript_header_shows_image_file_name_and_warn_notice_color() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         let mut msg = make_message("see screenshot");
         msg.attachments = vec![crate::board::Attachment {
             kind: "image".to_string(),
@@ -6293,7 +6287,7 @@ mod tests {
 
     #[test]
     fn director_pane_never_starts_a_row_with_a_bare_chip() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.director_messages = vec![two_chip_message()];
         let (buf, hits, _) = render_with_hits(&app, 80, 30);
         let pane = hits.director_chat_pane.expect("director chat pane");
@@ -6323,7 +6317,7 @@ mod tests {
 
     #[test]
     fn long_warning_notice_replaces_footer_hints() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.focus = FocusPane::DirectorInput;
         let notice = format!("wl-paste: {}", "x".repeat(140));
         app.status_notice = Some(notice);
@@ -6350,7 +6344,7 @@ mod tests {
 
     #[test]
     fn long_info_notice_keeps_hints_and_is_ellipsized() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.focus = FocusPane::DirectorInput;
         app.status_notice = Some(format!("Attached {}", "y".repeat(140)));
         app.status_notice_warn = false;
@@ -6363,7 +6357,7 @@ mod tests {
 
     #[test]
     fn narrow_footer_with_long_warning_does_not_panic() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.focus = FocusPane::DirectorInput;
         app.status_notice = Some("z".repeat(100));
         app.status_notice_warn = true;

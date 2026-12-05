@@ -3766,7 +3766,7 @@ impl Board {
     }
 
     /// Computes per-table 128-bit FNV-1a digests over retained Board rows in
-    /// deterministic primary-key order for `/api/events` delta detection.
+    /// deterministic primary-key order for UI change detection (TUI polling).
     pub fn change_snapshot(&self, actor: &str) -> Result<BoardChangeSnapshot> {
         let (latest_message_id, message_count): (i64, i64) = self.conn().query_row(
             "SELECT COALESCE(MAX(id), 0), COUNT(*) FROM messages",
@@ -4028,21 +4028,6 @@ impl Board {
             turns_digest: turns_h.finish(),
             user_cursors_digest: cursors_h.finish(),
         })
-    }
-
-    /// Reads a consistent WAL read snapshot of the Board state needed to initialize
-    /// an `/api/events` SSE baseline (`BoardChangeSnapshot`, all active turns, and
-    /// the newest 50 recent turns) within a single deferred read transaction.
-    pub fn events_baseline_snapshot(
-        &self,
-        actor: &str,
-    ) -> Result<(BoardChangeSnapshot, Vec<TurnRun>, Vec<TurnRun>)> {
-        let tx = self.conn().unchecked_transaction()?;
-        let snapshot = self.change_snapshot(actor)?;
-        let active = self.list_active_turn_runs()?;
-        let recent = self.list_turn_runs(None, 50)?;
-        tx.commit()?;
-        Ok((snapshot, active, recent))
     }
 }
 

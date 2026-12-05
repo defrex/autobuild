@@ -22,7 +22,7 @@
 //! `0..offset` to reconstruct exact framing state (`Header` / `StreamV2` /
 //! `Footer` / `LegacyStdout` / `LegacyStderr` / open partial chunks). That
 //! makes each poll `O(total transcript bytes)` in I/O scan time — an
-//! intentional correctness-first T-6 tradeoff; T-7 SSE tailers may layer a
+//! intentional correctness-first T-6 tradeoff; future consumers may layer a
 //! stateful cursor if large-transcript polling ever warrants it. Both the
 //! prefix scan and newly appended suffix scan stream incrementally via
 //! [`std::io::BufReader`] with per-line buffers bounded by

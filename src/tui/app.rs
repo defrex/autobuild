@@ -305,7 +305,6 @@ pub struct App {
     pub last_build_click: Option<(String, Instant)>,
 
     pub should_quit: bool,
-    pub web_url: Option<String>,
     pub fixture_label: Option<String>,
     pub supervisor_logs: Vec<SupervisorLogEntry>,
     pub supervisor_stopped: bool,
@@ -335,7 +334,7 @@ pub fn colorterm_supports_truecolor(colorterm: Option<&str>) -> bool {
 }
 
 impl App {
-    pub fn new(web_url: Option<String>, fixture_label: Option<String>) -> Self {
+    pub fn new(fixture_label: Option<String>) -> Self {
         Self {
             builds: Vec::new(),
             build_turn_runs: BTreeMap::new(),
@@ -394,7 +393,6 @@ impl App {
             hovered_feed_item: None,
             last_build_click: None,
             should_quit: false,
-            web_url,
             fixture_label,
             supervisor_logs: Vec::new(),
             supervisor_stopped: false,
@@ -2307,7 +2305,7 @@ mod tests {
 
     #[test]
     fn app_new_uses_deterministic_animation_defaults() {
-        let app = App::new(None, None);
+        let app = App::new(None);
         assert!(!app.truecolor);
         assert_eq!(app.anim_elapsed, Duration::ZERO);
     }
@@ -2393,7 +2391,7 @@ mod tests {
             KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT),
         ];
 
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.focus = FocusPane::Briefing;
         app.briefing_max_scroll = 20;
         app.briefing_scroll = 3;
@@ -2403,7 +2401,7 @@ mod tests {
             assert_eq!(app.focus, FocusPane::Briefing);
         }
 
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.focus = FocusPane::DirectorChat;
         app.director_chat_max_scroll = 20;
         app.director_chat_follow_bottom = false;
@@ -2418,7 +2416,7 @@ mod tests {
 
     #[test]
     fn director_input_shift_enter_inserts_newline_then_enter_sends_multiline() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         assert_eq!(press(&mut app, "i"), AppAction::None);
         assert_eq!(app.focus, FocusPane::DirectorInput);
         for k in parse_key_sequence("a,Shift+Enter,b").unwrap() {
@@ -2435,7 +2433,7 @@ mod tests {
 
     #[test]
     fn director_input_newline_fallbacks_still_insert_newlines() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         press(&mut app, "i");
         let action = press(&mut app, "a,Alt+Enter,b,Ctrl+J,c");
         assert_eq!(action, AppAction::None);
@@ -2451,7 +2449,7 @@ mod tests {
     #[test]
     fn kitty_encoded_ctrl_c_with_shift_still_quits() {
         for focus_composer in [false, true] {
-            let mut app = App::new(None, None);
+            let mut app = App::new(None);
             if focus_composer {
                 press(&mut app, "i");
             }
@@ -2468,7 +2466,7 @@ mod tests {
     fn tab_and_shift_tab_keep_their_behavior_with_shift_carrying_events() {
         // Dashboard: Tab and BackTab+SHIFT (legacy `CSI Z` / Kitty) toggle cleanly between
         // Builds and `#general` input, keeping any unsent draft intact.
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         assert_eq!(app.focus, FocusPane::Builds);
         app.handle_key(key_with(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(app.focus, FocusPane::DirectorInput);
@@ -2478,7 +2476,7 @@ mod tests {
         assert_eq!(app.focus, FocusPane::DirectorInput);
 
         // Composer: Tab / Shift+Tab return focus to Builds while preserving draft text.
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         press(&mut app, "i,a,b");
         assert_eq!(app.focus, FocusPane::DirectorInput);
         assert_eq!(
@@ -2529,7 +2527,7 @@ mod tests {
             updated_at: "2026-12-04T00:00:00Z".to_string(),
         };
 
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.builds = vec![
             make_build("b_parent", "parent", "main-v2", "ab/parent", "active"),
             make_build("b_c1", "child-1", "ab/parent", "ab/child-1", "merged"),
@@ -2640,7 +2638,7 @@ mod tests {
     #[test]
     fn sticky_finished_build_only_retained_while_builds_pane_focused() {
         let setup_sticky = || {
-            let mut app = App::new(None, None);
+            let mut app = App::new(None);
             app.apply_snapshot(make_test_snapshot(
                 vec![
                     make_test_build("alpha", "active"),
@@ -2747,7 +2745,7 @@ mod tests {
             FocusPane::DirectorChat,
             FocusPane::DirectorInput,
         ] {
-            let mut app = App::new(None, None);
+            let mut app = App::new(None);
             app.apply_snapshot(make_test_snapshot(
                 vec![
                     make_test_build("alpha", "active"),
@@ -2789,7 +2787,7 @@ mod tests {
 
     #[test]
     fn gantt_horizontal_scroll_only_moves_when_timeline_exceeds_window() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         let now = Utc::now();
         let mut b = make_test_build("alpha", "active");
         b.created_at = (now - chrono::Duration::minutes(14)).to_rfc3339();
@@ -2818,7 +2816,7 @@ mod tests {
 
     #[test]
     fn sticky_finished_build_enter_esc_round_trip_and_build_finishing_in_feeds() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.apply_snapshot(make_test_snapshot(
             vec![
                 make_test_build("alpha", "active"),
@@ -2887,7 +2885,7 @@ mod tests {
 
     #[test]
     fn apply_snapshot_keeps_agent_pin_on_transient_none_and_preserves_loaded_data() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         let turn = make_test_turn("turn_1", "coder:alpha", true);
 
         // Open Feed mode inspecting a finished pinned agent.
@@ -2958,7 +2956,7 @@ mod tests {
     }
 
     fn input_app() -> App {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.handle_key(parse_key_sequence("i").unwrap()[0]);
         assert_eq!(app.focus, FocusPane::DirectorInput);
         app
@@ -3014,7 +3012,7 @@ mod tests {
         assert_eq!(app.composer.text(), "hello there");
 
         // Not focused on the composer: ignored entirely.
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         assert_eq!(app.handle_paste(""), AppAction::None);
         assert_eq!(app.handle_paste("/tmp/a.png"), AppAction::None);
     }
@@ -3126,7 +3124,7 @@ mod tests {
 
     #[test]
     fn esc_focuses_top_tabs_arrows_switch_tabs_and_i_or_paste_work_in_feeds_channels() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.apply_snapshot(make_test_snapshot(Vec::new(), make_test_channels(&[])));
 
         // Esc from `#general` input pops focus up to top-level tabs (idempotent).
@@ -3237,7 +3235,7 @@ mod tests {
 
     #[test]
     fn clicking_remove_drops_chip_and_keeps_text_cursor_and_focus() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None);
         app.composer.insert_str("draft text");
         app.composer.add_attachment(pending("a.png")).unwrap();
         app.composer.add_attachment(pending("b.png")).unwrap();

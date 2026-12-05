@@ -21,5 +21,4 @@ pub mod test_support;
 pub mod tickets;
 pub mod tui;
 pub mod verify;
-pub mod web;
 pub mod worktree_lock;

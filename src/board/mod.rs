@@ -1366,7 +1366,7 @@ impl SpecialistJob {
     }
 }
 
-/// Compact per-table digests of retained Board rows used by `/api/events`
+/// Compact per-table digests of retained Board rows used by TUI
 /// polling to detect UI-visible changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoardChangeSnapshot {

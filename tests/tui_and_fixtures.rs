@@ -1,7 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{OnceLock, mpsc as std_mpsc};
@@ -10,10 +9,7 @@ use std::time::{Duration, Instant};
 
 use autobuild::board::Board;
 use autobuild::config::{Config, board_db_path, state_dir};
-use serde_json::Value;
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 mod support;
 
@@ -248,83 +244,6 @@ where
     panic!("timed out after {timeout:?} waiting for expected stderr line; stderr={seen:?}");
 }
 
-fn parse_listening_addr(line: &str, prefix: &str) -> Option<SocketAddr> {
-    let rest = line.split(prefix).nth(1)?.trim();
-    let url = rest.strip_prefix("http://")?;
-    url.parse::<SocketAddr>().ok()
-}
-
-struct HttpResp {
-    status: u16,
-    body: Vec<u8>,
-}
-
-impl HttpResp {
-    fn json(&self) -> Value {
-        serde_json::from_slice(&self.body).unwrap_or_else(|e| {
-            panic!(
-                "invalid JSON (status {}): {e}; body={:?}",
-                self.status,
-                String::from_utf8_lossy(&self.body)
-            )
-        })
-    }
-}
-
-async fn http_get(addr: SocketAddr, path: &str) -> HttpResp {
-    let mut stream = TcpStream::connect(addr).await.expect("connect http");
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).await.unwrap();
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.unwrap();
-
-    let header_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("http header separator");
-    let header_str = String::from_utf8_lossy(&raw[..header_end]);
-    let status: u16 = header_str
-        .lines()
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse()
-        .unwrap();
-    let raw_body = &raw[header_end + 4..];
-    let is_chunked = header_str.lines().any(|l| {
-        l.to_ascii_lowercase()
-            .contains("transfer-encoding: chunked")
-    });
-    let body = if is_chunked {
-        decode_chunked(raw_body)
-    } else {
-        raw_body.to_vec()
-    };
-    HttpResp { status, body }
-}
-
-fn decode_chunked(mut input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    while let Some(pos) = input.windows(2).position(|w| w == b"\r\n") {
-        let size_str = std::str::from_utf8(&input[..pos])
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .trim();
-        let size = usize::from_str_radix(size_str, 16).unwrap();
-        input = &input[pos + 2..];
-        if size == 0 {
-            break;
-        }
-        out.extend_from_slice(&input[..size]);
-        input = &input[size + 2..];
-    }
-    out
-}
-
 #[test]
 fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
     // 1. Clean non-git TempDir + decoy git repo pointed to by AB_REPO_ROOT / AB_ACTOR / AB_BUILD.
@@ -355,7 +274,7 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
     let frame_120 = String::from_utf8(out_120.stdout).unwrap();
     assert!(frame_120.contains("Autobuild 2.0"));
     assert!(frame_120.contains("[FIXTURE: showcase]"));
-    assert!(frame_120.contains(" Builds "));
+    assert!(!frame_120.contains("[Web:"));
     assert!(!frame_120.contains("Builds ("));
     assert!(!frame_120.contains("window:"));
     assert!(!frame_120.contains("[*] "));
@@ -613,93 +532,13 @@ fn dump_frame_against_real_initialized_board_renders_and_stays_read_only() {
     );
 }
 
-#[tokio::test]
-async fn web_ui_with_fixture_serves_all_endpoints_and_isolates_decoy_repo() {
-    let non_git = TempDir::new().unwrap();
-    let decoy_repo = init_temp_git_repo();
-    let decoy_canonical = fs::canonicalize(decoy_repo.path()).unwrap();
-
-    let mut cmd = build_isolated_ab_command_from_env(
-        non_git.path(),
-        &["ui", "--web", "--fixture", "--no-sim", "--port", "0"],
-        std::env::vars_os(),
-        &[
-            ("AB_REPO_ROOT", decoy_canonical.as_os_str()),
-            ("AB_ACTOR", OsStr::new("director")),
-            ("AB_BUILD", OsStr::new("decoy-build")),
-        ],
-    );
-    let mut child = ChildGuard::new(cmd.spawn().expect("spawn ab ui --web --fixture"));
-    let (rx, stderr_handle) = spawn_stderr_collector(child.take_stderr());
-    let addr = wait_for_stderr_match(&mut child, &rx, Duration::from_secs(10), |line| {
-        parse_listening_addr(line, "[ab ui] web UI listening on ")
-    });
-
-    // GET /api/overview
-    let ov_resp = http_get(addr, "/api/overview").await;
-    assert_eq!(ov_resp.status, 200);
-    let ov = ov_resp.json();
-    assert_eq!(ov["builds"].as_array().unwrap().len(), 14);
-    assert_eq!(ov["active_turn_runs"].as_array().unwrap().len(), 9);
-    let active_turn_id = ov["active_turn_runs"][0]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    // GET /api/builds/t-104-sqlite-wal-checkpoint
-    let build_resp = http_get(addr, "/api/builds/t-104-sqlite-wal-checkpoint").await;
-    assert_eq!(build_resp.status, 200);
-    let build_json = build_resp.json();
-    assert_eq!(build_json["build"]["status"], "ready_to_merge");
-    let receipt_id = build_json["verify_receipts"][0]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    // GET /api/channels/escalations/messages
-    let esc_resp = http_get(addr, "/api/channels/escalations/messages").await;
-    assert_eq!(esc_resp.status, 200);
-    let esc_json = esc_resp.json();
-    assert!(!esc_json["messages"].as_array().unwrap().is_empty());
-
-    // GET /api/receipts/<receipt_id>
-    let rcpt_resp = http_get(addr, &format!("/api/receipts/{receipt_id}")).await;
-    assert_eq!(rcpt_resp.status, 200);
-    let rcpt_json = rcpt_resp.json();
-    assert_eq!(rcpt_json["log_available"], true);
-    assert!(
-        rcpt_json["log"]
-            .as_str()
-            .unwrap()
-            .contains("Autobuild Verify Log")
-    );
-
-    // GET /api/runs/<active_turn_id>
-    let run_resp = http_get(addr, &format!("/api/runs/{active_turn_id}")).await;
-    assert_eq!(run_resp.status, 200);
-    let run_json = run_resp.json();
-    assert_eq!(run_json["transcript_available"], true);
-    assert!(!run_json["events"].as_array().unwrap().is_empty());
-
-    let status = child.stop_and_wait_bounded(SUBPROCESS_SHUTDOWN_TIMEOUT);
-    assert!(
-        status.success(),
-        "ab ui --web --fixture should exit cleanly on SIGINT: {status}"
-    );
-    let _ = stderr_handle.join();
-
-    // Neither cwd nor decoy repo was mutated.
-    assert!(!state_dir(non_git.path()).exists());
-    assert!(!state_dir(&decoy_canonical).exists());
-}
-
-#[tokio::test]
-async fn non_tty_behavior_for_ab_up_and_ab_ui() {
+#[test]
+fn non_tty_behavior_for_ab_up_and_ab_ui() {
     let repo = init_temp_git_repo();
     let canonical = fs::canonicalize(repo.path()).unwrap();
     let env_root: Vec<(&str, &OsStr)> = vec![("AB_REPO_ROOT", canonical.as_os_str())];
 
-    // 1. Default `ab up` on non-TTY: emits fallback notice, supervises, does NOT start web server.
+    // 1. Default `ab up` on non-TTY: emits fallback notice and supervises headless.
     {
         let mut cmd =
             build_isolated_ab_command_from_env(&canonical, &["up"], std::env::vars_os(), &env_root);
@@ -716,10 +555,6 @@ async fn non_tty_behavior_for_ab_up_and_ab_ui() {
                 .iter()
                 .any(|l| l.contains("falling back to headless stderr mode")),
             "expected non-TTY fallback notice, got: {lines:?}"
-        );
-        assert!(
-            !lines.iter().any(|l| l.contains("web UI listening")),
-            "default ab up must not start web UI, got: {lines:?}"
         );
     }
 
@@ -744,7 +579,7 @@ async fn non_tty_behavior_for_ab_up_and_ab_ui() {
         );
     }
 
-    // 3. `ab up --no-ui` on non-TTY: no fallback notice, no web UI.
+    // 3. `ab up --no-ui` on non-TTY: no fallback notice.
     {
         let mut cmd = build_isolated_ab_command_from_env(
             &canonical,
@@ -766,60 +601,23 @@ async fn non_tty_behavior_for_ab_up_and_ab_ui() {
                 .any(|l| l.contains("falling back to headless stderr mode")),
             "expected no fallback notice with --no-ui, got: {lines:?}"
         );
-        assert!(!lines.iter().any(|l| l.contains("web UI listening")));
     }
 
-    // 4. `ab up --no-tui --web --ui-port 0` on non-TTY: no fallback notice, starts web server.
-    {
-        let mut cmd = build_isolated_ab_command_from_env(
-            &canonical,
-            &["up", "--no-tui", "--web", "--ui-port", "0"],
-            std::env::vars_os(),
-            &env_root,
-        );
-        let mut child = ChildGuard::new(cmd.spawn().expect("spawn ab up --no-tui --web"));
-        let (rx, stderr_handle) = spawn_stderr_collector(child.take_stderr());
-        let addr = wait_for_stderr_match(&mut child, &rx, Duration::from_secs(10), |line| {
-            parse_listening_addr(line, "[ab up] web UI listening on ")
-        });
-        let ov = http_get(addr, "/api/overview").await;
-        assert_eq!(ov.status, 200);
-        let status = child.stop_and_wait_bounded(SUBPROCESS_SHUTDOWN_TIMEOUT);
-        assert!(status.success());
-        let lines = stderr_handle.join().unwrap();
+    // 4. Removed Web UI flags are rejected by the CLI parser.
+    for args in [&["up", "--web"][..], &["ui", "--web"]] {
+        let out =
+            build_isolated_ab_command_from_env(&canonical, args, std::env::vars_os(), &env_root)
+                .output()
+                .unwrap();
+        assert!(!out.status.success(), "expected `ab {args:?}` to fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            !lines
-                .iter()
-                .any(|l| l.contains("falling back to headless stderr mode")),
-            "expected no fallback notice with --no-tui, got: {lines:?}"
+            stderr.contains("unexpected argument"),
+            "expected clap rejection for {args:?}, got: {stderr}"
         );
     }
 
-    // 5. `ab up --no-tui --ui-port 5555` (web disabled): emits ignored-bind warning.
-    {
-        let mut cmd = build_isolated_ab_command_from_env(
-            &canonical,
-            &["up", "--no-tui", "--ui-port", "5555"],
-            std::env::vars_os(),
-            &env_root,
-        );
-        let mut child = ChildGuard::new(cmd.spawn().expect("spawn ab up --no-tui --ui-port"));
-        let (rx, stderr_handle) = spawn_stderr_collector(child.take_stderr());
-        wait_for_stderr_match(&mut child, &rx, Duration::from_secs(10), |line| {
-            line.contains("[ab up] supervising ").then_some(())
-        });
-        let status = child.stop_and_wait_bounded(SUBPROCESS_SHUTDOWN_TIMEOUT);
-        assert!(status.success());
-        let lines = stderr_handle.join().unwrap();
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.contains("--ui-host/--ui-port ignored")),
-            "expected warning for unused --ui-port, got: {lines:?}"
-        );
-    }
-
-    // 6. Standalone `ab ui` on non-TTY: fails fast recommending `--dump-frame` or `--web`.
+    // 5. Standalone `ab ui` on non-TTY: fails fast recommending `--dump-frame`.
     {
         let out =
             build_isolated_ab_command_from_env(&canonical, &["ui"], std::env::vars_os(), &env_root)
@@ -829,7 +627,7 @@ async fn non_tty_behavior_for_ab_up_and_ab_ui() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("TTY"));
         assert!(stderr.contains("--dump-frame"));
-        assert!(stderr.contains("--web"));
+        assert!(!stderr.contains("--web"));
     }
 }
 

@@ -662,7 +662,7 @@ impl Harness {
     fn new() -> Self {
         let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
         let mut loader = TuiDataLoader::new(fixture.repo_root().to_path_buf());
-        let mut app = App::new(None, Some("showcase".to_string()));
+        let mut app = App::new(Some("showcase".to_string()));
         let snap = loader.load_full(app.active_feed_load_target()).unwrap();
         app.apply_snapshot(snap);
         app.truecolor = true;

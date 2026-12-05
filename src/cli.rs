@@ -13,58 +13,34 @@ pub const NON_TTY_FALLBACK_NOTICE: &str =
 pub struct UpUiFlags {
     pub tui: bool,
     pub no_tui: bool,
-    pub web: bool,
-    pub no_web: bool,
     pub no_ui: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedUpUi {
     pub run_tui: bool,
-    pub run_web: bool,
     pub non_tty_fallback_notice: Option<&'static str>,
 }
 
-/// Resolves effective UI modes for `ab up` from `[ui]` config, CLI flags, and TTY availability.
+/// Resolves whether `ab up` runs the foreground Terminal UI from `[ui]` config, CLI flags,
+/// and TTY availability.
 pub fn resolve_up_ui(cfg: &UiConfig, flags: &UpUiFlags, is_tty: bool) -> Result<ResolvedUpUi> {
-    let (want_tui, want_web) = if flags.no_ui {
-        (false, false)
-    } else {
-        let tui = if flags.tui {
-            true
-        } else if flags.no_tui {
-            false
-        } else {
-            cfg.tui
-        };
-        let web = if flags.web {
-            true
-        } else if flags.no_web {
-            false
-        } else {
-            cfg.web
-        };
-        (tui, web)
-    };
+    let want_tui = !flags.no_ui && (flags.tui || (!flags.no_tui && cfg.tui));
 
-    if !is_tty {
-        if want_tui && flags.tui {
+    if !is_tty && want_tui {
+        if flags.tui {
             bail!(
                 "--tui requires an interactive TTY (stdin and stdout must be terminals); omit --tui or pass --no-tui / --no-ui for headless mode"
             );
         }
-        if want_tui {
-            return Ok(ResolvedUpUi {
-                run_tui: false,
-                run_web: want_web,
-                non_tty_fallback_notice: Some(NON_TTY_FALLBACK_NOTICE),
-            });
-        }
+        return Ok(ResolvedUpUi {
+            run_tui: false,
+            non_tty_fallback_notice: Some(NON_TTY_FALLBACK_NOTICE),
+        });
     }
 
     Ok(ResolvedUpUi {
         run_tui: want_tui,
-        run_web: want_web,
         non_tty_fallback_notice: None,
     })
 }
@@ -107,48 +83,16 @@ pub enum Commands {
         #[arg(long = "no-tui", conflicts_with = "tui")]
         no_tui: bool,
 
-        /// Enable the opt-in local Web UI HTTP + SSE server
-        #[arg(long, conflicts_with = "no_web")]
-        web: bool,
-
-        /// Disable the local Web UI HTTP + SSE server
-        #[arg(long = "no-web", conflicts_with = "web")]
-        no_web: bool,
-
-        /// Disable both the foreground TUI and the local Web UI server
-        #[arg(long = "no-ui", conflicts_with_all = ["tui", "web"])]
+        /// Disable the foreground Terminal UI (alias of `--no-tui`)
+        #[arg(long = "no-ui", conflicts_with = "tui")]
         no_ui: bool,
-
-        /// Override the Web UI bind host (defaults to `[ui].host` in `autobuild.toml`)
-        #[arg(long = "ui-host")]
-        ui_host: Option<String>,
-
-        /// Override the Web UI bind port (defaults to `[ui].port` in `autobuild.toml`)
-        #[arg(long = "ui-port")]
-        ui_port: Option<u16>,
     },
 
-    /// Launch the standalone Terminal UI (default) or opt-in local Web UI server
+    /// Launch the standalone Terminal UI
     Ui {
         /// Launch the native Terminal UI (default)
-        #[arg(long, conflicts_with = "web")]
+        #[arg(long)]
         tui: bool,
-
-        /// Launch the opt-in local HTTP + SSE API and Web UI server
-        #[arg(long, conflicts_with = "tui")]
-        web: bool,
-
-        /// Bind host IP address or `localhost` (requires `--web`; defaults to `[ui].host`)
-        #[arg(long, requires = "web")]
-        host: Option<String>,
-
-        /// Bind TCP port (requires `--web`; use `0` for an ephemeral OS-assigned port)
-        #[arg(long, requires = "web")]
-        port: Option<u16>,
-
-        /// Serve static frontend assets from an external directory instead of embedded assets (requires `--web`)
-        #[arg(long = "ui-dir", requires = "web")]
-        ui_dir: Option<PathBuf>,
 
         /// Run against an ephemeral fixture workspace instead of the repository Board (default: `showcase`)
         #[arg(
@@ -165,17 +109,12 @@ pub enum Commands {
         no_sim: bool,
 
         /// Render a single TUI frame headlessly at `<W>x<H>` (e.g. `120x40`) to stdout and exit
-        #[arg(long = "dump-frame", value_name = "WxH", conflicts_with = "web")]
+        #[arg(long = "dump-frame", value_name = "WxH")]
         dump_frame: Option<String>,
 
         /// Comma-separated key sequence to feed before dumping the frame (requires `--dump-frame`),
         /// e.g. `i,a,Shift+Enter,b,Enter`
-        #[arg(
-            long,
-            value_name = "SEQ",
-            requires = "dump_frame",
-            conflicts_with = "web"
-        )]
+        #[arg(long, value_name = "SEQ", requires = "dump_frame")]
         keys: Option<String>,
     },
 
@@ -668,47 +607,42 @@ mod tests {
         // Default `ab up`
         let cli = parse_cli(&["ab", "up"]).unwrap();
         match cli.command {
-            Commands::Up {
-                tui,
-                no_tui,
-                web,
-                no_web,
-                no_ui,
-                ..
-            } => {
-                assert!(!tui && !no_tui && !web && !no_web && !no_ui);
+            Commands::Up { tui, no_tui, no_ui } => {
+                assert!(!tui && !no_tui && !no_ui);
             }
             other => panic!("unexpected command: {other:?}"),
         }
 
-        // Combinable flags
-        assert!(parse_cli(&["ab", "up", "--tui", "--web"]).is_ok());
-        assert!(parse_cli(&["ab", "up", "--no-tui", "--web", "--ui-port", "0"]).is_ok());
-        assert!(parse_cli(&["ab", "up", "--tui", "--no-web"]).is_ok());
+        assert!(parse_cli(&["ab", "up", "--tui"]).is_ok());
+        assert!(parse_cli(&["ab", "up", "--no-tui"]).is_ok());
         assert!(parse_cli(&["ab", "up", "--no-ui"]).is_ok());
+        assert!(parse_cli(&["ab", "up", "--no-ui", "--no-tui"]).is_ok());
 
         // Conflicts
         assert!(parse_cli(&["ab", "up", "--tui", "--no-tui"]).is_err());
-        assert!(parse_cli(&["ab", "up", "--web", "--no-web"]).is_err());
         assert!(parse_cli(&["ab", "up", "--no-ui", "--tui"]).is_err());
-        assert!(parse_cli(&["ab", "up", "--no-ui", "--web"]).is_err());
+
+        // Removed Web UI flags (T-68) are parse errors.
+        for args in [
+            &["ab", "up", "--web"][..],
+            &["ab", "up", "--no-web"],
+            &["ab", "up", "--ui-host", "x"],
+            &["ab", "up", "--ui-port", "1"],
+        ] {
+            assert!(parse_cli(args).is_err(), "{args:?} should be rejected");
+        }
     }
 
     #[test]
     fn resolve_up_ui_truth_table() {
-        let default_cfg = UiConfig::default(); // tui=true, web=false
-        let web_on_cfg = UiConfig {
-            tui: false,
-            web: true,
-            ..UiConfig::default()
-        };
+        let default_cfg = UiConfig::default(); // tui=true
+        let tui_off_cfg = UiConfig { tui: false };
 
-        // TTY: defaults -> TUI on, Web off
+        // TTY: defaults -> TUI on
         assert_eq!(
             resolve_up_ui(&default_cfg, &UpUiFlags::default(), true).unwrap(),
             ResolvedUpUi {
                 run_tui: true,
-                run_web: false,
                 non_tty_fallback_notice: None,
             }
         );
@@ -718,7 +652,6 @@ mod tests {
             resolve_up_ui(&default_cfg, &UpUiFlags::default(), false).unwrap(),
             ResolvedUpUi {
                 run_tui: false,
-                run_web: false,
                 non_tty_fallback_notice: Some(NON_TTY_FALLBACK_NOTICE),
             }
         );
@@ -735,47 +668,50 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("TTY"));
 
-        // Non-TTY: --no-tui or --no-ui emits no fallback notice
-        assert_eq!(
-            resolve_up_ui(
-                &default_cfg,
-                &UpUiFlags {
-                    no_tui: true,
-                    web: true,
-                    ..UpUiFlags::default()
-                },
-                false,
-            )
-            .unwrap(),
-            ResolvedUpUi {
-                run_tui: false,
-                run_web: true,
-                non_tty_fallback_notice: None,
+        // --no-tui / --no-ui -> TUI off, no fallback notice (TTY or not)
+        for flags in [
+            UpUiFlags {
+                no_tui: true,
+                ..UpUiFlags::default()
+            },
+            UpUiFlags {
+                no_ui: true,
+                ..UpUiFlags::default()
+            },
+        ] {
+            for is_tty in [true, false] {
+                assert_eq!(
+                    resolve_up_ui(&default_cfg, &flags, is_tty).unwrap(),
+                    ResolvedUpUi {
+                        run_tui: false,
+                        non_tty_fallback_notice: None,
+                    }
+                );
             }
-        );
+        }
+
+        // Config tui=false on non-TTY -> headless, no fallback notice
         assert_eq!(
-            resolve_up_ui(
-                &web_on_cfg,
-                &UpUiFlags {
-                    no_ui: true,
-                    ..UpUiFlags::default()
-                },
-                false,
-            )
-            .unwrap(),
+            resolve_up_ui(&tui_off_cfg, &UpUiFlags::default(), false).unwrap(),
             ResolvedUpUi {
                 run_tui: false,
-                run_web: false,
                 non_tty_fallback_notice: None,
             }
         );
 
-        // Config web=true, tui=false on non-TTY -> no fallback notice, web stays on
+        // TTY: --tui overrides config tui=false
         assert_eq!(
-            resolve_up_ui(&web_on_cfg, &UpUiFlags::default(), false).unwrap(),
+            resolve_up_ui(
+                &tui_off_cfg,
+                &UpUiFlags {
+                    tui: true,
+                    ..UpUiFlags::default()
+                },
+                true,
+            )
+            .unwrap(),
             ResolvedUpUi {
-                run_tui: false,
-                run_web: true,
+                run_tui: true,
                 non_tty_fallback_notice: None,
             }
         );
@@ -786,7 +722,6 @@ mod tests {
         // Default `ab ui`
         assert!(parse_cli(&["ab", "ui"]).is_ok());
         assert!(parse_cli(&["ab", "ui", "--tui"]).is_ok());
-        assert!(parse_cli(&["ab", "ui", "--web", "--port", "0"]).is_ok());
 
         // Fixture forms
         match parse_cli(&["ab", "ui", "--fixture"]).unwrap().command {
@@ -818,18 +753,23 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
-        assert!(parse_cli(&["ab", "ui", "--fixture", "--no-sim", "--web", "--port", "0"]).is_ok());
+        assert!(parse_cli(&["ab", "ui", "--fixture", "--no-sim"]).is_ok());
         assert!(parse_cli(&["ab", "ui", "--dump-frame", "80x24", "--keys", "j,Tab"]).is_ok());
 
         // Conflicts & requirements
-        assert!(parse_cli(&["ab", "ui", "--tui", "--web"]).is_err());
-        assert!(parse_cli(&["ab", "ui", "--port", "0"]).is_err());
-        assert!(parse_cli(&["ab", "ui", "--host", "127.0.0.1"]).is_err());
-        assert!(parse_cli(&["ab", "ui", "--ui-dir", "/tmp"]).is_err());
         assert!(parse_cli(&["ab", "ui", "--no-sim"]).is_err());
         assert!(parse_cli(&["ab", "ui", "--keys", "j"]).is_err());
-        assert!(parse_cli(&["ab", "ui", "--web", "--dump-frame", "80x24"]).is_err());
         assert!(parse_cli(&["ab", "ui", "--fixture", "nonexistent"]).is_err());
+
+        // Removed Web UI flags (T-68) are parse errors.
+        for args in [
+            &["ab", "ui", "--web"][..],
+            &["ab", "ui", "--host", "x"],
+            &["ab", "ui", "--port", "1"],
+            &["ab", "ui", "--ui-dir", "x"],
+        ] {
+            assert!(parse_cli(args).is_err(), "{args:?} should be rejected");
+        }
     }
 
     #[test]

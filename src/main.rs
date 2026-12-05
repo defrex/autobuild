@@ -1,7 +1,7 @@
 use std::io::IsTerminal;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -29,7 +29,6 @@ use autobuild::tui::{
     DEFAULT_POLL_INTERVAL, TuiOptions, parse_frame_size, parse_key_sequence,
     render_frame_to_string_at, run_live,
 };
-use autobuild::web::{WebServerConfig, spawn_web_server};
 
 struct FinishFlag(Arc<AtomicBool>);
 
@@ -217,10 +216,6 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Ui {
             tui: _,
-            web,
-            host,
-            port,
-            ui_dir,
             fixture,
             no_sim,
             dump_frame,
@@ -230,71 +225,34 @@ fn main() -> Result<()> {
             // and never `std::process::exit`) so Drop stops the simulator and deletes TempDir.
             //
             // Headless fixture dumps use a fixed clock shared by the fixture builder and the
-            // renderer so separate processes produce byte-identical frames. Interactive and
-            // `--web` fixture sessions anchor to real time at startup.
-            let headless_dump = dump_frame.is_some() && !web;
-            let (_fixture, repo_root, config, fixture_label, fixed_now) =
-                if let Some(scenario) = fixture {
-                    let start_sim = !no_sim && dump_frame.is_none();
-                    let ws = if headless_dump {
-                        FixtureWorkspace::create_at(scenario, start_sim, fixture_fixed_now())?
-                    } else {
-                        FixtureWorkspace::create(scenario, start_sim)?
-                    };
-                    let fixed_now = headless_dump.then(|| ws.now());
-                    let root = ws.repo_root().to_path_buf();
-                    let cfg = Config::load(&root)?;
-                    let label = Some(scenario.as_str().to_string());
-                    (Some(ws), root, cfg, label, fixed_now)
+            // renderer so separate processes produce byte-identical frames. Interactive fixture
+            // sessions anchor to real time at startup.
+            let headless_dump = dump_frame.is_some();
+            let (_fixture, repo_root, fixture_label, fixed_now) = if let Some(scenario) = fixture {
+                let start_sim = !no_sim && dump_frame.is_none();
+                let ws = if headless_dump {
+                    FixtureWorkspace::create_at(scenario, start_sim, fixture_fixed_now())?
                 } else {
-                    let svc = Service::from_env(&cwd)?;
-                    let _ = svc.open_board()?;
-                    if dump_frame.is_none() {
-                        for warning in config_warnings(&svc.repo_root) {
-                            eprintln!("[ab ui] warning: {warning}");
-                        }
-                    }
-                    (None, svc.repo_root, svc.config, None, None)
+                    FixtureWorkspace::create(scenario, start_sim)?
                 };
-
-            let res = if web {
-                let host = host.unwrap_or_else(|| config.ui.host.clone());
-                let port = port.unwrap_or(config.ui.port);
-                let server = spawn_web_server(WebServerConfig {
-                    repo_root,
-                    host,
-                    port,
-                    ui_dir,
-                })?;
-                eprintln!("[ab ui] web UI listening on {}", server.url);
-                if !server.addr.ip().is_loopback() {
-                    eprintln!(
-                        "[ab ui] warning: web UI is bound to non-loopback address {} without authentication",
-                        server.addr
-                    );
-                }
-
-                let pair = Arc::new((Mutex::new(false), Condvar::new()));
-                let pair_clone = Arc::clone(&pair);
-                let web_shutdown = server.shutdown_trigger();
-                ctrlc::set_handler(move || {
-                    eprintln!("\n[ab ui] shutting down...");
-                    let _ = web_shutdown.send(true);
-                    let (lock, cvar) = &*pair_clone;
-                    if let Ok(mut stopped) = lock.lock() {
-                        *stopped = true;
-                        cvar.notify_all();
+                let fixed_now = headless_dump.then(|| ws.now());
+                let root = ws.repo_root().to_path_buf();
+                // Fail fast if the fixture's generated `autobuild.toml` is invalid.
+                Config::load(&root)?;
+                let label = Some(scenario.as_str().to_string());
+                (Some(ws), root, label, fixed_now)
+            } else {
+                let svc = Service::from_env(&cwd)?;
+                let _ = svc.open_board()?;
+                if dump_frame.is_none() {
+                    for warning in config_warnings(&svc.repo_root) {
+                        eprintln!("[ab ui] warning: {warning}");
                     }
-                })?;
-
-                let (lock, cvar) = &*pair;
-                let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while !*stopped {
-                    stopped = cvar.wait(stopped).unwrap_or_else(|e| e.into_inner());
                 }
-                drop(stopped);
-                server.shutdown_and_join()
-            } else if let Some(size_spec) = dump_frame {
+                (None, svc.repo_root, None, None)
+            };
+
+            let res = if let Some(size_spec) = dump_frame {
                 let (width, height) = parse_frame_size(&size_spec)?;
                 let key_events = match keys.as_deref() {
                     Some(seq) => parse_key_sequence(seq)?,
@@ -314,7 +272,7 @@ fn main() -> Result<()> {
                 let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
                 if !is_tty {
                     bail!(
-                        "`ab ui` TUI requires an interactive TTY (stdin and stdout must be terminals); use `--dump-frame <WxH>` for headless rendering or `--web` for the local HTTP server"
+                        "`ab ui` requires an interactive TTY (stdin and stdout must be terminals); use `--dump-frame <WxH>` for headless rendering"
                     );
                 }
                 run_live(TuiOptions::standalone(repo_root, fixture_label))
@@ -378,67 +336,18 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             }
         }
 
-        Commands::Up {
-            tui,
-            no_tui,
-            web,
-            no_web,
-            no_ui,
-            ui_host,
-            ui_port,
-        } => {
+        Commands::Up { tui, no_tui, no_ui } => {
             let _ = svc.open_board()?;
             let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-            let resolved = resolve_up_ui(
-                &svc.config.ui,
-                &UpUiFlags {
-                    tui,
-                    no_tui,
-                    web,
-                    no_web,
-                    no_ui,
-                },
-                is_tty,
-            )?;
-
-            let unused_web_bind_warning = (!resolved.run_web
-                && (ui_host.is_some() || ui_port.is_some()))
-            .then_some(
-                "[ab up] warning: --ui-host/--ui-port ignored because Web UI is disabled (pass --web or set [ui].web = true)",
-            );
+            let resolved =
+                resolve_up_ui(&svc.config.ui, &UpUiFlags { tui, no_tui, no_ui }, is_tty)?;
 
             if !resolved.run_tui {
                 if let Some(notice) = resolved.non_tty_fallback_notice {
                     eprintln!("{notice}");
                 }
-                if let Some(warn) = unused_web_bind_warning {
-                    eprintln!("{warn}");
-                }
-
-                let web_server = if resolved.run_web {
-                    let host = ui_host.unwrap_or_else(|| svc.config.ui.host.clone());
-                    let port = ui_port.unwrap_or(svc.config.ui.port);
-                    let server = spawn_web_server(WebServerConfig {
-                        repo_root: svc.repo_root.clone(),
-                        host,
-                        port,
-                        ui_dir: None,
-                    })?;
-                    eprintln!("[ab up] web UI listening on {}", server.url);
-                    if !server.addr.ip().is_loopback() {
-                        eprintln!(
-                            "[ab up] warning: web UI is bound to non-loopback address {} without authentication",
-                            server.addr
-                        );
-                    }
-                    Some(server)
-                } else {
-                    None
-                };
-
                 let shutdown = Arc::new(AtomicBool::new(false));
                 let s_clone = Arc::clone(&shutdown);
-                let web_shutdown = web_server.as_ref().map(|s| s.shutdown_trigger());
                 // SIGINT/SIGTERM/SIGHUP (ctrlc `termination`). A second signal exits at once;
                 // the next startup reconciles whatever was still running.
                 ctrlc::set_handler(move || {
@@ -447,9 +356,6 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                         std::process::exit(130);
                     }
                     eprintln!("\n[ab up] shutting down...");
-                    if let Some(tx) = &web_shutdown {
-                        let _ = tx.send(true);
-                    }
                 })?;
                 eprintln!(
                     "[ab up] supervising {} (base_branch={}, director_mode={:?}, max_concurrent_turns={})",
@@ -459,47 +365,13 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     svc.config.runtime.max_concurrent_turns
                 );
                 let mut sup = Supervisor::new(svc.repo_root.clone(), svc.config.clone());
-                let sup_res = sup.run_until_shutdown(shutdown);
-                let web_res = match web_server {
-                    Some(server) => server.shutdown_and_join(),
-                    None => Ok(()),
-                };
-                sup_res?;
-                web_res?;
+                sup.run_until_shutdown(shutdown)?;
             } else {
                 let log_buffer = Arc::new(SupervisorLogBuffer::new(DEFAULT_LOG_BUFFER_CAPACITY));
                 let log_sink = SupervisorLogSink::buffered(
                     Arc::clone(&log_buffer),
                     supervisor_log_path(&svc.repo_root),
                 );
-                if let Some(warn) = unused_web_bind_warning {
-                    log_sink.log(warn);
-                }
-
-                // Bind the optional web server BEFORE entering raw mode / alternate screen
-                // so bind failures exit cleanly without flashing the terminal.
-                let web_server = if resolved.run_web {
-                    let host = ui_host.unwrap_or_else(|| svc.config.ui.host.clone());
-                    let port = ui_port.unwrap_or(svc.config.ui.port);
-                    let server = spawn_web_server(WebServerConfig {
-                        repo_root: svc.repo_root.clone(),
-                        host,
-                        port,
-                        ui_dir: None,
-                    })?;
-                    log_sink.log(format!("[ab up] web UI listening on {}", server.url));
-                    if !server.addr.ip().is_loopback() {
-                        log_sink.log(format!(
-                            "[ab up] warning: web UI is bound to non-loopback address {} without authentication",
-                            server.addr
-                        ));
-                    }
-                    Some(server)
-                } else {
-                    None
-                };
-                let web_url = web_server.as_ref().map(|s| s.url.clone());
-
                 log_sink.log(format!(
                     "[ab up] supervising {} (base_branch={}, director_mode={:?}, max_concurrent_turns={})",
                     svc.repo_root.display(),
@@ -510,13 +382,9 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
 
                 let shutdown = Arc::new(AtomicBool::new(false));
                 let s_clone = Arc::clone(&shutdown);
-                let web_shutdown = web_server.as_ref().map(|s| s.shutdown_trigger());
                 // Silent ctrlc handler in TUI mode: never write raw stderr over alt screen.
                 ctrlc::set_handler(move || {
                     s_clone.store(true, Ordering::SeqCst);
-                    if let Some(tx) = &web_shutdown {
-                        let _ = tx.send(true);
-                    }
                 })?;
 
                 let sup_finished = Arc::new(AtomicBool::new(false));
@@ -538,7 +406,6 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
 
                 let tui_res = run_live(TuiOptions {
                     repo_root: svc.repo_root.clone(),
-                    web_url,
                     fixture_label: None,
                     supervisor_logs: Some(log_buffer),
                     log_sink: Some(log_sink),
@@ -550,22 +417,14 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 // TerminalGuard has already dropped and restored the terminal here.
                 eprintln!("[ab up] shutting down...");
                 shutdown.store(true, Ordering::SeqCst);
-                if let Some(server) = &web_server {
-                    let _ = server.shutdown_trigger().send(true);
-                }
 
                 let sup_res = match sup_handle.join() {
                     Ok(res) => res,
                     Err(_) => Err(anyhow::anyhow!("supervisor thread panicked")),
                 };
-                let web_res = match web_server {
-                    Some(server) => server.shutdown_and_join(),
-                    None => Ok(()),
-                };
 
                 tui_res?;
                 sup_res?;
-                web_res?;
             }
         }
 

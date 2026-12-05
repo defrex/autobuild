@@ -570,7 +570,7 @@ impl Supervisor {
                         self.log_config_warnings_if_changed(warnings);
                         if ui_changed {
                             self.log_sink.log(
-                                "[ab up] note: [ui] settings changed in autobuild.toml; restart `ab up` to apply tui/web/bind changes",
+                                "[ab up] note: [ui] settings changed in autobuild.toml; restart `ab up` to apply [ui].tui changes",
                             );
                         }
                         ConfigReloadOutcome::Reloaded
@@ -598,7 +598,7 @@ impl Supervisor {
                     .log("[ab up] autobuild.toml removed; reloaded default config");
                 if ui_changed {
                     self.log_sink.log(
-                        "[ab up] note: [ui] settings changed in autobuild.toml; restart `ab up` to apply tui/web/bind changes",
+                        "[ab up] note: [ui] settings changed in autobuild.toml; restart `ab up` to apply [ui].tui changes",
                     );
                 }
                 ConfigReloadOutcome::ReloadedDefault
@@ -3150,7 +3150,7 @@ poll_interval_ms = 10
     }
 
     #[test]
-    fn reload_ui_config_accepts_valid_and_keeps_prior_on_invalid_host() {
+    fn reload_ui_config_tracks_tui_and_ignores_removed_web_keys() {
         let tmp = TempDir::new().unwrap();
         write_toml(
             tmp.path(),
@@ -3170,7 +3170,7 @@ port = 4242
             ConfigReloadOutcome::Unchanged
         );
 
-        // Valid [ui] edit reloads cleanly.
+        // A [ui].tui edit reloads cleanly; removed Web UI keys never fail, whatever their value.
         write_toml(
             tmp.path(),
             r#"
@@ -3178,8 +3178,8 @@ base_branch = "main-v2"
 [ui]
 tui = false
 web = true
-host = "::1"
-port = 5050
+host = "not-a-valid-host"
+port = "abc"
 "#,
         );
         assert_eq!(
@@ -3187,32 +3187,76 @@ port = 5050
             ConfigReloadOutcome::Reloaded
         );
         assert!(!sup.config.ui.tui);
-        assert!(sup.config.ui.web);
-        assert_eq!(sup.config.ui.host, "::1");
-        assert_eq!(sup.config.ui.port, 5050);
 
         let valid_before_error = sup.config.clone();
 
-        // Invalid [ui].host is rejected while retaining previous config.
+        // Genuinely invalid config is still rejected while retaining the previous config.
         write_toml(
             tmp.path(),
             r#"
 base_branch = "main-v2"
+[runtime]
+lease_ttl_seconds = 0
 [ui]
 tui = true
-web = true
-host = "not-a-valid-host"
-port = 4242
 "#,
         );
         match sup.reload_config_if_changed() {
             ConfigReloadOutcome::Error { message, logged } => {
                 assert!(logged);
-                assert!(message.contains("ui.host"));
+                assert!(message.contains("lease_ttl_seconds"), "{message}");
             }
             other => panic!("expected Error(logged=true), got {other:?}"),
         }
         assert_eq!(sup.config, valid_before_error);
+    }
+
+    #[test]
+    fn reload_touching_only_removed_web_keys_warns_without_restart_note() {
+        let tmp = TempDir::new().unwrap();
+        let log_path = crate::config::supervisor_log_path(tmp.path());
+        let buffer = Arc::new(SupervisorLogBuffer::new(100));
+        let sink = SupervisorLogSink::buffered(Arc::clone(&buffer), log_path);
+
+        write_toml(tmp.path(), "base_branch = \"main-v2\"\n[ui]\ntui = true\n");
+        let initial = Config::load(tmp.path()).unwrap();
+        let mut sup = Supervisor::with_log_sink(tmp.path().to_path_buf(), initial, sink);
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Unchanged
+        );
+        let before = buffer.len();
+
+        // Add only removed Web UI keys: effective config is unchanged, so no TUI restart note,
+        // but each removed key is reported.
+        write_toml(
+            tmp.path(),
+            "base_branch = \"main-v2\"\n[ui]\ntui = true\nweb = true\nhost = \"0.0.0.0\"\nport = 4242\n",
+        );
+        let prior = sup.config.clone();
+        assert_eq!(
+            sup.reload_config_if_changed(),
+            ConfigReloadOutcome::Reloaded
+        );
+        assert_eq!(sup.config, prior);
+
+        let msgs: Vec<String> = buffer
+            .snapshot()
+            .into_iter()
+            .skip(before)
+            .map(|e| e.message)
+            .collect();
+        for key in ["web", "host", "port"] {
+            let notice = crate::config::removed_web_ui_key_notice(key);
+            assert!(
+                msgs.iter().any(|m| m.contains(&notice)),
+                "missing `{key}` warning in {msgs:?}"
+            );
+        }
+        assert!(
+            !msgs.iter().any(|m| m.contains("restart `ab up`")),
+            "unexpected restart note in {msgs:?}"
+        );
     }
 
     #[test]
@@ -3253,7 +3297,7 @@ port = 4242
         // Supervisor wired with buffered sink logs reload notes into the buffer + file.
         write_toml(
             tmp.path(),
-            "base_branch = \"main-v2\"\n[ui]\nenabled = true\nweb = true\n",
+            "base_branch = \"main-v2\"\n[ui]\nenabled = true\ntui = false\n",
         );
         let mut sup = Supervisor::with_log_sink(tmp.path().to_path_buf(), Config::default(), sink);
         assert_eq!(
@@ -3263,7 +3307,7 @@ port = 4242
         let log_after = fs::read_to_string(&log_path).unwrap();
         assert!(log_after.contains("reloaded autobuild.toml"));
         assert!(log_after.contains("[ui].enabled is deprecated"));
-        assert!(log_after.contains("tui/web/bind changes"));
+        assert!(log_after.contains("[ui].tui changes"));
     }
 
     #[test]

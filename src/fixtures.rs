@@ -2,7 +2,7 @@
 //!
 //! Populates a temporary workspace exclusively through real [`Board`] and
 //! [`Service`] APIs plus real artifact files under `.autobuild/artifacts/` so
-//! both the TUI and opt-in Web UI exercise the exact same SQLite queries,
+//! the TUI exercises the exact same SQLite queries,
 //! transcript file tailing, and unread/attention calculations as live repos
 //! without touching any host repository state.
 
@@ -133,9 +133,6 @@ turn_timeout_seconds = 1800
 
 [ui]
 tui = true
-web = false
-host = "127.0.0.1"
-port = 4242
 
 [verify]
 commands = [
@@ -812,7 +809,7 @@ fn populate_showcase(
     )?;
     let slug_ready = "t-104-sqlite-wal-checkpoint";
     let ready_sha = "e5f60718293a4b5c6d7e8f901234567890abcdef";
-    // Forge PR linkage (TUI badge / Web link): an open PR on the coding build.
+    // Forge PR linkage (TUI badge / `ab build show`): an open PR on the coding build.
     board.apply_forge_pr_observation(
         None,
         &b_code.id,

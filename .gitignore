@@ -9,13 +9,10 @@
 .env
 .env*
 
-# Build artifacts (Rust / TypeScript)
+# Build artifacts (Rust / npm staging)
 target/
 dist/
 node_modules/
-web/dist/
-web/node_modules/
-*.tsbuildinfo
 
 # OS metadata
 .DS_Store
