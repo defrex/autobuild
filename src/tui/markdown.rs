@@ -28,6 +28,107 @@ fn parser_options() -> Options {
     Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
 }
 
+/// Style patched over every rendered cell of the hovered internal ticket link. It only sets
+/// colors, so the cells keep their `BOLD`/`ITALIC`/`CROSSED_OUT`/`UNDERLINED` modifiers.
+pub(crate) const TICKET_LINK_HOVER_STYLE: Style = Style::new().fg(Color::Black).bg(Color::Cyan);
+
+const TICKET_SCHEME: &str = "ticket:";
+
+/// A rendered span plus the internal ticket link it belongs to (an index into the
+/// accompanying `targets` list), if any.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TaggedSpan {
+    pub span: Span<'static>,
+    pub link: Option<usize>,
+}
+
+impl TaggedSpan {
+    fn plain(span: Span<'static>) -> Self {
+        Self { span, link: None }
+    }
+}
+
+/// One visual run of a ticket link on a rendered line: `width` cells starting at display
+/// column `col` of `line`, belonging to `targets[link]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LinkSeg {
+    pub line: usize,
+    pub col: usize,
+    pub width: usize,
+    pub link: usize,
+}
+
+/// Rendered lines plus the exact cell geometry of every internal ticket link in them.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LinkedLines {
+    pub lines: Vec<Line<'static>>,
+    pub links: Vec<LinkSeg>,
+    /// Ticket ids, indexed by [`LinkSeg::link`]. One entry per rendered link, so two links to
+    /// the same ticket stay distinct (hover highlights only the hovered one).
+    pub targets: Vec<String>,
+}
+
+impl LinkedLines {
+    pub(crate) fn from_lines(lines: Vec<Line<'static>>) -> Self {
+        Self {
+            lines,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn push_line(&mut self, line: Line<'static>) {
+        self.lines.push(line);
+    }
+
+    /// Appends `other` below these lines, offsetting its line and link indices.
+    pub(crate) fn append(&mut self, other: LinkedLines) {
+        let line_off = self.lines.len();
+        let link_off = self.targets.len();
+        self.links
+            .extend(other.links.into_iter().map(|seg| LinkSeg {
+                line: seg.line + line_off,
+                link: seg.link + link_off,
+                ..seg
+            }));
+        self.lines.extend(other.lines);
+        self.targets.extend(other.targets);
+    }
+}
+
+/// Block-level marker styles that differ between rendering surfaces.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BlockStyle {
+    pub ordered_marker: Style,
+    pub bullet_marker: Style,
+}
+
+impl Default for BlockStyle {
+    fn default() -> Self {
+        Self {
+            ordered_marker: Style::default().fg(Color::DarkGray),
+            bullet_marker: Style::default().fg(Color::DarkGray),
+        }
+    }
+}
+
+/// True when a link destination uses the internal `ticket:` scheme (ASCII case-insensitive).
+fn has_ticket_scheme(dest: &str) -> bool {
+    dest.get(..TICKET_SCHEME.len())
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case(TICKET_SCHEME))
+}
+
+/// The ticket id of a `ticket:<id>` link destination, sanitized like any other URL
+/// (`sanitize_log_line` + trim). `None` for other schemes and for an empty id. The id is
+/// taken literally (no percent-decoding).
+pub(crate) fn ticket_link_target(dest: &str) -> Option<String> {
+    if !has_ticket_scheme(dest) {
+        return None;
+    }
+    let clean = sanitize_log_line(&dest[TICKET_SCHEME.len()..]);
+    let id = clean.trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
 /// Renders CommonMark + GFM Markdown into width-bounded, Mission-Control-styled
 /// ratatui lines.
 ///
@@ -41,12 +142,40 @@ pub(crate) fn render_markdown_lines(
     available_width: usize,
     opts: MarkdownOptions<'_>,
 ) -> Vec<Line<'static>> {
+    render_markdown_linked(input, base_indent, available_width, opts).lines
+}
+
+/// [`render_markdown_lines`] plus the cell geometry of every internal ticket link
+/// (`[label](ticket:<id>)`).
+pub(crate) fn render_markdown_linked(
+    input: &str,
+    base_indent: &str,
+    available_width: usize,
+    opts: MarkdownOptions<'_>,
+) -> LinkedLines {
+    render_markdown_linked_styled(
+        input,
+        base_indent,
+        available_width,
+        opts,
+        BlockStyle::default(),
+    )
+}
+
+/// [`render_markdown_linked`] with surface-specific list marker styles.
+pub(crate) fn render_markdown_linked_styled(
+    input: &str,
+    base_indent: &str,
+    available_width: usize,
+    opts: MarkdownOptions<'_>,
+    block_style: BlockStyle,
+) -> LinkedLines {
     if input.trim().is_empty() {
-        return Vec::new();
+        return LinkedLines::default();
     }
 
     let width = available_width.max(1);
-    let mut renderer = BlockRenderer::new(input, base_indent, width, opts);
+    let mut renderer = BlockRenderer::new(input, base_indent, width, opts, block_style);
     let parser = Parser::new_ext(input, parser_options()).into_offset_iter();
     for (event, range) in parser {
         renderer.handle_event(event, range);
@@ -59,16 +188,31 @@ pub(crate) fn render_markdown_lines(
 /// `@mentions`) into styled spans without triggering block-level constructs
 /// (`#`, `-`, `1.`, `>`, `---`, 4-space indent).
 pub(crate) fn render_inline_markdown(input: &str, opts: MarkdownOptions<'_>) -> Vec<Span<'static>> {
+    let (tagged, _) = render_inline_markdown_linked(input, opts);
+    let mut out = Vec::with_capacity(tagged.len());
+    for t in tagged {
+        push_merged_span(&mut out, t.span.content.as_ref(), t.span.style);
+    }
+    out
+}
+
+/// [`render_inline_markdown`] keeping internal ticket link tags: spans of a
+/// `[label](ticket:<id>)` link carry an index into the returned targets.
+pub(crate) fn render_inline_markdown_linked(
+    input: &str,
+    opts: MarkdownOptions<'_>,
+) -> (Vec<TaggedSpan>, Vec<String>) {
     if input.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     if input.trim().is_empty() {
         let clean = sanitize_log_line(input);
-        return if clean.is_empty() {
+        let spans = if clean.is_empty() {
             Vec::new()
         } else {
-            vec![Span::styled(clean, opts.base_style)]
+            vec![TaggedSpan::plain(Span::styled(clean, opts.base_style))]
         };
+        return (spans, Vec::new());
     }
 
     let collapsed = collapse_newlines_to_spaces(input);
@@ -88,9 +232,10 @@ pub(crate) fn render_inline_markdown(input: &str, opts: MarkdownOptions<'_>) -> 
         }
     }
 
+    let targets = std::mem::take(&mut state.targets);
     let mut spans = state.finish();
     strip_inline_sentinel(&mut spans);
-    spans
+    (spans, targets)
 }
 
 fn collapse_newlines_to_spaces(input: &str) -> String {
@@ -111,8 +256,8 @@ fn collapse_newlines_to_spaces(input: &str) -> String {
     out
 }
 
-fn strip_inline_sentinel(spans: &mut Vec<Span<'static>>) {
-    let Some(first) = spans.first_mut() else {
+fn strip_inline_sentinel(spans: &mut Vec<TaggedSpan>) {
+    let Some(first) = spans.first_mut().map(|t| &mut t.span) else {
         return;
     };
     let stripped = first
@@ -139,6 +284,10 @@ fn spans_width(spans: &[Span<'_>]) -> usize {
     spans.iter().map(Span::width).sum()
 }
 
+fn tagged_width(spans: &[TaggedSpan]) -> usize {
+    spans.iter().map(|t| t.span.width()).sum()
+}
+
 pub(crate) fn push_merged_span(out: &mut Vec<Span<'static>>, text: &str, style: Style) {
     if text.is_empty() {
         return;
@@ -150,6 +299,54 @@ pub(crate) fn push_merged_span(out: &mut Vec<Span<'static>>, text: &str, style: 
         return;
     }
     out.push(Span::styled(text.to_string(), style));
+}
+
+fn push_merged_tagged(out: &mut Vec<TaggedSpan>, text: &str, style: Style, link: Option<usize>) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = out.last_mut()
+        && last.span.style == style
+        && last.link == link
+    {
+        last.span.content.to_mut().push_str(text);
+        return;
+    }
+    out.push(TaggedSpan {
+        span: Span::styled(text.to_string(), style),
+        link,
+    });
+}
+
+/// Appends one [`LinkSeg`] per maximal run of same-link cells in `row`, whose first span
+/// starts at display column `start_col` of rendered line `line`.
+fn push_row_link_segs(row: &[TaggedSpan], start_col: usize, line: usize, out: &mut Vec<LinkSeg>) {
+    let row_start = out.len();
+    let mut col = start_col;
+    for t in row {
+        let w = t.span.width();
+        if let Some(link) = t.link
+            && w > 0
+        {
+            let extends_last = out.len() > row_start
+                && out
+                    .last()
+                    .is_some_and(|last| last.link == link && last.col + last.width == col);
+            if extends_last {
+                if let Some(last) = out.last_mut() {
+                    last.width += w;
+                }
+            } else {
+                out.push(LinkSeg {
+                    line,
+                    col,
+                    width: w,
+                    link,
+                });
+            }
+        }
+        col += w;
+    }
 }
 
 /// Sanitizes a slice of `(char, Option<source_byte_offset>)` pairs with the exact
@@ -245,10 +442,12 @@ enum InlinePiece {
         /// Present when `&source[range] == text`, giving exact source byte offsets.
         exact_source_range: Option<Range<usize>>,
         scan_mentions: bool,
+        link: Option<usize>,
     },
     Literal {
         text: String,
         style: Style,
+        link: Option<usize>,
     },
 }
 
@@ -257,13 +456,24 @@ struct SanitizedSegment {
     style: Style,
     char_src_offsets: Vec<Option<usize>>,
     scan_mentions: bool,
+    link: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkKind {
+    /// Any non-`ticket:` link: styled, with a ` (url)` suffix.
+    External,
+    /// A `ticket:` link: the index into `targets`, or `None` when the id is empty (the
+    /// label then renders as plain, unclickable text).
+    Ticket(Option<usize>),
+    Image,
 }
 
 #[derive(Debug, Clone)]
 struct LinkFrame {
     dest_url: String,
     label_text: String,
-    is_image: bool,
+    kind: LinkKind,
 }
 
 struct InlineState<'a> {
@@ -276,6 +486,8 @@ struct InlineState<'a> {
     strike_depth: usize,
     link_stack: Vec<LinkFrame>,
     pieces: Vec<InlinePiece>,
+    /// Ticket ids of every `ticket:` link seen so far, indexed by `LinkKind::Ticket`.
+    targets: Vec<String>,
     /// Tracks the start/end source byte range of content currently buffered in `pieces`.
     span_start: Option<usize>,
     span_end: Option<usize>,
@@ -293,6 +505,7 @@ impl<'a> InlineState<'a> {
             strike_depth: 0,
             link_stack: Vec::new(),
             pieces: Vec::new(),
+            targets: Vec::new(),
             span_start: None,
             span_end: None,
         }
@@ -307,11 +520,27 @@ impl<'a> InlineState<'a> {
     }
 
     fn in_image(&self) -> bool {
-        self.link_stack.iter().any(|f| f.is_image)
+        self.link_stack.iter().any(|f| f.kind == LinkKind::Image)
     }
 
+    /// Inside any link label (mentions are never highlighted there).
     fn in_link(&self) -> bool {
-        self.link_stack.iter().any(|f| !f.is_image)
+        self.link_stack.iter().any(|f| f.kind != LinkKind::Image)
+    }
+
+    /// Inside a link label that renders with link styling (not an empty-id ticket link).
+    fn in_styled_link(&self) -> bool {
+        self.link_stack
+            .iter()
+            .any(|f| matches!(f.kind, LinkKind::External | LinkKind::Ticket(Some(_))))
+    }
+
+    /// The ticket link (target index) the current content belongs to, if any.
+    fn current_link(&self) -> Option<usize> {
+        self.link_stack.iter().rev().find_map(|f| match f.kind {
+            LinkKind::Ticket(Some(idx)) => Some(idx),
+            _ => None,
+        })
     }
 
     fn is_empty(&self) -> bool {
@@ -337,7 +566,7 @@ impl<'a> InlineState<'a> {
 
     fn current_style(&self) -> Style {
         let mut style = self.heading_style.unwrap_or(self.block_base_style);
-        if self.in_link() {
+        if self.in_styled_link() {
             style = style.fg(Color::Cyan).add_modifier(Modifier::UNDERLINED);
         }
         if self.strong_depth > 0 {
@@ -364,17 +593,25 @@ impl<'a> InlineState<'a> {
             Tag::Emphasis => self.emphasis_depth += 1,
             Tag::Strikethrough => self.strike_depth += 1,
             Tag::Link { dest_url, .. } => {
+                let kind = if has_ticket_scheme(&dest_url) {
+                    LinkKind::Ticket(ticket_link_target(&dest_url).map(|id| {
+                        self.targets.push(id);
+                        self.targets.len() - 1
+                    }))
+                } else {
+                    LinkKind::External
+                };
                 self.link_stack.push(LinkFrame {
                     dest_url: dest_url.into_string(),
                     label_text: String::new(),
-                    is_image: false,
+                    kind,
                 });
             }
             Tag::Image { dest_url, .. } => {
                 self.link_stack.push(LinkFrame {
                     dest_url: dest_url.into_string(),
                     label_text: String::new(),
-                    is_image: true,
+                    kind: LinkKind::Image,
                 });
             }
             _ => {}
@@ -388,12 +625,21 @@ impl<'a> InlineState<'a> {
             TagEnd::Strikethrough => self.strike_depth = self.strike_depth.saturating_sub(1),
             TagEnd::Link => {
                 if let Some(frame) = self.link_stack.pop() {
-                    let clean_url = sanitize_log_line(&frame.dest_url);
+                    let clean_url = match frame.kind {
+                        LinkKind::Ticket(Some(idx)) => self.targets[idx].clone(),
+                        LinkKind::Ticket(None) => String::new(),
+                        LinkKind::External | LinkKind::Image => sanitize_log_line(&frame.dest_url),
+                    };
                     let url_trimmed = clean_url.trim();
                     let label_clean = sanitize_log_line(&frame.label_text);
                     let label_trimmed = label_clean.trim();
                     if self.in_image() {
-                        if let Some(img) = self.link_stack.iter_mut().rev().find(|f| f.is_image) {
+                        if let Some(img) = self
+                            .link_stack
+                            .iter_mut()
+                            .rev()
+                            .find(|f| f.kind == LinkKind::Image)
+                        {
                             img.label_text.push_str(if label_trimmed.is_empty() {
                                 url_trimmed
                             } else {
@@ -402,7 +648,19 @@ impl<'a> InlineState<'a> {
                         }
                         return;
                     }
-                    if label_trimmed.is_empty() && !url_trimmed.is_empty() {
+                    if let LinkKind::Ticket(target) = frame.kind {
+                        // Ticket links render as just their label (no ` (ticket:…)` suffix);
+                        // an empty label falls back to the id.
+                        if label_trimmed.is_empty()
+                            && let Some(idx) = target
+                        {
+                            let link_style = self
+                                .current_style()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::UNDERLINED);
+                            self.push_literal_link(url_trimmed, link_style, Some(idx));
+                        }
+                    } else if label_trimmed.is_empty() && !url_trimmed.is_empty() {
                         let link_style = self
                             .current_style()
                             .fg(Color::Cyan)
@@ -466,6 +724,7 @@ impl<'a> InlineState<'a> {
             style,
             exact_source_range,
             scan_mentions,
+            link: self.current_link(),
         });
     }
 
@@ -491,26 +750,32 @@ impl<'a> InlineState<'a> {
         self.pieces.push(InlinePiece::Literal {
             text: code.to_string(),
             style: code_style,
+            link: self.current_link(),
         });
     }
 
     fn push_literal(&mut self, text: &str, style: Style) {
+        self.push_literal_link(text, style, self.current_link());
+    }
+
+    fn push_literal_link(&mut self, text: &str, style: Style, link: Option<usize>) {
         if text.is_empty() {
             return;
         }
         self.pieces.push(InlinePiece::Literal {
             text: text.to_string(),
             style,
+            link,
         });
     }
 
-    fn take_spans(&mut self) -> Vec<Span<'static>> {
+    fn take_spans(&mut self) -> Vec<TaggedSpan> {
         let pieces = std::mem::take(&mut self.pieces);
         let _ = self.take_buffered_range();
         resolve_inline_pieces(pieces, self.source, self.opts.allowed_mentions)
     }
 
-    fn finish(mut self) -> Vec<Span<'static>> {
+    fn finish(mut self) -> Vec<TaggedSpan> {
         self.take_spans()
     }
 }
@@ -519,7 +784,7 @@ fn resolve_inline_pieces(
     pieces: Vec<InlinePiece>,
     source: &str,
     allowed_mentions: Option<&[String]>,
-) -> Vec<Span<'static>> {
+) -> Vec<TaggedSpan> {
     if pieces.is_empty() {
         return Vec::new();
     }
@@ -531,7 +796,7 @@ fn resolve_inline_pieces(
     let mut idx = 0usize;
     while idx < pieces.len() {
         match &pieces[idx] {
-            InlinePiece::Literal { text, style } => {
+            InlinePiece::Literal { text, style, link } => {
                 let clean = sanitize_log_line(text);
                 if !clean.is_empty() {
                     segments.push(SanitizedSegment {
@@ -539,6 +804,7 @@ fn resolve_inline_pieces(
                         style: *style,
                         char_src_offsets: Vec::new(),
                         scan_mentions: false,
+                        link: *link,
                     });
                 }
                 idx += 1;
@@ -546,10 +812,12 @@ fn resolve_inline_pieces(
             InlinePiece::Text {
                 style,
                 scan_mentions,
+                link,
                 ..
             } => {
                 let run_style = *style;
                 let run_scan = *scan_mentions;
+                let run_link = *link;
                 let mut raw_chars: Vec<(char, Option<usize>)> = Vec::new();
                 while idx < pieces.len() {
                     match &pieces[idx] {
@@ -558,7 +826,8 @@ fn resolve_inline_pieces(
                             style: s,
                             exact_source_range,
                             scan_mentions: sm,
-                        } if *s == run_style && *sm == run_scan => {
+                            link: l,
+                        } if *s == run_style && *sm == run_scan && *l == run_link => {
                             if let Some(r) = exact_source_range {
                                 for (byte_i, ch) in text.char_indices() {
                                     raw_chars.push((ch, Some(r.start + byte_i)));
@@ -580,6 +849,7 @@ fn resolve_inline_pieces(
                         style: run_style,
                         char_src_offsets: if run_scan { offsets } else { Vec::new() },
                         scan_mentions: run_scan,
+                        link: run_link,
                     });
                 }
             }
@@ -587,10 +857,10 @@ fn resolve_inline_pieces(
     }
 
     // Step 2: Emit spans with Board-parity `@mention` highlighting across span boundaries.
-    let mut out: Vec<Span<'static>> = Vec::new();
+    let mut out: Vec<TaggedSpan> = Vec::new();
     for (seg_idx, seg) in segments.iter().enumerate() {
         if !seg.scan_mentions || !seg.text.contains('@') {
-            push_merged_span(&mut out, &seg.text, seg.style);
+            push_merged_tagged(&mut out, &seg.text, seg.style, seg.link);
             continue;
         }
 
@@ -617,7 +887,12 @@ fn resolve_inline_pieces(
                     .get(ci)
                     .map(|&(b, _)| b)
                     .unwrap_or(seg.text.len());
-                push_merged_span(&mut out, &seg.text[start_byte..end_byte], seg.style);
+                push_merged_tagged(
+                    &mut out,
+                    &seg.text[start_byte..end_byte],
+                    seg.style,
+                    seg.link,
+                );
             } else {
                 let tok_char_start = ci;
                 ci += 1;
@@ -658,18 +933,24 @@ fn resolve_inline_pieces(
                     )
                 {
                     if rel_range.start > 0 {
-                        push_merged_span(&mut out, &token[..rel_range.start], seg.style);
+                        push_merged_tagged(
+                            &mut out,
+                            &token[..rel_range.start],
+                            seg.style,
+                            seg.link,
+                        );
                     }
-                    push_merged_span(
+                    push_merged_tagged(
                         &mut out,
                         &token[rel_range.start..rel_range.end],
                         mention_style,
+                        seg.link,
                     );
                     if rel_range.end < token.len() {
-                        push_merged_span(&mut out, &token[rel_range.end..], seg.style);
+                        push_merged_tagged(&mut out, &token[rel_range.end..], seg.style, seg.link);
                     }
                 } else {
-                    push_merged_span(&mut out, token, seg.style);
+                    push_merged_tagged(&mut out, token, seg.style, seg.link);
                 }
             }
         }
@@ -805,10 +1086,10 @@ struct ListState {
 #[derive(Debug, Clone, Default)]
 struct TableBuffer {
     alignments: Vec<Alignment>,
-    header: Vec<Vec<Span<'static>>>,
-    rows: Vec<Vec<Vec<Span<'static>>>>,
+    header: Vec<Vec<TaggedSpan>>,
+    rows: Vec<Vec<Vec<TaggedSpan>>>,
     in_head: bool,
-    current_row: Vec<Vec<Span<'static>>>,
+    current_row: Vec<Vec<TaggedSpan>>,
 }
 
 struct BlockRenderer<'a> {
@@ -816,7 +1097,9 @@ struct BlockRenderer<'a> {
     base_indent: String,
     available_width: usize,
     base_style: Style,
+    block_style: BlockStyle,
     lines: Vec<Line<'static>>,
+    links: Vec<LinkSeg>,
     inline: InlineState<'a>,
     containers: Vec<ContainerFrame>,
     list_stack: Vec<ListState>,
@@ -837,13 +1120,16 @@ impl<'a> BlockRenderer<'a> {
         base_indent: &str,
         available_width: usize,
         opts: MarkdownOptions<'a>,
+        block_style: BlockStyle,
     ) -> Self {
         Self {
             source,
             base_indent: sanitize_log_line(base_indent),
             available_width,
             base_style: opts.base_style,
+            block_style,
             lines: Vec::new(),
+            links: Vec::new(),
             inline: InlineState::new(source, opts),
             containers: Vec::new(),
             list_stack: Vec::new(),
@@ -991,6 +1277,16 @@ impl<'a> BlockRenderer<'a> {
         (first, cont)
     }
 
+    /// Appends wrapped lines, shifting their link segments to absolute line indices.
+    fn extend_wrapped(&mut self, (lines, segs): (Vec<Line<'static>>, Vec<LinkSeg>)) {
+        let offset = self.lines.len();
+        self.links.extend(segs.into_iter().map(|seg| LinkSeg {
+            line: seg.line + offset,
+            ..seg
+        }));
+        self.lines.extend(lines);
+    }
+
     fn flush_inline_line(&mut self, force_if_empty: bool) {
         if self.inline.is_empty() && !force_if_empty {
             return;
@@ -1001,14 +1297,14 @@ impl<'a> BlockRenderer<'a> {
             return;
         }
         let (first_prefix, cont_prefix) = self.build_prefixes(None);
-        let wrapped = wrap_styled_spans(
+        let wrapped = wrap_tagged_impl(
             spans,
             first_prefix,
             cont_prefix,
             self.available_width,
             false,
         );
-        self.lines.extend(wrapped);
+        self.extend_wrapped(wrapped);
 
         if !self.in_paragraph
             && !self.in_heading
@@ -1132,12 +1428,12 @@ impl<'a> BlockRenderer<'a> {
                     if list.ordered {
                         let n = list.next_num;
                         list.next_num = list.next_num.saturating_add(1);
-                        Span::styled(format!("{n}. "), Style::default().fg(Color::DarkGray))
+                        Span::styled(format!("{n}. "), self.block_style.ordered_marker)
                     } else {
-                        Span::styled("• ", Style::default().fg(Color::DarkGray))
+                        Span::styled("• ", self.block_style.bullet_marker)
                     }
                 } else {
-                    Span::styled("• ", Style::default().fg(Color::DarkGray))
+                    Span::styled("• ", self.block_style.bullet_marker)
                 };
                 let indent_width = marker.width();
                 self.containers.push(ContainerFrame::ListItem {
@@ -1466,11 +1762,11 @@ impl<'a> BlockRenderer<'a> {
         // Compute natural column widths (>= 1).
         let mut col_widths = vec![1usize; num_cols];
         for (c, cell) in table.header.iter().enumerate() {
-            col_widths[c] = col_widths[c].max(spans_width(cell));
+            col_widths[c] = col_widths[c].max(tagged_width(cell));
         }
         for row in &table.rows {
             for (c, cell) in row.iter().enumerate() {
-                col_widths[c] = col_widths[c].max(spans_width(cell));
+                col_widths[c] = col_widths[c].max(tagged_width(cell));
             }
         }
 
@@ -1494,20 +1790,22 @@ impl<'a> BlockRenderer<'a> {
 
         let mut is_first_table_line = true;
         let emit_row = |out_lines: &mut Vec<Line<'static>>,
+                        out_links: &mut Vec<LinkSeg>,
                         is_first_line: &mut bool,
-                        cells: &[Vec<Span<'static>>],
+                        cells: &[Vec<TaggedSpan>],
                         is_header: bool| {
-            let wrapped_cols: Vec<Vec<Vec<Span<'static>>>> = cells
+            let wrapped_cols: Vec<Vec<Vec<TaggedSpan>>> = cells
                 .iter()
                 .enumerate()
                 .map(|(c, cell)| {
-                    let styled_cell: Vec<Span<'static>> = if is_header {
+                    let styled_cell: Vec<TaggedSpan> = if is_header {
                         cell.iter()
-                            .map(|s| {
-                                Span::styled(
-                                    s.content.clone(),
-                                    s.style.add_modifier(Modifier::BOLD),
-                                )
+                            .map(|t| TaggedSpan {
+                                span: Span::styled(
+                                    t.span.content.clone(),
+                                    t.span.style.add_modifier(Modifier::BOLD),
+                                ),
+                                link: t.link,
                             })
                             .collect()
                     } else {
@@ -1521,19 +1819,21 @@ impl<'a> BlockRenderer<'a> {
             let sep_style = Style::default().fg(Color::DarkGray);
 
             for sub_y in 0..row_height {
-                let mut line_spans = if *is_first_line {
+                let prefix = if *is_first_line {
                     *is_first_line = false;
                     first_prefix.clone()
                 } else {
                     cont_prefix.clone()
                 };
+                let mut line_spans: Vec<TaggedSpan> =
+                    prefix.into_iter().map(TaggedSpan::plain).collect();
 
                 for c in 0..num_cols {
                     if c > 0 {
-                        line_spans.push(Span::styled(sep_str, sep_style));
+                        line_spans.push(TaggedSpan::plain(Span::styled(sep_str, sep_style)));
                     }
                     let cell_line = wrapped_cols[c].get(sub_y).cloned().unwrap_or_default();
-                    let w = spans_width(&cell_line);
+                    let w = tagged_width(&cell_line);
                     let pad = col_widths[c].saturating_sub(w);
                     let (left_pad, right_pad) = match table.alignments[c] {
                         Alignment::Right => (pad, 0),
@@ -1541,20 +1841,24 @@ impl<'a> BlockRenderer<'a> {
                         Alignment::Left | Alignment::None => (0, pad),
                     };
                     if left_pad > 0 {
-                        line_spans.push(Span::raw(" ".repeat(left_pad)));
+                        line_spans.push(TaggedSpan::plain(Span::raw(" ".repeat(left_pad))));
                     }
                     line_spans.extend(cell_line);
                     if right_pad > 0 {
-                        line_spans.push(Span::raw(" ".repeat(right_pad)));
+                        line_spans.push(TaggedSpan::plain(Span::raw(" ".repeat(right_pad))));
                     }
                 }
-                out_lines.push(Line::from(line_spans));
+                push_row_link_segs(&line_spans, 0, out_lines.len(), out_links);
+                out_lines.push(Line::from(
+                    line_spans.into_iter().map(|t| t.span).collect::<Vec<_>>(),
+                ));
             }
         };
 
         // Header row
         emit_row(
             &mut self.lines,
+            &mut self.links,
             &mut is_first_table_line,
             &table.header,
             true,
@@ -1579,7 +1883,13 @@ impl<'a> BlockRenderer<'a> {
 
         // Body rows
         for row in &table.rows {
-            emit_row(&mut self.lines, &mut is_first_table_line, row, false);
+            emit_row(
+                &mut self.lines,
+                &mut self.links,
+                &mut is_first_table_line,
+                row,
+                false,
+            );
         }
     }
 
@@ -1594,18 +1904,21 @@ impl<'a> BlockRenderer<'a> {
             std::iter::once((&table.header, true)).chain(table.rows.iter().map(|r| (r, false)));
 
         for (row, is_header) in all_rows {
-            let mut combined: Vec<Span<'static>> = Vec::new();
+            let mut combined: Vec<TaggedSpan> = Vec::new();
             for (c, cell) in row.iter().enumerate() {
                 if c > 0 {
-                    combined.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
+                    combined.push(TaggedSpan::plain(Span::styled(
+                        " | ",
+                        Style::default().fg(Color::DarkGray),
+                    )));
                 }
-                for s in cell {
+                for t in cell {
                     let st = if is_header {
-                        s.style.add_modifier(Modifier::BOLD)
+                        t.span.style.add_modifier(Modifier::BOLD)
                     } else {
-                        s.style
+                        t.span.style
                     };
-                    push_merged_span(&mut combined, s.content.as_ref(), st);
+                    push_merged_tagged(&mut combined, t.span.content.as_ref(), st, t.link);
                 }
             }
             let fp = if !used_first {
@@ -1614,34 +1927,39 @@ impl<'a> BlockRenderer<'a> {
             } else {
                 cont_prefix.clone()
             };
-            self.lines.extend(wrap_styled_spans(
+            let wrapped = wrap_tagged_impl(
                 combined,
                 fp,
                 cont_prefix.clone(),
                 self.available_width,
                 false,
-            ));
+            );
+            self.extend_wrapped(wrapped);
         }
     }
 
-    fn finish(mut self) -> Vec<Line<'static>> {
+    fn finish(mut self) -> LinkedLines {
         self.flush_inline_line(false);
-        // Trim any stray leading or trailing blank lines.
-        while self
-            .lines
-            .first()
-            .is_some_and(|l| l.spans.iter().all(|s| s.content.trim().is_empty()))
-        {
-            self.lines.remove(0);
+        // Trim any stray leading or trailing blank lines (shifting link segments with them).
+        let is_blank = |l: &Line<'_>| l.spans.iter().all(|s| s.content.trim().is_empty());
+        let leading = self.lines.iter().take_while(|l| is_blank(l)).count();
+        if leading > 0 {
+            self.lines.drain(..leading);
+            self.links.retain(|seg| seg.line >= leading);
+            for seg in &mut self.links {
+                seg.line -= leading;
+            }
         }
-        while self
-            .lines
-            .last()
-            .is_some_and(|l| l.spans.iter().all(|s| s.content.trim().is_empty()))
-        {
+        while self.lines.last().is_some_and(is_blank) {
             self.lines.pop();
         }
-        self.lines
+        let len = self.lines.len();
+        self.links.retain(|seg| seg.line < len);
+        LinkedLines {
+            lines: self.lines,
+            links: self.links,
+            targets: std::mem::take(&mut self.inline.targets),
+        }
     }
 }
 
@@ -1771,6 +2089,34 @@ fn wrap_styled_spans(
     available_width: usize,
     preserve_leading_indent: bool,
 ) -> Vec<Line<'static>> {
+    wrap_tagged_impl(
+        spans.into_iter().map(TaggedSpan::plain).collect(),
+        first_prefix,
+        cont_prefix,
+        available_width,
+        preserve_leading_indent,
+    )
+    .0
+}
+
+/// [`wrap_styled_spans`] for ticket-link-tagged spans: returns the wrapped lines plus one
+/// [`LinkSeg`] (relative to the returned lines) per same-link run on each visual line.
+pub(crate) fn wrap_tagged_spans(
+    spans: Vec<TaggedSpan>,
+    first_prefix: Vec<Span<'static>>,
+    cont_prefix: Vec<Span<'static>>,
+    available_width: usize,
+) -> (Vec<Line<'static>>, Vec<LinkSeg>) {
+    wrap_tagged_impl(spans, first_prefix, cont_prefix, available_width, false)
+}
+
+fn wrap_tagged_impl(
+    spans: Vec<TaggedSpan>,
+    first_prefix: Vec<Span<'static>>,
+    cont_prefix: Vec<Span<'static>>,
+    available_width: usize,
+    preserve_leading_indent: bool,
+) -> (Vec<Line<'static>>, Vec<LinkSeg>) {
     let width = available_width.max(1);
     let max_prefix = if width >= 5 {
         width - 4
@@ -1786,49 +2132,56 @@ fn wrap_styled_spans(
         wrap_styled_spans_inner(spans, first_budget, cont_budget, preserve_leading_indent);
 
     if wrapped_rows.is_empty() {
-        return vec![Line::from(eff_first)];
+        return (vec![Line::from(eff_first)], Vec::new());
     }
 
-    wrapped_rows
+    let first_w = spans_width(&eff_first);
+    let cont_w = spans_width(&eff_cont);
+    let mut segs = Vec::new();
+    let lines = wrapped_rows
         .into_iter()
         .enumerate()
         .map(|(idx, row_spans)| {
-            let mut line_spans = if idx == 0 {
-                eff_first.clone()
+            let (mut line_spans, prefix_w) = if idx == 0 {
+                (eff_first.clone(), first_w)
             } else {
-                eff_cont.clone()
+                (eff_cont.clone(), cont_w)
             };
-            for s in row_spans {
-                push_merged_span(&mut line_spans, s.content.as_ref(), s.style);
+            push_row_link_segs(&row_spans, prefix_w, idx, &mut segs);
+            for t in row_spans {
+                push_merged_span(&mut line_spans, t.span.content.as_ref(), t.span.style);
             }
             Line::from(line_spans)
         })
-        .collect()
+        .collect();
+    (lines, segs)
 }
 
 /// Core grapheme-aware word wrapper producing rows of styled spans bounded by
 /// `first_budget` (row 0) and `cont_budget` (rows 1..).
 fn wrap_styled_spans_inner(
-    spans: Vec<Span<'static>>,
+    spans: Vec<TaggedSpan>,
     first_budget: usize,
     cont_budget: usize,
     preserve_leading_indent: bool,
-) -> Vec<Vec<Span<'static>>> {
+) -> Vec<Vec<TaggedSpan>> {
     struct OwnedGrapheme {
         symbol: String,
         style: Style,
+        link: Option<usize>,
         width: usize,
         is_ws: bool,
     }
 
     let mut graphemes: Vec<OwnedGrapheme> = Vec::new();
-    for span in &spans {
-        for g in span.styled_graphemes(Style::default()) {
+    for t in &spans {
+        for g in t.span.styled_graphemes(Style::default()) {
             let w = Span::raw(g.symbol).width();
             let is_ws = !g.symbol.is_empty() && g.symbol.chars().all(char::is_whitespace);
             graphemes.push(OwnedGrapheme {
                 symbol: g.symbol.to_string(),
                 style: g.style,
+                link: t.link,
                 width: w,
                 is_ws,
             });
@@ -1839,10 +2192,10 @@ fn wrap_styled_spans_inner(
         return Vec::new();
     }
 
-    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
-    let mut cur_spans: Vec<Span<'static>> = Vec::new();
+    let mut rows: Vec<Vec<TaggedSpan>> = Vec::new();
+    let mut cur_spans: Vec<TaggedSpan> = Vec::new();
     let mut cur_w = 0usize;
-    let mut pending_ws: Vec<(String, Style, usize)> = Vec::new();
+    let mut pending_ws: Vec<(String, Style, Option<usize>, usize)> = Vec::new();
     let mut pending_ws_w = 0usize;
     let mut is_first = true;
     let mut seen_non_ws = false;
@@ -1867,7 +2220,7 @@ fn wrap_styled_spans_inner(
                 let limit = budget_for(true);
                 for g in &graphemes[start..i] {
                     if cur_w + g.width <= limit {
-                        push_merged_span(&mut cur_spans, &g.symbol, g.style);
+                        push_merged_tagged(&mut cur_spans, &g.symbol, g.style, g.link);
                         cur_w += g.width;
                     } else {
                         break;
@@ -1876,7 +2229,7 @@ fn wrap_styled_spans_inner(
             } else if cur_w > 0 {
                 // Defer whitespace until we know the next word fits on the same line.
                 for g in &graphemes[start..i] {
-                    pending_ws.push((g.symbol.clone(), g.style, g.width));
+                    pending_ws.push((g.symbol.clone(), g.style, g.link, g.width));
                     pending_ws_w += g.width;
                 }
             }
@@ -1892,13 +2245,13 @@ fn wrap_styled_spans_inner(
 
             let limit = budget_for(is_first);
             if cur_w > 0 && cur_w + pending_ws_w + word_w <= limit {
-                for (sym, st, w) in pending_ws.drain(..) {
-                    push_merged_span(&mut cur_spans, &sym, st);
+                for (sym, st, link, w) in pending_ws.drain(..) {
+                    push_merged_tagged(&mut cur_spans, &sym, st, link);
                     cur_w += w;
                 }
                 pending_ws_w = 0;
                 for g in &graphemes[start..i] {
-                    push_merged_span(&mut cur_spans, &g.symbol, g.style);
+                    push_merged_tagged(&mut cur_spans, &g.symbol, g.style, g.link);
                     cur_w += g.width;
                 }
                 continue;
@@ -1908,7 +2261,7 @@ fn wrap_styled_spans_inner(
                 pending_ws.clear();
                 pending_ws_w = 0;
                 for g in &graphemes[start..i] {
-                    push_merged_span(&mut cur_spans, &g.symbol, g.style);
+                    push_merged_tagged(&mut cur_spans, &g.symbol, g.style, g.link);
                     cur_w += g.width;
                 }
                 continue;
@@ -1926,7 +2279,7 @@ fn wrap_styled_spans_inner(
                 let next_limit = budget_for(false);
                 if word_w <= next_limit {
                     for g in &graphemes[start..i] {
-                        push_merged_span(&mut cur_spans, &g.symbol, g.style);
+                        push_merged_tagged(&mut cur_spans, &g.symbol, g.style, g.link);
                         cur_w += g.width;
                     }
                     continue;
@@ -1943,7 +2296,7 @@ fn wrap_styled_spans_inner(
                     cur_w = 0;
                     is_first = false;
                 }
-                push_merged_span(&mut cur_spans, &g.symbol, g.style);
+                push_merged_tagged(&mut cur_spans, &g.symbol, g.style, g.link);
                 cur_w += g.width;
             }
         }
@@ -2544,5 +2897,336 @@ mod tests {
                 "block syntax hijacked inline input `{input}`"
             );
         }
+    }
+
+    // --- T-83: internal ticket links `[label](ticket:<id>)` ----------------------------------
+
+    fn linked(md: &str, indent: &str, width: usize) -> LinkedLines {
+        render_markdown_linked(md, indent, width, MarkdownOptions::default())
+    }
+
+    /// The text of the `seg.width` display cells starting at column `seg.col` of its line.
+    fn seg_text(lines: &[Line<'_>], seg: &LinkSeg) -> String {
+        let mut out = String::new();
+        let mut col = 0usize;
+        for span in &lines[seg.line].spans {
+            for g in span.styled_graphemes(Style::default()) {
+                let w = Span::raw(g.symbol).width();
+                if col >= seg.col && col + w <= seg.col + seg.width {
+                    out.push_str(g.symbol);
+                }
+                col += w;
+            }
+        }
+        out
+    }
+
+    /// The style of the cell at display column `col` of `line`.
+    fn style_at(line: &Line<'_>, col: usize) -> Option<Style> {
+        let mut x = 0usize;
+        for span in &line.spans {
+            for g in span.styled_graphemes(Style::default()) {
+                let w = Span::raw(g.symbol).width();
+                if col >= x && col < x + w {
+                    return Some(g.style);
+                }
+                x += w;
+            }
+        }
+        None
+    }
+
+    fn assert_segs_match(out: &LinkedLines, expected: &[(&str, &str)]) {
+        let got: Vec<(String, String)> = out
+            .links
+            .iter()
+            .map(|seg| (seg_text(&out.lines, seg), out.targets[seg.link].clone()))
+            .collect();
+        let want: Vec<(String, String)> = expected
+            .iter()
+            .map(|(t, id)| (t.to_string(), id.to_string()))
+            .collect();
+        assert_eq!(got, want, "lines: {:?}", lines_text(&out.lines));
+    }
+
+    #[test]
+    fn ticket_links_render_label_only_and_record_targets() {
+        let out = linked(
+            "See [T-42](ticket:T-42), [#42](ticket:#42) and [ENG-123](ticket:ENG-123).",
+            "",
+            80,
+        );
+        assert_eq!(lines_text(&out.lines), vec!["See T-42, #42 and ENG-123."]);
+        assert!(!lines_text(&out.lines).concat().contains("(ticket:"));
+        assert_eq!(out.targets, vec!["T-42", "#42", "ENG-123"]);
+        assert_segs_match(
+            &out,
+            &[("T-42", "T-42"), ("#42", "#42"), ("ENG-123", "ENG-123")],
+        );
+
+        let style = style_at(&out.lines[0], out.links[0].col).unwrap();
+        assert_eq!(style.fg, Some(Color::Cyan));
+        assert!(style.add_modifier.contains(Modifier::UNDERLINED));
+
+        // Scheme is ASCII case-insensitive; a label with a title keeps the whole label.
+        let upper = linked("[T-42: Fix login](TICKET:T-42)", "", 80);
+        assert_eq!(lines_text(&upper.lines), vec!["T-42: Fix login"]);
+        assert_segs_match(&upper, &[("T-42: Fix login", "T-42")]);
+
+        // External links keep their ` (url)` suffix and are never ticket links.
+        let ext = linked("[spec](https://example.com)", "", 80);
+        assert_eq!(lines_text(&ext.lines), vec!["spec (https://example.com)"]);
+        assert!(ext.links.is_empty() && ext.targets.is_empty());
+    }
+
+    #[test]
+    fn ticket_link_empty_label_falls_back_to_id_and_empty_id_is_plain_text() {
+        let out = linked("x [](ticket:T-9) y", "", 80);
+        assert_eq!(lines_text(&out.lines), vec!["x T-9 y"]);
+        assert_segs_match(&out, &[("T-9", "T-9")]);
+
+        for md in ["[x](ticket:)", "[x](<ticket:   >)", "[x](<ticket:\u{7}  >)"] {
+            let out = linked(md, "", 80);
+            assert_eq!(lines_text(&out.lines), vec!["x"], "{md:?}");
+            assert!(out.links.is_empty() && out.targets.is_empty(), "{md:?}");
+            let style = style_at(&out.lines[0], 0).unwrap();
+            assert!(
+                !style.add_modifier.contains(Modifier::UNDERLINED) && style.fg != Some(Color::Cyan),
+                "{md:?}: {style:?}"
+            );
+        }
+
+        // The id is taken literally (no percent-decoding).
+        let pct = linked("[x](ticket:%20)", "", 80);
+        assert_eq!(pct.targets, vec!["%20"]);
+        assert_segs_match(&pct, &[("x", "%20")]);
+
+        assert_eq!(ticket_link_target("ticket: T-1 "), Some("T-1".to_string()));
+        assert_eq!(ticket_link_target("Ticket:t-1"), Some("t-1".to_string()));
+        assert_eq!(ticket_link_target("ticket:"), None);
+        assert_eq!(ticket_link_target("https://x/ticket:T-1"), None);
+        assert_eq!(ticket_link_target("tick"), None);
+    }
+
+    #[test]
+    fn ticket_links_keep_enclosing_emphasis_modifiers() {
+        let out = linked(
+            "**[bold](ticket:T-1)** *[ital](ticket:T-2)* ~~[gone](ticket:T-3)~~",
+            "",
+            80,
+        );
+        assert_segs_match(&out, &[("bold", "T-1"), ("ital", "T-2"), ("gone", "T-3")]);
+        let mods = [Modifier::BOLD, Modifier::ITALIC, Modifier::CROSSED_OUT];
+        for (seg, m) in out.links.iter().zip(mods) {
+            let style = style_at(&out.lines[seg.line], seg.col).unwrap();
+            assert_eq!(style.fg, Some(Color::Cyan));
+            assert!(
+                style.add_modifier.contains(Modifier::UNDERLINED | m),
+                "{style:?}"
+            );
+        }
+
+        // A label with mixed styles is still one segment.
+        let mixed = linked("[fix **login** now](ticket:T-5)", "", 80);
+        assert_segs_match(&mixed, &[("fix login now", "T-5")]);
+    }
+
+    #[test]
+    fn code_spans_fences_and_escapes_never_become_ticket_links() {
+        for md in [
+            "`[T-42](ticket:T-42)`",
+            "```\n[T-42](ticket:T-42)\n```",
+            "    [T-42](ticket:T-42)",
+            "\\[T-42\\](ticket:T-42)",
+            "[T-42]\\(ticket:T-42)",
+            "<div>\n[T-42](ticket:T-42)\n</div>",
+        ] {
+            let out = linked(md, "", 80);
+            assert!(out.links.is_empty() && out.targets.is_empty(), "{md:?}");
+            assert!(
+                lines_text(&out.lines).concat().contains("(ticket:T-42)"),
+                "{md:?}: {:?}",
+                lines_text(&out.lines)
+            );
+        }
+    }
+
+    #[test]
+    fn wrapped_ticket_link_emits_one_segment_per_visual_row() {
+        let out = linked(
+            "Please review [the very long ticket label here](ticket:T-42) today",
+            "  ",
+            20,
+        );
+        assert!(out.lines.iter().all(|l| l.width() <= 20));
+        assert!(out.links.len() >= 2, "{:?}", lines_text(&out.lines));
+        assert!(out.links.iter().all(|s| s.link == 0));
+        let joined: Vec<String> = out.links.iter().map(|s| seg_text(&out.lines, s)).collect();
+        assert_eq!(joined.join(" "), "the very long ticket label here");
+        // Continuation rows start at the hanging indent.
+        assert!(out.links[1..].iter().all(|s| s.col == 2), "{:?}", out.links);
+        // Rows are distinct and ascending.
+        assert!(out.links.windows(2).all(|w| w[0].line < w[1].line));
+
+        // An over-wide single word splits on grapheme boundaries across rows.
+        let long = linked("[ABCDEFGHIJKLMNOPQRSTUVWXYZ](ticket:T-1)", "", 10);
+        let parts: Vec<String> = long
+            .links
+            .iter()
+            .map(|s| seg_text(&long.lines, s))
+            .collect();
+        assert_eq!(parts.concat(), "ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+        assert_eq!(long.links.len(), 3);
+
+        // Wide graphemes keep exact display columns.
+        let wide = linked("ab [修正バグ](ticket:T-42) 🚀 [x](ticket:T-7)", "", 80);
+        assert_segs_match(&wide, &[("修正バグ", "T-42"), ("x", "T-7")]);
+        assert_eq!(wide.links[0].col, 3);
+        assert_eq!(wide.links[0].width, 8);
+
+        // Tiny widths never produce out-of-bounds segments.
+        for width in 1..=4 {
+            let tiny = linked("> - [abc def](ticket:T-1)", "  ", width);
+            for seg in &tiny.links {
+                let line_w = tiny.lines[seg.line].width();
+                assert!(seg.col + seg.width <= line_w.max(width), "{width}: {seg:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ticket_link_segments_track_lists_blockquotes_and_headings() {
+        let md = "## Head [H](ticket:T-1)\n\n- item [L](ticket:T-2)\n  1. nested [N](ticket:T-3)\n\n> quote [Q](ticket:T-4)\n> > deep [D](ticket:T-5)";
+        let out = linked(md, "  ", 80);
+        assert_segs_match(
+            &out,
+            &[
+                ("H", "T-1"),
+                ("L", "T-2"),
+                ("N", "T-3"),
+                ("Q", "T-4"),
+                ("D", "T-5"),
+            ],
+        );
+        // Duplicate ids are distinct links.
+        let dup = linked("[a](ticket:T-1) [b](ticket:T-1)", "", 80);
+        assert_eq!(dup.targets, vec!["T-1", "T-1"]);
+        assert_eq!(
+            dup.links.iter().map(|s| s.link).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn ticket_link_segments_track_table_alignment_and_narrow_fallback() {
+        let md = "| Left | Right | Center |\n|:-----|------:|:------:|\n| [a](ticket:T-1) | [b](ticket:T-2) | [c](ticket:T-3) |\n| wide cell text | x | middle text |";
+        let out = linked(md, "", 80);
+        assert_segs_match(&out, &[("a", "T-1"), ("b", "T-2"), ("c", "T-3")]);
+        let row = line_text(&out.lines[out.links[0].line]);
+        // Right-aligned `b` sits at the end of its column; centered `c` mid-column.
+        assert!(
+            row.contains("a              │     b │      c     "),
+            "{row:?}"
+        );
+
+        // Header cells keep their tags (and gain bold).
+        let head = linked("| [h](ticket:T-9) |\n|---|\n| x |", "", 80);
+        assert_segs_match(&head, &[("h", "T-9")]);
+        let style = style_at(&head.lines[0], head.links[0].col).unwrap();
+        assert!(
+            style
+                .add_modifier
+                .contains(Modifier::BOLD | Modifier::UNDERLINED)
+        );
+
+        // Ultra-narrow fallback (pipe-joined rows) still tracks columns.
+        let narrow = linked(
+            "| a | b | c | d |\n|---|---|---|---|\n| [x](ticket:T-1) | y | [z](ticket:T-2) | w |",
+            "",
+            6,
+        );
+        assert_segs_match(&narrow, &[("x", "T-1"), ("z", "T-2")]);
+    }
+
+    #[test]
+    fn leading_blank_trim_shifts_link_segments() {
+        let out = linked("&#32;\n\n[T-1](ticket:T-1)", "", 80);
+        assert_eq!(lines_text(&out.lines), vec!["T-1"]);
+        assert_segs_match(&out, &[("T-1", "T-1")]);
+        assert_eq!(out.links[0].line, 0);
+    }
+
+    #[test]
+    fn inline_linked_and_wrap_tagged_spans_apply_prefixes() {
+        let (spans, targets) = render_inline_markdown_linked(
+            "NEEDS YOUR INPUT [T-42](ticket:T-42)",
+            MarkdownOptions::default(),
+        );
+        assert_eq!(targets, vec!["T-42"]);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|t| t.span.content.as_ref())
+                .collect::<String>(),
+            "NEEDS YOUR INPUT T-42"
+        );
+        assert_eq!(spans.last().unwrap().link, Some(0));
+
+        let (lines, segs) =
+            wrap_tagged_spans(spans, vec![Span::raw("> ")], vec![Span::raw("  ")], 14);
+        assert_eq!(lines_text(&lines), vec!["> NEEDS YOUR", "  INPUT T-42"]);
+        assert_eq!(
+            segs,
+            vec![LinkSeg {
+                line: 1,
+                col: 8,
+                width: 4,
+                link: 0
+            }]
+        );
+        assert_eq!(seg_text(&lines, &segs[0]), "T-42");
+
+        // The untagged wrapper still reports plain spans.
+        let plain = render_inline_markdown("[T-42](ticket:T-42)", MarkdownOptions::default());
+        assert_eq!(spans_text(&plain), "T-42");
+    }
+
+    #[test]
+    fn block_style_overrides_list_marker_styles() {
+        let style = BlockStyle {
+            ordered_marker: Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+            bullet_marker: Style::default().fg(Color::Magenta),
+        };
+        let out = render_markdown_linked_styled(
+            "1. one\n\n- two",
+            "",
+            80,
+            MarkdownOptions::default(),
+            style,
+        );
+        assert_eq!(lines_text(&out.lines), vec!["1. one", "", "• two"]);
+        assert_eq!(out.lines[0].spans[0].style, style.ordered_marker);
+        assert_eq!(out.lines[2].spans[0].style, style.bullet_marker);
+
+        let default = linked("1. one", "", 80);
+        assert_eq!(default.lines[0].spans[0].style.fg, Some(Color::DarkGray));
+    }
+
+    #[test]
+    fn linked_lines_append_offsets_lines_and_links() {
+        let mut a = linked("[a](ticket:T-1)", "", 80);
+        a.push_line(Line::from("plain"));
+        a.append(linked("x\n\n[b](ticket:T-2)", "", 80));
+        assert_eq!(a.targets, vec!["T-1", "T-2"]);
+        assert_segs_match(&a, &[("a", "T-1"), ("b", "T-2")]);
+        assert_eq!(a.links[1].line, 4);
+        assert_eq!(a.links[1].link, 1);
+        assert!(
+            LinkedLines::from_lines(vec![Line::from("x")])
+                .links
+                .is_empty()
+        );
     }
 }
