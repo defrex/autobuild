@@ -54,6 +54,11 @@ We keep the existing `@defrex/autobuild` package name and `ab` bin entry, shippi
 - **`cargo binstall`:** Add `[package.metadata.binstall]` to `Cargo.toml` pointing at the GitHub Release tarball naming convention (zero extra CI cost).
 - **Standalone shell installer (`install.sh`) & Homebrew tap (`defrex/homebrew-tap`):** Pull the exact same GitHub Release tarballs and checksums; wired as a follow-up once the core GitHub Release + npm pipeline is verified.
 
+### 5. Companion Adapter Binaries
+- Companion binaries are built from the same workspace (`default-members`) and ship **inside the same artifacts** as `ab`, never as separate packages: every release tarball contains `ab` and `ab-tickets-github` (both `0755`), and every `@defrex/autobuild-<platform>` npm package contains `bin/ab` and `bin/ab-tickets-github`. `ab` resolves companions as siblings of its own executable, so both layouts work with no configuration.
+- `release.yml` verifies (`test -x`, `lipo` / static-musl `readelf`, `--version`), packages and extracts both binaries; `scripts/stage-npm-packages.mjs` stages the sibling companion next to each `ab` and fails strict mode when one is missing. Future companions (e.g. `ab-forge-github`) follow the same pattern.
+- **Known gap:** `cargo install --git` and `cargo binstall` install only the `ab` binary of the root `autobuild` package, so they do not deliver `ab-tickets-github`. Tarball and npm bundling remain mandatory; users of those channels who need `[tickets].source = "github"` must install the companion separately (e.g. from the release tarball) or point `[tickets].command` at it.
+
 ## Consequences
 
 - **Zero runtime friction in JS repos:** `bun`, `npm`, `pnpm`, `npx`/`bunx`, lockfile pinning, and `--ignore-scripts` all work out of the box with no `postinstall` network fetches.
@@ -66,4 +71,5 @@ We keep the existing `@defrex/autobuild` package name and `ab` bin entry, shippi
 - **Homebrew tap & `install.sh` automation:** Follow-up ticket once npm + GitHub Releases are live.
 - **`crates.io` & AUR (`autobuild-bin`):** Deferred until post-alpha stabilization.
 - **Skill version drift warning:** Detecting when a consuming repo's vendored `.agents/skills/ab-*` lag behind the installed `ab` binary version and prompting `ab init --overwrite-skills`.
+- **Companion binaries via `cargo install` / `cargo binstall`:** Follow-up ticket to deliver `ab-tickets-github` through the Rust channels (e.g. binstall `bin-dir` multi-binary metadata or a dedicated installable package).
 - **npm trusted publishing (OIDC):** Initial alpha publishing uses a granular `NPM_TOKEN` (max 90-day expiry) because npm trusted publishers can only be configured after the 5 package names exist; switch to OIDC trusted publishing once the first release establishes the packages.
