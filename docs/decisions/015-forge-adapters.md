@@ -51,7 +51,8 @@ Following [ADR 004](004-implementation-stack.md) and Autobuild 2.0's light-touch
   - Cleanup fails closed: any open turn defers it, and the Supervisor cancels or tombstones only its own turns.
   - Why: a crash between "merged" and cleanup must never silently lose an effect or post twice. Kernel- and Board-level fencing is cheaper to reason about than best-effort retries.
 - **Parent integration sync is fenced by a kernel lock (implementation decision, T-63):** fast-forwarding an active parent's worktree after a remote landing holds a per-run `worktree-write:<parent>` lease plus a worktree `flock` that the Git child inherits. So a Git child that outlives its executor (SIGKILL/SIGSTOP) still excludes every other parent writer: write-specialist launch and the local merge CLI. Exclusion never relies on pid liveness or TTLs. Any unsafe case (busy, held, dirty, diverged, offline) skips the sync and wakes the parent Lead with a `git pull --ff-only` instruction.
-  - Documented limits: a descendant that closes inherited fds, and the local-merge CLI path, whose own Git children do not inherit the lock.
+  - The local merge CLI into an active parent shares the same lock with every Git child of the merge (T-72): each child inherits the fd while the CLI keeps its own, so a CLI killed mid-merge still excludes parent writers until its Git child exits.
+  - Documented limits: a descendant that closes inherited fds (the local merge keeps repository hooks, so a hook descendant is its residual), and diagnostics that cannot name a hook descendant that escaped its group.
   - Details: [`design/forge.md`](../design/forge.md) §5.1.
 
 ### 4. Shared Internal GitHub Crate (`crates/ab-github`) & Companion Packaging
@@ -67,8 +68,6 @@ Following [ADR 004](004-implementation-stack.md) and Autobuild 2.0's light-touch
 - **Clean multi-style support:** Supports both autonomous Director-merged PRs and human-in-the-loop PR review workflows out of the box, with guaranteed deterministic cleanup whenever a PR lands.
 
 ## Deferred (`[OPEN]`)
-
-- **Local-merge Git children and the worktree lock:** the local merge CLI holds the parent worktree `flock` in-process, so its Git children do not inherit it. Extending inheritance to that path, as the parent sync does, is a follow-up.
 
 - **Out-of-process `pr.open` RPC:** Agents use `gh pr create` directly for richer descriptions and template support. An optional `pr.open` capability can be added additively to `ab-forge-protocol` later if non-`gh` forges (GitLab, Gitea, Forgejo) need a uniform creation CLI.
 - **Additional first-party forge adapters (GitLab, Gitea/Forgejo, Bitbucket):** Follow-up binaries speaking the same `ab-forge-protocol` NDJSON contract.

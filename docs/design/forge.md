@@ -341,7 +341,7 @@ When a remote PR landing targets an active parent Integration Branch (`ab/<paren
    - If it is held, the step releases the lease and retries in 5s.
    - A lock held for longer than 120s produces one deduplicated `@director` notice in `#escalations` naming the recorded holder. Autobuild never signals that pid itself.
 4. **Checks:** the parent worktree must be clean (otherwise `dirty`) and fast-forwardable (otherwise `diverged`).
-5. **Fence tx B:** renews the lease, then runs a bounded `git merge --ff-only` with hooks, auto-gc, maintenance and fsmonitor disabled. The `flock` fd is **inherited by the Git child**, and the executor closes its own copy after spawn. Then HEAD is read and verified.
+5. **Fence tx B:** renews the lease, then runs a bounded `git merge --ff-only` with hooks, auto-gc, maintenance and fsmonitor disabled. The `flock` fd is **inherited by the Git child**, and the executor closes its own copy after spawn (a hand-off). Then HEAD is read and verified. (The local merge into a parent instead *shares* the lock and keeps hooks enabled; see below.)
 6. **Publish**, in one fence tx:
    - **P-held:** used for `synced`, and for `dirty`, `diverged` and `git_failed`, which are reached after the lease was acquired. It re-verifies the Supervisor holder, the claim and the parent lease, records the result, and deletes the lease (holder-checked) in the same tx.
    - **P-free:** used for `busy`, `held`, `fetch_failed`, `missing_remote` and `unsupported`, which are reached before acquisition. It verifies only the Supervisor holder and the claim, and never touches another holder's parent lease.
@@ -354,9 +354,9 @@ When a remote PR landing targets an active parent Integration Branch (`ab/<paren
 
 **The worktree `flock` (R4-2)** is the kernel-level exclusion between the parent sync's Git child and every other parent-worktree writer:
 - the Supervisor takes it at write-specialist launch ([runtime.md](runtime.md) §2), holding it only across the launch tx;
-- the local merge CLI takes it while merging into a parent.
+- the local merge CLI takes it while merging into a parent and **shares** it with every Git child of that merge (T-72): each child inherits the fd (in the child only, own process group, no parent-death signal, the lock's diagnostics name the child while it runs) while the CLI keeps its own fd between children.
 
-Because the Git child inherits the lock, a Git child that outlives a SIGKILLed or SIGSTOPped executor still excludes writers until it exits. The lock never depends on executor liveness or a TTL. `WorktreeLock` drop closes the fd and never calls `LOCK_UN`, and the lock file is never unlinked. Pid, pgid and start time are written to the lock file only as diagnostics; contention is decided by `flock` alone.
+Because the Git child inherits the lock, a Git child that outlives a SIGKILLed or SIGSTOPped executor (the finalizer, or the local merge CLI) still excludes writers until it exits. The lock never depends on executor liveness or a TTL. `WorktreeLock` drop closes the fd and never calls `LOCK_UN`, and the lock file is never unlinked. Pid, pgid and start time are written to the lock file only as diagnostics; contention is decided by `flock` alone.
 
 **Fork-window grace (T-76).** Between a sibling thread's `fork` and its child's `exec`, the child briefly holds a copy of every fd of the process, including a `WorktreeLock` that process just dropped. Until the child execs, the old open file description keeps the `flock`, so the process can be refused by its own released lock:
 - the finalizer (step 3) and the local merge retry `flock` on the **same** freshly opened descriptor for a ~100ms grace (`FORK_WINDOW_GRACE`) before treating it as contention;
@@ -369,8 +369,9 @@ Contention is still decided by `flock` alone: there is no `LOCK_UN`, no unlink o
   - the finalizer retries in 5s, and if the previous holder's diagnostic `started_at` is older than the threshold it can post a false (deduplicated) stale-lock notice;
   - the local merge fails that call with an error (it does not escalate);
   - Supervisor admission can still escalate falsely if such a child spans two ticks.
-- A descendant of the Git child that closes its inherited fds and outlives Git is not excluded. Disabling hooks, auto-gc, maintenance and fsmonitor removes the known sources of such descendants.
-- The pre-existing local-merge CLI path holds the lock in-process, so its own Git children do not inherit it. If that CLI process dies, the lock is released even if a Git child survives. This was not widened here and is tracked as a follow-up.
+- A descendant of the Git child that closes its inherited fds and outlives Git is not excluded. For the parent ff, disabling hooks, auto-gc, maintenance and fsmonitor removes the known sources of such descendants. The local merge disables auto-gc, maintenance and fsmonitor but deliberately keeps the repository's hooks (it is the user's own landing merge), so a hook descendant that closes its fds or `setsid`s away is the documented residual there.
+- **Local merge CLI killed mid-merge:** its in-flight Git child keeps the lock until it exits. The orphaned child's stdout/stderr pipes have lost their reader, so a later write can kill it with SIGPIPE; exclusion still lasts exactly until it exits, Git's own `index.lock` protects integrity, and a later `ab merge approve` either re-merges ("Already up to date") or refuses on the in-progress or dirty state it finds.
+- **Local merge diagnostics after a descendant escapes:** a hook descendant that keeps the fd outlives the Git child that spawned it; when that child is reaped the diagnostics name the CLI again (`merge-local`, CLI pid), and after the CLI exits they name a dead pid while the lock stays held. Refusal messages cannot identify such a descendant, and stale-lock escalation only posts a notice naming the recorded holder; it never signals anything.
 - The lock serializes Autobuild writers only; it does not stop a human editing the worktree. It makes no claim of process-tree-wide exclusion.
 
 #### 5.1.7 Bounded Git
@@ -380,7 +381,15 @@ Contention is still decided by `flock` alone: there is no `LOCK_UN`, no unlink o
 - capture of the head and tail of each stream, capped at 64 KiB (8 MiB for `worktree list`);
 - drain joins bounded to 1s.
 
-Hook and fsmonitor policy: the parent ff and the target refresh's worktree ff run with `QUIET_GIT_CONFIG` (hooks, auto-gc, maintenance and fsmonitor disabled). Read-only cleanliness probes and `worktree remove` disable fsmonitor. Cleanup's `branch -D` keeps the repository's `reference-transaction` hook (it observes a real ref deletion) but bounded: a hung hook is killed with its group.
+Hook and fsmonitor policy: the parent ff and the target refresh's worktree ff run with `QUIET_GIT_CONFIG` (hooks, auto-gc, maintenance and fsmonitor disabled). Read-only cleanliness probes and `worktree remove` disable fsmonitor. Cleanup's `branch -D` keeps the repository's `reference-transaction` hook (it observes a real ref deletion) but bounded: a hung hook is killed with its group. The local merge into a parent (below) deliberately keeps the repository's hooks and disables only auto-gc, maintenance and fsmonitor.
+
+**Local merge into an active parent (T-72).** Every Git child of `merge_branch_locally_with_lock` (`show-ref`, `rev-parse`, `status`, `worktree list`/`prune`/`add`/`remove`, `merge`, `merge --abort`) runs through `run_bounded_sharing_lock`, the share-mode sibling of the parent ff's hand-off:
+- a probe-free command (`git -c gc.auto=0 -c maintenance.auto=false -c core.fsmonitor=false …`, the user's environment, no `core.sshCommand` probe: local operations need no SSH setup), so no hidden Git child runs outside the lock;
+- the child inherits the lock fd in the child only, gets its own process group and no parent-death signal; the CLI keeps its fd, and after each reap the diagnostics name the CLI again;
+- **locked-path limits:** 10s for probes and 10 minutes for `merge`, `merge --abort`, `worktree add` and `worktree remove` (room for the repository's hooks), with the usual group TERM→KILL on timeout; stdout is captured **completely** up to 64 MiB and parsed losslessly (`status -z` path bytes included). Output beyond the cap is an explicit "refusing to parse truncated output" error, never a parse of a prefix;
+- probe outcomes are decided in order: stopped, then timed out, then stdout overflow, and only then the exit code. A killed probe is never read as "missing", "not checked out" or "clean". An undecidable in-progress-operation probe (`MERGE_HEAD`/`REBASE_HEAD`/… with an exit other than 0/1) refuses the merge on both the locked and lock-free paths, and the locked branch-routing probe refuses on any failure rather than misrouting.
+
+An overflow or timeout in a **preflight** probe (`show-ref`, `rev-parse`, `worktree list`, `status`, before `git merge` runs) refuses the merge and changes nothing. One detected after `git merge` has started (the merge itself, the post-merge HEAD read, or the abort path's checks) reports an error and does not promise rollback: the message states whether the worktree was verified clean at the pre-merge HEAD, and recovery is the existing in-progress/dirty-state refusal plus an `ab merge approve` retry. The lock-free local merge (a target that is not an active parent, or non-Unix) is unchanged: unbounded `git` children with no timeout or capture cap.
 
 Cancellation is never folded into an outcome:
 - A stop requested before a child is spawned spawns nothing and reports `stopped`. A stop observed while a child runs kills its group and reports `stopped`.
@@ -430,7 +439,7 @@ Additional rules:
 - **`--method` / `--auto` on the local path (A10):** `--local` combined with either flag is a CLI conflict. When the local path is chosen implicitly (local provider, or no linked PR), the flags are ignored with a warning.
 - **Already merged:** on a build that is already `merged`, `approve` resumes an incomplete journal (`outcome = already_merged`, `resumed = true`) or reports the completed one as a successful no-op (exit 0, `outcome = already_merged`, `resumed = false`, SHA, kind and path from the journal; a pre-journal row reports `merged_sha: null`). The no-op posts nothing, takes no lease and runs no finalization. The Director/User check still applies. It never merges twice.
 - **JSON response (A9):** `merged_sha` is `null` for `queued` and for a forge landing with no known SHA. The response also carries `outcome` (`merged` | `queued` | `already_merged`), `path` (`local` | `forge`), `pr_number`, `merged_sha_kind`, `cleanup_deferred`, `resumed` and `warnings`.
-- **Local merge into a parent:** the local merge path takes the parent's `worktree-write:<parent>` lease and then the parent worktree `flock` (Unix). If the lock is held, it releases both the `merge:` and the parent lease and fails with an error naming the lock holder. The merge itself then delegates to `finalize_merged_build` ([runtime.md](runtime.md) §3).
+- **Local merge into a parent:** the local merge path takes the parent's `worktree-write:<parent>` lease and then the parent worktree `flock` (Unix). If the lock is held, it releases both the `merge:` and the parent lease and fails with an error naming the lock holder. Every Git child of the merge shares the lock (§5.1.6, §5.1.7), so a CLI killed mid-merge keeps parent writers out until its Git child exits. The merge itself then delegates to `finalize_merged_build` ([runtime.md](runtime.md) §3).
 
 ### 5.3 `ab merge complete <slug> [--force]`
 Manual Director/User fallback for a PR that merged externally while `ab up` was offline (or after a direct `gh pr merge`):
