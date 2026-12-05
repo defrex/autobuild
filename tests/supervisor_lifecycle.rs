@@ -590,3 +590,166 @@ fn ab_spawn_continues_only_the_latest_interrupted_job() {
     assert_eq!(updated.retry_of_job_id.as_deref(), Some(fresh.id.as_str()));
     assert_eq!(updated.retry_mode.as_deref(), Some("fresh_continuation"));
 }
+
+/// Acceptance (d): a runner that rejects the resume args fails the resumed turn (resume
+/// failure). The lineage gets exactly one `fresh_retry` that runs fresh with the original
+/// assignment, never escalates, and enqueues exactly one `specialist_done` once it ends.
+#[cfg(target_os = "linux")]
+#[test]
+fn rejected_resume_gets_exactly_one_fresh_retry_then_one_wake() {
+    let repo = TempDir::new().unwrap();
+    let side = TempDir::new().unwrap();
+    let root = repo.path().to_path_buf();
+    let d = side.path().display().to_string();
+    let script = side.path().join("fake-reject.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ntrap 'exit 143' TERM\n\
+             if [ \"$AB_ROLE\" != coder ]; then cat >/dev/null; exit 0; fi\n\
+             if [ -n \"$AB_RESUME_SESSION_ID\" ]; then\n\
+               cat >/dev/null\n\
+               echo resume >> {d}/attempts\n\
+               echo 'error: unknown session' >&2\n\
+               exit 3\n\
+             fi\n\
+             if [ -f {d}/first ]; then\n\
+               cat > {d}/retry.prompt\n\
+               echo fresh >> {d}/attempts\n\
+               exit 0\n\
+             fi\n\
+             cat >/dev/null\n\
+             echo 'ab-session-id: S-coder'\n\
+             touch {d}/first\n\
+             echo \"$$\" > {d}/coder.tmp && mv {d}/coder.tmp {d}/coder.ready\n\
+             sleep 1000 &\nwait\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    init_repo(
+        &root,
+        &format!(
+            "base_branch = \"main-v2\"\n\n[director]\nmode = \"interactive\"\n\n[runtime]\nturn_timeout_seconds = 300\npoll_interval_ms = 50\n\n[roles.default]\nrunner = \"cmd+resume:{}\"\n",
+            script.display()
+        ),
+    );
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let ticket = director
+        .ticket_create("Reject", "reject test", "ready", None)
+        .unwrap();
+    director.build_start(&ticket.id, Some("rej"), None).unwrap();
+    let job = director
+        .spawn_specialist("coder", "implement it", None, Some("rej"), false)
+        .unwrap();
+    let db = board_db_path(&root);
+
+    let run_supervisor = |root: std::path::PathBuf| {
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+            tx.send(sup.shutdown_signal()).unwrap();
+            sup.run()
+        });
+        (rx.recv().unwrap(), handle)
+    };
+
+    // Run 1: the coder captures its session, then shutdown interrupts it.
+    let (signal, handle) = run_supervisor(root.clone());
+    wait_for(&side.path().join("coder.ready"), Duration::from_secs(30));
+    let t0 = Instant::now();
+    loop {
+        let b = Board::open_and_init(&db).unwrap();
+        let sid: Option<String> = b
+            .conn()
+            .query_row(
+                "SELECT t.runner_session_id FROM turn_runs t
+                 JOIN specialist_jobs j ON j.turn_id = t.id WHERE j.id = ?1",
+                [&job.id],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        if sid.is_some() {
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "session never captured"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    signal.trigger(CancelReason::Shutdown);
+    handle.join().unwrap().unwrap();
+
+    // Run 2: the resume successor is rejected, then exactly one fresh retry succeeds.
+    let (signal, handle) = run_supervisor(root.clone());
+    let t0 = Instant::now();
+    let jobs = loop {
+        let b = Board::open_and_init(&db).unwrap();
+        let mut st = b
+            .conn()
+            .prepare(
+                "SELECT COALESCE(retry_mode, ''), status FROM specialist_jobs
+                 WHERE role = 'coder' ORDER BY created_at, rowid",
+            )
+            .unwrap();
+        let rows: Vec<(String, String)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        if rows
+            .iter()
+            .any(|(m, s)| m == "fresh_retry" && s == "completed")
+        {
+            break rows;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "fresh retry never completed: {rows:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    // Give a (wrong) second retry a chance to appear before asserting there is none.
+    thread::sleep(Duration::from_millis(300));
+    signal.trigger(CancelReason::Shutdown);
+    handle.join().unwrap().unwrap();
+
+    assert_eq!(
+        jobs,
+        vec![
+            ("".to_string(), "interrupted".to_string()),
+            ("resume".to_string(), "failed".to_string()),
+            ("fresh_retry".to_string(), "completed".to_string()),
+        ]
+    );
+    let attempts = fs::read_to_string(side.path().join("attempts")).unwrap();
+    assert_eq!(
+        attempts, "resume\nfresh\n",
+        "exactly one resume and one fresh attempt"
+    );
+    let retry_prompt = fs::read_to_string(side.path().join("retry.prompt")).unwrap();
+    assert!(retry_prompt.contains("implement it"), "{retry_prompt}");
+    assert!(!retry_prompt.contains("session resumed"));
+    let b = Board::open_and_init(&db).unwrap();
+    let done: i64 = b
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM wakes WHERE reason = 'specialist_done'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(done, 1, "one wake, only after the lineage ends");
+    let escalations: i64 = b
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE channel_id = 'escalations'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(escalations, 0, "a resume failure never escalates");
+}
