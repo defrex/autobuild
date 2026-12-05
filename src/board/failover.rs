@@ -134,6 +134,30 @@ impl Board {
         Ok(n == 1)
     }
 
+    /// Atomic outcome for a coordinator turn (`lead:<slug>` or reactive `director`) that
+    /// supervisor shutdown interrupted (ADR 009; tester #772 G1). Like `Superseded` but silent:
+    /// finish the turn run (ownership check), requeue the claimed wakes, and release the
+    /// holder-checked turn lease. No override row, hold, timer, notice, or escalation is written,
+    /// and cursors are left alone so the next `ab up` replays the same input on the same
+    /// selection. Returns `false` if the turn run was already finished (nothing written).
+    pub fn turn_interrupted_by_shutdown(
+        &mut self,
+        completion: &TurnCompletion<'_>,
+        wake_ids: &[i64],
+        lease_key: &str,
+        lease_holder: &str,
+    ) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self.write_tx()?;
+        if !Self::finish_turn_run_if_open_tx(&tx, completion, &now)? {
+            return Ok(false);
+        }
+        Self::requeue_running_wakes_tx(&tx, wake_ids)?;
+        Self::release_lease_tx(&tx, lease_key, Some(lease_holder))?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Atomic failed-`lead` outcome: finish the turn run (ownership check), post the
     /// `#escalations` message (mentions suppressed; default routing wakes `director` with reason
     /// `lead_turn_failed`) unless the build already finished, complete the claimed wakes, and
@@ -914,5 +938,93 @@ mod tests {
             LeadFailureOutcome::AlreadyHandled
         );
         assert_eq!(snapshot(&board), after);
+    }
+
+    #[test]
+    fn shutdown_interruption_requeues_silently_and_idempotently() {
+        // Director primary, Director fallback attempt, and lead: each is closed, its wakes
+        // requeued and its lease released, with NO override/hold/timer/message/escalation.
+        for case in ["director_primary", "director_fallback", "lead"] {
+            let (_d, mut board) = temp_board();
+            let (turn, ids, lease) = match case {
+                "director_primary" => {
+                    let l = primary_no_override(&mut board);
+                    (l.turn_id, l.wake_ids, LEASE)
+                }
+                "director_fallback" => {
+                    let l = fallback_attempt(&mut board);
+                    (l.turn_id, l.wake_ids, LEASE)
+                }
+                _ => {
+                    let (t, ids) = lead_setup(&mut board, "x");
+                    (t, ids, "turn:lead:x")
+                }
+            };
+            let overrides_before: Vec<(String, Vec<String>)> = snapshot(&board)
+                .into_iter()
+                .filter(|(t, _)| {
+                    matches!(
+                        t.as_str(),
+                        "runner_overrides" | "counters" | "timers" | "messages"
+                    )
+                })
+                .collect();
+            let c = TurnCompletion {
+                turn_id: &turn,
+                exit_code: -1,
+                duration_ms: 5,
+                transcript_path: None,
+                usage: None,
+            };
+            assert!(
+                board
+                    .turn_interrupted_by_shutdown(&c, &ids, lease, HOLDER)
+                    .unwrap(),
+                "{case}"
+            );
+            let tr = board.get_turn_run(&turn).unwrap().unwrap();
+            assert!(tr.ended_at.is_some(), "{case}: turn run closed");
+            assert_eq!(tr.exit_code, Some(-1), "{case}");
+            assert_eq!(
+                count(
+                    &board,
+                    "SELECT COUNT(*) FROM wakes WHERE status = 'pending'"
+                ),
+                ids.len() as i64,
+                "{case}: wakes requeued"
+            );
+            assert_eq!(
+                count(
+                    &board,
+                    "SELECT COUNT(*) FROM wakes WHERE status <> 'pending'"
+                ),
+                0,
+                "{case}: no wake consumed or added"
+            );
+            assert!(board.get_active_lease(lease).unwrap().is_none(), "{case}");
+            assert!(board.director_fallback_hold().unwrap().is_none(), "{case}");
+            let overrides_after: Vec<(String, Vec<String>)> = snapshot(&board)
+                .into_iter()
+                .filter(|(t, _)| {
+                    matches!(
+                        t.as_str(),
+                        "runner_overrides" | "counters" | "timers" | "messages"
+                    )
+                })
+                .collect();
+            assert_eq!(
+                overrides_after, overrides_before,
+                "{case}: nothing else written"
+            );
+
+            let after = snapshot(&board);
+            assert!(
+                !board
+                    .turn_interrupted_by_shutdown(&c, &ids, lease, HOLDER)
+                    .unwrap(),
+                "{case}: already handled"
+            );
+            assert_eq!(snapshot(&board), after, "{case}");
+        }
     }
 }

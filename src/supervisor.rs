@@ -1105,9 +1105,21 @@ impl Supervisor {
         let repo_root = self.repo_root.clone();
         let timeout_seconds = req.timeout_seconds;
         let slug = build.slug.clone();
+        let registry = Arc::clone(&self.process_registry);
         thread::spawn(move || {
             let res = run_headless_turn(&req);
+            let interrupted = shutdown_interrupted(&res, &registry);
             match Board::open_and_init(&db_path_clone) {
+                Ok(mut b) if interrupted => record_shutdown_interruption(
+                    &mut b,
+                    &log_sink,
+                    &target,
+                    &turn_run.id,
+                    &res,
+                    &wake_ids,
+                    &lease_key,
+                    &lease_holder,
+                ),
                 Ok(mut b) => {
                     // Lead cursor behaviour is unchanged: any turn that ran advances it (before
                     // the turn lease is released, so the next Lead turn never re-reads).
@@ -1325,9 +1337,21 @@ impl Supervisor {
         // [D6] In-flight turns keep the fallback/cooldown they launched with.
         let fallback = self.config.director.fallback.clone();
         let cooldown_seconds = self.config.director.fallback_cooldown_seconds;
+        let registry = Arc::clone(&self.process_registry);
         thread::spawn(move || {
             let res = run_headless_turn(&req);
+            let interrupted = shutdown_interrupted(&res, &registry);
             match Board::open_and_init(&db_path_clone) {
+                Ok(mut b) if interrupted => record_shutdown_interruption(
+                    &mut b,
+                    &log_sink,
+                    &target,
+                    &turn_run.id,
+                    &res,
+                    &wake_ids,
+                    &lease_key,
+                    &lease_holder,
+                ),
                 Ok(mut b) => match turn_failure(&res, timeout_seconds, &repo_root, &transcript_rel)
                 {
                     None => {
@@ -1782,6 +1806,45 @@ fn run_ticket_watch_loop(
     }
 }
 
+/// `true` when a coordinator turn was interrupted by supervisor shutdown rather than failing on
+/// its own: the runner observed the leader's exit (or kill) after `begin_shutdown`, or the launch
+/// itself errored while the registry was closing. Exit `-1` alone never qualifies, so a crash
+/// before shutdown still fails over / escalates.
+fn shutdown_interrupted(res: &Result<TurnOutput>, registry: &TurnProcessRegistry) -> bool {
+    match res {
+        Ok(out) => out.shutdown_interrupted,
+        Err(_) => registry.is_closing(),
+    }
+}
+
+/// Records a shutdown-interrupted coordinator turn like `Superseded`, but silently: the turn run
+/// is closed, its claimed wakes are requeued and the turn lease is released in one transaction.
+/// No override, hold, timer, notice, or escalation is written and cursors are not advanced.
+#[allow(clippy::too_many_arguments)]
+fn record_shutdown_interruption(
+    b: &mut Board,
+    log_sink: &SupervisorLogSink,
+    target: &str,
+    turn_id: &str,
+    res: &Result<TurnOutput>,
+    wake_ids: &[i64],
+    lease_key: &str,
+    lease_holder: &str,
+) {
+    let completion = TurnFailureInfo::shutdown_completion(turn_id, res);
+    match with_retries(|| {
+        b.turn_interrupted_by_shutdown(&completion, wake_ids, lease_key, lease_holder)
+    }) {
+        Ok(_) => log_sink.log(format!(
+            "[ab up] `{target}` turn `{turn_id}` interrupted by shutdown; requeued {} wake(s)",
+            wake_ids.len()
+        )),
+        Err(err) => log_sink.log(format!(
+            "[ab up] failed to record shutdown interruption for `{target}` turn `{turn_id}`: {err:#}"
+        )),
+    }
+}
+
 /// Facts about an unsuccessful turn (any non-success: launch error, non-zero exit, timeout).
 struct TurnFailureInfo {
     status: String,
@@ -1790,6 +1853,13 @@ struct TurnFailureInfo {
 
 impl TurnFailureInfo {
     fn completion<'a>(&self, turn_id: &'a str, res: &'a Result<TurnOutput>) -> TurnCompletion<'a> {
+        Self::shutdown_completion(turn_id, res)
+    }
+
+    fn shutdown_completion<'a>(
+        turn_id: &'a str,
+        res: &'a Result<TurnOutput>,
+    ) -> TurnCompletion<'a> {
         match res {
             Ok(out) => TurnCompletion {
                 turn_id,

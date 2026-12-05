@@ -2209,3 +2209,268 @@ fn status_surfaces_active_overrides_pending_rows_and_fallback_hold() {
     assert_eq!(dir["pending_ttl_seconds"], 1800);
     assert_eq!(js["director_fallback_hold"]["timer_id"], "tmr_s");
 }
+
+// --- G1/G2: supervisor shutdown interrupts, it does not fail ---------------------------------
+
+/// Runs `run_until_shutdown` with the flag already set: the loop is skipped and only the
+/// teardown (begin_shutdown, SIGTERM, SIGKILL stragglers, wait for workers) executes.
+fn shutdown_now(sup: &mut Supervisor) {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    sup.run_until_shutdown(Arc::new(AtomicBool::new(true)))
+        .unwrap();
+    assert_eq!(
+        sup.active_count(),
+        0,
+        "workers recorded before shutdown returned"
+    );
+    assert!(sup.process_registry().is_empty());
+}
+
+/// Ticks (without waiting for idleness) until `path` exists, i.e. the turn is in flight.
+fn tick_until_file(sup: &mut Supervisor, path: &Path, what: &str) {
+    let start = Instant::now();
+    while !path.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "timed out waiting for: {what}"
+        );
+        sup.tick_once().unwrap();
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn open_turn_runs(board: &Board) -> i64 {
+    board
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM turn_runs WHERE ended_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn all_pending(w: &[(String, String)]) -> bool {
+    !w.is_empty() && w.iter().all(|(_, status)| status == "pending")
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_during_director_primary_turn_requeues_without_failover() {
+    let side = TempDir::new().unwrap();
+    let started = side.path().join("started");
+    let release = side.path().join("release");
+    let fb_ran = side.path().join("fb_ran");
+    let (_tmp, root, user) = setup_repo(&reactive_config(
+        &format!(
+            "sh:cat >/dev/null; touch {s}; [ -f {r} ] && exit 0; sleep 300",
+            s = started.display(),
+            r = release.display()
+        ),
+        Some(&format!("sh:cat >/dev/null; touch {}", fb_ran.display())),
+        "fallback_after_seconds = 120",
+    ));
+    user.msg_post("general", "@director shutdown-primary", None, &[])
+        .unwrap();
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    tick_until_file(&mut sup, &started, "primary turn in flight");
+    shutdown_now(&mut sup);
+
+    let board = open_board(&root);
+    let turns = director_turns(&board);
+    assert_eq!(turns.len(), 1, "{turns:?}");
+    assert!(turns[0].ended_at.is_some(), "turn run closed");
+    assert!(
+        board.list_runner_overrides(true).unwrap().is_empty(),
+        "no FailedOver pending row"
+    );
+    assert!(board.director_fallback_hold().unwrap().is_none());
+    assert!(pending_director_timers(&board).is_empty());
+    assert!(
+        general_system_notices(&board).is_empty(),
+        "no notice: {:?}",
+        general_system_notices(&board)
+    );
+    assert!(all_pending(&wakes(&board, "director")), "wakes requeued");
+    assert!(board.get_active_lease("turn:director").unwrap().is_none());
+    assert_eq!(board.get_cursor("director", "general").unwrap(), 0);
+    assert!(!fb_ran.exists());
+
+    // The next `ab up` replays the same input on the primary.
+    fs::write(&release, "").unwrap();
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    tick_until(
+        &mut sup,
+        &root,
+        |b| director_turns(b).len() == 2 && director_turns(b)[1].ended_at.is_some(),
+        "primary retry after restart",
+    );
+    let turns = director_turns(&board);
+    assert_eq!(turns[1].override_scope, None);
+    assert_eq!(turns[1].exit_code, Some(0));
+    assert!(!fb_ran.exists());
+    assert!(
+        wakes(&board, "director")
+            .iter()
+            .all(|(_, status)| status != "pending")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_during_director_fallback_turn_requeues_without_giving_up() {
+    let side = TempDir::new().unwrap();
+    let fb_started = side.path().join("fb_started");
+    let (_tmp, root, user) = setup_repo(&reactive_config(
+        PRIMARY_FAIL,
+        Some(&format!(
+            "sh:cat >/dev/null; touch {}; sleep 300",
+            fb_started.display()
+        )),
+        "fallback_cooldown_seconds = 900",
+    ));
+    user.msg_post("general", "@director shutdown-fallback", None, &[])
+        .unwrap();
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    tick_until_file(&mut sup, &fb_started, "fallback turn in flight");
+    let board = open_board(&root);
+    let notices_before = general_system_notices(&board);
+    let overrides_before = format!("{:?}", board.list_runner_overrides(true).unwrap());
+    assert_eq!(board.list_runner_overrides(true).unwrap().len(), 1);
+    shutdown_now(&mut sup);
+
+    let turns = director_turns(&board);
+    assert_eq!(turns.len(), 2, "{turns:?}");
+    assert_eq!(turns[1].override_scope.as_deref(), Some("director"));
+    assert!(turns[1].ended_at.is_some(), "fallback turn run closed");
+    assert_eq!(
+        general_system_notices(&board),
+        notices_before,
+        "no 'Director is down' notice"
+    );
+    assert!(board.director_fallback_hold().unwrap().is_none(), "no hold");
+    assert!(pending_director_timers(&board).is_empty(), "no timer");
+    assert_eq!(
+        format!("{:?}", board.list_runner_overrides(true).unwrap()),
+        overrides_before,
+        "system fallback row untouched"
+    );
+    assert!(all_pending(&wakes(&board, "director")), "wakes requeued");
+    assert!(board.get_active_lease("turn:director").unwrap().is_none());
+    assert_eq!(open_turn_runs(&board), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_during_lead_turn_requeues_without_escalation() {
+    let side = TempDir::new().unwrap();
+    let started = side.path().join("started");
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    write_config(
+        &root,
+        &format!(
+            "{BASE_CONFIG}[roles.lead]\nrunner = 'sh:cat >/dev/null; touch {}; sleep 300'\n",
+            started.display()
+        ),
+    );
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let t = director.ticket_create("Sl", "Spec", "ready", None).unwrap();
+    director.build_start(&t.id, Some("sl"), None).unwrap();
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    tick_until_file(&mut sup, &started, "lead turn in flight");
+    shutdown_now(&mut sup);
+
+    let board = open_board(&root);
+    assert!(escalations(&board).is_empty(), "{:?}", escalations(&board));
+    assert!(
+        !wakes(&board, "director")
+            .iter()
+            .any(|(reason, _)| reason == "lead_turn_failed")
+    );
+    assert!(all_pending(&wakes(&board, "lead:sl")), "lead wake requeued");
+    assert!(board.get_active_lease("turn:lead:sl").unwrap().is_none());
+    assert_eq!(open_turn_runs(&board), 0);
+}
+
+/// G2: SIGTERM to a real `ab up --no-tui` takes the same teardown and G1 path as Ctrl-C.
+#[cfg(unix)]
+#[test]
+fn sigterm_to_ab_up_tears_down_turn_groups_and_requeues_lead_turn() {
+    struct KillChild(std::process::Child);
+    impl Drop for KillChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let side = TempDir::new().unwrap();
+    let pid_file = side.path().join("pid");
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    write_config(
+        &root,
+        &format!(
+            "{BASE_CONFIG}[roles.lead]\nrunner = 'sh:cat >/dev/null; sleep 300 & echo $! > {p}.tmp && mv {p}.tmp {p}; wait'\n",
+            p = pid_file.display()
+        ),
+    );
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let t = director.ticket_create("St", "Spec", "ready", None).unwrap();
+    director.build_start(&t.id, Some("st"), None).unwrap();
+
+    let mut up = KillChild(
+        isolated_ab_cmd(&root, "user")
+            .args(["up", "--no-tui"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn ab up"),
+    );
+    wait_until(
+        Duration::from_secs(30),
+        || fs::read_to_string(&pid_file).is_ok_and(|s| s.trim().parse::<u32>().is_ok()),
+        "lead descendant pid file",
+    );
+    let pid: u32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let st = Command::new("kill")
+        .args(["-TERM", &up.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let start = Instant::now();
+    let status = loop {
+        if let Some(s) = up.0.try_wait().unwrap() {
+            break s;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "ab up did not exit on SIGTERM"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "graceful exit on SIGTERM: {status:?}");
+    wait_until(
+        Duration::from_secs(10),
+        || pid_terminated(pid),
+        "turn-group descendant terminated (no orphan)",
+    );
+
+    let board = open_board(&root);
+    assert_eq!(open_turn_runs(&board), 0, "no open turn_run");
+    assert!(
+        board.get_active_lease("turn:lead:st").unwrap().is_none(),
+        "no stale turn lease"
+    );
+    assert!(escalations(&board).is_empty(), "{:?}", escalations(&board));
+    assert!(all_pending(&wakes(&board, "lead:st")), "lead wake requeued");
+}

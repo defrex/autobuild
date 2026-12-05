@@ -63,6 +63,11 @@ pub struct TurnOutput {
     pub transcript_rel_path: String,
     pub tail_excerpt: String,
     pub usage: TurnUsage,
+    /// The turn did not succeed and supervisor shutdown (`TurnProcessRegistry::begin_shutdown`)
+    /// had already begun when the leader's exit (or its kill) was observed. Callers treat such a
+    /// turn as interrupted, not failed: no failover, escalation, or notice; wakes are requeued.
+    /// A leader that exited before shutdown began is never marked, so real crashes still fail.
+    pub shutdown_interrupted: bool,
 }
 
 pub fn prepend_self_to_path() -> String {
@@ -637,6 +642,10 @@ fn run_headless_turn_with_writer<W: Write + Send + 'static>(
         }
     }
 
+    // Shutdown attribution is decided at the moment the leader's exit (or its kill) is observed:
+    // a leader that exited before `begin_shutdown` keeps its ordinary failure semantics.
+    let shutdown_at_exit = proc.shutdown_since().is_some();
+
     // Bounded pipe drain. After a group kill, readers get a short grace. After a normal leader
     // exit, descendants may still hold the pipes: wait for EOF only until the turn deadline (or,
     // once supervisor shutdown has begun, until `shutdown start + PIPE_DRAIN_GRACE`), then kill
@@ -758,6 +767,7 @@ fn run_headless_turn_with_writer<W: Write + Send + 'static>(
     Ok(TurnOutput {
         exit_code,
         timed_out,
+        shutdown_interrupted: shutdown_at_exit && (timed_out || exit_code != 0),
         duration_ms,
         transcript_rel_path: rel_log,
         tail_excerpt,
@@ -3667,6 +3677,77 @@ echo "OK:${{#p_arg}}"
         assert_eq!(out.exit_code, 124);
         assert_terminated(pid, Duration::from_secs(5));
         assert!(registry.is_empty(), "entry removed after a timed-out turn");
+    }
+
+    /// G1: `shutdown_interrupted` is decided when the leader's exit is observed. A turn killed by
+    /// shutdown is marked; a leader that already failed before shutdown began is not, even when
+    /// shutdown later cuts the pipe drain of its lingering descendant.
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_interrupted_marks_only_exits_observed_after_shutdown_began() {
+        // Killed by shutdown mid-turn.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let registry = TurnProcessRegistry::new();
+        let mut req = sh_req(tmp.path(), "trn_sd_kill", "sleep 30".into(), 30);
+        req.process_registry = Some(Arc::clone(&registry));
+        let r = Arc::clone(&registry);
+        let stopper = thread::spawn(move || {
+            let start = Instant::now();
+            while r.is_empty() && start.elapsed() < Duration::from_secs(10) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            thread::sleep(Duration::from_millis(100));
+            r.begin_shutdown();
+        });
+        let out = run_headless_turn(&req).unwrap();
+        stopper.join().unwrap();
+        assert!(!out.timed_out);
+        assert_ne!(out.exit_code, 0);
+        assert!(out.shutdown_interrupted, "killed by shutdown");
+
+        // Crashed (exit 3) before shutdown; a descendant keeps the pipe open until shutdown.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pid_file = tmp.path().join("bg.pid");
+        let registry = TurnProcessRegistry::new();
+        let mut req = sh_req(
+            tmp.path(),
+            "trn_sd_crash",
+            format!(
+                "{} exit 3",
+                recording_descendant(&pid_file, "", "exec sleep 30")
+            ),
+            30,
+        );
+        req.process_registry = Some(Arc::clone(&registry));
+        let r = Arc::clone(&registry);
+        let pf = pid_file.clone();
+        let stopper = thread::spawn(move || {
+            let desc = wait_for_pid_file(&pf, Duration::from_secs(10));
+            // Well after the leader's `exit 3` has been observed (25 ms poll slices).
+            thread::sleep(Duration::from_millis(500));
+            r.begin_shutdown();
+            desc
+        });
+        let out = run_headless_turn(&req).unwrap();
+        let desc = stopper.join().unwrap();
+        let pid = desc.pid;
+        let _guard = KillOnDrop::new(desc);
+        assert_eq!(out.exit_code, 3);
+        assert!(
+            !out.shutdown_interrupted,
+            "a real crash keeps failure semantics"
+        );
+        assert_terminated(pid, Duration::from_secs(5));
+
+        // A launch after shutdown began never runs.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let registry = TurnProcessRegistry::new();
+        registry.begin_shutdown();
+        let mut req = sh_req(tmp.path(), "trn_sd_ok", "exit 0".into(), 30);
+        req.process_registry = Some(Arc::clone(&registry));
+        // Registration is refused once closing, so the launch itself errors (the supervisor maps
+        // an Err while the registry is closing to "interrupted").
+        assert!(run_headless_turn(&req).is_err());
     }
 
     #[cfg(unix)]
