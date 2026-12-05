@@ -151,7 +151,7 @@ The adapter validates its config and replies:
 |---|---|---|
 | `initialize` | `{ protocol_version, repo_root, base_branch, config }` | `{ protocol_version, name, version, capabilities, warnings }` |
 | `ticket.list` | `{ status?: string, include_closed?: bool }` | `{ tickets: Ticket[], diagnostics: string[] }` |
-| `ticket.get` | `{ id: string }` | `{ ticket: Ticket \| null, diagnostics: string[] }` |
+| `ticket.get` | `{ id: string }` | `{ ticket: Ticket \| null, diagnostics: string[], resolved_id?: string }` |
 | `ticket.create` | `{ title, body, status, target_branch?, labels?, priority?, assignees?, blocked_by?, kind?, parent_id? }` | `{ ticket: Ticket, diagnostics: string[] }` |
 | `ticket.update` | `{ id, title?, body?, status?, target_branch?, labels?, priority?, assignees?, kind?, parent_id? }` (explicit `null` clears nullable fields such as `parent_id`) | `{ ticket: Ticket, diagnostics: string[] }` |
 | `ticket.add_blocker` | `{ id: string, blocker_id: string }` | `{ ticket: Ticket }` |
@@ -169,6 +169,8 @@ The adapter validates its config and replies:
 - `-32005`: `rate_limited` (includes `data.retry_after_seconds` when known)
 - `-32006`: `upstream_error` (transient network / 5xx error)
 
+**`ticket.get` `resolved_id`:** optional and adapter-owned: the canonical ID the adapter parsed the requested `id` to (for example `5` → `#5`). It may be present when `ticket` is `null` (missing issue, pull request) so core can name the canonical ID in not-found messages. Core treats it as opaque display text and never normalizes IDs itself; when it is absent, or the adapter answers `-32001`, core shows the ID as typed.
+
 ### 3.3 Streaming Push Notifications (Adapter → Core)
 
 While watching (`watch.start` active), the adapter pushes JSON-RPC notifications (no `id` field) on `stdout`:
@@ -181,6 +183,8 @@ While watching (`watch.start` active), the adapter pushes JSON-RPC notifications
   - Emitted when a ticket is deleted, transferred out of scope, or quarantined (e.g., malformed multi-state labels). Applies the same `source = 'local'` protection and FK-pinned `closed` handling (preserving `updated_at`) as snapshot pruning.
 - **`event.diagnostic`**: `{ level: "info" | "warn" | "error", code: string, message: string }`
   - Emitted for operational issues (malformed labels, stale reopen past timeline window, unassigned ready issues under `ready_assignee`, rate-limit cooldown entered/cleared).
+
+A notification that fails protocol decoding is logged as a watch protocol error and skipped; the session continues. The error names the event method and, when available, the ticket ID (`event.ticket_upserted` / `event.ticket_removed`) or the failing entry index and ID (`event.snapshot`; any undecodable entry rejects the whole snapshot). The quoted ID has control characters stripped and is capped at 120 characters; the rest of the message is the decoder's text and may quote other adapter-supplied strings. This decode step is separate from the mirror's semantic validation above (unknown `status`/`priority`/`kind`), which skips individual entries.
 
 Because push delivery is strictly decoupled from how events are discovered, a polling adapter (GitHub Issues today) and a future webhook/server-pushed adapter use the exact same protocol.
 
@@ -375,7 +379,13 @@ When a ticket transitions into eligible **`ready`** state (either via `ab ticket
 - **CLI (`ab ticket`):**
   - `ab ticket create <title> [--body <text>] [--status triage|icebox|ready|...] [--target <branch>] [--label <l>...] [--priority urgent|high|normal|low] [--assignee <u>...] [--kind work|node] [--parent <id>] [--blocked-by <id>...]` (`--priority` and `--kind` are optional and omitted on the wire unless explicitly provided, defaulting locally to `normal` / `work` so plain creation succeeds against adapters declaring `priority: false` or `integration_tree: false`)
   - `ab ticket list [--status <status>] [--all]` (default omits `done`/`closed`; `--status icebox` lists parked items cleanly)
-  - `ab ticket show <id>` (displays status, priority, labels, assignees, blockers, kind/parent, external URL, and body)
+  - `ab ticket show <id>` (displays status, priority, labels, assignees, blockers, kind/parent, external URL, and body). A missing ticket exits nonzero with `ticket not found: <id>`, naming the adapter's `resolved_id` when it supplies one (e.g. `#999` for `ab ticket show 999`).
+  - **Adapter diagnostics:** `ticket.list` / `ticket.get` `diagnostics` are always printed to stderr, one `warning: ticket adapter: <text>` line each, before any stdout, in both human and `--json` modes. Control characters are stripped for the terminal; text is not truncated. (Diagnostics from create/update/block/unblock and `ab build start` are not yet surfaced.)
+  - **`--json` shapes:** both commands print an envelope that carries the raw diagnostics:
+    - `ab ticket list --json` → `{"tickets": [Ticket, ...], "diagnostics": [string, ...]}`
+    - `ab ticket show <id> --json` → `{"ticket": Ticket | null, "diagnostics": [string, ...]}`. A missing ticket prints `{"ticket": null, "diagnostics": [...]}` and still exits nonzero. Transport and other adapter errors print no JSON.
+    - The local source always reports `"diagnostics": []`.
+    - **Migration (T-43; previously a bare array / bare ticket):** `ab ticket list --json | jq '.tickets[]'` (was `jq '.[]'`); `ab ticket show <id> --json | jq '.ticket'` (was `jq '.'`).
   - `ab ticket update <id> [--title ...] [--body ...] [--status ...] [--target ...] [--labels <csv>] [--priority ...] [--assignees <csv>] [--kind work|node] [--parent <id> | --clear-parent]`
   - `ab ticket block <id> --by <blocker_id>` / `ab ticket unblock <id> --by <blocker_id>`
   - `ab ticket validate` (and `ab init --validate`): invokes `ticket.validate` on the configured adapter and prints actionable errors/warnings.

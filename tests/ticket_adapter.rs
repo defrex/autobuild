@@ -1248,6 +1248,20 @@ intake_wake = true
     // NB1: Emit an oversized (>64 MiB) line followed immediately by #16 -> logs ProtocolError
     // AND processes #16 on the exact same watch session without restarting!
     append_jsonl(&events_file, &json!({ "kind": "oversized" }));
+    // T-43: a malformed upsert (missing `status`) is logged naming the event and ticket, and
+    // the session keeps going.
+    append_jsonl(
+        &events_file,
+        &json!({
+            "method": "event.ticket_upserted",
+            "params": {
+                "ticket": {
+                    "id": "#7", "title": "Missing status", "target_branch": "main-v2",
+                    "created_at": "2026-12-01T00:01:00Z", "updated_at": "2026-12-01T00:03:00Z"
+                }
+            }
+        }),
+    );
     append_jsonl(
         &events_file,
         &json!({
@@ -1282,6 +1296,19 @@ intake_wake = true
     assert!(
         logs.iter().any(|l| l.contains("oversized NDJSON line")),
         "expected oversized line protocol error in logs: {logs:?}"
+    );
+    assert!(
+        logs.iter().any(|l| l.contains("protocol error")
+            && l.contains("`event.ticket_upserted` for ticket \"#7\"")
+            && l.contains("status")),
+        "expected contextual decode error for #7 in logs: {logs:?}"
+    );
+    assert!(
+        svc.open_board()
+            .unwrap()
+            .get_ticket("#7")
+            .unwrap()
+            .is_none()
     );
     // Adapter did NOT restart across the oversized line (still only 1 `watch.start` in trace!)
     let trace_before_crash = fs::read_to_string(&trace_file).unwrap();
@@ -1629,4 +1656,196 @@ fn cli_validate_returns_promptly_when_adapter_descendant_holds_pipes() {
         "stderr: {stderr}"
     );
     assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+}
+
+/// T-43 items 3 + 5: `ab ticket list/show` surface adapter diagnostics on stderr (sanitized,
+/// untruncated) and in the `--json` envelope; missing tickets print the structured envelope,
+/// name the adapter's canonical id and exit nonzero; real adapter errors stay plain errors.
+#[test]
+fn cli_ticket_list_show_diagnostics_and_canonical_missing_ids() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let state_file = root.join("adapter-state.json");
+    let configure = |extra: &[&str]| {
+        let cmd = adapter_cmd_args(&state_file, extra);
+        write_config(
+            &root,
+            &format!(
+                "base_branch = \"main-v2\"\n\n[tickets]\nsource = \"command\"\ncommand = {}\n",
+                toml_string_array(&cmd)
+            ),
+        );
+    };
+    let run = |args: &[&str]| {
+        let out = ab_cmd(&ab_bin(), &root).args(args).output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let warning_lines = |stderr: &str| -> Vec<String> {
+        stderr
+            .lines()
+            .filter(|l| l.starts_with("warning: ticket adapter: "))
+            .map(str::to_string)
+            .collect()
+    };
+
+    configure(&[]);
+    let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    svc.init(false).unwrap();
+
+    // Empty list: human `(no tickets)`, JSON envelope with empty arrays.
+    let (code, stdout, stderr) = run(&["ticket", "list"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout.trim(), "(no tickets)");
+    assert!(warning_lines(&stderr).is_empty(), "{stderr}");
+    let (code, stdout, _) = run(&["--json", "ticket", "list"]);
+    assert_eq!(code, Some(0));
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v, json!({"tickets": [], "diagnostics": []}));
+
+    let t1 = svc
+        .ticket_create_with_options(
+            "First",
+            "spec",
+            "ready",
+            None,
+            CreateTicketOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(t1.id, "#1");
+
+    // Successful show without diagnostics: no warning line, `diagnostics == []`.
+    let (code, stdout, stderr) = run(&["--json", "ticket", "show", "1"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["ticket"]["id"], "#1");
+    assert_eq!(v["diagnostics"], json!([]));
+    assert!(warning_lines(&stderr).is_empty(), "{stderr}");
+
+    // Missing ticket (null get): canonical id from `resolved_id`, structured JSON, exit 1.
+    let (code, stdout, stderr) = run(&["ticket", "show", "999"]);
+    assert_eq!(code, Some(1));
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("ticket not found: #999"), "{stderr}");
+    let (code, stdout, stderr) = run(&["--json", "ticket", "show", "999"]);
+    assert_eq!(code, Some(1));
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v, json!({"ticket": null, "diagnostics": []}));
+    assert!(stderr.contains("ticket not found: #999"), "{stderr}");
+    // Service API keeps its error contract.
+    let err = svc.ticket_show("999").unwrap_err();
+    assert_eq!(err.to_string(), "ticket not found: #999");
+
+    // `build start` names the canonical id too.
+    let err = svc.build_start("999", None, None).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("ticket not found: #999"),
+        "{err:#}"
+    );
+
+    // Diagnostics: list + get, including a control-char and a long one.
+    let long = "L".repeat(300);
+    let esc = "bad \u{1b}[31mred\u{1b}[0m";
+    configure(&[
+        "--list-diagnostic",
+        "list one",
+        "--list-diagnostic",
+        esc,
+        "--get-diagnostic",
+        &long,
+        "--get-null",
+        "5",
+    ]);
+    let (code, stdout, stderr) = run(&["ticket", "list"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("#1"), "{stdout}");
+    assert_eq!(
+        warning_lines(&stderr),
+        vec![
+            "warning: ticket adapter: list one".to_string(),
+            "warning: ticket adapter: bad [31mred[0m".to_string(),
+        ]
+    );
+    assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+    let (code, stdout, stderr) = run(&["--json", "ticket", "list"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["diagnostics"], json!(["list one", esc]));
+    assert!(
+        stdout.contains("\\u001b"),
+        "JSON keeps ESC escaped: {stdout}"
+    );
+    assert_eq!(v["tickets"].as_array().unwrap().len(), 1);
+    assert_eq!(warning_lines(&stderr).len(), 2, "{stderr}");
+
+    // Successful show with a (long, untruncated) diagnostic.
+    let (code, stdout, stderr) = run(&["ticket", "show", "1"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("First"), "{stdout}");
+    assert_eq!(
+        warning_lines(&stderr),
+        vec![format!("warning: ticket adapter: {long}")]
+    );
+    let (code, stdout, _) = run(&["--json", "ticket", "show", "1"]);
+    assert_eq!(code, Some(0));
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["ticket"]["id"], "#1");
+    assert_eq!(v["diagnostics"], json!([long]));
+
+    // Null get with two diagnostics (e.g. a GitHub pull request).
+    configure(&[
+        "--get-null",
+        "5",
+        "--get-diagnostic",
+        "#5 is a pull request",
+        "--get-diagnostic",
+        "second",
+    ]);
+    let (code, stdout, stderr) = run(&["ticket", "show", "5"]);
+    assert_eq!(code, Some(1));
+    assert!(stdout.is_empty(), "{stdout}");
+    assert_eq!(
+        warning_lines(&stderr),
+        vec![
+            "warning: ticket adapter: #5 is a pull request".to_string(),
+            "warning: ticket adapter: second".to_string(),
+        ]
+    );
+    let warn_at = stderr.find("warning: ticket adapter: second").unwrap();
+    let err_at = stderr.find("ticket not found: #5").unwrap();
+    assert!(warn_at < err_at, "{stderr}");
+    let (code, stdout, stderr) = run(&["--json", "ticket", "show", "5"]);
+    assert_eq!(code, Some(1));
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        v,
+        json!({"ticket": null, "diagnostics": ["#5 is a pull request", "second"]})
+    );
+    assert_eq!(warning_lines(&stderr).len(), 2, "{stderr}");
+
+    // Adapter not_found RPC error: raw input id, empty diagnostics envelope.
+    configure(&["--get-not-found-error"]);
+    let (code, stdout, stderr) = run(&["--json", "ticket", "show", "999"]);
+    assert_eq!(code, Some(1));
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v, json!({"ticket": null, "diagnostics": []}));
+    assert!(stderr.contains("ticket not found: 999"), "{stderr}");
+    assert!(!stderr.contains("#999"), "{stderr}");
+    let (code, _, stderr) = run(&["ticket", "show", "999"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("ticket not found: 999"), "{stderr}");
+
+    // Other adapter RPC errors propagate as plain errors with no JSON on stdout.
+    configure(&["--fail-method", "ticket.get"]);
+    let (code, stdout, stderr) = run(&["--json", "ticket", "show", "1"]);
+    assert_ne!(code, Some(0));
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("injected failure"), "{stderr}");
+    configure(&["--fail-method", "ticket.list"]);
+    let (code, stdout, _) = run(&["--json", "ticket", "list"]);
+    assert_ne!(code, Some(0));
+    assert!(stdout.is_empty(), "{stdout}");
 }

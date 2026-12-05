@@ -38,6 +38,17 @@ impl Drop for FinishFlag {
     }
 }
 
+/// Prints ticket adapter diagnostics to stderr, one `warning:` line each, with control
+/// characters stripped (not truncated). `--json` output keeps the raw strings.
+fn warn_ticket_adapter_diagnostics(diagnostics: &[String]) {
+    for diag in diagnostics {
+        eprintln!(
+            "warning: ticket adapter: {}",
+            autobuild::tickets::protocol::sanitize_display(diag)
+        );
+    }
+}
+
 fn print_json<T: Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
@@ -590,23 +601,29 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 }
             }
             TicketCmd::List { status, all } => {
-                let list = svc.ticket_list(status.as_deref(), all)?;
+                let report = svc.ticket_list_report(status.as_deref(), all)?;
+                warn_ticket_adapter_diagnostics(&report.diagnostics);
                 if cli_json {
-                    print_json(&list)?;
-                } else if list.is_empty() {
+                    print_json(&report)?;
+                } else if report.tickets.is_empty() {
                     println!("(no tickets)");
                 } else {
-                    for t in &list {
+                    for t in &report.tickets {
                         println!("{}", format_ticket_list_line(t));
                     }
                 }
             }
             TicketCmd::Show { id } => {
-                let t = svc.ticket_show(&id)?;
+                let report = svc.ticket_show_report(&id)?;
+                warn_ticket_adapter_diagnostics(&report.diagnostics);
                 if cli_json {
-                    print_json(&t)?;
-                } else {
-                    print_ticket_show(&t);
+                    print_json(&report)?;
+                }
+                let Some(t) = &report.ticket else {
+                    bail!("ticket not found: {}", report.lookup_id);
+                };
+                if !cli_json {
+                    print_ticket_show(t);
                 }
             }
             TicketCmd::Update {

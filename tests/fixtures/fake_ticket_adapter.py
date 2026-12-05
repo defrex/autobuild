@@ -236,6 +236,29 @@ def main():
         action="store_true",
         help="Spawn a `sleep 300` child sharing stdout/stderr (recorded in --pid-file).",
     )
+    parser.add_argument(
+        "--list-diagnostic",
+        action="append",
+        default=[],
+        help="Append TEXT to every `ticket.list` result's diagnostics (repeatable).",
+    )
+    parser.add_argument(
+        "--get-diagnostic",
+        action="append",
+        default=[],
+        help="Append TEXT to every `ticket.get` result's diagnostics (repeatable).",
+    )
+    parser.add_argument(
+        "--get-null",
+        action="append",
+        default=[],
+        help="Force `ticket.get` to return `ticket: null` for this id (repeatable).",
+    )
+    parser.add_argument(
+        "--get-not-found-error",
+        action="store_true",
+        help="`ticket.get` on a missing id returns a not_found RPC error.",
+    )
     args = parser.parse_args()
 
     if args.pid_file or args.spawn_descendant or args.pid_log:
@@ -449,11 +472,28 @@ def main():
                     return out
 
                 tickets = store.with_state(do_list, write=False)
-                send_result(req_id, {"tickets": tickets, "diagnostics": []})
+                send_result(
+                    req_id, {"tickets": tickets, "diagnostics": list(args.list_diagnostic)}
+                )
             elif method == "ticket.get":
                 tid = normalize_id(params.get("id", ""))
-                ticket = store.with_state(lambda d: d["tickets"].get(tid), write=False)
-                send_result(req_id, {"ticket": ticket, "diagnostics": []})
+                if tid in {normalize_id(n) for n in args.get_null}:
+                    ticket = None
+                else:
+                    ticket = store.with_state(lambda d: d["tickets"].get(tid), write=False)
+                if ticket is None and args.get_not_found_error and tid not in {
+                    normalize_id(n) for n in args.get_null
+                }:
+                    send_error(req_id, ERR_NOT_FOUND, f"no such ticket {tid}")
+                    continue
+                send_result(
+                    req_id,
+                    {
+                        "ticket": ticket,
+                        "diagnostics": list(args.get_diagnostic),
+                        "resolved_id": tid,
+                    },
+                )
             elif method == "ticket.create":
                 def do_create(data):
                     nid = int(data.get("next_id", 1))
