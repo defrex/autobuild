@@ -21,8 +21,8 @@ use rusqlite::params;
 use tempfile::TempDir;
 
 use crate::board::{
-    Attachment, Board, CommandResultRecord, PostOptions, TurnUsage, build_channel_id,
-    turn_transcript_rel_path,
+    Attachment, Board, CommandResultRecord, CreateTicketOptions, PostOptions, TurnUsage,
+    build_channel_id, turn_transcript_rel_path,
 };
 use crate::config::{CONFIG_FILE, artifacts_dir, board_db_path, worktrees_dir};
 use crate::service::Service;
@@ -356,11 +356,41 @@ fn populate_showcase(
     board.complete_wakes(&prior_general_wakes)?;
 
     // --- 0. Integration branch: t-105-observability-v2 (collects t-100, t-101, t-102) ---
-    let t_integ = svc.ticket_create(
+    let t_integ = svc.ticket_create_with_options(
         "Observability v2 integration branch",
-        "Collect config validation, streaming log tailer, and session refresh before landing on main-v2.",
+        "Integration branch collecting the Observability v2 milestone before landing atomically onto `main-v2`.\n\n\
+         ## Scope & Child Builds\n\n\
+         | Order | Child | Branch | Focus |\n\
+         |---|---|---|---|\n\
+         | 1 | Config schema validation | `ab/t-100-bootstrap-config-schema` | Strict bounds & bind-host checks on load |\n\
+         | 2 | Streaming transcript tailer | `ab/t-102-streaming-log-tailer` | Bounded byte-offset v2 JSON tailing |\n\
+         | 3 | Auth session token refresh | `ab/t-101-auth-session-refresh` | Non-blocking token rotation under burst |\n\n\
+         ## Integration Strategy\n\
+         1. **Independent child builds target `ab/t-105-observability-v2`:**\n\
+            - Each child runs its own planner, code review, `ab verify`, and acceptance pass before landing on the integration branch.\n\
+            - Integration branch remains in `collecting` stage until all 3 children merge cleanly.\n\
+         2. **Final integration verification:**\n\
+            - Rebase `ab/t-105-observability-v2` onto latest `main-v2`.\n\
+            - Run full `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` including PTY and streaming integration suites.\n\
+            - Verify end-to-end transcript tailing during concurrent session refreshes under simulated burst load.\n\n\
+         ## Risks & Mitigations\n\
+         - **Schema drift between child branches:** Config fields introduced in `t-100` landed first so `t-101` and `t-102` both consume the settled `Config` struct.\n\
+         - **High-water memory growth:** Bounded ring buffers (`MAX_LIVE_EVENTS = 300`) prevent long turns from blowing up TUI heap.\n\n\
+         ## Acceptance Criteria\n\
+         - [x] `t-100-bootstrap-config-schema` merged into `ab/t-105-observability-v2`\n\
+         - [ ] `t-102-streaming-log-tailer` merged into `ab/t-105-observability-v2`\n\
+         - [ ] `t-101-auth-session-refresh` merged into `ab/t-105-observability-v2`\n\
+         - [ ] Clean `ab verify` receipt recorded on the rebased integration HEAD\n\
+         - [ ] Zero regressions in `tests/live_turn_streaming.rs` and `tests/tui_and_fixtures.rs`",
         "ready",
         Some("main-v2"),
+        CreateTicketOptions {
+            labels: vec!["observability".to_string(), "epic".to_string()],
+            priority: Some("high".to_string()),
+            assignees: vec!["defrex".to_string()],
+            kind: Some("node".to_string()),
+            ..CreateTicketOptions::default()
+        },
     )?;
     let slug_integ = "t-105-observability-v2";
     let integ_branch = format!("ab/{slug_integ}");
@@ -612,11 +642,50 @@ fn populate_showcase(
     board.set_cursor("user", &ch_plan, plan_root.id)?;
 
     // --- 3. Coding build (with active in-flight turn & live transcript, targeting integration branch): t-102-streaming-log-tailer ---
-    let t102 = svc.ticket_create(
+    let t102 = svc.ticket_create_with_options(
         "Incremental transcript log tailer with bounded buffer",
-        "Tail live v2 framed transcripts across poll boundaries without re-parsing old JSON.",
+        "Implement an incremental byte-offset v2 transcript tailer in `src/stream.rs` and wire it into `TuiDataLoader` so live agent streams stay O(delta) per poll without dropping partial chunks or duplicating events.\n\n\
+         ## Background\n\n\
+         Every headless turn writes framed records to `.autobuild/artifacts/runs/<turn_id>.log` using the v2 transcript format (`# ab-transcript v2`, `O: <json>`, `E: <stderr>`, and `# ab-footer ...`). Currently, re-scanning the entire file on every 200ms TUI tick causes measurable CPU spikes once a long coding or test turn crosses ~5 MiB of tool output.\n\n\
+         ## Requirements\n\n\
+         1. **Byte-offset reader (`read_transcript_events_from_offset`):**\n\
+            - Seek directly to the caller's last committed byte offset and read at most `MAX_POLL_READ_BYTES` (256 KiB) per call so a runaway tool dump cannot stall the UI thread.\n\
+            - Only advance the committed offset through the last complete `\\n`-terminated line; leave any trailing partial line (including mid-UTF-8 multibyte sequences) for the next poll.\n\
+            - Detect file truncation or rotation (`file_len < offset`) and reset cleanly to offset `0` without panicking.\n\
+         2. **Bounded ring buffers in `TuiDataLoader`:**\n\
+            - Cap `live_events` at `MAX_LIVE_EVENTS = 300` and `raw_lines` at `MAX_RAW_LINES = 300` via `VecDeque`.\n\
+            - Preserve step-index ordering and coalesce `text_delta` updates on the active `agent_response` step rather than allocating a new row per token.\n\
+            - Handle malformed JSON lines gracefully by surfacing a sanitized raw fallback line instead of aborting the tail.\n\
+         3. **Sanitization & ANSI hygiene:**\n\
+            - Strip raw CSI/OSC escape sequences and NUL/control bytes from stderr and raw fallback lines so untrusted compiler output can never corrupt the ratatui terminal buffer.\n\
+            - Expand tabs to 4 spaces consistently across parsed and raw modes.\n\n\
+         ## Edge Cases\n\n\
+         - **Partial UTF-8 byte boundary:** A 4-byte emoji (`🚀`) split across two writes must not trigger `Utf8Error` or emit replacement characters.\n\
+         - **Concurrent turn finish:** When `# ab-footer` arrives in the same chunk as the final `step_update`, emit the step update first and then mark the tail complete.\n\
+         - **Deleted or non-regular artifact path:** Validate `metadata.is_file()` before opening (refuse FIFOs/symlinks escaping `.autobuild/artifacts/`).\n\n\
+         ```rust\n\
+         pub struct TailReadResult {\n\
+             pub events: Vec<TurnStreamEvent>,\n\
+             pub raw_lines: Vec<String>,\n\
+             pub next_offset: u64,\n\
+             pub eof_footer_seen: bool,\n\
+         }\n\
+         ```\n\n\
+         ## Acceptance Criteria\n\n\
+         - [x] Offset tailer handles mid-line and mid-UTF-8 chunk boundaries cleanly\n\
+         - [x] Bounded `VecDeque` caps memory regardless of transcript size\n\
+         - [ ] Zero duplicate events emitted across consecutive polls on active turns\n\
+         - [ ] Unit tests cover truncation reset, malformed JSON fallback, and ANSI stripping\n\
+         - [ ] `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` pass",
         "ready",
         Some(&integ_branch),
+        CreateTicketOptions {
+            labels: vec!["runtime".to_string(), "streaming".to_string()],
+            priority: Some("high".to_string()),
+            assignees: vec!["defrex".to_string()],
+            parent_id: Some(t_integ.id.clone()),
+            ..CreateTicketOptions::default()
+        },
     )?;
     let slug_code = "t-102-streaming-log-tailer";
     let b_code = board.create_build(
@@ -745,11 +814,40 @@ fn populate_showcase(
     )?;
 
     // --- 4. Blocked build: t-103-webhook-retry-backoff ---
-    let t103 = svc.ticket_create(
+    let t103 = svc.ticket_create_with_options(
         "Exponential backoff for outbound webhook retries",
-        "Add jittered retry schedule and dead-letter queue for failed webhooks.",
+        "Add durable jittered exponential backoff and a dead-letter queue for outbound webhook deliveries so transient 5xx/network failures never drop build lifecycle events.\n\n\
+         ## Requirements\n\n\
+         1. **Delivery state machine & schedule (`webhook_deliveries` table):**\n\
+            - Persist outbound payloads with `status IN ('pending', 'delivered', 'dead_letter')`, `attempts`, `next_attempt_at`, and `last_error`.\n\
+            - Honor `Retry-After` headers on `429` / `503` responses (clamped to `MAX_RETRY_DELAY = 30m`).\n\
+            - Apply full-jitter exponential backoff on transport errors and 5xx responses:\n\n\
+         | Attempt | Base Delay | Jitter Range |\n\
+         |---|---|---|\n\
+         | 1 | 5s | 0–5s |\n\
+         | 2 | 15s | 0–15s |\n\
+         | 3 | 60s | 0–60s |\n\
+         | 4 | 5m | 0–5m |\n\
+         | 5 | 15m | 0–15m |\n\n\
+         2. **Non-retryable errors:**\n\
+            - `4xx` responses other than `408` and `429` move straight to `dead_letter` without burning retry attempts.\n\
+            - Scrub authorization headers and secret tokens from `last_error` before writing to SQLite.\n\
+         3. **Dead-letter queue & retention sweep:**\n\
+            - After 5 failed attempts, transition the row to `dead_letter` and post a deduplicated warning to `#escalations`.\n\
+            - Prune expired `dead_letter` rows during the supervisor's periodic hygiene pass.\n\n\
+         > **Open decision (blocking implementation):** Should dead-lettered webhook payloads expire after **7 days** or **30 days**? Worst-case volume is ~200 failures/day × ~2 KB (<12 MB over 30d). Awaiting confirmation in `#general`.\n\n\
+         ## Acceptance Criteria\n\n\
+         - [x] Schema migration adds `webhook_deliveries` idempotently\n\
+         - [x] Jittered backoff schedule and `Retry-After` clamping unit-tested\n\
+         - [ ] Dead-letter retention sweep implemented once 7d vs 30d is decided\n\
+         - [ ] Integration test verifies 503 → retry → 200 delivery and 400 → immediate dead-letter",
         "ready",
         Some("main-v2"),
+        CreateTicketOptions {
+            labels: vec!["webhooks".to_string(), "reliability".to_string()],
+            priority: Some("urgent".to_string()),
+            ..CreateTicketOptions::default()
+        },
     )?;
     let slug_blocked = "t-103-webhook-retry-backoff";
     let b_blocked = board.create_build(
@@ -801,11 +899,31 @@ fn populate_showcase(
     )?;
 
     // --- 5. Ready-to-merge build: t-104-sqlite-wal-checkpoint ---
-    let t104 = svc.ticket_create(
+    let t104 = svc.ticket_create_with_options(
         "Periodic SQLite WAL checkpoint hygiene",
-        "Run passive WAL checkpoints after burst writes to bound -wal file growth.",
+        "Bound `.autobuild/board.db-wal` file growth during long-running `ab up` sessions by scheduling non-blocking passive checkpoints and tracking checkpoint telemetry.\n\n\
+         ## Problem\n\n\
+         When `ab ui` holds a frequent polling reader open alongside 4–8 concurrent worker turns writing messages, wakes, and turn telemetry, SQLite's automatic WAL checkpoint can stall behind overlapping read transactions, allowing `board.db-wal` to grow past 50 MiB over an overnight run.\n\n\
+         ## Requirements\n\n\
+         1. **Passive checkpoint cadence:**\n\
+            - Run `PRAGMA wal_checkpoint(PASSIVE)` from the supervisor maintenance tick whenever `board.db-wal` exceeds `8 MiB` or 10 minutes have elapsed since the last checkpoint.\n\
+            - Never issue `TRUNCATE` or `RESTART` while a UI reader is active so interactive TUI polls stay lock-free.\n\
+         2. **Short read transactions in TUI polling:**\n\
+            - Ensure `TuiDataLoader::poll_updates` drops its `Board` connection immediately after `change_snapshot` so readers never pin old WAL frames across ticks.\n\
+         3. **Observability:**\n\
+            - Log `(busy, log_frames, checkpointed_frames)` to `supervisor.log` whenever a checkpoint reclaims >1,000 frames or reports `busy = 1` for 3 consecutive passes.\n\n\
+         ## Acceptance Criteria\n\n\
+         - [x] Passive checkpoint helper added to `Board` with structured return value\n\
+         - [x] Supervisor schedules checkpoints without blocking turn dispatch\n\
+         - [x] Stress test confirms WAL stays bounded under concurrent reader + burst writer load\n\
+         - [x] `ab verify` passes cleanly (`cargo fmt --check`, `cargo clippy`, `cargo test`)",
         "ready",
         Some("main-v2"),
+        CreateTicketOptions {
+            labels: vec!["board".to_string(), "sqlite".to_string()],
+            priority: Some("normal".to_string()),
+            ..CreateTicketOptions::default()
+        },
     )?;
     let slug_ready = "t-104-sqlite-wal-checkpoint";
     let ready_sha = "e5f60718293a4b5c6d7e8f901234567890abcdef";
@@ -986,23 +1104,94 @@ fn populate_showcase(
     populate_extra_running_builds(board, now, svc, &wt_root, &art_dir)?;
 
     // --- 7. Open ready ticket + triage tickets in #intake ---
-    let t105 = svc.ticket_create(
+    let t105 = svc.ticket_create_with_options(
         "Add keyboard shortcut overlay to TUI",
-        "Display a quick-help modal on `?` listing navigation and panel focus bindings.",
+        "Add a clean, centered `?` keybindings overlay to the native TUI (`src/tui/`) so users can discover tab, navigation, scrolling, and composer shortcuts without leaving the terminal.\n\n\
+         ## Motivation\n\n\
+         The bottom footer intentionally stays concise (1 row of high-frequency keys). Secondary shortcuts — such as `Shift+PageUp`/`Shift+PageDown` for scrolling `#general`'s Pinned column, `Alt+Enter` / `Ctrl+J` newline fallbacks, `Space` to fold integration branches, and `1`/`2`/`3` direct tab jumps — are easy to forget without an in-app reference.\n\n\
+         ## Requirements\n\n\
+         1. **Trigger & dismissal:**\n\
+            - Pressing `?` whenever a text composer is **not** actively capturing input toggles `App::help_open`.\n\
+            - Pressing `?` or `Esc` dismisses the overlay and restores the exact prior focus (including `tabs_focused` if opened from the tab bar).\n\
+            - Pressing `Ctrl-C` still quits cleanly while the overlay is open; all other keys are absorbed so they cannot accidentally mutate selection underneath.\n\
+         2. **Context-aware layout (`src/tui/ui.rs`):**\n\
+            - Render a centered `Clear` + bordered `Keybindings` modal sized to fit the terminal (gracefully scrollable with `↑`/`↓`/`j`/`k` on short terminals like `80x24`).\n\
+            - Group bindings into crisp two-column sections:\n\
+              - **Navigation & Tabs:** `Esc` (focus tabs), `←`/`→` (switch tab), `1`/`2`/`3` (jump tab), `Tab` (switch pane), `q` / `Ctrl-C` (quit)\n\
+              - **Active Tab Controls:** tailored to `Dashboard` (Gantt `[`/`]`/`←`/`→`, `Space` fold, `Enter` open build feed), `Feeds` (`i` focus channel input, `v` Verify Receipt, `r` raw/parsed agent stream), or `Issues` (`↑`/`↓` select, `Tab` scroll body, `g` top)\n\
+              - **Channel Composer:** `Enter` send, `Shift+Enter` / `Alt+Enter` / `Ctrl+J` newline, `Ctrl+V` paste image, `Ctrl+U` clear, `PgUp`/`PgDn` scroll messages, `Shift+PgUp`/`PgDn` scroll Pinned\n\
+         3. **Single source of truth:**\n\
+            - Keep keybinding rows in a static table next to the TUI input handlers so docs and UI stay aligned.\n\
+            - Update `docs/design/interface.md` §2 to document the `?` overlay.\n\n\
+         ## Acceptance Criteria\n\n\
+         - [ ] `?` opens the overlay from `Dashboard` (`Builds`), `Feeds` (sidebar / `@agent`), `Issues`, and top-level `Tabs` focus, and types literal `?` inside channel composers.\n\
+         - [ ] `Esc` and `?` close the overlay without leaking focus changes.\n\
+         - [ ] Renders cleanly with zero overflow or panic at `120x40`, `80x24`, and `40x12`.\n\
+         - [ ] Unit tests in `src/tui/app.rs` and `src/tui/ui.rs` cover open/close, key absorption, and narrow-terminal rendering.\n\
+         - [ ] `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` pass.",
         "ready",
         Some("main-v2"),
+        CreateTicketOptions {
+            labels: vec!["tui".to_string(), "enhancement".to_string()],
+            priority: Some("normal".to_string()),
+            blocked_by: vec![t102.id.clone()],
+            ..CreateTicketOptions::default()
+        },
     )?;
-    let _t_triage_1 = svc.ticket_create(
+    let _t_triage_1 = svc.ticket_create_with_options(
         "Investigate slow SQLite WAL checkpoint on large diffs",
-        "Profile busy_timeout spikes when 8+ builds finish simultaneously.",
+        "## Symptom\n\n\
+         Observed occasional `SQLITE_BUSY` latency spikes (`140ms–220ms`) during heavy parallel runs when **8+ builds** finish specialist turns and record verify receipts within the same second.\n\n\
+         ## Reproduction Notes\n\n\
+         1. Run `ab up` with `max_concurrent_turns = 8` on a repo with large test logs (~2–4 MiB per receipt).\n\
+         2. Keep `ab ui` open and actively scrolling `#build-*` feeds.\n\
+         3. Watch `supervisor.log` for `board write retry` / slow `wal_checkpoint` warnings.\n\n\
+         ## Diagnostic Queries\n\n\
+         ```sql\n\
+         PRAGMA wal_checkpoint(PASSIVE);\n\
+         PRAGMA journal_size_limit;\n\
+         SELECT COUNT(*) FROM wakes WHERE status != 'done';\n\
+         ```\n\n\
+         ## Open Questions for Grooming\n\n\
+         - Should `Board::change_snapshot` use `BEGIN DEFERRED` or a dedicated read-only SQLite URI (`?mode=ro`) to avoid contending with `BEGIN IMMEDIATE` writers?\n\
+         - Are we indexing `(status, target)` on `wakes` efficiently as `wakes` grows past 10k historical `'done'` rows?\n\
+         - Should we set a `journal_size_limit` (e.g. `16 MiB`) alongside `T-6`'s passive checkpoint sweep?\n\n\
+         ## Next Steps\n\n\
+         - Profile with `sqlite3_profile` / instrumented timing around `Board::open` and `change_snapshot`.\n\
+         - Confirm whether a partial index `WHERE status != 'done'` eliminates the full-table scan in `change_snapshot`.",
         "triage",
         Some("main-v2"),
+        CreateTicketOptions {
+            labels: vec!["board".to_string(), "perf".to_string()],
+            priority: Some("high".to_string()),
+            ..CreateTicketOptions::default()
+        },
     )?;
-    let _t_triage_2 = svc.ticket_create(
+    let _t_triage_2 = svc.ticket_create_with_options(
         "Support custom status themes in autobuild.toml",
-        "Allow high-contrast and light-terminal color palettes.",
+        "## Proposal\n\n\
+         Allow users on light terminals, solarized palettes, or high-contrast accessibility setups to customize the TUI's accent, status, and Gantt phase colors under `[ui.theme]` in `autobuild.toml`.\n\n\
+         ## Proposed Config Shape\n\n\
+         ```toml\n\
+         [ui.theme]\n\
+         preset = \"default\"   # \"default\" | \"light\" | \"high-contrast\"\n\
+         accent = \"cyan\"\n\
+         blocked = \"#e06c75\"\n\
+         ```\n\n\
+         ## Constraints\n\n\
+         - Must remain **zero-config** by default and preserve automatic terminal ANSI palette adaptation.\n\
+         - Must strictly honor `NO_COLOR` (non-empty disables all color styling and OSC color probes).\n\
+         - Invalid color names or hex strings should emit clear `Config::validate` errors with valid examples.\n\n\
+         ## Open Questions\n\n\
+         - Do we want theme overrides to live in repo-level `autobuild.toml`, user-global `~/.config/autobuild/config.toml`, or both (user-global wins for personal terminal preferences)?\n\
+         - Should Gantt phase card dark tints derive automatically from the terminal background probed via OSC 11?",
         "triage",
         Some("main-v2"),
+        CreateTicketOptions {
+            labels: vec!["tui".to_string(), "config".to_string()],
+            priority: Some("low".to_string()),
+            ..CreateTicketOptions::default()
+        },
     )?;
     let intake_msg = board.post_message(
         "intake",

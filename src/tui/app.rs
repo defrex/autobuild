@@ -31,6 +31,13 @@ use super::palette::PulsePalette;
 pub enum ScreenTab {
     Dashboard,
     Feeds,
+    Issues,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssuesFocus {
+    List,
+    Detail,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +209,10 @@ pub struct HitRegions {
     pub modal_pinned_pane: Option<Rect>,
     pub modal_pinned_max_scroll: u16,
     pub modal_composer_geometry: Option<ComposerGeometry>,
+    pub issues_sidebar: Option<Rect>,
+    pub issue_rows: Vec<(u16, String)>,
+    pub issues_detail: Option<Rect>,
+    pub issues_detail_max_scroll: u16,
 }
 
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
@@ -284,6 +295,14 @@ pub struct App {
     pub feed_pinned_max_scroll: u16,
     pub feed_receipt_view: bool,
     pub agent_raw_mode: bool,
+
+    // Issues tab state (`3` or top-level `Issues` tab)
+    pub issues_open: bool,
+    pub issues_focus: IssuesFocus,
+    pub selected_issue_id: Option<String>,
+    pub hovered_issue_id: Option<String>,
+    pub issue_detail_scroll: u16,
+    pub issue_detail_max_scroll: u16,
 
     // Single @director composer input (also shared when viewing `#general` in Feeds)
     pub composer: Composer,
@@ -381,6 +400,12 @@ impl App {
             feed_pinned_max_scroll: 0,
             feed_receipt_view: false,
             agent_raw_mode: false,
+            issues_open: false,
+            issues_focus: IssuesFocus::List,
+            selected_issue_id: None,
+            hovered_issue_id: None,
+            issue_detail_scroll: 0,
+            issue_detail_max_scroll: 0,
             composer: Composer::new(),
             last_composer_width: 60,
             feed_composer: Composer::new(),
@@ -472,6 +497,7 @@ impl App {
         // Maintain valid selections for Builds and Feeds.
         self.reconcile_selected_build();
         self.reconcile_selected_feed();
+        self.reconcile_selected_issue();
 
         if self.active_channel_receipt().is_none() {
             self.feed_receipt_view = false;
@@ -548,6 +574,8 @@ impl App {
         self.briefing_scroll = self.briefing_scroll.min(self.briefing_max_scroll);
         self.feed_pinned_max_scroll = hits.modal_pinned_max_scroll;
         self.feed_pinned_scroll = self.feed_pinned_scroll.min(self.feed_pinned_max_scroll);
+        self.issue_detail_max_scroll = hits.issues_detail_max_scroll;
+        self.issue_detail_scroll = self.issue_detail_scroll.min(self.issue_detail_max_scroll);
 
         self.director_chat_max_scroll = hits.director_chat_max_scroll;
         if self.director_chat_follow_bottom {
@@ -692,8 +720,10 @@ impl App {
     /// plus the currently selected build if it transitioned to merged/aborted while the Builds
     /// pane is focused.
     pub fn visible_builds(&self) -> Vec<&Build> {
-        let sticky_selected =
-            !self.tabs_focused && !self.feeds_open && self.focus == FocusPane::Builds;
+        let sticky_selected = !self.tabs_focused
+            && !self.feeds_open
+            && !self.issues_open
+            && self.focus == FocusPane::Builds;
         self.builds
             .iter()
             .filter(|b| {
@@ -1043,8 +1073,109 @@ impl App {
         }
     }
 
+    /// Tickets grouped for the Issues sidebar in display order:
+    /// 1. `ACTIVE` (linked to an active build or `status == "in_progress"`, ordered to match `Builds`)
+    /// 2. `QUEUE` (`status == "ready"`, excluding active builds)
+    /// 3. `TRIAGE` (`status == "triage"`, excluding active builds)
+    pub fn grouped_issues(&self) -> (Vec<&Ticket>, Vec<&Ticket>, Vec<&Ticket>) {
+        let mut active_build_ticket_ids: Vec<&str> = Vec::new();
+        let mut active_set: HashSet<&str> = HashSet::new();
+        for row in self.visible_build_rows() {
+            if !matches!(row.build.status.as_str(), "merged" | "aborted")
+                && let Some(tid) = row.build.ticket_id.as_deref()
+                && active_set.insert(tid)
+            {
+                active_build_ticket_ids.push(tid);
+            }
+        }
+        // Also capture any active build whose parent branch is collapsed in `visible_build_rows`.
+        for b in &self.builds {
+            if !matches!(b.status.as_str(), "merged" | "aborted")
+                && let Some(tid) = b.ticket_id.as_deref()
+                && active_set.insert(tid)
+            {
+                active_build_ticket_ids.push(tid);
+            }
+        }
+
+        let ticket_by_id: HashMap<&str, &Ticket> =
+            self.tickets.iter().map(|t| (t.id.as_str(), t)).collect();
+
+        let mut active: Vec<&Ticket> = Vec::new();
+        let mut seen_active: HashSet<&str> = HashSet::new();
+        for tid in active_build_ticket_ids {
+            if let Some(&ticket) = ticket_by_id.get(tid)
+                && seen_active.insert(ticket.id.as_str())
+            {
+                active.push(ticket);
+            }
+        }
+        for ticket in &self.tickets {
+            if ticket.status == "in_progress" && seen_active.insert(ticket.id.as_str()) {
+                active.push(ticket);
+            }
+        }
+
+        let mut queue: Vec<&Ticket> = Vec::new();
+        let mut triage: Vec<&Ticket> = Vec::new();
+        for ticket in &self.tickets {
+            if seen_active.contains(ticket.id.as_str()) {
+                continue;
+            }
+            match ticket.status.as_str() {
+                "ready" => queue.push(ticket),
+                "triage" => triage.push(ticket),
+                _ => {}
+            }
+        }
+
+        (active, queue, triage)
+    }
+
+    pub fn ordered_issue_ids(&self) -> Vec<String> {
+        let (active, queue, triage) = self.grouped_issues();
+        active
+            .into_iter()
+            .chain(queue)
+            .chain(triage)
+            .map(|t| t.id.clone())
+            .collect()
+    }
+
+    pub fn selected_issue(&self) -> Option<&Ticket> {
+        let id = self.selected_issue_id.as_deref()?;
+        self.tickets.iter().find(|t| t.id == id)
+    }
+
+    pub fn active_build_for_ticket(&self, ticket_id: &str) -> Option<&Build> {
+        self.builds.iter().find(|b| {
+            !matches!(b.status.as_str(), "merged" | "aborted")
+                && b.ticket_id.as_deref() == Some(ticket_id)
+        })
+    }
+
+    fn reconcile_selected_issue(&mut self) {
+        let ids = self.ordered_issue_ids();
+        if let Some(sel) = self.selected_issue_id.as_deref()
+            && ids.iter().any(|id| id == sel)
+        {
+            return;
+        }
+        self.selected_issue_id = ids.into_iter().next();
+        self.issue_detail_scroll = 0;
+    }
+
+    fn select_issue(&mut self, id: String) {
+        if self.selected_issue_id.as_deref() != Some(id.as_str()) {
+            self.selected_issue_id = Some(id);
+            self.issue_detail_scroll = 0;
+        }
+    }
+
     pub fn active_tab(&self) -> ScreenTab {
-        if self.feeds_open {
+        if self.issues_open {
+            ScreenTab::Issues
+        } else if self.feeds_open {
             ScreenTab::Feeds
         } else {
             ScreenTab::Dashboard
@@ -1054,7 +1185,10 @@ impl App {
     fn switch_tab(&mut self, tab: ScreenTab) -> AppAction {
         match tab {
             ScreenTab::Dashboard => {
-                if self.feeds_open {
+                let was_feeds = self.feeds_open;
+                self.issues_open = false;
+                self.hovered_issue_id = None;
+                if was_feeds {
                     self.close_feeds();
                     AppAction::SelectionChanged
                 } else {
@@ -1062,8 +1196,24 @@ impl App {
                 }
             }
             ScreenTab::Feeds => {
+                self.issues_open = false;
+                self.hovered_issue_id = None;
                 if !self.feeds_open {
                     self.open_feeds_list();
+                    AppAction::SelectionChanged
+                } else {
+                    AppAction::None
+                }
+            }
+            ScreenTab::Issues => {
+                let was_feeds = self.feeds_open;
+                if was_feeds {
+                    self.close_feeds();
+                }
+                self.issues_open = true;
+                self.reconcile_selected_build();
+                self.reconcile_selected_issue();
+                if was_feeds {
                     AppAction::SelectionChanged
                 } else {
                     AppAction::None
@@ -1169,6 +1319,10 @@ impl App {
             return self.handle_tabs_key(key);
         }
 
+        if self.issues_open {
+            return self.handle_issues_key(key);
+        }
+
         if self.feeds_open {
             return self.handle_feeds_modal_key(key);
         }
@@ -1201,6 +1355,9 @@ impl App {
                 }
                 KeyCode::Char('2') => {
                     return self.switch_tab(ScreenTab::Feeds);
+                }
+                KeyCode::Char('3') => {
+                    return self.switch_tab(ScreenTab::Issues);
                 }
                 KeyCode::Char(' ') => {
                     if self.focus == FocusPane::Builds
@@ -1316,6 +1473,9 @@ impl App {
                 }
                 KeyCode::Char('2') => {
                     return self.switch_tab(ScreenTab::Feeds);
+                }
+                KeyCode::Char('3') => {
+                    return self.switch_tab(ScreenTab::Issues);
                 }
                 KeyCode::Char('i') | KeyCode::Char('/') => {
                     if matches!(self.selected_feed, FeedLoadTarget::Channel(_)) {
@@ -1507,8 +1667,114 @@ impl App {
         }
     }
 
+    fn handle_issues_key(&mut self, key: KeyEvent) -> AppAction {
+        if key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::Char('q') => {
+                    self.should_quit = true;
+                    return AppAction::Quit;
+                }
+                KeyCode::Esc => {
+                    self.tabs_focused = true;
+                    return AppAction::None;
+                }
+                KeyCode::Char('1') => {
+                    return self.switch_tab(ScreenTab::Dashboard);
+                }
+                KeyCode::Char('2') | KeyCode::Char('f') => {
+                    return self.switch_tab(ScreenTab::Feeds);
+                }
+                KeyCode::Char('3') => {
+                    return self.switch_tab(ScreenTab::Issues);
+                }
+                KeyCode::Char('g') => {
+                    if self.issues_focus == IssuesFocus::Detail {
+                        self.issue_detail_scroll = 0;
+                    }
+                    return AppAction::None;
+                }
+                KeyCode::Char('h') | KeyCode::Left => {
+                    self.issues_focus = IssuesFocus::List;
+                    return AppAction::None;
+                }
+                KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => {
+                    self.issues_focus = IssuesFocus::Detail;
+                    return AppAction::None;
+                }
+                _ => {}
+            }
+        }
+
+        match key.code {
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.issues_focus = match self.issues_focus {
+                    IssuesFocus::List => IssuesFocus::Detail,
+                    IssuesFocus::Detail => IssuesFocus::List,
+                };
+                AppAction::None
+            }
+            KeyCode::Down | KeyCode::Char('j') => match self.issues_focus {
+                IssuesFocus::List => {
+                    let ids = self.ordered_issue_ids();
+                    if !ids.is_empty() {
+                        let curr = self
+                            .selected_issue_id
+                            .as_deref()
+                            .and_then(|sel| ids.iter().position(|id| id == sel))
+                            .unwrap_or(0);
+                        let next = (curr + 1).min(ids.len() - 1);
+                        self.select_issue(ids[next].clone());
+                    }
+                    AppAction::None
+                }
+                IssuesFocus::Detail => {
+                    self.issue_detail_scroll = self
+                        .issue_detail_scroll
+                        .saturating_add(1)
+                        .min(self.issue_detail_max_scroll);
+                    AppAction::None
+                }
+            },
+            KeyCode::Up | KeyCode::Char('k') => match self.issues_focus {
+                IssuesFocus::List => {
+                    let ids = self.ordered_issue_ids();
+                    if !ids.is_empty() {
+                        let curr = self
+                            .selected_issue_id
+                            .as_deref()
+                            .and_then(|sel| ids.iter().position(|id| id == sel))
+                            .unwrap_or(0);
+                        let prev = curr.saturating_sub(1);
+                        self.select_issue(ids[prev].clone());
+                    }
+                    AppAction::None
+                }
+                IssuesFocus::Detail => {
+                    self.issue_detail_scroll = self.issue_detail_scroll.saturating_sub(1);
+                    AppAction::None
+                }
+            },
+            KeyCode::PageDown => {
+                if self.issues_focus == IssuesFocus::Detail {
+                    self.issue_detail_scroll = self
+                        .issue_detail_scroll
+                        .saturating_add(10)
+                        .min(self.issue_detail_max_scroll);
+                }
+                AppAction::None
+            }
+            KeyCode::PageUp => {
+                if self.issues_focus == IssuesFocus::Detail {
+                    self.issue_detail_scroll = self.issue_detail_scroll.saturating_sub(10);
+                }
+                AppAction::None
+            }
+            _ => AppAction::None,
+        }
+    }
+
     fn handle_tabs_key(&mut self, key: KeyEvent) -> AppAction {
-        const TABS: [ScreenTab; 2] = [ScreenTab::Dashboard, ScreenTab::Feeds];
+        const TABS: [ScreenTab; 3] = [ScreenTab::Dashboard, ScreenTab::Feeds, ScreenTab::Issues];
 
         if key.modifiers.is_empty() {
             match key.code {
@@ -1522,13 +1788,18 @@ impl App {
                 KeyCode::Char('2') => {
                     return self.switch_tab(ScreenTab::Feeds);
                 }
+                KeyCode::Char('3') => {
+                    return self.switch_tab(ScreenTab::Issues);
+                }
                 KeyCode::Char('i') | KeyCode::Char('/') => {
-                    if !self.feeds_open {
+                    if self.active_tab() == ScreenTab::Dashboard {
                         self.tabs_focused = false;
                         self.previous_focus = FocusPane::Builds;
                         self.set_focus(FocusPane::DirectorInput);
                         self.status_notice = None;
-                    } else if matches!(self.selected_feed, FeedLoadTarget::Channel(_)) {
+                    } else if self.active_tab() == ScreenTab::Feeds
+                        && matches!(self.selected_feed, FeedLoadTarget::Channel(_))
+                    {
                         self.tabs_focused = false;
                         self.feed_receipt_view = false;
                         self.feed_modal_focus = FeedModalFocus::View;
@@ -1559,14 +1830,14 @@ impl App {
             }
             KeyCode::Tab | KeyCode::Enter => {
                 self.tabs_focused = false;
-                if !self.feeds_open {
+                if self.active_tab() == ScreenTab::Dashboard {
                     self.set_focus(FocusPane::Builds);
                 }
                 AppAction::None
             }
             KeyCode::BackTab => {
                 self.tabs_focused = false;
-                if !self.feeds_open {
+                if self.active_tab() == ScreenTab::Dashboard {
                     self.previous_focus = FocusPane::Builds;
                     self.set_focus(FocusPane::DirectorInput);
                     self.status_notice = None;
@@ -1697,8 +1968,10 @@ impl App {
     /// payload that lexically looks like a single local image path requests an off-thread
     /// ingest; anything else (including whitespace-only pastes) is inserted verbatim.
     pub fn handle_paste(&mut self, text: &str) -> AppAction {
-        let on_dashboard_input =
-            !self.tabs_focused && !self.feeds_open && self.focus == FocusPane::DirectorInput;
+        let on_dashboard_input = !self.tabs_focused
+            && !self.feeds_open
+            && !self.issues_open
+            && self.focus == FocusPane::DirectorInput;
         let on_feed_input = self.is_feed_channel_composer_active();
         if !on_dashboard_input && !on_feed_input {
             return AppAction::None;
@@ -1943,6 +2216,10 @@ impl App {
             self.tabs_focused = false;
         }
 
+        if self.issues_open {
+            return self.handle_issues_mouse(mouse, pos, hits);
+        }
+
         if self.feeds_open {
             return self.handle_feeds_modal_mouse(mouse, pos, hits);
         }
@@ -2063,6 +2340,85 @@ impl App {
                     self.focus = FocusPane::Builds;
                     self.move_down_main(1);
                     self.focus = prev_focus;
+                }
+                AppAction::None
+            }
+            _ => AppAction::None,
+        }
+    }
+
+    fn handle_issues_mouse(
+        &mut self,
+        mouse: MouseEvent,
+        pos: Position,
+        hits: &HitRegions,
+    ) -> AppAction {
+        match mouse.kind {
+            MouseEventKind::Moved => {
+                self.hovered_build_slug = None;
+                self.hovered_feed_item = None;
+                self.hovered_issue_id =
+                    hits.issues_sidebar
+                        .filter(|r| r.contains(pos))
+                        .and_then(|_| {
+                            hits.issue_rows
+                                .iter()
+                                .find(|(y, _)| *y == mouse.row)
+                                .map(|(_, id)| id.clone())
+                        });
+                AppAction::None
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if hits.issues_sidebar.is_some_and(|r| r.contains(pos)) {
+                    self.issues_focus = IssuesFocus::List;
+                    if let Some((_, id)) = hits.issue_rows.iter().find(|(y, _)| *y == mouse.row) {
+                        self.select_issue(id.clone());
+                    }
+                    return AppAction::None;
+                }
+                if hits.issues_detail.is_some_and(|r| r.contains(pos)) {
+                    self.issues_focus = IssuesFocus::Detail;
+                    return AppAction::None;
+                }
+                AppAction::None
+            }
+            MouseEventKind::ScrollUp => {
+                if hits.issues_sidebar.is_some_and(|r| r.contains(pos)) {
+                    let ids = self.ordered_issue_ids();
+                    if !ids.is_empty() {
+                        let curr = self
+                            .selected_issue_id
+                            .as_deref()
+                            .and_then(|sel| ids.iter().position(|id| id == sel))
+                            .unwrap_or(0);
+                        let prev = curr.saturating_sub(1);
+                        self.select_issue(ids[prev].clone());
+                    }
+                } else if hits.issues_detail.is_some_and(|r| r.contains(pos)) {
+                    self.issue_detail_scroll = self
+                        .issue_detail_scroll
+                        .min(hits.issues_detail_max_scroll)
+                        .saturating_sub(3);
+                }
+                AppAction::None
+            }
+            MouseEventKind::ScrollDown => {
+                if hits.issues_sidebar.is_some_and(|r| r.contains(pos)) {
+                    let ids = self.ordered_issue_ids();
+                    if !ids.is_empty() {
+                        let curr = self
+                            .selected_issue_id
+                            .as_deref()
+                            .and_then(|sel| ids.iter().position(|id| id == sel))
+                            .unwrap_or(0);
+                        let next = (curr + 1).min(ids.len() - 1);
+                        self.select_issue(ids[next].clone());
+                    }
+                } else if hits.issues_detail.is_some_and(|r| r.contains(pos)) {
+                    self.issue_detail_scroll = self
+                        .issue_detail_scroll
+                        .saturating_add(3)
+                        .min(hits.issues_detail_max_scroll);
                 }
                 AppAction::None
             }
@@ -3279,5 +3635,160 @@ mod tests {
         assert!(!app.composer.has_attachments());
         assert_eq!(app.focus, FocusPane::DirectorInput);
         assert_eq!(app.composer.text(), "draft text");
+    }
+
+    fn make_test_ticket(id: &str, title: &str, status: &str) -> crate::board::Ticket {
+        crate::board::Ticket {
+            id: id.to_string(),
+            title: title.to_string(),
+            body: format!("## Context\n\nBody for {id}"),
+            status: status.to_string(),
+            target_branch: "main-v2".to_string(),
+            labels: Vec::new(),
+            priority: "normal".to_string(),
+            assignees: Vec::new(),
+            blocked_by: Vec::new(),
+            blockers_resolved: true,
+            unresolved_blockers: Vec::new(),
+            kind: "work".to_string(),
+            parent_id: None,
+            external_url: None,
+            source: "local".to_string(),
+            created_at: "2026-12-04T00:00:00Z".to_string(),
+            updated_at: "2026-12-04T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn issues_tab_grouping_deduplicates_active_and_orders_active_queue_triage() {
+        let mut active_build = make_test_build("t-10-active", "active");
+        active_build.ticket_id = Some("T-10".to_string());
+        let mut merged_build = make_test_build("t-99-merged", "merged");
+        merged_build.ticket_id = Some("T-99".to_string());
+
+        let mut snap = make_test_snapshot(
+            vec![active_build, merged_build],
+            make_test_channels(&["t-10-active"]),
+        );
+        snap.tickets = vec![
+            make_test_ticket("T-16", "Closed item", "closed"),
+            make_test_ticket("T-15", "Done item", "done"),
+            make_test_ticket("T-14", "Icebox item", "icebox"),
+            make_test_ticket("T-13", "Triage item", "triage"),
+            make_test_ticket("T-12", "Queued item", "ready"),
+            make_test_ticket("T-11", "In progress without build", "in_progress"),
+            // Even if ticket status still reads `ready`, active build places it under ACTIVE only.
+            make_test_ticket("T-10", "Active build ticket", "ready"),
+        ];
+
+        let mut app = App::new(None);
+        app.apply_snapshot(snap);
+
+        let (active, queue, triage) = app.grouped_issues();
+        assert_eq!(
+            active.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["T-10", "T-11"]
+        );
+        assert_eq!(
+            queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["T-12"]
+        );
+        assert_eq!(
+            triage.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["T-13"]
+        );
+        assert_eq!(
+            app.ordered_issue_ids(),
+            vec!["T-10", "T-11", "T-12", "T-13"]
+        );
+        assert_eq!(app.selected_issue_id.as_deref(), Some("T-10"));
+    }
+
+    #[test]
+    fn issues_tab_navigation_keys_and_mouse() {
+        let mut snap = make_test_snapshot(Vec::new(), make_test_channels(&[]));
+        snap.tickets = vec![
+            make_test_ticket("T-1", "First active", "in_progress"),
+            make_test_ticket("T-2", "Queued work", "ready"),
+            make_test_ticket("T-3", "Triage item", "triage"),
+        ];
+        let mut app = App::new(None);
+        app.apply_snapshot(snap);
+
+        // Esc -> Right -> Right cycles Dashboard -> Feeds -> Issues.
+        press(&mut app, "Esc");
+        assert!(app.tabs_focused);
+        assert_eq!(app.active_tab(), ScreenTab::Dashboard);
+        press(&mut app, "Right");
+        assert_eq!(app.active_tab(), ScreenTab::Feeds);
+        press(&mut app, "Right");
+        assert_eq!(app.active_tab(), ScreenTab::Issues);
+        assert!(app.tabs_focused);
+
+        // Tab drops into the Issues sidebar; j selects next issue.
+        press(&mut app, "Tab");
+        assert!(!app.tabs_focused);
+        assert_eq!(app.issues_focus, IssuesFocus::List);
+        assert_eq!(app.selected_issue_id.as_deref(), Some("T-1"));
+        press(&mut app, "j");
+        assert_eq!(app.selected_issue_id.as_deref(), Some("T-2"));
+
+        // Enter / Tab / Right focuses detail; scroll works and resets when switching issues.
+        press(&mut app, "Enter");
+        assert_eq!(app.issues_focus, IssuesFocus::Detail);
+        app.issue_detail_max_scroll = 25;
+        press(&mut app, "PageDown");
+        assert_eq!(app.issue_detail_scroll, 10);
+        press(&mut app, "j");
+        assert_eq!(app.issue_detail_scroll, 11);
+        press(&mut app, "g");
+        assert_eq!(app.issue_detail_scroll, 0);
+
+        // Paste is a no-op on the read-only Issues tab.
+        assert_eq!(app.handle_paste("ignored"), AppAction::None);
+
+        // Mouse hover, click, and scroll wheel operate on sidebar & detail.
+        let hits = HitRegions {
+            issues_sidebar: Some(Rect::new(0, 1, 30, 20)),
+            issue_rows: vec![
+                (3, "T-1".to_string()),
+                (6, "T-2".to_string()),
+                (9, "T-3".to_string()),
+            ],
+            issues_detail: Some(Rect::new(30, 1, 70, 20)),
+            issues_detail_max_scroll: 20,
+            ..HitRegions::default()
+        };
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 5,
+                row: 9,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hits,
+        );
+        assert_eq!(app.hovered_issue_id.as_deref(), Some("T-3"));
+
+        click(&mut app, 5, 9, &hits);
+        assert_eq!(app.selected_issue_id.as_deref(), Some("T-3"));
+        assert_eq!(app.issues_focus, IssuesFocus::List);
+
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 45,
+                row: 10,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hits,
+        );
+        assert_eq!(app.issue_detail_scroll, 3);
+
+        // Direct `1` / `3` tab jump works cleanly.
+        press(&mut app, "1");
+        assert_eq!(app.active_tab(), ScreenTab::Dashboard);
+        press(&mut app, "3");
+        assert_eq!(app.active_tab(), ScreenTab::Issues);
     }
 }

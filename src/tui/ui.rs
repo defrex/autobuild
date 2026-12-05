@@ -17,13 +17,13 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph, Wrap};
 
-use crate::board::{Build, Message, TurnRun};
+use crate::board::{Build, Message, Ticket, TurnRun};
 use crate::runner_overrides::{compact_overrides_summary, format_hold_line};
 use crate::stream::TurnStreamEvent;
 
 use super::app::{
-    App, BuildTreeRow, FeedItem, FeedModalFocus, FocusPane, HitRegions, ScreenTab, StatusTone,
-    ZoomPane,
+    App, BuildTreeRow, FeedItem, FeedModalFocus, FocusPane, HitRegions, IssuesFocus, ScreenTab,
+    StatusTone, ZoomPane,
 };
 use super::attachments::layout_chips;
 use super::composer::{Composer, ComposerGeometry};
@@ -44,35 +44,22 @@ pub fn render(frame: &mut Frame, app: &App) -> HitRegions {
         return hits;
     }
 
-    if app.feeds_open {
-        // Full-screen Feed mode (Esc / f / click `← Builds` returns to Build mode).
-        let vertical = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1), // top bar with back-to-builds pill
-                Constraint::Min(6),    // full-screen Feeds sidebar + feed view
-                Constraint::Length(1), // footer hints
-            ])
-            .split(area);
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // top status bar + navigation tabs
+            Constraint::Min(6),    // active tab content
+            Constraint::Length(1), // footer hints
+        ])
+        .split(area);
 
-        render_header(frame, vertical[0], app, &mut hits);
-        render_feeds_screen(frame, vertical[1], app, &mut hits);
-        render_footer(frame, vertical[2], app);
-    } else {
-        // Build mode (home screen): Builds Gantt + responsive Briefing / (@director chat + input).
-        let vertical = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1), // top status bar
-                Constraint::Min(6),    // main body (Builds Gantt + Director section)
-                Constraint::Length(1), // footer hints
-            ])
-            .split(area);
-
-        render_header(frame, vertical[0], app, &mut hits);
-        render_body(frame, vertical[1], app, &mut hits);
-        render_footer(frame, vertical[2], app);
+    render_header(frame, vertical[0], app, &mut hits);
+    match app.active_tab() {
+        ScreenTab::Dashboard => render_body(frame, vertical[1], app, &mut hits),
+        ScreenTab::Feeds => render_feeds_screen(frame, vertical[1], app, &mut hits),
+        ScreenTab::Issues => render_issues_screen(frame, vertical[1], app, &mut hits),
     }
+    render_footer(frame, vertical[2], app);
 
     hits
 }
@@ -94,11 +81,12 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions
         ));
     }
 
-    // Top-right navigation tabs: `Dashboard` | `Feeds` (no key numbers on the pills; 1/2 still jump)
+    // Top-right navigation tabs: `Dashboard` | `Feeds` | `Issues` (1/2/3 still jump)
     let active_tab = app.active_tab();
-    let tab_defs: [(ScreenTab, &str); 2] = [
+    let tab_defs: [(ScreenTab, &str); 3] = [
         (ScreenTab::Dashboard, "Dashboard"),
         (ScreenTab::Feeds, "Feeds"),
+        (ScreenTab::Issues, "Issues"),
     ];
 
     let mut right_spans: Vec<Span> = Vec::new();
@@ -1702,6 +1690,365 @@ fn truncate_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>>
     out
 }
 
+fn render_issues_screen(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
+    if area.width < 20 || area.height < 4 {
+        return;
+    }
+
+    let sidebar_w = ((area.width as u32 * 30) / 100).clamp(26, 42) as u16;
+    let sidebar_w = sidebar_w.min(area.width.saturating_sub(20).max(16));
+
+    let split = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(sidebar_w), Constraint::Min(14)])
+        .split(area);
+
+    render_issues_sidebar(frame, split[0], app, hits);
+    render_issue_detail(frame, split[1], app, hits);
+}
+
+fn render_issues_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
+    hits.issues_sidebar = Some(area);
+    let focused = !app.tabs_focused && app.issues_focus == IssuesFocus::List;
+    let pane_hints = if focused { "↑/↓ select" } else { "" };
+    let block = with_pane_hints(pane_block("Issues".to_string(), focused), pane_hints);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width < 6 || inner.height < 2 {
+        return;
+    }
+
+    let (active, queue, triage) = app.grouped_issues();
+    let inner_w = inner.width as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    let mut row_items: Vec<(usize, String)> = Vec::new();
+    let mut selected_row: Option<usize> = None;
+
+    let sections: [(&str, Vec<&Ticket>); 3] =
+        [("ACTIVE", active), ("QUEUE", queue), ("TRIAGE", triage)];
+
+    for (sec_idx, (heading, tickets)) in sections.iter().enumerate() {
+        if sec_idx > 0 {
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::from(Span::styled(
+            format!(" {heading}"),
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        )));
+
+        if tickets.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  (none)",
+                Style::default().fg(Color::DarkGray),
+            )));
+            continue;
+        }
+
+        for ticket in tickets {
+            let is_selected = app.selected_issue_id.as_deref() == Some(ticket.id.as_str());
+            let is_hovered = app.hovered_issue_id.as_deref() == Some(ticket.id.as_str());
+            if is_selected {
+                selected_row = Some(lines.len());
+            }
+            row_items.push((lines.len(), ticket.id.clone()));
+
+            let bg = if is_selected && focused {
+                Some(Color::Rgb(35, 45, 60))
+            } else if is_selected {
+                Some(Color::Rgb(28, 32, 40))
+            } else if is_hovered {
+                Some(Color::Rgb(22, 27, 35))
+            } else {
+                None
+            };
+            let with_bg = |mut s: Style| {
+                if let Some(c) = bg {
+                    s = s.bg(c);
+                }
+                s
+            };
+
+            let caret = if is_selected { "▸ " } else { "  " };
+            let caret_style = with_bg(if is_selected {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            });
+
+            let id_prefix = format!("{} ", ticket.id);
+            let id_w = display_width(&id_prefix);
+            let title_budget = inner_w.saturating_sub(2 + id_w).max(2);
+            let title_text = truncate_display_width(&ticket.title, title_budget);
+            let used_w = 2 + id_w + display_width(&title_text);
+            let pad_len = inner_w.saturating_sub(used_w);
+
+            let id_style = with_bg(if is_selected {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            });
+            let title_style = with_bg(if is_selected {
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Gray)
+            });
+
+            lines.push(Line::from(vec![
+                Span::styled(caret, caret_style),
+                Span::styled(id_prefix, id_style),
+                Span::styled(title_text, title_style),
+                Span::styled(" ".repeat(pad_len), with_bg(Style::default())),
+            ]));
+        }
+    }
+
+    let visible_h = inner.height as usize;
+    let scroll_y = match selected_row {
+        Some(row) if row >= visible_h => (row + 1 - visible_h) as u16,
+        _ => 0,
+    };
+
+    for (line_idx, id) in row_items {
+        let scroll = scroll_y as usize;
+        if line_idx >= scroll && line_idx < scroll + visible_h {
+            let screen_y = inner.y + (line_idx - scroll) as u16;
+            hits.issue_rows.push((screen_y, id));
+        }
+    }
+
+    frame.render_widget(Paragraph::new(lines).scroll((scroll_y, 0)), inner);
+}
+
+fn render_issue_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
+    hits.issues_detail = Some(area);
+    let focused = !app.tabs_focused && app.issues_focus == IssuesFocus::Detail;
+
+    let Some(ticket) = app.selected_issue() else {
+        let block = pane_block("Issue".to_string(), focused).padding(Padding::new(1, 1, 1, 0));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.width >= 4 && inner.height >= 1 {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "(no open issues)",
+                    Style::default().fg(Color::DarkGray),
+                ))),
+                inner,
+            );
+        }
+        hits.issues_detail_max_scroll = 0;
+        return;
+    };
+
+    let title_budget = (area.width as usize).saturating_sub(4).max(8);
+    let raw_title = format!("{} {}", ticket.id, ticket.title);
+    let title = truncate_display_width(&raw_title, title_budget);
+    let pane_hints = if focused && app.issue_detail_max_scroll > 0 {
+        "↑/↓ scroll"
+    } else {
+        ""
+    };
+    let outer_border_style = pane_border_style(focused);
+    let block = with_pane_hints(pane_block(title, focused), pane_hints);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width < 4 || inner.height < 1 {
+        return;
+    }
+
+    // Build compact 1-2 line metadata strip + joined horizontal divider rule.
+    let mut meta_lines: Vec<Line<'static>> = Vec::new();
+    let status_color = match ticket.status.as_str() {
+        "in_progress" => Color::Green,
+        "ready" => Color::Cyan,
+        "triage" => Color::Yellow,
+        _ => Color::DarkGray,
+    };
+    let priority_color = match ticket.priority.as_str() {
+        "urgent" => Color::Red,
+        "high" => Color::Yellow,
+        "normal" => Color::Gray,
+        _ => Color::DarkGray,
+    };
+    let mut line1: Vec<Span<'static>> = vec![
+        Span::styled(
+            ticket.status.clone(),
+            Style::default()
+                .fg(status_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" · ", Style::default().fg(Color::DarkGray)),
+        Span::styled(ticket.priority.clone(), Style::default().fg(priority_color)),
+        Span::styled(" · target: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            ticket.target_branch.clone(),
+            Style::default().fg(Color::White),
+        ),
+    ];
+    if let Some(build) = app.active_build_for_ticket(&ticket.id) {
+        let binfo = app.build_status_info(build, app.is_integration_branch(build));
+        let stage_color = match binfo.tone {
+            StatusTone::Held => Color::Green,
+            StatusTone::Requested => Color::Cyan,
+            StatusTone::Waiting => Color::Yellow,
+            StatusTone::Blocked => Color::Red,
+            StatusTone::Terminal => Color::DarkGray,
+        };
+        line1.push(Span::styled(
+            " · build: ",
+            Style::default().fg(Color::DarkGray),
+        ));
+        line1.push(Span::styled(
+            format!("{} ({})", build.stage, binfo.label),
+            Style::default().fg(stage_color),
+        ));
+    }
+    if ticket.kind == "node" {
+        line1.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+        line1.push(Span::styled("◈ node", Style::default().fg(Color::Cyan)));
+    }
+    if let Some(parent) = ticket.parent_id.as_deref() {
+        line1.push(Span::styled(
+            format!(" · parent: {parent}"),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    meta_lines.push(Line::from(truncate_spans(
+        line1,
+        inner.width.saturating_sub(2) as usize,
+    )));
+
+    let mut line2: Vec<Span<'static>> = Vec::new();
+    let push_sep = |spans: &mut Vec<Span<'static>>| {
+        if !spans.is_empty() {
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+        }
+    };
+    if !ticket.labels.is_empty() {
+        line2.push(Span::styled(
+            "labels: ",
+            Style::default().fg(Color::DarkGray),
+        ));
+        line2.push(Span::styled(
+            ticket.labels.join(", "),
+            Style::default().fg(Color::Cyan),
+        ));
+    }
+    if !ticket.assignees.is_empty() {
+        push_sep(&mut line2);
+        line2.push(Span::styled(
+            "assignees: ",
+            Style::default().fg(Color::DarkGray),
+        ));
+        line2.push(Span::styled(
+            ticket.assignees.join(", "),
+            Style::default().fg(Color::White),
+        ));
+    }
+    if !ticket.blocked_by.is_empty() {
+        push_sep(&mut line2);
+        let blocker_color = if ticket.blockers_resolved {
+            Color::DarkGray
+        } else {
+            Color::Red
+        };
+        line2.push(Span::styled(
+            "blocked by: ",
+            Style::default().fg(Color::DarkGray),
+        ));
+        line2.push(Span::styled(
+            ticket.blocked_by.join(", "),
+            Style::default().fg(blocker_color),
+        ));
+    }
+    if let Some(url) = ticket.external_url.as_deref() {
+        push_sep(&mut line2);
+        line2.push(Span::styled(
+            url.to_string(),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    if !line2.is_empty() {
+        meta_lines.push(Line::from(truncate_spans(
+            line2,
+            inner.width.saturating_sub(2) as usize,
+        )));
+    }
+
+    let meta_rows = meta_lines.len() as u16;
+    let body_area = if inner.height >= meta_rows + 3 {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(meta_rows),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
+            .split(inner);
+        let meta_padded = Rect::new(
+            split[0].x.saturating_add(1),
+            split[0].y,
+            split[0].width.saturating_sub(2),
+            split[0].height,
+        );
+        frame.render_widget(Paragraph::new(meta_lines), meta_padded);
+
+        let div_y = split[1].y;
+        let right_border_x = area.x.saturating_add(area.width.saturating_sub(1));
+        put_border_cell(frame, area.x, div_y, "├", outer_border_style);
+        for x in split[1].x..split[1].x.saturating_add(split[1].width) {
+            put_border_cell(frame, x, div_y, "─", Style::default().fg(Color::DarkGray));
+        }
+        put_border_cell(frame, right_border_x, div_y, "┤", outer_border_style);
+        split[2]
+    } else {
+        inner
+    };
+
+    let body_padded = Rect::new(
+        body_area.x.saturating_add(1),
+        body_area.y.saturating_add(u16::from(body_area.height >= 4)),
+        body_area.width.saturating_sub(2),
+        body_area
+            .height
+            .saturating_sub(u16::from(body_area.height >= 4)),
+    );
+    if body_padded.width < 2 || body_padded.height < 1 {
+        return;
+    }
+
+    let body_text = ticket.body.trim();
+    let lines = if body_text.is_empty() {
+        vec![Line::from(Span::styled(
+            "(no description)",
+            Style::default().fg(Color::DarkGray),
+        ))]
+    } else {
+        markdown::render_markdown_lines(
+            body_text,
+            "",
+            body_padded.width as usize,
+            MarkdownOptions {
+                base_style: Style::default().fg(Color::White),
+                allowed_mentions: None,
+            },
+        )
+    };
+
+    hits.issues_detail_max_scroll =
+        render_scrollable_lines(frame, body_padded, lines, app.issue_detail_scroll, false);
+}
+
 fn render_feeds_screen(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
     if area.width < 20 || area.height < 4 {
         return;
@@ -2679,10 +3026,10 @@ fn render_attachment_strip(
 
 fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     let hints = if app.tabs_focused {
-        "←/→: switch tab  Tab/Enter: focus pane  1-2: jump  q: quit"
+        "←/→: switch tab  Tab/Enter: focus pane  1-3: jump  q: quit"
     } else if app.is_feed_channel_composer_active() {
         "Enter: send  Shift+Enter: newline  Tab: feeds list  Esc: tabs  Ctrl-U: clear"
-    } else if app.feeds_open {
+    } else if app.feeds_open || app.issues_open {
         "Tab: pane  Esc: tabs  q: quit"
     } else if app.focus == FocusPane::DirectorInput {
         "Enter: send  Shift+Enter: newline  Ctrl-V: paste image  Tab: builds  Esc: tabs  Ctrl-U: clear"
@@ -6368,5 +6715,68 @@ mod tests {
         let row = buffer_to_string(terminal.backend().buffer());
         assert!(row.ends_with('…'), "{row:?}");
         assert_eq!(display_width(&row), 30, "{row:?}");
+    }
+
+    #[test]
+    fn issues_tab_renders_sidebar_groups_metadata_strip_and_markdown_body() {
+        let mut app = App::new(None);
+        app.builds = vec![linked_build("t-4-oauth", "active", Some("T-4"))];
+
+        let mut active_ticket = mk_ticket("T-4", "Implement OAuth token rotation");
+        active_ticket.status = "in_progress".to_string();
+        active_ticket.priority = "high".to_string();
+        active_ticket.labels = vec!["auth".to_string(), "security".to_string()];
+        active_ticket.blocked_by = vec!["T-1".to_string()];
+        active_ticket.body = "## Context\n\nRotate **refresh tokens** safely.\n\n- [x] Add rotation\n- [ ] Verify revocation\n\n```rust\nlet ok = true;\n```".to_string();
+
+        let mut queued_ticket = mk_ticket("T-14", "Add webhook retry backoff");
+        queued_ticket.status = "ready".to_string();
+
+        let mut triage_ticket = mk_ticket("T-15", "Investigate lock contention");
+        triage_ticket.status = "triage".to_string();
+
+        app.tickets = vec![active_ticket, queued_ticket, triage_ticket];
+        for key in crate::tui::app::parse_key_sequence("3").unwrap() {
+            app.handle_key(key);
+        }
+
+        let (buf, hits, _) = render_with_hits(&app, 120, 35);
+        let txt = buffer_to_string(&buf);
+
+        // Top bar renders all three tabs and hit regions without layout shift on tab focus.
+        assert_eq!(hits.tab_regions.len(), 3);
+        let unfocused_xs: Vec<u16> = hits.tab_regions.iter().map(|(r, _)| r.x).collect();
+        app.tabs_focused = true;
+        let (focused_buf, focused_hits, _) = render_with_hits(&app, 120, 35);
+        let focused_txt = buffer_to_string(&focused_buf);
+        let focused_xs: Vec<u16> = focused_hits.tab_regions.iter().map(|(r, _)| r.x).collect();
+        assert_eq!(
+            unfocused_xs, focused_xs,
+            "tab focus must not cause layout shift"
+        );
+        assert!(focused_txt.contains("1-3: jump"), "{focused_txt}");
+        app.tabs_focused = false;
+
+        // Sidebar groups appear in ACTIVE -> QUEUE -> TRIAGE order.
+        let y_active = find_substring_pos(&buf, "ACTIVE")
+            .expect("ACTIVE heading")
+            .1;
+        let y_queue = find_substring_pos(&buf, "QUEUE").expect("QUEUE heading").1;
+        let y_triage = find_substring_pos(&buf, "TRIAGE")
+            .expect("TRIAGE heading")
+            .1;
+        assert!(y_active < y_queue && y_queue < y_triage);
+        assert_eq!(hits.issue_rows.len(), 3);
+
+        // Detail pane renders metadata strip, joined divider, and Markdown body (no raw `**`).
+        assert!(txt.contains("T-4 Implement OAuth token rotation"), "{txt}");
+        assert!(txt.contains("build: coding"), "{txt}");
+        assert!(txt.contains("high"), "{txt}");
+        assert!(txt.contains("labels: auth, security"), "{txt}");
+        assert!(txt.contains("blocked by: T-1"), "{txt}");
+        assert!(txt.contains("Rotate refresh tokens safely."), "{txt}");
+        assert!(!txt.contains("**refresh tokens**"), "{txt}");
+        assert!(txt.contains("let ok = true;"), "{txt}");
+        assert!(txt.contains("Tab: pane  Esc: tabs  q: quit"), "{txt}");
     }
 }
