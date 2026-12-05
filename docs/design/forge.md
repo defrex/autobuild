@@ -357,7 +357,7 @@ A stop observed during any of these children returns the typed `GitStopped`; the
 - **Event semantics:**
   - `event.pr_updated` with `state = merged` only caches state; only `event.pr_merged` finalizes (A3).
   - Unmatched events, and events for aborted builds, are logged (deduplicated) and dropped (A4).
-  - Forge-event notices are authored by `system` and do not wake the Director or Leads.
+  - Forge-event posts are authored by `system`. **Informational finalization notices** (the `#merges` / `#build-<slug>` landing confirmations and deferred-cleanup follow-ups) suppress Lead and Director wakes. **Actionable** forge posts (CI failures, review requests and comments, closed PRs, and diagnostics/outage alerts) are ordinary posts: their core-literal `@lead:<slug>` / `@director` mentions wake the addressed role as usual.
 
 ### 5.2 `ab merge approve <slug>`
 ```text

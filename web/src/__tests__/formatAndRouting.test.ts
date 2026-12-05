@@ -123,6 +123,13 @@ describe("PR badge utilities", () => {
     expect(formatPrBadge({ pr_number: 7, pr_state: null })).toBe("#7 · linked");
     expect(formatPrBadge({ pr_number: null, pr_state: "open" })).toBeNull();
     expect(formatPrBadge({})).toBeNull();
+    expect(
+      formatPrBadge({ pr_url: "https://forge.example/reviews/abc", pr_state: "open" }),
+    ).toBe("PR · open");
+    expect(formatPrBadge({ pr_url: "https://forge.example/reviews/abc" })).toBe(
+      "PR · linked",
+    );
+    expect(formatPrBadge({ pr_url: "  " })).toBeNull();
   });
 
   it("only links http(s) PR URLs", async () => {

@@ -638,7 +638,10 @@ fn build_gantt_row(
     // loses text to the badge).
     let full_label_w = label_id.map_or(0, |t| display_width(t) + 1) + display_width(label_text);
     let pr_suffix = pr_badge(b).and_then(|(_, style)| {
-        let text = format!(" #{}", b.pr_number.unwrap_or_default());
+        let text = match b.pr_number {
+            Some(n) => format!(" #{n}"),
+            None => " PR".to_string(),
+        };
         (reserved + full_label_w + display_width(&text) <= slug_w).then_some((text, style))
     });
     if let Some((text, _)) = &pr_suffix {
@@ -3027,9 +3030,13 @@ fn build_feed_header_lines(
 }
 
 /// Linked-PR badge text and style (`PR #42 open`): open=Green, draft=DarkGray, merged=Magenta,
-/// closed=Red.
+/// closed=Red. A URL-only link (custom forge without a recognizable number) renders `PR open`.
 fn pr_badge(build: &Build) -> Option<(String, Style)> {
-    let n = build.pr_number?;
+    let label = match (build.pr_number, build.pr_url.as_deref()) {
+        (Some(n), _) => format!("PR #{n}"),
+        (None, Some(url)) if !url.trim().is_empty() => "PR".to_string(),
+        _ => return None,
+    };
     let state = build.pr_state.as_deref().unwrap_or("linked");
     let color = match state {
         "open" => Color::Green,
@@ -3038,7 +3045,7 @@ fn pr_badge(build: &Build) -> Option<(String, Style)> {
         "closed" => Color::Red,
         _ => Color::Gray,
     };
-    Some((format!("PR #{n} {state}"), Style::default().fg(color)))
+    Some((format!("{label} {state}"), Style::default().fg(color)))
 }
 
 fn build_header_line_1(build: &Build, max_width: usize) -> Line<'static> {
@@ -4100,6 +4107,24 @@ mod tests {
             let l = build_header_line_1(&b, w);
             assert!(l.width() <= w, "{w}: {}", line_text(&l));
         }
+    }
+
+    #[test]
+    fn build_header_pr_badge_url_only_link_renders_fallback() {
+        let mut b = sample_build("feat", "active", "coding", None, None, "none");
+        b.pr_url = Some("https://forge.example/reviews/abc-def".into());
+        b.pr_state = Some("open".into());
+        let line = build_header_line_1(&b, 120);
+        let badge = line
+            .spans
+            .iter()
+            .find(|s| s.content.starts_with("PR"))
+            .unwrap_or_else(|| panic!("{}", line_text(&line)));
+        assert_eq!(badge.content, "PR open");
+        assert_eq!(badge.style.fg, Some(Color::Green));
+        // No URL and no number: no badge.
+        b.pr_url = None;
+        assert!(!line_text(&build_header_line_1(&b, 120)).contains("PR"));
     }
 
     #[test]

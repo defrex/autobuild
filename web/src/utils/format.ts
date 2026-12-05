@@ -191,13 +191,19 @@ export function shortActorLabel(actor: string): string {
   return colonIdx > 0 ? actor.slice(0, colonIdx) : actor;
 }
 
-/** Compact PR badge text (`#42 · open`), or `null` when no PR is linked. */
+/**
+ * Compact PR badge text (`#42 · open`), `PR · open` for a URL-only link (custom forge without a
+ * recognizable number), or `null` when no PR is linked.
+ */
 export function formatPrBadge(build: {
   pr_number?: number | null;
+  pr_url?: string | null;
   pr_state?: string | null;
 }): string | null {
-  if (build.pr_number == null) return null;
-  return `#${build.pr_number} · ${build.pr_state ?? "linked"}`;
+  const state = build.pr_state ?? "linked";
+  if (build.pr_number != null) return `#${build.pr_number} · ${state}`;
+  if (build.pr_url && build.pr_url.trim() !== "") return `PR · ${state}`;
+  return null;
 }
 
 /** The PR URL when it is safe to render as a link (`http:`/`https:` only), else `null`. */
