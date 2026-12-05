@@ -26,8 +26,8 @@ use crate::config::{
 };
 use crate::process::TurnProcessRegistry;
 use crate::runner::{
-    CancelReason, LaunchMode, TurnControl, TurnOutput, TurnRequest, compose_lead_prompt,
-    compose_reactive_director_prompt, compose_specialist_prompt, fresh_launch_mode,
+    CancelReason, LaunchMode, TurnControl, TurnOutput, TurnRequest, compose_lead_prompt_with,
+    compose_reactive_director_prompt_with, compose_specialist_prompt, fresh_launch_mode,
     is_shutdown_interruption, run_headless_turn_with,
 };
 use crate::runner_overrides::EffectiveRunner;
@@ -1577,13 +1577,15 @@ impl Supervisor {
         let unread = fresh_read.delta.messages;
         let channel = board.get_channel(&ch)?;
         let jobs = board.list_specialist_jobs(Some(&build.id), None)?;
-        let fresh_composed = compose_lead_prompt(
+        let forge_ctx = crate::forge::prompt_context(&self.config);
+        let fresh_composed = compose_lead_prompt_with(
             &self.repo_root,
             &build,
             channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
             &unread,
             &cross_channel_msgs,
             &jobs,
+            forge_ctx.as_ref(),
         )
         .map(|mut p| {
             p.push_str(&more_unread_notice(&ch, last_seen, fresh_more));
@@ -1888,7 +1890,8 @@ impl Supervisor {
                 })
                 .collect();
             let general_channel = board.get_channel("general")?;
-            let mut prompt = compose_reactive_director_prompt(
+            let forge_ctx = crate::forge::prompt_context(&self.config);
+            let mut prompt = compose_reactive_director_prompt_with(
                 &self.repo_root,
                 &builds,
                 &ready_tickets,
@@ -1898,6 +1901,7 @@ impl Supervisor {
                 &unread_blocks,
                 &cross_channel_msgs,
                 health_section.as_deref(),
+                forge_ctx.as_ref(),
             )?;
             prompt.push_str(&fresh_notices);
             Ok::<_, anyhow::Error>(prompt)

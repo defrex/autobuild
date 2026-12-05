@@ -307,3 +307,38 @@ mod tests {
         assert!(init.adapter.ignore_bot_comments);
     }
 }
+
+/// Forge facts rendered into Lead and Director prompts (A11, forge.md §2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptForgeContext {
+    pub provider: String,
+    pub merge_policy: String,
+    pub repo: Option<String>,
+}
+
+impl PromptForgeContext {
+    /// The `## Forge` section (ends with a blank line).
+    pub fn render_section(&self) -> String {
+        let repo = self
+            .repo
+            .as_deref()
+            .map(|r| format!(" (repo `{r}`)"))
+            .unwrap_or_default();
+        format!(
+            "## Forge\n- Provider: `{}`{repo} | merge_policy: `{}` (advisory SOP hint: under `director` the Director may land PRs via `ab merge approve`; under `human` a human merges on the forge and Autobuild auto-finalizes)\n\n",
+            self.provider, self.merge_policy
+        )
+    }
+}
+
+/// `None` for `provider = "local"`.
+pub fn prompt_context(config: &crate::config::Config) -> Option<PromptForgeContext> {
+    if !config.forge.is_enabled() {
+        return None;
+    }
+    Some(PromptForgeContext {
+        provider: config.forge.provider.clone(),
+        merge_policy: config.forge.merge_policy.clone(),
+        repo: config.forge.github.repo.clone(),
+    })
+}

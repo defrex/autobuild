@@ -129,7 +129,8 @@ fn push_ahead(fx: &Fx) -> String {
 fn start(fx: &Fx, slug: &str, target: Option<&str>) -> autobuild::service::BuildStartOutcome {
     let d = svc(&fx.root);
     let t = d.ticket_create("Feature", "Body", "ready", target).unwrap();
-    d.build_start_detailed(&t.id, Some(slug), target).unwrap()
+    d.build_start_detailed(&t.id, Some(slug), target, &Default::default())
+        .unwrap()
 }
 
 fn kickoff(fx: &Fx, slug: &str) -> String {

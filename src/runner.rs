@@ -1470,8 +1470,11 @@ pub fn launch_interactive_director(
         summary_lines.join("\n")
     };
 
+    let forge_section = crate::forge::prompt_context(config)
+        .map(|f| format!("\n\n{}", f.render_section().trim_end()))
+        .unwrap_or_default();
     let initial_prompt = format!(
-        "{skill}\n\n---\n\n## Live Session Context\n- Repository: `{}`\n- Base branch: `{}`\n- Active builds:\n{builds_block}\n- Pending wakes for director: {}\n\nGreet the user concisely, summarize any pending `#merges` or `#escalations` (check `ab inbox`), and ask what they want to direct next.",
+        "{skill}\n\n---\n\n## Live Session Context\n- Repository: `{}`\n- Base branch: `{}`\n- Active builds:\n{builds_block}\n- Pending wakes for director: {}{forge_section}\n\nGreet the user concisely, summarize any pending `#merges` or `#escalations` (check `ab inbox`), and ask what they want to direct next.",
         repo_root.display(),
         config.base_branch,
         pending_wakes.len()
@@ -1806,7 +1809,29 @@ pub fn compose_lead_prompt(
     cross_channel_messages: &[Message],
     jobs: &[SpecialistJob],
 ) -> Result<String> {
+    compose_lead_prompt_with(
+        repo_root,
+        build,
+        pinned_summary,
+        unread_messages,
+        cross_channel_messages,
+        jobs,
+        None,
+    )
+}
+
+/// [`compose_lead_prompt`] with the optional `## Forge` section (A11, forge.md §2).
+pub fn compose_lead_prompt_with(
+    repo_root: &Path,
+    build: &Build,
+    pinned_summary: Option<&str>,
+    unread_messages: &[Message],
+    cross_channel_messages: &[Message],
+    jobs: &[SpecialistJob],
+    forge: Option<&crate::forge::PromptForgeContext>,
+) -> Result<String> {
     let skill = skills::load_skill(repo_root, "lead")?;
+    let forge_section = forge.map(|f| f.render_section()).unwrap_or_default();
     let ch = build_channel_id(&build.slug);
 
     let pinned_block =
@@ -1880,7 +1905,7 @@ pub fn compose_lead_prompt(
 - HEAD: `{head}` | Verify: `{vstatus}` (sha: `{vsha}`, receipt: `{vrec}`)
 - Turns used: {used}/{budget}
 
-## Pinned Rolling Summary
+{forge_section}## Pinned Rolling Summary
 {pinned_block}
 
 ## Recent Specialist Jobs
@@ -2010,8 +2035,13 @@ fn format_active_build_line(b: &Build) -> String {
         .as_deref()
         .map(|id| format!(" (ticket: `{id}`)"))
         .unwrap_or_default();
+    let pr = match (b.pr_number, b.pr_state.as_deref()) {
+        (Some(n), Some(st)) => format!(" PR #{n} [{st}]"),
+        (Some(n), None) => format!(" PR #{n}"),
+        _ => String::new(),
+    };
     format!(
-        "- `{}`{ticket} [status={}, stage={}, verify={}, turns={}/{}] — {}",
+        "- `{}`{ticket}{pr} [status={}, stage={}, verify={}, turns={}/{}] — {}",
         b.slug, b.status, b.stage, b.verify_status, b.turns_used, b.turns_budget, b.summary
     )
 }
@@ -2025,7 +2055,34 @@ pub fn compose_reactive_director_prompt(
     cross_channel_messages: &[Message],
     health_check: Option<&str>,
 ) -> Result<String> {
+    compose_reactive_director_prompt_with(
+        repo_root,
+        builds,
+        ready_tickets,
+        current_briefing,
+        unread_blocks,
+        cross_channel_messages,
+        health_check,
+        None,
+    )
+}
+
+/// [`compose_reactive_director_prompt`] with the optional `## Forge` section (A11).
+#[allow(clippy::too_many_arguments)]
+pub fn compose_reactive_director_prompt_with(
+    repo_root: &Path,
+    builds: &[Build],
+    ready_tickets: &[Ticket],
+    current_briefing: Option<&str>,
+    unread_blocks: &[(String, Vec<Message>)],
+    cross_channel_messages: &[Message],
+    health_check: Option<&str>,
+    forge: Option<&crate::forge::PromptForgeContext>,
+) -> Result<String> {
     let skill = skills::load_skill(repo_root, "director")?;
+    let forge_section = forge
+        .map(|f| format!("\n{}", f.render_section().trim_end()))
+        .unwrap_or_default();
     let builds_block = if builds.is_empty() {
         "(no active builds)".to_string()
     } else {
@@ -2051,7 +2108,7 @@ pub fn compose_reactive_director_prompt(
     let cross_channel_section = format_cross_channel_section(cross_channel_messages);
 
     Ok(format!(
-        "{skill}\n\n---\n\n## Active Builds\n{builds_block}{ready_tickets_section}{health_check_section}\n\n## Current Briefing\n{briefing_block}\n\n## Unread Messages\n{msgs_rendered}{cross_channel_section}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab briefing set`, `ab build budget`, `ab timer set`), then exit cleanly. Maintain the `#general` Briefing via `ab briefing set` strictly for `NEEDS YOUR INPUT` items and non-obvious, high-signal `FYI`s not already visible in the Builds pane (such as autonomous decisions like merge holds, budget top-ups, or restarts; non-obvious risks, regressions, or scope discoveries; or surprising completion caveats). Do NOT repeat basic ongoing build status (active builds, stages, turn counts, or routine merges) in `FYI`; omit `FYI` by default when builds are progressing normally, and clear with `ab briefing set --clear` when there are neither open `NEEDS YOUR INPUT` items nor non-obvious `FYI` items. Only call `ab briefing set` when the Briefing content actually changes — do not rewrite the Briefing if its content is unchanged.\n"
+        "{skill}\n\n---\n\n## Active Builds\n{builds_block}{ready_tickets_section}{health_check_section}{forge_section}\n\n## Current Briefing\n{briefing_block}\n\n## Unread Messages\n{msgs_rendered}{cross_channel_section}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab briefing set`, `ab build budget`, `ab timer set`), then exit cleanly. Maintain the `#general` Briefing via `ab briefing set` strictly for `NEEDS YOUR INPUT` items and non-obvious, high-signal `FYI`s not already visible in the Builds pane (such as autonomous decisions like merge holds, budget top-ups, or restarts; non-obvious risks, regressions, or scope discoveries; or surprising completion caveats). Do NOT repeat basic ongoing build status (active builds, stages, turn counts, or routine merges) in `FYI`; omit `FYI` by default when builds are progressing normally, and clear with `ab briefing set --clear` when there are neither open `NEEDS YOUR INPUT` items nor non-obvious `FYI` items. Only call `ab briefing set` when the Briefing content actually changes — do not rewrite the Briefing if its content is unchanged.\n"
     ))
 }
 
@@ -3996,6 +4053,58 @@ echo "OK:${{#p_arg}}"
             "- `demo` [status=active, stage=coding, verify=none, turns=1/10] — Working"
         );
         assert!(!line.contains("(ticket:"));
+    }
+
+    #[test]
+    fn forge_prompt_section_present_for_remote_providers_only() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let build = sample_build();
+        let mut cfg = crate::config::Config::default();
+        assert_eq!(
+            crate::forge::prompt_context(&cfg),
+            None,
+            "local ⇒ no section"
+        );
+        let lead = compose_lead_prompt_with(tmp.path(), &build, None, &[], &[], &[], None).unwrap();
+        assert!(!lead.contains("## Forge"));
+
+        for provider in ["github", "command"] {
+            cfg.forge.provider = provider.to_string();
+            cfg.forge.github.repo = Some("org/name".to_string());
+            let ctx = crate::forge::prompt_context(&cfg).unwrap();
+            let lead =
+                compose_lead_prompt_with(tmp.path(), &build, None, &[], &[], &[], Some(&ctx))
+                    .unwrap();
+            assert!(
+                lead.contains(&format!("## Forge\n- Provider: `{provider}` (repo `org/name`) | merge_policy: `director`")),
+                "{lead}"
+            );
+            let director = compose_reactive_director_prompt_with(
+                tmp.path(),
+                std::slice::from_ref(&build),
+                &[],
+                None,
+                &[],
+                &[],
+                None,
+                Some(&ctx),
+            )
+            .unwrap();
+            assert!(director.contains("## Forge\n- Provider:"), "{director}");
+            assert!(director.contains("## Current Briefing"));
+        }
+    }
+
+    #[test]
+    fn format_active_build_line_includes_linked_pr() {
+        let mut b = sample_build();
+        b.pr_number = Some(42);
+        b.pr_state = Some("open".into());
+        assert!(
+            format_active_build_line(&b).contains("(ticket: `T-5`) PR #42 [open] [status="),
+            "{}",
+            format_active_build_line(&b)
+        );
     }
 
     #[test]
