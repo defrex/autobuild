@@ -440,3 +440,42 @@ fn sync_unauthorized_never_moves_the_local_branch() {
     assert_eq!(s.local_ff, FfResult::Unauthorized);
     assert_eq!(git_out(&o.repo, &["rev-parse", "main"]), before);
 }
+
+// --- Stop propagation (review #1526) ------------------------------------------------------------
+
+#[test]
+fn bounded_stop_requested_before_spawn_spawns_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = tmp.path().join("ran");
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c").arg(format!("touch {}", marker.display()));
+    let stop = AtomicBool::new(true);
+    let out = run_bounded(
+        cmd,
+        BoundedGit::new(Duration::from_secs(5)).with_stop(Some(&stop)),
+        None,
+    )
+    .unwrap();
+    assert!(out.stopped && !out.success());
+    assert_eq!(out.pid, 0);
+    thread::sleep(Duration::from_millis(100));
+    assert!(!marker.exists(), "nothing is spawned after a stop");
+}
+
+#[test]
+fn sync_reports_a_stop_as_git_stopped_never_as_an_outcome() {
+    let o = origin_repo();
+    let before = git_out(&o.repo, &["rev-parse", "main"]);
+    push_ahead(&o);
+    let stop = AtomicBool::new(true);
+    let err = git::sync_target_from_origin(
+        &o.repo,
+        "main",
+        SyncMode::RefreshOnly,
+        BoundedGit::new(Duration::from_secs(20)).with_stop(Some(&stop)),
+        &mut || Ok(true),
+    )
+    .expect_err("a stop is an error, not a TargetSync");
+    assert!(git::is_git_stopped(&err), "{err:#}");
+    assert_eq!(git_out(&o.repo, &["rev-parse", "main"]), before);
+}

@@ -887,6 +887,11 @@ impl Run<'_, '_> {
             refresh::RefreshStep::Done { warning } => (true, warning),
         };
         debug_assert!(state_done);
+        // Last check before the terminal publish: a stop raised after `refresh_target`
+        // returned must not settle the step either.
+        if self.ctx.stopped() {
+            return Ok(StepResult::Stop(RunStatus::Interrupted));
+        }
         let r = self.guarded(|tx, now| {
             cas_step_tx(
                 tx,

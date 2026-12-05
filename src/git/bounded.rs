@@ -72,6 +72,7 @@ pub struct BoundedOutput {
     pub stderr: String,
     pub timed_out: bool,
     pub stopped: bool,
+    /// The child's pid; `0` when a stop was already requested and nothing was spawned.
     pub pid: u32,
 }
 
@@ -306,7 +307,13 @@ pub fn find_worktree_for_branch_bounded(
                     entry.path.display()
                 );
             }
-            let _ = prune_worktrees_bounded(repo_root, opts.with_timeout(LOCAL_GIT_TIMEOUT));
+            // Prune is best effort, but a stop must not be swallowed: the caller would go on
+            // to treat the branch as not checked out.
+            if let Err(e) = prune_worktrees_bounded(repo_root, opts.with_timeout(LOCAL_GIT_TIMEOUT))
+                && is_git_stopped(&e)
+            {
+                return Err(e);
+            }
             return Ok(None);
         }
         return Ok(Some(entry.path));
@@ -370,6 +377,19 @@ pub fn run_bounded(
     opts: BoundedGit<'_>,
     inherit_lock: Option<InheritLock>,
 ) -> Result<BoundedOutput> {
+    // A stop raised before spawn is reported deterministically (a fast child could otherwise
+    // exit before the first poll and hide it). Nothing is spawned; a lock hand-off is dropped.
+    if opts.stop_requested() {
+        drop(inherit_lock);
+        return Ok(BoundedOutput {
+            code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+            stopped: true,
+            pid: 0,
+        });
+    }
     let child = spawn_piped(cmd, inherit_lock)?;
     let mut group = GroupChild::new(child);
     let pid = group.pid();

@@ -5,11 +5,12 @@ use anyhow::Result;
 
 use super::{FinalizePoint, Run, RunStatus, fire, step_tx_status};
 use crate::board::finalize::FinalizeStep;
-use crate::git::{self, BoundedGit, FetchOutcome, FfResult, SyncMode};
+use crate::git::{self, BoundedGit, FetchOutcome, SyncMode};
 use crate::service::TARGET_SYNC_TIMEOUT;
 
 pub enum RefreshStep {
-    /// `stop` was set or ownership was lost before any ref moved: the step stays pending.
+    /// `stop` was observed at any point before the terminal publish, or ownership was lost: the
+    /// step stays pending (no CAS, no `last_error`) and the next executor re-runs it.
     Interrupted(RunStatus),
     /// Terminal; `warning` is appended to `last_error` (offline, diverged, dirty, ...).
     Done { warning: Option<String> },
@@ -82,9 +83,11 @@ pub(super) fn refresh_target(run: &mut Run<'_, '_>) -> Result<RefreshStep> {
     if let Some(s) = lost {
         return Ok(RefreshStep::Interrupted(s));
     }
-    if sync.fetch == FetchOutcome::Stopped
-        || (run.ctx.stopped() && matches!(sync.local_ff, FfResult::LeftBehind(_)))
-    {
+    // `sync_target_from_origin` already turns a stop seen by any of its Git children into
+    // `GitStopped` (handled above). A stop raised after its last child finished, or one that a
+    // child raced past, still leaves the step pending: the outcome may reflect a cut-short probe,
+    // and re-running the refresh is idempotent (fetch, then fast-forward only when behind).
+    if sync.fetch == FetchOutcome::Stopped || run.ctx.stopped() {
         return Ok(RefreshStep::Interrupted(RunStatus::Interrupted));
     }
     let warning = (!sync.warnings.is_empty()).then(|| sync.warnings.join("; "));

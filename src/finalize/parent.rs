@@ -214,6 +214,20 @@ pub(super) fn sync_parent(
     let resource = parent_lease_resource(&parent.slug);
     let holder = parent_lease_holder(&run.claim.token);
     let result = parent_sync(run, parent, &resource, &holder)?;
+    // A stop observed after the probes/fast-forward (e.g. raised just as a child exited) must
+    // not settle the step: drop any lock, release our own lease (holder-checked, so a foreign
+    // `Busy` lease is untouched) and leave it pending. The re-run is idempotent: it re-fetches,
+    // re-probes and the fast-forward is then a no-op.
+    if run.ctx.stopped()
+        && matches!(
+            result,
+            ParentSync::Synced { .. } | ParentSync::Skipped { .. }
+        )
+    {
+        drop(result);
+        release_parent_lease(run.board, &resource, &holder);
+        return Ok(ParentSyncStep::Stop(RunStatus::Interrupted));
+    }
     let remote_sha = j
         .merged_sha
         .as_deref()
@@ -406,11 +420,24 @@ fn parent_sync(
     if ancestor.stopped {
         return stopped(run, lock);
     }
-    if !ancestor.success() {
-        return Ok(ParentSync::Skipped {
-            reason: SkipReason::Diverged,
-            lock: Some(lock),
-        });
+    match (ancestor.timed_out, ancestor.code) {
+        (false, Some(0)) => {}
+        // Exit 1 is the only "not an ancestor" answer; anything else is an undecided probe.
+        (false, Some(1)) => {
+            return Ok(ParentSync::Skipped {
+                reason: SkipReason::Diverged,
+                lock: Some(lock),
+            });
+        }
+        _ => {
+            return Ok(ParentSync::Skipped {
+                reason: SkipReason::GitFailed(format!(
+                    "cannot compare parent HEAD with the fetched tip: {}",
+                    ancestor.failure_text()
+                )),
+                lock: Some(lock),
+            });
+        }
     }
 
     // 5. Fence tx B (claim + our lease), then the fast-forward with the lock moved into the child.

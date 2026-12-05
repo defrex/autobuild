@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 
-use super::bounded::{BoundedGit, run_git_bounded};
+use super::bounded::{BoundedGit, GitStopped, run_git_bounded};
 
 /// Hooks, auto-gc, maintenance and fsmonitor disabled: no detached or hook descendants.
 pub const QUIET_GIT_CONFIG: &[&str] = &[
@@ -98,7 +98,8 @@ pub enum SyncMode {
 /// What happened to the local target branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FfResult {
-    /// No fetch result to compare against (see `fetch`).
+    /// Nothing was compared: the fetch did not produce `origin/<b>` (see `fetch`), or the refs
+    /// could not be resolved or compared after it (see `warnings`).
     NotFetched,
     UpToDate,
     LocalAhead,
@@ -122,8 +123,10 @@ pub struct TargetSync {
     pub warnings: Vec<String>,
 }
 
-fn rev(repo_root: &Path, rev: &str, opts: BoundedGit<'_>) -> Option<String> {
-    let o = run_git_bounded(
+/// `rev^{commit}`; `Ok(None)` when it does not resolve (or the probe failed/timed out). A stop
+/// is never folded into `None`: it surfaces as a typed [`GitStopped`] error.
+fn rev(repo_root: &Path, rev: &str, opts: BoundedGit<'_>) -> Result<Option<String>> {
+    let Ok(o) = run_git_bounded(
         repo_root,
         &[
             "rev-parse",
@@ -132,18 +135,34 @@ fn rev(repo_root: &Path, rev: &str, opts: BoundedGit<'_>) -> Option<String> {
             &format!("{rev}^{{commit}}"),
         ],
         opts.with_timeout(LOCAL_TIMEOUT),
-    )
-    .ok()?;
-    o.success().then(|| o.stdout.trim().to_string())
+    ) else {
+        return Ok(None);
+    };
+    if o.stopped {
+        return Err(GitStopped.into());
+    }
+    Ok(o.success().then(|| o.stdout.trim().to_string()))
 }
 
-fn is_ancestor(repo_root: &Path, a: &str, b: &str, opts: BoundedGit<'_>) -> bool {
-    run_git_bounded(
+/// `merge-base --is-ancestor a b`: `Some(true)`/`Some(false)` from exit 0/1, `None` when the
+/// probe could not decide (timeout, error exit, spawn failure). A stop is a [`GitStopped`] error,
+/// never "not an ancestor" (which would misreport a cancelled probe as `Diverged`).
+fn is_ancestor(repo_root: &Path, a: &str, b: &str, opts: BoundedGit<'_>) -> Result<Option<bool>> {
+    let Ok(o) = run_git_bounded(
         repo_root,
         &["merge-base", "--is-ancestor", a, b],
         opts.with_timeout(LOCAL_TIMEOUT),
-    )
-    .is_ok_and(|o| o.success())
+    ) else {
+        return Ok(None);
+    };
+    if o.stopped {
+        return Err(GitStopped.into());
+    }
+    Ok(match (o.timed_out, o.code) {
+        (false, Some(0)) => Some(true),
+        (false, Some(1)) => Some(false),
+        _ => None,
+    })
 }
 
 fn short(s: &str) -> &str {
@@ -152,6 +171,11 @@ fn short(s: &str) -> &str {
 
 /// Fetches `origin/<branch>` and fast-forwards the local `<branch>` when it is strictly behind.
 /// `authorize` runs immediately before any local ref/worktree update; `Ok(false)` aborts it.
+///
+/// Cancellation is never folded into an outcome: a stop observed by **any** of its Git children
+/// (fetch, ref resolution, ancestry, worktree/cleanliness probes, `update-ref`, `merge
+/// --ff-only`) returns a [`GitStopped`] error (see `is_git_stopped`), so callers can leave
+/// their step pending instead of recording a terminal result.
 pub fn sync_target_from_origin(
     repo_root: &Path,
     branch: &str,
@@ -170,22 +194,22 @@ pub fn sync_target_from_origin(
         warnings: Vec::new(),
     };
     let fetch = fetch_origin_branch(repo_root, branch, opts);
+    if fetch == FetchOutcome::Stopped {
+        return Err(GitStopped.into());
+    }
     if fetch != FetchOutcome::Fetched {
-        if fetch != FetchOutcome::Stopped {
-            out.warnings.push(format!(
-                "could not sync `{branch}` from `origin` ({}); {what} local `{branch}`",
-                fetch.reason()
-            ));
-        }
+        out.warnings.push(format!(
+            "could not sync `{branch}` from `origin` ({}); {what} local `{branch}`",
+            fetch.reason()
+        ));
         out.fetch = fetch;
         return Ok(out);
     }
     let local_ref = format!("refs/heads/{branch}");
     let remote_ref = format!("refs/remotes/origin/{branch}");
-    let (Some(local), Some(remote)) = (
-        rev(repo_root, &local_ref, opts),
-        rev(repo_root, &remote_ref, opts),
-    ) else {
+    let local = rev(repo_root, &local_ref, opts)?;
+    let remote = rev(repo_root, &remote_ref, opts)?;
+    let (Some(local), Some(remote)) = (local, remote) else {
         out.warnings.push(format!(
             "could not resolve `{branch}` or `origin/{branch}` after fetch; {what} local `{branch}`"
         ));
@@ -195,18 +219,39 @@ pub fn sync_target_from_origin(
         out.local_ff = FfResult::UpToDate;
         return Ok(out);
     }
-    if is_ancestor(repo_root, &remote, &local, opts) {
-        out.local_ff = FfResult::LocalAhead;
-        return Ok(out);
-    }
-    if !is_ancestor(repo_root, &local, &remote, opts) {
-        out.local_ff = FfResult::Diverged;
+    let undetermined = |out: &mut TargetSync| {
         out.warnings.push(format!(
-            "local `{branch}` ({}) has diverged from `origin/{branch}` ({}); {what} local `{branch}`",
+            "could not compare local `{branch}` ({}) with `origin/{branch}` ({}); {what} local `{branch}`",
             short(&local),
             short(&remote)
         ));
-        return Ok(out);
+    };
+    match is_ancestor(repo_root, &remote, &local, opts)? {
+        Some(true) => {
+            out.local_ff = FfResult::LocalAhead;
+            return Ok(out);
+        }
+        Some(false) => {}
+        None => {
+            undetermined(&mut out);
+            return Ok(out);
+        }
+    }
+    match is_ancestor(repo_root, &local, &remote, opts)? {
+        Some(true) => {}
+        Some(false) => {
+            out.local_ff = FfResult::Diverged;
+            out.warnings.push(format!(
+                "local `{branch}` ({}) has diverged from `origin/{branch}` ({}); {what} local `{branch}`",
+                short(&local),
+                short(&remote)
+            ));
+            return Ok(out);
+        }
+        None => {
+            undetermined(&mut out);
+            return Ok(out);
+        }
     }
     // Origin strictly ahead.
     if mode == SyncMode::StartPoint {
@@ -235,6 +280,9 @@ pub fn sync_target_from_origin(
                 &["update-ref", &local_ref, &remote, &local],
                 opts.with_timeout(LOCAL_TIMEOUT),
             )?;
+            if o.stopped {
+                return Err(GitStopped.into());
+            }
             if o.success() {
                 out.local_ff = FfResult::FastForwarded {
                     from: local.clone(),
@@ -257,6 +305,9 @@ pub fn sync_target_from_origin(
                 let mut args: Vec<&str> = QUIET_GIT_CONFIG.to_vec();
                 args.extend(["merge", "--ff-only", "--quiet", &remote]);
                 let o = run_git_bounded(&wt, &args, opts)?;
+                if o.stopped {
+                    return Err(GitStopped.into());
+                }
                 if o.success() {
                     out.local_ff = FfResult::FastForwarded {
                         from: local.clone(),

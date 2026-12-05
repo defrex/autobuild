@@ -348,7 +348,16 @@ Because the Git child inherits the lock, a Git child that outlives a SIGKILLed o
 
 Hook and fsmonitor policy: the parent ff and the target refresh's worktree ff run with `QUIET_GIT_CONFIG` (hooks, auto-gc, maintenance and fsmonitor disabled). Read-only cleanliness probes and `worktree remove` disable fsmonitor. Cleanup's `branch -D` keeps the repository's `reference-transaction` hook (it observes a real ref deletion) but bounded: a hung hook is killed with its group.
 
-A stop observed during any of these children returns the typed `GitStopped`; the step is `Interrupted` and stays `pending` (not a failure, no `cleanup_result`), and the next executor re-runs it (cleanup and refresh are idempotent; parent sync re-reads HEAD). A timeout is an ordinary Git failure (a cleanup warning, a refresh warning, or a parent `git_failed` skip).
+Cancellation is never folded into an outcome:
+- A stop requested before a child is spawned spawns nothing and reports `stopped`. A stop observed while a child runs kills its group and reports `stopped`.
+- Every probe surfaces `stopped` as the typed `GitStopped` (or a `Stopped` fetch outcome). The `core.sshCommand` probe is the one exception: a stopped probe reads as "not configured", which is harmless because the command it prepares is then never spawned. This covers `rev-parse`, `merge-base --is-ancestor`, `status`, `show-ref`, `worktree list`/`prune`, `update-ref` and the ff. A stopped probe is never read as "unresolvable", "not an ancestor" (→ diverged), "dirty" or "not checked out". `sync_target_from_origin` returns `GitStopped` for a stop seen by any of its children.
+- On top of that, each Git-running step checks the stop flag again just before its terminal publish, so a stop that a fast child raced past still cannot settle the step:
+  - cleanup after each operation;
+  - refresh after the sync and once more before its CAS;
+  - parent sync after its probes and ff, for every `Synced`/`Skipped` result.
+- An interrupted step is `Interrupted` and stays `pending`. That counts as no failure and writes no `cleanup_result`, no `last_error`, no wake and no CAS. Parent sync releases only its own lease. The next executor re-runs the step: cleanup and refresh are idempotent, and parent sync re-fetches and re-reads HEAD, so a completed ff becomes a no-op.
+
+A timeout or an undecidable probe (a timeout, or an exit code other than 0/1 from `merge-base --is-ancestor`) is an ordinary Git failure: a cleanup warning, a refresh "could not compare" warning, or a parent `git_failed` skip. It is never reported as `diverged`.
 
 #### 5.1.8 Forge-sourced text, outage alerts, and the tracked set
 - **`ForgeText` (A8):** every forge-sourced string interpolated into a Board post goes through the `ForgeText` newtype, which neutralizes `@` so it can never parse as a mention or enqueue a wake. This covers titles, logins, check names, URLs, excerpts, `changes`, diagnostic codes and messages, and adapter error text. Excerpts are capped at 500 chars and check lists at 10. Only core-literal mentions remain.
