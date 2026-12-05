@@ -31,5 +31,5 @@ Before this change, `ab` honored `AB_REPO_ROOT` whenever the path existed and ne
 
 - **Fail-closed on stale roots.** A nonexistent `AB_REPO_ROOT` left in a human's shell now errors instead of silently falling back to the current directory. The message names the remedy.
 - **Matching-cwd residual risk.** A process whose cwd is inside the live repository with a matching (or absent) `AB_REPO_ROOT` looks exactly like a legitimate turn or a human, and is allowed. This includes an agent that strips every `AB_*` variable, and a test that spawns `ab` from the live worktree without pinning cwd. No lint catches the latter; the shared helpers and the hostile-env suite are the mitigation.
-- **Actor guard scope.** The guard covers identity resolved by `Service::from_env` (CLI, `ab up` / `ab ui` startup). The HTTP Web UI and TUI human actions construct `user` explicitly and are outside it.
+- **Actor guard scope.** The guard covers identity resolved by `Service::from_env` (CLI, `ab up` / `ab ui` startup). TUI human actions construct `user` explicitly and are outside it.
 - Inherited `AB_ACTOR` / `AB_BUILD` still apply on a scratch board that was opted into via `AB_REPO_ROOT`. This is harmless, and `user` impersonation stays impossible while turn markers are present.

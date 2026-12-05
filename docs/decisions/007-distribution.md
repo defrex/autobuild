@@ -5,7 +5,7 @@
 
 ## Context
 
-Autobuild 1.x was written in TypeScript/Bun and distributed on npm as `@defrex/autobuild`. Autobuild 2.0 is a native Rust CLI (`ab`) that bundles SQLite (`rusqlite` with `bundled`) and embeds the opt-in Web UI static bundle (`web/dist/`) directly into a single binary.
+Autobuild 1.x was written in TypeScript/Bun and distributed on npm as `@defrex/autobuild`. Autobuild 2.0 is a native Rust CLI (`ab`) that bundles SQLite (`rusqlite` with `bundled`) into a single self-contained binary (the Terminal UI is native; there is no embedded Web UI in 2.0, see ADR 006's T-68 amendment).
 
 Consuming repositories fall into two groups:
 1. **JavaScript / TypeScript projects (including existing 1.x users)** that want to pin `@defrex/autobuild` in `package.json`, install with `bun`/`npm`/`pnpm`, and bump the version cleanly across every developer machine via lockfile updates.
@@ -24,7 +24,7 @@ Every tagged release (`v<semver>`, e.g. `v2.0.0-alpha.1` or `v2.0.0`) is built b
 - `x86_64-unknown-linux-musl` (Linux x64 static — avoids glibc version mismatches across distros)
 - `aarch64-unknown-linux-musl` (Linux arm64 static)
 
-Release builds compile `web/dist/` once before building Rust so the embedded opt-in `--web` UI is always included, and use `[profile.release]` (`lto = "thin"`, `strip = true`, `codegen-units = 1`) for compact binaries.
+Release builds compile the Rust binary directly (no frontend build step) and use `[profile.release]` (`lto = "thin"`, `strip = true`, `codegen-units = 1`) for compact binaries.
 
 ### 2. Primary JS/TS Channel: `@defrex/autobuild` on npm via `optionalDependencies`
 We keep the existing `@defrex/autobuild` package name and `ab` bin entry, shipping prebuilt binaries via platform-specific `optionalDependencies` (the `esbuild`/`biome`/`oxc`/`turbo` pattern) with **zero `postinstall` scripts**:

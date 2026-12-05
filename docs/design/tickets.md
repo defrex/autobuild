@@ -191,7 +191,7 @@ Because push delivery is strictly decoupled from how events are discovered, a po
    - On unexpected exit, logs stderr tail to the supervisor log sink and restarts with exponential backoff (`2s`, `4s`, `8s`, ..., capped at `60s`).
    - On `autobuild.toml` `[tickets]` hot-reload or clean shutdown, sends `watch.stop` + `shutdown` (graceful timeout, then kill).
 2. **CLI / Service command mode (`ab ticket ...`, `ab build start`, `ab merge approve`, `ab build abort`, `ab init --validate`):**
-   - Spawns a short-lived adapter invocation (`initialize` → single RPC → `shutdown`), applies a bounded request timeout, and writes the returned canonical `Ticket` through to the local `.autobuild/board.db` mirror immediately so TUI/Web UI reflect CLI mutations without waiting for the next watch event.
+   - Spawns a short-lived adapter invocation (`initialize` → single RPC → `shutdown`), applies a bounded request timeout, and writes the returned canonical `Ticket` through to the local `.autobuild/board.db` mirror immediately so the TUI reflects CLI mutations without waiting for the next watch event.
 
 ---
 
@@ -242,7 +242,7 @@ When a ticket transitions into eligible **`ready`** state (either via `ab ticket
 - **Routing:** Core posts a concise intake notice to `#intake` (authored by `system` for adapter-pushed events and unblocked merge dependents, or the calling actor for CLI writes) with a `ticket:<id>` attachment.
   - When `[tickets].intake_wake = true` (default), the `#intake` post enqueues a `ticket_ready` Wake for `director` (respecting `[director].mode`).
   - When `[tickets].intake_wake = false`, the notice is recorded in `#intake` without waking `director`.
-  - Tickets in **`triage`** or **`icebox`** are mirrored silently into `.autobuild/board.db` (immediately visible in `ab ticket list`, TUI, and Web UI) without posting to `#intake` or waking `director`.
+  - Tickets in **`triage`** or **`icebox`** are mirrored silently into `.autobuild/board.db` (immediately visible in `ab ticket list` and the TUI) without posting to `#intake` or waking `director`.
 
 ---
 
@@ -370,7 +370,7 @@ When a ticket transitions into eligible **`ready`** state (either via `ab ticket
 
 ---
 
-## 6. CLI, TUI & Web UI Surface
+## 6. CLI & TUI Surface
 
 - **CLI (`ab ticket`):**
   - `ab ticket create <title> [--body <text>] [--status triage|icebox|ready|...] [--target <branch>] [--label <l>...] [--priority urgent|high|normal|low] [--assignee <u>...] [--kind work|node] [--parent <id>] [--blocked-by <id>...]` (`--priority` and `--kind` are optional and omitted on the wire unless explicitly provided, defaulting locally to `normal` / `work` so plain creation succeeds against adapters declaring `priority: false` or `integration_tree: false`)
@@ -381,5 +381,3 @@ When a ticket transitions into eligible **`ready`** state (either via `ab ticket
   - `ab ticket validate` (and `ab init --validate`): invokes `ticket.validate` on the configured adapter and prints actionable errors/warnings.
 - **Native TUI (`src/tui/`):**
   - Top header pipeline counts remain `<N> active · <M> queued · <K> triage` (excluding `icebox` from `triage` and `queued` so parked work never looks urgent).
-- **Opt-in Web UI (`web/`):**
-  - Displays `icebox` with distinct muted styling (toggleable alongside closed or clearly badged), plus priority badges, labels, assignees, blocker indicators, and clickable `external_url` links when present.

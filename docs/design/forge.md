@@ -12,7 +12,7 @@ Autobuild 2.0 keeps Pull Request authoring, CI log investigation, review collabo
 | Triaging failing CI logs, rerunning flaky checks, fixing failures | Agents (`lead` / `coder` via `gh run view --log-failed`, `gh run rerun`) | Judgment-heavy; avoids encoding CI provider specifics in core |
 | Reading & replying to human PR reviews, deciding scope vs. escalation | Agents (`lead` / `director` via `gh`) | Conversational judgment |
 | Choosing local vs. stacked PRs on Integration Branches, GitHub outage workarounds | Agents (`director` / `lead` per skills & SOP) | Keeps workflows adaptable without harness exceptions |
-| Recording PR linkage on Build records (`pr_url`, `pr_number`, `pr_state`, `pr_head_sha`) | Core `ab` (`ab build update --pr` + auto-attach from forge events) | Fast offline TUI/Web UI display and active-build tracking |
+| Recording PR linkage on Build records (`pr_url`, `pr_number`, `pr_state`, `pr_head_sha`) | Core `ab` (`ab build update --pr` + auto-attach from forge events) | Fast offline TUI display and active-build tracking |
 | Inbound PR event waking (CI pass/fail, human reviews/comments, external merges, conflicts, outages) | Out-of-process Forge Adapter (`ab-forge-github` or custom webhook bridge) → Supervisor → Board messages | Zero idle LLM burn today; drop-in webhook support tomorrow |
 | Gated landing (`ab merge approve`) & deterministic post-merge cleanup | Core `ab` (with `pr.merge` RPC + `--local` fallback) | Uniform Director coordination API, atomic verified-SHA guard, guaranteed cleanup regardless of who merged |
 | Best-effort remote target ref sync (`ab build start`, post-merge) | Core `ab` (with graceful offline fallback) | Avoids starting new builds behind `origin/<target_branch>` |
@@ -477,11 +477,11 @@ Inside `ab-forge-github`, `watch.start` runs a background polling loop at `poll_
 
 ---
 
-## 7. Skills, TUI & Web UI Surface
+## 7. Skills & TUI Surface
 
 - **Skills (strictly repo-agnostic):**
   - `ab-lead` / `ab-coder` / `ab-reconciler`: When `[forge].provider != "local"`, push `ab/<slug>`, open a PR via `gh pr create` (with clear summary, verification evidence, and ticket reference), record it with `ab build update --pr <url>`, react to CI failure / human review events posted to `#build-<slug>` (using `gh run view --log-failed`, `gh pr view --comments`, etc.), and request merge in `#merges`.
   - `ab-director`: Coordinates PR landing order in `#merges` to prevent CI/conflict thrash. Respects `[forge].merge_policy`: under `"director"`, merges verified & CI-green PRs with `ab merge approve <slug>`; under `"human"`, surfaces ready PRs in the `#general` Briefing (`NEEDS YOUR INPUT`) for human review/merge (relying on automatic finalization when merged). Handles Integration Branches flexibly (defaulting to local child merges into `ab/<parent>` and a single PR for the parent, while supporting stacked PRs when a repo's SOP wants them). On `upstream_unreachable` outages, can keep work moving locally with `ab merge approve --local` and sync back to GitHub on recovery.
-- **CLI / TUI / Web UI:**
+- **CLI / TUI:**
   - `ab status` and `ab build show` display linked PR number/state/URL (`PR #42 [open]`) when present.
-  - Native TUI (`src/tui/`) displays PR badge/number in the Builds/inspector panes; opt-in Web UI (`web/`) renders a clickable `pr_url` link and PR state badge.
+  - Native TUI (`src/tui/`) displays PR badge/number in the Builds/inspector panes.

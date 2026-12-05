@@ -45,7 +45,7 @@ External ticket sources attach to `ab` as **out-of-process child processes** spe
 - `.autobuild/board.db`'s `tickets` table remains the primary store when `[tickets].source = "local"` (the zero-config default) and acts as a **local mirror** when an external adapter is configured.
 - `ab up` supervises the long-lived adapter process (`watch.start`), upserts pushed events into the local `tickets` mirror, and posts newly `ready` (ready-gate-passing, unblocked) tickets to `#intake` — waking a reactive `director` when `[tickets].intake_wake = true` (default `true`). `triage` and `icebox` tickets sync silently into the mirror without waking `director`.
 - CLI commands (`ab ticket ...`, `ab build start`, `ab merge approve`, `ab build abort`) execute RPCs through the adapter and write-through to the local mirror immediately.
-- Interfaces (`ab ui` TUI and opt-in Web UI) continue reading exclusively from `.autobuild/board.db`, remaining instant and offline-safe with zero network calls on render.
+- Interfaces (the `ab up` / `ab ui` TUI) continue reading exclusively from `.autobuild/board.db`, remaining instant and offline-safe with zero network calls on render.
 
 ### 4. First-Party GitHub Issues Adapter Packaging (`ab-tickets-github`)
 
@@ -56,7 +56,7 @@ External ticket sources attach to `ab` as **out-of-process child processes** spe
 
 - **True process & language isolation:** Core `ab` carries zero GitHub API/HTTP/GraphQL code, and third-party adapters (Linear, Jira, webhook bridges, internal trackers) can be written in Rust, TypeScript, Python, or Go against one documented NDJSON contract.
 - **Polling today, webhooks tomorrow:** Keeping polling inside the adapter behind push notifications decouples `ab up` from any tracker's API quirks, pagination, ETag caching, or rate-limit backoff.
-- **Unified UX across `local` and external trackers:** Adding `icebox`, `create_labels`, priority, assignees, blockers, and integration trees as first-class Board primitives means `ab ticket`, the Director skill, TUI, and Web UI behave identically regardless of backing source.
+- **Unified UX across `local` and external trackers:** Adding `icebox`, `create_labels`, priority, assignees, blockers, and integration trees as first-class Board primitives means `ab ticket`, the Director skill, and the TUI behave identically regardless of backing source.
 - **Minimal operational overhead:** Bundling `ab-tickets-github` next to `ab` preserves single-install distribution while strictly exercising the exact same stdio boundary third-party adapters use.
 
 ## Deferred (`[OPEN]`)

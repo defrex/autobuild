@@ -4,7 +4,7 @@ Autobuild 2.0 is organized into four thin, decoupled layers. Deterministic infra
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐
-│  Layer 4: Interfaces (CLI / TUI / Ticket Board + Channel Web UI)     │
+│  Layer 4: Interfaces (CLI / TUI)                                     │
 │  Reads Builds, Channels, Receipts, and live streams; lets User chime │
 │  in anywhere via messages.                                           │
 ├──────────────────────────────────────────────────────────────────────┤
@@ -114,6 +114,6 @@ Moving coordination into agents trades deterministic rigidity for adaptability. 
 
 ## 5. Post-Bootstrap Roadmap (`[OPEN]`)
 
-The local-first core (SQLite Board, reactive Director + Briefing workflow, opt-in interactive Director, reactive Build Leads, local Git merges, native TUI, and opt-in local Web UI) is self-hosting. Both out-of-process stdio NDJSON adapter boundaries are now decided: ticket adapters + `ab-tickets-github` in [`design/tickets.md`](design/tickets.md) / [`decisions/008-ticket-adapters.md`](decisions/008-ticket-adapters.md), and forge adapters + `ab-forge-github` in [`design/forge.md`](design/forge.md) / [`decisions/015-forge-adapters.md`](decisions/015-forge-adapters.md). Remaining post-bootstrap extensions:
+The local-first core (SQLite Board, reactive Director + Briefing workflow, opt-in interactive Director, reactive Build Leads, local Git merges, and native TUI) is self-hosting. Both out-of-process stdio NDJSON adapter boundaries are now decided: ticket adapters + `ab-tickets-github` in [`design/tickets.md`](design/tickets.md) / [`decisions/008-ticket-adapters.md`](decisions/008-ticket-adapters.md), and forge adapters + `ab-forge-github` in [`design/forge.md`](design/forge.md) / [`decisions/015-forge-adapters.md`](decisions/015-forge-adapters.md). Remaining post-bootstrap extensions:
 - **Additional ticket & forge adapters:** Linear, GitLab/Gitea/Forgejo, webhook-backed server adapters, and custom bridges over the same stdio NDJSON protocols.
 - **MCP server facade:** Exposing the Board's internal Rust service layer over MCP for non-shell agent environments.

@@ -1,6 +1,6 @@
 # ADR 005: Local Vite Web UI with Live Turn Streaming and Message-First Control
 
-- **Status:** Partially Superseded by [`006-tui-default.md`](006-tui-default.md) (Web UI is now opt-in; TUI is the default)
+- **Status:** Superseded for 2.0 by [`006-tui-default.md`](006-tui-default.md) (T-68 amendment: the Web UI, HTTP + SSE server, and embedded SPA were removed; the TUI is the sole 2.0 interface). Decisions 3–4 (file-backed live turn transcripts and message-first control) remain in force. Retained as historical reference for a future Web UI iteration (prior implementation: `src/web.rs` + `web/` at `37816ae4`).
 - **Date:** 2026-12-03
 
 ## Context
