@@ -105,7 +105,7 @@ This turns a notoriously hard distributed-scheduling problem into a small conver
 
 Moving coordination into agents trades deterministic rigidity for adaptability. Four deterministic guardrails keep that trade safe:
 
-1. **Budgets & circuit breakers:** Hard caps on turns, wall-clock duration, and active specialist concurrency per build. Hitting a cap pauses wakes for that build and notifies `#escalations` until the Director or User explicitly grants more budget.
+1. **Budgets & circuit breakers:** Hard caps on turns, wall-clock duration, and active specialist concurrency per build. Hitting a cap pauses wakes for that build and notifies `#escalations` until the Director or User explicitly grants more budget. The turn cap is a high runaway backstop; a lower soft review mark wakes the Director without pausing (ADR 013).
 2. **Tamper-evident Verify Receipts:** `ab verify` executes outside the agent's self-report and records the exact `HEAD` commit/tree SHA, commands, and exit codes. Code review and merge execution verify that a passing receipt exists for the exact SHA being merged.
 3. **Separation of duties:** Coding, code reviewing, acceptance testing, and authorizing merge are distinct roles with distinct scoped identities.
 4. **Scoped tool permissions:** Only the deterministic merge command (gated on a Director authorization record + valid Verify Receipt) can push/merge to the target branch.
