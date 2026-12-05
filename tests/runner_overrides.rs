@@ -1787,6 +1787,157 @@ fn run_until_shutdown_terminates_live_turn_groups_and_empties_registry() {
     );
 }
 
+/// `/proc/<pid>/stat` start time (field 22), parsed after the `)` that closes `comm`.
+#[cfg(target_os = "linux")]
+fn proc_starttime(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+/// Kills an escaped (`setsid`) test process on drop, so a failing assertion never leaks it.
+/// On Linux it signals only if the PID still has the start time captured while the process was
+/// known alive. This is best-effort, because a check-then-kill race remains, but the holder is
+/// a long `sleep` that the test asserts is alive.
+#[cfg(unix)]
+struct KillOnDrop(Option<(u32, Option<u64>)>);
+
+#[cfg(unix)]
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let Some((pid, _starttime)) = self.0 else {
+            return;
+        };
+        #[cfg(target_os = "linux")]
+        if proc_starttime(pid) != _starttime {
+            return;
+        }
+        let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn run_until_shutdown_cuts_pipe_drain_held_by_escaped_descendant() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let side = TempDir::new().unwrap();
+    let pid_file = side.path().join("pid");
+    let go = side.path().join("go");
+    let late_done = side.path().join("late_done");
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    // The leader backgrounds a `setsid` descendant that escapes the turn's process group (so no
+    // group signal reaches it) while inheriting stdout. It prints LATE_OUTPUT only after the test
+    // creates `go` (after shutdown returned), then keeps the pipe open. The turn deadline (600 s)
+    // is far beyond the shutdown grace, so only a shutdown-aware drain can finish the worker.
+    let config = BASE_CONFIG.replace("turn_timeout_seconds = 30", "turn_timeout_seconds = 600");
+    write_config(
+        &root,
+        &format!(
+            "{config}[roles.lead]\nrunner = 'sh:cat >/dev/null; echo EARLY_OUTPUT; setsid sh -c \"echo \\$\\$ > {p}.tmp && mv {p}.tmp {p}; while [ ! -f {go} ]; do sleep 0.05; done; echo LATE_OUTPUT; touch {late}; exec sleep 60\" & wait'\n",
+            p = pid_file.display(),
+            go = go.display(),
+            late = late_done.display(),
+        ),
+    );
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let t = director
+        .ticket_create("Esc", "Spec", "ready", None)
+        .unwrap();
+    director.build_start(&t.id, Some("esc"), None).unwrap();
+
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    let registry = sup.process_registry();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || {
+        sup.run_until_shutdown(flag).unwrap();
+        sup.active_count()
+    });
+    let mut escaped = KillOnDrop(None);
+    wait_until(
+        Duration::from_secs(30),
+        || fs::read_to_string(&pid_file).is_ok_and(|s| s.trim().parse::<u32>().is_ok()),
+        "escaped descendant pid file",
+    );
+    let pid: u32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    #[cfg(target_os = "linux")]
+    let starttime = proc_starttime(pid);
+    #[cfg(not(target_os = "linux"))]
+    let starttime = None;
+    escaped.0 = Some((pid, starttime));
+    assert_eq!(registry.len(), 1);
+
+    let start = Instant::now();
+    shutdown.store(true, Ordering::SeqCst);
+    let remaining = handle.join().unwrap();
+    let elapsed = start.elapsed();
+    // Leader exits on SIGTERM at once; the worker finishes within the shutdown drain grace plus
+    // the post-kill reader grace — never at the 600 s turn deadline.
+    assert!(
+        elapsed < Duration::from_secs(5) + autobuild::runner::SHUTDOWN_WORKER_GRACE,
+        "shutdown took {elapsed:?}"
+    );
+    assert_eq!(remaining, 0, "zero workers when run_until_shutdown returns");
+    assert!(registry.is_empty(), "registry len {}", registry.len());
+    assert!(registry.is_closing());
+    assert!(
+        !pid_terminated(pid),
+        "the escaped holder survives group signals (that is the scenario under test)"
+    );
+
+    // The turn was finalized with a footer marking the shutdown-cut drain.
+    let board = open_board(&root);
+    let run = board
+        .list_turn_runs(None, 50)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.actor == "lead:esc")
+        .expect("lead turn recorded");
+    assert!(run.ended_at.is_some(), "turn finalized: {run:?}");
+    let transcript_path = root
+        .join(".autobuild/artifacts")
+        .join(run.transcript_path.as_deref().unwrap());
+    let before = fs::read(&transcript_path).unwrap();
+    let text = String::from_utf8_lossy(&before);
+    assert!(text.contains("out| EARLY_OUTPUT"), "{text}");
+    assert!(
+        text.contains("pipe_drain_timeout=true shutdown=true"),
+        "{text}"
+    );
+    assert!(!text.contains("timed_out=true"), "{text}");
+
+    // Output the escaped holder writes after finalization never reaches the transcript.
+    fs::write(&go, "").unwrap();
+    wait_until(
+        Duration::from_secs(10),
+        || late_done.exists(),
+        "escaped holder wrote its late output",
+    );
+    thread::sleep(Duration::from_millis(300));
+    let after = fs::read(&transcript_path).unwrap();
+    assert_eq!(before, after, "transcript is immutable after its footer");
+    assert!(!String::from_utf8_lossy(&after).contains("out| LATE_OUTPUT"));
+
+    drop(escaped);
+    wait_until(
+        Duration::from_secs(10),
+        || pid_terminated(pid),
+        "escaped holder killed in cleanup",
+    );
+}
+
 // --- Plan v3 6c additions: 7 (failing variant), 9b, 10 (GaveUp restart), 12 ---------------------
 
 #[test]

@@ -310,6 +310,49 @@ fn wait_threads_until(handles: &[&thread::JoinHandle<()>], until: Instant) -> bo
 /// Bounded grace for pipe reader / stdin writer threads after a process-group kill.
 pub const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(2);
 
+/// Upper bound on how long a turn worker can still run once its leader has exited (or been
+/// killed) after supervisor shutdown began: the shutdown drain cutoff, the post-kill reader grace,
+/// and the stdin-writer grace, plus slack for reaping and Board bookkeeping.
+pub const SHUTDOWN_WORKER_GRACE: Duration = Duration::from_secs(3 * PIPE_DRAIN_GRACE.as_secs() + 1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainOutcome {
+    /// Every reader reached EOF.
+    Drained,
+    /// The turn's own deadline passed first.
+    Deadline,
+    /// Supervisor shutdown began and its drain grace passed first.
+    Shutdown,
+}
+
+/// Waits for `readers` to finish until the turn `deadline`, cutting the wait short to
+/// `shutdown_since() + PIPE_DRAIN_GRACE` once supervisor shutdown has begun. `shutdown_since` is
+/// re-polled every slice, so a shutdown that starts mid-drain is observed promptly.
+fn drain_until_deadline_or_shutdown(
+    readers: &[&thread::JoinHandle<()>],
+    deadline: Instant,
+    shutdown_since: impl Fn() -> Option<Instant>,
+) -> DrainOutcome {
+    loop {
+        if readers.iter().all(|h| h.is_finished()) {
+            return DrainOutcome::Drained;
+        }
+        let now = Instant::now();
+        let shutdown_cutoff = shutdown_since().map(|t| t + PIPE_DRAIN_GRACE);
+        if let Some(cut) = shutdown_cutoff
+            && now >= cut
+            && cut < deadline
+        {
+            return DrainOutcome::Shutdown;
+        }
+        if now >= deadline {
+            return DrainOutcome::Deadline;
+        }
+        let until = shutdown_cutoff.map_or(deadline, |c| c.min(deadline));
+        thread::sleep(until.saturating_duration_since(now).min(POLL_SLICE));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_pipe_reader<R: Read + Send + 'static, W: Write + Send + 'static>(
     pipe: Option<R>,
@@ -559,6 +602,7 @@ fn run_headless_turn_with_writer<W: Write + Send + 'static>(
     // observed without reaping so its PGID stays reserved for every group kill below.
     let mut timed_out = false;
     let mut pipe_drain_timeout = false;
+    let mut shutdown_drain = false;
     let mut killed = false;
     let mut wait_err: Option<anyhow::Error> = None;
 
@@ -594,17 +638,30 @@ fn run_headless_turn_with_writer<W: Write + Send + 'static>(
     }
 
     // Bounded pipe drain. After a group kill, readers get a short grace. After a normal leader
-    // exit, descendants may still hold the pipes: wait for EOF only until the turn deadline, then
-    // kill the group, apply the grace, and treat the turn as timed out.
+    // exit, descendants may still hold the pipes: wait for EOF only until the turn deadline (or,
+    // once supervisor shutdown has begun, until `shutdown start + PIPE_DRAIN_GRACE`), then kill
+    // the group and apply the grace. Readers still blocked on a pipe held by an escaped
+    // (e.g. `setsid`) descendant are detached; the closed sink ignores their late output.
     let readers = [&out_handle, &err_handle];
     if killed {
         wait_threads_until(&readers, Instant::now() + PIPE_DRAIN_GRACE);
-    } else if !wait_threads_until(&readers, deadline) {
-        timed_out = true;
-        pipe_drain_timeout = true;
-        stop_flag.store(true, Ordering::Release);
-        proc.kill_group();
-        wait_threads_until(&readers, Instant::now() + PIPE_DRAIN_GRACE);
+    } else {
+        match drain_until_deadline_or_shutdown(&readers, deadline, || proc.shutdown_since()) {
+            DrainOutcome::Drained => {}
+            outcome => {
+                // A drain cut at the turn deadline is a timeout; one cut by shutdown keeps the
+                // leader's own exit status and is marked `shutdown=true` in the footer.
+                if outcome == DrainOutcome::Deadline {
+                    timed_out = true;
+                } else {
+                    shutdown_drain = true;
+                }
+                pipe_drain_timeout = true;
+                stop_flag.store(true, Ordering::Release);
+                proc.kill_group();
+                wait_threads_until(&readers, Instant::now() + PIPE_DRAIN_GRACE);
+            }
+        }
     }
     stop_flag.store(true, Ordering::Release);
     if let Some(h) = &stdin_handle {
@@ -668,10 +725,10 @@ fn run_headless_turn_with_writer<W: Write + Send + 'static>(
     };
 
     // Write and flush the atomic completion footer, closing the sink in the same critical section.
-    let drain_note = if pipe_drain_timeout {
-        " pipe_drain_timeout=true"
-    } else {
-        ""
+    let drain_note = match (pipe_drain_timeout, shutdown_drain) {
+        (true, true) => " pipe_drain_timeout=true shutdown=true",
+        (true, false) => " pipe_drain_timeout=true",
+        _ => "",
     };
     let footer = format!(
         "{FOOTER_MARKER}\nexit_code: {exit_code} timed_out={timed_out} duration_ms={duration_ms}{drain_note}\nended: {}\n",
@@ -3319,6 +3376,79 @@ echo "OK:${{#p_arg}}"
             let st = String::from_utf8_lossy(&out.stdout).trim().to_string();
             st.is_empty() || st.starts_with('Z')
         }
+    }
+
+    #[test]
+    fn drain_wait_is_cut_by_shutdown_but_never_past_the_turn_deadline() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        // A reader that never finishes on its own (like one blocked on an escaped pipe holder).
+        let blocked = thread::spawn(move || {
+            let _ = rx.recv();
+        });
+        let done = thread::spawn(|| {});
+        while !done.is_finished() {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // All readers done: drained regardless of shutdown.
+        assert_eq!(
+            drain_until_deadline_or_shutdown(
+                &[&done],
+                Instant::now() + Duration::from_secs(60),
+                || Some(Instant::now() - PIPE_DRAIN_GRACE * 2)
+            ),
+            DrainOutcome::Drained
+        );
+
+        // Shutdown began long ago: cut at once, far before the 600 s deadline.
+        let start = Instant::now();
+        let began = start.checked_sub(PIPE_DRAIN_GRACE * 2).unwrap_or(start);
+        assert_eq!(
+            drain_until_deadline_or_shutdown(
+                &[&done, &blocked],
+                start + Duration::from_secs(600),
+                || Some(began)
+            ),
+            DrainOutcome::Shutdown
+        );
+        assert!(start.elapsed() < Duration::from_millis(500));
+
+        // Shutdown observed mid-drain: cut at shutdown start + grace.
+        let start = Instant::now();
+        let shutdown_at = start + Duration::from_millis(100);
+        let out =
+            drain_until_deadline_or_shutdown(&[&blocked], start + Duration::from_secs(600), || {
+                (Instant::now() >= shutdown_at).then_some(shutdown_at)
+            });
+        assert_eq!(out, DrainOutcome::Shutdown);
+        let took = start.elapsed();
+        assert!(
+            took >= PIPE_DRAIN_GRACE && took < PIPE_DRAIN_GRACE + Duration::from_secs(1),
+            "{took:?}"
+        );
+
+        // A turn deadline earlier than the shutdown cutoff still reports Deadline.
+        let start = Instant::now();
+        let out = drain_until_deadline_or_shutdown(
+            &[&blocked],
+            start + Duration::from_millis(100),
+            || Some(start),
+        );
+        assert_eq!(out, DrainOutcome::Deadline);
+        assert!(start.elapsed() < Duration::from_secs(1));
+
+        // No shutdown: waits for the deadline.
+        let start = Instant::now();
+        let out = drain_until_deadline_or_shutdown(
+            &[&blocked],
+            start + Duration::from_millis(150),
+            || None,
+        );
+        assert_eq!(out, DrainOutcome::Deadline);
+        assert!(start.elapsed() >= Duration::from_millis(150));
+
+        tx.send(()).unwrap();
+        blocked.join().unwrap();
     }
 
     #[cfg(unix)]

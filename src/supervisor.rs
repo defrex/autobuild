@@ -483,6 +483,10 @@ impl Supervisor {
         // Children run in their own process groups (no longer receiving the terminal's Ctrl-C),
         // so terminate live turn groups explicitly: SIGTERM now (and refuse new registrations),
         // wait briefly for workers, then SIGKILL stragglers and let their workers deregister.
+        // Workers observe the registry closing and cut any pipe drain (e.g. a `setsid`
+        // descendant still holding stdout) to `shutdown start + PIPE_DRAIN_GRACE`, so each
+        // finishes — sink closed, leader deregistered and reaped, Board bookkeeping done —
+        // within SHUTDOWN_WORKER_GRACE of its leader's exit.
         // Turn groups are signalled before the ticket watch is joined so adapter teardown
         // latency never delays turn termination.
         self.process_registry.begin_shutdown();
@@ -496,11 +500,17 @@ impl Supervisor {
         }
         if self.active_count() > 0 {
             self.process_registry.kill_remaining();
-            let grace = crate::runner::PIPE_DRAIN_GRACE + Duration::from_secs(1);
             let start = std::time::Instant::now();
-            while self.active_count() > 0 && start.elapsed() < grace {
+            while self.active_count() > 0 && start.elapsed() < crate::runner::SHUTDOWN_WORKER_GRACE
+            {
                 thread::sleep(Duration::from_millis(50));
             }
+        }
+        if self.active_count() > 0 {
+            self.log_sink.log(format!(
+                "[ab up] shutdown: {} turn worker(s) still running after the grace period",
+                self.active_count()
+            ));
         }
         Ok(())
     }

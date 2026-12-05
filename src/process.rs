@@ -16,10 +16,12 @@ use std::collections::HashMap;
 use std::io;
 use std::process::{Child, ExitStatus};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 #[derive(Debug, Default)]
 struct RegistryState {
-    closing: bool,
+    /// When shutdown began (`Some` once closing). Turns use it to cut pipe drains short.
+    closing_since: Option<Instant>,
     groups: HashMap<String, u32>,
 }
 
@@ -42,7 +44,7 @@ impl TurnProcessRegistry {
     /// the lock and `false` is returned (the caller must reap and fail the launch).
     fn register(&self, turn_id: &str, pgid: u32) -> bool {
         let mut st = self.lock();
-        if st.closing {
+        if st.closing_since.is_some() {
             signal_group(pgid, Signal::Kill);
             return false;
         }
@@ -57,7 +59,7 @@ impl TurnProcessRegistry {
     /// Marks the registry closing and SIGTERMs every registered group (under the mutex).
     pub fn begin_shutdown(&self) {
         let mut st = self.lock();
-        st.closing = true;
+        st.closing_since.get_or_insert_with(Instant::now);
         for &pgid in st.groups.values() {
             signal_group(pgid, Signal::Term);
         }
@@ -73,7 +75,14 @@ impl TurnProcessRegistry {
     }
 
     pub fn is_closing(&self) -> bool {
-        self.lock().closing
+        self.lock().closing_since.is_some()
+    }
+
+    /// When shutdown began, if it has. A turn whose pipes are still held after its leader exited
+    /// (or was killed) stops waiting for EOF at `closing_since + PIPE_DRAIN_GRACE` rather than at
+    /// the turn's original deadline, so shutdown never waits on an escaped pipe holder.
+    pub fn closing_since(&self) -> Option<Instant> {
+        self.lock().closing_since
     }
 
     pub fn len(&self) -> usize {
@@ -163,6 +172,12 @@ impl RegisteredChild {
 
     pub fn pid(&self) -> u32 {
         self.pgid
+    }
+
+    /// When this turn's registry began shutting down (`None` without a registry or before
+    /// shutdown).
+    pub fn shutdown_since(&self) -> Option<Instant> {
+        self.registry.as_ref().and_then(|r| r.closing_since())
     }
 
     /// Non-reaping exit check: `Ok(true)` once the leader has exited (it stays a zombie).
