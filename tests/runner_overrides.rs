@@ -771,45 +771,44 @@ fn director_nonzero_exit_fails_over_ttl_starts_at_fallback_launch_and_routes_dur
 
 #[test]
 fn director_liveness_timeout_fails_over_hung_leader() {
-    for (label, primary) in [("hung leader", "sh:cat >/dev/null; sleep 30")] {
-        let side = TempDir::new().unwrap();
-        let f = side.path().join("f.txt");
-        let (_tmp, root, user) = setup_repo(&reactive_config(
-            primary,
-            Some(&format!("sh:cat > {}", f.display())),
-            "fallback_after_seconds = 1",
-        ));
-        user.msg_post("general", "are you there", None, &[])
-            .unwrap();
-        let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
-        tick_until(
-            &mut sup,
-            &root,
-            |b| director_turns(b).len() == 2 && director_turns(b)[1].ended_at.is_some(),
-            label,
-        );
-        let board = open_board(&root);
-        let turns = director_turns(&board);
-        assert_ne!(turns[0].exit_code, Some(0), "{label}");
-        assert_eq!(
-            turns[1].override_scope.as_deref(),
-            Some("director"),
-            "{label}"
-        );
-        assert_eq!(turns[1].exit_code, Some(0), "{label}");
-        let lag = ts(&turns[1].started_at) - ts(&turns[0].started_at);
-        assert!(
-            lag < chrono::Duration::seconds(5),
-            "{label}: fallback started {lag} after primary"
-        );
-        let notices = general_system_notices(&board);
-        assert!(
-            notices[0].contains("timed out after 1s"),
-            "{label}: {}",
-            notices[0]
-        );
-        assert!(fs::read_to_string(&f).unwrap().contains("are you there"));
-    }
+    let (label, primary) = ("hung leader", "sh:cat >/dev/null; sleep 30");
+    let side = TempDir::new().unwrap();
+    let f = side.path().join("f.txt");
+    let (_tmp, root, user) = setup_repo(&reactive_config(
+        primary,
+        Some(&format!("sh:cat > {}", f.display())),
+        "fallback_after_seconds = 1",
+    ));
+    user.msg_post("general", "are you there", None, &[])
+        .unwrap();
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    tick_until(
+        &mut sup,
+        &root,
+        |b| director_turns(b).len() == 2 && director_turns(b)[1].ended_at.is_some(),
+        label,
+    );
+    let board = open_board(&root);
+    let turns = director_turns(&board);
+    assert_ne!(turns[0].exit_code, Some(0), "{label}");
+    assert_eq!(
+        turns[1].override_scope.as_deref(),
+        Some("director"),
+        "{label}"
+    );
+    assert_eq!(turns[1].exit_code, Some(0), "{label}");
+    let lag = ts(&turns[1].started_at) - ts(&turns[0].started_at);
+    assert!(
+        lag < chrono::Duration::seconds(5),
+        "{label}: fallback started {lag} after primary"
+    );
+    let notices = general_system_notices(&board);
+    assert!(
+        notices[0].contains("timed out after 1s"),
+        "{label}: {}",
+        notices[0]
+    );
+    assert!(fs::read_to_string(&f).unwrap().contains("are you there"));
 }
 
 /// Ruling #1102: leader exit is the turn's completion signal. A Director whose leader exits 0
