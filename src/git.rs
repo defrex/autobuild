@@ -262,6 +262,202 @@ pub fn is_clean(dir: &Path) -> Result<bool> {
     Ok(porcelain.is_empty())
 }
 
+/// One record of `git status --porcelain=v1 -z`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusEntry {
+    /// Two-character `XY` status code (e.g. `"??"`, `" M"`, `"R "`).
+    pub code: String,
+    /// Path relative to the worktree root, decoded losslessly (on Unix, arbitrary bytes).
+    pub path: PathBuf,
+    /// Original path for rename/copy records.
+    pub orig_path: Option<PathBuf>,
+}
+
+impl StatusEntry {
+    pub fn is_untracked(&self) -> bool {
+        self.code == "??"
+    }
+}
+
+impl fmt::Display for StatusEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.code.trim(), self.path.display())?;
+        if let Some(orig) = &self.orig_path {
+            write!(f, " (from {})", orig.display())?;
+        }
+        Ok(())
+    }
+}
+
+const STATUS_CODE_CHARS: &[u8] = b" MTADRCU?!";
+
+#[cfg(unix)]
+fn path_from_status_bytes(raw: &[u8]) -> Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(PathBuf::from(OsStr::from_bytes(raw)))
+}
+
+#[cfg(not(unix))]
+fn path_from_status_bytes(raw: &[u8]) -> Result<PathBuf> {
+    match std::str::from_utf8(raw) {
+        Ok(s) => Ok(PathBuf::from(s)),
+        Err(_) => bail!(
+            "git status reported a non-UTF-8 path: {:?}",
+            String::from_utf8_lossy(raw)
+        ),
+    }
+}
+
+/// Parses raw `git status --porcelain=v1 -z` output.
+///
+/// Records are `XY<space><path>NUL`; rename/copy records (`R`/`C` in either column) are followed by
+/// an extra `<orig_path>NUL` field. Malformed or truncated input (unknown status codes, missing
+/// separators, empty paths, an unterminated final record, or a rename without its original path)
+/// is an error rather than a silently skipped record, so callers fail closed.
+pub fn parse_status_porcelain_z(raw: &[u8]) -> Result<Vec<StatusEntry>> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(body) = raw.strip_suffix(&[0u8]) else {
+        bail!("malformed git status output: final record is not NUL-terminated");
+    };
+    let mut fields = body.split(|b| *b == 0);
+    let mut entries = Vec::new();
+    while let Some(field) = fields.next() {
+        if field.len() < 4
+            || field[2] != b' '
+            || !STATUS_CODE_CHARS.contains(&field[0])
+            || !STATUS_CODE_CHARS.contains(&field[1])
+        {
+            bail!(
+                "malformed git status record: {:?}",
+                String::from_utf8_lossy(field)
+            );
+        }
+        let code = String::from_utf8_lossy(&field[..2]).into_owned();
+        let path = path_from_status_bytes(&field[3..])?;
+        let orig_path = if matches!(field[0], b'R' | b'C') || matches!(field[1], b'R' | b'C') {
+            match fields.next() {
+                Some(orig) if !orig.is_empty() => Some(path_from_status_bytes(orig)?),
+                _ => bail!(
+                    "malformed git status output: rename/copy record for {} has no original path",
+                    path.display()
+                ),
+            }
+        } else {
+            None
+        };
+        entries.push(StatusEntry {
+            code,
+            path,
+            orig_path,
+        });
+    }
+    Ok(entries)
+}
+
+/// Lists every change in `dir` via `git status --porcelain=v1 -z --untracked-files=all`.
+///
+/// `--untracked-files=all` overrides a repository's `status.showUntrackedFiles=no` and lists
+/// untracked files individually (nested repositories/worktrees still appear as one `dir/` entry).
+pub fn status_entries(dir: &Path) -> Result<Vec<StatusEntry>> {
+    let args = ["status", "--porcelain=v1", "-z", "--untracked-files=all"];
+    let out = run_git(dir, &args)?;
+    if !out.status.success() {
+        bail!(
+            "`git {}` failed in {} (status {}): {}",
+            args.join(" "),
+            dir.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    parse_status_porcelain_z(&out.stdout)
+}
+
+/// Changes in `dir` that block merging into it: every status entry except **untracked**
+/// Autobuild-managed artifacts (see [`crate::managed_paths::is_pristine_managed_artifact`]).
+/// Tracked, staged, deleted, or typechanged entries always block, even on managed paths.
+pub fn merge_blocking_changes(dir: &Path) -> Result<Vec<StatusEntry>> {
+    Ok(status_entries(dir)?
+        .into_iter()
+        .filter(|e| {
+            !(e.is_untracked() && crate::managed_paths::is_pristine_managed_artifact(dir, &e.path))
+        })
+        .collect())
+}
+
+/// Maximum number of offending entries listed in a [`DirtyTargetWorktreeError`].
+const DIRTY_DETAIL_LIMIT: usize = 5;
+
+fn summarize_entries(entries: &[StatusEntry]) -> String {
+    let mut text = entries
+        .iter()
+        .take(DIRTY_DETAIL_LIMIT)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if entries.len() > DIRTY_DETAIL_LIMIT {
+        text.push_str(&format!(" (+{} more)", entries.len() - DIRTY_DETAIL_LIMIT));
+    }
+    text
+}
+
+/// Appends `pattern` as its own line to the repository's local exclude file
+/// (`git rev-parse --git-path info/exclude`, which resolves to the common Git directory from
+/// linked worktrees). Returns `true` if the line was added, `false` if an identical line already
+/// exists.
+///
+/// The file is only ever opened in append mode, so existing patterns and comments are preserved
+/// and a concurrent writer cannot be truncated; a race between two callers can at worst produce
+/// a harmless duplicate line.
+pub fn ensure_info_exclude(dir: &Path, pattern: &str) -> Result<bool> {
+    use std::io::Write;
+
+    let raw = git_stdout(dir, &["rev-parse", "--git-path", "info/exclude"])?;
+    let exclude_path = {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() { p } else { dir.join(p) }
+    };
+    let existing = match std::fs::read(&exclude_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to read {}", exclude_path.display()));
+        }
+    };
+    let already = existing
+        .split(|b| *b == b'\n')
+        .any(|line| line.strip_suffix(b"\r").unwrap_or(line) == pattern.as_bytes());
+    if already {
+        return Ok(false);
+    }
+    if let Some(parent) = exclude_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let mut line = String::new();
+    if !existing.is_empty() && !existing.ends_with(b"\n") {
+        line.push('\n');
+    }
+    line.push_str(pattern);
+    line.push('\n');
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&exclude_path)
+        .with_context(|| format!("failed to open {}", exclude_path.display()))?;
+    file.write_all(line.as_bytes())
+        .with_context(|| format!("failed to append to {}", exclude_path.display()))?;
+    Ok(true)
+}
+
+/// Returns `true` if `dir` is inside a Git working tree.
+pub fn is_inside_work_tree(dir: &Path) -> bool {
+    run_git(dir, &["rev-parse", "--is-inside-work-tree"])
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+}
+
 pub fn create_worktree(
     repo_root: &Path,
     target_branch: &str,
@@ -443,12 +639,13 @@ fn merge_in_existing_worktree(
         }
         .into());
     }
-    if !is_clean(wt_path)? {
-        let detail = if is_root {
-            "has uncommitted changes (main checkout)".to_string()
-        } else {
-            "has uncommitted changes".to_string()
-        };
+    let blocking = merge_blocking_changes(wt_path)?;
+    if !blocking.is_empty() {
+        let scope = if is_root { " (main checkout)" } else { "" };
+        let detail = format!(
+            "has uncommitted changes{scope}: {}",
+            summarize_entries(&blocking)
+        );
         return Err(DirtyTargetWorktreeError {
             branch: target_branch.to_string(),
             worktree_path: wt_path.to_path_buf(),
@@ -464,7 +661,7 @@ fn merge_in_existing_worktree(
     )?;
     if !out.status.success() {
         let abort_out = run_git(wt_path, &["merge", "--abort"]);
-        let restored_clean = is_clean(wt_path).unwrap_or(false);
+        let restored_clean = merge_blocking_changes(wt_path).is_ok_and(|b| b.is_empty());
         let restored_head = head_sha(wt_path).ok().as_deref() == Some(pre_merge_head.as_str());
         let abort_status = if abort_out.as_ref().is_ok_and(|o| o.status.success())
             && restored_clean
@@ -980,5 +1177,354 @@ bare
                 .unwrap();
         assert!(!rel_sha.is_empty());
         assert_eq!(find_worktree_for_branch(root, "release").unwrap(), None);
+    }
+
+    // --- T-42: status parsing, merge guard managed-artifact exception, info/exclude ---
+
+    #[test]
+    fn parse_status_porcelain_z_handles_codes_renames_and_odd_paths() {
+        let raw = b"?? notes.txt\0 M shared.txt\0R  new name.txt\0old\nname.txt\0?? .autobuild/worktrees/x/\0C  copy.txt\0src.txt\0 D gone.txt\0";
+        let entries = parse_status_porcelain_z(raw).unwrap();
+        let summary: Vec<(String, PathBuf, Option<PathBuf>)> = entries
+            .iter()
+            .map(|e| (e.code.clone(), e.path.clone(), e.orig_path.clone()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("??".into(), "notes.txt".into(), None),
+                (" M".into(), "shared.txt".into(), None),
+                (
+                    "R ".into(),
+                    "new name.txt".into(),
+                    Some("old\nname.txt".into())
+                ),
+                ("??".into(), ".autobuild/worktrees/x/".into(), None),
+                ("C ".into(), "copy.txt".into(), Some("src.txt".into())),
+                (" D".into(), "gone.txt".into(), None),
+            ]
+        );
+        assert!(entries[0].is_untracked());
+        assert!(!entries[1].is_untracked());
+        assert_eq!(entries[1].to_string(), "M shared.txt");
+        assert_eq!(
+            entries[2].to_string(),
+            "R new name.txt (from old\nname.txt)"
+        );
+        assert!(parse_status_porcelain_z(b"").unwrap().is_empty());
+    }
+
+    #[test]
+    fn parse_status_porcelain_z_fails_closed_on_malformed_input() {
+        for raw in [
+            &b"?? notes.txt"[..],      // unterminated final record
+            b"?? \0",                  // empty path
+            b"??notes.txt\0",          // missing separator
+            b"M\0",                    // truncated record
+            b"ZZ odd.txt\0",           // unknown status code
+            b"R  new.txt\0",           // rename without original path
+            b"R  new.txt\0\0",         // rename with empty original path
+            b"?? a.txt\0\0?? b.txt\0", // empty record in the middle
+        ] {
+            assert!(
+                parse_status_porcelain_z(raw).is_err(),
+                "expected error for {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_status_porcelain_z_keeps_non_utf8_paths_losslessly() {
+        use std::os::unix::ffi::OsStrExt;
+        let entries = parse_status_porcelain_z(b"?? .autobuild/\xff.db\0").unwrap();
+        assert_eq!(
+            entries[0].path.as_os_str().as_bytes(),
+            b".autobuild/\xff.db"
+        );
+        // Invalid UTF-8 is never classified as a managed artifact, even under `.autobuild/`.
+        assert!(!crate::managed_paths::is_pristine_managed_artifact(
+            Path::new("/nonexistent"),
+            &entries[0].path
+        ));
+    }
+
+    fn exclude_file(root: &Path) -> PathBuf {
+        root.join(".git/info/exclude")
+    }
+
+    #[test]
+    fn ensure_info_exclude_is_idempotent_and_preserves_existing_content() {
+        let repo = init_repo();
+        let root = repo.path();
+        let path = exclude_file(root);
+        // Existing content without a trailing newline (comments + unrelated pattern).
+        fs::write(&path, "# my comment\n*.swp\n/build").unwrap();
+        assert!(ensure_info_exclude(root, "/.autobuild/").unwrap());
+        assert!(!ensure_info_exclude(root, "/.autobuild/").unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# my comment\n*.swp\n/build\n/.autobuild/\n"
+        );
+        // CRLF line endings count as the same line.
+        fs::write(&path, "*.swp\r\n/.autobuild/\r\n").unwrap();
+        assert!(!ensure_info_exclude(root, "/.autobuild/").unwrap());
+        // A similar-but-different pattern is not a match.
+        fs::write(&path, ".autobuild/\n# /.autobuild/\n").unwrap();
+        assert!(ensure_info_exclude(root, "/.autobuild/").unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            ".autobuild/\n# /.autobuild/\n/.autobuild/\n"
+        );
+    }
+
+    #[test]
+    fn ensure_info_exclude_creates_missing_info_dir_and_ignores_state() {
+        let repo = init_repo();
+        let root = repo.path();
+        fs::remove_dir_all(root.join(".git/info")).ok();
+        fs::create_dir_all(root.join(".autobuild")).unwrap();
+        fs::write(root.join(".autobuild/board.db"), "db").unwrap();
+        assert!(!is_clean(root).unwrap());
+        assert!(ensure_info_exclude(root, "/.autobuild/").unwrap());
+        assert_eq!(
+            fs::read_to_string(exclude_file(root)).unwrap(),
+            "/.autobuild/\n"
+        );
+        assert!(is_clean(root).unwrap(), "excluded state must not show up");
+    }
+
+    #[test]
+    fn ensure_info_exclude_from_linked_worktree_writes_common_dir_file() {
+        let repo = init_repo();
+        let root = repo.path();
+        let outside = TempDir::new().unwrap();
+        let wt = outside.path().join("wt");
+        create_worktree(root, "main-v2", "ab/linked", &wt).unwrap();
+        fs::write(exclude_file(root), "keep-me\n").unwrap();
+        assert!(ensure_info_exclude(&wt, "/.autobuild/").unwrap());
+        assert_eq!(
+            fs::read_to_string(exclude_file(root)).unwrap(),
+            "keep-me\n/.autobuild/\n"
+        );
+        assert!(!ensure_info_exclude(root, "/.autobuild/").unwrap());
+    }
+
+    /// Root checks out `main-v2` with Autobuild's install output present but untracked, and a
+    /// `feat` branch (in a nested `.autobuild/worktrees/feat` worktree) adds `feat.txt`.
+    fn repo_with_installed_artifacts() -> TempDir {
+        let repo = init_repo();
+        let root = repo.path();
+        crate::skills::install_default_skills(root, false).unwrap();
+        crate::skills::sync_claude_skills(root, false).unwrap();
+        fs::create_dir_all(root.join(".autobuild/artifacts")).unwrap();
+        fs::write(root.join(".autobuild/board.db"), "board").unwrap();
+        let feat = root.join(".autobuild/worktrees/feat");
+        create_worktree(root, "main-v2", "feat", &feat).unwrap();
+        fs::write(feat.join("feat.txt"), "feature\n").unwrap();
+        git_ok(&feat, &["add", "feat.txt"]);
+        git_ok(&feat, &["commit", "-m", "feat"]);
+        repo
+    }
+
+    fn assert_dirty_refusal(root: &Path, needle: &str) {
+        let pre = head_sha(root).unwrap();
+        let err = merge_branch_locally(root, "main-v2", "feat", "Merge feat").unwrap_err();
+        let dirty = err
+            .downcast_ref::<DirtyTargetWorktreeError>()
+            .unwrap_or_else(|| panic!("expected DirtyTargetWorktreeError, got: {err:#}"));
+        assert!(
+            dirty.detail.contains(needle),
+            "detail should name `{needle}`: {}",
+            dirty.detail
+        );
+        assert!(dirty.detail.contains("(main checkout)"), "{}", dirty.detail);
+        assert_eq!(head_sha(root).unwrap(), pre);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_guard_ignores_pristine_autobuild_artifacts_but_refuses_real_dirt() {
+        use std::os::unix::fs::symlink;
+
+        let repo = repo_with_installed_artifacts();
+        let root = repo.path();
+        assert!(!is_clean(root).unwrap(), "artifacts are untracked");
+        assert!(merge_blocking_changes(root).unwrap().is_empty());
+
+        // Untracked user file.
+        fs::write(root.join("notes.txt"), "mine\n").unwrap();
+        assert_dirty_refusal(root, "?? notes.txt");
+        fs::remove_file(root.join("notes.txt")).unwrap();
+
+        // Customized (untracked) vendored skill.
+        let skill = root.join(".agents/skills/ab-coder/SKILL.md");
+        let pristine = fs::read(&skill).unwrap();
+        fs::write(&skill, "custom coder\n").unwrap();
+        assert_dirty_refusal(root, "?? .agents/skills/ab-coder/SKILL.md");
+        fs::write(&skill, &pristine).unwrap();
+
+        // Symlink replaced with a real directory.
+        let link = root.join(".claude/skills/ab-tester");
+        fs::remove_file(&link).unwrap();
+        fs::create_dir(&link).unwrap();
+        fs::write(link.join("SKILL.md"), "x").unwrap();
+        assert_dirty_refusal(root, "?? .claude/skills/ab-tester/SKILL.md");
+        fs::remove_dir_all(&link).unwrap();
+        symlink("../../.agents/skills/ab-tester", &link).unwrap();
+
+        // Retargeted symlink.
+        fs::remove_file(&link).unwrap();
+        symlink("../../.agents/skills/ab-coder", &link).unwrap();
+        assert_dirty_refusal(root, "?? .claude/skills/ab-tester");
+        fs::remove_file(&link).unwrap();
+        symlink("../../.agents/skills/ab-tester", &link).unwrap();
+
+        // Staged managed symlink and staged reserved state are user changes.
+        git_ok(root, &["add", ".claude/skills/ab-coder"]);
+        assert_dirty_refusal(root, "A .claude/skills/ab-coder");
+        git_ok(root, &["rm", "--cached", "-q", ".claude/skills/ab-coder"]);
+        git_ok(root, &["add", "-f", ".autobuild/board.db"]);
+        assert_dirty_refusal(root, "A .autobuild/board.db");
+        git_ok(root, &["rm", "--cached", "-q", ".autobuild/board.db"]);
+
+        // Tracked edit.
+        fs::write(root.join("shared.txt"), "edited\n").unwrap();
+        assert_dirty_refusal(root, "M shared.txt");
+        git_ok(root, &["checkout", "--", "shared.txt"]);
+
+        // Pristine artifacts only: merge lands and the artifacts survive untouched.
+        let merged = merge_branch_locally(root, "main-v2", "feat", "Merge feat").unwrap();
+        assert_eq!(head_sha(root).unwrap(), merged);
+        assert_eq!(
+            fs::read_to_string(root.join("feat.txt")).unwrap(),
+            "feature\n"
+        );
+        assert_eq!(
+            fs::read_link(root.join(".claude/skills/ab-coder")).unwrap(),
+            PathBuf::from("../../.agents/skills/ab-coder")
+        );
+        assert_eq!(fs::read(&skill).unwrap(), pristine);
+
+        // Conflict with artifacts present still aborts and verifies a clean restore.
+        let feat = root.join(".autobuild/worktrees/feat");
+        fs::write(feat.join("shared.txt"), "feat side\n").unwrap();
+        git_ok(&feat, &["commit", "-am", "feat shared"]);
+        fs::write(root.join("shared.txt"), "main side\n").unwrap();
+        git_ok(root, &["commit", "-am", "main shared"]);
+        let err = merge_branch_locally(root, "main-v2", "feat", "Merge feat").unwrap_err();
+        assert!(err.downcast_ref::<DirtyTargetWorktreeError>().is_none());
+        assert!(err.to_string().contains("aborted cleanly"), "{err:#}");
+        assert!(merge_blocking_changes(root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn dirty_detail_is_capped() {
+        let repo = repo_with_installed_artifacts();
+        let root = repo.path();
+        for i in 0..7 {
+            fs::write(root.join(format!("n{i}.txt")), "x").unwrap();
+        }
+        assert_dirty_refusal(root, "(+2 more)");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_guard_keeps_full_protection_when_skills_are_tracked() {
+        use std::os::unix::fs::symlink;
+
+        let repo = repo_with_installed_artifacts();
+        let root = repo.path();
+        git_ok(root, &["add", ".agents", ".claude"]);
+        git_ok(root, &["commit", "-qm", "track skills"]);
+        assert!(merge_blocking_changes(root).unwrap().is_empty());
+
+        // Retargeting a committed symlink is a tracked change.
+        let link = root.join(".claude/skills/ab-coder");
+        fs::remove_file(&link).unwrap();
+        symlink("../../.agents/skills/ab-lead", &link).unwrap();
+        assert_dirty_refusal(root, "M .claude/skills/ab-coder");
+        git_ok(root, &["checkout", "--", ".claude/skills/ab-coder"]);
+
+        // Deleting a committed symlink.
+        fs::remove_file(&link).unwrap();
+        assert_dirty_refusal(root, "D .claude/skills/ab-coder");
+        git_ok(root, &["checkout", "--", ".claude/skills/ab-coder"]);
+
+        // Editing a committed vendored skill.
+        fs::write(root.join(".agents/skills/ab-lead/SKILL.md"), "custom\n").unwrap();
+        assert_dirty_refusal(root, "M .agents/skills/ab-lead/SKILL.md");
+        git_ok(root, &["checkout", "--", ".agents"]);
+
+        // Untracking a committed skill leaves a pristine untracked copy, but the staged
+        // deletion still blocks.
+        git_ok(
+            root,
+            &["rm", "-q", "--cached", ".agents/skills/ab-lead/SKILL.md"],
+        );
+        assert_dirty_refusal(root, "D .agents/skills/ab-lead/SKILL.md");
+        git_ok(root, &["reset", "-q", "--", ".agents"]);
+
+        // A tracked file under `.autobuild/` is protected like any other tracked file.
+        fs::write(root.join(".autobuild/tracked.txt"), "v1\n").unwrap();
+        git_ok(root, &["add", "-f", ".autobuild/tracked.txt"]);
+        git_ok(root, &["commit", "-qm", "track state file"]);
+        fs::write(root.join(".autobuild/tracked.txt"), "v2\n").unwrap();
+        assert_dirty_refusal(root, "M .autobuild/tracked.txt");
+        git_ok(root, &["checkout", "--", ".autobuild/tracked.txt"]);
+
+        merge_branch_locally(root, "main-v2", "feat", "Merge feat").unwrap();
+    }
+
+    #[test]
+    fn merge_guard_sees_untracked_files_despite_show_untracked_files_no() {
+        let repo = repo_with_installed_artifacts();
+        let root = repo.path();
+        git_ok(root, &["config", "status.showUntrackedFiles", "no"]);
+        fs::create_dir_all(root.join("sub/dir")).unwrap();
+        fs::write(root.join("sub/dir/notes.txt"), "mine\n").unwrap();
+        // Untracked files are listed individually (not collapsed to `sub/`).
+        assert_dirty_refusal(root, "?? sub/dir/notes.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_refuses_source_branch_colliding_with_pristine_untracked_skill_paths() {
+        let repo = repo_with_installed_artifacts();
+        let root = repo.path();
+        let skill = root.join(".agents/skills/ab-coder/SKILL.md");
+        let link = root.join(".claude/skills/ab-coder");
+        let pristine = fs::read(&skill).unwrap();
+
+        // `collide` commits different content at both managed paths.
+        let wt = root.join(".autobuild/worktrees/collide");
+        create_worktree(root, "main-v2", "collide", &wt).unwrap();
+        fs::create_dir_all(wt.join(".agents/skills/ab-coder")).unwrap();
+        fs::write(wt.join(".agents/skills/ab-coder/SKILL.md"), "team coder\n").unwrap();
+        fs::create_dir_all(wt.join(".claude/skills")).unwrap();
+        fs::write(wt.join(".claude/skills/ab-coder"), "not a link\n").unwrap();
+        git_ok(&wt, &["add", "."]);
+        git_ok(&wt, &["commit", "-qm", "commit skills"]);
+
+        let pre = head_sha(root).unwrap();
+        let err = merge_branch_locally(root, "main-v2", "collide", "Merge collide").unwrap_err();
+        assert!(err.downcast_ref::<DirtyTargetWorktreeError>().is_none());
+        let text = format!("{err:#}");
+        assert!(text.contains("would be overwritten"), "{text}");
+        assert_eq!(head_sha(root).unwrap(), pre);
+        // The untracked artifacts are untouched.
+        assert_eq!(fs::read(&skill).unwrap(), pristine);
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            PathBuf::from("../../.agents/skills/ab-coder")
+        );
+        assert!(merge_blocking_changes(root).unwrap().is_empty());
     }
 }

@@ -6,7 +6,7 @@ The **Board** is the durable storage and coordination bus for a repository. Ever
 
 ## 1. Storage Layout & Transport
 
-All local Autobuild state lives inside the gitignored `.autobuild/` directory at the repository root:
+All local Autobuild state lives inside the `.autobuild/` directory at the repository root. `ab init` keeps it out of Git by appending `/.autobuild/` to the repository's local exclude file (`info/exclude`), and repositories may also list it in `.gitignore`. Untracked content here never blocks `ab merge approve` (ADR 014):
 
 ```text
 .autobuild/
@@ -222,7 +222,7 @@ Every command below is implemented over a clean internal Rust service layer (`au
 
 | Command | Who Calls It | Behavior |
 |---|---|---|
-| `ab init` | `user` | Initializes `.autobuild/board.db`, default channels, starter `autobuild.toml`, and vendored skills in `.agents/skills/ab-*`; syncs relative `.claude/skills/ab-*` symlinks when `.claude` exists or any role uses `runner = "claude"`; and emits non-fatal warnings if leftover 1.x skill artifacts are detected. Refuses (writing nothing) when an inherited `AB_REPO_ROOT` does not match the current directory's repository. |
+| `ab init` | `user` | Initializes `.autobuild/board.db`, default channels, starter `autobuild.toml`, and vendored skills in `.agents/skills/ab-*`; syncs relative `.claude/skills/ab-*` symlinks when `.claude` exists or any role uses `runner = "claude"`; appends `/.autobuild/` to the local Git exclude file when that exact line is missing (append-only, non-fatal warning on failure, reported as `git_excludes_added`); and emits non-fatal warnings if leftover 1.x skill artifacts are detected. Refuses (writing nothing) when an inherited `AB_REPO_ROOT` does not match the current directory's repository. |
 | `ab up` | `user` | Starts the local supervisor daemon (runs reactive `lead` wakes, `specialist_jobs`, `timers`; respects `director` mode). |
 | `ab director` | `user` | Launches the configured native interactive CLI (`claude`, `codex`, `agy`) with `AB_ACTOR=director` and the `director` skill loaded. |
 | `ab status` | `user`, `director` | Renders concise overview of all active/recent Builds, running turns (marking resumed turns `↻ resumed from <turn_id>`), held turns with their hold reason (`held_turns`; a held `director` turn is shown as a repo-wide Director hold), pending merges, and escalations, plus active runner overrides (including a pending Director failover row) and any Director fallback hold. JSON adds `runner_overrides` and `director_fallback_hold` (`{ until, timer_id }`). |

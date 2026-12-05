@@ -200,6 +200,17 @@ fn remove_symlink(link: &Path) -> Result<()> {
     res.with_context(|| format!("failed to remove symlink {}", link.display()))
 }
 
+/// Relative target of the `.claude/skills/<skill_name>` symlink that [`sync_claude_skills`]
+/// installs (`../../.agents/skills/<skill_name>`). Shared with the merge guard's
+/// managed-artifact check so the two definitions cannot drift.
+pub fn claude_skill_link_target(skill_name: &str) -> PathBuf {
+    PathBuf::from("..")
+        .join("..")
+        .join(".agents")
+        .join("skills")
+        .join(skill_name)
+}
+
 /// Ensures `.claude/skills/ab-<role>` symlinks point to `../../.agents/skills/ab-<role>`
 /// for all 8 canonical roles in `ALL_ROLES`, safely handling symlinked `.claude` / `.claude/skills`.
 pub fn sync_claude_skills(repo_root: &Path, overwrite: bool) -> Result<ClaudeSkillSyncResult> {
@@ -261,11 +272,7 @@ pub fn sync_claude_skills(repo_root: &Path, overwrite: bool) -> Result<ClaudeSki
     for &role in ALL_ROLES {
         let skill_name = format!("ab-{role}");
         let link_path = claude_skills_dir.join(&skill_name);
-        let expected_target = PathBuf::from("..")
-            .join("..")
-            .join(".agents")
-            .join("skills")
-            .join(&skill_name);
+        let expected_target = claude_skill_link_target(&skill_name);
 
         match fs::symlink_metadata(&link_path) {
             Err(err) if err.kind() == ErrorKind::NotFound => {

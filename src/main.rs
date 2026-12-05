@@ -319,6 +319,9 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 if !res.claude_skills_synced.is_empty() {
                     println!("  claude skills: {}", res.claude_skills_synced.join(", "));
                 }
+                for pattern in &res.git_excludes_added {
+                    println!("  git exclude: {pattern}");
+                }
                 for warning in &res.warnings {
                     eprintln!("warning: {warning}");
                 }

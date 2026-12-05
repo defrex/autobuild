@@ -54,6 +54,9 @@ pub struct TicketValidateResponse {
     pub warnings: Vec<String>,
 }
 
+/// Pattern `ab init` adds to the repository's local Git exclude file for reserved local state.
+pub const AUTOBUILD_STATE_EXCLUDE: &str = "/.autobuild/";
+
 #[derive(Debug, Clone, Serialize)]
 pub struct InitResponse {
     pub repo_root: String,
@@ -62,6 +65,8 @@ pub struct InitResponse {
     pub skills_installed: Vec<String>,
     pub claude_skills_synced: Vec<String>,
     pub legacy_skills_detected: Vec<String>,
+    /// Patterns appended to the repository's local Git exclude file (`info/exclude`).
+    pub git_excludes_added: Vec<String>,
     pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ticket_validation: Option<TicketValidateResponse>,
@@ -341,6 +346,20 @@ impl Service {
             warnings.extend(sync.warnings);
         }
 
+        // Keep reserved local state (`.autobuild/`) out of `git add -A` and `git status`. Skill
+        // artifacts are deliberately *not* excluded: ignored files are silently overwritten by
+        // merges, so the merge guard matches them by exact content instead (ADR 014).
+        let mut git_excludes_added = Vec::new();
+        if git::is_inside_work_tree(&self.repo_root) {
+            match git::ensure_info_exclude(&self.repo_root, AUTOBUILD_STATE_EXCLUDE) {
+                Ok(true) => git_excludes_added.push(AUTOBUILD_STATE_EXCLUDE.to_string()),
+                Ok(false) => {}
+                Err(err) => warnings.push(format!(
+                    "could not add `{AUTOBUILD_STATE_EXCLUDE}` to the local git exclude file: {err:#}"
+                )),
+            }
+        }
+
         let legacy_skills_detected = skills::detect_legacy_1x_skills(&self.repo_root)?;
         if let Some(warning) = skills::format_legacy_1x_skills_warning(&legacy_skills_detected) {
             warnings.push(warning);
@@ -359,6 +378,7 @@ impl Service {
             skills_installed,
             claude_skills_synced,
             legacy_skills_detected,
+            git_excludes_added,
             warnings,
             ticket_validation,
         })

@@ -273,6 +273,134 @@ runner = "cmd:{}"
     );
 }
 
+/// T-42: a fresh `ab init` in a repo that tracks neither `.agents/skills` nor `.claude/skills`
+/// (and has no `.gitignore`) must not block `ab merge approve`, while real dirt still refuses.
+#[cfg(unix)]
+#[test]
+fn fresh_init_without_tracked_skills_merges_and_real_dirt_still_refuses() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    run_git(&root, &["init", "-b", "main-v2"]);
+    run_git(&root, &["config", "user.email", "test@autobuild.local"]);
+    run_git(&root, &["config", "user.name", "Autobuild Test"]);
+    fs::write(root.join("README.md"), "# Test Repo\n").unwrap();
+    run_git(&root, &["add", "README.md"]);
+    run_git(&root, &["commit", "-m", "initial commit"]);
+    // `autobuild.toml` is repository policy and must be committed to be merge-ready.
+    write_config(
+        &root,
+        r#"
+base_branch = "main-v2"
+
+[director]
+runner = "claude"
+
+[verify]
+commands = ["true"]
+"#,
+    );
+
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    let init = director.init(false).unwrap();
+    assert_eq!(init.git_excludes_added, vec!["/.autobuild/".to_string()]);
+    assert!(init.claude_skills_synced.contains(&"ab-coder".to_string()));
+    let exclude = root.join(".git/info/exclude");
+    let status = |root: &Path| {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let porcelain = status(&root);
+    assert!(porcelain.contains("?? .agents/"), "{porcelain}");
+    assert!(porcelain.contains("?? .claude/"), "{porcelain}");
+    assert!(!porcelain.contains(".autobuild"), "{porcelain}");
+
+    // Simulate a repo initialized before T-42 (no exclude line): `.autobuild/` shows untracked
+    // and must still not block the merge.
+    let original_exclude = fs::read_to_string(&exclude).unwrap();
+    fs::write(&exclude, original_exclude.replace("/.autobuild/\n", "")).unwrap();
+    assert!(status(&root).contains("?? .autobuild/"));
+
+    let t1 = director
+        .ticket_create("Add hello", "Create hello.txt", "ready", None)
+        .unwrap();
+    let b1 = director.build_start(&t1.id, Some("hello"), None).unwrap();
+    let wt1 = Path::new(&b1.worktree_path);
+    fs::write(wt1.join("hello.txt"), "hello\n").unwrap();
+    run_git(wt1, &["add", "hello.txt"]);
+    run_git(wt1, &["commit", "-m", "hello"]);
+    director.verify_build(Some("hello")).unwrap();
+    director.merge_approve("hello", None, false).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("hello.txt")).unwrap(),
+        "hello\n"
+    );
+    assert_eq!(
+        fs::read_link(root.join(".claude/skills/ab-coder")).unwrap(),
+        PathBuf::from("../../.agents/skills/ab-coder")
+    );
+
+    let t2 = director
+        .ticket_create("Add second", "Create second.txt", "ready", None)
+        .unwrap();
+    let b2 = director.build_start(&t2.id, Some("second"), None).unwrap();
+    let wt2 = Path::new(&b2.worktree_path);
+    fs::write(wt2.join("second.txt"), "second\n").unwrap();
+    run_git(wt2, &["add", "second.txt"]);
+    run_git(wt2, &["commit", "-m", "second"]);
+    director.verify_build(Some("second")).unwrap();
+
+    let refuse = |needle: &str| {
+        let err = director.merge_approve("second", None, false).unwrap_err();
+        let dirty = err
+            .downcast_ref::<git::DirtyTargetWorktreeError>()
+            .unwrap_or_else(|| panic!("expected DirtyTargetWorktreeError, got: {err:#}"));
+        assert!(dirty.detail.contains(needle), "{}", dirty.detail);
+    };
+
+    fs::write(root.join("scratch.txt"), "scratch\n").unwrap();
+    refuse("scratch.txt");
+    fs::remove_file(root.join("scratch.txt")).unwrap();
+
+    fs::write(root.join("README.md"), "# Edited\n").unwrap();
+    refuse("M README.md");
+    run_git(&root, &["checkout", "--", "README.md"]);
+
+    let skill = root.join(".agents/skills/ab-coder/SKILL.md");
+    fs::write(&skill, "customized coder skill\n").unwrap();
+    refuse(".agents/skills/ab-coder/SKILL.md");
+    // Re-vendoring the default skill restores the pristine artifact.
+    director.init(true).unwrap();
+
+    let merges = director.msg_read("merges", None, None, 50).unwrap();
+    assert!(
+        !merges.iter().any(|m| m.body.contains("@lead:second")),
+        "dirty target must not post a rebase wake"
+    );
+
+    director.merge_approve("second", None, false).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("second.txt")).unwrap(),
+        "second\n"
+    );
+
+    // `ab init` re-adds the exclude line exactly once.
+    director.init(false).unwrap();
+    director.init(false).unwrap();
+    let exclude_text = fs::read_to_string(&exclude).unwrap();
+    assert_eq!(
+        exclude_text
+            .lines()
+            .filter(|l| *l == "/.autobuild/")
+            .count(),
+        1,
+        "{exclude_text}"
+    );
+}
+
 #[test]
 fn turn_budget_pauses_build_escalates_and_resumes_after_top_up() {
     let tmp = init_temp_repo("main-v2");
