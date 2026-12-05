@@ -1633,3 +1633,143 @@ fn d1_specialist_lineage_with_resume_failure_enqueues_exactly_one_wake() {
         "failed"
     );
 }
+
+fn launch_job_resuming(f: &mut Fixture, job: &SpecialistJob, turn_id: &str, from: &str) -> TurnRun {
+    let delivery = PromptDelivery {
+        launch_hwm: Some(0),
+        ..PromptDelivery::new()
+    };
+    let spec = LaunchSpec {
+        turn_id,
+        actor: "coder:alpha",
+        build_id: Some(&f.build_id),
+        runner: "claude",
+        model: None,
+        transcript_path: "runs/x.log",
+        supervisor_holder: GUARD,
+        lease_holder: None,
+        resumed_from_turn_id: None,
+        runner_session_id: Some("fresh"),
+        session_source: Some(SessionSource::Preassigned),
+        prompt_delivery: Some(&delivery),
+        claimed_wake_ids: &[],
+        specialist: Some(SpecialistLaunch {
+            job_id: &job.id,
+            write_lease: None,
+        }),
+        resume: Some(ResumeChoice {
+            from_turn_id: from,
+            session_id: &format!("sess-{from}"),
+            delivery: &delivery,
+            require_latest: false,
+        }),
+    };
+    f.board.launch_turn(&spec).unwrap().unwrap()
+}
+
+/// `--force` parallel: two interrupted `coder` jobs each get a successor linked to its own
+/// predecessor, and each resumes its own turn's session (no "latest turn" rule for specialists).
+#[test]
+fn job_txn_force_parallel_successors_resume_their_own_sessions() {
+    let mut f = fixture();
+    let a = f
+        .board
+        .enqueue_specialist_job(&f.build_id, "coder", None, "a", false, true)
+        .unwrap();
+    let b = f
+        .board
+        .enqueue_specialist_job(&f.build_id, "coder", None, "b", false, true)
+        .unwrap();
+    // Read-only launches (no write lease) so both run in parallel.
+    for (job, turn) in [(&a, "ta"), (&b, "tb")] {
+        let session = format!("sess-{turn}");
+        let spec = LaunchSpec {
+            turn_id: turn,
+            actor: "coder:alpha",
+            build_id: Some(&f.build_id),
+            runner: "claude",
+            model: None,
+            transcript_path: "runs/x.log",
+            supervisor_holder: GUARD,
+            lease_holder: None,
+            resumed_from_turn_id: None,
+            runner_session_id: Some(&session),
+            session_source: Some(SessionSource::Preassigned),
+            prompt_delivery: None,
+            claimed_wake_ids: &[],
+            specialist: Some(SpecialistLaunch {
+                job_id: &job.id,
+                write_lease: None,
+            }),
+            resume: None,
+        };
+        f.board.launch_turn(&spec).unwrap().unwrap();
+    }
+    let mut succ = Vec::new();
+    for turn in ["ta", "tb"] {
+        let CompletionResult::Completed(s) = complete(
+            &mut f,
+            turn,
+            TurnOutcome::Interrupted,
+            Some(OutcomeCause::Shutdown),
+        ) else {
+            panic!()
+        };
+        succ.push(
+            f.board
+                .get_specialist_job(&s.successor_job_id.unwrap())
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    assert_eq!(succ[0].resume_of_job_id.as_deref(), Some(a.id.as_str()));
+    assert_eq!(succ[1].resume_of_job_id.as_deref(), Some(b.id.as_str()));
+    assert_eq!(succ[0].prompt, "a");
+    assert_eq!(succ[1].prompt, "b");
+    // Resume b first: a's (older) candidate must still resume its own session.
+    let rb = launch_job_resuming(&mut f, &succ[1], "rb", "tb");
+    let ra = launch_job_resuming(&mut f, &succ[0], "ra", "ta");
+    assert_eq!(rb.resumed_from_turn_id.as_deref(), Some("tb"));
+    assert_eq!(rb.runner_session_id.as_deref(), Some("sess-tb"));
+    assert_eq!(ra.resumed_from_turn_id.as_deref(), Some("ta"));
+    assert_eq!(ra.runner_session_id.as_deref(), Some("sess-ta"));
+    assert_eq!(specialist_done_count(&f.board), 0);
+}
+
+/// A queued resume successor of a build that merged before dispatch is cancelled: no turn,
+/// no successor and no `specialist_done` wake; a second cancel is a no-op.
+#[test]
+fn job_txn_merged_build_queued_resume_is_cancelled_without_wake() {
+    let mut f = fixture();
+    let job = f
+        .board
+        .enqueue_specialist_job(&f.build_id, "coder", None, "assignment", true, false)
+        .unwrap();
+    launch_job(&mut f, &job, "t1", None);
+    let CompletionResult::Completed(s) = complete(
+        &mut f,
+        "t1",
+        TurnOutcome::Interrupted,
+        Some(OutcomeCause::Shutdown),
+    ) else {
+        panic!()
+    };
+    let succ = s.successor_job_id.unwrap();
+    f.board
+        .conn()
+        .execute(
+            "UPDATE builds SET status = 'merged' WHERE id = ?1",
+            params![f.build_id],
+        )
+        .unwrap();
+    assert!(
+        f.board
+            .cancel_queued_job(&succ, "build already finished")
+            .unwrap()
+    );
+    assert!(!f.board.cancel_queued_job(&succ, "again").unwrap());
+    let j = f.board.get_specialist_job(&succ).unwrap().unwrap();
+    assert_eq!(j.status, "cancelled");
+    assert!(j.turn_id.is_none());
+    assert_eq!(specialist_done_count(&f.board), 0);
+}

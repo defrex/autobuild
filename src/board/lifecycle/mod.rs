@@ -1256,6 +1256,20 @@ impl Board {
         Ok(Ok(turn))
     }
 
+    /// Cancels a still-`queued` job (a successor whose build merged or aborted before dispatch):
+    /// no turn, no successor and no `specialist_done` wake. Returns whether the row changed.
+    pub fn cancel_queued_job(&mut self, job_id: &str, reason: &str) -> Result<bool> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        let n = tx.execute(
+            "UPDATE specialist_jobs SET status = 'cancelled', result_summary = ?2, ended_at = ?3
+             WHERE id = ?1 AND status = 'queued'",
+            params![job_id, reason, now],
+        )?;
+        tx.commit()?;
+        Ok(n == 1)
+    }
+
     /// Returns claimed-but-unlaunched wakes to `pending` (back-out after a refused launch).
     pub fn requeue_unstamped_wakes(&mut self, ids: &[i64]) -> Result<usize> {
         if ids.is_empty() {

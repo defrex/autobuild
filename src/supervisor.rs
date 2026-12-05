@@ -787,13 +787,19 @@ impl Supervisor {
                 continue;
             };
             if matches!(build.status.as_str(), "merged" | "aborted") {
-                board.finish_specialist_job(
-                    &job.id,
-                    false,
-                    None,
-                    None,
-                    Some("build already finished"),
-                )?;
+                if job.retry_of_job_id.is_some() {
+                    // A queued successor (resume or retry) of a finished build is cancelled:
+                    // the lineage ends with no turn and no `specialist_done` wake.
+                    board.cancel_queued_job(&job.id, "build already finished")?;
+                } else {
+                    board.finish_specialist_job(
+                        &job.id,
+                        false,
+                        None,
+                        None,
+                        Some("build already finished"),
+                    )?;
+                }
                 continue;
             }
             if build.turns_used >= build.turns_budget {
