@@ -93,7 +93,7 @@ Every tick then runs **R1** (pending reconcile requests) followed by **R2**, whi
   2. `Unverifiable` if anything is unknown.
   3. `ProvenDead` otherwise. "No candidates" requires a **complete** scan.
 - **Errors fail closed.**
-  - A `/proc` enumeration error, or any non-`ENOENT`/`ESRCH` error reading a process's `stat`, `status` or `environ` (`EACCES`, `EPERM`, `EIO`, parse failure, …), makes the scan unknown. `ENOENT`/`ESRCH` mean the process exited mid-scan.
+  - A `/proc` enumeration error, or any non-`ENOENT`/`ESRCH` error reading a process's `stat`, `status` or `environ` (`EACCES`, `EPERM`, `EIO`, parse failure, …), makes the scan unknown. `ENOENT`/`ESRCH` mean the process exited mid-scan. One exception: a permission error reading the `environ` of a same-uid process that is **not** a pgid member and started **before** the recorded leader is skipped. Such a process cannot be an escape of the turn, and non-dumpable agents (for example `ssh-agent` or `gpg-agent`) would otherwise hold every turn on a real machine.
   - A different-uid process-group member is unverifiable.
   - `pidfd_open` `ENOSYS`/`EPERM` is unknown.
 - **Reaping.** The ordinary reaper (startup and R2) signals only verified PIDs, through `pidfd_open` → re-verify → `pidfd_send_signal`, which never hits a recycled PID. The sequence is SIGTERM, a poll of up to 5s, SIGKILL, then a re-scan to catch forks, within an overall 10s limit. Any survivor fails closed. **We never `killpg` a group whose identity we have not proven.**
