@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::board::{
     Board, BoardChangeSnapshot, Build, Channel, Message, REPO_CHANNELS, RunnerOverride, Ticket,
-    TurnRun, VerifyReceipt, build_channel_id,
+    TurnRun, VerifyReceipt, Wake, build_channel_id,
 };
 use crate::config::board_db_path;
 use crate::runner_overrides::DirectorFallbackHold;
@@ -48,6 +48,16 @@ pub struct LoadedVerifyReceipt {
     pub log_error: Option<String>,
 }
 
+/// Whether the Director is working on (or queued for) a reply to a message in
+/// `#general`. Detached from unrelated background Director turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GeneralReplyState {
+    #[default]
+    Idle,
+    Queued,
+    Replying,
+}
+
 #[derive(Debug, Clone)]
 pub struct TuiDataSnapshot {
     pub builds: Vec<Build>,
@@ -63,6 +73,7 @@ pub struct TuiDataSnapshot {
     pub director_briefing: Option<String>,
     pub director_messages: Vec<Message>,
     pub director_active: bool,
+    pub general_reply_state: GeneralReplyState,
     pub director_last_seen_at: Option<String>,
     /// Active runner overrides (ADR 009) and the Director fallback hold, shown in the Briefing.
     pub runner_overrides: Vec<RunnerOverride>,
@@ -127,13 +138,22 @@ impl TuiDataLoader {
         body: &str,
         pending: &[PendingAttachment],
     ) -> Result<Message> {
+        self.post_channel_message("general", body, pending)
+    }
+
+    pub fn post_channel_message(
+        &self,
+        channel_id: &str,
+        body: &str,
+        pending: &[PendingAttachment],
+    ) -> Result<Message> {
         let trimmed = body.trim();
         if trimmed.is_empty() && pending.is_empty() {
             bail!("message cannot be empty");
         }
         let svc = Service::for_repo(self.repo_root.clone(), "user".to_string(), None)?;
         let (atts, written) = attachments::persist_attachments(&self.repo_root, pending)?;
-        match svc.msg_post("general", trimmed, None, &atts) {
+        match svc.msg_post(channel_id, trimmed, None, &atts) {
             Ok(m) => Ok(m),
             Err(err) => {
                 attachments::remove_written(&written);
@@ -227,6 +247,22 @@ impl TuiDataLoader {
         let director_messages =
             board.read_messages(Some("general"), None, None, MAX_CHANNEL_MESSAGES)?;
         let director_active = active_turn_runs.iter().any(|t| t.actor == "director");
+        let director_wakes = board.list_active_wakes("director")?;
+        let latest_director_msg_id = director_messages
+            .iter()
+            .rev()
+            .find(|m| m.author == "director")
+            .map(|m| m.id);
+        let active_director_turn_ids: HashSet<&str> = active_turn_runs
+            .iter()
+            .filter(|t| t.actor == "director")
+            .map(|t| t.id.as_str())
+            .collect();
+        let general_reply_state = compute_general_reply_state(
+            &director_wakes,
+            &active_director_turn_ids,
+            latest_director_msg_id,
+        );
         let latest_director_msg_at = director_messages
             .iter()
             .rev()
@@ -331,6 +367,7 @@ impl TuiDataLoader {
             director_briefing,
             director_messages,
             director_active,
+            general_reply_state,
             director_last_seen_at,
             runner_overrides,
             director_fallback_hold,
@@ -508,6 +545,44 @@ fn resolve_artifact_path(repo_root: &Path, rel_path: &str) -> Result<PathBuf> {
     }
 
     Ok(cur)
+}
+
+/// Derives whether the Director is queued or actively replying to an unanswered
+/// message in `#general`, ignoring unrelated background turns (e.g., `#merges`,
+/// `#intake`, timers, or health checks).
+pub(crate) fn compute_general_reply_state(
+    director_wakes: &[Wake],
+    active_director_turn_ids: &HashSet<&str>,
+    latest_director_msg_id: Option<i64>,
+) -> GeneralReplyState {
+    let mut has_queued = false;
+    for wake in director_wakes {
+        if wake.channel_id.as_deref() != Some("general") {
+            continue;
+        }
+        let Some(msg_id) = wake.message_id else {
+            continue;
+        };
+        if latest_director_msg_id.is_some_and(|dir_id| dir_id > msg_id) {
+            continue;
+        }
+        if wake.status == "running" {
+            let claimed_active = match wake.claimed_by_turn_id.as_deref() {
+                Some(tid) => active_director_turn_ids.contains(tid),
+                None => !active_director_turn_ids.is_empty(),
+            };
+            if claimed_active {
+                return GeneralReplyState::Replying;
+            }
+        } else if wake.status == "pending" {
+            has_queued = true;
+        }
+    }
+    if has_queued {
+        GeneralReplyState::Queued
+    } else {
+        GeneralReplyState::Idle
+    }
 }
 
 /// Loads a bounded, sanitized tail of a Verify Receipt log file strictly inside
@@ -991,5 +1066,73 @@ mod tests {
                 .contains("Send failed")
         );
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn general_reply_state_tracks_general_message_wakes_and_ignores_background_turns() {
+        let mk_wake = |id: i64,
+                       channel: Option<&str>,
+                       msg_id: Option<i64>,
+                       status: &str,
+                       turn: Option<&str>| {
+            Wake {
+                id,
+                target: "director".to_string(),
+                reason: "user_message".to_string(),
+                channel_id: channel.map(str::to_string),
+                message_id: msg_id,
+                status: status.to_string(),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                processed_at: None,
+                claimed_by_turn_id: turn.map(str::to_string),
+            }
+        };
+        let active_turns: HashSet<&str> = HashSet::from(["trn_dir_1"]);
+
+        // Unrelated background wakes (#merges, message-less health check) stay Idle.
+        let bg_wakes = vec![
+            mk_wake(1, Some("merges"), Some(10), "running", Some("trn_dir_1")),
+            mk_wake(2, None, None, "running", Some("trn_dir_1")),
+        ];
+        assert_eq!(
+            compute_general_reply_state(&bg_wakes, &active_turns, Some(5)),
+            GeneralReplyState::Idle
+        );
+
+        // Pending `#general` message wake newer than latest director message -> Queued.
+        let queued = vec![mk_wake(3, Some("general"), Some(12), "pending", None)];
+        assert_eq!(
+            compute_general_reply_state(&queued, &active_turns, Some(5)),
+            GeneralReplyState::Queued
+        );
+
+        // Running `#general` wake claimed by active Director turn -> Replying.
+        let replying = vec![mk_wake(
+            3,
+            Some("general"),
+            Some(12),
+            "running",
+            Some("trn_dir_1"),
+        )];
+        assert_eq!(
+            compute_general_reply_state(&replying, &active_turns, Some(5)),
+            GeneralReplyState::Replying
+        );
+
+        // Once Director replies in `#general` with id > wake.message_id -> Idle immediately.
+        assert_eq!(
+            compute_general_reply_state(&replying, &active_turns, Some(13)),
+            GeneralReplyState::Idle
+        );
+
+        // A follow-up user message newer than the Director's reply re-enters Queued.
+        let followup = vec![
+            mk_wake(3, Some("general"), Some(12), "running", Some("trn_dir_1")),
+            mk_wake(4, Some("general"), Some(14), "pending", None),
+        ];
+        assert_eq!(
+            compute_general_reply_state(&followup, &active_turns, Some(13)),
+            GeneralReplyState::Queued
+        );
     }
 }

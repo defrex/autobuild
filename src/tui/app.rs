@@ -22,8 +22,16 @@ use super::attachments::{self, IngestOutcome, MAX_IMAGE_BYTES};
 use super::composer::{
     Composer, ComposerEvent, ComposerGeometry, DirectorDraft, PendingAttachment,
 };
-use super::data::{FeedLoadTarget, LoadedVerifyReceipt, TuiChannelSummary, TuiDataSnapshot};
+use super::data::{
+    FeedLoadTarget, GeneralReplyState, LoadedVerifyReceipt, TuiChannelSummary, TuiDataSnapshot,
+};
 use super::palette::PulsePalette;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenTab {
+    Dashboard,
+    Feeds,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusPane {
@@ -186,10 +194,14 @@ pub struct HitRegions {
     /// `×` remove hit regions on the composer's attachment strip: `(rect, attachment index)`.
     pub attachment_remove: Vec<(Rect, usize)>,
     pub back_to_builds: Option<Rect>,
+    pub tab_regions: Vec<(Rect, ScreenTab)>,
     pub modal_sidebar: Option<Rect>,
     pub modal_feed_rows: Vec<(u16, FeedItem)>,
     pub modal_view: Option<Rect>,
     pub modal_view_max_scroll: u16,
+    pub modal_pinned_pane: Option<Rect>,
+    pub modal_pinned_max_scroll: u16,
+    pub modal_composer_geometry: Option<ComposerGeometry>,
 }
 
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
@@ -199,6 +211,10 @@ pub enum AppAction {
     None,
     SelectionChanged,
     SendDirectorMessage(DirectorDraft),
+    SendChannelMessage {
+        channel_id: String,
+        draft: DirectorDraft,
+    },
     /// Read an image (or text) from the OS clipboard off the UI thread (live mode only).
     ReadClipboard,
     /// Load a dropped/pasted local image path off the UI thread (live mode only). `raw` is the
@@ -223,6 +239,7 @@ pub struct App {
     pub director_briefing: Option<String>,
     pub director_messages: Vec<Message>,
     pub director_active: bool,
+    pub general_reply_state: GeneralReplyState,
     pub director_last_seen_at: Option<String>,
     pub runner_overrides: Vec<RunnerOverride>,
     pub director_fallback_hold: Option<DirectorFallbackHold>,
@@ -238,6 +255,7 @@ pub struct App {
     pub loaded_agent_raw_lines: Vec<String>,
 
     // Main screen navigation & layout state
+    pub tabs_focused: bool,
     pub focus: FocusPane,
     pub previous_focus: FocusPane,
     pub zoom: ZoomPane,
@@ -262,12 +280,17 @@ pub struct App {
     pub feed_scroll: u16,
     pub feed_max_scroll: u16,
     pub feed_follow_bottom: bool,
+    pub feed_pinned_scroll: u16,
+    pub feed_pinned_max_scroll: u16,
     pub feed_receipt_view: bool,
     pub agent_raw_mode: bool,
 
-    // Single @director composer input
+    // Single @director composer input (also shared when viewing `#general` in Feeds)
     pub composer: Composer,
     pub last_composer_width: usize,
+    // Inline composer for non-`#general` channels in the Feeds tab
+    pub feed_composer: Composer,
+    pub last_feed_composer_width: usize,
     pub status_notice: Option<String>,
     /// Renders `status_notice` as a warning instead of a success notice.
     pub status_notice_warn: bool,
@@ -323,6 +346,7 @@ impl App {
             director_briefing: None,
             director_messages: Vec::new(),
             director_active: false,
+            general_reply_state: GeneralReplyState::Idle,
             director_last_seen_at: None,
             runner_overrides: Vec::new(),
             director_fallback_hold: None,
@@ -334,6 +358,7 @@ impl App {
             loaded_agent_turn: None,
             loaded_agent_events: Vec::new(),
             loaded_agent_raw_lines: Vec::new(),
+            tabs_focused: false,
             focus: FocusPane::Builds,
             previous_focus: FocusPane::Builds,
             zoom: ZoomPane::None,
@@ -353,10 +378,14 @@ impl App {
             feed_scroll: 0,
             feed_max_scroll: 0,
             feed_follow_bottom: true,
+            feed_pinned_scroll: 0,
+            feed_pinned_max_scroll: 0,
             feed_receipt_view: false,
             agent_raw_mode: false,
             composer: Composer::new(),
             last_composer_width: 60,
+            feed_composer: Composer::new(),
+            last_feed_composer_width: 60,
             status_notice: None,
             status_notice_warn: false,
             send_pending: false,
@@ -398,6 +427,7 @@ impl App {
         self.director_briefing = snap.director_briefing;
         self.director_messages = snap.director_messages;
         self.director_active = snap.director_active;
+        self.general_reply_state = snap.general_reply_state;
         self.director_last_seen_at = snap.director_last_seen_at;
         self.runner_overrides = snap.runner_overrides;
         self.director_fallback_hold = snap.director_fallback_hold;
@@ -476,14 +506,50 @@ impl App {
         }
     }
 
+    /// True when the Feeds tab's right pane is focused on a `#channel` (not receipt view)
+    /// so its inline channel composer is actively capturing input.
+    pub fn is_feed_channel_composer_active(&self) -> bool {
+        self.feeds_open
+            && !self.tabs_focused
+            && self.feed_modal_focus == FeedModalFocus::View
+            && matches!(self.selected_feed, FeedLoadTarget::Channel(_))
+            && !(self.feed_receipt_view && self.active_channel_receipt().is_some())
+    }
+
+    /// Returns the composer associated with the currently selected channel in Feeds
+    /// (`#general` shares the Dashboard composer; other channels use `feed_composer`).
+    pub fn active_feed_composer(&self) -> &Composer {
+        match &self.selected_feed {
+            FeedLoadTarget::Channel(cid) if cid == "general" => &self.composer,
+            _ => &self.feed_composer,
+        }
+    }
+
+    fn active_feed_composer_mut(&mut self) -> (&mut Composer, usize) {
+        match &self.selected_feed {
+            FeedLoadTarget::Channel(cid) if cid == "general" => {
+                (&mut self.composer, self.last_feed_composer_width.max(8))
+            }
+            _ => (
+                &mut self.feed_composer,
+                self.last_feed_composer_width.max(8),
+            ),
+        }
+    }
+
     /// Syncs layout-dependent bounds computed during the latest frame render so keyboard
     /// scrolling and composer cursor movement match the exact rendered viewport.
     pub fn sync_layout_metrics(&mut self, hits: &HitRegions) {
         if let Some(geom) = &hits.composer_geometry {
             self.last_composer_width = geom.text_width;
         }
+        if let Some(geom) = &hits.modal_composer_geometry {
+            self.last_feed_composer_width = geom.text_width;
+        }
         self.briefing_max_scroll = hits.briefing_max_scroll;
         self.briefing_scroll = self.briefing_scroll.min(self.briefing_max_scroll);
+        self.feed_pinned_max_scroll = hits.modal_pinned_max_scroll;
+        self.feed_pinned_scroll = self.feed_pinned_scroll.min(self.feed_pinned_max_scroll);
 
         self.director_chat_max_scroll = hits.director_chat_max_scroll;
         if self.director_chat_follow_bottom {
@@ -628,7 +694,8 @@ impl App {
     /// plus the currently selected build if it transitioned to merged/aborted while the Builds
     /// pane is focused.
     pub fn visible_builds(&self) -> Vec<&Build> {
-        let sticky_selected = !self.feeds_open && self.focus == FocusPane::Builds;
+        let sticky_selected =
+            !self.tabs_focused && !self.feeds_open && self.focus == FocusPane::Builds;
         self.builds
             .iter()
             .filter(|b| {
@@ -978,6 +1045,35 @@ impl App {
         }
     }
 
+    pub fn active_tab(&self) -> ScreenTab {
+        if self.feeds_open {
+            ScreenTab::Feeds
+        } else {
+            ScreenTab::Dashboard
+        }
+    }
+
+    fn switch_tab(&mut self, tab: ScreenTab) -> AppAction {
+        match tab {
+            ScreenTab::Dashboard => {
+                if self.feeds_open {
+                    self.close_feeds();
+                    AppAction::SelectionChanged
+                } else {
+                    AppAction::None
+                }
+            }
+            ScreenTab::Feeds => {
+                if !self.feeds_open {
+                    self.open_feeds_list();
+                    AppAction::SelectionChanged
+                } else {
+                    AppAction::None
+                }
+            }
+        }
+    }
+
     fn set_focus(&mut self, next: FocusPane) {
         self.focus = next;
         self.reconcile_selected_build();
@@ -996,7 +1092,7 @@ impl App {
         if self.channels.iter().any(|c| c.id == ch_id) {
             self.select_channel(ch_id);
             self.feeds_open = true;
-            self.feed_modal_focus = FeedModalFocus::View;
+            self.feed_modal_focus = FeedModalFocus::List;
             self.reconcile_selected_build();
             true
         } else {
@@ -1071,6 +1167,10 @@ impl App {
             return AppAction::Quit;
         }
 
+        if self.tabs_focused {
+            return self.handle_tabs_key(key);
+        }
+
         if self.feeds_open {
             return self.handle_feeds_modal_key(key);
         }
@@ -1096,33 +1196,13 @@ impl App {
                     return AppAction::None;
                 }
                 KeyCode::Char('f') => {
-                    self.open_feeds_list();
-                    return AppAction::SelectionChanged;
+                    return self.switch_tab(ScreenTab::Feeds);
                 }
                 KeyCode::Char('1') => {
-                    self.set_focus(FocusPane::Builds);
-                    if !matches!(self.zoom, ZoomPane::None | ZoomPane::Builds) {
-                        self.zoom = ZoomPane::None;
-                    }
-                    return AppAction::None;
+                    return self.switch_tab(ScreenTab::Dashboard);
                 }
                 KeyCode::Char('2') => {
-                    self.set_focus(FocusPane::Briefing);
-                    if !matches!(self.zoom, ZoomPane::None | ZoomPane::Briefing) {
-                        self.zoom = ZoomPane::None;
-                    }
-                    return AppAction::None;
-                }
-                KeyCode::Char('3') => {
-                    self.set_focus(FocusPane::DirectorChat);
-                    if !matches!(self.zoom, ZoomPane::None | ZoomPane::DirectorChat) {
-                        self.zoom = ZoomPane::None;
-                    }
-                    return AppAction::None;
-                }
-                KeyCode::Char('z') => {
-                    self.toggle_zoom();
-                    return AppAction::None;
+                    return self.switch_tab(ScreenTab::Feeds);
                 }
                 KeyCode::Char(' ') => {
                     if self.focus == FocusPane::Builds
@@ -1175,45 +1255,18 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Tab => {
-                let next_focus = match self.focus {
-                    FocusPane::Builds => FocusPane::Briefing,
-                    FocusPane::Briefing => FocusPane::DirectorChat,
-                    FocusPane::DirectorChat | FocusPane::DirectorInput => FocusPane::Builds,
-                };
-                self.set_focus(next_focus);
-                if self.zoom != ZoomPane::None {
-                    self.zoom = match self.focus {
-                        FocusPane::Builds => ZoomPane::Builds,
-                        FocusPane::Briefing => ZoomPane::Briefing,
-                        FocusPane::DirectorChat => ZoomPane::DirectorChat,
-                        FocusPane::DirectorInput => ZoomPane::None,
-                    };
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.previous_focus = FocusPane::Builds;
+                self.set_focus(FocusPane::DirectorInput);
+                if self.zoom == ZoomPane::Builds {
+                    self.zoom = ZoomPane::None;
                 }
-                AppAction::None
-            }
-            KeyCode::BackTab => {
-                let next_focus = match self.focus {
-                    FocusPane::Builds => FocusPane::DirectorChat,
-                    FocusPane::Briefing => FocusPane::Builds,
-                    FocusPane::DirectorChat => FocusPane::Briefing,
-                    FocusPane::DirectorInput => FocusPane::Builds,
-                };
-                self.set_focus(next_focus);
-                if self.zoom != ZoomPane::None {
-                    self.zoom = match self.focus {
-                        FocusPane::Builds => ZoomPane::Builds,
-                        FocusPane::Briefing => ZoomPane::Briefing,
-                        FocusPane::DirectorChat => ZoomPane::DirectorChat,
-                        FocusPane::DirectorInput => ZoomPane::None,
-                    };
-                }
+                self.status_notice = None;
                 AppAction::None
             }
             KeyCode::Esc => {
-                if self.zoom != ZoomPane::None {
-                    self.zoom = ZoomPane::None;
-                }
+                self.tabs_focused = true;
+                self.reconcile_selected_build();
                 AppAction::None
             }
             KeyCode::Down | KeyCode::Char('j') => self.move_down_main(1),
@@ -1246,15 +1299,33 @@ impl App {
     }
 
     fn handle_feeds_modal_key(&mut self, key: KeyEvent) -> AppAction {
+        if self.is_feed_channel_composer_active() {
+            return self.handle_feed_channel_input_key(key);
+        }
+
         if key.modifiers.is_empty() {
             match key.code {
                 KeyCode::Char('q') => {
                     self.should_quit = true;
                     return AppAction::Quit;
                 }
-                KeyCode::Esc | KeyCode::Char('f') => {
-                    self.close_feeds();
-                    return AppAction::SelectionChanged;
+                KeyCode::Esc => {
+                    self.tabs_focused = true;
+                    return AppAction::None;
+                }
+                KeyCode::Char('1') | KeyCode::Char('f') => {
+                    return self.switch_tab(ScreenTab::Dashboard);
+                }
+                KeyCode::Char('2') => {
+                    return self.switch_tab(ScreenTab::Feeds);
+                }
+                KeyCode::Char('i') | KeyCode::Char('/') => {
+                    if matches!(self.selected_feed, FeedLoadTarget::Channel(_)) {
+                        self.feed_receipt_view = false;
+                        self.feed_modal_focus = FeedModalFocus::View;
+                        self.status_notice = None;
+                    }
+                    return AppAction::None;
                 }
                 KeyCode::Char('v') => {
                     if self.active_channel_receipt().is_some() {
@@ -1344,6 +1415,172 @@ impl App {
         }
     }
 
+    fn handle_feed_channel_input_key(&mut self, key: KeyEvent) -> AppAction {
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            self.feed_modal_focus = FeedModalFocus::List;
+            return AppAction::None;
+        }
+        if key.code == KeyCode::PageUp {
+            if key.modifiers.contains(KeyModifiers::SHIFT)
+                || key.modifiers.contains(KeyModifiers::ALT)
+            {
+                self.feed_pinned_scroll = self.feed_pinned_scroll.saturating_sub(8);
+            } else {
+                self.scroll_feed_view_up(8);
+            }
+            return AppAction::None;
+        }
+        if key.code == KeyCode::PageDown {
+            if key.modifiers.contains(KeyModifiers::SHIFT)
+                || key.modifiers.contains(KeyModifiers::ALT)
+            {
+                self.feed_pinned_scroll = self
+                    .feed_pinned_scroll
+                    .saturating_add(8)
+                    .min(self.feed_pinned_max_scroll);
+            } else {
+                self.scroll_feed_view_down(8);
+            }
+            return AppAction::None;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+        {
+            return AppAction::ReadClipboard;
+        }
+        let channel_id = match &self.selected_feed {
+            FeedLoadTarget::Channel(cid) => cid.clone(),
+            _ => return AppAction::None,
+        };
+        let (composer, width) = self.active_feed_composer_mut();
+        match composer.handle_key(key, width) {
+            ComposerEvent::None => AppAction::None,
+            ComposerEvent::Cancel => {
+                self.tabs_focused = true;
+                AppAction::None
+            }
+            ComposerEvent::Submit(draft) => {
+                if self.send_pending {
+                    self.set_notice("Send in progress", true);
+                    return AppAction::None;
+                }
+                self.send_pending = true;
+                AppAction::SendChannelMessage { channel_id, draft }
+            }
+        }
+    }
+
+    /// Inserts raw pasted text into whichever channel composer is currently active.
+    pub fn insert_raw_paste(&mut self, raw: &str) {
+        if self.feeds_open {
+            let (composer, _) = self.active_feed_composer_mut();
+            composer.insert_str(raw);
+        } else {
+            self.composer.insert_str(raw);
+        }
+    }
+
+    pub fn finish_channel_send(&mut self, channel_id: &str, result: Result<usize, String>) {
+        self.send_pending = false;
+        match result {
+            Ok(images) => {
+                if channel_id == "general" {
+                    self.composer.clear();
+                } else {
+                    self.feed_composer.clear();
+                }
+                self.feed_follow_bottom = true;
+                let msg = match images {
+                    0 => format!("Sent to #{channel_id}"),
+                    1 => format!("Sent to #{channel_id} (+1 image)"),
+                    n => format!("Sent to #{channel_id} (+{n} images)"),
+                };
+                self.set_notice(msg, false);
+            }
+            Err(err) => {
+                self.set_notice(
+                    format!("Send failed: {err} — draft kept (Enter to retry)"),
+                    true,
+                );
+            }
+        }
+        for outcome in std::mem::take(&mut self.deferred_ingest) {
+            self.apply_ingest_outcome(outcome);
+        }
+    }
+
+    fn handle_tabs_key(&mut self, key: KeyEvent) -> AppAction {
+        const TABS: [ScreenTab; 2] = [ScreenTab::Dashboard, ScreenTab::Feeds];
+
+        if key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::Char('q') => {
+                    self.should_quit = true;
+                    return AppAction::Quit;
+                }
+                KeyCode::Char('1') => {
+                    return self.switch_tab(ScreenTab::Dashboard);
+                }
+                KeyCode::Char('2') => {
+                    return self.switch_tab(ScreenTab::Feeds);
+                }
+                KeyCode::Char('i') | KeyCode::Char('/') => {
+                    if !self.feeds_open {
+                        self.tabs_focused = false;
+                        self.previous_focus = FocusPane::Builds;
+                        self.set_focus(FocusPane::DirectorInput);
+                        self.status_notice = None;
+                    } else if matches!(self.selected_feed, FeedLoadTarget::Channel(_)) {
+                        self.tabs_focused = false;
+                        self.feed_receipt_view = false;
+                        self.feed_modal_focus = FeedModalFocus::View;
+                        self.status_notice = None;
+                    }
+                    return AppAction::None;
+                }
+                _ => {}
+            }
+        }
+
+        match key.code {
+            KeyCode::Left | KeyCode::Char('h') => {
+                let idx = TABS
+                    .iter()
+                    .position(|&t| t == self.active_tab())
+                    .unwrap_or(0);
+                let prev = TABS[(idx + TABS.len() - 1) % TABS.len()];
+                self.switch_tab(prev)
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                let idx = TABS
+                    .iter()
+                    .position(|&t| t == self.active_tab())
+                    .unwrap_or(0);
+                let next = TABS[(idx + 1) % TABS.len()];
+                self.switch_tab(next)
+            }
+            KeyCode::Tab | KeyCode::Enter => {
+                self.tabs_focused = false;
+                if !self.feeds_open {
+                    self.set_focus(FocusPane::Builds);
+                }
+                AppAction::None
+            }
+            KeyCode::BackTab => {
+                self.tabs_focused = false;
+                if !self.feeds_open {
+                    self.previous_focus = FocusPane::Builds;
+                    self.set_focus(FocusPane::DirectorInput);
+                    self.status_notice = None;
+                }
+                AppAction::None
+            }
+            KeyCode::Esc => AppAction::None,
+            _ => AppAction::None,
+        }
+    }
+
+    #[allow(dead_code)]
     fn toggle_zoom(&mut self) {
         let target = match self.focus {
             FocusPane::Builds => ZoomPane::Builds,
@@ -1359,6 +1596,45 @@ impl App {
     }
 
     fn handle_director_input_key(&mut self, key: KeyEvent) -> AppAction {
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            self.set_focus(FocusPane::Builds);
+            return AppAction::None;
+        }
+        if key.code == KeyCode::PageUp {
+            if key.modifiers.contains(KeyModifiers::SHIFT)
+                || key.modifiers.contains(KeyModifiers::ALT)
+            {
+                self.briefing_scroll = self.briefing_scroll.saturating_sub(8);
+            } else {
+                let base = if self.director_chat_follow_bottom {
+                    self.director_chat_max_scroll
+                } else {
+                    self.director_chat_scroll.min(self.director_chat_max_scroll)
+                };
+                self.director_chat_follow_bottom = false;
+                self.director_chat_scroll = base.saturating_sub(8);
+            }
+            return AppAction::None;
+        }
+        if key.code == KeyCode::PageDown {
+            if key.modifiers.contains(KeyModifiers::SHIFT)
+                || key.modifiers.contains(KeyModifiers::ALT)
+            {
+                self.briefing_scroll = self
+                    .briefing_scroll
+                    .saturating_add(8)
+                    .min(self.briefing_max_scroll);
+            } else if !self.director_chat_follow_bottom {
+                let next = self.director_chat_scroll.saturating_add(8);
+                if next >= self.director_chat_max_scroll {
+                    self.director_chat_scroll = self.director_chat_max_scroll;
+                    self.director_chat_follow_bottom = true;
+                } else {
+                    self.director_chat_scroll = next;
+                }
+            }
+            return AppAction::None;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
         {
@@ -1367,8 +1643,7 @@ impl App {
         match self.composer.handle_key(key, self.last_composer_width) {
             ComposerEvent::None => AppAction::None,
             ComposerEvent::Cancel => {
-                let prev = self.previous_focus;
-                self.set_focus(prev);
+                self.tabs_focused = true;
                 AppAction::None
             }
             ComposerEvent::Submit(draft) => {
@@ -1395,15 +1670,15 @@ impl App {
         match result {
             Ok(images) => {
                 self.composer.clear();
-                self.set_focus(FocusPane::DirectorChat);
+                self.set_focus(FocusPane::DirectorInput);
                 if matches!(self.zoom, ZoomPane::Builds | ZoomPane::Briefing) {
                     self.zoom = ZoomPane::None;
                 }
                 self.director_chat_follow_bottom = true;
                 let msg = match images {
-                    0 => "Sent to @director".to_string(),
-                    1 => "Sent to @director (+1 image)".to_string(),
-                    n => format!("Sent to @director (+{n} images)"),
+                    0 => "Sent to #general".to_string(),
+                    1 => "Sent to #general (+1 image)".to_string(),
+                    n => format!("Sent to #general (+{n} images)"),
                 };
                 self.set_notice(msg, false);
             }
@@ -1424,7 +1699,10 @@ impl App {
     /// payload that lexically looks like a single local image path requests an off-thread
     /// ingest; anything else (including whitespace-only pastes) is inserted verbatim.
     pub fn handle_paste(&mut self, text: &str) -> AppAction {
-        if self.feeds_open || self.focus != FocusPane::DirectorInput {
+        let on_dashboard_input =
+            !self.tabs_focused && !self.feeds_open && self.focus == FocusPane::DirectorInput;
+        let on_feed_input = self.is_feed_channel_composer_active();
+        if !on_dashboard_input && !on_feed_input {
             return AppAction::None;
         }
         if text.is_empty() {
@@ -1436,7 +1714,12 @@ impl App {
                 raw: text.to_string(),
             };
         }
-        self.composer.insert_str(text);
+        if on_feed_input {
+            let (composer, _) = self.active_feed_composer_mut();
+            composer.insert_str(text);
+        } else {
+            self.composer.insert_str(text);
+        }
         AppAction::None
     }
 
@@ -1448,11 +1731,18 @@ impl App {
             self.deferred_ingest.push(outcome);
             return;
         }
+        let use_feed_composer = self.feeds_open
+            && !matches!(&self.selected_feed, FeedLoadTarget::Channel(cid) if cid == "general");
         match outcome {
             IngestOutcome::Image { bytes, ext, name } => {
-                let name = name.unwrap_or_else(|| self.composer.next_clipboard_name(ext));
+                let composer = if use_feed_composer {
+                    &mut self.feed_composer
+                } else {
+                    &mut self.composer
+                };
+                let name = name.unwrap_or_else(|| composer.next_clipboard_name(ext));
                 let size = bytes.len();
-                match self.composer.add_attachment(PendingAttachment {
+                match composer.add_attachment(PendingAttachment {
                     display_name: name.clone(),
                     ext,
                     bytes,
@@ -1465,7 +1755,11 @@ impl App {
                 }
             }
             IngestOutcome::Text(text) => {
-                self.composer.insert_str(&text);
+                if use_feed_composer {
+                    self.feed_composer.insert_str(&text);
+                } else {
+                    self.composer.insert_str(&text);
+                }
                 self.status_notice = None;
                 self.status_notice_warn = false;
             }
@@ -1628,6 +1922,8 @@ impl App {
             self.feed_receipt_view = false;
             self.feed_scroll = 0;
             self.feed_follow_bottom = true;
+            self.feed_pinned_scroll = 0;
+            self.feed_composer.clear();
             return AppAction::SelectionChanged;
         }
         AppAction::None
@@ -1636,6 +1932,18 @@ impl App {
     /// Handles mouse hover, click-to-focus/select, double-click build open, and scroll wheel.
     pub fn handle_mouse(&mut self, mouse: MouseEvent, hits: &HitRegions) -> AppAction {
         let pos = Position::new(mouse.column, mouse.row);
+
+        // Top-level header tabs are clickable from any screen, including while typing.
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && let Some(&(_, tab)) = hits.tab_regions.iter().find(|(r, _)| r.contains(pos))
+        {
+            self.tabs_focused = false;
+            return self.switch_tab(tab);
+        }
+
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            self.tabs_focused = false;
+        }
 
         if self.feeds_open {
             return self.handle_feeds_modal_mouse(mouse, pos, hits);
@@ -1678,12 +1986,14 @@ impl App {
                     }
                     return AppAction::None;
                 }
-                if hits.briefing_pane.is_some_and(|r| r.contains(pos)) {
-                    self.set_focus(FocusPane::Briefing);
-                    return AppAction::None;
-                }
-                if hits.director_chat_pane.is_some_and(|r| r.contains(pos)) {
-                    self.set_focus(FocusPane::DirectorChat);
+                if hits.briefing_pane.is_some_and(|r| r.contains(pos))
+                    || hits.director_chat_pane.is_some_and(|r| r.contains(pos))
+                {
+                    if self.focus != FocusPane::DirectorInput {
+                        self.previous_focus = FocusPane::Builds;
+                        self.set_focus(FocusPane::DirectorInput);
+                        self.status_notice = None;
+                    }
                     return AppAction::None;
                 }
                 if hits.builds_pane.is_some_and(|r| r.contains(pos)) {
@@ -1797,8 +2107,22 @@ impl App {
                     }
                     return AppAction::None;
                 }
+                if let Some(&(_, idx)) =
+                    hits.attachment_remove.iter().find(|(r, _)| r.contains(pos))
+                {
+                    let (composer, _) = self.active_feed_composer_mut();
+                    composer.remove_attachment(idx);
+                    self.feed_modal_focus = FeedModalFocus::View;
+                    return AppAction::None;
+                }
                 if hits.modal_view.is_some_and(|r| r.contains(pos)) {
                     self.feed_modal_focus = FeedModalFocus::View;
+                    if let Some(geom) = &hits.modal_composer_geometry
+                        && geom.inner_rect.contains(pos)
+                    {
+                        let (composer, _) = self.active_feed_composer_mut();
+                        composer.set_cursor_from_click(pos, geom);
+                    }
                     return AppAction::None;
                 }
                 AppAction::None
@@ -1811,6 +2135,11 @@ impl App {
                         let prev = curr.saturating_sub(1);
                         return self.select_feed_item(&items[prev]);
                     }
+                } else if hits.modal_pinned_pane.is_some_and(|r| r.contains(pos)) {
+                    self.feed_pinned_scroll = self
+                        .feed_pinned_scroll
+                        .min(hits.modal_pinned_max_scroll)
+                        .saturating_sub(3);
                 } else if hits.modal_view.is_some_and(|r| r.contains(pos)) {
                     let base = if self.feed_follow_bottom {
                         hits.modal_view_max_scroll
@@ -1830,6 +2159,11 @@ impl App {
                         let next = (curr + 1).min(items.len() - 1);
                         return self.select_feed_item(&items[next]);
                     }
+                } else if hits.modal_pinned_pane.is_some_and(|r| r.contains(pos)) {
+                    self.feed_pinned_scroll = self
+                        .feed_pinned_scroll
+                        .saturating_add(3)
+                        .min(hits.modal_pinned_max_scroll);
                 } else if hits.modal_view.is_some_and(|r| r.contains(pos))
                     && !self.feed_follow_bottom
                 {
@@ -2132,26 +2466,36 @@ mod tests {
 
     #[test]
     fn tab_and_shift_tab_keep_their_behavior_with_shift_carrying_events() {
-        // Main screen: Tab cycles forward, BackTab+SHIFT (legacy `CSI Z` / Kitty) cycles back.
+        // Dashboard: Tab and BackTab+SHIFT (legacy `CSI Z` / Kitty) toggle cleanly between
+        // Builds and `#general` input, keeping any unsent draft intact.
         let mut app = App::new(None, None);
         assert_eq!(app.focus, FocusPane::Builds);
         app.handle_key(key_with(KeyCode::Tab, KeyModifiers::NONE));
-        assert_eq!(app.focus, FocusPane::Briefing);
+        assert_eq!(app.focus, FocusPane::DirectorInput);
         app.handle_key(key_with(KeyCode::BackTab, KeyModifiers::SHIFT));
         assert_eq!(app.focus, FocusPane::Builds);
         app.handle_key(key_with(KeyCode::BackTab, KeyModifiers::SHIFT));
-        assert_eq!(app.focus, FocusPane::DirectorChat);
+        assert_eq!(app.focus, FocusPane::DirectorInput);
 
-        // Composer: Tab / Shift+Tab are ignored (no focus change, draft untouched).
+        // Composer: Tab / Shift+Tab return focus to Builds while preserving draft text.
         let mut app = App::new(None, None);
         press(&mut app, "i,a,b");
-        for k in [
-            key_with(KeyCode::Tab, KeyModifiers::NONE),
-            key_with(KeyCode::BackTab, KeyModifiers::SHIFT),
-        ] {
-            assert_eq!(app.handle_key(k), AppAction::None);
-            assert_eq!(app.focus, FocusPane::DirectorInput);
-        }
+        assert_eq!(app.focus, FocusPane::DirectorInput);
+        assert_eq!(
+            app.handle_key(key_with(KeyCode::Tab, KeyModifiers::NONE)),
+            AppAction::None
+        );
+        assert_eq!(app.focus, FocusPane::Builds);
+        assert_eq!(app.composer.text(), "ab");
+
+        // Re-entering and pressing Shift+Tab also returns to Builds without altering draft.
+        app.handle_key(key_with(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.focus, FocusPane::DirectorInput);
+        assert_eq!(
+            app.handle_key(key_with(KeyCode::BackTab, KeyModifiers::SHIFT)),
+            AppAction::None
+        );
+        assert_eq!(app.focus, FocusPane::Builds);
         assert_eq!(app.composer.text(), "ab");
     }
 
@@ -2250,6 +2594,7 @@ mod tests {
             director_briefing: None,
             director_messages: Vec::new(),
             director_active: false,
+            general_reply_state: GeneralReplyState::Idle,
             director_last_seen_at: None,
             runner_overrides: Vec::new(),
             director_fallback_hold: None,
@@ -2319,9 +2664,9 @@ mod tests {
             app
         };
 
-        // 1. Leaving Builds via Tab (Briefing), 3 (DirectorChat), i (DirectorInput), or f (Feeds)
+        // 1. Leaving Builds via Tab (`#general`), 2 (Feeds), i (`#general`), f (Feeds), or Esc (tabs)
         //    drops the finished build immediately and returning focus does not resurrect it.
-        for key_seq in ["Tab", "3", "i", "f"] {
+        for key_seq in ["Tab", "2", "i", "f", "Esc"] {
             let mut app = setup_sticky();
             let key = parse_key_sequence(key_seq).unwrap()[0];
             app.handle_key(key);
@@ -2340,11 +2685,15 @@ mod tests {
             );
 
             // Return focus to Builds; merged alpha must stay gone.
-            if app.feeds_open || app.focus == FocusPane::DirectorInput {
-                app.handle_key(parse_key_sequence("Esc").unwrap()[0]);
-            } else {
+            if app.tabs_focused {
+                app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
+            } else if app.feeds_open {
                 app.handle_key(parse_key_sequence("1").unwrap()[0]);
+            } else if app.focus == FocusPane::DirectorInput {
+                app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
             }
+            assert!(!app.tabs_focused);
+            assert!(!app.feeds_open);
             assert_eq!(app.focus, FocusPane::Builds);
             assert_eq!(app.selected_build_slug.as_deref(), Some("beta"));
             assert_eq!(
@@ -2356,7 +2705,8 @@ mod tests {
             );
         }
 
-        // 2. Leaving Builds via mouse click on Briefing drops the finished build immediately.
+        // 2. Leaving Builds via mouse click on `#general`'s Pinned column focuses `#general` input
+        //    and drops the finished build immediately.
         let mut app = setup_sticky();
         let hits = HitRegions {
             briefing_pane: Some(Rect::new(0, 10, 40, 10)),
@@ -2371,7 +2721,7 @@ mod tests {
             },
             &hits,
         );
-        assert_eq!(app.focus, FocusPane::Briefing);
+        assert_eq!(app.focus, FocusPane::DirectorInput);
         assert_eq!(app.selected_build_slug.as_deref(), Some("beta"));
         assert_eq!(
             app.visible_builds()
@@ -2490,9 +2840,14 @@ mod tests {
         // Channel stays visible in `visible_channels()` while Feed mode is open.
         assert!(app.visible_channels().iter().any(|c| c.id == "build-alpha"));
 
-        // Press Esc -> returns to Build mode; both finished build and its channel disappear,
-        // and `selected_feed` falls back to repo channel `#general`.
-        let act = app.handle_key(parse_key_sequence("Esc").unwrap()[0]);
+        // Press Esc -> focuses tabs, then Left -> returns to Dashboard; both finished build and
+        // its channel disappear, and `selected_feed` falls back to repo channel `#general`.
+        assert_eq!(
+            app.handle_key(parse_key_sequence("Esc").unwrap()[0]),
+            AppAction::None
+        );
+        assert!(app.tabs_focused);
+        let act = app.handle_key(parse_key_sequence("Left").unwrap()[0]);
         assert_eq!(act, AppAction::SelectionChanged);
         assert!(!app.feeds_open);
         assert_eq!(app.selected_build_slug.as_deref(), Some("beta"));
@@ -2503,7 +2858,9 @@ mod tests {
             FeedLoadTarget::Channel("general".to_string())
         );
 
-        // Now open Feeds (`f`) while `beta` is selected, then `beta` merges while Feed mode is open.
+        // Drop back into Builds, then open Feeds (`f`) while `beta` is selected, then `beta` merges.
+        app.handle_key(parse_key_sequence("Tab").unwrap()[0]);
+        assert!(!app.tabs_focused);
         app.handle_key(parse_key_sequence("f").unwrap()[0]);
         assert!(app.feeds_open);
         app.apply_snapshot(make_test_snapshot(
@@ -2513,8 +2870,8 @@ mod tests {
             ],
             make_test_channels(&["alpha", "beta"]),
         ));
-        // Closing Feeds must NOT make `beta` sticky on return to Build mode.
-        app.handle_key(parse_key_sequence("Esc").unwrap()[0]);
+        // Closing Feeds via `1` must NOT make `beta` sticky on return to Dashboard.
+        app.handle_key(parse_key_sequence("1").unwrap()[0]);
         assert!(!app.feeds_open);
         assert!(app.visible_builds().is_empty());
         assert_eq!(app.selected_build_slug, None);
@@ -2751,12 +3108,59 @@ mod tests {
         app.finish_director_send(Ok(1));
         assert!(!app.composer.has_draft());
         assert_eq!(app.composer.cursor(), 0);
-        assert_eq!(app.focus, FocusPane::DirectorChat);
+        assert_eq!(app.focus, FocusPane::DirectorInput);
         assert_eq!(
             app.status_notice.as_deref(),
-            Some("Sent to @director (+1 image)")
+            Some("Sent to #general (+1 image)")
         );
         assert!(!app.status_notice_warn);
+    }
+
+    #[test]
+    fn esc_focuses_top_tabs_arrows_switch_tabs_and_i_or_paste_work_in_feeds_channels() {
+        let mut app = App::new(None, None);
+        app.apply_snapshot(make_test_snapshot(Vec::new(), make_test_channels(&[])));
+
+        // Esc from `#general` input pops focus up to top-level tabs (idempotent).
+        press(&mut app, "Tab");
+        assert_eq!(app.focus, FocusPane::DirectorInput);
+        press(&mut app, "Esc");
+        assert!(app.tabs_focused);
+        assert_eq!(app.active_tab(), ScreenTab::Dashboard);
+        press(&mut app, "Esc");
+        assert!(app.tabs_focused);
+
+        // Right arrow switches immediately to Feeds; Tab enters Feeds list.
+        let act = press(&mut app, "Right");
+        assert_eq!(act, AppAction::SelectionChanged);
+        assert_eq!(app.active_tab(), ScreenTab::Feeds);
+        assert!(app.tabs_focused);
+        press(&mut app, "Tab");
+        assert!(!app.tabs_focused);
+        assert_eq!(app.feed_modal_focus, FeedModalFocus::List);
+
+        // Select `#intake` and press `i`: focuses channel composer; bracketed paste inserts text.
+        app.select_channel("intake".to_string());
+        press(&mut app, "i");
+        assert!(app.is_feed_channel_composer_active());
+        assert_eq!(app.handle_paste("voice dictation"), AppAction::None);
+        assert_eq!(app.active_feed_composer().text(), "voice dictation");
+
+        // Enter submits `SendChannelMessage` targeting `#intake`.
+        let AppAction::SendChannelMessage { channel_id, draft } = press(&mut app, "Enter") else {
+            panic!("expected SendChannelMessage");
+        };
+        assert_eq!(channel_id, "intake");
+        assert_eq!(draft.text, "voice dictation");
+        app.finish_channel_send("intake", Ok(0));
+        assert!(app.active_feed_composer().is_empty());
+        assert_eq!(app.status_notice.as_deref(), Some("Sent to #intake"));
+
+        // Esc from Feeds channel composer pops straight back to top-level tabs; paste ignored on tabs.
+        press(&mut app, "Esc");
+        assert!(app.tabs_focused);
+        assert_eq!(app.handle_paste("ignored"), AppAction::None);
+        assert!(app.active_feed_composer().is_empty());
     }
 
     #[test]

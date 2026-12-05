@@ -22,17 +22,20 @@ use crate::runner_overrides::{compact_overrides_summary, format_hold_line};
 use crate::stream::TurnStreamEvent;
 
 use super::app::{
-    App, BuildTreeRow, FeedItem, FeedModalFocus, FocusPane, HitRegions, StatusTone, ZoomPane,
+    App, BuildTreeRow, FeedItem, FeedModalFocus, FocusPane, HitRegions, ScreenTab, StatusTone,
+    ZoomPane,
 };
 use super::attachments::layout_chips;
-use super::composer::ComposerGeometry;
-use super::data::{FeedLoadTarget, LoadedVerifyReceipt};
+use super::composer::{Composer, ComposerGeometry};
+use super::data::{FeedLoadTarget, GeneralReplyState, LoadedVerifyReceipt};
 use super::markdown::{self, MarkdownOptions};
 use super::palette::PulsePalette;
 
-/// Minimum terminal width to render Briefing and `@director` chat side-by-side;
+/// Minimum terminal width to render `#general` feed and Pinned side-by-side on Dashboard;
 /// narrower terminals stack them vertically automatically.
 const SIDE_BY_SIDE_MIN_WIDTH: u16 = 96;
+/// Minimum channel pane width to render channel feed and Pinned side-by-side in Feeds.
+const FEED_SIDE_BY_SIDE_MIN_WIDTH: u16 = 72;
 
 pub fn render(frame: &mut Frame, app: &App) -> HitRegions {
     let mut hits = HitRegions::default();
@@ -75,14 +78,6 @@ pub fn render(frame: &mut Frame, app: &App) -> HitRegions {
 }
 
 fn render_header(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
-    let active_tickets = app
-        .tickets
-        .iter()
-        .filter(|t| t.status == "in_progress")
-        .count();
-    let queued_tickets = app.tickets.iter().filter(|t| t.status == "ready").count();
-    let triage_tickets = app.tickets.iter().filter(|t| t.status == "triage").count();
-
     let mut left_spans = vec![Span::styled(
         "Autobuild 2.0",
         Style::default()
@@ -104,64 +99,89 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions
             Style::default().fg(Color::Cyan),
         ));
     }
-    if app.feeds_open {
-        let before_w: usize = left_spans.iter().map(|s| s.content.chars().count()).sum();
-        let pill = "  [← Builds]";
-        left_spans.push(Span::styled(
-            pill,
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ));
-        let pill_x = area.x.saturating_add((before_w + 2) as u16);
-        let pill_w = (pill.chars().count().saturating_sub(2)) as u16;
-        if pill_x < area.x + area.width {
-            hits.back_to_builds = Some(Rect {
-                x: pill_x,
-                y: area.y,
-                width: pill_w.min((area.x + area.width).saturating_sub(pill_x)),
-                height: 1,
-            });
-        }
-    }
 
-    // Right-hand ticket pipeline summary (info not duplicated in the builds table)
-    let right_spans: Vec<Span> = vec![
-        Span::styled(
-            format!("{active_tickets} active"),
-            Style::default().fg(Color::White),
-        ),
-        Span::styled(" · ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            format!("{queued_tickets} queued"),
-            Style::default().fg(if queued_tickets > 0 {
-                Color::Cyan
-            } else {
-                Color::DarkGray
-            }),
-        ),
-        Span::styled(" · ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            format!("{triage_tickets} triage"),
-            Style::default().fg(if triage_tickets > 0 {
-                Color::Yellow
-            } else {
-                Color::DarkGray
-            }),
-        ),
+    // Top-right navigation tabs: `Dashboard` | `Feeds` (no key numbers on the pills; 1/2 still jump)
+    let active_tab = app.active_tab();
+    let tab_defs: [(ScreenTab, &str); 2] = [
+        (ScreenTab::Dashboard, "Dashboard"),
+        (ScreenTab::Feeds, "Feeds"),
     ];
 
+    let mut right_spans: Vec<Span> = Vec::new();
+    let mut tab_offsets: Vec<(usize, usize, ScreenTab)> = Vec::new();
+    let mut cursor_w: usize = 0;
+
+    for (idx, &(tab, label)) in tab_defs.iter().enumerate() {
+        if idx > 0 {
+            right_spans.push(Span::raw(" "));
+            cursor_w += 1;
+        }
+        let start = cursor_w;
+        let text = format!(" {label} ");
+        let seg_w = text.chars().count();
+        if tab == active_tab {
+            if app.tabs_focused {
+                right_spans.push(Span::styled(
+                    text,
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                right_spans.push(Span::raw(" "));
+                right_spans.push(Span::styled(
+                    label,
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                ));
+                right_spans.push(Span::raw(" "));
+            }
+        } else if app.tabs_focused {
+            right_spans.push(Span::styled(text, Style::default().fg(Color::White)));
+        } else {
+            right_spans.push(Span::styled(text, Style::default().fg(Color::DarkGray)));
+        }
+        cursor_w += seg_w;
+        tab_offsets.push((start, seg_w, tab));
+    }
+
     let left_len: usize = left_spans.iter().map(|s| s.content.chars().count()).sum();
-    let right_len: usize = right_spans.iter().map(|s| s.content.chars().count()).sum();
+    let right_len: usize = cursor_w;
     let total_w = area.width as usize;
 
     let mut all_spans = left_spans;
-    if total_w > left_len + right_len + 2 {
-        all_spans.push(Span::raw(" ".repeat(total_w - left_len - right_len)));
+    let right_start_x = if total_w >= left_len + right_len + 2 {
+        let gap = total_w - left_len - right_len;
+        all_spans.push(Span::raw(" ".repeat(gap)));
         all_spans.extend(right_spans);
+        Some(area.x.saturating_add((left_len + gap) as u16))
     } else if total_w > left_len + 3 {
         all_spans.push(Span::raw("  "));
         all_spans.extend(right_spans);
+        Some(area.x.saturating_add((left_len + 2) as u16))
+    } else {
+        None
+    };
+
+    if let Some(rx) = right_start_x {
+        let max_x = area.x.saturating_add(area.width);
+        for (rel_x, w, tab) in tab_offsets {
+            let tx = rx.saturating_add(rel_x as u16);
+            if tx < max_x {
+                let rect = Rect {
+                    x: tx,
+                    y: area.y,
+                    width: (w as u16).min(max_x.saturating_sub(tx)),
+                    height: 1,
+                };
+                hits.tab_regions.push((rect, tab));
+                if app.feeds_open && tab == ScreenTab::Dashboard {
+                    hits.back_to_builds = Some(rect);
+                }
+            }
+        }
     }
 
     frame.render_widget(Paragraph::new(Line::from(all_spans)), area);
@@ -203,14 +223,18 @@ fn render_body(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) 
     }
 }
 
-fn pane_block(title: String, focused: bool) -> Block<'static> {
-    let border_style = if focused {
+fn pane_border_style(focused: bool) -> Style {
+    if focused {
         Style::default()
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(Color::DarkGray)
-    };
+    }
+}
+
+fn pane_block(title: String, focused: bool) -> Block<'static> {
+    let border_style = pane_border_style(focused);
     let title_style = if focused {
         Style::default()
             .fg(Color::Cyan)
@@ -222,6 +246,12 @@ fn pane_block(title: String, focused: bool) -> Block<'static> {
         .title(Span::styled(format!(" {title} "), title_style))
         .borders(Borders::ALL)
         .border_style(border_style)
+}
+
+fn put_border_cell(frame: &mut Frame, x: u16, y: u16, symbol: &str, style: Style) {
+    if let Some(cell) = frame.buffer_mut().cell_mut(Position::new(x, y)) {
+        cell.set_symbol(symbol).set_style(style);
+    }
 }
 
 fn with_pane_hints(block: Block<'static>, hints: &str) -> Block<'static> {
@@ -344,20 +374,69 @@ fn format_axis_duration(secs: i64) -> String {
 
 fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
     hits.builds_pane = Some(area);
-    let focused = !app.feeds_open && app.focus == FocusPane::Builds;
+    let focused = !app.tabs_focused && !app.feeds_open && app.focus == FocusPane::Builds;
     let rows = app.visible_build_rows();
     let now = app.now();
     let window_secs = app.gantt_window_secs(&rows, now);
     let offset_secs = app.gantt_effective_offset_secs(&rows, now);
 
-    let zoom_tag = if app.zoom == ZoomPane::Builds {
-        " · ZOOM"
-    } else {
-        ""
-    };
-    let title = format!("Builds{zoom_tag}");
+    let active_tickets = app
+        .tickets
+        .iter()
+        .filter(|t| t.status == "in_progress")
+        .count();
+    let queued_tickets = app.tickets.iter().filter(|t| t.status == "ready").count();
+    let triage_tickets = app.tickets.iter().filter(|t| t.status == "triage").count();
 
-    let block = pane_block(title, focused);
+    let count_plain =
+        format!("{active_tickets} active · {queued_tickets} queued · {triage_tickets} triage");
+    let mut block = pane_block("Builds".to_string(), focused);
+    if (area.width as usize) >= "Builds".len() + count_plain.chars().count() + 8 {
+        let count_line = Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                format!("{active_tickets} active"),
+                Style::default()
+                    .fg(Color::White)
+                    .remove_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                " · ",
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .remove_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{queued_tickets} queued"),
+                Style::default()
+                    .fg(if queued_tickets > 0 {
+                        Color::Cyan
+                    } else {
+                        Color::DarkGray
+                    })
+                    .remove_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                " · ",
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .remove_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{triage_tickets} triage"),
+                Style::default()
+                    .fg(if triage_tickets > 0 {
+                        Color::Yellow
+                    } else {
+                        Color::DarkGray
+                    })
+                    .remove_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+        ])
+        .right_aligned();
+        block = block.title_top(count_line);
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -397,7 +476,7 @@ fn render_builds_gantt(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
 
     if rows.is_empty() {
         lines.push(Line::from(Span::styled(
-            "  (no active builds — message @director below)",
+            "  (no active builds — post in #general below)",
             Style::default().fg(Color::DarkGray),
         )));
     } else {
@@ -947,65 +1026,241 @@ fn render_gantt_bar_spans(
 }
 
 fn render_director_section(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
-    let (briefing_area, chat_col_area) = if area.width >= SIDE_BY_SIDE_MIN_WIDTH {
+    let section_focused = !app.tabs_focused
+        && !app.feeds_open
+        && matches!(
+            app.focus,
+            FocusPane::DirectorChat | FocusPane::DirectorInput | FocusPane::Briefing
+        );
+    let pane_hints = if section_focused && app.director_chat_max_scroll > 0 {
+        "PgUp/PgDn scroll"
+    } else {
+        ""
+    };
+
+    let outer_border_style = pane_border_style(section_focused);
+    let block = with_pane_hints(
+        pane_block("#general".to_string(), section_focused),
+        pane_hints,
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width < 6 || inner.height < 2 {
+        return;
+    }
+
+    let internal_div_style = Style::default().fg(Color::DarkGray);
+
+    if area.width >= SIDE_BY_SIDE_MIN_WIDTH {
         let split = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
-            .split(area);
-        (split[0], split[1])
+            .constraints([
+                Constraint::Percentage(54),
+                Constraint::Length(1),
+                Constraint::Min(20),
+            ])
+            .split(inner);
+        let feed_col = split[0];
+        let div_col = split[1];
+        let pinned_col = split[2];
+
+        // Vertical divider between feed (left) and pinned message (right) with clean frame junctions.
+        let div_x = div_col.x;
+        put_border_cell(frame, div_x, area.y, "┬", outer_border_style);
+        for y in div_col.y..div_col.y.saturating_add(div_col.height) {
+            put_border_cell(frame, div_x, y, "│", internal_div_style);
+        }
+        put_border_cell(
+            frame,
+            div_x,
+            area.y.saturating_add(area.height.saturating_sub(1)),
+            "┴",
+            outer_border_style,
+        );
+
+        render_general_feed_column(
+            frame,
+            feed_col,
+            app,
+            hits,
+            area.x,
+            outer_border_style,
+            div_x,
+            internal_div_style,
+        );
+        render_general_pinned_content(frame, pinned_col, app, hits, true);
     } else {
         let split = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
-            .split(area);
-        (split[0], split[1])
-    };
+            .constraints([
+                Constraint::Percentage(38),
+                Constraint::Length(1),
+                Constraint::Min(4),
+            ])
+            .split(inner);
+        let pinned_area = split[0];
+        let div_row = split[1];
+        let feed_area = split[2];
 
-    render_briefing_pane(frame, briefing_area, app, hits);
-    render_director_chat_column(frame, chat_col_area, app, hits);
+        let right_border_x = area.x.saturating_add(area.width.saturating_sub(1));
+        put_border_cell(frame, area.x, div_row.y, "├", outer_border_style);
+        for x in div_row.x..div_row.x.saturating_add(div_row.width) {
+            put_border_cell(frame, x, div_row.y, "─", internal_div_style);
+        }
+        put_border_cell(frame, right_border_x, div_row.y, "┤", outer_border_style);
+
+        render_general_pinned_content(frame, pinned_area, app, hits, true);
+        render_general_feed_column(
+            frame,
+            feed_area,
+            app,
+            hits,
+            area.x,
+            outer_border_style,
+            right_border_x,
+            outer_border_style,
+        );
+    }
 }
 
 fn render_director_chat_column(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
-    // Split the @director column into Chat (top) + auto-expanding Input (bottom), exact same width.
+    let focused = !app.feeds_open
+        && matches!(
+            app.focus,
+            FocusPane::DirectorChat | FocusPane::DirectorInput
+        );
+    let pane_hints = if !app.feeds_open
+        && app.focus == FocusPane::DirectorChat
+        && app.director_chat_max_scroll > 0
+    {
+        "↑/↓ scroll · G bottom"
+    } else {
+        ""
+    };
+    let zoom_tag = if app.zoom == ZoomPane::DirectorChat {
+        " · ZOOM"
+    } else {
+        ""
+    };
+    let outer_border_style = pane_border_style(focused);
+    let block = with_pane_hints(
+        pane_block(format!("#general{zoom_tag}"), focused),
+        pane_hints,
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width < 4 || inner.height < 2 {
+        return;
+    }
+    let right_border_x = area.x.saturating_add(area.width.saturating_sub(1));
+    render_general_feed_column(
+        frame,
+        inner,
+        app,
+        hits,
+        area.x,
+        outer_border_style,
+        right_border_x,
+        outer_border_style,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_general_feed_column(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    hits: &mut HitRegions,
+    left_border_x: u16,
+    left_junction_style: Style,
+    right_border_x: u16,
+    right_junction_style: Style,
+) {
     let input_h = compute_director_input_height(app, area);
     let chat_split = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(3), Constraint::Length(input_h)])
+        .constraints([Constraint::Min(2), Constraint::Length(input_h)])
         .split(area);
 
-    render_director_chat_pane(frame, chat_split[0], app, hits);
-    render_director_input(frame, chat_split[1], app, hits);
+    render_general_messages_content(frame, chat_split[0], app, hits);
+    render_inline_general_composer(
+        frame,
+        chat_split[1],
+        app,
+        hits,
+        left_border_x,
+        left_junction_style,
+        right_border_x,
+        right_junction_style,
+    );
 }
 
 fn render_briefing_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
-    hits.briefing_pane = Some(area);
     let focused = !app.feeds_open && app.focus == FocusPane::Briefing;
     let zoom_tag = if app.zoom == ZoomPane::Briefing {
         " · ZOOM"
     } else {
         ""
     };
-    let title = format!("Briefing{zoom_tag}");
-    let pad = if area.height >= 10 {
-        Padding::new(1, 1, 1, 0)
-    } else {
-        Padding::horizontal(1)
-    };
+    let title = format!("#general · Pinned{zoom_tag}");
     let pane_hints = if focused && app.briefing_max_scroll > 0 {
         "↑/↓ scroll"
     } else {
         ""
     };
-    let block = with_pane_hints(pane_block(title, focused), pane_hints).padding(pad);
+    let block = with_pane_hints(pane_block(title, focused), pane_hints);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    if inner.width < 4 || inner.height < 1 {
+    render_general_pinned_content(frame, inner, app, hits, false);
+}
+
+fn render_general_pinned_content(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    hits: &mut HitRegions,
+    show_inner_header: bool,
+) {
+    hits.briefing_pane = Some(area);
+    if area.width < 4 || area.height < 1 {
+        return;
+    }
+    let inner = Rect::new(
+        area.x.saturating_add(1),
+        area.y,
+        area.width.saturating_sub(2),
+        area.height,
+    );
+    if inner.width < 2 || inner.height < 1 {
         return;
     }
 
+    let lines = build_general_pinned_lines(app, show_inner_header);
+    hits.briefing_max_scroll =
+        render_scrollable_lines(frame, inner, lines, app.briefing_scroll, false);
+}
+
+fn build_general_pinned_lines(app: &App, show_inner_header: bool) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
-    if let Some(ts) = app.director_last_seen_at.as_deref() {
+    if show_inner_header {
+        let mut header_spans = vec![Span::styled(
+            "Pinned",
+            Style::default()
+                .fg(Color::Gray)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if let Some(ts) = app.director_last_seen_at.as_deref() {
+            header_spans.push(Span::styled(
+                format!(" · {}", format_hhmm(ts)),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        lines.push(Line::from(header_spans));
+        lines.push(Line::from(""));
+    } else if let Some(ts) = app.director_last_seen_at.as_deref() {
         lines.push(Line::from(Span::styled(
             format!("Updated {}", format_hhmm(ts)),
             Style::default().fg(Color::DarkGray),
@@ -1098,8 +1353,7 @@ fn render_briefing_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hit
         }
     }
 
-    hits.briefing_max_scroll =
-        render_scrollable_lines(frame, inner, lines, app.briefing_scroll, false);
+    lines
 }
 
 /// Compact runner-override / fallback-hold lines shown atop the Briefing (hidden when empty).
@@ -1184,135 +1438,75 @@ fn working_dot(elapsed: Duration, truecolor: bool, palette: PulsePalette) -> (&'
     )
 }
 
-/// Director presence spans for the chat pane's bottom-left border.
-struct PresenceLabel {
-    glyph: &'static str,
-    dot_style: Style,
-    text: &'static str,
-    text_style: Style,
-}
-
-impl PresenceLabel {
-    fn plain_width(&self) -> usize {
-        Span::raw(self.glyph).width() + 1 + Span::raw(self.text).width()
-    }
-
-    fn to_line(&self) -> Line<'static> {
-        Line::from(vec![
-            Span::styled(" ", self.text_style),
-            Span::styled(self.glyph, self.dot_style),
-            Span::styled(format!(" {} ", self.text), self.text_style),
-        ])
-        .left_aligned()
-    }
-}
-
-fn director_presence(app: &App) -> PresenceLabel {
-    if app.director_active {
-        let (glyph, dot_style) = working_dot(app.anim_elapsed, app.truecolor, app.pulse_palette);
-        // Keep `working` steady in the Director's theme color; only the circle pulses.
-        let text_style = Style::default()
-            .fg(Color::Cyan)
-            .remove_modifier(Modifier::BOLD);
-        return PresenceLabel {
-            glyph,
-            dot_style,
-            text: "working",
-            text_style,
-        };
-    }
-    // Explicitly drop BOLD: title cells inherit the focused border's BOLD modifier.
-    let style = Style::default()
-        .fg(Color::Gray)
-        .remove_modifier(Modifier::BOLD);
-    PresenceLabel {
-        glyph: "○",
-        dot_style: style,
-        text: "idle",
-        text_style: style,
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FooterPresence {
-    Full,
-    Compact,
-    Hidden,
-}
-
-/// Chooses which bottom-border titles fit in `available` columns. Widths include the two
-/// padding spaces of each title; a 1-column gap separates presence (left) from hints (right),
-/// and `hints_w == 0` means no hints. Presence outranks hints; ratatui does not clip left
-/// titles against right ones, so overlapping combinations are never returned.
-fn fit_chat_footer(
-    full_w: usize,
-    compact_w: usize,
-    hints_w: usize,
-    available: usize,
-) -> (FooterPresence, bool) {
-    if hints_w > 0 {
-        if full_w + 1 + hints_w <= available {
-            return (FooterPresence::Full, true);
+/// Inline indicator appended beneath `#general` messages when the Director is
+/// queued for or actively working on a reply to a message in `#general`.
+fn general_reply_indicator(app: &App) -> Option<Line<'static>> {
+    match app.general_reply_state {
+        GeneralReplyState::Idle => None,
+        GeneralReplyState::Replying => {
+            let (glyph, dot_style) =
+                working_dot(app.anim_elapsed, app.truecolor, app.pulse_palette);
+            Some(Line::from(vec![
+                Span::styled(glyph, dot_style),
+                Span::raw(" "),
+                Span::styled(
+                    "director",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .remove_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    " is replying…",
+                    Style::default()
+                        .fg(Color::Gray)
+                        .remove_modifier(Modifier::BOLD),
+                ),
+            ]))
         }
-        if compact_w + 1 + hints_w <= available {
-            return (FooterPresence::Compact, true);
-        }
-    }
-    if full_w <= available {
-        (FooterPresence::Full, false)
-    } else if compact_w <= available {
-        (FooterPresence::Compact, false)
-    } else {
-        (FooterPresence::Hidden, false)
+        GeneralReplyState::Queued => Some(Line::from(vec![
+            Span::styled(
+                "○",
+                Style::default()
+                    .fg(Color::Gray)
+                    .remove_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                " waiting for director…",
+                Style::default()
+                    .fg(Color::Gray)
+                    .remove_modifier(Modifier::BOLD),
+            ),
+        ])),
     }
 }
 
-fn render_director_chat_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
+fn render_general_messages_content(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    hits: &mut HitRegions,
+) {
     hits.director_chat_pane = Some(area);
-    let focused = !app.feeds_open && app.focus == FocusPane::DirectorChat;
-    let zoom_tag = if app.zoom == ZoomPane::DirectorChat {
-        " · ZOOM"
-    } else {
-        ""
-    };
-    let title = format!("@director{zoom_tag}");
-    let pad = if area.height >= 10 {
-        Padding::new(1, 1, 1, 0)
-    } else {
-        Padding::horizontal(1)
-    };
-    let pane_hints = if focused && app.director_chat_max_scroll > 0 {
-        "↑/↓ scroll"
-    } else {
-        ""
-    };
-
-    let presence = director_presence(app);
-    let presence_w = presence.plain_width() + 2;
-    let hints_w = if pane_hints.is_empty() {
-        0
-    } else {
-        Span::raw(pane_hints).width() + 2
-    };
-    let available = area.width.saturating_sub(2) as usize;
-    let (fit, show_hints) = fit_chat_footer(presence_w, presence_w, hints_w, available);
-
-    let mut block = pane_block(title, focused);
-    if !matches!(fit, FooterPresence::Hidden) {
-        block = block.title_bottom(presence.to_line());
+    if area.width < 4 || area.height < 1 {
+        return;
     }
-    if show_hints {
-        block = with_pane_hints(block, pane_hints);
-    }
-    let block = block.padding(pad);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    if inner.width < 4 || inner.height < 1 {
+    let inner = Rect::new(
+        area.x.saturating_add(1),
+        area.y,
+        area.width.saturating_sub(2),
+        area.height,
+    );
+    if inner.width < 2 || inner.height < 1 {
         return;
     }
 
-    let lines = render_message_lines_inner(&app.director_messages, inner.width as usize, false);
+    let mut lines = render_message_lines_inner(&app.director_messages, inner.width as usize, false);
+    if let Some(reply_line) = general_reply_indicator(app) {
+        if !app.director_messages.is_empty() {
+            lines.push(Line::from(""));
+        }
+        lines.push(reply_line);
+    }
     hits.director_chat_max_scroll = render_scrollable_lines(
         frame,
         inner,
@@ -1322,6 +1516,7 @@ fn render_director_chat_pane(frame: &mut Frame, area: Rect, app: &App, hits: &mu
     );
 }
 
+#[cfg(test)]
 fn render_message_lines(messages: &[Message], width: usize) -> Vec<Line<'static>> {
     render_message_lines_inner(messages, width, true)
 }
@@ -1537,10 +1732,10 @@ fn agent_right_tag(turn: &TurnRun, running: bool, now: DateTime<Utc>) -> String 
 
 fn render_feed_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
     hits.modal_sidebar = Some(area);
-    let focused = app.feed_modal_focus == FeedModalFocus::List;
+    let focused = !app.tabs_focused && app.feed_modal_focus == FeedModalFocus::List;
     let channels = app.visible_channels();
     let agents = app.visible_agents();
-    let title = format!("Feeds ({}# · {}@)", channels.len(), agents.len());
+    let title = "Feeds".to_string();
     let pane_hints = if focused { "↑/↓ select" } else { "" };
     let block = with_pane_hints(pane_block(title, focused), pane_hints);
     let inner = block.inner(area);
@@ -1730,7 +1925,7 @@ fn render_feed_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
 
 fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
     hits.modal_view = Some(area);
-    let focused = app.feed_modal_focus == FeedModalFocus::View;
+    let focused = !app.tabs_focused && app.feed_modal_focus == FeedModalFocus::View;
 
     match &app.selected_feed {
         FeedLoadTarget::Channel(cid) => {
@@ -1754,7 +1949,11 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
 
             let mut hint_parts: Vec<&str> = Vec::new();
             if focused && app.feed_max_scroll > 0 {
-                hint_parts.push("↑/↓ scroll");
+                hint_parts.push(if show_receipt {
+                    "↑/↓ scroll"
+                } else {
+                    "PgUp/PgDn scroll"
+                });
             }
             if active_receipt.is_some() {
                 hint_parts.push(if show_receipt {
@@ -1764,8 +1963,8 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                 });
             }
             let pane_hints = hint_parts.join(" · ");
-            let block = with_pane_hints(pane_block(label, focused), &pane_hints)
-                .padding(Padding::horizontal(1));
+            let outer_border_style = pane_border_style(focused);
+            let block = with_pane_hints(pane_block(label, focused), &pane_hints);
             let inner = block.inner(area);
             frame.render_widget(block, area);
 
@@ -1773,78 +1972,169 @@ fn render_feed_view(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
                 return;
             }
 
-            let content_area = if let Some(build) = active_build
+            let right_border_x = area.x.saturating_add(area.width.saturating_sub(1));
+            let internal_div_style = Style::default().fg(Color::DarkGray);
+
+            let (content_area, top_junction_y, top_junction_style) = if let Some(build) =
+                active_build
                 && inner.height >= 5
             {
                 let split = Layout::default()
                     .direction(Direction::Vertical)
                     .constraints([Constraint::Length(3), Constraint::Min(1)])
                     .split(inner);
-                let header_lines =
-                    build_feed_header_lines(build, active_receipt, split[0].width as usize);
-                // Render pinned header rows with NO wrap so an overflowing row can never
-                // push the divider line out of its fixed 3-row slot.
-                frame.render_widget(Paragraph::new(header_lines), split[0]);
-                split[1]
+                let hdr_padded = Rect::new(
+                    split[0].x.saturating_add(1),
+                    split[0].y,
+                    split[0].width.saturating_sub(2),
+                    2,
+                );
+                let hdr_lines =
+                    build_feed_header_lines(build, active_receipt, hdr_padded.width as usize);
+                frame.render_widget(
+                    Paragraph::new(hdr_lines.into_iter().take(2).collect::<Vec<_>>()),
+                    hdr_padded,
+                );
+                let div_y = split[0].y.saturating_add(2);
+                put_border_cell(frame, area.x, div_y, "├", outer_border_style);
+                for x in split[0].x..split[0].x.saturating_add(split[0].width) {
+                    put_border_cell(frame, x, div_y, "─", internal_div_style);
+                }
+                put_border_cell(frame, right_border_x, div_y, "┤", outer_border_style);
+                (split[1], div_y, internal_div_style)
             } else {
-                inner
+                (inner, area.y, outer_border_style)
             };
 
             if show_receipt && let Some(loaded) = active_receipt {
+                let padded = Rect::new(
+                    content_area.x.saturating_add(1),
+                    content_area.y,
+                    content_area.width.saturating_sub(2),
+                    content_area.height,
+                );
                 let lines = render_receipt_lines(loaded);
                 hits.modal_view_max_scroll = render_scrollable_lines(
                     frame,
-                    content_area,
+                    padded,
                     lines,
                     app.feed_scroll,
                     app.feed_follow_bottom,
                 );
             } else {
-                let pinned_text =
-                    if app.loaded_channel_id.as_deref() == Some(cid.as_str()) && cid != "general" {
-                        app.loaded_channel_pinned_summary
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    } else {
-                        None
-                    };
+                let is_general = cid == "general";
+                let pinned_text = if app.loaded_channel_id.as_deref() == Some(cid.as_str()) {
+                    app.loaded_channel_pinned_summary
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                };
+                let has_pinned = pinned_text.is_some()
+                    || (is_general
+                        && (!app.runner_overrides.is_empty()
+                            || app.director_fallback_hold.is_some()));
 
-                let messages_area = if let Some(pinned) = pinned_text
-                    && let Some(max_text_rows) =
-                        compute_pinned_banner_max_text_rows(content_area.height)
-                {
-                    let pinned_lines = build_pinned_summary_lines(
-                        pinned,
-                        content_area.width as usize,
-                        max_text_rows,
+                if has_pinned && area.width >= FEED_SIDE_BY_SIDE_MIN_WIDTH {
+                    let split = Layout::default()
+                        .direction(Direction::Horizontal)
+                        .constraints([
+                            Constraint::Percentage(56),
+                            Constraint::Length(1),
+                            Constraint::Min(20),
+                        ])
+                        .split(content_area);
+                    let feed_col = split[0];
+                    let div_col = split[1];
+                    let pinned_col = split[2];
+
+                    let div_x = div_col.x;
+                    put_border_cell(frame, div_x, top_junction_y, "┬", top_junction_style);
+                    for y in div_col.y..div_col.y.saturating_add(div_col.height) {
+                        put_border_cell(frame, div_x, y, "│", internal_div_style);
+                    }
+                    put_border_cell(
+                        frame,
+                        div_x,
+                        area.y.saturating_add(area.height.saturating_sub(1)),
+                        "┴",
+                        outer_border_style,
                     );
+
+                    render_feed_channel_column(
+                        frame,
+                        feed_col,
+                        app,
+                        hits,
+                        is_general,
+                        focused,
+                        area.x,
+                        outer_border_style,
+                        div_x,
+                        internal_div_style,
+                    );
+                    render_feed_channel_pinned(
+                        frame,
+                        pinned_col,
+                        app,
+                        hits,
+                        is_general,
+                        pinned_text,
+                    );
+                } else if has_pinned && content_area.height >= 7 {
                     let split = Layout::default()
                         .direction(Direction::Vertical)
                         .constraints([
-                            Constraint::Length(pinned_lines.len() as u16),
-                            Constraint::Min(3),
+                            Constraint::Percentage(36),
+                            Constraint::Length(1),
+                            Constraint::Min(4),
                         ])
                         .split(content_area);
-                    // Render pre-wrapped pinned summary with NO wrap so an overflowing row
-                    // can never push the bottom `─` divider out of its fixed slot.
-                    frame.render_widget(Paragraph::new(pinned_lines), split[0]);
-                    split[1]
-                } else {
-                    content_area
-                };
+                    let pinned_area = split[0];
+                    let div_row = split[1];
+                    let feed_area = split[2];
 
-                let lines = render_message_lines(
-                    &app.loaded_channel_messages,
-                    messages_area.width as usize,
-                );
-                hits.modal_view_max_scroll = render_scrollable_lines(
-                    frame,
-                    messages_area,
-                    lines,
-                    app.feed_scroll,
-                    app.feed_follow_bottom,
-                );
+                    put_border_cell(frame, area.x, div_row.y, "├", outer_border_style);
+                    for x in div_row.x..div_row.x.saturating_add(div_row.width) {
+                        put_border_cell(frame, x, div_row.y, "─", internal_div_style);
+                    }
+                    put_border_cell(frame, right_border_x, div_row.y, "┤", outer_border_style);
+
+                    render_feed_channel_pinned(
+                        frame,
+                        pinned_area,
+                        app,
+                        hits,
+                        is_general,
+                        pinned_text,
+                    );
+                    render_feed_channel_column(
+                        frame,
+                        feed_area,
+                        app,
+                        hits,
+                        is_general,
+                        focused,
+                        area.x,
+                        outer_border_style,
+                        right_border_x,
+                        outer_border_style,
+                    );
+                } else {
+                    render_feed_channel_column(
+                        frame,
+                        content_area,
+                        app,
+                        hits,
+                        is_general,
+                        focused,
+                        area.x,
+                        outer_border_style,
+                        right_border_x,
+                        outer_border_style,
+                    );
+                }
             }
         }
         FeedLoadTarget::Agent(turn_id) => {
@@ -1971,63 +2261,221 @@ fn render_scrollable_lines(
     max_scroll
 }
 
-/// Computes the dynamic height of the `@director` input box inside its column:
-/// 1 content line (3 rows with borders) by default, expanding cleanly as text word-wraps
-/// or includes newlines up to a generous cap (~60% of the chat column, max 14 rows / 12 lines).
-fn compute_director_input_height(app: &App, col_area: Rect) -> u16 {
-    if col_area.height < 6 {
+/// Computes the dynamic height of an inline channel composer inside its column:
+/// 1 content line + 1 top divider row (2 rows total) by default, expanding cleanly as
+/// text word-wraps or includes newlines up to a generous cap (~60% of the column, max 13 rows).
+fn compute_composer_height(composer: &Composer, col_area: Rect) -> u16 {
+    if col_area.height < 4 {
         return 1;
     }
     let text_w = director_input_text_width(col_area.width);
-    let content_lines = if app.composer.is_empty() {
+    let content_lines = if composer.is_empty() {
         1
     } else {
-        app.composer.wrap_lines(text_w).len().max(1)
+        composer.wrap_lines(text_w).len().max(1)
     };
     // +1 row for the attachment chip strip when images are pending.
-    let strip = u16::from(app.composer.has_attachments());
+    let strip = u16::from(composer.has_attachments());
     let desired = (content_lines as u16)
         .saturating_add(strip)
-        .saturating_add(2); // +2 for top/bottom borders
-    let generous_cap = ((col_area.height as u32 * 60) / 100).clamp(5, 14) as u16;
-    let max_h = generous_cap.min(col_area.height.saturating_sub(3).max(3));
-    desired.clamp(3, max_h)
+        .saturating_add(1); // +1 for the horizontal divider rule above the composer
+    let generous_cap = ((col_area.height as u32 * 60) / 100).clamp(4, 13) as u16;
+    let max_h = generous_cap.min(col_area.height.saturating_sub(2).max(2));
+    desired.clamp(2, max_h)
+}
+
+fn compute_director_input_height(app: &App, col_area: Rect) -> u16 {
+    compute_composer_height(&app.composer, col_area)
 }
 
 fn director_input_text_width(box_width: u16) -> usize {
-    // Subtract 2 border cols + 2 horizontal padding cols + 2 prefix cols (`> ` / `  `) + 1 trailing cursor col
-    (box_width as usize).saturating_sub(7).max(8)
+    // Subtract 2 horizontal padding cols + 2 prefix cols (`> ` / `  `) + 1 trailing cursor col
+    (box_width as usize).saturating_sub(5).max(8)
 }
 
-fn render_director_input(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
-    hits.director_input_pane = Some(area);
-    let focused = !app.feeds_open && app.focus == FocusPane::DirectorInput;
-    let is_compact = area.height < 3;
+#[allow(clippy::too_many_arguments)]
+fn render_feed_channel_column(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    hits: &mut HitRegions,
+    is_general: bool,
+    focused: bool,
+    left_border_x: u16,
+    left_junction_style: Style,
+    right_border_x: u16,
+    right_junction_style: Style,
+) {
+    let composer = app.active_feed_composer();
+    let input_h = compute_composer_height(composer, area);
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(2), Constraint::Length(input_h)])
+        .split(area);
+    let msg_area = split[0];
+    let input_area = split[1];
 
-    let n_att = app.composer.attachments().len();
+    if msg_area.width >= 4 && msg_area.height >= 1 {
+        let padded = Rect::new(
+            msg_area.x.saturating_add(1),
+            msg_area.y,
+            msg_area.width.saturating_sub(2),
+            msg_area.height,
+        );
+        let mut lines = render_message_lines_inner(
+            &app.loaded_channel_messages,
+            padded.width as usize,
+            !is_general,
+        );
+        if is_general && let Some(reply_line) = general_reply_indicator(app) {
+            if !app.loaded_channel_messages.is_empty() {
+                lines.push(Line::from(""));
+            }
+            lines.push(reply_line);
+        }
+        hits.modal_view_max_scroll = render_scrollable_lines(
+            frame,
+            padded,
+            lines,
+            app.feed_scroll,
+            app.feed_follow_bottom,
+        );
+    }
+
+    hits.modal_composer_geometry = render_inline_channel_composer(
+        frame,
+        input_area,
+        composer,
+        focused,
+        hits,
+        left_border_x,
+        left_junction_style,
+        right_border_x,
+        right_junction_style,
+    );
+}
+
+fn render_feed_channel_pinned(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    hits: &mut HitRegions,
+    is_general: bool,
+    pinned_text: Option<&str>,
+) {
+    hits.modal_pinned_pane = Some(area);
+    if area.width < 4 || area.height < 1 {
+        return;
+    }
+    let inner = Rect::new(
+        area.x.saturating_add(1),
+        area.y,
+        area.width.saturating_sub(2),
+        area.height,
+    );
+    if inner.width < 2 || inner.height < 1 {
+        return;
+    }
+
+    let lines = if is_general {
+        build_general_pinned_lines(app, true)
+    } else {
+        let mut out = vec![
+            Line::from(Span::styled(
+                "Pinned",
+                Style::default()
+                    .fg(Color::Gray)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+        ];
+        if let Some(text) = pinned_text {
+            out.extend(markdown::render_markdown_lines(
+                text,
+                "",
+                inner.width as usize,
+                MarkdownOptions {
+                    base_style: Style::default().fg(Color::Gray),
+                    allowed_mentions: None,
+                },
+            ));
+        }
+        out
+    };
+
+    hits.modal_pinned_max_scroll =
+        render_scrollable_lines(frame, inner, lines, app.feed_pinned_scroll, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_inline_general_composer(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    hits: &mut HitRegions,
+    left_border_x: u16,
+    left_junction_style: Style,
+    right_border_x: u16,
+    right_junction_style: Style,
+) {
+    hits.director_input_pane = Some(area);
+    let focused = !app.tabs_focused && !app.feeds_open && app.focus == FocusPane::DirectorInput;
+    hits.composer_geometry = render_inline_channel_composer(
+        frame,
+        area,
+        &app.composer,
+        focused,
+        hits,
+        left_border_x,
+        left_junction_style,
+        right_border_x,
+        right_junction_style,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_inline_channel_composer(
+    frame: &mut Frame,
+    area: Rect,
+    composer: &Composer,
+    focused: bool,
+    hits: &mut HitRegions,
+    left_border_x: u16,
+    left_junction_style: Style,
+    right_border_x: u16,
+    right_junction_style: Style,
+) -> Option<ComposerGeometry> {
+    let is_compact = area.height < 2;
+
+    let n_att = composer.attachments().len();
     if is_compact {
         let att_suffix = if n_att > 0 {
             format!(" [+{n_att} img]")
         } else {
             String::new()
         };
-        let room = (area.width.saturating_sub(14) as usize).saturating_sub(att_suffix.len());
-        let prompt_text = if app.composer.is_empty() && n_att == 0 {
+        let room = (area.width.saturating_sub(5) as usize).saturating_sub(att_suffix.len());
+        let prompt_text = if composer.is_empty() && n_att == 0 {
             "Type a message...".to_string()
         } else {
-            format!(
-                "{}{att_suffix}",
-                truncate_one_line(app.composer.text(), room)
-            )
+            format!("{}{att_suffix}", truncate_one_line(composer.text(), room))
         };
         let line = Line::from(vec![
+            Span::raw(" "),
             Span::styled(
-                "@director ",
+                "> ",
                 Style::default()
-                    .fg(if focused { Color::Cyan } else { Color::Yellow })
-                    .add_modifier(Modifier::BOLD),
+                    .fg(if focused {
+                        Color::Cyan
+                    } else {
+                        Color::DarkGray
+                    })
+                    .add_modifier(if focused {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
             ),
-            Span::styled("> ", Style::default().fg(Color::DarkGray)),
             Span::styled(
                 prompt_text,
                 Style::default().fg(if focused {
@@ -2038,26 +2486,52 @@ fn render_director_input(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hi
             ),
         ]);
         frame.render_widget(Paragraph::new(line), area);
-        return;
+        return None;
     }
 
-    // The strip needs its own row below at least one text row.
-    let block_probe = pane_block(String::new(), focused).padding(Padding::horizontal(1));
-    let show_strip = n_att > 0 && block_probe.inner(area).height >= 2;
-    let mut title = if !focused && app.composer.has_draft() {
-        "Message @director (draft)".to_string()
-    } else {
-        "Message @director".to_string()
-    };
+    let content_h = area.height.saturating_sub(1);
+    let show_strip = n_att > 0 && content_h >= 2;
+
+    // Top horizontal rule separating channel feed from the inline composer.
+    let sep_y = area.y;
+    let sep_style = Style::default().fg(Color::DarkGray);
+    put_border_cell(frame, left_border_x, sep_y, "├", left_junction_style);
+    for x in area.x..area.x.saturating_add(area.width) {
+        put_border_cell(frame, x, sep_y, "─", sep_style);
+    }
+    put_border_cell(frame, right_border_x, sep_y, "┤", right_junction_style);
+
+    // Subtle inline tag on the divider when unfocused with a draft or collapsed image count.
+    let mut rule_tag = String::new();
+    if !focused && composer.has_draft() {
+        rule_tag.push_str("draft");
+    }
     if n_att > 0 && !show_strip {
-        title.push_str(&format!(" (+{n_att} img)"));
+        if !rule_tag.is_empty() {
+            rule_tag.push(' ');
+        }
+        rule_tag.push_str(&format!("(+{n_att} img)"));
     }
-    let block = pane_block(title, focused).padding(Padding::horizontal(1));
-    let full_inner = block.inner(area);
-    frame.render_widget(block, area);
+    if !rule_tag.is_empty() && area.width as usize > rule_tag.len() + 4 {
+        let tag_text = format!(" {rule_tag} ");
+        let tag_style = Style::default().fg(Color::Gray);
+        for (i, ch) in tag_text.chars().enumerate() {
+            let x = area.x.saturating_add(1).saturating_add(i as u16);
+            if x < area.x.saturating_add(area.width) {
+                let mut buf = [0u8; 4];
+                put_border_cell(frame, x, sep_y, ch.encode_utf8(&mut buf), tag_style);
+            }
+        }
+    }
 
+    let full_inner = Rect::new(
+        area.x.saturating_add(1),
+        area.y.saturating_add(1),
+        area.width.saturating_sub(2),
+        content_h,
+    );
     if full_inner.width < 4 || full_inner.height < 1 {
-        return;
+        return None;
     }
     // Text, scrolling, cursor, and click geometry all live strictly above the strip row.
     let inner = if show_strip {
@@ -2067,7 +2541,7 @@ fn render_director_input(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hi
             full_inner.width,
             1,
         );
-        render_attachment_strip(frame, strip_rect, app, hits);
+        render_attachment_strip(frame, strip_rect, composer, hits);
         Rect::new(
             full_inner.x,
             full_inner.y,
@@ -2079,8 +2553,8 @@ fn render_director_input(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hi
     };
 
     let text_w = director_input_text_width(area.width);
-    let visual_lines = app.composer.wrap_lines(text_w);
-    let (cursor_row, cursor_col) = app.composer.cursor_visual_pos(&visual_lines);
+    let visual_lines = composer.wrap_lines(text_w);
+    let (cursor_row, cursor_col) = composer.cursor_visual_pos(&visual_lines);
 
     let visible_h = inner.height as usize;
     let scroll_y = if cursor_row >= visible_h {
@@ -2102,7 +2576,7 @@ fn render_director_input(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hi
         Style::default().fg(Color::Gray)
     };
 
-    let lines: Vec<Line<'static>> = if app.composer.is_empty() && !focused {
+    let lines: Vec<Line<'static>> = if composer.is_empty() && !focused {
         vec![Line::from(vec![
             Span::styled("> ", prompt_style),
             Span::styled("Type a message...", Style::default().fg(Color::DarkGray)),
@@ -2137,20 +2611,24 @@ fn render_director_input(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hi
         }
     }
 
-    hits.composer_geometry = Some(ComposerGeometry {
+    Some(ComposerGeometry {
         inner_rect: inner,
         text_width: text_w,
         prefix_width: 2,
         scroll_y,
         visual_lines,
-    });
+    })
 }
 
 /// Renders pending attachments as `[name ×]` chips on the composer's bottom inner row and
 /// records each `×` hit region.
-fn render_attachment_strip(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
-    let names: Vec<&str> = app
-        .composer
+fn render_attachment_strip(
+    frame: &mut Frame,
+    area: Rect,
+    composer: &Composer,
+    hits: &mut HitRegions,
+) {
+    let names: Vec<&str> = composer
         .attachments()
         .iter()
         .map(|a| a.display_name.as_str())
@@ -2188,20 +2666,16 @@ fn render_attachment_strip(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
-    let hints = if app.feeds_open {
-        "Tab: pane  Esc/f: builds  q: quit"
+    let hints = if app.tabs_focused {
+        "←/→: switch tab  Tab/Enter: focus pane  1-2: jump  q: quit"
+    } else if app.is_feed_channel_composer_active() {
+        "Enter: send  Shift+Enter: newline  Tab: feeds list  Esc: tabs  Ctrl-U: clear"
+    } else if app.feeds_open {
+        "Tab: pane  Esc: tabs  q: quit"
     } else if app.focus == FocusPane::DirectorInput {
-        "Enter: send  Shift+Enter: newline  Ctrl-V: paste image  Esc: done  Ctrl-U: clear  Ctrl-C: quit"
-    } else if app.zoom != ZoomPane::None {
-        if app.focus == FocusPane::Builds {
-            "Tab: pane  i: @director  f: feeds  z/Esc: unzoom  [/]: window  q: quit"
-        } else {
-            "Tab: pane  i: @director  f: feeds  z/Esc: unzoom  q: quit"
-        }
-    } else if app.focus == FocusPane::Builds {
-        "Tab: pane  i: @director  f: feeds  z: zoom  [/]: window  q: quit"
+        "Enter: send  Shift+Enter: newline  Ctrl-V: paste image  Tab: builds  Esc: tabs  Ctrl-U: clear"
     } else {
-        "Tab: pane  i: @director  f: feeds  z: zoom  q: quit"
+        "Tab: #general  Esc: tabs  [/]: window  q: quit"
     };
 
     // (separator, text, color, is_warning)
@@ -2426,275 +2900,6 @@ fn truncate_one_line(input: &str, max_chars: usize) -> String {
 
 fn display_width(input: &str) -> usize {
     Span::raw(input).width()
-}
-
-fn char_display_width(ch: char) -> usize {
-    let mut buf = [0u8; 4];
-    display_width(ch.encode_utf8(&mut buf))
-}
-
-fn compute_pinned_banner_max_text_rows(content_height: u16) -> Option<usize> {
-    if content_height < 5 {
-        return None;
-    }
-    let max_pinned_h = (content_height / 3)
-        .max(2)
-        .min(content_height.saturating_sub(3));
-    Some((max_pinned_h - 1) as usize)
-}
-
-struct StyledToken {
-    is_whitespace: bool,
-    segments: Vec<(String, Style)>,
-    width: usize,
-}
-
-fn push_token_char(token: &mut StyledToken, ch: char, style: Style) {
-    if let Some((last_text, last_style)) = token.segments.last_mut()
-        && *last_style == style
-    {
-        last_text.push(ch);
-    } else {
-        token.segments.push((ch.to_string(), style));
-    }
-    token.width += char_display_width(ch);
-}
-
-fn wrap_styled_spans(spans: Vec<Span<'static>>, max_width: usize) -> Vec<Line<'static>> {
-    if max_width == 0 {
-        return vec![Line::default()];
-    }
-
-    // Tokenize across span boundaries into alternating whitespace and non-whitespace runs,
-    // normalizing `\t` -> `' '` and stripping other control characters.
-    let mut tokens: Vec<StyledToken> = Vec::new();
-    for span in spans {
-        let style = span.style;
-        for raw_ch in span.content.chars() {
-            let ch = if raw_ch == '\t' {
-                ' '
-            } else if raw_ch.is_control() {
-                continue;
-            } else {
-                raw_ch
-            };
-            let is_ws = ch.is_whitespace();
-            if let Some(last) = tokens.last_mut()
-                && last.is_whitespace == is_ws
-            {
-                push_token_char(last, ch, style);
-            } else {
-                let mut tok = StyledToken {
-                    is_whitespace: is_ws,
-                    segments: Vec::new(),
-                    width: 0,
-                };
-                push_token_char(&mut tok, ch, style);
-                tokens.push(tok);
-            }
-        }
-    }
-
-    if tokens.is_empty() {
-        return vec![Line::default()];
-    }
-
-    let push_segments = |out: &mut Vec<Span<'static>>, segs: &[(String, Style)]| {
-        for (text, style) in segs {
-            markdown::push_merged_span(out, text, *style);
-        }
-    };
-
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let mut cur_spans: Vec<Span<'static>> = Vec::new();
-    let mut cur_w = 0usize;
-    let mut pending_ws: Option<StyledToken> = None;
-
-    for tok in tokens {
-        if tok.is_whitespace {
-            // Preserve leading indentation at start of logical line and inter-word whitespace;
-            // soft-wrap points discard pending_ws when wrapping to a new visual line.
-            pending_ws = Some(tok);
-            continue;
-        }
-
-        let ws_w = pending_ws.as_ref().map_or(0, |ws| ws.width);
-        if cur_w + ws_w + tok.width <= max_width {
-            if let Some(ws) = pending_ws.take() {
-                push_segments(&mut cur_spans, &ws.segments);
-                cur_w += ws.width;
-            }
-            push_segments(&mut cur_spans, &tok.segments);
-            cur_w += tok.width;
-        } else if tok.width <= max_width {
-            // Word fits on a fresh line: soft-wrap (discarding pending_ws).
-            pending_ws = None;
-            if !cur_spans.is_empty() {
-                lines.push(Line::from(std::mem::take(&mut cur_spans)));
-            }
-            push_segments(&mut cur_spans, &tok.segments);
-            cur_w = tok.width;
-        } else {
-            // Oversized unbreakable token: hard-break inline when at least its first char
-            // fits on the current line (avoiding an orphan "Pinned:" row), otherwise wrap
-            // cleanly to a fresh line first.
-            let first_ch_w = tok
-                .segments
-                .iter()
-                .find_map(|(s, _)| s.chars().next())
-                .map_or(0, char_display_width);
-            if cur_w + ws_w < max_width && cur_w + ws_w + first_ch_w <= max_width {
-                if let Some(ws) = pending_ws.take() {
-                    push_segments(&mut cur_spans, &ws.segments);
-                    cur_w += ws.width;
-                }
-            } else {
-                pending_ws = None;
-                if !cur_spans.is_empty() {
-                    lines.push(Line::from(std::mem::take(&mut cur_spans)));
-                    cur_w = 0;
-                }
-            }
-
-            for (seg_text, style) in tok.segments {
-                let mut buf = String::new();
-                for ch in seg_text.chars() {
-                    let ch_w = char_display_width(ch);
-                    if (!cur_spans.is_empty() || !buf.is_empty()) && cur_w + ch_w > max_width {
-                        if !buf.is_empty() {
-                            markdown::push_merged_span(&mut cur_spans, &buf, style);
-                            buf.clear();
-                        }
-                        lines.push(Line::from(std::mem::take(&mut cur_spans)));
-                        cur_w = 0;
-                    }
-                    buf.push(ch);
-                    cur_w += ch_w;
-                }
-                if !buf.is_empty() {
-                    markdown::push_merged_span(&mut cur_spans, &buf, style);
-                }
-            }
-        }
-    }
-
-    if !cur_spans.is_empty() {
-        lines.push(Line::from(cur_spans));
-    }
-    if lines.is_empty() {
-        lines.push(Line::default());
-    }
-    lines
-}
-
-fn truncate_line_with_ellipsis(
-    line: Line<'static>,
-    max_width: usize,
-    ellipsis_style: Style,
-) -> Line<'static> {
-    if max_width == 0 {
-        return Line::default();
-    }
-    if max_width == 1 {
-        return Line::from(Span::styled("…", ellipsis_style));
-    }
-
-    let limit = max_width - 1;
-    let mut kept: Vec<Span<'static>> = Vec::new();
-    let mut cur_w = 0usize;
-
-    'outer: for span in line.spans {
-        let style = span.style;
-        let mut acc = String::new();
-        for ch in span.content.chars() {
-            let ch_w = char_display_width(ch);
-            if cur_w + ch_w > limit {
-                if !acc.is_empty() {
-                    markdown::push_merged_span(&mut kept, &acc, style);
-                }
-                break 'outer;
-            }
-            acc.push(ch);
-            cur_w += ch_w;
-        }
-        if !acc.is_empty() {
-            markdown::push_merged_span(&mut kept, &acc, style);
-        }
-    }
-
-    while let Some(last) = kept.last_mut() {
-        let trimmed = last.content.trim_end();
-        if trimmed.is_empty() {
-            kept.pop();
-        } else {
-            if trimmed.len() != last.content.len() {
-                last.content = trimmed.to_string().into();
-            }
-            break;
-        }
-    }
-
-    markdown::push_merged_span(&mut kept, "…", ellipsis_style);
-    Line::from(kept)
-}
-
-fn build_pinned_summary_lines(
-    summary: &str,
-    max_width: usize,
-    max_text_rows: usize,
-) -> Vec<Line<'static>> {
-    let trimmed = summary.trim();
-    if trimmed.is_empty() || max_width == 0 || max_text_rows == 0 {
-        return Vec::new();
-    }
-
-    let base_style = Style::default().fg(Color::Gray);
-    let label_style = Style::default()
-        .fg(Color::Yellow)
-        .add_modifier(Modifier::BOLD);
-    let md_opts = MarkdownOptions {
-        base_style,
-        allowed_mentions: None,
-    };
-
-    let mut wrapped: Vec<Line<'static>> = if !trimmed.contains('\n') {
-        let mut spans = vec![Span::styled("Pinned: ", label_style)];
-        spans.extend(markdown::render_inline_markdown(trimmed, md_opts));
-        wrap_styled_spans(spans, max_width)
-    } else if max_text_rows == 1 {
-        // When only a single text row fits (tiny terminal height), place the first
-        // rendered Markdown line inline after `Pinned: ` so the banner shows real
-        // summary text + `…` instead of a bare `Pinned:…` label.
-        let md_lines = markdown::render_markdown_lines(trimmed, "", max_width, md_opts);
-        let mut spans = vec![Span::styled("Pinned: ", label_style)];
-        if let Some(first) = md_lines.first() {
-            spans.extend(first.spans.iter().cloned());
-        }
-        let mut lines = wrap_styled_spans(spans, max_width);
-        if md_lines.len() > 1 && lines.len() <= 1 {
-            lines.push(Line::default());
-        }
-        lines
-    } else {
-        let mut lines = wrap_styled_spans(vec![Span::styled("Pinned:", label_style)], max_width);
-        lines.extend(markdown::render_markdown_lines(
-            trimmed, "  ", max_width, md_opts,
-        ));
-        lines
-    };
-
-    if wrapped.len() > max_text_rows {
-        wrapped.truncate(max_text_rows);
-        if let Some(last) = wrapped.pop() {
-            wrapped.push(truncate_line_with_ellipsis(last, max_width, base_style));
-        }
-    }
-
-    wrapped.push(Line::from(Span::styled(
-        "─".repeat(max_width),
-        Style::default().fg(Color::DarkGray),
-    )));
-    wrapped
 }
 
 /// Source text for a build's BUILD-column label: `(Some(ticket_id), title)` when the linked
@@ -3688,18 +3893,17 @@ mod tests {
 
         let single = buffer_to_string(&render_app_buffer(&app, 120, 24));
         assert!(
-            single.contains("Pinned: Stage: coding | see plan (https://example.com)"),
-            "expected compact single-line pinned summary:\n{single}"
+            single.contains("Pinned")
+                && single.contains("Stage: coding | see plan")
+                && single.contains("https://example.com"),
+            "expected side-by-side pinned summary:\n{single}"
         );
 
-        // Multi-line pinned summary uses block renderer under `Pinned:`.
+        // Multi-line pinned summary uses block renderer under `Pinned`.
         app.loaded_channel_pinned_summary =
             Some("## Build Summary\n- [x] Plan approved\n- [ ] Coding".to_string());
         let multi = buffer_to_string(&render_app_buffer(&app, 120, 24));
-        assert!(
-            multi.contains("Pinned:"),
-            "missing Pinned: header:\n{multi}"
-        );
+        assert!(multi.contains("Pinned"), "missing Pinned header:\n{multi}");
         assert!(
             multi.contains("Build Summary") && !multi.contains("## Build Summary"),
             "expected rendered heading in multi-line pinned summary:\n{multi}"
@@ -3953,7 +4157,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_pane_title_omits_counts_and_window_and_shows_all_and_zoom_tags() {
+    fn builds_pane_title_omits_window_and_shows_ticket_counts() {
         let mut app = App::new(None, None);
         app.builds.push(sample_build(
             "t-1-active",
@@ -3980,7 +4184,7 @@ mod tests {
         );
         assert!(
             !base.contains("Builds ("),
-            "unexpected counts in Builds title:\n{base}"
+            "unexpected parens in Builds title:\n{base}"
         );
         assert!(
             !base.contains("window:"),
@@ -3990,247 +4194,42 @@ mod tests {
             !base.contains("[*] "),
             "unexpected [*] focus marker:\n{base}"
         );
-
-        app.zoom = ZoomPane::Builds;
-        let zoomed = buffer_to_string(&render_app_buffer(&app, 120, 30));
         assert!(
-            zoomed.contains(" Builds · ZOOM "),
-            "missing Builds · ZOOM:\n{zoomed}"
-        );
-        assert!(!zoomed.contains("Builds ("));
-    }
-
-    const SCROLL_HINTS: &str = "↑/↓ scroll";
-
-    /// Returns the chat pane's bottom border row (directly above the composer title) and its y.
-    fn chat_footer_row(buf: &ratatui::buffer::Buffer) -> (String, u16) {
-        let (_, input_y) = find_substring_pos(buf, "┌ Message @dir").expect("composer title");
-        let y = input_y - 1;
-        let row: String = (0..buf.area.width)
-            .filter_map(|x| buf.cell((x, y)).map(|c| c.symbol().to_string()))
-            .collect();
-        (row, y)
-    }
-
-    /// (label, director_active, last_seen, zoom, expected footer needle)
-    fn presence_variants() -> Vec<(&'static str, bool, Option<String>, bool, String)> {
-        let ts = "2026-01-01T12:00:00Z";
-        vec![
-            ("idle", false, None, false, " ○ idle ".to_string()),
-            (
-                "idle+last-seen",
-                false,
-                Some(ts.to_string()),
-                false,
-                " ○ idle ".to_string(),
-            ),
-            ("working", true, None, false, " ● working ".to_string()),
-            ("working+zoom", true, None, true, " ● working ".to_string()),
-        ]
-    }
-
-    #[test]
-    fn director_chat_top_title_is_plain_and_presence_sits_bottom_left() {
-        for (label, active, last_seen, zoom, needle) in presence_variants() {
-            let mut app = App::new(None, None);
-            app.director_active = active;
-            app.director_last_seen_at = last_seen;
-            if zoom {
-                app.zoom = ZoomPane::DirectorChat;
-            }
-            let buf = render_app_buffer(&app, 120, 30);
-            let txt = buffer_to_string(&buf);
-            let title = if zoom {
-                "┌ @director · ZOOM ─"
-            } else {
-                "┌ @director ─"
-            };
-            let (title_x, title_y) = find_substring_pos(&buf, title)
-                .unwrap_or_else(|| panic!("{label}: missing top title:\n{txt}"));
-
-            let (footer, footer_y) = chat_footer_row(&buf);
-            assert!(
-                footer.contains(&format!("└{needle}─")),
-                "{label}: presence not on chat bottom border: {footer}\n{txt}"
-            );
-            let (presence_x, presence_y) = find_substring_pos(&buf, &format!("└{needle}"))
-                .unwrap_or_else(|| panic!("{label}: missing presence:\n{txt}"));
-            assert_eq!(presence_y, footer_y, "{label}: presence row");
-            assert_eq!(presence_x, title_x, "{label}: presence left-aligned");
-
-            let top_row: String = (0..buf.area.width)
-                .filter_map(|x| buf.cell((x, title_y)).map(|c| c.symbol().to_string()))
-                .collect();
-            for forbidden in ["○", "●", "idle", "working", "last seen"] {
-                assert!(
-                    !top_row.contains(forbidden),
-                    "{label}: presence `{forbidden}` leaked into top row: {top_row}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn director_presence_coexists_with_scroll_hints() {
-        for (label, active, last_seen, zoom, needle) in presence_variants() {
-            let mut app = App::new(None, None);
-            app.director_active = active;
-            app.director_last_seen_at = last_seen;
-            if zoom {
-                app.zoom = ZoomPane::DirectorChat;
-            }
-            app.focus = FocusPane::DirectorChat;
-            app.director_chat_max_scroll = 5;
-            let buf = render_app_buffer(&app, 120, 30);
-            let (footer, _) = chat_footer_row(&buf);
-            let presence_idx = footer
-                .find(&needle)
-                .unwrap_or_else(|| panic!("{label}: missing presence in {footer}"));
-            let hints_idx = footer
-                .find(&format!(" {SCROLL_HINTS} "))
-                .unwrap_or_else(|| panic!("{label}: missing intact hints in {footer}"));
-            assert!(presence_idx < hints_idx, "{label}: {footer}");
-        }
-    }
-
-    #[test]
-    fn director_presence_styles() {
-        let ts = "2026-01-01T12:00:00Z";
-        for focused in [true, false] {
-            let mut app = App::new(None, None);
-            app.director_last_seen_at = Some(ts.to_string());
-            app.director_chat_max_scroll = 5;
-            app.focus = if focused {
-                FocusPane::DirectorChat
-            } else {
-                FocusPane::Builds
-            };
-
-            // Idle: muted Gray, never BOLD (even under the focused BOLD border).
-            let buf = render_app_buffer(&app, 120, 30);
-            let (x, y) = find_substring_pos(&buf, "└ ○ idle").unwrap();
-            let idle_cell = buf.cell((x + 2, y)).unwrap();
-            assert_eq!(idle_cell.symbol(), "○");
-            assert_eq!(idle_cell.fg, Color::Gray, "focused={focused}");
-            assert!(
-                !idle_cell.modifier.contains(Modifier::BOLD),
-                "focused={focused}"
-            );
-
-            if focused {
-                let (hx, hy) = find_substring_pos(&buf, SCROLL_HINTS).unwrap();
-                assert_eq!(hy, y);
-                let hint_cell = buf.cell((hx, hy)).unwrap();
-                assert_eq!(hint_cell.fg, Color::DarkGray);
-                assert!(!hint_cell.modifier.contains(Modifier::BOLD));
-                assert_ne!(hint_cell.fg, idle_cell.fg);
-            } else {
-                assert!(find_substring_pos(&buf, SCROLL_HINTS).is_none());
-            }
-
-            // Working: dot pulses in truecolor (or Cyan fallback) and `working` stays steady Cyan (non-bold).
-            app.director_active = true;
-            for truecolor in [false, true] {
-                app.truecolor = truecolor;
-                let buf = render_app_buffer(&app, 120, 30);
-                let (x, y) = find_substring_pos(&buf, "└ ● working").unwrap();
-                let dot_cell = buf.cell((x + 2, y)).unwrap();
-                assert_eq!(dot_cell.symbol(), "●");
-                if truecolor {
-                    assert!(
-                        matches!(dot_cell.fg, Color::Rgb(..)),
-                        "fg={:?}",
-                        dot_cell.fg
-                    );
-                } else {
-                    assert_eq!(dot_cell.fg, Color::Cyan);
-                }
-                assert!(
-                    !dot_cell.modifier.contains(Modifier::BOLD),
-                    "focused={focused} truecolor={truecolor}"
-                );
-                let word_cell = buf.cell((x + 4, y)).unwrap();
-                assert_eq!(word_cell.symbol(), "w");
-                assert_eq!(word_cell.fg, Color::Cyan);
-                assert!(!word_cell.modifier.contains(Modifier::BOLD));
-            }
-        }
-    }
-
-    #[test]
-    fn fit_chat_footer_degrades_cleanly() {
-        use FooterPresence::*;
-        // `○ idle · last seen 12:00` (24) / `○ idle` (6) / hints (21), each + 2 padding.
-        let (full, compact, hints) = (26, 8, 23);
-        let full_hints = full + 1 + hints; // 50
-        let compact_hints = compact + 1 + hints; // 32
-        let cases = [
-            (200, (Full, true)),
-            (full_hints, (Full, true)),
-            (full_hints - 1, (Compact, true)),
-            (compact_hints, (Compact, true)),
-            (compact_hints - 1, (Full, false)),
-            (full, (Full, false)),
-            (full - 1, (Compact, false)),
-            (compact, (Compact, false)),
-            (compact - 1, (Hidden, false)),
-            (0, (Hidden, false)),
-        ];
-        for (available, expected) in cases {
-            assert_eq!(
-                fit_chat_footer(full, compact, hints, available),
-                expected,
-                "available={available}"
-            );
-        }
-        // No hints: no inter-title gap is required, so presence fits exactly.
-        assert_eq!(fit_chat_footer(full, compact, 0, full), (Full, false));
-        assert_eq!(
-            fit_chat_footer(full, compact, 0, full - 1),
-            (Compact, false)
-        );
-        assert_eq!(
-            fit_chat_footer(full, compact, 0, compact - 1),
-            (Hidden, false)
+            base.contains("0 active · 0 queued · 0 triage"),
+            "missing right-aligned ticket counts in Builds border:\n{base}"
         );
     }
 
     #[test]
-    fn narrow_chat_footer_drops_last_seen_then_hints_without_fragments() {
+    fn general_reply_indicator_is_detached_from_background_director_turns() {
         let mut app = App::new(None, None);
-        app.director_last_seen_at = Some("2026-01-01T12:00:00Z".to_string());
-        app.focus = FocusPane::DirectorChat;
-        app.director_chat_max_scroll = 5;
+        app.director_messages = vec![make_message("Hello")];
 
-        // 40 cols (stacked): compact presence + intact hints.
-        let buf = render_app_buffer(&app, 40, 30);
-        let (footer, _) = chat_footer_row(&buf);
-        assert!(footer.contains(" ○ idle "), "{footer}");
-        assert!(!footer.contains("last seen"), "{footer}");
-        assert!(footer.contains(&format!(" {SCROLL_HINTS} ")), "{footer}");
+        // Background Director work without a `#general` reply wake leaves `#general` quiet.
+        app.director_active = true;
+        app.general_reply_state = GeneralReplyState::Idle;
+        let bg = buffer_to_string(&render_app_buffer(&app, 120, 30));
+        assert!(!bg.contains("working"), "unexpected working badge:\n{bg}");
+        assert!(!bg.contains("idle"), "unexpected idle badge:\n{bg}");
+        assert!(!bg.contains("replying"), "unexpected replying line:\n{bg}");
+
+        // Queued `#general` wake shows muted `○ waiting for director…`.
+        app.general_reply_state = GeneralReplyState::Queued;
+        let queued = buffer_to_string(&render_app_buffer(&app, 120, 30));
+        assert!(queued.contains("○ waiting for director…"), "{queued}");
+
+        // Claimed `#general` wake shows inline `● director is replying…` with steady Cyan `director`.
+        app.general_reply_state = GeneralReplyState::Replying;
+        let buf = render_app_buffer(&app, 120, 30);
+        let (x, y) = find_substring_pos(&buf, "● director is replying…").unwrap();
+        assert_eq!(buf.cell((x, y)).unwrap().fg, Color::Cyan);
+        assert_eq!(buf.cell((x + 2, y)).unwrap().fg, Color::Cyan);
         assert!(
-            footer.find("○ idle").unwrap() < footer.find(SCROLL_HINTS).unwrap(),
-            "{footer}"
+            !buf.cell((x + 2, y))
+                .unwrap()
+                .modifier
+                .contains(Modifier::BOLD)
         );
-
-        // 24 cols (22 available): compact presence 8 + gap 1 + padded hints 12 = 21 still fits.
-        let buf = render_app_buffer(&app, 24, 30);
-        let (footer, _) = chat_footer_row(&buf);
-        assert!(footer.contains(" ○ idle "), "w=24: {footer}");
-        assert!(
-            footer.contains(&format!(" {SCROLL_HINTS} ")),
-            "w=24: {footer}"
-        );
-
-        // ~20 cols: presence kept, hints dropped entirely (no partial fragments).
-        for width in [20u16, 22] {
-            let buf = render_app_buffer(&app, width, 30);
-            let (footer, _) = chat_footer_row(&buf);
-            assert!(footer.contains(" ○ idle "), "w={width}: {footer}");
-            for frag in ["↑", "scroll", "last seen"] {
-                assert!(!footer.contains(frag), "w={width}: `{frag}` in {footer}");
-            }
-        }
     }
 
     #[test]
@@ -4300,32 +4299,32 @@ mod tests {
         }
 
         let mut app = App::new(None, None);
-        app.director_active = true;
+        app.general_reply_state = GeneralReplyState::Replying;
         app.anim_elapsed = Duration::from_millis(half);
         let txt = buffer_to_string(&render_app_buffer(&app, 120, 30));
-        assert!(txt.contains("└ ◉ working ─"), "{txt}");
+        assert!(txt.contains("◉ director is replying…"), "{txt}");
         app.anim_elapsed = Duration::ZERO;
         let txt = buffer_to_string(&render_app_buffer(&app, 120, 30));
-        assert!(txt.contains("└ ● working ─"), "{txt}");
+        assert!(txt.contains("● director is replying…"), "{txt}");
     }
 
     #[test]
     fn truecolor_working_indicator_pulses_only_dot_while_word_stays_steady() {
         let mut app = App::new(None, None);
-        app.director_active = true;
+        app.general_reply_state = GeneralReplyState::Replying;
         app.truecolor = true;
         let pal = PulsePalette::default();
         let mut seen = Vec::new();
         for elapsed in [Duration::ZERO, PULSE_PERIOD / 4, PULSE_PERIOD / 2] {
             app.anim_elapsed = elapsed;
             let buf = render_app_buffer(&app, 120, 30);
-            let (x, y) = find_substring_pos(&buf, "└ ● working").unwrap();
-            let dot_cell = buf.cell((x + 2, y)).unwrap();
+            let (x, y) = find_substring_pos(&buf, "● director is replying…").unwrap();
+            let dot_cell = buf.cell((x, y)).unwrap();
             assert_eq!(dot_cell.symbol(), "●");
             assert_eq!(dot_cell.fg, pulse_rgb(elapsed, pal));
             seen.push(dot_cell.fg);
-            let word_cell = buf.cell((x + 4, y)).unwrap();
-            assert_eq!(word_cell.symbol(), "w");
+            let word_cell = buf.cell((x + 2, y)).unwrap();
+            assert_eq!(word_cell.symbol(), "d");
             assert_eq!(word_cell.fg, Color::Cyan);
         }
         assert_eq!(
@@ -4357,7 +4356,7 @@ mod tests {
         assert_eq!(pulse_rgb(PULSE_PERIOD / 2, pal), Color::Rgb(23, 58, 108));
 
         let mut app = App::new(None, None);
-        app.director_active = true;
+        app.general_reply_state = GeneralReplyState::Replying;
         app.pulse_palette = pal;
         for (elapsed, expected) in [
             (Duration::ZERO, Color::Rgb(30, 100, 200)),
@@ -4366,10 +4365,10 @@ mod tests {
             app.anim_elapsed = elapsed;
             app.truecolor = true;
             let buf = render_app_buffer(&app, 120, 30);
-            let (x, y) = find_substring_pos(&buf, "└ ● working").unwrap();
-            assert_eq!(buf.cell((x + 2, y)).unwrap().fg, expected);
-            // `working` stays steady ANSI Cyan regardless of the palette.
-            assert_eq!(buf.cell((x + 4, y)).unwrap().fg, Color::Cyan);
+            let (x, y) = find_substring_pos(&buf, "● director is replying…").unwrap();
+            assert_eq!(buf.cell((x, y)).unwrap().fg, expected);
+            // `director` stays steady ANSI Cyan regardless of the palette.
+            assert_eq!(buf.cell((x + 2, y)).unwrap().fg, Color::Cyan);
         }
 
         // Non-truecolor terminals ignore the palette: Cyan `●`/`◉` toggle.
@@ -4380,73 +4379,43 @@ mod tests {
         app.truecolor = false;
         app.anim_elapsed = Duration::ZERO;
         let buf = render_app_buffer(&app, 120, 30);
-        let (x, y) = find_substring_pos(&buf, "└ ● working").unwrap();
-        assert_eq!(buf.cell((x + 2, y)).unwrap().fg, Color::Cyan);
+        let (x, y) = find_substring_pos(&buf, "● director is replying…").unwrap();
+        assert_eq!(buf.cell((x, y)).unwrap().fg, Color::Cyan);
     }
 
     #[test]
     fn director_and_input_titles_use_dot_separators_and_no_focus_marker() {
         let mut app = App::new(None, None);
 
-        // Idle without last_seen: plain top title, presence on the bottom border.
-        app.director_active = false;
+        // Unified `#general` frame with inner `Pinned` header and no `@director` chrome.
         app.director_last_seen_at = None;
         let idle = buffer_to_string(&render_app_buffer(&app, 120, 30));
-        assert!(
-            idle.contains("┌ @director ─"),
-            "unexpected idle title:\n{idle}"
-        );
-        assert!(idle.contains("└ ○ idle ─"), "missing idle footer:\n{idle}");
-        assert!(!idle.contains("@director · ○"));
-        assert!(
-            !idle.contains("@director ("),
-            "unexpected parens on @director:\n{idle}"
-        );
-        assert!(idle.contains(" Message @director "));
+        assert!(idle.contains("┌ #general ─"), "unexpected title:\n{idle}");
+        assert!(idle.contains("Pinned"), "missing Pinned:\n{idle}");
+        assert!(!idle.contains("@director"));
+        assert!(!idle.contains("┌ Briefing ─"));
         assert!(!idle.contains("[*] "));
 
-        // Idle with last_seen: Briefing keeps plain title and puts `Updated HH:MM` on first line;
-        // `@director` bottom border omits `last seen`.
+        // With `director_last_seen_at`: shows `Pinned · HH:MM` inside `#general`.
         let ts = "2026-01-01T12:00:00Z";
         app.director_last_seen_at = Some(ts.to_string());
         let expected_hhmm = format_hhmm(ts);
-        let idle_seen = buffer_to_string(&render_app_buffer(&app, 120, 30));
-        assert!(idle_seen.contains("┌ Briefing ─"));
-        assert!(idle_seen.contains(&format!("Updated {expected_hhmm}")));
-        assert!(idle_seen.contains("└ ○ idle ─"));
-        assert!(!idle_seen.contains("last seen"));
-        assert!(idle_seen.contains("┌ @director ─"));
-        assert!(!idle_seen.contains("@director · ○"));
-        assert!(!idle_seen.contains("@director ("));
-
-        // Working + ZOOM
-        app.director_active = true;
-        app.zoom = ZoomPane::DirectorChat;
-        let working_zoom = buffer_to_string(&render_app_buffer(&app, 120, 30));
+        let seen = buffer_to_string(&render_app_buffer(&app, 120, 30));
         assert!(
-            working_zoom.contains("┌ @director · ZOOM ─"),
-            "missing ZOOM title:\n{working_zoom}"
+            seen.contains(&format!("Pinned · {expected_hhmm}")),
+            "{seen}"
         );
-        assert!(
-            working_zoom.contains("└ ● working ─"),
-            "missing working footer:\n{working_zoom}"
-        );
-        assert!(!working_zoom.contains("@director · ●"));
-        assert!(!working_zoom.contains("@director ("));
-        assert!(!working_zoom.contains("[*] "));
 
-        // Composer focused vs unfocused draft
-        app.zoom = ZoomPane::None;
-        app.composer.insert_str("hello director");
+        // Composer draft tag on the internal divider when unfocused, hidden when focused.
+        app.composer.insert_str("hello channel");
         app.focus = FocusPane::Builds;
         let draft = buffer_to_string(&render_app_buffer(&app, 120, 30));
-        assert!(draft.contains(" Message @director (draft) "));
+        assert!(draft.contains("├─ draft ─"), "missing draft tag:\n{draft}");
         assert!(!draft.contains("[*] "));
 
         app.focus = FocusPane::DirectorInput;
         let focused_input = buffer_to_string(&render_app_buffer(&app, 120, 30));
-        assert!(focused_input.contains(" Message @director "));
-        assert!(!focused_input.contains("(draft)"));
+        assert!(!focused_input.contains("├─ draft ─"), "{focused_input}");
         assert!(!focused_input.contains("[*] "));
     }
 
@@ -4480,56 +4449,69 @@ mod tests {
             },
         ];
 
-        // Build mode: capture baseline title coordinates with focus on Builds.
+        // Dashboard: capture baseline coordinates with focus on Builds.
         app.focus = FocusPane::Builds;
         let buf_builds = render_app_buffer(&app, 120, 32);
         let builds_pos = find_substring_pos(&buf_builds, " Builds ").unwrap();
-        let briefing_pos = find_substring_pos(&buf_builds, " Briefing ").unwrap();
-        let director_pos = find_substring_pos(&buf_builds, "┌ @director ").unwrap();
-        let input_pos = find_substring_pos(&buf_builds, " Message @director ").unwrap();
+        let general_pos = find_substring_pos(&buf_builds, "┌ #general ").unwrap();
+        let dash_tab_pos = find_substring_pos(&buf_builds, " Dashboard ").unwrap();
+        let feeds_tab_pos = find_substring_pos(&buf_builds, " Feeds ").unwrap();
 
-        // Focused Builds title cell is Cyan + BOLD; unfocused Briefing is Gray + not BOLD.
+        // Focused Builds title cell is Cyan + BOLD; unfocused `#general` is Gray + not BOLD.
         let builds_cell = buf_builds.cell((builds_pos.0 + 1, builds_pos.1)).unwrap();
         assert_eq!(builds_cell.fg, Color::Cyan);
         assert!(builds_cell.modifier.contains(Modifier::BOLD));
-        let briefing_cell = buf_builds
-            .cell((briefing_pos.0 + 1, briefing_pos.1))
-            .unwrap();
-        assert_eq!(briefing_cell.fg, Color::Gray);
-        assert!(!briefing_cell.modifier.contains(Modifier::BOLD));
+        let general_cell = buf_builds.cell((general_pos.0 + 2, general_pos.1)).unwrap();
+        assert_eq!(general_cell.fg, Color::Gray);
+        assert!(!general_cell.modifier.contains(Modifier::BOLD));
 
-        for focus in [
-            FocusPane::Builds,
-            FocusPane::Briefing,
-            FocusPane::DirectorChat,
-            FocusPane::DirectorInput,
+        // Zero layout shift across Builds focus, `#general` focus, and top-level Tabs focus.
+        for (tabs_focused, focus) in [
+            (false, FocusPane::Builds),
+            (false, FocusPane::DirectorInput),
+            (true, FocusPane::Builds),
+            (true, FocusPane::DirectorInput),
         ] {
+            app.tabs_focused = tabs_focused;
             app.focus = focus;
             let buf = render_app_buffer(&app, 120, 32);
             let txt = buffer_to_string(&buf);
             assert!(
                 !txt.contains("[*] "),
-                "unexpected [*] marker for focus {focus:?}:\n{txt}"
+                "unexpected [*] marker for ({tabs_focused}, {focus:?}):\n{txt}"
             );
             assert_eq!(find_substring_pos(&buf, " Builds "), Some(builds_pos));
-            assert_eq!(find_substring_pos(&buf, " Briefing "), Some(briefing_pos));
-            assert_eq!(find_substring_pos(&buf, "┌ @director "), Some(director_pos));
-            assert_eq!(
-                find_substring_pos(&buf, " Message @director "),
-                Some(input_pos)
-            );
+            assert_eq!(find_substring_pos(&buf, "┌ #general "), Some(general_pos));
+            assert_eq!(find_substring_pos(&buf, " Dashboard "), Some(dash_tab_pos));
+            assert_eq!(find_substring_pos(&buf, " Feeds "), Some(feeds_tab_pos));
         }
 
-        // Focused Briefing gets Cyan + BOLD styling while Builds reverts to Gray.
-        app.focus = FocusPane::Briefing;
-        let buf_briefing = render_app_buffer(&app, 120, 32);
-        let focused_briefing_cell = buf_briefing
-            .cell((briefing_pos.0 + 1, briefing_pos.1))
+        // Focused `#general` gets Cyan + BOLD styling while Builds reverts to Gray.
+        app.tabs_focused = false;
+        app.focus = FocusPane::DirectorInput;
+        let buf_general = render_app_buffer(&app, 120, 32);
+        let focused_gen_cell = buf_general
+            .cell((general_pos.0 + 2, general_pos.1))
             .unwrap();
-        assert_eq!(focused_briefing_cell.fg, Color::Cyan);
-        assert!(focused_briefing_cell.modifier.contains(Modifier::BOLD));
+        assert_eq!(focused_gen_cell.fg, Color::Cyan);
+        assert!(focused_gen_cell.modifier.contains(Modifier::BOLD));
 
-        // Feed mode: channel view, receipt view, running agent, done agent, missing agent.
+        // Focused Tabs bar highlights active `Dashboard` as inverted Cyan pill while dimming panes.
+        app.tabs_focused = true;
+        let buf_tabs = render_app_buffer(&app, 120, 32);
+        let tab_cell = buf_tabs.cell((dash_tab_pos.0 + 1, dash_tab_pos.1)).unwrap();
+        assert_eq!(tab_cell.bg, Color::Cyan);
+        assert_eq!(tab_cell.fg, Color::Black);
+        assert_eq!(
+            buf_tabs
+                .cell((general_pos.0 + 2, general_pos.1))
+                .unwrap()
+                .fg,
+            Color::Gray
+        );
+        app.tabs_focused = false;
+
+        // Feeds tab: plain `Feeds` sidebar title, channel view, receipt view, running/done/missing agent.
         app.feeds_open = true;
         app.selected_feed = FeedLoadTarget::Channel("build-t-10-focus".to_string());
         app.loaded_channel_id = Some("build-t-10-focus".to_string());
@@ -4552,14 +4534,14 @@ mod tests {
 
         app.feed_modal_focus = FeedModalFocus::List;
         let buf_list = render_app_buffer(&app, 120, 32);
-        let feeds_pos = find_substring_pos(&buf_list, " Feeds (").unwrap();
+        let feeds_pos = find_substring_pos(&buf_list, "┌ Feeds ─").unwrap();
         let ch_pos = find_substring_pos(&buf_list, " #build-t-10-focus ").unwrap();
         assert!(!buffer_to_string(&buf_list).contains("[*] "));
 
         app.feed_modal_focus = FeedModalFocus::View;
         let buf_view = render_app_buffer(&app, 120, 32);
         assert!(!buffer_to_string(&buf_view).contains("[*] "));
-        assert_eq!(find_substring_pos(&buf_view, " Feeds ("), Some(feeds_pos));
+        assert_eq!(find_substring_pos(&buf_view, "┌ Feeds ─"), Some(feeds_pos));
         assert_eq!(
             find_substring_pos(&buf_view, " #build-t-10-focus "),
             Some(ch_pos)
@@ -4611,236 +4593,6 @@ mod tests {
     }
 
     #[test]
-    fn compute_pinned_banner_max_text_rows_bounds() {
-        for h in 0..=4 {
-            assert_eq!(
-                compute_pinned_banner_max_text_rows(h),
-                None,
-                "height {h} must omit pinned banner"
-            );
-        }
-        assert_eq!(compute_pinned_banner_max_text_rows(5), Some(1));
-        assert_eq!(compute_pinned_banner_max_text_rows(6), Some(1));
-        assert_eq!(compute_pinned_banner_max_text_rows(9), Some(2));
-        assert_eq!(compute_pinned_banner_max_text_rows(17), Some(4));
-        assert_eq!(compute_pinned_banner_max_text_rows(33), Some(10));
-
-        for h in 5..=100 {
-            let max_text = compute_pinned_banner_max_text_rows(h).unwrap();
-            let banner_h = max_text as u16 + 1;
-            assert!(max_text >= 1, "height {h} must allow >= 1 text row");
-            assert!(
-                h - banner_h >= 3,
-                "height {h} must preserve >= 3 message rows (banner_h={banner_h})"
-            );
-            if h >= 6 {
-                assert!(
-                    banner_h <= h / 3,
-                    "height {h} must cap banner_h ({banner_h}) at <= h/3 ({})",
-                    h / 3
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn wrap_styled_spans_preserves_styles_word_boundaries_and_unicode_width() {
-        let base = Style::default().fg(Color::Gray);
-
-        // Cross-span word `(@lead),` stays intact across style transitions and wraps cleanly.
-        let spans = inline_md("Ask (@lead), about **sticky** `pinned_summary`", base);
-        let wrapped = wrap_styled_spans(spans, 14);
-        let texts: Vec<String> = wrapped.iter().map(|l| spans_text(&l.spans)).collect();
-        assert_eq!(
-            texts,
-            vec!["Ask (@lead),", "about sticky", "pinned_summary"]
-        );
-        for line in &wrapped {
-            assert!(line.width() <= 14, "line overflowed 14 cols: {line:?}");
-        }
-        assert!(wrapped[0].spans.iter().any(|s| {
-            s.content == "@lead"
-                && s.style.fg == Some(Color::Cyan)
-                && s.style.add_modifier.contains(Modifier::BOLD)
-        }));
-        assert!(wrapped[1].spans.iter().any(|s| {
-            s.content == "sticky"
-                && s.style.fg == Some(Color::White)
-                && s.style.add_modifier.contains(Modifier::BOLD)
-        }));
-        assert!(
-            wrapped[2]
-                .spans
-                .iter()
-                .any(|s| s.content == "pinned_summary" && s.style.fg == Some(Color::Yellow))
-        );
-
-        // Leading indentation at start of a logical line is preserved while soft-wrap drops spaces.
-        let indented = wrap_styled_spans(inline_md("  - item one two", base), 10);
-        let indented_texts: Vec<String> = indented.iter().map(|l| spans_text(&l.spans)).collect();
-        assert_eq!(indented_texts, vec!["  - item", "one two"]);
-
-        // Oversized unbreakable token hard-breaks inline after `"Pinned: "` instead of orphaning it.
-        let mut url_spans = vec![Span::styled(
-            "Pinned: ",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )];
-        url_spans.extend(inline_md(
-            "https://example.com/very/long/path/without/spaces",
-            base,
-        ));
-        let url_wrapped = wrap_styled_spans(url_spans, 20);
-        assert!(url_wrapped.len() >= 3);
-        assert_eq!(spans_text(&url_wrapped[0].spans), "Pinned: https://exam");
-        for line in &url_wrapped {
-            assert!(line.width() <= 20, "oversized word overflowed: {line:?}");
-        }
-
-        // Wide CJK/emoji, tabs -> spaces, control chars stripped, and combining marks stay attached.
-        let unicode_spans = vec![Span::styled("A\t日本語🚀\x07 e\u{0301}e\u{0301}", base)];
-        let unicode_wrapped = wrap_styled_spans(unicode_spans, 6);
-        for line in &unicode_wrapped {
-            assert!(line.width() <= 6, "unicode line overflowed: {line:?}");
-            let text = spans_text(&line.spans);
-            assert!(!text.contains('\t'));
-            assert!(!text.contains('\x07'));
-        }
-        let combining =
-            wrap_styled_spans(vec![Span::styled("e\u{0301}e\u{0301}e\u{0301}", base)], 2);
-        let comb_texts: Vec<String> = combining.iter().map(|l| spans_text(&l.spans)).collect();
-        assert_eq!(comb_texts, vec!["e\u{0301}e\u{0301}", "e\u{0301}"]);
-
-        // Blank input emits a single empty line.
-        let blank = wrap_styled_spans(vec![Span::styled("   ", base)], 10);
-        assert_eq!(blank.len(), 1);
-        assert_eq!(spans_text(&blank[0].spans), "");
-    }
-
-    #[test]
-    fn truncate_line_with_ellipsis_preserves_styles_and_wide_char_bounds() {
-        let base = Style::default().fg(Color::Gray);
-        let bold = Style::default()
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD);
-
-        // Multi-span full-width truncation preserves per-span styles.
-        let line = Line::from(vec![
-            Span::styled("Pinned: ", Style::default().fg(Color::Yellow)),
-            Span::styled("important", bold),
-            Span::styled(" details", base),
-        ]);
-        let truncated = truncate_line_with_ellipsis(line, 15, base);
-        assert_eq!(spans_text(&truncated.spans), "Pinned: import…");
-        assert!(truncated.width() <= 15);
-        assert!(
-            truncated
-                .spans
-                .iter()
-                .any(|s| s.content == "Pinned: " && s.style.fg == Some(Color::Yellow))
-        );
-        assert!(
-            truncated
-                .spans
-                .iter()
-                .any(|s| s.content == "import" && s.style == bold)
-        );
-
-        // Wide CJK boundary must break cleanly without overflowing `max_width`.
-        let cjk = truncate_line_with_ellipsis(Line::from(Span::styled("ab日本語", base)), 4, base);
-        assert_eq!(spans_text(&cjk.spans), "ab…");
-        assert!(cjk.width() <= 4);
-
-        // Combining mark on rejected base char must NOT orphan onto preceding char.
-        let rejected_comb =
-            truncate_line_with_ellipsis(Line::from(Span::styled("abe\u{0301}z", base)), 3, base);
-        assert_eq!(spans_text(&rejected_comb.spans), "ab…");
-        assert!(rejected_comb.width() <= 3);
-
-        // Combining mark on kept base char stays attached.
-        let kept_comb =
-            truncate_line_with_ellipsis(Line::from(Span::styled("a\u{0301}bc", base)), 2, base);
-        assert_eq!(spans_text(&kept_comb.spans), "a\u{0301}…");
-        assert!(kept_comb.width() <= 2);
-
-        // Shorter-than-width line still receives `…` (multi-line cap truncation) and trims trailing spaces.
-        let short =
-            truncate_line_with_ellipsis(Line::from(Span::styled("Short line   ", base)), 20, base);
-        assert_eq!(spans_text(&short.spans), "Short line…");
-        assert!(short.width() <= 20);
-
-        // Narrow widths (4, 1, 0).
-        let w4 = truncate_line_with_ellipsis(Line::from(Span::styled("abcdef", base)), 4, base);
-        assert_eq!(spans_text(&w4.spans), "abc…");
-        assert_eq!(w4.width(), 4);
-        let w1 = truncate_line_with_ellipsis(Line::from(Span::styled("abcdef", base)), 1, base);
-        assert_eq!(spans_text(&w1.spans), "…");
-        assert_eq!(w1.width(), 1);
-        let w0 = truncate_line_with_ellipsis(Line::from(Span::styled("abcdef", base)), 0, base);
-        assert_eq!(spans_text(&w0.spans), "");
-    }
-
-    #[test]
-    fn build_pinned_summary_lines_caps_height_truncates_with_ellipsis_and_preserves_divider() {
-        // 1. Short summary: no ellipsis, Yellow+BOLD `Pinned: `, divider at end.
-        let short = build_pinned_summary_lines("Plan **approved** by @lead", 40, 4);
-        assert_eq!(short.len(), 2);
-        assert_eq!(
-            spans_text(&short[0].spans),
-            "Pinned: Plan approved by @lead"
-        );
-        assert!(!spans_text(&short[0].spans).ends_with('…'));
-        assert_eq!(short[0].spans[0].content, "Pinned: ");
-        assert_eq!(short[0].spans[0].style.fg, Some(Color::Yellow));
-        assert!(
-            short[0].spans[0]
-                .style
-                .add_modifier
-                .contains(Modifier::BOLD)
-        );
-        assert_eq!(spans_text(&short[1].spans), "─".repeat(40));
-
-        // 2. Exact-fit multi-line Markdown summary (header + 2 rendered lines == max_text_rows 3):
-        //    renders block Markdown cleanly with no ellipsis.
-        let exact = build_pinned_summary_lines("Line one\n  - Line two", 30, 3);
-        assert_eq!(exact.len(), 4);
-        assert_eq!(spans_text(&exact[0].spans), "Pinned:");
-        assert_eq!(spans_text(&exact[1].spans), "  Line one");
-        assert_eq!(spans_text(&exact[2].spans), "  • Line two");
-        assert!(!spans_text(&exact[2].spans).ends_with('…'));
-        assert_eq!(spans_text(&exact[3].spans), "─".repeat(30));
-
-        // 3. Long multi-line overflow with Markdown: capped at max_text_rows + 1, ends with `…`,
-        //    preserves divider, and never leaves raw `**` or `` ` `` delimiters.
-        let long_summary = "T-22 **sticky** `pinned_summary` banner\n  - First bullet item\n  - Second bullet item\n  - Third bullet item";
-        let capped = build_pinned_summary_lines(long_summary, 32, 2);
-        assert_eq!(capped.len(), 3);
-        assert!(capped[0].width() <= 32);
-        assert!(capped[1].width() <= 32);
-        let row1_text = spans_text(&capped[1].spans);
-        assert!(
-            row1_text.ends_with('…'),
-            "expected ellipsis on capped last row, got: {row1_text:?}"
-        );
-        for row in &capped[..2] {
-            let text = spans_text(&row.spans);
-            assert!(!text.contains("**"), "raw `**` leaked in: {text:?}");
-            assert!(!text.contains('`'), "raw backtick leaked in: {text:?}");
-        }
-        assert_eq!(spans_text(&capped[2].spans), "─".repeat(32));
-
-        // 4. Single-row cap on multi-line Markdown collapses first rendered line inline after
-        //    `Pinned: ` so tiny heights never show a bare `Pinned:…` label.
-        let tiny_multi = build_pinned_summary_lines("## Build Status\n- [x] Done", 32, 1);
-        assert_eq!(tiny_multi.len(), 2);
-        let tiny_row = spans_text(&tiny_multi[0].spans);
-        assert_eq!(tiny_row, "Pinned: Build Status…");
-        assert!(tiny_multi[0].width() <= 32);
-        assert_eq!(spans_text(&tiny_multi[1].spans), "─".repeat(32));
-    }
-
-    #[test]
     fn render_header_excludes_icebox_tickets_from_pipeline_counts() {
         let mut app = App::new(None, None);
         let mk_ticket = |id: &str, status: &str| crate::board::Ticket {
@@ -4873,10 +4625,10 @@ mod tests {
             mk_ticket("T-8", "closed"),
         ];
         let txt = buffer_to_string(&render_app_buffer(&app, 120, 24));
-        let header = txt.lines().next().unwrap_or("");
+        let builds_top = txt.lines().nth(1).unwrap_or("");
         assert!(
-            header.contains("1 active · 2 queued · 1 triage"),
-            "expected header to exclude icebox/done/closed, got: {header:?}"
+            builds_top.contains("1 active · 2 queued · 1 triage"),
+            "expected Builds top border to exclude icebox/done/closed, got: {builds_top:?}"
         );
     }
 
@@ -6185,8 +5937,20 @@ mod tests {
     fn render_input_only(app: &App, area: Rect) -> (String, HitRegions) {
         let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
         let mut hits = HitRegions::default();
+        let border_style = Style::default().fg(Color::DarkGray);
         terminal
-            .draw(|frame| render_director_input(frame, area, app, &mut hits))
+            .draw(|frame| {
+                render_inline_general_composer(
+                    frame,
+                    area,
+                    app,
+                    &mut hits,
+                    area.x,
+                    border_style,
+                    area.x.saturating_add(area.width.saturating_sub(1)),
+                    border_style,
+                );
+            })
             .unwrap();
         (buffer_to_string(terminal.backend().buffer()), hits)
     }
@@ -6206,7 +5970,7 @@ mod tests {
         let (buf, hits, cursor) = render_with_hits(&app, 120, 30);
         let pane = hits.director_input_pane.unwrap();
         assert_eq!(pane.height, base_h + 1, "strip adds exactly one row");
-        let strip_y = pane.y + pane.height - 2;
+        let strip_y = pane.y + pane.height - 1;
 
         let (chip_x, chip_y) = find_substring_pos(&buf, "[image-1.png ×]").expect("chip rendered");
         assert_eq!(chip_y, strip_y, "chip sits on the bottom inner row");
@@ -6250,8 +6014,8 @@ mod tests {
         assert!(txt.contains("[image-1.png ×]"), "{txt}");
         assert!(txt.contains("+3 more"), "{txt}");
         assert_eq!(hits.attachment_remove.len(), 1);
-        // Image-only draft counts as a draft when unfocused.
-        assert!(txt.contains("Message @director (draft)"), "{txt}");
+        // Image-only draft counts as a draft when unfocused (shown on the composer divider).
+        assert!(txt.contains("├─ draft ─"), "{txt}");
     }
 
     #[test]
@@ -6261,8 +6025,8 @@ mod tests {
         app.composer.add_attachment(pending_png("a.png")).unwrap();
         app.composer.add_attachment(pending_png("b.png")).unwrap();
 
-        // 3-row box: one inner row, no room for the strip.
-        let (txt, hits) = render_input_only(&app, Rect::new(0, 0, 60, 3));
+        // 2-row inline composer: 1 divider + 1 text row, no room for the strip.
+        let (txt, hits) = render_input_only(&app, Rect::new(0, 0, 60, 2));
         assert!(txt.contains("(+2 img)"), "{txt}");
         assert!(hits.attachment_remove.is_empty());
         assert!(txt.contains("> hi"), "{txt}");

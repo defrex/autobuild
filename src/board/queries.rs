@@ -3246,6 +3246,18 @@ impl Board {
         Ok(out)
     }
 
+    pub fn list_active_wakes(&self, target: &str) -> Result<Vec<Wake>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT * FROM wakes WHERE status IN ('pending', 'running') AND target = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![target], row_to_wake)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     pub fn claim_wakes_for_target(&mut self, target: &str) -> Result<Vec<Wake>> {
         let tx = self.write_tx()?;
         let mut stmt = tx.prepare(

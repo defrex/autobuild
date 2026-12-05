@@ -198,6 +198,20 @@ impl Session {
         let slot = session_slot();
         let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
         let root = fixture.repo_root().to_path_buf();
+        // Activate a claimed `#general` reply wake so the inline pulsing `● director is replying…`
+        // dot is live from frame 1 for color-probe sampling (without adding a user message).
+        {
+            let board = Board::open(&board_db_path(&root)).unwrap();
+            let latest_id = board.latest_message_id("general").unwrap().max(1);
+            board
+                .conn()
+                .execute(
+                    "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at, claimed_by_turn_id)
+                     VALUES ('director', 'user_message', 'general', ?1, 'running', '2026-01-15T12:00:00Z', 'trn_fix_director_live')",
+                    [latest_id],
+                )
+                .unwrap();
+        }
 
         let (master, slave) = open_pty();
 
@@ -332,9 +346,9 @@ impl Session {
         self.wait_for(QUERIES, ms(5000))
     }
 
-    /// First frame: the Briefing pane title has been drawn.
+    /// First frame: the `#general` pane title has been drawn.
     fn first_frame(&self) -> Instant {
-        self.wait_for(b"Briefing", ms(5000))
+        self.wait_for(b"#general", ms(5000))
     }
 
     /// Truecolor foregrounds of every `●` drawn, with read timestamps.
@@ -561,7 +575,7 @@ fn s3_silent_terminal_lone_user_esc() {
     sleep_ms(200);
     s.type_keys(&[b"i", b"llo", b"\r"], 20);
     s.assert_post(f, SEG_T, "S3");
-    s.quit(b"q");
+    s.quit(CTRL_C);
     s.assert_body("hello", "S3");
 }
 
@@ -731,7 +745,7 @@ fn s11_no_truecolor_never_probes() {
     s.first_frame();
     s.type_keys(&[b"i", b"hello", b"\r"], 20);
     sleep_ms(300);
-    s.quit(b"q");
+    s.quit(CTRL_C);
     s.assert_body("hello", "S11");
     let (bytes, _) = s.output();
     let has = |n: &[u8]| bytes.windows(n.len()).any(|w| w == n);
@@ -752,7 +766,7 @@ fn s12_dump_frame_never_probes() {
     sleep_ms(100);
     let (bytes, _) = s.output();
     assert!(!bytes.contains(&0x1b), "S12: escape bytes in dump");
-    assert!(String::from_utf8_lossy(&bytes).contains("Briefing"));
+    assert!(String::from_utf8_lossy(&bytes).contains("#general"));
 }
 
 fn main_screen_gap_scenario(first: &[u8], rest: &[u8], ctx: &str) {
@@ -867,7 +881,7 @@ fn s15_no_color_never_probes() {
     s.first_frame();
     s.type_keys(&[b"i", b"hello", b"\r"], 20);
     sleep_ms(300);
-    s.quit(b"q");
+    s.quit(CTRL_C);
     s.assert_body("hello", "S15");
     let (bytes, _) = s.output();
     let has = |n: &[u8]| bytes.windows(n.len()).any(|w| w == n);
@@ -1097,7 +1111,7 @@ fn k1_kitty_shift_enter_inserts_newline() {
     assert_not_submitted(&s, before, "K1");
     s.write(b"\r");
     sleep_ms(300);
-    s.quit(b"q");
+    s.quit(CTRL_C);
     s.assert_body("ab\ncd", "K1");
 }
 
@@ -1111,7 +1125,7 @@ fn k2_mid_line_shift_enter_with_num_lock_state() {
         20,
     );
     sleep_ms(300);
-    s.quit(b"q");
+    s.quit(CTRL_C);
     s.assert_body("ab\ncd", "K2");
 }
 
@@ -1126,7 +1140,7 @@ fn k3_modify_other_keys_shift_enter_is_dropped_harmlessly() {
     assert_not_submitted(&s, before, "K3");
     s.write(b"\r");
     sleep_ms(300);
-    s.quit(b"q");
+    s.quit(CTRL_C);
     s.assert_body("abcd", "K3");
 }
 
@@ -1151,7 +1165,7 @@ fn k4_newline_fallbacks_in_legacy_and_kitty_forms() {
         20,
     );
     sleep_ms(300);
-    s.quit(b"q");
+    s.quit(CTRL_C);
     s.assert_body("a\nb\nc\nd\ne", "K4");
 }
 

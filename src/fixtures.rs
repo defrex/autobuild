@@ -348,6 +348,15 @@ fn populate_showcase(
         "Roughly **2 KB** average, ~200 failures/day worst case (`<12 MB` over 30d). Want me to tell `lead:t-103` to proceed with **30d**?",
         &[],
     )?;
+    // Mark `_gen_msg_2`'s wake as already answered by `_gen_msg_3` so startup starts
+    // quiet even while `trn_fix_director_live` runs background work.
+    let prior_general_wakes: Vec<i64> = board
+        .list_active_wakes("director")?
+        .into_iter()
+        .filter(|w| w.channel_id.as_deref() == Some("general"))
+        .map(|w| w.id)
+        .collect();
+    board.complete_wakes(&prior_general_wakes)?;
 
     // --- 0. Integration branch: t-105-observability-v2 (collects t-100, t-101, t-102) ---
     let t_integ = svc.ticket_create(
@@ -1722,6 +1731,7 @@ fn spawn_simulator(
             let mut step_index: i64 = 10;
             let mut posted_msgs: usize = 0;
             let mut phase_switches: usize = 0;
+            let mut replying_general_wakes: Option<(Vec<i64>, usize)> = None;
 
             loop {
                 let (lock, cvar) = &*stop;
@@ -1828,6 +1838,46 @@ fn spawn_simulator(
                                 ..PostOptions::default()
                             },
                         );
+                    }
+                }
+
+                // Simulate the Director claiming and answering any new `#general` message
+                // posted interactively during a fixture session:
+                // pending (`waiting for director…`) -> running (`director is replying…`) -> reply.
+                if let Ok(mut board) = Board::open(&db_path) {
+                    if let Some((ref wids, started_tick)) = replying_general_wakes {
+                        if tick >= started_tick + 2 {
+                            let _ = board.post_message(
+                                "general",
+                                None,
+                                "director",
+                                "Got it — noted and routing that now *(fixture reply)*.",
+                                &[],
+                            );
+                            let _ = board.complete_wakes(wids);
+                            replying_general_wakes = None;
+                        }
+                    } else if let Ok(active_wakes) = board.list_active_wakes("director") {
+                        let pending_ids: Vec<i64> = active_wakes
+                            .into_iter()
+                            .filter(|w| {
+                                w.status == "pending"
+                                    && w.channel_id.as_deref() == Some("general")
+                                    && w.message_id.is_some()
+                            })
+                            .map(|w| w.id)
+                            .collect();
+                        if !pending_ids.is_empty() {
+                            for wid in &pending_ids {
+                                let _ = board.conn().execute(
+                                    "UPDATE wakes
+                                     SET status = 'running', claimed_by_turn_id = 'trn_fix_director_live'
+                                     WHERE id = ?1",
+                                    params![wid],
+                                );
+                            }
+                            replying_general_wakes = Some((pending_ids, tick));
+                        }
                     }
                 }
             }

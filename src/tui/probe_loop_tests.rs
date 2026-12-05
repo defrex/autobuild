@@ -792,10 +792,9 @@ fn c2_esc_gap_cancels_composer_then_reply_is_consumed() {
     h.send(100, b"\x1b");
     h.send(300, &CY_BEL[1..]);
     h.run_until(400);
-    assert_eq!(
-        h.app.focus,
-        FocusPane::Builds,
-        "leaked Esc cancelled composer"
+    assert!(
+        h.app.tabs_focused,
+        "leaked Esc moved focus from composer to tab bar"
     );
     assert_eq!(h.draft(), "ab", "draft kept");
     assert_eq!(h.app.pulse_palette, PALETTE_DC);
@@ -822,10 +821,10 @@ fn c3_mid_header_gap_split_cancels_and_released_bracket_zooms_gantt_out() {
     h.send(100, b"]4;");
     h.send(300, b"6;rgb:1e1e/6464/c8c8\x07");
     h.run_until(400);
-    assert_eq!(h.app.focus, FocusPane::Builds);
+    assert!(h.app.tabs_focused);
     assert_eq!(h.draft(), "ab");
-    // N1: the released `]` reaches the main screen with Builds focused.
-    assert_eq!(h.app.gantt_window, GanttWindow::Minutes(30));
+    // Esc moved focus to tabs, so the released `]` does not zoom the Gantt out.
+    assert_eq!(h.app.gantt_window, GanttWindow::Minutes(15));
     assert_eq!(h.app.pulse_palette, PALETTE_DC);
 }
 
@@ -892,9 +891,9 @@ fn c7_main_screen_esc_gap_bracket_zooms_out_without_opening_modal() {
     h.send(100, b"\x1b");
     h.send(300, b"]~~");
     h.run_until(400);
-    assert_eq!(h.app.gantt_window, GanttWindow::Minutes(30));
+    assert!(h.app.tabs_focused);
+    assert_eq!(h.app.gantt_window, GanttWindow::Minutes(15));
     assert!(!h.app.feeds_open);
-    assert_eq!(h.app.focus, FocusPane::Builds);
 }
 
 // --- C8–C10: paste / Ctrl+V while a reply is in flight (T-57) ----------------------------
@@ -995,7 +994,7 @@ fn c10_paste_and_ctrl_v_during_holding() {
         h.send(100, b"\x1b");
         h.src.schedule(120, ev.clone());
         h.run_until(300);
-        assert_eq!(h.app.focus, FocusPane::Builds, "{ev:?}: Esc applied first");
+        assert!(h.app.tabs_focused, "{ev:?}: Esc applied first");
         assert_eq!(h.draft(), "ab", "{ev:?}");
         assert!(!h.ingest.busy(), "{ev:?}: nothing submitted");
         assert_eq!(h.app.status_notice, None, "{ev:?}");

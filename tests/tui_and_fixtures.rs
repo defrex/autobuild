@@ -373,19 +373,18 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
     let child_row = builds_line("├─T-4 Incremental transcript");
     assert!(child_row.contains('…'), "{child_row}");
     assert!(!frame_120.contains("t-102-streaming-log-tailer"));
-    assert!(frame_120.contains("Briefing"));
+    assert!(frame_120.contains("Dashboard"));
+    assert!(frame_120.contains("Feeds"));
     assert!(frame_120.contains("NEEDS YOUR INPUT"));
-    // Presence sits on the chat pane's bottom-left border (active in showcase); Briefing has plain title.
-    assert!(frame_120.contains("┌ Briefing ─"));
-    assert!(frame_120.contains("Updated "));
-    assert!(frame_120.contains("┌ @director ─"));
-    assert!(!frame_120.contains("@director · ○"));
-    assert!(!frame_120.contains("@director · ●"));
-    assert!(frame_120.contains("└ ● working ─"));
+    // Unified `#general` frame with `Pinned · HH:MM` on the right and no background working badge.
+    assert!(frame_120.contains("┌ #general ─"));
+    assert!(frame_120.contains("Pinned · "));
+    assert!(!frame_120.contains("┌ Briefing ─"));
+    assert!(!frame_120.contains("┌ @director ─"));
+    assert!(!frame_120.contains("● working"));
     assert!(!frame_120.contains("last seen"));
-    assert!(!frame_120.contains("@director ("));
 
-    // Scripted keys at 80x24: `j,Tab` changes build selection and moves focus to Briefing (stacked vertically on narrow width).
+    // Scripted keys at 80x24: `j,Tab` changes build selection and moves focus to `#general` (stacked vertically on narrow width).
     let out_80 = build_isolated_ab_command_from_env(
         non_git.path(),
         &[
@@ -407,7 +406,7 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
         String::from_utf8_lossy(&out_80.stderr)
     );
     let frame_80 = String::from_utf8(out_80.stdout).unwrap();
-    assert!(frame_80.contains(" Briefing"));
+    assert!(frame_80.contains("Pinned · "));
     assert!(!frame_80.contains("[*] "));
     assert_ne!(frame_120, frame_80);
 
@@ -506,11 +505,11 @@ fn fixture_dump_frame_is_byte_identical_across_processes() {
         a
     };
 
-    // Default frame: Briefing pinned summary and chat lines render at the fixed clock
+    // Default frame: `#general` pinned summary and chat lines render at the fixed clock
     // (FIXTURE_FIXED_NOW = 2026-01-15T12:00:30Z, TZ=UTC).
     let home = assert_identical(None);
     assert!(home.contains("[FIXTURE: showcase]"), "{home}");
-    assert!(home.contains("Updated 12:00"), "{home}");
+    assert!(home.contains("Pinned · 12:00"), "{home}");
     assert!(home.contains("11:46 director"), "{home}");
     assert!(home.contains("-15m"), "{home}");
 
@@ -891,7 +890,7 @@ fn dump_frame_never_probes_clipboard_tools() {
         String::from_utf8_lossy(&out.stderr)
     );
     let frame = String::from_utf8(out.stdout).unwrap();
-    assert!(frame.contains("Sent to @director"), "{frame}");
+    assert!(frame.contains("Sent to #general"), "{frame}");
     assert!(
         !marker.exists(),
         "headless render probed clipboard tools: {}",
