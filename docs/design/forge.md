@@ -269,6 +269,7 @@ After the commit, the executor runs each owed step **once**, in order. Each step
 2. **`ticket`:** marks the linked ticket `done`, via the local Board or the external ticket adapter ([`design/tickets.md`](tickets.md) §4.2).
    - Adapter failures retry up to 3 attempts with `30s·2^(n-1)` backoff (`next_attempt_at`), then mark the step `failed` with a notice. They never roll back the landing.
    - CLI runs exhaust the remaining attempts inline.
+   - On adapter success, the response is converted to a mirrored ticket projection **before** publication, then the `ticket_state` CAS and the projection are written in the **same** guarded, claim-checked transaction. The projection is freshness-checked (`updated_at` not strictly older than the stored row), so a delayed response never overwrites a newer ticket-watch projection; a fenced or crashed executor publishes neither.
 3. **`refresh`:** best-effort local target ref refresh (§5.4 machinery, `RefreshOnly`) for remote landings on a remote-tracked target. Any ref move happens only after a guarded authorization tx (§5.1.5).
 4. **`parent`:** A6 parent integration sync (§5.1.6) when the target is an active parent Integration Branch.
 5. **`intake`:** announces each owed ticket that is still eligible against the **current** row and config. Once-only comes from the CAS.
@@ -287,7 +288,7 @@ When every step is settled, `completed_at` is set. A duplicate trigger on a **co
   - Supervisor startup reconciliation (after R1/R2, synchronously, and shutdown-aware);
   - the Supervisor **finalizer thread** (1s poll; honours `next_attempt_at` backoff);
   - any CLI retry (`ab merge complete`, `ab merge approve` on a merged build) or a duplicate `event.pr_merged`.
-- **Ownership-guarded writes (B3):** every Supervisor-originated forge-routing or finalization write verifies the Supervisor holder **inside** its transaction. A fenced Supervisor writes nothing. Destructive Git runs only after a guarded authorization tx that also renews the claim.
+- **Ownership-guarded writes (B3):** every Supervisor-originated forge-routing or finalization write verifies the Supervisor holder **inside** its transaction (each fence tx stamps its time only after taking the SQLite write lock, so claim and lease expiry are judged at the moment the fence runs). A fenced Supervisor writes nothing. Destructive Git runs only after a guarded authorization tx that also renews the claim.
   - **Residual window:** between the authorization tx and the Git child for the merged build's own worktree and branch. It is harmless: the build is merged, launches are refused (`BuildFinished`), and the effects are idempotent.
   - Parent writes are fenced differently (§5.1.6).
 
@@ -398,7 +399,7 @@ When `[forge].provider != "local"` and `<target_branch>` is not an active local 
 ---
 
 ### 5.5 Finalization Test Hooks (debug builds only)
-Release builds ignore these. They exist so subprocess tests can crash or pause the executor at a named `FinalizePoint` (`before_commit`, `after_commit`, `before_<step>`, `after_<step>`, `before_destructive_git_<step>`, `parent_after_git`, `before_parent_publish_<variant>`):
+Release builds ignore these. They exist so subprocess tests can crash or pause the executor at a named `FinalizePoint` (`before_commit`, `after_commit`, `before_<step>`, `after_<step>`, `before_destructive_git_<step>`, `parent_after_git`, `before_parent_publish_<variant>`, `before_ticket_publish`):
 - `AB_TEST_FINALIZE_ABORT_AT=<point>` kills the process with SIGKILL at `<point>` (no unwinding, destructors, atexit handlers or clean SQLite close).
 - `AB_TEST_FINALIZE_PAUSE_AT=<point>:<dir>` writes `<dir>/<pid>.paused` and waits for `<dir>/release`.
 - **Rule:** test-induced crashes must use SIGKILL, never abort/SIGABRT/SIGSEGV (those dump core and trigger desktop crash reporters).

@@ -54,6 +54,8 @@ pub enum FinalizePoint {
     ParentAfterGit,
     /// Immediately before either parent publish tx (`p_held` / `p_free`).
     BeforeParentPublish(&'static str),
+    /// After a successful external `ticket.update`, before the fenced ticket publish tx.
+    BeforeTicketPublish,
 }
 
 impl FinalizePoint {
@@ -67,6 +69,7 @@ impl FinalizePoint {
             Self::BeforeDestructiveGit(s) => format!("before_destructive_git_{}", s.as_str()),
             Self::ParentAfterGit => "parent_after_git".into(),
             Self::BeforeParentPublish(v) => format!("before_parent_publish_{v}"),
+            Self::BeforeTicketPublish => "before_ticket_publish".into(),
         }
     }
 }
@@ -780,19 +783,36 @@ impl Run<'_, '_> {
             let build_id = self.build.id.clone();
             match res {
                 Ok(res) => {
+                    // Convert first, then publish the projection in the SAME fenced
+                    // (supervisor + claim) transaction as the ticket CAS, freshness-checked so
+                    // a delayed response never overwrites a newer ticket-watch projection.
+                    let done = wire_ticket_to_board(
+                        res.ticket,
+                        &self.env.config.tickets.source,
+                        &self.env.config.base_branch,
+                    )
+                    .ok();
+                    fire(self.ctx.hooks.as_ref(), FinalizePoint::BeforeTicketPublish)?;
                     let r = self.guarded(|tx, now| {
-                        cas_step_tx(tx, &build_id, FinalizeStep::Ticket, STEP_PENDING, STEP_DONE)?;
+                        if !cas_step_tx(
+                            tx,
+                            &build_id,
+                            FinalizeStep::Ticket,
+                            STEP_PENDING,
+                            STEP_DONE,
+                        )? {
+                            // Another executor already published this step.
+                            return Ok(false);
+                        }
+                        if let Some(done) = &done {
+                            // Validation errors are raised before any write; a malformed
+                            // projection only skips the mirror refresh.
+                            let _ = Board::upsert_mirrored_ticket_fresh_in_tx(tx, done, now);
+                        }
                         complete_if_settled_tx(tx, &build_id, now)
                     })?;
                     if let Err(s) = r {
                         return Ok(StepResult::Stop(s));
-                    }
-                    if let Ok(done) = wire_ticket_to_board(
-                        res.ticket,
-                        &self.env.config.tickets.source,
-                        &self.env.config.base_branch,
-                    ) {
-                        let _ = self.board.upsert_mirrored_ticket(&done);
                     }
                     return Ok(StepResult::Advanced);
                 }

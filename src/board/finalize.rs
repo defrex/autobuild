@@ -723,8 +723,10 @@ impl Board {
         claim: &FinalizeClaim,
         f: impl FnOnce(&Transaction<'_>, &str) -> Result<T>,
     ) -> Result<StepTx<T>> {
-        let now = now_rfc3339();
         let tx = self.write_tx()?;
+        // Stamped under the write lock: claim/lease expiry must be judged against the time the
+        // fence actually runs, not a pre-lock time that a long lock wait made stale.
+        let now = now_rfc3339();
         if !supervisor_guard_tx(&tx, guard)? {
             return Ok(StepTx::Fenced);
         }

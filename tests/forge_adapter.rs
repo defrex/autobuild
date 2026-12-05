@@ -1050,6 +1050,176 @@ fn finalize_ticket_retry_and_failure_warning() {
     }
 }
 
+/// External-ticket repo whose `ext` build committed its finalization (crash right after commit),
+/// leaving `ticket_state = pending` for the executor under test.
+fn external_ticket_build_after_commit() -> (TempDir, PathBuf, String) {
+    use autobuild::finalize::FinalizePoint;
+    let ticket_script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_ticket_adapter.py");
+    let tmp = init_temp_repo("main");
+    let root = tmp.path().to_path_buf();
+    let state = root.join("tickets.json");
+    let cmd = vec![
+        "python3".to_string(),
+        ticket_script.display().to_string(),
+        "--state-file".to_string(),
+        state.display().to_string(),
+    ];
+    write_config(
+        &root,
+        &format!(
+            "base_branch = \"main\"\n[tickets]\nsource = \"command\"\ncommand = {}\n[verify]\ncommands = [\"true\"]\n",
+            toml_string_array(&cmd)
+        ),
+    );
+    let d = svc(&root, "director", None);
+    d.init(false).unwrap();
+    let t = d.ticket_create("Feature", "Spec", "ready", None).unwrap();
+    d.build_start(&t.id, Some("ext"), None).unwrap();
+    commit_and_verify(&d, "ext");
+    merge_with_hooks(&root, "ext", Some(crash_at(FinalizePoint::AfterCommit))).unwrap_err();
+    assert_eq!(journal(&root, "ext").ticket_state, "pending");
+    (tmp, root, t.id)
+}
+
+fn supervisor_ctx<'a>(
+    holder: &str,
+    gate: &'a autobuild::finalize::CliGate,
+    hooks: autobuild::finalize::FinalizeHooks,
+) -> autobuild::finalize::FinalizeCtx<'a> {
+    autobuild::finalize::FinalizeCtx {
+        guard: Some(holder.into()),
+        claimant: autobuild::finalize::Claimant::Supervisor {
+            holder: holder.into(),
+        },
+        cleaner: gate,
+        stop: None,
+        hooks: Some(hooks),
+        respect_backoff: false,
+        ticket_inline_retries: false,
+    }
+}
+
+/// Review #1508 finding 3: the ticket step publishes the adapter's projection in the same fenced,
+/// freshness-checked transaction as its CAS. A newer ticket-watch projection that lands while the
+/// `ticket.update` response is in flight is never overwritten.
+#[test]
+fn finalize_ticket_publish_never_overwrites_newer_watch_state() {
+    use autobuild::finalize::{CliGate, FinalizeEnv, FinalizePoint, run_finalization};
+    use std::sync::Arc;
+
+    let (_tmp, root, tid) = external_ticket_build_after_commit();
+    insert_supervisor_lease(&root, "sup-A");
+    let root_h = root.clone();
+    let tid_h = tid.clone();
+    let newer: autobuild::finalize::FinalizeHooks = Arc::new(move |p: &FinalizePoint| {
+        if *p == FinalizePoint::BeforeTicketPublish {
+            let mut b = board(&root_h);
+            let mut t = b.get_ticket(&tid_h).unwrap().unwrap();
+            t.title = "Renamed upstream (newer watch event)".into();
+            t.updated_at = "2099-01-01T00:00:00Z".into();
+            b.upsert_mirrored_ticket(&t).unwrap();
+        }
+        Ok(())
+    });
+    let cfg = autobuild::config::Config::load(&root).unwrap();
+    let gate = CliGate;
+    let ctx = supervisor_ctx("sup-A", &gate, newer);
+    let mut b = board(&root);
+    run_finalization(
+        &mut b,
+        FinalizeEnv {
+            repo_root: &root,
+            config: &cfg,
+        },
+        "ext",
+        &ctx,
+    )
+    .unwrap();
+    let j = journal(&root, "ext");
+    assert_eq!(j.ticket_state, "done");
+    assert!(j.is_complete());
+    let t = board(&root).get_ticket(&tid).unwrap().unwrap();
+    assert_eq!(t.title, "Renamed upstream (newer watch event)");
+    assert_eq!(t.updated_at, "2099-01-01T00:00:00Z");
+}
+
+/// Review #1508 finding 3: a Supervisor takeover between `ticket.update` and publication leaves
+/// both the step and the mirrored projection untouched; the new owner publishes once.
+#[test]
+fn finalize_ticket_publish_is_fenced_by_takeover() {
+    use autobuild::finalize::{CliGate, FinalizeEnv, FinalizePoint, RunStatus, run_finalization};
+    use std::sync::Arc;
+
+    let (_tmp, root, tid) = external_ticket_build_after_commit();
+    insert_supervisor_lease(&root, "sup-A");
+    let before = board(&root).get_ticket(&tid).unwrap().unwrap();
+    let root_h = root.clone();
+    let swap: autobuild::finalize::FinalizeHooks = Arc::new(move |p: &FinalizePoint| {
+        if *p == FinalizePoint::BeforeTicketPublish {
+            insert_supervisor_lease(&root_h, "sup-B");
+        }
+        Ok(())
+    });
+    let cfg = autobuild::config::Config::load(&root).unwrap();
+    let gate = CliGate;
+    let ctx = supervisor_ctx("sup-A", &gate, swap);
+    let mut b = board(&root);
+    let out = run_finalization(
+        &mut b,
+        FinalizeEnv {
+            repo_root: &root,
+            config: &cfg,
+        },
+        "ext",
+        &ctx,
+    )
+    .unwrap();
+    assert_eq!(out.status, RunStatus::Fenced);
+    assert_eq!(journal(&root, "ext").ticket_state, "pending");
+    let after = board(&root).get_ticket(&tid).unwrap().unwrap();
+    assert_eq!(after, before, "the fenced executor wrote no projection");
+
+    assert_eq!(run_supervisor_pass(&root, "sup-B"), 1);
+    let j = journal(&root, "ext");
+    assert_eq!(j.ticket_state, "done");
+    assert!(j.is_complete());
+    let published = board(&root).get_ticket(&tid).unwrap().unwrap();
+    assert_eq!(published.status, "done");
+    assert_ne!(
+        published.updated_at, before.updated_at,
+        "the new owner published the adapter projection"
+    );
+}
+
+/// Review #1508 non-blocking: fence transactions stamp `now` after taking the write lock, so a
+/// claim that expires while the executor waits on the lock is judged expired.
+#[test]
+fn finalize_step_tx_judges_claim_expiry_after_lock_wait() {
+    use autobuild::board::finalize::{FinalizeClaim, StepTx};
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("board.db");
+    let mut b = autobuild::board::Board::open_and_init(&db).unwrap();
+    let claim = FinalizeClaim {
+        slug: "x".into(),
+        token: "tok-1".into(),
+    };
+    assert!(b.acquire_lease(&claim.resource(), &claim.token, 1).unwrap());
+
+    let blocker = rusqlite::Connection::open(&db).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (tx_started, rx_started) = std::sync::mpsc::channel();
+    let worker = thread::spawn(move || {
+        tx_started.send(()).unwrap();
+        b.finalize_step_tx(None, &claim, |_, _| Ok(())).unwrap()
+    });
+    rx_started.recv().unwrap();
+    // Hold the write lock past the claim's expiry (busy_timeout is 5s).
+    thread::sleep(Duration::from_millis(2200));
+    blocker.execute_batch("COMMIT").unwrap();
+    assert_eq!(worker.join().unwrap(), StepTx::ClaimLost);
+}
+
 #[test]
 fn finalize_defers_cleanup_while_a_turn_is_open() {
     let (_tmp, root) = repo_with_build("feat");

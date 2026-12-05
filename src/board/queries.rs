@@ -1393,6 +1393,20 @@ impl Board {
         Ok(stored)
     }
 
+    /// Freshness-aware mirrored-ticket upsert inside a caller's transaction (finalization's
+    /// fenced ticket step): applies `ticket` unless the stored projection is strictly newer.
+    /// Returns `true` when the projection was written.
+    pub(crate) fn upsert_mirrored_ticket_fresh_in_tx(
+        tx: &Transaction<'_>,
+        ticket: &Ticket,
+        now: &str,
+    ) -> Result<bool> {
+        Ok(matches!(
+            Self::upsert_mirrored_ticket_tx(tx, ticket, true, now)?,
+            UpsertTxResult::Upserted { .. }
+        ))
+    }
+
     /// Upserts an external-adapter mirrored ticket projection only if its RFC 3339 `updated_at`
     /// timestamp is not strictly older than the stored mirrored row's `updated_at`.
     ///
