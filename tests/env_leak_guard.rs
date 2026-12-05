@@ -25,10 +25,17 @@ fn ab_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ab"))
 }
 
-/// A `git` command with no inherited `AB_*`, global/system config, or repository overrides.
+/// Leading `git` args for every helper invocation. Git may spawn a detached
+/// `git maintenance run --auto` after `commit`; that background writer can mutate
+/// `.git` after the helper returns and race a `snapshot_tree` baseline/compare.
+const GIT_NO_AUTO_MAINTENANCE: [&str; 2] = ["-c", "maintenance.auto=false"];
+
+/// A `git` command with no inherited `AB_*`, global/system config, repository overrides,
+/// or background auto-maintenance.
 fn git(dir: &Path, args: &[&str]) {
     let out = support::sanitized_command("git")
         .current_dir(dir)
+        .args(GIT_NO_AUTO_MAINTENANCE)
         .args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -53,6 +60,7 @@ fn git(dir: &Path, args: &[&str]) {
 fn git_stdout(dir: &Path, args: &[&str]) -> String {
     let out = support::sanitized_command("git")
         .current_dir(dir)
+        .args(GIT_NO_AUTO_MAINTENANCE)
         .args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
