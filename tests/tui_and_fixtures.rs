@@ -472,6 +472,78 @@ fn fixture_dump_frame_works_outside_git_and_isolates_decoy_repo() {
     );
 }
 
+/// T-47: headless `--fixture --dump-frame` uses a fixed clock shared by the fixture builder
+/// and the renderer, so dumps from separate processes are byte-identical. Covers the default
+/// frame, an opened agent feed (`RUNNING · elapsed` + HH:MM chat lines), and clock-sensitive
+/// zoom/pan key replay, and asserts fixed-time evidence rather than mere equality.
+#[test]
+fn fixture_dump_frame_is_byte_identical_across_processes() {
+    let workdir = TempDir::new().unwrap();
+    let env: Vec<(&str, &OsStr)> = vec![("TZ", OsStr::new("UTC"))];
+    let dump = |keys: Option<&str>| -> String {
+        let mut args = vec!["ui", "--fixture", "--no-sim", "--dump-frame", "160x50"];
+        if let Some(k) = keys {
+            args.extend(["--keys", k]);
+        }
+        let out =
+            build_isolated_ab_command_from_env(workdir.path(), &args, std::env::vars_os(), &env)
+                .output()
+                .unwrap();
+        assert!(
+            out.status.success(),
+            "ab {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let assert_identical = |keys: Option<&str>| -> String {
+        let a = dump(keys);
+        let b = dump(keys);
+        assert_eq!(
+            a, b,
+            "separate-process dumps differ for keys {keys:?}:\n--- a ---\n{a}\n--- b ---\n{b}"
+        );
+        a
+    };
+
+    // Default frame: Briefing pinned summary and chat lines render at the fixed clock
+    // (FIXTURE_FIXED_NOW = 2026-01-15T12:00:30Z, TZ=UTC).
+    let home = assert_identical(None);
+    assert!(home.contains("[FIXTURE: showcase]"), "{home}");
+    assert!(home.contains("Updated 12:00"), "{home}");
+    assert!(home.contains("11:46 director"), "{home}");
+    assert!(home.contains("-15m"), "{home}");
+
+    // Agent feed for the live coder turn (first AGENTS entry after 17 channels).
+    let agent_keys = format!("f{}", ",j".repeat(17));
+    let agent = assert_identical(Some(&agent_keys));
+    assert!(
+        agent.contains("@coder:t-102-streaming-log-tailer [RUNNING · 05:30"),
+        "agent feed must be open with fixed-clock elapsed:\n{agent}"
+    );
+    assert!(
+        agent.contains("runner: agy · model: gemini-2.5-pro"),
+        "{agent}"
+    );
+    assert!(
+        agent.contains("● @director                00:00"),
+        "{agent}"
+    );
+
+    // Clock-sensitive key replay: zoom in to 5m then pan left twice (window -7m..-2m).
+    let zoomed = assert_identical(Some("[,Left,Left"));
+    let header = zoomed
+        .lines()
+        .find(|l| l.contains("BUILD") && l.contains("STATUS"))
+        .unwrap_or_else(|| panic!("missing Gantt header:\n{zoomed}"));
+    assert!(
+        header.contains("-7m") && header.trim_end().ends_with("-2m│"),
+        "{header}"
+    );
+    let zoomed_out = assert_identical(Some("]"));
+    assert!(zoomed_out.contains("-30m"), "{zoomed_out}");
+}
+
 #[test]
 fn dump_frame_against_real_initialized_board_renders_and_stays_read_only() {
     let repo = init_temp_git_repo();

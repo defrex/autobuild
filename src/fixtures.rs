@@ -15,13 +15,13 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use clap::ValueEnum;
 use rusqlite::params;
 use tempfile::TempDir;
 
 use crate::board::{
-    Attachment, Board, CommandResultRecord, PostOptions, TurnUsage, build_channel_id, now_rfc3339,
+    Attachment, Board, CommandResultRecord, PostOptions, TurnUsage, build_channel_id,
     turn_transcript_rel_path,
 };
 use crate::config::{CONFIG_FILE, artifacts_dir, board_db_path, worktrees_dir};
@@ -30,6 +30,23 @@ use crate::stream::{
     FOOTER_MARKER, STDOUT_LINE_PREFIX, STREAM_MARKER, TRANSCRIPT_FORMAT_V2,
     TRANSCRIPT_HEADER_PREFIX,
 };
+
+/// Fixed wall-clock instant used for headless `--fixture --dump-frame` renders so dumps
+/// from separate processes are byte-identical. The `:30` seconds keep the millisecond
+/// offsets applied by [`normalize_generated_timestamps`] from changing any `HH:MM`.
+pub const FIXTURE_FIXED_NOW: &str = "2026-01-15T12:00:30Z";
+
+/// [`FIXTURE_FIXED_NOW`] parsed as a UTC instant.
+pub fn fixture_fixed_now() -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(FIXTURE_FIXED_NOW)
+        .expect("FIXTURE_FIXED_NOW is valid RFC 3339")
+        .with_timezone(&Utc)
+}
+
+/// Timestamp columns that hold future deadlines compared against the real clock (lease
+/// expiry, timer fire time, runner-override expiry). [`normalize_generated_timestamps`]
+/// deliberately leaves them alone so their meaning is preserved.
+const DEADLINE_TIMESTAMP_COLUMNS: &[&str] = &["expires_at", "fire_at"];
 
 const DEFAULT_SIM_INTERVAL: Duration = Duration::from_millis(1500);
 const MAX_SIM_MESSAGES: usize = 24;
@@ -68,19 +85,32 @@ pub struct FixtureWorkspace {
     _temp_dir: TempDir,
     repo_root: PathBuf,
     scenario: FixtureScenario,
+    now: DateTime<Utc>,
     sim_stop: Option<Arc<(Mutex<bool>, Condvar)>>,
     sim_handle: Option<JoinHandle<()>>,
 }
 
 impl FixtureWorkspace {
+    /// Creates a fixture workspace anchored to the real current time (captured once).
     pub fn create(scenario: FixtureScenario, enable_sim: bool) -> Result<Self> {
-        Self::create_with_sim_interval(scenario, enable_sim, DEFAULT_SIM_INTERVAL)
+        Self::create_at(scenario, enable_sim, Utc::now())
+    }
+
+    /// Creates a fixture workspace whose generated timestamps are all relative to (and
+    /// never later than) `now`. Pass [`fixture_fixed_now`] for reproducible output.
+    pub fn create_at(
+        scenario: FixtureScenario,
+        enable_sim: bool,
+        now: DateTime<Utc>,
+    ) -> Result<Self> {
+        Self::create_with_sim_interval(scenario, enable_sim, DEFAULT_SIM_INTERVAL, now)
     }
 
     pub(crate) fn create_with_sim_interval(
         scenario: FixtureScenario,
         enable_sim: bool,
         sim_interval: Duration,
+        now: DateTime<Utc>,
     ) -> Result<Self> {
         let temp_dir = tempfile::Builder::new()
             .prefix(&format!("autobuild-fixture-{}-", scenario.as_str()))
@@ -142,7 +172,9 @@ runner = "codex"
 
         let sim_target = match scenario {
             FixtureScenario::Empty => None,
-            FixtureScenario::Showcase => Some(populate_showcase(&repo_root, &mut board, &svc)?),
+            FixtureScenario::Showcase => {
+                Some(populate_showcase(&repo_root, &mut board, &svc, now)?)
+            }
         };
         drop(board);
 
@@ -168,6 +200,7 @@ runner = "codex"
             _temp_dir: temp_dir,
             repo_root,
             scenario,
+            now,
             sim_stop,
             sim_handle,
         })
@@ -179,6 +212,11 @@ runner = "codex"
 
     pub fn scenario(&self) -> FixtureScenario {
         self.scenario
+    }
+
+    /// The anchor instant all generated fixture timestamps are relative to.
+    pub fn now(&self) -> DateTime<Utc> {
+        self.now
     }
 }
 
@@ -202,7 +240,9 @@ struct SimulatorTarget {
     channel_id: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_v2_transcript(
+    now: DateTime<Utc>,
     path: &Path,
     turn_id: &str,
     actor: &str,
@@ -220,7 +260,7 @@ fn write_v2_transcript(
     out.push_str(&format!("actor: {actor}\n"));
     out.push_str(&format!("runner: {runner}\n"));
     out.push_str(&format!("model: {model}\n"));
-    out.push_str(&format!("started: {}\n", now_rfc3339()));
+    out.push_str(&format!("started: {}\n", now.to_rfc3339()));
     out.push_str(STREAM_MARKER);
     out.push('\n');
     for line in json_lines {
@@ -234,7 +274,7 @@ fn write_v2_transcript(
         out.push_str(&format!("exit_code: {exit_code}\n"));
         out.push_str("timed_out: false\n");
         out.push_str(&format!("duration_ms: {duration_ms}\n"));
-        out.push_str(&format!("ended: {}\n", now_rfc3339()));
+        out.push_str(&format!("ended: {}\n", now.to_rfc3339()));
     }
     fs::write(path, out).with_context(|| format!("failed to write transcript {}", path.display()))
 }
@@ -270,6 +310,7 @@ fn populate_showcase(
     repo_root: &Path,
     board: &mut Board,
     svc: &Service,
+    now: DateTime<Utc>,
 ) -> Result<SimulatorTarget> {
     let art_dir = artifacts_dir(repo_root);
     let wt_root = worktrees_dir(repo_root);
@@ -383,6 +424,7 @@ fn populate_showcase(
     let merged_turn_id = "trn_fix_merged_01";
     let merged_rel = turn_transcript_rel_path(merged_turn_id);
     write_v2_transcript(
+        now,
         &art_dir.join(&merged_rel),
         merged_turn_id,
         &format!("coder:{slug_merged}"),
@@ -502,6 +544,7 @@ fn populate_showcase(
     let plan_turn_id = "trn_fix_plan_01";
     let plan_rel = turn_transcript_rel_path(plan_turn_id);
     write_v2_transcript(
+        now,
         &art_dir.join(&plan_rel),
         plan_turn_id,
         &format!("planner:{slug_plan}"),
@@ -600,6 +643,7 @@ fn populate_showcase(
     let code_prev_turn = "trn_fix_code_01";
     let code_prev_rel = turn_transcript_rel_path(code_prev_turn);
     write_v2_transcript(
+        now,
         &art_dir.join(&code_prev_rel),
         code_prev_turn,
         &format!("planner:{slug_code}"),
@@ -647,6 +691,7 @@ fn populate_showcase(
     let active_rel = turn_transcript_rel_path(active_turn_id);
     let active_transcript_path = art_dir.join(&active_rel);
     write_v2_transcript(
+        now,
         &active_transcript_path,
         active_turn_id,
         &format!("coder:{slug_code}"),
@@ -796,6 +841,7 @@ fn populate_showcase(
     let ready_turn_id = "trn_fix_ready_rev";
     let ready_turn_rel = turn_transcript_rel_path(ready_turn_id);
     write_v2_transcript(
+        now,
         &art_dir.join(&ready_turn_rel),
         ready_turn_id,
         &format!("code-reviewer:{slug_ready}"),
@@ -909,7 +955,7 @@ fn populate_showcase(
     )?;
 
     // --- 6. Seven additional actively running builds (8/8 concurrent slots full) ---
-    populate_extra_running_builds(board, svc, &wt_root, &art_dir)?;
+    populate_extra_running_builds(board, now, svc, &wt_root, &art_dir)?;
 
     // --- 7. Open ready ticket + triage tickets in #intake ---
     let t105 = svc.ticket_create(
@@ -945,7 +991,7 @@ fn populate_showcase(
     )?;
 
     // --- 8. Zero-turn build queued for its first specialist (T-56 Gantt fallback card) ---
-    populate_zero_turn_queued_build(board, svc, &wt_root)?;
+    populate_zero_turn_queued_build(board, now, svc, &wt_root)?;
 
     // Calibrate `user` read cursors so `#general` and `#intake` are caught up while
     // `#escalations` (with @user mention), `#merges` (ready build), `#build-t-102` (live coding),
@@ -958,6 +1004,7 @@ fn populate_showcase(
     // so the Gantt chart renders distinct phase segments, parallelism, waiting tails, and blocked spans.
     populate_showcase_timeline(
         board,
+        now,
         &b_integ.id,
         &b_merged.id,
         &b_plan.id,
@@ -965,6 +1012,9 @@ fn populate_showcase(
         &b_blocked.id,
         &b_ready.id,
     )?;
+
+    // Pin every Board/Service-stamped (real-time) timestamp so nothing is later than `now`.
+    normalize_generated_timestamps(board, now)?;
 
     Ok(SimulatorTarget {
         transcript_path: active_transcript_path,
@@ -977,7 +1027,12 @@ fn populate_showcase(
 /// `▎plan` stage card (regression fixture for T-56: the idle tail must not paint over it).
 ///
 /// Created after every other ticket so existing ticket IDs stay stable.
-fn populate_zero_turn_queued_build(board: &mut Board, svc: &Service, wt_root: &Path) -> Result<()> {
+fn populate_zero_turn_queued_build(
+    board: &mut Board,
+    now: DateTime<Utc>,
+    svc: &Service,
+    wt_root: &Path,
+) -> Result<()> {
     let ticket = svc.ticket_create(
         "Retry budget for flaky verify commands",
         "Allow a bounded retry budget for verify commands that fail transiently.",
@@ -1030,16 +1085,89 @@ fn populate_zero_turn_queued_build(board: &mut Board, svc: &Service, wt_root: &P
     // Pin timestamps last so no later write bumps `updated_at`. Builds sort by `updated_at
     // DESC`, and 140s ago places this row strictly between t-104 (130s) and t-103 (385s),
     // keeping every existing row index stable.
-    set_build_times(board, &build.id, 150, 140)?;
+    set_build_times(board, now, &build.id, 150, 140)?;
     Ok(())
 }
 
-fn rfc3339_ago(secs: i64) -> String {
-    (Utc::now() - ChronoDuration::seconds(secs)).to_rfc3339_opts(SecondsFormat::Millis, true)
+fn rfc3339_ago(now: DateTime<Utc>, secs: i64) -> String {
+    (now - ChronoDuration::seconds(secs)).to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// Pins every non-deadline `*_at` timestamp that is strictly later than `now` to just
+/// before `now`, so Board/Service-stamped rows (which carry the real wall clock) never land
+/// after the fixture anchor.
+///
+/// Per column, the affected values are ordered by their parsed instant (ties broken by
+/// `rowid`) and rewritten to `now - (k - i) ms`, preserving their relative order *within
+/// that column*; ordering across different columns is not preserved. Values at or before
+/// `now` (explicit backdates) are untouched. Deadline columns ([`DEADLINE_TIMESTAMP_COLUMNS`])
+/// are excluded on purpose: they are compared against the real clock, so rewriting them
+/// would change their meaning. This only runs on the ephemeral fixture Board, before any
+/// simulator thread starts.
+fn normalize_generated_timestamps(board: &Board, now: DateTime<Utc>) -> Result<()> {
+    let tx = board.conn().unchecked_transaction()?;
+    let tables: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )?;
+        stmt.query_map([], |row| row.get(0))?
+            .collect::<std::result::Result<_, _>>()?
+    };
+    for table in tables {
+        let columns: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")?;
+            stmt.query_map([&table], |row| row.get(0))?
+                .collect::<std::result::Result<_, _>>()?
+        };
+        let quoted_table = quote_sql_ident(&table);
+        for column in columns {
+            if !column.ends_with("_at") || DEADLINE_TIMESTAMP_COLUMNS.contains(&column.as_str()) {
+                continue;
+            }
+            let quoted_col = quote_sql_ident(&column);
+            let mut future: Vec<(DateTime<Utc>, i64)> = {
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT rowid, {quoted_col} FROM {quoted_table} \
+                     WHERE {quoted_col} IS NOT NULL AND typeof({quoted_col}) = 'text'"
+                ))?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let (rowid, raw) = row?;
+                    if let Ok(parsed) = DateTime::parse_from_rfc3339(&raw) {
+                        let parsed = parsed.with_timezone(&Utc);
+                        if parsed > now {
+                            out.push((parsed, rowid));
+                        }
+                    }
+                }
+                out
+            };
+            future.sort();
+            let k = future.len() as i64;
+            let mut update = tx.prepare(&format!(
+                "UPDATE {quoted_table} SET {quoted_col} = ?1 WHERE rowid = ?2"
+            ))?;
+            for (i, (_, rowid)) in future.into_iter().enumerate() {
+                let pinned = (now - ChronoDuration::milliseconds(k - i as i64))
+                    .to_rfc3339_opts(SecondsFormat::Millis, true);
+                update.execute(params![pinned, rowid])?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn quote_sql_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
 fn set_build_times(
     board: &Board,
+    now: DateTime<Utc>,
     build_id: &str,
     created_ago_s: i64,
     updated_ago_s: i64,
@@ -1047,8 +1175,8 @@ fn set_build_times(
     board.conn().execute(
         "UPDATE builds SET created_at = ?1, updated_at = ?2 WHERE id = ?3",
         params![
-            rfc3339_ago(created_ago_s),
-            rfc3339_ago(updated_ago_s),
+            rfc3339_ago(now, created_ago_s),
+            rfc3339_ago(now, updated_ago_s),
             build_id
         ],
     )?;
@@ -1057,12 +1185,13 @@ fn set_build_times(
 
 fn set_turn_times(
     board: &Board,
+    now: DateTime<Utc>,
     turn_id: &str,
     started_ago_s: i64,
     ended_ago_s: Option<i64>,
 ) -> Result<()> {
-    let started = rfc3339_ago(started_ago_s);
-    let ended = ended_ago_s.map(rfc3339_ago);
+    let started = rfc3339_ago(now, started_ago_s);
+    let ended = ended_ago_s.map(|secs| rfc3339_ago(now, secs));
     let dur_ms = ended_ago_s.map(|e| (started_ago_s - e).max(1) * 1000);
     board.conn().execute(
         "UPDATE turn_runs SET started_at = ?1, ended_at = ?2, duration_ms = COALESCE(?3, duration_ms) WHERE id = ?4",
@@ -1074,6 +1203,7 @@ fn set_turn_times(
 #[allow(clippy::too_many_arguments)]
 fn record_backdated_phase_turn(
     board: &mut Board,
+    now: DateTime<Utc>,
     turn_id: &str,
     actor: &str,
     build_id: &str,
@@ -1104,12 +1234,14 @@ fn record_backdated_phase_turn(
             total_tokens: Some(total_tokens),
         }),
     )?;
-    set_turn_times(board, turn_id, started_ago_s, Some(ended_ago_s))?;
+    set_turn_times(board, now, turn_id, started_ago_s, Some(ended_ago_s))?;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn populate_showcase_timeline(
     board: &mut Board,
+    now: DateTime<Utc>,
     b_integ_id: &str,
     b_merged_id: &str,
     b_plan_id: &str,
@@ -1118,12 +1250,13 @@ fn populate_showcase_timeline(
     b_ready_id: &str,
 ) -> Result<()> {
     // 0. Integration branch (t-105): opened 14m30s ago, collecting children
-    set_build_times(board, b_integ_id, 14 * 60 + 30, 30)?;
+    set_build_times(board, now, b_integ_id, 14 * 60 + 30, 30)?;
 
     // 1. Merged build (t-100): landed on integration branch 10m30s ago (inside the 15m window -> shows ◆)
-    set_build_times(board, b_merged_id, 14 * 60 + 15, 10 * 60 + 30)?;
+    set_build_times(board, now, b_merged_id, 14 * 60 + 15, 10 * 60 + 30)?;
     record_backdated_phase_turn(
         board,
+        now,
         "trn_fix_merged_plan",
         "planner:t-100-bootstrap-config-schema",
         b_merged_id,
@@ -1133,9 +1266,10 @@ fn populate_showcase_timeline(
         13 * 60 + 15,
         9400,
     )?;
-    set_turn_times(board, "trn_fix_merged_01", 13 * 60, Some(11 * 60 + 30))?;
+    set_turn_times(board, now, "trn_fix_merged_01", 13 * 60, Some(11 * 60 + 30))?;
     record_backdated_phase_turn(
         board,
+        now,
         "trn_fix_merged_test",
         "tester:t-100-bootstrap-config-schema",
         b_merged_id,
@@ -1147,9 +1281,10 @@ fn populate_showcase_timeline(
     )?;
 
     // 2. Ready-to-merge build (t-104): 14m ago -> full plan/review/code/review/test, waiting in #merges for 2m
-    set_build_times(board, b_ready_id, 14 * 60, 2 * 60 + 10)?;
+    set_build_times(board, now, b_ready_id, 14 * 60, 2 * 60 + 10)?;
     record_backdated_phase_turn(
         board,
+        now,
         "trn_fix_ready_plan",
         "planner:t-104-sqlite-wal-checkpoint",
         b_ready_id,
@@ -1161,6 +1296,7 @@ fn populate_showcase_timeline(
     )?;
     record_backdated_phase_turn(
         board,
+        now,
         "trn_fix_ready_prev",
         "plan-reviewer:t-104-sqlite-wal-checkpoint",
         b_ready_id,
@@ -1172,6 +1308,7 @@ fn populate_showcase_timeline(
     )?;
     record_backdated_phase_turn(
         board,
+        now,
         "trn_fix_ready_code",
         "coder:t-104-sqlite-wal-checkpoint",
         b_ready_id,
@@ -1181,9 +1318,16 @@ fn populate_showcase_timeline(
         6 * 60 + 10,
         24600,
     )?;
-    set_turn_times(board, "trn_fix_ready_rev", 5 * 60 + 50, Some(4 * 60 + 20))?;
+    set_turn_times(
+        board,
+        now,
+        "trn_fix_ready_rev",
+        5 * 60 + 50,
+        Some(4 * 60 + 20),
+    )?;
     record_backdated_phase_turn(
         board,
+        now,
         "trn_fix_ready_test",
         "tester:t-104-sqlite-wal-checkpoint",
         b_ready_id,
@@ -1195,9 +1339,10 @@ fn populate_showcase_timeline(
     )?;
 
     // 3. Blocked build (t-103): 13m ago -> plan/review/code, then blocked for the last 6m30s
-    set_build_times(board, b_blocked_id, 13 * 60, 6 * 60 + 25)?;
+    set_build_times(board, now, b_blocked_id, 13 * 60, 6 * 60 + 25)?;
     record_backdated_phase_turn(
         board,
+        now,
         "trn_fix_blocked_plan",
         "planner:t-103-webhook-retry-backoff",
         b_blocked_id,
@@ -1209,6 +1354,7 @@ fn populate_showcase_timeline(
     )?;
     record_backdated_phase_turn(
         board,
+        now,
         "trn_fix_blocked_prev",
         "plan-reviewer:t-103-webhook-retry-backoff",
         b_blocked_id,
@@ -1220,6 +1366,7 @@ fn populate_showcase_timeline(
     )?;
     record_backdated_phase_turn(
         board,
+        now,
         "trn_fix_blocked_code",
         "coder:t-103-webhook-retry-backoff",
         b_blocked_id,
@@ -1231,10 +1378,17 @@ fn populate_showcase_timeline(
     )?;
 
     // 4. Coding build (t-102): 9m30s ago -> plan/plan-review -> currently coding live up to NOW!
-    set_build_times(board, b_code_id, 9 * 60 + 30, 5)?;
-    set_turn_times(board, "trn_fix_code_01", 9 * 60 + 30, Some(7 * 60 + 20))?;
+    set_build_times(board, now, b_code_id, 9 * 60 + 30, 5)?;
+    set_turn_times(
+        board,
+        now,
+        "trn_fix_code_01",
+        9 * 60 + 30,
+        Some(7 * 60 + 20),
+    )?;
     record_backdated_phase_turn(
         board,
+        now,
         "trn_fix_code_prev",
         "plan-reviewer:t-102-streaming-log-tailer",
         b_code_id,
@@ -1244,11 +1398,11 @@ fn populate_showcase_timeline(
         5 * 60 + 45,
         7900,
     )?;
-    set_turn_times(board, "trn_fix_coding_live", 5 * 60 + 30, None)?;
+    set_turn_times(board, now, "trn_fix_coding_live", 5 * 60 + 30, None)?;
 
     // 5. Planning build (t-101): 3m20s ago -> planner finished 1m10s ago, waiting for plan-reviewer
-    set_build_times(board, b_plan_id, 3 * 60 + 20, 65)?;
-    set_turn_times(board, "trn_fix_plan_01", 3 * 60 + 20, Some(70))?;
+    set_build_times(board, now, b_plan_id, 3 * 60 + 20, 65)?;
+    set_turn_times(board, now, "trn_fix_plan_01", 3 * 60 + 20, Some(70))?;
 
     // Space message timestamps naturally across the last 14 minutes so feed timestamps look authentic.
     let mut stmt = board
@@ -1264,7 +1418,7 @@ fn populate_showcase_timeline(
         let ago_secs = (frac_remaining * 14 * 60) / (total + 1);
         board.conn().execute(
             "UPDATE messages SET created_at = ?1 WHERE id = ?2",
-            params![rfc3339_ago(ago_secs), msg_id],
+            params![rfc3339_ago(now, ago_secs), msg_id],
         )?;
     }
 
@@ -1288,6 +1442,7 @@ struct ExtraRunningSpec<'a> {
 
 fn populate_extra_running_builds(
     board: &mut Board,
+    now: DateTime<Utc>,
     svc: &Service,
     wt_root: &Path,
     art_dir: &Path,
@@ -1435,7 +1590,7 @@ fn populate_extra_running_builds(
             None,
             None,
         )?;
-        set_build_times(board, &build.id, spec.created_ago_s, 10)?;
+        set_build_times(board, now, &build.id, spec.created_ago_s, 10)?;
 
         let ch_id = build_channel_id(spec.slug);
         board.set_pinned_summary(&ch_id, &format!("Stage: {}. {}", spec.stage, spec.summary))?;
@@ -1466,6 +1621,7 @@ fn populate_extra_running_builds(
             };
             record_backdated_phase_turn(
                 board,
+                now,
                 &tid,
                 &format!("{role}:{}", spec.slug),
                 &build.id,
@@ -1503,6 +1659,7 @@ fn populate_extra_running_builds(
             spec.active_note
         );
         write_v2_transcript(
+            now,
             &art_dir.join(&active_rel),
             &active_tid,
             &format!("{}:{}", spec.active_role, spec.slug),
@@ -1519,7 +1676,7 @@ fn populate_extra_running_builds(
             Some(spec.active_model),
             Some(&active_rel),
         )?;
-        set_turn_times(board, &active_tid, spec.active_started_ago_s, None)?;
+        set_turn_times(board, now, &active_tid, spec.active_started_ago_s, None)?;
     }
 
     // Keep an active Director turn in flight (started after build workers so `trn_fix_coding_live`
@@ -1527,6 +1684,7 @@ fn populate_extra_running_builds(
     let dir_turn_id = "trn_fix_director_live";
     let dir_rel = turn_transcript_rel_path(dir_turn_id);
     write_v2_transcript(
+        now,
         &art_dir.join(&dir_rel),
         dir_turn_id,
         "director",
@@ -1780,12 +1938,119 @@ mod tests {
         assert!(merges.unread_count >= 1);
     }
 
+    /// Every non-deadline `*_at` value in the fixture Board, as `(table.column, raw)`.
+    fn generated_timestamps(board: &Board) -> Vec<(String, String)> {
+        let conn = board.conn();
+        let tables: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        let mut out = Vec::new();
+        for table in tables {
+            let cols: Vec<String> = conn
+                .prepare("SELECT name FROM pragma_table_info(?1)")
+                .unwrap()
+                .query_map([&table], |r| r.get(0))
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap();
+            for col in cols {
+                if !col.ends_with("_at") || DEADLINE_TIMESTAMP_COLUMNS.contains(&col.as_str()) {
+                    continue;
+                }
+                let sql = format!(
+                    "SELECT {c} FROM {t} WHERE {c} IS NOT NULL",
+                    c = quote_sql_ident(&col),
+                    t = quote_sql_ident(&table)
+                );
+                let mut stmt = conn.prepare(&sql).unwrap();
+                for raw in stmt.query_map([], |r| r.get::<_, String>(0)).unwrap() {
+                    out.push((format!("{table}.{col}"), raw.unwrap()));
+                }
+            }
+        }
+        out
+    }
+
+    fn assert_no_timestamp_after(board: &Board, now: DateTime<Utc>) {
+        let stamps = generated_timestamps(board);
+        assert!(stamps.len() > 50, "expected many generated timestamps");
+        for (col, raw) in stamps {
+            let parsed = DateTime::parse_from_rfc3339(&raw)
+                .unwrap_or_else(|e| panic!("{col} = {raw:?} is not RFC 3339: {e}"))
+                .with_timezone(&Utc);
+            assert!(parsed <= now, "{col} = {raw} is later than anchor {now}");
+        }
+    }
+
+    #[test]
+    fn fixed_clock_showcase_renders_identically_and_pins_generated_timestamps() {
+        let fixed = fixture_fixed_now();
+        assert_eq!(
+            fixed.to_rfc3339_opts(SecondsFormat::Secs, true),
+            FIXTURE_FIXED_NOW
+        );
+        let a = FixtureWorkspace::create_at(FixtureScenario::Showcase, false, fixed).unwrap();
+        let b = FixtureWorkspace::create_at(FixtureScenario::Showcase, false, fixed).unwrap();
+        assert_eq!(a.now(), fixed);
+
+        for ws in [&a, &b] {
+            let board = Board::open(&board_db_path(ws.repo_root())).unwrap();
+            assert_no_timestamp_after(&board, fixed);
+            // Board-stamped rows (no explicit backdate) are pinned just below the anchor,
+            // independent of the real clock.
+            let latest_ticket: String = board
+                .conn()
+                .query_row(
+                    "SELECT created_at FROM tickets ORDER BY rowid DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let latest_ticket = DateTime::parse_from_rfc3339(&latest_ticket).unwrap();
+            assert!(fixed - latest_ticket.with_timezone(&Utc) < ChronoDuration::seconds(1));
+        }
+
+        let render = |ws: &FixtureWorkspace, keys: &str| {
+            crate::tui::render_frame_to_string_at(
+                ws.repo_root(),
+                160,
+                50,
+                &crate::tui::parse_key_sequence(keys).unwrap(),
+                Some("showcase"),
+                Some(fixed),
+            )
+            .unwrap()
+        };
+        for keys in ["", "[,Left,Left", "]"] {
+            assert_eq!(render(&a, keys), render(&b, keys), "keys {keys:?}");
+        }
+        let agent_keys = format!("f{}", ",j".repeat(17));
+        let agent = render(&a, &agent_keys);
+        assert!(agent.contains("[RUNNING · 05:30"), "{agent}");
+        assert_eq!(agent, render(&b, &agent_keys));
+    }
+
+    #[test]
+    fn live_anchor_showcase_pins_generated_timestamps_at_or_before_anchor() {
+        let ws = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
+        let board = Board::open(&board_db_path(ws.repo_root())).unwrap();
+        assert_no_timestamp_after(&board, ws.now());
+        assert!(Utc::now() - ws.now() < ChronoDuration::minutes(5));
+    }
+
     #[test]
     fn showcase_simulator_appends_parseable_events_and_stops_cleanly_on_drop() {
         let fixture = FixtureWorkspace::create_with_sim_interval(
             FixtureScenario::Showcase,
             true,
             Duration::from_millis(25),
+            Utc::now(),
         )
         .unwrap();
 
