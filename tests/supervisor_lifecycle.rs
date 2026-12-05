@@ -1915,3 +1915,74 @@ fn status_and_build_show_render_resume_lineage_and_holds() {
         serde_json::from_str(&ab_cli(&root, &["--json", "status"])).unwrap();
     assert_eq!(st["held_turns"].as_array().unwrap().len(), 2);
 }
+
+/// D2 (CP5 leftover): an interrupted job superseded by a `--fresh` job that then succeeds is
+/// never revived. Afterwards `ab spawn coder` (with or without `--fresh`) needs `--prompt`, and
+/// with one it starts an unlinked fresh job.
+#[test]
+fn d2_interrupted_job_superseded_by_fresh_that_succeeds_is_never_revived() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path().to_path_buf();
+    init_repo(
+        &root,
+        "base_branch = \"main-v2\"\n\n[director]\nmode = \"interactive\"\n",
+    );
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let ticket = director.ticket_create("D2f", "d2f", "ready", None).unwrap();
+    director.build_start(&ticket.id, Some("dfr"), None).unwrap();
+    let db = board_db_path(&root);
+    let set_status = |id: &str, status: &str| {
+        Board::open_and_init(&db)
+            .unwrap()
+            .conn()
+            .execute(
+                "UPDATE specialist_jobs SET status = ?2 WHERE id = ?1",
+                [id, status],
+            )
+            .unwrap();
+    };
+    let first = director
+        .spawn_specialist("coder", "original assignment", Some(1), Some("dfr"), false)
+        .unwrap();
+    set_status(&first.id, "interrupted");
+
+    // `ab spawn coder --fresh`: starts over with the same assignment and thread.
+    let fresh = director
+        .spawn_specialist_with("coder", None, None, Some("dfr"), false, true)
+        .unwrap();
+    assert_eq!(fresh.prompt, "original assignment");
+    assert_eq!(fresh.thread_id, Some(1));
+    assert_eq!(fresh.retry_of_job_id.as_deref(), Some(first.id.as_str()));
+    assert_eq!(fresh.retry_mode.as_deref(), Some("fresh_continuation"));
+    assert!(fresh.resume_of_job_id.is_none());
+    set_status(&fresh.id, "completed");
+
+    for use_fresh in [false, true] {
+        let err = director
+            .spawn_specialist_with("coder", None, None, Some("dfr"), false, use_fresh)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("--prompt is required"),
+            "fresh={use_fresh}: {err}"
+        );
+    }
+    let next = director
+        .spawn_specialist_with("coder", Some("next task"), None, Some("dfr"), false, false)
+        .unwrap();
+    assert_eq!(
+        next.retry_of_job_id, None,
+        "the superseded job is never revived"
+    );
+    assert_eq!(next.retry_mode, None);
+    let b = Board::open_and_init(&db).unwrap();
+    let successors_of_first: i64 = b
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM specialist_jobs WHERE retry_of_job_id = ?1",
+            [&first.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(successors_of_first, 1, "only the --fresh job continues it");
+}

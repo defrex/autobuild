@@ -1820,3 +1820,94 @@ fn visibility_markers_cover_every_lineage_mode_and_turn_state() {
     t.outcome_cause = Some("assumed-dead".into());
     assert_eq!(t.outcome_label(), "interrupted/assumed-dead");
 }
+
+/// CP5 leftovers: `ab spawn coder --prompt new` (a resume job with an updated assignment) whose
+/// resume fails gets a `fresh_retry` that keeps the NEW assignment. A restart between the failure
+/// and the retry (acceptance (d)) loses nothing: after reopening the Board the retry is still
+/// queued, linked and fresh, there is no second successor and no wake, and it then runs fresh
+/// and ends the lineage with exactly one `specialist_done`.
+#[test]
+fn prompt_survives_into_fresh_retry_and_restart_between_failure_and_retry_keeps_it() {
+    let mut f = fixture();
+    let job = f
+        .board
+        .enqueue_specialist_job(&f.build_id, "coder", None, "original", true, false)
+        .unwrap();
+    launch_job(&mut f, &job, "t1", None);
+    let CompletionResult::Completed(s1) = complete(&mut f, "t1", TurnOutcome::TimedOut, None)
+    else {
+        panic!()
+    };
+    assert!(
+        s1.successor_job_id.is_none(),
+        "a timeout waits for the Lead"
+    );
+    // The Lead's `ab spawn coder --prompt "new direction"` (resume with Updated Assignment).
+    let resume = f
+        .board
+        .enqueue_specialist_job_with_lineage(
+            &f.build_id,
+            "coder",
+            None,
+            "new direction",
+            true,
+            false,
+            Some((&job.id, RetryMode::Resume)),
+            true,
+        )
+        .unwrap();
+    launch_job_resuming(&mut f, &resume, "t2", "t1");
+    let CompletionResult::Completed(s2) = complete(&mut f, "t2", TurnOutcome::Failed, None) else {
+        panic!()
+    };
+    assert!(s2.resume_failure);
+    assert_eq!(s2.successor_mode, Some("fresh_retry"));
+    let retry_id = s2.successor_job_id.clone().unwrap();
+    let done_before = specialist_done_count(&f.board);
+
+    // Restart: drop and reopen the Board from the same file.
+    let db = f._dir.path().join("board.db");
+    let Fixture {
+        _dir,
+        board,
+        build_id,
+    } = f;
+    drop(board);
+    let mut f = Fixture {
+        board: Board::open_and_init(&db).unwrap(),
+        _dir,
+        build_id,
+    };
+    let retry = f.board.get_specialist_job(&retry_id).unwrap().unwrap();
+    assert_eq!(retry.status, "queued", "the retry survives the restart");
+    assert_eq!(
+        retry.prompt, "new direction",
+        "--prompt survives into fresh_retry"
+    );
+    assert!(retry.assignment_updated);
+    assert_eq!(retry.thread_id, None);
+    assert_eq!(retry.retry_of_job_id.as_deref(), Some(resume.id.as_str()));
+    assert_eq!(retry.retry_mode.as_deref(), Some("fresh_retry"));
+    assert!(retry.resume_of_job_id.is_none(), "it runs fresh");
+    assert_eq!(
+        f.board
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM specialist_jobs WHERE retry_of_job_id = ?1",
+                params![resume.id],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1,
+        "no second successor"
+    );
+    assert_eq!(specialist_done_count(&f.board), done_before, "no wake yet");
+    launch_job(&mut f, &retry, "t3", None);
+    let CompletionResult::Completed(s3) = complete(&mut f, "t3", TurnOutcome::Succeeded, None)
+    else {
+        panic!()
+    };
+    assert!(s3.successor_job_id.is_none());
+    assert_eq!(specialist_done_count(&f.board), done_before + 1);
+    assert_eq!(escalation_count(&f.board), 0);
+}
