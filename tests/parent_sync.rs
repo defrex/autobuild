@@ -460,3 +460,260 @@ fn parent_sync_skip_matrix_crash_retry() {
         run_crash_retry_case(case);
     }
 }
+
+// --- Parent fencing (R3-3), `ParentAfterGit` as the barrier --------------------------------------
+
+fn hook_at(
+    point: FinalizePoint,
+    f: impl Fn() -> anyhow::Result<()> + Send + Sync + 'static,
+) -> FinalizeHooks {
+    Arc::new(move |p: &FinalizePoint| if *p == point { f() } else { Ok(()) })
+}
+
+fn enqueue_parent_coder(root: &Path) -> String {
+    let mut b = board(root);
+    let parent = b.get_build_by_slug("parent").unwrap().unwrap();
+    b.enqueue_specialist_job(&parent.id, "coder", None, "implement", true, false)
+        .unwrap()
+        .id
+}
+
+/// `launch_turn_captured` for the parent `coder` job with `write_lease = worktree-write:parent`.
+fn launch_parent_coder(
+    root: &Path,
+    job_id: &str,
+    turn_id: &str,
+) -> Result<(), autobuild::board::lifecycle::LaunchRefusal> {
+    use autobuild::board::lifecycle::{LaunchSpec, SpecialistLaunch};
+    let mut b = board(root);
+    let parent = b.get_build_by_slug("parent").unwrap().unwrap();
+    let transcript = format!("runs/{turn_id}.log");
+    let spec = LaunchSpec {
+        turn_id,
+        actor: "coder:parent",
+        build_id: Some(&parent.id),
+        runner: "cmd:true",
+        model: None,
+        transcript_path: &transcript,
+        supervisor_holder: None,
+        lease_holder: None,
+        resumed_from_turn_id: None,
+        runner_session_id: None,
+        session_source: None,
+        prompt_delivery: None,
+        claimed_wake_ids: &[],
+        specialist: Some(SpecialistLaunch {
+            job_id,
+            write_lease: Some(("worktree-write:parent", 300)),
+        }),
+        resume: None,
+        capture: None,
+        review_turns_interval: 0,
+    };
+    b.launch_turn_captured(&spec).unwrap().map(|_| ())
+}
+
+/// Ends a coder turn the way completion would: turn row closed, its write lease released.
+fn end_coder_turn(root: &Path, turn_id: &str) {
+    let b = board(root);
+    b.conn()
+        .execute(
+            "UPDATE turn_runs SET ended_at = '2026-01-01T00:01:00+00:00', outcome = 'succeeded' WHERE id = ?1",
+            [turn_id],
+        )
+        .unwrap();
+    b.conn()
+        .execute(
+            "DELETE FROM leases WHERE resource = 'worktree-write:parent'",
+            [],
+        )
+        .unwrap();
+}
+
+#[test]
+fn parent_fence_excludes_parent_writers_until_publish() {
+    use autobuild::board::lifecycle::LaunchRefusal;
+    let fx = fixture();
+    let job = enqueue_parent_coder(&fx.root);
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let (root, job2, seen2) = (fx.root.clone(), job.clone(), Arc::clone(&seen));
+    let hooks = hook_at(FinalizePoint::ParentAfterGit, move || {
+        *seen2.lock().unwrap() = Some(launch_parent_coder(&root, &job2, "trn_refused"));
+        Ok(())
+    });
+    let out = run_exec(&fx.root, Some(hooks)).unwrap();
+    assert_eq!(out.status, RunStatus::Completed, "{out:?}");
+    assert_eq!(
+        seen.lock().unwrap().clone(),
+        Some(Err(LaunchRefusal::WriteLeaseBusy)),
+        "the parent lease excludes parent writers while the executor holds it"
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(
+            journal(&fx.root).parent_result.as_deref().unwrap()
+        )
+        .unwrap()["sync"],
+        "synced"
+    );
+    assert_eq!(lease_row(&fx.root, "worktree-write:parent"), None);
+    launch_parent_coder(&fx.root, &job, "trn_ok").expect("launch succeeds after publish");
+}
+
+#[test]
+fn parent_fence_expired_claim_and_writer_between_git_and_board() {
+    let fx = fixture();
+    let job = enqueue_parent_coder(&fx.root);
+    let head_before = parent_head(&fx.root);
+    let (root, wt, job2) = (fx.root.clone(), fx.parent_wt.clone(), job.clone());
+    let hooks = hook_at(FinalizePoint::ParentAfterGit, move || {
+        let mut b = board(&root);
+        b.expire_lease_for_tests("finalize:child").unwrap();
+        b.expire_lease_for_tests("worktree-write:parent").unwrap();
+        drop(b);
+        // The Git child exited, so a parent coder can win both the Board lease and the lock.
+        launch_parent_coder(&root, &job2, "trn_coder").expect("coder launches");
+        let lock = WorktreeLock::try_acquire(&root, "parent").unwrap();
+        assert!(
+            lock.is_some(),
+            "the finalizer's Git child no longer holds the lock"
+        );
+        drop(lock);
+        git(&wt, &["commit", "-q", "--allow-empty", "-m", "coder work"]);
+        Ok(())
+    });
+    let out = run_exec(&fx.root, Some(hooks)).unwrap();
+    assert_eq!(out.status, RunStatus::OwnershipLost, "{out:?}");
+    assert_eq!(
+        parent_head(&fx.root),
+        head_before,
+        "A's HEAD is never published"
+    );
+    assert!(parent_wakes(&fx.root).is_empty());
+    assert_eq!(journal(&fx.root).parent_state, "pending");
+    let tip10 = &fx.tip[..10];
+    assert!(
+        svc(&fx.root)
+            .msg_read("build-parent", None, None, 500)
+            .unwrap()
+            .iter()
+            .all(|m| !m.body.contains(tip10)),
+        "A's stale HEAD appears nowhere"
+    );
+    let (holder, _, _) = lease_row(&fx.root, "worktree-write:parent").unwrap();
+    assert!(
+        !holder.starts_with("finalize-parent|"),
+        "A never deletes the coder's lease: {holder}"
+    );
+
+    end_coder_turn(&fx.root, "trn_coder");
+    let out = run_exec(&fx.root, None).unwrap();
+    assert_eq!(out.status, RunStatus::Completed, "{out:?}");
+    let j = journal(&fx.root);
+    let result: serde_json::Value =
+        serde_json::from_str(j.parent_result.as_deref().unwrap()).unwrap();
+    assert_eq!(result["sync"], "diverged", "{result}");
+    assert_eq!(parent_wakes(&fx.root).len(), 1);
+}
+
+fn supervisor_ctx_run(root: &Path, holder: &str, hooks: Option<FinalizeHooks>) -> FinalizeOutcome {
+    use autobuild::finalize::Claimant;
+    let cfg = autobuild::config::Config::load(root).unwrap();
+    let gate = CliGate;
+    let mut ctx = FinalizeCtx::cli(&gate);
+    ctx.guard = Some(holder.to_string());
+    ctx.claimant = Claimant::Supervisor {
+        holder: holder.to_string(),
+    };
+    ctx.hooks = hooks;
+    run_finalization(
+        &mut board(root),
+        FinalizeEnv {
+            repo_root: root,
+            config: &cfg,
+        },
+        "child",
+        &ctx,
+    )
+    .unwrap()
+}
+
+fn set_supervisor(root: &Path, holder: &str) {
+    board(root)
+        .conn()
+        .execute(
+            "INSERT OR REPLACE INTO leases (resource, holder, expires_at, acquired_at)
+             VALUES ('supervisor', ?1, '9999-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+            [holder],
+        )
+        .unwrap();
+}
+
+#[test]
+fn parent_fence_takeover_between_git_and_board() {
+    let fx = fixture();
+    set_supervisor(&fx.root, "sup-a");
+    let root = fx.root.clone();
+    let hooks = hook_at(FinalizePoint::ParentAfterGit, move || {
+        set_supervisor(&root, "foreign");
+        Ok(())
+    });
+    let out = supervisor_ctx_run(&fx.root, "sup-a", Some(hooks));
+    assert_eq!(out.status, RunStatus::Fenced, "{out:?}");
+    assert!(parent_wakes(&fx.root).is_empty());
+    assert_eq!(journal(&fx.root).parent_state, "pending");
+
+    set_supervisor(&fx.root, "sup-a");
+    let mut b = board(&fx.root);
+    b.expire_lease_for_tests("finalize:child").unwrap();
+    b.expire_lease_for_tests("worktree-write:parent").unwrap();
+    drop(b);
+    let out = supervisor_ctx_run(&fx.root, "sup-a", None);
+    assert_eq!(out.status, RunStatus::Completed, "{out:?}");
+    assert_eq!(parent_wakes(&fx.root).len(), 1);
+    let fresh = git(&fx.parent_wt, &["rev-parse", "HEAD"]);
+    assert_eq!(parent_head(&fx.root).as_deref(), Some(fresh.as_str()));
+}
+
+#[test]
+fn parent_fence_two_executors_never_share_a_holder() {
+    let fx = fixture();
+    let head_before = git(&fx.parent_wt, &["rev-parse", "HEAD"]);
+    let root = fx.root.clone();
+    let b_status = Arc::new(std::sync::Mutex::new(None));
+    let b_status2 = Arc::clone(&b_status);
+    let hooks = hook_at(
+        FinalizePoint::BeforeDestructiveGit(FinalizeStep::Parent),
+        move || {
+            // B (another token) cannot run while A's claim is live.
+            *b_status2.lock().unwrap() = Some(run_exec(&root, None).unwrap().status);
+            // A's claim expires while A's process is still alive.
+            board(&root)
+                .expire_lease_for_tests("finalize:child")
+                .unwrap();
+            Ok(())
+        },
+    );
+    let out = run_exec(&fx.root, Some(hooks)).unwrap();
+    assert!(
+        matches!(
+            b_status.lock().unwrap().clone(),
+            Some(RunStatus::InProgressElsewhere { .. })
+        ),
+        "{:?}",
+        b_status.lock().unwrap()
+    );
+    assert_eq!(out.status, RunStatus::OwnershipLost, "{out:?}");
+    assert_eq!(
+        git(&fx.parent_wt, &["rev-parse", "HEAD"]),
+        head_before,
+        "A ran no Git after losing its claim"
+    );
+    assert_eq!(lease_row(&fx.root, "worktree-write:parent"), None);
+    assert!(lock_free_eventually(&fx.root));
+    assert!(parent_wakes(&fx.root).is_empty());
+
+    let out = run_exec(&fx.root, None).unwrap();
+    assert_eq!(out.status, RunStatus::Completed, "{out:?}");
+    assert_eq!(parent_wakes(&fx.root).len(), 1);
+    assert_eq!(parent_head(&fx.root).as_deref(), Some(fx.tip.as_str()));
+}
