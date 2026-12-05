@@ -1373,21 +1373,42 @@ impl Board {
     /// timestamp is not strictly older than the stored mirrored row's `updated_at`.
     ///
     /// Used by read write-throughs (`Service::ticket_list` / `Service::ticket_show`). This helper
-    /// intentionally skips `sync_intake_announcement`: the `ab up` Supervisor watch loop converges
-    /// `#intake` announcements authoritatively, so ad-hoc CLI reads must not post or race on
-    /// `#intake` announcements.
+    /// never posts to `#intake`: the `ab up` Supervisor watch loop owns `#intake` announcements,
+    /// so ad-hoc CLI reads must not post or race on them.
+    ///
+    /// It does, however, atomically maintain the ready-cycle deduplication state (see
+    /// [`Self::reset_intake_cycle_without_post_tx`]) so that a read overtaking watch delivery
+    /// cannot leave a stale suppression row behind that would swallow the next ready cycle's
+    /// announcement.
     pub fn upsert_mirrored_ticket_if_fresh(
         &mut self,
         ticket: &Ticket,
+        cfg: &TicketsConfig,
     ) -> Result<MirroredUpsertOutcome> {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
         let outcome = match Self::upsert_mirrored_ticket_tx(&tx, ticket, true, &now)? {
-            UpsertTxResult::Upserted { ticket, .. } => MirroredUpsertOutcome {
-                ticket,
-                skipped_stale: false,
-                intake_announced: false,
-            },
+            UpsertTxResult::Upserted {
+                previous,
+                ticket: stored,
+            } => {
+                let eligible_fields = is_ticket_ready_eligible_fields(&stored, cfg);
+                let was_eligible_fields = previous
+                    .as_ref()
+                    .map(|p| is_ticket_ready_eligible_fields(p, cfg));
+                Self::reset_intake_cycle_without_post_tx(
+                    &tx,
+                    &stored,
+                    eligible_fields,
+                    was_eligible_fields,
+                    &now,
+                )?;
+                MirroredUpsertOutcome {
+                    ticket: stored,
+                    skipped_stale: false,
+                    intake_announced: false,
+                }
+            }
             UpsertTxResult::SkippedStale(existing) => MirroredUpsertOutcome {
                 ticket: existing,
                 skipped_stale: true,
@@ -1541,6 +1562,37 @@ impl Board {
         })
     }
 
+    /// Read write-through counterpart of [`Self::sync_intake_announcement_tx`] that never posts.
+    ///
+    /// Clears the `ticket_intake_announcements` suppression row whenever the observed projection
+    /// ends a ready cycle (ineligible fields or an active lease) or starts a new one (ineligible
+    /// -> eligible transition). The next watch/snapshot application of the eligible projection
+    /// then finds no row and announces exactly once. An eligible -> eligible observation leaves
+    /// the row untouched, preserving ordinary abort/backfill suppression.
+    fn reset_intake_cycle_without_post_tx(
+        tx: &Transaction<'_>,
+        ticket: &Ticket,
+        eligible_fields: bool,
+        was_eligible_fields: Option<bool>,
+        now: &str,
+    ) -> Result<()> {
+        let has_active_lease: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM leases
+                WHERE resource = ?1 AND expires_at > ?2
+            )",
+            params![format!("ticket:{}", ticket.id), now],
+            |r| r.get(0),
+        )?;
+        if !eligible_fields || has_active_lease || was_eligible_fields == Some(false) {
+            tx.execute(
+                "DELETE FROM ticket_intake_announcements WHERE ticket_id = ?1",
+                params![ticket.id],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Atomically updates the `ticket_intake_announcements` ready-cycle deduplication state for
     /// `ticket` and posts a single `#intake` notice when `ticket` enters an eligible `ready`
     /// cycle.
@@ -1687,18 +1739,26 @@ impl Board {
     /// - Protects existing `source = 'local'` rows from overwrite or pruning.
     /// - Skips strictly older projections (`skipped_stale`) while still counting their IDs as
     ///   present so they are never pruned.
+    /// - `unapplied_present_ids` lists IDs that appeared in the raw snapshot but whose
+    ///   projections could not be applied (e.g. failed validation). They are counted as present so
+    ///   their existing mirrored rows are left untouched rather than pruned or closed.
     /// - Prunes vanished `source != 'local'` rows not referenced by `builds`; for FK-pinned
     ///   vanished rows, clears `ticket_intake_announcements` and marks open (`triage`/`icebox`/
     ///   `ready`) rows `closed` while preserving `updated_at`.
     pub fn reconcile_mirrored_snapshot(
         &mut self,
         tickets: &[Ticket],
+        unapplied_present_ids: &[String],
         cfg: &TicketsConfig,
     ) -> Result<SnapshotReconcileStats> {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
         let mut stats = SnapshotReconcileStats::default();
-        let present_ids: HashSet<&str> = tickets.iter().map(|t| t.id.as_str()).collect();
+        let present_ids: HashSet<&str> = tickets
+            .iter()
+            .map(|t| t.id.as_str())
+            .chain(unapplied_present_ids.iter().map(String::as_str))
+            .collect();
 
         for ticket in tickets {
             let existing_source: Option<String> = tx
@@ -6560,7 +6620,7 @@ Unquoted prose @lead:recovered\r\n";
         // omits #21 (pruned) and #22 (FK-pinned open -> closed, updated_at preserved).
         let colliding_local = sample_mirrored_ticket(&local.id, "ready", "2026-12-01T13:00:00Z");
         let stats = board
-            .reconcile_mirrored_snapshot(&[stale_tz, colliding_local], &cfg)
+            .reconcile_mirrored_snapshot(&[stale_tz, colliding_local], &[], &cfg)
             .unwrap();
         assert_eq!(stats.skipped_stale, 1);
         assert_eq!(stats.pruned, 1);
@@ -6627,5 +6687,221 @@ Unquoted prose @lead:recovered\r\n";
         let t23_done = board.get_ticket("#23").unwrap().unwrap();
         assert_eq!(t23_done.status, "done");
         assert_eq!(t23_done.updated_at, "2026-12-01T12:10:00Z");
+    }
+
+    fn intake_count(board: &Board) -> usize {
+        board
+            .read_messages(Some("intake"), None, None, 50)
+            .unwrap()
+            .len()
+    }
+
+    #[test]
+    fn read_write_through_clears_stale_ready_cycle_suppression_without_posting() {
+        let dir = TempDir::new().unwrap();
+        let mut board = Board::open_and_init(&dir.path().join("board.db")).unwrap();
+        let cfg = TicketsConfig {
+            source: "github".to_string(),
+            ready_labels: vec!["ready-gate".to_string()],
+            ..TicketsConfig::default()
+        };
+        let t1 = "2026-12-01T10:00:00Z";
+        let t2 = "2026-12-01T10:00:05Z";
+        let t3 = "2026-12-01T10:00:10Z";
+
+        // 1. Watch announces ready@T1.
+        let out = board
+            .apply_mirrored_ticket_upsert(
+                &sample_mirrored_ticket("#50", "ready", t1),
+                &cfg,
+                "system",
+            )
+            .unwrap();
+        assert!(out.intake_announced);
+        assert_eq!(intake_count(&board), 1);
+
+        // 2. Two CLI reads overtake watch delivery: triage@T2 then ready@T3. Neither posts.
+        let read_triage = board
+            .upsert_mirrored_ticket_if_fresh(&sample_mirrored_ticket("#50", "triage", t2), &cfg)
+            .unwrap();
+        assert!(!read_triage.skipped_stale && !read_triage.intake_announced);
+        let read_ready = board
+            .upsert_mirrored_ticket_if_fresh(&sample_mirrored_ticket("#50", "ready", t3), &cfg)
+            .unwrap();
+        assert!(!read_ready.skipped_stale && !read_ready.intake_announced);
+        assert_eq!(
+            intake_count(&board),
+            1,
+            "read write-throughs must never post"
+        );
+
+        // 3. Watch delivers ready@T3: the new ready cycle announces exactly once.
+        let watch_ready = board
+            .apply_mirrored_ticket_upsert(
+                &sample_mirrored_ticket("#50", "ready", t3),
+                &cfg,
+                "system",
+            )
+            .unwrap();
+        assert!(watch_ready.intake_announced);
+        assert_eq!(intake_count(&board), 2);
+        let again = board
+            .apply_mirrored_ticket_upsert(
+                &sample_mirrored_ticket("#50", "ready", t3),
+                &cfg,
+                "system",
+            )
+            .unwrap();
+        assert!(!again.intake_announced);
+        assert_eq!(intake_count(&board), 2);
+
+        // 4. Ordinary abort suppression survives an eligible -> eligible read write-through.
+        board
+            .upsert_mirrored_ticket(&sample_mirrored_ticket("#51", "in_progress", t1))
+            .unwrap();
+        board
+            .create_build(
+                "gh-51",
+                Some("#51"),
+                "main-v2",
+                "ab/gh-51",
+                "/tmp/gh-51",
+                None,
+                10,
+            )
+            .unwrap();
+        board.abort_build("gh-51", "director", None).unwrap();
+        let read_after_abort = board
+            .upsert_mirrored_ticket_if_fresh(&sample_mirrored_ticket("#51", "ready", t2), &cfg)
+            .unwrap();
+        assert!(!read_after_abort.intake_announced);
+        let watch_after_abort = board
+            .apply_mirrored_ticket_upsert(
+                &sample_mirrored_ticket("#51", "ready", t2),
+                &cfg,
+                "system",
+            )
+            .unwrap();
+        assert!(
+            !watch_after_abort.intake_announced,
+            "abort suppression must be preserved"
+        );
+        assert_eq!(intake_count(&board), 2);
+
+        // 5. An aborted ready ticket missing its ready label gains it, observed first by a read:
+        // the ineligible -> eligible transition clears suppression and the watch announces once.
+        let mut unlabeled = sample_mirrored_ticket("#52", "in_progress", t1);
+        unlabeled.labels.clear();
+        board.upsert_mirrored_ticket(&unlabeled).unwrap();
+        board
+            .create_build(
+                "gh-52",
+                Some("#52"),
+                "main-v2",
+                "ab/gh-52",
+                "/tmp/gh-52",
+                None,
+                10,
+            )
+            .unwrap();
+        board.abort_build("gh-52", "director", None).unwrap();
+        let labeled_ready = sample_mirrored_ticket("#52", "ready", t2);
+        let read_labeled = board
+            .upsert_mirrored_ticket_if_fresh(&labeled_ready, &cfg)
+            .unwrap();
+        assert!(!read_labeled.intake_announced);
+        assert_eq!(intake_count(&board), 2);
+        let watch_labeled = board
+            .apply_mirrored_ticket_upsert(&labeled_ready, &cfg, "system")
+            .unwrap();
+        assert!(watch_labeled.intake_announced);
+        assert_eq!(intake_count(&board), 3);
+    }
+
+    #[test]
+    fn snapshot_with_invalid_entries_never_prunes_or_closes_their_existing_rows() {
+        let dir = TempDir::new().unwrap();
+        let mut board = Board::open_and_init(&dir.path().join("board.db")).unwrap();
+        let cfg = TicketsConfig {
+            source: "github".to_string(),
+            ready_labels: vec!["ready-gate".to_string()],
+            ..TicketsConfig::default()
+        };
+        let ts = "2026-12-01T12:00:00Z";
+
+        // #60: unreferenced mirrored ready row (announced).
+        assert!(
+            board
+                .apply_mirrored_ticket_upsert(
+                    &sample_mirrored_ticket("#60", "ready", ts),
+                    &cfg,
+                    "system"
+                )
+                .unwrap()
+                .intake_announced
+        );
+        // #61: FK-pinned ready row (build started then aborted -> ready + suppression row).
+        board
+            .upsert_mirrored_ticket(&sample_mirrored_ticket("#61", "in_progress", ts))
+            .unwrap();
+        board
+            .create_build(
+                "gh-61",
+                Some("#61"),
+                "main-v2",
+                "ab/gh-61",
+                "/tmp/gh-61",
+                None,
+                10,
+            )
+            .unwrap();
+        board.abort_build("gh-61", "director", None).unwrap();
+        // #62: unreferenced row genuinely absent from the snapshot (control: must be pruned).
+        board
+            .upsert_mirrored_ticket(&sample_mirrored_ticket("#62", "triage", ts))
+            .unwrap();
+        let before = intake_count(&board);
+
+        // Snapshot carries #60 and #61 only as invalid entries (validation failed upstream of
+        // reconciliation), plus a valid new ticket #63.
+        let stats = board
+            .reconcile_mirrored_snapshot(
+                &[sample_mirrored_ticket("#63", "triage", ts)],
+                &["#60".to_string(), "#61".to_string()],
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(stats.pruned, 1, "only #62 is pruned");
+        assert!(
+            stats.fk_pinned_ids.is_empty(),
+            "#61 must not be treated as vanished"
+        );
+        assert!(board.get_ticket("#62").unwrap().is_none());
+        assert!(board.get_ticket("#63").unwrap().is_some());
+
+        let t60 = board.get_ticket("#60").unwrap().unwrap();
+        assert_eq!(
+            (t60.status.as_str(), t60.updated_at.as_str()),
+            ("ready", ts)
+        );
+        let t61 = board.get_ticket("#61").unwrap().unwrap();
+        assert_eq!(
+            (t61.status.as_str(), t61.updated_at.as_str()),
+            ("ready", ts)
+        );
+
+        // Their ready-cycle suppression rows are intact: re-applying the same valid projections
+        // later does not re-announce.
+        for id in ["#60", "#61"] {
+            let out = board
+                .apply_mirrored_ticket_upsert(
+                    &sample_mirrored_ticket(id, "ready", ts),
+                    &cfg,
+                    "system",
+                )
+                .unwrap();
+            assert!(!out.intake_announced, "{id} must not re-announce");
+        }
+        assert_eq!(intake_count(&board), before);
     }
 }

@@ -82,6 +82,45 @@ pub fn wire_ticket_to_board(
     })
 }
 
+/// Result of converting an authoritative `event.snapshot` ticket list.
+#[derive(Debug, Default)]
+pub struct SnapshotConversion {
+    /// Validated projections to apply to the mirror.
+    pub tickets: Vec<Ticket>,
+    /// IDs present in the raw snapshot whose projections failed validation. They must still be
+    /// treated as present so reconciliation never prunes or closes their existing mirrored rows
+    /// (an invalid entry is skipped, exactly like an invalid `event.ticket_upserted`).
+    pub unapplied_ids: Vec<String>,
+    /// `(id, error)` pairs for each rejected entry, for diagnostics.
+    pub errors: Vec<(String, String)>,
+}
+
+/// Converts every [`WireTicket`] in an `event.snapshot`, partitioning valid projections from
+/// rejected entries without losing the rejected entries' IDs.
+pub fn convert_snapshot_tickets(
+    wires: Vec<WireTicket>,
+    config_source: &str,
+    base_branch: &str,
+) -> SnapshotConversion {
+    let mut out = SnapshotConversion {
+        tickets: Vec::with_capacity(wires.len()),
+        ..SnapshotConversion::default()
+    };
+    for wire in wires {
+        let wid = wire.id.clone();
+        match wire_ticket_to_board(wire, config_source, base_branch) {
+            Ok(t) => out.tickets.push(t),
+            Err(err) => {
+                if !wid.trim().is_empty() {
+                    out.unapplied_ids.push(wid.clone());
+                }
+                out.errors.push((wid, format!("{err:#}")));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,5 +171,36 @@ mod tests {
         let mut empty_id = sample_wire();
         empty_id.id = "   ".to_string();
         assert!(wire_ticket_to_board(empty_id, "github", "main-v2").is_err());
+    }
+
+    #[test]
+    fn convert_snapshot_tickets_keeps_ids_of_invalid_entries() {
+        let valid = sample_wire();
+        let mut bad_status = sample_wire();
+        bad_status.id = "#43".to_string();
+        bad_status.status = "bogus".to_string();
+        let mut bad_priority = sample_wire();
+        bad_priority.id = "#44".to_string();
+        bad_priority.priority = "whenever".to_string();
+        let mut empty_id = sample_wire();
+        empty_id.id = " ".to_string();
+
+        let conv = convert_snapshot_tickets(
+            vec![valid, bad_status, bad_priority, empty_id],
+            "github",
+            "main-v2",
+        );
+        assert_eq!(
+            conv.tickets
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["#42"]
+        );
+        assert_eq!(
+            conv.unapplied_ids,
+            vec!["#43".to_string(), "#44".to_string()]
+        );
+        assert_eq!(conv.errors.len(), 3);
     }
 }

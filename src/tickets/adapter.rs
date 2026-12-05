@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fmt;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -28,6 +29,10 @@ use crate::tickets::protocol::{
 
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+/// Upper bound on joining adapter I/O helper threads after the adapter process group has been
+/// killed. A descendant that escaped the group (e.g. via `setsid`) could otherwise keep a pipe
+/// open forever; past this bound the helper thread is detached instead of blocking teardown.
+const THREAD_JOIN_GRACE: Duration = Duration::from_secs(1);
 
 const STDERR_RING_MAX_LINES: usize = 64;
 const STDERR_RING_MAX_BYTES: usize = 16 * 1024;
@@ -313,11 +318,30 @@ fn spawn_stdout_reader(
     (rx, handle)
 }
 
-fn spawn_adapter_process(
-    cmd: &AdapterCommand,
-    repo_root: &Path,
-    isolate_process_group: bool,
-) -> Result<Child> {
+/// Removes every inherited `AB_*` variable from `cmd`.
+///
+/// Adapter children are repository-scoped integrations: per `docs/design/tickets.md` they
+/// receive the repository root and configuration exclusively through `initialize`, never via
+/// environment. Inheriting the host's `AB_REPO_ROOT` / `AB_BUILD` / `AB_ACTOR` / `AB_TURN_ID`
+/// (etc.) context would let an adapter -- or any `ab` invocation it makes -- resolve and write to
+/// a different board than the one the host was pointed at.
+pub(crate) fn strip_inherited_ab_env<I>(cmd: &mut Command, parent_keys: I)
+where
+    I: IntoIterator<Item = OsString>,
+{
+    for key in parent_keys {
+        if key.to_string_lossy().starts_with("AB_") {
+            cmd.env_remove(&key);
+        }
+    }
+}
+
+/// Spawns the adapter in its own process group (Unix) with all inherited `AB_*` context removed.
+///
+/// The dedicated process group serves two purposes: terminal `SIGINT`/`SIGHUP` does not reach the
+/// adapter before the host sends a clean `shutdown`, and teardown can terminate the adapter *and*
+/// every descendant it spawned (which may hold the stdout/stderr pipes open) with one `killpg`.
+fn spawn_adapter_process(cmd: &AdapterCommand, repo_root: &Path) -> Result<Child> {
     let mut proc_cmd = Command::new(&cmd.program);
     proc_cmd
         .args(&cmd.args)
@@ -325,15 +349,13 @@ fn spawn_adapter_process(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    strip_inherited_ab_env(&mut proc_cmd, std::env::vars_os().map(|(k, _)| k));
 
     #[cfg(unix)]
-    if isolate_process_group {
+    {
         use std::os::unix::process::CommandExt;
         proc_cmd.process_group(0);
     }
-
-    #[cfg(not(unix))]
-    let _ = isolate_process_group;
 
     proc_cmd.spawn().map_err(|err| {
         if err.kind() == ErrorKind::NotFound {
@@ -350,6 +372,118 @@ fn spawn_adapter_process(
     })
 }
 
+struct StdinWriteJob {
+    bytes: Vec<u8>,
+    ack: mpsc::SyncSender<std::io::Result<()>>,
+}
+
+/// Owns the adapter's `stdin` on a dedicated writer thread so every write is bounded by a
+/// deadline: an adapter that stops reading (filling the pipe buffer) can never block the caller.
+///
+/// A write that times out leaves the writer thread blocked in `write`; it unblocks with `EPIPE`
+/// once teardown kills the adapter process group, and is otherwise detached after
+/// [`THREAD_JOIN_GRACE`].
+struct StdinWriter {
+    tx: Option<mpsc::Sender<StdinWriteJob>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+enum StdinWriteError {
+    TimedOut,
+    Closed,
+    Io(std::io::Error),
+}
+
+impl StdinWriter {
+    fn spawn(mut stdin: ChildStdin) -> Self {
+        let (tx, rx) = mpsc::channel::<StdinWriteJob>();
+        let handle = thread::Builder::new()
+            .name("ab-ticket-stdin".to_string())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let res = stdin.write_all(&job.bytes).and_then(|()| stdin.flush());
+                    let failed = res.is_err();
+                    let _ = job.ack.send(res);
+                    if failed {
+                        break;
+                    }
+                }
+                // Dropping `stdin` here closes the pipe so the adapter observes EOF.
+            })
+            .expect("failed to spawn ab-ticket-stdin thread");
+        Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        }
+    }
+
+    fn write(&self, bytes: Vec<u8>, deadline: Instant) -> std::result::Result<(), StdinWriteError> {
+        let Some(tx) = &self.tx else {
+            return Err(StdinWriteError::Closed);
+        };
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if tx.send(StdinWriteJob { bytes, ack: ack_tx }).is_err() {
+            return Err(StdinWriteError::Closed);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match ack_rx.recv_timeout(remaining) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(StdinWriteError::Io(err)),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(StdinWriteError::TimedOut),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(StdinWriteError::Closed),
+        }
+    }
+
+    /// Closes the adapter's `stdin` (EOF) as soon as any in-flight write completes or fails.
+    fn close(&mut self) {
+        self.tx = None;
+    }
+
+    fn take_thread(&mut self) -> Option<JoinHandle<()>> {
+        self.handle.take()
+    }
+}
+
+/// Kills the adapter's whole process group (Unix) so descendants holding our pipes exit too.
+///
+/// Callers invoke this after the leader has either exited or overstayed its grace period. While
+/// any group member survives, the kernel keeps the PGID allocated, so a reaped leader's PID cannot
+/// be recycled into an unrelated group; when no member survives the call is a harmless `ESRCH`.
+#[cfg(unix)]
+fn kill_process_group(leader_pid: u32) {
+    let Ok(pgid) = libc::pid_t::try_from(leader_pid) else {
+        return;
+    };
+    if pgid <= 1 {
+        return;
+    }
+    // SAFETY: `killpg` takes plain integer arguments and has no memory-safety preconditions.
+    unsafe {
+        libc::killpg(pgid, libc::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_leader_pid: u32) {}
+
+/// Joins `handle` if it finishes before `deadline`; otherwise detaches it.
+fn join_with_deadline(handle: JoinHandle<()>, deadline: Instant) {
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = handle.join();
+}
+
+fn join_all_with_deadline(handles: impl IntoIterator<Item = Option<JoinHandle<()>>>) {
+    let deadline = Instant::now() + THREAD_JOIN_GRACE;
+    for handle in handles.into_iter().flatten() {
+        join_with_deadline(handle, deadline);
+    }
+}
+
 fn format_stderr_suffix(ring: &Arc<Mutex<StderrRing>>) -> String {
     let lines = ring.lock().map(|g| g.snapshot()).unwrap_or_default();
     if lines.is_empty() {
@@ -360,23 +494,32 @@ fn format_stderr_suffix(ring: &Arc<Mutex<StderrRing>>) -> String {
 }
 
 fn send_request_line<P: Serialize>(
-    stdin: &mut ChildStdin,
+    stdin: &StdinWriter,
     id: i64,
     method: &str,
     params: &P,
     allow_broken_pipe: bool,
+    deadline: Instant,
 ) -> Result<()> {
     let req = JsonRpcRequest::new(JsonRpcId::Number(id), method, params)
         .map_err(|e| anyhow!("failed to build JSON-RPC `{method}` request: {e}"))?;
     let line = encode_ndjson_line(&req)
         .map_err(|e| anyhow!("failed to encode JSON-RPC `{method}` request: {e}"))?;
-    match stdin
-        .write_all(line.as_bytes())
-        .and_then(|()| stdin.flush())
-    {
+    match stdin.write(line.into_bytes(), deadline) {
         Ok(()) => Ok(()),
-        Err(err) if allow_broken_pipe && err.kind() == ErrorKind::BrokenPipe => Ok(()),
-        Err(err) => Err(anyhow!(
+        Err(StdinWriteError::TimedOut) => Err(anyhow!(
+            "timed out writing JSON-RPC `{method}` request to ticket adapter stdin (adapter is not reading its input)"
+        )),
+        Err(StdinWriteError::Closed) if allow_broken_pipe => Ok(()),
+        Err(StdinWriteError::Closed) => Err(anyhow!(
+            "failed to write JSON-RPC `{method}` request to adapter stdin: pipe closed"
+        )),
+        Err(StdinWriteError::Io(err))
+            if allow_broken_pipe && err.kind() == ErrorKind::BrokenPipe =>
+        {
+            Ok(())
+        }
+        Err(StdinWriteError::Io(err)) => Err(anyhow!(
             "failed to write JSON-RPC `{method}` request to adapter stdin: {err}"
         )),
     }
@@ -491,19 +634,35 @@ fn wait_for_rpc_response<R: DeserializeOwned>(
     }
 }
 
+/// Waits up to `grace` for the adapter to exit, then kills its whole process group (Unix) and
+/// reaps the leader.
+///
+/// The group is killed even when the leader exits on its own: a descendant that inherited the
+/// adapter's stdout/stderr would otherwise keep the reader threads (and therefore teardown)
+/// blocked indefinitely.
 fn reap_child_with_grace(child: &mut Child, grace: Duration) -> Option<i32> {
     let deadline = Instant::now() + grace;
+    let pid = child.id();
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.code(),
+            Ok(Some(status)) => {
+                kill_process_group(pid);
+                return status.code();
+            }
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    // Kill the group while the leader is still unreaped so its PGID is pinned.
+                    kill_process_group(pid);
                     let _ = child.kill();
                     return child.wait().ok().and_then(|s| s.code());
                 }
                 thread::sleep(Duration::from_millis(20));
             }
-            Err(_) => return None,
+            Err(_) => {
+                kill_process_group(pid);
+                let _ = child.kill();
+                return None;
+            }
         }
     }
 }
@@ -586,14 +745,14 @@ impl TicketAdapterClient {
     where
         F: FnOnce(
             &InitializeResult,
-            &mut ChildStdin,
+            &StdinWriter,
             &mpsc::Receiver<StdoutMsg>,
             Instant,
             &Arc<Mutex<StderrRing>>,
         ) -> Result<R>,
     {
-        let mut child = spawn_adapter_process(&self.cmd, &self.repo_root, false)?;
-        let mut stdin = child
+        let mut child = spawn_adapter_process(&self.cmd, &self.repo_root)?;
+        let stdin = child
             .stdin
             .take()
             .context("adapter child stdin unavailable")?;
@@ -606,6 +765,7 @@ impl TicketAdapterClient {
             .take()
             .context("adapter child stderr unavailable")?;
 
+        let mut stdin = StdinWriter::spawn(stdin);
         let (stderr_ring, stderr_thread) = spawn_stderr_drainer(stderr, None);
         let (stdout_rx, stdout_thread) = spawn_stdout_reader(stdout);
 
@@ -620,7 +780,7 @@ impl TicketAdapterClient {
         };
 
         let outcome: Result<(InitializeResult, R)> = (|| {
-            send_request_line(&mut stdin, 1, METHOD_INITIALIZE, &init_params, false)?;
+            send_request_line(&stdin, 1, METHOD_INITIALIZE, &init_params, false, deadline)?;
             let init: InitializeResult = wait_for_rpc_response(
                 &stdout_rx,
                 1,
@@ -638,15 +798,24 @@ impl TicketAdapterClient {
                     PROTOCOL_VERSION
                 );
             }
-            let res = op(&init, &mut stdin, &stdout_rx, deadline, &stderr_ring)?;
+            let res = op(&init, &stdin, &stdout_rx, deadline, &stderr_ring)?;
             Ok((init, res))
         })();
 
-        // Best-effort graceful shutdown before reaping the child.
+        // Best-effort graceful shutdown before reaping the child. Every step is deadline-bound:
+        // the `shutdown` write cannot block on a non-reading adapter, the process group is killed
+        // after the grace period, and helper-thread joins are bounded.
         if outcome.is_ok() {
-            let _ = send_request_line(&mut stdin, 99, METHOD_SHUTDOWN, &EmptyParams {}, true);
-            drop(stdin);
             let shutdown_deadline = Instant::now() + SHUTDOWN_GRACE;
+            let _ = send_request_line(
+                &stdin,
+                99,
+                METHOD_SHUTDOWN,
+                &EmptyParams {},
+                true,
+                shutdown_deadline,
+            );
+            stdin.close();
             let _ = wait_for_rpc_response::<ShutdownResult>(
                 &stdout_rx,
                 99,
@@ -658,13 +827,24 @@ impl TicketAdapterClient {
             );
             let _ = reap_child_with_grace(&mut child, SHUTDOWN_GRACE);
         } else {
-            let _ = send_request_line(&mut stdin, 99, METHOD_SHUTDOWN, &EmptyParams {}, true);
-            drop(stdin);
-            let _ = reap_child_with_grace(&mut child, Duration::from_millis(250));
+            let failure_grace = Duration::from_millis(250);
+            let _ = send_request_line(
+                &stdin,
+                99,
+                METHOD_SHUTDOWN,
+                &EmptyParams {},
+                true,
+                Instant::now() + failure_grace,
+            );
+            stdin.close();
+            let _ = reap_child_with_grace(&mut child, failure_grace);
         }
 
-        let _ = stdout_thread.join();
-        let _ = stderr_thread.join();
+        join_all_with_deadline([
+            stdin.take_thread(),
+            Some(stdout_thread),
+            Some(stderr_thread),
+        ]);
 
         outcome
     }
@@ -675,7 +855,7 @@ impl TicketAdapterClient {
             include_closed,
         };
         let (_, res) = self.execute_session(|init, stdin, rx, deadline, stderr_ring| {
-            send_request_line(stdin, 2, METHOD_TICKET_LIST, &params, false)?;
+            send_request_line(stdin, 2, METHOD_TICKET_LIST, &params, false, deadline)?;
             wait_for_rpc_response(
                 rx,
                 2,
@@ -692,7 +872,7 @@ impl TicketAdapterClient {
     pub fn get(&self, id: &str) -> Result<TicketGetResult> {
         let params = TicketGetParams { id: id.to_string() };
         let (_, res) = self.execute_session(|init, stdin, rx, deadline, stderr_ring| {
-            send_request_line(stdin, 2, METHOD_TICKET_GET, &params, false)?;
+            send_request_line(stdin, 2, METHOD_TICKET_GET, &params, false, deadline)?;
             wait_for_rpc_response(
                 rx,
                 2,
@@ -709,7 +889,7 @@ impl TicketAdapterClient {
     pub fn create(&self, params: &TicketCreateParams) -> Result<TicketCreateResult> {
         let (_, res) = self.execute_session(|init, stdin, rx, deadline, stderr_ring| {
             enforce_create_capabilities(&init.name, &init.capabilities, params)?;
-            send_request_line(stdin, 2, METHOD_TICKET_CREATE, params, false)?;
+            send_request_line(stdin, 2, METHOD_TICKET_CREATE, params, false, deadline)?;
             wait_for_rpc_response(
                 rx,
                 2,
@@ -726,7 +906,7 @@ impl TicketAdapterClient {
     pub fn update(&self, params: &TicketUpdateParams) -> Result<TicketUpdateResult> {
         let (_, res) = self.execute_session(|init, stdin, rx, deadline, stderr_ring| {
             enforce_update_capabilities(&init.name, &init.capabilities, params)?;
-            send_request_line(stdin, 2, METHOD_TICKET_UPDATE, params, false)?;
+            send_request_line(stdin, 2, METHOD_TICKET_UPDATE, params, false, deadline)?;
             wait_for_rpc_response(
                 rx,
                 2,
@@ -747,7 +927,14 @@ impl TicketAdapterClient {
         };
         let (_, res) = self.execute_session(|init, stdin, rx, deadline, stderr_ring| {
             enforce_capability(&init.name, "blockers", init.capabilities.blockers)?;
-            send_request_line(stdin, 2, METHOD_TICKET_ADD_BLOCKER, &params, false)?;
+            send_request_line(
+                stdin,
+                2,
+                METHOD_TICKET_ADD_BLOCKER,
+                &params,
+                false,
+                deadline,
+            )?;
             wait_for_rpc_response(
                 rx,
                 2,
@@ -768,7 +955,14 @@ impl TicketAdapterClient {
         };
         let (_, res) = self.execute_session(|init, stdin, rx, deadline, stderr_ring| {
             enforce_capability(&init.name, "blockers", init.capabilities.blockers)?;
-            send_request_line(stdin, 2, METHOD_TICKET_REMOVE_BLOCKER, &params, false)?;
+            send_request_line(
+                stdin,
+                2,
+                METHOD_TICKET_REMOVE_BLOCKER,
+                &params,
+                false,
+                deadline,
+            )?;
             wait_for_rpc_response(
                 rx,
                 2,
@@ -804,6 +998,7 @@ impl TicketAdapterClient {
                 METHOD_TICKET_VALIDATE,
                 &TicketValidateParams {},
                 false,
+                deadline,
             )?;
             wait_for_rpc_response(
                 rx,
@@ -833,7 +1028,7 @@ pub enum WatchStreamItem {
 pub struct TicketAdapterWatchHandle {
     init: InitializeResult,
     events_rx: mpsc::Receiver<WatchStreamItem>,
-    stdin: Option<ChildStdin>,
+    stdin: Option<StdinWriter>,
     child: Arc<Mutex<Option<Child>>>,
     stopping: Arc<AtomicBool>,
     dispatcher_thread: Option<JoinHandle<()>>,
@@ -852,10 +1047,11 @@ impl TicketAdapterWatchHandle {
             bail!("TicketAdapterWatchHandle cannot be started for `[tickets].source = \"local\"`");
         };
 
-        // Spawn in its own process group on Unix so terminal SIGINT does not kill the adapter
-        // before Supervisor sends clean `watch.stop` + `shutdown`.
-        let mut child = spawn_adapter_process(&cmd, repo_root, true)?;
-        let mut stdin = child
+        // Spawned in its own process group on Unix so terminal SIGINT does not kill the adapter
+        // before Supervisor sends clean `watch.stop` + `shutdown`, and so teardown can kill any
+        // descendants holding our pipes.
+        let mut child = spawn_adapter_process(&cmd, repo_root)?;
+        let stdin = child
             .stdin
             .take()
             .context("adapter watch child stdin unavailable")?;
@@ -868,6 +1064,7 @@ impl TicketAdapterWatchHandle {
             .take()
             .context("adapter watch child stderr unavailable")?;
 
+        let mut stdin = StdinWriter::spawn(stdin);
         let (stderr_ring, stderr_thread) = spawn_stderr_drainer(stderr, stderr_cb);
         let (stdout_rx, stdout_thread) = spawn_stdout_reader(stdout);
 
@@ -883,7 +1080,7 @@ impl TicketAdapterWatchHandle {
         };
 
         let startup_res: Result<InitializeResult> = (|| {
-            send_request_line(&mut stdin, 1, METHOD_INITIALIZE, &init_params, false)?;
+            send_request_line(&stdin, 1, METHOD_INITIALIZE, &init_params, false, deadline)?;
             let init: InitializeResult = wait_for_rpc_response(
                 &stdout_rx,
                 1,
@@ -908,7 +1105,14 @@ impl TicketAdapterWatchHandle {
                 .into());
             }
 
-            send_request_line(&mut stdin, 2, METHOD_WATCH_START, &EmptyParams {}, false)?;
+            send_request_line(
+                &stdin,
+                2,
+                METHOD_WATCH_START,
+                &EmptyParams {},
+                false,
+                deadline,
+            )?;
             let mut push_buffered = |item: WatchStreamItem| {
                 buffered.push(item);
             };
@@ -933,11 +1137,22 @@ impl TicketAdapterWatchHandle {
         let init = match startup_res {
             Ok(init) => init,
             Err(err) => {
-                let _ = send_request_line(&mut stdin, 99, METHOD_SHUTDOWN, &EmptyParams {}, true);
-                drop(stdin);
-                let _ = reap_child_with_grace(&mut child, Duration::from_millis(500));
-                let _ = stdout_thread.join();
-                let _ = stderr_thread.join();
+                let failure_grace = Duration::from_millis(500);
+                let _ = send_request_line(
+                    &stdin,
+                    99,
+                    METHOD_SHUTDOWN,
+                    &EmptyParams {},
+                    true,
+                    Instant::now() + failure_grace,
+                );
+                stdin.close();
+                let _ = reap_child_with_grace(&mut child, failure_grace);
+                join_all_with_deadline([
+                    stdin.take_thread(),
+                    Some(stdout_thread),
+                    Some(stderr_thread),
+                ]);
                 return Err(err);
             }
         };
@@ -1054,26 +1269,40 @@ impl TicketAdapterWatchHandle {
 
     fn stop_inner(&mut self) {
         self.stopping.store(true, Ordering::SeqCst);
+        let mut stdin_thread = None;
         if let Some(mut stdin) = self.stdin.take() {
-            // Tolerate BrokenPipe (EPIPE) if child already exited before teardown.
-            let _ = send_request_line(&mut stdin, 98, METHOD_WATCH_STOP, &EmptyParams {}, true);
-            let _ = send_request_line(&mut stdin, 99, METHOD_SHUTDOWN, &EmptyParams {}, true);
-            drop(stdin);
+            // Tolerate BrokenPipe (EPIPE) if child already exited before teardown; both writes
+            // share one deadline so a non-reading adapter cannot stall teardown.
+            let write_deadline = Instant::now() + SHUTDOWN_GRACE;
+            let _ = send_request_line(
+                &stdin,
+                98,
+                METHOD_WATCH_STOP,
+                &EmptyParams {},
+                true,
+                write_deadline,
+            );
+            let _ = send_request_line(
+                &stdin,
+                99,
+                METHOD_SHUTDOWN,
+                &EmptyParams {},
+                true,
+                write_deadline,
+            );
+            stdin.close();
+            stdin_thread = stdin.take_thread();
         }
-        if let Ok(mut guard) = self.child.lock()
-            && let Some(mut child) = guard.take()
-        {
+        let child = self.child.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(mut child) = child {
             let _ = reap_child_with_grace(&mut child, SHUTDOWN_GRACE);
         }
-        if let Some(h) = self.dispatcher_thread.take() {
-            let _ = h.join();
-        }
-        if let Some(h) = self.stdout_thread.take() {
-            let _ = h.join();
-        }
-        if let Some(h) = self.stderr_thread.take() {
-            let _ = h.join();
-        }
+        join_all_with_deadline([
+            stdin_thread,
+            self.dispatcher_thread.take(),
+            self.stdout_thread.take(),
+            self.stderr_thread.take(),
+        ]);
     }
 }
 
@@ -1413,5 +1642,218 @@ exit 0
             .unwrap();
         assert!(matches!(item, WatchStreamItem::Disconnected { .. }));
         handle.stop();
+    }
+
+    #[test]
+    fn strip_inherited_ab_env_removes_every_ab_prefixed_key() {
+        let parent_keys = [
+            "AB_REPO_ROOT",
+            "AB_BUILD",
+            "AB_ACTOR",
+            "AB_ROLE",
+            "AB_TURN_ID",
+            "AB_BUILD_BRANCH",
+            "AB_TARGET_BRANCH",
+            "AB_SOME_FUTURE_VAR",
+            "PATH",
+            "HOME",
+            "XAB_NOT_OURS",
+        ];
+        let mut cmd = Command::new("true");
+        strip_inherited_ab_env(&mut cmd, parent_keys.iter().map(OsString::from));
+        let mut removed: Vec<String> = cmd
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        removed.sort();
+        assert_eq!(
+            removed,
+            vec![
+                "AB_ACTOR",
+                "AB_BUILD",
+                "AB_BUILD_BRANCH",
+                "AB_REPO_ROOT",
+                "AB_ROLE",
+                "AB_SOME_FUTURE_VAR",
+                "AB_TARGET_BRANCH",
+                "AB_TURN_ID",
+            ]
+        );
+        assert!(cmd.get_envs().all(|(_, v)| v.is_none()));
+    }
+
+    #[cfg(unix)]
+    fn sh_cfg(script: &str) -> Config {
+        let mut cfg = Config::default();
+        cfg.tickets.source = "command".to_string();
+        cfg.tickets.command = Some(vec!["sh".to_string(), "-c".to_string(), script.to_string()]);
+        cfg
+    }
+
+    #[cfg(unix)]
+    const SH_INIT_OK: &str = r#"printf '{"jsonrpc":"2.0","id":1,"result":{"protocol_version":1,"name":"sh","version":"0.1","capabilities":{"watch":true},"warnings":[]}}\n'"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn adapter_child_receives_no_inherited_ab_env() {
+        // Whatever `AB_*` context the test process itself inherited (e.g. a specialist's live
+        // AB_REPO_ROOT / AB_BUILD / AB_ACTOR / AB_TURN_ID), the adapter must see none of it.
+        let tmp = TempDir::new().unwrap();
+        let dump = tmp.path().join("env.txt");
+        let script = format!(
+            r#"read line; env > '{}'; {SH_INIT_OK}; read l2; printf '{{"jsonrpc":"2.0","id":2,"result":{{"tickets":[],"diagnostics":[]}}}}\n'; read l3"#,
+            dump.display()
+        );
+        TicketAdapterClient::for_config(tmp.path(), &sh_cfg(&script))
+            .unwrap()
+            .with_timeout(Duration::from_secs(5))
+            .list(None, false)
+            .unwrap();
+        let env_dump = fs::read_to_string(&dump).unwrap();
+        let leaked: Vec<&str> = env_dump.lines().filter(|l| l.starts_with("AB_")).collect();
+        assert!(leaked.is_empty(), "adapter inherited AB_* env: {leaked:?}");
+        assert!(env_dump.lines().any(|l| l.starts_with("PATH=")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rpc_write_to_non_reading_adapter_times_out_promptly() {
+        // The adapter answers `initialize` without ever reading stdin, then sleeps. A request
+        // far larger than the pipe buffer must hit the RPC deadline instead of blocking forever.
+        let tmp = TempDir::new().unwrap();
+        let cfg = sh_cfg(&format!("{SH_INIT_OK}; exec sleep 60"));
+        let params = TicketCreateParams {
+            title: "Huge".to_string(),
+            body: "x".repeat(512 * 1024),
+            status: "triage".to_string(),
+            target_branch: None,
+            labels: vec![],
+            priority: None,
+            assignees: vec![],
+            blocked_by: vec![],
+            kind: None,
+            parent_id: None,
+        };
+        let started = Instant::now();
+        let err = TicketAdapterClient::for_config(tmp.path(), &cfg)
+            .unwrap()
+            .with_timeout(Duration::from_millis(300))
+            .create(&params)
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert!(elapsed < Duration::from_secs(4), "took {elapsed:?}");
+
+        // Watch teardown against a non-reading adapter is bounded too.
+        let watch_script = format!(
+            r#"read l1; {SH_INIT_OK}; read l2; printf '{{"jsonrpc":"2.0","id":2,"result":{{"watching":true}}}}\n'; exec sleep 60"#
+        );
+        let handle = TicketAdapterWatchHandle::start(
+            tmp.path(),
+            &sh_cfg(&watch_script),
+            Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        let started = Instant::now();
+        handle.stop();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < SHUTDOWN_GRACE * 2 + Duration::from_secs(2),
+            "stop took {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn teardown_is_bounded_when_descendants_hold_adapter_pipes() {
+        let tmp = TempDir::new().unwrap();
+        let pid_file = tmp.path().join("descendant.pid");
+
+        // 1. RPC: adapter reads initialize, starts `sleep 60` inheriting stdout/stderr, emits
+        // invalid JSON and exits. The protocol error must surface promptly and the descendant
+        // must be killed with the adapter's process group.
+        let rpc_script = format!(
+            "read line; sleep 60 & echo $! > '{}'; printf 'not json\\n'; exit 0",
+            pid_file.display()
+        );
+        let started = Instant::now();
+        let err = TicketAdapterClient::for_config(tmp.path(), &sh_cfg(&rpc_script))
+            .unwrap()
+            .with_timeout(Duration::from_secs(10))
+            .validate()
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            err.to_string().contains("invalid protocol message"),
+            "{err:#}"
+        );
+        assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
+        assert_descendant_killed(&pid_file);
+
+        // 2. Watch startup failure with a descendant holding the pipes.
+        fs::remove_file(&pid_file).unwrap();
+        let started = Instant::now();
+        let err = TicketAdapterWatchHandle::start(
+            tmp.path(),
+            &sh_cfg(&rpc_script),
+            Duration::from_secs(10),
+            None,
+        )
+        .err()
+        .expect("watch start must fail");
+        let elapsed = started.elapsed();
+        assert!(
+            err.to_string().contains("invalid protocol message"),
+            "{err:#}"
+        );
+        assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
+        assert_descendant_killed(&pid_file);
+
+        // 3. Watch stop after a healthy start: the adapter exits on stdin EOF but leaves a
+        // descendant holding stdout/stderr. stop() must still return promptly.
+        fs::remove_file(&pid_file).unwrap();
+        let watch_script = format!(
+            r#"read l1; {SH_INIT_OK}; read l2; sleep 60 & echo $! > '{}'; printf '{{"jsonrpc":"2.0","id":2,"result":{{"watching":true}}}}\n'; while read l; do :; done; exit 0"#,
+            pid_file.display()
+        );
+        let handle = TicketAdapterWatchHandle::start(
+            tmp.path(),
+            &sh_cfg(&watch_script),
+            Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        let started = Instant::now();
+        handle.stop();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < SHUTDOWN_GRACE + Duration::from_secs(2),
+            "stop took {elapsed:?}"
+        );
+        assert_descendant_killed(&pid_file);
+    }
+
+    #[cfg(unix)]
+    fn assert_descendant_killed(pid_file: &Path) {
+        let pid: i32 = fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            // SAFETY: signal 0 only probes for existence; no memory-safety preconditions.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            if !alive {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "descendant {pid} survived adapter teardown"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }

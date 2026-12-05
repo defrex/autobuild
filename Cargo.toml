@@ -44,5 +44,8 @@ tokio-stream = { version = "0.1", default-features = false }
 toml = "0.8"
 uuid = { version = "1", features = ["v4"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["io-util"] }

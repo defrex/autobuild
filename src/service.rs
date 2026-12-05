@@ -566,7 +566,7 @@ impl Service {
                 wire_ticket_to_board(wire, &self.config.tickets.source, &self.config.base_branch)?;
             // Mirror write-through skips individual local-ID collisions with a warning rather
             // than failing the whole listing (NB9).
-            if let Err(err) = board.upsert_mirrored_ticket_if_fresh(&t) {
+            if let Err(err) = board.upsert_mirrored_ticket_if_fresh(&t, &self.config.tickets) {
                 eprintln!(
                     "warning: skipped mirroring external ticket `{}` during ticket list: {err:#}",
                     t.id
@@ -601,7 +601,7 @@ impl Service {
                     &self.config.tickets.source,
                     &self.config.base_branch,
                 )?;
-                if let Err(err) = board.upsert_mirrored_ticket_if_fresh(&t) {
+                if let Err(err) = board.upsert_mirrored_ticket_if_fresh(&t, &self.config.tickets) {
                     eprintln!(
                         "warning: skipped mirroring external ticket `{}` during ticket show: {err:#}",
                         t.id

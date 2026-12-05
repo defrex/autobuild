@@ -164,7 +164,15 @@ def main():
     parser.add_argument("--emit-stderr-lines", type=int, default=0)
     parser.add_argument("--emit-malformed-line", action="store_true")
     parser.add_argument("--emit-oversized-line", action="store_true")
+    parser.add_argument("--env-dump-file", default=None)
     args = parser.parse_args()
+
+    if args.env_dump_file:
+        # Record every inherited `AB_*` variable (one JSON object per adapter process) so tests
+        # can prove the host never leaks repo/build/actor/turn context into adapter children.
+        leaked = {k: v for k, v in os.environ.items() if k.startswith("AB_")}
+        with open(args.env_dump_file, "a", encoding="utf-8") as ef:
+            ef.write(json.dumps(leaked, sort_keys=True) + "\n")
 
     disabled = {c.strip() for c in args.disable_caps.split(",") if c.strip()}
     caps = {

@@ -25,7 +25,7 @@ use crate::tickets::adapter::{
     DEFAULT_RPC_TIMEOUT, TicketAdapterWatchHandle, WatchStreamItem, WatchUnsupportedError,
 };
 use crate::tickets::protocol::AdapterEvent;
-use crate::tickets::wire_ticket_to_board;
+use crate::tickets::{convert_snapshot_tickets, wire_ticket_to_board};
 
 const TURN_LEASE_GRACE_SECONDS: i64 = 60;
 const DEFAULT_WATCH_MIN_BACKOFF: Duration = Duration::from_secs(2);
@@ -1385,27 +1385,28 @@ fn run_ticket_watch_loop(
                                             ));
                                     }
                                 }
-                                let mut converted = Vec::with_capacity(snap.tickets.len());
-                                for wire in snap.tickets {
-                                    let wid = wire.id.clone();
-                                    match wire_ticket_to_board(
-                                        wire,
-                                        &config.tickets.source,
-                                        &config.base_branch,
-                                    ) {
-                                        Ok(t) => converted.push(t),
-                                        Err(err) => {
-                                            let key = format!("wire:{wid}:{err:#}");
-                                            if seen_diagnostics.insert(key) {
-                                                log_sink.log(format!(
-                                                        "[ab up] [tickets:{adapter_name}] skipping invalid ticket `{wid}` in snapshot: {err:#}"
-                                                    ));
-                                            }
-                                        }
+                                // IDs present in the raw snapshot whose projections fail
+                                // validation still count as present: an invalid entry is skipped
+                                // (its previous mirrored row is preserved), never treated as a
+                                // deletion.
+                                let conversion = convert_snapshot_tickets(
+                                    snap.tickets,
+                                    &config.tickets.source,
+                                    &config.base_branch,
+                                );
+                                for (wid, err) in &conversion.errors {
+                                    let key = format!("wire:{wid}:{err}");
+                                    if seen_diagnostics.insert(key) {
+                                        log_sink.log(format!(
+                                            "[ab up] [tickets:{adapter_name}] skipping invalid ticket `{wid}` in snapshot: {err}"
+                                        ));
                                     }
                                 }
-                                match board.reconcile_mirrored_snapshot(&converted, &config.tickets)
-                                {
+                                match board.reconcile_mirrored_snapshot(
+                                    &conversion.tickets,
+                                    &conversion.unapplied_ids,
+                                    &config.tickets,
+                                ) {
                                     Ok(stats) => {
                                         for id in stats.local_collision_ids {
                                             if seen_diagnostics

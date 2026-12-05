@@ -111,6 +111,7 @@ dependencies = [
  "clap",
  "crossterm",
  "ctrlc",
+ "libc",
  "pulldown-cmark",
  "ratatui",
  "rusqlite",

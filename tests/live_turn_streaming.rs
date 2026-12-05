@@ -14,6 +14,8 @@ use autobuild::service::Service;
 use autobuild::stream::{TurnStreamEvent, read_transcript_events_from_offset};
 use autobuild::supervisor::Supervisor;
 
+mod support;
+
 fn run_git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .current_dir(dir)
@@ -422,14 +424,8 @@ runner = "codex"
     let orig_path = std::env::var("PATH").unwrap_or_default();
     let test_path = format!("{}:{orig_path}", fake_bin.path().display());
     let ab_bin = env!("CARGO_BIN_EXE_ab");
-    let child = Command::new(ab_bin)
-        .current_dir(&root)
+    let child = support::ab_command(Path::new(ab_bin), &root)
         .arg("up")
-        .env_remove("AB_REPO_ROOT")
-        .env_remove("AB_ACTOR")
-        .env_remove("AB_BUILD")
-        .env_remove("AB_ROLE")
-        .env_remove("AB_TURN_ID")
         .env("PATH", test_path)
         .stdout(Stdio::null())
         .stderr(Stdio::null())

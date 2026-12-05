@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -17,6 +18,8 @@ use autobuild::config::supervisor_log_path;
 use autobuild::service::Service;
 use autobuild::supervisor::{Supervisor, SupervisorLogBuffer, SupervisorLogSink};
 
+mod support;
+
 fn fake_adapter_script() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
@@ -28,14 +31,10 @@ fn ab_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ab"))
 }
 
-fn ab_cmd(bin: &Path, cwd: &Path) -> Command {
-    let mut cmd = Command::new(bin);
-    cmd.current_dir(cwd)
-        .env_remove("AB_REPO_ROOT")
-        .env_remove("AB_BUILD")
-        .env_remove("AB_ACTOR")
-        .env_remove("AB_ROLE");
-    cmd
+/// Every `ab` subprocess in this file goes through the shared sanitizer: all inherited `AB_*`
+/// removed, cwd + `AB_REPO_ROOT` pinned to the temp repo.
+fn ab_cmd(bin: &Path, repo_root: &Path) -> Command {
+    support::ab_command(bin, repo_root)
 }
 
 fn run_git(dir: &Path, args: &[&str]) {
@@ -1412,4 +1411,141 @@ fn github_source_path_discovery_with_isolated_binary() {
     let created: Value = serde_json::from_slice(&create_out.stdout).unwrap();
     assert_eq!(created["id"], "#1");
     assert_eq!(created["source"], "github");
+}
+
+#[test]
+fn hostile_parent_ab_env_never_reaches_live_board_or_adapter_children() {
+    // `decoy` stands in for the live repository a specialist turn's environment points at.
+    let decoy = init_temp_repo("main-v2");
+    let decoy_root = decoy.path().to_path_buf();
+    Service::for_repo(decoy_root.clone(), "user".into(), None)
+        .unwrap()
+        .init(false)
+        .unwrap();
+
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let scratch = TempDir::new().unwrap();
+    let state_file = scratch.path().join("adapter-state.json");
+    let env_dump = scratch.path().join("adapter-env.jsonl");
+    let cmd = adapter_cmd_args(
+        &state_file,
+        &["--env-dump-file", &env_dump.display().to_string()],
+    );
+    write_config(
+        &root,
+        &format!(
+            "base_branch = \"main-v2\"\n\n[tickets]\nsource = \"command\"\ncommand = {}\n",
+            toml_string_array(&cmd)
+        ),
+    );
+
+    // 1. Test-helper boundary: a hostile parent env (stale repo root pointing at the decoy board
+    // plus stale build/actor/role/turn context) is fully sanitized; writes land in the temp board.
+    let hostile = support::env_with_overrides(&[
+        ("AB_REPO_ROOT", decoy_root.as_os_str()),
+        ("AB_BUILD", OsStr::new("decoy-build")),
+        ("AB_BUILD_BRANCH", OsStr::new("ab/decoy-build")),
+        ("AB_TARGET_BRANCH", OsStr::new("decoy-target")),
+        ("AB_ACTOR", OsStr::new("coder:decoy-build")),
+        ("AB_ROLE", OsStr::new("coder")),
+        ("AB_TURN_ID", OsStr::new("trn_decoy")),
+        ("AB_SOME_FUTURE_VAR", OsStr::new("leak")),
+    ]);
+    let create_out = support::ab_command_from_env(&ab_bin(), &root, hostile.clone())
+        .args(["--json", "ticket", "create", "Hostile Env Ticket"])
+        .output()
+        .unwrap();
+    assert!(
+        create_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&create_out.stderr)
+    );
+    let created: Value = serde_json::from_slice(&create_out.stdout).unwrap();
+    let created_id = created["id"].as_str().unwrap().to_string();
+
+    let temp_board = Service::for_repo(root.clone(), "user".into(), None)
+        .unwrap()
+        .open_board()
+        .unwrap();
+    let mirrored = temp_board.get_ticket(&created_id).unwrap().unwrap();
+    assert_eq!(mirrored.title, "Hostile Env Ticket");
+
+    // 2. Production boundary: even when `ab` itself runs with stale build/actor/turn context
+    // (deliberately re-injected on top of the sanitized baseline), adapter children it spawns
+    // receive no `AB_*` variables at all -- not even the pinned AB_REPO_ROOT.
+    for args in [
+        vec!["--json", "ticket", "list"],
+        vec!["--json", "ticket", "show", created_id.as_str()],
+        vec!["--json", "ticket", "validate"],
+    ] {
+        let out = support::ab_command_from_env(&ab_bin(), &root, hostile.clone())
+            .env("AB_BUILD", "stale-build")
+            .env("AB_BUILD_BRANCH", "ab/stale")
+            .env("AB_TARGET_BRANCH", "stale-target")
+            .env("AB_ROLE", "coder")
+            .env("AB_TURN_ID", "trn_stale")
+            .env("AB_SOME_FUTURE_VAR", "leak")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let dumps = fs::read_to_string(&env_dump).unwrap();
+    let dumps: Vec<Value> = dumps
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(dumps.len() >= 4, "expected one env dump per adapter spawn");
+    for dump in &dumps {
+        assert_eq!(dump, &json!({}), "adapter child inherited AB_* env");
+    }
+
+    // 3. The decoy ("live") board was never touched.
+    let decoy_board = Service::for_repo(decoy_root.clone(), "user".into(), None)
+        .unwrap()
+        .open_board()
+        .unwrap();
+    assert!(decoy_board.list_tickets(None).unwrap().is_empty());
+    assert!(
+        decoy_board
+            .read_messages(Some("intake"), None, None, 20)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn cli_validate_returns_promptly_when_adapter_descendant_holds_pipes() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    // Reads initialize, starts a long-lived descendant inheriting stdout/stderr, emits invalid
+    // JSON and exits.
+    let script = "read line; sleep 60 & printf 'not json\\n'; exit 0";
+    let cmd = vec!["sh".to_string(), "-c".to_string(), script.to_string()];
+    write_config(
+        &root,
+        &format!(
+            "base_branch = \"main-v2\"\n\n[tickets]\nsource = \"command\"\ncommand = {}\n",
+            toml_string_array(&cmd)
+        ),
+    );
+    let started = Instant::now();
+    let out = ab_cmd(&ab_bin(), &root)
+        .args(["ticket", "validate"])
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("invalid protocol message"),
+        "stderr: {stderr}"
+    );
+    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
 }
