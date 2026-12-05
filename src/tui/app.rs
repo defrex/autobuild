@@ -1833,6 +1833,7 @@ mod tests {
             output_tokens: None,
             cached_tokens: None,
             total_tokens: None,
+            override_scope: None,
         }
     }
 

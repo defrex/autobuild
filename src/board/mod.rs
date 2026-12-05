@@ -1,3 +1,4 @@
+pub mod overrides;
 pub mod queries;
 
 use std::collections::HashSet;
@@ -143,12 +144,57 @@ pub fn merge_labels_case_insensitive(
     dedup_case_insensitive(&combined, "label")
 }
 
-const TURN_RUN_TOKEN_COLUMNS: &[(&str, &str)] = &[
+/// Additive `turn_runs` columns added to older databases via `ALTER TABLE ... ADD COLUMN`.
+const TURN_RUN_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
     ("input_tokens", "INTEGER"),
     ("output_tokens", "INTEGER"),
     ("cached_tokens", "INTEGER"),
     ("total_tokens", "INTEGER"),
+    ("override_scope", "TEXT"),
 ];
+
+/// Single source of truth for the `runner_overrides` table (ADR 009), shared by fresh creation
+/// and the transactional rebuild of intermediate development tables lacking the pending-failover
+/// columns. A row is **pending** (`activated_at IS NULL`) only for a system Director failover
+/// override that has not launched yet; pending rows carry a snapshotted `pending_ttl_seconds` and
+/// no `expires_at` until the first fallback launch activates them.
+const RUNNER_OVERRIDES_TABLE_COLUMNS_SQL: &str = "\
+    scope TEXT PRIMARY KEY,\n\
+    runner TEXT NOT NULL,\n\
+    model TEXT,\n\
+    args_json TEXT,\n\
+    expires_at TEXT,\n\
+    set_by TEXT NOT NULL,\n\
+    reason TEXT NOT NULL DEFAULT '',\n\
+    created_at TEXT NOT NULL,\n\
+    source_turn_id TEXT,\n\
+    activated_at TEXT,\n\
+    pending_ttl_seconds INTEGER,\n\
+    CHECK (activated_at IS NOT NULL\n\
+           OR (set_by = 'system' AND pending_ttl_seconds IS NOT NULL AND expires_at IS NULL))";
+
+/// Canonical `runner_overrides` column order paired with SQL expressions used when copying rows
+/// from an intermediate table that lacks some columns. Legacy rows are activated at creation.
+const RUNNER_OVERRIDES_COLUMNS: &[(&str, &str)] = &[
+    ("scope", "''"),
+    ("runner", "''"),
+    ("model", "NULL"),
+    ("args_json", "NULL"),
+    ("expires_at", "NULL"),
+    ("set_by", "'user'"),
+    ("reason", "''"),
+    ("created_at", "''"),
+    ("source_turn_id", "NULL"),
+    ("activated_at", "created_at"),
+    ("pending_ttl_seconds", "NULL"),
+];
+
+const RUNNER_OVERRIDES_REQUIRED_COLUMNS: &[&str] = &["activated_at", "pending_ttl_seconds"];
+
+fn runner_overrides_table_ddl(table_name: &str, if_not_exists: bool) -> String {
+    let ine = if if_not_exists { "IF NOT EXISTS " } else { "" };
+    format!("CREATE TABLE {ine}{table_name} (\n{RUNNER_OVERRIDES_TABLE_COLUMNS_SQL}\n);")
+}
 
 pub const REPO_CHANNELS: &[&str] = &["general", "intake", "merges", "escalations"];
 
@@ -261,8 +307,70 @@ impl Board {
             )
             .with_context(|| format!("failed to add column `{col}` to turn_runs"))?;
         }
+        tx.execute_batch(&runner_overrides_table_ddl("runner_overrides", true))
+            .context("failed to ensure runner_overrides table")?;
+        if Self::runner_overrides_needs_rebuild(&tx)? {
+            Self::rebuild_runner_overrides_table_tx(&tx)?;
+        }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Rebuilds an intermediate-development `runner_overrides` table that predates the
+    /// pending-failover columns so the table CHECK constraint is installed. Copied legacy rows are
+    /// activated at their `created_at` (backfill happens only here, never on a current table).
+    fn rebuild_runner_overrides_table_tx(tx: &Transaction<'_>) -> Result<()> {
+        tx.execute("DROP TABLE IF EXISTS runner_overrides_new", [])
+            .context("failed to drop stale runner_overrides_new table")?;
+        tx.execute_batch(&runner_overrides_table_ddl("runner_overrides_new", false))
+            .context("failed to create runner_overrides_new table")?;
+        let existing = Self::table_columns(tx, "runner_overrides")?;
+        let col_names: Vec<&str> = RUNNER_OVERRIDES_COLUMNS.iter().map(|(c, _)| *c).collect();
+        let select_exprs: Vec<String> = RUNNER_OVERRIDES_COLUMNS
+            .iter()
+            .map(
+                |(col, default_expr)| match (*col, existing.contains(*col)) {
+                    ("activated_at", true) => "COALESCE(activated_at, created_at)".to_string(),
+                    (c, true) => c.to_string(),
+                    (_, false) => default_expr.to_string(),
+                },
+            )
+            .collect();
+        tx.execute(
+            &format!(
+                "INSERT INTO runner_overrides_new ({}) SELECT {} FROM runner_overrides",
+                col_names.join(", "),
+                select_exprs.join(", ")
+            ),
+            [],
+        )
+        .context("failed to copy rows into runner_overrides_new")?;
+        tx.execute("DROP TABLE runner_overrides", [])
+            .context("failed to drop legacy runner_overrides table")?;
+        tx.execute(
+            "ALTER TABLE runner_overrides_new RENAME TO runner_overrides",
+            [],
+        )
+        .context("failed to rename runner_overrides_new to runner_overrides")?;
+        Ok(())
+    }
+
+    fn runner_overrides_needs_rebuild(conn: &Connection) -> Result<bool> {
+        let existing = Self::table_columns(conn, "runner_overrides")?;
+        if existing.is_empty() {
+            return Ok(false);
+        }
+        Ok(RUNNER_OVERRIDES_REQUIRED_COLUMNS
+            .iter()
+            .any(|c| !existing.contains(*c)))
+    }
+
+    fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let cols = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        Ok(cols)
     }
 
     fn rebuild_tickets_table_tx(tx: &Transaction<'_>) -> Result<()> {
@@ -359,6 +467,14 @@ impl Board {
         if !Self::missing_turn_run_columns(conn)?.is_empty() {
             return Ok(false);
         }
+        let overrides_cols = Self::table_columns(conn, "runner_overrides")?;
+        if overrides_cols.is_empty()
+            || RUNNER_OVERRIDES_REQUIRED_COLUMNS
+                .iter()
+                .any(|c| !overrides_cols.contains(*c))
+        {
+            return Ok(false);
+        }
         Ok(!Self::tickets_needs_migration(conn)?)
     }
 
@@ -367,7 +483,7 @@ impl Board {
         let existing: HashSet<String> = stmt
             .query_map([], |row| row.get::<_, String>(1))?
             .collect::<rusqlite::Result<HashSet<_>>>()?;
-        Ok(TURN_RUN_TOKEN_COLUMNS
+        Ok(TURN_RUN_ADDITIVE_COLUMNS
             .iter()
             .copied()
             .filter(|(col, _)| !existing.contains(*col))
@@ -761,6 +877,35 @@ pub struct TurnRun {
     pub output_tokens: Option<i64>,
     pub cached_tokens: Option<i64>,
     pub total_tokens: Option<i64>,
+    /// Runner override scope this turn launched with (`None` when it used `autobuild.toml`).
+    #[serde(default)]
+    pub override_scope: Option<String>,
+}
+
+/// An ephemeral Board-backed runner override (ADR 009).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerOverride {
+    pub scope: String,
+    pub runner: String,
+    pub model: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub expires_at: Option<String>,
+    pub set_by: String,
+    pub reason: String,
+    pub created_at: String,
+    /// Director turn whose failure produced a system failover override.
+    pub source_turn_id: Option<String>,
+    /// `None` only while a system Director failover override is pending its first launch.
+    pub activated_at: Option<String>,
+    /// Snapshot of `fallback_cooldown_seconds` taken at failover; the TTL starts at activation.
+    pub pending_ttl_seconds: Option<u64>,
+}
+
+impl RunnerOverride {
+    pub fn is_pending(&self) -> bool {
+        self.activated_at.is_none()
+    }
 }
 
 /// Compact per-table digests of retained Board rows used by `/api/events`
@@ -777,4 +922,6 @@ pub struct BoardChangeSnapshot {
     pub receipts_digest: u128,
     pub turns_digest: u128,
     pub user_cursors_digest: u128,
+    /// Digest of `runner_overrides` rows plus the Director fallback hold lease.
+    pub overrides_digest: u128,
 }

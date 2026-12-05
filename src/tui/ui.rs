@@ -4065,6 +4065,7 @@ mod tests {
             output_tokens: None,
             cached_tokens: None,
             total_tokens: None,
+            override_scope: None,
         });
         let txt_running = buffer_to_string(&render_app_buffer(&app, 120, 32));
         assert!(txt_running.contains(" @coder:t-10-focus [RUNNING · "));

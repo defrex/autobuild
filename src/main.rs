@@ -11,12 +11,13 @@ use serde::Serialize;
 
 use autobuild::board::{Attachment, CreateTicketOptions, Ticket, UpdateTicketOptions};
 use autobuild::cli::{
-    BriefingCmd, BuildCmd, Cli, Commands, MergeCmd, MsgCmd, TicketCmd, TimerCmd, UpUiFlags,
-    resolve_up_ui,
+    BriefingCmd, BuildCmd, Cli, Commands, MergeCmd, MsgCmd, RunnerCmd, TicketCmd, TimerCmd,
+    UpUiFlags, resolve_up_ui,
 };
 use autobuild::config::{Config, config_warnings, supervisor_log_path};
 use autobuild::fixtures::FixtureWorkspace;
 use autobuild::runner::launch_interactive_director;
+use autobuild::runner_overrides::format_override_line;
 use autobuild::service::{Service, parse_duration_seconds};
 use autobuild::supervisor::{
     DEFAULT_LOG_BUFFER_CAPACITY, Supervisor, SupervisorLogBuffer, SupervisorLogSink,
@@ -970,6 +971,86 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     println!("Cancelled timer {id}.");
                 } else {
                     println!("Timer {id} was not pending.");
+                }
+            }
+        },
+
+        Commands::Runner { cmd } => match cmd {
+            RunnerCmd::Override {
+                scope,
+                runner,
+                model,
+                args,
+                ttl,
+                reason,
+            } => {
+                let out = svc.runner_override(
+                    &scope,
+                    &runner,
+                    model.as_deref(),
+                    &args,
+                    ttl.as_deref(),
+                    reason.as_deref(),
+                )?;
+                if cli_json {
+                    print_json(&out)?;
+                } else {
+                    println!(
+                        "Set runner override: {}",
+                        format_override_line(&out.override_row, chrono::Utc::now())
+                    );
+                    if let Some(prev) = &out.previous {
+                        if out.superseded_pending {
+                            println!(
+                                "Superseded pending Director fallback `{}` (not yet launched).",
+                                prev.runner
+                            );
+                        } else {
+                            println!("Replaced `{}` set by `{}`.", prev.runner, prev.set_by);
+                        }
+                    }
+                    if out.hold_lifted {
+                        println!("Lifted the Director fallback hold; Director re-woken.");
+                    }
+                }
+            }
+            RunnerCmd::Clear { scope, all } => {
+                let out = svc.runner_clear(scope.as_deref(), all)?;
+                if cli_json {
+                    print_json(&out)?;
+                } else {
+                    if out.cleared.is_empty() {
+                        println!("No runner overrides to clear.");
+                    }
+                    for o in &out.cleared {
+                        let pending = if o.is_pending() {
+                            " (superseded pending Director fallback)"
+                        } else {
+                            ""
+                        };
+                        println!(
+                            "Cleared runner override `{}` (was `{}` set by `{}`){pending}.",
+                            o.scope, o.runner, o.set_by
+                        );
+                    }
+                    if out.hold_lifted {
+                        println!("Lifted the Director fallback hold; Director re-woken.");
+                    }
+                }
+            }
+            RunnerCmd::List => {
+                let rows = svc.runner_list()?;
+                if cli_json {
+                    print_json(&rows)?;
+                } else {
+                    println!("Runner overrides ({}):", rows.len());
+                    if rows.is_empty() {
+                        println!("  (none)");
+                    }
+                    let now = chrono::Utc::now();
+                    for o in &rows {
+                        println!("  - {}", format_override_line(o, now));
+                    }
                 }
             }
         },

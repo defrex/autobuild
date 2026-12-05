@@ -4,6 +4,7 @@ pub mod config;
 pub mod fixtures;
 pub mod git;
 pub mod runner;
+pub mod runner_overrides;
 pub mod service;
 pub mod skills;
 pub mod stream;

@@ -48,6 +48,8 @@ pub struct TurnRequest {
     pub prompt: String,
     pub runner: ResolvedRoleRunner,
     pub timeout_seconds: u64,
+    /// Runner override scope this turn launched with (recorded in the transcript header).
+    pub override_scope: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -181,6 +183,9 @@ fn build_transcript_header(req: &TurnRequest) -> String {
     );
     if let Some(model) = &req.runner.model {
         header.push_str(&format!("model: {model}\n"));
+    }
+    if let Some(scope) = &req.override_scope {
+        header.push_str(&format!("override: {scope}\n"));
     }
     header.push_str(&format!("started: {}\n{STREAM_MARKER}\n", now_rfc3339()));
     header
@@ -720,7 +725,7 @@ pub fn launch_interactive_director(
     config: &Config,
     board: &mut Board,
 ) -> Result<i32> {
-    let runner = config.resolve_role("director");
+    let config_runner = config.resolve_role("director");
     let skill = skills::load_skill(repo_root, "director")?;
     let builds = board.list_builds(false)?;
     let pending_wakes = board.list_pending_wakes(Some("director"))?;
@@ -743,6 +748,16 @@ pub fn launch_interactive_director(
     );
 
     let _ = board.acquire_lease("director:interactive", "user-session", 86400);
+
+    // Honour the `director` override (and activate a pending failover row: the "first Director
+    // launch"), but never fail over from interactive mode (ADR 009 [D2]).
+    let runner = match board.capture_interactive_director_launch(&config_runner) {
+        Ok((effective, _activated)) => effective.runner,
+        Err(err) => {
+            let _ = board.release_lease("director:interactive", Some("user-session"));
+            return Err(err.context("failed to capture interactive director launch"));
+        }
+    };
 
     let mut cmd = match runner.runner.as_str() {
         "claude" => {
@@ -1487,6 +1502,7 @@ mod tests {
                 args: Vec::new(),
             },
             timeout_seconds: u64::MAX,
+            override_scope: None,
         };
 
         let err = run_headless_turn(&req).unwrap_err();
@@ -1551,6 +1567,7 @@ mod tests {
                 args: Vec::new(),
             },
             timeout_seconds: 15,
+            override_scope: None,
         };
 
         let log_path = artifacts_dir(tmp.path()).join("runs/trn_chunk_live.log");
@@ -1630,6 +1647,7 @@ mod tests {
                 args: Vec::new(),
             },
             timeout_seconds: 15,
+            override_scope: None,
         };
         let out_ok = run_headless_turn(&req_ok).unwrap();
         assert_eq!(out_ok.exit_code, 0);
@@ -1653,6 +1671,7 @@ mod tests {
                 args: Vec::new(),
             },
             timeout_seconds: 1,
+            override_scope: None,
         };
         let start = Instant::now();
         let out_to = run_headless_turn(&req_to).unwrap();
@@ -1709,6 +1728,7 @@ mod tests {
                 args: Vec::new(),
             },
             timeout_seconds: 30,
+            override_scope: None,
         };
         let mut cmd = build_headless_command(&req.runner, &req.prompt).unwrap();
         cmd.current_dir(&req.workdir)
@@ -1763,6 +1783,7 @@ mod tests {
                 args: Vec::new(),
             },
             timeout_seconds: 10,
+            override_scope: None,
         };
         let out_err = run_headless_turn(&req_err).unwrap();
         assert_eq!(out_err.exit_code, 0);
@@ -1785,6 +1806,7 @@ mod tests {
                 args: Vec::new(),
             },
             timeout_seconds: 10,
+            override_scope: None,
         };
         let err = run_headless_turn(&req_spawn).unwrap_err();
         assert!(err.to_string().contains("failed to spawn runner"));
@@ -2519,6 +2541,7 @@ mod tests {
                 args: vec!["--extra".into(), "two words".into()],
             },
             timeout_seconds: 60,
+            override_scope: None,
         };
 
         // 1. Exact threshold (64 KiB): inline `-p=<prompt>`, zero prompt file created.
@@ -2626,6 +2649,7 @@ mod tests {
                 args: Vec::new(),
             },
             timeout_seconds: 30,
+            override_scope: None,
         };
         let err = run_headless_turn(&req_blocked).unwrap_err();
         assert!(
@@ -2658,6 +2682,7 @@ mod tests {
                 args: Vec::new(),
             },
             timeout_seconds: u64::MAX,
+            override_scope: None,
         };
 
         let err = run_headless_turn(&req).unwrap_err();
@@ -2705,6 +2730,7 @@ mod tests {
                 args: Vec::new(),
             },
             timeout_seconds: 15,
+            override_scope: None,
         };
 
         let prepared = prepare_headless_command(&req).unwrap();
@@ -2801,6 +2827,7 @@ echo "OK:${{#p_arg}}"
                 args: Vec::new(),
             },
             timeout_seconds: 15,
+            override_scope: None,
         };
         let mut build_cmd = Command::new("sh");
         build_cmd
@@ -2861,6 +2888,7 @@ echo "OK:${{#p_arg}}"
                 args: Vec::new(),
             },
             timeout_seconds: 15,
+            override_scope: None,
         };
         let mut director_cmd = Command::new("sh");
         director_cmd
@@ -2949,6 +2977,7 @@ echo "OK:${{#p_arg}}"
                 args: Vec::new(),
             },
             timeout_seconds: 15,
+            override_scope: None,
         };
         let build_out = run_headless_turn(&build_req).unwrap();
         assert_eq!(build_out.exit_code, 0);
@@ -2977,6 +3006,7 @@ echo "OK:${{#p_arg}}"
                 args: Vec::new(),
             },
             timeout_seconds: 15,
+            override_scope: None,
         };
         let director_out = run_headless_turn(&director_req).unwrap();
         assert_eq!(director_out.exit_code, 0);

@@ -209,6 +209,7 @@ poll_interval_ms = 50
             args: Vec::new(),
         },
         timeout_seconds: 15,
+        override_scope: None,
     };
     let out = run_headless_turn(&req).unwrap();
     assert_eq!(out.exit_code, 0);

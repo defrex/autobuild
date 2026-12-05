@@ -715,7 +715,7 @@ fn row_to_specialist_job(row: &Row<'_>) -> rusqlite::Result<SpecialistJob> {
     })
 }
 
-fn row_to_turn_run(row: &Row<'_>) -> rusqlite::Result<TurnRun> {
+pub(crate) fn row_to_turn_run(row: &Row<'_>) -> rusqlite::Result<TurnRun> {
     Ok(TurnRun {
         id: row.get("id")?,
         actor: row.get("actor")?,
@@ -731,6 +731,7 @@ fn row_to_turn_run(row: &Row<'_>) -> rusqlite::Result<TurnRun> {
         output_tokens: row.get("output_tokens")?,
         cached_tokens: row.get("cached_tokens")?,
         total_tokens: row.get("total_tokens")?,
+        override_scope: row.get("override_scope")?,
     })
 }
 
@@ -2651,10 +2652,54 @@ impl Board {
         attachments: &[Attachment],
         options: PostOptions,
     ) -> Result<Message> {
-        let now = now_rfc3339();
         let tx = self.write_tx()?;
-        let msg_id = Self::post_message_with_options_tx(
+        let msg = Self::insert_message_tx(
             &tx,
+            channel_id,
+            thread_id,
+            author,
+            body,
+            attachments,
+            options,
+        )?;
+        tx.commit()?;
+        Ok(msg)
+    }
+
+    pub(crate) fn get_channel_tx(tx: &Transaction<'_>, cid: &str) -> Result<Option<Channel>> {
+        tx.query_row(
+            "SELECT * FROM channels WHERE id = ?1",
+            params![cid],
+            row_to_channel,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub(crate) fn get_message_tx(tx: &Transaction<'_>, id: i64) -> Result<Option<Message>> {
+        tx.query_row(
+            "SELECT * FROM messages WHERE id = ?1",
+            params![id],
+            row_to_message,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Inserts a message (mention parsing, author cursor advance, and wake routing) entirely on the
+    /// supplied transaction, returning the inserted row read back inside the same transaction.
+    pub(crate) fn insert_message_tx(
+        tx: &Transaction<'_>,
+        channel_id: &str,
+        thread_id: Option<i64>,
+        author: &str,
+        body: &str,
+        attachments: &[Attachment],
+        options: PostOptions,
+    ) -> Result<Message> {
+        let now = now_rfc3339();
+        let msg_id = Self::post_message_with_options_tx(
+            tx,
             channel_id,
             thread_id,
             author,
@@ -2663,11 +2708,11 @@ impl Board {
             options,
             &now,
         )?;
-        tx.commit()?;
-        self.get_message(msg_id)?
-            .context("message missing immediately after insert")
+        Self::get_message_tx(tx, msg_id)?.context("message missing immediately after insert")
     }
 
+    /// Inserts a message on the supplied transaction with a caller-supplied timestamp, returning
+    /// the new message id. All reads go through `tx` (never public `Board` methods).
     #[allow(clippy::too_many_arguments)]
     fn post_message_with_options_tx(
         tx: &Transaction<'_>,
@@ -2680,13 +2725,7 @@ impl Board {
         now: &str,
     ) -> Result<i64> {
         let cid = normalize_channel_id(channel_id);
-        let channel = tx
-            .query_row(
-                "SELECT * FROM channels WHERE id = ?1",
-                params![cid],
-                row_to_channel,
-            )
-            .optional()?
+        let channel = Self::get_channel_tx(tx, &cid)?
             .with_context(|| format!("channel not found: #{cid}"))?;
         let mentions = if options.suppress_mentions {
             Vec::new()
@@ -3170,12 +3209,7 @@ impl Board {
         }
         let now = now_rfc3339();
         let tx = self.write_tx()?;
-        for id in wake_ids {
-            tx.execute(
-                "UPDATE wakes SET status = 'done', processed_at = ?2 WHERE id = ?1",
-                params![id, now],
-            )?;
-        }
+        Self::complete_wakes_tx(&tx, wake_ids, &now)?;
         tx.commit()?;
         Ok(())
     }
@@ -3223,16 +3257,11 @@ impl Board {
         delay_seconds: i64,
     ) -> Result<Timer> {
         let cid = normalize_channel_id(channel_id);
-        let id = format!("tmr_{}", &Uuid::new_v4().simple().to_string()[..12]);
         let now = Utc::now();
         let fire_at = (now + ChronoDuration::seconds(delay_seconds)).to_rfc3339();
         let created_at = now.to_rfc3339();
         let tx = self.write_tx()?;
-        tx.execute(
-            "INSERT INTO timers (id, target, channel_id, note, fire_at, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
-            params![id, target, cid, note, fire_at, created_at],
-        )?;
+        let id = Self::set_timer_tx(&tx, target, &cid, note, &fire_at, &created_at)?;
         tx.commit()?;
         self.conn()
             .query_row(
@@ -3480,11 +3509,7 @@ impl Board {
             .unwrap_or_else(|| turn_transcript_rel_path(&id));
         let now = now_rfc3339();
         let tx = self.write_tx()?;
-        tx.execute(
-            "INSERT INTO turn_runs (id, actor, build_id, runner, model, started_at, transcript_path)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, actor, build_id, runner, model, now, tpath],
-        )?;
+        Self::insert_turn_run_tx(&tx, &id, actor, build_id, runner, model, &now, &tpath, None)?;
         tx.commit()?;
         self.get_turn_run(&id)?
             .context("turn_run missing immediately after insert")
@@ -3868,7 +3893,42 @@ impl Board {
             }
         }
 
+        let mut overrides_h = Fnv1a128::new();
+        {
+            let mut stmt = self.conn().prepare(
+                "SELECT scope, runner, model, args_json, expires_at, set_by, reason, created_at,
+                        source_turn_id, activated_at, pending_ttl_seconds
+                 FROM runner_overrides
+                 ORDER BY scope ASC",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                overrides_h.hash_str(&row.get::<_, String>(0)?);
+                overrides_h.hash_str(&row.get::<_, String>(1)?);
+                overrides_h.hash_opt_str(row.get::<_, Option<String>>(2)?.as_deref());
+                overrides_h.hash_opt_str(row.get::<_, Option<String>>(3)?.as_deref());
+                overrides_h.hash_opt_str(row.get::<_, Option<String>>(4)?.as_deref());
+                overrides_h.hash_str(&row.get::<_, String>(5)?);
+                overrides_h.hash_str(&row.get::<_, String>(6)?);
+                overrides_h.hash_str(&row.get::<_, String>(7)?);
+                overrides_h.hash_opt_str(row.get::<_, Option<String>>(8)?.as_deref());
+                overrides_h.hash_opt_str(row.get::<_, Option<String>>(9)?.as_deref());
+                overrides_h.hash_opt_i64(row.get(10)?);
+            }
+            let hold: Option<(String, String)> = self
+                .conn()
+                .query_row(
+                    "SELECT holder, expires_at FROM leases WHERE resource = ?1",
+                    params![crate::runner_overrides::DIRECTOR_FALLBACK_HOLD_LEASE],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            overrides_h.hash_opt_str(hold.as_ref().map(|h| h.0.as_str()));
+            overrides_h.hash_opt_str(hold.as_ref().map(|h| h.1.as_str()));
+        }
+
         Ok(BoardChangeSnapshot {
+            overrides_digest: overrides_h.finish(),
             latest_message_id,
             message_count,
             builds_digest: builds_h.finish(),

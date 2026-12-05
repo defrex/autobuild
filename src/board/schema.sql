@@ -136,7 +136,8 @@ CREATE TABLE IF NOT EXISTS turn_runs (
     input_tokens INTEGER,
     output_tokens INTEGER,
     cached_tokens INTEGER,
-    total_tokens INTEGER
+    total_tokens INTEGER,
+    override_scope TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_turn_runs_build ON turn_runs(build_id, started_at DESC);
@@ -153,3 +154,8 @@ CREATE TABLE IF NOT EXISTS counters (
     name TEXT PRIMARY KEY,
     value INTEGER NOT NULL
 );
+
+-- The `runner_overrides` table DDL (ADR 009) lives in `src/board/mod.rs`
+-- (`RUNNER_OVERRIDES_TABLE_COLUMNS_SQL`) so fresh creation and the transactional rebuild of
+-- intermediate development tables share a single definition. Scope revisions are stored in
+-- `counters` as `runner_override_rev:<scope>`.

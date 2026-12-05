@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use uuid::Uuid;
 
+use crate::board::overrides::LaunchRequest;
 use crate::board::{
-    Board, MirroredRemoveOutcome, PostOptions, REPO_CHANNELS, build_channel_id, new_turn_id,
-    now_rfc3339, turn_transcript_rel_path,
+    Board, Build, MirroredRemoveOutcome, PostOptions, REPO_CHANNELS, SpecialistJob,
+    build_channel_id, new_turn_id, now_rfc3339, turn_transcript_rel_path,
 };
 use crate::config::{
     CONFIG_FILE, Config, DirectorMode, TicketsConfig, board_db_path, config_warnings_from_bytes,
@@ -500,6 +501,21 @@ impl Supervisor {
             ));
         }
 
+        // 1b. Expire runner overrides (pending Director failover rows are never pruned).
+        match board.prune_expired_runner_overrides() {
+            Ok(expired) => {
+                for o in &expired {
+                    self.log_sink.log(format!(
+                        "[ab up] runner override expired: {} -> {}",
+                        o.scope, o.runner
+                    ));
+                }
+            }
+            Err(err) => self
+                .log_sink
+                .log(format!("[ab up] failed to prune runner overrides: {err:#}")),
+        }
+
         let mut launched = 0;
 
         // 2. Queued specialist jobs
@@ -562,17 +578,26 @@ impl Supervisor {
             )?;
 
             let actor = format!("{}:{}", job.role, build.slug);
-            let runner_cfg = self.config.resolve_role(&job.role);
+            let config_runner = self.config.resolve_role(&job.role);
             let turn_id = new_turn_id();
             let transcript_rel = turn_transcript_rel_path(&turn_id);
-            let turn_run = board.start_turn_run(
-                Some(&turn_id),
-                &actor,
-                Some(&build.id),
-                &runner_cfg.runner,
-                runner_cfg.model.as_deref(),
-                Some(&transcript_rel),
-            )?;
+            let capture = match board.begin_turn_launch(&LaunchRequest {
+                turn_id: &turn_id,
+                actor: &actor,
+                build_id: Some(&build.id),
+                role: &job.role,
+                transcript_rel: &transcript_rel,
+                config_runner: &config_runner,
+            }) {
+                Ok(c) => c,
+                Err(err) => {
+                    self.abandon_specialist_launch(&mut board, &build, &job, &err);
+                    continue;
+                }
+            };
+            let turn_run = capture.turn_run;
+            let override_scope = capture.effective.override_scope().map(str::to_string);
+            let runner_cfg = capture.effective.runner;
 
             let req = TurnRequest {
                 turn_id: turn_run.id.clone(),
@@ -586,6 +611,7 @@ impl Supervisor {
                 prompt,
                 runner: runner_cfg,
                 timeout_seconds: self.config.runtime.turn_timeout_seconds,
+                override_scope,
             };
 
             let counter = Arc::clone(&self.active_workers);
@@ -825,6 +851,101 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Backs out of a specialist launch whose atomic launch capture failed: finalizes the
+    /// `running` job as failed, releases its write lease, posts a wake-suppressed notice, and
+    /// enqueues the usual `specialist_done` wake so the Lead is never stalled.
+    fn abandon_specialist_launch(
+        &self,
+        board: &mut Board,
+        build: &Build,
+        job: &SpecialistJob,
+        err: &anyhow::Error,
+    ) {
+        self.log_sink.log(format!(
+            "[ab up] launch capture failed for specialist `{}` ({}): {err:#}",
+            job.role, job.id
+        ));
+        if let Err(e) = board.finish_specialist_job(
+            &job.id,
+            false,
+            Some(-1),
+            None,
+            Some(&format!("launch capture failed: {err:#}")),
+        ) {
+            self.log_sink.log(format!(
+                "[ab up] failed to finish specialist_job `{}`: {e:#}",
+                job.id
+            ));
+        }
+        if job.write_access
+            && let Err(e) =
+                board.release_lease(&format!("worktree-write:{}", build.slug), Some(&job.id))
+        {
+            self.log_sink.log(format!(
+                "[ab up] failed to release worktree-write lease for `{}`: {e:#}",
+                job.id
+            ));
+        }
+        let ch = build_channel_id(&build.slug);
+        let msg_id = match board.post_message_with_options(
+            &ch,
+            job.thread_id,
+            "system",
+            &format!(
+                "Specialist `{}` ({}) failed to launch: launch capture failed: {err:#}",
+                job.role, job.id
+            ),
+            &[],
+            PostOptions {
+                suppress_lead_wake: true,
+                suppress_mentions: true,
+                ..PostOptions::default()
+            },
+        ) {
+            Ok(m) => Some(m.id),
+            Err(e) => {
+                self.log_sink.log(format!(
+                    "[ab up] failed to post launch failure notice for `{}`: {e:#}",
+                    job.id
+                ));
+                None
+            }
+        };
+        if let Err(e) = board.enqueue_wake(
+            &format!("lead:{}", build.slug),
+            "specialist_done",
+            Some(&ch),
+            msg_id,
+        ) {
+            self.log_sink.log(format!(
+                "[ab up] failed to enqueue specialist_done wake for `lead:{}`: {e:#}",
+                build.slug
+            ));
+        }
+    }
+
+    /// Backs out of a coordinator (`lead:<slug>` / `director`) launch whose atomic launch capture
+    /// failed: returns the claimed wakes to `pending` and releases the holder-checked turn lease.
+    fn abandon_coordinator_launch(
+        &self,
+        board: &mut Board,
+        target: &str,
+        wake_ids: &[i64],
+        lease_key: &str,
+        lease_holder: &str,
+        err: &anyhow::Error,
+    ) {
+        self.log_sink.log(format!(
+            "[ab up] launch capture failed for `{target}`; requeueing {} wake(s): {err:#}",
+            wake_ids.len()
+        ));
+        if let Err(e) = board.requeue_wakes_and_release_lease(wake_ids, lease_key, lease_holder) {
+            self.log_sink.log(format!(
+                "[ab up] failed to requeue wakes / release `{lease_key}` for `{target}`: {e:#}"
+            ));
+        }
+    }
+
     fn dispatch_reactive_lead(
         &self,
         board: &mut Board,
@@ -889,17 +1010,33 @@ impl Supervisor {
             &jobs,
         )?;
 
-        let runner_cfg = self.config.resolve_role("lead");
+        let config_runner = self.config.resolve_role("lead");
         let turn_id = new_turn_id();
         let transcript_rel = turn_transcript_rel_path(&turn_id);
-        let turn_run = board.start_turn_run(
-            Some(&turn_id),
-            &target,
-            Some(&build.id),
-            &runner_cfg.runner,
-            runner_cfg.model.as_deref(),
-            Some(&transcript_rel),
-        )?;
+        let capture = match board.begin_turn_launch(&LaunchRequest {
+            turn_id: &turn_id,
+            actor: &target,
+            build_id: Some(&build.id),
+            role: "lead",
+            transcript_rel: &transcript_rel,
+            config_runner: &config_runner,
+        }) {
+            Ok(c) => c,
+            Err(err) => {
+                self.abandon_coordinator_launch(
+                    board,
+                    &target,
+                    &wake_ids,
+                    &lease_key,
+                    &lease_holder,
+                    &err,
+                );
+                return Ok(false);
+            }
+        };
+        let turn_run = capture.turn_run;
+        let override_scope = capture.effective.override_scope().map(str::to_string);
+        let runner_cfg = capture.effective.runner;
 
         let req = TurnRequest {
             turn_id: turn_run.id.clone(),
@@ -913,6 +1050,7 @@ impl Supervisor {
             prompt,
             runner: runner_cfg,
             timeout_seconds: self.config.runtime.turn_timeout_seconds,
+            override_scope,
         };
 
         let counter = Arc::clone(&self.active_workers);
@@ -1064,17 +1202,33 @@ impl Supervisor {
             &unread_blocks,
             &cross_channel_msgs,
         )?;
-        let runner_cfg = self.config.resolve_role("director");
+        let config_runner = self.config.resolve_role("director");
         let turn_id = new_turn_id();
         let transcript_rel = turn_transcript_rel_path(&turn_id);
-        let turn_run = board.start_turn_run(
-            Some(&turn_id),
-            &target,
-            None,
-            &runner_cfg.runner,
-            runner_cfg.model.as_deref(),
-            Some(&transcript_rel),
-        )?;
+        let capture = match board.begin_turn_launch(&LaunchRequest {
+            turn_id: &turn_id,
+            actor: &target,
+            build_id: None,
+            role: "director",
+            transcript_rel: &transcript_rel,
+            config_runner: &config_runner,
+        }) {
+            Ok(c) => c,
+            Err(err) => {
+                self.abandon_coordinator_launch(
+                    board,
+                    &target,
+                    &wake_ids,
+                    &lease_key,
+                    &lease_holder,
+                    &err,
+                );
+                return Ok(false);
+            }
+        };
+        let turn_run = capture.turn_run;
+        let override_scope = capture.effective.override_scope().map(str::to_string);
+        let runner_cfg = capture.effective.runner;
 
         let req = TurnRequest {
             turn_id: turn_run.id.clone(),
@@ -1088,6 +1242,7 @@ impl Supervisor {
             prompt,
             runner: runner_cfg,
             timeout_seconds: self.config.runtime.turn_timeout_seconds,
+            override_scope,
         };
 
         let counter = Arc::clone(&self.active_workers);

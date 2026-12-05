@@ -7,16 +7,21 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::board::overrides::{
+    ClearOverrideOutcome, ClearOverrides, NewRunnerOverride, SetOverrideOutcome,
+};
 use crate::board::{
     Attachment, Board, Build, Channel, CreateTicketOptions, Message, PostOptions, REPO_CHANNELS,
-    SpecialistJob, Ticket, Timer, TurnRun, UpdateTicketOptions, VerifyReceipt, Wake,
-    build_channel_id, merge_labels_case_insensitive, normalize_channel_id, validate_ticket_kind,
-    validate_ticket_priority, validate_ticket_status,
+    RunnerOverride, SpecialistJob, Ticket, Timer, TurnRun, UpdateTicketOptions, VerifyReceipt,
+    Wake, build_channel_id, merge_labels_case_insensitive, normalize_channel_id,
+    validate_ticket_kind, validate_ticket_priority, validate_ticket_status,
 };
 use crate::config::{
-    CONFIG_FILE, Config, artifacts_dir, board_db_path, config_warnings, worktrees_dir,
+    CONFIG_FILE, Config, artifacts_dir, board_db_path, config_warnings, validate_runner_spec,
+    worktrees_dir,
 };
 use crate::git;
+use crate::runner_overrides::validate_override_scope;
 use crate::skills;
 use crate::tickets::adapter::{AdapterRpcError, TicketAdapterClient};
 use crate::tickets::intake::{
@@ -1356,6 +1361,70 @@ impl Service {
     pub fn timer_cancel(&self, id: &str) -> Result<bool> {
         let mut board = self.open_board()?;
         board.cancel_timer(id)
+    }
+
+    // --- Runner overrides (ADR 009) ---
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn runner_override(
+        &self,
+        scope: &str,
+        runner: &str,
+        model: Option<&str>,
+        args: &[String],
+        ttl: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<SetOverrideOutcome> {
+        self.require_director_or_user("set runner overrides")?;
+        validate_override_scope(scope)?;
+        validate_runner_spec(runner)?;
+        if let Some(m) = model
+            && m.trim().is_empty()
+        {
+            bail!("--model must not be empty");
+        }
+        let ttl_seconds = match ttl {
+            Some(raw) => {
+                let secs = parse_duration_seconds(raw)?;
+                if secs <= 0 {
+                    bail!("--ttl must be greater than zero (got `{raw}`)");
+                }
+                Some(secs)
+            }
+            None => None,
+        };
+        let mut board = self.open_board()?;
+        board.set_runner_override(
+            &NewRunnerOverride {
+                scope: scope.to_string(),
+                runner: runner.to_string(),
+                model: model.map(str::to_string),
+                args: args.to_vec(),
+                ttl_seconds,
+                reason: reason.unwrap_or("").trim().to_string(),
+            },
+            &self.actor,
+        )
+    }
+
+    pub fn runner_clear(&self, scope: Option<&str>, all: bool) -> Result<ClearOverrideOutcome> {
+        self.require_director_or_user("clear runner overrides")?;
+        let target = match (scope, all) {
+            (_, true) => ClearOverrides::All,
+            (Some(sc), false) => {
+                validate_override_scope(sc)?;
+                ClearOverrides::Scopes(vec![sc.to_string()])
+            }
+            (None, false) => bail!("pass a scope or --all"),
+        };
+        let mut board = self.open_board()?;
+        board.clear_runner_overrides(&target, &self.actor)
+    }
+
+    pub fn runner_list(&self) -> Result<Vec<RunnerOverride>> {
+        self.require_director_or_user("list runner overrides")?;
+        let board = self.open_board()?;
+        board.list_runner_overrides(false)
     }
 
     // --- Verify ---

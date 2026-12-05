@@ -262,6 +262,12 @@ pub enum Commands {
         cmd: TimerCmd,
     },
 
+    /// Director-driven ephemeral runner overrides (ADR 009; Director / User only)
+    Runner {
+        #[command(subcommand)]
+        cmd: RunnerCmd,
+    },
+
     /// Run configured verification commands and record a commit-bound Verify Receipt
     Verify {
         /// Optional explicit build slug (defaults to AB_BUILD)
@@ -494,6 +500,46 @@ pub enum TimerCmd {
     },
     /// Cancel a pending timer
     Cancel { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RunnerCmd {
+    /// Set (replace) the runner override for a scope: `director`, `default`, or a role name
+    Override {
+        /// Override scope: `director`, `default`, or a build-scoped role (`lead`, `coder`, ...)
+        scope: String,
+        /// Runner: `claude`, `codex`, `agy`, `sh:<cmd>`, or `cmd:<path>`
+        #[arg(long)]
+        runner: String,
+        /// Optional model (never inherited from config when omitted)
+        #[arg(long)]
+        model: Option<String>,
+        /// Extra runner argument (repeatable; never inherited from config when omitted)
+        #[arg(long = "arg", allow_hyphen_values = true, value_name = "ARG")]
+        args: Vec<String>,
+        /// Optional time-to-live (e.g. `30m`, `2h`); omit for no expiry
+        #[arg(long)]
+        ttl: Option<String>,
+        /// Why the override is being set (shown in the `#general` notice)
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Clear the override for one scope, or every override with `--all`
+    #[command(group(
+        clap::ArgGroup::new("clear_target")
+            .required(true)
+            .multiple(false)
+            .args(["scope", "all"])
+    ))]
+    Clear {
+        /// Override scope to clear
+        scope: Option<String>,
+        /// Clear every override (also lifts a Director fallback hold)
+        #[arg(long)]
+        all: bool,
+    },
+    /// List active runner overrides (including pending Director fallback rows)
+    List,
 }
 
 #[derive(Debug, Subcommand)]

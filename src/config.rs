@@ -87,7 +87,19 @@ pub struct DirectorConfig {
     pub runner: String,
     pub model: Option<String>,
     pub args: Vec<String>,
+    /// Optional deterministic Director fallback runner (ADR 009). Used for reactive headless
+    /// Director turns only, after any failure or liveness timeout of the primary runner.
+    pub fallback: Option<DirectorFallbackConfig>,
+    /// Liveness deadline for EVERY reactive headless Director turn (whether or not a fallback is
+    /// configured): such turns run with `min(turn_timeout_seconds, fallback_after_seconds)`.
+    pub fallback_after_seconds: u64,
+    /// TTL of the automatic `director` failover override, counted from the first fallback turn
+    /// launch; also the give-up retry (cooldown timer) delay.
+    pub fallback_cooldown_seconds: u64,
 }
+
+pub const DEFAULT_FALLBACK_AFTER_SECONDS: u64 = 600;
+pub const DEFAULT_FALLBACK_COOLDOWN_SECONDS: u64 = 1800;
 
 impl Default for DirectorConfig {
     fn default() -> Self {
@@ -96,7 +108,52 @@ impl Default for DirectorConfig {
             runner: "claude".to_string(),
             model: None,
             args: Vec::new(),
+            fallback: None,
+            fallback_after_seconds: DEFAULT_FALLBACK_AFTER_SECONDS,
+            fallback_cooldown_seconds: DEFAULT_FALLBACK_COOLDOWN_SECONDS,
         }
+    }
+}
+
+/// `[director.fallback]`: the runner/model/args reactive Director turns fail over to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DirectorFallbackConfig {
+    pub runner: String,
+    pub model: Option<String>,
+    pub args: Vec<String>,
+}
+
+impl DirectorFallbackConfig {
+    pub fn resolved(&self) -> ResolvedRoleRunner {
+        ResolvedRoleRunner {
+            runner: self.runner.clone(),
+            model: self.model.clone(),
+            args: self.args.clone(),
+        }
+    }
+}
+
+/// Validates a runner spec string: `claude`, `codex`, `agy`, `sh:<cmd>`, or `cmd:<path>` (the
+/// `sh:`/`cmd:` payload must be non-empty). Shared by config validation and `ab runner override`.
+pub fn validate_runner_spec(runner: &str) -> Result<()> {
+    if let Some(rest) = runner.strip_prefix("sh:") {
+        if rest.trim().is_empty() {
+            bail!("invalid runner `{runner}`: `sh:` requires a non-empty shell command");
+        }
+        return Ok(());
+    }
+    if let Some(rest) = runner.strip_prefix("cmd:") {
+        if rest.trim().is_empty() {
+            bail!("invalid runner `{runner}`: `cmd:` requires a non-empty executable path");
+        }
+        return Ok(());
+    }
+    match runner {
+        "claude" | "codex" | "agy" => Ok(()),
+        other => bail!(
+            "unknown runner `{other}` (expected `claude`, `codex`, `agy`, `sh:<cmd>`, or `cmd:<path>`)"
+        ),
     }
 }
 
@@ -192,7 +249,16 @@ const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "verify",
     "roles",
 ];
-const KNOWN_DIRECTOR_KEYS: &[&str] = &["mode", "runner", "model", "args"];
+const KNOWN_DIRECTOR_KEYS: &[&str] = &[
+    "mode",
+    "runner",
+    "model",
+    "args",
+    "fallback",
+    "fallback_after_seconds",
+    "fallback_cooldown_seconds",
+];
+const KNOWN_DIRECTOR_FALLBACK_KEYS: &[&str] = &["runner", "model", "args"];
 const KNOWN_RUNTIME_KEYS: &[&str] = &[
     "max_concurrent_turns",
     "default_turns_budget",
@@ -295,7 +361,23 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
 
         match key {
             "director" => {
-                for (subkey, _) in sorted_table_entries(section) {
+                for (subkey, subval) in sorted_table_entries(section) {
+                    if subkey == "fallback" {
+                        if let Some(fb_table) = subval.as_table() {
+                            for (fb_key, _) in sorted_table_entries(fb_table) {
+                                if !KNOWN_DIRECTOR_FALLBACK_KEYS.contains(&fb_key) {
+                                    push_unique_warning(
+                                        &mut warnings,
+                                        &mut seen,
+                                        format!(
+                                            "unknown key `director.fallback.{fb_key}` in autobuild.toml"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if !KNOWN_DIRECTOR_KEYS.contains(&subkey) {
                         push_unique_warning(
                             &mut warnings,
@@ -434,7 +516,7 @@ pub fn config_warnings_from_bytes(bytes: &[u8]) -> Vec<String> {
                                     "unknown key `roles.{role}.runtime` in autobuild.toml (1.x); use `runner` (and \"agy\" instead of \"antigravity\")"
                                 ),
                                 "alternates" => format!(
-                                    "unknown key `roles.{role}.alternates` in autobuild.toml (1.x); fallback alternates are not yet supported in 2.0"
+                                    "unknown key `roles.{role}.alternates` in autobuild.toml (1.x); 2.0 has no alternates chain — use `ab runner override <scope>` for temporary swaps and `[director.fallback]` for Director failover (ADR 009)"
                                 ),
                                 other => {
                                     format!("unknown key `roles.{role}.{other}` in autobuild.toml")
@@ -513,7 +595,7 @@ pub struct RoleConfig {
     pub args: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedRoleRunner {
     pub runner: String,
     pub model: Option<String>,
@@ -628,6 +710,24 @@ impl Config {
                 );
             }
         }
+        if self.director.fallback_after_seconds == 0
+            || self.director.fallback_after_seconds > MAX_TURN_TIMEOUT_SECONDS
+        {
+            bail!(
+                "autobuild.toml: director.fallback_after_seconds must be in 1..={MAX_TURN_TIMEOUT_SECONDS}"
+            );
+        }
+        if self.director.fallback_cooldown_seconds == 0
+            || self.director.fallback_cooldown_seconds > MAX_LEASE_TTL_SECONDS as u64
+        {
+            bail!(
+                "autobuild.toml: director.fallback_cooldown_seconds must be in 1..={MAX_LEASE_TTL_SECONDS}"
+            );
+        }
+        if let Some(fb) = &self.director.fallback {
+            validate_runner_spec(&fb.runner)
+                .context("autobuild.toml: director.fallback.runner is invalid")?;
+        }
         if self.tickets.poll_interval_seconds < 5 {
             bail!(
                 "autobuild.toml: tickets.poll_interval_seconds must be >= 5 (got {})",
@@ -677,6 +777,19 @@ impl Config {
         crate::skills::ALL_ROLES
             .iter()
             .any(|&role| self.resolve_role(role).runner == "claude")
+            || self
+                .director
+                .fallback
+                .as_ref()
+                .is_some_and(|fb| fb.runner == "claude")
+    }
+
+    /// Effective liveness/turn timeout for reactive headless Director turns (ADR 009):
+    /// `min(turn_timeout_seconds, fallback_after_seconds)`, regardless of whether a fallback is set.
+    pub fn reactive_director_timeout_seconds(&self) -> u64 {
+        self.runtime
+            .turn_timeout_seconds
+            .min(self.director.fallback_after_seconds)
     }
 
     pub fn default_toml(base_branch: &str, verify_commands: &[&str]) -> String {
@@ -698,6 +811,12 @@ base_branch = "{base_branch}"
 [director]
 mode = "reactive" # "reactive" | "interactive"
 runner = "claude"
+# fallback_after_seconds = 600     # liveness deadline for reactive Director turns
+# fallback_cooldown_seconds = 1800 # auto-failover override TTL (from first fallback launch)
+
+# Optional deterministic Director fallback (ADR 009), ideally on a different provider:
+# [director.fallback]
+# runner = "codex"
 
 [runtime]
 max_concurrent_turns = 4
@@ -909,6 +1028,7 @@ mod tests {
                 runner: "claude".to_string(),
                 model: Some("claude-opus-4-5".to_string()),
                 args: vec!["--flag".to_string()],
+                ..DirectorConfig::default()
             },
             runtime: RuntimeConfig::default(),
             ui: UiConfig::default(),
@@ -1012,7 +1132,7 @@ steps = []
                 "unknown section `merge` in autobuild.toml (1.x); `[[merge]]` is unused in 2.0 (merge authority belongs to the Director)",
                 "unknown section `[policy]` in autobuild.toml (1.x); unused in 2.0 (see `[runtime].default_turns_budget`)",
                 "unknown role `roles.code-review` in autobuild.toml (1.x); use `[roles.code-reviewer]`",
-                "unknown key `roles.default.alternates` in autobuild.toml (1.x); fallback alternates are not yet supported in 2.0",
+                "unknown key `roles.default.alternates` in autobuild.toml (1.x); 2.0 has no alternates chain — use `ab runner override <scope>` for temporary swaps and `[director.fallback]` for Director failover (ADR 009)",
                 "unknown key `roles.default.runtime` in autobuild.toml (1.x); use `runner` (and \"agy\" instead of \"antigravity\")",
                 "unknown role `roles.plan-review` in autobuild.toml (1.x); use `[roles.plan-reviewer]`",
                 "unknown key `roles.plan-review.runtime` in autobuild.toml (1.x); use `runner` (and \"agy\" instead of \"antigravity\")",
@@ -1242,5 +1362,129 @@ runner = "claude"
         )
         .unwrap();
         assert!(role_override.uses_claude_runner());
+    }
+
+    #[test]
+    fn director_fallback_defaults_parse_bounds_and_runner_validation() {
+        let cfg = Config::default();
+        assert_eq!(cfg.director.fallback_after_seconds, 600);
+        assert_eq!(cfg.director.fallback_cooldown_seconds, 1800);
+        assert!(cfg.director.fallback.is_none());
+        assert_eq!(cfg.reactive_director_timeout_seconds(), 600);
+
+        let full = Config::from_toml_bytes(
+            br#"
+base_branch = "main"
+
+[director]
+runner = "claude"
+fallback_after_seconds = 120
+fallback_cooldown_seconds = 900
+
+[director.fallback]
+runner = "codex"
+model = "gpt-6.1-sol"
+args = ["--x", "-y"]
+"#,
+            Path::new("autobuild.toml"),
+        )
+        .unwrap();
+        let fb = full.director.fallback.clone().unwrap();
+        assert_eq!(fb.runner, "codex");
+        assert_eq!(fb.model.as_deref(), Some("gpt-6.1-sol"));
+        assert_eq!(fb.args, vec!["--x".to_string(), "-y".to_string()]);
+        assert_eq!(full.director.fallback_after_seconds, 120);
+        assert_eq!(full.director.fallback_cooldown_seconds, 900);
+        assert_eq!(full.reactive_director_timeout_seconds(), 120);
+
+        // The liveness deadline is capped by the global turn timeout.
+        let mut capped = Config::default();
+        capped.runtime.turn_timeout_seconds = 30;
+        assert_eq!(capped.reactive_director_timeout_seconds(), 30);
+
+        for bad in [0, MAX_TURN_TIMEOUT_SECONDS + 1] {
+            let mut c = Config::default();
+            c.director.fallback_after_seconds = bad;
+            assert!(c.validate().is_err(), "fallback_after_seconds={bad}");
+        }
+        for bad in [0, MAX_LEASE_TTL_SECONDS as u64 + 1] {
+            let mut c = Config::default();
+            c.director.fallback_cooldown_seconds = bad;
+            assert!(c.validate().is_err(), "fallback_cooldown_seconds={bad}");
+        }
+        let mut ok = Config::default();
+        ok.director.fallback_after_seconds = MAX_TURN_TIMEOUT_SECONDS;
+        ok.director.fallback_cooldown_seconds = MAX_LEASE_TTL_SECONDS as u64;
+        ok.validate().unwrap();
+
+        for bad_runner in ["bogus", "", "sh:", "sh:   ", "cmd:"] {
+            let mut c = Config::default();
+            c.director.fallback = Some(DirectorFallbackConfig {
+                runner: bad_runner.to_string(),
+                ..Default::default()
+            });
+            assert!(c.validate().is_err(), "fallback runner `{bad_runner}`");
+        }
+        for good in ["claude", "codex", "agy", "sh:echo hi", "cmd:/bin/true"] {
+            validate_runner_spec(good).unwrap();
+        }
+    }
+
+    #[test]
+    fn director_fallback_keys_do_not_warn_but_unknown_fallback_keys_do() {
+        let raw = br#"
+base_branch = "main"
+
+[director]
+runner = "claude"
+fallback_after_seconds = 600
+fallback_cooldown_seconds = 1800
+
+[director.fallback]
+runner = "codex"
+model = "m"
+args = []
+bogus = 1
+"#;
+        let warnings = config_warnings_from_bytes(raw);
+        assert_eq!(
+            warnings,
+            vec!["unknown key `director.fallback.bogus` in autobuild.toml".to_string()]
+        );
+    }
+
+    #[test]
+    fn uses_claude_runner_considers_director_fallback() {
+        let cfg = Config::from_toml_bytes(
+            br#"
+base_branch = "main"
+
+[director]
+runner = "agy"
+
+[director.fallback]
+runner = "claude"
+
+[roles.default]
+runner = "agy"
+
+[roles.plan-reviewer]
+runner = "codex"
+
+[roles.code-reviewer]
+runner = "codex"
+"#,
+            Path::new("autobuild.toml"),
+        )
+        .unwrap();
+        assert!(cfg.uses_claude_runner());
+    }
+
+    #[test]
+    fn default_toml_parses_cleanly_with_commented_fallback_example() {
+        let raw = Config::default_toml("main", &["cargo test"]);
+        let cfg = Config::from_toml_bytes(raw.as_bytes(), Path::new("autobuild.toml")).unwrap();
+        assert!(cfg.director.fallback.is_none());
+        assert!(config_warnings_from_bytes(raw.as_bytes()).is_empty());
     }
 }
