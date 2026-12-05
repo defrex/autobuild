@@ -295,7 +295,7 @@ When a ticket transitions into eligible **`ready`** state (either via `ab ticket
     - Most recent decisive event is `ReopenedEvent` → **stale** (strip the stale state label via PATCH and read as `triage`).
     - Neither found in last 100 events → **undecidable** (fail closed: omit from listings and emit diagnostic; `ticket.get` returns `-32002`).
     - Timeline nodes arrive chronologically and are examined **newest-first**.
-    - A GraphQL rate limit fails the whole call (`-32005` with `retry_after_seconds`); other GraphQL failures omit the issue with a diagnostic (`ticket.get` returns the mapped error). The old state is never blessed.
+    - A GraphQL rate limit fails the whole call (`-32005` with `retry_after_seconds`); other GraphQL failures omit the issue with a diagnostic (`ticket.get` returns the mapped error). In a watch poll an auth failure (`401` / non-rate-limit `403`) also fails the whole poll (§5.5). The old state is never blessed.
   - **Heals** (stale label) PATCH `labels` = current labels minus the stale label (visible and unknown reserved labels are kept) and verify the response. `-32004` / `-32005` heal failures fail the whole `ticket.list` / `ticket.get`; other heal failures omit the issue from listings with a "stale label heal failed" diagnostic.
   - **Quarantine on reads and edits:** a conflicting issue makes `ticket.get` return `-32002` (never `null`, so it is not mistaken for "not found"); `ticket.update` without `status` is refused with `-32002`, and an explicit `status` is the repair path.
 - **`ticket.update` resolves the current state before planning any write:**
@@ -370,8 +370,9 @@ When a ticket transitions into eligible **`ready`** state (either via `ab ticket
 - **Then deltas:** a new or changed ticket (any projected field, e.g. `blockers_resolved` flipping when a blocker closes) → `event.ticket_upserted`. A ticket that is no longer projected:
   - quarantined (conflicting state labels, undecidable reopen) → `event.ticket_removed` with reason `quarantined` (plus the diagnostic); repairing it upserts it again;
   - transiently omitted (the T-26 relation-read `5xx`, a failed reopen check or heal) → **carried forward**: no event, last projection kept, an `omitted` diagnostic;
-  - gone from the open listing → a conditional `GET /issues/{n}`: closed → one terminal upsert as `done` / `closed` (then dropped from the projection); `404` / `410` → removed `deleted`; `301` → removed `transferred`; still open (listing lag) or a transient failure → carried forward.
-- **Transactional:** a poll builds a draft and commits it only at the end. A rate limit, auth failure or cancellation anywhere — including late in disappearance processing — discards the whole draft: no events, and the projection, snapshot flag, active diagnostics and reopen memo stay exactly as they were. Other failures of the listing itself report a deduplicated `poll_failed` diagnostic and the next poll retries.
+  - gone from the open listing, or still listed open while its authoritative detail re-read (a reopen candidate) is closed → a conditional `GET /issues/{n}`: closed → one terminal upsert as `done` / `closed` (then dropped from the projection); `404` / `410` → removed `deleted`; `301` → removed `transferred`; still open (listing lag) or a transient failure (including the closed issue's relation reads) → carried forward;
+  - listed but a pull request → removed `not an issue`.
+- **Transactional:** a poll builds a draft and commits it only at the end. A rate limit, auth failure (including on the reopen timeline check) or cancellation anywhere — including late in disappearance processing — discards the whole draft: no events, and the projection, snapshot flag, active diagnostics and reopen memo stay exactly as they were. Other failures of the listing itself report a deduplicated `poll_failed` diagnostic and the next poll retries.
 - **Diagnostics are deduplicated** against the previous committed poll by `(code, message)`; one that clears and later reappears is sent again.
 - A Stale reopened label is healed (label PATCH) during a poll exactly as on `ticket.list` (§5.2).
 

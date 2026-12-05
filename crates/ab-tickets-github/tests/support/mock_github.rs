@@ -204,6 +204,9 @@ pub struct MockRepo {
     pub no_etag: Vec<String>,
     /// Open issues the listing omits (GitHub's listing lag).
     pub listing_hidden: Vec<u64>,
+    /// Issues the listing serves from a frozen copy (a listing that lags
+    /// the issue detail).
+    pub listing_frozen: BTreeMap<u64, MockIssue>,
     /// Run (in order, outside the mock lock) before each in-process request.
     pub hooks: Vec<Hook>,
     next_foreign_id: u64,
@@ -269,6 +272,7 @@ impl MockRepo {
             etag_salt: HashMap::new(),
             no_etag: Vec::new(),
             listing_hidden: Vec::new(),
+            listing_frozen: BTreeMap::new(),
             hooks: Vec::new(),
             next_foreign_id: 900_001,
             tick: 0,
@@ -278,6 +282,12 @@ impl MockRepo {
 
     /// Changes `path`'s ETag without changing its body: a revision that is
     /// invisible in the listing fields.
+    /// Freezes issue `n` as the listing currently shows it.
+    pub fn freeze_listing(&mut self, n: u64) {
+        let copy = self.issue(n).clone();
+        self.listing_frozen.insert(n, copy);
+    }
+
     pub fn bump_etag(&mut self, path: &str) {
         *self.etag_salt.entry(path.to_string()).or_default() += 1;
     }
@@ -902,6 +912,7 @@ impl MockRepo {
         let all: Vec<Value> = self
             .issues
             .values()
+            .map(|i| self.listing_frozen.get(&i.number).unwrap_or(i))
             .filter(|i| state == "all" || i.state == state)
             .filter(|i| !self.listing_hidden.contains(&i.number))
             .map(|i| self.issue_json(i))

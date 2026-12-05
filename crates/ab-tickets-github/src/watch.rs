@@ -317,21 +317,24 @@ impl WatchEngine {
                     id: old.id.clone(),
                     reason: "quarantined".into(),
                 });
-            } else if draft.listed.contains(&n) {
+            } else if proj.prs.contains(&n) {
                 // Listed but not a ticket any more (a pull request).
                 draft.diff.push(Emit::Removed {
                     id: old.id.clone(),
                     reason: "not an issue".into(),
                 });
             } else {
+                // Gone from the open listing, or listed open while its
+                // authoritative detail (the reopen re-read) is closed.
                 self.disappeared(ctx, &gh, n, old, &mut draft)?;
             }
         }
         Ok(draft)
     }
 
-    /// An issue that left the open listing: closed, deleted, transferred, or
-    /// still open (listing lag).
+    /// An issue that left the open listing (or is listed open but its detail
+    /// read closed): closed, deleted, transferred, or still open (listing
+    /// lag).
     fn disappeared(
         &self,
         ctx: &Ctx,

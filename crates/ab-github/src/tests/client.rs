@@ -596,6 +596,38 @@ fn guard_cancels_before_every_exchange() {
 }
 
 #[test]
+fn guard_cancels_a_401_resend_after_the_credential_refresh() {
+    use std::cell::Cell;
+    let h = Harness::gh();
+    h.runner.push_stdout("tokA\n");
+    h.runner.push_stdout("tokB\n");
+    h.transport.push(
+        Method::Get,
+        "/user",
+        json_response(401, json!({"message": "Bad credentials"})),
+    );
+    h.transport
+        .push(Method::Get, "/user", ok_json(json!({"login": "me"})));
+    // The first send is allowed; the generation is superseded while the 401
+    // is in flight, so the refreshed resend must not go out.
+    let checks = Cell::new(0usize);
+    let proceed = || {
+        checks.set(checks.get() + 1);
+        checks.get() == 1
+    };
+    let err = h
+        .client
+        .guarded(Some(&proceed))
+        .get_json::<Value>("/user")
+        .unwrap_err();
+    assert!(matches!(err, GitHubApiError::Cancelled), "{err:?}");
+    assert_eq!(checks.get(), 2, "consulted before the send and the resend");
+    let reqs = h.transport.requests();
+    assert_eq!(reqs.len(), 1, "the resend was never sent");
+    assert_eq!(reqs[0].header("authorization"), Some("Bearer tokA"));
+}
+
+#[test]
 fn hostile_link_urls_are_refused_without_sending() {
     let hostile = [
         ("//evil.com/x", UrlProblem::SchemeRelative),

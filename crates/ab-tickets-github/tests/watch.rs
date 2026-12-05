@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use ab_github::EnvSource;
 use ab_github::testing::{FakeCommandRunner, FakeGitHubTransport, ManualClock};
-use ab_ticket_protocol::{DiagnosticLevel, InitializeParams, WireTicket};
+use ab_ticket_protocol::{DiagnosticLevel, InitializeParams, TicketListParams, WireTicket};
 use ab_tickets_github::ops::Ctx;
 use ab_tickets_github::watch::{Emit, PollOutcome, WatchEngine};
 use serde_json::{Value, json};
@@ -729,6 +729,166 @@ fn w12b_closed_detail_hydration_failure_carries_forward() {
     assert_eq!(w.engine.last()[&b].status, "ready", "carried forward");
     let ev = w.events();
     assert_eq!(upserts(&ev), s(&[("#2", "done")]));
+}
+
+#[test]
+fn w12c_reopen_timeline_auth_failure_discards_the_whole_poll() {
+    let mut m = MockRepo::new();
+    let a = m.add_open("a", &["autobuild:ready"]);
+    let n = fresh_reopened(&mut m);
+    let mut w = harness(m);
+    w.snapshot();
+    let last_before = w.engine.last().clone();
+    let memo_before = w.engine.reopen_memo().clone();
+    assert!(memo_before.contains_key(&n));
+    {
+        let mut m = w.mock();
+        m.issue_mut(a).labels.push("bug".into());
+        // A new issue revision forces a timeline re-check, which is denied.
+        m.bump_etag(&format!("{REPO}/issues/{n}"));
+        m.force("POST", "/graphql", 1, 403);
+    }
+    let out = w.poll();
+    assert!(!out.committed, "{out:?}");
+    assert!(upserts(&out.events).is_empty(), "{:#?}", out.events);
+    assert!(removed(&out.events).is_empty(), "{:#?}", out.events);
+    let d = diags(&out.events);
+    assert_eq!(d.len(), 1, "{d:#?}");
+    assert_eq!(
+        (d[0].0, d[0].1.as_str()),
+        (DiagnosticLevel::Error, "poll_failed")
+    );
+    assert_eq!(w.engine.last(), &last_before);
+    assert_eq!(w.engine.reopen_memo(), &memo_before);
+    assert!(w.engine.snapshot_sent());
+    assert_eq!(w.mock().graphql_calls(), 2);
+
+    // The next poll re-checks (Fresh) and commits the pending change once.
+    let out = w.poll();
+    assert!(out.committed);
+    assert_eq!(
+        upserts(&out.events),
+        s(&[("#1", "ready")]),
+        "{:#?}",
+        out.events
+    );
+    assert_eq!(out.events.len(), 1, "{:#?}", out.events);
+    assert_eq!(w.mock().graphql_calls(), 3);
+    assert_ne!(
+        w.engine.reopen_memo(),
+        &memo_before,
+        "new validator memoized"
+    );
+    assert!(w.events().is_empty());
+}
+
+#[test]
+fn reopen_timeline_auth_failure_still_omits_on_one_shot_list() {
+    let mut m = MockRepo::new();
+    m.add_open("a", &["autobuild:ready"]);
+    fresh_reopened(&mut m);
+    m.force("POST", "/graphql", 1, 403);
+    let w = harness(m);
+    let r = w
+        .ctx
+        .list(TicketListParams::default())
+        .expect("one-shot list omits the issue (tickets.md §5.2)");
+    let ids: Vec<&str> = r.tickets.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, ["#1"]);
+    assert!(
+        r.diagnostics
+            .iter()
+            .any(|d| d.contains("#2") && d.contains("could not check reopen history")),
+        "{:?}",
+        r.diagnostics
+    );
+}
+
+// --- W14: listed open, detail closed (the listing lags a closure) ---
+
+/// Closes reopen candidate `n` upstream while the listing keeps showing it
+/// open and reopened, so only its conditional detail read sees the closure.
+fn close_behind_listing(w: &W, n: u64, reason: &str) {
+    let mut m = w.mock();
+    m.freeze_listing(n);
+    let i = m.issue_mut(n);
+    i.state = "closed".into();
+    i.state_reason = Some(reason.into());
+    i.labels.clear();
+}
+
+#[test]
+fn w14_reopen_candidate_closed_behind_the_listing_upserts_terminal_once() {
+    for (reason, status) in [("completed", "done"), ("not_planned", "closed")] {
+        let mut m = MockRepo::new();
+        let a = m.add_open("a", &["autobuild:ready"]);
+        let n = fresh_reopened(&mut m);
+        let mut w = harness(m);
+        w.snapshot();
+        w.mock().issue_mut(a).labels.push("bug".into());
+        close_behind_listing(&w, n, reason);
+
+        let out = w.poll();
+        assert!(out.committed, "{out:?}");
+        assert_eq!(
+            upserts(&out.events),
+            s(&[("#1", "ready"), ("#2", status)]),
+            "{reason}: {:#?}",
+            out.events
+        );
+        assert!(
+            removed(&out.events).is_empty(),
+            "{reason}: {:#?}",
+            out.events
+        );
+        assert!(codes(&out.events).is_empty(), "{reason}: {:#?}", out.events);
+        assert!(
+            !w.engine.last().contains_key(&n),
+            "dropped from the open projection"
+        );
+        assert!(w.mock().writes().is_empty(), "{reason}: nothing healed");
+
+        // Still listed open: exactly one terminal upsert, nothing more.
+        assert!(w.events().is_empty(), "{reason}");
+        w.mock().listing_frozen.clear();
+        assert!(w.events().is_empty(), "{reason}");
+        assert_eq!(
+            w.mock().graphql_calls(),
+            1,
+            "{reason}: closed details skip the timeline"
+        );
+    }
+}
+
+#[test]
+fn w14b_closed_behind_the_listing_hydration_failure_carries_forward() {
+    let mut m = MockRepo::new();
+    let blocker = m.add_open("blocker", &[]);
+    let n = fresh_reopened(&mut m);
+    m.add_blocker_edge(n, local(blocker));
+    let mut w = harness(m);
+    w.snapshot();
+    let before = w.engine.last()[&n].clone();
+    close_behind_listing(&w, n, "completed");
+    // The closed issue's hydration reads its blocker list: 503 once.
+    w.mock().force(
+        "GET",
+        &format!("{REPO}/issues/{n}/dependencies/blocked_by"),
+        1,
+        503,
+    );
+    let out = w.poll();
+    assert!(out.committed, "{out:?}");
+    assert!(upserts(&out.events).is_empty(), "{:#?}", out.events);
+    assert!(removed(&out.events).is_empty(), "{:#?}", out.events);
+    assert_eq!(codes(&out.events), ["omitted"]);
+    assert_eq!(w.engine.last()[&n], before, "carried forward");
+
+    let ev = w.events();
+    assert_eq!(upserts(&ev), s(&[("#2", "done")]), "{ev:#?}");
+    assert!(removed(&ev).is_empty());
+    assert!(!w.engine.last().contains_key(&n));
+    assert!(w.events().is_empty());
 }
 
 // --- W13: generation-private memo under interleaved engines ---

@@ -100,6 +100,8 @@ pub struct Projection {
     /// Issues omitted by a transient failure (a failed reopen check, heal or
     /// relation read): their last-known projection must be carried forward.
     pub transient: BTreeSet<u64>,
+    /// Listed pull requests (never tickets).
+    pub prs: BTreeSet<u64>,
     /// Diagnostics in `ticket.list` order.
     pub diags: Vec<Diag>,
 }
@@ -319,8 +321,13 @@ impl Ctx {
                 {
                     return Ok(Read::Ticket(Box::new(issue), state, None));
                 }
+                let watching = memo.is_some();
                 let verdict = match gh.reopen_timeline(n) {
+                    // A rate limit fails every read. An auth failure fails a
+                    // watch poll (it is transactional, §5.5); one-shot reads
+                    // keep omitting the issue (§5.2).
                     Err(e) if e.code == ERR_RATE_LIMITED => return Err(e),
+                    Err(e) if watching && e.is_fatal_for_reads() => return Err(e),
                     Err(e) => {
                         return Ok(Read::Failed(e.context("could not check reopen history: ")));
                     }
@@ -374,7 +381,9 @@ impl Ctx {
                         kept.push((*i, st));
                     }
                 }
-                Read::Pr => {}
+                Read::Pr => {
+                    out.prs.insert(n);
+                }
                 Read::Conflict(msg) => {
                     out.quarantined.insert(n, msg.clone());
                     out.diags.push(Diag::warn(QUARANTINED, msg));
