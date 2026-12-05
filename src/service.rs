@@ -2474,8 +2474,18 @@ impl Service {
             }
         };
         match res.status {
+            PrMergeStatus::Unknown => {
+                // Fail closed: only an explicit `merged` / `already_merged` confirms a landing.
+                let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+                bail!(
+                    "forge adapter returned an unrecognized or missing `pr.merge` status for `{}` ({pr_label}); the merge was NOT confirmed and the build was left active. Check the PR on the forge, then use `ab merge complete {}` once it has landed.",
+                    build.slug,
+                    build.slug
+                );
+            }
             PrMergeStatus::Queued => {
-                let updated = board.record_merge_queued(&build.id, &self.actor, head_sha);
+                let updated =
+                    board.record_merge_queued(&build.id, &self.actor, head_sha, &approval);
                 let _ = board.release_lease(&merge_lease, Some(&lease_holder));
                 let updated = updated?;
                 let notice = format!(
@@ -2525,7 +2535,7 @@ impl Service {
                         .collect(),
                 })
             }
-            _ => {
+            PrMergeStatus::Merged | PrMergeStatus::AlreadyMerged => {
                 let shas = crate::finalize::FinalizeShas::from_pr_merge(
                     res.merge_commit_sha.clone(),
                     head_sha,

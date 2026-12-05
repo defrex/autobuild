@@ -182,7 +182,7 @@ def main():
     ap.add_argument("--hang-method", action="append", default=[])
     ap.add_argument("--hang-count", type=int, default=None)
     ap.add_argument("--emit-after-method")
-    ap.add_argument("--merge-mode", default="merged", choices=["merged", "queued", "not_mergeable"])
+    ap.add_argument("--merge-mode", default="merged", choices=["merged", "queued", "not_mergeable", "unknown_status", "omitted_status"])
     ap.add_argument("--validate-fail", action="store_true")
     ap.add_argument("--hung-teardown", action="store_true")
     ap.add_argument("--pid-file")
@@ -336,6 +336,10 @@ def main():
                     if args.merge_mode == "not_mergeable":
                         return ("err", ERR_NOT_MERGEABLE,
                                 "required status check `ci` is failing", None)
+                    if args.merge_mode == "unknown_status":
+                        return ("ok", {"status": "future_status", "diagnostics": []})
+                    if args.merge_mode == "omitted_status":
+                        return ("ok", {})
                     if args.merge_mode == "queued":
                         pr["queued"] = True
                         return ("ok", {"status": "queued", "message": "auto-merge enabled",

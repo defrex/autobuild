@@ -182,6 +182,9 @@ const BUILD_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
         "TEXT CHECK (pr_state IS NULL OR pr_state IN ('draft', 'open', 'merged', 'closed'))",
     ),
     ("pr_head_sha", "TEXT"),
+    // JSON `ApprovalContext` recorded when a forge merge is queued (auto-merge / merge
+    // queue); moved into the finalization journal by the commit that lands the build.
+    ("merge_approval_json", "TEXT"),
 ];
 
 /// Nullable additive `wakes` columns (T-41 durable wake ownership).

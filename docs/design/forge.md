@@ -58,6 +58,7 @@ Migrated online in a `BEGIN IMMEDIATE` transaction with backward-compatible `NUL
 - `pr_number INTEGER` — Optional forge-native PR number (e.g., `42`), parsed automatically from standard URLs when `--pr <url>` is given or populated by forge events.
 - `pr_state TEXT CHECK (pr_state IS NULL OR pr_state IN ('draft', 'open', 'merged', 'closed'))` — Cached last-observed PR state.
 - `pr_head_sha TEXT` — Cached last-observed PR head commit SHA from the forge.
+- `merge_approval_json TEXT` — JSON approval context (receipt, verify waiver, `--allow-active-children` override) recorded when `pr.merge` returns `queued`; transferred into the finalization journal by the landing commit (§5.1).
 
 `ab build update` adds:
 - `--pr <url>` (parses `pr_number` when recognizable; sets `pr_state = 'open'` if previously `NULL`)
@@ -365,7 +366,8 @@ Always enforces Director/User identity, no held orphaned turns, active-children 
   - Calls `pr.merge` on the forge adapter passing the verified local `HEAD` SHA as `head_sha`, plus resolved `method`, `auto_merge`, and `delete_branch`.
   - If the remote PR head does not match `head_sha` (`-32007` `sha_mismatch`), fails cleanly with an actionable error telling the caller to push the verified commit (or re-verify after pulling remote changes).
   - If `pr.merge` returns `merged` or `already_merged`: runs `finalize_merged_build` immediately.
-  - If `pr.merge` returns `queued` (GitHub auto-merge / Merge Queue): records `merge_approved_by`, `merge_approved_sha`, `merge_approved_at`, sets stage `merging`, releases `merge:<target_branch>`, and posts to `#merges`; finalization runs automatically when `event.pr_merged` arrives.
+  - If `pr.merge` returns `queued` (GitHub auto-merge / Merge Queue): records `merge_approved_by`, `merge_approved_sha`, `merge_approved_at` and the full approval context (`builds.merge_approval_json`: receipt id, verify waiver and waiver actor, `--allow-active-children` actor and remaining children), sets stage `merging`, releases `merge:<target_branch>`, and posts to `#merges`; finalization runs automatically when `event.pr_merged` arrives. The finalization commit that lands the build (event or `ab merge complete`) moves the queued approval context into the journal's `approval_context_json` in the same transaction, so the once-only `#merges`/build notices carry the waiver and active-children suffixes of the approval that actually authorized the auto-merge.
+  - Any other status (an unrecognized value, or a response with `status` omitted) **fails closed**: nothing is finalized, the build stays active with its ticket, worktree and branch intact, `merge:<target_branch>` is released, and the CLI returns a protocol error telling the operator to check the PR and use `ab merge complete` once it has landed. Only an explicit `merged` / `already_merged` confirms a landing.
 
 Additional rules:
 - **Held-turn guard (A12):** `merge_preflight` refuses when a turn on the build is held for reconciliation. It also refuses when the target is an active parent's branch and that parent has a held turn, since the local merge or the A6 sync writes the parent.

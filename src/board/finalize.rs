@@ -591,6 +591,14 @@ impl Board {
         } else {
             STEP_NOT_APPLICABLE
         };
+        // A queued forge approval (auto-merge / merge queue) authorized this landing when the
+        // committing path (event / `merge complete`) carries no approval of its own: transfer
+        // it into the journal in this same transaction.
+        let approval = if commit.approval == ApprovalContext::default() {
+            super::forge::queued_merge_approval_conn(&tx, &build.id)?.unwrap_or_default()
+        } else {
+            commit.approval.clone()
+        };
         let owed: Vec<&str> = newly_unblocked.iter().map(|t| t.id.as_str()).collect();
         let intake_state = if owed.is_empty() {
             STEP_NOT_APPLICABLE
@@ -616,7 +624,7 @@ impl Board {
                 build.target_branch,
                 parent_build_id,
                 now,
-                serde_json::to_string(&commit.approval)?,
+                serde_json::to_string(&approval)?,
                 serde_json::to_string(&owed)?,
                 ticket_state,
                 refresh_state,

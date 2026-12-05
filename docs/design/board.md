@@ -73,7 +73,7 @@ One compact, mutable structured record per active or historical Build.
 - `turns_used INTEGER NOT NULL DEFAULT 0`
 - `turns_budget INTEGER NOT NULL`
 - `merge_approved_by TEXT`, `merge_approved_sha TEXT`, `merge_approved_at TEXT`
-- `pr_url TEXT`, `pr_number INTEGER`, `pr_state TEXT` (`draft` | `open` | `merged` | `closed`), `pr_head_sha TEXT` (nullable PR linkage maintained via `ab build update --pr` and forge adapter events; see [`design/forge.md`](forge.md))
+- `pr_url TEXT`, `pr_number INTEGER`, `pr_state TEXT` (`draft` | `open` | `merged` | `closed`), `pr_head_sha TEXT` (nullable PR linkage maintained via `ab build update --pr` and forge adapter events; see [`design/forge.md`](forge.md)); `merge_approval_json TEXT` (approval context of a queued forge merge, moved into `build_finalizations.approval_context_json` by the landing commit)
 - `created_at TEXT NOT NULL`, `updated_at TEXT NOT NULL`
 
 ### `verify_receipts`

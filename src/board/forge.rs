@@ -363,15 +363,17 @@ impl Board {
         build_id: &str,
         actor: &str,
         head_sha: &str,
+        approval: &super::finalize::ApprovalContext,
     ) -> Result<Build> {
-        let now = now_rfc3339();
+        let approval_json = serde_json::to_string(approval)?;
         let tx = self.write_tx()?;
+        let now = now_rfc3339();
         let n = tx.execute(
             "UPDATE builds
              SET merge_approved_by = ?2, merge_approved_sha = ?3, merge_approved_at = ?4,
-                 stage = 'merging', updated_at = ?4
+                 merge_approval_json = ?5, stage = 'merging', updated_at = ?4
              WHERE id = ?1 AND status NOT IN ('merged', 'aborted')",
-            params![build_id, actor, head_sha, now],
+            params![build_id, actor, head_sha, now, approval_json],
         )?;
         if n == 0 {
             bail!("cannot record queued merge: build `{build_id}` is missing or already finished");
@@ -384,6 +386,32 @@ impl Board {
         tx.commit()?;
         Ok(build)
     }
+
+    /// The approval recorded by [`Board::record_merge_queued`], if any.
+    pub fn queued_merge_approval(
+        &self,
+        build_id: &str,
+    ) -> Result<Option<super::finalize::ApprovalContext>> {
+        queued_merge_approval_conn(&self.conn, build_id)
+    }
+}
+
+/// Reads `builds.merge_approval_json` (tolerating a missing row or unparsable JSON as `None`
+/// so a corrupt audit field never blocks finalization).
+pub(crate) fn queued_merge_approval_conn(
+    conn: &rusqlite::Connection,
+    build_id: &str,
+) -> Result<Option<super::finalize::ApprovalContext>> {
+    let raw: Option<Option<String>> = conn
+        .query_row(
+            "SELECT merge_approval_json FROM builds WHERE id = ?1",
+            params![build_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw
+        .flatten()
+        .and_then(|j| serde_json::from_str::<super::finalize::ApprovalContext>(&j).ok()))
 }
 
 #[cfg(test)]
@@ -649,14 +677,26 @@ mod tests {
             tracked.iter().map(|b| b.slug.as_str()).collect::<Vec<_>>(),
             vec!["a"]
         );
+        let approval = crate::board::finalize::ApprovalContext {
+            receipt_id: Some("vfy_1".into()),
+            ..Default::default()
+        };
         let q = board
-            .record_merge_queued(&a.id, "director", "sha1")
+            .record_merge_queued(&a.id, "director", "sha1", &approval)
             .unwrap();
         assert_eq!(q.stage, "merging");
         assert_eq!(q.status, "active");
         assert_eq!(q.merge_approved_by.as_deref(), Some("director"));
         assert_eq!(q.merge_approved_sha.as_deref(), Some("sha1"));
-        assert!(board.record_merge_queued("bld_missing", "d", "x").is_err());
+        assert_eq!(
+            board.queued_merge_approval(&a.id).unwrap(),
+            Some(approval.clone())
+        );
+        assert!(
+            board
+                .record_merge_queued("bld_missing", "d", "x", &approval)
+                .is_err()
+        );
     }
 
     fn seed_legacy_builds_db(db_path: &std::path::Path) {

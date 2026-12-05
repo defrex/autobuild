@@ -798,7 +798,7 @@ fn finalize_commit_is_idempotent_and_drains_work() {
     .unwrap();
     assert!(b.acquire_lease("merge:main", "merge:feat", 300).unwrap());
     // A queued approval (A5) must survive the commit.
-    b.record_merge_queued(&build.id, "director", "approvedsha")
+    b.record_merge_queued(&build.id, "director", "approvedsha", &Default::default())
         .unwrap();
 
     let commit = FinalizeCommit::local_merge(&build.id, "someone-else", "mergesha");
@@ -1895,6 +1895,138 @@ fn merge_approve_queued_then_event_pr_merged_finalizes() {
     assert_eq!(b.status, "merged");
     assert_eq!(b.merge_approved_by.as_deref(), Some("director"));
     assert_eq!(count_msgs(&root, "merges", "Merged `feat` (PR #42)"), 1);
+}
+
+/// Review #1508 finding 1: only an explicit `merged` / `already_merged` confirms a landing.
+#[test]
+fn merge_approve_unknown_or_missing_status_fails_closed() {
+    for mode in ["unknown_status", "omitted_status"] {
+        let (_tmp, root, _state, trace, _head) = forge_build_with_pr(&["--merge-mode", mode]);
+        let d = svc(&root, "director", None);
+        let before = d.build_show(Some("feat")).unwrap().build;
+        let wt = PathBuf::from(&before.worktree_path);
+        let err = d
+            .merge_approve_with("feat", &approve_opts(None, false, false))
+            .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("unrecognized or missing `pr.merge` status"),
+            "{mode}: {text}"
+        );
+        assert_eq!(traced_requests(&trace, "pr.merge").len(), 1, "{mode}");
+        let b = board(&root);
+        let build = b.get_build_by_slug("feat").unwrap().unwrap();
+        assert_eq!(build.status, before.status, "{mode}: build stays active");
+        assert_eq!(build.stage, before.stage, "{mode}");
+        assert!(
+            b.get_build_finalization(&build.id).unwrap().is_none(),
+            "{mode}"
+        );
+        assert!(wt.exists(), "{mode}: worktree preserved");
+        assert!(
+            !run_git(&root, &["branch", "--list", &build.branch]).is_empty(),
+            "{mode}: branch preserved"
+        );
+        let tid = build.ticket_id.clone().unwrap();
+        assert_ne!(
+            b.get_ticket(&tid).unwrap().unwrap().status,
+            "done",
+            "{mode}"
+        );
+        assert!(
+            b.get_active_lease("merge:main").unwrap().is_none(),
+            "{mode}"
+        );
+        assert_eq!(count_msgs(&root, "merges", "Merged `feat`"), 0, "{mode}");
+    }
+}
+
+/// Review #1508 finding 4: a queued approval's receipt / waiver / active-children override
+/// survives a restart and lands in the journal and the once-only audit notice, via both the
+/// `event.pr_merged` and `ab merge complete` paths.
+#[test]
+fn queued_approval_context_survives_restart_into_journal() {
+    for via_event in [true, false] {
+        let (_tmp, root, state, _trace, head) = forge_build_with_pr(&["--merge-mode", "queued"]);
+        let d = svc(&root, "director", None);
+        let feat = d.build_show(Some("feat")).unwrap().build;
+        let receipt = board(&root)
+            .latest_clean_passing_receipt(
+                &feat.id,
+                &head,
+                &run_git(
+                    Path::new(&feat.worktree_path),
+                    &["rev-parse", "HEAD^{tree}"],
+                ),
+            )
+            .unwrap()
+            .expect("verified receipt")
+            .id;
+        let tc = d
+            .ticket_create("Child", "Body", "ready", Some(&feat.branch))
+            .unwrap();
+        d.build_start(&tc.id, Some("kid"), Some(&feat.branch))
+            .unwrap();
+
+        let opts = autobuild::service::MergeApproveOptions {
+            waive_verify: Some("review queue waiver".into()),
+            allow_active_children: true,
+            auto: true,
+            ..Default::default()
+        };
+        let res = d.merge_approve_with("feat", &opts).unwrap();
+        assert_eq!(res.outcome, "queued");
+        drop(d);
+
+        // "Restart": everything below opens fresh services / a fresh Supervisor.
+        if via_event {
+            let events = forge_supervised_config(&root, &["--merge-mode", "queued"]);
+            let _sup = RunningSupervisor::start(&root);
+            append_jsonl(&events, &pr_merged_event("ab/feat", "f00df00df00d"));
+            assert!(wait_until(Duration::from_secs(20), || {
+                journal_opt(&root, "feat").is_some_and(|j| j.is_complete())
+            }));
+        } else {
+            let mut data: Value =
+                serde_json::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
+            data["prs"]["42"]["merged"] = json!(true);
+            data["prs"]["42"]["state"] = json!("merged");
+            data["prs"]["42"]["merge_commit_sha"] = json!("f00df00df00d");
+            fs::write(&state, data.to_string()).unwrap();
+            let out = svc(&root, "director", None)
+                .merge_complete("feat", false)
+                .unwrap();
+            assert!(out.finalization_complete);
+        }
+        let j = journal(&root, "feat");
+        assert_eq!(j.approval.receipt_id.as_deref(), Some(receipt.as_str()));
+        assert_eq!(
+            j.approval.waived_reason.as_deref(),
+            Some("review queue waiver")
+        );
+        assert_eq!(j.approval.waived_by.as_deref(), Some("director"));
+        assert_eq!(
+            j.approval.allow_active_children.as_ref().unwrap().remaining,
+            vec!["kid".to_string()]
+        );
+        let notice = "(verify waived by `director`: review queue waiver) (merged with `--allow-active-children` by `director`; remaining active children: kid)";
+        assert_eq!(
+            count_msgs(&root, "merges", notice),
+            1,
+            "via_event={via_event}"
+        );
+        assert_eq!(
+            count_msgs(&root, "build-feat", notice),
+            1,
+            "via_event={via_event}"
+        );
+        // A retry is a no-op and posts nothing more.
+        let again = svc(&root, "director", None)
+            .merge_complete("feat", false)
+            .unwrap();
+        assert!(again.already_finalized);
+        assert_eq!(count_msgs(&root, "merges", notice), 1);
+    }
 }
 
 fn journal_opt(root: &Path, slug: &str) -> Option<autobuild::board::finalize::BuildFinalization> {
