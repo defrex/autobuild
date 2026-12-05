@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use ab_tickets_github::{Deps, VERSION, run};
 
-const USAGE: &str = "usage: ab-tickets-github [--version]\n\n\
+const USAGE: &str = "usage: ab-tickets-github [--version | --help]\n\n\
 Autobuild's GitHub Issues ticket adapter. It speaks the stdio NDJSON JSON-RPC \
 protocol and is spawned by `ab` when `[tickets].source = \"github\"`; it is not \
 meant to be run by hand.";

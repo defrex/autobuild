@@ -276,7 +276,11 @@ impl Ctx {
         let gh = self.gate()?;
         let n = parse_id(&params.id)?;
         let Some(issue) = gh.get_issue(n)? else {
-            return Ok(TicketGetResult::default());
+            return Ok(TicketGetResult {
+                ticket: None,
+                diagnostics: Vec::new(),
+                resolved_id: Some(fmt_id(n)),
+            });
         };
         match self.read_one(&gh, issue)? {
             Read::Ticket(i, st, diag) => {
@@ -285,11 +289,13 @@ impl Ctx {
                 Ok(TicketGetResult {
                     ticket: Some(to_wire(&i, st, &rel)),
                     diagnostics: diag.into_iter().collect(),
+                    resolved_id: Some(fmt_id(n)),
                 })
             }
             Read::Pr => Ok(TicketGetResult {
                 ticket: None,
                 diagnostics: vec![format!("{} is a pull request", fmt_id(n))],
+                resolved_id: Some(fmt_id(n)),
             }),
             Read::Conflict(msg) | Read::Undecidable(msg) => Err(AdapterError::invalid_input(msg)),
             Read::Failed(e) => Err(e),
