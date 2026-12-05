@@ -708,47 +708,23 @@ fn render_gantt_bar_spans(
         }
     }
 
-    let paint_phase_card =
-        |cells: &mut [GanttCell], c0: usize, c1: usize, phase: GanttPhase, clipped_left: bool| {
-            let len = c1.saturating_sub(c0);
-            if len == 0 {
-                return;
-            }
-            let color = phase.color();
-            let tint = phase.dark_tint();
-            for cell in cells.iter_mut().take(c1).skip(c0) {
-                cell.ch = ' ';
-                cell.fg = color;
-                cell.bg = Some(tint);
-            }
-            let text_start = if !clipped_left {
-                cells[c0].ch = '▎';
-                cells[c0].fg = color;
-                cells[c0].bg = Some(tint);
-                c0 + 1
-            } else {
-                c0 + 1
-            };
-            let text_budget = c1.saturating_sub(text_start).saturating_sub(1);
-            if let Some(word) = phase.pick_label(text_budget) {
-                for (i, ch) in word.chars().enumerate() {
-                    if text_start + i < c1 {
-                        cells[text_start + i].ch = ch;
-                        cells[text_start + i].fg = color;
-                    }
-                }
-            }
-        };
-
-    // 2. Overlay real phase segments from `turn_runs` as Dark-Tinted Cards (`▎plan`, `▎code`, ...)
+    // 2. Collect specialist phase segments from `turn_runs` (`lead:` turns are short
+    //    coordination heartbeats that overlap specialists and shouldn't clutter or slice cards).
     let turns = app
         .build_turn_runs
         .get(&b.id)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
-    let mut latest_turn_end: Option<DateTime<Utc>> = None;
+    let mut latest_specialist_end: Option<DateTime<Utc>> = None;
+    let mut has_any_specialist = false;
+    let mut cards: Vec<(usize, usize, GanttPhase, bool)> = Vec::new();
     for turn in turns {
+        let phase = GanttPhase::from_actor(&turn.actor);
+        if phase == GanttPhase::Lead {
+            continue;
+        }
+        has_any_specialist = true;
         let Some(t_start) = parse_rfc3339_utc(&turn.started_at) else {
             continue;
         };
@@ -757,7 +733,7 @@ fn render_gantt_bar_spans(
             .as_deref()
             .and_then(parse_rfc3339_utc)
             .unwrap_or(now);
-        latest_turn_end = Some(match latest_turn_end {
+        latest_specialist_end = Some(match latest_specialist_end {
             Some(prev) => prev.max(t_end),
             None => t_end,
         });
@@ -769,13 +745,11 @@ fn render_gantt_bar_spans(
         let c0 = map_col(t_start).clamp(0, (bar_w - 1) as isize) as usize;
         let c1 = map_col(t_end).clamp(0, bar_w as isize) as usize;
         let c1 = c1.max((c0 + 1).min(bar_w));
-
-        let phase = GanttPhase::from_actor(&turn.actor);
-        paint_phase_card(&mut cells, c0, c1, phase, t_start < axis_start);
+        cards.push((c0, c1, phase, t_start < axis_start));
     }
 
-    // 3. If a non-integration build has no recorded turn_runs yet, show its stage card
-    if !row.is_integration_branch && turns.is_empty() && b_end_col > b_start_col {
+    // 3. If a non-integration build has no specialist turns yet, show its stage card
+    if !row.is_integration_branch && !has_any_specialist && b_end_col > b_start_col {
         let fallback_phase = match b.stage.as_str() {
             "planning" => Some(GanttPhase::Plan),
             "plan_review" | "code_review" | "review" => Some(GanttPhase::Review),
@@ -784,18 +758,56 @@ fn render_gantt_bar_spans(
             _ => None,
         };
         if let Some(phase) = fallback_phase {
-            paint_phase_card(
-                &mut cells,
-                b_start_col,
-                b_end_col,
-                phase,
-                build_start < axis_start,
-            );
+            cards.push((b_start_col, b_end_col, phase, build_start < axis_start));
         }
     }
 
-    // 4. Tail styling after last turn (1-dash left-aligned dashed rails: `╍ blocked ╍╍`, `╌ waiting ╌╌`)
-    let tail_start_dt = latest_turn_end.unwrap_or(build_start);
+    // Two-pass card rendering: pass 1 paints tinted card fills + `▎` start edges and records
+    // cell ownership; pass 2 writes labels strictly within each card's unobstructed span so
+    // overlapping turns can never slice through a label.
+    let mut owner: Vec<Option<usize>> = vec![None; bar_w];
+    for (card_idx, &(c0, c1, phase, clipped_left)) in cards.iter().enumerate() {
+        if c1 <= c0 {
+            continue;
+        }
+        let color = phase.color();
+        let tint = phase.dark_tint();
+        for col in c0..c1 {
+            cells[col].ch = ' ';
+            cells[col].fg = color;
+            cells[col].bg = Some(tint);
+            owner[col] = Some(card_idx);
+        }
+        if !clipped_left {
+            cells[c0].ch = '▎';
+            cells[c0].fg = color;
+            cells[c0].bg = Some(tint);
+        }
+    }
+    for (card_idx, &(c0, c1, phase, clipped_left)) in cards.iter().enumerate() {
+        // Leave `▎` on normal cards or `◀ ` (2 cols) on left-clipped cards.
+        let text_start = if clipped_left { c0 + 2 } else { c0 + 1 };
+        if text_start >= c1 {
+            continue;
+        }
+        let mut unobstructed_end = text_start;
+        while unobstructed_end < c1 && owner[unobstructed_end] == Some(card_idx) {
+            unobstructed_end += 1;
+        }
+        let text_budget = unobstructed_end
+            .saturating_sub(text_start)
+            .saturating_sub(1);
+        if let Some(word) = phase.pick_label(text_budget) {
+            let color = phase.color();
+            for (i, ch) in word.chars().enumerate() {
+                cells[text_start + i].ch = ch;
+                cells[text_start + i].fg = color;
+            }
+        }
+    }
+
+    // 4. Tail styling after last specialist turn (1-dash left-aligned dashed rails)
+    let tail_start_dt = latest_specialist_end.unwrap_or(build_start);
     if !row.is_integration_branch
         && app.active_turn_for_build(&b.id).is_none()
         && tail_start_dt < build_end
@@ -4800,5 +4812,61 @@ mod tests {
             assert!(frame.contains('日'), "{w}x{h}: CJK title missing:\n{frame}");
             assert_build_rows_aligned(&buf, &rows);
         }
+    }
+
+    #[test]
+    fn gantt_cards_ignore_overlapping_lead_turns_and_protect_labels() {
+        use crate::board::TurnRun;
+
+        let now = Utc::now();
+        let mut app = App::new(None, None);
+        let mut build = linked_build("t-41-overlap", "active", Some("T-41"));
+        build.created_at = (now - ChronoDuration::minutes(20)).to_rfc3339();
+        let bid = build.id.clone();
+        app.builds.push(build);
+        app.tickets = vec![mk_ticket("T-41", "Overlap regression test")];
+
+        let mk_turn = |id: &str, actor: &str, start_m: i64, end_m: Option<i64>| TurnRun {
+            id: id.to_string(),
+            actor: actor.to_string(),
+            build_id: Some(bid.clone()),
+            runner: "claude".to_string(),
+            model: None,
+            started_at: (now - ChronoDuration::minutes(start_m)).to_rfc3339(),
+            ended_at: end_m.map(|m| (now - ChronoDuration::minutes(m)).to_rfc3339()),
+            duration_ms: None,
+            exit_code: Some(0),
+            transcript_path: None,
+            input_tokens: None,
+            output_tokens: None,
+            cached_tokens: None,
+            total_tokens: None,
+            override_scope: None,
+        };
+
+        // Real-world pattern: short `lead:` heartbeats overlapping the start & middle of
+        // `planner` and `coder`, plus a left-clipped `coder` turn older than the 15m window.
+        app.gantt_window = super::super::app::GanttWindow::Minutes(15);
+        app.build_turn_runs.insert(
+            bid.clone(),
+            vec![
+                mk_turn("t1", "coder:t-41-overlap", 20, Some(10)),
+                mk_turn("t2", "lead:t-41-overlap", 14, Some(13)), // overlaps left-clipped coder
+                mk_turn("t3", "planner:t-41-overlap", 9, Some(5)),
+                mk_turn("t4", "lead:t-41-overlap", 8, Some(8)), // overlaps `plan` label
+                mk_turn("t5", "coder:t-41-overlap", 4, None),
+                mk_turn("t6", "lead:t-41-overlap", 3, Some(3)), // overlaps `code` label
+            ],
+        );
+
+        let frame = buffer_to_string(&render_app_buffer(&app, 140, 20));
+        let row = frame
+            .lines()
+            .find(|l| l.contains("T-41 Overlap"))
+            .unwrap_or_else(|| panic!("missing T-41 row:\n{frame}"));
+        assert!(row.contains("◀ code"), "left-clipped label mangled:\n{row}");
+        assert!(row.contains("▎plan"), "plan label mangled by lead:\n{row}");
+        assert!(row.contains("▎code"), "code label mangled by lead:\n{row}");
+        assert!(!row.contains("|lan") && !row.contains("c▎de"), "{row}");
     }
 }
