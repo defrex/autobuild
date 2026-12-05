@@ -23,6 +23,7 @@ use super::composer::{
     Composer, ComposerEvent, ComposerGeometry, DirectorDraft, PendingAttachment,
 };
 use super::data::{FeedLoadTarget, LoadedVerifyReceipt, TuiChannelSummary, TuiDataSnapshot};
+use super::palette::PulsePalette;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusPane {
@@ -294,6 +295,9 @@ pub struct App {
     /// Elapsed time driving the `● working` pulse animation phase. Updated before each draw
     /// by `run_live`; headless/`TestBackend` rendering keeps the deterministic default zero.
     pub anim_elapsed: Duration,
+    /// Peak/trough endpoints for the truecolor pulse. Defaults to the muted-teal fallback;
+    /// `run_live` replaces it when the terminal answers the OSC 4/11 color probe.
+    pub pulse_palette: PulsePalette,
 }
 
 /// Returns true when a `COLORTERM` value advertises 24-bit color (`truecolor` / `24bit`).
@@ -365,6 +369,7 @@ impl App {
             last_error: None,
             truecolor: false,
             anim_elapsed: Duration::ZERO,
+            pulse_palette: PulsePalette::default(),
         }
     }
 

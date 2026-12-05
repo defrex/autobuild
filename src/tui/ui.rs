@@ -28,6 +28,7 @@ use super::attachments::layout_chips;
 use super::composer::ComposerGeometry;
 use super::data::{FeedLoadTarget, LoadedVerifyReceipt};
 use super::markdown::{self, MarkdownOptions};
+use super::palette::PulsePalette;
 
 /// Minimum terminal width to render Briefing and `@director` chat side-by-side;
 /// narrower terminals stack them vertically automatically.
@@ -1131,10 +1132,6 @@ fn split_numbered_item(line: &str) -> Option<(&str, &str)> {
 
 /// Full calm pulse cycle for the `●` dot on the Director presence indicator.
 const PULSE_PERIOD: Duration = Duration::from_millis(2850);
-/// Calm muted teal matching the Director color at the pulse peak (truecolor).
-const PULSE_PEAK: (u8, u8, u8) = (145, 210, 205);
-/// Softly dimmed teal at the pulse trough (truecolor).
-const PULSE_TROUGH: (u8, u8, u8) = (72, 112, 108);
 
 /// Sine-wave pulse intensity in `[0, 1]`: 1.0 (peak) at 0, 0.0 (trough) at half a period.
 fn pulse_intensity(elapsed: Duration) -> f64 {
@@ -1143,26 +1140,29 @@ fn pulse_intensity(elapsed: Duration) -> f64 {
     0.5 * (1.0 + (std::f64::consts::TAU * phase).cos())
 }
 
-/// Interpolates the truecolor pulse foreground between trough and peak along the sine wave.
-fn pulse_rgb(elapsed: Duration) -> Color {
+/// Interpolates the truecolor pulse foreground between the palette's trough and peak along
+/// the sine wave.
+fn pulse_rgb(elapsed: Duration, palette: PulsePalette) -> Color {
     let t = pulse_intensity(elapsed);
+    let PulsePalette { peak, trough } = palette;
     let lerp = |lo: u8, hi: u8| -> u8 {
         let v = f64::from(lo) + (f64::from(hi) - f64::from(lo)) * t;
         v.round().clamp(0.0, 255.0) as u8
     };
     Color::Rgb(
-        lerp(PULSE_TROUGH.0, PULSE_PEAK.0),
-        lerp(PULSE_TROUGH.1, PULSE_PEAK.1),
-        lerp(PULSE_TROUGH.2, PULSE_PEAK.2),
+        lerp(trough.0, peak.0),
+        lerp(trough.1, peak.1),
+        lerp(trough.2, peak.2),
     )
 }
 
 /// Glyph + style for the pulsing `●` dot only: smooth sine-wave RGB pulse on truecolor
-/// terminals, otherwise a slow `●`/`◉` toggle in `Color::Cyan`.
-fn working_dot(elapsed: Duration, truecolor: bool) -> (&'static str, Style) {
+/// terminals (between the palette's endpoints), otherwise a slow `●`/`◉` toggle in
+/// `Color::Cyan` that ignores the palette.
+fn working_dot(elapsed: Duration, truecolor: bool, palette: PulsePalette) -> (&'static str, Style) {
     if truecolor {
         let style = Style::default()
-            .fg(pulse_rgb(elapsed))
+            .fg(pulse_rgb(elapsed, palette))
             .remove_modifier(Modifier::BOLD);
         return ("●", style);
     }
@@ -1205,7 +1205,7 @@ impl PresenceLabel {
 
 fn director_presence(app: &App) -> PresenceLabel {
     if app.director_active {
-        let (glyph, dot_style) = working_dot(app.anim_elapsed, app.truecolor);
+        let (glyph, dot_style) = working_dot(app.anim_elapsed, app.truecolor, app.pulse_palette);
         // Keep `working` steady in the Director's theme color; only the circle pulses.
         let text_style = Style::default()
             .fg(Color::Cyan)
@@ -3085,6 +3085,7 @@ mod tests {
     use super::*;
     use crate::board::queries::parse_mentions;
     use crate::board::{CommandResultRecord, VerifyReceipt};
+    use crate::tui::palette::{DEFAULT_PULSE_PEAK, DEFAULT_PULSE_TROUGH};
     use chrono::Duration as ChronoDuration;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -4049,41 +4050,50 @@ mod tests {
 
     #[test]
     fn pulse_rgb_interpolates_along_sine() {
-        let peak = Color::Rgb(PULSE_PEAK.0, PULSE_PEAK.1, PULSE_PEAK.2);
-        let trough = Color::Rgb(PULSE_TROUGH.0, PULSE_TROUGH.1, PULSE_TROUGH.2);
+        let pal = PulsePalette::default();
+        let peak = Color::Rgb(
+            DEFAULT_PULSE_PEAK.0,
+            DEFAULT_PULSE_PEAK.1,
+            DEFAULT_PULSE_PEAK.2,
+        );
+        let trough = Color::Rgb(
+            DEFAULT_PULSE_TROUGH.0,
+            DEFAULT_PULSE_TROUGH.1,
+            DEFAULT_PULSE_TROUGH.2,
+        );
         let quarter = PULSE_PERIOD / 4;
         let half = PULSE_PERIOD / 2;
 
-        assert_eq!(pulse_rgb(Duration::ZERO), peak);
-        assert_eq!(pulse_rgb(half), trough);
-        assert_eq!(pulse_rgb(PULSE_PERIOD), peak, "periodic");
-        assert_eq!(pulse_rgb(PULSE_PERIOD + half), trough, "periodic");
+        assert_eq!(pulse_rgb(Duration::ZERO, pal), peak);
+        assert_eq!(pulse_rgb(half, pal), trough);
+        assert_eq!(pulse_rgb(PULSE_PERIOD, pal), peak, "periodic");
+        assert_eq!(pulse_rgb(PULSE_PERIOD + half, pal), trough, "periodic");
 
-        let Color::Rgb(r, g, b) = pulse_rgb(quarter) else {
+        let Color::Rgb(r, g, b) = pulse_rgb(quarter, pal) else {
             panic!("expected Rgb");
         };
         for (v, lo, hi) in [
-            (r, PULSE_TROUGH.0, PULSE_PEAK.0),
-            (g, PULSE_TROUGH.1, PULSE_PEAK.1),
-            (b, PULSE_TROUGH.2, PULSE_PEAK.2),
+            (r, DEFAULT_PULSE_TROUGH.0, DEFAULT_PULSE_PEAK.0),
+            (g, DEFAULT_PULSE_TROUGH.1, DEFAULT_PULSE_PEAK.1),
+            (b, DEFAULT_PULSE_TROUGH.2, DEFAULT_PULSE_PEAK.2),
         ] {
             assert!(lo < v && v < hi, "{v} not strictly in ({lo}, {hi})");
         }
-        let mid = pulse_rgb(quarter);
+        let mid = pulse_rgb(quarter, pal);
         assert!(peak != mid && mid != trough && peak != trough);
 
         // Monotonically dims from peak to trough over the first half period.
         let mut last_green = u8::MAX;
         for i in 0..=8u32 {
             let t = half * i / 8;
-            let Color::Rgb(_, g, _) = pulse_rgb(t) else {
+            let Color::Rgb(_, g, _) = pulse_rgb(t, pal) else {
                 panic!("expected Rgb");
             };
             assert!(g <= last_green, "green increased at {t:?}");
             last_green = g;
-            let (glyph, style) = working_dot(t, true);
+            let (glyph, style) = working_dot(t, true, pal);
             assert_eq!(glyph, "●");
-            assert_eq!(style.fg, Some(pulse_rgb(t)));
+            assert_eq!(style.fg, Some(pulse_rgb(t, pal)));
         }
     }
 
@@ -4098,7 +4108,8 @@ mod tests {
             (half * 2, "●"),
             (half * 3, "◉"),
         ] {
-            let (glyph, style) = working_dot(Duration::from_millis(ms), false);
+            let (glyph, style) =
+                working_dot(Duration::from_millis(ms), false, PulsePalette::default());
             assert_eq!(glyph, expected, "at {ms}ms");
             assert_eq!(style.fg, Some(Color::Cyan));
         }
@@ -4118,6 +4129,7 @@ mod tests {
         let mut app = App::new(None, None);
         app.director_active = true;
         app.truecolor = true;
+        let pal = PulsePalette::default();
         let mut seen = Vec::new();
         for elapsed in [Duration::ZERO, PULSE_PERIOD / 4, PULSE_PERIOD / 2] {
             app.anim_elapsed = elapsed;
@@ -4125,7 +4137,7 @@ mod tests {
             let (x, y) = find_substring_pos(&buf, "└ ● working").unwrap();
             let dot_cell = buf.cell((x + 2, y)).unwrap();
             assert_eq!(dot_cell.symbol(), "●");
-            assert_eq!(dot_cell.fg, pulse_rgb(elapsed));
+            assert_eq!(dot_cell.fg, pulse_rgb(elapsed, pal));
             seen.push(dot_cell.fg);
             let word_cell = buf.cell((x + 4, y)).unwrap();
             assert_eq!(word_cell.symbol(), "w");
@@ -4133,13 +4145,58 @@ mod tests {
         }
         assert_eq!(
             seen[0],
-            Color::Rgb(PULSE_PEAK.0, PULSE_PEAK.1, PULSE_PEAK.2)
+            Color::Rgb(
+                DEFAULT_PULSE_PEAK.0,
+                DEFAULT_PULSE_PEAK.1,
+                DEFAULT_PULSE_PEAK.2
+            )
         );
         assert_eq!(
             seen[2],
-            Color::Rgb(PULSE_TROUGH.0, PULSE_TROUGH.1, PULSE_TROUGH.2)
+            Color::Rgb(
+                DEFAULT_PULSE_TROUGH.0,
+                DEFAULT_PULSE_TROUGH.1,
+                DEFAULT_PULSE_TROUGH.2
+            )
         );
         assert!(seen[0] != seen[1] && seen[1] != seen[2]);
+    }
+
+    #[test]
+    fn custom_pulse_palette_drives_truecolor_dot_only() {
+        let pal = PulsePalette {
+            peak: (30, 100, 200),
+            trough: (23, 58, 108),
+        };
+        assert_eq!(pulse_rgb(Duration::ZERO, pal), Color::Rgb(30, 100, 200));
+        assert_eq!(pulse_rgb(PULSE_PERIOD / 2, pal), Color::Rgb(23, 58, 108));
+
+        let mut app = App::new(None, None);
+        app.director_active = true;
+        app.pulse_palette = pal;
+        for (elapsed, expected) in [
+            (Duration::ZERO, Color::Rgb(30, 100, 200)),
+            (PULSE_PERIOD / 2, Color::Rgb(23, 58, 108)),
+        ] {
+            app.anim_elapsed = elapsed;
+            app.truecolor = true;
+            let buf = render_app_buffer(&app, 120, 30);
+            let (x, y) = find_substring_pos(&buf, "└ ● working").unwrap();
+            assert_eq!(buf.cell((x + 2, y)).unwrap().fg, expected);
+            // `working` stays steady ANSI Cyan regardless of the palette.
+            assert_eq!(buf.cell((x + 4, y)).unwrap().fg, Color::Cyan);
+        }
+
+        // Non-truecolor terminals ignore the palette: Cyan `●`/`◉` toggle.
+        for ms in [0u64, 1500] {
+            let (_, style) = working_dot(Duration::from_millis(ms), false, pal);
+            assert_eq!(style.fg, Some(Color::Cyan));
+        }
+        app.truecolor = false;
+        app.anim_elapsed = Duration::ZERO;
+        let buf = render_app_buffer(&app, 120, 30);
+        let (x, y) = find_substring_pos(&buf, "└ ● working").unwrap();
+        assert_eq!(buf.cell((x + 2, y)).unwrap().fg, Color::Cyan);
     }
 
     #[test]

@@ -9,6 +9,7 @@ pub mod clipboard;
 pub mod composer;
 pub mod data;
 pub mod markdown;
+pub mod palette;
 pub mod terminal;
 pub mod ui;
 
