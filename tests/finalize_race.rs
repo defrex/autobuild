@@ -1,215 +1,196 @@
 #![cfg(unix)]
-//! F20 (T-63): a CLI `ab merge complete` and a Supervisor `event.pr_merged` both reach the
-//! finalization commit point at the same time; exactly one commits.
+//! F20 (T-63, T-84): a CLI `ab merge complete` and a Supervisor `event.pr_merged` both reach the
+//! finalization commit point at the same time; exactly one commits, and exactly one executor
+//! runs the post-merge steps (one set of notices).
+//!
+//! The event path does not execute inline: `route_pr_merged` commits the landing and nudges the
+//! Supervisor finalizer thread, which then claims `finalize:<slug>` in a separate transaction
+//! (forge.md §5.1.3). After the shared barrier releases there are two independent races, one
+//! for the commit CAS and one for the claim, and either side may win each. The CLI's result is
+//! therefore classified exhaustively ([`CliOutcome`]) and cross-checked against the durable
+//! journal, whose `source` identifies the **commit** winner only (never the claim owner):
+//!
+//! | class | exit | already_finalized | resumed | finalization_complete | journal source |
+//! | :--- | :--- | :--- | :--- | :--- | :--- |
+//! | `RanAfterCommit` | 0 | F | F | any | `merge_complete` |
+//! | `RanResumed` | 0 | F | T | any | `forge_event` |
+//! | `FinalizedElsewhere` | 0 | T | F | T | either |
+//! | `ResumedFinalizedElsewhere` | 0 | T | T | T | `forge_event` |
+//! | `LostClaim` | ≠0, "in progress (claimant finalize\|…)" | | | | either |
+//!
+//! The single-owner invariant (journal completes, exactly one `Merged` notice per channel) is
+//! asserted independently of the class. The deterministic `LostClaim` path lives in
+//! `tests/finalize_race_cli_loser.rs`.
 //!
 //! This test sets the process-wide `AB_TEST_FINALIZE_PAUSE_AT` hook (debug builds), so it lives
 //! in its own test binary where no other test can hit the pause.
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::Output;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use serde_json::json;
-use tempfile::TempDir;
-
-use autobuild::board::Board;
-use autobuild::config::board_db_path;
-use autobuild::service::{PrLinkArg, Service};
+use autobuild::board::finalize::BuildFinalization;
 
 mod support;
 
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
+#[path = "support/finalize_race_fixture.rs"]
+mod fixture;
+
+use fixture::{MERGED_SHA, PAUSE_ENV, RaceGuard, barrier_entries, paused, release, wait_until};
+
+/// Every valid shape of the CLI's result (see the module table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliOutcome {
+    /// A3: the CLI committed and ran the steps under its own claim.
+    RanAfterCommit,
+    /// B3: the event committed; the CLI resumed the incomplete journal under its own claim.
+    RanResumed,
+    /// A1 / C: another executor (the Supervisor) had already completed every step.
+    FinalizedElsewhere,
+    /// B1: the CLI saw an incomplete journal, but it completed before the CLI's executor read.
+    ResumedFinalizedElsewhere,
+    /// A2 / B2: the Supervisor finalizer held the claim; the CLI ran nothing and failed cleanly.
+    LostClaim,
 }
 
-fn wait_until(within: Duration, mut f: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + within;
-    while Instant::now() < deadline {
-        if f() {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(30));
+const MERGE_COMPLETE: &str = "merge_complete";
+const FORGE_EVENT: &str = "forge_event";
+
+/// Classifies the CLI result against the journal; panics with full context on any shape the
+/// product does not document.
+fn classify(out: &Output, journal: &BuildFinalization) -> CliOutcome {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let source = journal.source.as_str();
+    let ctx = || {
+        format!(
+            "cli {:?}\nstdout: {stdout}\nstderr: {stderr}\njournal: {journal:#?}",
+            out.status
+        )
+    };
+    assert!(
+        source == MERGE_COMPLETE || source == FORGE_EVENT,
+        "unexpected journal source\n{}",
+        ctx()
+    );
+    if !out.status.success() {
+        assert!(
+            stdout.trim().is_empty(),
+            "a losing CLI prints nothing\n{}",
+            ctx()
+        );
+        assert!(
+            stderr.contains("finalization of `feat` is in progress (claimant finalize|"),
+            "the only valid failure is losing the claim to the Supervisor finalizer\n{}",
+            ctx()
+        );
+        assert!(
+            !stderr.contains("finalize-cli|"),
+            "the CLI conflicted with itself\n{}",
+            ctx()
+        );
+        eprintln!("T84 outcome=LostClaim source={source}");
+        return CliOutcome::LostClaim;
     }
-    f()
-}
 
-fn svc(root: &Path) -> Service {
-    Service::for_repo(root.to_path_buf(), "director".into(), None).unwrap()
-}
-
-fn count_msgs(root: &Path, channel: &str, needle: &str) -> usize {
-    svc(root)
-        .msg_read(channel, None, None, 500)
-        .unwrap()
-        .iter()
-        .filter(|m| m.body.contains(needle))
-        .count()
+    let v: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("exit 0 with non-JSON stdout ({e})\n{}", ctx()));
+    let flag = |k: &str| {
+        v[k].as_bool()
+            .unwrap_or_else(|| panic!("missing bool `{k}`\n{}", ctx()))
+    };
+    let (af, rs, fc) = (
+        flag("already_finalized"),
+        flag("resumed"),
+        flag("finalization_complete"),
+    );
+    assert_eq!(v["build"]["status"], "merged", "{}", ctx());
+    assert_eq!(v["merged_sha"], MERGED_SHA, "{}", ctx());
+    let class = match (af, rs, fc) {
+        (true, _, false) => panic!(
+            "already_finalized is only reported for a complete journal\n{}",
+            ctx()
+        ),
+        (false, false, _) => {
+            assert_eq!(
+                source,
+                MERGE_COMPLETE,
+                "a CLI that ran steps without resuming must have committed\n{}",
+                ctx()
+            );
+            CliOutcome::RanAfterCommit
+        }
+        (false, true, _) => {
+            assert_eq!(
+                source,
+                FORGE_EVENT,
+                "a CLI that resumed lost the commit\n{}",
+                ctx()
+            );
+            CliOutcome::RanResumed
+        }
+        (true, false, true) => CliOutcome::FinalizedElsewhere,
+        (true, true, true) => {
+            assert_eq!(
+                source,
+                FORGE_EVENT,
+                "a CLI that resumed lost the commit\n{}",
+                ctx()
+            );
+            CliOutcome::ResumedFinalizedElsewhere
+        }
+    };
+    eprintln!(
+        "T84 outcome={class:?} source={source} fc={fc} cleanup_deferred={}",
+        v["cleanup_deferred"]
+    );
+    class
 }
 
 #[test]
 fn concurrent_cli_and_event_finalization_single_owner() {
-    let tmp = TempDir::new().unwrap();
-    let side = TempDir::new().unwrap();
-    let root = tmp.path().to_path_buf();
-    git(&root, &["init", "-q", "-b", "main"]);
-    git(&root, &["config", "user.name", "T"]);
-    git(&root, &["config", "user.email", "t@t"]);
-    fs::write(
-        root.join(".gitignore"),
-        ".autobuild/\n.agents/\n.claude/\nautobuild.toml\n",
-    )
-    .unwrap();
-    git(&root, &["add", "."]);
-    git(&root, &["commit", "-q", "-m", "init"]);
-
-    let script =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_forge_adapter.py");
-    let state = side.path().join("forge-state.json");
-    let events = side.path().join("events.jsonl");
-    let cmd = json!([
-        "python3",
-        script,
-        "--state-file",
-        state,
-        "--trace-file",
-        side.path().join("trace.jsonl"),
-        "--events-file",
-        events,
-        "--events-cursor-file",
-        side.path().join("cursor")
-    ]);
-    fs::write(
-        root.join("autobuild.toml"),
-        format!(
-            "base_branch = \"main\"\n[director]\nmode = \"interactive\"\n[runtime]\npoll_interval_ms = 50\n[roles.default]\nrunner = \"cmd:true\"\n[verify]\ncommands = [\"true\"]\n\n[forge]\nprovider = \"command\"\ncommand = {cmd}\n"
-        ),
-    )
-    .unwrap();
-    let d = svc(&root);
-    d.init(false).unwrap();
-    let t = d.ticket_create("Feature", "Body", "ready", None).unwrap();
-    let b = d.build_start(&t.id, Some("feat"), None).unwrap();
-    d.build_update_detailed(
-        Some("feat"),
-        None,
-        None,
-        None,
-        None,
-        Some(PrLinkArg::Set {
-            url: Some("https://forge.example/o/r/pull/42".into()),
-            number: Some(42),
-        }),
-    )
-    .unwrap();
-    // The forge already merged PR #42.
-    fs::write(
-        &state,
-        serde_json::to_string(&json!({"prs": {"42": {
-            "number": 42, "url": "https://forge.example/o/r/pull/42", "title": "F",
-            "state": "merged", "head_branch": b.branch, "base_branch": "main",
-            "head_sha": "abc", "mergeable": true, "merged": true,
-            "merge_commit_sha": "f00df00df00d"}}}))
-        .unwrap(),
-    )
-    .unwrap();
-
+    let fx = fixture::setup();
     // Commit-point barrier for both executors.
-    let pause = side.path().join("pause");
-    fs::create_dir_all(&pause).unwrap();
+    let pause = fx.barrier("pause");
     let spec = format!("before_commit:{}", pause.display());
     // SAFETY: set before any thread of this (single-test) binary reads it.
-    unsafe { std::env::set_var("AB_TEST_FINALIZE_PAUSE_AT", &spec) };
+    unsafe { std::env::set_var(PAUSE_ENV, &spec) };
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let sup = {
-        let (root, stop) = (root.clone(), Arc::clone(&stop));
-        thread::spawn(move || {
-            let cfg = autobuild::config::Config::load(&root).unwrap();
-            let mut s = autobuild::supervisor::Supervisor::new(root.clone(), cfg);
-            let _ = s.run_until_shutdown(stop);
-        })
-    };
-    let cli = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), &root)
-        .args(["--json", "merge", "complete", "feat"])
-        .env("AB_ACTOR", "director")
-        .env("AB_TEST_FINALIZE_PAUSE_AT", &spec)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    fs::write(
-        &events,
-        format!(
-            "{}\n",
-            json!({"notify": "event.pr_merged", "params": {
-                "branch": b.branch, "target_branch": "main", "pr_number": 42,
-                "merge_commit_sha": "f00df00df00d", "merged_by": "octo"}})
-        ),
-    )
-    .unwrap();
+    let mut guard = RaceGuard::new(vec![pause.clone()]);
+    guard.spawn_supervisor(&fx.root);
+    guard.spawn_child(fx.merge_complete_cmd().env(PAUSE_ENV, &spec));
+    fx.write_pr_merged_event();
 
-    let paused = || {
-        fs::read_dir(&pause)
-            .unwrap()
-            .filter(|e| {
-                e.as_ref()
-                    .unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .ends_with(".paused")
-            })
-            .count()
-    };
-    if !wait_until(Duration::from_secs(30), || paused() == 2) {
-        let names: Vec<String> = fs::read_dir(&pause)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        fs::write(pause.join("release"), "").unwrap();
-        let out = cli.wait_with_output().unwrap();
-        panic!(
-            "both executors must reach the commit point: {names:?}; cli {:?}: {} {}",
-            out.status,
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    fs::write(pause.join("release"), "").unwrap();
-
-    let out = cli.wait_with_output().unwrap();
     assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+        wait_until(Duration::from_secs(30), || paused(&pause) == 2),
+        "both executors must reach the commit point: {:?}",
+        barrier_entries(&pause)
     );
-    let db = board_db_path(&root);
-    assert!(wait_until(Duration::from_secs(30), || {
-        let board = Board::open_and_init(&db).unwrap();
-        let build = board.get_build_by_slug("feat").unwrap().unwrap();
-        build.status == "merged"
-            && board
-                .get_build_finalization(&build.id)
-                .unwrap()
-                .is_some_and(|j| j.is_complete())
-    }));
+    release(&pause);
+
+    let out = guard.wait_child(Duration::from_secs(60));
+    // Whichever side won the commit CAS wrote the journal row (its `source` is immutable), and
+    // the CLI only exits after its own CAS, so the row exists by now.
+    let journal = fx
+        .journal()
+        .expect("a finalization journal after the commit race");
+    let class = classify(&out, &journal);
+
+    // Single-owner invariant, independent of the class.
+    assert!(
+        wait_until(Duration::from_secs(30), || {
+            fx.build().status == "merged" && fx.journal().is_some_and(|j| j.is_complete())
+        }),
+        "finalization must complete ({class:?}): {:#?}",
+        fx.journal()
+    );
     // Let the supervisor settle any retry before counting.
     thread::sleep(Duration::from_millis(500));
-    stop.store(true, Ordering::SeqCst);
-    sup.join().unwrap();
+    guard.finish();
     assert_eq!(
-        count_msgs(&root, "merges", "Merged `feat`"),
-        1,
-        "one set of notices"
+        fx.notice_counts(),
+        (1, 1),
+        "exactly one set of `Merged` notices ({class:?})"
     );
-    assert_eq!(count_msgs(&root, "build-feat", "Merged `feat`"), 1);
+    assert!(fx.journal().unwrap().completed_at.is_some());
 }
