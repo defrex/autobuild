@@ -568,7 +568,7 @@ async fn web_ui_with_fixture_serves_all_endpoints_and_isolates_decoy_repo() {
     let ov_resp = http_get(addr, "/api/overview").await;
     assert_eq!(ov_resp.status, 200);
     let ov = ov_resp.json();
-    assert_eq!(ov["builds"].as_array().unwrap().len(), 13);
+    assert_eq!(ov["builds"].as_array().unwrap().len(), 14);
     assert_eq!(ov["active_turn_runs"].as_array().unwrap().len(), 9);
     let active_turn_id = ov["active_turn_runs"][0]["id"]
         .as_str()

@@ -781,7 +781,9 @@ fn render_gantt_bar_spans(
         cards.push((clip(s, w - 1), clip(e, w), phase, s < 0));
     }
 
-    // 3. If a non-integration build has no specialist turns yet, show its stage card
+    // 3. If a non-integration build has no specialist turns yet, show its stage card.
+    //    Record its raw end so the idle tail (step 4) starts after it instead of over it.
+    let mut fallback_card_end: Option<i128> = None;
     if !row.is_integration_branch && !has_any_specialist && b_end_col > b_start_col {
         let fallback_phase = match b.stage.as_str() {
             "planning" => Some(GanttPhase::Plan),
@@ -792,6 +794,7 @@ fn render_gantt_bar_spans(
         };
         if let Some(phase) = fallback_phase {
             cards.push((b_start_col, b_end_col, phase, bs < 0));
+            fallback_card_end = Some(be);
         }
     }
 
@@ -839,8 +842,9 @@ fn render_gantt_bar_spans(
         }
     }
 
-    // 4. Tail styling after last specialist turn (1-dash left-aligned dashed rails)
-    let tail_s = latest_specialist_end.unwrap_or(bs);
+    // 4. Tail styling after the last card (1-dash left-aligned dashed rails). A fallback
+    //    stage card spans to the build end, so it suppresses the tail entirely.
+    let tail_s = latest_specialist_end.or(fallback_card_end).unwrap_or(bs);
     if !row.is_integration_branch
         && app.active_turn_for_build(&b.id).is_none()
         && tail_s < be
@@ -6044,12 +6048,19 @@ mod tests {
         assert!(cells.iter().all(|c| c.0 != '╌'), "{}", row_debug(&cells));
 
         // Unparseable `created_at` with no turns falls back to `now`: the build starts at
-        // `col(now) = bar_w-1` unpanned (its 1-col idle tail), and at `bar_w-1+offset_cols`
-        // when panned (off-screen right, so only `▶`).
+        // `col(now) = bar_w-1` unpanned (its 1-col fallback Code card, which the idle tail
+        // must not overpaint), and at `bar_w-1+offset_cols` when panned (off-screen right,
+        // so only `▶`).
         let mut nostart = sample_build("nostart", "active", "coding", None, None, "none");
         nostart.created_at = "garbage".to_string();
         let cells = render_one(&app, &nostart, false, Vec::new(), g, 0, g.col_mid(k0));
-        assert_eq!(cells[last].0, '╌', "{}", row_debug(&cells));
+        assert_eq!(
+            card_extents(&cells),
+            vec![(last, g.bar_w, code)],
+            "{}",
+            row_debug(&cells)
+        );
+        assert_eq!(cells[last].0, '▎', "{}", row_debug(&cells));
         assert!(
             cells[..last].iter().all(|c| c.0 == ' ' || c.0 == '┆'),
             "{}",
@@ -6058,6 +6069,83 @@ mod tests {
         let cells = render_one(&app, &nostart, false, Vec::new(), g, 60, g.col_mid(k0));
         assert!(card_extents(&cells).is_empty(), "{}", row_debug(&cells));
         assert_eq!(cells[last].0, '▶', "{}", row_debug(&cells));
+    }
+
+    /// T-56: a build with no specialist turns shows a fallback card for its stage across its
+    /// whole lifetime; the idle/queued/blocked/waiting tail must start after that card rather
+    /// than repaint it. Unmapped stages (no card) keep their tail.
+    #[test]
+    fn gantt_zero_turn_build_keeps_fallback_stage_card() {
+        let forbidden = ['╌', '╍'];
+        let forbidden_words = ["queue", "blocked", "blk", "waiting", "wait"];
+        for g in GANTT_GRIDS {
+            let k0 = g.k0();
+            let last = g.bar_w - 1;
+            let now_ms = g.col_start(k0);
+            let stages = [
+                ("planning", GanttPhase::Plan),
+                ("plan_review", GanttPhase::Review),
+                ("coding", GanttPhase::Code),
+                ("testing", GanttPhase::Test),
+            ];
+            // (status, queued?)
+            let states = [
+                ("active", false),
+                ("active", true),
+                ("blocked", false),
+                ("ready_to_merge", false),
+            ];
+            for (stage, phase) in stages {
+                for (status, queued) in states {
+                    for with_lead_turn in [false, true] {
+                        let mut build = sample_build("zt", status, stage, None, None, "none");
+                        build.created_at = g.back(20, 10);
+                        let mut app = App::new(None, None);
+                        if queued {
+                            app.queued_build_ids.insert(build.id.clone());
+                        }
+                        if with_lead_turn {
+                            // A completed `lead:` turn doesn't count as specialist history.
+                            app.build_turn_runs.insert(
+                                build.id.clone(),
+                                vec![g_turn(
+                                    "l1",
+                                    "lead:zt",
+                                    &build.id,
+                                    g.back(19, 37),
+                                    Some(g.back(18, 62)),
+                                )],
+                            );
+                        }
+                        let cells = render_one(&app, &build, false, Vec::new(), g, 0, now_ms);
+                        let row = row_debug(&cells);
+                        let ctx = format!(
+                            "{g:?} stage={stage} status={status} queued={queued} lead={with_lead_turn}\n{row}"
+                        );
+                        assert_eq!(
+                            card_extents(&cells),
+                            vec![(last - 20, g.bar_w, phase.dark_tint())],
+                            "{ctx}"
+                        );
+                        assert_eq!(cells[last - 20].0, '▎', "{ctx}");
+                        assert!(row.contains(&format!("▎{}", phase.full_label())), "{ctx}");
+                        assert!(!row.contains(forbidden), "{ctx}");
+                        for word in forbidden_words {
+                            assert!(!row.contains(word), "{ctx}");
+                        }
+                    }
+                }
+            }
+
+            // Control: an unmapped stage pushes no fallback card, so the blocked rail stays.
+            let mut merging = sample_build("zm", "blocked", "merging", None, None, "none");
+            merging.created_at = g.back(20, 10);
+            let app = App::new(None, None);
+            let cells = render_one(&app, &merging, false, Vec::new(), g, 0, now_ms);
+            let row = row_debug(&cells);
+            assert!(card_extents(&cells).is_empty(), "{g:?}\n{row}");
+            assert!(row.contains("╍ blocked ╍"), "{g:?}\n{row}");
+        }
     }
 
     fn pending_png(name: &str) -> crate::tui::composer::PendingAttachment {

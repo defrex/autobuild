@@ -944,6 +944,9 @@ fn populate_showcase(
         }],
     )?;
 
+    // --- 8. Zero-turn build queued for its first specialist (T-56 Gantt fallback card) ---
+    populate_zero_turn_queued_build(board, svc, &wt_root)?;
+
     // Calibrate `user` read cursors so `#general` and `#intake` are caught up while
     // `#escalations` (with @user mention), `#merges` (ready build), `#build-t-102` (live coding),
     // `#build-t-101` (1 unread), and `#build-t-103` (1 unread) surface realistic unread & attention badges.
@@ -967,6 +970,68 @@ fn populate_showcase(
         transcript_path: active_transcript_path,
         channel_id: ch_code,
     })
+}
+
+/// A standalone build with no turn history yet: the lead has queued `planner`, but every
+/// worker slot is busy, so the build is QUEUED and its Gantt row shows only the fallback
+/// `▎plan` stage card (regression fixture for T-56: the idle tail must not paint over it).
+///
+/// Created after every other ticket so existing ticket IDs stay stable.
+fn populate_zero_turn_queued_build(board: &mut Board, svc: &Service, wt_root: &Path) -> Result<()> {
+    let ticket = svc.ticket_create(
+        "Retry budget for flaky verify commands",
+        "Allow a bounded retry budget for verify commands that fail transiently.",
+        "ready",
+        Some("main-v2"),
+    )?;
+    let slug = "t-113-verify-retry-budget";
+    let build = board.create_build(
+        slug,
+        Some(&ticket.id),
+        "main-v2",
+        &format!("ab/{slug}"),
+        &wt_root.join(slug).display().to_string(),
+        Some("c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7"),
+        25,
+    )?;
+    board.update_build_fields(
+        slug,
+        Some("active"),
+        Some("planning"),
+        Some("Waiting for a free worker slot to start planning"),
+        None,
+        None,
+    )?;
+    let ch_id = build_channel_id(slug);
+    board.set_pinned_summary(
+        &ch_id,
+        "Stage: planning. Planner queued; all worker slots are busy.",
+    )?;
+    let msg = board.post_message(
+        &ch_id,
+        None,
+        &format!("lead:{slug}"),
+        "Queued `planner`; waiting for a free worker slot.",
+        &[Attachment {
+            kind: "ticket".to_string(),
+            reference: ticket.id.clone(),
+        }],
+    )?;
+    board.set_cursor("user", &ch_id, msg.id)?;
+    // Queued (not running) so the build surfaces as QUEUED with no turn_runs at all.
+    let _planner_job = board.enqueue_specialist_job(
+        &build.id,
+        "planner",
+        Some(msg.id),
+        "Plan a bounded retry budget for flaky verify commands.",
+        false,
+        false,
+    )?;
+    // Pin timestamps last so no later write bumps `updated_at`. Builds sort by `updated_at
+    // DESC`, and 140s ago places this row strictly between t-104 (130s) and t-103 (385s),
+    // keeping every existing row index stable.
+    set_build_times(board, &build.id, 150, 140)?;
+    Ok(())
 }
 
 fn rfc3339_ago(secs: i64) -> String {
@@ -1645,7 +1710,7 @@ mod tests {
         let board = Board::open(&board_db_path(fixture.repo_root())).unwrap();
 
         let builds = board.list_builds(true).unwrap();
-        assert_eq!(builds.len(), 13);
+        assert_eq!(builds.len(), 14);
 
         let statuses: Vec<(&str, &str, &str)> = builds
             .iter()
@@ -1659,6 +1724,7 @@ mod tests {
         assert!(statuses.contains(&("t-100-bootstrap-config-schema", "merged", "merged")));
         assert!(statuses.contains(&("t-106-rate-limit-token-bucket", "active", "code_review")));
         assert!(statuses.contains(&("t-112-artifact-gzip-retention", "active", "testing")));
+        assert!(statuses.contains(&("t-113-verify-retry-budget", "active", "planning")));
 
         // Open ready ticket exists.
         let ready_tickets = board.list_tickets(Some("ready")).unwrap();
