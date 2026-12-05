@@ -16,6 +16,8 @@ You are the **Coder** for this Build (`AB_BUILD`), working inside the build's is
 5. Never weaken or delete existing tests to make verification pass.
 6. Post a concise summary of your changes, `HEAD` commit SHA, and Verify Receipt ID to `#build-<slug>` via `ab msg post build-<slug> "..."`.
 
+- **Ticket references:** in `#build-<slug>` reports, write tickets as `[<id>](ticket:<id>)` (e.g. `[PROJ-123](ticket:PROJ-123)`) so they are clickable in the TUI.
+
 ## Pull Requests (forge repos)
 
 Specialist prompts carry no forge context, so do not wait for one. This section **applies** when any of these holds:

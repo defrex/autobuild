@@ -806,6 +806,85 @@ mod tests {
         }
     }
 
+    #[test]
+    fn all_role_skills_document_ticket_links_and_stay_synced() {
+        let skills = [
+            (
+                "director",
+                include_str!("../skills/director/SKILL.md"),
+                include_str!("../.agents/skills/ab-director/SKILL.md"),
+            ),
+            (
+                "lead",
+                include_str!("../skills/lead/SKILL.md"),
+                include_str!("../.agents/skills/ab-lead/SKILL.md"),
+            ),
+            (
+                "planner",
+                include_str!("../skills/planner/SKILL.md"),
+                include_str!("../.agents/skills/ab-planner/SKILL.md"),
+            ),
+            (
+                "plan-reviewer",
+                include_str!("../skills/plan-reviewer/SKILL.md"),
+                include_str!("../.agents/skills/ab-plan-reviewer/SKILL.md"),
+            ),
+            (
+                "coder",
+                include_str!("../skills/coder/SKILL.md"),
+                include_str!("../.agents/skills/ab-coder/SKILL.md"),
+            ),
+            (
+                "code-reviewer",
+                include_str!("../skills/code-reviewer/SKILL.md"),
+                include_str!("../.agents/skills/ab-code-reviewer/SKILL.md"),
+            ),
+            (
+                "tester",
+                include_str!("../skills/tester/SKILL.md"),
+                include_str!("../.agents/skills/ab-tester/SKILL.md"),
+            ),
+            (
+                "reconciler",
+                include_str!("../skills/reconciler/SKILL.md"),
+                include_str!("../.agents/skills/ab-reconciler/SKILL.md"),
+            ),
+        ];
+        assert_eq!(skills.len(), ALL_ROLES.len());
+        for (role, canonical, vendored) in skills {
+            assert_eq!(
+                canonical, vendored,
+                "skills/{role}/SKILL.md and its vendored copy must stay byte-for-byte identical"
+            );
+            assert_eq!(Some(canonical), default_skill_content(role));
+            assert!(
+                canonical.contains("`[<id>](ticket:<id>)`"),
+                "{role} skill must document internal ticket links"
+            );
+            assert_forge_sop_repo_agnostic(role, canonical);
+        }
+        for (role, canonical, _) in &skills[..2] {
+            for phrase in [
+                "## Ticket References",
+                "`[<id>: <short title>](ticket:<id>)`",
+                "`[#42](ticket:#42)`",
+                "`#general` Briefing items (`NEEDS YOUR INPUT` / `FYI`)",
+                "ticket bodies",
+            ] {
+                assert!(
+                    canonical.contains(phrase),
+                    "{role} skill missing `{phrase}`"
+                );
+            }
+        }
+        for (role, canonical, _) in &skills[2..] {
+            assert!(
+                canonical.contains("in `#build-<slug>` reports"),
+                "{role} skill must scope ticket links to build reports"
+            );
+        }
+    }
+
     /// forge.md §7.1: every role that posts on PRs tags its posts so the host can drop them.
     #[test]
     fn forge_skills_require_agent_attribution() {

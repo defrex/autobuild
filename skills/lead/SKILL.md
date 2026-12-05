@@ -57,6 +57,10 @@ When your build serves as an **Integration Branch** (child builds target your `a
 - **Integration Branch child builds:** by default they get no PR and land locally into `ab/<parent>`, unless the Director or the repo's SOP asks for stacked PRs.
 - **Forge outage** (`upstream_unreachable` in `#escalations`): keep working locally and note it in `#build-<slug>`; the Director may land with `ab merge approve <slug> --local`.
 
+## Ticket References
+
+Format every ticket reference as an internal ticket link: `[<id>](ticket:<id>)`, or `[<id>: <short title>](ticket:<id>)` when a title helps (e.g. `[PROJ-123](ticket:PROJ-123)`, `[#42](ticket:#42)`, `[PROJ-123: Fix login](ticket:PROJ-123)`). Use it in channel messages, `#general` Briefing items (`NEEDS YOUR INPUT` / `FYI`), and ticket bodies. Mission Control renders these links as clickable and opens the ticket in its Issues view; a bare `PROJ-123` or `#42` is not linked.
+
 ## Check for Newer Messages Before Irreversible Actions
 
 Your prompt is a snapshot taken when this turn started. Messages posted since then stay unread, and a follow-up turn is already queued to deliver them. Before you act on stale intent, check whether anything newer says to stop.

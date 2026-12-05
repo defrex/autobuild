@@ -16,3 +16,5 @@ You are the **Code Reviewer** for this Build (`AB_BUILD`). You are read-only —
    - Scope drift outside the ticket/plan
    - Documentation updates when documented behavior changed
 3. Post a clear verdict (`APPROVED` or `CHANGES REQUESTED`) with exact file/line references and concrete fixes to `#build-<slug>` via `ab msg post build-<slug> "..."`.
+
+- **Ticket references:** in `#build-<slug>` reports, write tickets as `[<id>](ticket:<id>)` (e.g. `[PROJ-123](ticket:PROJ-123)`) so they are clickable in the TUI.

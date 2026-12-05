@@ -23,8 +23,8 @@ use tempfile::TempDir;
 use std::collections::BTreeMap;
 
 use crate::board::{
-    Attachment, Board, CommandResultRecord, CreateTicketOptions, PostOptions, TurnRun, TurnUsage,
-    build_channel_id, turn_transcript_rel_path,
+    Attachment, Board, CommandResultRecord, CreateTicketOptions, PostOptions, Ticket, TurnRun,
+    TurnUsage, build_channel_id, turn_transcript_rel_path,
 };
 use crate::config::{CONFIG_FILE, artifacts_dir, board_db_path, worktrees_dir};
 use crate::service::Service;
@@ -884,7 +884,11 @@ fn populate_showcase(
         &ch_blocked,
         None,
         &format!("lead:{slug_blocked}"),
-        "Escalated dead-letter retention question to `#escalations` and paused coding.",
+        &format!(
+            "Escalated the dead-letter retention question for [{id}: {title}](ticket:{id}) to `#escalations` and paused coding.",
+            id = t103.id,
+            title = t103.title
+        ),
         &[Attachment {
             kind: "ticket".to_string(),
             reference: t103.id.clone(),
@@ -1201,8 +1205,9 @@ fn populate_showcase(
         None,
         "director",
         &format!(
-            "Queued groomed ticket `{}`: **{}** (target `main-v2`). Ready to dispatch when capacity frees up.",
-            t105.id, t105.title
+            "Queued groomed ticket [{id}](ticket:{id}): **{}** (target `main-v2`). Ready to dispatch when capacity frees up.",
+            t105.title,
+            id = t105.id
         ),
         &[Attachment {
             kind: "ticket".to_string(),
@@ -1212,6 +1217,10 @@ fn populate_showcase(
 
     // --- 8. Zero-turn build queued for its first specialist (T-56 Gantt fallback card) ---
     populate_zero_turn_queued_build(board, now, svc, &wt_root)?;
+
+    // --- 9. Internal ticket links (`[label](ticket:<id>)`) across every surface ---
+    // Created last so the ids of the tickets above stay stable.
+    populate_ticket_links(board, svc, &t_integ, &t100, &t102, &t103, &t104, &t105)?;
 
     // Calibrate `user` read cursors so `#general` and `#intake` are caught up while
     // `#escalations` (with @user mention), `#merges` (ready build), `#build-t-102` (live coding),
@@ -1243,6 +1252,87 @@ fn populate_showcase(
         transcript_path: active_transcript_path,
         channel_id: ch_code,
     })
+}
+
+/// Adds a `done` ticket (outside the Issues sidebar) and clickable `ticket:` links to the
+/// `#general` Briefing and chat, and to ticket bodies, using the real generated ids.
+#[allow(clippy::too_many_arguments)]
+fn populate_ticket_links(
+    board: &mut Board,
+    svc: &Service,
+    t_integ: &Ticket,
+    t100: &Ticket,
+    t102: &Ticket,
+    t103: &Ticket,
+    t104: &Ticket,
+    t105: &Ticket,
+) -> Result<()> {
+    let link = |t: &Ticket| format!("[{0}](ticket:{0})", t.id);
+    let t_done = svc.ticket_create_with_options(
+        "Durable webhook delivery log",
+        &format!(
+            "Persist every outbound webhook delivery attempt so retries can be audited.\n\n\
+             ## Follow-ups\n\n\
+             - Backoff and dead-lettering: {}\n\
+             - Integration milestone: {}",
+            link(t103),
+            link(t_integ)
+        ),
+        "done",
+        Some("main-v2"),
+        CreateTicketOptions {
+            labels: vec!["webhooks".to_string()],
+            ..CreateTicketOptions::default()
+        },
+    )?;
+    svc.ticket_update(
+        &t105.id,
+        None,
+        Some(&format!(
+            "{}\n\n## Related\n\n- Blocked by the streaming tailer: [{}: {}](ticket:{})\n- Related: webhook delivery logging shipped in {} (`done`, so it opens pinned outside the sidebar).",
+            t105.body, t102.id, t102.title, t102.id,
+            link(&t_done)
+        )),
+        None,
+        None,
+    )?;
+
+    board.set_pinned_summary(
+        "general",
+        &format!(
+            "NEEDS YOUR INPUT · {t103_link}\n\
+             1. **t-103-webhook-retry-backoff** — Should dead-lettered webhook payloads expire after **7d** or **30d**? (from @lead:t-103-webhook-retry-backoff)\n\
+             \n\
+             FYI\n\
+             - [{t100_id}: {t100_title}](ticket:{t100_id}) landed cleanly on integration branch {integ_link} (1/3).\n\
+             - {t104_link} passed `ab verify`, code review & acceptance; waiting on merge window.\n\
+             - Delivery logging already shipped in {done_link}. Link syntax stays literal in code, e.g. `[T-1](ticket:T-1)`:\n\
+             \n\
+             ```markdown\n\
+             [T-1](ticket:T-1)\n\
+             ```",
+            t103_link = link(t103),
+            t100_id = t100.id,
+            t100_title = t100.title,
+            integ_link = link(t_integ),
+            t104_link = link(t104),
+            done_link = link(&t_done),
+        ),
+    )?;
+    board.post_message(
+        "general",
+        None,
+        "director",
+        &format!(
+            "For context: {} is the paused build, and its delivery log groundwork already landed in [{}: {}](ticket:{}).",
+            link(t103),
+            t_done.id,
+            t_done.title,
+            t_done.id
+        ),
+        &[],
+    )?;
+    Ok(())
 }
 
 /// A message-bearing wake that targets its channel's reply-indicator responder.
@@ -2312,6 +2402,42 @@ mod tests {
         // Open ready ticket exists.
         let ready_tickets = board.list_tickets(Some("ready")).unwrap();
         assert_eq!(ready_tickets.len(), 1);
+
+        // Clickable internal ticket links seeded across surfaces, with a `done` link target.
+        let done = board.list_tickets(Some("done")).unwrap();
+        let done = done
+            .iter()
+            .find(|t| t.title == "Durable webhook delivery log")
+            .expect("done link target");
+        let done_link = format!("[{0}](ticket:{0})", done.id);
+        let briefing = board
+            .get_channel("general")
+            .unwrap()
+            .unwrap()
+            .pinned_summary
+            .unwrap();
+        assert!(briefing.starts_with("NEEDS YOUR INPUT · [T-"), "{briefing}");
+        assert!(
+            briefing.contains(&done_link) && briefing.contains("```"),
+            "{briefing}"
+        );
+        let ready = &ready_tickets[0];
+        assert!(ready.body.contains(&done_link), "{}", ready.body);
+        assert!(
+            ready
+                .body
+                .contains(&format!("](ticket:{})", ready.blocked_by[0]))
+        );
+        let has_link = |channel: &str| {
+            board
+                .read_messages(Some(channel), None, None, 500)
+                .unwrap()
+                .iter()
+                .any(|m| m.body.contains("](ticket:T-"))
+        };
+        for channel in ["general", "intake", "build-t-103-webhook-retry-backoff"] {
+            assert!(has_link(channel), "{channel} has no ticket link");
+        }
 
         // Ready build has a clean passing VerifyReceipt whose log file exists on disk.
         let ready_build = board

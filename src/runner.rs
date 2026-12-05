@@ -1997,7 +1997,7 @@ pub fn compose_lead_prompt_with(
 
 ---
 
-Take the appropriate next action(s) using `ab` CLI commands (`ab build update`, `ab spawn`, `ab msg post`, `ab msg pin-summary`, `ab timer set`), then exit cleanly.
+Take the appropriate next action(s) using `ab` CLI commands (`ab build update`, `ab spawn`, `ab msg post`, `ab msg pin-summary`, `ab timer set`), then exit cleanly. {TICKET_LINK_REMINDER}
 "#,
         slug = build.slug,
         id = build.id,
@@ -2194,9 +2194,12 @@ pub fn compose_reactive_director_prompt_with(
     let cross_channel_section = format_cross_channel_section(cross_channel_messages);
 
     Ok(format!(
-        "{skill}\n\n---\n\n## Active Builds\n{builds_block}{ready_tickets_section}{health_check_section}{forge_section}\n\n## Current Briefing\n{briefing_block}\n\n## Unread Messages\n{msgs_rendered}{cross_channel_section}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab briefing set`, `ab build budget`, `ab timer set`), then exit cleanly. Maintain the `#general` Briefing via `ab briefing set` strictly for `NEEDS YOUR INPUT` items and non-obvious, high-signal `FYI`s not already visible in the Builds pane (such as autonomous decisions like merge holds, budget top-ups, or restarts; non-obvious risks, regressions, or scope discoveries; or surprising completion caveats). Do NOT repeat basic ongoing build status (active builds, stages, turn counts, or routine merges) in `FYI`; omit `FYI` by default when builds are progressing normally, and clear with `ab briefing set --clear` when there are neither open `NEEDS YOUR INPUT` items nor non-obvious `FYI` items. Only call `ab briefing set` when the Briefing content actually changes — do not rewrite the Briefing if its content is unchanged.\n"
+        "{skill}\n\n---\n\n## Active Builds\n{builds_block}{ready_tickets_section}{health_check_section}{forge_section}\n\n## Current Briefing\n{briefing_block}\n\n## Unread Messages\n{msgs_rendered}{cross_channel_section}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab briefing set`, `ab build budget`, `ab timer set`), then exit cleanly. Maintain the `#general` Briefing via `ab briefing set` strictly for `NEEDS YOUR INPUT` items and non-obvious, high-signal `FYI`s not already visible in the Builds pane (such as autonomous decisions like merge holds, budget top-ups, or restarts; non-obvious risks, regressions, or scope discoveries; or surprising completion caveats). Do NOT repeat basic ongoing build status (active builds, stages, turn counts, or routine merges) in `FYI`; omit `FYI` by default when builds are progressing normally, and clear with `ab briefing set --clear` when there are neither open `NEEDS YOUR INPUT` items nor non-obvious `FYI` items. Only call `ab briefing set` when the Briefing content actually changes — do not rewrite the Briefing if its content is unchanged. {TICKET_LINK_REMINDER}\n"
     ))
 }
+
+/// Prompt-footer reminder for coordinators to emit clickable internal ticket links.
+const TICKET_LINK_REMINDER: &str = "Format ticket references as `[<id>](ticket:<id>)` (e.g. `[PROJ-123](ticket:PROJ-123)`) so they are clickable in the TUI.";
 
 fn truncate_tail(s: &str, max_chars: usize) -> String {
     let count = s.chars().count();
@@ -2949,6 +2952,9 @@ mod tests {
             "[#43] #escalations `user` (2026-01-02T03:04:05Z):\n@lead:demo priority check"
         ));
         assert!(with.contains("\n\n---\n\n[#43]"));
+        for prompt in [&without, &with] {
+            assert!(prompt.ends_with(&format!("then exit cleanly. {TICKET_LINK_REMINDER}\n")));
+        }
     }
 
     #[test]
@@ -3003,6 +3009,9 @@ mod tests {
             !with.contains("\n\n\n## Cross-Channel Mentions / Directives"),
             "spacing before cross-channel section should not contain excess blank lines:\n{with}"
         );
+        for prompt in [&without, &with] {
+            assert!(prompt.ends_with(&format!("content is unchanged. {TICKET_LINK_REMINDER}\n")));
+        }
     }
 
     fn sample_job(role: &str, thread_id: Option<i64>, prompt: &str) -> SpecialistJob {

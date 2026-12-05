@@ -990,6 +990,83 @@ mod tests {
     }
 
     #[test]
+    fn showcase_ticket_links_click_through_to_the_issue_detail() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        let fixture = FixtureWorkspace::create(FixtureScenario::Showcase, false).unwrap();
+        let mut loader = TuiDataLoader::new(fixture.repo_root().to_path_buf());
+        let mut app = App::new(Some("showcase".to_string()));
+        let snap = loader.load_full(app.active_feed_load_target()).unwrap();
+        app.apply_snapshot(snap);
+
+        let mut terminal = Terminal::new(TestBackend::new(160, 48)).unwrap();
+        let draw = |terminal: &mut Terminal<TestBackend>, app: &App| {
+            let mut hits = HitRegions::default();
+            terminal
+                .draw(|frame| {
+                    hits = ui::render(frame, app);
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer().clone();
+            (hits, buf)
+        };
+        let (hits, buf) = draw(&mut terminal, &app);
+        let rendered: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect();
+        // Only the briefing's literal code examples show link syntax; no ` (ticket:…)` suffix.
+        assert!(
+            !rendered.contains(" (ticket:"),
+            "suffix leaked:\n{rendered}"
+        );
+        assert!(rendered.contains("[T-1](ticket:T-1)"), "{rendered}");
+
+        // Every Dashboard link rect shows (a prefix of) a ticket label; pick the link to the
+        // `done` ticket, which is outside the Issues sidebar.
+        let done = app
+            .tickets
+            .iter()
+            .find(|t| t.status == "done" && t.title == "Durable webhook delivery log")
+            .expect("showcase has a done link target")
+            .clone();
+        let hit = hits
+            .ticket_links
+            .iter()
+            .find(|h| h.ticket_id == done.id)
+            .unwrap_or_else(|| panic!("no link to {}: {:?}", done.id, hits.ticket_links))
+            .clone();
+        assert!(hits.ticket_links.len() >= 5, "{:?}", hits.ticket_links);
+
+        let action = app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: hit.rect.x,
+                row: hit.rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hits,
+        );
+        assert_eq!(action, AppAction::None);
+        // A snapshot refresh keeps the pinned non-sidebar ticket.
+        let snap = loader.load_full(app.active_feed_load_target()).unwrap();
+        app.apply_snapshot(snap);
+        let (_, buf) = draw(&mut terminal, &app);
+        let title_row: String = (0..buf.area.width)
+            .map(|x| buf[(x, 1)].symbol().to_string())
+            .collect();
+        assert!(
+            title_row.contains(&format!("{} {}", done.id, done.title)),
+            "{title_row}"
+        );
+        assert_eq!(app.pinned_issue_id.as_deref(), Some(done.id.as_str()));
+    }
+
+    #[test]
     fn mouse_hover_click_focus_double_click_and_scroll_work() {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 

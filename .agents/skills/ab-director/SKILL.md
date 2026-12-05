@@ -82,6 +82,10 @@ Use an **Integration Branch** when a larger initiative splits into multiple coor
 - **Forge outage** (`upstream_unreachable` in `#escalations`): keep work moving with `ab merge approve <slug> --local` (under `merge_policy = "human"`, only with user consent). After `upstream_recovered` (`recovered … cleared` in `#escalations`), push `<target>` to the remote and close or annotate the PRs that landed locally.
 - **Tag every PR comment and review.** You post with the same `gh` identity as the human, so the first line of every comment, reply, or review body you post on a PR (`gh pr comment`, `gh pr review`, `gh api` replies) must be `🤖 Autobuild · director · <slug>` (`<slug>` is the slug of the PR's build). If the repository's instructions (e.g. `AGENTS.md` / `CLAUDE.md`) turn off visible agent identification, make the first line `<!-- autobuild -->` instead. Never post untagged, and never submit an empty-body review (always pass `--body`): Autobuild records tagged posts without relaying them to the Board, so your own comments never come back as new reviews that wake the Lead.
 
+## Ticket References
+
+Format every ticket reference as an internal ticket link: `[<id>](ticket:<id>)`, or `[<id>: <short title>](ticket:<id>)` when a title helps (e.g. `[PROJ-123](ticket:PROJ-123)`, `[#42](ticket:#42)`, `[PROJ-123: Fix login](ticket:PROJ-123)`). Use it in channel messages, `#general` Briefing items (`NEEDS YOUR INPUT` / `FYI`), and ticket bodies. Mission Control renders these links as clickable and opens the ticket in its Issues view; a bare `PROJ-123` or `#42` is not linked.
+
 ## Briefing Format
 
 Mission Control's Briefing pane renders `#general`'s pinned summary using a structured layout. Format the Briefing like this:
