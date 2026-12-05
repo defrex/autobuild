@@ -136,6 +136,7 @@ pub(crate) fn ticket_link_target(dest: &str) -> Option<String> {
 /// whitespace dropped so `line.width() <= available_width` (for any viewport
 /// wide enough to hold a single grapheme) and container prefixes (reply indent,
 /// blockquote bars, list hanging indents, code block bars) stay aligned.
+#[cfg(test)]
 pub(crate) fn render_markdown_lines(
     input: &str,
     base_indent: &str,
@@ -187,6 +188,7 @@ pub(crate) fn render_markdown_linked_styled(
 /// `~~strike~~`, `` `code` ``, `[label](url)`, nested combinations, and
 /// `@mentions`) into styled spans without triggering block-level constructs
 /// (`#`, `-`, `1.`, `>`, `---`, 4-space indent).
+#[cfg(test)]
 pub(crate) fn render_inline_markdown(input: &str, opts: MarkdownOptions<'_>) -> Vec<Span<'static>> {
     let (tagged, _) = render_inline_markdown_linked(input, opts);
     let mut out = Vec::with_capacity(tagged.len());
@@ -236,6 +238,215 @@ pub(crate) fn render_inline_markdown_linked(
     let mut spans = state.finish();
     strip_inline_sentinel(&mut spans);
     (spans, targets)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BriefingSection {
+    Preamble,
+    Needs,
+    Fyi,
+}
+
+/// The section a briefing line starts when it is a marker line (`NEEDS YOUR INPUT…`,
+/// `NEEDS INPUT…`, `FYI`, `FYI:…`, `FYI …`; ASCII case-insensitive, surrounding whitespace
+/// ignored).
+fn briefing_marker(line: &str) -> Option<BriefingSection> {
+    let upper = line.trim().to_ascii_uppercase();
+    if upper.starts_with("NEEDS YOUR INPUT") || upper.starts_with("NEEDS INPUT") {
+        Some(BriefingSection::Needs)
+    } else if upper == "FYI" || upper.starts_with("FYI:") || upper.starts_with("FYI ") {
+        Some(BriefingSection::Fyi)
+    } else {
+        None
+    }
+}
+
+/// Byte range of every source line, including its line ending.
+fn source_line_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut start = 0usize;
+    text.split_inclusive('\n')
+        .map(|line| {
+            let range = start..start + line.len();
+            start = range.end;
+            range
+        })
+        .collect()
+}
+
+/// One entry per source line: `true` when the line may never start a briefing section even
+/// if it looks like a marker, because splitting the briefing there would cut a construct
+/// that the full CommonMark parse keeps whole.
+///
+/// - A line touched by a code block (fenced or indented, even a single indented line) or an
+///   HTML block is always ineligible: these blocks show their lines literally.
+/// - Every line touched by a code span, inline HTML, link, image, emphasis, strong,
+///   strikethrough, table, (setext) heading or metadata block that spans more than one line
+///   is ineligible, including its opening and closing lines.
+///
+/// So a marker line only ever holds single-line inline constructs, and parsing it alone
+/// yields the same links as the full parse.
+fn briefing_marker_ineligible_lines(text: &str) -> Vec<bool> {
+    let lines = source_line_ranges(text);
+    let mut mask = vec![false; lines.len()];
+    if lines.is_empty() {
+        return mask;
+    }
+    let line_of = |byte: usize| lines.partition_point(|r| r.start <= byte).saturating_sub(1);
+    let bytes = text.as_bytes();
+    for (event, range) in Parser::new_ext(text, parser_options()).into_offset_iter() {
+        // Block literals: masked even when they cover a single line.
+        let always = matches!(event, Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock));
+        // Other boundary-unsafe constructs: masked only when they span several lines.
+        let spanning = matches!(
+            event,
+            Event::Code(_)
+                | Event::InlineHtml(_)
+                | Event::InlineMath(_)
+                | Event::DisplayMath(_)
+                | Event::Start(
+                    Tag::Link { .. }
+                        | Tag::Image { .. }
+                        | Tag::Emphasis
+                        | Tag::Strong
+                        | Tag::Strikethrough
+                        | Tag::Table(_)
+                        | Tag::Heading { .. }
+                        | Tag::MetadataBlock(_)
+                )
+        );
+        if !always && !spanning {
+            continue;
+        }
+        let mut end = range.end.min(bytes.len());
+        while end > range.start && matches!(bytes[end - 1], b'\n' | b'\r') {
+            end -= 1;
+        }
+        let first = line_of(range.start);
+        let last = line_of(end.saturating_sub(1).max(range.start));
+        if always || last > first {
+            for ineligible in &mut mask[first..=last] {
+                *ineligible = true;
+            }
+        }
+    }
+    mask
+}
+
+/// Renders the Director's `#general` briefing: CommonMark block context is kept across the
+/// whole text, which is split into sections at eligible marker lines (see
+/// [`briefing_marker_ineligible_lines`]). Marker lines render as Red (`NEEDS…`) or Cyan
+/// (`FYI…`) bold headings, and each section body as indented Markdown (White with Yellow
+/// ordered-list markers under `NEEDS`, Gray elsewhere), pre-wrapped to `width`.
+pub(crate) fn render_briefing_linked(text: &str, width: usize) -> LinkedLines {
+    if text.trim().is_empty() {
+        return LinkedLines::from_lines(vec![
+            Line::from(Span::styled(
+                "Nothing needs your input.",
+                Style::default().fg(Color::Green),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "The Director maintains this briefing with open questions and FYIs.",
+                Style::default().fg(Color::DarkGray),
+            )),
+        ]);
+    }
+
+    let lines = source_line_ranges(text);
+    let ineligible = briefing_marker_ineligible_lines(text);
+    let mut out = LinkedLines::default();
+    let mut section = BriefingSection::Preamble;
+    let mut heading: Option<usize> = None;
+    let mut body_start = 0usize;
+    for (idx, range) in lines.iter().enumerate() {
+        if ineligible[idx] {
+            continue;
+        }
+        let Some(next) = briefing_marker(&text[range.clone()]) else {
+            continue;
+        };
+        render_briefing_section(
+            &mut out,
+            text,
+            &lines,
+            section,
+            heading,
+            body_start..range.start,
+            width,
+        );
+        section = next;
+        heading = Some(idx);
+        body_start = range.end;
+    }
+    render_briefing_section(
+        &mut out,
+        text,
+        &lines,
+        section,
+        heading,
+        body_start..text.len(),
+        width,
+    );
+    out
+}
+
+fn render_briefing_section(
+    out: &mut LinkedLines,
+    text: &str,
+    lines: &[Range<usize>],
+    section: BriefingSection,
+    heading: Option<usize>,
+    body: Range<usize>,
+    width: usize,
+) {
+    if let Some(h) = heading {
+        let blank_before = h > 0 && text[lines[h - 1].clone()].trim().is_empty();
+        if blank_before && !out.lines.is_empty() {
+            out.push_line(Line::from(""));
+        }
+        let color = if section == BriefingSection::Needs {
+            Color::Red
+        } else {
+            Color::Cyan
+        };
+        let (spans, targets) = render_inline_markdown_linked(
+            text[lines[h].clone()].trim(),
+            MarkdownOptions {
+                base_style: Style::default().fg(color).add_modifier(Modifier::BOLD),
+                allowed_mentions: None,
+            },
+        );
+        let (heading_lines, links) = wrap_tagged_spans(spans, Vec::new(), Vec::new(), width);
+        out.append(LinkedLines {
+            lines: heading_lines,
+            links,
+            targets,
+        });
+    }
+
+    let (base, block_style) = if section == BriefingSection::Needs {
+        (
+            Color::White,
+            BlockStyle {
+                ordered_marker: Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+                bullet_marker: Style::default().fg(Color::DarkGray),
+            },
+        )
+    } else {
+        (Color::Gray, BlockStyle::default())
+    };
+    out.append(render_markdown_linked_styled(
+        &text[body],
+        "  ",
+        width,
+        MarkdownOptions {
+            base_style: Style::default().fg(base),
+            allowed_mentions: None,
+        },
+        block_style,
+    ));
 }
 
 fn collapse_newlines_to_spaces(input: &str) -> String {
@@ -3228,5 +3439,281 @@ mod tests {
                 .links
                 .is_empty()
         );
+    }
+
+    // --- T-83: `#general` briefing sections ---------------------------------------------------
+
+    fn crlf(s: &str) -> String {
+        s.replace('\n', "\r\n")
+    }
+
+    #[test]
+    fn briefing_mask_marks_every_line_of_multiline_and_block_literal_constructs() {
+        let cases: &[(&str, &[bool])] = &[
+            // Multi-line code span opening on a marker line.
+            ("FYI `\n[T-42](ticket:T-42)\n`", &[true, true, true]),
+            // Multi-line link opening on a marker line.
+            ("FYI [long\nlabel](ticket:T-42)", &[true, true]),
+            // Code span closing on a marker line.
+            ("a `x\nFYI y`", &[true, true]),
+            // Link whose `[` is on the line before the marker.
+            ("x [long\nFYI label](ticket:T-42)", &[true, true]),
+            // Fences: every line, including the fence lines.
+            ("x\n\n```\nFYI x\n```\n", &[false, false, true, true, true]),
+            // Indented code, even a single line, with or without a final newline.
+            ("    FYI\n", &[true]),
+            ("    FYI", &[true]),
+            ("    FYI [T-42](ticket:T-42)\n", &[true]),
+            (
+                "NEEDS YOUR INPUT\n1. x\n\n       FYI [T-42](ticket:T-42)\n",
+                &[false, false, false, true],
+            ),
+            // HTML blocks.
+            (
+                "<div>\nFYI [T-42](ticket:T-42)\n</div>\n",
+                &[true, true, true],
+            ),
+            // Setext heading.
+            ("FYI\n---", &[true, true]),
+            // Single-line constructs keep a marker line eligible.
+            ("FYI [T-42](ticket:T-42)", &[false]),
+            ("NEEDS YOUR INPUT **x** [T-7](ticket:T-7) `c`", &[false]),
+            // Paragraph continuation is not masked (it splits as before).
+            ("para\nFYI: x", &[false, false]),
+            ("", &[]),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                briefing_marker_ineligible_lines(input),
+                expected.to_vec(),
+                "{input:?}"
+            );
+            assert_eq!(
+                briefing_marker_ineligible_lines(&crlf(input)),
+                expected.to_vec(),
+                "CRLF {input:?}"
+            );
+        }
+    }
+
+    fn has_heading(out: &LinkedLines, color: Color) -> bool {
+        out.lines.iter().any(|l| {
+            l.spans
+                .iter()
+                .any(|s| s.style.fg == Some(color) && s.style.add_modifier.contains(Modifier::BOLD))
+        })
+    }
+
+    fn briefing_text(out: &LinkedLines) -> String {
+        lines_text(&out.lines).join("\n")
+    }
+
+    #[test]
+    fn briefing_heading_links_are_parsed_and_styled() {
+        let out = render_briefing_linked(
+            "NEEDS YOUR INPUT [T-42](ticket:T-42)\n1. a\n\nFYI [T-7](ticket:T-7)\n- b",
+            80,
+        );
+        assert_eq!(out.targets, vec!["T-42", "T-7"]);
+        assert_segs_match(&out, &[("T-42", "T-42"), ("T-7", "T-7")]);
+        for (seg, color) in out.links.iter().zip([Color::Red, Color::Cyan]) {
+            let line = &out.lines[seg.line];
+            let head = style_at(line, 0).unwrap();
+            assert_eq!(head.fg, Some(color), "{:?}", line_text(line));
+            assert!(head.add_modifier.contains(Modifier::BOLD));
+            let link = style_at(line, seg.col).unwrap();
+            assert!(
+                link.add_modifier
+                    .contains(Modifier::BOLD | Modifier::UNDERLINED)
+            );
+        }
+        assert_eq!(
+            lines_text(&out.lines),
+            vec!["NEEDS YOUR INPUT T-42", "  1. a", "", "FYI T-7", "  • b"]
+        );
+    }
+
+    #[test]
+    fn briefing_multiline_code_span_from_a_marker_line_never_links_or_splits() {
+        // Regression (a): with and without a preceding NEEDS section.
+        for input in [
+            "NEEDS YOUR INPUT\n1. x\nFYI `\n[T-42](ticket:T-42)\n`",
+            "FYI `\n[T-42](ticket:T-42)\n`",
+        ] {
+            let out = render_briefing_linked(input, 80);
+            assert!(out.targets.is_empty() && out.links.is_empty(), "{input:?}");
+            assert!(!has_heading(&out, Color::Cyan), "{input:?}");
+            let text = briefing_text(&out);
+            assert!(text.contains("FYI [T-42](ticket:T-42)"), "{text}");
+        }
+    }
+
+    #[test]
+    fn briefing_multiline_link_from_a_marker_line_stays_one_link() {
+        // Regression (b).
+        let out = render_briefing_linked(
+            "NEEDS YOUR INPUT\n1. x\n\nFYI [long\nlabel](ticket:T-42) tail",
+            80,
+        );
+        assert_eq!(out.targets, vec!["T-42"]);
+        assert!(out.links.iter().all(|s| s.link == 0));
+        assert_segs_match(&out, &[("long", "T-42"), ("label", "T-42")]);
+        assert!(!has_heading(&out, Color::Cyan));
+        assert!(has_heading(&out, Color::Red));
+
+        let preamble = render_briefing_linked("NEEDS YOUR INPUT [a\nb](ticket:T-42)", 80);
+        assert_eq!(preamble.targets, vec!["T-42"]);
+        assert_segs_match(&preamble, &[("a", "T-42"), ("b", "T-42")]);
+        assert!(!has_heading(&preamble, Color::Red));
+    }
+
+    #[test]
+    fn briefing_single_line_indented_code_is_never_a_heading_or_link() {
+        // Regression (c): standalone and inside a NEEDS section.
+        for input in [
+            "    FYI [T-42](ticket:T-42)\n",
+            "NEEDS YOUR INPUT\n1. x\n\n       FYI [T-42](ticket:T-42)\n",
+        ] {
+            let out = render_briefing_linked(input, 80);
+            assert!(out.targets.is_empty() && out.links.is_empty(), "{input:?}");
+            assert!(!has_heading(&out, Color::Cyan), "{input:?}");
+            let text = briefing_text(&out);
+            assert!(text.contains("│ FYI [T-42](ticket:T-42)"), "{text}");
+        }
+        let out = render_briefing_linked(
+            "NEEDS YOUR INPUT\n1. x\n\n       FYI [T-42](ticket:T-42)\n",
+            80,
+        );
+        assert!(has_heading(&out, Color::Red));
+        let item = out
+            .lines
+            .iter()
+            .find(|l| line_text(l).trim_start().starts_with("1."))
+            .expect("numbered item");
+        let marker = item
+            .spans
+            .iter()
+            .find(|s| s.content.contains("1."))
+            .unwrap();
+        assert_eq!(marker.style.fg, Some(Color::Yellow));
+        assert!(marker.style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn briefing_sections_never_change_full_document_link_detection() {
+        let corpus = [
+            "NEEDS YOUR INPUT\n1. x\nFYI `\n[T-42](ticket:T-42)\n`",
+            "FYI `\n[T-42](ticket:T-42)\n`",
+            "NEEDS YOUR INPUT\n1. x\n\nFYI [long\nlabel](ticket:T-42) tail",
+            "NEEDS YOUR INPUT [a\nb](ticket:T-42)",
+            "a `x\nFYI y` [T-1](ticket:T-1)",
+            "x [long\nFYI label](ticket:T-42)\nFYI [T-2](ticket:T-2)",
+            "NEEDS INPUT\n```\nFYI [T-1](ticket:T-1)\n```\nFYI [T-2](ticket:T-2)",
+            "FYI `[T-1](ticket:T-1)` and [T-2](ticket:T-2)",
+            "FYI \\[T-1\\](ticket:T-1) [T-3](ticket:T-3)",
+            "NEEDS YOUR INPUT *a\nFYI [T-1](ticket:T-1) b*",
+            "NEEDS YOUR INPUT [T-42](ticket:T-42)\n1. a\n\nFYI [T-7](ticket:T-7)\n- b",
+            "NEEDS YOUR INPUT\n1. see [T-1](ticket:T-1)\nFYI [T-2](ticket:T-2)\n- x",
+            "    FYI [T-42](ticket:T-42)\n",
+            "NEEDS YOUR INPUT\n1. x\n\n       FYI [T-42](ticket:T-42)\n",
+            "<div>\nFYI [T-42](ticket:T-42)\n</div>\n",
+        ];
+        for input in corpus {
+            let full = render_markdown_linked(input, "", 80, MarkdownOptions::default());
+            let briefing = render_briefing_linked(input, 80);
+            assert_eq!(briefing.targets, full.targets, "{input:?}");
+            let seg_ids: Vec<&str> = briefing
+                .links
+                .iter()
+                .map(|s| briefing.targets[s.link].as_str())
+                .collect();
+            for seg in &briefing.links {
+                assert!(seg.line < briefing.lines.len(), "{input:?}");
+            }
+            assert!(
+                seg_ids
+                    .iter()
+                    .all(|id| full.targets.iter().any(|t| t == id)),
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn briefing_fences_inline_code_and_escapes_stay_literal() {
+        let out = render_briefing_linked(
+            "FYI\n```\n[T-42](ticket:T-42)\nFYI nope\n```\n- `[T-1](ticket:T-1)` and \\[T-2\\](ticket:T-2)",
+            80,
+        );
+        assert!(out.links.is_empty() && out.targets.is_empty());
+        let text = briefing_text(&out);
+        assert!(text.contains("│ [T-42](ticket:T-42)"), "{text}");
+        assert!(text.contains("│ FYI nope"), "{text}");
+        assert!(
+            text.contains("[T-1](ticket:T-1) and [T-2](ticket:T-2)"),
+            "{text}"
+        );
+        // Only the real FYI marker is a heading.
+        let headings = out
+            .lines
+            .iter()
+            .filter(|l| style_at(l, 0).is_some_and(|s| s.fg == Some(Color::Cyan)))
+            .count();
+        assert_eq!(headings, 1, "{text}");
+    }
+
+    #[test]
+    fn briefing_wraps_with_hanging_indent_and_section_marker_styles() {
+        let out = render_briefing_linked(
+            "NEEDS YOUR INPUT\n1. Decide on [the very long ticket label here](ticket:T-42) now\n\nFYI\n1. fyi item\n- bullet",
+            30,
+        );
+        assert!(out.lines.iter().all(|l| l.width() <= 30));
+        let parts: Vec<String> = out.links.iter().map(|s| seg_text(&out.lines, s)).collect();
+        assert!(parts.len() >= 2, "{:?}", lines_text(&out.lines));
+        assert_eq!(parts.join(" "), "the very long ticket label here");
+        // Continuation rows hang under the item text (`  1. ` = 5 cells).
+        assert!(out.links[1..].iter().all(|s| s.col == 5), "{:?}", out.links);
+
+        let item = |prefix: &str| {
+            out.lines
+                .iter()
+                .find(|l| line_text(l).starts_with(prefix))
+                .unwrap_or_else(|| panic!("{prefix}: {:?}", lines_text(&out.lines)))
+                .clone()
+        };
+        let needs_item = item("  1. Decide");
+        assert_eq!(style_at(&needs_item, 2).unwrap().fg, Some(Color::Yellow));
+        assert_eq!(style_at(&needs_item, 5).unwrap().fg, Some(Color::White));
+        let fyi_item = item("  1. fyi");
+        assert_eq!(style_at(&fyi_item, 2).unwrap().fg, Some(Color::DarkGray));
+        assert_eq!(style_at(&fyi_item, 5).unwrap().fg, Some(Color::Gray));
+    }
+
+    #[test]
+    fn briefing_preserves_blank_lines_before_markers_and_placeholder() {
+        let tight = render_briefing_linked("NEEDS INPUT\n- a\nFYI\n- b", 80);
+        assert_eq!(
+            lines_text(&tight.lines),
+            vec!["NEEDS INPUT", "  • a", "FYI", "  • b"]
+        );
+        let loose = render_briefing_linked("intro\n\nNEEDS INPUT\n- a\n\nFYI\n- b", 80);
+        assert_eq!(
+            lines_text(&loose.lines),
+            vec!["  intro", "", "NEEDS INPUT", "  • a", "", "FYI", "  • b"]
+        );
+
+        for empty in ["", "  \n "] {
+            let out = render_briefing_linked(empty, 80);
+            assert_eq!(
+                lines_text(&out.lines),
+                vec![
+                    "Nothing needs your input.",
+                    "",
+                    "The Director maintains this briefing with open questions and FYIs.",
+                ]
+            );
+            assert!(out.links.is_empty());
+        }
     }
 }

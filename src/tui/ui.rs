@@ -22,15 +22,16 @@ use crate::runner_overrides::{compact_overrides_summary, format_hold_line};
 use crate::stream::TurnStreamEvent;
 
 use super::app::{
-    App, BuildTreeRow, FeedItem, FeedModalFocus, FocusPane, HitRegions, IssuesFocus, ScreenTab,
-    StatusTone, ZoomPane,
+    App, BuildTreeRow, FeedItem, FeedModalFocus, FocusPane, HitRegions, IssuesFocus, LinkOwner,
+    ScreenTab, StatusTone, TicketLinkHit, ZoomPane,
 };
 use super::attachments::layout_chips;
 use super::composer::{Composer, ComposerGeometry};
 use super::data::{
     ChannelReplyState, FeedLoadTarget, LoadedVerifyReceipt, reply_responder_for_channel,
+    sanitize_log_line,
 };
-use super::markdown::{self, MarkdownOptions};
+use super::markdown::{self, LinkSeg, LinkedLines, MarkdownOptions, TICKET_LINK_HOVER_STYLE};
 use super::palette::PulsePalette;
 
 /// Minimum terminal width to render `#general` feed and Pinned side-by-side on Dashboard;
@@ -61,9 +62,33 @@ pub fn render(frame: &mut Frame, app: &App) -> HitRegions {
         ScreenTab::Feeds => render_feeds_screen(frame, vertical[1], app, &mut hits),
         ScreenTab::Issues => render_issues_screen(frame, vertical[1], app, &mut hits),
     }
+    apply_ticket_link_hover(frame, app, &hits);
     render_footer(frame, vertical[2], app);
 
     hits
+}
+
+/// Patches the hover style over every rect of the ticket link under the hovered position,
+/// when that link belongs to the surface still on screen.
+fn apply_ticket_link_hover(frame: &mut Frame, app: &App, hits: &HitRegions) {
+    let Some((owner, pos)) = app.hovered_ticket_link.as_ref() else {
+        return;
+    };
+    if app.link_owner().as_ref() != Some(owner) {
+        return;
+    }
+    let Some(group) = hits
+        .ticket_links
+        .iter()
+        .find(|h| h.owner == *owner && h.rect.contains(*pos))
+        .map(|h| h.group)
+    else {
+        return;
+    };
+    let buf = frame.buffer_mut();
+    for hit in hits.ticket_links.iter().filter(|h| h.group == group) {
+        buf.set_style(hit.rect, TICKET_LINK_HOVER_STYLE);
+    }
 }
 
 fn render_header(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
@@ -1258,12 +1283,19 @@ fn render_general_pinned_content(
         return;
     }
 
-    let lines = build_general_pinned_lines(app, show_inner_header);
-    hits.briefing_max_scroll =
-        render_scrollable_lines(frame, inner, lines, app.briefing_scroll, false);
+    let lines = build_general_pinned_lines(app, show_inner_header, inner.width as usize);
+    hits.briefing_max_scroll = render_scrollable_linked(
+        frame,
+        inner,
+        lines,
+        app.briefing_scroll,
+        false,
+        Some(&LinkOwner::Dashboard),
+        hits,
+    );
 }
 
-fn build_general_pinned_lines(app: &App, show_inner_header: bool) -> Vec<Line<'static>> {
+fn build_general_pinned_lines(app: &App, show_inner_header: bool, width: usize) -> LinkedLines {
     let mut lines: Vec<Line<'static>> = Vec::new();
     if show_inner_header {
         let mut header_spans = vec![Span::styled(
@@ -1288,92 +1320,12 @@ fn build_general_pinned_lines(app: &App, show_inner_header: bool) -> Vec<Line<'s
         lines.push(Line::from(""));
     }
     lines.extend(runner_override_lines(app));
-    match app.director_briefing.as_deref().map(str::trim) {
-        Some(text) if !text.is_empty() => {
-            let mut in_needs_input = false;
-            for raw_line in text.lines() {
-                let trimmed = raw_line.trim();
-                if trimmed.is_empty() {
-                    lines.push(Line::from(""));
-                    continue;
-                }
-                let upper = trimmed.to_ascii_uppercase();
-                if upper.starts_with("NEEDS YOUR INPUT") || upper.starts_with("NEEDS INPUT") {
-                    in_needs_input = true;
-                    lines.push(Line::from(Span::styled(
-                        trimmed.to_string(),
-                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                    )));
-                } else if upper == "FYI" || upper.starts_with("FYI:") || upper.starts_with("FYI ") {
-                    in_needs_input = false;
-                    lines.push(Line::from(Span::styled(
-                        trimmed.to_string(),
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    )));
-                } else if in_needs_input && let Some((num, rest)) = split_numbered_item(trimmed) {
-                    let mut spans = vec![Span::styled(
-                        format!("  {num} "),
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    )];
-                    spans.extend(markdown::render_inline_markdown(
-                        rest,
-                        MarkdownOptions {
-                            base_style: Style::default().fg(Color::White),
-                            allowed_mentions: None,
-                        },
-                    ));
-                    lines.push(Line::from(spans));
-                } else if let Some(rest) = trimmed
-                    .strip_prefix("• ")
-                    .or_else(|| trimmed.strip_prefix("- "))
-                    .or_else(|| trimmed.strip_prefix("* "))
-                {
-                    let mut spans =
-                        vec![Span::styled("  • ", Style::default().fg(Color::DarkGray))];
-                    spans.extend(markdown::render_inline_markdown(
-                        rest,
-                        MarkdownOptions {
-                            base_style: Style::default().fg(Color::Gray),
-                            allowed_mentions: None,
-                        },
-                    ));
-                    lines.push(Line::from(spans));
-                } else {
-                    let base = Style::default().fg(if in_needs_input {
-                        Color::White
-                    } else {
-                        Color::Gray
-                    });
-                    let mut spans = vec![Span::styled("  ", base)];
-                    spans.extend(markdown::render_inline_markdown(
-                        trimmed,
-                        MarkdownOptions {
-                            base_style: base,
-                            allowed_mentions: None,
-                        },
-                    ));
-                    lines.push(Line::from(spans));
-                }
-            }
-        }
-        _ => {
-            lines.push(Line::from(Span::styled(
-                "Nothing needs your input.",
-                Style::default().fg(Color::Green),
-            )));
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "The Director maintains this briefing with open questions and FYIs.",
-                Style::default().fg(Color::DarkGray),
-            )));
-        }
-    }
-
-    lines
+    let mut linked = LinkedLines::from_lines(lines);
+    linked.append(markdown::render_briefing_linked(
+        app.director_briefing.as_deref().unwrap_or_default(),
+        width,
+    ));
+    linked
 }
 
 /// Compact runner-override / fallback-hold lines shown atop the Briefing (hidden when empty).
@@ -1396,16 +1348,6 @@ fn runner_override_lines(app: &App) -> Vec<Line<'static>> {
         lines.push(Line::from(""));
     }
     lines
-}
-
-fn split_numbered_item(line: &str) -> Option<(&str, &str)> {
-    let dot_idx = line.find(". ")?;
-    let prefix = &line[..dot_idx];
-    if !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_digit()) {
-        Some((&line[..=dot_idx], line[dot_idx + 2..].trim_start()))
-    } else {
-        None
-    }
 }
 
 /// Full calm pulse cycle for the `●` dot on the Director presence indicator.
@@ -1527,40 +1469,42 @@ fn render_general_messages_content(
     let mut lines = render_message_lines_inner(&app.director_messages, inner.width as usize, false);
     if let Some(reply_line) = channel_reply_indicator(app.general_reply_state, "director", app) {
         if !app.director_messages.is_empty() {
-            lines.push(Line::from(""));
+            lines.push_line(Line::from(""));
         }
-        lines.push(reply_line);
+        lines.push_line(reply_line);
     }
-    hits.director_chat_max_scroll = render_scrollable_lines(
+    hits.director_chat_max_scroll = render_scrollable_linked(
         frame,
         inner,
         lines,
         app.director_chat_scroll,
         app.director_chat_follow_bottom,
+        Some(&LinkOwner::Dashboard),
+        hits,
     );
 }
 
 #[cfg(test)]
 fn render_message_lines(messages: &[Message], width: usize) -> Vec<Line<'static>> {
-    render_message_lines_inner(messages, width, true)
+    render_message_lines_inner(messages, width, true).lines
 }
 
 fn render_message_lines_inner(
     messages: &[Message],
     width: usize,
     show_threads: bool,
-) -> Vec<Line<'static>> {
+) -> LinkedLines {
     if messages.is_empty() {
-        return vec![Line::from(Span::styled(
+        return LinkedLines::from_lines(vec![Line::from(Span::styled(
             "(no messages)",
             Style::default().fg(Color::DarkGray),
-        ))];
+        ))]);
     }
 
-    let mut lines = Vec::new();
+    let mut lines = LinkedLines::default();
     for (idx, m) in messages.iter().enumerate() {
         if idx > 0 {
-            lines.push(Line::from(""));
+            lines.push_line(Line::from(""));
         }
         let ts = format_hhmm(&m.created_at);
         let is_reply = show_threads && m.thread_id.is_some();
@@ -1584,7 +1528,7 @@ fn render_message_lines_inner(
                 Style::default().fg(Color::DarkGray),
             ));
         }
-        let chips: Vec<(String, String)> = m
+        let chips: Vec<HeaderChip> = m
             .attachments
             .iter()
             .map(|att| {
@@ -1596,18 +1540,26 @@ fn render_message_lines_inner(
                 } else {
                     truncate_ellipsis(&att.reference, 18)
                 };
-                (att.kind.clone(), label)
+                // `[ticket:…]` chips link to the full (not ellipsized) reference.
+                let target = (att.kind == "ticket")
+                    .then(|| sanitize_log_line(&att.reference).trim().to_string())
+                    .filter(|id| !id.is_empty());
+                HeaderChip {
+                    kind: att.kind.clone(),
+                    label,
+                    target,
+                }
             })
             .collect();
 
         let body_indent = if is_reply { "      " } else { "  " };
-        lines.extend(layout_header_lines(
+        lines.append(layout_header_lines(
             header_spans,
             &chips,
             width,
             body_indent.len(),
         ));
-        lines.extend(markdown::render_markdown_lines(
+        lines.append(markdown::render_markdown_linked(
             &m.body,
             body_indent,
             width,
@@ -1620,6 +1572,14 @@ fn render_message_lines_inner(
     lines
 }
 
+/// A `[kind:label]` message header chip; `target` is the ticket id of a clickable
+/// `[ticket:…]` chip.
+struct HeaderChip {
+    kind: String,
+    label: String,
+    target: Option<String>,
+}
+
 /// Lays out a message header so the wrapping Paragraph never has to: the lead spans first
 /// (ellipsized if wider than `width`), then `[kind:label]` chips packed greedily by display
 /// width. A chip that does not fit starts a new line indented by `indent` (aligned with the
@@ -1627,37 +1587,51 @@ fn render_message_lines_inner(
 /// most `width` cells; `width == 0` emits nothing.
 fn layout_header_lines(
     lead: Vec<Span<'static>>,
-    chips: &[(String, String)],
+    chips: &[HeaderChip],
     width: usize,
     indent: usize,
-) -> Vec<Line<'static>> {
+) -> LinkedLines {
+    let mut out = LinkedLines::default();
     if width == 0 {
-        return Vec::new();
+        return out;
     }
-    let chip_style = Style::default().fg(Color::Cyan);
     let indent = indent.min(width.saturating_sub(1));
-    let mut lines = Vec::new();
     let mut cur = truncate_spans(lead, width);
     let mut cur_w: usize = cur.iter().map(|s| s.width()).sum();
-    for (kind, label) in chips {
-        let chip = format!("[{kind}:{label}]");
-        let chip_w = display_width(&chip);
-        if cur_w + 1 + chip_w <= width {
+    for chip in chips {
+        let chip_style = if chip.target.is_some() {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::UNDERLINED)
+        } else {
+            Style::default().fg(Color::Cyan)
+        };
+        let text = format!("[{}:{}]", chip.kind, chip.label);
+        let text_w = display_width(&text);
+        let (col, text, text_w) = if cur_w + 1 + text_w <= width {
             cur.push(Span::raw(" "));
-            cur.push(Span::styled(chip, chip_style));
-            cur_w += 1 + chip_w;
-            continue;
+            (cur_w + 1, text, text_w)
+        } else {
+            out.push_line(Line::from(std::mem::take(&mut cur)));
+            let text = fit_chip(&chip.kind, &chip.label, width.saturating_sub(indent));
+            let text_w = display_width(&text);
+            cur.push(Span::raw(" ".repeat(indent)));
+            (indent, text, text_w)
+        };
+        cur.push(Span::styled(text, chip_style));
+        cur_w = col + text_w;
+        if let Some(target) = &chip.target {
+            out.links.push(LinkSeg {
+                line: out.lines.len(),
+                col,
+                width: text_w,
+                link: out.targets.len(),
+            });
+            out.targets.push(target.clone());
         }
-        lines.push(Line::from(std::mem::take(&mut cur)));
-        let chip = fit_chip(kind, label, width.saturating_sub(indent));
-        cur_w = indent + display_width(&chip);
-        cur = vec![
-            Span::raw(" ".repeat(indent)),
-            Span::styled(chip, chip_style),
-        ];
     }
-    lines.push(Line::from(cur));
-    lines
+    out.push_line(Line::from(cur));
+    out
 }
 
 /// `[kind:label]` within `avail` cells: the label is shortened first; if even `[kind:…]` does
@@ -1941,21 +1915,32 @@ fn render_issue_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
         line1.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
         line1.push(Span::styled("◈ node", Style::default().fg(Color::Cyan)));
     }
+    let meta_budget = inner.width.saturating_sub(2) as usize;
+    let mut line1 = LinkedSpanLine::from_spans(line1);
     if let Some(parent) = ticket.parent_id.as_deref() {
         line1.push(Span::styled(
-            format!(" · parent: {parent}"),
+            " · parent: ",
             Style::default().fg(Color::DarkGray),
         ));
+        line1.push_link(
+            Span::styled(
+                parent.to_string(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::UNDERLINED),
+            ),
+            parent,
+        );
     }
-    meta_lines.push(Line::from(truncate_spans(
-        line1,
-        inner.width.saturating_sub(2) as usize,
-    )));
+    let mut meta_links: Vec<Vec<(usize, usize, String)>> = Vec::new();
+    let (line, links) = line1.finish(meta_budget);
+    meta_lines.push(line);
+    meta_links.push(links);
 
-    let mut line2: Vec<Span<'static>> = Vec::new();
-    let push_sep = |spans: &mut Vec<Span<'static>>| {
-        if !spans.is_empty() {
-            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+    let mut line2 = LinkedSpanLine::default();
+    let push_sep = |line: &mut LinkedSpanLine| {
+        if !line.spans.is_empty() {
+            line.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
         }
     };
     if !ticket.labels.is_empty() {
@@ -1990,10 +1975,20 @@ fn render_issue_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
             "blocked by: ",
             Style::default().fg(Color::DarkGray),
         ));
-        line2.push(Span::styled(
-            ticket.blocked_by.join(", "),
-            Style::default().fg(blocker_color),
-        ));
+        for (i, blocker) in ticket.blocked_by.iter().enumerate() {
+            if i > 0 {
+                line2.push(Span::styled(", ", Style::default().fg(blocker_color)));
+            }
+            line2.push_link(
+                Span::styled(
+                    blocker.clone(),
+                    Style::default()
+                        .fg(blocker_color)
+                        .add_modifier(Modifier::UNDERLINED),
+                ),
+                blocker,
+            );
+        }
     }
     if let Some(url) = ticket.external_url.as_deref() {
         push_sep(&mut line2);
@@ -2002,12 +1997,12 @@ fn render_issue_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
             Style::default().fg(Color::DarkGray),
         ));
     }
-    if !line2.is_empty() {
-        meta_lines.push(Line::from(truncate_spans(
-            line2,
-            inner.width.saturating_sub(2) as usize,
-        )));
+    if !line2.spans.is_empty() {
+        let (line, links) = line2.finish(meta_budget);
+        meta_lines.push(line);
+        meta_links.push(links);
     }
+    let owner = LinkOwner::Issue(ticket.id.clone());
 
     let meta_rows = meta_lines.len() as u16;
     let body_area = if inner.height >= meta_rows + 3 {
@@ -2026,6 +2021,24 @@ fn render_issue_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
             split[0].height,
         );
         frame.render_widget(Paragraph::new(meta_lines), meta_padded);
+        for (row, links) in meta_links.into_iter().enumerate() {
+            let y = meta_padded.y.saturating_add(row as u16);
+            for (col, width, target) in links {
+                let x = meta_padded.x.saturating_add(col as u16);
+                let width = (width as u16).min(meta_padded.right().saturating_sub(x));
+                if width == 0 || y >= meta_padded.bottom() {
+                    continue;
+                }
+                let group = hits.next_link_group;
+                hits.next_link_group += 1;
+                hits.ticket_links.push(TicketLinkHit {
+                    rect: Rect::new(x, y, width, 1),
+                    ticket_id: target,
+                    owner: owner.clone(),
+                    group,
+                });
+            }
+        }
 
         let div_y = split[1].y;
         let right_border_x = area.x.saturating_add(area.width.saturating_sub(1));
@@ -2053,12 +2066,12 @@ fn render_issue_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
 
     let body_text = ticket.body.trim();
     let lines = if body_text.is_empty() {
-        vec![Line::from(Span::styled(
+        LinkedLines::from_lines(vec![Line::from(Span::styled(
             "(no description)",
             Style::default().fg(Color::DarkGray),
-        ))]
+        ))])
     } else {
-        markdown::render_markdown_lines(
+        markdown::render_markdown_linked(
             body_text,
             "",
             body_padded.width as usize,
@@ -2069,8 +2082,69 @@ fn render_issue_detail(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitR
         )
     };
 
-    hits.issues_detail_max_scroll =
-        render_scrollable_lines(frame, body_padded, lines, app.issue_detail_scroll, false);
+    hits.issues_detail_max_scroll = render_scrollable_linked(
+        frame,
+        body_padded,
+        lines,
+        app.issue_detail_scroll,
+        false,
+        Some(&owner),
+        hits,
+    );
+}
+
+/// One unwrapped metadata line whose spans may include ticket links at known columns.
+#[derive(Default)]
+struct LinkedSpanLine {
+    spans: Vec<Span<'static>>,
+    width: usize,
+    /// `(col, width, ticket id)` of each linked span.
+    links: Vec<(usize, usize, String)>,
+}
+
+impl LinkedSpanLine {
+    fn from_spans(spans: Vec<Span<'static>>) -> Self {
+        let mut line = Self::default();
+        for span in spans {
+            line.push(span);
+        }
+        line
+    }
+
+    fn push(&mut self, span: Span<'static>) {
+        self.width += span.width();
+        self.spans.push(span);
+    }
+
+    fn push_link(&mut self, span: Span<'static>, target: &str) {
+        let target = target.trim();
+        if !target.is_empty() {
+            self.links
+                .push((self.width, span.width(), target.to_string()));
+        }
+        self.push(span);
+    }
+
+    /// Truncates the line to `budget` cells like [`truncate_spans`] and keeps only the
+    /// visible part of each link (never the `…` cell).
+    fn finish(self, budget: usize) -> (Line<'static>, Vec<(usize, usize, String)>) {
+        let truncated = self.width > budget;
+        let spans = truncate_spans(self.spans, budget);
+        let shown: usize = spans.iter().map(Span::width).sum();
+        let visible = if truncated {
+            shown.saturating_sub(1)
+        } else {
+            shown
+        };
+        let links = self
+            .links
+            .into_iter()
+            .filter(|(col, _, _)| *col < visible)
+            .map(|(col, width, target)| (col, width.min(visible - col), target))
+            .filter(|(_, width, _)| *width > 0)
+            .collect();
+        (Line::from(spans), links)
+    }
 }
 
 fn render_feeds_screen(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegions) {
@@ -2657,6 +2731,70 @@ fn render_scrollable_lines(
     max_scroll
 }
 
+/// [`render_scrollable_lines`] that also records the visible ticket link rects of `linked`
+/// for `owner` (none when `owner` is `None`). Each logical line's visual row comes from the
+/// same wrapping the Paragraph uses, so a line that is not pre-wrapped cannot shift the
+/// links after it.
+fn render_scrollable_linked(
+    frame: &mut Frame,
+    area: Rect,
+    linked: LinkedLines,
+    manual_scroll: u16,
+    follow_bottom: bool,
+    owner: Option<&LinkOwner>,
+    hits: &mut HitRegions,
+) -> u16 {
+    let LinkedLines {
+        lines,
+        links,
+        targets,
+    } = linked;
+    let mut row_of_line = Vec::new();
+    if owner.is_some() && !links.is_empty() {
+        let mut row = 0usize;
+        for line in &lines {
+            row_of_line.push(row);
+            row += Paragraph::new(line.clone())
+                .wrap(Wrap { trim: false })
+                .line_count(area.width);
+        }
+    }
+    let max_scroll = render_scrollable_lines(frame, area, lines, manual_scroll, follow_bottom);
+    let Some(owner) = owner else {
+        return max_scroll;
+    };
+    let scroll_y = if follow_bottom {
+        max_scroll
+    } else {
+        manual_scroll.min(max_scroll)
+    } as usize;
+    let base_group = hits.next_link_group;
+    hits.next_link_group += targets.len();
+    for seg in links {
+        let Some(&row) = row_of_line.get(seg.line) else {
+            continue;
+        };
+        if row < scroll_y || row >= scroll_y + area.height as usize {
+            continue;
+        }
+        let Ok(col) = u16::try_from(seg.col) else {
+            continue;
+        };
+        let x = area.x.saturating_add(col);
+        let width = (seg.width.min(u16::MAX as usize) as u16).min(area.right().saturating_sub(x));
+        if width == 0 {
+            continue;
+        }
+        hits.ticket_links.push(TicketLinkHit {
+            rect: Rect::new(x, area.y + (row - scroll_y) as u16, width, 1),
+            ticket_id: targets[seg.link].clone(),
+            owner: owner.clone(),
+            group: base_group + seg.link,
+        });
+    }
+    max_scroll
+}
+
 /// Computes the dynamic height of an inline channel composer inside its column:
 /// 1 content line + 1 top divider row (2 rows total) by default, expanding cleanly as
 /// text word-wraps or includes newlines up to a generous cap (~60% of the column, max 13 rows).
@@ -2728,6 +2866,10 @@ fn render_feed_channel_column(
             padded.width as usize,
             !is_general,
         );
+        let owner = match &app.selected_feed {
+            FeedLoadTarget::Channel(cid) => Some(LinkOwner::Channel(cid.clone())),
+            FeedLoadTarget::Agent(_) => None,
+        };
         let reply_line = match &app.selected_feed {
             FeedLoadTarget::Channel(cid) => reply_responder_for_channel(cid).and_then(|r| {
                 channel_reply_indicator(app.active_channel_reply_state(), r.label, app)
@@ -2736,16 +2878,18 @@ fn render_feed_channel_column(
         };
         if let Some(reply_line) = reply_line {
             if !app.loaded_channel_messages.is_empty() {
-                lines.push(Line::from(""));
+                lines.push_line(Line::from(""));
             }
-            lines.push(reply_line);
+            lines.push_line(reply_line);
         }
-        hits.modal_view_max_scroll = render_scrollable_lines(
+        hits.modal_view_max_scroll = render_scrollable_linked(
             frame,
             padded,
             lines,
             app.feed_scroll,
             app.feed_follow_bottom,
+            owner.as_ref(),
+            hits,
         );
     }
 
@@ -2785,9 +2929,9 @@ fn render_feed_channel_pinned(
     }
 
     let lines = if is_general {
-        build_general_pinned_lines(app, true)
+        build_general_pinned_lines(app, true, inner.width as usize)
     } else {
-        let mut out = vec![
+        let mut out = LinkedLines::from_lines(vec![
             Line::from(Span::styled(
                 "Pinned",
                 Style::default()
@@ -2795,9 +2939,9 @@ fn render_feed_channel_pinned(
                     .add_modifier(Modifier::BOLD),
             )),
             Line::from(""),
-        ];
+        ]);
         if let Some(text) = pinned_text {
-            out.extend(markdown::render_markdown_lines(
+            out.append(markdown::render_markdown_linked(
                 text,
                 "",
                 inner.width as usize,
@@ -2809,9 +2953,20 @@ fn render_feed_channel_pinned(
         }
         out
     };
+    let owner = match &app.selected_feed {
+        FeedLoadTarget::Channel(cid) => Some(LinkOwner::Channel(cid.clone())),
+        FeedLoadTarget::Agent(_) => None,
+    };
 
-    hits.modal_pinned_max_scroll =
-        render_scrollable_lines(frame, inner, lines, app.feed_pinned_scroll, false);
+    hits.modal_pinned_max_scroll = render_scrollable_linked(
+        frame,
+        inner,
+        lines,
+        app.feed_pinned_scroll,
+        false,
+        owner.as_ref(),
+        hits,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6694,11 +6849,19 @@ mod tests {
         msg
     }
 
+    fn plain_chip(kind: &str, label: &str) -> HeaderChip {
+        HeaderChip {
+            kind: kind.to_string(),
+            label: label.to_string(),
+            target: None,
+        }
+    }
+
     #[test]
     fn header_attachment_chips_wrap_with_body_indent() {
         // "HH:MM director" (14) + " [image:img_….png]" (33) fits 60; the second chip does not.
         let ts = format_hhmm(&two_chip_message().created_at);
-        let lines = render_message_lines_inner(&[two_chip_message()], 60, false);
+        let lines = render_message_lines_inner(&[two_chip_message()], 60, false).lines;
         assert_eq!(
             line_text(&lines[0]),
             format!("{ts} director [image:img_0123456789abcdef.png]")
@@ -6712,7 +6875,7 @@ mod tests {
         assert_eq!(line_text(&lines[2]), "  see screenshots");
 
         // Wide enough: both chips stay on the lead line.
-        let lines = render_message_lines_inner(&[two_chip_message()], 120, false);
+        let lines = render_message_lines_inner(&[two_chip_message()], 120, false).lines;
         assert!(line_text(&lines[0]).ends_with("[image:img_fedcba9876543210.png]"));
         assert_eq!(line_text(&lines[1]), "  see screenshots");
     }
@@ -6723,7 +6886,7 @@ mod tests {
         reply.id = 8;
         reply.thread_id = Some(7);
         let ts = format_hhmm(&reply.created_at);
-        let lines = render_message_lines_inner(&[reply], 60, true);
+        let lines = render_message_lines_inner(&[reply], 60, true).lines;
         assert_eq!(
             line_text(&lines[0]),
             format!("  ↳ {ts} director re #7 [image:img_0123456789abcdef.png]")
@@ -6745,12 +6908,13 @@ mod tests {
                     Span::styled(msg.author.clone(), Style::default().fg(Color::Blue)),
                 ],
                 &[
-                    ("image".to_string(), "img_0123456789abcdef.png".to_string()),
-                    ("file".to_string(), "x".to_string()),
+                    plain_chip("image", "img_0123456789abcdef.png"),
+                    plain_chip("file", "x"),
                 ],
                 width,
                 6,
-            );
+            )
+            .lines;
             if width == 0 {
                 assert!(lines.is_empty());
                 continue;
@@ -6768,10 +6932,11 @@ mod tests {
         }
         let lines = layout_header_lines(
             vec![Span::raw("12:00 "), Span::raw("director")],
-            &[("image".to_string(), "img_0123456789abcdef.png".to_string())],
+            &[plain_chip("image", "img_0123456789abcdef.png")],
             20,
             2,
-        );
+        )
+        .lines;
         assert_eq!(line_text(&lines[0]), "12:00 director");
         assert_eq!(line_text(&lines[1]), "  [image:img_01234…]");
         assert_eq!(fit_chip("image", "abc", 7), "[image…");
@@ -7175,5 +7340,464 @@ mod tests {
         app.feed_receipt_view = true;
         let (_, row) = footer_row(&app, 140);
         assert_eq!(row.trim_end(), "Tab: pane  v: messages  Esc: tabs  q: quit");
+    }
+
+    // --- T-83: clickable internal ticket links ----------------------------------------------
+
+    /// Text of the cells in a one-row rect, skipping the filler cells after wide graphemes.
+    fn rect_text(buf: &ratatui::buffer::Buffer, r: Rect) -> String {
+        let mut out = String::new();
+        let mut x = r.x;
+        while x < r.x + r.width {
+            let sym = buf
+                .cell((x, r.y))
+                .map(|c| c.symbol().to_string())
+                .unwrap_or_default();
+            let w = display_width(&sym).max(1) as u16;
+            out.push_str(&sym);
+            x += w;
+        }
+        out
+    }
+
+    /// `(rendered rect text, ticket id)` of every recorded link hit for `owner`.
+    fn link_texts(
+        buf: &ratatui::buffer::Buffer,
+        hits: &HitRegions,
+        owner: &LinkOwner,
+    ) -> Vec<(String, String)> {
+        hits.ticket_links
+            .iter()
+            .filter(|h| &h.owner == owner)
+            .map(|h| (rect_text(buf, h.rect), h.ticket_id.clone()))
+            .collect()
+    }
+
+    fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum PinnedSurface {
+        Dashboard,
+        Feeds,
+    }
+
+    impl PinnedSurface {
+        const ALL: [PinnedSurface; 2] = [PinnedSurface::Dashboard, PinnedSurface::Feeds];
+
+        fn owner(self) -> LinkOwner {
+            match self {
+                PinnedSurface::Dashboard => LinkOwner::Dashboard,
+                PinnedSurface::Feeds => LinkOwner::Channel("general".to_string()),
+            }
+        }
+    }
+
+    /// Renders only the `#general` Pinned briefing of `surface` into `area` (inner text area
+    /// is `area` minus one column on each side).
+    fn render_pinned(
+        app: &App,
+        surface: PinnedSurface,
+        area: Rect,
+    ) -> (ratatui::buffer::Buffer, HitRegions) {
+        let mut terminal =
+            Terminal::new(TestBackend::new(area.right() + 1, area.bottom() + 1)).unwrap();
+        let mut hits = HitRegions::default();
+        terminal
+            .draw(|frame| match surface {
+                PinnedSurface::Dashboard => {
+                    render_general_pinned_content(frame, area, app, &mut hits, false)
+                }
+                PinnedSurface::Feeds => {
+                    render_feed_channel_pinned(frame, area, app, &mut hits, true, None)
+                }
+            })
+            .unwrap();
+        (terminal.backend().buffer().clone(), hits)
+    }
+
+    fn briefing_app(briefing: &str) -> App {
+        let mut app = App::new(None);
+        app.director_briefing = Some(briefing.to_string());
+        app
+    }
+
+    fn row_text(buf: &ratatui::buffer::Buffer, y: u16) -> String {
+        (0..buf.area.width)
+            .filter_map(|x| buf.cell((x, y)).map(|c| c.symbol().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn briefing_heading_links_are_clickable_and_code_stays_literal_on_both_surfaces() {
+        let app = briefing_app(
+            "NEEDS YOUR INPUT [T-42](ticket:T-42)\n1. a\n\nFYI [T-7](ticket:T-7)\n- b\n\n```\n[T-1](ticket:T-1)\n```\n- `[T-2](ticket:T-2)` \\[T-3\\](ticket:T-3)",
+        );
+        for surface in PinnedSurface::ALL {
+            let (buf, hits) = render_pinned(&app, surface, Rect::new(0, 0, 62, 20));
+            assert_eq!(
+                link_texts(&buf, &hits, &surface.owner()),
+                pairs(&[("T-42", "T-42"), ("T-7", "T-7")]),
+                "{surface:?}"
+            );
+            assert_eq!(hits.ticket_links.len(), 2, "{surface:?}");
+            for (needle, color) in [("NEEDS YOUR INPUT", Color::Red), ("FYI T-7", Color::Cyan)] {
+                let pos = find_substring_pos(&buf, needle).unwrap();
+                let cell = buf.cell(pos).unwrap();
+                assert_eq!(cell.fg, color, "{surface:?} {needle}");
+                assert!(cell.modifier.contains(Modifier::BOLD));
+                // The heading link cells are on that same row.
+                assert!(hits.ticket_links.iter().any(|h| h.rect.y == pos.1));
+            }
+            let text = buffer_to_string(&buf);
+            for literal in [
+                "[T-1](ticket:T-1)",
+                "[T-2](ticket:T-2)",
+                "[T-3](ticket:T-3)",
+            ] {
+                assert!(text.contains(literal), "{surface:?} {literal}:\n{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn briefing_multiline_code_span_from_marker_line_has_no_hits_on_both_surfaces() {
+        // Regression (a).
+        let app = briefing_app("NEEDS YOUR INPUT\n1. x\nFYI `\n[T-42](ticket:T-42)\n`");
+        for surface in PinnedSurface::ALL {
+            let (buf, hits) = render_pinned(&app, surface, Rect::new(0, 0, 62, 12));
+            assert!(hits.ticket_links.is_empty(), "{surface:?}");
+            let text = buffer_to_string(&buf);
+            assert!(text.contains("[T-42](ticket:T-42)"), "{surface:?}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn briefing_multiline_link_from_marker_line_is_one_link_on_both_surfaces() {
+        // Regression (b).
+        let app = briefing_app("NEEDS YOUR INPUT\n1. x\n\nFYI [long\nlabel](ticket:T-42) tail");
+        for surface in PinnedSurface::ALL {
+            let (buf, hits) = render_pinned(&app, surface, Rect::new(0, 0, 62, 12));
+            assert_eq!(
+                link_texts(&buf, &hits, &surface.owner()),
+                pairs(&[("long", "T-42"), ("label", "T-42")]),
+                "{surface:?}"
+            );
+            assert_eq!(hits.ticket_links[0].group, hits.ticket_links[1].group);
+        }
+    }
+
+    #[test]
+    fn briefing_single_line_indented_code_has_no_hits_or_heading_on_both_surfaces() {
+        // Regression (c), inside a NEEDS section (seven spaces: code inside the list item).
+        let app = briefing_app("NEEDS YOUR INPUT\n1. x\n\n       FYI [T-42](ticket:T-42)\n");
+        for surface in PinnedSurface::ALL {
+            let (buf, hits) = render_pinned(&app, surface, Rect::new(0, 0, 62, 12));
+            assert!(hits.ticket_links.is_empty(), "{surface:?}");
+            let (_, y) = find_substring_pos(&buf, "[T-42](ticket:T-42)")
+                .unwrap_or_else(|| panic!("{surface:?}:\n{}", buffer_to_string(&buf)));
+            for x in 0..buf.area.width {
+                let cell = buf.cell((x, y)).unwrap();
+                assert!(
+                    !(cell.fg == Color::Cyan && cell.modifier.contains(Modifier::BOLD)),
+                    "{surface:?}: heading cell on row {y}: {:?}",
+                    row_text(&buf, y)
+                );
+            }
+            let pos = find_substring_pos(&buf, "NEEDS YOUR INPUT").unwrap();
+            let cell = buf.cell(pos).unwrap();
+            assert_eq!(cell.fg, Color::Red);
+            assert!(cell.modifier.contains(Modifier::BOLD));
+        }
+    }
+
+    #[test]
+    fn briefing_wrapped_link_scroll_and_narrow_panes_record_exact_visible_cells() {
+        let app = briefing_app("FYI\n- see [a deliberately long label](ticket:T-9)");
+        for surface in PinnedSurface::ALL {
+            // Inner text width 20.
+            let (buf, hits) = render_pinned(&app, surface, Rect::new(3, 1, 22, 10));
+            let texts = link_texts(&buf, &hits, &surface.owner());
+            assert_eq!(
+                texts.len(),
+                3,
+                "{surface:?}: {texts:?}\n{}",
+                buffer_to_string(&buf)
+            );
+            // One rect per wrapped row, all in one link group.
+            assert!(
+                hits.ticket_links
+                    .windows(2)
+                    .all(|w| w[0].rect.y < w[1].rect.y)
+            );
+            assert!(
+                hits.ticket_links
+                    .iter()
+                    .all(|h| h.group == hits.ticket_links[0].group)
+            );
+            assert_eq!(
+                texts
+                    .iter()
+                    .map(|(t, _)| t.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                "a deliberately long label"
+            );
+            let inner = Rect::new(4, 1, 20, 10);
+            for h in &hits.ticket_links {
+                assert!(inner.contains(h.rect.as_position()), "{surface:?} {h:?}");
+                assert!(h.rect.right() <= inner.right(), "{surface:?} {h:?}");
+            }
+        }
+
+        let mut briefing = String::from("FYI");
+        for i in 0..20 {
+            briefing.push_str(&format!("\n- item {i} [T-{i}](ticket:T-{i})"));
+        }
+        let mut app = briefing_app(&briefing);
+        app.briefing_scroll = 5;
+        app.feed_pinned_scroll = 5;
+        for surface in PinnedSurface::ALL {
+            let area = Rect::new(0, 0, 22, 8);
+            let (buf, hits) = render_pinned(&app, surface, area);
+            let texts = link_texts(&buf, &hits, &surface.owner());
+            assert_eq!(texts.len(), 8, "{surface:?}: {texts:?}");
+            for (text, id) in &texts {
+                assert_eq!(text, id, "{surface:?}");
+            }
+            assert!(!texts.iter().any(|(_, id)| id == "T-0" || id == "T-19"));
+            for h in &hits.ticket_links {
+                assert!(h.rect.y < area.bottom() && h.rect.right() < area.right());
+            }
+        }
+    }
+
+    fn feeds_general_app(briefing: &str) -> App {
+        let mut app = briefing_app(briefing);
+        app.feeds_open = true;
+        app.feed_modal_focus = FeedModalFocus::View;
+        app.selected_feed = FeedLoadTarget::Channel("general".to_string());
+        app.loaded_channel_id = Some("general".to_string());
+        app.loaded_channel_pinned_summary = Some(briefing.to_string());
+        app
+    }
+
+    fn mouse(
+        app: &mut App,
+        kind: MouseEventKind,
+        pos: Position,
+        hits: &HitRegions,
+    ) -> crate::tui::app::AppAction {
+        app.handle_mouse(
+            MouseEvent {
+                kind,
+                column: pos.x,
+                row: pos.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            hits,
+        )
+    }
+
+    #[test]
+    fn briefing_link_hover_highlights_its_rects_and_click_opens_the_ticket() {
+        let briefing = "NEEDS YOUR INPUT\n1. x\n\nFYI [long\nlabel](ticket:T-42) tail\n\nFYI [T-7](ticket:T-7)";
+        let mut done = mk_ticket("T-42", "Shipped thing");
+        done.status = "done".to_string();
+        for mut app in [briefing_app(briefing), feeds_general_app(briefing)] {
+            app.tickets = vec![done.clone(), mk_ticket("T-7", "Other")];
+            let owner = app.link_owner().unwrap();
+            let (buf, hits, _) = render_with_hits(&app, 140, 40);
+            let texts = link_texts(&buf, &hits, &owner);
+            assert_eq!(
+                texts,
+                pairs(&[("long", "T-42"), ("label", "T-42"), ("T-7", "T-7")]),
+                "{owner:?}"
+            );
+            let t42: Vec<&TicketLinkHit> = hits
+                .ticket_links
+                .iter()
+                .filter(|h| h.ticket_id == "T-42")
+                .collect();
+            let t7 = hits
+                .ticket_links
+                .iter()
+                .find(|h| h.ticket_id == "T-7")
+                .unwrap();
+
+            mouse(
+                &mut app,
+                MouseEventKind::Moved,
+                t42[1].rect.as_position(),
+                &hits,
+            );
+            assert_eq!(
+                app.hovered_ticket_link.as_ref().map(|(o, _)| o),
+                Some(&owner)
+            );
+            let (hovered, hits, _) = render_with_hits(&app, 140, 40);
+            for h in &t42 {
+                for x in h.rect.x..h.rect.right() {
+                    let cell = hovered.cell((x, h.rect.y)).unwrap();
+                    assert_eq!((cell.fg, cell.bg), (Color::Black, Color::Cyan), "{owner:?}");
+                    assert!(cell.modifier.contains(Modifier::UNDERLINED));
+                }
+            }
+            let other = hovered.cell(t7.rect.as_position()).unwrap();
+            assert_ne!(other.bg, Color::Cyan, "{owner:?}");
+
+            mouse(&mut app, MouseEventKind::Moved, Position::new(0, 0), &hits);
+            assert!(app.hovered_ticket_link.is_none());
+
+            mouse(
+                &mut app,
+                MouseEventKind::Down(MouseButton::Left),
+                t42[0].rect.as_position(),
+                &hits,
+            );
+            assert_eq!(app.active_tab(), ScreenTab::Issues, "{owner:?}");
+            assert_eq!(app.selected_issue_id.as_deref(), Some("T-42"));
+            assert_eq!(app.pinned_issue_id.as_deref(), Some("T-42"));
+            assert_eq!(app.issues_focus, IssuesFocus::Detail);
+            let text = buffer_to_string(&render_app_buffer(&app, 140, 40));
+            assert!(text.contains("T-42 Shipped thing"), "{text}");
+        }
+    }
+
+    #[test]
+    fn message_body_links_and_ticket_chips_are_recorded_on_dashboard_and_feeds() {
+        let mut msg =
+            make_message("see [T-42](ticket:T-42) and [wrapped long ticket label](ticket:T-7)");
+        msg.attachments = vec![crate::board::Attachment {
+            kind: "ticket".to_string(),
+            reference: "ENG-123456789012345678".to_string(),
+        }];
+
+        let mut dash = App::new(None);
+        dash.director_messages = vec![msg.clone()];
+        let (buf, hits, _) = render_with_hits(&dash, 120, 30);
+        let texts = link_texts(&buf, &hits, &LinkOwner::Dashboard);
+        assert!(texts.contains(&pairs(&[("T-42", "T-42")])[0]), "{texts:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|(t, id)| id == "ENG-123456789012345678" && t.starts_with("[ticket:ENG-")),
+            "{texts:?}"
+        );
+        let joined: String = texts
+            .iter()
+            .filter(|(_, id)| id == "T-7")
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(joined, "wrapped long ticket label");
+
+        let mut feeds = two_channel_feeds_app();
+        feeds.feed_modal_focus = FeedModalFocus::View;
+        feeds.loaded_channel_id = Some("build-a".to_string());
+        let mut chan_msg = msg.clone();
+        chan_msg.channel_id = "build-a".to_string();
+        feeds.loaded_channel_messages = vec![chan_msg];
+        feeds.loaded_channel_pinned_summary = Some("Stage: see [T-5](ticket:T-5)".to_string());
+        let (buf, hits, _) = render_with_hits(&feeds, 140, 32);
+        let owner = LinkOwner::Channel("build-a".to_string());
+        let texts = link_texts(&buf, &hits, &owner);
+        for want in [("T-42", "T-42"), ("T-5", "T-5")] {
+            assert!(texts.contains(&pairs(&[want])[0]), "{texts:?}");
+        }
+        assert!(hits.ticket_links.iter().all(|h| h.owner == owner));
+    }
+
+    #[test]
+    fn wrapped_ticket_chip_links_the_full_reference() {
+        let mut msg = make_message("body");
+        msg.attachments = vec![
+            image_att("0123456789abcdef"),
+            crate::board::Attachment {
+                kind: "ticket".to_string(),
+                reference: "ENG-123456789012345678".to_string(),
+            },
+        ];
+        let lines = render_message_lines_inner(&[msg], 40, false);
+        assert_eq!(lines.targets, vec!["ENG-123456789012345678"]);
+        assert_eq!(lines.links.len(), 1);
+        let seg = lines.links[0];
+        // Lead line, then each chip on its own body-indented row.
+        assert_eq!(seg.line, 2, "{:?}", lines.lines);
+        assert_eq!(seg.col, 2);
+        let text = line_text(&lines.lines[2]);
+        assert_eq!(&text[seg.col..], "[ticket:ENG-1234567890123…]");
+        assert_eq!(seg.width, display_width(&text[seg.col..]));
+        let style = lines.lines[2].spans.last().unwrap().style;
+        assert!(style.add_modifier.contains(Modifier::UNDERLINED));
+    }
+
+    fn issue_app(ticket: crate::board::Ticket) -> App {
+        let mut app = App::new(None);
+        app.tickets = vec![ticket];
+        for key in crate::tui::app::parse_key_sequence("3").unwrap() {
+            app.handle_key(key);
+        }
+        app
+    }
+
+    #[test]
+    fn issue_body_and_metadata_links_are_recorded_with_exact_cells() {
+        let mut ticket = mk_ticket("T-1", "Linked issue");
+        ticket.parent_id = Some("T-9".to_string());
+        ticket.blocked_by = vec!["T-2".to_string(), "T-3".to_string()];
+        ticket.blockers_resolved = false;
+        ticket.body = "Body [修正バグ](ticket:T-20)\n\n| L | R | C |\n|:--|--:|:-:|\n| [a](ticket:T-30) | [bb](ticket:T-40) | [c](ticket:T-50) |\n| long cell | x | middle |".to_string();
+        let app = issue_app(ticket);
+        let owner = LinkOwner::Issue("T-1".to_string());
+        let (buf, hits, _) = render_with_hits(&app, 120, 35);
+        assert_eq!(
+            link_texts(&buf, &hits, &owner),
+            pairs(&[
+                ("T-9", "T-9"),
+                ("T-2", "T-2"),
+                ("T-3", "T-3"),
+                ("修正バグ", "T-20"),
+                ("a", "T-30"),
+                ("bb", "T-40"),
+                ("c", "T-50"),
+            ])
+        );
+        let blocker = hits
+            .ticket_links
+            .iter()
+            .find(|h| h.ticket_id == "T-2")
+            .unwrap();
+        let cell = buf.cell(blocker.rect.as_position()).unwrap();
+        assert_eq!(cell.fg, Color::Red);
+        assert!(cell.modifier.contains(Modifier::UNDERLINED));
+
+        // A truncated metadata line never records a rect past the visible text.
+        let mut ticket = mk_ticket("T-1", "Linked issue");
+        ticket.labels = vec!["a-very-long-label-name".to_string(); 2];
+        ticket.blocked_by = vec!["T-2".to_string(), "T-33333".to_string(), "T-4".to_string()];
+        let app = issue_app(ticket);
+        let detail = |w: u16| {
+            let (buf, hits, _) = render_with_hits(&app, w, 35);
+            (buf, hits)
+        };
+        for width in [70u16, 80, 90, 100] {
+            let (buf, hits) = detail(width);
+            let area = hits.issues_detail.unwrap();
+            for (text, id) in link_texts(&buf, &hits, &owner) {
+                assert!(
+                    !text.is_empty() && id.starts_with(&text),
+                    "{width}: {text:?} {id}"
+                );
+                assert!(!text.contains('…'), "{width}: {text:?}");
+            }
+            for h in &hits.ticket_links {
+                assert!(h.rect.right() < area.right(), "{width}: {h:?}");
+            }
+        }
     }
 }

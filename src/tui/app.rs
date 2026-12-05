@@ -187,6 +187,29 @@ pub enum FeedItem {
     },
 }
 
+/// The live surface a rendered ticket link belongs to. Hit regions come from the last frame,
+/// so clicks and hovers only act on links whose owner is still on screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkOwner {
+    /// Dashboard `#general` messages and Pinned briefing.
+    Dashboard,
+    /// A Feeds `#channel` (messages and Pinned), by channel id.
+    Channel(String),
+    /// The Issues detail pane, by the shown ticket id.
+    Issue(String),
+}
+
+/// One rendered cell run of an internal ticket link (`[label](ticket:<id>)`, a `[ticket:…]`
+/// chip, or an Issues metadata id).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TicketLinkHit {
+    pub rect: Rect,
+    pub ticket_id: String,
+    pub owner: LinkOwner,
+    /// Frame-unique link id shared by every rect of one (possibly wrapped) link.
+    pub group: usize,
+}
+
 /// Exact rendered geometry from the last frame, used for zero-drift mouse hit-testing
 /// and smooth scroll-wheel clamping.
 #[derive(Debug, Clone, Default)]
@@ -222,6 +245,10 @@ pub struct HitRegions {
     pub issue_rows: Vec<(u16, String)>,
     pub issues_detail: Option<Rect>,
     pub issues_detail_max_scroll: u16,
+    /// Visible internal ticket link rects, tagged with the surface that drew them.
+    pub ticket_links: Vec<TicketLinkHit>,
+    /// Next unused [`TicketLinkHit::group`] id in this frame.
+    pub next_link_group: usize,
 }
 
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
@@ -321,6 +348,13 @@ pub struct App {
     pub hovered_issue_id: Option<String>,
     pub issue_detail_scroll: u16,
     pub issue_detail_max_scroll: u16,
+    /// A ticket opened from a link that is not in the Issues sidebar (`done`, `closed`,
+    /// `icebox`). It stays selected across snapshot refreshes while it still exists, until
+    /// a sidebar ticket is picked or the Issues tab is left.
+    pub pinned_issue_id: Option<String>,
+    /// Mouse position over a ticket link and the surface it was on; the link at that
+    /// position in the current frame renders with the hover style.
+    pub hovered_ticket_link: Option<(LinkOwner, Position)>,
 
     // Single @director composer input (also shared when viewing `#general` in Feeds)
     pub composer: Composer,
@@ -429,6 +463,8 @@ impl App {
             hovered_issue_id: None,
             issue_detail_scroll: 0,
             issue_detail_max_scroll: 0,
+            pinned_issue_id: None,
+            hovered_ticket_link: None,
             composer: Composer::new(),
             last_composer_width: 60,
             channel_drafts: HashMap::new(),
@@ -1243,16 +1279,89 @@ impl App {
 
     fn reconcile_selected_issue(&mut self) {
         let ids = self.ordered_issue_ids();
-        if let Some(sel) = self.selected_issue_id.as_deref()
-            && ids.iter().any(|id| id == sel)
-        {
-            return;
+        if let Some(sel) = self.selected_issue_id.as_deref() {
+            if ids.iter().any(|id| id == sel) {
+                if self.pinned_issue_id.as_deref().is_some_and(|p| p != sel) {
+                    self.pinned_issue_id = None;
+                }
+                return;
+            }
+            // A link-opened non-sidebar ticket stays shown while it still exists.
+            if self.pinned_issue_id.as_deref() == Some(sel)
+                && self.tickets.iter().any(|t| t.id == sel)
+            {
+                return;
+            }
         }
+        self.pinned_issue_id = None;
         self.selected_issue_id = ids.into_iter().next();
         self.issue_detail_scroll = 0;
     }
 
+    /// The issue after (`down`) or before the selection in the sidebar order. A
+    /// selection outside the sidebar (a pinned ticket) moves to the first sidebar issue.
+    fn adjacent_issue_id(&self, down: bool) -> Option<String> {
+        let ids = self.ordered_issue_ids();
+        if ids.is_empty() {
+            return None;
+        }
+        let curr = self
+            .selected_issue_id
+            .as_deref()
+            .and_then(|sel| ids.iter().position(|id| id == sel));
+        let idx = match curr {
+            Some(c) if down => (c + 1).min(ids.len() - 1),
+            Some(c) => c.saturating_sub(1),
+            None => 0,
+        };
+        ids.into_iter().nth(idx)
+    }
+
+    /// The surface whose rendered ticket links are live right now, or `None` when the
+    /// visible screen shows no links (Feeds agent transcript or Verify Receipt view, or
+    /// Issues with nothing selected).
+    pub fn link_owner(&self) -> Option<LinkOwner> {
+        match self.active_tab() {
+            ScreenTab::Dashboard => Some(LinkOwner::Dashboard),
+            ScreenTab::Feeds => match &self.selected_feed {
+                FeedLoadTarget::Channel(cid)
+                    if !(self.feed_receipt_view && self.active_channel_receipt().is_some()) =>
+                {
+                    Some(LinkOwner::Channel(cid.clone()))
+                }
+                FeedLoadTarget::Channel(_) | FeedLoadTarget::Agent(_) => None,
+            },
+            ScreenTab::Issues => self.selected_issue_id.clone().map(LinkOwner::Issue),
+        }
+    }
+
+    /// Opens a ticket link: switches to the Issues tab with the ticket shown and the detail
+    /// pane focused, pinning it when it is not in the sidebar. An unknown id leaves the
+    /// screen unchanged with a warning notice.
+    fn open_ticket_link(&mut self, raw: &str) -> AppAction {
+        let canonical = self
+            .tickets
+            .iter()
+            .find(|t| t.id == raw)
+            .or_else(|| self.tickets.iter().find(|t| t.id.eq_ignore_ascii_case(raw)))
+            .map(|t| t.id.clone());
+        let Some(canonical) = canonical else {
+            self.set_notice(format!("Ticket {raw} not found"), true);
+            return AppAction::None;
+        };
+        let action = self.switch_tab(ScreenTab::Issues);
+        self.pinned_issue_id =
+            (!self.ordered_issue_ids().contains(&canonical)).then(|| canonical.clone());
+        self.selected_issue_id = Some(canonical);
+        self.issues_focus = IssuesFocus::Detail;
+        self.issue_detail_scroll = 0;
+        self.hovered_ticket_link = None;
+        self.hovered_issue_id = None;
+        action
+    }
+
     fn select_issue(&mut self, id: String) {
+        self.pinned_issue_id = None;
         if self.selected_issue_id.as_deref() != Some(id.as_str()) {
             self.selected_issue_id = Some(id);
             self.issue_detail_scroll = 0;
@@ -1275,6 +1384,8 @@ impl App {
                 let was_feeds = self.feeds_open;
                 self.issues_open = false;
                 self.hovered_issue_id = None;
+                self.pinned_issue_id = None;
+                self.hovered_ticket_link = None;
                 if was_feeds {
                     self.close_feeds();
                     AppAction::SelectionChanged
@@ -1285,6 +1396,8 @@ impl App {
             ScreenTab::Feeds => {
                 self.issues_open = false;
                 self.hovered_issue_id = None;
+                self.pinned_issue_id = None;
+                self.hovered_ticket_link = None;
                 if !self.feeds_open {
                     self.open_feeds_list();
                     AppAction::SelectionChanged
@@ -1813,15 +1926,8 @@ impl App {
             }
             KeyCode::Down | KeyCode::Char('j') => match self.issues_focus {
                 IssuesFocus::List => {
-                    let ids = self.ordered_issue_ids();
-                    if !ids.is_empty() {
-                        let curr = self
-                            .selected_issue_id
-                            .as_deref()
-                            .and_then(|sel| ids.iter().position(|id| id == sel))
-                            .unwrap_or(0);
-                        let next = (curr + 1).min(ids.len() - 1);
-                        self.select_issue(ids[next].clone());
+                    if let Some(id) = self.adjacent_issue_id(true) {
+                        self.select_issue(id);
                     }
                     AppAction::None
                 }
@@ -1835,15 +1941,8 @@ impl App {
             },
             KeyCode::Up | KeyCode::Char('k') => match self.issues_focus {
                 IssuesFocus::List => {
-                    let ids = self.ordered_issue_ids();
-                    if !ids.is_empty() {
-                        let curr = self
-                            .selected_issue_id
-                            .as_deref()
-                            .and_then(|sel| ids.iter().position(|id| id == sel))
-                            .unwrap_or(0);
-                        let prev = curr.saturating_sub(1);
-                        self.select_issue(ids[prev].clone());
+                    if let Some(id) = self.adjacent_issue_id(false) {
+                        self.select_issue(id);
                     }
                     AppAction::None
                 }
@@ -2355,6 +2454,29 @@ impl App {
             self.tabs_focused = false;
         }
 
+        // Ticket links sit inside panes, so they are checked before any pane-focus fallback.
+        match mouse.kind {
+            MouseEventKind::Moved => {
+                self.hovered_ticket_link = self.link_owner().and_then(|owner| {
+                    hits.ticket_links
+                        .iter()
+                        .any(|h| h.owner == owner && h.rect.contains(pos))
+                        .then_some((owner, pos))
+                });
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(hit) = hits.ticket_links.iter().find(|h| h.rect.contains(pos)) {
+                    // A link from a stale frame (another screen, channel, or issue) is
+                    // consumed and ignored.
+                    if Some(&hit.owner) != self.link_owner().as_ref() {
+                        return AppAction::None;
+                    }
+                    return self.open_ticket_link(&hit.ticket_id);
+                }
+            }
+            _ => {}
+        }
+
         if self.issues_open {
             return self.handle_issues_mouse(mouse, pos, hits);
         }
@@ -2528,15 +2650,8 @@ impl App {
             }
             MouseEventKind::ScrollUp => {
                 if hits.issues_sidebar.is_some_and(|r| r.contains(pos)) {
-                    let ids = self.ordered_issue_ids();
-                    if !ids.is_empty() {
-                        let curr = self
-                            .selected_issue_id
-                            .as_deref()
-                            .and_then(|sel| ids.iter().position(|id| id == sel))
-                            .unwrap_or(0);
-                        let prev = curr.saturating_sub(1);
-                        self.select_issue(ids[prev].clone());
+                    if let Some(id) = self.adjacent_issue_id(false) {
+                        self.select_issue(id);
                     }
                 } else if hits.issues_detail.is_some_and(|r| r.contains(pos)) {
                     self.issue_detail_scroll = self
@@ -2548,15 +2663,8 @@ impl App {
             }
             MouseEventKind::ScrollDown => {
                 if hits.issues_sidebar.is_some_and(|r| r.contains(pos)) {
-                    let ids = self.ordered_issue_ids();
-                    if !ids.is_empty() {
-                        let curr = self
-                            .selected_issue_id
-                            .as_deref()
-                            .and_then(|sel| ids.iter().position(|id| id == sel))
-                            .unwrap_or(0);
-                        let next = (curr + 1).min(ids.len() - 1);
-                        self.select_issue(ids[next].clone());
+                    if let Some(id) = self.adjacent_issue_id(true) {
+                        self.select_issue(id);
                     }
                 } else if hits.issues_detail.is_some_and(|r| r.contains(pos)) {
                     self.issue_detail_scroll = self
@@ -4508,5 +4616,321 @@ mod tests {
         hits.composer_owner = Some("general".to_string());
         click(&mut app, 10, 20, &hits);
         assert!(!app.composer.has_attachments());
+    }
+
+    // --- T-83: internal ticket links -------------------------------------------------------
+
+    fn link_hit(x: u16, y: u16, id: &str, owner: LinkOwner) -> TicketLinkHit {
+        TicketLinkHit {
+            rect: Rect::new(x, y, 4, 1),
+            ticket_id: id.to_string(),
+            owner,
+            group: 0,
+        }
+    }
+
+    fn ticket_snapshot(extra: &[(&str, &str)]) -> TuiDataSnapshot {
+        let mut snap = make_test_snapshot(
+            vec![
+                make_test_build("a", "running"),
+                make_test_build("b", "running"),
+            ],
+            make_test_channels(&["a", "b"]),
+        );
+        snap.tickets = vec![
+            make_test_ticket("T-1", "Active", "in_progress"),
+            make_test_ticket("T-2", "Queued", "ready"),
+            make_test_ticket("T-42", "Done", "done"),
+            make_test_ticket("T-43", "Iced", "icebox"),
+            make_test_ticket("T-44", "Closed", "closed"),
+        ];
+        for (id, status) in extra {
+            snap.tickets.push(make_test_ticket(id, id, status));
+        }
+        snap
+    }
+
+    fn ticket_app() -> App {
+        let mut app = App::new(None);
+        app.apply_snapshot(ticket_snapshot(&[]));
+        app
+    }
+
+    fn hover(app: &mut App, x: u16, y: u16, hits: &HitRegions) {
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            },
+            hits,
+        );
+    }
+
+    #[test]
+    fn dashboard_link_clicks_open_issue_detail_before_pane_focus() {
+        for (id, pinned) in [("T-2", None), ("T-42", Some("T-42"))] {
+            let mut app = ticket_app();
+            app.issue_detail_scroll = 7;
+            app.issues_focus = IssuesFocus::List;
+            let hits = HitRegions {
+                briefing_pane: Some(Rect::new(0, 10, 40, 10)),
+                director_chat_pane: Some(Rect::new(40, 10, 40, 10)),
+                ticket_links: vec![
+                    link_hit(5, 12, id, LinkOwner::Dashboard),
+                    link_hit(45, 12, id, LinkOwner::Dashboard),
+                ],
+                ..HitRegions::default()
+            };
+            for x in [5, 45] {
+                let mut app = app.clone();
+                assert_eq!(click(&mut app, x, 12, &hits), AppAction::None);
+                assert_eq!(app.active_tab(), ScreenTab::Issues);
+                assert_eq!(app.selected_issue_id.as_deref(), Some(id));
+                assert_eq!(app.pinned_issue_id.as_deref(), pinned);
+                assert_eq!(app.issues_focus, IssuesFocus::Detail);
+                assert_eq!(app.issue_detail_scroll, 0);
+                assert_eq!(app.focus, FocusPane::Builds, "no composer focus");
+            }
+            // Outside the link, the pane-focus fallback still applies.
+            let mut app = app.clone();
+            click(&mut app, 20, 15, &hits);
+            assert_eq!(app.active_tab(), ScreenTab::Dashboard);
+            assert_eq!(app.focus, FocusPane::DirectorInput);
+        }
+    }
+
+    #[test]
+    fn feeds_link_click_closes_feeds_and_resolves_case_insensitively() {
+        let mut app = ticket_app();
+        press(&mut app, "2");
+        assert_eq!(
+            app.link_owner(),
+            Some(LinkOwner::Channel("general".to_string()))
+        );
+        let hits = HitRegions {
+            ticket_links: vec![link_hit(
+                30,
+                5,
+                "t-42",
+                LinkOwner::Channel("general".to_string()),
+            )],
+            ..HitRegions::default()
+        };
+        assert_eq!(click(&mut app, 31, 5, &hits), AppAction::SelectionChanged);
+        assert!(!app.feeds_open);
+        assert_eq!(app.active_tab(), ScreenTab::Issues);
+        assert_eq!(app.selected_issue_id.as_deref(), Some("T-42"));
+    }
+
+    #[test]
+    fn missing_ticket_link_warns_and_keeps_the_screen() {
+        let mut app = ticket_app();
+        let hits = HitRegions {
+            director_chat_pane: Some(Rect::new(0, 0, 80, 20)),
+            ticket_links: vec![link_hit(5, 5, "T-999", LinkOwner::Dashboard)],
+            ..HitRegions::default()
+        };
+        assert_eq!(click(&mut app, 5, 5, &hits), AppAction::None);
+        assert_eq!(app.active_tab(), ScreenTab::Dashboard);
+        assert_eq!(app.focus, FocusPane::Builds);
+        assert_eq!(app.status_notice.as_deref(), Some("Ticket T-999 not found"));
+        assert!(app.status_notice_warn);
+    }
+
+    #[test]
+    fn stale_link_hits_from_another_surface_are_ignored() {
+        let dash_hits = HitRegions {
+            ticket_links: vec![link_hit(5, 5, "T-1", LinkOwner::Dashboard)],
+            ..HitRegions::default()
+        };
+
+        // Feeds channel A rendered, then channel B selected.
+        let mut app = ticket_app();
+        press(&mut app, "2");
+        app.select_feed_item(&FeedItem::Channel(CH_A.to_string()));
+        let a_hits = HitRegions {
+            ticket_links: vec![link_hit(5, 5, "T-1", LinkOwner::Channel(CH_A.to_string()))],
+            ..HitRegions::default()
+        };
+        app.select_feed_item(&FeedItem::Channel(CH_B.to_string()));
+        assert_eq!(click(&mut app, 5, 5, &a_hits), AppAction::None);
+        assert_eq!(app.active_tab(), ScreenTab::Feeds);
+        assert_eq!(app.selected_channel_id(), Some(CH_B));
+
+        // Dashboard rendered, then a Feeds agent transcript is shown.
+        let mut app = ticket_app();
+        press(&mut app, "2");
+        app.selected_feed = FeedLoadTarget::Agent("turn_1".to_string());
+        assert_eq!(app.link_owner(), None);
+        assert_eq!(click(&mut app, 5, 5, &dash_hits), AppAction::None);
+        assert_eq!(app.active_tab(), ScreenTab::Feeds);
+
+        // Dashboard rendered, then the Feeds Verify Receipt view is shown.
+        let mut app = ticket_app();
+        press(&mut app, "2");
+        app.select_feed_item(&FeedItem::Channel(CH_A.to_string()));
+        app.loaded_channel_id = Some(CH_A.to_string());
+        app.loaded_channel_receipt = Some(test_receipt());
+        app.feed_receipt_view = true;
+        assert_eq!(app.link_owner(), None);
+        assert_eq!(click(&mut app, 5, 5, &dash_hits), AppAction::None);
+        assert_eq!(click(&mut app, 5, 5, &a_hits), AppAction::None);
+        assert_eq!(app.active_tab(), ScreenTab::Feeds);
+
+        // Issue T-1 rendered, then T-2 selected.
+        let mut app = ticket_app();
+        press(&mut app, "3");
+        assert_eq!(app.selected_issue_id.as_deref(), Some("T-1"));
+        let issue_hits = HitRegions {
+            ticket_links: vec![link_hit(5, 5, "T-42", LinkOwner::Issue("T-1".to_string()))],
+            ..HitRegions::default()
+        };
+        press(&mut app, "j");
+        assert_eq!(app.selected_issue_id.as_deref(), Some("T-2"));
+        click(&mut app, 5, 5, &issue_hits);
+        assert_eq!(app.selected_issue_id.as_deref(), Some("T-2"));
+        assert_eq!(app.pinned_issue_id, None);
+
+        // Issues with nothing selected owns no links.
+        let mut app = App::new(None);
+        press(&mut app, "3");
+        assert_eq!(app.link_owner(), None);
+        click(&mut app, 5, 5, &issue_hits);
+        assert_eq!(app.selected_issue_id, None);
+    }
+
+    #[test]
+    fn link_owner_follows_the_visible_surface() {
+        let mut app = ticket_app();
+        assert_eq!(app.link_owner(), Some(LinkOwner::Dashboard));
+        press(&mut app, "2");
+        app.select_feed_item(&FeedItem::Channel(CH_A.to_string()));
+        assert_eq!(app.link_owner(), Some(LinkOwner::Channel(CH_A.to_string())));
+        app.loaded_channel_id = Some(CH_A.to_string());
+        app.loaded_channel_receipt = Some(test_receipt());
+        app.feed_receipt_view = true;
+        assert_eq!(app.link_owner(), None);
+        app.feed_receipt_view = false;
+        assert_eq!(app.link_owner(), Some(LinkOwner::Channel(CH_A.to_string())));
+        app.selected_feed = FeedLoadTarget::Agent("turn_1".to_string());
+        assert_eq!(app.link_owner(), None);
+        press(&mut app, "3");
+        assert_eq!(app.link_owner(), Some(LinkOwner::Issue("T-1".to_string())));
+    }
+
+    #[test]
+    fn hover_is_tracked_only_for_links_of_the_visible_surface() {
+        let mut app = ticket_app();
+        let hits = HitRegions {
+            ticket_links: vec![
+                link_hit(5, 5, "T-1", LinkOwner::Dashboard),
+                link_hit(5, 7, "T-2", LinkOwner::Channel("general".to_string())),
+            ],
+            ..HitRegions::default()
+        };
+        hover(&mut app, 6, 5, &hits);
+        assert_eq!(
+            app.hovered_ticket_link,
+            Some((LinkOwner::Dashboard, Position::new(6, 5)))
+        );
+        hover(&mut app, 30, 5, &hits);
+        assert_eq!(app.hovered_ticket_link, None);
+        hover(&mut app, 6, 7, &hits);
+        assert_eq!(app.hovered_ticket_link, None, "stale owner");
+
+        hover(&mut app, 6, 5, &hits);
+        assert!(app.hovered_ticket_link.is_some());
+        press(&mut app, "2");
+        assert_eq!(
+            app.hovered_ticket_link, None,
+            "leaving the screen clears hover"
+        );
+        app.selected_feed = FeedLoadTarget::Agent("turn_1".to_string());
+        hover(&mut app, 6, 5, &hits);
+        hover(&mut app, 6, 7, &hits);
+        assert_eq!(app.hovered_ticket_link, None, "no owner");
+    }
+
+    #[test]
+    fn link_opened_non_sidebar_tickets_stay_pinned_until_released() {
+        let open = |app: &mut App, id: &str| {
+            let owner = app.link_owner().unwrap();
+            let hits = HitRegions {
+                ticket_links: vec![link_hit(5, 5, id, owner)],
+                ..HitRegions::default()
+            };
+            click(app, 5, 5, &hits);
+        };
+
+        for id in ["T-42", "T-43", "T-44"] {
+            let mut app = ticket_app();
+            open(&mut app, id);
+            assert_eq!(app.selected_issue_id.as_deref(), Some(id));
+            assert_eq!(app.pinned_issue_id.as_deref(), Some(id));
+            app.apply_snapshot(ticket_snapshot(&[]));
+            assert_eq!(
+                app.selected_issue_id.as_deref(),
+                Some(id),
+                "survives refresh"
+            );
+            assert_eq!(app.selected_issue().map(|t| t.id.as_str()), Some(id));
+            // Re-clicking the tab keeps it.
+            press(&mut app, "3");
+            assert_eq!(app.selected_issue_id.as_deref(), Some(id));
+        }
+
+        // A sidebar click releases the pin.
+        let mut app = ticket_app();
+        open(&mut app, "T-42");
+        let hits = HitRegions {
+            issues_sidebar: Some(Rect::new(0, 1, 30, 20)),
+            issue_rows: vec![(3, "T-2".to_string())],
+            ..HitRegions::default()
+        };
+        click(&mut app, 5, 3, &hits);
+        assert_eq!(app.selected_issue_id.as_deref(), Some("T-2"));
+        assert_eq!(app.pinned_issue_id, None);
+
+        // `↓` / `↑` from a pinned ticket select the first sidebar issue.
+        for key in ["j", "k"] {
+            let mut app = ticket_app();
+            open(&mut app, "T-42");
+            press(&mut app, "h");
+            press(&mut app, key);
+            assert_eq!(app.selected_issue_id.as_deref(), Some("T-1"), "{key}");
+            assert_eq!(app.pinned_issue_id, None);
+        }
+
+        // Leaving Issues releases the pin; coming back shows the sidebar selection.
+        let mut app = ticket_app();
+        open(&mut app, "T-42");
+        press(&mut app, "1");
+        assert_eq!(app.pinned_issue_id, None);
+        press(&mut app, "3");
+        assert_eq!(app.selected_issue_id.as_deref(), Some("T-1"));
+
+        // A pruned pinned ticket falls back to the sidebar.
+        let mut app = ticket_app();
+        open(&mut app, "T-42");
+        app.issue_detail_scroll = 4;
+        let mut snap = ticket_snapshot(&[]);
+        snap.tickets.retain(|t| t.id != "T-42");
+        app.apply_snapshot(snap);
+        assert_eq!(app.selected_issue_id.as_deref(), Some("T-1"));
+        assert_eq!(app.pinned_issue_id, None);
+        assert_eq!(app.issue_detail_scroll, 0);
+
+        // A link to the already-shown issue resets focus and scroll.
+        let mut app = ticket_app();
+        press(&mut app, "3");
+        app.issues_focus = IssuesFocus::List;
+        app.issue_detail_scroll = 5;
+        open(&mut app, "T-1");
+        assert_eq!(app.selected_issue_id.as_deref(), Some("T-1"));
+        assert_eq!(app.issues_focus, IssuesFocus::Detail);
+        assert_eq!(app.issue_detail_scroll, 0);
+        assert_eq!(app.pinned_issue_id, None);
     }
 }
