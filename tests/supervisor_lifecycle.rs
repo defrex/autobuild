@@ -753,3 +753,138 @@ fn rejected_resume_gets_exactly_one_fresh_retry_then_one_wake() {
         .unwrap();
     assert_eq!(escalations, 0, "a resume failure never escalates");
 }
+
+/// Acceptance (a): after a specialist times out, the Lead runs `ab spawn coder --prompt …`
+/// through real CLI parsing (`AB_ACTOR=lead:<slug>`). The continuation keeps the thread,
+/// resumes the captured session (argv/env), and its prompt carries the resume notice, the
+/// Updated Assignment and only Board messages after the interrupted launch.
+#[cfg(target_os = "linux")]
+#[test]
+fn ab_spawn_cli_resumes_timed_out_specialist_with_updated_assignment() {
+    let repo = TempDir::new().unwrap();
+    let side = TempDir::new().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let d = side.path().display().to_string();
+    let script = side.path().join("fake-a.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ntrap 'exit 143' TERM\n\
+             if [ \"$AB_ROLE\" != coder ]; then cat >/dev/null; exit 0; fi\n\
+             if [ -n \"$AB_RESUME_SESSION_ID\" ]; then\n\
+               cat > {d}/resumed.prompt\n\
+               echo \"$AB_RESUME_SESSION_ID $AB_RESUME_FROM_TURN_ID\" > {d}/r.tmp && mv {d}/r.tmp {d}/resumed.env\n\
+               exit 0\n\
+             fi\n\
+             cat >/dev/null\n\
+             echo 'ab-session-id: S-a'\n\
+             sleep 1000 &\nwait\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    init_repo(
+        &root,
+        &format!(
+            "base_branch = \"main-v2\"\n\n[director]\nmode = \"interactive\"\n\n[runtime]\nturn_timeout_seconds = 2\npoll_interval_ms = 50\n\n[roles.default]\nrunner = \"cmd+resume:{}\"\n",
+            script.display()
+        ),
+    );
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let ticket = director.ticket_create("A", "a", "ready", None).unwrap();
+    director.build_start(&ticket.id, Some("acc"), None).unwrap();
+    let thread_root = Board::open_and_init(&board_db_path(&root))
+        .unwrap()
+        .post_message("build-acc", None, "user", "OLD-BEFORE-LAUNCH", &[])
+        .unwrap()
+        .id;
+    let job = director
+        .spawn_specialist("coder", "original", Some(thread_root), Some("acc"), false)
+        .unwrap();
+    let db = board_db_path(&root);
+
+    let (tx, rx) = mpsc::channel();
+    let sup_root = root.clone();
+    let handle = thread::spawn(move || {
+        let mut sup = Supervisor::new(sup_root.clone(), Config::load(&sup_root).unwrap());
+        tx.send(sup.shutdown_signal()).unwrap();
+        sup.run()
+    });
+    let signal = rx.recv().unwrap();
+
+    // The coder captures S-a, then times out: interrupted, no successor (the Lead decides).
+    let t0 = Instant::now();
+    let first_turn: String = loop {
+        let b = Board::open_and_init(&db).unwrap();
+        let row: Option<(String, String)> = b
+            .conn()
+            .query_row(
+                "SELECT j.status, t.id FROM specialist_jobs j JOIN turn_runs t ON t.id = j.turn_id
+                 WHERE j.id = ?1 AND t.ended_at IS NOT NULL",
+                [&job.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        if let Some((status, turn)) = row {
+            assert_eq!(status, "interrupted");
+            break turn;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "coder never timed out"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    Board::open_and_init(&db)
+        .unwrap()
+        .post_message(
+            "build-acc",
+            Some(thread_root),
+            "user",
+            "NEW-AFTER-INTERRUPT",
+            &[],
+        )
+        .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_ab"))
+        .current_dir(&root)
+        .env("AB_REPO_ROOT", &root)
+        .env("AB_ACTOR", "lead:acc")
+        .env("AB_BUILD", "acc")
+        .args(["spawn", "coder", "--prompt", "REVISED-ASSIGNMENT"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "ab spawn: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    {
+        let b = Board::open_and_init(&db).unwrap();
+        let (mode, thread, prompt, updated): (String, Option<i64>, String, bool) = b
+            .conn()
+            .query_row(
+                "SELECT retry_mode, thread_id, prompt, assignment_updated FROM specialist_jobs
+                 WHERE retry_of_job_id = ?1",
+                [&job.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(mode, "resume");
+        assert_eq!(thread, Some(thread_root), "thread unchanged");
+        assert_eq!(prompt, "REVISED-ASSIGNMENT");
+        assert!(updated);
+    }
+
+    let env = wait_for(&side.path().join("resumed.env"), Duration::from_secs(30));
+    assert_eq!(env.trim(), format!("S-a {first_turn}"));
+    let prompt = fs::read_to_string(side.path().join("resumed.prompt")).unwrap();
+    signal.trigger(CancelReason::Shutdown);
+    handle.join().unwrap().unwrap();
+    assert!(prompt.contains("session resumed"), "{prompt}");
+    assert!(prompt.contains("## Updated Assignment"), "{prompt}");
+    assert!(prompt.contains("REVISED-ASSIGNMENT"), "{prompt}");
+    assert!(prompt.contains("NEW-AFTER-INTERRUPT"), "{prompt}");
+    assert!(!prompt.contains("OLD-BEFORE-LAUNCH"), "{prompt}");
+}
