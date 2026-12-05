@@ -71,6 +71,36 @@ Every turn produces:
 ### Fresh Turns by Default
 Reactive turns (`lead`, and `director` in reactive mode) start as **fresh CLI invocations** reconstructed from the Board (`builds` row + `pinned_summary` + unread messages + any cross-channel wake-referenced messages outside primary channels). This guarantees zero hidden session drift and makes crash recovery identical to normal operation. Native CLI session resume may be added later purely as an opt-in prompt-cache optimization.
 
+### Runner Selection, Director-Driven Overrides & Director Fallback
+
+Autobuild 2.0 does **not** rebuild 1.x's per-role `alternates` failover chain or provider-specific error classification. Model/provider policy is soft and owned by the Director (see [`decisions/009-director-runner-overrides.md`](../decisions/009-director-runner-overrides.md)); the runtime supplies three narrow deterministic primitives.
+
+**1. Ephemeral runner overrides (Board-backed).**
+- Stored in a Board table `runner_overrides` (`scope`, `runner`, optional `model`, optional `args`, optional `expires_at`, `set_by`, `reason`, `created_at`) — never in `autobuild.toml`, so temporary swaps never dirty git or require commits to the base branch.
+- `scope` is `director`, `default`, or a role name (`lead`, `coder`, `code-reviewer`, ...). At most one override per scope; setting a scope replaces its prior override.
+- CLI (caller must be `director` or `user`):
+  - `ab runner override <scope> --runner <runner> [--model <model>] [--arg <a>]... [--ttl <duration>] [--reason "<text>"]`
+  - `ab runner clear <scope> | --all`
+  - `ab runner list` (also surfaced in `ab status` and Mission Control)
+- **Resolution at turn launch** (re-read for every launch; in-flight turns keep what they launched with):
+  - `director` turns: `director` override → `[director]` config. The `default` override never applies to Director.
+  - Build-scoped roles (`lead` + specialists): `<role>` override → `default` override → `[roles.<role>]` / `[roles.default]` config.
+  - An override replaces `runner`, `model`, and `args` **wholesale**; omitted `model`/`args` mean "runner default / none" and are never inherited from config, so an incompatible model is never carried across a runner change.
+- Expired overrides (`expires_at <= now`) are ignored at resolution and pruned by the supervisor tick. Set, clear, and expiry each post a wake-suppressed `system` notice to `#general` naming scope, runner/model, actor, reason, and TTL.
+- Every `turn_runs` row and transcript header records the effective `runner`/`model` and the override scope it came from (if any).
+
+**2. Failed `lead` turns escalate to Director.**
+- When a `lead:<slug>` turn ends unsuccessfully for **any** reason (non-zero exit, launch/spawn error, or timeout), the supervisor posts a `system` message to `#escalations` mentioning `@director` with the build slug, turn ID, exit status, and a bounded tail (≤ 4 KiB) of the transcript's stderr/stdout. There is no error classification — Director reads the snippet (e.g., `"Resets in 33m"`) and decides whether to apply an override, set a timer, and nudge `@lead:<slug>`.
+- The consumed wake is not retried automatically; the escalation is what prevents the build from silently stalling.
+
+**3. Deterministic Director fallback (no error classification).**
+- Optional config: `[director.fallback]` with `runner`, optional `model`, optional `args`, plus `[director]` `fallback_after_seconds` (default `600`) and `fallback_cooldown_seconds` (default `1800`).
+- Applies to reactive headless `director` turns only (never to interactive `ab director`). A reactive Director turn **fails over** when either:
+  - it ends unsuccessfully for any reason (non-zero exit, launch/spawn error, or `turn_timeout_seconds` expiry), or
+  - it has not completed within `fallback_after_seconds` of launch (liveness timeout) — the supervisor terminates it.
+- On failover the supervisor (a) records an automatic `director`-scope override for the fallback runner/model with TTL `fallback_cooldown_seconds` and `set_by = system` (so subsequent Director turns go straight to the fallback during the cooldown and Director can `ab runner clear director` early), (b) returns the failed turn's claimed wakes to pending, and (c) immediately re-dispatches Director on the fallback. An existing `director` override that was set by `director`/`user` is replaced and noted in the `#general` notice.
+- If the fallback turn also fails (same any-failure / liveness rule), the supervisor posts a `system` notice to `#general` (user-facing, since Director itself is down) with both failure snippets and sets a one-shot `director` timer at `fallback_cooldown_seconds`; no further automatic retries happen before that timer fires. When no `[director.fallback]` is configured, any failed reactive Director turn posts the same `#general` notice.
+
 ---
 
 ## 3. Git Worktrees & Local Merge Execution
@@ -135,6 +165,12 @@ base_branch = "main-v2"
 mode = "reactive"         # "reactive" (default) | "interactive"
 runner = "claude"         # default CLI for reactive Director turns and `ab director`
 model = "claude-opus-4-5" # optional model override
+fallback_after_seconds = 600     # liveness timeout before Director fails over (default 600)
+fallback_cooldown_seconds = 1800 # how long the auto `director` override stays in effect (default 1800)
+
+[director.fallback]       # optional deterministic Director fallback (any failure or liveness timeout)
+runner = "codex"
+model = "gpt-6.1-sol"
 
 [runtime]
 max_concurrent_turns = 4
