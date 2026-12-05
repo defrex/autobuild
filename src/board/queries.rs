@@ -2954,6 +2954,26 @@ impl Board {
         Ok(usize::try_from(n).unwrap_or(0))
     }
 
+    /// Counts the messages [`Self::read_messages`] would return for `(channel, thread)` after
+    /// `since_id`, with no row limit (thread-scoped "N more unread").
+    pub fn count_thread_messages_since(
+        &self,
+        channel_id: &str,
+        thread_id: Option<i64>,
+        since_id: i64,
+    ) -> Result<usize> {
+        let Some(tid) = thread_id else {
+            return self.count_messages_since(channel_id, since_id);
+        };
+        let cid = normalize_channel_id(channel_id);
+        let n: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM messages WHERE channel_id = ?1 AND (id = ?2 OR thread_id = ?2) AND id > ?3",
+            params![cid, tid, since_id],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
     pub fn latest_message_id(&self, channel_id: &str) -> Result<i64> {
         let cid = normalize_channel_id(channel_id);
         self.conn()

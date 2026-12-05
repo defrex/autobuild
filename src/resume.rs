@@ -101,6 +101,35 @@ pub fn read_channel(board: &Board, actor: &str, channel: &str, since: i64) -> Re
     })
 }
 
+/// Row bound of a specialist continuation's thread-scoped delta read.
+pub const SPECIALIST_DELTA_LIMIT: i64 = 25;
+
+/// A specialist continuation delta: the job's thread (or channel) after `since`, oldest first,
+/// bounded to [`SPECIALIST_DELTA_LIMIT`] rows, the actor's own posts filtered out, with the rows
+/// beyond the bound counted in `more_unread`.
+pub fn read_specialist_delta(
+    board: &Board,
+    actor: &str,
+    channel: &str,
+    thread_id: Option<i64>,
+    since: i64,
+) -> Result<ChannelDelta> {
+    let raw = board.read_messages(
+        Some(channel),
+        thread_id,
+        Some(since),
+        SPECIALIST_DELTA_LIMIT,
+    )?;
+    let more_unread = board
+        .count_thread_messages_since(channel, thread_id, since)?
+        .saturating_sub(raw.len());
+    Ok(ChannelDelta {
+        channel: channel.to_string(),
+        messages: raw.into_iter().filter(|m| m.author != actor).collect(),
+        more_unread,
+    })
+}
+
 /// One channel's unseen messages for a continuation prompt.
 #[derive(Debug, Clone)]
 pub struct ChannelDelta {

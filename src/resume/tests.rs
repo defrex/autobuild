@@ -605,3 +605,60 @@ mod delivery {
         }
     }
 }
+
+/// CP5 leftover: a specialist continuation delta is thread-scoped, bounded to 25 rows, and
+/// reports the rows beyond the bound as `more_unread` (rendered as an "N more unread" notice).
+#[test]
+fn specialist_continuation_delta_reports_more_unread_in_its_thread() {
+    let tmp = TempDir::new().unwrap();
+    let mut b = Board::open_and_init(&tmp.path().join("b.db")).unwrap();
+    b.create_build("x", None, "main", "ab/x", "/tmp/x", None, 1000)
+        .unwrap();
+    let root = b
+        .post_message("build-x", None, "lead:x", "assignment", &[])
+        .unwrap();
+    let since = root.id;
+    // 30 replies in the job's thread, 10 unrelated channel messages, 2 own posts.
+    for i in 0..30 {
+        b.post_message("build-x", Some(root.id), "lead:x", &format!("r{i}"), &[])
+            .unwrap();
+    }
+    for i in 0..10 {
+        b.post_message("build-x", None, "user", &format!("other{i}"), &[])
+            .unwrap();
+    }
+    for i in 0..2 {
+        b.post_message("build-x", Some(root.id), "coder:x", &format!("own{i}"), &[])
+            .unwrap();
+    }
+    let d = read_specialist_delta(&b, "coder:x", "build-x", Some(root.id), since).unwrap();
+    assert_eq!(d.messages.len(), 25);
+    assert!(d.messages.iter().all(|m| m.thread_id == Some(root.id)));
+    assert_eq!(
+        d.more_unread,
+        32 - 25,
+        "5 thread replies + 2 own posts beyond the bound"
+    );
+    let prompt = compose_continuation_prompt(&ContinuationInput {
+        prev_turn_id: "trn_a",
+        cause: Some("timeout"),
+        ended_at: None,
+        new_turn_id: "trn_b",
+        updated_assignment: None,
+        deltas: std::slice::from_ref(&d),
+        cross_new: &[],
+        cross_already_delivered: &[],
+    });
+    let last = d.messages.last().unwrap().id;
+    assert!(
+        prompt.contains(&format!("(7 more unread after #{last}; run `ab inbox`)")),
+        "{prompt}"
+    );
+    // Within the bound: nothing more unread.
+    let tail_since = d.messages[20].id;
+    let d = read_specialist_delta(&b, "coder:x", "build-x", Some(root.id), tail_since).unwrap();
+    assert_eq!(d.more_unread, 0);
+    // No thread: the channel-wide read and count.
+    let d = read_specialist_delta(&b, "coder:x", "build-x", None, since).unwrap();
+    assert_eq!(d.more_unread, 42 - 25);
+}

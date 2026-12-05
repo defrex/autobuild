@@ -897,11 +897,13 @@ impl Supervisor {
                         .launch_hwm
                         .unwrap_or(last_msg_before)
                         .min(last_msg_before);
-                    let delta: Vec<_> = board
-                        .read_messages(Some(&ch_id), job.thread_id, Some(since), 25)?
-                        .into_iter()
-                        .filter(|m| m.author != actor)
-                        .collect();
+                    let delta = crate::resume::read_specialist_delta(
+                        &board,
+                        &actor,
+                        &ch_id,
+                        job.thread_id,
+                        since,
+                    )?;
                     let prompt = crate::resume::compose_continuation_prompt(
                         &crate::resume::ContinuationInput {
                             prev_turn_id: &plan.candidate.id,
@@ -911,11 +913,7 @@ impl Supervisor {
                             updated_assignment: job
                                 .assignment_updated
                                 .then_some(job.prompt.as_str()),
-                            deltas: &[crate::resume::ChannelDelta {
-                                channel: ch_id.clone(),
-                                messages: delta,
-                                more_unread: 0,
-                            }],
+                            deltas: &[delta],
                             cross_new: &[],
                             cross_already_delivered: &[],
                         },
