@@ -154,7 +154,7 @@ pub const SHELL_SESSION_ID_PREFIX: &str = "ab-session-id: ";
 
 /// Whether `runner` is one of the shell/test runners (`sh:`, `cmd:`, `sh+resume:`, `cmd+resume:`).
 pub fn is_shell_runner(runner: &str) -> bool {
-    ["sh:", "cmd:", "sh+resume:", "cmd+resume:"]
+    crate::config::SHELL_RUNNER_PREFIXES
         .iter()
         .any(|p| runner.starts_with(p))
 }

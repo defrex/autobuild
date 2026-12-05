@@ -140,27 +140,77 @@ impl DirectorFallbackConfig {
     }
 }
 
-/// Validates a runner spec string: `claude`, `codex`, `agy`, `sh:<cmd>`, or `cmd:<path>` (the
-/// `sh:`/`cmd:` payload must be non-empty). Shared by config validation and `ab runner override`.
+/// Prefixes of the shell/test runner forms. Transcript parsing classifies runners by prefix alone
+/// (see `stream::is_shell_runner`), independent of payload validation.
+pub const SHELL_RUNNER_PREFIXES: [&str; 4] = ["sh:", "cmd:", "sh+resume:", "cmd+resume:"];
+
+/// Every accepted runner form, for "unknown runner" errors.
+pub const RUNNER_SPEC_FORMS: &str =
+    "`claude`, `codex`, `agy`, `sh:<cmd>`, `cmd:<path>`, `sh+resume:<cmd>`, or `cmd+resume:<path>`";
+
+/// A parsed runner spec. Shell/exec payloads are kept verbatim (everything after the prefix,
+/// untrimmed); trimming is only used to reject an empty payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunnerSpec<'a> {
+    Claude,
+    Codex,
+    Agy,
+    /// `sh:<cmd>` / `sh+resume:<cmd>`: runs `sh -lc <cmd>`.
+    Shell {
+        cmd: &'a str,
+        resume: bool,
+    },
+    /// `cmd:<path>` / `cmd+resume:<path>`: execs `<path>` with the configured args.
+    Exec {
+        path: &'a str,
+        resume: bool,
+    },
+}
+
+impl<'a> RunnerSpec<'a> {
+    /// Parses `claude`, `codex`, `agy`, `sh:<cmd>`, `cmd:<path>`, `sh+resume:<cmd>`, or
+    /// `cmd+resume:<path>`. Shell/exec payloads must be non-empty.
+    pub fn parse(runner: &'a str) -> Result<Self> {
+        const SHELL: [(&str, bool); 2] = [("sh:", false), ("sh+resume:", true)];
+        const EXEC: [(&str, bool); 2] = [("cmd:", false), ("cmd+resume:", true)];
+        for (prefix, resume) in SHELL {
+            if let Some(cmd) = runner.strip_prefix(prefix) {
+                if cmd.trim().is_empty() {
+                    bail!(
+                        "invalid runner `{runner}`: `{prefix}` requires a non-empty shell command"
+                    );
+                }
+                return Ok(Self::Shell { cmd, resume });
+            }
+        }
+        for (prefix, resume) in EXEC {
+            if let Some(path) = runner.strip_prefix(prefix) {
+                if path.trim().is_empty() {
+                    bail!(
+                        "invalid runner `{runner}`: `{prefix}` requires a non-empty executable path"
+                    );
+                }
+                return Ok(Self::Exec { path, resume });
+            }
+        }
+        match runner {
+            "claude" => Ok(Self::Claude),
+            "codex" => Ok(Self::Codex),
+            "agy" => Ok(Self::Agy),
+            other => bail!("unknown runner `{other}` (expected {RUNNER_SPEC_FORMS})"),
+        }
+    }
+
+    /// Whether this runner can host an interactive `ab director` session.
+    pub fn supports_interactive(&self) -> bool {
+        matches!(self, Self::Claude | Self::Codex | Self::Agy)
+    }
+}
+
+/// Validates a runner spec string (see [`RunnerSpec::parse`]). Shared by config validation and
+/// `ab runner override`.
 pub fn validate_runner_spec(runner: &str) -> Result<()> {
-    if let Some(rest) = runner.strip_prefix("sh:") {
-        if rest.trim().is_empty() {
-            bail!("invalid runner `{runner}`: `sh:` requires a non-empty shell command");
-        }
-        return Ok(());
-    }
-    if let Some(rest) = runner.strip_prefix("cmd:") {
-        if rest.trim().is_empty() {
-            bail!("invalid runner `{runner}`: `cmd:` requires a non-empty executable path");
-        }
-        return Ok(());
-    }
-    match runner {
-        "claude" | "codex" | "agy" => Ok(()),
-        other => bail!(
-            "unknown runner `{other}` (expected `claude`, `codex`, `agy`, `sh:<cmd>`, or `cmd:<path>`)"
-        ),
-    }
+    RunnerSpec::parse(runner).map(|_| ())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1674,7 +1724,16 @@ args = ["--x", "-y"]
         ok.director.fallback_cooldown_seconds = MAX_LEASE_TTL_SECONDS as u64;
         ok.validate().unwrap();
 
-        for bad_runner in ["bogus", "", "sh:", "sh:   ", "cmd:"] {
+        for bad_runner in [
+            "bogus",
+            "",
+            "sh:",
+            "sh:   ",
+            "cmd:",
+            "sh+resume:",
+            "cmd+resume:  ",
+            "sh+resum:x",
+        ] {
             let mut c = Config::default();
             c.director.fallback = Some(DirectorFallbackConfig {
                 runner: bad_runner.to_string(),
@@ -1682,9 +1741,103 @@ args = ["--x", "-y"]
             });
             assert!(c.validate().is_err(), "fallback runner `{bad_runner}`");
         }
-        for good in ["claude", "codex", "agy", "sh:echo hi", "cmd:/bin/true"] {
+        for good in [
+            "claude",
+            "codex",
+            "agy",
+            "sh:echo hi",
+            "cmd:/bin/true",
+            "sh+resume:echo",
+            "cmd+resume:/bin/true",
+        ] {
             validate_runner_spec(good).unwrap();
+            let mut c = Config::default();
+            c.director.fallback = Some(DirectorFallbackConfig {
+                runner: good.to_string(),
+                ..Default::default()
+            });
+            c.validate().unwrap();
         }
+    }
+
+    #[test]
+    fn runner_spec_parse_covers_every_form_and_keeps_payloads_verbatim() {
+        use RunnerSpec::*;
+        let cases: &[(&str, RunnerSpec)] = &[
+            ("claude", Claude),
+            ("codex", Codex),
+            ("agy", Agy),
+            (
+                "sh:echo hi",
+                Shell {
+                    cmd: "echo hi",
+                    resume: false,
+                },
+            ),
+            (
+                "sh:  echo hi ",
+                Shell {
+                    cmd: "  echo hi ",
+                    resume: false,
+                },
+            ),
+            (
+                "sh+resume:echo",
+                Shell {
+                    cmd: "echo",
+                    resume: true,
+                },
+            ),
+            (
+                "cmd:/bin/true",
+                Exec {
+                    path: "/bin/true",
+                    resume: false,
+                },
+            ),
+            (
+                "cmd+resume: /x y",
+                Exec {
+                    path: " /x y",
+                    resume: true,
+                },
+            ),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(RunnerSpec::parse(raw).unwrap(), *want, "{raw}");
+        }
+        assert!(Claude.supports_interactive());
+        assert!(Codex.supports_interactive());
+        assert!(Agy.supports_interactive());
+        assert!(
+            !Shell {
+                cmd: "x",
+                resume: false
+            }
+            .supports_interactive()
+        );
+        assert!(
+            !Exec {
+                path: "x",
+                resume: true
+            }
+            .supports_interactive()
+        );
+
+        for bad in [
+            "",
+            "Claude",
+            "sh+resum:x",
+            "sh:",
+            "sh+resume: ",
+            "cmd:\t",
+            "cmd+resume:",
+        ] {
+            assert!(RunnerSpec::parse(bad).is_err(), "{bad:?}");
+        }
+        let err = RunnerSpec::parse("bogus").unwrap_err().to_string();
+        assert!(err.contains(RUNNER_SPEC_FORMS), "{err}");
+        assert!(err.contains("sh+resume:<cmd>") && err.contains("cmd+resume:<path>"));
     }
 
     #[test]

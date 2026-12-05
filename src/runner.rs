@@ -16,9 +16,10 @@ use crate::board::{
     Board, Build, Message, SpecialistJob, Ticket, TurnUsage, build_channel_id, now_rfc3339,
     turn_transcript_rel_path,
 };
-use crate::config::{Config, ResolvedRoleRunner, artifacts_dir};
+use crate::config::{Config, ResolvedRoleRunner, RunnerSpec, artifacts_dir};
 use crate::proc_group::{self, GroupChild, LeaderState};
 use crate::process::{GroupRegistration, TurnProcessRegistry};
+use crate::runner_overrides::EffectiveRunner;
 use crate::skills;
 use crate::stream::{
     MAX_LINE_PARSE_BYTES, STDERR_CHUNK_PREFIX, STDERR_LINE_PREFIX, STDOUT_CHUNK_PREFIX,
@@ -138,11 +139,9 @@ pub fn fresh_launch_mode(runner: &ResolvedRoleRunner) -> LaunchMode {
 /// `sh:`/`cmd:` never do.
 pub fn adapter_supports_resume(runner: &ResolvedRoleRunner) -> bool {
     let r = runner.runner.as_str();
-    if r.starts_with("sh+resume:") || r.starts_with("cmd+resume:") {
-        return true;
-    }
-    match r {
-        "claude" | "codex" | "agy" => {
+    match RunnerSpec::parse(r) {
+        Ok(RunnerSpec::Shell { resume, .. } | RunnerSpec::Exec { resume, .. }) => resume,
+        Ok(RunnerSpec::Claude | RunnerSpec::Codex | RunnerSpec::Agy) => {
             let selects = args_select_session(r, &runner.args);
             if selects {
                 eprintln!(
@@ -151,7 +150,7 @@ pub fn adapter_supports_resume(runner: &ResolvedRoleRunner) -> bool {
             }
             !selects
         }
-        _ => false,
+        Err(_) => false,
     }
 }
 
@@ -1367,27 +1366,20 @@ fn build_headless_command_for(
         }
         LaunchMode::Fresh { .. } => None,
     };
-    let shell = runner
-        .runner
-        .strip_prefix("sh:")
-        .or_else(|| runner.runner.strip_prefix("sh+resume:"));
-    if let Some(shell_cmd) = shell {
-        let mut c = Command::new("sh");
-        c.arg("-lc").arg(shell_cmd);
-        return Ok(c);
-    }
-    let exec = runner
-        .runner
-        .strip_prefix("cmd:")
-        .or_else(|| runner.runner.strip_prefix("cmd+resume:"));
-    if let Some(exec_path) = exec {
-        let mut c = Command::new(exec_path);
-        c.args(&runner.args);
-        return Ok(c);
-    }
-
-    match runner.runner.as_str() {
-        "claude" => {
+    match RunnerSpec::parse(&runner.runner)? {
+        RunnerSpec::Shell { cmd: shell_cmd, .. } => {
+            let mut c = Command::new("sh");
+            c.arg("-lc").arg(shell_cmd);
+            Ok(c)
+        }
+        RunnerSpec::Exec {
+            path: exec_path, ..
+        } => {
+            let mut c = Command::new(exec_path);
+            c.args(&runner.args);
+            Ok(c)
+        }
+        RunnerSpec::Claude => {
             let mut c = Command::new("claude");
             c.arg("-p").arg("--dangerously-skip-permissions");
             match (resume_id, mode) {
@@ -1410,7 +1402,7 @@ fn build_headless_command_for(
             c.args(&runner.args);
             Ok(c)
         }
-        "codex" => {
+        RunnerSpec::Codex => {
             let mut c = Command::new("codex");
             c.arg("exec");
             if resume_id.is_some() {
@@ -1428,7 +1420,7 @@ fn build_headless_command_for(
             c.arg("-");
             Ok(c)
         }
-        "agy" => {
+        RunnerSpec::Agy => {
             let mut c = Command::new("agy");
             c.arg("--dangerously-skip-permissions")
                 .arg("--output-format")
@@ -1443,10 +1435,84 @@ fn build_headless_command_for(
             c.arg(format!("-p={prompt}"));
             Ok(c)
         }
-        other => bail!(
-            "unknown runner `{other}` (expected `claude`, `codex`, `agy`, `sh:<cmd>`, `cmd:<path>`, `sh+resume:<cmd>`, or `cmd+resume:<path>`)"
-        ),
     }
+}
+
+/// Owns a just-spawned interactive CLI until the activation that launched it commits. Dropping
+/// it while armed `SIGKILL`s the direct child and then waits on it, so that process neither keeps
+/// running nor lingers as a zombie. Cleanup covers the direct child only: the interactive CLI must
+/// stay in the terminal's foreground process group (so it is not put in its own group), and
+/// anything it forked before the guard fired is not contained by this guard.
+struct SpawnedChild(Option<std::process::Child>);
+
+impl SpawnedChild {
+    fn disarm(mut self) -> std::process::Child {
+        self.0.take().expect("SpawnedChild disarmed twice")
+    }
+}
+
+impl Drop for SpawnedChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Test seams for [`launch_interactive_director_with`]; production uses the defaults.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct InteractiveLaunchHooks<'a> {
+    /// Replaces the child's `PATH` (after the usual interactive env is applied); the program is
+    /// resolved against it.
+    pub path_override: Option<std::ffi::OsString>,
+    /// Disposes of the activation transaction and errors instead of committing it (an injected
+    /// fault, not a real SQLite `COMMIT` failure).
+    pub fail_commit: bool,
+    /// Called with the child's PID right after a successful spawn.
+    pub on_spawn: Option<&'a mut dyn FnMut(u32)>,
+}
+
+/// The interactive command line for `runner`. Only `claude`, `codex` and `agy` can host an
+/// interactive Director; the `sh:`/`cmd:` forms (and unparseable specs) are refused before any
+/// process is spawned.
+fn interactive_director_command(runner: &ResolvedRoleRunner, prompt: &str) -> Result<Command> {
+    let unsupported = || {
+        anyhow!(
+            "unsupported interactive director runner `{}` (expected `claude`, `codex`, or `agy`)",
+            runner.runner
+        )
+    };
+    let spec = RunnerSpec::parse(&runner.runner).map_err(|_| unsupported())?;
+    let c = match spec {
+        RunnerSpec::Claude => {
+            let mut c = Command::new("claude");
+            if let Some(model) = &runner.model {
+                c.arg("--model").arg(model);
+            }
+            c.args(&runner.args).arg(prompt);
+            c
+        }
+        RunnerSpec::Codex => {
+            let mut c = Command::new("codex");
+            if let Some(model) = &runner.model {
+                c.arg("-m").arg(model);
+            }
+            c.args(&runner.args).arg(prompt);
+            c
+        }
+        RunnerSpec::Agy => {
+            let mut c = Command::new("agy");
+            if let Some(model) = &runner.model {
+                c.arg("--model").arg(model);
+            }
+            c.args(&runner.args).arg("-i").arg(prompt);
+            c
+        }
+        RunnerSpec::Shell { .. } | RunnerSpec::Exec { .. } => return Err(unsupported()),
+    };
+    Ok(c)
 }
 
 /// Launches an interactive native coding CLI in the `director` role.
@@ -1454,6 +1520,27 @@ pub fn launch_interactive_director(
     repo_root: &Path,
     config: &Config,
     board: &mut Board,
+) -> Result<i32> {
+    launch_interactive_director_with(
+        repo_root,
+        config,
+        board,
+        &mut InteractiveLaunchHooks::default(),
+    )
+}
+
+/// [`launch_interactive_director`] with test seams.
+///
+/// The `director` override is honoured and a pending failover row activated (the "first
+/// Director launch") only once the CLI has spawned: the activation commits after the spawn, so
+/// an unsupported runner or a spawn failure leaves the row pending. Interactive mode never fails
+/// over (ADR 009 [D2]).
+#[doc(hidden)]
+pub fn launch_interactive_director_with(
+    repo_root: &Path,
+    config: &Config,
+    board: &mut Board,
+    hooks: &mut InteractiveLaunchHooks<'_>,
 ) -> Result<i32> {
     let config_runner = config.resolve_role("director");
     let skill = skills::load_skill(repo_root, "director")?;
@@ -1482,55 +1569,47 @@ pub fn launch_interactive_director(
 
     let _ = board.acquire_lease("director:interactive", "user-session", 86400);
 
-    // Honour the `director` override (and activate a pending failover row: the "first Director
-    // launch"), but never fail over from interactive mode (ADR 009 [D2]).
-    let runner = match board.capture_interactive_director_launch(&config_runner) {
-        Ok((effective, _activated)) => effective.runner,
+    let launch = |eff: &EffectiveRunner| -> Result<SpawnedChild> {
+        let mut cmd = interactive_director_command(&eff.runner, &initial_prompt)?;
+        cmd.current_dir(repo_root);
+        apply_interactive_director_env(&mut cmd, repo_root);
+        if let Some(path) = &hooks.path_override {
+            cmd.env("PATH", path);
+        }
+        let child = cmd.spawn().with_context(|| {
+            format!(
+                "failed to launch interactive director `{}`",
+                eff.runner.runner
+            )
+        })?;
+        let guard = SpawnedChild(Some(child));
+        if let (Some(on_spawn), Some(child)) = (hooks.on_spawn.as_mut(), guard.0.as_ref()) {
+            on_spawn(child.id());
+        }
+        Ok(guard)
+    };
+    // Both error paths below have already rolled back the activation and killed/reaped any
+    // spawned child by the time the helper returns; only then is the lease released.
+    let captured = if hooks.fail_commit {
+        board.capture_interactive_director_launch_with_commit(&config_runner, launch, |tx| {
+            drop(tx);
+            bail!("injected commit fault")
+        })
+    } else {
+        board.capture_interactive_director_launch_with(&config_runner, launch)
+    };
+    let guard = match captured {
+        Ok((_effective, _activated, guard)) => guard,
         Err(err) => {
             let _ = board.release_lease("director:interactive", Some("user-session"));
-            return Err(err.context("failed to capture interactive director launch"));
+            return Err(err.context("failed to launch interactive director"));
         }
     };
 
-    let mut cmd = match runner.runner.as_str() {
-        "claude" => {
-            let mut c = Command::new("claude");
-            if let Some(model) = &runner.model {
-                c.arg("--model").arg(model);
-            }
-            c.args(&runner.args).arg(&initial_prompt);
-            c
-        }
-        "codex" => {
-            let mut c = Command::new("codex");
-            if let Some(model) = &runner.model {
-                c.arg("-m").arg(model);
-            }
-            c.args(&runner.args).arg(&initial_prompt);
-            c
-        }
-        "agy" => {
-            let mut c = Command::new("agy");
-            if let Some(model) = &runner.model {
-                c.arg("--model").arg(model);
-            }
-            c.args(&runner.args).arg("-i").arg(&initial_prompt);
-            c
-        }
-        other => {
-            let _ = board.release_lease("director:interactive", Some("user-session"));
-            bail!(
-                "unsupported interactive director runner `{other}` (expected `claude`, `codex`, or `agy`)"
-            );
-        }
-    };
-
-    cmd.current_dir(repo_root);
-    apply_interactive_director_env(&mut cmd, repo_root);
-    let status = cmd
-        .status()
-        .with_context(|| format!("failed to launch interactive director `{}`", runner.runner));
-
+    let status = guard
+        .disarm()
+        .wait()
+        .context("failed to wait for interactive director");
     let _ = board.release_lease("director:interactive", Some("user-session"));
     Ok(status?.code().unwrap_or(0))
 }
@@ -2257,6 +2336,84 @@ mod tests {
                     assert_command(&runner, prompt, adapter, &expected);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn shell_and_exec_runner_commands_keep_raw_payloads() {
+        let rr = |runner: &str, args: &[&str]| ResolvedRoleRunner {
+            runner: runner.into(),
+            model: Some("ignored-for-shell".into()),
+            args: args.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        for (spec, payload) in [
+            ("sh:", "echo hi"),
+            ("sh:", "  echo hi; exit 3 "),
+            ("sh+resume:", "printf 'ab-session-id: x\\n'"),
+        ] {
+            assert_command(
+                &rr(&format!("{spec}{payload}"), &["--ignored"]),
+                "prompt",
+                "sh",
+                &["-lc", payload],
+            );
+        }
+        for spec in ["cmd:", "cmd+resume:"] {
+            assert_command(
+                &rr(&format!("{spec}/bin/echo two"), &["--a", "b c"]),
+                "prompt",
+                "/bin/echo two",
+                &["--a", "b c"],
+            );
+        }
+        for bad in ["sh:", "cmd+resume: ", "bogus"] {
+            assert!(build_headless_command(&rr(bad, &[]), "p").is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn interactive_director_command_supports_only_native_clis() {
+        let rr = |runner: &str| ResolvedRoleRunner {
+            runner: runner.into(),
+            model: Some("m1".into()),
+            args: vec!["--x".into()],
+        };
+        let argv = |c: &Command| {
+            (
+                c.get_program().to_owned(),
+                c.get_args().map(|a| a.to_owned()).collect::<Vec<_>>(),
+            )
+        };
+        let cases: [(&str, &[&str]); 3] = [
+            ("claude", &["--model", "m1", "--x", "hi"]),
+            ("codex", &["-m", "m1", "--x", "hi"]),
+            ("agy", &["--model", "m1", "--x", "-i", "hi"]),
+        ];
+        for (name, args) in cases {
+            let (prog, got) = argv(&interactive_director_command(&rr(name), "hi").unwrap());
+            assert_eq!(prog, name);
+            assert_eq!(
+                got,
+                args.iter()
+                    .map(std::ffi::OsString::from)
+                    .collect::<Vec<_>>()
+            );
+        }
+        for bad in [
+            "sh:x",
+            "cmd:/bin/true",
+            "sh+resume:x",
+            "cmd+resume:/bin/true",
+            "bogus",
+            "sh:",
+        ] {
+            let err = interactive_director_command(&rr(bad), "hi").unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "unsupported interactive director runner `{bad}` (expected `claude`, `codex`, or `agy`)"
+                )
+            );
         }
     }
 

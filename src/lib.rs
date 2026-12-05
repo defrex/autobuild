@@ -2,6 +2,7 @@ pub(crate) mod adapter_host;
 pub mod board;
 pub mod cli;
 pub mod config;
+pub mod duration_fmt;
 pub mod finalize;
 pub mod fixtures;
 pub mod forge;

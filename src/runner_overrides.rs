@@ -127,21 +127,11 @@ pub fn describe_runner(runner: &str, model: Option<&str>, args: &[String]) -> St
     out
 }
 
-/// Compact human duration (`45s`, `42m`, `3h05m`, `2d04h`).
-pub fn format_duration_short(secs: i64) -> String {
-    let secs = secs.max(0);
-    if secs < 60 {
-        format!("{secs}s")
-    } else if secs < 3600 {
-        format!("{}m", secs / 60)
-    } else if secs < 86_400 {
-        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
-    } else {
-        format!("{}d{:02}h", secs / 86_400, (secs % 86_400) / 3600)
-    }
-}
+pub use crate::duration_fmt::format_duration_short;
+use crate::duration_fmt::secs_until_ceil;
 
-/// Human expiry fragment for an override relative to `now`.
+/// Human expiry fragment for an override relative to `now`. The countdown rounds up to the
+/// displayed unit (see [`format_duration_short`]).
 pub fn describe_override_expiry(o: &RunnerOverride, now: DateTime<Utc>) -> String {
     if o.is_pending() {
         return format!(
@@ -152,16 +142,10 @@ pub fn describe_override_expiry(o: &RunnerOverride, now: DateTime<Utc>) -> Strin
     match o
         .expires_at
         .as_deref()
-        .and_then(|e| DateTime::parse_from_rfc3339(e).ok())
+        .and_then(|e| secs_until_ceil(e, now))
     {
-        Some(exp) => {
-            let left = (exp.with_timezone(&Utc) - now).num_seconds();
-            if left <= 0 {
-                "expired".to_string()
-            } else {
-                format!("expires in {}", format_duration_short(left))
-            }
-        }
+        Some(left) if left <= 0 => "expired".to_string(),
+        Some(left) => format!("expires in {}", format_duration_short(left)),
         None => "no expiry".to_string(),
     }
 }
@@ -219,11 +203,10 @@ pub fn format_hold_line(h: &DirectorFallbackHold, now: DateTime<Utc>) -> String 
     if let Some(t) = &h.timer_id {
         line.push_str(&format!(" (timer {t})"));
     }
-    if let Ok(until) = DateTime::parse_from_rfc3339(&h.until) {
-        let left = (until.with_timezone(&Utc) - now).num_seconds();
-        if left > 0 {
-            line.push_str(&format!(", retry in {}", format_duration_short(left)));
-        }
+    if let Some(left) = secs_until_ceil(&h.until, now)
+        && left > 0
+    {
+        line.push_str(&format!(", retry in {}", format_duration_short(left)));
     }
     line
 }
@@ -249,13 +232,14 @@ pub fn compact_overrides_summary(
             if system {
                 p.push_str(" (system)");
             }
-            if let Some(exp) = o
+            match o
                 .expires_at
                 .as_deref()
-                .and_then(|e| DateTime::parse_from_rfc3339(e).ok())
+                .and_then(|e| secs_until_ceil(e, now))
             {
-                let left = (exp.with_timezone(&Utc) - now).num_seconds();
-                p.push_str(&format!(" {}", format_duration_short(left)));
+                Some(left) if left <= 0 => p.push_str(" expired"),
+                Some(left) => p.push_str(&format!(" {}", format_duration_short(left))),
+                None => {}
             }
             p
         })
@@ -369,6 +353,58 @@ mod tests {
             "director → codex (system, pending — cooldown 30m starts at first fallback launch)"
         );
         assert_eq!(format_duration_short(3 * 3600 + 5 * 60), "3h05m");
+    }
+
+    #[test]
+    fn countdowns_round_up_to_the_displayed_unit() {
+        let now = DateTime::parse_from_rfc3339("2026-01-01T00:00:00+00:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        let at = |d: chrono::TimeDelta| (now + d).to_rfc3339();
+        let ms = chrono::TimeDelta::milliseconds;
+        let mut o = ovr("coder", "codex", "director");
+
+        o.expires_at = Some(at(chrono::TimeDelta::minutes(30) - ms(500)));
+        assert_eq!(describe_override_expiry(&o, now), "expires in 30m");
+        assert_eq!(
+            compact_overrides_summary(&[o.clone()], now).unwrap(),
+            "coder→codex 30m"
+        );
+        o.expires_at = Some(at(ms(1500)));
+        assert_eq!(describe_override_expiry(&o, now), "expires in 2s");
+        o.expires_at = Some(at(chrono::TimeDelta::microseconds(1)));
+        assert_eq!(describe_override_expiry(&o, now), "expires in 1s");
+        assert_eq!(
+            compact_overrides_summary(&[o.clone()], now).unwrap(),
+            "coder→codex 1s"
+        );
+        o.expires_at = Some(at(chrono::TimeDelta::seconds(3599) + ms(1)));
+        assert_eq!(describe_override_expiry(&o, now), "expires in 1h00m");
+
+        for past in [
+            chrono::TimeDelta::zero(),
+            -ms(1),
+            -chrono::TimeDelta::minutes(5),
+        ] {
+            o.expires_at = Some(at(past));
+            assert_eq!(describe_override_expiry(&o, now), "expired");
+            assert_eq!(
+                compact_overrides_summary(&[o.clone()], now).unwrap(),
+                "coder→codex expired"
+            );
+        }
+
+        let mut hold = DirectorFallbackHold {
+            until: at(chrono::TimeDelta::minutes(30) - ms(500)),
+            timer_id: None,
+        };
+        assert!(
+            format_hold_line(&hold, now).ends_with(", retry in 30m"),
+            "{}",
+            format_hold_line(&hold, now)
+        );
+        hold.until = at(-ms(1));
+        assert!(!format_hold_line(&hold, now).contains("retry in"));
     }
 
     #[test]
