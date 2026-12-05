@@ -26,6 +26,10 @@ stdout/stderr are captured (never inherited: stdout is the protocol channel), ev
 `AB_*` variable is removed and `--pre-merge-env KEY=VALUE` pins the hook's environment (scratch
 repo, actor). A non-zero exit answers `pr.merge` with an upstream error naming the hook.
 
+`--merge-respond-delay-ms N`: after `pr.merge` has mutated the state (the PR is already marked
+merged), sleep N ms before answering. Simulates "the merge landed but the response was slow or
+lost" for host-timeout tests.
+
 Exits cleanly on `shutdown` or stdin EOF (unless --hung-teardown).
 """
 
@@ -190,6 +194,7 @@ def main():
     ap.add_argument("--emit-after-method")
     ap.add_argument("--merge-mode", default="merged", choices=["merged", "queued", "not_mergeable", "unknown_status", "omitted_status"])
     ap.add_argument("--pre-merge-exec")
+    ap.add_argument("--merge-respond-delay-ms", type=int, default=0)
     ap.add_argument("--pre-merge-env", action="append", default=[])
     ap.add_argument("--validate-fail", action="store_true")
     ap.add_argument("--hung-teardown", action="store_true")
@@ -379,6 +384,8 @@ def main():
                                    "diagnostics": []})
 
                 out = store.with_state(do_merge, write=True)
+                if args.merge_respond_delay_ms > 0:
+                    time.sleep(args.merge_respond_delay_ms / 1000.0)
                 if out[0] == "ok":
                     result(rid, out[1])
                 else:

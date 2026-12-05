@@ -15,6 +15,25 @@ use crate::ctx::{Ctx, Repo};
 use crate::error::AdapterError;
 use crate::model::{PullInfo, parse_pr_url, pull_from_json};
 
+/// Most GitHub API calls one `pr.merge` makes, on its longest path: PR `GET` pre-check →
+/// repository metadata `GET` (method `auto`, uncached) → `PUT` merge → re-fetch after a `405` →
+/// GraphQL auto-merge mutation → re-fetch after a GraphQL error. The `200` path is
+/// `GET` → metadata → `PUT` → branch `DELETE` (4 calls).
+///
+/// This bounds API *calls*, not HTTP sends or wall time:
+/// - each call may refresh its credential and resend once after a `401` (`ab-github`), so one
+///   call can be two HTTP requests;
+/// - the `gh auth token` refresh subprocess has no timeout of its own;
+/// - rate limits fail fast instead of sleeping.
+///
+/// The host's [`ab_forge_protocol::PR_MERGE_TIMEOUT`] (420s) is a *chosen* budget that covers
+/// this many calls at [`ab_github::transport::REQUEST_TIMEOUT`] (60s) each plus 60s for spawn,
+/// auth and slack. A `401` resend on every call (720s+) is out of scope: the adapter then
+/// answers late and the host reports that the merge may have landed (forge.md §4.5, §5.2).
+/// `tests/server.rs` counts the calls on the longest path, so adding one fails a test and forces
+/// this budget to be revisited.
+pub const MAX_PR_MERGE_API_CALLS: u32 = 6;
+
 const AUTO_MERGE_MUTATION: &str = "mutation($id:ID!,$oid:GitObjectID!,$m:PullRequestMergeMethod!){\
 enablePullRequestAutoMerge(input:{pullRequestId:$id, expectedHeadOid:$oid, mergeMethod:$m}){\
 pullRequest{ number autoMergeRequest{ enabledAt } } } }";
@@ -408,5 +427,21 @@ fn delete_head_branch(repo: &Repo<'_>, pr: &PullInfo, diagnostics: &mut Vec<Stri
             "merged, but deleting remote branch `{}` failed: {e}",
             pr.wire.head_branch
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MAX_PR_MERGE_API_CALLS;
+    use std::time::Duration;
+
+    #[test]
+    fn pr_merge_api_call_budget_fits_host_timeout() {
+        // A guard on the constants only; `tests/server.rs` counts the real calls.
+        let slack = Duration::from_secs(60);
+        assert!(
+            ab_github::transport::REQUEST_TIMEOUT * MAX_PR_MERGE_API_CALLS + slack
+                <= ab_forge_protocol::PR_MERGE_TIMEOUT
+        );
     }
 }

@@ -7,6 +7,8 @@
 //! Every payload decodes leniently: unknown fields are ignored (never `deny_unknown_fields`) and
 //! optional / collection fields default when omitted, so adapters can evolve additively.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 pub use ab_ticket_protocol::{
@@ -18,6 +20,14 @@ pub use ab_ticket_protocol::{
 };
 
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// How long the host waits for a `pr.merge` response (`docs/design/forge.md` §4.5).
+///
+/// The clock starts when the host begins the `pr.merge` call (request serialization and write
+/// included), after the `initialize` handshake. An adapter must answer or fail within this
+/// budget; a host that hears nothing reports that the merge *may have landed* rather than
+/// failing it. Every other method uses the host's session default.
+pub const PR_MERGE_TIMEOUT: Duration = Duration::from_secs(420);
 
 /// The remote PR head does not match the verified `head_sha` passed to `pr.merge`.
 pub const ERR_SHA_MISMATCH: i64 = -32007;

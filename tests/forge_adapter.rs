@@ -4142,3 +4142,190 @@ fn merge_approve_on_finalized_build_is_noop_success() {
     assert_eq!(res.path, "local");
     assert!(!res.resumed);
 }
+
+// --- T-79: `pr.merge` host timeout ---------------------------------------------------------------
+//
+// Fast tests scale the bounds through the test seams, keeping session < response delay < merge
+// bound. The host uses blocking threads with `Instant` deadlines, so paused time does not apply.
+
+/// B2: the production default (no override) gives `pr.merge` more than the old 30s.
+#[test]
+fn production_merge_timeout_default_exceeds_30s() {
+    use autobuild::forge::client::{DEFAULT_RPC_TIMEOUT, ForgeAdapterClient, PR_MERGE_RPC_TIMEOUT};
+
+    let tmp = init_temp_repo("main");
+    let root = tmp.path();
+    let (cfg, _, _) = forge_test_config(root, &[]);
+    let client = ForgeAdapterClient::for_config(root, &cfg).unwrap();
+    assert_eq!(client.merge_timeout(), PR_MERGE_RPC_TIMEOUT);
+    assert!(client.merge_timeout() > Duration::from_secs(30));
+    assert!(client.merge_timeout() > DEFAULT_RPC_TIMEOUT);
+    assert_eq!(PR_MERGE_RPC_TIMEOUT, ab_forge_protocol::PR_MERGE_TIMEOUT);
+    // The Service path `ab merge approve` uses does not override it in production.
+    let svc_client = svc(root, "director", None).forge_merge_client().unwrap();
+    assert_eq!(svc_client.merge_timeout(), PR_MERGE_RPC_TIMEOUT);
+}
+
+#[test]
+fn client_pr_merge_uses_its_own_timeout_not_the_default() {
+    use ab_forge_protocol::{PrGetParams, PrMergeParams, PrMergeStatus};
+    use autobuild::forge::client::ForgeAdapterClient;
+
+    let tmp = init_temp_repo("main");
+    let root = tmp.path();
+    let (cfg, state, _) = forge_test_config(root, &["--merge-respond-delay-ms", "3000"]);
+    seed_pr(&state, 42, "ab/feat", "aaaa");
+    let merged = ForgeAdapterClient::for_config(root, &cfg)
+        .unwrap()
+        .with_timeout(Duration::from_secs(2))
+        .with_merge_timeout(Duration::from_secs(20))
+        .pr_merge(&PrMergeParams {
+            pr_number: Some(42),
+            head_sha: "aaaa".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(merged.status, PrMergeStatus::Merged);
+
+    // Other methods keep the (short) session deadline.
+    let (cfg, _, _) = forge_test_config(root, &["--hang-method", "pr.get"]);
+    let err = ForgeAdapterClient::for_config(root, &cfg)
+        .unwrap()
+        .with_timeout(Duration::from_secs(2))
+        .with_merge_timeout(Duration::from_secs(20))
+        .pr_get(&PrGetParams {
+            pr_number: Some(42),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("timed out waiting for forge adapter"),
+        "{err:#}"
+    );
+}
+
+/// Acceptance 1 (scaled): `pr.merge` answering after the session default still lands.
+#[test]
+fn merge_approve_succeeds_when_pr_merge_outlasts_default_timeout() {
+    let (_tmp, root, _state, trace, _head) =
+        forge_build_with_pr(&["--merge-respond-delay-ms", "3000"]);
+    let res = svc(&root, "director", None)
+        .with_forge_rpc_timeouts(Duration::from_secs(2), Duration::from_secs(20))
+        .merge_approve_with("feat", &approve_opts(None, false, false))
+        .unwrap();
+    assert_eq!(res.path, "forge");
+    assert_eq!(res.outcome, "merged");
+    assert_eq!(traced_requests(&trace, "pr.merge").len(), 1);
+    let b = board(&root);
+    assert_eq!(
+        b.get_build_by_slug("feat").unwrap().unwrap().status,
+        "merged"
+    );
+    assert!(b.get_active_lease("merge:main").unwrap().is_none());
+}
+
+/// Acceptance 2: a `pr.merge` that outlives its bound is reported as "may have landed", leaves
+/// the build recoverable, and `ab merge complete` then finalizes it.
+#[test]
+fn merge_approve_pr_merge_timeout_says_may_have_landed_and_stays_recoverable() {
+    let (_tmp, root, _state, trace, _head) =
+        forge_build_with_pr(&["--merge-respond-delay-ms", "20000"]);
+    let before = board(&root).get_build_by_slug("feat").unwrap().unwrap();
+    let started = Instant::now();
+    let err = svc(&root, "director", None)
+        .with_forge_rpc_timeouts(Duration::from_secs(5), Duration::from_secs(1))
+        .merge_approve_with("feat", &approve_opts(None, false, false))
+        .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    let text = format!("{err:#}");
+    for needle in [
+        "may have landed",
+        "within 1s",
+        "ab merge complete feat",
+        "event.pr_merged",
+        "This attempt did not finalize",
+        "timed out waiting for forge adapter",
+    ] {
+        assert!(text.contains(needle), "missing {needle:?}: {text}");
+    }
+    assert!(!text.contains("--local"), "{text}");
+    assert!(!text.contains("forge outage"), "{text}");
+    assert_eq!(traced_requests(&trace, "pr.merge").len(), 1);
+
+    let b = board(&root);
+    let after = b.get_build_by_slug("feat").unwrap().unwrap();
+    assert_eq!(after.status, before.status);
+    assert_eq!(after.stage, before.stage);
+    assert!(journal_opt(&root, "feat").is_none());
+    assert!(Path::new(&after.worktree_path).exists());
+    run_git(&root, &["rev-parse", "--verify", &after.branch]);
+    let ticket_id = after.ticket_id.clone().unwrap();
+    assert_ne!(b.get_ticket(&ticket_id).unwrap().unwrap().status, "done");
+    assert!(b.get_active_lease("merge:main").unwrap().is_none());
+    assert_eq!(count_msgs(&root, "merges", "Merged `feat`"), 0);
+
+    // The fake landed the merge before stalling: `ab merge complete` confirms and finalizes.
+    let res = svc(&root, "director", None)
+        .merge_complete("feat", false)
+        .unwrap();
+    assert!(res.finalization_complete);
+    let b = board(&root);
+    assert_eq!(
+        b.get_build_by_slug("feat").unwrap().unwrap().status,
+        "merged"
+    );
+    assert_eq!(b.get_ticket(&ticket_id).unwrap().unwrap().status, "done");
+}
+
+/// `pr.merge` was never sent when `initialize` times out: keep the generic outage advice.
+#[test]
+fn initialize_timeout_during_merge_is_not_reported_as_may_have_landed() {
+    let (_tmp, root, _state, trace, _head) = forge_build_with_pr(&["--hang-method", "initialize"]);
+    let err = svc(&root, "director", None)
+        .with_forge_rpc_timeouts(Duration::from_secs(1), Duration::from_secs(20))
+        .merge_approve_with("feat", &approve_opts(None, false, false))
+        .unwrap_err();
+    let text = format!("{err:#}");
+    assert!(!text.contains("may have landed"), "{text}");
+    assert!(
+        text.contains("use `ab merge approve feat --local` to land locally during a forge outage"),
+        "{text}"
+    );
+    assert!(traced_requests(&trace, "pr.merge").is_empty());
+    assert!(
+        board(&root)
+            .get_active_lease("merge:main")
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// Real-bound acceptance regression: the fake answers `pr.merge` after 35s, past the old 30s
+/// bound, under the production defaults (no timeout override). Ignored because it takes ~36s;
+/// run it with
+/// `cargo test --test forge_adapter merge_approve_pr_merge_succeeds_after_35s_under_default_bound -- --ignored --exact --nocapture`.
+#[test]
+#[ignore = "takes ~36s; exercises the real production pr.merge bound"]
+fn merge_approve_pr_merge_succeeds_after_35s_under_default_bound() {
+    let (_tmp, root, _state, trace, _head) =
+        forge_build_with_pr(&["--merge-respond-delay-ms", "35000"]);
+    let started = Instant::now();
+    let res = svc(&root, "director", None)
+        .merge_approve_with("feat", &approve_opts(None, false, false))
+        .unwrap();
+    let elapsed = started.elapsed();
+    eprintln!("merge approve returned after {elapsed:?}");
+    assert!(elapsed >= Duration::from_secs(35), "{elapsed:?}");
+    assert_eq!(res.outcome, "merged");
+    assert_eq!(traced_requests(&trace, "pr.merge").len(), 1);
+    let b = board(&root);
+    assert_eq!(
+        b.get_build_by_slug("feat").unwrap().unwrap().status,
+        "merged"
+    );
+    assert!(b.get_active_lease("merge:main").unwrap().is_none());
+}
