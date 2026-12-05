@@ -34,7 +34,7 @@ use crate::supervisor::{SupervisorLogBuffer, SupervisorLogSink};
 use crate::board::Message;
 pub use app::{
     App, AppAction, BuildStatusInfo, BuildTreeRow, FeedItem, FeedModalFocus, FocusPane,
-    GanttWindow, HitRegions, StatusTone, ZoomPane, parse_frame_size, parse_key_sequence,
+    GanttWindow, HitRegions, StatusTone, parse_frame_size, parse_key_sequence,
 };
 use clipboard::{IngestJob, IngestWorker};
 use composer::DirectorDraft;
