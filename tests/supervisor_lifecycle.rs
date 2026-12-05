@@ -1378,3 +1378,195 @@ fn ab_up_drain_with_stuck_db_returns_by_the_deadline_keeping_the_lease() {
     assert_eq!(write, 0, "stale write lease released");
     next.shutdown_signal().trigger(CancelReason::Shutdown);
 }
+
+/// Process start time (`/proc/<pid>/stat` field 22), if the process exists.
+#[cfg(target_os = "linux")]
+fn starttime(pid: i32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+/// SIGKILLs every recorded orphan on drop (only while its start time still matches), so the
+/// real SIGKILL test never leaks processes, whatever path it takes.
+#[cfg(target_os = "linux")]
+struct OrphanGuard(Vec<(i32, Option<u64>)>);
+
+#[cfg(target_os = "linux")]
+impl Drop for OrphanGuard {
+    fn drop(&mut self) {
+        for (pid, start) in &self.0 {
+            if start.is_some() && starttime(*pid) == *start {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .status();
+            }
+        }
+    }
+}
+
+/// #736 §B4 `crash_restart_no_overlapping_writer` (coder form): SIGKILL `ab up` while a coder
+/// turn has a live grandchild and an active writer loop. PDEATHSIG kills the leader; the
+/// descendants survive. The next startup kills them before any dispatch, finalizes the turn
+/// `interrupted`/`orphaned`, and the successor observes no overlapping writer.
+#[cfg(target_os = "linux")]
+#[test]
+fn crash_restart_no_overlapping_writer() {
+    let repo = TempDir::new().unwrap();
+    let side = TempDir::new().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let dir = side.path();
+    let d = dir.display();
+    let script = dir.join("fake.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$AB_ROLE\" != coder ]; then cat >/dev/null; exit 0; fi\n\
+             cat >/dev/null\n\
+             if [ -f {d}/coder.ready ]; then\n\
+               o=0; for p in $(cat {d}/coder.ready); do [ -d /proc/$p ] && ! grep -q '^[0-9]* ([^)]*) [ZX]' /proc/$p/stat 2>/dev/null && o=1; done\n\
+               echo \"overlap=$o\" > {d}/probe.tmp && mv {d}/probe.tmp {d}/probe\n\
+               exit 0\n\
+             fi\n\
+             sleep 1000 &\nS=$!\n\
+             (while :; do echo x >> {d}/writer.log; sleep 0.05; done) &\nW=$!\n\
+             echo \"$$ $S $W\" > {d}/coder.tmp && mv {d}/coder.tmp {d}/coder.ready\n\
+             wait\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    init_repo(
+        &root,
+        &format!(
+            "base_branch = \"main-v2\"\n\n[director]\nmode = \"interactive\"\n\n[runtime]\nturn_timeout_seconds = 300\npoll_interval_ms = 50\n\n[roles.default]\nrunner = \"cmd:{}\"\n",
+            script.display()
+        ),
+    );
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let ticket = director.ticket_create("K", "k", "ready", None).unwrap();
+    director
+        .build_start(&ticket.id, Some("crash"), None)
+        .unwrap();
+    let job = director
+        .spawn_specialist("coder", "work", None, Some("crash"), false)
+        .unwrap();
+    let db = board_db_path(&root);
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ab"));
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AB_")) {
+        cmd.env_remove(k);
+    }
+    let mut child = cmd
+        .current_dir(&root)
+        .env("AB_REPO_ROOT", &root)
+        .args(["up", "--no-ui"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let ready = wait_for(&dir.join("coder.ready"), Duration::from_secs(60));
+    let pids: Vec<i32> = ready
+        .split_whitespace()
+        .map(|p| p.parse().unwrap())
+        .collect();
+    let _guard = OrphanGuard(pids.iter().map(|p| (*p, starttime(*p))).collect());
+    let (leader, descendants) = (pids[0], &pids[1..]);
+
+    // SIGKILL `ab up` and reap it.
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let t0 = Instant::now();
+    while !proc_dead(leader) && t0.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        proc_dead(leader),
+        "PDEATHSIG regression: the leader survived"
+    );
+    for pid in descendants {
+        assert!(
+            !proc_dead(*pid),
+            "descendant {pid} should survive the crash"
+        );
+    }
+    let log = dir.join("writer.log");
+    let size = || fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+    let s0 = size();
+    thread::sleep(Duration::from_millis(300));
+    assert!(size() > s0, "an active orphan writer");
+
+    // Restart: startup reconciles before any dispatch.
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    sup.startup().unwrap();
+    let b = Board::open_and_init(&db).unwrap();
+    let (turn_id, outcome, cause, hold): (String, Option<String>, Option<String>, Option<String>) =
+        b.conn()
+            .query_row(
+                "SELECT t.id, t.outcome, t.outcome_cause, t.reconcile_hold FROM specialist_jobs j
+                 JOIN turn_runs t ON t.id = j.turn_id WHERE j.id = ?1",
+                [&job.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+    if let Some(reason) = hold.as_deref() {
+        // Same documented residual risk as the CP4 test (#1012): accept only that reason.
+        assert!(
+            reason
+                .split("; ")
+                .all(|r| r.contains(": environ: Permission denied")),
+            "unexpected hold: {reason}"
+        );
+        eprintln!("held by an unrelated non-dumpable process (fail closed): {reason}");
+        for pid in descendants {
+            assert!(!proc_dead(*pid), "a held turn is never signalled");
+        }
+        return;
+    }
+    for pid in &pids {
+        assert!(proc_dead(*pid), "pid {pid} survived reconciliation");
+    }
+    let s1 = size();
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(size(), s1, "the orphan writer is gone");
+    assert_eq!(outcome.as_deref(), Some("interrupted"));
+    assert_eq!(cause.as_deref(), Some("orphaned"));
+    let transcript = fs::read_to_string(
+        root.join(".autobuild/artifacts")
+            .join(format!("runs/{turn_id}.log")),
+    )
+    .unwrap();
+    assert!(transcript.contains("interrupted: orphaned"));
+    let write: i64 = b
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM leases WHERE resource = 'worktree-write:crash' AND holder = ?1",
+            [&job.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(write, 0);
+
+    // The successor runs only now and sees no old PID alive.
+    let t0 = Instant::now();
+    while !dir.join("probe").exists() {
+        sup.tick_once().unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "successor never ran"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        fs::read_to_string(dir.join("probe")).unwrap().trim(),
+        "overlap=0"
+    );
+    sup.shutdown_signal().trigger(CancelReason::Shutdown);
+}
