@@ -278,6 +278,31 @@ When `[forge].provider != "local"` and `<target_branch>` is not an active local 
 - `GitHubTransport` trait (REST `2022-11-28` + GraphQL, `If-None-Match` / `304 Not Modified`, `Link` pagination, typed `GitHubApiError`) with production HTTP client and in-memory fake transport for fast offline tests.
 - Primary (`X-RateLimit-Remaining`, `X-RateLimit-Reset`) and secondary (`Retry-After`, 403/429 secondary limit bodies) rate-limit cooldown tracking.
 
+Implementation notes (`crates/ab-github`):
+- **Workspace placement:** listed in the root `members` and `default-members` (so root `cargo fmt`/`clippy`/`test` cover it) but absent from every core `autobuild` dependency table; `tests/workspace_boundaries.rs` enforces this.
+- **HTTP stack:** blocking, synchronous `ureq` 3 over rustls with the *ring* crypto provider and compiled-in webpki roots. There is no OpenSSL, `native-tls` or aws-lc, so static musl and macOS builds need no cmake. The transport honors `HTTPS_PROXY`/`NO_PROXY`, never follows redirects (so a token is never forwarded), and uses a 10s connect timeout, a 60s overall timeout and a 32 MiB body cap. The client API is `Send + Sync` with no async runtime.
+- **API base override:** `AB_GITHUB_API_BASE` (tests and mock servers only) must be `https://host[:port]`, or `http://` to a loopback host (`127.0.0.1`, `localhost`, `[::1]`). It may not carry userinfo, a path, a query or a fragment. Absolute request and `Link` URLs must share its scheme, host and port, otherwise they are refused before sending. Only github.com is supported; GitHub Enterprise hosts and path-prefixed API bases are rejected (`[OPEN]` future work).
+- **Credentials:** `GITHUB_TOKEN` and `GH_TOKEN` are re-read on every call, and empty values are ignored. `gh auth token` runs single-flight: concurrent callers share one exec, and a failed lookup is suppressed for 60s, measured from when it completed.
+  - "Single refresh retry" means at most one forced `gh auth token` re-exec per stale credential generation and at most one resend per request.
+  - A 401 for an older generation reuses the newer published credential instead of re-executing `gh`.
+  - If the forced refresh returns the identical token, the resend is skipped, since it would certainly 401 again.
+  - Env-sourced credentials are never refreshed.
+- **Sanitization guarantee:** public `ab-github` errors and diagnostics never contain subprocess output, override or remote-URL text (only a validated host), `io::Error` messages, or any known credential.
+  - The known credentials are the request's token(s), both env tokens, and the last four gh-issued tokens.
+  - Upstream free text is scrubbed of known credentials (ASCII case-insensitive), GitHub token shapes and URL userinfo, and only then truncated.
+  - Typed fields that pass an allowlist (request ID, rate-limit resource, GraphQL error type, documentation URL, numeric rate-limit headers) are additionally checked against every known credential (case-insensitive) and GitHub token shapes, and are dropped on a match.
+  - GraphQL partial data is scrubbed recursively and elided from `Debug`.
+  - Rate-limit cooldowns carry structured causes only.
+- **Rate limits:** cooldown classification, applied in order:
+  1. A 403/429 with `Retry-After` is a global secondary cooldown.
+  2. A 403/429 with `X-RateLimit-Remaining: 0` and `X-RateLimit-Reset` is a per-scope primary cooldown until the reset.
+  3. A 403/429 with a "secondary rate limit"/"abuse" body, or a bare 429, is a secondary cooldown with exponential backoff (60s doubling, capped at 15 min).
+  4. A successful response with zero remaining quota stays successful but opens a pre-emptive primary cooldown.
+  5. Any other 403 is a plain permission error.
+
+  GraphQL `RATE_LIMITED` errors open a primary cooldown on the `graphql` scope. During a cooldown, requests are refused locally without touching the network. **The client never sleeps:** it queues `Entered`/`Extended`/`Cleared` transitions for adapters' `event.diagnostic`s, and adapters decide when to pause polling.
+- **Test support:** the `test-support` feature exposes `ab_github::testing` (`FakeGitHubTransport`, `ManualClock`, `FakeCommandRunner`, `GatedCommandRunner`, `Gate`, `assert_no_secret`) for adapters' dev-dependencies. It adds no dependencies.
+
 ### 6.2 Conditional ETag Polling & Event Synthesis (`ab-forge-github`)
 Inside `ab-forge-github`, `watch.start` runs a background polling loop at `poll_interval_seconds` scoped strictly to the `tracked` active builds list (consuming **zero** GitHub requests when no builds are active):
 

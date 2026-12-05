@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "crates/ab-ticket-protocol"]
-default-members = [".", "crates/ab-ticket-protocol"]
+members = [".", "crates/ab-github", "crates/ab-ticket-protocol"]
+default-members = [".", "crates/ab-github", "crates/ab-ticket-protocol"]
 
 [package]
 name = "autobuild"

@@ -246,6 +246,7 @@ When a ticket transitions into eligible **`ready`** state (either via `ab ticket
 ### 5.1 Repository Resolution & Authentication
 - **Repository:** `[tickets.github].repo` (`owner/name`) if set; otherwise inferred from `git remote get-url origin` (supporting HTTPS and SSH GitHub URLs). Non-GitHub remotes fail clearly during `initialize` / `ticket.validate`.
 - **Credential precedence:** `GITHUB_TOKEN` → `GH_TOKEN` → `gh auth token` (invoked lazily with a 60s miss TTL and refreshed once on `401 Unauthorized`). Tokens are never stored in `autobuild.toml`.
+- **Shared transport details:** the HTTP stack, `AB_GITHUB_API_BASE` test override, single-flight credential refresh, sanitization guarantee and rate-limit cooldown rules live in `crates/ab-github` and are specified once in [`design/forge.md`](forge.md) §6.1.
 - **Fail-closed permission checks:**
   - `ticket.validate` verifies: valid GitHub repo, issues enabled, readable/writable token, authenticated user holds `triage`/`push`/`maintain`/`admin` role (required to modify labels/assignees), `create_labels` / `ready_labels` contain no reserved names, and `ready_assignee` / `create_assignee` resolve to assignable repository users.
   - Because GitHub silently ignores label or assignee writes from under-privileged tokens, `ticket.create` and `ticket.update` verify that written labels and assignees actually appear on the returned issue, failing with `-32004` (`auth_or_permission`) if GitHub dropped them.
