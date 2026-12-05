@@ -4,6 +4,14 @@
 Uses only Python 3 standard library modules and exercises cross-language JSON-RPC 2.0
 NDJSON interoperability over stdin/stdout (with stderr for diagnostics).
 Exits cleanly on `shutdown` OR `stdin` EOF.
+
+`--events-file PATH` is polled during `watch` and each NDJSON line is acted on (emit a
+notification, simulate a crash, etc.). By default every adapter process reads it from byte 0,
+so a restarted adapter replays every event. Pass `--events-cursor-file PATH` to give the events
+file consume-once (queue) semantics across adapter restarts: only complete (newline-terminated)
+lines are read, and the byte offset just past each line is persisted atomically to the cursor
+file *before* the event is acted on, so e.g. a `crash` event is never replayed by the restarted
+adapter. Cursor persistence failures abort the adapter instead of executing the event.
 """
 
 import argparse
@@ -51,6 +59,44 @@ def append_trace(trace_file, entry):
             f.flush()
         finally:
             fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+
+def read_events_cursor(cursor_file) -> int:
+    try:
+        with open(cursor_file, "r", encoding="utf-8") as f:
+            raw = f.read().strip()
+    except FileNotFoundError:
+        return 0
+    return int(raw) if raw else 0
+
+
+def write_events_cursor(cursor_file, offset: int):
+    # Atomic replace so a crash mid-write never leaves a torn cursor. Errors propagate: the
+    # caller must not act on an event whose consumption was not durably recorded.
+    tmp = f"{cursor_file}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(f"{offset}\n")
+        f.flush()
+    os.replace(tmp, cursor_file)
+
+
+def read_complete_event_lines(events_file, offset: int):
+    """Return [(line_bytes, end_offset)] for complete lines starting at `offset`."""
+    try:
+        with open(events_file, "rb") as ef:
+            ef.seek(offset)
+            data = ef.read()
+    except OSError:
+        return []
+    out = []
+    pos = 0
+    while True:
+        nl = data.find(b"\n", pos)
+        if nl < 0:
+            break  # Partial trailing line (writer mid-append): pick it up on the next poll.
+        out.append((data[pos:nl], offset + nl + 1))
+        pos = nl + 1
+    return out
 
 
 def format_ts(seq: int) -> str:
@@ -147,6 +193,14 @@ def main():
     parser = argparse.ArgumentParser(description="Fake stdio NDJSON ticket adapter")
     parser.add_argument("--state-file", required=True)
     parser.add_argument("--events-file", default=None)
+    parser.add_argument(
+        "--events-cursor-file",
+        default=None,
+        help=(
+            "Persist the --events-file byte offset here (atomically, before acting on each "
+            "event) so restarted adapters resume instead of replaying consumed events."
+        ),
+    )
     parser.add_argument("--trace-file", default=None)
     parser.add_argument("--name", default="fake")
     parser.add_argument("--version", default="0.1.0")
@@ -239,19 +293,35 @@ def main():
             sys.stderr.flush()
             os._exit(42)
 
-        offset = 0
+        cursor_file = args.events_cursor_file
+        offset = read_events_cursor(cursor_file) if cursor_file else 0
         while not stop_watch_event.is_set():
             if args.events_file and os.path.exists(args.events_file):
-                try:
-                    with open(args.events_file, "r", encoding="utf-8") as ef:
-                        ef.seek(offset)
-                        lines = ef.readlines()
-                        offset = ef.tell()
-                except OSError:
-                    lines = []
-                for raw in lines:
+                if cursor_file:
+                    # Consume-once mode: complete lines only, each with its end offset.
+                    entries = read_complete_event_lines(args.events_file, offset)
+                else:
+                    try:
+                        with open(args.events_file, "r", encoding="utf-8") as ef:
+                            ef.seek(offset)
+                            lines = ef.readlines()
+                            offset = ef.tell()
+                    except OSError:
+                        lines = []
+                    entries = [(raw, None) for raw in lines]
+                for raw, end_offset in entries:
                     if stop_watch_event.is_set():
                         return
+                    if cursor_file:
+                        # Commit consumption BEFORE acting (e.g. before a simulated crash).
+                        try:
+                            write_events_cursor(cursor_file, end_offset)
+                        except OSError as e:
+                            sys.stderr.write(f"fake-adapter FATAL: events cursor persist failed: {e}\n")
+                            sys.stderr.flush()
+                            os._exit(70)
+                        offset = end_offset
+                        raw = raw.decode("utf-8")
                     line = raw.strip()
                     if not line:
                         continue
