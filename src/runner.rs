@@ -70,6 +70,48 @@ pub struct TurnOutput {
     pub shutdown_interrupted: bool,
 }
 
+/// Typed shutdown attribution carried on a [`run_headless_turn`] error (the `Err` counterpart of
+/// [`TurnOutput::shutdown_interrupted`]). It is attached by the runner itself, never inferred
+/// from the registry's later state:
+/// - a launch refused because the registry was already closing is always marked;
+/// - an error after the turn ran is marked only when supervisor shutdown had already begun at
+///   the moment the leader's exit (or its kill on that failure) was observed.
+///
+/// A failure observed before shutdown began stays unmarked even if shutdown starts during the
+/// bounded cleanup before the error is returned, so it keeps its normal failure semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnInterruptedByShutdown;
+
+impl std::fmt::Display for TurnInterruptedByShutdown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("turn interrupted by supervisor shutdown")
+    }
+}
+
+impl std::error::Error for TurnInterruptedByShutdown {}
+
+/// `true` when a [`run_headless_turn`] error carries [`TurnInterruptedByShutdown`].
+pub fn is_shutdown_interruption(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<TurnInterruptedByShutdown>().is_some()
+}
+
+/// Attaches [`TurnInterruptedByShutdown`] to `err` when `interrupted`.
+fn attribute_shutdown(err: anyhow::Error, interrupted: bool) -> anyhow::Error {
+    if interrupted {
+        err.context(TurnInterruptedByShutdown)
+    } else {
+        err
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only injection point run right after the runner captured its shutdown attribution
+    /// (the leader's exit or kill was observed), before bounded cleanup and return.
+    static AFTER_EXIT_OBSERVED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub fn prepend_self_to_path() -> String {
     let existing = std::env::var("PATH").unwrap_or_default();
     if let Ok(exe) = std::env::current_exe()
@@ -514,12 +556,12 @@ fn run_headless_turn_with_writer<W: Write + Send + 'static>(
                 now_rfc3339()
             );
             let _ = sink_close(&sink, Some(footer.as_bytes()));
-            return Err(anyhow!(shutdown)).with_context(|| {
-                format!(
-                    "failed to launch runner `{}` for actor `{}`",
-                    req.runner.runner, req.actor
-                )
-            });
+            // A launch refused by a closing registry is explicitly a shutdown interruption.
+            let err = anyhow!(shutdown).context(format!(
+                "failed to launch runner `{}` for actor `{}`",
+                req.runner.runner, req.actor
+            ));
+            return Err(attribute_shutdown(err, true));
         }
     };
 
@@ -644,7 +686,12 @@ fn run_headless_turn_with_writer<W: Write + Send + 'static>(
 
     // Shutdown attribution is decided at the moment the leader's exit (or its kill) is observed:
     // a leader that exited before `begin_shutdown` keeps its ordinary failure semantics.
+    // The same attribution is carried on every error returned below.
     let shutdown_at_exit = proc.shutdown_since().is_some();
+    #[cfg(test)]
+    if let Some(hook) = AFTER_EXIT_OBSERVED.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
 
     // Bounded pipe drain. After a group kill, readers get a short grace. After a normal leader
     // exit, descendants may still hold the pipes: wait for EOF only until the turn deadline (or,
@@ -692,7 +739,7 @@ fn run_headless_turn_with_writer<W: Write + Send + 'static>(
 
     let close_without_footer = |e: anyhow::Error| -> Result<TurnOutput> {
         let _ = sink_close(&sink, None);
-        Err(e)
+        Err(attribute_shutdown(e, shutdown_at_exit))
     };
     if reader_panic {
         return close_without_footer(anyhow!("transcript reader thread panicked"));
@@ -743,7 +790,8 @@ fn run_headless_turn_with_writer<W: Write + Send + 'static>(
         "{FOOTER_MARKER}\nexit_code: {exit_code} timed_out={timed_out} duration_ms={duration_ms}{drain_note}\nended: {}\n",
         now_rfc3339()
     );
-    sink_close(&sink, Some(footer.as_bytes()))?;
+    sink_close(&sink, Some(footer.as_bytes()))
+        .map_err(|e| attribute_shutdown(e, shutdown_at_exit))?;
 
     let stdout_str = stdout_tail
         .lock()
@@ -3745,9 +3793,115 @@ echo "OK:${{#p_arg}}"
         registry.begin_shutdown();
         let mut req = sh_req(tmp.path(), "trn_sd_ok", "exit 0".into(), 30);
         req.process_registry = Some(Arc::clone(&registry));
-        // Registration is refused once closing, so the launch itself errors (the supervisor maps
-        // an Err while the registry is closing to "interrupted").
-        assert!(run_headless_turn(&req).is_err());
+        // Registration is refused once closing: the launch errors and is explicitly marked.
+        let err = run_headless_turn(&req).unwrap_err();
+        assert!(is_shutdown_interruption(&err), "{err:#}");
+    }
+
+    /// Writer that accepts the transcript header, then fails every chunk write. With
+    /// `shutdown_on_fail`, it begins registry shutdown before failing (failure after shutdown).
+    struct ShutdownAwareFailingWriter {
+        header_written: bool,
+        shutdown_on_fail: Option<Arc<TurnProcessRegistry>>,
+    }
+
+    impl Write for ShutdownAwareFailingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if !self.header_written {
+                self.header_written = true;
+                return Ok(buf.len());
+            }
+            if let Some(reg) = &self.shutdown_on_fail {
+                reg.begin_shutdown();
+            }
+            Err(std::io::Error::other("simulated transcript EPIPE"))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn run_with_failing_transcript(
+        turn_id: &str,
+        registry: &Arc<TurnProcessRegistry>,
+        shutdown_on_fail: bool,
+    ) -> anyhow::Error {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut req = sh_req(
+            tmp.path(),
+            turn_id,
+            "echo EARLY_OUTPUT; exec sleep 30".into(),
+            30,
+        );
+        req.process_registry = Some(Arc::clone(registry));
+        let mut cmd = build_headless_command(&req.runner, &req.prompt).unwrap();
+        cmd.current_dir(&req.workdir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(req.timeout_seconds);
+        let writer = ShutdownAwareFailingWriter {
+            header_written: false,
+            shutdown_on_fail: shutdown_on_fail.then(|| Arc::clone(registry)),
+        };
+        let err = run_headless_turn_with_writer(
+            &req,
+            cmd,
+            started,
+            deadline,
+            format!("runs/{turn_id}.log"),
+            writer,
+        )
+        .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "transcript failure did not abort promptly: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            format!("{err:#}").contains("simulated transcript EPIPE"),
+            "{err:#}"
+        );
+        assert!(registry.is_empty(), "turn deregistered");
+        err
+    }
+
+    /// #797: `Err` results carry shutdown attribution captured when the failure (the leader's
+    /// kill) was observed, never inferred from the registry's state at return time.
+    #[cfg(unix)]
+    #[test]
+    fn err_shutdown_attribution_is_captured_when_failure_is_observed() {
+        // (a) Transcript I/O failure observed BEFORE shutdown; shutdown begins during the bounded
+        // cleanup (deterministic injection point right after attribution was captured). The
+        // registry is closing when the Err returns, but the error must stay unmarked.
+        let registry = TurnProcessRegistry::new();
+        let r = Arc::clone(&registry);
+        AFTER_EXIT_OBSERVED.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                assert!(!r.is_closing(), "failure observed before shutdown");
+                r.begin_shutdown();
+            }));
+        });
+        let err = run_with_failing_transcript("trn_err_pre_sd", &registry, false);
+        assert!(
+            AFTER_EXIT_OBSERVED.with(|h| h.borrow().is_none()),
+            "injection point reached"
+        );
+        assert!(
+            registry.is_closing(),
+            "shutdown began before the Err returned"
+        );
+        assert!(
+            !is_shutdown_interruption(&err),
+            "a pre-shutdown failure keeps its failure semantics: {err:#}"
+        );
+
+        // (b) The transcript failure is observed only after shutdown began: marked.
+        let registry = TurnProcessRegistry::new();
+        let err = run_with_failing_transcript("trn_err_post_sd", &registry, true);
+        assert!(is_shutdown_interruption(&err), "{err:#}");
     }
 
     #[cfg(unix)]

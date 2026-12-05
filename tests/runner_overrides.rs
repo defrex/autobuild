@@ -2395,6 +2395,173 @@ fn shutdown_during_lead_turn_requeues_without_escalation() {
     assert_eq!(open_turn_runs(&board), 0);
 }
 
+// --- #797: shutdown attribution on runner errors is typed, not inferred ---------------------
+
+fn turn_count(board: &Board, actor: &str) -> i64 {
+    board
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM turn_runs WHERE actor = ?1",
+            [actor],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// Begins registry shutdown (without the teardown loop), ticks until exactly one `actor` turn
+/// has launched, then waits for its worker to record the outcome. No further ticks run, so a
+/// requeued wake is never re-dispatched.
+fn launch_one_turn_while_closing(sup: &mut Supervisor, root: &Path, actor: &str) {
+    sup.process_registry().begin_shutdown();
+    let board = open_board(root);
+    let start = Instant::now();
+    while turn_count(&board, actor) == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "`{actor}` turn never launched"
+        );
+        sup.tick_once().unwrap();
+        thread::sleep(Duration::from_millis(20));
+    }
+    wait_workers_done(sup);
+    assert_eq!(turn_count(&board, actor), 1);
+    assert_eq!(open_turn_runs(&board), 0, "turn run closed");
+    assert!(sup.process_registry().is_empty());
+}
+
+fn lead_repo(lead_runner: &str, slug: &str) -> (TempDir, std::path::PathBuf) {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    write_config(
+        &root,
+        &format!("{BASE_CONFIG}[roles.lead]\nrunner = '{lead_runner}'\n"),
+    );
+    let director = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+    director.init(false).unwrap();
+    let t = director.ticket_create("Sd", "Spec", "ready", None).unwrap();
+    director.build_start(&t.id, Some(slug), None).unwrap();
+    (tmp, root)
+}
+
+/// #797 (a): an ordinary launch error is a real failure even when it returns while the registry
+/// is closing. The supervisor must not reclassify it from the registry's state: the Director
+/// primary still fails over and the Lead still escalates (no silent requeue).
+#[cfg(unix)]
+#[test]
+fn launch_error_returned_while_registry_closing_still_fails_over_and_escalates() {
+    // Director primary: FailedOver to the configured fallback.
+    let side = TempDir::new().unwrap();
+    let fb_ran = side.path().join("fb_ran");
+    let (_tmp, root, user) = setup_repo(&reactive_config(
+        "cmd:/nonexistent/autobuild-missing-director-797",
+        Some(&format!("sh:cat >/dev/null; touch {}", fb_ran.display())),
+        "fallback_cooldown_seconds = 900",
+    ));
+    user.msg_post("general", "@director launch-error-797", None, &[])
+        .unwrap();
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    launch_one_turn_while_closing(&mut sup, &root, "director");
+    let board = open_board(&root);
+    let turns = director_turns(&board);
+    assert_eq!(turns[0].exit_code, Some(-1), "{turns:?}");
+    let rows = board.list_runner_overrides(true).unwrap();
+    assert_eq!(rows.len(), 1, "FailedOver pending row written: {rows:?}");
+    assert_eq!(rows[0].scope, "director");
+    assert!(
+        rows[0].activated_at.is_none(),
+        "pending until fallback launch"
+    );
+    let notices = general_system_notices(&board);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("Director failing over to")),
+        "{notices:?}"
+    );
+    assert!(!fb_ran.exists(), "no further dispatch after shutdown");
+
+    // Lead: escalated to the Director; its wakes are consumed, not silently requeued.
+    let (_tmp, root) = lead_repo("cmd:/nonexistent/autobuild-missing-lead-797", "sdle");
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    launch_one_turn_while_closing(&mut sup, &root, "lead:sdle");
+    let board = open_board(&root);
+    let esc = escalations(&board);
+    assert_eq!(esc.len(), 1, "{esc:?}");
+    assert!(esc[0].contains("launch error"), "{}", esc[0]);
+    assert!(
+        wakes(&board, "director")
+            .iter()
+            .any(|(reason, _)| reason == "lead_turn_failed")
+    );
+    assert!(
+        wakes(&board, "lead:sdle")
+            .iter()
+            .all(|(_, status)| status == "done"),
+        "{:?}",
+        wakes(&board, "lead:sdle")
+    );
+    assert!(board.get_active_lease("turn:lead:sdle").unwrap().is_none());
+}
+
+/// #797 (b): a launch the closing registry refuses is explicitly marked as a shutdown
+/// interruption and requeued via `turn_interrupted_by_shutdown`, for Director and Lead alike.
+#[cfg(unix)]
+#[test]
+fn launch_refused_by_closing_registry_requeues_as_shutdown_interruption() {
+    let side = TempDir::new().unwrap();
+    let ran = side.path().join("ran");
+    let fb_ran = side.path().join("fb_ran");
+    let (_tmp, root, user) = setup_repo(&reactive_config(
+        &format!("sh:cat >/dev/null; touch {}", ran.display()),
+        Some(&format!("sh:cat >/dev/null; touch {}", fb_ran.display())),
+        "fallback_cooldown_seconds = 900",
+    ));
+    user.msg_post("general", "@director refused-797", None, &[])
+        .unwrap();
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    launch_one_turn_while_closing(&mut sup, &root, "director");
+    let board = open_board(&root);
+    assert!(
+        board.list_runner_overrides(true).unwrap().is_empty(),
+        "no FailedOver row"
+    );
+    assert!(board.director_fallback_hold().unwrap().is_none());
+    assert!(pending_director_timers(&board).is_empty());
+    assert!(
+        general_system_notices(&board).is_empty(),
+        "{:?}",
+        general_system_notices(&board)
+    );
+    assert!(all_pending(&wakes(&board, "director")), "wakes requeued");
+    assert!(board.get_active_lease("turn:director").unwrap().is_none());
+    assert_eq!(board.get_cursor("director", "general").unwrap(), 0);
+    assert!(
+        !ran.exists() && !fb_ran.exists(),
+        "refused launch never ran"
+    );
+
+    let lead_ran = side.path().join("lead_ran");
+    let (_tmp, root) = lead_repo(
+        &format!("sh:cat >/dev/null; touch {}", lead_ran.display()),
+        "sdlr",
+    );
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    launch_one_turn_while_closing(&mut sup, &root, "lead:sdlr");
+    let board = open_board(&root);
+    assert!(escalations(&board).is_empty(), "{:?}", escalations(&board));
+    assert!(
+        !wakes(&board, "director")
+            .iter()
+            .any(|(reason, _)| reason == "lead_turn_failed")
+    );
+    assert!(
+        all_pending(&wakes(&board, "lead:sdlr")),
+        "lead wake requeued"
+    );
+    assert!(board.get_active_lease("turn:lead:sdlr").unwrap().is_none());
+    assert!(!lead_ran.exists(), "refused launch never ran");
+}
+
 /// G2: SIGTERM to a real `ab up --no-tui` takes the same teardown and G1 path as Ctrl-C.
 #[cfg(unix)]
 #[test]

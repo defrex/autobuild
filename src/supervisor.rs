@@ -23,7 +23,7 @@ use crate::config::{
 use crate::process::TurnProcessRegistry;
 use crate::runner::{
     TurnOutput, TurnRequest, compose_lead_prompt, compose_reactive_director_prompt,
-    compose_specialist_prompt, run_headless_turn,
+    compose_specialist_prompt, is_shutdown_interruption, run_headless_turn,
 };
 use crate::runner_overrides::EffectiveRunner;
 use crate::stream::{
@@ -1105,10 +1105,9 @@ impl Supervisor {
         let repo_root = self.repo_root.clone();
         let timeout_seconds = req.timeout_seconds;
         let slug = build.slug.clone();
-        let registry = Arc::clone(&self.process_registry);
         thread::spawn(move || {
             let res = run_headless_turn(&req);
-            let interrupted = shutdown_interrupted(&res, &registry);
+            let interrupted = shutdown_interrupted(&res);
             match Board::open_and_init(&db_path_clone) {
                 Ok(mut b) if interrupted => record_shutdown_interruption(
                     &mut b,
@@ -1337,10 +1336,9 @@ impl Supervisor {
         // [D6] In-flight turns keep the fallback/cooldown they launched with.
         let fallback = self.config.director.fallback.clone();
         let cooldown_seconds = self.config.director.fallback_cooldown_seconds;
-        let registry = Arc::clone(&self.process_registry);
         thread::spawn(move || {
             let res = run_headless_turn(&req);
-            let interrupted = shutdown_interrupted(&res, &registry);
+            let interrupted = shutdown_interrupted(&res);
             match Board::open_and_init(&db_path_clone) {
                 Ok(mut b) if interrupted => record_shutdown_interruption(
                     &mut b,
@@ -1807,13 +1805,16 @@ fn run_ticket_watch_loop(
 }
 
 /// `true` when a coordinator turn was interrupted by supervisor shutdown rather than failing on
-/// its own: the runner observed the leader's exit (or kill) after `begin_shutdown`, or the launch
-/// itself errored while the registry was closing. Exit `-1` alone never qualifies, so a crash
-/// before shutdown still fails over / escalates.
-fn shutdown_interrupted(res: &Result<TurnOutput>, registry: &TurnProcessRegistry) -> bool {
+/// its own. Uses only the runner's typed attribution, captured when the leader's exit (or kill)
+/// was observed or when a closing registry refused the launch: [`TurnOutput::shutdown_interrupted`]
+/// for `Ok`, [`TurnInterruptedByShutdown`](crate::runner::TurnInterruptedByShutdown) for `Err`.
+/// The registry's state after the runner returned is never consulted, so a failure observed
+/// before shutdown began (even one whose bounded cleanup outlived `begin_shutdown`) still fails
+/// over / escalates. Exit `-1` alone never qualifies.
+fn shutdown_interrupted(res: &Result<TurnOutput>) -> bool {
     match res {
         Ok(out) => out.shutdown_interrupted,
-        Err(_) => registry.is_closing(),
+        Err(err) => is_shutdown_interruption(err),
     }
 }
 
