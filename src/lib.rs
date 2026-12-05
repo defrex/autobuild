@@ -5,6 +5,7 @@ pub mod fixtures;
 pub mod git;
 pub(crate) mod proc_group;
 pub mod process;
+pub mod resume;
 pub mod runner;
 pub mod runner_overrides;
 pub mod service;

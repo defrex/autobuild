@@ -26,7 +26,7 @@ use crate::config::{
 };
 use crate::process::TurnProcessRegistry;
 use crate::runner::{
-    CancelReason, TurnControl, TurnOutput, TurnRequest, adapter_supports_resume,
+    CancelReason, LaunchMode, TurnControl, TurnOutput, TurnRequest, adapter_supports_resume,
     compose_lead_prompt, compose_reactive_director_prompt, compose_specialist_prompt,
     fresh_launch_mode, is_shutdown_interruption, run_headless_turn_with,
 };
@@ -1092,23 +1092,66 @@ impl Supervisor {
 
         let ch = build_channel_id(slug);
         let cursor = board.get_cursor(&target, &ch)?;
-        let raw_unread = board.read_messages(Some(&ch), None, Some(cursor), 100)?;
-        let last_seen = raw_unread.last().map(|m| m.id).unwrap_or(cursor);
-        let unread: Vec<_> = raw_unread
-            .into_iter()
-            .filter(|m| m.author != target)
-            .collect();
         let cross_channel_msgs = board.cross_channel_wake_messages(&claimed, &target, &[&ch])?;
-        let channel = board.get_channel(&ch)?;
-        let jobs = board.list_specialist_jobs(Some(&build.id), None)?;
-        let prompt = match compose_lead_prompt(
-            &self.repo_root,
-            &build,
-            channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
-            &unread,
-            &cross_channel_msgs,
-            &jobs,
-        ) {
+        let runner_cfg = self.config.resolve_role("lead");
+        let resume_ctx = self.resume_context(&runner_cfg, Path::new(&build.worktree_path));
+        let resume_plan = crate::resume::coordinator_resume_plan(board, &target, &resume_ctx)?;
+        let turn_id = new_turn_id();
+        let transcript_rel = turn_transcript_rel_path(&turn_id);
+
+        let (composed, delivery, mode) = match resume_plan {
+            Ok(plan) => {
+                let since = crate::resume::delta_since(cursor, &plan.prev_delivery, &ch);
+                let raw = board.read_messages(Some(&ch), None, Some(since), 100)?;
+                let mut delivery = plan.prev_delivery.clone();
+                delivery.set_through(&ch, raw.last().map(|m| m.id).unwrap_or(since));
+                let delta: Vec<_> = raw.into_iter().filter(|m| m.author != target).collect();
+                let (already, new_cross): (Vec<_>, Vec<_>) = cross_channel_msgs
+                    .into_iter()
+                    .partition(|m| plan.prev_delivery.cross.contains(&m.id));
+                delivery.add_cross(new_cross.iter().map(|m| m.id));
+                let already_ids: Vec<i64> = already.iter().map(|m| m.id).collect();
+                let prompt =
+                    crate::resume::compose_continuation_prompt(&crate::resume::ContinuationInput {
+                        prev_turn_id: &plan.candidate.id,
+                        cause: plan.candidate.outcome_cause.as_deref(),
+                        ended_at: plan.candidate.ended_at.as_deref(),
+                        new_turn_id: &turn_id,
+                        updated_assignment: None,
+                        deltas: &[crate::resume::ChannelDelta {
+                            channel: ch.clone(),
+                            messages: delta,
+                            more_unread: 0,
+                        }],
+                        cross_new: &new_cross,
+                        cross_already_delivered: &already_ids,
+                    });
+                (Ok(prompt), delivery, plan.mode)
+            }
+            Err(_) => {
+                let raw_unread = board.read_messages(Some(&ch), None, Some(cursor), 100)?;
+                let last_seen = raw_unread.last().map(|m| m.id).unwrap_or(cursor);
+                let unread: Vec<_> = raw_unread
+                    .into_iter()
+                    .filter(|m| m.author != target)
+                    .collect();
+                let channel = board.get_channel(&ch)?;
+                let jobs = board.list_specialist_jobs(Some(&build.id), None)?;
+                let prompt = compose_lead_prompt(
+                    &self.repo_root,
+                    &build,
+                    channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
+                    &unread,
+                    &cross_channel_msgs,
+                    &jobs,
+                );
+                let mut delivery = PromptDelivery::new();
+                delivery.set_through(&ch, last_seen);
+                delivery.add_cross(cross_channel_msgs.iter().map(|m| m.id));
+                (prompt, delivery, fresh_launch_mode(&runner_cfg))
+            }
+        };
+        let prompt = match composed {
             Ok(p) => p,
             Err(err) => {
                 // A compose error changes no state: give the wakes and the lease back.
@@ -1117,16 +1160,17 @@ impl Supervisor {
                 return Err(err);
             }
         };
-
-        let mut delivery = PromptDelivery::new();
-        delivery.set_through(&ch, last_seen);
-        delivery.add_cross(cross_channel_msgs.iter().map(|m| m.id));
-
-        let runner_cfg = self.config.resolve_role("lead");
-        let mode = fresh_launch_mode(&runner_cfg);
         let launch_session = mode.launch_session_id().map(str::to_string);
-        let turn_id = new_turn_id();
-        let transcript_rel = turn_transcript_rel_path(&turn_id);
+        let session_source = match (&mode, &launch_session) {
+            (LaunchMode::Resume { .. }, _) => Some(SessionSource::Resumed),
+            (_, Some(_)) => Some(SessionSource::Preassigned),
+            _ => None,
+        };
+        if let Some(from) = mode.resumed_from() {
+            self.log_sink.log(format!(
+                "[ab up] resuming `{target}` session from turn `{from}`"
+            ));
+        }
         let spec = LaunchSpec {
             turn_id: &turn_id,
             actor: &target,
@@ -1136,9 +1180,9 @@ impl Supervisor {
             transcript_path: &transcript_rel,
             supervisor_holder: self.holder.as_deref(),
             lease_holder: Some(&lease_holder),
-            resumed_from_turn_id: None,
+            resumed_from_turn_id: mode.resumed_from(),
             runner_session_id: launch_session.as_deref(),
-            session_source: launch_session.as_ref().map(|_| SessionSource::Preassigned),
+            session_source,
             prompt_delivery: Some(&delivery),
             claimed_wake_ids: &wake_ids,
             specialist: None,
@@ -1156,7 +1200,6 @@ impl Supervisor {
             }
         };
 
-        let resume_ctx = self.resume_context(&runner_cfg, Path::new(&build.worktree_path));
         let req = TurnRequest {
             turn_id: turn_run.id.clone(),
             actor: target.clone(),

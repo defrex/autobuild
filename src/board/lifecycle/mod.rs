@@ -295,6 +295,8 @@ pub enum Ineligible {
     },
     BrokenChain,
     Disabled,
+    /// Legacy or unparsable `prompt_delivery` (coordinators only).
+    NoDelivery,
 }
 
 impl fmt::Display for Ineligible {
@@ -321,6 +323,7 @@ impl fmt::Display for Ineligible {
             Self::ChainCap { cap } => write!(f, "the resume chain reached max_resume_chain={cap}"),
             Self::BrokenChain => f.write_str("the resume chain has a missing link"),
             Self::Disabled => f.write_str("runtime.resume_interrupted is false"),
+            Self::NoDelivery => f.write_str("the turn has no prompt delivery record"),
         }
     }
 }
