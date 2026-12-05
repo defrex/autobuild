@@ -248,6 +248,8 @@ fn classify(e: &PageError, res: Res) -> Class {
         return Class::Episode(Episode::RateLimited, text);
     }
     match api {
+        // A pre-send guard refusal: in the watch, that guard is the fence.
+        GitHubApiError::Cancelled => Class::Fenced,
         GitHubApiError::Auth(_) => Class::Episode(Episode::Auth, text),
         GitHubApiError::Transport(_)
         | GitHubApiError::Decode { .. }

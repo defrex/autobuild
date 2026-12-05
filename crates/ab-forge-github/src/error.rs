@@ -93,7 +93,10 @@ impl AdapterError {
             GitHubApiError::Transport(_)
             | GitHubApiError::Decode { .. }
             | GitHubApiError::GraphQl(_) => Self::upstream(text),
-            GitHubApiError::InvalidRequest { .. } => Self::internal(text),
+            // Refused locally before sending (incl. a pre-send guard): internal.
+            GitHubApiError::InvalidRequest { .. } | GitHubApiError::Cancelled => {
+                Self::internal(text)
+            }
         }
     }
 
@@ -129,5 +132,12 @@ mod tests {
         assert_eq!(e.data, Some(json!({"remote_head_sha": "bbb"})));
         assert_eq!(ceil_secs(Duration::from_millis(1500)), 2);
         assert_eq!(ceil_secs(Duration::ZERO), 0);
+    }
+
+    #[test]
+    fn cancelled_maps_to_internal() {
+        let e = AdapterError::from_github(&GitHubApiError::Cancelled, SystemTime::UNIX_EPOCH);
+        assert_eq!(e.code, ERR_INTERNAL);
+        assert_eq!(e.data, None);
     }
 }

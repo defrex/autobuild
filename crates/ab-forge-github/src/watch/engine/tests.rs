@@ -1154,3 +1154,11 @@ fn host_link_of_another_pr_resets_and_prunes() {
         "Live after relink"
     );
 }
+
+#[test]
+fn cancelled_classifies_as_fenced() {
+    let err = PageError::Api(GitHubApiError::Cancelled);
+    for res in [Res::Discovery, Res::Pull(7), Res::Ci(7), Res::Lists(7)] {
+        assert!(matches!(classify(&err, res), Class::Fenced));
+    }
+}
