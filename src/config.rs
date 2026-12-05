@@ -847,7 +847,7 @@ runner = "claude"
 # runner = "codex"
 
 [runtime]
-max_concurrent_turns = 4
+max_concurrent_turns = 4   # IC (specialist) turns only; coordinators are uncapped (ADR 016)
 default_turns_budget = 75   # hard runaway backstop (ADR 013)
 review_turns_interval = 25  # soft @director review notice, no pause; 0 disables
 turn_timeout_seconds = 1800
@@ -976,6 +976,22 @@ mod tests {
         let cfg = Config::from_toml_bytes(raw.as_bytes(), Path::new("autobuild.toml")).unwrap();
         assert_eq!(cfg.runtime.default_turns_budget, 75);
         assert_eq!(cfg.runtime.review_turns_interval, 25);
+        assert!(config_warnings_from_bytes(raw.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn default_toml_documents_ic_only_turn_cap() {
+        const LINE: &str = "max_concurrent_turns = 4   # IC (specialist) turns only; coordinators are uncapped (ADR 016)";
+        let raw = Config::default_toml("main", &[]);
+        assert!(raw.lines().any(|l| l == LINE), "{raw}");
+        // Keep the template in sync with the runtime.md config reference.
+        assert!(
+            include_str!("../docs/design/runtime.md")
+                .lines()
+                .any(|l| l == LINE)
+        );
+        let cfg = Config::from_toml_bytes(raw.as_bytes(), Path::new("autobuild.toml")).unwrap();
+        assert_eq!(cfg.runtime.max_concurrent_turns, 4);
         assert!(config_warnings_from_bytes(raw.as_bytes()).is_empty());
     }
 
