@@ -548,10 +548,15 @@ impl App {
 
     /// True while the currently visible channel (Dashboard `#general`, or the Feeds-selected
     /// `#channel`) shows a Replying indicator, which drives the fast animation poll. The
-    /// Issues tab shows no channel, so it never animates.
+    /// Issues tab shows no channel, and the Verify Receipt inspector hides the indicator, so
+    /// neither ever requests the fast poll.
     pub fn visible_channel_replying(&self) -> bool {
         match self.active_tab() {
-            ScreenTab::Feeds => self.active_channel_reply_state() == ChannelReplyState::Replying,
+            ScreenTab::Feeds => {
+                let receipt_view =
+                    self.feed_receipt_view && self.active_channel_receipt().is_some();
+                !receipt_view && self.active_channel_reply_state() == ChannelReplyState::Replying
+            }
             ScreenTab::Dashboard => self.general_reply_state == ChannelReplyState::Replying,
             ScreenTab::Issues => false,
         }
@@ -3860,8 +3865,31 @@ mod tests {
         app.loaded_channel_reply_state = ChannelReplyState::Idle;
         assert!(!app.visible_channel_replying());
 
-        // `@agent` feed -> no animation.
+        // Verify Receipt inspector open over the Replying channel hides the indicator ->
+        // no animation; closing it resumes the fast poll.
         app.loaded_channel_reply_state = ChannelReplyState::Replying;
+        app.loaded_channel_receipt = Some(LoadedVerifyReceipt {
+            receipt: crate::board::VerifyReceipt {
+                id: "vfy_1".to_string(),
+                build_id: "bld_alpha".to_string(),
+                commit_sha: "1111111".to_string(),
+                tree_sha: "2222222".to_string(),
+                clean: true,
+                passed: true,
+                commands: Vec::new(),
+                log_path: "verify/vfy_1.log".to_string(),
+                created_at: "2026-01-01T12:00:00Z".to_string(),
+            },
+            log_lines: Vec::new(),
+            log_truncated: false,
+            log_error: None,
+        });
+        app.feed_receipt_view = true;
+        assert!(!app.visible_channel_replying());
+        app.feed_receipt_view = false;
+        assert!(app.visible_channel_replying());
+
+        // `@agent` feed -> no animation.
         app.selected_feed = FeedLoadTarget::Agent("trn_x".to_string());
         assert!(!app.visible_channel_replying());
 
