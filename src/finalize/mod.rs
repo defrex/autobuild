@@ -539,7 +539,7 @@ pub fn run_finalization(
         return Ok(already_finalized_outcome(build, None));
     };
     if journal.is_complete() {
-        return Ok(base_outcome(build, Some(journal)));
+        return Ok(already_finalized_outcome(build, Some(journal)));
     }
     if ctx.respect_backoff
         && journal

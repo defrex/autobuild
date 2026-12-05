@@ -1,0 +1,462 @@
+#![cfg(unix)]
+//! T-63 Phase 8: A6 parent sync for remote child landings (forge.md §5.4). Local bare repos as
+//! `origin`; every subprocess is local and controlled.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
+
+use autobuild::board::Board;
+use autobuild::board::finalize::{BuildFinalization, FinalizeStep};
+use autobuild::config::board_db_path;
+use autobuild::finalize::{
+    CliGate, FinalizeCtx, FinalizeEnv, FinalizeHooks, FinalizeOutcome, FinalizePoint, RunStatus,
+    run_finalization,
+};
+use autobuild::service::Service;
+use autobuild::worktree_lock::WorktreeLock;
+
+mod support;
+
+const VERIFY_TOML: &str = "base_branch = \"main\"\n[verify]\ncommands = [\"true\"]\n";
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn svc(root: &Path) -> Service {
+    Service::for_repo(root.to_path_buf(), "director".into(), None).unwrap()
+}
+
+fn board(root: &Path) -> Board {
+    Board::open_and_init(&board_db_path(root)).unwrap()
+}
+
+fn journal(root: &Path) -> BuildFinalization {
+    let b = board(root);
+    let build = b.get_build_by_slug("child").unwrap().unwrap();
+    b.get_build_finalization(&build.id).unwrap().unwrap()
+}
+
+fn parent_wakes(root: &Path) -> Vec<String> {
+    svc(root)
+        .msg_read("build-parent", None, None, 500)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.body.contains("merged into `ab/parent`"))
+        .map(|m| m.body)
+        .collect()
+}
+
+fn lease_row(root: &Path, resource: &str) -> Option<(String, String, String)> {
+    board(root)
+        .conn()
+        .query_row(
+            "SELECT holder, expires_at, acquired_at FROM leases WHERE resource = ?1",
+            [resource],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok()
+}
+
+fn lock_free_eventually(root: &Path) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if WorktreeLock::try_acquire(root, "parent").unwrap().is_some() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn crash_at(point: FinalizePoint) -> FinalizeHooks {
+    Arc::new(move |p: &FinalizePoint| {
+        if *p == point {
+            anyhow::bail!("injected crash at {}", p.name());
+        }
+        Ok(())
+    })
+}
+
+/// One executor run (CLI claimant) with optional hooks. `Err` = injected crash.
+fn run_exec(root: &Path, hooks: Option<FinalizeHooks>) -> anyhow::Result<FinalizeOutcome> {
+    let cfg = autobuild::config::Config::load(root).unwrap();
+    let gate = CliGate;
+    let mut ctx = FinalizeCtx::cli(&gate);
+    ctx.hooks = hooks;
+    run_finalization(
+        &mut board(root),
+        FinalizeEnv {
+            repo_root: root,
+            config: &cfg,
+        },
+        "child",
+        &ctx,
+    )
+}
+
+struct Fx {
+    _tmp: TempDir,
+    _origin_tmp: TempDir,
+    root: PathBuf,
+    bare: PathBuf,
+    parent_wt: PathBuf,
+    /// `origin/ab/parent` after the forge landing (= the child head).
+    tip: String,
+}
+
+/// A parent integration build and a verified child targeting it, both pushed to a bare `origin`,
+/// with the child landed on `origin/ab/parent` (fast-forward) "by the forge". The child build is
+/// marked merged (`ab merge complete --force`) and finalization stopped right before the parent
+/// step, with its claim expired.
+fn fixture() -> Fx {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["config", "user.name", "Test User"]);
+    git(&root, &["config", "user.email", "test@example.com"]);
+    fs::write(
+        root.join(".gitignore"),
+        ".autobuild/\n.agents/\n.claude/\nautobuild.toml\n",
+    )
+    .unwrap();
+    fs::write(root.join("README.md"), "# test\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "initial"]);
+    fs::write(root.join("autobuild.toml"), VERIFY_TOML).unwrap();
+
+    let origin_tmp = TempDir::new().unwrap();
+    let bare = origin_tmp.path().join("origin.git");
+    git(
+        origin_tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            root.to_str().unwrap(),
+            "origin.git",
+        ],
+    );
+    git(&root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+
+    let d = svc(&root);
+    d.init(false).unwrap();
+    let tp = d.ticket_create("Parent", "Body", "ready", None).unwrap();
+    let parent = d.build_start(&tp.id, Some("parent"), None).unwrap();
+    let tc = d
+        .ticket_create("Child", "Body", "ready", Some(&parent.branch))
+        .unwrap();
+    let child = d
+        .build_start(&tc.id, Some("child"), Some(&parent.branch))
+        .unwrap();
+    let child_wt = PathBuf::from(&child.worktree_path);
+    fs::write(child_wt.join("child.txt"), "feature\n").unwrap();
+    git(&child_wt, &["add", "."]);
+    git(&child_wt, &["commit", "-q", "-m", "child feature"]);
+    let tip = git(&child_wt, &["rev-parse", "HEAD"]);
+    // The forge landed the child on the parent branch (fast-forward).
+    git(
+        &root,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{tip}:refs/heads/ab/parent"),
+        ],
+    );
+
+    let res = d.merge_complete_with_hooks(
+        "child",
+        true,
+        Some(crash_at(FinalizePoint::BeforeStep(FinalizeStep::Parent))),
+    );
+    assert!(res.is_err(), "the setup crash stops before the parent step");
+    board(&root)
+        .expire_lease_for_tests("finalize:child")
+        .unwrap();
+    assert_eq!(journal(&root).parent_state, "pending");
+
+    Fx {
+        _tmp: tmp,
+        _origin_tmp: origin_tmp,
+        root,
+        bare,
+        parent_wt: PathBuf::from(&parent.worktree_path),
+        tip,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Case {
+    Synced,
+    Dirty,
+    Diverged,
+    GitFailed,
+    Busy,
+    Held,
+    FetchFailed,
+    MissingRemote,
+    Unsupported,
+}
+
+impl Case {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Synced => "synced",
+            Self::Dirty => "dirty",
+            Self::Diverged => "diverged",
+            Self::GitFailed => "git_failed",
+            Self::Busy => "busy",
+            Self::Held => "held",
+            Self::FetchFailed => "fetch_failed",
+            Self::MissingRemote => "missing_remote",
+            Self::Unsupported => "unsupported",
+        }
+    }
+
+    fn held_variant(self) -> bool {
+        matches!(
+            self,
+            Self::Synced | Self::Dirty | Self::Diverged | Self::GitFailed
+        )
+    }
+
+    fn variant(self) -> &'static str {
+        if self.held_variant() {
+            "p_held"
+        } else {
+            "p_free"
+        }
+    }
+
+    fn induce(self, fx: &Fx) {
+        let root = &fx.root;
+        match self {
+            Self::Synced => {}
+            Self::Dirty => fs::write(fx.parent_wt.join("dirty.txt"), "x").unwrap(),
+            Self::Diverged => {
+                git(
+                    &fx.parent_wt,
+                    &["commit", "-q", "--allow-empty", "-m", "local only"],
+                );
+            }
+            Self::GitFailed => {
+                let gitdir = git(&fx.parent_wt, &["rev-parse", "--absolute-git-dir"]);
+                fs::write(Path::new(&gitdir).join("index.lock"), "").unwrap();
+            }
+            Self::Busy => {
+                board(root)
+                    .conn()
+                    .execute(
+                        "INSERT INTO leases (resource, holder, expires_at, acquired_at)
+                         VALUES ('worktree-write:parent', 'job_other', '9999-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                        [],
+                    )
+                    .unwrap();
+            }
+            Self::Held => {
+                let b = board(root);
+                let parent = b.get_build_by_slug("parent").unwrap().unwrap();
+                b.conn()
+                    .execute(
+                        "INSERT INTO turn_runs (id, actor, build_id, runner, started_at, transcript_path, reconcile_hold)
+                         VALUES ('trn_held', 'coder:parent', ?1, 'cmd:true', '2026-01-01T00:00:00+00:00', 'runs/x.log', 'test hold')",
+                        [&parent.id],
+                    )
+                    .unwrap();
+            }
+            Self::FetchFailed => {
+                git(root, &["remote", "set-url", "origin", "/nonexistent/path"]);
+            }
+            Self::MissingRemote => {
+                git(&fx.bare, &["update-ref", "-d", "refs/heads/ab/parent"]);
+            }
+            Self::Unsupported => {
+                autobuild::finalize::parent::force_parent_sync_unsupported_for_tests(root, true);
+            }
+        }
+    }
+}
+
+const ALL: [Case; 9] = [
+    Case::Synced,
+    Case::Dirty,
+    Case::Diverged,
+    Case::GitFailed,
+    Case::Busy,
+    Case::Held,
+    Case::FetchFailed,
+    Case::MissingRemote,
+    Case::Unsupported,
+];
+
+fn parent_head(root: &Path) -> Option<String> {
+    board(root)
+        .get_build_by_slug("parent")
+        .unwrap()
+        .unwrap()
+        .head_sha
+}
+
+fn assert_end_state(
+    fx: &Fx,
+    case: Case,
+    head_before: &Option<String>,
+    busy_row: &Option<(String, String, String)>,
+) {
+    let root = &fx.root;
+    let tag = case.name();
+    let j = journal(root);
+    assert_eq!(j.parent_state, "done", "{tag}");
+    let result: serde_json::Value =
+        serde_json::from_str(j.parent_result.as_deref().unwrap()).unwrap();
+    assert_eq!(result["sync"], tag, "{tag}: {result}");
+    assert!(j.is_complete(), "{tag}: {j:?}");
+    assert!(j.completed_at.is_some(), "{tag}");
+
+    let wakes = parent_wakes(root);
+    assert_eq!(wakes.len(), 1, "{tag}: exactly one parent wake: {wakes:?}");
+    let parent = board(root).get_build_by_slug("parent").unwrap().unwrap();
+    assert_eq!(parent.verify_status, "none", "{tag}");
+    if case == Case::Synced {
+        assert_eq!(parent.head_sha.as_deref(), Some(fx.tip.as_str()), "{tag}");
+        assert_eq!(git(&fx.parent_wt, &["rev-parse", "HEAD"]), fx.tip);
+        assert!(
+            wakes[0].contains("parent worktree fast-forwarded"),
+            "{}",
+            wakes[0]
+        );
+    } else {
+        assert_eq!(
+            &parent.head_sha, head_before,
+            "{tag}: skips never move head_sha"
+        );
+        assert!(
+            wakes[0].contains("git pull --ff-only"),
+            "{tag}: {}",
+            wakes[0]
+        );
+        assert!(
+            wakes[0].contains("was **not** updated"),
+            "{tag}: {}",
+            wakes[0]
+        );
+    }
+    let row = lease_row(root, "worktree-write:parent");
+    match case {
+        Case::Busy => assert_eq!(
+            &row, busy_row,
+            "P-free never touches another holder's lease"
+        ),
+        _ => assert_eq!(row, None, "{tag}: no parent lease remains"),
+    }
+    if case.held_variant() {
+        assert!(lock_free_eventually(root), "{tag}: lock released");
+    }
+}
+
+fn cleanup_case(fx: &Fx, case: Case) {
+    if case == Case::Unsupported {
+        autobuild::finalize::parent::force_parent_sync_unsupported_for_tests(&fx.root, false);
+    }
+}
+
+fn run_case(case: Case) {
+    let fx = fixture();
+    case.induce(&fx);
+    let head_before = parent_head(&fx.root);
+    let busy_row = lease_row(&fx.root, "worktree-write:parent");
+    let out = run_exec(&fx.root, None).unwrap();
+    assert_eq!(out.status, RunStatus::Completed, "{}: {out:?}", case.name());
+    assert_end_state(&fx, case, &head_before, &busy_row);
+    if matches!(
+        case,
+        Case::Held | Case::FetchFailed | Case::MissingRemote | Case::Unsupported
+    ) {
+        assert_eq!(lease_row(&fx.root, "worktree-write:parent"), None);
+    }
+    // A further run makes no writes.
+    let again = run_exec(&fx.root, None).unwrap();
+    assert!(again.already_finalized, "{}", case.name());
+    assert_eq!(parent_wakes(&fx.root).len(), 1);
+    cleanup_case(&fx, case);
+}
+
+fn run_crash_retry_case(case: Case) {
+    let fx = fixture();
+    case.induce(&fx);
+    let head_before = parent_head(&fx.root);
+    let busy_row = lease_row(&fx.root, "worktree-write:parent");
+    let tag = case.name();
+
+    // Executor A crashes right before its publish tx.
+    let err = run_exec(
+        &fx.root,
+        Some(crash_at(FinalizePoint::BeforeParentPublish(case.variant()))),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("before_parent_publish"),
+        "{tag}: {err:#}"
+    );
+    assert_eq!(journal(&fx.root).parent_state, "pending", "{tag}");
+    assert!(
+        parent_wakes(&fx.root).is_empty(),
+        "{tag}: nothing published"
+    );
+    let row = lease_row(&fx.root, "worktree-write:parent");
+    if case.held_variant() {
+        let (holder, _, _) = row.expect("P-held: A's lease row is still present");
+        assert!(holder.starts_with("finalize-parent|"), "{holder}");
+    } else {
+        assert_eq!(row, busy_row, "{tag}");
+    }
+
+    // The claim (and A's parent lease) time out; executor B re-runs the step.
+    let mut b = board(&fx.root);
+    b.expire_lease_for_tests("finalize:child").unwrap();
+    if case.held_variant() {
+        b.expire_lease_for_tests("worktree-write:parent").unwrap();
+    }
+    drop(b);
+    let out = run_exec(&fx.root, None).unwrap();
+    assert_eq!(out.status, RunStatus::Completed, "{tag}: {out:?}");
+    assert_end_state(&fx, case, &head_before, &busy_row);
+    let third = run_exec(&fx.root, None).unwrap();
+    assert!(third.already_finalized, "{tag}");
+    assert_eq!(parent_wakes(&fx.root).len(), 1, "{tag}");
+    cleanup_case(&fx, case);
+}
+
+#[test]
+fn parent_sync_skip_matrix() {
+    for case in ALL {
+        run_case(case);
+    }
+}
+
+#[test]
+fn parent_sync_skip_matrix_crash_retry() {
+    for case in ALL {
+        run_crash_retry_case(case);
+    }
+}

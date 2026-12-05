@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -137,17 +137,26 @@ enum ParentSync {
     OwnershipLost(RunStatus),
 }
 
-static FORCE_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+static FORCE_UNSUPPORTED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// Test seam: make `parent_sync` behave as on a platform without worktree locks (debug builds).
+/// Test seam (debug builds): make `parent_sync` for the repository at `repo_root` behave as on a
+/// platform without worktree locks. Keyed by repository so parallel tests stay independent.
 #[doc(hidden)]
-pub fn set_parent_sync_unsupported_for_tests(on: bool) {
-    FORCE_UNSUPPORTED.store(on, Ordering::SeqCst);
+pub fn force_parent_sync_unsupported_for_tests(repo_root: &Path, on: bool) {
+    if let Ok(mut v) = FORCE_UNSUPPORTED.lock() {
+        v.retain(|p| p != repo_root);
+        if on {
+            v.push(repo_root.to_path_buf());
+        }
+    }
 }
 
-fn unsupported() -> bool {
+fn unsupported(repo_root: &Path) -> bool {
     !crate::worktree_lock::supported()
-        || (cfg!(debug_assertions) && FORCE_UNSUPPORTED.load(Ordering::SeqCst))
+        || (cfg!(debug_assertions)
+            && FORCE_UNSUPPORTED
+                .lock()
+                .is_ok_and(|v| v.iter().any(|p| p == repo_root)))
 }
 
 fn lock_escalate_secs() -> i64 {
@@ -265,7 +274,7 @@ fn parent_sync(
     holder: &str,
 ) -> Result<ParentSync> {
     // 0. No worktree lock on this platform ⇒ never touch the lease or the worktree.
-    if unsupported() {
+    if unsupported(run.env.repo_root) {
         return Ok(ParentSync::Skipped {
             reason: SkipReason::Unsupported,
             lock: None,
