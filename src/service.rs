@@ -202,10 +202,36 @@ pub struct BuildAbortResponse {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct MergeApproveOptions {
+    pub waive_verify: Option<String>,
+    pub allow_active_children: bool,
+    /// Force the local merge path even when a forge PR is linked.
+    pub local: bool,
+    /// `merge|squash|rebase` (overrides `[forge.github].merge_method`).
+    pub method: Option<String>,
+    /// Request auto-merge / merge queue.
+    pub auto: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MergeCompleteResponse {
+    pub already_finalized: bool,
+    pub resumed: bool,
+    pub finalization_complete: bool,
+    pub build: Build,
+    pub merged_sha: Option<String>,
+    pub merged_sha_kind: Option<String>,
+    pub cleanup_deferred: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct MergeApproveResponse {
     pub build: Build,
-    pub merged_sha: String,
+    /// `None` for `queued`, and for a forge landing with no known SHA.
+    pub merged_sha: Option<String>,
     pub target_branch: String,
     pub receipt_id: Option<String>,
     pub waived_reason: Option<String>,
@@ -218,6 +244,13 @@ pub struct MergeApproveResponse {
     /// This call resumed an incomplete finalization journal.
     #[serde(default)]
     pub resumed: bool,
+    /// `local` or `forge`.
+    pub path: String,
+    /// `merged`, `queued` or `already_merged`.
+    pub outcome: String,
+    pub pr_number: Option<i64>,
+    /// `build_finalizations.sha_kind` (A5).
+    pub merged_sha_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -2011,6 +2044,31 @@ impl Service {
         allow_active_children: bool,
         hooks: Option<crate::finalize::FinalizeHooks>,
     ) -> Result<MergeApproveResponse> {
+        let opts = MergeApproveOptions {
+            waive_verify: waive_verify.map(ToString::to_string),
+            allow_active_children,
+            ..MergeApproveOptions::default()
+        };
+        self.merge_approve_inner(slug, &opts, hooks)
+    }
+
+    /// `ab merge approve` with the forge flags (`--local`, `--method`, `--auto`).
+    pub fn merge_approve_with(
+        &self,
+        slug: &str,
+        opts: &MergeApproveOptions,
+    ) -> Result<MergeApproveResponse> {
+        self.merge_approve_inner(slug, opts, None)
+    }
+
+    fn merge_approve_inner(
+        &self,
+        slug: &str,
+        opts: &MergeApproveOptions,
+        hooks: Option<crate::finalize::FinalizeHooks>,
+    ) -> Result<MergeApproveResponse> {
+        let waive_verify = opts.waive_verify.as_deref();
+        let allow_active_children = opts.allow_active_children;
         self.require_director_or_user("approve and execute a merge")?;
         let mut board = self.open_board()?;
         let build = board
@@ -2040,7 +2098,13 @@ impl Service {
                 }
                 outcome.resumed = true;
                 let target = build.target_branch.clone();
-                return Ok(self.merge_response_from_outcome(outcome, &target, String::new()));
+                let path = match j.source_kind() {
+                    Some(crate::board::finalize::FinalizeSource::LocalMerge) => "local",
+                    _ => "forge",
+                };
+                let mut res = self.merge_response_from_outcome(outcome, &target, None, path);
+                res.outcome = "already_merged".to_string();
+                return Ok(res);
             }
             bail!("build `{}` is already merged", build.slug);
         }
@@ -2088,6 +2152,28 @@ impl Service {
                 head_sha,
                 tree_sha
             );
+        }
+
+        let receipt_id = receipt.as_ref().map(|r| r.id.clone());
+        let approval = crate::board::finalize::ApprovalContext {
+            receipt_id: receipt_id.clone(),
+            waived_reason: waive_verify.map(ToString::to_string),
+            waived_by: waive_verify.map(|_| self.actor.clone()),
+            allow_active_children: (allow_active_children && !active_children.is_empty()).then(
+                || crate::board::finalize::AllowActiveChildren {
+                    actor: self.actor.clone(),
+                    remaining: active_children.iter().map(|c| c.slug.clone()).collect(),
+                },
+            ),
+        };
+
+        let forge_path = self.config.forge.is_enabled() && !opts.local && build.has_pr();
+        let mut path_warnings = Vec::new();
+        if !forge_path && !opts.local && (opts.method.is_some() || opts.auto) {
+            path_warnings.push("`--method/--auto` ignored: local merge path".to_string());
+        }
+        if forge_path {
+            return self.merge_via_forge(&mut board, &build, &head_sha, approval, opts, hooks);
         }
 
         let lease_holder = format!("merge:{}", build.slug);
@@ -2167,18 +2253,6 @@ impl Service {
             }
         };
 
-        let receipt_id = receipt.as_ref().map(|r| r.id.clone());
-        let approval = crate::board::finalize::ApprovalContext {
-            receipt_id: receipt_id.clone(),
-            waived_reason: waive_verify.map(ToString::to_string),
-            waived_by: waive_verify.map(|_| self.actor.clone()),
-            allow_active_children: (allow_active_children && !active_children.is_empty()).then(
-                || crate::board::finalize::AllowActiveChildren {
-                    actor: self.actor.clone(),
-                    remaining: active_children.iter().map(|c| c.slug.clone()).collect(),
-                },
-            ),
-        };
         let request = crate::finalize::FinalizeRequest {
             source: crate::board::finalize::FinalizeSource::LocalMerge,
             actor: self.actor.clone(),
@@ -2211,7 +2285,310 @@ impl Service {
             }
         };
         let _ = board.release_lease(&merge_lease, Some(&lease_holder));
-        Ok(self.merge_response_from_outcome(outcome, &build.target_branch, merged_sha))
+        let mut res = self.merge_response_from_outcome(
+            outcome,
+            &build.target_branch,
+            Some(merged_sha),
+            "local",
+        );
+        res.warnings.extend(path_warnings);
+        Ok(res)
+    }
+
+    /// The forge path of `ab merge approve` (forge.md §4): `pr.merge` at the verified HEAD,
+    /// then finalize (`merged`/`already_merged`) or record the queued approval (`queued`).
+    fn merge_via_forge(
+        &self,
+        board: &mut Board,
+        build: &Build,
+        head_sha: &str,
+        approval: crate::board::finalize::ApprovalContext,
+        opts: &MergeApproveOptions,
+        hooks: Option<crate::finalize::FinalizeHooks>,
+    ) -> Result<MergeApproveResponse> {
+        use ab_forge_protocol::{PrMergeParams, PrMergeStatus};
+        let lease_holder = format!("merge:{}", build.slug);
+        let merge_lease = format!("merge:{}", build.target_branch);
+        if !board.acquire_lease(&merge_lease, &lease_holder, 300)? {
+            bail!("merge lock `{merge_lease}` is currently held by another merge in progress");
+        }
+        let gh = &self.config.forge.github;
+        let method = opts
+            .method
+            .clone()
+            .or_else(|| (gh.merge_method != "auto").then(|| gh.merge_method.clone()));
+        let params = PrMergeParams {
+            pr_number: build.pr_number.and_then(|n| u64::try_from(n).ok()),
+            pr_url: build.pr_url.clone(),
+            head_sha: head_sha.to_string(),
+            method,
+            auto_merge: Some(opts.auto || gh.auto_merge),
+            delete_branch: Some(gh.delete_branch_on_merge),
+        };
+        let pr_label = build
+            .pr_number
+            .map(|n| format!("PR #{n}"))
+            .unwrap_or_else(|| "PR".to_string());
+        let res =
+            crate::forge::client::ForgeAdapterClient::for_config(&self.repo_root, &self.config)
+                .and_then(|c| c.pr_merge(&params));
+        let res = match res {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+                if let Some(rpc) = err.downcast_ref::<crate::forge::ForgeRpcError>() {
+                    if rpc.is_sha_mismatch() {
+                        let remote = rpc
+                            .remote_head_sha()
+                            .map(|s| s[..s.len().min(7)].to_string())
+                            .unwrap_or_else(|| "(unknown)".to_string());
+                        bail!(
+                            "refusing to merge `{}`: {pr_label} head {} does not match verified HEAD {}. Push the verified commit (`git push --force-with-lease origin {}` from the build worktree) or pull remote changes and re-run `ab verify`.",
+                            build.slug,
+                            crate::forge::ForgeText(&remote),
+                            &head_sha[..head_sha.len().min(7)],
+                            build.branch
+                        );
+                    }
+                    if rpc.is_not_mergeable() {
+                        bail!(
+                            "refusing to merge `{}`: {pr_label} is not mergeable: {}; fix conflicts/checks or wait for reviews",
+                            build.slug,
+                            crate::forge::ForgeText(&rpc.message)
+                        );
+                    }
+                }
+                return Err(err.context(format!(
+                    "forge merge of `{}` failed; use `ab merge approve {} --local` to land locally during a forge outage",
+                    build.slug, build.slug
+                )));
+            }
+        };
+        match res.status {
+            PrMergeStatus::Queued => {
+                let updated = board.record_merge_queued(&build.id, &self.actor, head_sha);
+                let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+                let updated = updated?;
+                let notice = format!(
+                    "{pr_label} for `{}` queued for merge (auto-merge/merge queue) at `{}`; finalization runs when the forge reports the merge.",
+                    build.slug,
+                    &head_sha[..head_sha.len().min(7)]
+                );
+                let opts = PostOptions {
+                    suppress_lead_wake: true,
+                    ..PostOptions::default()
+                };
+                let _ = board.post_message_with_options(
+                    "merges",
+                    None,
+                    &self.actor,
+                    &notice,
+                    &[],
+                    opts,
+                );
+                let _ = board.post_message_with_options(
+                    &build_channel_id(&build.slug),
+                    None,
+                    &self.actor,
+                    &notice,
+                    &[],
+                    opts,
+                );
+                Ok(MergeApproveResponse {
+                    build: updated,
+                    merged_sha: None,
+                    target_branch: build.target_branch.clone(),
+                    receipt_id: approval.receipt_id,
+                    waived_reason: approval.waived_reason,
+                    parent_build_slug: None,
+                    parent_verify_invalidated: false,
+                    parent_update_error: None,
+                    cleanup_deferred: false,
+                    resumed: false,
+                    path: "forge".to_string(),
+                    outcome: "queued".to_string(),
+                    pr_number: build.pr_number,
+                    merged_sha_kind: None,
+                    warnings: res
+                        .diagnostics
+                        .iter()
+                        .map(|d| crate::forge::neutralize_mentions(d))
+                        .collect(),
+                })
+            }
+            _ => {
+                let shas = crate::finalize::FinalizeShas::from_pr_merge(
+                    res.merge_commit_sha.clone(),
+                    head_sha,
+                );
+                let request = crate::finalize::FinalizeRequest {
+                    source: crate::board::finalize::FinalizeSource::ForgeMerge,
+                    actor: self.actor.clone(),
+                    summary: format!("Merged into target branch via {pr_label}"),
+                    shas,
+                    pr_backed: true,
+                    pr_number: build.pr_number,
+                    merged_by: None,
+                    approval,
+                };
+                let gate = crate::finalize::CliGate;
+                let mut ctx = crate::finalize::FinalizeCtx::cli(&gate);
+                ctx.hooks = hooks;
+                let out = crate::finalize::finalize_merged_build(
+                    board,
+                    self.finalize_env(),
+                    &build.slug,
+                    &request,
+                    &ctx,
+                );
+                let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+                let outcome = match out? {
+                    crate::board::forge::Guarded::Done(o) => o,
+                    crate::board::forge::Guarded::Fenced => unreachable!("unguarded finalization"),
+                };
+                let mut resp =
+                    self.merge_response_from_outcome(outcome, &build.target_branch, None, "forge");
+                if res.status == PrMergeStatus::AlreadyMerged {
+                    resp.outcome = "already_merged".to_string();
+                }
+                resp.warnings.extend(
+                    res.diagnostics
+                        .iter()
+                        .map(|d| crate::forge::neutralize_mentions(d)),
+                );
+                Ok(resp)
+            }
+        }
+    }
+
+    /// `ab merge complete [--force]`: finalize a build whose PR already landed upstream (offline
+    /// recovery when the Supervisor missed `event.pr_merged`), or resume an incomplete journal.
+    pub fn merge_complete(&self, slug: &str, force: bool) -> Result<MergeCompleteResponse> {
+        self.merge_complete_with_hooks(slug, force, None)
+    }
+
+    #[doc(hidden)]
+    pub fn merge_complete_with_hooks(
+        &self,
+        slug: &str,
+        force: bool,
+        hooks: Option<crate::finalize::FinalizeHooks>,
+    ) -> Result<MergeCompleteResponse> {
+        use crate::board::finalize::{FinalizeSource, ShaKind};
+        self.require_director_or_user("complete a merge")?;
+        let mut board = self.open_board()?;
+        let build = board
+            .get_build_by_slug(slug)?
+            .with_context(|| format!("build not found: {slug}"))?;
+        if build.status == "aborted" {
+            bail!(
+                "cannot complete merge of `{}`: build is aborted",
+                build.slug
+            );
+        }
+        let gate = crate::finalize::CliGate;
+        let mut ctx = crate::finalize::FinalizeCtx::cli(&gate);
+        ctx.hooks = hooks;
+        if build.status == "merged" {
+            let was_incomplete = board
+                .get_build_finalization(&build.id)?
+                .is_some_and(|j| !j.is_complete());
+            let mut out = crate::finalize::run_finalization(
+                &mut board,
+                self.finalize_env(),
+                &build.slug,
+                &ctx,
+            )?;
+            out.already_finalized = !was_incomplete;
+            return self.merge_complete_response(out, was_incomplete);
+        }
+        let shas = if force {
+            crate::finalize::FinalizeShas {
+                merged_sha: None,
+                sha_kind: ShaKind::Forced,
+                approved_sha: None,
+            }
+        } else {
+            if !self.config.forge.is_enabled() {
+                bail!("no forge configured; pass `--force` to finalize manually");
+            }
+            let params = ab_forge_protocol::PrGetParams {
+                pr_number: build.pr_number.and_then(|n| u64::try_from(n).ok()),
+                pr_url: build.pr_url.clone(),
+                branch: Some(build.branch.clone()),
+            };
+            let got = crate::forge::client::ForgeAdapterClient::for_config(
+                &self.repo_root,
+                &self.config,
+            )?
+            .pr_get(&params)?;
+            let Some(pr) = got.pr else {
+                bail!(
+                    "no pull request found for `{}` (branch `{}`); pass `--force` to finalize manually",
+                    build.slug,
+                    build.branch
+                );
+            };
+            let state = pr.state.as_board_state().unwrap_or("unknown");
+            if !(pr.merged || state == "merged") {
+                bail!(
+                    "PR #{} is `{}`, not merged",
+                    pr.number,
+                    crate::forge::ForgeText(state)
+                );
+            }
+            crate::finalize::FinalizeShas::from_pr(&pr, build.head_sha.as_deref())
+        };
+        let pr_number = build.pr_number;
+        let request = crate::finalize::FinalizeRequest {
+            source: FinalizeSource::MergeComplete,
+            actor: self.actor.clone(),
+            summary: "Merged into target branch (completed after upstream landing)".to_string(),
+            shas,
+            pr_backed: build.has_pr() || !force,
+            pr_number,
+            merged_by: None,
+            approval: Default::default(),
+        };
+        let out = crate::finalize::finalize_merged_build(
+            &mut board,
+            self.finalize_env(),
+            &build.slug,
+            &request,
+            &ctx,
+        )?;
+        let out = match out {
+            crate::board::forge::Guarded::Done(o) => o,
+            crate::board::forge::Guarded::Fenced => unreachable!("unguarded finalization"),
+        };
+        let resumed = out.resumed;
+        self.merge_complete_response(out, resumed)
+    }
+
+    fn merge_complete_response(
+        &self,
+        out: crate::finalize::FinalizeOutcome,
+        resumed: bool,
+    ) -> Result<MergeCompleteResponse> {
+        if let crate::finalize::RunStatus::InProgressElsewhere { claimant } = &out.status {
+            bail!(
+                "finalization of `{}` is in progress (claimant {claimant})",
+                out.build.slug
+            );
+        }
+        Ok(MergeCompleteResponse {
+            already_finalized: out.already_finalized,
+            resumed,
+            finalization_complete: out.finalization_complete,
+            merged_sha: out.journal.as_ref().and_then(|j| j.merged_sha.clone()),
+            merged_sha_kind: out.journal.as_ref().map(|j| j.sha_kind.clone()),
+            cleanup_deferred: matches!(
+                out.cleanup,
+                Some(crate::finalize::CleanupReport::Deferred { .. })
+            ),
+            build: out.build,
+            warnings: out.warnings,
+        })
     }
 
     /// A12 held-turn guard: refuses a merge while the build, or the active parent whose
@@ -2252,7 +2629,8 @@ impl Service {
         &self,
         outcome: crate::finalize::FinalizeOutcome,
         target_branch: &str,
-        fallback_sha: String,
+        fallback_sha: Option<String>,
+        path: &str,
     ) -> MergeApproveResponse {
         let approval = outcome
             .journal
@@ -2263,7 +2641,13 @@ impl Service {
             .journal
             .as_ref()
             .and_then(|j| j.merged_sha.clone())
-            .unwrap_or(fallback_sha);
+            .or(fallback_sha);
+        let merged_sha_kind = outcome.journal.as_ref().map(|j| j.sha_kind.clone());
+        let pr_number = outcome
+            .journal
+            .as_ref()
+            .and_then(|j| j.pr_number)
+            .or(outcome.build.pr_number);
         let cleanup_deferred = matches!(
             outcome.cleanup,
             Some(crate::finalize::CleanupReport::Deferred { .. })
@@ -2279,6 +2663,14 @@ impl Service {
             parent_update_error: outcome.parent_update_error,
             cleanup_deferred,
             resumed: outcome.resumed,
+            path: path.to_string(),
+            outcome: if outcome.already_finalized || outcome.resumed {
+                "already_merged".to_string()
+            } else {
+                "merged".to_string()
+            },
+            pr_number,
+            merged_sha_kind,
             warnings: outcome.warnings,
         }
     }

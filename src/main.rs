@@ -1332,16 +1332,40 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 slug,
                 waive_verify,
                 allow_active_children,
+                local,
+                method,
+                auto,
             } => {
-                let res =
-                    svc.merge_approve(&slug, waive_verify.as_deref(), allow_active_children)?;
+                let opts = autobuild::service::MergeApproveOptions {
+                    waive_verify,
+                    allow_active_children,
+                    local,
+                    method: method.map(|m| m.as_str().to_string()),
+                    auto,
+                };
+                let res = svc.merge_approve_with(&slug, &opts)?;
                 if cli_json {
                     print_json(&res)?;
                 } else {
-                    println!(
-                        "Merged `{}` into `{}` at {}",
-                        res.build.slug, res.target_branch, res.merged_sha
-                    );
+                    let pr = res
+                        .pr_number
+                        .map(|n| format!(" (PR #{n})"))
+                        .unwrap_or_default();
+                    match res.outcome.as_str() {
+                        "queued" => println!(
+                            "Queued{pr} `{}` for merge into `{}`; finalization runs when the forge reports the merge",
+                            res.build.slug, res.target_branch
+                        ),
+                        _ => println!(
+                            "Merged `{}`{pr} into `{}` at {}",
+                            res.build.slug,
+                            res.target_branch,
+                            res.merged_sha.as_deref().unwrap_or("(pending)")
+                        ),
+                    }
+                    if res.cleanup_deferred {
+                        println!("  worktree cleanup deferred until running turns exit");
+                    }
                     if let Some(parent_slug) = &res.parent_build_slug {
                         if res.parent_verify_invalidated {
                             println!(
@@ -1353,6 +1377,37 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     }
                     if let Some(err) = &res.parent_update_error {
                         eprintln!("warning: parent integration build update failed: {err}");
+                    }
+                    for warning in &res.warnings {
+                        eprintln!("warning: {warning}");
+                    }
+                }
+            }
+            MergeCmd::Complete { slug, force } => {
+                let res = svc.merge_complete(&slug, force)?;
+                if cli_json {
+                    print_json(&res)?;
+                } else {
+                    if res.already_finalized {
+                        println!("`{}` is already merged and finalized", res.build.slug);
+                    } else {
+                        println!(
+                            "{} `{}` merged at {} ({})",
+                            if res.resumed {
+                                "Resumed finalization:"
+                            } else {
+                                "Completed:"
+                            },
+                            res.build.slug,
+                            res.merged_sha.as_deref().unwrap_or("(unknown)"),
+                            res.merged_sha_kind.as_deref().unwrap_or("-")
+                        );
+                    }
+                    if res.cleanup_deferred {
+                        println!("  worktree cleanup deferred until running turns exit");
+                    }
+                    if !res.finalization_complete && !res.already_finalized {
+                        println!("  finalization still pending; `ab up` resumes it");
                     }
                     for warning in &res.warnings {
                         eprintln!("warning: {warning}");

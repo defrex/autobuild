@@ -1347,3 +1347,357 @@ fn worker_registry_preempt_tombstones_and_cap() {
         PreemptOutcome::Tombstoned
     );
 }
+
+// --- Phase 6: ab merge approve (forge path) + ab merge complete ---
+
+/// A verified build `feat` with PR #42 linked and seeded in the fake forge state at the
+/// verified HEAD. Returns (tmp, root, state, trace, head).
+fn forge_build_with_pr(extra: &[&str]) -> (TempDir, PathBuf, PathBuf, PathBuf, String) {
+    let tmp = init_temp_repo("main");
+    let root = tmp.path().to_path_buf();
+    let state = root.join("forge-state.json");
+    let trace = root.join("forge-trace.jsonl");
+    write_config(&root, &forge_config(&forge_cmd(&state, &trace, extra)));
+    let d = svc(&root, "director", None);
+    d.init(false).unwrap();
+    let t = d.ticket_create("Feature", "Body", "ready", None).unwrap();
+    d.build_start(&t.id, Some("feat"), None).unwrap();
+    commit_and_verify(&d, "feat");
+    let build = d.build_show(Some("feat")).unwrap().build;
+    let head = run_git(Path::new(&build.worktree_path), &["rev-parse", "HEAD"]);
+    seed_pr(&state, 42, &build.branch, &head);
+    d.build_update_detailed(
+        Some("feat"),
+        None,
+        None,
+        None,
+        None,
+        Some(PrLinkArg::Set {
+            url: Some("https://forge.example/o/r/pull/42".into()),
+            number: Some(42),
+        }),
+    )
+    .unwrap();
+    (tmp, root, state, trace, head)
+}
+
+fn approve_opts(
+    method: Option<&str>,
+    auto: bool,
+    local: bool,
+) -> autobuild::service::MergeApproveOptions {
+    autobuild::service::MergeApproveOptions {
+        method: method.map(str::to_string),
+        auto,
+        local,
+        ..Default::default()
+    }
+}
+
+/// F5.
+#[test]
+fn merge_approve_via_pr_merge_finalizes() {
+    let (_tmp, root, _state, trace, head) = forge_build_with_pr(&[]);
+    let d = svc(&root, "director", None);
+    let wt = PathBuf::from(&d.build_show(Some("feat")).unwrap().build.worktree_path);
+    let main_before = run_git(&root, &["rev-parse", "main"]);
+
+    let res = d
+        .merge_approve_with("feat", &approve_opts(Some("squash"), false, false))
+        .unwrap();
+    assert_eq!(res.path, "forge");
+    assert_eq!(res.outcome, "merged");
+    assert_eq!(res.pr_number, Some(42));
+    assert_eq!(res.merged_sha_kind.as_deref(), Some("forge_merge_commit"));
+    let merges = traced_requests(&trace, "pr.merge");
+    assert_eq!(merges.len(), 1);
+    let p = &merges[0]["params"];
+    assert_eq!(p["head_sha"], head.as_str());
+    assert_eq!(p["delete_branch"], true);
+    assert_eq!(p["method"], "squash");
+
+    let b = board(&root);
+    let build = b.get_build_by_slug("feat").unwrap().unwrap();
+    assert_eq!(build.status, "merged");
+    assert_eq!(build.pr_state.as_deref(), Some("merged"));
+    assert!(!wt.exists());
+    assert_eq!(
+        b.get_ticket(build.ticket_id.as_deref().unwrap())
+            .unwrap()
+            .unwrap()
+            .status,
+        "done"
+    );
+    assert!(b.get_active_lease("merge:main").unwrap().is_none());
+    assert!(
+        b.get_active_lease(&format!("ticket:{}", build.ticket_id.unwrap()))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(count_msgs(&root, "merges", "Merged `feat` (PR #42)"), 1);
+    assert_eq!(count_msgs(&root, "build-feat", "Merged `feat` (PR #42)"), 1);
+    assert_eq!(
+        run_git(&root, &["rev-parse", "main"]),
+        main_before,
+        "ab must not git-merge the local target on the forge path"
+    );
+}
+
+/// F6.
+#[test]
+fn merge_approve_sha_mismatch_fails_cleanly() {
+    let (_tmp, root, state, _trace, head) = forge_build_with_pr(&[]);
+    seed_pr(&state, 42, "ab/feat", "0123456789abcdef");
+    let d = svc(&root, "director", None);
+    let err = d
+        .merge_approve_with("feat", &approve_opts(None, false, false))
+        .unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.contains("git push --force-with-lease"), "{text}");
+    assert!(text.contains("0123456"), "{text}");
+    let b = board(&root);
+    let build = b.get_build_by_slug("feat").unwrap().unwrap();
+    assert_ne!(build.status, "merged");
+    assert!(Path::new(&build.worktree_path).exists());
+    assert!(b.get_active_lease("merge:main").unwrap().is_none());
+
+    seed_pr(&state, 42, "ab/feat", &head);
+    let res = d
+        .merge_approve_with("feat", &approve_opts(None, false, false))
+        .unwrap();
+    assert_eq!(res.outcome, "merged");
+}
+
+/// F8.
+#[test]
+fn merge_approve_local_fallback_and_no_pr_child() {
+    let (_tmp, root, _state, trace, _head) =
+        forge_build_with_pr(&["--fail-method", "pr.merge", "--fail-code", "-32006"]);
+    let d = svc(&root, "director", None);
+    let err = d
+        .merge_approve_with("feat", &approve_opts(None, false, false))
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("--local"), "{err:#}");
+    assert!(
+        board(&root)
+            .get_active_lease("merge:main")
+            .unwrap()
+            .is_none()
+    );
+
+    let spawns_before = traced_requests(&trace, "initialize").len();
+    let res = d
+        .merge_approve_with("feat", &approve_opts(None, false, true))
+        .unwrap();
+    assert_eq!(res.path, "local");
+    assert_eq!(res.outcome, "merged");
+    assert_eq!(
+        traced_requests(&trace, "initialize").len(),
+        spawns_before,
+        "--local must not spawn the forge adapter"
+    );
+    assert_eq!(
+        run_git(&root, &["rev-parse", "main"]),
+        res.merged_sha.clone().unwrap()
+    );
+
+    // A build without a linked PR takes the local path implicitly (and warns about --method).
+    let t = d.ticket_create("Other", "Body", "ready", None).unwrap();
+    d.build_start(&t.id, Some("nopr"), None).unwrap();
+    commit_and_verify(&d, "nopr");
+    let res = d
+        .merge_approve_with("nopr", &approve_opts(Some("squash"), false, false))
+        .unwrap();
+    assert_eq!(res.path, "local");
+    assert!(
+        res.warnings
+            .iter()
+            .any(|w| w.contains("`--method/--auto` ignored: local merge path"))
+    );
+
+    let out = ab_cmd(&root)
+        .args(["merge", "approve", "feat", "--local", "--auto"])
+        .env("AB_ACTOR", "director")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+}
+
+/// F12.
+#[test]
+fn merge_complete_confirms_via_pr_get_or_force() {
+    let (_tmp, root, state, _trace, _head) = forge_build_with_pr(&[]);
+    let d = svc(&root, "director", None);
+    let err = d.merge_complete("feat", false).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("PR #42 is `open`, not merged"),
+        "{err:#}"
+    );
+
+    // Merge it upstream in the fake state.
+    let mut data: Value = serde_json::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
+    data["prs"]["42"]["merged"] = json!(true);
+    data["prs"]["42"]["state"] = json!("merged");
+    data["prs"]["42"]["merge_commit_sha"] = json!("feedfacefeedface");
+    fs::write(&state, data.to_string()).unwrap();
+
+    // A non-director actor is refused.
+    assert!(
+        svc(&root, "coder:feat", Some("feat"))
+            .merge_complete("feat", false)
+            .is_err()
+    );
+    let res = d.merge_complete("feat", false).unwrap();
+    assert!(!res.already_finalized);
+    assert!(res.finalization_complete);
+    assert_eq!(res.merged_sha.as_deref(), Some("feedfacefeedface"));
+    assert_eq!(res.merged_sha_kind.as_deref(), Some("forge_merge_commit"));
+    let again = d.merge_complete("feat", false).unwrap();
+    assert!(again.already_finalized);
+
+    // provider = local: refused without --force; --force finalizes with an unknown SHA.
+    let (_tmp2, root2) = repo_with_build("loc");
+    let d2 = svc(&root2, "director", None);
+    let err = d2.merge_complete("loc", false).unwrap_err();
+    assert!(format!("{err:#}").contains("pass `--force`"), "{err:#}");
+    let head_before = board(&root2)
+        .get_build_by_slug("loc")
+        .unwrap()
+        .unwrap()
+        .head_sha;
+    let res = d2.merge_complete("loc", true).unwrap();
+    assert_eq!(res.merged_sha, None);
+    assert_eq!(res.merged_sha_kind.as_deref(), Some("forced"));
+    let b = board(&root2).get_build_by_slug("loc").unwrap().unwrap();
+    assert_eq!(b.status, "merged");
+    assert_eq!(b.head_sha, head_before, "--force keeps builds.head_sha");
+}
+
+/// F19.
+#[test]
+fn finalization_resumes_after_crash_between_effects() {
+    for (i, point) in [
+        "after_commit",
+        "after_cleanup",
+        "after_parent",
+        "before_notices",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (_tmp, root) = parent_child_repo();
+        let wt = PathBuf::from(
+            board(&root)
+                .get_build_by_slug("child")
+                .unwrap()
+                .unwrap()
+                .worktree_path,
+        );
+        let out = ab_cmd(&root)
+            .args(["merge", "complete", "child", "--force"])
+            .env("AB_ACTOR", "director")
+            .env("AB_TEST_FINALIZE_ABORT_AT", point)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{point}: CLI must abort");
+        assert_eq!(
+            board(&root)
+                .get_build_by_slug("child")
+                .unwrap()
+                .unwrap()
+                .status,
+            "merged",
+            "{point}"
+        );
+        board(&root)
+            .expire_lease_for_tests("finalize:child")
+            .unwrap();
+
+        if i % 2 == 0 {
+            // `ab up` startup (in-process supervisor) completes the journal.
+            let cfg = autobuild::config::Config::load(&root).unwrap();
+            let mut sup = autobuild::supervisor::Supervisor::new(root.clone(), cfg);
+            sup.startup().unwrap();
+        } else {
+            let res = svc(&root, "director", None)
+                .merge_complete("child", false)
+                .unwrap();
+            assert!(res.resumed, "{point}");
+            assert!(res.finalization_complete, "{point}");
+        }
+        assert!(journal(&root, "child").is_complete(), "{point}");
+        assert!(!wt.exists(), "{point}");
+        assert_eq!(
+            count_msgs(&root, "build-parent", "Child build `child` merged"),
+            1,
+            "{point}"
+        );
+        assert_eq!(count_msgs(&root, "merges", "Marked `child`"), 1, "{point}");
+        assert_eq!(
+            count_msgs(&root, "build-child", "Marked `child`"),
+            1,
+            "{point}"
+        );
+    }
+}
+
+/// F25.
+#[test]
+fn merge_approve_refuses_held_turns_including_parent() {
+    let (_tmp, root) = parent_child_repo();
+    let d = svc(&root, "director", None);
+    insert_open_turn(&root, "child", "trn_held_child", Some("sup|dead"));
+    board(&root)
+        .conn()
+        .execute(
+            "UPDATE turn_runs SET reconcile_hold = 'unverifiable' WHERE id = 'trn_held_child'",
+            [],
+        )
+        .unwrap();
+    let err = d.merge_approve("child", None, false).unwrap_err();
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("unreconciled orphaned turn trn_held_child"),
+        "{text}"
+    );
+    assert!(text.contains("ab build reconcile"), "{text}");
+
+    // Held turn on the active parent whose branch is the target.
+    board(&root)
+        .conn()
+        .execute(
+            "UPDATE turn_runs SET ended_at = '2026-01-01T00:02:00+00:00' WHERE id = 'trn_held_child'",
+            [],
+        )
+        .unwrap();
+    insert_open_turn(&root, "parent", "trn_held_parent", Some("sup|dead"));
+    board(&root)
+        .conn()
+        .execute(
+            "UPDATE turn_runs SET reconcile_hold = 'unverifiable' WHERE id = 'trn_held_parent'",
+            [],
+        )
+        .unwrap();
+    let err = d.merge_approve("child", None, false).unwrap_err();
+    assert!(format!("{err:#}").contains("trn_held_parent"), "{err:#}");
+
+    // `merge complete --force` does not refuse; cleanup defers on the held child turn.
+    insert_open_turn(&root, "child", "trn_held2", Some("sup|dead"));
+    board(&root)
+        .conn()
+        .execute(
+            "UPDATE turn_runs SET reconcile_hold = 'unverifiable' WHERE id = 'trn_held2'",
+            [],
+        )
+        .unwrap();
+    let res = d.merge_complete("child", true).unwrap();
+    assert!(res.cleanup_deferred);
+    assert_eq!(
+        board(&root)
+            .get_build_by_slug("child")
+            .unwrap()
+            .unwrap()
+            .status,
+        "merged"
+    );
+}

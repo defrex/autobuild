@@ -592,7 +592,40 @@ pub enum MergeCmd {
         /// Allow merging a parent integration branch while non-merged, non-aborted child builds still target it
         #[arg(long = "allow-active-children")]
         allow_active_children: bool,
+        /// Land locally even when a forge PR is linked (e.g. during a forge outage)
+        #[arg(long, conflicts_with_all = ["method", "auto"])]
+        local: bool,
+        /// Forge merge method (overrides `[forge.github].merge_method`)
+        #[arg(long, value_enum)]
+        method: Option<MergeMethodArg>,
+        /// Request forge auto-merge / merge queue instead of an immediate merge
+        #[arg(long)]
+        auto: bool,
     },
+    /// Finalize a build whose PR already merged upstream (or resume an incomplete finalization)
+    Complete {
+        slug: String,
+        /// Finalize without confirming the landing with the forge (landing SHA unknown)
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum MergeMethodArg {
+    Merge,
+    Squash,
+    Rebase,
+}
+
+impl MergeMethodArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Squash => "squash",
+            Self::Rebase => "rebase",
+        }
+    }
 }
 
 #[cfg(test)]
@@ -855,6 +888,51 @@ mod tests {
     }
 
     #[test]
+    fn merge_forge_flag_parsing() {
+        match parse_cli(&[
+            "ab", "merge", "approve", "foo", "--method", "squash", "--auto",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Merge {
+                cmd:
+                    MergeCmd::Approve {
+                        local,
+                        method,
+                        auto,
+                        ..
+                    },
+            } => {
+                assert!(!local);
+                assert_eq!(method, Some(MergeMethodArg::Squash));
+                assert!(auto);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(parse_cli(&["ab", "merge", "approve", "foo", "--local", "--auto"]).is_err());
+        assert!(
+            parse_cli(&[
+                "ab", "merge", "approve", "foo", "--local", "--method", "merge"
+            ])
+            .is_err()
+        );
+        assert!(parse_cli(&["ab", "merge", "approve", "foo", "--method", "octopus"]).is_err());
+        match parse_cli(&["ab", "merge", "complete", "foo", "--force"])
+            .unwrap()
+            .command
+        {
+            Commands::Merge {
+                cmd: MergeCmd::Complete { slug, force },
+            } => {
+                assert_eq!(slug, "foo");
+                assert!(force);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
     fn merge_approve_flag_parsing() {
         match parse_cli(&["ab", "merge", "approve", "foo"])
             .unwrap()
@@ -866,6 +944,7 @@ mod tests {
                         slug,
                         waive_verify,
                         allow_active_children,
+                        ..
                     },
             } => {
                 assert_eq!(slug, "foo");
@@ -885,6 +964,7 @@ mod tests {
                         slug,
                         waive_verify,
                         allow_active_children,
+                        ..
                     },
             } => {
                 assert_eq!(slug, "foo");
@@ -912,6 +992,7 @@ mod tests {
                         slug,
                         waive_verify,
                         allow_active_children,
+                        ..
                     },
             } => {
                 assert_eq!(slug, "foo");

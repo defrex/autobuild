@@ -3584,7 +3584,7 @@ commands = ["true"]
     );
     assert_eq!(
         git::head_sha(&parent_wt).unwrap(),
-        c1_merge.merged_sha,
+        c1_merge.merged_sha.clone().unwrap(),
         "parent worktree HEAD must match merged SHA"
     );
     assert_eq!(
@@ -3596,7 +3596,7 @@ commands = ["true"]
     let parent_after_c1 = director.build_show(Some("parent")).unwrap().build;
     assert_eq!(
         parent_after_c1.head_sha.as_deref(),
-        Some(c1_merge.merged_sha.as_str())
+        c1_merge.merged_sha.as_deref()
     );
     assert_eq!(parent_after_c1.verify_status, "none");
     assert_eq!(parent_after_c1.verify_sha, None);
@@ -3605,7 +3605,8 @@ commands = ["true"]
 
     // `#build-parent` received landing notification mentioning `@lead:parent`, `child-1`, short SHA, and `1/2`.
     let parent_msgs = director.msg_read("build-parent", None, None, 50).unwrap();
-    let short_sha = &c1_merge.merged_sha[..10];
+    let c1_sha = c1_merge.merged_sha.as_deref().unwrap();
+    let short_sha = &c1_sha[..10];
     let landing_msg = parent_msgs
         .iter()
         .find(|m| {
@@ -3656,7 +3657,10 @@ commands = ["true"]
     assert_eq!(c2_merge.build.status, "merged");
     assert_eq!(c2_merge.parent_build_slug.as_deref(), Some("parent"));
     assert_eq!(c2_merge.parent_update_error, None);
-    assert_eq!(git::head_sha(&parent_wt).unwrap(), c2_merge.merged_sha);
+    assert_eq!(
+        git::head_sha(&parent_wt).unwrap(),
+        c2_merge.merged_sha.clone().unwrap()
+    );
 
     let parent_msgs_after_c2 = director.msg_read("build-parent", None, None, 50).unwrap();
     assert!(
@@ -3932,7 +3936,7 @@ commands = ["true"]
     // 4. Child-1 now merges cleanly into parent.
     let c1_res = director.merge_approve("child-1", None, false).unwrap();
     let parent_head_after_c1 = git::head_sha(&parent_wt).unwrap();
-    assert_eq!(parent_head_after_c1, c1_res.merged_sha);
+    assert_eq!(parent_head_after_c1, c1_res.merged_sha.clone().unwrap());
 
     // 5. Conflicting merge of child-2 into parent worktree aborts cleanly, leaves zero markers,
     //    keeps parent HEAD unchanged, notifies `@lead:child-2` in `#merges`, and releases both leases.

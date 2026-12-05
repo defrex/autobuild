@@ -288,6 +288,61 @@ pub struct FinalizeShas {
     pub approved_sha: Option<String>,
 }
 
+impl FinalizeShas {
+    /// `pr.merge` result: the forge's merge commit, else the verified PR head (A5).
+    pub fn from_pr_merge(merge_commit_sha: Option<String>, head_sha: &str) -> Self {
+        match merge_commit_sha.filter(|s| !s.is_empty()) {
+            Some(sha) => Self {
+                merged_sha: Some(sha),
+                sha_kind: ShaKind::ForgeMergeCommit,
+                approved_sha: Some(head_sha.to_string()),
+            },
+            None => Self {
+                merged_sha: Some(head_sha.to_string()),
+                sha_kind: ShaKind::PrHeadFallback,
+                approved_sha: Some(head_sha.to_string()),
+            },
+        }
+    }
+
+    /// An observed merged PR (`event.pr_merged` / `pr.get`): merge commit, else PR head, else
+    /// the build's last known head (A5).
+    pub fn from_pr_fields(
+        merge_commit_sha: Option<&str>,
+        pr_head_sha: Option<&str>,
+        build_head: Option<&str>,
+    ) -> Self {
+        let nonempty = |s: Option<&str>| s.filter(|s| !s.is_empty()).map(str::to_string);
+        if let Some(sha) = nonempty(merge_commit_sha) {
+            return Self {
+                merged_sha: Some(sha),
+                sha_kind: ShaKind::ForgeMergeCommit,
+                approved_sha: nonempty(pr_head_sha),
+            };
+        }
+        if let Some(sha) = nonempty(pr_head_sha) {
+            return Self {
+                merged_sha: Some(sha.clone()),
+                sha_kind: ShaKind::PrHeadFallback,
+                approved_sha: Some(sha),
+            };
+        }
+        Self {
+            merged_sha: nonempty(build_head),
+            sha_kind: ShaKind::BuildHeadFallback,
+            approved_sha: nonempty(build_head),
+        }
+    }
+
+    pub fn from_pr(pr: &ab_forge_protocol::WirePullRequest, build_head: Option<&str>) -> Self {
+        Self::from_pr_fields(
+            pr.merge_commit_sha.as_deref(),
+            Some(pr.head_sha.as_str()),
+            build_head,
+        )
+    }
+}
+
 /// Everything a finalization commit needs from its caller.
 #[derive(Debug, Clone)]
 pub struct FinalizeRequest {
