@@ -110,6 +110,25 @@ fn print_ticket_show(t: &Ticket) {
     }
 }
 
+fn print_ticket_validation(res: &autobuild::service::TicketValidateResponse) {
+    let status = if res.ok { "OK" } else { "FAILED" };
+    let version = res
+        .adapter_version
+        .as_deref()
+        .map(|v| format!(" v{v}"))
+        .unwrap_or_default();
+    println!(
+        "Ticket validation {status} (source={}, adapter={}{version})",
+        res.source, res.adapter_name
+    );
+    for warning in &res.warnings {
+        eprintln!("warning: {warning}");
+    }
+    for err in &res.errors {
+        eprintln!("error: {err}");
+    }
+}
+
 fn parse_attachments(raw: &[String]) -> Result<Vec<Attachment>> {
     let mut out = Vec::new();
     for item in raw {
@@ -240,8 +259,11 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
     match command {
         Commands::Ui { .. } => unreachable!("Commands::Ui handled before Service::from_env"),
 
-        Commands::Init { overwrite_skills } => {
-            let res = svc.init(overwrite_skills)?;
+        Commands::Init {
+            overwrite_skills,
+            validate,
+        } => {
+            let res = svc.init_with_options(overwrite_skills, validate)?;
             emit_config_warnings(&svc.repo_root, cli_json);
             if cli_json {
                 print_json(&res)?;
@@ -260,6 +282,12 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 for warning in &res.warnings {
                     eprintln!("warning: {warning}");
                 }
+                if let Some(val) = &res.ticket_validation {
+                    print_ticket_validation(val);
+                }
+            }
+            if res.ticket_validation.as_ref().is_some_and(|v| !v.ok) {
+                std::process::exit(1);
             }
         }
 
@@ -557,10 +585,10 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             } => {
                 let opts = CreateTicketOptions {
                     labels,
-                    priority: Some(priority),
+                    priority,
                     assignees,
                     blocked_by,
-                    kind: Some(kind),
+                    kind,
                     parent_id: parent,
                     external_url: None,
                 };
@@ -656,6 +684,17 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     print_json(&t)?;
                 } else {
                     println!("Unblocked ticket {}", format_ticket_list_line(&t));
+                }
+            }
+            TicketCmd::Validate => {
+                let res = svc.ticket_validate()?;
+                if cli_json {
+                    print_json(&res)?;
+                } else {
+                    print_ticket_validation(&res);
+                }
+                if !res.ok {
+                    std::process::exit(1);
                 }
             }
         },
@@ -988,6 +1027,9 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     }
                     if let Some(err) = &res.parent_update_error {
                         eprintln!("warning: parent integration build update failed: {err}");
+                    }
+                    for warning in &res.warnings {
+                        eprintln!("warning: {warning}");
                     }
                 }
             }

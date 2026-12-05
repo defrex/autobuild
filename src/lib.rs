@@ -8,6 +8,7 @@ pub mod service;
 pub mod skills;
 pub mod stream;
 pub mod supervisor;
+pub mod tickets;
 pub mod tui;
 pub mod verify;
 pub mod web;

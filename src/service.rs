@@ -4,17 +4,26 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
-use serde::Serialize;
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
 
 use crate::board::{
     Attachment, Board, Build, Channel, CreateTicketOptions, Message, PostOptions, REPO_CHANNELS,
     SpecialistJob, Ticket, Timer, TurnRun, UpdateTicketOptions, VerifyReceipt, Wake,
-    build_channel_id, merge_labels_case_insensitive, normalize_channel_id, validate_ticket_status,
+    build_channel_id, merge_labels_case_insensitive, normalize_channel_id, validate_ticket_kind,
+    validate_ticket_priority, validate_ticket_status,
 };
-use crate::config::{CONFIG_FILE, Config, artifacts_dir, board_db_path, worktrees_dir};
+use crate::config::{
+    CONFIG_FILE, Config, artifacts_dir, board_db_path, config_warnings, worktrees_dir,
+};
 use crate::git;
 use crate::skills;
+use crate::tickets::adapter::{AdapterRpcError, TicketAdapterClient};
+use crate::tickets::intake::{
+    is_ticket_ready_eligible as eval_ticket_ready_eligible, is_ticket_ready_eligible_fields,
+};
+use crate::tickets::protocol::{ERR_NOT_FOUND, TicketCreateParams, TicketUpdateParams};
+use crate::tickets::wire_ticket_to_board;
 use crate::verify;
 
 /// Structured, transport-neutral service layer.
@@ -26,6 +35,16 @@ pub struct Service {
     pub build_context: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TicketValidateResponse {
+    pub source: String,
+    pub adapter_name: String,
+    pub adapter_version: Option<String>,
+    pub ok: bool,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct InitResponse {
     pub repo_root: String,
@@ -35,6 +54,8 @@ pub struct InitResponse {
     pub claude_skills_synced: Vec<String>,
     pub legacy_skills_detected: Vec<String>,
     pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ticket_validation: Option<TicketValidateResponse>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -101,6 +122,8 @@ pub struct MergeApproveResponse {
     pub parent_build_slug: Option<String>,
     pub parent_verify_invalidated: bool,
     pub parent_update_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -182,6 +205,14 @@ impl Service {
     // --- Init ---
 
     pub fn init(&self, overwrite_skills: bool) -> Result<InitResponse> {
+        self.init_with_options(overwrite_skills, false)
+    }
+
+    pub fn init_with_options(
+        &self,
+        overwrite_skills: bool,
+        validate: bool,
+    ) -> Result<InitResponse> {
         let db_path = board_db_path(&self.repo_root);
         fs::create_dir_all(artifacts_dir(&self.repo_root))?;
         fs::create_dir_all(worktrees_dir(&self.repo_root))?;
@@ -222,6 +253,12 @@ impl Service {
             warnings.push(warning);
         }
 
+        let ticket_validation = if validate {
+            Some(self.validate_tickets_for_config(&effective_config)?)
+        } else {
+            None
+        };
+
         Ok(InitResponse {
             repo_root: self.repo_root.display().to_string(),
             db_path: db_path.display().to_string(),
@@ -230,6 +267,7 @@ impl Service {
             claude_skills_synced,
             legacy_skills_detected,
             warnings,
+            ticket_validation,
         })
     }
 
@@ -338,88 +376,100 @@ impl Service {
 
     // --- Tickets ---
 
-    fn require_local_ticket_source(&self) -> Result<()> {
-        if self.config.tickets.source == "local" {
-            Ok(())
-        } else {
-            bail!(
-                "tickets.source = `{}` requires the ticket adapter host, which is not yet implemented; ticket writes are currently supported only for `source = \"local\"`",
-                self.config.tickets.source
-            )
-        }
+    fn uses_external_ticket_source(&self) -> bool {
+        self.config.tickets.source != "local"
+    }
+
+    fn ticket_adapter_client(&self) -> Result<TicketAdapterClient> {
+        TicketAdapterClient::for_config(&self.repo_root, &self.config)
     }
 
     pub fn is_ticket_ready_eligible(&self, board: &Board, ticket: &Ticket) -> Result<bool> {
-        if ticket.status != "ready" || !ticket.blockers_resolved {
-            return Ok(false);
-        }
-        for required_label in &self.config.tickets.ready_labels {
-            let req_lower = required_label.to_lowercase();
-            if !ticket.labels.iter().any(|l| l.to_lowercase() == req_lower) {
-                return Ok(false);
-            }
-        }
-        if let Some(required_assignee) = &self.config.tickets.ready_assignee {
-            let req_lower = required_assignee.to_lowercase();
-            if !ticket
-                .assignees
-                .iter()
-                .any(|a| a.to_lowercase() == req_lower)
-            {
-                return Ok(false);
-            }
-        }
-        Ok(board
-            .get_active_lease(&format!("ticket:{}", ticket.id))?
-            .is_none())
+        eval_ticket_ready_eligible(board, ticket, &self.config.tickets)
     }
 
-    fn post_intake_ready(
+    fn sync_intake_announcement(
         &self,
         board: &mut Board,
         ticket: &Ticket,
+        was_eligible_fields: Option<bool>,
         author: &str,
-    ) -> Result<Message> {
-        let safe_title = markdown_inline_code(&ticket.title);
-        let msg = format!(
-            "Ticket {} is ready: {} (target: `{}`)",
-            ticket.id, safe_title, ticket.target_branch
-        );
-        board.post_message_with_options(
-            "intake",
-            None,
+    ) {
+        let eligible_fields = is_ticket_ready_eligible_fields(ticket, &self.config.tickets);
+        if let Err(err) = board.sync_intake_announcement(
+            ticket,
+            eligible_fields,
+            was_eligible_fields,
             author,
-            &msg,
-            &[Attachment {
-                kind: "ticket".to_string(),
-                reference: ticket.id.clone(),
-            }],
-            PostOptions {
-                suppress_lead_wake: false,
-                suppress_director_wake: !self.config.tickets.intake_wake,
-                suppress_mentions: true,
-                director_wake_reason: Some("ticket_ready"),
-            },
-        )
+            self.config.tickets.intake_wake,
+        ) {
+            eprintln!(
+                "warning: failed to sync #intake announcement for {}: {err:#}",
+                ticket.id
+            );
+        }
     }
 
-    fn maybe_post_intake_ready(&self, board: &mut Board, ticket: &Ticket, author: &str) {
-        match self.is_ticket_ready_eligible(board, ticket) {
-            Ok(true) => {
-                if let Err(err) = self.post_intake_ready(board, ticket, author) {
-                    eprintln!(
-                        "warning: failed to post #intake ready notice for {}: {err:#}",
-                        ticket.id
-                    );
-                }
+    pub fn ticket_validate(&self) -> Result<TicketValidateResponse> {
+        self.validate_tickets_for_config(&self.config)
+    }
+
+    fn validate_tickets_for_config(&self, config: &Config) -> Result<TicketValidateResponse> {
+        let mut warnings = config_warnings(&self.repo_root);
+        if config.tickets.source == "local" {
+            let mut errors = Vec::new();
+            if let Err(err) = config.validate() {
+                errors.push(format!("{err:#}"));
             }
-            Ok(false) => {}
+            if let Err(err) = Board::open_and_init(&board_db_path(&self.repo_root)) {
+                errors.push(format!("failed to open/initialize Board DB: {err:#}"));
+            }
+            return Ok(TicketValidateResponse {
+                source: "local".to_string(),
+                adapter_name: "local".to_string(),
+                adapter_version: None,
+                ok: errors.is_empty(),
+                errors,
+                warnings,
+            });
+        }
+
+        let client = match TicketAdapterClient::for_config(&self.repo_root, config) {
+            Ok(c) => c,
             Err(err) => {
-                eprintln!(
-                    "warning: failed to evaluate #intake eligibility for {}: {err:#}",
-                    ticket.id
-                );
+                return Ok(TicketValidateResponse {
+                    source: config.tickets.source.clone(),
+                    adapter_name: config.tickets.source.clone(),
+                    adapter_version: None,
+                    ok: false,
+                    errors: vec![format!("{err:#}")],
+                    warnings,
+                });
             }
+        };
+
+        match client.validate() {
+            Ok((init, val)) => {
+                warnings.extend(init.warnings);
+                warnings.extend(val.warnings);
+                let ok = val.ok && val.errors.is_empty();
+                Ok(TicketValidateResponse {
+                    source: config.tickets.source.clone(),
+                    adapter_name: init.name,
+                    adapter_version: Some(init.version),
+                    ok,
+                    errors: val.errors,
+                    warnings,
+                })
+            }
+            Err(err) => Ok(TicketValidateResponse {
+                source: config.tickets.source.clone(),
+                adapter_name: config.tickets.source.clone(),
+                adapter_version: None,
+                ok: false,
+                errors: vec![format!("{err:#}")],
+                warnings,
+            }),
         }
     }
 
@@ -447,7 +497,13 @@ impl Service {
         target_branch: Option<&str>,
         mut opts: CreateTicketOptions,
     ) -> Result<Ticket> {
-        self.require_local_ticket_source()?;
+        validate_ticket_status(status)?;
+        if let Some(p) = &opts.priority {
+            validate_ticket_priority(p)?;
+        }
+        if let Some(k) = &opts.kind {
+            validate_ticket_kind(k)?;
+        }
         opts.labels =
             merge_labels_case_insensitive(&opts.labels, &self.config.tickets.create_labels)?;
         if opts.assignees.is_empty()
@@ -456,30 +512,112 @@ impl Service {
             opts.assignees = vec![default_assignee.clone()];
         }
         let mut board = self.open_board()?;
-        let target = target_branch.unwrap_or(&self.config.base_branch);
-        let ticket = board.create_ticket_with_options(title, body, status, target, &opts)?;
-        self.maybe_post_intake_ready(&mut board, &ticket, &self.actor);
+        if !self.uses_external_ticket_source() {
+            let target = target_branch.unwrap_or(&self.config.base_branch);
+            let ticket = board.create_ticket_with_options(title, body, status, target, &opts)?;
+            self.sync_intake_announcement(&mut board, &ticket, None, &self.actor);
+            return Ok(ticket);
+        }
+
+        let client = self.ticket_adapter_client()?;
+        let params = TicketCreateParams {
+            title: title.to_string(),
+            body: body.to_string(),
+            status: status.to_string(),
+            target_branch: target_branch.map(ToString::to_string),
+            labels: opts.labels,
+            priority: opts.priority,
+            assignees: opts.assignees,
+            blocked_by: opts.blocked_by,
+            kind: opts.kind,
+            parent_id: opts.parent_id,
+        };
+        let res = client.create(&params)?;
+        let ticket = wire_ticket_to_board(
+            res.ticket,
+            &self.config.tickets.source,
+            &self.config.base_branch,
+        )?;
+        let _ = board.apply_mirrored_ticket_upsert(&ticket, &self.config.tickets, &self.actor)?;
         Ok(ticket)
     }
 
     pub fn ticket_list(&self, status: Option<&str>, include_closed: bool) -> Result<Vec<Ticket>> {
-        let board = self.open_board()?;
         if let Some(s) = status {
             validate_ticket_status(s)?;
-            return board.list_tickets(Some(s));
         }
-        let mut tickets = board.list_tickets(None)?;
-        if !include_closed {
+        let mut board = self.open_board()?;
+        if !self.uses_external_ticket_source() {
+            if let Some(s) = status {
+                return board.list_tickets(Some(s));
+            }
+            let mut tickets = board.list_tickets(None)?;
+            if !include_closed {
+                tickets.retain(|t| !matches!(t.status.as_str(), "done" | "closed"));
+            }
+            return Ok(tickets);
+        }
+
+        let client = self.ticket_adapter_client()?;
+        let res = client.list(status, include_closed)?;
+        let mut tickets = Vec::with_capacity(res.tickets.len());
+        for wire in res.tickets {
+            let t =
+                wire_ticket_to_board(wire, &self.config.tickets.source, &self.config.base_branch)?;
+            // Mirror write-through skips individual local-ID collisions with a warning rather
+            // than failing the whole listing (NB9).
+            if let Err(err) = board.upsert_mirrored_ticket_if_fresh(&t, &self.config.tickets) {
+                eprintln!(
+                    "warning: skipped mirroring external ticket `{}` during ticket list: {err:#}",
+                    t.id
+                );
+            }
+            tickets.push(t);
+        }
+        // Defense-in-depth status / closed filtering in case an adapter ignores filter params.
+        if let Some(s) = status {
+            tickets.retain(|t| t.status == s);
+        } else if !include_closed {
             tickets.retain(|t| !matches!(t.status.as_str(), "done" | "closed"));
         }
         Ok(tickets)
     }
 
     pub fn ticket_show(&self, id: &str) -> Result<Ticket> {
-        let board = self.open_board()?;
-        board
-            .get_ticket(id)?
-            .with_context(|| format!("ticket not found: {id}"))
+        let mut board = self.open_board()?;
+        if !self.uses_external_ticket_source() {
+            return board
+                .get_ticket(id)?
+                .with_context(|| format!("ticket not found: {id}"));
+        }
+        let client = self.ticket_adapter_client()?;
+        match client.get(id) {
+            Ok(res) => {
+                let Some(wire) = res.ticket else {
+                    bail!("ticket not found: {id}");
+                };
+                let t = wire_ticket_to_board(
+                    wire,
+                    &self.config.tickets.source,
+                    &self.config.base_branch,
+                )?;
+                if let Err(err) = board.upsert_mirrored_ticket_if_fresh(&t, &self.config.tickets) {
+                    eprintln!(
+                        "warning: skipped mirroring external ticket `{}` during ticket show: {err:#}",
+                        t.id
+                    );
+                }
+                Ok(t)
+            }
+            Err(err)
+                if err
+                    .downcast_ref::<AdapterRpcError>()
+                    .is_some_and(|e| e.code == ERR_NOT_FOUND) =>
+            {
+                bail!("ticket not found: {id}")
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub fn ticket_update(
@@ -507,38 +645,91 @@ impl Service {
         id: &str,
         opts: UpdateTicketOptions,
     ) -> Result<Ticket> {
-        self.require_local_ticket_source()?;
+        if let Some(s) = &opts.status {
+            validate_ticket_status(s)?;
+        }
+        if let Some(p) = &opts.priority {
+            validate_ticket_priority(p)?;
+        }
+        if let Some(k) = &opts.kind {
+            validate_ticket_kind(k)?;
+        }
         let mut board = self.open_board()?;
-        let outcome = board.update_ticket_with_options(id, &opts)?;
-        let was_eligible = self
-            .is_ticket_ready_eligible(&board, &outcome.previous)
-            .unwrap_or(false);
-        if !was_eligible {
-            self.maybe_post_intake_ready(&mut board, &outcome.ticket, &self.actor);
+        if !self.uses_external_ticket_source() {
+            let outcome = board.update_ticket_with_options(id, &opts)?;
+            let was_eligible =
+                is_ticket_ready_eligible_fields(&outcome.previous, &self.config.tickets);
+            self.sync_intake_announcement(
+                &mut board,
+                &outcome.ticket,
+                Some(was_eligible),
+                &self.actor,
+            );
+            for dep in &outcome.newly_unblocked {
+                self.sync_intake_announcement(&mut board, dep, Some(false), "system");
+            }
+            return Ok(outcome.ticket);
         }
-        for dep in &outcome.newly_unblocked {
-            self.maybe_post_intake_ready(&mut board, dep, "system");
-        }
-        Ok(outcome.ticket)
+
+        let client = self.ticket_adapter_client()?;
+        let params = TicketUpdateParams {
+            id: id.to_string(),
+            title: opts.title,
+            body: opts.body,
+            status: opts.status,
+            target_branch: opts.target_branch,
+            labels: opts.labels,
+            priority: opts.priority,
+            assignees: opts.assignees,
+            kind: opts.kind,
+            parent_id: opts.parent_id,
+        };
+        let res = client.update(&params)?;
+        let ticket = wire_ticket_to_board(
+            res.ticket,
+            &self.config.tickets.source,
+            &self.config.base_branch,
+        )?;
+        let _ = board.apply_mirrored_ticket_upsert(&ticket, &self.config.tickets, &self.actor)?;
+        Ok(ticket)
     }
 
     pub fn ticket_block(&self, id: &str, blocker_id: &str) -> Result<Ticket> {
-        self.require_local_ticket_source()?;
         let mut board = self.open_board()?;
-        board.add_ticket_blocker(id, blocker_id)
+        if !self.uses_external_ticket_source() {
+            let updated = board.add_ticket_blocker(id, blocker_id)?;
+            self.sync_intake_announcement(&mut board, &updated, None, &self.actor);
+            return Ok(updated);
+        }
+        let client = self.ticket_adapter_client()?;
+        let res = client.add_blocker(id, blocker_id)?;
+        let ticket = wire_ticket_to_board(
+            res.ticket,
+            &self.config.tickets.source,
+            &self.config.base_branch,
+        )?;
+        let _ = board.apply_mirrored_ticket_upsert(&ticket, &self.config.tickets, &self.actor)?;
+        Ok(ticket)
     }
 
     pub fn ticket_unblock(&self, id: &str, blocker_id: &str) -> Result<Ticket> {
-        self.require_local_ticket_source()?;
         let mut board = self.open_board()?;
-        let (updated, previous) = board.remove_ticket_blocker_returning_previous(id, blocker_id)?;
-        let was_eligible = self
-            .is_ticket_ready_eligible(&board, &previous)
-            .unwrap_or(false);
-        if !was_eligible {
-            self.maybe_post_intake_ready(&mut board, &updated, &self.actor);
+        if !self.uses_external_ticket_source() {
+            let (updated, previous) =
+                board.remove_ticket_blocker_returning_previous(id, blocker_id)?;
+            let was_eligible = is_ticket_ready_eligible_fields(&previous, &self.config.tickets);
+            self.sync_intake_announcement(&mut board, &updated, Some(was_eligible), &self.actor);
+            return Ok(updated);
         }
-        Ok(updated)
+        let client = self.ticket_adapter_client()?;
+        let res = client.remove_blocker(id, blocker_id)?;
+        let ticket = wire_ticket_to_board(
+            res.ticket,
+            &self.config.tickets.source,
+            &self.config.base_branch,
+        )?;
+        let _ = board.apply_mirrored_ticket_upsert(&ticket, &self.config.tickets, &self.actor)?;
+        Ok(ticket)
     }
 
     // --- Builds ---
@@ -551,9 +742,44 @@ impl Service {
     ) -> Result<Build> {
         self.require_director_or_user("start a build")?;
         let mut board = self.open_board()?;
-        let ticket = board
-            .get_ticket(ticket_id)?
-            .with_context(|| format!("ticket not found: {ticket_id}"))?;
+        let external_client = if self.uses_external_ticket_source() {
+            Some(self.ticket_adapter_client()?)
+        } else {
+            None
+        };
+
+        let ticket = if let Some(client) = &external_client {
+            let fetched = match client.get(ticket_id) {
+                Ok(res) => res.ticket,
+                Err(err)
+                    if err
+                        .downcast_ref::<AdapterRpcError>()
+                        .is_some_and(|e| e.code == ERR_NOT_FOUND) =>
+                {
+                    None
+                }
+                Err(err) => return Err(err),
+            };
+            let Some(wire) = fetched else {
+                if let Some(local) = board.get_ticket(ticket_id)?
+                    && local.source == "local"
+                {
+                    bail!(
+                        "ticket `{ticket_id}` is a local Board ticket (source = \"local\"), but [tickets].source is configured as `{}`; switch [tickets].source to \"local\" to build local tickets or pass an external ticket ID",
+                        self.config.tickets.source
+                    );
+                }
+                bail!("ticket not found: {ticket_id}");
+            };
+            let mirrored =
+                wire_ticket_to_board(wire, &self.config.tickets.source, &self.config.base_branch)?;
+            board.upsert_mirrored_ticket(&mirrored)?
+        } else {
+            board
+                .get_ticket(ticket_id)?
+                .with_context(|| format!("ticket not found: {ticket_id}"))?
+        };
+        let pre_start_status = ticket.status.clone();
 
         let derived_slug = if let Some(explicit) = slug {
             let s = sanitize_slug(explicit);
@@ -618,7 +844,77 @@ impl Service {
             }
         }
 
-        let build = board.create_build(
+        if let Some(client) = &external_client {
+            let update_params = TicketUpdateParams {
+                id: ticket.id.clone(),
+                status: Some("in_progress".to_string()),
+                ..TicketUpdateParams::default()
+            };
+            match client.update(&update_params) {
+                Ok(res) => {
+                    if let Ok(in_prog) = wire_ticket_to_board(
+                        res.ticket,
+                        &self.config.tickets.source,
+                        &self.config.base_branch,
+                    ) {
+                        let _ = board.upsert_mirrored_ticket(&in_prog);
+                    }
+                }
+                Err(err) => {
+                    let is_definitive_rpc = err.downcast_ref::<AdapterRpcError>().is_some();
+                    let revert_note = if is_definitive_rpc {
+                        None
+                    } else {
+                        // Ambiguous timeout/transport failure (NB2): attempt best-effort revert
+                        // to `pre_start_status` with a short timeout in case the write landed.
+                        let revert_params = TicketUpdateParams {
+                            id: ticket.id.clone(),
+                            status: Some(pre_start_status.clone()),
+                            ..TicketUpdateParams::default()
+                        };
+                        match self.ticket_adapter_client().and_then(|c| {
+                            c.with_timeout(Duration::from_secs(5))
+                                .update(&revert_params)
+                        }) {
+                            Ok(rev) => {
+                                if let Ok(rev_t) = wire_ticket_to_board(
+                                    rev.ticket,
+                                    &self.config.tickets.source,
+                                    &self.config.base_branch,
+                                ) {
+                                    let _ = board.upsert_mirrored_ticket(&rev_t);
+                                }
+                                Some(format!(
+                                    "reverted upstream ticket `{}` back to `{pre_start_status}`",
+                                    ticket.id
+                                ))
+                            }
+                            Err(rev_err) => Some(format!(
+                                "warning: best-effort revert of `{}` to `{pre_start_status}` also failed ({rev_err:#}); check upstream ticket status manually",
+                                ticket.id
+                            )),
+                        }
+                    };
+                    let _ = git::remove_worktree(&self.repo_root, &wt_path);
+                    let _ = git::delete_branch(&self.repo_root, &branch);
+                    let _ = board.release_lease(&lease_key, None);
+                    if let Some(note) = revert_note {
+                        return Err(anyhow!(
+                            "failed to transition external ticket `{}` to `in_progress`: {err:#} ({note})",
+                            ticket.id
+                        ));
+                    }
+                    return Err(err).with_context(|| {
+                        format!(
+                            "failed to transition external ticket `{}` to `in_progress`",
+                            ticket.id
+                        )
+                    });
+                }
+            }
+        }
+
+        let build = match board.create_build(
             &derived_slug,
             Some(&ticket.id),
             target,
@@ -626,11 +922,46 @@ impl Service {
             &wt_path.display().to_string(),
             Some(&head_sha),
             self.config.runtime.default_turns_budget,
-        )?;
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                if external_client.is_some() {
+                    let revert_params = TicketUpdateParams {
+                        id: ticket.id.clone(),
+                        status: Some(pre_start_status.clone()),
+                        ..TicketUpdateParams::default()
+                    };
+                    match self.ticket_adapter_client().and_then(|c| {
+                        c.with_timeout(Duration::from_secs(5))
+                            .update(&revert_params)
+                    }) {
+                        Ok(rev) => {
+                            if let Ok(rev_t) = wire_ticket_to_board(
+                                rev.ticket,
+                                &self.config.tickets.source,
+                                &self.config.base_branch,
+                            ) {
+                                let _ = board.upsert_mirrored_ticket(&rev_t);
+                            }
+                        }
+                        Err(rev_err) => {
+                            eprintln!(
+                                "warning: failed to revert external ticket `{}` back to `{pre_start_status}` after build creation error: {rev_err:#}",
+                                ticket.id
+                            );
+                        }
+                    }
+                }
+                let _ = git::remove_worktree(&self.repo_root, &wt_path);
+                let _ = git::delete_branch(&self.repo_root, &branch);
+                let _ = board.release_lease(&lease_key, None);
+                return Err(err);
+            }
+        };
 
         let ch = build_channel_id(&build.slug);
         let mut warning_notes = Vec::new();
-        if ticket.status == "icebox" {
+        if pre_start_status == "icebox" {
             warning_notes.push(format!(
                 "ticket `{}` was started while parked in `icebox` status",
                 ticket.id
@@ -814,6 +1145,38 @@ impl Service {
             warnings.push(format!(
                 "audit message post to #general failed after build teardown committed: {err}"
             ));
+        }
+
+        if self.uses_external_ticket_source()
+            && stats.ticket_reset
+            && let Some(tid) = stats.build.ticket_id.as_deref()
+        {
+            let update_params = TicketUpdateParams {
+                id: tid.to_string(),
+                status: Some("ready".to_string()),
+                ..TicketUpdateParams::default()
+            };
+            match self
+                .ticket_adapter_client()
+                .and_then(|client| client.update(&update_params))
+            {
+                Ok(res) => {
+                    if let Ok(reset_ticket) = wire_ticket_to_board(
+                        res.ticket,
+                        &self.config.tickets.source,
+                        &self.config.base_branch,
+                    ) {
+                        // Record fresh adapter `updated_at` while preserving the
+                        // `ticket_intake_announcements` abort suppression row (ON CONFLICT DO UPDATE).
+                        let _ = board.upsert_mirrored_ticket(&reset_ticket);
+                    }
+                }
+                Err(err) => {
+                    warnings.push(format!(
+                        "external ticket `{tid}` reset to `ready` failed after build abort committed: {err:#}"
+                    ));
+                }
+            }
         }
 
         Ok(BuildAbortResponse {
@@ -1258,7 +1621,48 @@ impl Service {
         // merge run strictly after cleanup, #merges/#build-<slug> notices, and parent integration
         // updates so an intake failure can never disrupt a landed merge.
         for dep in &merge_outcome.newly_unblocked {
-            self.maybe_post_intake_ready(&mut board, dep, "system");
+            self.sync_intake_announcement(&mut board, dep, Some(false), "system");
+        }
+
+        let mut warnings = Vec::new();
+        if self.uses_external_ticket_source()
+            && let Some(tid) = updated.ticket_id.as_deref()
+        {
+            let update_params = TicketUpdateParams {
+                id: tid.to_string(),
+                status: Some("done".to_string()),
+                ..TicketUpdateParams::default()
+            };
+            match self
+                .ticket_adapter_client()
+                .and_then(|client| client.update(&update_params))
+            {
+                Ok(res) => {
+                    if let Ok(done_ticket) = wire_ticket_to_board(
+                        res.ticket,
+                        &self.config.tickets.source,
+                        &self.config.base_branch,
+                    ) {
+                        let _ = board.upsert_mirrored_ticket(&done_ticket);
+                    }
+                }
+                Err(err) => {
+                    let warning = format!(
+                        "build `{}` merged into `{}` at `{}`, but transitioning external ticket `{tid}` to `done` failed: {err:#}",
+                        updated.slug,
+                        updated.target_branch,
+                        &merged_sha[..merged_sha.len().min(10)]
+                    );
+                    let _ = board.post_message(
+                        "merges",
+                        None,
+                        "system",
+                        &format!("Warning: {warning}"),
+                        &[],
+                    );
+                    warnings.push(warning);
+                }
+            }
         }
 
         Ok(MergeApproveResponse {
@@ -1270,6 +1674,7 @@ impl Service {
             parent_build_slug,
             parent_verify_invalidated,
             parent_update_error,
+            warnings,
         })
     }
 
@@ -1323,37 +1728,6 @@ impl Service {
             }],
         )?;
         Ok(landing.verify_invalidated)
-    }
-}
-
-/// Wraps untrusted text as a single-line CommonMark-safe inline code span so backticks,
-/// newlines, or `@mentions` inside ticket titles cannot break formatting or trigger visual
-/// mention highlighting.
-fn markdown_inline_code(raw: &str) -> String {
-    let single_line: String = raw
-        .chars()
-        .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
-        .collect();
-    let mut max_run = 0usize;
-    let mut cur_run = 0usize;
-    for ch in single_line.chars() {
-        if ch == '`' {
-            cur_run += 1;
-            max_run = max_run.max(cur_run);
-        } else {
-            cur_run = 0;
-        }
-    }
-    let fence = "`".repeat(max_run + 1);
-    let needs_pad = single_line.starts_with('`')
-        || single_line.ends_with('`')
-        || (single_line.starts_with(' ')
-            && single_line.ends_with(' ')
-            && !single_line.trim().is_empty());
-    if needs_pad {
-        format!("{fence} {single_line} {fence}")
-    } else {
-        format!("{fence}{single_line}{fence}")
     }
 }
 

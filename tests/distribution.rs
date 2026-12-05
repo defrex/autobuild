@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value as JsonValue;
 use tempfile::TempDir;
 
+mod support;
+
 const PLATFORM_TARGETS: [(&str, &str, &str, &str, &str); 4] = [
     (
         "aarch64-apple-darwin",
@@ -106,7 +108,8 @@ fn has_npm() -> bool {
 
 fn node_cmd() -> Command {
     require_node();
-    let mut cmd = Command::new("node");
+    // The wrapper execs `ab`; start from a baseline with every inherited `AB_*` removed.
+    let mut cmd = support::sanitized_command("node");
     cmd.env_remove("NODE_PATH");
     cmd
 }
@@ -602,7 +605,7 @@ fn stage_npm_packages_and_wrapper_end_to_end() {
     );
 
     // Non-zero exit code forwarding matches direct `ab` exit code
-    let direct_err = Command::new(ab_bin())
+    let direct_err = support::sanitized_command(ab_bin())
         .arg("--definitely-invalid-flag")
         .output()
         .expect("direct invalid flag");

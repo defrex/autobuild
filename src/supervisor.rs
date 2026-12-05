@@ -3,24 +3,35 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use uuid::Uuid;
 
 use crate::board::{
-    Board, PostOptions, REPO_CHANNELS, build_channel_id, new_turn_id, now_rfc3339,
-    turn_transcript_rel_path,
+    Board, MirroredRemoveOutcome, PostOptions, REPO_CHANNELS, build_channel_id, new_turn_id,
+    now_rfc3339, turn_transcript_rel_path,
 };
-use crate::config::{CONFIG_FILE, Config, DirectorMode, board_db_path, config_warnings_from_bytes};
+use crate::config::{
+    CONFIG_FILE, Config, DirectorMode, TicketsConfig, board_db_path, config_warnings_from_bytes,
+};
 use crate::runner::{
     TurnRequest, compose_lead_prompt, compose_reactive_director_prompt, compose_specialist_prompt,
     run_headless_turn,
 };
+use crate::tickets::adapter::{
+    DEFAULT_RPC_TIMEOUT, TicketAdapterWatchHandle, WatchStreamItem, WatchUnsupportedError,
+};
+use crate::tickets::protocol::AdapterEvent;
+use crate::tickets::{convert_snapshot_tickets, wire_ticket_to_board};
 
 const TURN_LEASE_GRACE_SECONDS: i64 = 60;
+const DEFAULT_WATCH_MIN_BACKOFF: Duration = Duration::from_secs(2);
+const DEFAULT_WATCH_MAX_BACKOFF: Duration = Duration::from_secs(60);
+const DEFAULT_WATCH_BACKOFF_RESET_AFTER: Duration = Duration::from_secs(30);
+const WATCH_DIAGNOSTIC_DEDUP_CAP: usize = 512;
 
 pub const DEFAULT_LOG_BUFFER_CAPACITY: usize = 500;
 
@@ -137,6 +148,60 @@ enum ConfigReloadOutcome {
     Error { message: String, logged: bool },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TicketWatchConfigKey {
+    base_branch: String,
+    tickets: TicketsConfig,
+}
+
+struct TicketWatchWorker {
+    config_key: TicketWatchConfigKey,
+    stop_signal: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl TicketWatchWorker {
+    fn stop_and_join(&mut self) {
+        let (lock, cvar) = &*self.stop_signal;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct BoundedDedupSet {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+    cap: usize,
+}
+
+impl BoundedDedupSet {
+    fn new(cap: usize) -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    fn insert(&mut self, key: String) -> bool {
+        if !self.set.insert(key.clone()) {
+            return false;
+        }
+        self.order.push_back(key);
+        while self.order.len() > self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+        true
+    }
+}
+
 pub struct Supervisor {
     pub repo_root: PathBuf,
     pub config: Config,
@@ -145,6 +210,9 @@ pub struct Supervisor {
     last_config_error: Option<String>,
     last_config_warnings: Vec<String>,
     log_sink: SupervisorLogSink,
+    ticket_watch: Option<TicketWatchWorker>,
+    watch_backoff_bounds: (Duration, Duration),
+    watch_backoff_reset_after: Duration,
 }
 
 impl Supervisor {
@@ -161,6 +229,91 @@ impl Supervisor {
             last_config_error: None,
             last_config_warnings: Vec::new(),
             log_sink,
+            ticket_watch: None,
+            watch_backoff_bounds: (DEFAULT_WATCH_MIN_BACKOFF, DEFAULT_WATCH_MAX_BACKOFF),
+            watch_backoff_reset_after: DEFAULT_WATCH_BACKOFF_RESET_AFTER,
+        }
+    }
+
+    /// Overrides watch crash-restart backoff timings for deterministic tests.
+    #[doc(hidden)]
+    pub fn set_watch_backoff_for_tests(
+        &mut self,
+        min_backoff: Duration,
+        max_backoff: Duration,
+        reset_after: Duration,
+    ) {
+        self.watch_backoff_bounds = (min_backoff, max_backoff);
+        self.watch_backoff_reset_after = reset_after;
+    }
+
+    /// Stops and joins the background ticket adapter watch worker, if running.
+    pub fn stop_ticket_watch(&mut self) {
+        if let Some(mut worker) = self.ticket_watch.take() {
+            worker.stop_and_join();
+        }
+    }
+
+    fn sync_ticket_watch(&mut self) {
+        if self.config.tickets.source == "local" {
+            if self.ticket_watch.is_some() {
+                self.stop_ticket_watch();
+                self.log_sink.log(
+                    "[ab up] stopped ticket adapter watch worker (tickets.source switched to local)",
+                );
+            }
+            return;
+        }
+
+        let desired_key = TicketWatchConfigKey {
+            base_branch: self.config.base_branch.clone(),
+            tickets: self.config.tickets.clone(),
+        };
+        if self
+            .ticket_watch
+            .as_ref()
+            .is_some_and(|w| w.config_key == desired_key)
+        {
+            return;
+        }
+        if self.ticket_watch.is_some() {
+            self.stop_ticket_watch();
+            self.log_sink
+                .log("[ab up] restarting ticket adapter watch worker after config change");
+        }
+
+        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_stop = Arc::clone(&stop_signal);
+        let repo_root = self.repo_root.clone();
+        let config = self.config.clone();
+        let log_sink = self.log_sink.clone();
+        let backoff_bounds = self.watch_backoff_bounds;
+        let reset_after = self.watch_backoff_reset_after;
+
+        match thread::Builder::new()
+            .name("ab-ticket-watch".to_string())
+            .spawn(move || {
+                run_ticket_watch_loop(
+                    repo_root,
+                    config,
+                    log_sink,
+                    worker_stop,
+                    backoff_bounds,
+                    reset_after,
+                );
+            }) {
+            Ok(handle) => {
+                self.ticket_watch = Some(TicketWatchWorker {
+                    config_key: desired_key,
+                    stop_signal,
+                    handle: Some(handle),
+                });
+            }
+            Err(err) => {
+                self.log_sink.log(format!(
+                    "[ab up] warning: failed to spawn ticket adapter watch thread: {err}"
+                ));
+            }
         }
     }
 
@@ -312,6 +465,8 @@ impl Supervisor {
             let poll = self.current_poll_interval();
             sleep_fn(poll);
         }
+        // Stop ticket adapter watch worker cleanly on shutdown.
+        self.stop_ticket_watch();
         // Wait briefly for in-flight workers to wrap up cleanly on shutdown.
         for _ in 0..50 {
             if self.active_count() == 0 {
@@ -323,7 +478,7 @@ impl Supervisor {
     }
 
     /// Executes one non-blocking supervisor pass:
-    /// 0. Hot-reloads `autobuild.toml` if changed on disk.
+    /// 0. Hot-reloads `autobuild.toml` if changed on disk and reconciles the ticket watch worker.
     /// 1. Fires due Timers into Wakes.
     /// 2. Spawns runnable Specialist jobs (up to concurrency limit).
     /// 3. Dispatches runnable Wakes for `lead:<slug>` (and `director` if reactive).
@@ -331,6 +486,7 @@ impl Supervisor {
     /// Returns the number of worker threads launched during this tick.
     pub fn tick_once(&mut self) -> Result<usize> {
         let _ = self.reload_config_if_changed();
+        self.sync_ticket_watch();
 
         let db_path = board_db_path(&self.repo_root);
         let mut board = Board::open_and_init(&db_path)?;
@@ -865,10 +1021,18 @@ impl Supervisor {
             .iter()
             .filter_map(|b| b.ticket_id.as_deref())
             .collect();
+        let expect_local = self.config.tickets.source == "local";
         let ready_tickets: Vec<_> = board
             .list_tickets(Some("ready"))?
             .into_iter()
-            .filter(|t| !active_ticket_ids.contains(t.id.as_str()))
+            .filter(|t| {
+                !active_ticket_ids.contains(t.id.as_str())
+                    && if expect_local {
+                        t.source == "local"
+                    } else {
+                        t.source != "local"
+                    }
+            })
             .collect();
         let mut unread_blocks = Vec::new();
         let mut new_cursors = Vec::new();
@@ -1000,6 +1164,374 @@ impl Supervisor {
         });
 
         Ok(true)
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        self.stop_ticket_watch();
+    }
+}
+
+fn is_watch_stopped(stop_signal: &(Mutex<bool>, Condvar)) -> bool {
+    stop_signal.0.lock().map(|g| *g).unwrap_or(true)
+}
+
+fn wait_watch_interruptible(stop_signal: &(Mutex<bool>, Condvar), duration: Duration) -> bool {
+    let (lock, cvar) = stop_signal;
+    let Ok(guard) = lock.lock() else {
+        return true;
+    };
+    if *guard {
+        return true;
+    }
+    let (guard, _) = match cvar.wait_timeout_while(guard, duration, |stopped| !*stopped) {
+        Ok(res) => res,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *guard
+}
+
+fn wait_until_watch_stopped(stop_signal: &(Mutex<bool>, Condvar)) {
+    let (lock, cvar) = stop_signal;
+    let Ok(mut guard) = lock.lock() else {
+        return;
+    };
+    while !*guard {
+        guard = match cvar.wait(guard) {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+    }
+}
+
+fn run_ticket_watch_loop(
+    repo_root: PathBuf,
+    config: Config,
+    log_sink: SupervisorLogSink,
+    stop_signal: Arc<(Mutex<bool>, Condvar)>,
+    backoff_bounds: (Duration, Duration),
+    backoff_reset_after: Duration,
+) {
+    let (min_backoff, max_backoff) = backoff_bounds;
+    let max_backoff = max_backoff.max(min_backoff);
+    let mut backoff = min_backoff;
+    let mut last_startup_error: Option<String> = None;
+    let db_path = board_db_path(&repo_root);
+
+    while !is_watch_stopped(&stop_signal) {
+        let stderr_sink = log_sink.clone();
+        let stderr_cb: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |line: String| {
+            stderr_sink.log(format!("[ab up] [ticket-adapter stderr] {line}"));
+        });
+
+        let handle = match TicketAdapterWatchHandle::start(
+            &repo_root,
+            &config,
+            DEFAULT_RPC_TIMEOUT,
+            Some(stderr_cb),
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                if is_watch_stopped(&stop_signal) {
+                    break;
+                }
+                if let Some(unsup) = err.downcast_ref::<WatchUnsupportedError>() {
+                    log_sink.log(format!(
+                        "[ab up] warning: {unsup}; live push-sync disabled for this adapter (CLI commands remain active)"
+                    ));
+                    wait_until_watch_stopped(&stop_signal);
+                    break;
+                }
+                let err_msg = format!("{err:#}");
+                if last_startup_error.as_deref() != Some(err_msg.as_str()) {
+                    log_sink.log(format!(
+                        "[ab up] warning: ticket adapter watch failed to start: {err_msg} (retrying with backoff)"
+                    ));
+                    last_startup_error = Some(err_msg);
+                }
+                if wait_watch_interruptible(&stop_signal, backoff) {
+                    break;
+                }
+                backoff = backoff.saturating_mul(2).min(max_backoff);
+                continue;
+            }
+        };
+
+        last_startup_error = None;
+        let adapter_name = handle.init_info().name.clone();
+        let adapter_version = handle.init_info().version.clone();
+        log_sink.log(format!(
+            "[ab up] ticket adapter watch connected ({adapter_name} v{adapter_version}, source={})",
+            config.tickets.source
+        ));
+        for warning in &handle.init_info().warnings {
+            log_sink.log(format!(
+                "[ab up] [tickets:{adapter_name}] init warning: {warning}"
+            ));
+        }
+
+        let mut seen_diagnostics = BoundedDedupSet::new(WATCH_DIAGNOSTIC_DEDUP_CAP);
+        let connected_at = Instant::now();
+        // Reuse a single Board connection for the lifetime of this watch session (NB8),
+        // reopening only if an unexpected SQLite error occurs.
+        let mut board_opt: Option<Board> = match Board::open_and_init(&db_path) {
+            Ok(b) => Some(b),
+            Err(err) => {
+                log_sink.log(format!(
+                    "[ab up] [tickets:{adapter_name}] failed to open board.db: {err:#}"
+                ));
+                None
+            }
+        };
+
+        loop {
+            if is_watch_stopped(&stop_signal) {
+                handle.stop();
+                return;
+            }
+            match handle.events().recv_timeout(Duration::from_millis(100)) {
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    handle.stop();
+                    if is_watch_stopped(&stop_signal) {
+                        return;
+                    }
+                    log_sink.log(format!(
+                        "[ab up] warning: ticket adapter `{adapter_name}` event stream disconnected unexpectedly; restarting"
+                    ));
+                    backoff = if connected_at.elapsed() >= backoff_reset_after {
+                        min_backoff
+                    } else {
+                        backoff.saturating_mul(2).min(max_backoff)
+                    };
+                    if wait_watch_interruptible(&stop_signal, backoff) {
+                        return;
+                    }
+                    break;
+                }
+                Ok(WatchStreamItem::Disconnected {
+                    exit_code,
+                    stderr_tail,
+                }) => {
+                    handle.stop();
+                    // Check stop_signal BEFORE logging a crash or scheduling restart (NB3).
+                    if is_watch_stopped(&stop_signal) {
+                        return;
+                    }
+                    let tail = if stderr_tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; stderr tail: {}", stderr_tail.join(" | "))
+                    };
+                    log_sink.log(format!(
+                        "[ab up] warning: ticket adapter `{adapter_name}` exited unexpectedly (exit_code={exit_code:?}){tail}; restarting"
+                    ));
+                    backoff = if connected_at.elapsed() >= backoff_reset_after {
+                        min_backoff
+                    } else {
+                        backoff.saturating_mul(2).min(max_backoff)
+                    };
+                    if wait_watch_interruptible(&stop_signal, backoff) {
+                        return;
+                    }
+                    break;
+                }
+                Ok(WatchStreamItem::ProtocolError(msg)) => {
+                    if seen_diagnostics.insert(format!("proto:{msg}")) {
+                        log_sink.log(format!(
+                            "[ab up] [tickets:{adapter_name}] protocol error: {msg}"
+                        ));
+                    }
+                }
+                Ok(WatchStreamItem::Event(event)) => match event {
+                    AdapterEvent::Diagnostic(diag) => {
+                        let key = format!(
+                            "diag:{}:{}:{}",
+                            diag.level.as_str(),
+                            diag.code,
+                            diag.message
+                        );
+                        if seen_diagnostics.insert(key) {
+                            log_sink.log(format!(
+                                "[ab up] [tickets:{adapter_name}] [{}:{}] {}",
+                                diag.level, diag.code, diag.message
+                            ));
+                        }
+                        continue;
+                    }
+                    other => {
+                        if board_opt.is_none() {
+                            match Board::open_and_init(&db_path) {
+                                Ok(b) => board_opt = Some(b),
+                                Err(err) => {
+                                    let key = format!("db-open:{err:#}");
+                                    if seen_diagnostics.insert(key) {
+                                        log_sink.log(format!(
+                                                "[ab up] [tickets:{adapter_name}] failed to reopen board.db: {err:#}"
+                                            ));
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        let board = board_opt.as_mut().expect("board initialized above");
+                        match other {
+                            AdapterEvent::Snapshot(snap) => {
+                                for diag in snap.diagnostics {
+                                    if seen_diagnostics.insert(format!("snap-diag:{diag}")) {
+                                        log_sink.log(format!(
+                                                "[ab up] [tickets:{adapter_name}] snapshot diagnostic: {diag}"
+                                            ));
+                                    }
+                                }
+                                // IDs present in the raw snapshot whose projections fail
+                                // validation still count as present: an invalid entry is skipped
+                                // (its previous mirrored row is preserved), never treated as a
+                                // deletion.
+                                let conversion = convert_snapshot_tickets(
+                                    snap.tickets,
+                                    &config.tickets.source,
+                                    &config.base_branch,
+                                );
+                                for (wid, err) in &conversion.errors {
+                                    let key = format!("wire:{wid}:{err}");
+                                    if seen_diagnostics.insert(key) {
+                                        log_sink.log(format!(
+                                            "[ab up] [tickets:{adapter_name}] skipping invalid ticket `{wid}` in snapshot: {err}"
+                                        ));
+                                    }
+                                }
+                                match board.reconcile_mirrored_snapshot(
+                                    &conversion.tickets,
+                                    &conversion.unapplied_ids,
+                                    &config.tickets,
+                                ) {
+                                    Ok(stats) => {
+                                        for id in stats.local_collision_ids {
+                                            if seen_diagnostics
+                                                .insert(format!("local-collision:{id}"))
+                                            {
+                                                log_sink.log(format!(
+                                                        "[ab up] [tickets:{adapter_name}] warning: skipped external ticket `{id}` colliding with local Board row"
+                                                    ));
+                                            }
+                                        }
+                                        for id in stats.fk_pinned_ids {
+                                            if seen_diagnostics
+                                                .insert(format!("fk-pinned-snap:{id}"))
+                                            {
+                                                log_sink.log(format!(
+                                                        "[ab up] [tickets:{adapter_name}] kept vanished ticket `{id}` because build history references it"
+                                                    ));
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        log_sink.log(format!(
+                                                "[ab up] [tickets:{adapter_name}] failed to reconcile snapshot: {err:#}"
+                                            ));
+                                        board_opt = None;
+                                    }
+                                }
+                            }
+                            AdapterEvent::TicketUpserted(ev) => {
+                                let wid = ev.ticket.id.clone();
+                                match wire_ticket_to_board(
+                                    ev.ticket,
+                                    &config.tickets.source,
+                                    &config.base_branch,
+                                ) {
+                                    Ok(ticket) => {
+                                        if let Err(err) = board.apply_mirrored_ticket_upsert(
+                                            &ticket,
+                                            &config.tickets,
+                                            "system",
+                                        ) {
+                                            let msg = format!("{err:#}");
+                                            if msg.contains("refusing to overwrite local ticket") {
+                                                if seen_diagnostics
+                                                    .insert(format!("local-collision:{wid}"))
+                                                {
+                                                    log_sink.log(format!(
+                                                            "[ab up] [tickets:{adapter_name}] warning: {msg}"
+                                                        ));
+                                                }
+                                            } else {
+                                                log_sink.log(format!(
+                                                        "[ab up] [tickets:{adapter_name}] failed to upsert mirrored ticket `{wid}`: {msg}"
+                                                    ));
+                                                board_opt = None;
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let key = format!("wire:{wid}:{err:#}");
+                                        if seen_diagnostics.insert(key) {
+                                            log_sink.log(format!(
+                                                    "[ab up] [tickets:{adapter_name}] skipping invalid upserted ticket `{wid}`: {err:#}"
+                                                ));
+                                        }
+                                    }
+                                }
+                            }
+                            AdapterEvent::TicketRemoved(ev) => {
+                                match board.apply_mirrored_ticket_removed(&ev.id) {
+                                    Ok(MirroredRemoveOutcome::IgnoredLocal) => {
+                                        if seen_diagnostics
+                                            .insert(format!("remove-local:{}", ev.id))
+                                        {
+                                            log_sink.log(format!(
+                                                    "[ab up] [tickets:{adapter_name}] ignored removal for local Board ticket `{}`",
+                                                    ev.id
+                                                ));
+                                        }
+                                    }
+                                    Ok(MirroredRemoveOutcome::PinnedByBuilds {
+                                        build_slugs,
+                                        closed_open_ticket,
+                                    }) => {
+                                        let key = format!(
+                                            "remove-pinned:{}:{}:{:?}",
+                                            ev.id, closed_open_ticket, ev.reason
+                                        );
+                                        if seen_diagnostics.insert(key) {
+                                            let reason_part = ev
+                                                .reason
+                                                .as_deref()
+                                                .map(|r| format!(" (reason: {r})"))
+                                                .unwrap_or_default();
+                                            let status_part = if closed_open_ticket {
+                                                "; marked mirrored row `closed`"
+                                            } else {
+                                                ""
+                                            };
+                                            log_sink.log(format!(
+                                                    "[ab up] [tickets:{adapter_name}] kept removed ticket `{}`{reason_part} because build(s) reference it: {}{status_part}",
+                                                    ev.id,
+                                                    build_slugs.join(", ")
+                                                ));
+                                        }
+                                    }
+                                    Ok(
+                                        MirroredRemoveOutcome::Deleted
+                                        | MirroredRemoveOutcome::NotFound,
+                                    ) => {}
+                                    Err(err) => {
+                                        log_sink.log(format!(
+                                                "[ab up] [tickets:{adapter_name}] failed to remove mirrored ticket `{}`: {err:#}",
+                                                ev.id
+                                            ));
+                                        board_opt = None;
+                                    }
+                                }
+                            }
+                            AdapterEvent::Diagnostic(_) => unreachable!(),
+                        }
+                    }
+                },
+            }
+        }
     }
 }
 

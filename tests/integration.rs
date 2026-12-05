@@ -15,6 +15,8 @@ use autobuild::git;
 use autobuild::service::Service;
 use autobuild::supervisor::Supervisor;
 
+mod support;
+
 fn run_git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .current_dir(dir)
@@ -719,10 +721,7 @@ commands = ["true"]
     let b1 = director.build_start(&t1.id, Some("demo"), None).unwrap();
 
     // Non-director/non-user actor via CLI exits non-zero with permission denied.
-    let denied = Command::new(ab_bin)
-        .current_dir(&root)
-        .env_remove("AB_REPO_ROOT")
-        .env_remove("AB_BUILD")
+    let denied = support::ab_command(Path::new(ab_bin), &root)
         .env("AB_ACTOR", "coder:demo")
         .args(["build", "abort", "demo"])
         .output()
@@ -736,10 +735,7 @@ commands = ["true"]
 
     // Manually remove the worktree beforehand, then abort as `user` with `--json`.
     fs::remove_dir_all(&b1.worktree_path).unwrap();
-    let ok = Command::new(ab_bin)
-        .current_dir(&root)
-        .env_remove("AB_REPO_ROOT")
-        .env_remove("AB_BUILD")
+    let ok = support::ab_command(Path::new(ab_bin), &root)
         .env("AB_ACTOR", "user")
         .args([
             "--json",
@@ -776,10 +772,7 @@ commands = ["true"]
         .ticket_update(&t2.id, None, None, Some("closed"), None)
         .unwrap();
 
-    let closed_out = Command::new(ab_bin)
-        .current_dir(&root)
-        .env_remove("AB_REPO_ROOT")
-        .env_remove("AB_BUILD")
+    let closed_out = support::ab_command(Path::new(ab_bin), &root)
         .env("AB_ACTOR", "director")
         .args(["--json", "build", "abort", "closed-t", "--reason", "   "])
         .output()
@@ -800,10 +793,7 @@ commands = ["true"]
     director
         .build_start(&t3.id, Some("human-out"), None)
         .unwrap();
-    let human = Command::new(ab_bin)
-        .current_dir(&root)
-        .env_remove("AB_REPO_ROOT")
-        .env_remove("AB_BUILD")
+    let human = support::ab_command(Path::new(ab_bin), &root)
         .env("AB_ACTOR", "user")
         .args(["build", "abort", "human-out"])
         .output()
@@ -1236,9 +1226,7 @@ commands = ["true"]
     );
 
     // CLI duplicate without --force exits non-zero and names existing job ID + status.
-    let dup_out = Command::new(ab_bin)
-        .current_dir(&root)
-        .env("AB_REPO_ROOT", &root)
+    let dup_out = support::ab_command(Path::new(ab_bin), &root)
         .env("AB_ACTOR", "lead:dup-guard")
         .env("AB_BUILD", &b.slug)
         .args(["spawn", "coder", "--prompt", "cli duplicate"])
@@ -1253,9 +1241,7 @@ commands = ["true"]
     assert!(stderr.contains("queued"), "stderr missing status: {stderr}");
 
     // CLI spawning a different role succeeds without --force.
-    let other_role = Command::new(ab_bin)
-        .current_dir(&root)
-        .env("AB_REPO_ROOT", &root)
+    let other_role = support::ab_command(Path::new(ab_bin), &root)
         .env("AB_ACTOR", "lead:dup-guard")
         .env("AB_BUILD", &b.slug)
         .args(["spawn", "tester", "--prompt", "run acceptance"])
@@ -1268,9 +1254,7 @@ commands = ["true"]
     );
 
     // CLI duplicate WITH --force succeeds.
-    let forced_out = Command::new(ab_bin)
-        .current_dir(&root)
-        .env("AB_REPO_ROOT", &root)
+    let forced_out = support::ab_command(Path::new(ab_bin), &root)
         .env("AB_ACTOR", "lead:dup-guard")
         .env("AB_BUILD", &b.slug)
         .args(["spawn", "coder", "--prompt", "forced coder", "--force"])
@@ -3808,14 +3792,8 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
     let ab_bin = env!("CARGO_BIN_EXE_ab");
 
     let run_ab = |args: &[&str], actor: Option<&str>, stdin_bytes: Option<&[u8]>| {
-        let mut cmd = Command::new(ab_bin);
-        cmd.current_dir(&root)
-            .args(args)
-            .env_remove("AB_REPO_ROOT")
-            .env_remove("AB_ACTOR")
-            .env_remove("AB_BUILD")
-            .env_remove("AB_ROLE")
-            .env_remove("AB_TURN_ID");
+        let mut cmd = support::ab_command(Path::new(ab_bin), &root);
+        cmd.args(args);
         if let Some(a) = actor {
             cmd.env("AB_ACTOR", a);
         }
@@ -3980,11 +3958,8 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
 
     // Spawn `AB_ACTOR=lead:demo ab briefing set --stdin` while keeping stdin pipe OPEN.
     {
-        let mut child = Command::new(ab_bin)
-            .current_dir(&root)
+        let mut child = support::ab_command(Path::new(ab_bin), &root)
             .args(["briefing", "set", "--stdin"])
-            .env_remove("AB_REPO_ROOT")
-            .env_remove("AB_BUILD")
             .env("AB_ACTOR", "lead:demo")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -4254,7 +4229,8 @@ commands = [
 
     // 3. Run compiled `ab verify --build child-1` from child worktree with poisoned parent env.
     let ab_bin = env!("CARGO_BIN_EXE_ab");
-    let child_out = Command::new(ab_bin)
+    // Sanitized baseline first, then deliberately inject stale context.
+    let child_out = support::sanitized_command(ab_bin)
         .current_dir(&child_wt)
         .args(["verify", "--build", "child-1"])
         .env("AB_ACTOR", "coder:child-1")
@@ -4295,8 +4271,7 @@ commands = [
     assert!(child_receipt.clean && child_receipt.passed);
 
     // 4. Run compiled `ab verify --build parent` from repo root with poisoned parent env.
-    let parent_out = Command::new(ab_bin)
-        .current_dir(&root)
+    let parent_out = support::ab_command(Path::new(ab_bin), &root)
         .args(["verify", "--build", "parent"])
         .env("AB_ACTOR", "coder:parent")
         .env("AB_BUILD", "stale-build")
@@ -4431,8 +4406,7 @@ runner = "cmd:{script}"
 
     // 4. Launch `ab up --no-ui` with poisoned parent env vars to verify override + removal end-to-end.
     let ab_bin = env!("CARGO_BIN_EXE_ab");
-    let up_child = Command::new(ab_bin)
-        .current_dir(&root)
+    let up_child = support::ab_command(Path::new(ab_bin), &root)
         .args(["up", "--no-ui"])
         .env("AB_ACTOR", "stale-actor")
         .env("AB_ROLE", "stale-role")
@@ -4513,14 +4487,8 @@ fn cli_config_warnings_human_stderr_and_clean_json_stdout() {
     let ab_bin = env!("CARGO_BIN_EXE_ab");
 
     let run_ab = |args: &[&str], actor: Option<&str>| {
-        let mut cmd = Command::new(ab_bin);
-        cmd.current_dir(&root)
-            .args(args)
-            .env_remove("AB_REPO_ROOT")
-            .env_remove("AB_ACTOR")
-            .env_remove("AB_BUILD")
-            .env_remove("AB_ROLE")
-            .env_remove("AB_TURN_ID")
+        let mut cmd = support::ab_command(Path::new(ab_bin), &root);
+        cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -4747,13 +4715,7 @@ fn create_test_dir_symlink(target: &Path, link: &Path) {
 }
 
 fn isolated_ab_cmd(root: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ab"));
-    cmd.current_dir(root);
-    for (k, _) in std::env::vars() {
-        if k.starts_with("AB_") {
-            cmd.env_remove(k);
-        }
-    }
+    let mut cmd = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), root);
     cmd.env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE");
@@ -5325,17 +5287,21 @@ fn ticket_update_transition_to_ready_posts_intake_and_wakes_reactive_director() 
 
 #[test]
 fn non_local_ticket_source_fails_closed_on_writes_and_allows_reads() {
-    for (source, extra_toml) in [
-        ("github", ""),
-        ("command", "command = [\"fake-adapter\"]\n"),
-    ] {
-        let tmp = init_temp_repo("main-v2");
-        let root = tmp.path().to_path_buf();
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path().to_path_buf();
+    let missing_bin = root.join("nonexistent-ticket-adapter-binary");
+    let missing_bin_str = missing_bin.display().to_string();
+
+    for source in ["github", "command"] {
+        let sub_tmp = init_temp_repo("main-v2");
+        let sub_root = sub_tmp.path().to_path_buf();
         write_config(
-            &root,
-            &format!("base_branch = \"main-v2\"\n\n[tickets]\nsource = \"{source}\"\n{extra_toml}"),
+            &sub_root,
+            &format!(
+                "base_branch = \"main-v2\"\n\n[tickets]\nsource = \"{source}\"\ncommand = [\"{missing_bin_str}\"]\n"
+            ),
         );
-        let svc = Service::for_repo(root.clone(), "director".into(), None).unwrap();
+        let svc = Service::for_repo(sub_root.clone(), "director".into(), None).unwrap();
         svc.init(false).unwrap();
 
         // Seed a mirrored ticket directly into the Board mirror table.
@@ -5362,12 +5328,14 @@ fn non_local_ticket_source_fails_closed_on_writes_and_allows_reads() {
         board.upsert_mirrored_ticket(&mirrored).unwrap();
         drop(board);
 
-        // All write paths must fail closed without mutating DB or posting to #intake.
+        // Missing external adapter must fail cleanly on adapter-routed calls without mutating DB
+        // or posting to #intake.
         let create_err = svc
             .ticket_create("Should fail", "Spec", "ready", None)
             .unwrap_err();
         assert!(
-            create_err.to_string().contains("adapter host"),
+            create_err.to_string().contains("not found")
+                || create_err.to_string().contains(&missing_bin_str),
             "unexpected error for {source}: {create_err}"
         );
         assert!(
@@ -5376,6 +5344,8 @@ fn non_local_ticket_source_fails_closed_on_writes_and_allows_reads() {
         );
         assert!(svc.ticket_block("#42", "#42").is_err());
         assert!(svc.ticket_unblock("#42", "#42").is_err());
+        assert!(svc.ticket_list(None, false).is_err());
+        assert!(svc.ticket_show("#42").is_err());
 
         let board = svc.open_board().unwrap();
         assert!(
@@ -5384,15 +5354,10 @@ fn non_local_ticket_source_fails_closed_on_writes_and_allows_reads() {
                 .unwrap()
                 .is_empty()
         );
+        assert_eq!(board.get_ticket("#42").unwrap().unwrap(), mirrored);
         drop(board);
 
-        // Read paths must succeed against the mirror table.
-        let listed = svc.ticket_list(None, false).unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, "#42");
-        assert_eq!(listed[0].title, "Mirrored issue");
-        let shown = svc.ticket_show("#42").unwrap();
-        assert_eq!(shown, mirrored);
+        // Offline status read path continues reading exclusively from the local Board mirror.
         let status = svc.status(false).unwrap();
         assert_eq!(status.open_tickets.len(), 1);
         assert_eq!(status.open_tickets[0].id, "#42");
