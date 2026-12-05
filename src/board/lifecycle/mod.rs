@@ -21,10 +21,13 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::failover::{DirectorFailure, TurnCompletion, lead_failure_body};
 use super::queries::{row_to_specialist_job, row_to_turn_run};
 use super::{
     Board, Lease, PostOptions, SpecialistJob, TurnRun, TurnUsage, build_channel_id, now_rfc3339,
 };
+use crate::config::{DirectorFallbackConfig, ResolvedRoleRunner};
+use crate::runner_overrides::EffectiveRunner;
 
 #[cfg(test)]
 mod tests;
@@ -1078,6 +1081,28 @@ pub struct LaunchSpec<'a> {
     /// `runner_session_id`, `session_source` and `prompt_delivery`) or keeps the fresh fields.
     /// The caller reads the choice back from the returned turn's `resumed_from_turn_id`.
     pub resume: Option<ResumeChoice<'a>>,
+    /// ADR 009 launch capture. Every supervisor dispatch sets it; `None` inserts `runner` /
+    /// `model` as given (Board-level tests and tools that launch no process).
+    pub capture: Option<RunnerCapture<'a>>,
+}
+
+/// ADR 009 runner capture inside the launch transaction: resolve the effective runner (override
+/// precedence, activating a pending Director failover row), record `override_scope`, and refuse
+/// with [`LaunchRefusal::RunnerChanged`] if the selection no longer matches the runner the caller
+/// previewed (and composed the prompt, launch mode and resume eligibility for).
+#[derive(Debug, Clone)]
+pub struct RunnerCapture<'a> {
+    pub role: &'a str,
+    pub config_runner: &'a ResolvedRoleRunner,
+    /// The effective runner from [`Board::preview_effective_runner`].
+    pub expected: &'a ResolvedRoleRunner,
+}
+
+/// A committed launch: the started turn plus (when captured) its launch-time runner provenance.
+#[derive(Debug, Clone)]
+pub struct Launched {
+    pub turn: TurnRun,
+    pub effective: Option<EffectiveRunner>,
 }
 
 /// The resumed variant of a [`LaunchSpec`].
@@ -1112,7 +1137,12 @@ pub enum LaunchRefusal {
     Held(HoldRef),
     JobNotQueued,
     WriteLeaseBusy,
-    StampMismatch { expected: usize, stamped: usize },
+    StampMismatch {
+        expected: usize,
+        stamped: usize,
+    },
+    /// A runner override changed between the dispatch preview and the launch transaction.
+    RunnerChanged,
 }
 
 impl fmt::Display for LaunchRefusal {
@@ -1126,6 +1156,7 @@ impl fmt::Display for LaunchRefusal {
                 f,
                 "claimed wakes changed before launch (stamped {stamped} of {expected})"
             ),
+            Self::RunnerChanged => f.write_str("runner override changed before launch"),
         }
     }
 }
@@ -1179,7 +1210,18 @@ impl Board {
         &mut self,
         spec: &LaunchSpec<'_>,
     ) -> Result<std::result::Result<TurnRun, LaunchRefusal>> {
-        let now = now_rfc3339();
+        Ok(self.launch_turn_captured(spec)?.map(|l| l.turn))
+    }
+
+    /// [`Board::launch_turn`] that also returns the launch-time [`EffectiveRunner`] (ADR 009
+    /// provenance a failed Director turn's fallback decision needs). An `Err` (e.g. a failed
+    /// capture) rolls back like a refusal: nothing is written.
+    pub fn launch_turn_captured(
+        &mut self,
+        spec: &LaunchSpec<'_>,
+    ) -> Result<std::result::Result<Launched, LaunchRefusal>> {
+        let launch = Utc::now();
+        let now = launch.to_rfc3339();
         let tx = self.write_tx()?;
         if !supervisor_guard_tx(&tx, spec.supervisor_holder)? {
             return Ok(Err(LaunchRefusal::Fenced));
@@ -1187,6 +1229,22 @@ impl Board {
         if let Some(hold) = hold_blocks_launch_tx(&tx, spec.actor, spec.build_id)? {
             return Ok(Err(LaunchRefusal::Held(hold)));
         }
+        let effective = match &spec.capture {
+            Some(c) => {
+                let (effective, _activated) =
+                    Board::capture_effective_runner_tx(&tx, c.role, c.config_runner, launch)?;
+                if effective.runner != *c.expected {
+                    return Ok(Err(LaunchRefusal::RunnerChanged));
+                }
+                Some(effective)
+            }
+            None => None,
+        };
+        let (runner, model) = match &effective {
+            Some(e) => (e.runner.runner.as_str(), e.runner.model.as_deref()),
+            None => (spec.runner, spec.model),
+        };
+        let override_scope = effective.as_ref().and_then(EffectiveRunner::override_scope);
         let chosen = match &spec.resume {
             Some(r) if resume_choice_valid_tx(&tx, spec.actor, r)? => Some(r),
             _ => None,
@@ -1208,14 +1266,14 @@ impl Board {
         tx.execute(
             "INSERT INTO turn_runs (id, actor, build_id, runner, model, started_at, transcript_path,
                                    runner_session_id, session_source, resumed_from_turn_id,
-                                   prompt_delivery, supervisor_holder, lease_holder)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                                   prompt_delivery, supervisor_holder, lease_holder, override_scope)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 spec.turn_id,
                 spec.actor,
                 spec.build_id,
-                spec.runner,
-                spec.model,
+                runner,
+                model,
                 now,
                 spec.transcript_path,
                 session_id,
@@ -1223,7 +1281,8 @@ impl Board {
                 resumed_from,
                 delivery.map(PromptDelivery::to_json),
                 spec.supervisor_holder,
-                spec.lease_holder
+                spec.lease_holder,
+                override_scope
             ],
         )?;
         if let Some(bid) = spec.build_id {
@@ -1269,7 +1328,7 @@ impl Board {
             row_to_turn_run,
         )?;
         tx.commit()?;
-        Ok(Ok(turn))
+        Ok(Ok(Launched { turn, effective }))
     }
 
     /// Cancels a still-`queued` job (a successor whose build merged or aborted before dispatch):
@@ -1324,6 +1383,31 @@ pub struct CompletionInput {
     pub resume_ctx: Option<ResumeContext>,
     /// Footer text to note in an orphaned/assumed-dead fallback notice (informational).
     pub note: Option<String>,
+    /// ADR 009 facts for a coordinator turn that ended `failed`/`timed_out` (set by the worker,
+    /// which has the transcript and the launch capture). `None` on the recovery paths.
+    pub coordinator_failure: Option<CoordinatorFailure>,
+}
+
+/// What the ADR 009 lead escalation / Director fallback needs about a failed coordinator turn.
+#[derive(Debug, Clone)]
+pub struct CoordinatorFailure {
+    /// `exit N`, `timed out after Ns (exit N)`, or `launch error: ...`.
+    pub status: String,
+    /// Bounded failure snippet (transcript tail / launch error).
+    pub snippet: String,
+    /// Reactive `director` only: launch-time provenance and the fallback config snapshotted at
+    /// launch.
+    pub director: Option<DirectorFailureContext>,
+}
+
+/// Launch-time inputs of the Director fallback decision (runtime.md "Director Fallback").
+#[derive(Debug, Clone)]
+pub struct DirectorFailureContext {
+    pub launch: EffectiveRunner,
+    pub fallback: Option<DirectorFallbackConfig>,
+    pub cooldown_seconds: u64,
+    /// For a failed fallback attempt: the primary failure snippet.
+    pub primary_snippet: Option<String>,
 }
 
 /// Board state loaded inside the completion transaction (workers and recovery share it).
@@ -1507,12 +1591,63 @@ fn apply_coordinator_outcome_tx(
 ) -> Result<()> {
     let outcome = input.classified.outcome;
     let requeue = outcome == TurnOutcome::Interrupted || summary.resume_failure;
+    // ADR 009 applies to a failed or timed-out turn that is not a resume failure (a resume
+    // failure first gets one fresh retry; an interrupted turn requeues silently).
+    let adr009_failure = matches!(outcome, TurnOutcome::Failed | TurnOutcome::TimedOut) && !requeue;
     if requeue {
         summary.wakes_requeued = tx.execute(
             "UPDATE wakes SET status = 'pending', claimed_by_turn_id = NULL
              WHERE claimed_by_turn_id = ?1 AND status = 'running'",
             params![plan.turn.id],
         )?;
+    } else if adr009_failure && plan.turn.actor == "director" {
+        // Director fallback (runtime.md): Superseded / FailedOver requeue the wakes, GaveUp
+        // completes them; a failed Director turn never acks cursors.
+        match input
+            .coordinator_failure
+            .as_ref()
+            .and_then(|f| f.director.as_ref().map(|d| (f, d)))
+        {
+            Some((failure, ctx)) => {
+                let lease_key = format!("turn:{}", plan.turn.actor);
+                let lease_holder = plan.turn.lease_holder.as_deref().unwrap_or("");
+                let f = DirectorFailure {
+                    completion: TurnCompletion {
+                        turn_id: &plan.turn.id,
+                        exit_code: input.classified.exit_code.unwrap_or(-1),
+                        duration_ms: input.duration_ms,
+                        transcript_path: input.transcript_path.as_deref(),
+                        usage: input.usage.as_ref(),
+                    },
+                    wake_ids: &plan.owned_wake_ids,
+                    lease_key: &lease_key,
+                    lease_holder,
+                    status: &failure.status,
+                    snippet: &failure.snippet,
+                    primary_snippet: ctx.primary_snippet.as_deref(),
+                    launch: &ctx.launch,
+                    fallback: ctx.fallback.as_ref(),
+                    cooldown_seconds: ctx.cooldown_seconds,
+                };
+                let now_dt = DateTime::parse_from_rfc3339(now)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                match Board::director_failure_tx(tx, &f, now_dt)? {
+                    super::failover::DirectorFailureOutcome::GaveUp { .. } => {
+                        summary.wakes_completed = plan.owned_wake_ids.len();
+                    }
+                    _ => summary.wakes_requeued = plan.owned_wake_ids.len(),
+                }
+            }
+            // Recovery (no launch capture): retry on the current selection without failover.
+            None => {
+                summary.wakes_requeued = tx.execute(
+                    "UPDATE wakes SET status = 'pending', claimed_by_turn_id = NULL
+                     WHERE claimed_by_turn_id = ?1 AND status = 'running'",
+                    params![plan.turn.id],
+                )?;
+            }
+        }
     } else {
         summary.wakes_completed = tx.execute(
             "UPDATE wakes SET status = 'done', processed_at = ?2
@@ -1531,22 +1666,21 @@ fn apply_coordinator_outcome_tx(
             }
             summary.cursors_acked = true;
         }
-        // Existing behaviour: a lead turn that could not run at all escalates (ADR 009 lead
-        // escalation for every failure lands with T-29). A resume failure never escalates (D1).
-        if plan.turn.actor.starts_with("lead:")
-            && outcome == TurnOutcome::Failed
-            && let Some(err) = &input.error
-        {
-            Board::post_message_with_options_tx(
-                tx,
-                "escalations",
-                None,
-                "system",
-                &format!("Failed to run turn for `{}`: {err}", plan.turn.actor),
-                &[],
-                PostOptions::default(),
-                now,
-            )?;
+        // ADR 009 lead escalation for every failed or timed-out lead turn (not a resume
+        // failure, D1). Skipped once the build is merged or aborted.
+        if adr009_failure && let Some(slug) = plan.turn.actor.strip_prefix("lead:") {
+            let (status, snippet) = match &input.coordinator_failure {
+                Some(f) => (f.status.clone(), f.snippet.clone()),
+                None => recovered_failure_status(input),
+            };
+            let body = lead_failure_body(
+                slug,
+                &plan.turn.id,
+                &status,
+                plan.turn.transcript_path.as_deref().unwrap_or(""),
+                &snippet,
+            );
+            Board::lead_failure_escalation_tx(tx, slug, &body)?;
         }
     }
     if let Some(holder) = plan.turn.lease_holder.as_deref() {
@@ -1556,6 +1690,22 @@ fn apply_coordinator_outcome_tx(
         )?;
     }
     Ok(())
+}
+
+/// Status line and snippet for a coordinator failure finalized without the worker's facts
+/// (startup recovery / reconcile): derived from the footer classification and stored tail.
+fn recovered_failure_status(input: &CompletionInput) -> (String, String) {
+    let exit = input.classified.exit_code.unwrap_or(-1);
+    let status = match (&input.error, input.classified.outcome) {
+        (Some(err), _) => format!(
+            "launch error: {}",
+            crate::stream::str_head(err.lines().next().unwrap_or("").trim(), 300)
+        ),
+        (None, TurnOutcome::TimedOut) => format!("timed out (exit {exit})"),
+        (None, _) => format!("exit {exit}"),
+    };
+    let snippet = crate::stream::failure_snippet(input.error.as_deref(), &input.tail_excerpt);
+    (status, snippet)
 }
 
 /// Applies the specialist outcome table to `job` (shared by completion and ended-turn repair).
@@ -1974,6 +2124,7 @@ impl Board {
                 summary.resume_failure = turn.resumed_from_turn_id.is_some()
                     && classified.outcome == TurnOutcome::Failed;
                 let input = CompletionInput {
+                    coordinator_failure: None,
                     turn_id: turn.id.clone(),
                     classified,
                     duration_ms: turn.duration_ms.unwrap_or(0),
@@ -2346,6 +2497,7 @@ impl Board {
         }
         let plan = CompletionPlan::from_board(&tx, &req.turn_id)?;
         let input = CompletionInput {
+            coordinator_failure: None,
             turn_id: req.turn_id.clone(),
             classified: Classified::new(
                 TurnOutcome::Interrupted,

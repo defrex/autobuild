@@ -10,12 +10,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use uuid::Uuid;
 
-use crate::board::failover::{DirectorFailure, LeadFailure, TurnCompletion};
 use crate::board::lifecycle::{
-    Classified, CompletionInput, CompletionResult, LaunchRefusal, LaunchSpec, ProcessIdentity,
-    PromptDelivery, ResumeChoice, ResumeContext, SessionSource, SpecialistLaunch, TurnOutcome,
+    Classified, CompletionInput, CompletionResult, CoordinatorFailure, DirectorFailureContext,
+    LaunchRefusal, LaunchSpec, OutcomeCause, ProcessIdentity, PromptDelivery, ResumeChoice,
+    ResumeContext, RunnerCapture, SessionSource, SpecialistLaunch, TurnOutcome,
 };
-use crate::board::overrides::LaunchRequest;
 use crate::board::{
     Board, Build, MirroredRemoveOutcome, PostOptions, REPO_CHANNELS, SpecialistJob,
     build_channel_id, new_turn_id, now_rfc3339, turn_transcript_rel_path,
@@ -26,14 +25,12 @@ use crate::config::{
 };
 use crate::process::TurnProcessRegistry;
 use crate::runner::{
-    CancelReason, LaunchMode, TurnControl, TurnOutput, TurnRequest, adapter_supports_resume,
-    compose_lead_prompt, compose_reactive_director_prompt, compose_specialist_prompt,
-    fresh_launch_mode, is_shutdown_interruption, run_headless_turn_with,
+    CancelReason, LaunchMode, TurnControl, TurnOutput, TurnRequest, compose_lead_prompt,
+    compose_reactive_director_prompt, compose_specialist_prompt, fresh_launch_mode,
+    is_shutdown_interruption, run_headless_turn_with,
 };
 use crate::runner_overrides::EffectiveRunner;
-use crate::stream::{
-    FAILURE_TAIL_MAX_BYTES, failure_snippet, fenced_block, str_head, transcript_failure_tail,
-};
+use crate::stream::{FAILURE_TAIL_MAX_BYTES, failure_snippet, str_head, transcript_failure_tail};
 use crate::tickets::adapter::{
     DEFAULT_RPC_TIMEOUT, TicketAdapterWatchHandle, WatchStreamItem, WatchUnsupportedError,
 };
@@ -605,6 +602,7 @@ impl Supervisor {
             procfs: &orphan::RealProcFs,
             signaller: &orphan::PidfdSignaller,
             log: &log,
+            own_live_turns: self.workers.turn_ids(),
             reaper_timing: None,
         };
         if startup {
@@ -850,7 +848,12 @@ impl Supervisor {
             let last_msg_before = board.latest_message_id(&ch_id)?;
 
             let actor = format!("{}:{}", job.role, build.slug);
-            let runner_cfg = self.config.resolve_role(&job.role);
+            // ADR 009: compose for the *effective* runner (overrides included); the launch tx
+            // re-captures it and refuses if the selection changed in between.
+            let config_runner = self.config.resolve_role(&job.role);
+            let runner_cfg = board
+                .preview_effective_runner(&job.role, &config_runner)?
+                .runner;
             let turn_id = new_turn_id();
             let transcript_rel = turn_transcript_rel_path(&turn_id);
             let resume_ctx = self.resume_context(&runner_cfg, Path::new(&build.worktree_path));
@@ -969,9 +972,22 @@ impl Supervisor {
                         .then_some((write_lease_key.as_str(), lease_ttl)),
                 }),
                 resume: resume_choice,
+                capture: Some(RunnerCapture {
+                    role: &job.role,
+                    config_runner: &config_runner,
+                    expected: &runner_cfg,
+                }),
             };
-            let turn_run = match board.launch_turn(&spec)? {
-                Ok(turn) => turn,
+            let attempt = match board.launch_turn_captured(&spec) {
+                Ok(attempt) => attempt,
+                Err(err) => {
+                    // The launch tx rolled back (nothing written); fail the job visibly.
+                    self.abandon_specialist_launch(&mut board, &build, &job, &err);
+                    continue;
+                }
+            };
+            let turn_run = match attempt {
+                Ok(l) => l.turn,
                 Err(LaunchRefusal::Fenced) => {
                     self.log_sink
                         .log("[ab up] fenced: skipped specialist launch (supervisor lease lost)");
@@ -1027,7 +1043,7 @@ impl Supervisor {
                     drop(worker_guard);
                     return;
                 }
-                let input = completion_input(&req.turn_id, res, holder, Some(resume_ctx));
+                let input = completion_input(&req.turn_id, res, holder, Some(resume_ctx), None);
                 finish_turn(
                     ctl.cancel.requested().and_then(|r| r.deadline),
                     &db_path_clone,
@@ -1246,7 +1262,10 @@ impl Supervisor {
         let ch = build_channel_id(slug);
         let cursor = board.get_cursor(&target, &ch)?;
         let cross_channel_msgs = board.cross_channel_wake_messages(&claimed, &target, &[&ch])?;
-        let runner_cfg = self.config.resolve_role("lead");
+        let config_runner = self.config.resolve_role("lead");
+        let runner_cfg = board
+            .preview_effective_runner("lead", &config_runner)?
+            .runner;
         let resume_ctx = self.resume_context(&runner_cfg, Path::new(&build.worktree_path));
         let resume_plan = crate::resume::coordinator_resume_plan(board, &target, &resume_ctx)?;
         let turn_id = new_turn_id();
@@ -1333,16 +1352,32 @@ impl Supervisor {
             claimed_wake_ids: &wake_ids,
             specialist: None,
             resume: resume_choice,
+            capture: Some(RunnerCapture {
+                role: "lead",
+                config_runner: &config_runner,
+                expected: &runner_cfg,
+            }),
         };
-        let turn_run = match board.launch_turn(&spec)? {
-            Ok(turn) => turn,
-            Err(refusal) => {
+        let turn_run = match board.launch_turn_captured(&spec) {
+            Ok(Ok(l)) => l.turn,
+            Ok(Err(refusal)) => {
                 let _ = board.requeue_unstamped_wakes(&wake_ids);
                 let _ = board.release_lease(&lease_key, Some(&lease_holder));
                 if !matches!(refusal, LaunchRefusal::StampMismatch { .. }) {
                     self.log_sink
                         .log(format!("[ab up] `{target}` not launched: {refusal}"));
                 }
+                return Ok(false);
+            }
+            Err(err) => {
+                self.abandon_coordinator_launch(
+                    board,
+                    &target,
+                    &wake_ids,
+                    &lease_key,
+                    &lease_holder,
+                    &err,
+                );
                 return Ok(false);
             }
         };
@@ -1388,7 +1423,10 @@ impl Supervisor {
         ));
         let repo_root = self.repo_root.clone();
         let timeout_seconds = req.timeout_seconds;
-        let slug = build.slug.clone();
+        let transcript_rel = turn_run
+            .transcript_path
+            .clone()
+            .unwrap_or_else(|| transcript_rel.clone());
         thread::spawn(move || {
             let res = run_headless_turn_with(&req, &ctl);
             if fenced.load(Ordering::SeqCst) {
@@ -1399,7 +1437,13 @@ impl Supervisor {
                 drop(worker_guard);
                 return;
             }
-            let input = completion_input(&req.turn_id, res, holder, Some(resume_ctx));
+            let failure = coordinator_failure(&res, timeout_seconds, &repo_root, &transcript_rel)
+                .map(|f| CoordinatorFailure {
+                    status: f.status,
+                    snippet: f.snippet,
+                    director: None,
+                });
+            let input = completion_input(&req.turn_id, res, holder, Some(resume_ctx), failure);
             finish_turn(
                 ctl.cancel.requested().and_then(|r| r.deadline),
                 &db_path_clone,
@@ -1430,7 +1474,10 @@ impl Supervisor {
         }
         let wake_ids: Vec<i64> = claimed.iter().map(|w| w.id).collect();
 
-        let runner_cfg = self.config.resolve_role("director");
+        let config_runner = self.config.resolve_role("director");
+        let runner_cfg = board
+            .preview_effective_runner("director", &config_runner)?
+            .runner;
         let resume_ctx = self.resume_context(&runner_cfg, &self.repo_root);
         let resume_plan = crate::resume::coordinator_resume_plan(board, &target, &resume_ctx)?.ok();
         let turn_id = new_turn_id();
@@ -1551,10 +1598,20 @@ impl Supervisor {
             claimed_wake_ids: &wake_ids,
             specialist: None,
             resume: resume_choice,
+            capture: Some(RunnerCapture {
+                role: "director",
+                config_runner: &config_runner,
+                expected: &runner_cfg,
+            }),
         };
-        let turn_run = match board.launch_turn(&spec)? {
-            Ok(turn) => turn,
-            Err(refusal) => {
+        let (turn_run, effective) = match board.launch_turn_captured(&spec) {
+            Ok(Ok(l)) => {
+                let effective = l
+                    .effective
+                    .expect("a captured launch returns its effective runner");
+                (l.turn, effective)
+            }
+            Ok(Err(refusal)) => {
                 let _ = board.requeue_unstamped_wakes(&wake_ids);
                 let _ = board.release_lease(&lease_key, Some(&lease_holder));
                 if !matches!(refusal, LaunchRefusal::StampMismatch { .. }) {
@@ -1562,6 +1619,17 @@ impl Supervisor {
                         "[ab up] reactive `director` not launched: {refusal}"
                     ));
                 }
+                return Ok(false);
+            }
+            Err(err) => {
+                self.abandon_coordinator_launch(
+                    board,
+                    &target,
+                    &wake_ids,
+                    &lease_key,
+                    &lease_holder,
+                    &err,
+                );
                 return Ok(false);
             }
         };
@@ -1601,8 +1669,8 @@ impl Supervisor {
             "[ab up] waking reactive `director` ({} coalesced wake(s)) on `{}`{}",
             wake_ids.len(),
             req.runner.runner,
-            if turn_run.override_scope.is_some() {
-                " (override)"
+            if effective.is_director_fallback() {
+                " (fallback)"
             } else {
                 ""
             }
@@ -1612,6 +1680,10 @@ impl Supervisor {
         // [D6] In-flight turns keep the fallback/cooldown they launched with.
         let fallback = self.config.director.fallback.clone();
         let cooldown_seconds = self.config.director.fallback_cooldown_seconds;
+        let transcript_rel = turn_run
+            .transcript_path
+            .clone()
+            .unwrap_or_else(|| transcript_rel.clone());
         thread::spawn(move || {
             let res = run_headless_turn_with(&req, &ctl);
             if fenced.load(Ordering::SeqCst) {
@@ -1622,7 +1694,26 @@ impl Supervisor {
                 drop(worker_guard);
                 return;
             }
-            let input = completion_input(&req.turn_id, res, holder, Some(resume_ctx));
+            let failure = coordinator_failure(&res, timeout_seconds, &repo_root, &transcript_rel)
+                .map(|f| {
+                    // [D6] A failed fallback attempt reports the primary failure too.
+                    let primary_snippet = effective.is_director_fallback().then(|| {
+                        Board::open_and_init(&db_path_clone)
+                            .map(|b| primary_failure_snippet(&b, &repo_root, &effective))
+                            .unwrap_or_default()
+                    });
+                    CoordinatorFailure {
+                        status: f.status,
+                        snippet: f.snippet,
+                        director: Some(DirectorFailureContext {
+                            launch: effective,
+                            fallback,
+                            cooldown_seconds,
+                            primary_snippet,
+                        }),
+                    }
+                });
+            let input = completion_input(&req.turn_id, res, holder, Some(resume_ctx), failure);
             finish_turn(
                 ctl.cancel.requested().and_then(|r| r.deadline),
                 &db_path_clone,
@@ -1637,12 +1728,18 @@ impl Supervisor {
     }
 }
 
-/// Builds the completion input from a runner result (runner errors become `failed`).
+/// Builds the completion input from a runner result. Runner errors become `failed`, except a
+/// launch the closing process registry refused (typed [`TurnInterruptedByShutdown`]
+/// attribution, T-29), which is `interrupted` by `shutdown`: its wakes requeue (or its job gets a
+/// resume successor) with no escalation or failover.
+///
+/// [`TurnInterruptedByShutdown`]: crate::runner::TurnInterruptedByShutdown
 fn completion_input(
     turn_id: &str,
     res: Result<TurnOutput>,
     supervisor_holder: Option<String>,
     resume_ctx: Option<ResumeContext>,
+    coordinator_failure: Option<CoordinatorFailure>,
 ) -> CompletionInput {
     match res {
         Ok(out) => CompletionInput {
@@ -1656,10 +1753,19 @@ fn completion_input(
             supervisor_holder,
             resume_ctx,
             note: None,
+            coordinator_failure,
         },
         Err(err) => CompletionInput {
             turn_id: turn_id.to_string(),
-            classified: Classified::new(TurnOutcome::Failed, None, Some(-1)),
+            classified: if is_shutdown_interruption(&err) {
+                Classified::new(
+                    TurnOutcome::Interrupted,
+                    Some(OutcomeCause::Shutdown),
+                    Some(-1),
+                )
+            } else {
+                Classified::new(TurnOutcome::Failed, None, Some(-1))
+            },
             duration_ms: 0,
             transcript_path: None,
             usage: None,
@@ -1668,6 +1774,7 @@ fn completion_input(
             supervisor_holder,
             resume_ctx,
             note: None,
+            coordinator_failure,
         },
     }
 }
@@ -2088,85 +2195,16 @@ fn run_ticket_watch_loop(
     }
 }
 
-/// `true` when a coordinator turn was interrupted by supervisor shutdown rather than failing on
-/// its own. Uses only the runner's typed attribution, captured when the leader's exit (or kill)
-/// was observed or when a closing registry refused the launch: [`TurnOutput::shutdown_interrupted`]
-/// for `Ok`, [`TurnInterruptedByShutdown`](crate::runner::TurnInterruptedByShutdown) for `Err`.
-/// The registry's state after the runner returned is never consulted, so a failure observed
-/// before shutdown began (even one whose bounded cleanup outlived `begin_shutdown`) still fails
-/// over / escalates. Exit `-1` alone never qualifies.
-fn shutdown_interrupted(res: &Result<TurnOutput>) -> bool {
-    match res {
-        Ok(out) => out.shutdown_interrupted,
-        Err(err) => is_shutdown_interruption(err),
-    }
-}
-
-/// Records a shutdown-interrupted coordinator turn like `Superseded`, but silently: the turn run
-/// is closed, its claimed wakes are requeued and the turn lease is released in one transaction.
-/// No override, hold, timer, notice, or escalation is written and cursors are not advanced.
-#[allow(clippy::too_many_arguments)]
-fn record_shutdown_interruption(
-    b: &mut Board,
-    log_sink: &SupervisorLogSink,
-    target: &str,
-    turn_id: &str,
-    res: &Result<TurnOutput>,
-    wake_ids: &[i64],
-    lease_key: &str,
-    lease_holder: &str,
-) {
-    let completion = TurnFailureInfo::shutdown_completion(turn_id, res);
-    match with_retries(|| {
-        b.turn_interrupted_by_shutdown(&completion, wake_ids, lease_key, lease_holder)
-    }) {
-        Ok(_) => log_sink.log(format!(
-            "[ab up] `{target}` turn `{turn_id}` interrupted by shutdown; requeued {} wake(s)",
-            wake_ids.len()
-        )),
-        Err(err) => log_sink.log(format!(
-            "[ab up] failed to record shutdown interruption for `{target}` turn `{turn_id}`: {err:#}"
-        )),
-    }
-}
-
-/// Facts about an unsuccessful turn (any non-success: launch error, non-zero exit, timeout).
+/// Facts about an unsuccessful coordinator turn (any non-success: launch error, non-zero exit,
+/// timeout) for the ADR 009 lead escalation / Director fallback.
 struct TurnFailureInfo {
     status: String,
     snippet: String,
 }
 
-impl TurnFailureInfo {
-    fn completion<'a>(&self, turn_id: &'a str, res: &'a Result<TurnOutput>) -> TurnCompletion<'a> {
-        Self::shutdown_completion(turn_id, res)
-    }
-
-    fn shutdown_completion<'a>(
-        turn_id: &'a str,
-        res: &'a Result<TurnOutput>,
-    ) -> TurnCompletion<'a> {
-        match res {
-            Ok(out) => TurnCompletion {
-                turn_id,
-                exit_code: out.exit_code,
-                duration_ms: out.duration_ms,
-                transcript_path: Some(&out.transcript_rel_path),
-                usage: Some(&out.usage),
-            },
-            Err(_) => TurnCompletion {
-                turn_id,
-                exit_code: -1,
-                duration_ms: 0,
-                transcript_path: None,
-                usage: None,
-            },
-        }
-    }
-}
-
 /// Classifies nothing: returns `None` only for `exit 0` without timeout; every other outcome is a
 /// failure with a status line and a bounded (<= 4 KiB) snippet.
-fn turn_failure(
+fn coordinator_failure(
     res: &Result<TurnOutput>,
     timeout_seconds: u64,
     repo_root: &Path,
@@ -2222,21 +2260,6 @@ fn primary_failure_snippet(board: &Board, repo_root: &Path, effective: &Effectiv
     } else {
         failure_snippet(None, &tail)
     }
-}
-
-/// Retries a Board transition a few times (e.g. on transient SQLite busy errors).
-fn with_retries<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
-    let mut last = None;
-    for attempt in 0..3 {
-        match f() {
-            Ok(v) => return Ok(v),
-            Err(e) => {
-                last = Some(e);
-                thread::sleep(Duration::from_millis(100 * (attempt + 1)));
-            }
-        }
-    }
-    Err(last.expect("at least one attempt"))
 }
 
 #[cfg(test)]

@@ -192,6 +192,17 @@ impl WorkerRegistry {
         self.inner.0.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
+    /// IDs of the turns with a live worker in this process.
+    pub fn turn_ids(&self) -> Vec<String> {
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     /// Cancels one turn. Returns `false` when it is not running.
     pub fn cancel(&self, turn_id: &str, reason: CancelReason, deadline: Option<Instant>) -> bool {
         let handle = self

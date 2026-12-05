@@ -68,6 +68,7 @@ impl Env {
         let delivery = PromptDelivery::new();
         let rel = format!("runs/{turn_id}.log");
         let spec = LaunchSpec {
+            capture: None,
             turn_id,
             actor: "coder:alpha",
             build_id: Some(&self.build_id),
@@ -143,6 +144,7 @@ fn mk<'a>(
     log: &'a dyn Fn(String),
 ) -> Reconciler<'a> {
     Reconciler {
+        own_live_turns: Vec::new(),
         repo_root: dir,
         config,
         guard: GUARD,
@@ -1017,6 +1019,7 @@ fn assume_dead_refuses_verified_live_term_killable_real_proc() {
     let config = e.config.clone();
     let unused = Fixture::new();
     let rec = Reconciler {
+        own_live_turns: Vec::new(),
         procfs: &real,
         ..mk(&dir, &config, &unused, &sig, &log)
     };
@@ -1045,6 +1048,7 @@ fn assume_dead_refuses_verified_live_term_killable_real_proc() {
     // kills the live child and resolves the turn through the normal orphaned path.
     let pidfd = PidfdSignaller;
     let rec = Reconciler {
+        own_live_turns: Vec::new(),
         procfs: &real,
         signaller: &pidfd,
         ..mk(&dir, &config, &unused, &sig, &log)
@@ -1125,6 +1129,7 @@ impl Env {
         };
         let runner = self.config.resolve_role(role).runner;
         let spec = LaunchSpec {
+            capture: None,
             turn_id,
             actor,
             build_id: build_id.as_deref(),
@@ -1542,6 +1547,7 @@ fn fail_closed_real_proc_untagged_member_holds_then_unblocks_after_kill() {
     let config = e.config.clone();
     let unused = Fixture::new();
     let rec = Reconciler {
+        own_live_turns: Vec::new(),
         procfs: &real,
         ..mk(&dir, &config, &unused, &sig, &log)
     };

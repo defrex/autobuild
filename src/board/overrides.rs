@@ -325,7 +325,8 @@ impl Board {
         let mut n = 0;
         for id in ids {
             n += tx.execute(
-                "UPDATE wakes SET status = 'pending' WHERE id = ?1 AND status = 'running'",
+                "UPDATE wakes SET status = 'pending', claimed_by_turn_id = NULL
+                 WHERE id = ?1 AND status = 'running'",
                 params![id],
             )?;
         }
@@ -661,11 +662,34 @@ impl Board {
     /// Resolves the effective runner for `role` at `launch` inside `tx`, activating a pending
     /// Director failover row (`activated_at = launch`, `expires_at = launch + pending_ttl`) under a
     /// revision CAS. Activation does not bump the revision.
-    fn capture_effective_runner_tx(
+    pub(crate) fn capture_effective_runner_tx(
         tx: &Transaction<'_>,
         role: &str,
         config_runner: &ResolvedRoleRunner,
         launch: DateTime<Utc>,
+    ) -> Result<(EffectiveRunner, bool)> {
+        Self::resolve_effective_runner(tx, role, config_runner, launch, true)
+    }
+
+    /// Read-only preview of the runner a launch of `role` would capture right now (a pending
+    /// Director failover row is selected but not activated). Dispatch uses it to compose the
+    /// launch (resume eligibility compares the *effective* runner); the launch transaction
+    /// re-captures and refuses if the selection changed in between.
+    pub fn preview_effective_runner(
+        &self,
+        role: &str,
+        config_runner: &ResolvedRoleRunner,
+    ) -> Result<EffectiveRunner> {
+        Self::resolve_effective_runner(self.conn(), role, config_runner, Utc::now(), false)
+            .map(|(effective, _)| effective)
+    }
+
+    fn resolve_effective_runner(
+        tx: &Connection,
+        role: &str,
+        config_runner: &ResolvedRoleRunner,
+        launch: DateTime<Utc>,
+        activate: bool,
     ) -> Result<(EffectiveRunner, bool)> {
         let launch_at = launch.to_rfc3339();
         let scopes = scopes_for_role(role);
@@ -678,7 +702,8 @@ impl Board {
             }
         }
         let mut activated = false;
-        if role == DIRECTOR_SCOPE
+        if activate
+            && role == DIRECTOR_SCOPE
             && let Some(o) = selected.as_mut()
             && o.is_pending()
         {

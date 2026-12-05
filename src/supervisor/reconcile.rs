@@ -76,6 +76,9 @@ pub struct Reconciler<'a> {
     pub procfs: &'a dyn ProcFs,
     pub signaller: &'a dyn Signaller,
     pub log: &'a dyn Fn(String),
+    /// Open turns whose worker is live in *this* process (dispatched before startup ran):
+    /// they are ours, not orphans, so startup R2 skips them and their workers complete them.
+    pub own_live_turns: Vec<String>,
     /// Overrides the reaper's TERM grace, overall limit and poll (tests).
     pub reaper_timing: Option<(
         std::time::Duration,
@@ -120,6 +123,7 @@ impl Reconciler<'_> {
         let mut report = ReconcileReport::default();
         self.r1(board, &mut report)?;
         let mut turns = board.open_unheld_turns()?;
+        turns.retain(|t| !self.own_live_turns.contains(&t.id));
         turns.extend(board.held_turns(HoldScope::All)?);
         for turn in turns {
             self.r2_turn(board, &turn, &mut report)?;
@@ -361,6 +365,7 @@ impl Reconciler<'_> {
             board.set_turn_session_id(&turn.id, &session, SessionSource::Observed, self.guard)?;
         }
         let input = CompletionInput {
+            coordinator_failure: None,
             turn_id: turn.id.clone(),
             classified,
             duration_ms,

@@ -295,6 +295,7 @@ mod delivery {
             .partition(|id| prev.is_some_and(|p| p.delivery.cross.contains(id)));
         delivery.add_cross(new.iter().copied());
         let spec = LaunchSpec {
+            capture: None,
             turn_id: &id,
             actor,
             build_id: None,
@@ -329,6 +330,7 @@ mod delivery {
             .unwrap();
         let res = b
             .complete_turn(&CompletionInput {
+                coordinator_failure: None,
                 turn_id: id.clone(),
                 classified: Classified::new(outcome, cause, Some(0)),
                 duration_ms: 1,

@@ -848,7 +848,12 @@ fn ab_spawn_cli_resumes_timed_out_specialist_with_updated_assignment() {
         )
         .unwrap();
 
-    let out = Command::new(env!("CARGO_BIN_EXE_ab"))
+    // T-31: never inherit the caller's AB_* turn identity.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ab"));
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AB_")) {
+        cmd.env_remove(k);
+    }
+    let out = cmd
         .current_dir(&root)
         .env("AB_REPO_ROOT", &root)
         .env("AB_ACTOR", "lead:acc")

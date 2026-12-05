@@ -560,6 +560,7 @@ fn launch_job(f: &mut Fixture, job: &SpecialistJob, turn_id: &str, resumed_from:
         ..PromptDelivery::new()
     };
     let spec = LaunchSpec {
+        capture: None,
         turn_id,
         actor: "coder:alpha",
         build_id: Some(&f.build_id),
@@ -590,6 +591,7 @@ fn complete(
 ) -> CompletionResult {
     f.board
         .complete_turn(&CompletionInput {
+            coordinator_failure: None,
             turn_id: turn_id.into(),
             classified: Classified::new(outcome, cause, Some(0)),
             duration_ms: 1000,
@@ -800,6 +802,7 @@ fn launch_lead(
     let mut delivery = PromptDelivery::new();
     delivery.set_through("build-alpha", through);
     let spec = LaunchSpec {
+        capture: None,
         turn_id,
         actor: "lead:alpha",
         build_id: Some(&f.build_id),
@@ -942,6 +945,7 @@ fn launch_rolls_back_on_stamp_mismatch_hold_or_fence() {
         .enqueue_specialist_job(&f.build_id, "code-reviewer", None, "r", false, false)
         .unwrap();
     let spec = LaunchSpec {
+        capture: None,
         turn_id: "t_rev",
         actor: "code-reviewer:alpha",
         build_id: Some(&f.build_id),
@@ -1398,6 +1402,7 @@ fn launch_with_choice(f: &mut Fixture, turn_id: &str, from: &str, require_latest
     let mut resumed = PromptDelivery::new();
     resumed.set_through("build-alpha", 7);
     let spec = LaunchSpec {
+        capture: None,
         turn_id,
         actor: "lead:alpha",
         build_id: Some(&f.build_id),
@@ -1490,6 +1495,7 @@ fn launch_tx_picks_resume_only_while_the_candidate_is_still_valid() {
 fn complete_with_error(f: &mut Fixture, turn_id: &str, outcome: TurnOutcome) -> CompletionResult {
     f.board
         .complete_turn(&CompletionInput {
+            coordinator_failure: None,
             turn_id: turn_id.into(),
             classified: Classified::new(outcome, None, Some(1)),
             duration_ms: 1000,
@@ -1533,6 +1539,7 @@ fn d1_coordinator_resume_failure_requeues_without_escalation() {
         let mut delivery = PromptDelivery::new();
         delivery.set_through("general", 0);
         let spec = LaunchSpec {
+            capture: None,
             turn_id: "t_now",
             actor,
             build_id: actor.starts_with("lead:").then_some(f.build_id.as_str()),
@@ -1640,6 +1647,7 @@ fn launch_job_resuming(f: &mut Fixture, job: &SpecialistJob, turn_id: &str, from
         ..PromptDelivery::new()
     };
     let spec = LaunchSpec {
+        capture: None,
         turn_id,
         actor: "coder:alpha",
         build_id: Some(&f.build_id),
@@ -1684,6 +1692,7 @@ fn job_txn_force_parallel_successors_resume_their_own_sessions() {
     for (job, turn) in [(&a, "ta"), (&b, "tb")] {
         let session = format!("sess-{turn}");
         let spec = LaunchSpec {
+            capture: None,
             turn_id: turn,
             actor: "coder:alpha",
             build_id: Some(&f.build_id),
