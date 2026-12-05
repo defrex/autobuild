@@ -162,3 +162,42 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_reconcile_requests_pending_turn
     ON reconcile_requests(turn_id) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_reconcile_requests_batch
     ON reconcile_requests(batch_id) WHERE status = 'pending';
+
+-- T-63 (docs/design/forge.md §3.2): inbound forge event deduplication so Supervisor restarts and
+-- repeated polling snapshots never re-post historical PR reviews, comments or CI transitions.
+CREATE TABLE IF NOT EXISTS forge_events_seen (
+    dedupe_key TEXT PRIMARY KEY,
+    build_id TEXT NOT NULL REFERENCES builds(id) ON DELETE CASCADE,
+    seen_at TEXT NOT NULL
+);
+
+-- T-63 (docs/design/forge.md §5.1): durable finalization journal. One row per merged build,
+-- inserted in the same transaction that commits `merged`; each post-commit effect is an
+-- idempotent step whose Board side is a compare-and-set on its `*_state` column. Builds merged
+-- before this table existed have no row and count as completely finalized.
+CREATE TABLE IF NOT EXISTS build_finalizations (
+    build_id TEXT PRIMARY KEY REFERENCES builds(id) ON DELETE CASCADE,
+    source TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    merged_sha TEXT,
+    sha_kind TEXT NOT NULL,
+    pr_number INTEGER,
+    merged_by TEXT,
+    target_branch TEXT NOT NULL,
+    parent_build_id TEXT,
+    created_at TEXT NOT NULL,
+    approval_context_json TEXT NOT NULL DEFAULT '{}',
+    owed_intake_json TEXT NOT NULL DEFAULT '[]',
+    cleanup_state TEXT NOT NULL DEFAULT 'pending',
+    cleanup_result TEXT,
+    ticket_state TEXT NOT NULL DEFAULT 'pending',
+    ticket_attempts INTEGER NOT NULL DEFAULT 0,
+    refresh_state TEXT NOT NULL DEFAULT 'pending',
+    parent_state TEXT NOT NULL DEFAULT 'pending',
+    parent_result TEXT,
+    intake_state TEXT NOT NULL DEFAULT 'pending',
+    notices_state TEXT NOT NULL DEFAULT 'pending',
+    next_attempt_at TEXT,
+    last_error TEXT,
+    completed_at TEXT
+);

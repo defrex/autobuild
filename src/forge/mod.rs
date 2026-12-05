@@ -1,0 +1,309 @@
+//! Forge integration (T-63, `docs/design/forge.md`): PR linkage helpers, the out-of-process forge
+//! adapter host (short-lived client + Supervisor watch), event routing and untrusted-text handling.
+
+// pub mod client;
+// pub mod router;
+// pub mod watch;
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use ab_forge_protocol::{ForgeAdapterConfig, ForgeInitConfig, JsonRpcError, error_code_name};
+use anyhow::{Result, bail};
+
+use crate::adapter_host::AdapterCommand;
+use crate::config::{Config, ForgeConfig};
+
+/// Resolves the forge adapter executable for `[forge]`; `Ok(None)` for `provider = "local"`.
+pub fn resolve_forge_command(cfg: &ForgeConfig) -> Result<Option<AdapterCommand>> {
+    let current_exe = std::env::current_exe().ok();
+    resolve_forge_command_with_exe(cfg, current_exe.as_deref())
+}
+
+pub(crate) fn resolve_forge_command_with_exe(
+    cfg: &ForgeConfig,
+    current_exe: Option<&Path>,
+) -> Result<Option<AdapterCommand>> {
+    let explicit = |cmd: &Vec<String>| -> Result<AdapterCommand> {
+        if cmd.is_empty() || cmd[0].trim().is_empty() {
+            bail!("autobuild.toml: forge.command must contain a non-empty executable in element 0");
+        }
+        Ok(AdapterCommand {
+            program: PathBuf::from(&cmd[0]),
+            args: cmd[1..].to_vec(),
+        })
+    };
+    match cfg.provider.as_str() {
+        "local" => Ok(None),
+        "github" => {
+            if let Some(cmd) = &cfg.command {
+                return explicit(cmd).map(Some);
+            }
+            let bin_name = format!("ab-forge-github{}", std::env::consts::EXE_SUFFIX);
+            if let Some(dir) = current_exe.and_then(|p| p.parent()) {
+                let sibling = dir.join(&bin_name);
+                if sibling.is_file() {
+                    return Ok(Some(AdapterCommand {
+                        program: sibling,
+                        args: Vec::new(),
+                    }));
+                }
+            }
+            Ok(Some(AdapterCommand {
+                program: PathBuf::from(bin_name),
+                args: Vec::new(),
+            }))
+        }
+        "command" => {
+            let Some(cmd) = &cfg.command else {
+                bail!(
+                    "autobuild.toml: forge.command is required when forge.provider = \"command\""
+                );
+            };
+            explicit(cmd).map(Some)
+        }
+        other => bail!(
+            "autobuild.toml: forge.provider `{other}` is invalid (expected \"local\", \"github\", or \"command\")"
+        ),
+    }
+}
+
+/// Builds the `initialize.params.config` payload for the forge adapter.
+pub fn build_forge_init_config(config: &Config) -> ForgeInitConfig {
+    let gh = &config.forge.github;
+    ForgeInitConfig {
+        merge_policy: config.forge.merge_policy.clone(),
+        poll_interval_seconds: config.forge.poll_interval_seconds,
+        adapter: ForgeAdapterConfig {
+            repo: gh.repo.clone(),
+            merge_method: gh.merge_method.clone(),
+            auto_merge: gh.auto_merge,
+            delete_branch_on_merge: gh.delete_branch_on_merge,
+            ignore_bot_comments: gh.ignore_bot_comments,
+        },
+    }
+}
+
+/// Extracts a PR number from common forge URLs: `/pull/<n>` (GitHub), `/-/merge_requests/<n>`
+/// (GitLab) and `/pulls/<n>` (Gitea/Forgejo). A trailing path (e.g. `/files`), query or
+/// fragment is ignored.
+pub fn parse_pr_number(url: &str) -> Option<i64> {
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let path = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    let segments: Vec<&str> = path.split('/').collect();
+    for (i, seg) in segments.iter().enumerate() {
+        let is_marker = match *seg {
+            "pull" | "pulls" => true,
+            "merge_requests" => i > 0 && segments[i - 1] == "-",
+            _ => false,
+        };
+        if is_marker
+            && let Some(next) = segments.get(i + 1)
+            && !next.is_empty()
+            && next.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(n) = next.parse::<i64>()
+            && n > 0
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// Replaces every `@` with a full-width `＠` so forge-sourced text can never form a Board
+/// `@mention` (and therefore never enqueue a wake), whatever surrounds it.
+pub fn neutralize_mentions(text: &str) -> String {
+    text.replace('@', "\u{FF20}")
+}
+
+/// Untrusted forge-sourced text. Its `Display` applies [`neutralize_mentions`]; router and CLI
+/// format strings interpolate forge values only through this type (A8).
+#[derive(Debug, Clone, Copy)]
+pub struct ForgeText<'a>(pub &'a str);
+
+impl fmt::Display for ForgeText<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&neutralize_mentions(self.0))
+    }
+}
+
+/// Short SHA (first `n` chars) for notices.
+pub fn short_sha(sha: &str, n: usize) -> &str {
+    &sha[..sha.len().min(n)]
+}
+
+/// Definitive JSON-RPC error returned by a forge adapter.
+#[derive(Debug, Clone)]
+pub struct ForgeRpcError {
+    pub adapter: String,
+    pub code: i64,
+    pub message: String,
+    pub data: Option<serde_json::Value>,
+}
+
+impl ForgeRpcError {
+    pub fn from_rpc(adapter: impl Into<String>, err: JsonRpcError) -> Self {
+        Self {
+            adapter: adapter.into(),
+            code: err.code,
+            message: err.message,
+            data: err.data,
+        }
+    }
+
+    pub fn is_sha_mismatch(&self) -> bool {
+        self.code == ab_forge_protocol::ERR_SHA_MISMATCH
+    }
+
+    pub fn is_not_mergeable(&self) -> bool {
+        self.code == ab_forge_protocol::ERR_NOT_MERGEABLE
+    }
+
+    pub fn retry_after_seconds(&self) -> Option<u64> {
+        self.data
+            .as_ref()
+            .and_then(|d| d.get("retry_after_seconds"))
+            .and_then(|v| v.as_u64())
+    }
+
+    /// Remote PR head reported with a `sha_mismatch` error (`data.remote_head_sha`), if any.
+    pub fn remote_head_sha(&self) -> Option<&str> {
+        self.data
+            .as_ref()
+            .and_then(|d| d.get("remote_head_sha"))
+            .and_then(|v| v.as_str())
+    }
+}
+
+impl fmt::Display for ForgeRpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "forge adapter `{}` returned error {} ({}): {}",
+            ForgeText(&self.adapter),
+            self.code,
+            error_code_name(self.code),
+            ForgeText(&self.message)
+        )?;
+        if let Some(retry) = self.retry_after_seconds() {
+            write!(f, " (retry after {retry}s)")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ForgeRpcError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::queries::parse_mentions;
+
+    #[test]
+    fn parse_pr_number_matrix() {
+        let cases: &[(&str, Option<i64>)] = &[
+            ("https://github.com/o/r/pull/42", Some(42)),
+            ("https://github.com/o/r/pull/42/files", Some(42)),
+            ("https://github.com/o/r/pull/42?w=1#diff", Some(42)),
+            ("https://github.com/o/r/pull/42#issuecomment-1", Some(42)),
+            ("https://gitlab.com/g/p/-/merge_requests/7", Some(7)),
+            ("https://gitlab.com/g/p/-/merge_requests/7/diffs", Some(7)),
+            ("https://codeberg.org/o/r/pulls/9", Some(9)),
+            ("https://github.com/o/r/issues/42", None),
+            ("https://github.com/o/r/pull/", None),
+            ("https://github.com/o/r/pull/abc", None),
+            ("https://github.com/o/r/pull/0", None),
+            ("https://gitlab.com/g/p/merge_requests/7", None),
+            ("not a url", None),
+        ];
+        for (url, want) in cases {
+            assert_eq!(parse_pr_number(url), *want, "{url}");
+        }
+    }
+
+    #[test]
+    fn neutralized_text_never_parses_as_a_mention() {
+        let hostile = [
+            "@director",
+            "@lead:other please",
+            "x@director",
+            "(@director)",
+            "https://evil.example/@director/x",
+            "line\n@lead:other",
+            "`@director`",
+            "[@director](https://x)",
+        ];
+        for h in hostile {
+            let body = format!("@lead:mine review by {}", ForgeText(h));
+            assert_eq!(parse_mentions(&body), vec!["lead:mine".to_string()], "{h}");
+        }
+    }
+
+    #[test]
+    fn resolve_forge_command_matrix() {
+        let local = ForgeConfig::default();
+        assert_eq!(resolve_forge_command_with_exe(&local, None).unwrap(), None);
+        let missing = ForgeConfig {
+            provider: "command".into(),
+            ..ForgeConfig::default()
+        };
+        assert!(resolve_forge_command_with_exe(&missing, None).is_err());
+        let cmd = ForgeConfig {
+            provider: "command".into(),
+            command: Some(vec!["python3".into(), "a.py".into()]),
+            ..ForgeConfig::default()
+        };
+        assert_eq!(
+            resolve_forge_command_with_exe(&cmd, None).unwrap(),
+            Some(AdapterCommand {
+                program: PathBuf::from("python3"),
+                args: vec!["a.py".into()],
+            })
+        );
+        let tmp = tempfile::TempDir::new().unwrap();
+        let fake_ab = tmp.path().join("ab");
+        let sibling = tmp
+            .path()
+            .join(format!("ab-forge-github{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&fake_ab, "").unwrap();
+        std::fs::write(&sibling, "").unwrap();
+        let gh = ForgeConfig {
+            provider: "github".into(),
+            ..ForgeConfig::default()
+        };
+        assert_eq!(
+            resolve_forge_command_with_exe(&gh, Some(&fake_ab))
+                .unwrap()
+                .unwrap()
+                .program,
+            sibling
+        );
+        std::fs::remove_file(&sibling).unwrap();
+        assert_eq!(
+            resolve_forge_command_with_exe(&gh, Some(&fake_ab))
+                .unwrap()
+                .unwrap()
+                .program,
+            PathBuf::from(format!("ab-forge-github{}", std::env::consts::EXE_SUFFIX))
+        );
+    }
+
+    #[test]
+    fn init_config_mirrors_forge_section() {
+        let mut cfg = Config::default();
+        cfg.forge.merge_policy = "human".into();
+        cfg.forge.poll_interval_seconds = 12;
+        cfg.forge.github.repo = Some("o/r".into());
+        cfg.forge.github.merge_method = "squash".into();
+        let init = build_forge_init_config(&cfg);
+        assert_eq!(init.merge_policy, "human");
+        assert_eq!(init.poll_interval_seconds, 12);
+        assert_eq!(init.adapter.repo.as_deref(), Some("o/r"));
+        assert_eq!(init.adapter.merge_method, "squash");
+        assert!(init.adapter.delete_branch_on_merge);
+        assert!(init.adapter.ignore_bot_comments);
+    }
+}

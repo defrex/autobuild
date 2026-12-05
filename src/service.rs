@@ -8,6 +8,7 @@ use crate::board::lifecycle::{HoldScope, RetryMode};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::board::forge::PrLinkUpdate;
 use crate::board::overrides::{
     ClearOverrideOutcome, ClearOverrides, NewRunnerOverride, SetOverrideOutcome,
 };
@@ -21,6 +22,7 @@ use crate::config::{
     CONFIG_FILE, Config, artifacts_dir, board_db_path, config_warnings, validate_runner_spec,
     worktrees_dir,
 };
+use crate::forge::parse_pr_number;
 use crate::git;
 use crate::runner_overrides::{DirectorFallbackHold, validate_override_scope};
 use crate::skills;
@@ -231,6 +233,16 @@ pub(crate) fn resolve_actor(
         );
     }
     Ok(actor)
+}
+
+/// PR linkage requested by `ab build update`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrLinkArg {
+    Set {
+        url: Option<String>,
+        number: Option<i64>,
+    },
+    Clear,
 }
 
 impl Service {
@@ -1198,21 +1210,88 @@ impl Service {
         summary: Option<&str>,
         blocked_reason: Option<Option<&str>>,
     ) -> Result<Build> {
-        self.require_lead_or_director_or_user("update build status")?;
+        self.build_update_detailed(slug, status, stage, summary, blocked_reason, None)
+    }
+
+    /// `ab build update` including PR linkage (`--pr`, `--pr-number`, `--clear-pr`).
+    ///
+    /// Status/stage/summary/blocker changes stay Lead/Director/User-only. PR-only updates are also
+    /// allowed for `coder:<slug>` / `reconciler:<slug>` on their **own** build (A1).
+    pub fn build_update_detailed(
+        &self,
+        slug: Option<&str>,
+        status: Option<&str>,
+        stage: Option<&str>,
+        summary: Option<&str>,
+        blocked_reason: Option<Option<&str>>,
+        pr: Option<PrLinkArg>,
+    ) -> Result<Build> {
+        let protected =
+            status.is_some() || stage.is_some() || summary.is_some() || blocked_reason.is_some();
+        let write_specialist = self
+            .actor
+            .split_once(':')
+            .filter(|(role, _)| matches!(*role, "coder" | "reconciler"))
+            .map(|(_, s)| s.to_string());
         let resolved = self.resolve_build_slug(slug)?;
+        match &write_specialist {
+            Some(own) if pr.is_some() => {
+                if protected {
+                    bail!(
+                        "permission denied: `{}` may only update PR linkage (`--pr`, `--pr-number`, `--clear-pr`)",
+                        self.actor
+                    );
+                }
+                if &resolved != own {
+                    bail!(
+                        "permission denied: `{}` may only update the PR linkage of its own build `{own}`",
+                        self.actor
+                    );
+                }
+            }
+            _ => self.require_lead_or_director_or_user("update build status")?,
+        }
         let mut board = self.open_board()?;
         let existing = board
             .get_build_by_slug(&resolved)?
             .with_context(|| format!("build not found: {resolved}"))?;
-        let head = git::head_sha(Path::new(&existing.worktree_path)).ok();
-        board.update_build_fields(
-            &existing.slug,
-            status,
-            stage,
-            summary,
-            blocked_reason,
-            head.as_deref(),
-        )
+        let pr_only = pr.is_some() && !protected;
+        let mut current = existing.clone();
+        if let Some(pr) = pr {
+            let update = match pr {
+                PrLinkArg::Clear => PrLinkUpdate::Clear,
+                PrLinkArg::Set { url, number } => {
+                    if let Some(u) = &url {
+                        let lower = u.to_ascii_lowercase();
+                        if !(lower.starts_with("https://") || lower.starts_with("http://"))
+                            || u.chars().any(char::is_whitespace)
+                        {
+                            bail!("--pr must be an http(s):// URL (got `{u}`)");
+                        }
+                    }
+                    if let Some(n) = number
+                        && n <= 0
+                    {
+                        bail!("--pr-number must be a positive integer (got {n})");
+                    }
+                    let number = number.or_else(|| url.as_deref().and_then(parse_pr_number));
+                    PrLinkUpdate::Set { url, number }
+                }
+            };
+            current = board.set_build_pr(&existing.slug, update)?;
+        }
+        if !pr_only {
+            let head = git::head_sha(Path::new(&existing.worktree_path)).ok();
+            current = board.update_build_fields(
+                &existing.slug,
+                status,
+                stage,
+                summary,
+                blocked_reason,
+                head.as_deref(),
+            )?;
+        }
+        Ok(current)
     }
 
     pub fn build_budget(&self, slug: &str, add_turns: i64) -> Result<Build> {

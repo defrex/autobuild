@@ -1,4 +1,5 @@
 pub mod failover;
+pub mod forge;
 pub mod health;
 pub mod lifecycle;
 pub mod overrides;
@@ -171,6 +172,17 @@ const TURN_RUN_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
     ("reconcile_note", "TEXT"),
 ];
 
+/// Nullable additive `builds` columns (T-63 forge PR linkage, `docs/design/forge.md` §3.1).
+const BUILD_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
+    ("pr_url", "TEXT"),
+    ("pr_number", "INTEGER"),
+    (
+        "pr_state",
+        "TEXT CHECK (pr_state IS NULL OR pr_state IN ('draft', 'open', 'merged', 'closed'))",
+    ),
+    ("pr_head_sha", "TEXT"),
+];
+
 /// Nullable additive `wakes` columns (T-41 durable wake ownership).
 const WAKE_ADDITIVE_COLUMNS: &[(&str, &str)] = &[(
     "claimed_by_turn_id",
@@ -267,6 +279,14 @@ const POST_MIGRATION_INDEXES: &[(&str, &str)] = &[
     (
         "idx_turn_runs_open",
         "CREATE INDEX IF NOT EXISTS idx_turn_runs_open ON turn_runs(ended_at) WHERE ended_at IS NULL",
+    ),
+    (
+        "idx_forge_events_seen_build",
+        "CREATE INDEX IF NOT EXISTS idx_forge_events_seen_build ON forge_events_seen(build_id)",
+    ),
+    (
+        "idx_build_finalizations_incomplete",
+        "CREATE INDEX IF NOT EXISTS idx_build_finalizations_incomplete ON build_finalizations(completed_at)",
     ),
 ];
 
@@ -430,6 +450,10 @@ impl Board {
             .context("failed to ensure runner_overrides table")?;
         if Self::runner_overrides_needs_rebuild(&tx)? {
             Self::rebuild_runner_overrides_table_tx(&tx)?;
+        }
+        for (col, decl) in Self::missing_additive_columns(&tx, "builds", BUILD_ADDITIVE_COLUMNS)? {
+            tx.execute(&format!("ALTER TABLE builds ADD COLUMN {col} {decl}"), [])
+                .with_context(|| format!("failed to add column `{col}` to builds"))?;
         }
         for (col, decl) in Self::missing_additive_columns(&tx, "wakes", WAKE_ADDITIVE_COLUMNS)? {
             tx.execute(&format!("ALTER TABLE wakes ADD COLUMN {col} {decl}"), [])
@@ -693,6 +717,18 @@ impl Board {
             return Ok(false);
         }
         if !Self::missing_additive_columns(conn, "wakes", WAKE_ADDITIVE_COLUMNS)?.is_empty() {
+            return Ok(false);
+        }
+        if !Self::missing_additive_columns(conn, "builds", BUILD_ADDITIVE_COLUMNS)?.is_empty() {
+            return Ok(false);
+        }
+        let has_forge_tables: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'forge_events_seen')
+                AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'build_finalizations')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_forge_tables {
             return Ok(false);
         }
         let has_reconcile_requests: bool = conn.query_row(
@@ -1030,8 +1066,41 @@ pub struct Build {
     pub merge_approved_by: Option<String>,
     pub merge_approved_sha: Option<String>,
     pub merge_approved_at: Option<String>,
+    /// Linked pull request URL (`ab build update --pr` or forge auto-attach).
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    /// Forge-native PR number.
+    #[serde(default)]
+    pub pr_number: Option<i64>,
+    /// Cached last-observed PR state: `draft` | `open` | `merged` | `closed`.
+    #[serde(default)]
+    pub pr_state: Option<String>,
+    /// Cached last-observed PR head SHA.
+    #[serde(default)]
+    pub pr_head_sha: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl Build {
+    /// True when a PR is linked (`pr_url` or `pr_number`).
+    pub fn has_pr(&self) -> bool {
+        self.pr_url.is_some() || self.pr_number.is_some()
+    }
+
+    /// Compact PR label such as `PR #42 [open]` (or `PR <url> [open]` without a number).
+    pub fn pr_label(&self) -> Option<String> {
+        if !self.has_pr() {
+            return None;
+        }
+        let ident = match (self.pr_number, self.pr_url.as_deref()) {
+            (Some(n), _) => format!("#{n}"),
+            (None, Some(url)) => url.to_string(),
+            (None, None) => return None,
+        };
+        let state = self.pr_state.as_deref().unwrap_or("unknown");
+        Some(format!("PR {ident} [{state}]"))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

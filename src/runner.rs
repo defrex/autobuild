@@ -2607,6 +2607,10 @@ mod tests {
             merge_approved_by: None,
             merge_approved_sha: None,
             merge_approved_at: None,
+            pr_url: None,
+            pr_number: None,
+            pr_state: None,
+            pr_head_sha: None,
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:00:00Z".into(),
         }

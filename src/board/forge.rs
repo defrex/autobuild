@@ -1,0 +1,710 @@
+//! Board-side forge state (T-63, `docs/design/forge.md` §3): PR linkage on builds, forge event
+//! deduplication, and ownership-guarded writes for Supervisor-originated forge routing.
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{OptionalExtension, params};
+
+use super::lifecycle::supervisor_guard_tx;
+use super::queries::row_to_build;
+use super::{Board, Build, PostOptions, now_rfc3339};
+
+/// Result of a write that a Supervisor thread performs under its ownership guard (B3).
+///
+/// The transaction begins with [`supervisor_guard_tx`]; when the caller's expected holder no
+/// longer owns the `supervisor` lease it rolls back and returns [`Guarded::Fenced`] without
+/// writing anything. CLI callers pass `guard = None` and are authorized by actor checks instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Guarded<T> {
+    Done(T),
+    Fenced,
+}
+
+impl<T> Guarded<T> {
+    pub fn is_fenced(&self) -> bool {
+        matches!(self, Self::Fenced)
+    }
+
+    pub fn done(self) -> Option<T> {
+        match self {
+            Self::Done(v) => Some(v),
+            Self::Fenced => None,
+        }
+    }
+}
+
+/// `ab build update --pr/--pr-number/--clear-pr`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrLinkUpdate {
+    Set {
+        url: Option<String>,
+        number: Option<i64>,
+    },
+    Clear,
+}
+
+/// A forge-observed PR snapshot applied to a build (auto-attach + cached state/head).
+#[derive(Debug, Clone, Default)]
+pub struct PrObservation<'a> {
+    pub url: Option<&'a str>,
+    pub number: Option<i64>,
+    /// Board `pr_state` (`draft|open|merged|closed`); `None` leaves the cached state unchanged.
+    pub state: Option<&'a str>,
+    pub head_sha: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrObservationOutcome {
+    /// The build had no PR linked before and now has one (auto-attach).
+    pub attached: bool,
+    /// `(old, new)` when the cached `pr_state` changed.
+    pub state_changed: Option<(Option<String>, String)>,
+    pub head_changed: bool,
+    /// The observation was ignored because the build is already `merged`/`aborted`.
+    pub ignored_finished: bool,
+}
+
+/// One message posted atomically with a forge event's dedupe-key insert.
+#[derive(Debug, Clone)]
+pub struct ForgePost {
+    pub channel: String,
+    pub body: String,
+    pub options: PostOptions,
+}
+
+impl Board {
+    /// Links, relinks or clears a build's PR (CLI only; authorized by actor checks).
+    ///
+    /// A `Set` that changes the URL or number resets the cached head SHA and sets
+    /// `pr_state = 'open'`; re-linking the same PR keeps any cached state (`COALESCE(.., 'open')`).
+    pub fn set_build_pr(&mut self, slug: &str, update: PrLinkUpdate) -> Result<Build> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        let existing = tx
+            .query_row(
+                "SELECT * FROM builds WHERE slug = ?1 OR id = ?1",
+                params![slug],
+                row_to_build,
+            )
+            .optional()?
+            .with_context(|| format!("build not found: {slug}"))?;
+        match update {
+            PrLinkUpdate::Clear => {
+                tx.execute(
+                    "UPDATE builds
+                     SET pr_url = NULL, pr_number = NULL, pr_state = NULL, pr_head_sha = NULL,
+                         updated_at = ?2
+                     WHERE id = ?1",
+                    params![existing.id, now],
+                )?;
+            }
+            PrLinkUpdate::Set { url, number } => {
+                if url.is_none() && number.is_none() {
+                    bail!("a PR link needs a URL or a number");
+                }
+                let (new_url, new_number) = match url {
+                    Some(u) => (Some(u), number),
+                    None => {
+                        // Number-only relink keeps the URL only when it still names this number.
+                        let keep_url = existing.pr_number == number;
+                        (
+                            if keep_url {
+                                existing.pr_url.clone()
+                            } else {
+                                None
+                            },
+                            number,
+                        )
+                    }
+                };
+                let changed = new_url != existing.pr_url || new_number != existing.pr_number;
+                if changed {
+                    tx.execute(
+                        "UPDATE builds
+                         SET pr_url = ?2, pr_number = ?3, pr_state = 'open', pr_head_sha = NULL,
+                             updated_at = ?4
+                         WHERE id = ?1",
+                        params![existing.id, new_url, new_number, now],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE builds
+                         SET pr_state = COALESCE(pr_state, 'open'), updated_at = ?2
+                         WHERE id = ?1",
+                        params![existing.id, now],
+                    )?;
+                }
+            }
+        }
+        let build = tx.query_row(
+            "SELECT * FROM builds WHERE id = ?1",
+            params![existing.id],
+            row_to_build,
+        )?;
+        tx.commit()?;
+        Ok(build)
+    }
+
+    /// Applies a forge-observed PR snapshot (auto-attach URL/number, cache state and head).
+    /// Ignored for `merged`/`aborted` builds; the status check runs inside the transaction.
+    pub fn apply_forge_pr_observation(
+        &mut self,
+        guard: Option<&str>,
+        build_id: &str,
+        obs: &PrObservation<'_>,
+    ) -> Result<Guarded<PrObservationOutcome>> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        if !supervisor_guard_tx(&tx, guard)? {
+            return Ok(Guarded::Fenced);
+        }
+        let Some(build) = tx
+            .query_row(
+                "SELECT * FROM builds WHERE id = ?1",
+                params![build_id],
+                row_to_build,
+            )
+            .optional()?
+        else {
+            bail!("build not found: {build_id}");
+        };
+        if matches!(build.status.as_str(), "merged" | "aborted") {
+            return Ok(Guarded::Done(PrObservationOutcome {
+                ignored_finished: true,
+                ..PrObservationOutcome::default()
+            }));
+        }
+        let had_pr = build.has_pr();
+        let new_url = obs.url.map(str::to_string).or(build.pr_url.clone());
+        let new_number = obs.number.or(build.pr_number);
+        let link_changed = new_url != build.pr_url || new_number != build.pr_number;
+        let state_changed = match obs.state {
+            Some(st) if build.pr_state.as_deref() != Some(st) => {
+                Some((build.pr_state.clone(), st.to_string()))
+            }
+            _ => None,
+        };
+        let head_changed = obs
+            .head_sha
+            .is_some_and(|h| !h.is_empty() && build.pr_head_sha.as_deref() != Some(h));
+        if link_changed || state_changed.is_some() || head_changed {
+            let next_state = match &state_changed {
+                Some((_, new)) => Some(new.clone()),
+                None if link_changed && build.pr_state.is_none() => Some("open".to_string()),
+                None => build.pr_state.clone(),
+            };
+            let next_head = if head_changed {
+                obs.head_sha.map(str::to_string)
+            } else {
+                build.pr_head_sha.clone()
+            };
+            tx.execute(
+                "UPDATE builds
+                 SET pr_url = ?2, pr_number = ?3, pr_state = ?4, pr_head_sha = ?5, updated_at = ?6
+                 WHERE id = ?1 AND status NOT IN ('merged', 'aborted')",
+                params![build.id, new_url, new_number, next_state, next_head, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Guarded::Done(PrObservationOutcome {
+            attached: !had_pr && (new_url.is_some() || new_number.is_some()),
+            state_changed,
+            head_changed,
+            ignored_finished: false,
+        }))
+    }
+
+    /// Records `dedupe_key` in `forge_events_seen` and, **in the same transaction**, posts `posts`
+    /// only if the key was new. Returns `Done(true)` when the event was new (and posted).
+    pub fn record_forge_event_and_post(
+        &mut self,
+        guard: Option<&str>,
+        dedupe_key: &str,
+        build_id: &str,
+        posts: &[ForgePost],
+    ) -> Result<Guarded<bool>> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        if !supervisor_guard_tx(&tx, guard)? {
+            return Ok(Guarded::Fenced);
+        }
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO forge_events_seen (dedupe_key, build_id, seen_at)
+             VALUES (?1, ?2, ?3)",
+            params![dedupe_key, build_id, now],
+        )?;
+        if inserted == 0 {
+            return Ok(Guarded::Done(false));
+        }
+        for post in posts {
+            Self::post_message_with_options_tx(
+                &tx,
+                &post.channel,
+                None,
+                "system",
+                &post.body,
+                &[],
+                post.options,
+                &now,
+            )?;
+        }
+        tx.commit()?;
+        Ok(Guarded::Done(true))
+    }
+
+    /// Sets `pr_state = 'closed'` for a non-finished build (guarded).
+    pub fn mark_forge_pr_closed(
+        &mut self,
+        guard: Option<&str>,
+        build_id: &str,
+    ) -> Result<Guarded<bool>> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        if !supervisor_guard_tx(&tx, guard)? {
+            return Ok(Guarded::Fenced);
+        }
+        let n = tx.execute(
+            "UPDATE builds SET pr_state = 'closed', updated_at = ?2
+             WHERE id = ?1 AND status NOT IN ('merged', 'aborted')
+               AND (pr_state IS NULL OR pr_state != 'closed')",
+            params![build_id, now],
+        )?;
+        tx.commit()?;
+        Ok(Guarded::Done(n > 0))
+    }
+
+    /// Whether a forge dedupe key has been recorded.
+    pub fn forge_event_seen(&self, dedupe_key: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM forge_events_seen WHERE dedupe_key = ?1)",
+            params![dedupe_key],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Active (non-finished) builds, ordered by build id: the forge watch's tracked set.
+    pub fn list_forge_tracked_builds(&self) -> Result<Vec<Build>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT * FROM builds WHERE status NOT IN ('merged', 'aborted') ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_build)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Records a queued forge merge (auto-merge / merge queue): approver, verified SHA and time,
+    /// and `stage = 'merging'`. The build stays active until `event.pr_merged` finalizes it.
+    pub fn record_merge_queued(
+        &mut self,
+        build_id: &str,
+        actor: &str,
+        head_sha: &str,
+    ) -> Result<Build> {
+        let now = now_rfc3339();
+        let tx = self.write_tx()?;
+        let n = tx.execute(
+            "UPDATE builds
+             SET merge_approved_by = ?2, merge_approved_sha = ?3, merge_approved_at = ?4,
+                 stage = 'merging', updated_at = ?4
+             WHERE id = ?1 AND status NOT IN ('merged', 'aborted')",
+            params![build_id, actor, head_sha, now],
+        )?;
+        if n == 0 {
+            bail!("cannot record queued merge: build `{build_id}` is missing or already finished");
+        }
+        let build = tx.query_row(
+            "SELECT * FROM builds WHERE id = ?1",
+            params![build_id],
+            row_to_build,
+        )?;
+        tx.commit()?;
+        Ok(build)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::lifecycle::SUPERVISOR_LEASE;
+    use tempfile::TempDir;
+
+    fn board() -> (TempDir, Board) {
+        let tmp = TempDir::new().unwrap();
+        let board = Board::open_and_init(&tmp.path().join("board.db")).unwrap();
+        (tmp, board)
+    }
+
+    fn build(board: &mut Board, slug: &str) -> Build {
+        board
+            .create_build(
+                slug,
+                None,
+                "main",
+                &format!("ab/{slug}"),
+                &format!("/tmp/{slug}"),
+                None,
+                25,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn set_and_clear_pr_link() {
+        let (_tmp, mut board) = board();
+        build(&mut board, "a");
+        let b = board
+            .set_build_pr(
+                "a",
+                PrLinkUpdate::Set {
+                    url: Some("https://github.com/o/r/pull/42".into()),
+                    number: Some(42),
+                },
+            )
+            .unwrap();
+        assert_eq!(b.pr_number, Some(42));
+        assert_eq!(b.pr_state.as_deref(), Some("open"));
+        assert_eq!(b.pr_label().as_deref(), Some("PR #42 [open]"));
+
+        // Cache a state + head, then relink the same PR: state kept, head kept.
+        board
+            .apply_forge_pr_observation(
+                None,
+                &b.id,
+                &PrObservation {
+                    state: Some("draft"),
+                    head_sha: Some("abc"),
+                    ..PrObservation::default()
+                },
+            )
+            .unwrap();
+        let b = board
+            .set_build_pr(
+                "a",
+                PrLinkUpdate::Set {
+                    url: Some("https://github.com/o/r/pull/42".into()),
+                    number: Some(42),
+                },
+            )
+            .unwrap();
+        assert_eq!(b.pr_state.as_deref(), Some("draft"));
+        assert_eq!(b.pr_head_sha.as_deref(), Some("abc"));
+
+        // A different PR resets head and state.
+        let b = board
+            .set_build_pr(
+                "a",
+                PrLinkUpdate::Set {
+                    url: Some("https://github.com/o/r/pull/43".into()),
+                    number: Some(43),
+                },
+            )
+            .unwrap();
+        assert_eq!(b.pr_state.as_deref(), Some("open"));
+        assert_eq!(b.pr_head_sha, None);
+
+        // Number-only relink to a different number drops the stale URL.
+        let b = board
+            .set_build_pr(
+                "a",
+                PrLinkUpdate::Set {
+                    url: None,
+                    number: Some(44),
+                },
+            )
+            .unwrap();
+        assert_eq!(b.pr_url, None);
+        assert_eq!(b.pr_number, Some(44));
+
+        let b = board.set_build_pr("a", PrLinkUpdate::Clear).unwrap();
+        assert!(!b.has_pr());
+        assert_eq!(b.pr_state, None);
+        assert_eq!(b.pr_head_sha, None);
+    }
+
+    #[test]
+    fn pr_state_check_rejects_bogus_values() {
+        let (_tmp, mut board) = board();
+        let b = build(&mut board, "a");
+        let err = board
+            .conn()
+            .execute(
+                "UPDATE builds SET pr_state = 'bogus' WHERE id = ?1",
+                params![b.id],
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("CHECK"), "{err}");
+    }
+
+    #[test]
+    fn observation_auto_attaches_and_ignores_finished_builds() {
+        let (_tmp, mut board) = board();
+        let b = build(&mut board, "a");
+        let out = board
+            .apply_forge_pr_observation(
+                None,
+                &b.id,
+                &PrObservation {
+                    url: Some("https://github.com/o/r/pull/7"),
+                    number: Some(7),
+                    state: Some("open"),
+                    head_sha: Some("h1"),
+                },
+            )
+            .unwrap()
+            .done()
+            .unwrap();
+        assert!(out.attached);
+        assert!(out.head_changed);
+        let again = board
+            .apply_forge_pr_observation(
+                None,
+                &b.id,
+                &PrObservation {
+                    url: Some("https://github.com/o/r/pull/7"),
+                    number: Some(7),
+                    state: Some("open"),
+                    head_sha: Some("h1"),
+                },
+            )
+            .unwrap()
+            .done()
+            .unwrap();
+        assert_eq!(again, PrObservationOutcome::default());
+
+        board.abort_build("a", "user", None).unwrap();
+        let ignored = board
+            .apply_forge_pr_observation(
+                None,
+                &b.id,
+                &PrObservation {
+                    state: Some("closed"),
+                    ..PrObservation::default()
+                },
+            )
+            .unwrap()
+            .done()
+            .unwrap();
+        assert!(ignored.ignored_finished);
+        let b = board.get_build_by_slug("a").unwrap().unwrap();
+        assert_eq!(b.pr_state.as_deref(), Some("open"));
+    }
+
+    #[test]
+    fn record_forge_event_posts_once_and_cascades_on_build_delete() {
+        let (_tmp, mut board) = board();
+        let b = build(&mut board, "a");
+        let post = ForgePost {
+            channel: "build-a".into(),
+            body: "@lead:a CI failed".into(),
+            options: PostOptions::default(),
+        };
+        let first = board
+            .record_forge_event_and_post(
+                None,
+                "ci:1:abc:failed:test",
+                &b.id,
+                std::slice::from_ref(&post),
+            )
+            .unwrap();
+        assert_eq!(first, Guarded::Done(true));
+        let second = board
+            .record_forge_event_and_post(None, "ci:1:abc:failed:test", &b.id, &[post])
+            .unwrap();
+        assert_eq!(second, Guarded::Done(false));
+        let posts: i64 = board
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE channel_id = 'build-a' AND body LIKE '%CI failed%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(posts, 1);
+        assert!(board.forge_event_seen("ci:1:abc:failed:test").unwrap());
+
+        // ON DELETE CASCADE removes the dedupe rows with the build.
+        board
+            .conn()
+            .execute("DELETE FROM channels WHERE build_id = ?1", params![b.id])
+            .unwrap();
+        board
+            .conn()
+            .execute("DELETE FROM builds WHERE id = ?1", params![b.id])
+            .unwrap();
+        assert!(!board.forge_event_seen("ci:1:abc:failed:test").unwrap());
+    }
+
+    #[test]
+    fn guarded_writes_are_fenced_for_a_foreign_supervisor_holder() {
+        let (_tmp, mut board) = board();
+        let b = build(&mut board, "a");
+        board
+            .conn()
+            .execute(
+                "INSERT INTO leases (resource, holder, expires_at, acquired_at)
+                 VALUES (?1, 'sup|other', '9999-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![SUPERVISOR_LEASE],
+            )
+            .unwrap();
+        let fenced = board
+            .apply_forge_pr_observation(
+                Some("sup|me"),
+                &b.id,
+                &PrObservation {
+                    state: Some("closed"),
+                    ..PrObservation::default()
+                },
+            )
+            .unwrap();
+        assert!(fenced.is_fenced());
+        let fenced = board
+            .record_forge_event_and_post(Some("sup|me"), "k", &b.id, &[])
+            .unwrap();
+        assert!(fenced.is_fenced());
+        assert!(!board.forge_event_seen("k").unwrap());
+        assert!(
+            board
+                .mark_forge_pr_closed(Some("sup|me"), &b.id)
+                .unwrap()
+                .is_fenced()
+        );
+        let ok = board
+            .record_forge_event_and_post(Some("sup|other"), "k", &b.id, &[])
+            .unwrap();
+        assert_eq!(ok, Guarded::Done(true));
+    }
+
+    #[test]
+    fn tracked_builds_and_merge_queued() {
+        let (_tmp, mut board) = board();
+        let a = build(&mut board, "a");
+        let _b = build(&mut board, "b");
+        board.abort_build("b", "user", None).unwrap();
+        let tracked = board.list_forge_tracked_builds().unwrap();
+        assert_eq!(
+            tracked.iter().map(|b| b.slug.as_str()).collect::<Vec<_>>(),
+            vec!["a"]
+        );
+        let q = board
+            .record_merge_queued(&a.id, "director", "sha1")
+            .unwrap();
+        assert_eq!(q.stage, "merging");
+        assert_eq!(q.status, "active");
+        assert_eq!(q.merge_approved_by.as_deref(), Some("director"));
+        assert_eq!(q.merge_approved_sha.as_deref(), Some("sha1"));
+        assert!(board.record_merge_queued("bld_missing", "d", "x").is_err());
+    }
+
+    fn seed_legacy_builds_db(db_path: &std::path::Path) {
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE tickets (
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL CHECK (status IN ('triage', 'ready', 'in_progress', 'done', 'closed')),
+                target_branch TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE builds (
+                id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, ticket_id TEXT REFERENCES tickets(id),
+                target_branch TEXT NOT NULL, branch TEXT NOT NULL, worktree_path TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('active', 'waiting', 'blocked', 'ready_to_merge', 'merged', 'aborted')),
+                stage TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', head_sha TEXT,
+                verify_receipt_id TEXT, verify_sha TEXT,
+                verify_status TEXT NOT NULL DEFAULT 'none' CHECK (verify_status IN ('none', 'passed', 'failed', 'dirty')),
+                blocked_reason TEXT, turns_used INTEGER NOT NULL DEFAULT 0, turns_budget INTEGER NOT NULL,
+                merge_approved_by TEXT, merge_approved_sha TEXT, merge_approved_at TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+            INSERT INTO builds (id, slug, target_branch, branch, worktree_path, status, stage,
+                summary, verify_status, turns_used, turns_budget, created_at, updated_at)
+            VALUES ('bld_legacy', 'legacy', 'main', 'ab/legacy', '/tmp/legacy', 'active', 'coding',
+                'In flight', 'none', 1, 20, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn legacy_builds_gain_pr_columns_and_forge_tables_idempotently() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("board.db");
+        seed_legacy_builds_db(&db);
+        let mut board = Board::open_and_init(&db).unwrap();
+        assert!(Board::schema_is_current(board.conn()).unwrap());
+        let legacy = board.get_build_by_slug("legacy").unwrap().unwrap();
+        assert_eq!(legacy.summary, "In flight");
+        assert!(!legacy.has_pr());
+        for table in ["forge_events_seen", "build_finalizations"] {
+            let exists: bool = board
+                .conn()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    params![table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(exists, "{table} missing");
+        }
+        board
+            .set_build_pr(
+                "legacy",
+                PrLinkUpdate::Set {
+                    url: Some("https://github.com/o/r/pull/1".into()),
+                    number: Some(1),
+                },
+            )
+            .unwrap();
+        drop(board);
+        let board = Board::open_and_init(&db).unwrap();
+        assert_eq!(
+            board
+                .get_build_by_slug("legacy")
+                .unwrap()
+                .unwrap()
+                .pr_number,
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn concurrent_open_of_legacy_db_migrates_once() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("board.db");
+        seed_legacy_builds_db(&db);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let db = db.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let board = Board::open_and_init(&db).expect("concurrent open");
+                    assert!(board.get_build_by_slug("legacy").unwrap().is_some());
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let board = Board::open_and_init(&db).unwrap();
+        assert!(Board::schema_is_current(board.conn()).unwrap());
+    }
+
+    #[test]
+    fn schema_is_not_current_when_only_a_forge_index_is_missing() {
+        let (_tmp, board) = board();
+        assert!(Board::schema_is_current(board.conn()).unwrap());
+        board
+            .conn()
+            .execute("DROP INDEX idx_build_finalizations_incomplete", [])
+            .unwrap();
+        assert!(!Board::schema_is_current(board.conn()).unwrap());
+        let db = board.path().to_path_buf();
+        drop(board);
+        let board = Board::open_and_init(&db).unwrap();
+        assert!(Board::schema_is_current(board.conn()).unwrap());
+    }
+}

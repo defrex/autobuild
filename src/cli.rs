@@ -424,6 +424,15 @@ pub enum BuildCmd {
         /// Clear any existing blocked reason
         #[arg(long)]
         unblock: bool,
+        /// Link a pull request by URL (http(s); the PR number is parsed when recognizable)
+        #[arg(long, conflicts_with = "clear_pr")]
+        pr: Option<String>,
+        /// Link (or override the parsed) pull request number
+        #[arg(long = "pr-number", conflicts_with = "clear_pr")]
+        pr_number: Option<i64>,
+        /// Clear the linked pull request
+        #[arg(long = "clear-pr")]
+        clear_pr: bool,
     },
     /// Grant additional turns to a build (Director / User)
     Budget {
@@ -788,6 +797,61 @@ mod tests {
         assert!(parse_cli(&["ab", "ui", "--keys", "j"]).is_err());
         assert!(parse_cli(&["ab", "ui", "--web", "--dump-frame", "80x24"]).is_err());
         assert!(parse_cli(&["ab", "ui", "--fixture", "nonexistent"]).is_err());
+    }
+
+    #[test]
+    fn build_update_pr_flag_parsing() {
+        match parse_cli(&[
+            "ab",
+            "build",
+            "update",
+            "--pr",
+            "https://github.com/o/r/pull/42",
+            "--pr-number",
+            "42",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Build {
+                cmd:
+                    BuildCmd::Update {
+                        pr,
+                        pr_number,
+                        clear_pr,
+                        ..
+                    },
+            } => {
+                assert_eq!(pr.as_deref(), Some("https://github.com/o/r/pull/42"));
+                assert_eq!(pr_number, Some(42));
+                assert!(!clear_pr);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse_cli(&["ab", "build", "update", "--clear-pr"])
+            .unwrap()
+            .command
+        {
+            Commands::Build {
+                cmd: BuildCmd::Update { clear_pr, pr, .. },
+            } => {
+                assert!(clear_pr);
+                assert_eq!(pr, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(
+            parse_cli(&[
+                "ab",
+                "build",
+                "update",
+                "--clear-pr",
+                "--pr",
+                "https://x/pull/1"
+            ])
+            .is_err()
+        );
+        assert!(parse_cli(&["ab", "build", "update", "--clear-pr", "--pr-number", "1"]).is_err());
     }
 
     #[test]

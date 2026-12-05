@@ -3,6 +3,7 @@ pub mod board;
 pub mod cli;
 pub mod config;
 pub mod fixtures;
+pub mod forge;
 pub mod git;
 pub mod managed_paths;
 pub(crate) mod proc_group;

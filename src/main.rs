@@ -573,8 +573,9 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                         .as_deref()
                         .map(|r| format!(" BLOCKED: {r}"))
                         .unwrap_or_default();
+                    let pr = b.pr_label().map(|l| format!(" {l}")).unwrap_or_default();
                     println!(
-                        "  - {} [{} | {} | verify:{} | turns:{}/{}] {}{}",
+                        "  - {} [{} | {} | verify:{} | turns:{}/{}] {}{}{}",
                         b.slug,
                         b.status,
                         b.stage,
@@ -582,7 +583,8 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                         b.turns_used,
                         b.turns_budget,
                         b.summary,
-                        blocked
+                        blocked,
+                        pr
                     );
                 }
                 println!(
@@ -863,6 +865,23 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                         b.verify_status, b.verify_sha, b.verify_receipt_id
                     );
                     println!("  worktree: {}", b.worktree_path);
+                    if b.has_pr() {
+                        let ident = b
+                            .pr_number
+                            .map(|n| format!("#{n}"))
+                            .unwrap_or_else(|| "(no number)".to_string());
+                        let mut line = format!(
+                            "  pr: {ident} [{}]",
+                            b.pr_state.as_deref().unwrap_or("unknown")
+                        );
+                        if let Some(url) = &b.pr_url {
+                            line.push_str(&format!(" {url}"));
+                        }
+                        if let Some(head) = &b.pr_head_sha {
+                            line.push_str(&format!(" (head {})", &head[..head.len().min(7)]));
+                        }
+                        println!("{line}");
+                    }
                     println!("  summary: {}", b.summary);
                     if let Some(reason) = &b.blocked_reason {
                         println!("  blocked: {reason}");
@@ -891,18 +910,32 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 summary,
                 blocked,
                 unblock,
+                pr,
+                pr_number,
+                clear_pr,
             } => {
                 let blocked_arg = if unblock {
                     Some(None)
                 } else {
                     blocked.as_deref().map(Some)
                 };
-                let b = svc.build_update(
+                let pr_arg = if clear_pr {
+                    Some(autobuild::service::PrLinkArg::Clear)
+                } else if pr.is_some() || pr_number.is_some() {
+                    Some(autobuild::service::PrLinkArg::Set {
+                        url: pr,
+                        number: pr_number,
+                    })
+                } else {
+                    None
+                };
+                let b = svc.build_update_detailed(
                     build.as_deref(),
                     status.as_deref(),
                     stage.as_deref(),
                     summary.as_deref(),
                     blocked_arg,
+                    pr_arg,
                 )?;
                 if cli_json {
                     print_json(&b)?;

@@ -609,7 +609,7 @@ pub(crate) fn row_to_ticket(row: &Row<'_>) -> rusqlite::Result<Ticket> {
     })
 }
 
-fn row_to_build(row: &Row<'_>) -> rusqlite::Result<Build> {
+pub(crate) fn row_to_build(row: &Row<'_>) -> rusqlite::Result<Build> {
     Ok(Build {
         id: row.get("id")?,
         slug: row.get("slug")?,
@@ -630,6 +630,10 @@ fn row_to_build(row: &Row<'_>) -> rusqlite::Result<Build> {
         merge_approved_by: row.get("merge_approved_by")?,
         merge_approved_sha: row.get("merge_approved_sha")?,
         merge_approved_at: row.get("merge_approved_at")?,
+        pr_url: row.get("pr_url")?,
+        pr_number: row.get("pr_number")?,
+        pr_state: row.get("pr_state")?,
+        pr_head_sha: row.get("pr_head_sha")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
