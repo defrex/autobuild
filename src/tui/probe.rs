@@ -1131,4 +1131,63 @@ mod tests {
         );
         assert!(!r.f.is_armed());
     }
+
+    // --- T-57: paste / Ctrl+V routing per filter state ----------------------------------
+
+    fn paste_like_events() -> Vec<Event> {
+        vec![
+            Event::Paste(String::new()),
+            Event::Paste("/tmp/x.png".to_string()),
+            ctrl('v'),
+        ]
+    }
+
+    fn concat(parts: Vec<Vec<Event>>) -> Vec<Event> {
+        parts.into_iter().flatten().collect()
+    }
+
+    #[test]
+    fn paste_and_ctrl_v_route_per_filter_state() {
+        for ev in paste_like_events() {
+            // Holding: the held prefix is released in order, then the event; back to Idle.
+            for held in [vec![esc()], vec![alt(']'), key('1')]] {
+                let mut r = Rig::armed();
+                assert!(r.push_all(held.clone(), 0).is_empty());
+                assert!(matches!(r.f.state, State::Holding { .. }), "{ev:?}");
+                let out = r.push_all(vec![ev.clone()], 10);
+                let mut want = held.clone();
+                want.push(ev.clone());
+                assert_eq!(out, want.into_iter().map(Deliver).collect::<Vec<_>>());
+                assert!(matches!(r.f.state, State::Idle { .. }), "{ev:?}");
+                assert_eq!(r.f.next_deadline(), None);
+                // The filter is still armed and recognises a full reply afterwards.
+                let out = r.push_all(decode_like_crossterm_0_28(&[CY_BEL]), 20);
+                assert_eq!(out, vec![Reply(ProbeSlot::Cyan, Some(CYAN))], "{ev:?}");
+            }
+
+            // Committed: delivered at once; ownership of the body continues.
+            let mut r = Rig::armed();
+            let head = concat(vec![vec![alt(']')], keys("4;6;rgb:1e1e/")]);
+            assert!(r.push_all(head, 0).is_empty());
+            assert!(matches!(r.f.state, State::Committed { .. }));
+            assert_eq!(r.push_all(vec![ev.clone()], 10), vec![Deliver(ev.clone())]);
+            assert!(matches!(r.f.state, State::Committed { len: 9, .. }));
+            let out = r.push_all(concat(vec![keys("6464/c8c8"), vec![ctrl('g')]]), 20);
+            assert_eq!(out, vec![Reply(ProbeSlot::Cyan, Some(CYAN))], "{ev:?}");
+
+            // StPending: delivered at once; the held Esc stays held and becomes the ST.
+            let mut r = Rig::armed();
+            let body = concat(vec![
+                vec![alt(']')],
+                keys("4;6;rgb:1e1e/6464/c8c8"),
+                vec![esc()],
+            ]);
+            assert!(r.push_all(body, 0).is_empty());
+            assert!(matches!(r.f.state, State::StPending { .. }));
+            assert_eq!(r.push_all(vec![ev.clone()], 10), vec![Deliver(ev.clone())]);
+            assert!(matches!(r.f.state, State::StPending { .. }));
+            let out = r.push_all(vec![key('\\')], 20);
+            assert_eq!(out, vec![Reply(ProbeSlot::Cyan, Some(CYAN))], "{ev:?}");
+        }
+    }
 }

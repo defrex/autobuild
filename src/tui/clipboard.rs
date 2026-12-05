@@ -1246,6 +1246,19 @@ impl IngestWorker {
         w
     }
 
+    /// A worker whose clipboard reads only ever use `backends` (never the real OS clipboard).
+    #[cfg(test)]
+    pub(crate) fn for_tests(backends: Vec<Backend>) -> Self {
+        Self::with_hooks(
+            Some(backends),
+            None,
+            None,
+            REQUEST_BUDGET,
+            None,
+            WATCHDOG_GRACE,
+        )
+    }
+
     #[cfg(test)]
     fn set_backends(&self, backends: Vec<Backend>) {
         *self.backends.lock().unwrap() = Some(backends);

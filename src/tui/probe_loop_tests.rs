@@ -679,7 +679,8 @@ impl Harness {
             fixture,
             app,
             loader,
-            ingest: IngestWorker::new(),
+            // Never touches the real OS clipboard: Ctrl+V finds no backends.
+            ingest: IngestWorker::for_tests(Vec::new()),
             hits,
             filter: ProbeReplyFilter::armed(),
             probed: ProbedColors::default(),
@@ -894,6 +895,121 @@ fn c7_main_screen_esc_gap_bracket_zooms_out_without_opening_modal() {
     assert_eq!(h.app.gantt_window, GanttWindow::Minutes(30));
     assert!(!h.app.feeds_open);
     assert_eq!(h.app.focus, FocusPane::Builds);
+}
+
+// --- C8–C10: paste / Ctrl+V while a reply is in flight (T-57) ----------------------------
+
+const PASTE_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+/// Empty paste, image-path paste, and Ctrl+V, with the notice each submits.
+fn paste_like_cases(dir: &std::path::Path) -> Vec<(Event, &'static str)> {
+    let png = dir.join("shot.png");
+    std::fs::write(&png, PASTE_PNG).unwrap();
+    vec![
+        (Event::Paste(String::new()), "Reading clipboard…"),
+        (Event::Paste(png.display().to_string()), "Reading image…"),
+        (ctrl('v'), "Reading clipboard…"),
+    ]
+}
+
+/// Polls the ingest worker (wall clock) into the app until `pred` holds; panics after `limit`.
+fn poll_ingest_until(h: &mut Harness, mut pred: impl FnMut(&Harness) -> bool, limit: Duration) {
+    let until = Instant::now() + limit;
+    loop {
+        for outcome in h.ingest.poll(Instant::now()) {
+            h.app.apply_ingest_outcome(outcome);
+        }
+        if pred(h) {
+            return;
+        }
+        assert!(
+            Instant::now() < until,
+            "ingest did not settle within {limit:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The paste/Ctrl+V was handled by the composer: its notice is shown and a request is in
+/// flight; the request then settles (an attachment for the image path).
+fn assert_paste_handled(h: &mut Harness, ev: &Event, notice: &str) {
+    assert_eq!(h.app.status_notice.as_deref(), Some(notice), "{ev:?}");
+    assert!(h.ingest.busy(), "{ev:?}: request submitted");
+    poll_ingest_until(h, |h| !h.ingest.busy(), Duration::from_secs(2));
+    let want_attachments = usize::from(matches!(ev, Event::Paste(p) if !p.is_empty()));
+    assert_eq!(
+        h.app.composer.attachments().len(),
+        want_attachments,
+        "{ev:?}"
+    );
+}
+
+#[test]
+fn c8_paste_and_ctrl_v_during_committed_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    for (ev, notice) in paste_like_cases(dir.path()) {
+        let mut h = composing_ab();
+        h.send(100, b"\x1b]4;6;rgb:1e1e/");
+        h.src.schedule(200, ev.clone());
+        h.send(300, b"6464/c8c8\x07");
+        h.run_until(400);
+        assert_eq!(h.draft(), "ab", "{ev:?}");
+        assert_eq!(h.app.focus, FocusPane::DirectorInput, "{ev:?}");
+        assert_eq!(
+            h.app.pulse_palette, PALETTE_DC,
+            "{ev:?}: reply still consumed"
+        );
+        assert_paste_handled(&mut h, &ev, notice);
+    }
+}
+
+#[test]
+fn c9_paste_and_ctrl_v_during_st_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    for (ev, notice) in paste_like_cases(dir.path()) {
+        let mut h = composing_ab();
+        h.send(100, b"\x1b]4;6;rgb:1e1e/6464/c8c8");
+        // The ST's ESC in its own read, then the paste, then the ST's `\`.
+        h.send(150, b"\x1b");
+        h.src.schedule(200, ev.clone());
+        h.send(300, b"\\");
+        h.run_until(400);
+        assert_eq!(h.draft(), "ab", "{ev:?}");
+        assert_eq!(
+            h.app.focus,
+            FocusPane::DirectorInput,
+            "{ev:?}: held ST Esc never reached the composer"
+        );
+        assert_eq!(h.app.pulse_palette, PALETTE_DC, "{ev:?}");
+        assert_paste_handled(&mut h, &ev, notice);
+    }
+}
+
+#[test]
+fn c10_paste_and_ctrl_v_during_holding() {
+    let dir = tempfile::tempdir().unwrap();
+    for (ev, notice) in paste_like_cases(dir.path()) {
+        // Held lone Esc: released (and applied) before the paste, so the composer is closed
+        // and the paste/Ctrl+V reaches the main screen, which ignores it.
+        let mut h = composing_ab();
+        h.send(100, b"\x1b");
+        h.src.schedule(120, ev.clone());
+        h.run_until(300);
+        assert_eq!(h.app.focus, FocusPane::Builds, "{ev:?}: Esc applied first");
+        assert_eq!(h.draft(), "ab", "{ev:?}");
+        assert!(!h.ingest.busy(), "{ev:?}: nothing submitted");
+        assert_eq!(h.app.status_notice, None, "{ev:?}");
+
+        // Held Alt+]: released through `handle_key` first (the composer ignores it), then the
+        // paste/Ctrl+V is handled with the composer still focused.
+        let mut h = composing_ab();
+        h.send(100, b"\x1b]");
+        h.src.schedule(120, ev.clone());
+        h.run_until(300);
+        assert_eq!(h.app.focus, FocusPane::DirectorInput, "{ev:?}");
+        assert_eq!(h.draft(), "ab", "{ev:?}");
+        assert_paste_handled(&mut h, &ev, notice);
+    }
 }
 
 // --- L8 ---------------------------------------------------------------------------------
