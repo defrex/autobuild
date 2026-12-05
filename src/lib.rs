@@ -1,3 +1,4 @@
+pub(crate) mod adapter_host;
 pub mod board;
 pub mod cli;
 pub mod config;
