@@ -1057,6 +1057,36 @@ pub struct LaunchSpec<'a> {
     pub prompt_delivery: Option<&'a PromptDelivery>,
     pub claimed_wake_ids: &'a [i64],
     pub specialist: Option<SpecialistLaunch<'a>>,
+    /// The resumed variant of this launch. Both prompts are composed before the tx; the tx
+    /// re-validates the candidate and picks this variant (overriding `resumed_from_turn_id`,
+    /// `runner_session_id`, `session_source` and `prompt_delivery`) or keeps the fresh fields.
+    /// The caller reads the choice back from the returned turn's `resumed_from_turn_id`.
+    pub resume: Option<ResumeChoice<'a>>,
+}
+
+/// The resumed variant of a [`LaunchSpec`].
+#[derive(Debug, Clone)]
+pub struct ResumeChoice<'a> {
+    pub from_turn_id: &'a str,
+    pub session_id: &'a str,
+    pub delivery: &'a PromptDelivery,
+    /// Coordinators: the candidate must still be the actor's latest turn.
+    pub require_latest: bool,
+}
+
+/// In-tx re-check of a resume candidate: it has ended, no other turn already resumed its
+/// session, and (for coordinators) no newer turn of the actor has started since.
+fn resume_choice_valid_tx(tx: &Transaction<'_>, actor: &str, r: &ResumeChoice<'_>) -> Result<bool> {
+    let ok: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM turn_runs WHERE id = ?1 AND ended_at IS NOT NULL)
+            AND NOT EXISTS (SELECT 1 FROM turn_runs WHERE resumed_from_turn_id = ?1)
+            AND (?3 = 0 OR NOT EXISTS (
+                SELECT 1 FROM turn_runs t WHERE t.actor = ?2 AND t.id <> ?1
+                  AND t.started_at > (SELECT started_at FROM turn_runs WHERE id = ?1)))",
+        params![r.from_turn_id, actor, r.require_latest],
+        |row| row.get(0),
+    )?;
+    Ok(ok)
 }
 
 /// Why a launch transaction rolled back.
@@ -1141,6 +1171,24 @@ impl Board {
         if let Some(hold) = hold_blocks_launch_tx(&tx, spec.actor, spec.build_id)? {
             return Ok(Err(LaunchRefusal::Held(hold)));
         }
+        let chosen = match &spec.resume {
+            Some(r) if resume_choice_valid_tx(&tx, spec.actor, r)? => Some(r),
+            _ => None,
+        };
+        let (resumed_from, session_id, session_source, delivery) = match chosen {
+            Some(r) => (
+                Some(r.from_turn_id),
+                Some(r.session_id),
+                Some(SessionSource::Resumed),
+                Some(r.delivery),
+            ),
+            None => (
+                spec.resumed_from_turn_id,
+                spec.runner_session_id,
+                spec.session_source,
+                spec.prompt_delivery,
+            ),
+        };
         tx.execute(
             "INSERT INTO turn_runs (id, actor, build_id, runner, model, started_at, transcript_path,
                                    runner_session_id, session_source, resumed_from_turn_id,
@@ -1154,10 +1202,10 @@ impl Board {
                 spec.model,
                 now,
                 spec.transcript_path,
-                spec.runner_session_id,
-                spec.session_source.map(SessionSource::as_str),
-                spec.resumed_from_turn_id,
-                spec.prompt_delivery.map(PromptDelivery::to_json),
+                session_id,
+                session_source.map(SessionSource::as_str),
+                resumed_from,
+                delivery.map(PromptDelivery::to_json),
                 spec.supervisor_holder,
                 spec.lease_holder
             ],

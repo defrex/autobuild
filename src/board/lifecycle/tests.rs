@@ -577,6 +577,7 @@ fn launch_job(f: &mut Fixture, job: &SpecialistJob, turn_id: &str, resumed_from:
             job_id: &job.id,
             write_lease: Some(("worktree-write:alpha", 120)),
         }),
+        resume: None,
     };
     f.board.launch_turn(&spec).unwrap().unwrap();
 }
@@ -813,6 +814,7 @@ fn launch_lead(
         prompt_delivery: Some(&delivery),
         claimed_wake_ids: wakes,
         specialist: None,
+        resume: None,
     };
     f.board.launch_turn(&spec).unwrap()
 }
@@ -957,6 +959,7 @@ fn launch_rolls_back_on_stamp_mismatch_hold_or_fence() {
             job_id: &reviewer.id,
             write_lease: None,
         }),
+        resume: None,
     };
     assert!(matches!(
         f.board.launch_turn(&spec).unwrap(),
@@ -1387,4 +1390,99 @@ fn delivery_record_roundtrip_and_cumulative_merge() {
     assert_eq!(parsed, d);
     assert!(PromptDelivery::parse("{\"v\":2}").is_none());
     assert!(PromptDelivery::parse("not json").is_none());
+}
+
+fn launch_with_choice(f: &mut Fixture, turn_id: &str, from: &str, require_latest: bool) -> TurnRun {
+    let mut fresh = PromptDelivery::new();
+    fresh.set_through("build-alpha", 1);
+    let mut resumed = PromptDelivery::new();
+    resumed.set_through("build-alpha", 7);
+    let spec = LaunchSpec {
+        turn_id,
+        actor: "lead:alpha",
+        build_id: Some(&f.build_id),
+        runner: "claude",
+        model: None,
+        transcript_path: "runs/l.log",
+        supervisor_holder: GUARD,
+        lease_holder: Some("supervisor:abc"),
+        resumed_from_turn_id: None,
+        runner_session_id: Some("fresh-sess"),
+        session_source: Some(SessionSource::Preassigned),
+        prompt_delivery: Some(&fresh),
+        claimed_wake_ids: &[],
+        specialist: None,
+        resume: Some(ResumeChoice {
+            from_turn_id: from,
+            session_id: "old-sess",
+            delivery: &resumed,
+            require_latest,
+        }),
+    };
+    f.board.launch_turn(&spec).unwrap().unwrap()
+}
+
+fn insert_lead_turn(board: &Board, id: &str, started: &str, ended: Option<&str>) {
+    board
+        .conn()
+        .execute(
+            "INSERT INTO turn_runs (id, actor, runner, started_at, ended_at, outcome, runner_session_id)
+             VALUES (?1, 'lead:alpha', 'claude', ?2, ?3, CASE WHEN ?3 IS NULL THEN NULL ELSE 'interrupted' END, 'old-sess')",
+            params![id, started, ended],
+        )
+        .unwrap();
+}
+
+#[test]
+fn launch_tx_picks_resume_only_while_the_candidate_is_still_valid() {
+    let mut f = fixture();
+    insert_lead_turn(
+        &f.board,
+        "t0",
+        "2026-01-01T00:00:00Z",
+        Some("2026-01-01T00:01:00Z"),
+    );
+
+    // Valid candidate: the tx picks the resumed variant.
+    let t1 = launch_with_choice(&mut f, "t1", "t0", true);
+    assert_eq!(t1.resumed_from_turn_id.as_deref(), Some("t0"));
+    assert_eq!(t1.runner_session_id.as_deref(), Some("old-sess"));
+    assert_eq!(t1.session_source.as_deref(), Some("resumed"));
+    let d = PromptDelivery::parse(t1.prompt_delivery.as_deref().unwrap()).unwrap();
+    assert_eq!(d.through("build-alpha"), Some(7));
+
+    // Already resumed: a second launch from the same candidate falls back to fresh.
+    let t2 = launch_with_choice(&mut f, "t2", "t0", false);
+    assert_eq!(t2.resumed_from_turn_id, None);
+    assert_eq!(t2.runner_session_id.as_deref(), Some("fresh-sess"));
+    assert_eq!(t2.session_source.as_deref(), Some("preassigned"));
+    let d = PromptDelivery::parse(t2.prompt_delivery.as_deref().unwrap()).unwrap();
+    assert_eq!(d.through("build-alpha"), Some(1));
+
+    // Unfinished candidate: fresh.
+    insert_lead_turn(&f.board, "u0", "2026-01-02T00:00:00Z", None);
+    let t3 = launch_with_choice(&mut f, "t3", "u0", false);
+    assert_eq!(t3.resumed_from_turn_id, None);
+
+    // Coordinator candidate superseded by a newer turn of the actor: fresh when
+    // require_latest, resumed otherwise (specialists' parallel `--force` lineages).
+    insert_lead_turn(
+        &f.board,
+        "c0",
+        "2026-01-03T00:00:00Z",
+        Some("2026-01-03T00:01:00Z"),
+    );
+    insert_lead_turn(
+        &f.board,
+        "c1",
+        "2026-01-04T00:00:00Z",
+        Some("2026-01-04T00:01:00Z"),
+    );
+    let t4 = launch_with_choice(&mut f, "t4", "c0", true);
+    assert_eq!(t4.resumed_from_turn_id, None);
+    let t5 = launch_with_choice(&mut f, "t5", "c1", true);
+    // t3/t4 started after c1 (they use now()), so c1 is no longer the latest either.
+    assert_eq!(t5.resumed_from_turn_id, None);
+    let t6 = launch_with_choice(&mut f, "t6", "c0", false);
+    assert_eq!(t6.resumed_from_turn_id.as_deref(), Some("c0"));
 }

@@ -2943,6 +2943,17 @@ impl Board {
         Ok(out)
     }
 
+    /// Counts a channel's messages strictly after `since_id` (the "N more unread" notice).
+    pub fn count_messages_since(&self, channel_id: &str, since_id: i64) -> Result<usize> {
+        let cid = normalize_channel_id(channel_id);
+        let n: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM messages WHERE channel_id = ?1 AND id > ?2",
+            params![cid, since_id],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
     pub fn latest_message_id(&self, channel_id: &str) -> Result<i64> {
         let cid = normalize_channel_id(channel_id);
         self.conn()

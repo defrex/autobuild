@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::board::failover::{DirectorFailure, LeadFailure, TurnCompletion};
 use crate::board::lifecycle::{
     Classified, CompletionInput, CompletionResult, LaunchRefusal, LaunchSpec, ProcessIdentity,
-    PromptDelivery, ResumeContext, SessionSource, SpecialistLaunch, TurnOutcome,
+    PromptDelivery, ResumeChoice, ResumeContext, SessionSource, SpecialistLaunch, TurnOutcome,
 };
 use crate::board::overrides::LaunchRequest;
 use crate::board::{
@@ -54,6 +54,44 @@ const DEFAULT_WATCH_BACKOFF_RESET_AFTER: Duration = Duration::from_secs(30);
 const WATCH_DIAGNOSTIC_DEDUP_CAP: usize = 512;
 
 pub const DEFAULT_LOG_BUFFER_CAPACITY: usize = 500;
+
+/// Oldest-first row bound of a coordinator prompt's per-channel read (fresh and continuation).
+const PROMPT_READ_LIMIT: i64 = 100;
+
+/// Rows of `channel` after `since` beyond the `read` rows a bounded read returned.
+fn more_unread(board: &Board, channel: &str, since: i64, read: usize) -> Result<usize> {
+    Ok(board
+        .count_messages_since(channel, since)?
+        .saturating_sub(read))
+}
+
+/// The fresh prompt's "N more unread" notice (empty when nothing remains unread).
+fn more_unread_notice(channel: &str, through: i64, more: usize) -> String {
+    if more == 0 {
+        return String::new();
+    }
+    format!("\n({more} more unread in #{channel} after #{through}; run `ab inbox`)\n")
+}
+
+/// The [`ResumeChoice`] of a resume launch mode (`None` for fresh modes).
+fn resume_choice_for<'a>(
+    mode: &'a LaunchMode,
+    delivery: &'a PromptDelivery,
+    require_latest: bool,
+) -> Option<ResumeChoice<'a>> {
+    match mode {
+        LaunchMode::Resume {
+            session_id,
+            from_turn_id,
+        } => Some(ResumeChoice {
+            from_turn_id,
+            session_id,
+            delivery,
+            require_latest,
+        }),
+        LaunchMode::Fresh { .. } => None,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupervisorLogEntry {
@@ -823,7 +861,9 @@ impl Supervisor {
                 }
             }
 
-            let (prompt, mode) = match &resume_plan {
+            // Both prompts are composed before the launch tx; the tx re-validates the resume
+            // candidate and picks one.
+            let resume_variant = match &resume_plan {
                 Some(plan) => {
                     let since = plan
                         .prev_delivery
@@ -853,31 +893,36 @@ impl Supervisor {
                             cross_already_delivered: &[],
                         },
                     );
-                    (prompt, plan.mode.clone())
+                    Some((prompt, plan.mode.clone()))
                 }
-                None => {
-                    let mut prompt = compose_specialist_prompt(
-                        &self.repo_root,
-                        &build,
-                        &job,
-                        channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
-                        &recent,
-                    )?;
-                    if let Some(note) = &fallback_note {
-                        prompt.push_str(&format!("\n\nNote: {note}.\n"));
-                    }
-                    (prompt, fresh_launch_mode(&runner_cfg))
-                }
+                None => None,
             };
+            let mut fresh_prompt = compose_specialist_prompt(
+                &self.repo_root,
+                &build,
+                &job,
+                channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
+                &recent,
+            )?;
+            if fallback_note.is_none()
+                && let Some(prev_job_id) = job.resume_of_job_id.as_deref()
+            {
+                // Used only when the tx rejects the resume candidate.
+                fallback_note = Some(format!(
+                    "previous attempt {prev_job_id} was interrupted; check `git status` before continuing"
+                ));
+            }
+            if let Some(note) = &fallback_note {
+                fresh_prompt.push_str(&format!("\n\nNote: {note}.\n"));
+            }
+            let fresh_mode = fresh_launch_mode(&runner_cfg);
             let mut delivery = PromptDelivery::new();
             delivery.launch_hwm = Some(last_msg_before);
             let lease_ttl = self.turn_lease_ttl_seconds()?;
-            let launch_session = mode.launch_session_id().map(str::to_string);
-            let session_source = match (&mode, &launch_session) {
-                (LaunchMode::Resume { .. }, _) => Some(SessionSource::Resumed),
-                (_, Some(_)) => Some(SessionSource::Preassigned),
-                _ => None,
-            };
+            let fresh_session = fresh_mode.launch_session_id().map(str::to_string);
+            let resume_choice = resume_variant
+                .as_ref()
+                .and_then(|(_, mode)| resume_choice_for(mode, &delivery, false));
             let spec = LaunchSpec {
                 turn_id: &turn_id,
                 actor: &actor,
@@ -887,9 +932,9 @@ impl Supervisor {
                 transcript_path: &transcript_rel,
                 supervisor_holder: self.holder.as_deref(),
                 lease_holder: None,
-                resumed_from_turn_id: mode.resumed_from(),
-                runner_session_id: launch_session.as_deref(),
-                session_source,
+                resumed_from_turn_id: None,
+                runner_session_id: fresh_session.as_deref(),
+                session_source: fresh_session.as_ref().map(|_| SessionSource::Preassigned),
                 prompt_delivery: Some(&delivery),
                 claimed_wake_ids: &[],
                 specialist: Some(SpecialistLaunch {
@@ -898,6 +943,7 @@ impl Supervisor {
                         .write_access
                         .then_some((write_lease_key.as_str(), lease_ttl)),
                 }),
+                resume: resume_choice,
             };
             let turn_run = match board.launch_turn(&spec)? {
                 Ok(turn) => turn,
@@ -914,6 +960,11 @@ impl Supervisor {
                     continue;
                 }
                 Err(_) => continue,
+            };
+
+            let (prompt, mode) = match resume_variant {
+                Some((prompt, mode)) if turn_run.resumed_from_turn_id.is_some() => (prompt, mode),
+                _ => (fresh_prompt, fresh_mode),
             };
 
             let req = TurnRequest {
@@ -1175,15 +1226,44 @@ impl Supervisor {
         let turn_id = new_turn_id();
         let transcript_rel = turn_transcript_rel_path(&turn_id);
 
-        let (composed, delivery, mode) = match resume_plan {
+        // Both prompts are composed before the launch tx; the tx re-validates the resume
+        // candidate and picks one. A compose error changes no state.
+        let raw_unread = board.read_messages(Some(&ch), None, Some(cursor), PROMPT_READ_LIMIT)?;
+        let fresh_more = more_unread(board, &ch, cursor, raw_unread.len())?;
+        let last_seen = raw_unread.last().map(|m| m.id).unwrap_or(cursor);
+        let unread: Vec<_> = raw_unread
+            .into_iter()
+            .filter(|m| m.author != target)
+            .collect();
+        let channel = board.get_channel(&ch)?;
+        let jobs = board.list_specialist_jobs(Some(&build.id), None)?;
+        let fresh_composed = compose_lead_prompt(
+            &self.repo_root,
+            &build,
+            channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
+            &unread,
+            &cross_channel_msgs,
+            &jobs,
+        )
+        .map(|mut p| {
+            p.push_str(&more_unread_notice(&ch, last_seen, fresh_more));
+            p
+        });
+        let mut fresh_delivery = PromptDelivery::new();
+        fresh_delivery.set_through(&ch, last_seen);
+        fresh_delivery.add_cross(cross_channel_msgs.iter().map(|m| m.id));
+
+        let resume_variant = match resume_plan {
             Ok(plan) => {
                 let since = crate::resume::delta_since(cursor, &plan.prev_delivery, &ch);
-                let raw = board.read_messages(Some(&ch), None, Some(since), 100)?;
+                let raw = board.read_messages(Some(&ch), None, Some(since), PROMPT_READ_LIMIT)?;
+                let more = more_unread(board, &ch, since, raw.len())?;
                 let mut delivery = plan.prev_delivery.clone();
                 delivery.set_through(&ch, raw.last().map(|m| m.id).unwrap_or(since));
                 let delta: Vec<_> = raw.into_iter().filter(|m| m.author != target).collect();
                 let (already, new_cross): (Vec<_>, Vec<_>) = cross_channel_msgs
-                    .into_iter()
+                    .iter()
+                    .cloned()
                     .partition(|m| plan.prev_delivery.cross.contains(&m.id));
                 delivery.add_cross(new_cross.iter().map(|m| m.id));
                 let already_ids: Vec<i64> = already.iter().map(|m| m.id).collect();
@@ -1197,37 +1277,16 @@ impl Supervisor {
                         deltas: &[crate::resume::ChannelDelta {
                             channel: ch.clone(),
                             messages: delta,
-                            more_unread: 0,
+                            more_unread: more,
                         }],
                         cross_new: &new_cross,
                         cross_already_delivered: &already_ids,
                     });
-                (Ok(prompt), delivery, plan.mode)
+                Some((prompt, delivery, plan))
             }
-            Err(_) => {
-                let raw_unread = board.read_messages(Some(&ch), None, Some(cursor), 100)?;
-                let last_seen = raw_unread.last().map(|m| m.id).unwrap_or(cursor);
-                let unread: Vec<_> = raw_unread
-                    .into_iter()
-                    .filter(|m| m.author != target)
-                    .collect();
-                let channel = board.get_channel(&ch)?;
-                let jobs = board.list_specialist_jobs(Some(&build.id), None)?;
-                let prompt = compose_lead_prompt(
-                    &self.repo_root,
-                    &build,
-                    channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
-                    &unread,
-                    &cross_channel_msgs,
-                    &jobs,
-                );
-                let mut delivery = PromptDelivery::new();
-                delivery.set_through(&ch, last_seen);
-                delivery.add_cross(cross_channel_msgs.iter().map(|m| m.id));
-                (prompt, delivery, fresh_launch_mode(&runner_cfg))
-            }
+            Err(_) => None,
         };
-        let prompt = match composed {
+        let fresh_prompt = match fresh_composed {
             Ok(p) => p,
             Err(err) => {
                 // A compose error changes no state: give the wakes and the lease back.
@@ -1236,17 +1295,11 @@ impl Supervisor {
                 return Err(err);
             }
         };
-        let launch_session = mode.launch_session_id().map(str::to_string);
-        let session_source = match (&mode, &launch_session) {
-            (LaunchMode::Resume { .. }, _) => Some(SessionSource::Resumed),
-            (_, Some(_)) => Some(SessionSource::Preassigned),
-            _ => None,
-        };
-        if let Some(from) = mode.resumed_from() {
-            self.log_sink.log(format!(
-                "[ab up] resuming `{target}` session from turn `{from}`"
-            ));
-        }
+        let fresh_mode = fresh_launch_mode(&runner_cfg);
+        let fresh_session = fresh_mode.launch_session_id().map(str::to_string);
+        let resume_choice = resume_variant
+            .as_ref()
+            .and_then(|(_, d, plan)| resume_choice_for(&plan.mode, d, true));
         let spec = LaunchSpec {
             turn_id: &turn_id,
             actor: &target,
@@ -1256,12 +1309,13 @@ impl Supervisor {
             transcript_path: &transcript_rel,
             supervisor_holder: self.holder.as_deref(),
             lease_holder: Some(&lease_holder),
-            resumed_from_turn_id: mode.resumed_from(),
-            runner_session_id: launch_session.as_deref(),
-            session_source,
-            prompt_delivery: Some(&delivery),
+            resumed_from_turn_id: None,
+            runner_session_id: fresh_session.as_deref(),
+            session_source: fresh_session.as_ref().map(|_| SessionSource::Preassigned),
+            prompt_delivery: Some(&fresh_delivery),
             claimed_wake_ids: &wake_ids,
             specialist: None,
+            resume: resume_choice,
         };
         let turn_run = match board.launch_turn(&spec)? {
             Ok(turn) => turn,
@@ -1275,6 +1329,18 @@ impl Supervisor {
                 return Ok(false);
             }
         };
+
+        let (prompt, mode) = match resume_variant {
+            Some((prompt, _, plan)) if turn_run.resumed_from_turn_id.is_some() => {
+                (prompt, plan.mode)
+            }
+            _ => (fresh_prompt, fresh_mode),
+        };
+        if let Some(from) = mode.resumed_from() {
+            self.log_sink.log(format!(
+                "[ab up] resuming `{target}` session from turn `{from}`"
+            ));
+        }
 
         let req = TurnRequest {
             turn_id: turn_run.id.clone(),
@@ -1354,37 +1420,42 @@ impl Supervisor {
         let cross_channel_msgs =
             board.cross_channel_wake_messages(&claimed, &target, REPO_CHANNELS)?;
 
+        // Both prompts are composed before the launch tx; the tx re-validates the resume
+        // candidate and picks one.
         let mut unread_blocks = Vec::new();
+        let mut fresh_delivery = PromptDelivery::new();
+        let mut fresh_notices = String::new();
         let mut deltas = Vec::new();
-        let mut delivery = resume_plan
-            .as_ref()
-            .map(|p| p.prev_delivery.clone())
-            .unwrap_or_else(PromptDelivery::new);
+        let mut resume_delivery = resume_plan.as_ref().map(|p| p.prev_delivery.clone());
         for &ch in REPO_CHANNELS {
             let cur = board.get_cursor(&target, ch)?;
-            let since = match &resume_plan {
-                Some(plan) => crate::resume::delta_since(cur, &plan.prev_delivery, ch),
-                None => cur,
-            };
-            let raw_msgs = board.read_messages(Some(ch), None, Some(since), 100)?;
-            delivery.set_through(ch, raw_msgs.last().map(|m| m.id).unwrap_or(since));
+            let raw_msgs = board.read_messages(Some(ch), None, Some(cur), PROMPT_READ_LIMIT)?;
+            let more = more_unread(board, ch, cur, raw_msgs.len())?;
+            let through = raw_msgs.last().map(|m| m.id).unwrap_or(cur);
+            fresh_delivery.set_through(ch, through);
+            fresh_notices.push_str(&more_unread_notice(ch, through, more));
             let msgs: Vec<_> = raw_msgs
                 .into_iter()
                 .filter(|m| m.author != target)
                 .collect();
-            if resume_plan.is_some() {
+            if !msgs.is_empty() {
+                unread_blocks.push((ch.to_string(), msgs));
+            }
+            if let (Some(plan), Some(delivery)) = (&resume_plan, resume_delivery.as_mut()) {
+                let since = crate::resume::delta_since(cur, &plan.prev_delivery, ch);
+                let raw = board.read_messages(Some(ch), None, Some(since), PROMPT_READ_LIMIT)?;
+                let more = more_unread(board, ch, since, raw.len())?;
+                delivery.set_through(ch, raw.last().map(|m| m.id).unwrap_or(since));
                 deltas.push(crate::resume::ChannelDelta {
                     channel: ch.to_string(),
-                    messages: msgs,
-                    more_unread: 0,
+                    messages: raw.into_iter().filter(|m| m.author != target).collect(),
+                    more_unread: more,
                 });
-            } else if !msgs.is_empty() {
-                unread_blocks.push((ch.to_string(), msgs));
             }
         }
 
-        let (composed, mode) = match &resume_plan {
-            Some(plan) => {
+        let resume_variant = match (resume_plan, resume_delivery) {
+            (Some(plan), Some(mut delivery)) => {
                 let (already, new_cross): (Vec<_>, Vec<_>) = cross_channel_msgs
                     .iter()
                     .cloned()
@@ -1402,43 +1473,45 @@ impl Supervisor {
                         cross_new: &new_cross,
                         cross_already_delivered: &already_ids,
                     });
-                (Ok(prompt), plan.mode.clone())
+                Some((prompt, delivery, plan))
             }
-            None => {
-                let builds = board.list_builds(false)?;
-                let active_ticket_ids: HashSet<&str> = builds
-                    .iter()
-                    .filter_map(|b| b.ticket_id.as_deref())
-                    .collect();
-                let expect_local = self.config.tickets.source == "local";
-                let ready_tickets: Vec<_> = board
-                    .list_tickets(Some("ready"))?
-                    .into_iter()
-                    .filter(|t| {
-                        !active_ticket_ids.contains(t.id.as_str())
-                            && if expect_local {
-                                t.source == "local"
-                            } else {
-                                t.source != "local"
-                            }
-                    })
-                    .collect();
-                let general_channel = board.get_channel("general")?;
-                delivery.add_cross(cross_channel_msgs.iter().map(|m| m.id));
-                let prompt = compose_reactive_director_prompt(
-                    &self.repo_root,
-                    &builds,
-                    &ready_tickets,
-                    general_channel
-                        .as_ref()
-                        .and_then(|c| c.pinned_summary.as_deref()),
-                    &unread_blocks,
-                    &cross_channel_msgs,
-                );
-                (prompt, fresh_launch_mode(&runner_cfg))
-            }
+            _ => None,
         };
-        let prompt = match composed {
+        let fresh_composed = (|| {
+            let builds = board.list_builds(false)?;
+            let active_ticket_ids: HashSet<&str> = builds
+                .iter()
+                .filter_map(|b| b.ticket_id.as_deref())
+                .collect();
+            let expect_local = self.config.tickets.source == "local";
+            let ready_tickets: Vec<_> = board
+                .list_tickets(Some("ready"))?
+                .into_iter()
+                .filter(|t| {
+                    !active_ticket_ids.contains(t.id.as_str())
+                        && if expect_local {
+                            t.source == "local"
+                        } else {
+                            t.source != "local"
+                        }
+                })
+                .collect();
+            let general_channel = board.get_channel("general")?;
+            let mut prompt = compose_reactive_director_prompt(
+                &self.repo_root,
+                &builds,
+                &ready_tickets,
+                general_channel
+                    .as_ref()
+                    .and_then(|c| c.pinned_summary.as_deref()),
+                &unread_blocks,
+                &cross_channel_msgs,
+            )?;
+            prompt.push_str(&fresh_notices);
+            Ok::<_, anyhow::Error>(prompt)
+        })();
+        fresh_delivery.add_cross(cross_channel_msgs.iter().map(|m| m.id));
+        let fresh_prompt = match fresh_composed {
             Ok(p) => p,
             Err(err) => {
                 let _ = board.requeue_unstamped_wakes(&wake_ids);
@@ -1446,12 +1519,11 @@ impl Supervisor {
                 return Err(err);
             }
         };
-        let launch_session = mode.launch_session_id().map(str::to_string);
-        let session_source = match (&mode, &launch_session) {
-            (LaunchMode::Resume { .. }, _) => Some(SessionSource::Resumed),
-            (_, Some(_)) => Some(SessionSource::Preassigned),
-            _ => None,
-        };
+        let fresh_mode = fresh_launch_mode(&runner_cfg);
+        let fresh_session = fresh_mode.launch_session_id().map(str::to_string);
+        let resume_choice = resume_variant
+            .as_ref()
+            .and_then(|(_, d, plan)| resume_choice_for(&plan.mode, d, true));
         let spec = LaunchSpec {
             turn_id: &turn_id,
             actor: &target,
@@ -1461,12 +1533,13 @@ impl Supervisor {
             transcript_path: &transcript_rel,
             supervisor_holder: self.holder.as_deref(),
             lease_holder: Some(&lease_holder),
-            resumed_from_turn_id: mode.resumed_from(),
-            runner_session_id: launch_session.as_deref(),
-            session_source,
-            prompt_delivery: Some(&delivery),
+            resumed_from_turn_id: None,
+            runner_session_id: fresh_session.as_deref(),
+            session_source: fresh_session.as_ref().map(|_| SessionSource::Preassigned),
+            prompt_delivery: Some(&fresh_delivery),
             claimed_wake_ids: &wake_ids,
             specialist: None,
+            resume: resume_choice,
         };
         let turn_run = match board.launch_turn(&spec)? {
             Ok(turn) => turn,
@@ -1480,6 +1553,13 @@ impl Supervisor {
                 }
                 return Ok(false);
             }
+        };
+
+        let (prompt, mode) = match resume_variant {
+            Some((prompt, _, plan)) if turn_run.resumed_from_turn_id.is_some() => {
+                (prompt, plan.mode)
+            }
+            _ => (fresh_prompt, fresh_mode),
         };
 
         let req = TurnRequest {
