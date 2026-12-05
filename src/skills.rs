@@ -417,6 +417,83 @@ mod tests {
                 "director skill must remain repo-agnostic; found `{repo_specific}`"
             );
         }
+
+        assert_midturn_check_documented(canonical, "director");
+        for trigger in ["ab merge approve", "ab build abort", "--waive-verify"] {
+            assert!(canonical.contains(trigger));
+        }
+        assert!(canonical.contains("`--ack` is for interactive sessions only"));
+        assert!(canonical.contains("ab msg read <channel> --since <id> --limit <n>"));
+    }
+
+    const MIDTURN_HEADING: &str = "## Check for Newer Messages Before Irreversible Actions";
+
+    /// Phrases every coordinator skill's read-only newer-messages check must contain (ADR 011).
+    fn assert_midturn_check_documented(skill: &str, role: &str) {
+        for phrase in [
+            MIDTURN_HEADING,
+            "ab --json inbox",
+            "pending_wakes",
+            "--since <message_id minus 1> --limit 1",
+            "`[#<message_id>]`",
+            "--limit 50",
+            "not as clearance",
+            "read-only — never pass `--ack` here",
+            "Never run `ab inbox --ack` mid-turn: it retires the wake, so the follow-up turn would never see the message.",
+            "Stop signal only.",
+        ] {
+            assert!(
+                skill.contains(phrase),
+                "{role} skill must document the mid-turn check; missing `{phrase}`"
+            );
+        }
+    }
+
+    #[test]
+    fn lead_skill_copies_match_and_document_midturn_check() {
+        let canonical = include_str!("../skills/lead/SKILL.md");
+        let vendored = include_str!("../.agents/skills/ab-lead/SKILL.md");
+        assert_eq!(
+            canonical, vendored,
+            "skills/lead/SKILL.md and .agents/skills/ab-lead/SKILL.md must stay byte-for-byte identical"
+        );
+
+        assert_midturn_check_documented(canonical, "lead");
+        assert!(canonical.contains("before posting your merge request to `#merges`"));
+        assert!(canonical.contains("#merges"));
+        assert!(canonical.contains("ab msg read build-<slug> --since"));
+        assert!(canonical.contains(
+            "Run the newer-messages check (below) first; if it stops you, end the turn without posting."
+        ));
+        // The check section sits before Reactive Habits.
+        let heading = canonical.find(MIDTURN_HEADING).unwrap();
+        assert!(heading < canonical.find("## Reactive Habits").unwrap());
+
+        for repo_specific in ["main-v2", "autobuild-v2", "cargo", "src/", "T-4"] {
+            assert!(
+                !canonical.contains(repo_specific),
+                "lead skill must remain repo-agnostic; found `{repo_specific}`"
+            );
+        }
+    }
+
+    #[test]
+    fn install_default_skills_vendors_midturn_check() {
+        let tmp = TempDir::new().unwrap();
+        install_default_skills(tmp.path(), false).unwrap();
+        for role in ["director", "lead"] {
+            let vendored = fs::read_to_string(
+                tmp.path()
+                    .join(".agents")
+                    .join("skills")
+                    .join(format!("ab-{role}"))
+                    .join("SKILL.md"),
+            )
+            .unwrap();
+            assert_eq!(Some(vendored.as_str()), default_skill_content(role));
+            assert!(vendored.contains(MIDTURN_HEADING));
+            assert!(vendored.contains("ab --json inbox"));
+        }
     }
 
     #[test]

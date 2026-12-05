@@ -60,6 +60,26 @@ FYI
 - Clear the Briefing with `ab briefing set --clear` when there are neither open `NEEDS YOUR INPUT` items nor non-obvious `FYI` items.
 - Only run `ab briefing set` when the Briefing text actually changes; skip it on turns with no Briefing delta.
 
+## Check for Newer Messages Before Irreversible Actions
+
+Your prompt is a snapshot taken when this turn started. Messages posted since then stay unread, and a follow-up turn is already queued to deliver them. Before you act on stale intent, check whether anything newer says to stop.
+
+**When:** before `ab merge approve`, before `ab build abort`, before any command with `--waive-verify`, and right before ending the turn.
+
+**How (read-only — never pass `--ack` here):**
+
+1. Run `ab --json inbox`. Each `pending_wakes` entry is a reason you will be woken again — not necessarily a new message (timers and specialist completions also wake you).
+2. For every pending wake, read its exact message with `ab msg read <channel_id> --since <message_id minus 1> --limit 1`. The wake is **resolved** only if the output shows `[#<message_id>]` (the same ID). If the wake has no `channel_id` or `message_id`, the command fails, nothing comes back, or a different ID comes back, the wake is **unresolved**. Do not rely on the `unread` list to contain it: `ab inbox` shows at most the oldest 100 unread messages per channel.
+3. To see everything newer in a channel, run `ab msg read <channel> --since <id> --limit 50`, where `<id>` is the highest `[#id]` from that same channel in your prompt. If 50 messages come back, repeat with `--since <last id shown>` until fewer than 50 come back.
+
+**Decide:**
+
+- If any newer or wake-referenced message changes or contradicts the pending action ("hold", "wait", "don't merge X", a report showing a regression), skip the action and end the turn.
+- If any pending wake is unresolved, treat it as unknown, not as clearance: skip the irreversible action and end the turn.
+- Otherwise, proceed.
+
+**Stop signal only.** Do not reply to, ack, or act on the newer message in this turn — the follow-up turn handles it, and acting now would handle it twice. Never run `ab inbox --ack` mid-turn: it retires the wake, so the follow-up turn would never see the message.
+
 ## Boundaries
 
 - Do **not** directly plan, edit product code, review diffs, or run acceptance tests for individual tickets — delegate to Build Leads via `ab build start`.
@@ -70,7 +90,8 @@ FYI
 - `ab status` — Overview of active builds, running turns, pending wakes, and tickets
 - `ab briefing show` — Inspect the current Director Briefing (`#general` pinned summary)
 - `ab briefing set "<text>" | --file <path> | --stdin | --clear` — Update or clear the Director Briefing (call only when content changes)
-- `ab inbox [--ack]` — Unread messages in `#general`, `#intake`, `#merges`, `#escalations`
+- `ab inbox [--ack]` — Unread messages in `#general`, `#intake`, `#merges`, `#escalations` (`--ack` is for interactive sessions only)
+- `ab --json inbox` — Read-only view of unread messages and `pending_wakes` (with `channel_id` / `message_id`)
 - `ab wait --for director --timeout 120` — Wait for incoming merge requests or escalations
 - `ab ticket create "<title>" --body "<spec>" --status <triage|icebox|ready> [--label <l>] [--priority <urgent|high|normal|low>] [--assignee <a>] [--kind <work|node>] [--parent <id>] [--blocked-by <id>]`
 - `ab ticket update <id> [--status <status>] [--labels <csv>] [--priority <p>] [--assignees <csv>] [--kind <work|node>] [--parent <id> | --clear-parent]`
@@ -81,4 +102,5 @@ FYI
 - `ab build show <slug>` / `ab build budget <slug> --add 10`
 - `ab build abort <slug> [--reason "<text>"]` — Tear down an active or blocked build and reset its ticket to `ready`
 - `ab msg post <channel> "<message>"` / `ab msg read <channel>`
+- `ab msg read <channel> --since <id> --limit <n>` — Read messages newer than `<id>` (read-only; does not move your cursor)
 - `ab merge approve <slug> [--allow-active-children]`
