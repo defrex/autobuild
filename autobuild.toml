@@ -4,7 +4,8 @@ base_branch = "main-v2"
 
 [director]
 mode = "reactive" # "interactive" | "reactive"
-runner = "agy"
+runner = "claude"
+model = "claude-opus-5-5"
 
 [runtime]
 max_concurrent_turns = 4
@@ -19,12 +20,13 @@ commands = [
 ]
 
 [roles.default]
-runner = "agy"
+runner = "claude"
+model = "claude-opus-5-5"
 
 [roles.plan-reviewer]
-runner = "claude"
-model = "claude-opus-5-5"
+runner = "codex"
+model = "gpt-6.1-sol"
 
 [roles.code-reviewer]
-runner = "claude"
-model = "claude-opus-5-5"
+runner = "codex"
+model = "gpt-6.1-sol"
