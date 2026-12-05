@@ -82,6 +82,7 @@ impl Env {
         let rel = format!("runs/{turn_id}.log");
         let spec = LaunchSpec {
             capture: None,
+            review_turns_interval: 0,
             turn_id,
             actor: "coder:alpha",
             build_id: Some(&self.build_id),
@@ -1225,6 +1226,7 @@ impl Env {
         let runner = self.config.resolve_role(role).runner;
         let spec = LaunchSpec {
             capture: None,
+            review_turns_interval: 0,
             turn_id,
             actor,
             build_id: build_id.as_deref(),

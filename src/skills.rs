@@ -450,6 +450,30 @@ mod tests {
     }
 
     #[test]
+    fn lead_skill_documents_turn_budget_churn_escalation() {
+        let canonical = include_str!("../skills/lead/SKILL.md");
+        assert!(canonical.contains("**Watch your turn budget for churn:**"));
+        // Must match the Lead prompt's budget line.
+        assert!(canonical.contains("`Turns used: N/B`"));
+        assert!(canonical.contains("churning without progress"));
+        assert!(canonical.contains("Escalate to `@director` in `#escalations`"));
+    }
+
+    #[test]
+    fn director_skill_documents_turn_review_notices() {
+        let canonical = include_str!("../skills/director/SKILL.md");
+        assert!(canonical.contains("**Turn review notices:**"));
+        assert!(canonical.contains("let it run"));
+        assert!(canonical.contains("nudge `@lead:<slug>`"));
+        assert!(canonical.contains("`ab build abort`"));
+        // The quoted notice text must track the body the daemon actually posts (ADR 013).
+        let quoted = "has used N/B turns. Review whether it is making progress; it keeps running.";
+        assert!(canonical.contains(quoted));
+        let posted = crate::board::lifecycle::review_notice_body("x", 7, 9);
+        assert!(posted.contains(&quoted.replace("N/B", "7/9")), "{posted}");
+    }
+
+    #[test]
     fn lead_skill_copies_match_and_document_midturn_check() {
         let canonical = include_str!("../skills/lead/SKILL.md");
         let vendored = include_str!("../.agents/skills/ab-lead/SKILL.md");

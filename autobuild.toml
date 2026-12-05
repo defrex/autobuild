@@ -9,7 +9,8 @@ model = "claude-opus-5-5"
 
 [runtime]
 max_concurrent_turns = 4
-default_turns_budget = 25
+default_turns_budget = 75
+review_turns_interval = 25
 turn_timeout_seconds = 1800
 
 [verify]

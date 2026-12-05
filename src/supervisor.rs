@@ -459,12 +459,13 @@ impl Supervisor {
                         let ui_changed = new_cfg.ui != self.config.ui;
                         self.config = new_cfg;
                         self.log_sink.log(format!(
-                            "[ab up] reloaded autobuild.toml (director_mode={:?}, max_concurrent_turns={}, poll_interval_ms={}, turn_timeout_seconds={}, lease_ttl_seconds={})",
+                            "[ab up] reloaded autobuild.toml (director_mode={:?}, max_concurrent_turns={}, poll_interval_ms={}, turn_timeout_seconds={}, lease_ttl_seconds={}, review_turns_interval={})",
                             self.config.director.mode,
                             self.config.runtime.max_concurrent_turns,
                             self.config.runtime.poll_interval_ms,
                             self.config.runtime.turn_timeout_seconds,
-                            self.config.runtime.lease_ttl_seconds
+                            self.config.runtime.lease_ttl_seconds,
+                            self.config.runtime.review_turns_interval
                         ));
                         self.log_config_warnings_if_changed(warnings);
                         if ui_changed {
@@ -977,6 +978,7 @@ impl Supervisor {
                     config_runner: &config_runner,
                     expected: &runner_cfg,
                 }),
+                review_turns_interval: self.config.runtime.review_turns_interval,
             };
             let attempt = match board.launch_turn_captured(&spec) {
                 Ok(attempt) => attempt,
@@ -1357,6 +1359,7 @@ impl Supervisor {
                 config_runner: &config_runner,
                 expected: &runner_cfg,
             }),
+            review_turns_interval: self.config.runtime.review_turns_interval,
         };
         let turn_run = match board.launch_turn_captured(&spec) {
             Ok(Ok(l)) => l.turn,
@@ -1603,6 +1606,7 @@ impl Supervisor {
                 config_runner: &config_runner,
                 expected: &runner_cfg,
             }),
+            review_turns_interval: 0,
         };
         let (turn_run, effective) = match board.launch_turn_captured(&spec) {
             Ok(Ok(l)) => {

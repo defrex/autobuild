@@ -296,6 +296,7 @@ mod delivery {
         delivery.add_cross(new.iter().copied());
         let spec = LaunchSpec {
             capture: None,
+            review_turns_interval: 0,
             turn_id: &id,
             actor,
             build_id: None,

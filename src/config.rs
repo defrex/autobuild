@@ -161,7 +161,10 @@ pub fn validate_runner_spec(runner: &str) -> Result<()> {
 #[serde(default)]
 pub struct RuntimeConfig {
     pub max_concurrent_turns: usize,
+    /// Hard runaway backstop per Build (ADR 013); reaching it pauses wakes for the Build.
     pub default_turns_budget: i64,
+    /// Soft `@director` review mark every N turns below the hard budget (ADR 013); `0` disables.
+    pub review_turns_interval: i64,
     pub turn_timeout_seconds: u64,
     pub poll_interval_ms: u64,
     pub lease_ttl_seconds: i64,
@@ -175,7 +178,8 @@ impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
             max_concurrent_turns: 4,
-            default_turns_budget: 25,
+            default_turns_budget: 75,
+            review_turns_interval: 25,
             turn_timeout_seconds: 1800,
             poll_interval_ms: 300,
             lease_ttl_seconds: 3600,
@@ -268,6 +272,7 @@ const KNOWN_DIRECTOR_FALLBACK_KEYS: &[&str] = &["runner", "model", "args"];
 const KNOWN_RUNTIME_KEYS: &[&str] = &[
     "max_concurrent_turns",
     "default_turns_budget",
+    "review_turns_interval",
     "turn_timeout_seconds",
     "poll_interval_ms",
     "lease_ttl_seconds",
@@ -639,6 +644,9 @@ impl Config {
         if self.runtime.default_turns_budget <= 0 {
             bail!("autobuild.toml: runtime.default_turns_budget must be >= 1");
         }
+        if self.runtime.review_turns_interval < 0 {
+            bail!("autobuild.toml: runtime.review_turns_interval must be >= 0 (0 disables)");
+        }
         if self.runtime.turn_timeout_seconds == 0 {
             bail!("autobuild.toml: runtime.turn_timeout_seconds must be >= 1");
         }
@@ -828,7 +836,8 @@ runner = "claude"
 
 [runtime]
 max_concurrent_turns = 4
-default_turns_budget = 25
+default_turns_budget = 75   # hard runaway backstop (ADR 013)
+review_turns_interval = 25  # soft @director review notice, no pause; 0 disables
 turn_timeout_seconds = 1800
 
 [ui]
@@ -910,6 +919,52 @@ mod tests {
                 panic!("expected timeout={timeout}, ttl={ttl} to validate cleanly: {e}")
             });
         }
+    }
+
+    #[test]
+    fn runtime_defaults_budget_75_and_review_interval_25() {
+        let rt = RuntimeConfig::default();
+        assert_eq!(rt.default_turns_budget, 75);
+        assert_eq!(rt.review_turns_interval, 25);
+    }
+
+    #[test]
+    fn validate_rejects_negative_review_turns_interval() {
+        let mut cfg = Config::default();
+        cfg.runtime.review_turns_interval = -1;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("review_turns_interval"), "{err}");
+
+        let raw = b"[runtime]\nreview_turns_interval = -5\n";
+        let err = Config::from_toml_bytes(raw, Path::new("autobuild.toml")).unwrap_err();
+        assert!(format!("{err:#}").contains("review_turns_interval must be >= 0"));
+    }
+
+    #[test]
+    fn review_turns_interval_zero_is_valid() {
+        let mut cfg = Config::default();
+        cfg.runtime.review_turns_interval = 0;
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn review_turns_interval_parses_from_toml_without_warnings() {
+        let raw = b"[runtime]\nreview_turns_interval = 10\n";
+        let cfg = Config::from_toml_bytes(raw, Path::new("autobuild.toml")).unwrap();
+        assert_eq!(cfg.runtime.review_turns_interval, 10);
+        assert_eq!(cfg.runtime.default_turns_budget, 75);
+        assert!(config_warnings_from_bytes(raw).is_empty());
+    }
+
+    #[test]
+    fn default_toml_template_sets_budget_and_review_interval() {
+        let raw = Config::default_toml("main", &[]);
+        assert!(raw.contains("default_turns_budget = 75"));
+        assert!(raw.contains("review_turns_interval = 25"));
+        let cfg = Config::from_toml_bytes(raw.as_bytes(), Path::new("autobuild.toml")).unwrap();
+        assert_eq!(cfg.runtime.default_turns_budget, 75);
+        assert_eq!(cfg.runtime.review_turns_interval, 25);
+        assert!(config_warnings_from_bytes(raw.as_bytes()).is_empty());
     }
 
     #[test]

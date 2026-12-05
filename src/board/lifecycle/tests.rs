@@ -561,6 +561,7 @@ fn launch_job(f: &mut Fixture, job: &SpecialistJob, turn_id: &str, resumed_from:
     };
     let spec = LaunchSpec {
         capture: None,
+        review_turns_interval: 0,
         turn_id,
         actor: "coder:alpha",
         build_id: Some(&f.build_id),
@@ -803,6 +804,7 @@ fn launch_lead(
     delivery.set_through("build-alpha", through);
     let spec = LaunchSpec {
         capture: None,
+        review_turns_interval: 0,
         turn_id,
         actor: "lead:alpha",
         build_id: Some(&f.build_id),
@@ -946,6 +948,7 @@ fn launch_rolls_back_on_stamp_mismatch_hold_or_fence() {
         .unwrap();
     let spec = LaunchSpec {
         capture: None,
+        review_turns_interval: 0,
         turn_id: "t_rev",
         actor: "code-reviewer:alpha",
         build_id: Some(&f.build_id),
@@ -1403,6 +1406,7 @@ fn launch_with_choice(f: &mut Fixture, turn_id: &str, from: &str, require_latest
     resumed.set_through("build-alpha", 7);
     let spec = LaunchSpec {
         capture: None,
+        review_turns_interval: 0,
         turn_id,
         actor: "lead:alpha",
         build_id: Some(&f.build_id),
@@ -1540,6 +1544,7 @@ fn d1_coordinator_resume_failure_requeues_without_escalation() {
         delivery.set_through("general", 0);
         let spec = LaunchSpec {
             capture: None,
+            review_turns_interval: 0,
             turn_id: "t_now",
             actor,
             build_id: actor.starts_with("lead:").then_some(f.build_id.as_str()),
@@ -1648,6 +1653,7 @@ fn launch_job_resuming(f: &mut Fixture, job: &SpecialistJob, turn_id: &str, from
     };
     let spec = LaunchSpec {
         capture: None,
+        review_turns_interval: 0,
         turn_id,
         actor: "coder:alpha",
         build_id: Some(&f.build_id),
@@ -1693,6 +1699,7 @@ fn job_txn_force_parallel_successors_resume_their_own_sessions() {
         let session = format!("sess-{turn}");
         let spec = LaunchSpec {
             capture: None,
+            review_turns_interval: 0,
             turn_id: turn,
             actor: "coder:alpha",
             build_id: Some(&f.build_id),
@@ -1919,4 +1926,277 @@ fn prompt_survives_into_fresh_retry_and_restart_between_failure_and_retry_keeps_
     assert!(s3.successor_job_id.is_none());
     assert_eq!(specialist_done_count(&f.board), done_before + 1);
     assert_eq!(escalation_count(&f.board), 0);
+}
+
+// --- ADR 013 soft review notice -------------------------------------------------------------
+
+fn review_fixture(budget: i64) -> Fixture {
+    let (dir, mut board) = temp_board();
+    let b = board
+        .create_build(
+            "alpha",
+            None,
+            "main",
+            "ab/alpha",
+            "/tmp/alpha",
+            None,
+            budget,
+        )
+        .unwrap();
+    board
+        .take_over_supervisor_lease(None, "sup|me", 30)
+        .unwrap();
+    Fixture {
+        _dir: dir,
+        board,
+        build_id: b.id,
+    }
+}
+
+/// Launches one counted Lead turn (no claimed wakes) at `interval`, then completes it.
+fn try_counted_turn(
+    f: &mut Fixture,
+    turn_id: &str,
+    wakes: &[i64],
+    interval: i64,
+) -> std::result::Result<TurnRun, LaunchRefusal> {
+    let delivery = PromptDelivery::new();
+    let spec = LaunchSpec {
+        capture: None,
+        review_turns_interval: interval,
+        turn_id,
+        actor: "lead:alpha",
+        build_id: Some(&f.build_id),
+        runner: "claude",
+        model: None,
+        transcript_path: "runs/l.log",
+        supervisor_holder: GUARD,
+        lease_holder: Some("supervisor:abc"),
+        resumed_from_turn_id: None,
+        runner_session_id: None,
+        session_source: None,
+        prompt_delivery: Some(&delivery),
+        claimed_wake_ids: wakes,
+        specialist: None,
+        resume: None,
+    };
+    let res = f.board.launch_turn(&spec).unwrap();
+    if res.is_ok() {
+        complete(f, turn_id, TurnOutcome::Succeeded, None);
+    }
+    res
+}
+
+/// Runs counted turns until the build reaches `target` turns used.
+fn run_turns_to(f: &mut Fixture, target: i64, interval: i64) {
+    loop {
+        let used = turns_used(&f.board);
+        if used >= target {
+            break;
+        }
+        let id = format!("t_rev_{}", used + 1);
+        try_counted_turn(f, &id, &[], interval).unwrap();
+        let b = f.board.get_build_by_slug("alpha").unwrap().unwrap();
+        assert_eq!(b.status, "active", "a review mark never pauses the build");
+        assert!(b.blocked_reason.is_none());
+    }
+}
+
+fn turns_used(board: &Board) -> i64 {
+    board
+        .get_build_by_slug("alpha")
+        .unwrap()
+        .unwrap()
+        .turns_used
+}
+
+/// `(id, body)` of every review notice in `#escalations`.
+fn review_notices(board: &Board) -> Vec<(i64, String)> {
+    board
+        .conn()
+        .prepare(
+            "SELECT id, body FROM messages WHERE channel_id = 'escalations'
+             AND body LIKE '%Review whether it is making progress%' ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+}
+
+#[test]
+fn is_review_mark_table() {
+    for (used, budget, interval, want) in [
+        (25, 75, 25, true),
+        (50, 75, 25, true),
+        (75, 75, 25, false),
+        (100, 75, 25, false),
+        (24, 75, 25, false),
+        (26, 75, 25, false),
+        (25, 75, 0, false),
+        (25, 75, -5, false),
+        (0, 75, 25, false),
+        (25, 20, 25, false),
+        (1, 2, 1, true),
+    ] {
+        assert_eq!(
+            is_review_mark(used, budget, interval),
+            want,
+            "used={used} budget={budget} interval={interval}"
+        );
+    }
+}
+
+#[test]
+fn review_notice_body_mentions_only_director() {
+    let body = review_notice_body("alpha", 25, 75);
+    assert!(body.starts_with("@director "));
+    assert!(body.contains("Build `alpha` has used 25/75 turns."));
+    assert!(body.contains("it keeps running"));
+    assert!(!body.contains("@lead"));
+}
+
+#[test]
+fn review_notice_fires_once_at_25_and_50_with_budget_75() {
+    let mut f = review_fixture(75);
+    run_turns_to(&mut f, 75, 25);
+    assert_eq!(turns_used(&f.board), 75);
+    let notices = review_notices(&f.board);
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    assert!(notices[0].1.contains("25/75"));
+    assert!(notices[1].1.contains("50/75"));
+    assert!(notices.iter().all(|(_, b)| !b.contains("75/75")));
+    let author: String = f
+        .board
+        .conn()
+        .query_row(
+            "SELECT author FROM messages WHERE id = ?1",
+            params![notices[0].0],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(author, "system");
+}
+
+#[test]
+fn review_notice_disabled_when_interval_zero() {
+    let mut f = review_fixture(75);
+    run_turns_to(&mut f, 30, 0);
+    assert!(review_notices(&f.board).is_empty());
+    assert_eq!(escalation_count(&f.board), 0);
+}
+
+#[test]
+fn review_notice_hot_reloaded_interval_applies_to_next_launch() {
+    let mut f = review_fixture(75);
+    run_turns_to(&mut f, 2, 2);
+    assert_eq!(review_notices(&f.board).len(), 1);
+    // Disabled mid-build: mark 4 does not fire.
+    run_turns_to(&mut f, 5, 0);
+    assert_eq!(review_notices(&f.board).len(), 1);
+    // A new interval applies from the next launch, without retroactive catch-up.
+    run_turns_to(&mut f, 8, 3);
+    let notices = review_notices(&f.board);
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    assert!(notices[1].1.contains("6/75"));
+}
+
+#[test]
+fn review_notice_not_duplicated_after_reopen() {
+    let mut f = review_fixture(75);
+    run_turns_to(&mut f, 25, 25);
+    assert_eq!(review_notices(&f.board).len(), 1);
+    let db = f._dir.path().join("board.db");
+    let Fixture {
+        _dir: dir,
+        board,
+        build_id,
+    } = f;
+    drop(board);
+    let mut board = Board::open_and_init(&db).unwrap();
+    board
+        .take_over_supervisor_lease(None, "sup|me", 30)
+        .unwrap();
+    let mut f = Fixture {
+        _dir: dir,
+        board,
+        build_id,
+    };
+    assert_eq!(review_notices(&f.board).len(), 1);
+    run_turns_to(&mut f, 26, 25);
+    assert_eq!(review_notices(&f.board).len(), 1);
+}
+
+#[test]
+fn refused_launch_at_mark_posts_no_notice() {
+    let mut f = review_fixture(75);
+    run_turns_to(&mut f, 24, 25);
+    f.board
+        .enqueue_wake("lead:alpha", "timer", Some("build-alpha"), None)
+        .unwrap();
+    let claimed = claim(&mut f.board, "lead:alpha");
+    // Completed externally before launch: the stamp check refuses the launch.
+    f.board.complete_wakes(&claimed).unwrap();
+    let res = try_counted_turn(&mut f, "t_refused", &claimed, 25);
+    assert!(matches!(res, Err(LaunchRefusal::StampMismatch { .. })));
+    assert_eq!(turns_used(&f.board), 24);
+    assert!(review_notices(&f.board).is_empty());
+    assert_eq!(escalation_count(&f.board), 0);
+
+    run_turns_to(&mut f, 25, 25);
+    let notices = review_notices(&f.board);
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].1.contains("25/75"));
+}
+
+#[test]
+fn top_up_does_not_refire_fired_marks() {
+    let mut f = review_fixture(30);
+    run_turns_to(&mut f, 30, 25);
+    assert_eq!(review_notices(&f.board).len(), 1);
+    f.board.add_build_budget("alpha", 45).unwrap();
+    run_turns_to(&mut f, 50, 25);
+    let notices = review_notices(&f.board);
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    assert!(notices[0].1.contains("25/30"));
+    assert!(notices[1].1.contains("50/75"));
+}
+
+#[test]
+fn top_up_below_mark_enables_later_mark() {
+    let mut f = review_fixture(70);
+    run_turns_to(&mut f, 60, 25);
+    assert_eq!(review_notices(&f.board).len(), 2);
+    f.board.add_build_budget("alpha", 30).unwrap();
+    run_turns_to(&mut f, 75, 25);
+    let notices = review_notices(&f.board);
+    assert_eq!(notices.len(), 3, "{notices:?}");
+    assert!(notices[2].1.contains("75/100"));
+}
+
+#[test]
+fn review_notice_wakes_director_not_lead() {
+    let mut f = review_fixture(75);
+    run_turns_to(&mut f, 24, 25);
+    let lead_wakes_before = wake_states(&f.board).len();
+    run_turns_to(&mut f, 25, 25);
+    let notices = review_notices(&f.board);
+    assert_eq!(notices.len(), 1);
+    let msg_id = notices[0].0;
+    let targets: Vec<(String, String)> = f
+        .board
+        .conn()
+        .prepare("SELECT target, status FROM wakes WHERE message_id = ?1")
+        .unwrap()
+        .query_map(params![msg_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(
+        targets,
+        vec![("director".to_string(), "pending".to_string())],
+        "exactly one Director wake for the notice"
+    );
+    assert_eq!(wake_states(&f.board).len(), lead_wakes_before);
 }
