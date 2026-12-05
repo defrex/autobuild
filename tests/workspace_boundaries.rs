@@ -1,5 +1,6 @@
-//! ADR 015 boundary: `crates/ab-github` is built and tested with the
-//! workspace but is never linked into core `ab`.
+//! ADR 015 boundary: `crates/ab-github` and the `ab-tickets-github`
+//! companion are built and tested with the workspace, but core `ab` never
+//! links either of them (or any HTTP client such as `ureq`).
 
 use toml::Value;
 
@@ -27,7 +28,23 @@ fn ab_github_is_a_default_workspace_member() {
 }
 
 #[test]
-fn core_does_not_depend_on_ab_github() {
+fn ab_tickets_github_is_a_default_workspace_member() {
+    let manifest = root_manifest();
+    let workspace = &manifest["workspace"];
+    assert!(has_member(
+        &workspace["members"],
+        "crates/ab-tickets-github"
+    ));
+    assert!(has_member(
+        &workspace["default-members"],
+        "crates/ab-tickets-github"
+    ));
+}
+
+const FORBIDDEN_CORE_DEPS: &[&str] = &["ab-github", "ab-tickets-github", "ureq"];
+
+#[test]
+fn core_does_not_depend_on_github_crates_or_http_clients() {
     let manifest = root_manifest();
     let mut tables: Vec<(String, &Value)> =
         ["dependencies", "dev-dependencies", "build-dependencies"]
@@ -46,17 +63,21 @@ fn core_does_not_depend_on_ab_github() {
     assert!(tables.iter().any(|(k, _)| k == "dependencies"));
     for (name, table) in tables {
         let table = table.as_table().unwrap();
-        assert!(
-            !table.contains_key("ab-github"),
-            "core `{name}` must not include ab-github"
-        );
+        for forbidden in FORBIDDEN_CORE_DEPS {
+            assert!(
+                !table.contains_key(*forbidden),
+                "core `{name}` must not include {forbidden}"
+            );
+        }
         for (dep, spec) in table {
             let path = spec.get("path").and_then(Value::as_str).unwrap_or("");
             let package = spec.get("package").and_then(Value::as_str).unwrap_or("");
-            assert!(
-                !path.contains("ab-github") && package != "ab-github",
-                "core `{name}`.{dep} must not resolve to ab-github"
-            );
+            for forbidden in FORBIDDEN_CORE_DEPS {
+                assert!(
+                    !path.trim_end_matches('/').ends_with(forbidden) && package != *forbidden,
+                    "core `{name}`.{dep} must not resolve to {forbidden}"
+                );
+            }
         }
     }
 }

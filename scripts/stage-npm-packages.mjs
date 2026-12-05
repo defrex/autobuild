@@ -45,6 +45,10 @@ const TARGETS = [
   },
 ];
 
+// The companion GitHub Issues ticket adapter ships beside `ab` in every
+// platform package; `ab` resolves it as a sibling of its own executable.
+const COMPANION_BIN = "ab-tickets-github";
+
 const TARGET_BY_TRIPLE = new Map(TARGETS.map((entry) => [entry.target, entry]));
 
 const HOST_TARGET_MAP = {
@@ -60,11 +64,15 @@ function printUsage() {
       `Options:\n` +
       `  --version <semver>          Exact SemVer 2.0.0 version without leading 'v' or '+build' (required)\n` +
       `  --out-dir <dir>             Output directory (default: dist/npm)\n` +
-      `  --artifacts-dir <dir>       Directory containing <target>/ab binaries\n` +
-      `  --binary <target>=<path>    Explicit binary path for a Rust target (repeatable)\n` +
-      `  --host-binary <path>        Binary path mapped to the current host platform/arch\n` +
+      `  --artifacts-dir <dir>       Directory containing <target>/ab and <target>/${COMPANION_BIN} binaries\n` +
+      `  --binary <target>=<path>    Explicit \`ab\` path for a Rust target (repeatable)\n` +
+      `  --host-binary <path>        \`ab\` path mapped to the current host platform/arch\n` +
       `  --dry-run                   Local test mode: stub missing targets (private: true) and symlink node_modules\n` +
-      `  -h, --help                  Show this help text\n`
+      `  -h, --help                  Show this help text\n` +
+      `\n` +
+      `Every \`ab\` is staged with its sibling ${COMPANION_BIN} companion (the file of that\n` +
+      `name in the same directory). Strict mode fails if any companion is missing; --dry-run\n` +
+      `stages a placeholder instead.\n`
   );
 }
 
@@ -192,6 +200,19 @@ function resolveBinaries(opts) {
   return binaries;
 }
 
+/** The companion adapter binary beside each resolved `ab`, when present. */
+function resolveCompanions(binaries) {
+  const companions = new Map();
+  for (const [target, abPath] of binaries) {
+    const candidate = path.join(path.dirname(abPath), COMPANION_BIN);
+    if (fs.existsSync(candidate)) {
+      assertRegularFile(candidate, `Companion ${COMPANION_BIN} for ${target}`);
+      companions.set(target, candidate);
+    }
+  }
+  return companions;
+}
+
 function writeJson(filePath, data) {
   fs.writeFileSync(filePath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
 }
@@ -199,16 +220,17 @@ function writeJson(filePath, data) {
 function makePlatformReadme(entry) {
   return (
     `# \`${entry.pkgName}\`\n\n` +
-    `Prebuilt Autobuild 2.0 native binary for ${entry.label} (\`${entry.target}\`).\n\n` +
+    `Prebuilt Autobuild 2.0 native binaries for ${entry.label} (\`${entry.target}\`): ` +
+    `\`bin/ab\` and its companion GitHub Issues ticket adapter \`bin/${COMPANION_BIN}\`.\n\n` +
     `This package is an internal optional dependency of [\`@defrex/autobuild\`](https://github.com/defrex/autobuild). ` +
     `Install \`@defrex/autobuild\` instead of installing this package directly.\n`
   );
 }
 
-function makePlaceholderBinary(target) {
+function makePlaceholderBinary(target, name = "ab") {
   return (
     `#!/bin/sh\n` +
-    `echo "Error: autobuild --dry-run placeholder binary for ${target} (not a real build)" >&2\n` +
+    `echo "Error: autobuild --dry-run placeholder ${name} binary for ${target} (not a real build)" >&2\n` +
     `exit 1\n`
   );
 }
@@ -245,6 +267,15 @@ function main() {
     fail(
       `Missing required target binaries in strict mode: ${missingTargets.join(", ")}. ` +
         `Provide all 4 targets via --artifacts-dir / --binary, or pass --dry-run for local verification.`
+    );
+  }
+
+  const companions = resolveCompanions(binaries);
+  const missingCompanions = [...binaries.keys()].filter((target) => !companions.has(target));
+  if (!opts.dryRun && missingCompanions.length > 0) {
+    fail(
+      `Missing ${COMPANION_BIN} companion binary next to ab in strict mode for: ${missingCompanions.join(", ")}. ` +
+        `Place ${COMPANION_BIN} in the same directory as each ab binary, or pass --dry-run for local verification.`
     );
   }
 
@@ -301,10 +332,19 @@ function main() {
     }
     fs.chmodSync(binDest, 0o755);
 
+    const companion = companions.get(entry.target);
+    const companionDest = path.join(pkgOutBinDir, COMPANION_BIN);
+    if (companion) {
+      fs.copyFileSync(companion, companionDest);
+    } else {
+      fs.writeFileSync(companionDest, makePlaceholderBinary(entry.target, COMPANION_BIN), "utf8");
+    }
+    fs.chmodSync(companionDest, 0o755);
+
     const platformPkg = {
       name: entry.pkgName,
       version: opts.version,
-      description: `Prebuilt Autobuild 2.0 binary for ${entry.label}`,
+      description: `Prebuilt Autobuild 2.0 binaries (ab, ${COMPANION_BIN}) for ${entry.label}`,
       license: "Apache-2.0",
       repository: {
         type: "git",
@@ -314,12 +354,12 @@ function main() {
       os: entry.os,
       cpu: entry.cpu,
       preferUnplugged: true,
-      files: ["bin/ab", "LICENSE", "README.md"],
+      files: ["bin/ab", `bin/${COMPANION_BIN}`, "LICENSE", "README.md"],
       publishConfig: {
         access: "public",
       },
     };
-    if (isPlaceholder) {
+    if (isPlaceholder || !companion) {
       platformPkg.private = true;
     }
 
@@ -348,6 +388,11 @@ function main() {
   if (opts.dryRun && missingTargets.length > 0) {
     process.stdout.write(
       `Placeholder packages (marked "private": true): ${missingTargets.join(", ")}\n`
+    );
+  }
+  if (opts.dryRun && missingCompanions.length > 0) {
+    process.stdout.write(
+      `Placeholder ${COMPANION_BIN} companions (marked "private": true): ${missingCompanions.join(", ")}\n`
     );
   }
 }

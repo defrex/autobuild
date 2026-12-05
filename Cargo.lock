@@ -25,6 +25,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ab-tickets-github"
+version = "0.1.0"
+dependencies = [
+ "ab-github",
+ "ab-ticket-protocol",
+ "anyhow",
+ "autobuild",
+ "axum",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"

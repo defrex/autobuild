@@ -1,0 +1,1087 @@
+//! End-to-end tests: the real `ab-tickets-github` binary, driven by core's
+//! `TicketAdapterClient`, against an offline stateful GitHub mock on
+//! `127.0.0.1`. `ab` strips inherited `AB_*` variables from adapter children,
+//! so the mock base and token are injected through an `env` command wrapper.
+
+#![cfg(unix)]
+
+mod support;
+
+use std::path::Path;
+use std::process::Command;
+use std::sync::MutexGuard;
+
+use ab_ticket_protocol::{
+    ERR_AUTH_OR_PERMISSION, ERR_INVALID_INPUT, ERR_NOT_FOUND, ERR_UNSUPPORTED_CAPABILITY,
+    ERR_UPSTREAM_ERROR, TicketCreateParams, TicketListResult, TicketUpdateParams, WireTicket,
+};
+use autobuild::config::Config;
+use autobuild::tickets::adapter::{AdapterRpcError, TicketAdapterClient};
+use serde_json::{Value, json};
+use support::mock_github::{Ev, MockRepo, MockServer};
+use tempfile::TempDir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_ab-tickets-github");
+
+struct E {
+    server: MockServer,
+    dir: TempDir,
+    config: Config,
+}
+
+/// `env` arguments that clear proxies (the mock is loopback-only).
+fn env_prefix(base: &str) -> Vec<String> {
+    let mut cmd: Vec<String> = vec!["env".into()];
+    for p in [
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "https_proxy",
+        "http_proxy",
+        "all_proxy",
+    ] {
+        cmd.push("-u".into());
+        cmd.push(p.into());
+    }
+    cmd.push(format!("AB_GITHUB_API_BASE={base}"));
+    cmd
+}
+
+fn setup_with(mock: MockRepo, f: impl FnOnce(&mut Config)) -> E {
+    let server = MockServer::start(mock);
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config {
+        base_branch: "main".into(),
+        ..Config::default()
+    };
+    config.tickets.source = "github".into();
+    let mut cmd = env_prefix(&server.base);
+    cmd.push("GITHUB_TOKEN=test-token".into());
+    cmd.push(BIN.into());
+    config.tickets.command = Some(cmd);
+    config.tickets.github.repo = Some("octo/widgets".into());
+    f(&mut config);
+    E {
+        server,
+        dir,
+        config,
+    }
+}
+
+fn setup(mock: MockRepo) -> E {
+    setup_with(mock, |_| {})
+}
+
+impl E {
+    fn client(&self) -> TicketAdapterClient {
+        TicketAdapterClient::for_config(self.dir.path(), &self.config).unwrap()
+    }
+
+    fn mock(&self) -> MutexGuard<'_, MockRepo> {
+        self.server.mock()
+    }
+
+    fn list(&self, status: Option<&str>, include_closed: bool) -> TicketListResult {
+        self.client().list(status, include_closed).unwrap()
+    }
+
+    fn statuses(&self, include_closed: bool) -> Vec<(String, String)> {
+        self.list(None, include_closed)
+            .tickets
+            .into_iter()
+            .map(|t| (t.id, t.status))
+            .collect()
+    }
+
+    fn get(&self, id: &str) -> Option<WireTicket> {
+        self.client().get(id).unwrap().ticket
+    }
+
+    fn get_status(&self, id: &str) -> String {
+        self.get(id).expect("ticket").status
+    }
+
+    fn update(&self, p: TicketUpdateParams) -> anyhow::Result<WireTicket> {
+        self.client().update(&p).map(|r| r.ticket)
+    }
+
+    fn create(&self, p: TicketCreateParams) -> anyhow::Result<WireTicket> {
+        self.client().create(&p).map(|r| r.ticket)
+    }
+
+    fn writes(&self) -> usize {
+        self.mock().writes().len()
+    }
+
+    fn patches(&self, n: u64) -> Vec<Value> {
+        self.mock()
+            .requests("PATCH", &format!("/issues/{n}"))
+            .into_iter()
+            .map(|l| l.body.unwrap_or(Value::Null))
+            .collect()
+    }
+}
+
+#[track_caller]
+fn code(err: &anyhow::Error) -> i64 {
+    err.chain()
+        .find_map(|c| c.downcast_ref::<AdapterRpcError>())
+        .map(|e| e.code)
+        .unwrap_or_else(|| panic!("not an adapter RPC error: {err:#}"))
+}
+
+fn message(err: &anyhow::Error) -> String {
+    err.chain()
+        .find_map(|c| c.downcast_ref::<AdapterRpcError>())
+        .map(|e| e.message.clone())
+        .unwrap_or_default()
+}
+
+fn upd(id: &str) -> TicketUpdateParams {
+    TicketUpdateParams {
+        id: id.into(),
+        ..TicketUpdateParams::default()
+    }
+}
+
+fn with_status(id: &str, status: &str) -> TicketUpdateParams {
+    TicketUpdateParams {
+        status: Some(status.into()),
+        ..upd(id)
+    }
+}
+
+fn new_ticket(title: &str, status: &str, labels: &[&str]) -> TicketCreateParams {
+    TicketCreateParams {
+        title: title.into(),
+        body: "body".into(),
+        status: status.into(),
+        target_branch: None,
+        labels: labels.iter().map(|s| s.to_string()).collect(),
+        priority: None,
+        assignees: Vec::new(),
+        blocked_by: Vec::new(),
+        kind: None,
+        parent_id: None,
+    }
+}
+
+fn s(v: &[&str]) -> Vec<String> {
+    v.iter().map(|x| x.to_string()).collect()
+}
+
+fn stale(mock: &mut MockRepo, label: &str) -> u64 {
+    mock.add_issue_with(
+        "stale",
+        "open",
+        Some("reopened"),
+        &["bug", label],
+        vec![
+            Ev::Labeled("bug".into()),
+            Ev::Labeled(label.into()),
+            Ev::Reopened,
+        ],
+    )
+}
+
+fn fresh(mock: &mut MockRepo, label: &str) -> u64 {
+    mock.add_issue_with(
+        "fresh",
+        "open",
+        Some("reopened"),
+        &["bug", label],
+        vec![
+            Ev::Labeled(label.into()),
+            Ev::Reopened,
+            Ev::Labeled(label.into()),
+        ],
+    )
+}
+
+fn undecidable(mock: &mut MockRepo, label: &str) -> u64 {
+    mock.add_issue_with(
+        "undecidable",
+        "open",
+        Some("reopened"),
+        &["bug", label],
+        vec![],
+    )
+}
+
+// --- binary & handshake ---
+
+#[test]
+fn e2e_handshake_caps() {
+    let e = setup(MockRepo::new());
+    let (init, v) = e.client().validate().unwrap();
+    assert_eq!(init.name, "github");
+    assert_eq!(init.version, env!("CARGO_PKG_VERSION"));
+    let c = &init.capabilities;
+    assert!(c.validate && !c.watch && !c.priority && !c.assignees && !c.blockers);
+    assert!(!c.integration_tree);
+    assert!(v.ok, "{v:?}");
+
+    let out = Command::new(BIN).arg("--version").output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!("ab-tickets-github {}", env!("CARGO_PKG_VERSION"))
+    );
+    let out = Command::new(BIN).arg("--bogus").output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn e2e_origin_remote_resolution() {
+    let mut mock = MockRepo::new();
+    mock.add_open("from origin", &[]);
+    let e = setup_with(mock, |c| c.tickets.github.repo = None);
+    let git = |args: &[&str]| {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(e.dir.path())
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "{st:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["remote", "add", "origin", "git@github.com:octo/widgets.git"]);
+    let r = e.list(None, false);
+    assert_eq!(r.tickets.len(), 1);
+    assert_eq!(r.tickets[0].title, "from origin");
+
+    // Without an origin, the error is actionable and no request is sent.
+    let empty = tempfile::tempdir().unwrap();
+    let before = e.mock().log.len();
+    let err = TicketAdapterClient::for_config(empty.path(), &e.config)
+        .unwrap()
+        .list(None, false)
+        .unwrap_err();
+    assert_eq!(code(&err), ERR_INVALID_INPUT);
+    assert!(message(&err).contains("[tickets.github].repo"), "{err:#}");
+    assert_eq!(e.mock().log.len(), before);
+}
+
+// --- six statuses ---
+
+#[test]
+fn e2e_list_maps_six_statuses() {
+    let mut m = MockRepo::new();
+    m.add_open("triage", &["bug"]);
+    m.add_open("icebox", &["autobuild:icebox"]);
+    m.add_open("ready", &["AutoBuild:Ready", "docs"]);
+    m.add_open("in progress", &["autobuild:in-progress"]);
+    m.add_closed("completed", Some("completed"), &["autobuild:ready"]);
+    m.add_closed("null reason", None, &[]);
+    m.add_closed("not planned", Some("not_planned"), &[]);
+    m.add_closed("duplicate", Some("duplicate"), &[]);
+    let e = setup(m);
+    let want = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    };
+    assert_eq!(
+        e.statuses(true),
+        want(&[
+            ("#1", "triage"),
+            ("#2", "icebox"),
+            ("#3", "ready"),
+            ("#4", "in_progress"),
+            ("#5", "done"),
+            ("#6", "done"),
+            ("#7", "closed"),
+            ("#8", "closed"),
+        ])
+    );
+    assert_eq!(e.statuses(false).len(), 4);
+    let done: Vec<String> = e
+        .list(Some("done"), false)
+        .tickets
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(done, s(&["#5", "#6"]));
+    let closed: Vec<String> = e
+        .list(Some("closed"), false)
+        .tickets
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(closed, s(&["#7", "#8"]));
+    let ready = e.list(Some("ready"), false).tickets;
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].labels, s(&["docs"]), "state labels are hidden");
+    assert_eq!(
+        ready[0].external_url.as_deref(),
+        Some("https://github.com/octo/widgets/issues/3")
+    );
+    assert_eq!(e.writes(), 0);
+}
+
+#[test]
+fn e2e_update_transitions_all_states() {
+    let e = setup(MockRepo::new());
+    let t = e.create(new_ticket("walk", "triage", &["bug"])).unwrap();
+    assert_eq!(t.id, "#1");
+    let steps: [(&str, &str, Option<&str>, &[&str]); 6] = [
+        ("icebox", "open", None, &["bug", "autobuild:icebox"]),
+        ("ready", "open", None, &["bug", "autobuild:ready"]),
+        (
+            "in_progress",
+            "open",
+            None,
+            &["bug", "autobuild:in-progress"],
+        ),
+        ("done", "closed", Some("completed"), &["bug"]),
+        ("closed", "closed", Some("not_planned"), &["bug"]),
+        (
+            "ready",
+            "open",
+            Some("reopened"),
+            &["bug", "autobuild:ready"],
+        ),
+    ];
+    for (status, gh_state, reason, labels) in steps {
+        let t = e.update(with_status("#1", status)).unwrap();
+        assert_eq!(t.status, status);
+        assert_eq!(t.labels, s(&["bug"]));
+        {
+            let m = e.mock();
+            let i = m.issue(1);
+            assert_eq!(i.state, gh_state, "{status}");
+            assert_eq!(i.state_reason.as_deref(), reason, "{status}");
+            assert_eq!(i.labels, s(labels), "{status}");
+        }
+        assert_eq!(e.get_status("#1"), status, "re-read after {status}");
+    }
+}
+
+// --- PRs & IDs ---
+
+#[test]
+fn e2e_prs_excluded() {
+    let mut m = MockRepo::new();
+    m.add_pr("a pull request");
+    m.add_open("an issue", &[]);
+    let e = setup(m);
+    let r = e.list(None, true);
+    assert_eq!(
+        r.tickets.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        ["#2"]
+    );
+    let g = e.client().get("#1").unwrap();
+    assert!(g.ticket.is_none());
+    assert_eq!(g.diagnostics, s(&["#1 is a pull request"]));
+}
+
+#[test]
+fn e2e_get_accepts_id_forms() {
+    let mut m = MockRepo::new();
+    m.add_open("one", &[]);
+    let e = setup(m);
+    for id in ["#1", "1", "gh#1", "GH#1", " #001 "] {
+        assert_eq!(e.get(id).expect(id).id, "#1", "{id}");
+    }
+    let err = e.client().get("octo/widgets#1").unwrap_err();
+    assert_eq!(code(&err), ERR_INVALID_INPUT);
+    assert!(e.get("#99").is_none());
+}
+
+// --- quarantine ---
+
+#[test]
+fn e2e_conflicting_state_labels_quarantined() {
+    let mut m = MockRepo::new();
+    m.add_open("ok", &[]);
+    m.add_open(
+        "conflict",
+        &["autobuild:ready", "autobuild:in-progress", "bug"],
+    );
+    let e = setup(m);
+    let r = e.list(None, false);
+    assert_eq!(r.tickets.len(), 1);
+    assert_eq!(r.diagnostics.len(), 1);
+    assert!(r.diagnostics[0].contains("#2"), "{:?}", r.diagnostics);
+    assert!(r.diagnostics[0].contains("autobuild:ready, autobuild:in-progress"));
+    assert!(r.diagnostics[0].contains("ab ticket update #2 --status <state>"));
+
+    let err = e.client().get("#2").unwrap_err();
+    assert_eq!(code(&err), ERR_INVALID_INPUT);
+    assert!(message(&err).contains("multiple autobuild state labels"));
+
+    let err = e
+        .update(TicketUpdateParams {
+            title: Some("renamed".into()),
+            ..upd("#2")
+        })
+        .unwrap_err();
+    assert_eq!(code(&err), ERR_INVALID_INPUT);
+    assert_eq!(e.writes(), 0);
+
+    let t = e.update(with_status("#2", "ready")).unwrap();
+    assert_eq!(t.status, "ready");
+    assert_eq!(e.mock().issue(2).labels, s(&["bug", "autobuild:ready"]));
+    assert_eq!(e.get_status("#2"), "ready");
+}
+
+// --- closing ---
+
+#[test]
+fn e2e_done_to_closed_reopens_then_recloses() {
+    let mut m = MockRepo::new();
+    m.add_closed("done", Some("completed"), &["bug"]);
+    let e = setup(m);
+    let t = e.update(with_status("#1", "closed")).unwrap();
+    assert_eq!(t.status, "closed");
+    let p = e.patches(1);
+    assert_eq!(p.len(), 2);
+    assert_eq!(p[0]["state"], "open");
+    assert_eq!(p[1]["state"], "closed");
+    assert_eq!(p[1]["state_reason"], "not_planned");
+    let m = e.mock();
+    assert_eq!(m.issue(1).state, "closed");
+    assert_eq!(m.issue(1).state_reason.as_deref(), Some("not_planned"));
+}
+
+#[test]
+fn e2e_close_strips_only_configured_state_labels() {
+    let mut m = MockRepo::new();
+    m.add_open("x", &["bug", "autobuild:ready", "autobuild:doing"]);
+    let e = setup(m);
+    let t = e.update(with_status("#1", "done")).unwrap();
+    assert_eq!(t.status, "done");
+    assert_eq!(t.labels, s(&["bug"]));
+    assert_eq!(e.mock().issue(1).labels, s(&["bug", "autobuild:doing"]));
+}
+
+#[test]
+fn e2e_edit_closed_duplicate_preserves_reason() {
+    let mut m = MockRepo::new();
+    m.add_closed("dup", Some("duplicate"), &["bug"]);
+    let e = setup(m);
+    let t = e
+        .update(TicketUpdateParams {
+            title: Some("renamed".into()),
+            ..upd("#1")
+        })
+        .unwrap();
+    assert_eq!(t.status, "closed");
+    let t = e
+        .update(TicketUpdateParams {
+            labels: Some(s(&["docs"])),
+            ..upd("#1")
+        })
+        .unwrap();
+    assert_eq!(t.labels, s(&["docs"]));
+    let t = e.update(with_status("#1", "closed")).unwrap();
+    assert_eq!(t.status, "closed");
+    for p in e.patches(1) {
+        assert!(
+            p.get("state").is_none() && p.get("state_reason").is_none(),
+            "{p}"
+        );
+    }
+    assert_eq!(
+        e.patches(1).len(),
+        2,
+        "the explicit no-op status sends nothing"
+    );
+    let m = e.mock();
+    assert_eq!(m.issue(1).state, "closed");
+    assert_eq!(m.issue(1).state_reason.as_deref(), Some("duplicate"));
+    assert_eq!(m.issue(1).title, "renamed");
+    assert!(!m.issue(1).timeline.contains(&Ev::Reopened));
+}
+
+// --- reopen & heal ---
+
+#[test]
+fn e2e_reopen_fresh_keeps_state() {
+    let mut m = MockRepo::new();
+    fresh(&mut m, "autobuild:ready");
+    let e = setup(m);
+    assert_eq!(
+        e.statuses(false),
+        vec![("#1".to_string(), "ready".to_string())]
+    );
+    assert_eq!(e.get_status("#1"), "ready");
+    assert_eq!(e.writes(), 0);
+    assert_eq!(e.mock().requests("POST", "/graphql").len(), 2);
+}
+
+#[test]
+fn e2e_reopen_stale_heals_to_triage() {
+    let mut m = MockRepo::new();
+    stale(&mut m, "autobuild:ready");
+    let e = setup(m);
+    let r = e.list(None, false);
+    assert_eq!(r.tickets.len(), 1);
+    assert_eq!(r.tickets[0].status, "triage");
+    assert_eq!(r.tickets[0].labels, s(&["bug"]));
+    assert_eq!(e.patches(1), vec![json!({"labels": ["bug"]})]);
+    assert_eq!(e.mock().issue(1).labels, s(&["bug"]));
+    // Healed: a re-read needs no further write.
+    assert_eq!(e.get_status("#1"), "triage");
+    assert_eq!(e.patches(1).len(), 1);
+}
+
+#[test]
+fn e2e_reopen_undecidable_omitted() {
+    let mut m = MockRepo::new();
+    m.add_open("fine", &[]);
+    undecidable(&mut m, "autobuild:in-progress");
+    let e = setup(m);
+    let r = e.list(None, false);
+    assert_eq!(
+        r.tickets.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        ["#1"]
+    );
+    assert_eq!(r.diagnostics.len(), 1);
+    assert!(r.diagnostics[0].contains("#2") && r.diagnostics[0].contains("last 100"));
+    let err = e.client().get("#2").unwrap_err();
+    assert_eq!(code(&err), ERR_INVALID_INPUT);
+    assert_eq!(e.writes(), 0);
+}
+
+#[test]
+fn e2e_reopen_via_adapter_reads_fresh() {
+    let mut m = MockRepo::new();
+    m.add_closed(
+        "closed ready",
+        Some("completed"),
+        &["bug", "autobuild:ready"],
+    );
+    let e = setup(m);
+    let t = e.update(with_status("#1", "ready")).unwrap();
+    assert_eq!(t.status, "ready");
+    let p = e.patches(1);
+    assert_eq!(
+        p,
+        vec![
+            json!({"state": "open", "labels": ["bug"]}),
+            json!({"labels": ["bug", "autobuild:ready"]}),
+        ]
+    );
+    // The adapter's own reopen reads back Fresh: no heal write.
+    assert_eq!(
+        e.statuses(false),
+        vec![("#1".to_string(), "ready".to_string())]
+    );
+    assert_eq!(e.patches(1).len(), 2);
+
+    // Reopening to triage is a single PATCH (no state label to re-apply).
+    let mut m = MockRepo::new();
+    m.add_closed("closed", Some("not_planned"), &["autobuild:icebox"]);
+    let e = setup(m);
+    assert_eq!(
+        e.update(with_status("#1", "triage")).unwrap().status,
+        "triage"
+    );
+    assert_eq!(e.patches(1), vec![json!({"state": "open", "labels": []})]);
+    assert_eq!(e.get_status("#1"), "triage");
+}
+
+#[test]
+fn e2e_stale_heal_dropped_label_is_auth_error() {
+    let mut m = MockRepo::new();
+    stale(&mut m, "autobuild:ready");
+    m.drop_label_writes = true;
+    let e = setup(m);
+    let err = e.client().list(None, false).unwrap_err();
+    assert_eq!(code(&err), ERR_AUTH_OR_PERMISSION);
+    assert!(
+        message(&err).contains("label changes were dropped on #1"),
+        "{err:#}"
+    );
+    let err = e.client().get("#1").unwrap_err();
+    assert_eq!(code(&err), ERR_AUTH_OR_PERMISSION);
+}
+
+#[test]
+fn e2e_stale_heal_upstream_failure_is_omitted_from_list() {
+    let mut m = MockRepo::new();
+    m.add_open("fine", &[]);
+    stale(&mut m, "autobuild:ready");
+    m.force("PATCH", "/issues/2", 0, 502);
+    let e = setup(m);
+    let r = e.list(None, false);
+    assert_eq!(r.tickets.len(), 1);
+    assert!(
+        r.diagnostics[0].contains("stale label heal failed"),
+        "{:?}",
+        r.diagnostics
+    );
+    let err = e.client().get("#2").unwrap_err();
+    assert_eq!(code(&err), ERR_UPSTREAM_ERROR);
+}
+
+// --- B3 update matrix ---
+
+#[test]
+fn e2e_update_title_only_fresh() {
+    let mut m = MockRepo::new();
+    fresh(&mut m, "autobuild:ready");
+    let e = setup(m);
+    let t = e
+        .update(TicketUpdateParams {
+            title: Some("renamed".into()),
+            ..upd("#1")
+        })
+        .unwrap();
+    assert_eq!(t.status, "ready");
+    assert_eq!(e.patches(1), vec![json!({"title": "renamed"})]);
+    assert_eq!(e.get_status("#1"), "ready");
+}
+
+#[test]
+fn e2e_update_labels_only_fresh() {
+    let mut m = MockRepo::new();
+    fresh(&mut m, "autobuild:ready");
+    let e = setup(m);
+    let t = e
+        .update(TicketUpdateParams {
+            labels: Some(s(&["docs"])),
+            ..upd("#1")
+        })
+        .unwrap();
+    assert_eq!(t.status, "ready");
+    assert_eq!(t.labels, s(&["docs"]));
+    assert_eq!(e.mock().issue(1).labels, s(&["docs", "autobuild:ready"]));
+    assert_eq!(e.get_status("#1"), "ready");
+}
+
+#[test]
+fn e2e_update_title_only_stale() {
+    let mut m = MockRepo::new();
+    stale(&mut m, "autobuild:ready");
+    let e = setup(m);
+    let t = e
+        .update(TicketUpdateParams {
+            title: Some("renamed".into()),
+            ..upd("#1")
+        })
+        .unwrap();
+    assert_eq!(t.status, "triage");
+    assert_eq!(
+        e.patches(1),
+        vec![json!({"title": "renamed", "labels": ["bug"]})]
+    );
+    assert_eq!(e.get_status("#1"), "triage");
+}
+
+#[test]
+fn e2e_update_labels_only_stale() {
+    let mut m = MockRepo::new();
+    stale(&mut m, "autobuild:ready");
+    let e = setup(m);
+    let t = e
+        .update(TicketUpdateParams {
+            labels: Some(s(&["docs"])),
+            ..upd("#1")
+        })
+        .unwrap();
+    assert_eq!(t.status, "triage");
+    assert_eq!(e.mock().issue(1).labels, s(&["docs"]));
+    assert_eq!(e.get_status("#1"), "triage");
+}
+
+#[test]
+fn e2e_update_title_only_undecidable() {
+    let mut m = MockRepo::new();
+    undecidable(&mut m, "autobuild:ready");
+    let e = setup(m);
+    let err = e
+        .update(TicketUpdateParams {
+            title: Some("renamed".into()),
+            ..upd("#1")
+        })
+        .unwrap_err();
+    assert_eq!(code(&err), ERR_INVALID_INPUT);
+    assert!(message(&err).contains("pass --status to repair"), "{err:#}");
+    assert_eq!(e.writes(), 0);
+}
+
+#[test]
+fn e2e_update_labels_only_undecidable() {
+    let mut m = MockRepo::new();
+    undecidable(&mut m, "autobuild:ready");
+    let e = setup(m);
+    let err = e
+        .update(TicketUpdateParams {
+            labels: Some(s(&["docs"])),
+            ..upd("#1")
+        })
+        .unwrap_err();
+    assert_eq!(code(&err), ERR_INVALID_INPUT);
+    assert_eq!(e.writes(), 0);
+}
+
+#[test]
+fn e2e_update_graphql_failure_no_write() {
+    let mut m = MockRepo::new();
+    fresh(&mut m, "autobuild:ready");
+    m.force("POST", "/graphql", 0, 502);
+    let e = setup(m);
+    let err = e
+        .update(TicketUpdateParams {
+            title: Some("renamed".into()),
+            ..upd("#1")
+        })
+        .unwrap_err();
+    assert_eq!(code(&err), ERR_UPSTREAM_ERROR);
+    assert_eq!(e.writes(), 0);
+}
+
+#[test]
+fn e2e_update_undecidable_explicit_status_repairs() {
+    let mut m = MockRepo::new();
+    undecidable(&mut m, "autobuild:ready");
+    let e = setup(m);
+    let t = e.update(with_status("#1", "ready")).unwrap();
+    assert_eq!(t.status, "ready");
+    assert_eq!(
+        e.patches(1),
+        vec![
+            json!({"labels": ["bug"]}),
+            json!({"labels": ["bug", "autobuild:ready"]}),
+        ]
+    );
+    assert_eq!(
+        e.mock().requests("POST", "/graphql").len(),
+        0,
+        "explicit status skips the check"
+    );
+    assert_eq!(e.get_status("#1"), "ready", "re-read is Fresh");
+}
+
+// --- labels ---
+
+#[test]
+fn e2e_create_unions_create_labels_case_insensitive() {
+    let mut m = MockRepo::new();
+    m.labels.push("bug".into());
+    let e = setup_with(m, |c| {
+        c.tickets.create_labels = s(&["autobuild-made", "BUG"]);
+    });
+    let t = e
+        .create(new_ticket("new", "ready", &["bug", "docs", "Docs"]))
+        .unwrap();
+    assert_eq!(t.status, "ready");
+    assert_eq!(t.labels, s(&["bug", "docs", "autobuild-made"]));
+    let m = e.mock();
+    assert_eq!(
+        m.issue(1).labels,
+        s(&["bug", "docs", "autobuild-made", "autobuild:ready"])
+    );
+    let created: Vec<String> = m
+        .requests("POST", "/labels")
+        .into_iter()
+        .map(|l| l.body.unwrap()["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(created, s(&["docs", "autobuild-made", "autobuild:ready"]));
+    let state_label = m
+        .requests("POST", "/labels")
+        .into_iter()
+        .find(|l| l.body.as_ref().unwrap()["name"] == "autobuild:ready")
+        .unwrap();
+    assert_eq!(
+        state_label.body.unwrap()["description"],
+        "Autobuild ticket state (managed)"
+    );
+}
+
+#[test]
+fn e2e_create_label_race_422() {
+    let mut m = MockRepo::new();
+    m.label_create_race = true;
+    let e = setup(m);
+    let t = e
+        .create(new_ticket("racy", "triage", &["fresh-label"]))
+        .unwrap();
+    assert_eq!(t.labels, s(&["fresh-label"]));
+    assert_eq!(e.mock().requests("GET", "/labels/fresh-label").len(), 2);
+}
+
+#[test]
+fn e2e_reserved_labels_refused_without_writes() {
+    let mut m = MockRepo::new();
+    m.add_open("x", &[]);
+    let e = setup(m);
+    let err = e
+        .create(new_ticket("x", "triage", &["autobuild:ready"]))
+        .unwrap_err();
+    assert_eq!(code(&err), ERR_INVALID_INPUT);
+    let err = e
+        .update(TicketUpdateParams {
+            labels: Some(s(&["AutoBuild:icebox"])),
+            ..upd("#1")
+        })
+        .unwrap_err();
+    assert_eq!(code(&err), ERR_INVALID_INPUT);
+    assert_eq!(e.writes(), 0);
+}
+
+// --- dropped labels ---
+
+#[test]
+fn e2e_dropped_labels_create_is_auth_error() {
+    let mut m = MockRepo::new();
+    m.drop_label_writes = true;
+    m.labels.push("bug".into());
+    let e = setup(m);
+    let err = e.create(new_ticket("x", "triage", &["bug"])).unwrap_err();
+    assert_eq!(code(&err), ERR_AUTH_OR_PERMISSION);
+    let msg = message(&err);
+    assert!(msg.contains("#1") && msg.contains("issues/1"), "{msg}");
+}
+
+#[test]
+fn e2e_dropped_labels_update_is_auth_error() {
+    let mut m = MockRepo::new();
+    m.add_open("x", &["bug"]);
+    m.drop_label_writes = true;
+    let e = setup(m);
+    let err = e.update(with_status("#1", "ready")).unwrap_err();
+    assert_eq!(code(&err), ERR_AUTH_OR_PERMISSION);
+    assert!(message(&err).contains("label changes were dropped on #1"));
+}
+
+#[test]
+fn e2e_create_then_close_dropped_labels_is_auth_error() {
+    let mut m = MockRepo::new();
+    m.drop_labels_on_close = true;
+    let e = setup(m);
+    let err = e.create(new_ticket("x", "done", &["bug"])).unwrap_err();
+    assert_eq!(code(&err), ERR_AUTH_OR_PERMISSION);
+    assert!(message(&err).contains("#1"), "{err:#}");
+    // Without labels there is nothing to drop.
+    let t = e.create(new_ticket("y", "closed", &[])).unwrap();
+    assert_eq!(t.status, "closed");
+    assert_eq!(
+        e.mock().issue(2).state_reason.as_deref(),
+        Some("not_planned")
+    );
+}
+
+// --- partial failures ---
+
+#[test]
+fn e2e_partial_reclose_failure_names_state() {
+    let mut m = MockRepo::new();
+    m.add_closed("done", Some("completed"), &[]);
+    m.force("PATCH", "/issues/1", 2, 500);
+    let e = setup(m);
+    let err = e.update(with_status("#1", "closed")).unwrap_err();
+    assert_eq!(code(&err), ERR_UPSTREAM_ERROR);
+    assert!(
+        message(&err).contains("#1 reopened but re-close failed"),
+        "{err:#}"
+    );
+    assert_eq!(e.mock().issue(1).state, "open");
+}
+
+#[test]
+fn e2e_partial_relabel_failure_names_state() {
+    let mut m = MockRepo::new();
+    undecidable(&mut m, "autobuild:ready");
+    m.force("PATCH", "/issues/1", 2, 500);
+    let e = setup(m);
+    let err = e.update(with_status("#1", "ready")).unwrap_err();
+    assert_eq!(code(&err), ERR_UPSTREAM_ERROR);
+    assert!(
+        message(&err).contains("#1 label cleared but re-label failed"),
+        "{err:#}"
+    );
+    assert_eq!(e.mock().issue(1).labels, s(&["bug"]));
+
+    let mut m = MockRepo::new();
+    m.add_closed("closed", Some("completed"), &[]);
+    m.force("PATCH", "/issues/1", 2, 500);
+    let e = setup(m);
+    let err = e.update(with_status("#1", "icebox")).unwrap_err();
+    assert!(
+        message(&err).contains("#1 reopened but re-label failed"),
+        "{err:#}"
+    );
+}
+
+// --- validate (B5) ---
+
+fn validate(e: &E) -> (bool, Vec<String>, Vec<String>) {
+    let (_, v) = e.client().validate().unwrap();
+    (v.ok, v.errors, v.warnings)
+}
+
+#[test]
+fn e2e_validate_matrix() {
+    let e = setup(MockRepo::new());
+    for role in ["admin", "maintain", "push", "triage"] {
+        let mut perms = json!({"admin": false, "maintain": false, "push": false, "triage": false, "pull": true});
+        perms[role] = json!(true);
+        e.mock().permissions = Some(perms);
+        let (ok, errors, _) = validate(&e);
+        assert!(ok, "{role}: {errors:?}");
+    }
+
+    e.mock().permissions = Some(
+        json!({"admin": false, "maintain": false, "push": false, "triage": false, "pull": true}),
+    );
+    let (ok, errors, _) = validate(&e);
+    assert!(!ok);
+    assert!(
+        errors[0].contains("requires triage, write, maintain or admin"),
+        "{errors:?}"
+    );
+
+    e.mock().permissions = None;
+    let (ok, errors, _) = validate(&e);
+    assert!(!ok, "absent permissions fail closed");
+    assert!(errors[0].contains("no `permissions`"), "{errors:?}");
+
+    {
+        let mut m = e.mock();
+        m.permissions = Some(json!({"push": true}));
+        m.has_issues = false;
+    }
+    let (ok, errors, _) = validate(&e);
+    assert!(!ok);
+    assert!(errors[0].contains("Issues are disabled"), "{errors:?}");
+    e.mock().has_issues = true;
+
+    e.mock().force_exact("GET", "/repos/octo/widgets", 1, 401);
+    let (ok, errors, _) = validate(&e);
+    assert!(!ok);
+    assert!(errors[0].contains("invalid or expired"), "{errors:?}");
+
+    e.mock().force_exact("GET", "/repos/octo/widgets", 1, 404);
+    let (ok, errors, _) = validate(&e);
+    assert!(!ok);
+    assert!(
+        errors[0].contains("not found or not accessible"),
+        "{errors:?}"
+    );
+
+    assert!(validate(&e).0, "back to healthy");
+}
+
+#[test]
+fn e2e_validate_config_errors() {
+    for (f, needle) in [
+        (
+            Box::new(|c: &mut Config| c.tickets.ready_labels = s(&["autobuild:ready"]))
+                as Box<dyn Fn(&mut Config)>,
+            "ready_labels entry",
+        ),
+        (
+            Box::new(|c: &mut Config| c.tickets.create_labels = s(&["autobuild:x"])),
+            "create_labels entry",
+        ),
+        (
+            Box::new(|c: &mut Config| {
+                c.tickets
+                    .github
+                    .state_labels
+                    .insert("ready".into(), "".into());
+            }),
+            "nonempty",
+        ),
+    ] {
+        let e = setup_with(MockRepo::new(), |c| f(c));
+        let (ok, errors, _) = validate(&e);
+        assert!(!ok);
+        assert!(errors.iter().any(|x| x.contains(needle)), "{errors:?}");
+        let err = e.client().list(None, false).unwrap_err();
+        assert_eq!(code(&err), ERR_INVALID_INPUT);
+    }
+}
+
+#[test]
+fn e2e_validate_no_credential_and_missing_ready_label() {
+    let empty_path = tempfile::tempdir().unwrap();
+    let e = setup_with(MockRepo::new(), |c| {
+        let cmd = c.tickets.command.as_mut().unwrap();
+        let base = cmd
+            .iter()
+            .find(|a| a.starts_with("AB_GITHUB_API_BASE="))
+            .unwrap()
+            .clone();
+        *cmd = vec![
+            "env".into(),
+            "-u".into(),
+            "GITHUB_TOKEN".into(),
+            "-u".into(),
+            "GH_TOKEN".into(),
+            format!("PATH={}", empty_path.path().display()),
+            base,
+            BIN.into(),
+        ];
+    });
+    let (ok, errors, _) = validate(&e);
+    assert!(!ok);
+    assert!(errors[0].contains("gh auth login"), "{errors:?}");
+    let err = e.client().list(None, false).unwrap_err();
+    assert_eq!(code(&err), ERR_AUTH_OR_PERMISSION);
+    assert!(e.mock().log.is_empty());
+
+    let mut m = MockRepo::new();
+    m.labels.push("groomed".into());
+    let e = setup_with(m, |c| {
+        c.tickets.ready_labels = s(&["groomed", "Needs Spec"])
+    });
+    let (ok, errors, warnings) = validate(&e);
+    assert!(ok, "{errors:?}");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("`Needs Spec` does not exist"));
+    assert_eq!(e.mock().requests("GET", "/labels/Needs%20Spec").len(), 1);
+}
+
+// --- unsupported fields ---
+
+#[test]
+fn e2e_unsupported_fields_refused() {
+    let mut m = MockRepo::new();
+    m.add_open("x", &[]);
+    let e = setup(m);
+    // Core's capability gate refuses before the adapter sees the request.
+    let mut p = new_ticket("x", "triage", &[]);
+    p.blocked_by = s(&["#1"]);
+    let err = e.create(p).unwrap_err();
+    assert!(format!("{err:#}").contains("blockers"), "{err:#}");
+    let err = e
+        .update(TicketUpdateParams {
+            priority: Some("high".into()),
+            ..upd("#1")
+        })
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("priority"), "{err:#}");
+    // The adapter itself refuses what core does not gate.
+    let mut p = new_ticket("x", "triage", &[]);
+    p.target_branch = Some("release".into());
+    let err = e.create(p).unwrap_err();
+    assert_eq!(code(&err), ERR_UNSUPPORTED_CAPABILITY);
+    let err = e
+        .update(TicketUpdateParams {
+            target_branch: Some("release".into()),
+            ..upd("#1")
+        })
+        .unwrap_err();
+    assert_eq!(code(&err), ERR_UNSUPPORTED_CAPABILITY);
+    assert_eq!(e.writes(), 0);
+    let err = e.update(with_status("#7", "ready")).unwrap_err();
+    assert_eq!(code(&err), ERR_NOT_FOUND);
+}
+
+#[test]
+fn e2e_tickets_round_trip_into_board_tickets() {
+    let mut m = MockRepo::new();
+    m.add_open("mirrored", &["autobuild:ready", "bug"]);
+    let e = setup(m);
+    let wire = e.get("#1").unwrap();
+    let ticket = autobuild::tickets::wire_ticket_to_board(wire, "github", "main").unwrap();
+    assert_eq!(ticket.status, "ready");
+    assert_eq!(ticket.target_branch, "main");
+    assert_eq!(ticket.labels, s(&["bug"]));
+    assert!(Path::new(BIN).is_file());
+}

@@ -2,6 +2,8 @@
 
 Prebuilt native `ab` CLI for **Autobuild 2.0** — agent-led software development over a durable local message board.
 
+Each platform package ships two binaries: `ab` and `ab-tickets-github`, the companion GitHub Issues ticket adapter that `ab` runs when `[tickets].source = "github"` (it is found next to `ab` automatically).
+
 Binaries are distributed via platform-specific `optionalDependencies` with **zero `postinstall` scripts**, so installs work cleanly under `bun`, `npm`, `pnpm`, and `--ignore-scripts`.
 
 ## Install

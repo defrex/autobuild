@@ -301,6 +301,7 @@ Implementation notes (`crates/ab-github`):
   5. Any other 403 is a plain permission error.
 
   GraphQL `RATE_LIMITED` errors open a primary cooldown on the `graphql` scope. During a cooldown, requests are refused locally without touching the network. **The client never sleeps:** it queues `Entered`/`Extended`/`Cleared` transitions for adapters' `event.diagnostic`s, and adapters decide when to pause polling.
+- **Path segments:** `encode_path_segment` (RFC 3986 percent-encoding of everything but unreserved characters) is public so adapters can address named resources safely; `ab-tickets-github` is its first consumer (`GET /repos/{owner}/{repo}/labels/{name}`).
 - **Test support:** the `test-support` feature exposes `ab_github::testing` (`FakeGitHubTransport`, `ManualClock`, `FakeCommandRunner`, `GatedCommandRunner`, `Gate`, `assert_no_secret`) for adapters' dev-dependencies. It adds no dependencies.
 
 ### 6.2 Conditional ETag Polling & Event Synthesis (`ab-forge-github`)

@@ -1,0 +1,1290 @@
+//! Pure GitHub issue ↔ ticket mapping and write planning.
+//!
+//! Nothing here performs IO. `ops` feeds issues fetched from GitHub through
+//! [`classify`], [`reopen_verdict`] and [`plan_write`], then executes the
+//! resulting [`WritePlan`].
+
+use std::collections::HashSet;
+
+use ab_ticket_protocol::WireTicket;
+use serde::Deserialize;
+use serde_json::{Map, Value};
+
+use crate::config::{STATE_LABEL_PREFIX, StateLabels};
+use crate::error::AdapterError;
+use crate::ids::fmt_id;
+
+/// The six canonical ticket statuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Status {
+    Triage,
+    Icebox,
+    Ready,
+    InProgress,
+    Done,
+    Closed,
+}
+
+impl Status {
+    pub const ALL: [Status; 6] = [
+        Status::Triage,
+        Status::Icebox,
+        Status::Ready,
+        Status::InProgress,
+        Status::Done,
+        Status::Closed,
+    ];
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.as_str() == raw)
+    }
+
+    /// Parses a caller-supplied status, refusing unknown values with `-32002`.
+    pub fn parse_param(raw: &str) -> Result<Self, AdapterError> {
+        Self::parse(raw).ok_or_else(|| {
+            AdapterError::invalid_input(format!(
+                "unknown ticket status `{raw}` (expected one of triage, icebox, ready, in_progress, done, closed)"
+            ))
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Triage => "triage",
+            Self::Icebox => "icebox",
+            Self::Ready => "ready",
+            Self::InProgress => "in_progress",
+            Self::Done => "done",
+            Self::Closed => "closed",
+        }
+    }
+
+    pub fn is_closed(self) -> bool {
+        matches!(self, Self::Done | Self::Closed)
+    }
+
+    /// The GitHub `state_reason` written when closing into this status.
+    pub fn close_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Done => Some("completed"),
+            Self::Closed => Some("not_planned"),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `name` carries the reserved, case-insensitive `autobuild:` prefix.
+pub fn is_reserved(name: &str) -> bool {
+    name.get(..STATE_LABEL_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(STATE_LABEL_PREFIX))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Label {
+    pub name: String,
+}
+
+/// The subset of a GitHub REST issue the adapter reads.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Issue {
+    pub number: u64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    pub state: String,
+    #[serde(default)]
+    pub state_reason: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<Label>,
+    #[serde(default)]
+    pub pull_request: Option<Value>,
+    #[serde(default)]
+    pub html_url: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl Issue {
+    pub fn label_names(&self) -> Vec<String> {
+        self.labels.iter().map(|l| l.name.clone()).collect()
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.state.eq_ignore_ascii_case("open")
+    }
+
+    pub fn is_pr(&self) -> bool {
+        self.pull_request.as_ref().is_some_and(|v| !v.is_null())
+    }
+
+    pub fn is_reopened(&self) -> bool {
+        self.state_reason.as_deref() == Some("reopened")
+    }
+}
+
+fn contains_ci(list: &[String], name: &str) -> bool {
+    list.iter().any(|l| l.eq_ignore_ascii_case(name))
+}
+
+/// The configured state labels present on `issue`, in issue order.
+pub fn state_labels_of(issue: &Issue, sl: &StateLabels) -> Vec<String> {
+    issue
+        .labels
+        .iter()
+        .filter(|l| sl.is_state_label(&l.name))
+        .map(|l| l.name.clone())
+        .collect()
+}
+
+/// Every label without the reserved `autobuild:` prefix.
+pub fn visible_labels(names: &[String]) -> Vec<String> {
+    names.iter().filter(|n| !is_reserved(n)).cloned().collect()
+}
+
+/// Every `autobuild:*` label, configured state labels and unknown ones alike.
+pub fn reserved_labels_of(names: &[String]) -> Vec<String> {
+    names.iter().filter(|n| is_reserved(n)).cloned().collect()
+}
+
+/// `a` then `b`, dropping case-insensitive duplicates and keeping the
+/// first-seen casing.
+pub fn union_dedup_ci(a: &[String], b: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    a.iter()
+        .chain(b)
+        .filter(|l| seen.insert(l.to_lowercase()))
+        .cloned()
+        .collect()
+}
+
+/// Case-insensitive set equality.
+pub fn labels_eq_ci(a: &[String], b: &[String]) -> bool {
+    let set = |l: &[String]| l.iter().map(|s| s.to_lowercase()).collect::<HashSet<_>>();
+    set(a) == set(b)
+}
+
+/// Refuses explicit label writes naming a reserved label (`-32002`).
+pub fn refuse_reserved(labels: &[String]) -> Result<(), AdapterError> {
+    let reserved: Vec<&str> = labels
+        .iter()
+        .filter(|l| is_reserved(l))
+        .map(String::as_str)
+        .collect();
+    if reserved.is_empty() {
+        return Ok(());
+    }
+    Err(AdapterError::invalid_input(format!(
+        "labels {} use the reserved `autobuild:` prefix; ticket states are managed by Autobuild (use --status instead)",
+        reserved
+            .iter()
+            .map(|l| format!("`{l}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )))
+}
+
+/// How an issue maps onto a ticket before any network-dependent check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Classified {
+    /// A pull request; never a ticket.
+    Pr,
+    /// An open issue with 2+ configured state labels (quarantined).
+    Conflict {
+        labels: Vec<String>,
+    },
+    /// Open, reopened, with exactly one state label: the label may predate
+    /// the reopen, so the timeline decides (see [`reopen_verdict`]).
+    NeedsReopenCheck {
+        label: String,
+        state: Status,
+    },
+    Open {
+        state: Status,
+    },
+    /// Closed; `diagnostic` names an unrecognized `state_reason`.
+    Closed {
+        state: Status,
+        diagnostic: Option<String>,
+    },
+}
+
+pub fn classify(issue: &Issue, sl: &StateLabels) -> Classified {
+    if issue.is_pr() {
+        return Classified::Pr;
+    }
+    if !issue.is_open() {
+        return match issue.state_reason.as_deref() {
+            None | Some("completed") => Classified::Closed {
+                state: Status::Done,
+                diagnostic: None,
+            },
+            Some("not_planned") | Some("duplicate") => Classified::Closed {
+                state: Status::Closed,
+                diagnostic: None,
+            },
+            Some(other) => Classified::Closed {
+                state: Status::Done,
+                diagnostic: Some(format!(
+                    "github {}: unrecognized close reason `{other}`; treating as done",
+                    fmt_id(issue.number)
+                )),
+            },
+        };
+    }
+    let labels = state_labels_of(issue, sl);
+    match labels.as_slice() {
+        [] => Classified::Open {
+            state: Status::Triage,
+        },
+        [label] => {
+            let state = sl.status_of(label).expect("filtered to state labels");
+            if issue.is_reopened() {
+                Classified::NeedsReopenCheck {
+                    label: label.clone(),
+                    state,
+                }
+            } else {
+                Classified::Open { state }
+            }
+        }
+        _ => Classified::Conflict { labels },
+    }
+}
+
+/// The quarantine message for an open issue with several state labels.
+pub fn conflict_message(number: u64, labels: &[String]) -> String {
+    let id = fmt_id(number);
+    format!(
+        "github {id}: open issue has multiple autobuild state labels ({}); omitted until resolved — run `ab ticket update {id} --status <state>` or remove the extra labels",
+        labels.join(", ")
+    )
+}
+
+/// One `REOPENED_EVENT` / `LABELED_EVENT` timeline node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TimelineNode {
+    Reopened,
+    Labeled(String),
+    Other,
+}
+
+impl TimelineNode {
+    pub fn from_graphql(node: &Value) -> Self {
+        match node.get("__typename").and_then(Value::as_str) {
+            Some("ReopenedEvent") => Self::Reopened,
+            Some("LabeledEvent") => node
+                .pointer("/label/name")
+                .and_then(Value::as_str)
+                .map(|n| Self::Labeled(n.to_string()))
+                .unwrap_or(Self::Other),
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReopenVerdict {
+    /// The state label was applied after the most recent reopen.
+    Fresh,
+    /// The issue was reopened after the label was applied.
+    Stale,
+    /// Neither event is in the window; fail closed.
+    Undecidable,
+}
+
+/// Decides whether a reopened issue's state label is current. GitHub returns
+/// `timelineItems(last: N)` in chronological order, so the nodes are walked
+/// **newest-first**: the first decisive event wins.
+pub fn reopen_verdict(nodes: &[TimelineNode], label: &str) -> ReopenVerdict {
+    for node in nodes.iter().rev() {
+        match node {
+            TimelineNode::Reopened => return ReopenVerdict::Stale,
+            TimelineNode::Labeled(name) if name.eq_ignore_ascii_case(label) => {
+                return ReopenVerdict::Fresh;
+            }
+            _ => {}
+        }
+    }
+    ReopenVerdict::Undecidable
+}
+
+/// Projects an issue onto the canonical wire ticket.
+pub fn to_wire(issue: &Issue, status: Status) -> WireTicket {
+    WireTicket {
+        id: fmt_id(issue.number),
+        title: issue.title.clone(),
+        body: issue.body.clone().unwrap_or_default(),
+        status: status.as_str().to_string(),
+        // OPEN-4: not stored; core defaults to `base_branch`.
+        target_branch: None,
+        labels: visible_labels(&issue.label_names()),
+        priority: "normal".to_string(),
+        assignees: Vec::new(),
+        blocked_by: Vec::new(),
+        blockers_resolved: true,
+        unresolved_blockers: Vec::new(),
+        kind: "work".to_string(),
+        parent_id: None,
+        external_url: (!issue.html_url.is_empty()).then(|| issue.html_url.clone()),
+        created_at: issue.created_at.clone(),
+        updated_at: issue.updated_at.clone(),
+    }
+}
+
+/// The current state of an issue being updated, resolved before planning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedState {
+    /// The current status is known (open, closed, or a Fresh reopen).
+    Known(Status),
+    /// A quarantined conflict; only an explicit status may repair it.
+    Repair,
+    /// A reopened issue with one state label and an explicit target status
+    /// (no timeline lookup was made).
+    ReopenedLabel { label: String, state: Status },
+    /// A reopened issue whose state label is stale; the edit must heal it and
+    /// the result projects as `triage`.
+    StaleLabel { label: String },
+}
+
+/// The caller's requested changes (already validated).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WriteParams {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub status: Option<Status>,
+    pub labels: Option<Vec<String>>,
+}
+
+/// One `PATCH /repos/{o}/{r}/issues/{n}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Patch {
+    pub state: Option<&'static str>,
+    pub state_reason: Option<&'static str>,
+    /// The full label set (GitHub replaces labels wholesale).
+    pub labels: Option<Vec<String>>,
+    pub title: Option<String>,
+    pub body: Option<String>,
+    /// Names the partial state if this (second) step fails.
+    pub failure_context: Option<&'static str>,
+}
+
+impl Patch {
+    pub fn is_empty(&self) -> bool {
+        self.state.is_none()
+            && self.state_reason.is_none()
+            && self.labels.is_none()
+            && self.title.is_none()
+            && self.body.is_none()
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut map = Map::new();
+        if let Some(t) = &self.title {
+            map.insert("title".into(), Value::String(t.clone()));
+        }
+        if let Some(b) = &self.body {
+            map.insert("body".into(), Value::String(b.clone()));
+        }
+        if let Some(s) = self.state {
+            map.insert("state".into(), Value::String(s.into()));
+        }
+        if let Some(r) = self.state_reason {
+            map.insert("state_reason".into(), Value::String(r.into()));
+        }
+        if let Some(l) = &self.labels {
+            map.insert(
+                "labels".into(),
+                Value::Array(l.iter().cloned().map(Value::String).collect()),
+            );
+        }
+        Value::Object(map)
+    }
+}
+
+/// How the final ticket status is derived after the patches run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Projection {
+    /// The status is known by construction.
+    Status(Status),
+    /// Classify the final response (closed targets map from `state_reason`).
+    ClassifyClosed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WritePlan {
+    pub patches: Vec<Patch>,
+    pub projection: Projection,
+}
+
+/// Plans the PATCH sequence for `ticket.update`.
+///
+/// - Labels are only sent when they must change (explicit `labels`, a
+///   state-label change, a heal, a repair or a relabel), so a title/body-only
+///   edit never clobbers concurrent label writers.
+/// - A closed issue keeps its `state`/`state_reason` unless done-ness changes.
+/// - Reopening (or relabelling a reopened issue with the same label) is a
+///   two-step write so the label's `LabeledEvent` is newer than the
+///   `ReopenedEvent` and reads back as Fresh.
+/// - Closing strips only configured state labels; unknown `autobuild:*`
+///   labels are preserved (OPEN-2).
+pub fn plan_write(
+    issue: &Issue,
+    sl: &StateLabels,
+    resolved: &ResolvedState,
+    params: &WriteParams,
+) -> Result<WritePlan, AdapterError> {
+    let current = issue.label_names();
+    let cur_open = issue.is_open();
+    let cur_status = match resolved {
+        ResolvedState::Known(s) => Some(*s),
+        ResolvedState::Repair => None,
+        ResolvedState::ReopenedLabel { state, .. } => Some(*state),
+        ResolvedState::StaleLabel { .. } => Some(Status::Triage),
+    };
+    let target = params.status.or(cur_status).ok_or_else(|| {
+        AdapterError::internal("plan_write: a conflicting issue requires an explicit status")
+    })?;
+
+    let title = params.title.clone().filter(|t| *t != issue.title);
+    let body = params
+        .body
+        .clone()
+        .filter(|b| b != issue.body.as_deref().unwrap_or(""));
+
+    let visible = match &params.labels {
+        Some(l) => union_dedup_ci(l, &[]),
+        None => visible_labels(&current),
+    };
+    let reserved_keep: Vec<String> = reserved_labels_of(&current)
+        .into_iter()
+        .filter(|l| !sl.is_state_label(l))
+        .collect();
+    let without_target = union_dedup_ci(&visible, &reserved_keep);
+    let target_label = sl.for_status(target);
+    let full = match target_label {
+        Some(t) => union_dedup_ci(&without_target, &[t.to_string()]),
+        None => without_target.clone(),
+    };
+    let cur_state_labels = state_labels_of(issue, sl);
+    let desired_state_labels: Vec<String> = target_label.map(str::to_string).into_iter().collect();
+    let labels_differ = !labels_eq_ci(&full, &current);
+
+    let mut patches = Vec::new();
+    let projection;
+
+    if target.is_closed() {
+        projection = Projection::ClassifyClosed;
+        let state_reason = target.close_reason();
+        if !cur_open {
+            if cur_status == Some(target) {
+                // Same done-ness: never rewrite the reason or reopen.
+                patches.push(Patch {
+                    labels: (params.labels.is_some() && labels_differ).then(|| full.clone()),
+                    title,
+                    body,
+                    ..Patch::default()
+                });
+            } else {
+                patches.push(Patch {
+                    state: Some("open"),
+                    labels: Some(full.clone()),
+                    ..Patch::default()
+                });
+                patches.push(Patch {
+                    state: Some("closed"),
+                    state_reason,
+                    labels: Some(full),
+                    title,
+                    body,
+                    failure_context: Some("reopened but re-close failed"),
+                });
+            }
+        } else {
+            let needs_labels =
+                (params.labels.is_some() || !cur_state_labels.is_empty()) && labels_differ;
+            patches.push(Patch {
+                state: Some("closed"),
+                state_reason,
+                labels: needs_labels.then_some(full),
+                title,
+                body,
+                failure_context: None,
+            });
+        }
+    } else {
+        projection = Projection::Status(target);
+        if !cur_open {
+            match target_label {
+                Some(_) => {
+                    patches.push(Patch {
+                        state: Some("open"),
+                        labels: Some(without_target),
+                        title,
+                        body,
+                        ..Patch::default()
+                    });
+                    patches.push(Patch {
+                        labels: Some(full),
+                        failure_context: Some("reopened but re-label failed"),
+                        ..Patch::default()
+                    });
+                }
+                // Triage has no state label: a single reopen suffices.
+                None => patches.push(Patch {
+                    state: Some("open"),
+                    labels: Some(full),
+                    title,
+                    body,
+                    ..Patch::default()
+                }),
+            }
+        } else {
+            let target_present = target_label.is_some_and(|t| contains_ci(&current, t));
+            let relabel = match resolved {
+                ResolvedState::ReopenedLabel { label, .. } => {
+                    target_label.is_some_and(|t| t.eq_ignore_ascii_case(label))
+                }
+                ResolvedState::Repair => issue.is_reopened() && target_present,
+                _ => false,
+            };
+            if relabel {
+                patches.push(Patch {
+                    labels: Some(without_target),
+                    title,
+                    body,
+                    ..Patch::default()
+                });
+                patches.push(Patch {
+                    labels: Some(full),
+                    failure_context: Some("label cleared but re-label failed"),
+                    ..Patch::default()
+                });
+            } else {
+                let state_change = !labels_eq_ci(&cur_state_labels, &desired_state_labels);
+                let needs_labels = (params.labels.is_some() || state_change) && labels_differ;
+                patches.push(Patch {
+                    labels: needs_labels.then_some(full),
+                    title,
+                    body,
+                    ..Patch::default()
+                });
+            }
+        }
+    }
+
+    patches.retain(|p| !p.is_empty());
+    let projection = if patches.is_empty() {
+        Projection::Status(cur_status.unwrap_or(target))
+    } else {
+        projection
+    };
+    Ok(WritePlan {
+        patches,
+        projection,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sl() -> StateLabels {
+        StateLabels::default()
+    }
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn issue(state: &str, reason: Option<&str>, labels: &[&str]) -> Issue {
+        Issue {
+            number: 7,
+            title: "Title".into(),
+            body: Some("Body".into()),
+            state: state.into(),
+            state_reason: reason.map(Into::into),
+            labels: labels
+                .iter()
+                .map(|n| Label {
+                    name: n.to_string(),
+                })
+                .collect(),
+            pull_request: None,
+            html_url: "https://github.com/octo/widgets/issues/7".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-02T00:00:00Z".into(),
+        }
+    }
+
+    fn open(labels: &[&str]) -> Issue {
+        issue("open", None, labels)
+    }
+
+    fn closed(reason: Option<&str>, labels: &[&str]) -> Issue {
+        issue("closed", reason, labels)
+    }
+
+    fn status_params(st: Status) -> WriteParams {
+        WriteParams {
+            status: Some(st),
+            ..WriteParams::default()
+        }
+    }
+
+    fn plan(i: &Issue, r: ResolvedState, p: WriteParams) -> WritePlan {
+        plan_write(i, &sl(), &r, &p).unwrap()
+    }
+
+    /// The issue as it looks after applying `plan` (labels and state only).
+    fn apply(i: &Issue, plan: &WritePlan) -> Issue {
+        let mut out = i.clone();
+        for p in &plan.patches {
+            if let Some(st) = p.state {
+                out.state = st.into();
+                out.state_reason = match st {
+                    "open" => Some("reopened".into()),
+                    _ => Some(p.state_reason.unwrap_or("completed").into()),
+                };
+            }
+            if let Some(l) = &p.labels {
+                out.labels = l.iter().map(|n| Label { name: n.clone() }).collect();
+            }
+        }
+        out
+    }
+
+    // --- classify ---
+
+    #[test]
+    fn classify_all_six_statuses() {
+        let c = |i: &Issue| classify(i, &sl());
+        assert_eq!(
+            c(&open(&["bug"])),
+            Classified::Open {
+                state: Status::Triage
+            }
+        );
+        assert_eq!(
+            c(&open(&["autobuild:icebox"])),
+            Classified::Open {
+                state: Status::Icebox
+            }
+        );
+        assert_eq!(
+            c(&open(&["autobuild:ready", "bug"])),
+            Classified::Open {
+                state: Status::Ready
+            }
+        );
+        assert_eq!(
+            c(&open(&["autobuild:in-progress"])),
+            Classified::Open {
+                state: Status::InProgress
+            }
+        );
+        for reason in [None, Some("completed")] {
+            assert_eq!(
+                c(&closed(reason, &[])),
+                Classified::Closed {
+                    state: Status::Done,
+                    diagnostic: None
+                }
+            );
+        }
+        for reason in ["not_planned", "duplicate"] {
+            assert_eq!(
+                c(&closed(Some(reason), &[])),
+                Classified::Closed {
+                    state: Status::Closed,
+                    diagnostic: None
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn classify_unknown_close_reason_is_done_with_diagnostic() {
+        match classify(&closed(Some("archived"), &[]), &sl()) {
+            Classified::Closed {
+                state: Status::Done,
+                diagnostic: Some(d),
+            } => assert!(d.contains("archived") && d.contains("#7")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_pr_conflict_case_and_custom_labels() {
+        let mut pr = open(&[]);
+        pr.pull_request = Some(json!({"url": "x"}));
+        assert_eq!(classify(&pr, &sl()), Classified::Pr);
+        let mut not_pr = open(&[]);
+        not_pr.pull_request = Some(Value::Null);
+        assert_ne!(classify(&not_pr, &sl()), Classified::Pr);
+
+        assert_eq!(
+            classify(&open(&["autobuild:ready", "AUTOBUILD:In-Progress"]), &sl()),
+            Classified::Conflict {
+                labels: s(&["autobuild:ready", "AUTOBUILD:In-Progress"])
+            }
+        );
+        assert_eq!(
+            classify(&open(&["AutoBuild:READY"]), &sl()),
+            Classified::Open {
+                state: Status::Ready
+            }
+        );
+        let custom = StateLabels {
+            ready: "autobuild:go".into(),
+            ..StateLabels::default()
+        };
+        assert_eq!(
+            classify(&open(&["autobuild:go"]), &custom),
+            Classified::Open {
+                state: Status::Ready
+            }
+        );
+        assert_eq!(
+            classify(&open(&["autobuild:ready"]), &custom),
+            Classified::Open {
+                state: Status::Triage
+            }
+        );
+    }
+
+    #[test]
+    fn classify_closed_ignores_leftover_state_labels() {
+        assert_eq!(
+            classify(
+                &closed(Some("completed"), &["autobuild:ready", "autobuild:icebox"]),
+                &sl()
+            ),
+            Classified::Closed {
+                state: Status::Done,
+                diagnostic: None
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_reserved_labels_are_not_state() {
+        let i = open(&["autobuild:doing", "autobuild:ready", "autobuild:aborted"]);
+        assert_eq!(
+            classify(&i, &sl()),
+            Classified::Open {
+                state: Status::Ready
+            }
+        );
+        assert_eq!(
+            classify(&open(&["autobuild:doing"]), &sl()),
+            Classified::Open {
+                state: Status::Triage
+            }
+        );
+        assert_eq!(
+            to_wire(&i, Status::Ready).labels,
+            Vec::<String>::new(),
+            "every autobuild:* label is hidden"
+        );
+    }
+
+    #[test]
+    fn classify_reopened_needs_check() {
+        assert_eq!(
+            classify(
+                &issue("open", Some("reopened"), &["autobuild:ready"]),
+                &sl()
+            ),
+            Classified::NeedsReopenCheck {
+                label: "autobuild:ready".into(),
+                state: Status::Ready
+            }
+        );
+        assert_eq!(
+            classify(&issue("open", Some("reopened"), &["bug"]), &sl()),
+            Classified::Open {
+                state: Status::Triage
+            }
+        );
+    }
+
+    // --- reopen_verdict ---
+
+    #[test]
+    fn reopen_verdicts() {
+        use TimelineNode::*;
+        let l = |n: &str| Labeled(n.into());
+        assert_eq!(
+            reopen_verdict(&[Reopened, l("autobuild:ready")], "autobuild:ready"),
+            ReopenVerdict::Fresh
+        );
+        assert_eq!(
+            reopen_verdict(&[l("autobuild:ready"), Reopened], "autobuild:ready"),
+            ReopenVerdict::Stale
+        );
+        assert_eq!(
+            reopen_verdict(&[], "autobuild:ready"),
+            ReopenVerdict::Undecidable
+        );
+        assert_eq!(
+            reopen_verdict(&[l("bug"), Other], "autobuild:ready"),
+            ReopenVerdict::Undecidable
+        );
+        // Newest wins regardless of older history.
+        assert_eq!(
+            reopen_verdict(
+                &[
+                    Reopened,
+                    l("autobuild:ready"),
+                    Reopened,
+                    l("AUTOBUILD:READY")
+                ],
+                "autobuild:ready"
+            ),
+            ReopenVerdict::Fresh
+        );
+        assert_eq!(
+            reopen_verdict(
+                &[
+                    l("autobuild:ready"),
+                    Reopened,
+                    l("autobuild:ready"),
+                    Reopened
+                ],
+                "autobuild:ready"
+            ),
+            ReopenVerdict::Stale
+        );
+        // A different label after the reopen is ignored.
+        assert_eq!(
+            reopen_verdict(
+                &[
+                    l("autobuild:ready"),
+                    Reopened,
+                    l("autobuild:icebox"),
+                    l("bug")
+                ],
+                "autobuild:ready"
+            ),
+            ReopenVerdict::Stale
+        );
+    }
+
+    #[test]
+    fn timeline_node_from_graphql() {
+        assert_eq!(
+            TimelineNode::from_graphql(&json!({"__typename": "ReopenedEvent"})),
+            TimelineNode::Reopened
+        );
+        assert_eq!(
+            TimelineNode::from_graphql(
+                &json!({"__typename": "LabeledEvent", "label": {"name": "x"}})
+            ),
+            TimelineNode::Labeled("x".into())
+        );
+        assert_eq!(
+            TimelineNode::from_graphql(&json!({"__typename": "LabeledEvent", "label": null})),
+            TimelineNode::Other
+        );
+        assert_eq!(TimelineNode::from_graphql(&json!({})), TimelineNode::Other);
+    }
+
+    // --- to_wire ---
+
+    #[test]
+    fn to_wire_projection() {
+        let mut i = open(&["bug", "autobuild:ready", "priority:high"]);
+        i.body = None;
+        let t = to_wire(&i, Status::Ready);
+        assert_eq!(t.id, "#7");
+        assert_eq!(t.body, "");
+        assert_eq!(t.status, "ready");
+        assert_eq!(t.labels, s(&["bug", "priority:high"]));
+        assert_eq!(t.target_branch, None);
+        assert_eq!(t.priority, "normal");
+        assert_eq!(t.kind, "work");
+        assert!(t.assignees.is_empty() && t.blocked_by.is_empty());
+        assert!(t.blockers_resolved);
+        assert_eq!(
+            t.external_url.as_deref(),
+            Some("https://github.com/octo/widgets/issues/7")
+        );
+        assert_eq!(t.created_at, "2026-01-01T00:00:00Z");
+        assert_eq!(t.updated_at, "2026-01-02T00:00:00Z");
+    }
+
+    // --- labels ---
+
+    #[test]
+    fn union_and_equality() {
+        assert_eq!(
+            union_dedup_ci(&s(&["Bug", "x"]), &s(&["bug", "autobuild", "X", "new"])),
+            s(&["Bug", "x", "autobuild", "new"])
+        );
+        assert!(labels_eq_ci(&s(&["A", "b"]), &s(&["B", "a"])));
+        assert!(labels_eq_ci(&[], &[]));
+        assert!(!labels_eq_ci(&s(&["a"]), &s(&["a", "b"])));
+    }
+
+    #[test]
+    fn reserved_refusal() {
+        assert!(refuse_reserved(&s(&["bug", "autobuilder"])).is_ok());
+        let e = refuse_reserved(&s(&["bug", "AutoBuild:ready"])).unwrap_err();
+        assert_eq!(e.code, ab_ticket_protocol::ERR_INVALID_INPUT);
+        assert!(e.message.contains("AutoBuild:ready"));
+        assert!(is_reserved("autobuild:"));
+        assert!(!is_reserved("autobuild"));
+        assert!(!is_reserved("é"));
+    }
+
+    // --- plan_write ---
+
+    fn known_issue(st: Status) -> Issue {
+        match st {
+            Status::Triage => open(&["bug"]),
+            Status::Icebox => open(&["bug", "autobuild:icebox"]),
+            Status::Ready => open(&["bug", "autobuild:ready"]),
+            Status::InProgress => open(&["bug", "autobuild:in-progress"]),
+            Status::Done => closed(Some("completed"), &["bug"]),
+            Status::Closed => closed(Some("not_planned"), &["bug"]),
+        }
+    }
+
+    #[test]
+    fn plan_every_current_target_pair() {
+        for cur in Status::ALL {
+            for target in Status::ALL {
+                let i = known_issue(cur);
+                let p = plan(&i, ResolvedState::Known(cur), status_params(target));
+                let after = apply(&i, &p);
+                let ctx = format!("{cur:?} -> {target:?}: {p:?}");
+                if cur == target {
+                    assert!(p.patches.is_empty(), "{ctx}");
+                    assert_eq!(p.projection, Projection::Status(cur), "{ctx}");
+                    continue;
+                }
+                // The resulting issue classifies as the target.
+                let got = match classify(&after, &sl()) {
+                    Classified::Open { state } | Classified::Closed { state, .. } => state,
+                    // A reopened issue with a label we just (re)applied.
+                    Classified::NeedsReopenCheck { state, .. } => state,
+                    other => panic!("{ctx}: {other:?}"),
+                };
+                assert_eq!(got, target, "{ctx}");
+                // Visible labels survive.
+                assert!(contains_ci(&after.label_names(), "bug"), "{ctx}");
+                // Labels sent are always verified-full sets.
+                let two_step = cur.is_closed() != target.is_closed()
+                    && !target.is_closed()
+                    && target != Status::Triage
+                    || cur.is_closed() && target.is_closed();
+                assert_eq!(p.patches.len(), if two_step { 2 } else { 1 }, "{ctx}");
+                if target.is_closed() {
+                    assert_eq!(p.projection, Projection::ClassifyClosed, "{ctx}");
+                } else {
+                    assert_eq!(p.projection, Projection::Status(target), "{ctx}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plan_done_to_closed_reopens_then_recloses() {
+        let i = closed(Some("completed"), &["bug"]);
+        let p = plan(
+            &i,
+            ResolvedState::Known(Status::Done),
+            WriteParams {
+                status: Some(Status::Closed),
+                title: Some("New".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(p.patches.len(), 2);
+        assert_eq!(
+            p.patches[0].to_json(),
+            json!({"state": "open", "labels": ["bug"]})
+        );
+        assert_eq!(
+            p.patches[1].to_json(),
+            json!({"state": "closed", "state_reason": "not_planned", "labels": ["bug"], "title": "New"})
+        );
+        assert_eq!(
+            p.patches[1].failure_context,
+            Some("reopened but re-close failed")
+        );
+        let back = plan(
+            &closed(Some("duplicate"), &[]),
+            ResolvedState::Known(Status::Closed),
+            status_params(Status::Done),
+        );
+        assert_eq!(back.patches[1].state_reason, Some("completed"));
+    }
+
+    #[test]
+    fn plan_two_step_reopen() {
+        let i = closed(Some("completed"), &["bug", "autobuild:ready"]);
+        let p = plan(
+            &i,
+            ResolvedState::Known(Status::Done),
+            WriteParams {
+                status: Some(Status::Ready),
+                body: Some("b2".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            p.patches.iter().map(Patch::to_json).collect::<Vec<_>>(),
+            vec![
+                json!({"state": "open", "labels": ["bug"], "body": "b2"}),
+                json!({"labels": ["bug", "autobuild:ready"]}),
+            ]
+        );
+        assert_eq!(
+            p.patches[1].failure_context,
+            Some("reopened but re-label failed")
+        );
+        // Reopening to triage is a single PATCH (triage has no state label).
+        let t = plan(
+            &i,
+            ResolvedState::Known(Status::Done),
+            status_params(Status::Triage),
+        );
+        assert_eq!(
+            t.patches.iter().map(Patch::to_json).collect::<Vec<_>>(),
+            vec![json!({"state": "open", "labels": ["bug"]})]
+        );
+        assert_eq!(t.projection, Projection::Status(Status::Triage));
+    }
+
+    #[test]
+    fn plan_reopened_label_same_vs_different() {
+        let i = issue("open", Some("reopened"), &["bug", "autobuild:ready"]);
+        let resolved = ResolvedState::ReopenedLabel {
+            label: "autobuild:ready".into(),
+            state: Status::Ready,
+        };
+        let same = plan(&i, resolved.clone(), status_params(Status::Ready));
+        assert_eq!(
+            same.patches.iter().map(Patch::to_json).collect::<Vec<_>>(),
+            vec![
+                json!({"labels": ["bug"]}),
+                json!({"labels": ["bug", "autobuild:ready"]})
+            ]
+        );
+        assert_eq!(
+            same.patches[1].failure_context,
+            Some("label cleared but re-label failed")
+        );
+        assert_eq!(same.projection, Projection::Status(Status::Ready));
+
+        let diff = plan(&i, resolved.clone(), status_params(Status::InProgress));
+        assert_eq!(
+            diff.patches.iter().map(Patch::to_json).collect::<Vec<_>>(),
+            vec![json!({"labels": ["bug", "autobuild:in-progress"]})]
+        );
+        let triage = plan(&i, resolved, status_params(Status::Triage));
+        assert_eq!(
+            triage
+                .patches
+                .iter()
+                .map(Patch::to_json)
+                .collect::<Vec<_>>(),
+            vec![json!({"labels": ["bug"]})]
+        );
+        assert_eq!(triage.projection, Projection::Status(Status::Triage));
+    }
+
+    #[test]
+    fn plan_stale_label_edits_heal() {
+        let i = issue("open", Some("reopened"), &["bug", "autobuild:ready"]);
+        let resolved = ResolvedState::StaleLabel {
+            label: "autobuild:ready".into(),
+        };
+        let title_only = plan(
+            &i,
+            resolved.clone(),
+            WriteParams {
+                title: Some("T2".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            title_only
+                .patches
+                .iter()
+                .map(Patch::to_json)
+                .collect::<Vec<_>>(),
+            vec![json!({"title": "T2", "labels": ["bug"]})]
+        );
+        assert_eq!(title_only.projection, Projection::Status(Status::Triage));
+
+        let labels_only = plan(
+            &i,
+            resolved,
+            WriteParams {
+                labels: Some(s(&["docs"])),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            labels_only
+                .patches
+                .iter()
+                .map(Patch::to_json)
+                .collect::<Vec<_>>(),
+            vec![json!({"labels": ["docs"]})]
+        );
+        assert_eq!(labels_only.projection, Projection::Status(Status::Triage));
+    }
+
+    #[test]
+    fn plan_fresh_title_only_sends_no_labels() {
+        let i = issue("open", Some("reopened"), &["bug", "autobuild:ready"]);
+        let p = plan(
+            &i,
+            ResolvedState::Known(Status::Ready),
+            WriteParams {
+                title: Some("T2".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            p.patches.iter().map(Patch::to_json).collect::<Vec<_>>(),
+            vec![json!({"title": "T2"})]
+        );
+        assert_eq!(p.projection, Projection::Status(Status::Ready));
+
+        // A labels-only edit keeps the (already present) state label.
+        let l = plan(
+            &i,
+            ResolvedState::Known(Status::Ready),
+            WriteParams {
+                labels: Some(s(&["docs"])),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            l.patches.iter().map(Patch::to_json).collect::<Vec<_>>(),
+            vec![json!({"labels": ["docs", "autobuild:ready"]})]
+        );
+    }
+
+    #[test]
+    fn plan_closed_duplicate_edits_never_touch_state() {
+        let i = closed(Some("duplicate"), &["bug", "autobuild:ready"]);
+        let k = ResolvedState::Known(Status::Closed);
+        let title = plan(
+            &i,
+            k.clone(),
+            WriteParams {
+                title: Some("T2".into()),
+                body: Some("B2".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            title.patches.iter().map(Patch::to_json).collect::<Vec<_>>(),
+            vec![json!({"title": "T2", "body": "B2"})]
+        );
+        let labels = plan(
+            &i,
+            k.clone(),
+            WriteParams {
+                labels: Some(s(&["docs"])),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            labels
+                .patches
+                .iter()
+                .map(Patch::to_json)
+                .collect::<Vec<_>>(),
+            vec![json!({"labels": ["docs"]})]
+        );
+        let explicit = plan(&i, k, status_params(Status::Closed));
+        assert!(explicit.patches.is_empty(), "{explicit:?}");
+        assert_eq!(explicit.projection, Projection::Status(Status::Closed));
+    }
+
+    #[test]
+    fn plan_noop() {
+        let i = open(&["bug", "autobuild:ready"]);
+        let p = plan(
+            &i,
+            ResolvedState::Known(Status::Ready),
+            WriteParams {
+                title: Some("Title".into()),
+                body: Some("Body".into()),
+                status: Some(Status::Ready),
+                labels: Some(s(&["BUG"])),
+            },
+        );
+        assert!(p.patches.is_empty(), "{p:?}");
+        assert_eq!(p.projection, Projection::Status(Status::Ready));
+        let none = plan(
+            &i,
+            ResolvedState::Known(Status::Ready),
+            WriteParams::default(),
+        );
+        assert!(none.patches.is_empty());
+    }
+
+    #[test]
+    fn plan_close_strips_only_configured_state_labels() {
+        let i = open(&["bug", "autobuild:ready", "autobuild:doing"]);
+        let p = plan(
+            &i,
+            ResolvedState::Known(Status::Ready),
+            status_params(Status::Done),
+        );
+        assert_eq!(
+            p.patches.iter().map(Patch::to_json).collect::<Vec<_>>(),
+            vec![json!({
+                "state": "closed",
+                "state_reason": "completed",
+                "labels": ["bug", "autobuild:doing"]
+            })]
+        );
+        // Closing a triage issue sends no labels at all.
+        let t = plan(
+            &open(&["bug"]),
+            ResolvedState::Known(Status::Triage),
+            status_params(Status::Closed),
+        );
+        assert_eq!(
+            t.patches[0].to_json(),
+            json!({"state": "closed", "state_reason": "not_planned"})
+        );
+    }
+
+    #[test]
+    fn plan_repair_conflict() {
+        let i = open(&["bug", "autobuild:ready", "autobuild:in-progress"]);
+        let p = plan(&i, ResolvedState::Repair, status_params(Status::Ready));
+        assert_eq!(
+            p.patches.iter().map(Patch::to_json).collect::<Vec<_>>(),
+            vec![json!({"labels": ["bug", "autobuild:ready"]})]
+        );
+        // On a reopened issue whose target label is already present, the
+        // repair relabels in two steps so it reads back Fresh.
+        let r = issue(
+            "open",
+            Some("reopened"),
+            &["autobuild:ready", "autobuild:in-progress"],
+        );
+        let p = plan(&r, ResolvedState::Repair, status_params(Status::Ready));
+        assert_eq!(p.patches.len(), 2);
+        assert_eq!(p.patches[0].to_json(), json!({"labels": []}));
+        assert_eq!(
+            p.patches[1].to_json(),
+            json!({"labels": ["autobuild:ready"]})
+        );
+        assert!(plan_write(&i, &sl(), &ResolvedState::Repair, &WriteParams::default()).is_err());
+    }
+}
